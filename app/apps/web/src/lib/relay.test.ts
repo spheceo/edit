@@ -296,6 +296,23 @@ describe("relay cloud endpoints", () => {
     expect(all.value).toHaveLength(3);
   });
 
+  it("with CONVEX_CALLER=1, reviews:open and reviews:changes skip redundant edit:listProjects and writer:listScripts scans", async () => {
+    const called: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body ?? "{}")) as { path: string };
+      called.push(sent.path);
+      if (sent.path === "reviews:open") return Response.json({ status: "success", value: [{ sourceId: "s1" }] });
+      if (sent.path === "reviews:changes") return Response.json({ status: "success", value: { notes: [{ sourceId: "s1" }] } });
+      return Response.json({ status: "success", value: [] });
+    }));
+    const on = { ...env, CONVEX_CALLER: "1" } as Env;
+    expect((await call("convex", { kind: "query", path: "reviews:open" }, { token: SUBS, env: on })).status).toBe(200);
+    expect((await call("convex", { kind: "query", path: "reviews:changes", args: { cursor: 0 } }, { token: SUBS, env: on })).status).toBe(200);
+    expect((await call("writer/convex", { kind: "query", path: "reviews:open" }, { token: WRITER, env: on })).status).toBe(200);
+    expect((await call("writer/convex", { kind: "query", path: "reviews:changes", args: { cursor: 0 } }, { token: WRITER, env: on })).status).toBe(200);
+    expect(called).toEqual(["reviews:open", "reviews:changes", "reviews:open", "reviews:changes"]);
+  });
+
   it("Script mode's cloud has its own limit, not the 4 a minute of maps and lookups", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ status: "success", value: [] }))));
     const read = (limits: Partial<Env>) => call("writer/convex", { kind: "query", path: "writer:listScripts" }, { env: { ...env, ...limits } as Env });

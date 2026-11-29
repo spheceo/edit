@@ -245,7 +245,7 @@ export const api = {
   projects: () => request<{ projects: ProjectSummary[] }>("GET", "/api/projects"),
   /** Home's New project: a person's (`byPerson`). */
   /** On a channel, its frame is the server's to decide (its add-ons), from `form` where it offers both; no frame is sent. */
-  createProject: (body: { name: string; style: Style; channel?: string; compilation?: boolean; form?: "long" | "short"; width?: number; height?: number; fps?: number }) =>
+  createProject: (body: { name: string; style?: Style; channel?: string; compilation?: boolean; form?: "long" | "short"; width?: number; height?: number; fps?: number }) =>
     request<Live>("POST", "/api/projects", { ...body, ...byPerson() }),
   project: (id: string) => request<Live>("GET", `/api/projects/${id}`),
   saveProject: (id: string, baseRev: number, project: Project, origin: string) =>

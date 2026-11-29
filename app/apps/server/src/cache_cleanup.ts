@@ -1376,13 +1376,29 @@ const HISTORY_KEPT_EACH = 3;
 /** How much project history may take before its oldest saves go (it was a quarter of the cache's budget until Nov 18). */
 export const HISTORY_BYTES = 1_000_000_000;
 
+/** Whether `key` is a plain export archive owned by `project` (never a review copy, effect render, font, or playback file). */
+function ownExportArchiveKey(project: string, key: string | undefined): key is string {
+  if (key === undefined) return false;
+  const prefix = `edit/exports/${project}/`;
+  if (!key.startsWith(prefix)) return false;
+  const rest = key.slice(prefix.length);
+  return rest.length > 0 && !rest.includes("/") && !rest.startsWith("effect-");
+}
+
 /**
  * Older exports of each project that are no longer wanted (export_retention.ts):
  * with `dryRun` only logged ("would delete …"). Each file goes off the thread
  * first (an export is gigabytes; its unlink is the disk's wait), then the list
  * marks it removed (`apply` finds it gone, and only marks and says it).
+ * Superseded plain R2 export archives (`edit/exports/<project>/<file>`) whose
+ * project has a newer export at least a week old are also removed from R2.
  */
-export async function cleanExports(app: App, dryRun: boolean, now = Date.now()): Promise<{ files: number; bytes: number; decisions: retention.Decision[] }> {
+export async function cleanExports(
+  app: App,
+  dryRun: boolean,
+  now = Date.now(),
+  removeCloud?: (keys: string[]) => Promise<void>,
+): Promise<{ files: number; bytes: number; decisions: retention.Decision[] }> {
   const home = app.store.home;
   let records: Record<string, retention.Kept[]> = {};
   try {
@@ -1426,7 +1442,80 @@ export async function cleanExports(app: App, dryRun: boolean, now = Date.now()):
     }
     removed.push(decision);
   }
-  return { ...retention.apply(home, removed, false), decisions };
+  const applied = retention.apply(home, removed, false);
+  await cleanSupersededCloudExports(app, home, now, removeCloud);
+  return { ...applied, decisions };
+}
+
+/**
+ * Deletes superseded plain R2 export archives (`edit/exports/<project>/<file>`) once a newer export of the same
+ * project is at least `retention.AFTER_MS` (7 days) old. Never deletes the newest export, never touches `edit/reviews/`,
+ * `effect-*`, `fonts/`, or `playback/`, and skips any key still referenced by a kept export record.
+ */
+async function cleanSupersededCloudExports(
+  app: App,
+  home: string,
+  now: number,
+  removeCloud?: (keys: string[]) => Promise<void>,
+): Promise<void> {
+  const drop = removeCloud ?? (cloud.enabled() ? (keys: string[]) => cloud.remove(keys) : null);
+  if (drop === null) return;
+  const file = join(home, "exports.json");
+  let records: Record<string, retention.Kept[]>;
+  try {
+    records = JSON.parse(await fs.promises.readFile(file, "utf8")) as Record<string, retention.Kept[]>;
+  } catch {
+    return;
+  }
+  const staleByProject = new Map<string, Set<string>>();
+  for (const [project, own] of Object.entries(records)) {
+    const ordered = [...own].sort((a, b) => a.finished_ms - b.finished_ms);
+    if (ordered.length < 2) continue;
+    const keptKeys = new Set<string>();
+    const candidates: string[] = [];
+    ordered.forEach((record, index) => {
+      const later = ordered.slice(index + 1);
+      const superseded = later.some((one) => now - one.finished_ms >= retention.AFTER_MS);
+      if (superseded && ownExportArchiveKey(project, record.cloudKey) && !busyExport(app, project, record.path)) {
+        candidates.push(record.cloudKey);
+      } else if (record.cloudKey !== undefined) {
+        keptKeys.add(record.cloudKey);
+      }
+    });
+    const toDelete = new Set(candidates.filter((key) => !keptKeys.has(key)));
+    if (toDelete.size > 0) staleByProject.set(project, toDelete);
+  }
+  if (staleByProject.size === 0) return;
+  const cleared = new Map<string, Set<string>>();
+  for (const [project, keys] of staleByProject) {
+    const list = [...keys];
+    try {
+      await drop(list);
+      cleared.set(project, keys);
+      diag.info("export", `${project}: removed ${list.length} superseded cloud export archive(s)`);
+    } catch (error) {
+      diag.warn("export", `${project}: couldn't remove superseded cloud export archive(s): ${diag.messageOf(error)}`);
+    }
+  }
+  if (cleared.size === 0) return;
+  try {
+    const fresh = JSON.parse(await fs.promises.readFile(file, "utf8")) as Record<string, retention.Kept[]>;
+    let changed = false;
+    for (const [project, keys] of cleared) {
+      for (const record of fresh[project] ?? []) {
+        if (record.cloudKey !== undefined && keys.has(record.cloudKey)) {
+          delete record.cloudKey;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      const { writeAtomic } = await import("./files.ts");
+      writeAtomic(file, JSON.stringify(fresh, null, 1));
+    }
+  } catch (error) {
+    diag.warn("export", `couldn't clear removed cloud export keys from exports.json: ${diag.messageOf(error)}`);
+  }
 }
 
 /** Whether an export's file is in use: being exported, read, shared or uploaded to Drive. */
@@ -1596,6 +1685,13 @@ export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Pr
   });
 }
 
+/** Process memory (RSS and V8/JSC heap) in MB, logged alongside the hourly cache summary. */
+export function heapSummary(): string {
+  const m = process.memoryUsage();
+  const mb = (n: number) => `${Math.round(n / (1024 * 1024))} MB`;
+  return `rss ${mb(m.rss)}, heap ${mb(m.heapUsed)}/${mb(m.heapTotal)}`;
+}
+
 /** Cleans now and then: a few minutes after the start, then hourly (a day of imports and exports filled the disk). */
 export function startCleaning(app: App): () => void {
   // Work with no room asks the cleaner for it (storage.ts `askForRoom`, `admit`).
@@ -1623,12 +1719,12 @@ export function startCleaning(app: App): () => void {
             yield* scriptOriginals(app.store.home);
           })());
         });
-        diag.info("cache", `this computer holds ${ledger.summary()} of Edit's`);
+        diag.info("cache", `this computer holds ${ledger.summary()} of Edit's (${heapSummary()})`);
         return;
       }
       const report = await cleanPass(app);
       if (report.files > 0) diag.info("cache", `freed ${(report.bytes / 1e9).toFixed(2)} GB: ${report.files} files (no project uses them, half-written, of projects let go, or of projects not in work to keep ${(keepFreeBytes(app.store.cacheDir()) / 1e9).toFixed(0)} GB free)`);
-      diag.info("cache", `this computer holds ${ledger.summary()} of Edit's`);
+      diag.info("cache", `this computer holds ${ledger.summary()} of Edit's (${heapSummary()})`);
     } catch (error) {
       diag.warn("cache", `cleaning the cache: ${diag.messageOf(error)}`);
     } finally { running = false; }

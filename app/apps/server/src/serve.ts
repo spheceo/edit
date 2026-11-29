@@ -24,7 +24,7 @@ import * as lastRun from "./last_run.ts";
 import * as logShip from "./log_ship.ts";
 import { agentHooks } from "./agent.ts";
 import * as scriptSync from "./script_sync.ts";
-import { registerEditingTools, unfinishedNote } from "./edit_tools.ts";
+import { registerEditingTools } from "./edit_tools.ts";
 import { archiveGoing, archiveJob, dropLeftSnapshot, ExportRegistry, room as exportRoom, resumeSnapshot, type ExportRecord, type StartExtra } from "./exports.ts";
 import * as encoder from "./encoder.ts";
 import * as jobs from "./jobs.ts";
@@ -50,7 +50,7 @@ import * as firstPrompt from "./first_prompt.ts";
 import * as researchCloud from "./research_cloud.ts";
 import * as playbackRender from "./playback_render.ts";
 import * as endCheck from "./end_check.ts";
-import * as hqEars from "./hq_ears.ts";
+import * as stereoPass from "./stereo_pass.ts";
 import * as houseWordsPass from "./house_words_pass.ts";
 import * as agentSessions from "./agent_sessions.ts";
 import * as effectCloud from "./effect_cloud.ts";
@@ -413,7 +413,6 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     effects.start(app);
     changes.start(app);
     // A whole edit that ends with fixable flags gets one follow-up from Edit.
-    agentHooks.unfinished = (project) => unfinishedNote(app, project);
     // The script's comments, written on any Mac, reach the edit before each agent turn.
     agentHooks.beforeTurn = (project) => scriptSync.catchUpComments(app, project);
     // An Edit V2 chat's queued message reads what's at its playhead, and takes the team's notes, as it goes.
@@ -440,7 +439,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     if (!trials) optional("retry after update", () => retryAfterUpdate.start(app));
     // Smooth playback: the open edit rendered small in the background, out of the way of exports.
     optional("playback", () => playbackRender.start(app));
-    optional("hq ears", () => hqEars.start(app));
+    optional("stereo pass", () => stereoPass.start(app));
     optional("house words", () => houseWordsPass.start(app));
     // A channel's end-of-turn check (its add-on end-check): the edit's checks where a turn changed it, in the background.
     optional("end check", () => endCheck.start(app));

@@ -234,7 +234,7 @@ export async function mayRead(found: Caller, env: CloudEnv, key: string): Promis
 
 /** Projects' summaries as the cloud last said, briefly: a project's files (its chat, covers, research) are presigned many times a minute. */
 const projectSummaries = new Map<string, { summary: unknown; at: number }>();
-const PROJECT_SUMMARY_MS = 30_000;
+const PROJECT_SUMMARY_MS = 120_000;
 
 /** Tests: forget the summaries kept. */
 export function forgetProjects(): void {
@@ -621,7 +621,9 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     if (given !== null && body.path === "edit:listProjects" && Array.isArray(value)) value = value.filter((card) => mayWork(shapeOf(isObject(card) ? card.summary : null), given));
     if (given !== null && body.path === "edit:getProject" && isObject(value) && !mayWork(shapeOf(value.summary), given)) return json(403, { error: UNAVAILABLE });
     // The edits' reviews and notes: only those of projects the caller may work on.
-    if (given !== null && (body.path === "reviews:open" || body.path === "reviews:changes")) {
+    // With CONVEX_CALLER=1, Convex's reviews:open and reviews:changes already filter by caller (`onlyTheirs`),
+    // so skipping the relay's fallback edit:listProjects scan avoids a full table read on every review poll.
+    if (given !== null && env.CONVEX_CALLER !== "1" && (body.path === "reviews:open" || body.path === "reviews:changes")) {
       const cards = await convexValueOf(env, "query", "edit:listProjects", {});
       if (!Array.isArray(cards)) return json(502, { error: "Convex couldn't list the projects to see whose reviews these are; Edit asks again." });
       const shapes = new Map(cards.filter(isObject).map((card) => [String(card.projectId ?? ""), card.summary ?? {}]));

@@ -54,7 +54,7 @@ export function useDone(): Done {
     refresh();
     const timer = setInterval(() => {
       if (!document.hidden) refresh();
-    }, 30_000);
+    }, 120_000);
     return () => clearInterval(timer);
   }, [refresh]);
   const change = (key: DoneKey, entry: DoneEntry | null) => setEntries((all) => [...all.filter((one) => one.key !== key), ...(entry ? [entry] : [])]);

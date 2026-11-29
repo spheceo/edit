@@ -35,7 +35,7 @@ import { ensureIds } from "./paragraphs.ts";
 import { audit } from "./plan.ts";
 import * as store from "./store.ts";
 
-const POLL_MS = 45_000;
+const POLL_MS = 120_000;
 /** The most a version's page data may be (Repack's cap is 512 KB). */
 const META_BYTES = 480_000;
 /** The text each block was last shared with, beside the script. */

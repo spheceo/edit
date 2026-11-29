@@ -177,7 +177,7 @@ preview_urls = false
 routes = [{ pattern = "media-dev.spheceo.com", custom_domain = true }]
 
 [env.dev.triggers]
-crons = ["*/30 * * * *", "15 3 * * *"]
+crons = ["15 3 * * *"]
 
 [env.dev.vars]
 MEDIA_HOST = "media-dev.spheceo.com"

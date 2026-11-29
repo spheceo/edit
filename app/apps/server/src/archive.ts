@@ -31,7 +31,7 @@ import { stableStringify } from "./stable.ts";
 import * as scriptParts from "./script.ts";
 
 /** How often the cloud's list is read for archives and restores. */
-export const POLL_MS = 60_000;
+export const POLL_MS = 300_000;
 
 /** What happened here to an archived project. */
 export interface Here {

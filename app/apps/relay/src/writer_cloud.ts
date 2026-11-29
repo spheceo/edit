@@ -178,7 +178,7 @@ export function scriptOfKey(key: string): string | null {
 
 /** Scripts' summaries as the cloud last said, briefly: Script mode presigns a script's files many times a minute. */
 const scriptRows = new Map<string, { summary: unknown; at: number }>();
-const SCRIPT_ROW_MS = 30_000;
+const SCRIPT_ROW_MS = 120_000;
 
 /** A script's summary in the cloud (`undefined`: no such script yet), or null when the cloud couldn't say (refused, never guessed). */
 export async function scriptSummary(env: CloudEnv, scriptId: string): Promise<{ summary: unknown } | null> {
@@ -487,7 +487,7 @@ export async function readable(path: string, value: unknown, env: CloudEnv, foun
   if (grantsOf(found).admin) return value;
   if (path === "writer:listScripts") return Array.isArray(value) ? value.filter((row) => isObject(row) && mayReadScript(row.summary ?? {}, found)) : value;
   if (path === "writer:getScript") return isObject(value) && !mayReadScript(value.summary ?? {}, found) ? json(403, { error: SCRIPT_UNAVAILABLE }) : value;
-  if (path === "reviews:open" || path === "reviews:changes") {
+  if (env.CONVEX_CALLER !== "1" && (path === "reviews:open" || path === "reviews:changes")) {
     const rows = await convexValue(env, "query", "writer:listScripts", {});
     if (!Array.isArray(rows)) return json(502, { error: "Convex couldn't list the scripts to see whose reviews these are; Edit asks again." });
     const summaries = new Map(rows.filter(isObject).map((row) => [String(row.scriptId ?? ""), row.summary ?? {}]));

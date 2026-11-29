@@ -87,7 +87,7 @@ export function routes(router: Router<App>): void {
     .post("/api/thumbnails", async (context: Context) => {
       guard();
       const body = await readJson<{ title?: unknown; brief?: unknown; channel?: unknown }>(context).catch(() => ({}) as Record<string, unknown>);
-      const channel = await channels.channelFor(body.channel, context.app.store.home);
+      const channel = await channels.channelFor(body.channel);
       // The channel given is all a channel's thumbnail takes (Nov 21); one given since this token was issued, a fresh one first.
       if (channel !== null && !(await channels.tokenCarries([channel.key], context.app.store.home))) throw new ApiError(403, `${channel.title} isn't given to your account yet: ask an admin to give it to you on accounts.spheceo.com.`);
       const who = by();

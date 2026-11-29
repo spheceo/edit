@@ -59,7 +59,7 @@ import * as versions from "./versions.ts";
 import { ANOTHER_MACHINE, THIS_MACHINE } from "../machine.ts";
 
 const TICK_MS = 3_000;
-const PULL_EVERY_MS = 30_000;
+const PULL_EVERY_MS = 120_000;
 /** A save is pushed once the script has been still this long. */
 const SETTLE_MS = 2_000;
 let settleMs = SETTLE_MS;

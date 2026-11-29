@@ -22,7 +22,7 @@ import { writeAtomic } from "../files.ts";
 import { join, parent } from "../paths.ts";
 import { displayName, keepsLock, TIMING } from "../sync_core.ts";
 
-const { VIEWER_TTL, RENEW_EVERY, LINGER, CHECK_EVERY } = TIMING;
+const { VIEWER_TTL, RENEW_EVERY, LEASE, LINGER, CHECK_EVERY } = TIMING;
 const QUICK = TIMING.QUICK / 1000;
 
 /** One script's lock as this Mac knows it. */
@@ -124,6 +124,22 @@ export async function mayPush(id: string, holder: string): Promise<boolean> {
   const lock = lockOf(id);
   if (lock.state === "unknown") await acquire(id, holder, false);
   return lock.state === "held" || lock.state === "none";
+}
+
+/** A channel assignment needs a confirmed lease because it changes who may open the script. */
+export async function reserveChannelMove(id: string, holder: string): Promise<void> {
+  const lock = lockOf(id);
+  if (lock.state !== "held") await acquire(id, holder, false);
+  else if (lock.renewedAt === undefined || performance.now() - lock.renewedAt >= RENEW_EVERY) await renew(id, holder);
+  requireChannelLease(id);
+}
+
+export function requireChannelLease(id: string): void {
+  mayWrite(id);
+  const lock = locks.get(id);
+  if (lock?.state !== "held" || lock.renewedAt === undefined || performance.now() - lock.renewedAt >= LEASE) {
+    throw new ApiError(409, "Couldn't reserve this script for the change. Try again in a moment.");
+  }
 }
 
 /** Work runs on `id` here (an import, Claude): its lock is taken and kept while it does (`round`). */

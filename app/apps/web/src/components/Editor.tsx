@@ -26,6 +26,7 @@ import { V2Timeline } from "./V2Timeline";
 import { resetTimelineHeight as resetV2Height, setTimelineHeight as setV2Height, toggleTimeline, useTimelineShown } from "../lib/timelineShown";
 import { TopBar } from "./TopBar";
 import { PROBLEM_BUTTON, ProblemView } from "./ProblemView";
+import { ProjectPreparation } from "./ProjectPreparation";
 import { navigate } from "../lib/route";
 import { cx } from "./ui";
 import { Loader } from "./Logo";
@@ -48,6 +49,7 @@ export function Editor({ id }: { id: string }) {
   const [error, setError] = useState<unknown>(null);
   // Try again after the project couldn't open: everything asked again.
   const [attempt, setAttempt] = useState(0);
+  const [preparation, setPreparation] = useState<{ id: string; ready: () => Promise<void> } | null>(null);
 
   // The team's notes on this edit, for the player and the row above the composer.
   useEffect(() => {
@@ -57,7 +59,26 @@ export function Editor({ id }: { id: string }) {
 
   useEffect(() => {
     let alive = true;
+    setPreparation(null);
     connectEvents();
+    const load = ({ rev, project }: Awaited<ReturnType<typeof api.project>>) => {
+      if (!alive) return;
+      useEditor.getState().load(rev, project);
+      setPreparation(null);
+      // Coded effects play live once their workshop is loaded.
+      if (project.hq === true) void loadEffects(id).catch(() => {});
+      void syncScriptJob(id);
+      void syncExport(id);
+      void api.resetAsked(id)
+        .then(({ pending }) => alive && pending !== null && useEditor.setState({ resetAsked: true }))
+        .catch(() => {});
+      // Footage status arrives on its own; a failed read never blocks the editor.
+      const readMedia = (left: number) =>
+        api.mediaStatus(id)
+          .then(({ media }) => alive && useEditor.setState({ media }))
+          .catch(() => alive && left > 0 && setTimeout(() => void readMedia(left - 1), 3000));
+      void readMedia(3);
+    };
     // The project left last saves everything first (reopening it shows its last edits).
     // A cloud project: downloaded first if it’s only in the cloud, and its
     // lock asked for, so the editor knows whether it’s read-only.
@@ -70,31 +91,10 @@ export function Editor({ id }: { id: string }) {
         if (error instanceof ApiError && (error.status === 404 || error.status === 403)) throw error;
       })
       .then(() => api.project(id))
-      .then(({ rev, project }) => {
+      .then((current) => {
         if (!alive) return;
-        useEditor.getState().load(rev, project);
-        // A video made the new way: its coded effects, which the viewer plays live (lib/effects.ts). Without the
-        // list they show as their stills, and the next change to one brings it.
-        if (project.hq === true) void loadEffects(id).catch(() => {});
-        void syncScriptJob(id);
-        // Its export as the server has it: `load` starts it at none, and only a reconnect asked again, so after a
-        // reload a queued, graphics-waiting or failed export vanished and Export was refused as "already has an
-        // export running" (audit E9, Nov 21).
-        void syncExport(id);
-        // A reset the agent was already asking about when the page (re)loaded.
-        void api
-          .resetAsked(id)
-          .then(({ pending }) => alive && pending !== null && useEditor.setState({ resetAsked: true }))
-          // Noted by api.ts; the agent asks again in its turn if it still wants the reset.
-          .catch(() => {});
-        // The footage's states on their own: their failure never stands in for an editor that opened (events and a
-        // reconnect bring them too), asked again a few times meanwhile.
-        const readMedia = (left: number) =>
-          api
-            .mediaStatus(id)
-            .then(({ media }) => alive && useEditor.setState({ media }))
-            .catch(() => alive && left > 0 && setTimeout(() => void readMedia(left - 1), 3000));
-        void readMedia(3);
+        if (current.project.hq === true || current.project.origin === "dev") load(current);
+        else setPreparation({ id, ready: async () => load(await api.project(id)) });
       })
       .catch((error: unknown) => alive && setError(error ?? new Error("Can't reach Edit's server")));
     // Still open (an editor that stops saying so lets the lock go).
@@ -118,6 +118,8 @@ export function Editor({ id }: { id: string }) {
   useDropToChat();
   // Footage not here enough to play smoothly from the start: a dialog over it until it is (FootageReady.tsx).
   const footage = useFootage(id, project?.id === id);
+
+  if (preparation?.id === id) return <ProjectPreparation key={id} id={id} lane="edit" onReady={preparation.ready} />;
 
   if (error !== null) {
     // Not this account's or gone (403, 404): trying again can't help; anything else can.

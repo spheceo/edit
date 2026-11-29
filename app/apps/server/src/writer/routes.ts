@@ -15,6 +15,9 @@ import { serveFile } from "../http/files.ts";
 import { readJson, type RouteContext, type Router } from "../http/router.ts";
 import { isFile, join } from "../paths.ts";
 import { creator } from "../accounts.ts";
+import * as projectCloud from "../cloud.ts";
+import { CHOOSE, destination, linkedChannel, MOVED, READY } from "../prepare_channel.ts";
+import { validId } from "../store.ts";
 import * as build from "./build.ts";
 import * as turnTools from "./turn_tools.ts";
 import * as can from "./can.ts";
@@ -165,6 +168,57 @@ function notWhileWriting(scriptId: string, what = "Claude is still working on th
   if (jobs.running(scriptId)) throw bad(what);
 }
 
+async function prepareScript(context: Context) {
+  const { app } = context;
+  const data = dataOf(app);
+  const scriptId = id(context);
+  const script = readFor(data, scriptId);
+  const dir = store.scriptDir(data, scriptId);
+  if (script.channel || store.readTest(dir).test || archive.archived(data, scriptId) || !projectCloud.enabled()) return READY;
+
+  const { channel: choice } = await body<{ channel?: unknown }>(context);
+  const project = script.edit?.project;
+  let linked: string | undefined;
+  if (choice === undefined && project && validId(project)) {
+    linked = app.store.get(project)?.project.channel ?? undefined;
+    if (!linked) linked = await linkedChannel("edit:getProject", { projectId: project });
+  }
+  const channel = await destination(app, choice, linked);
+  if (channel === null) return CHOOSE;
+
+  const checkIdle = () => {
+    if (imports.importing(scriptId) || jobs.running(scriptId) || reviews.shareState(scriptId).sharing) {
+      throw new ApiError(409, "Work is running on this script. Try again once it's finished.");
+    }
+  };
+  checkIdle();
+  await locks.reserveChannelMove(scriptId, cloud.lockHolderNow());
+  // The background sync may still have a newer revision to bring down.
+  // Applying the channel to an older body would otherwise create a conflict.
+  const row = await cloud.convex("query", "writer:getScript", { scriptId });
+  if (!row.ok) throw new ApiError(409, "Couldn't check the saved script. Try again in a moment.");
+  const remote = row.value as { rev?: number; deletedAt?: number | null; archived?: unknown } | null;
+  if (remote?.deletedAt != null) throw notFound("That script has been deleted.");
+  if (remote?.archived != null) return READY;
+  if ((remote?.rev ?? null) !== cloud.revOf(data, scriptId)) {
+    cloud.syncSoon();
+    throw new ApiError(409, "A newer copy of this script is syncing. Try again in a moment.");
+  }
+  const current = readFor(data, scriptId);
+  if (current.channel) {
+    if (current.channel !== channel.key) throw new ApiError(409, "This script already has a channel. Open it again.");
+    return READY;
+  }
+  if (choice === undefined && current.edit?.project !== project) {
+    throw new ApiError(409, "This script's linked edit changed. Try again.");
+  }
+  locks.requireChannelLease(scriptId);
+  checkIdle();
+  store.assignChannel(dir, channel.key);
+  cloud.syncSoon();
+  return MOVED;
+}
+
 export function routes(router: Router<App>): void {
   router
     .get("/api/writer/scripts", ({ app }) =>
@@ -182,6 +236,7 @@ export function routes(router: Router<App>): void {
     )
     .get("/api/writer/library", () => json({ version: store.libraryVersion() }))
     .get("/api/writer/scripts/{id}", (context) => answer(() => detail(dataOf(context.app), readFor(dataOf(context.app), id(context)))))
+    .post("/api/writer/scripts/{id}/prepare", (context) => answer(() => prepareScript(context)))
     // Whatever runs on it, its import or Claude, is stopped first: deleting is how a script no one wants stops.
     .delete("/api/writer/scripts/{id}", (context) =>
       answer(async () => {

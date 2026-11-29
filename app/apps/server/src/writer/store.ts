@@ -49,19 +49,22 @@ export const hooks = {
   mayWrite: (_id: string): void => {},
 };
 
-export function read(dir: string): Script {
+function readBody(dir: string): Script {
   let text: string;
   try {
     text = fs.readFileSync(join(dir, "script.json"), "utf8");
   } catch {
     throw new Error("That script is missing.");
   }
-  let script: Script;
   try {
-    script = JSON.parse(text) as Script;
+    return JSON.parse(text) as Script;
   } catch {
     throw new Error("That script could not be read.");
   }
+}
+
+export function read(dir: string): Script {
+  const script = readBody(dir);
   script.words ??= [];
   script.clips ??= [];
   script.overview ??= [];
@@ -85,6 +88,15 @@ export function write(dir: string, script: Script): void {
   fs.mkdirSync(dir, { recursive: true });
   writeAtomic(join(dir, "script.json"), JSON.stringify(body(hooks.withSharedKeys(dir, script)), null, 2));
   hooks.written(script);
+}
+
+/** Relabel the saved body without normalizing it or sending changes to its linked edit. */
+export function assignChannel(dir: string, channel: string): void {
+  const script = readBody(dir);
+  hooks.mayWrite(script.id);
+  const moved = { ...script, channel, revision: (script.revision ?? 0) + 1, updatedAt: Date.now() };
+  writeAtomic(join(dir, "script.json"), JSON.stringify(moved, null, 2));
+  libraryChanged();
 }
 
 /**

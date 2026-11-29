@@ -366,8 +366,12 @@ export async function channelFor(given: unknown, home: string): Promise<Channel 
   if (given === undefined || given === null || given === "") return null;
   if (typeof given !== "string") throw bad("channel is a channel's key");
   if (!beta.read(home).v2) throw bad("Channels are Edit V2's: turn it on in Settings → Beta.");
+  return activeChannel(given);
+}
+
+export async function activeChannel(key: string): Promise<Channel> {
   needCloud();
-  const channel = await asked(() => get(given));
+  const channel = await asked(() => get(key));
   // Said in words, never by its key (a key means nothing to the person).
   if (channel === null) throw bad("That channel isn't in Edit, or isn't shown to your account: pick another, or ask an admin to give it to you.");
   if (channel.archived) throw bad(`${channel.title} was put away: an admin can bring it back (add it again), or pick another channel.`);

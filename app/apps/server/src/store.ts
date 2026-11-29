@@ -764,7 +764,7 @@ export class Store {
    * (the media resolver, its own serialization) is refused, never made.
    * Throws an Error with the reason.
    */
-  async relabel(id: string, origin: string, fields: { hq: true; channel: string; removal_held: true }): Promise<Live> {
+  async relabel(id: string, origin: string, fields: { hq: true; channel: string; removal_held: true }): Promise<{ live: Live; changed: boolean }> {
     if (this.get(id) === null) throw new Error(`no project ${id}`);
     const cloud = this.cloudHook;
     if (cloud !== null) {
@@ -777,6 +777,10 @@ export class Store {
     // Nothing awaited from here to the swap: what's read is what's saved, with those fields alone on top.
     const current = this.get(id);
     if (current === null) throw new Error("project was deleted while moving it");
+    if (current.project.hq === true) {
+      if (current.project.channel !== fields.channel) throw new Error("This project already has a channel. Open it again.");
+      return { live: current, changed: false };
+    }
     const project = structuredClone(current.project) as Project;
     project.hq = fields.hq;
     project.channel = fields.channel;
@@ -798,7 +802,7 @@ export class Store {
       const live = this.commitUnguarded(id, current.rev, prepared, origin);
       cloud?.wrote(id);
       agentView.background(id, current.project, live.project);
-      return live;
+      return { live, changed: true };
     } catch (error) {
       throw new Error(diag.messageOf(error));
     }

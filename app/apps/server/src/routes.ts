@@ -153,6 +153,12 @@ export function buildRouter(): Router<App> {
     .get("/api/projects", listProjects)
     .post("/api/projects", createProject)
     .get("/api/projects/{id}", getProject)
+    .post("/api/projects/{id}/prepare", async (context) => {
+      const { app, params } = context;
+      const project = liveOr404(app, params.id!).project;
+      const { prepareEdit } = await import("./channel_move.ts");
+      return json(await prepareEdit(app, project, (await body(context)).channel));
+    })
     .put("/api/projects/{id}", putProject)
     .delete("/api/projects/{id}", deleteProject)
     .post("/api/projects/{id}/import", importMedia)

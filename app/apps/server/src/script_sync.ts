@@ -605,7 +605,8 @@ export function start(app: App): void {
     if (script.edit !== undefined && script.edit.outOfStep === undefined) later(script.edit.project, "script", () => fromScript(app, script.id));
   };
   app.store.subscribe((event) => {
-    if (event.type !== "project" || event.origin === ORIGIN || event.origin === "cloud" || typeof event.id !== "string") return;
+    // A channel move changes ownership metadata, so it never sends an edit back to the script.
+    if (event.type !== "project" || event.origin === ORIGIN || event.origin === "cloud" || event.origin === "ui-home" || typeof event.id !== "string") return;
     const project = event.project as Project | undefined;
     if (!(project?.script?.source ?? "").startsWith("writer:")) return;
     const id = event.id;

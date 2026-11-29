@@ -25,6 +25,7 @@ import { respond } from "../src/http/server.ts";
 import * as jobs from "../src/jobs.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import type { Clip, ExportOptions, Project } from "../src/model.ts";
+import type { Script } from "@edit/types/writer";
 import { findAddon, native, useNative, wrap, type Native } from "../src/native/index.ts";
 import * as removalAsks from "../src/removal_asks.ts";
 import * as removal from "../src/removal_lesson.ts";
@@ -35,6 +36,8 @@ import { stableStringify } from "../src/stable.ts";
 import { Store } from "../src/store.ts";
 import * as tools from "../src/tools.ts";
 import * as v2cloud from "../src/v2_cloud.ts";
+import * as writer from "../src/writer/store.ts";
+import * as locks from "../src/writer/locks.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { clip, media } from "./helpers/model.ts";
 import { MockServer } from "./mocks/server.ts";
@@ -55,6 +58,7 @@ afterAll(() => {
 
 afterEach(() => {
   accounts.resetForTests();
+  locks.resetForTests();
   v2cloud.useSkillsForTests([]);
   channels.useChannelsForTests([]);
   mock.cloud.convex.channels = [];
@@ -82,8 +86,8 @@ function home(name: string, { v2 = true, perms = ["edit.courtroom", "channel.ch-
   accounts.signedInForTests(perms);
   changes.start(made.app);
   const router = buildRouter();
-  const ask = async (method: string, path: string) => {
-    const response = (await respond(made.app, router, new Request(`http://localhost:7700${path}`, { method, headers: { host: "localhost:7700", "content-type": "application/json" }, body: method === "GET" ? undefined : "{}" }), null))!;
+  const ask = async (method: string, path: string, body = {}) => {
+    const response = (await respond(made.app, router, new Request(`http://localhost:7700${path}`, { method, headers: { host: "localhost:7700", "content-type": "application/json" }, body: method === "GET" ? undefined : JSON.stringify(body) }), null))!;
     return { status: response.status, body: (await response.json()) as Record<string, unknown> };
   };
   return { ...made, ask };
@@ -147,6 +151,95 @@ async function v1Edit(made: ReturnType<typeof home>): Promise<string> {
 }
 
 const ALL_BUT_KIND = (project: Project) => stableStringify({ ...project, hq: undefined, channel: undefined, removal_held: undefined });
+
+const SCRIPT_ID = "4a001eed-86e7-471f-b0c0-3fcc4009a771";
+
+function savedScript(home: string, fields: Partial<Script>): { dir: string; script: Script } {
+  const dir = writer.scriptDir(writer.dataDir(home), fields.id ?? SCRIPT_ID);
+  writer.write(dir, {
+    id: SCRIPT_ID, title: "The case", sourceKind: "drive", sourceUrl: "", originalPath: "",
+    status: "ready", stage: "", progress: 100, error: null, durationMs: 1000,
+    revision: 5, createdAt: 1, updatedAt: 2, proxyPath: null, words: [], clips: [],
+    overview: [], kind: "courtroom", heading: "A finished draft", ...fields,
+  });
+  return { dir, script: writer.read(dir) };
+}
+
+test("opening a legacy edit prepares it using its script's channel even with Beta off", async () => {
+  const made = home("prepare-edit", { v2: false });
+  try {
+    const id = await v1Edit(made);
+    await made.store.update(id, "ui-test", (project) => { project.script!.source = `writer:${SCRIPT_ID}`; });
+    savedScript(made.home, { channel: CHANNEL.key });
+    const before = made.store.get(id)!;
+    const endpoint = `/api/projects/${id}/prepare`;
+    expect(await made.ask("POST", endpoint)).toEqual({ status: 200, body: { state: "ready", moved: true } });
+    const after = made.store.get(id)!;
+    expect(after.project.channel).toBe(CHANNEL.key);
+    expect(ALL_BUT_KIND(after.project)).toBe(ALL_BUT_KIND(before.project));
+    expect(await made.ask("POST", endpoint)).toEqual({ status: 200, body: { state: "ready" } });
+    expect(made.store.get(id)!.rev).toBe(after.rev);
+  } finally {
+    made.cleanup();
+  }
+});
+
+test("opening a legacy script asks for its channel and preserves the draft, link, and history", async () => {
+  const made = home("prepare-script", { v2: false, perms: ["scripts.courtroom", "channel.ch-cuffed"] });
+  try {
+    const project = made.store.createAs("Related edit", "courtroom", { width: 640, height: 360, fps: 30 });
+    const { dir, script } = savedScript(made.home, { edit: { project: project.project.id, clips: [] } });
+    const history = join(dir, "versions", "index.json");
+    fs.mkdirSync(join(dir, "versions"));
+    fs.writeFileSync(history, JSON.stringify([{ name: "First draft" }]));
+    mock.on("POST", "/v1/cloud/writer/convex", () => Response.json({ status: "success", value: null }), 1);
+    const endpoint = `/api/writer/scripts/${SCRIPT_ID}/prepare`;
+    expect(await made.ask("POST", endpoint)).toEqual({ status: 200, body: { state: "choose-channel" } });
+    expect(writer.read(dir)).toEqual(script);
+    expect((await made.ask("POST", endpoint, { channel: AWAY.key })).status).toBe(400);
+    expect(await made.ask("POST", endpoint, { channel: CHANNEL.key })).toEqual({ status: 200, body: { state: "ready", moved: true } });
+    const after = writer.read(dir);
+    expect(after).toEqual({ ...script, channel: CHANNEL.key, revision: 6, updatedAt: after.updatedAt });
+    expect(fs.readFileSync(history, "utf8")).toBe(JSON.stringify([{ name: "First draft" }]));
+    expect(made.store.get(project.project.id)!.rev).toBe(project.rev);
+    expect(await made.ask("POST", endpoint)).toEqual({ status: 200, body: { state: "ready" } });
+    expect(writer.read(dir).revision).toBe(6);
+  } finally {
+    made.cleanup();
+  }
+});
+
+test("preparing a script refuses another computer's lock before changing its channel", async () => {
+  const made = home("prepare-locked-script", { v2: false, perms: ["scripts.courtroom", "channel.ch-cuffed"] });
+  try {
+    const { dir, script } = savedScript(made.home, {});
+    mock.cloud.convex.lockFor(`writer-${SCRIPT_ID}`, "teammate");
+    const result = await made.ask("POST", `/api/writer/scripts/${SCRIPT_ID}/prepare`, { channel: CHANNEL.key });
+    expect(result.status).toBe(423);
+    expect(writer.read(dir)).toEqual(script);
+  } finally {
+    made.cleanup();
+  }
+});
+
+test("preparing a script follows its linked edit's channel and refuses a stale local script", async () => {
+  const made = home("prepare-linked-script", { v2: false, perms: ["edit.courtroom", "scripts.courtroom", "channel.ch-cuffed"] });
+  try {
+    const project = made.store.createAs("Channel edit", "courtroom", { width: 640, height: 360, fps: 30 }, true);
+    await made.store.update(project.project.id, "ui-test", (edit) => { edit.channel = CHANNEL.key; });
+    const id = "2a001eed-86e7-471f-b0c0-3fcc4009a772";
+    const { dir, script } = savedScript(made.home, { id, edit: { project: project.project.id, clips: [] } });
+    const endpoint = `/api/writer/scripts/${id}/prepare`;
+    mock.on("POST", "/v1/cloud/writer/convex", () => Response.json({ status: "success", value: { rev: 7 } }), 1);
+    expect((await made.ask("POST", endpoint)).status).toBe(409);
+    expect(writer.read(dir)).toEqual(script);
+    mock.on("POST", "/v1/cloud/writer/convex", () => Response.json({ status: "success", value: null }), 1);
+    expect(await made.ask("POST", endpoint)).toEqual({ status: 200, body: { state: "ready", moved: true } });
+    expect(writer.read(dir).channel).toBe(CHANNEL.key);
+  } finally {
+    made.cleanup();
+  }
+});
 
 /** The export plans the share and the dialog ask for: the whole edit, a stretch, a 9:16 cut, sound alone. */
 function plans(project: Project): unknown[] {

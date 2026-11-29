@@ -21,6 +21,7 @@ import { useChannels, type Channel } from "../lib/channels";
 import type { ProjectSummary } from "../lib/types";
 import { Category } from "./HomeTable";
 import { moveItem, MoveToChannel } from "./MoveToChannel";
+import { ProjectPreparation } from "./ProjectPreparation";
 
 const CHANNEL = { key: "ch-cuffed", youtubeId: "UC1", handle: "cuffed", title: "Cuffed & Caught", description: "", avatar: null, banner: null, subscribers: 1, videos: 1, views: 1, narration: null, compilation: true, lanes: { ideas: "", thumbnails: "", script: "", edit: "" }, at: 0 } as Channel;
 const V1 = { id: "p1", name: "Mom Sentenced", style: "courtroom", modified_ms: 0, duration_frames: 300, fps: 30, clips: 12 } as unknown as ProjectSummary;
@@ -40,6 +41,23 @@ function button(text: string): HTMLButtonElement {
   if (!found) throw new Error(`no button ${text}: ${Array.from(document.querySelectorAll("button")).map((one) => one.textContent).join(" | ")}`);
   return found;
 }
+
+it("prepares a script before opening it, and asks once if the server needs its channel", async () => {
+  mocks.request.mockImplementation(async (method: string, _path: string, body?: { channel?: string }) => {
+    if (method === "GET") return { channels: [CHANNEL], groups: [], teacher: false };
+    return { state: body?.channel === CHANNEL.key ? "ready" : "choose-channel" };
+  });
+  const onReady = vi.fn();
+  render(<ProjectPreparation id="a1" lane="script" onReady={onReady} />);
+  expect(container!.textContent).toContain("Preparing your project…");
+  await flush();
+  expect(container!.textContent).toContain("Choose a channel for this script");
+  expect(onReady).not.toHaveBeenCalled();
+  act(() => button("Cuffed & Caught").click());
+  await act(async () => button("Continue").click());
+  expect(mocks.request).toHaveBeenLastCalledWith("POST", "/api/writer/scripts/a1/prepare", { channel: CHANNEL.key });
+  expect(onReady).toHaveBeenCalledOnce();
+});
 
 async function flush() {
   await act(async () => {

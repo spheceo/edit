@@ -26,6 +26,7 @@ import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
 import * as found from "./found.ts";
+import * as foundFit from "./found_fit.ts";
 import { hidingFrames } from "./frames_fill.ts";
 import { probe } from "./media.ts";
 import type { Media, Project } from "./model.ts";
@@ -741,6 +742,8 @@ export async function ensure(app: App, id: string): Promise<void> {
     found.ensure(app, id, wants);
   }
   const plans = taken ? await blurPlan(app, live.project) : [];
+  // Each file's boxes measured again here, cut to their words (found_fit.ts); the blurs are laid again when they are.
+  if (taken && found.available()) foundFit.ensure(app, id, plans);
   if (plans.length > 0) await blur.hydrate(app, plans);
   if (!current()) return;
   const stoppedNow = isStoppedNow();

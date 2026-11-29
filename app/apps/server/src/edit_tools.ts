@@ -49,7 +49,7 @@ import * as horrorLook from "./horror_look.ts";
 import * as markers from "./markers.ts";
 import { call, ORIGIN } from "./mcp/index.ts";
 import { handlerFor, image, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
-import type { Clip, ExportOptions, Marker, Media, Project } from "./model.ts";
+import type { AudioClip, Clip, ExportOptions, Marker, Media, Project } from "./model.ts";
 import * as addons from "./addons.ts";
 import { closeMarks } from "@edit/types/marks";
 import * as localFirst from "./local_first.ts";
@@ -3170,14 +3170,23 @@ export async function placeSound(
         : 0;
     let length = Math.max(asInt(Math.floor((media.duration - from) * fps)), 1);
     if (sound.seconds !== null) length = Math.min(length, Math.max(asInt(round(sound.seconds * fps)), 1));
+    // Where a placed copy of the sound lands its moment (frames): a riser's end, else its hit, as placed below.
+    const momentOf = (clip: AudioClip): number => {
+      if (builds) return clipEnd(clip);
+      const its = project.media.find((one) => one.id === clip.media);
+      const itsHit = types ? 0 : ((its?.markers ?? []).find((marker) => marker.name === sfx.HIT) ?? its?.markers?.[0])?.time ?? 0;
+      return clip.start + (itsHit - clip.source_in) * fps;
+    };
     const placed: string[] = [];
     let replaced = 0;
     for (const time of times) {
-      // This sound already near the time (any version of it) gives way to the new one.
-      const [near0, near1] = [asInt((time - 0.5) * fps), asInt((time + 0.5) * fps)];
+      // This sound already placed at the time (any version of it) gives way to the new one. Its moment, not
+      // any overlap: a music bed looped as back-to-back pieces (times 20 s apart) touched the next piece's
+      // half-second window, so each piece removed the one before and only the bed's last piece was left
+      // (Nov 29, Gen Alpha: the team asked "do we have music here?" at 9:22, and every case's bed was gone).
       const before = project.clips.length;
       project.clips = project.clips.filter(
-        (clip) => !(clip.name === name && clip.type === "audio" && clip.start < near1 && clipEnd(clip) > near0),
+        (clip) => !(clip.name === name && clip.type === "audio" && Math.abs(momentOf(clip) - time * fps) <= 0.5 * fps),
       );
       replaced += before - project.clips.length;
       // Its hit marker lands on the time given.

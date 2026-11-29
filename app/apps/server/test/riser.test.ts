@@ -60,3 +60,26 @@ test("a riser's climax lands on its cut: its late hit on the time, and one left 
     cleanup();
   }
 });
+
+// Gen Alpha (Nov 29, the team at 9:22: "do we have music here?"): a case's bed looped as back-to-back 20 s pieces
+// lost every piece but the last, each new piece's half-second window touching the one before it.
+test("a music bed looped as back-to-back pieces keeps every piece, and the same sound at the same time still gives way", async () => {
+  const { app, cleanup } = fixtureHome("bed-loop");
+  try {
+    const id = app.store.create("p", { width: 1920, height: 1080, fps: 30 }).project.id;
+    await app.store.update(id, "test", (project) => {
+      project.media.push(media({ id: "m", name: "Covert Affairs.mp3", path: "/lib/music/abc/Covert Affairs.mp3", kind: "audio", duration: 60 }));
+    });
+    const bed = { volume_db: -20, seconds: 20, lead: null, fade_out: 0, color: "green" as const };
+    await placeSound(app.store, id, "m", "Covert Affairs.mp3", [], [10, 30, 50], bed);
+    await placeSound(app.store, id, "m", "Covert Affairs.mp3", [], [70], { ...bed, seconds: 18, fade_out: 1 });
+    const starts = () => (app.store.get(id)!.project.clips as AudioClip[]).filter((clip) => clip.media === "m").map((clip) => clip.start).sort((a, b) => a - b);
+    expect(starts()).toEqual([300, 900, 1500, 2100]);
+    // Placed again at 30 s: that piece is replaced, the rest stay.
+    await placeSound(app.store, id, "m", "Covert Affairs.mp3", [], [30], bed);
+    expect(starts()).toEqual([300, 900, 1500, 2100]);
+    expect((app.store.get(id)!.project.clips as AudioClip[]).filter((clip) => clip.media === "m").length).toBe(4);
+  } finally {
+    cleanup();
+  }
+});

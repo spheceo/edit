@@ -160,7 +160,7 @@ export function foundOf(app: App, source: string): Found | null {
     if (raw.version !== VERSION || !Array.isArray(raw.masks)) return null;
     const read = asNow(raw);
     void shareKept(app, source, read);
-    const tight = tightMarks(read, readLocalParentSidecar(app, source));
+    const tight = fittedOf(app, source, read) ?? tightMarks(read, readLocalParentSidecar(app, source));
     kept.set(source, tight);
     return tight;
   } catch {
@@ -411,6 +411,45 @@ const asNow = (found: Found): Found => {
   const masks = offCaptionLabels(found.masks);
   return masks.length === found.masks.length ? found : { ...found, masks };
 };
+
+/**
+ * A record's boxes measured again on this machine (found_fit.ts): each box cut to the words read inside it. Kept beside
+ * the record (`<slug>.v1.fit.json`) with the hash of the boxes it was measured from, so a record read again since is
+ * measured again, never given another's boxes.
+ */
+export interface Fitted {
+  version: 1;
+  of: string;
+  masks: Mask[];
+}
+export const fitFileOf = (app: App, source: string) => join(app.store.cacheDir(), "cleaned", "found", `${slug(source)}.v${VERSION}.fit.json`);
+export const masksHash = (found: Found): string => createHash("sha256").update(JSON.stringify(found.masks)).digest("hex").slice(0, 16);
+function fittedOf(app: App, source: string, found: Found): Found | null {
+  try {
+    const fit = JSON.parse(fs.readFileSync(fitFileOf(app, source), "utf8")) as Fitted;
+    if (fit.version !== 1 || fit.of !== masksHash(found) || fit.masks.length !== found.masks.length) return null;
+    return { ...found, masks: fit.masks };
+  } catch {
+    return null;
+  }
+}
+/** A file's boxes measured again (found_fit.ts): its record read anew, and every project showing it planned again. */
+export function refitted(app: App, source: string, projects: string[]): void {
+  kept.delete(source);
+  for (const listener of whenRead) listener(source);
+  for (const id of projects) for (const listener of whenFound) listener(app, id);
+}
+/** A file's record as read (`record`, what a fit is kept against) and the boxes measured again from (`base`: its wandering marks cut), for found_fit.ts. */
+export function recordOf(app: App, source: string): { record: Found; base: Found } | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(fileOf(app, source), "utf8")) as Found;
+    if (raw.version !== VERSION || !Array.isArray(raw.masks)) return null;
+    const record = asNow(raw);
+    return { record, base: tightMarks(record, readLocalParentSidecar(app, source)) };
+  } catch {
+    return null;
+  }
+}
 
 /** A side's margin past a mark's words, as a caption's (finder/captions.py `pad`): across 0.3 of their height, down 0.12 (6 px at least). */
 const markMargin = (h: number): [number, number] => [0.3 * h, Math.max(6, 0.12 * h)];
@@ -691,7 +730,7 @@ function writeLocalFound(app: App, source: string, found: Found, parentState: Pa
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(found));
   fs.renameSync(`${file}.tmp`, file);
   if (parentState !== null) writeLocalParentSidecar(app, source, parentState);
-  kept.set(source, tightMarks(found, parentState ?? readLocalParentSidecar(app, source)));
+  kept.set(source, fittedOf(app, source, asNow(found)) ?? tightMarks(found, parentState ?? readLocalParentSidecar(app, source)));
   for (const listener of whenRead) listener(source);
 }
 

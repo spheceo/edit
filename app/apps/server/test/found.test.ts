@@ -187,3 +187,26 @@ test("a machine without the local finder reuses shared finder records", async ()
     mock.stop();
   }
 });
+
+test("a wandering mark's boxes are cut to its words and a caption's margin, by where its sightings sit in them; another mark's box and a side at the picture's edge are left (Nov 29, At Work)", () => {
+  // The mark's words 400×50 at (300, 200)–(700, 250), then at (300, 400)–(700, 450); its boxes reach 60 past them each side, the later ones cut by the picture's foot.
+  const masks: found.Mask[] = [];
+  const reads: number[][] = [];
+  for (let f = 0; f < 300; f += 3) {
+    const y = f < 150 ? 200 : 400;
+    masks.push([f, f + 2, 240, y - 60, 760, Math.min(500, y + 50 + 60), "mark"]);
+    if (f % 6 === 0) reads.push([f, 300, y, 700, y + 50]);
+  }
+  masks.push([0, 299, 10, 10, 90, 40, "mark"]);
+  const parent = { marks: [{ key: "theirmark", kind: "roamer", n: 50, w: 400, h: 50, reads }] };
+  const out = found.tightMarks(file(masks), parent);
+  // Across: 0.3 of the words' height past them (15 px); down: 0.12 of it (6 px).
+  expect(out.masks[0]).toEqual([0, 2, 285, 194, 715, 256, "mark"]);
+  // Its foot at the picture's edge stays there.
+  expect(out.masks[60]!.slice(2, 6)).toEqual([285, 394, 715, 500]);
+  // Another mark of the file keeps its box; a record with no wandering mark is as it was.
+  expect(out.masks.at(-1)).toEqual([0, 299, 10, 10, 90, 40, "mark"]);
+  expect(found.tightMarks(file(masks), { marks: [] })).toEqual(file(masks));
+  // Cut once, it's cut no more.
+  expect(found.tightMarks(out, parent)).toEqual(out);
+});

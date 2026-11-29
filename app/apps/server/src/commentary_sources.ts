@@ -1,7 +1,7 @@
 // Commentary's visual research: batched YouTube discovery, captions without
 // video downloads, bounded excerpts through the shared cloud media registry.
 // Keep the beat and source clock together so subsequent edits can reuse them.
-import { mapAllowed } from "./hq_reference.ts";
+import { mapAllowed } from "./map_source.ts";
 import * as addons from "./addons.ts";
 import * as fs from "node:fs";
 import type { App } from "./app.ts";
@@ -28,7 +28,7 @@ type Args = Record<string, unknown>;
 
 registerTool("capture_evidence", async ({ app, args, projectId }) => {
   if (typeof args.url !== "string") throw new Error("url is required");
-  // Edit V2's maps are edit-map's 3D city, not a map site's picture (hq_reference.ts).
+  // Edit V2's maps are edit-map's 3D city, not a map site's picture (map_source.ts).
   mapAllowed(app, projectId, args.url, args.asked);
   const dir = join(app.store.home, "research", projectId, "captures"); fs.mkdirSync(dir, { recursive: true });
   const path = join(dir, `source-${Date.now()}.png`);
@@ -329,3 +329,30 @@ registerTool("youtube_reference", async ({ app, args, projectId }) => {
   keep(app, projectId, `reference:${id}`, found);
   return text(stableStringify({ ...found, note: "For commentary_youtube: media is the thumbnail or, better, an imported frame of the moment you're talking about (a video excerpt and its source_in); meta is what the card says under the title, e.g. \"1.8M views • 6 days ago\" as it stood at that point in the story (uploaded is the date), never invented numbers." }));
 });
+
+/** Plain text of an oEmbed post's paragraph. */
+export function postText(html: string): string {
+  const para = /<p[^>]*>([\s\S]*?)<\/p>/u.exec(html)?.[1] ?? "";
+  return para.replace(/<br\s*\/?>/gu, "\n").replace(/<a[^>]*>(pic\.twitter\.com[^<]*)<\/a>/gu, "").replace(/<[^>]+>/gu, "")
+    .replace(/&amp;/gu, "&").replace(/&lt;/gu, "<").replace(/&gt;/gu, ">").replace(/&quot;/gu, "\"").replace(/&#39;/gu, "'").replace(/&mdash;/gu, "—").trim();
+}
+
+registerTool("tweet_reference", async ({ app, args, projectId }) => {
+  if (typeof args.url !== "string" || !/^https:\/\/(x|twitter)\.com\/[^/]+\/status\/\d+/u.test(args.url)) throw new Error("url must be a post on x.com or twitter.com");
+  const answer = await fetch(`https://publish.twitter.com/oembed?omit_script=1&url=${encodeURIComponent(args.url)}`, { signal: AbortSignal.timeout(20_000) });
+  if (!answer.ok) throw new Error(`X wouldn't show that post (${answer.status}): it may be deleted or private; read its details off a screenshot instead`);
+  const post = await answer.json() as { author_name?: string; author_url?: string; html?: string };
+  const handle = post.author_url?.split("/").pop() ?? null;
+  const date = /<a [^>]*>([A-Z][a-z]+ \d{1,2}, \d{4})<\/a>\s*<\/blockquote>/u.exec(post.html ?? "")?.[1] ?? null;
+  let avatar: string | null = null;
+  if (handle !== null) {
+    const dir = join(app.store.home, "research", projectId, "posts"); fs.mkdirSync(dir, { recursive: true });
+    try {
+      const got = await fetch(`https://unavatar.io/x/${handle}?fallback=false`, { signal: AbortSignal.timeout(20_000) });
+      if (got.ok) { const path = join(dir, `avatar-${handle}.jpg`); fs.writeFileSync(path, new Uint8Array(await got.arrayBuffer())); avatar = (await importPaths(app, projectId, [path], false, "agent"))[1][0] ?? null; }
+    } catch { /* the post shows without its avatar */ }
+  }
+  keep(app, projectId, `tweet:${args.url}`, { url: args.url, avatar, text: postText(post.html ?? "") });
+  return text(stableStringify({ url: args.url, name: post.author_name ?? null, handle, date, text: postText(post.html ?? ""), avatar }));
+});
+

@@ -43,6 +43,6 @@ export async function recover(app: App, id: string, prepare: boolean): Promise<u
       ? [{ block: index + 1, state: "removed_or_covered", why: "Previously placed: do not restore automatically." }]
       : !block.clip ? [{ block: index + 1, state: "unplaced", why: "Inspect current edit before inserting; do not re-cut or append blindly." }] : []),
     failures,
-    next: "Load resume-edit, then continue only unfinished stages from the current timeline. Watch footage for speaker verification (cached); caption turns are not verified people. Use add_subtitles missing_only:true on confirmed unfinished spans. Preserve deliberate deletions, labels, completed graphics, music, trims and finished-video reuse. Stage completion needs context and judgement; subtitle counts alone do not prove the edit is finished.",
+    next: "Continue only unfinished stages from the current timeline. Read the relevant channel guidance with read_skill. Watch footage for speaker verification (cached); caption turns are not verified people. Use add_subtitles missing_only:true on confirmed unfinished spans. Preserve deliberate deletions, labels, completed graphics, music, trims and finished-video reuse. Stage completion needs context and judgement; subtitle counts alone do not prove the edit is finished.",
   };
 }

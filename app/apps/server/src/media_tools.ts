@@ -313,11 +313,6 @@ async function listenTool({ app, args, projectId }: ToolCall): Promise<Content[]
   return text(await listening.listen(app, media, start, end));
 }
 
-async function mapView({ app, args, projectId }: ToolCall): Promise<Content[]> {
-  const done = await broll.mapView(app, projectId, args);
-  return text(broll.pretty(done));
-}
-
 const TOOLS: [string, (call: ToolCall) => Promise<Content[]>][] = [
   ["list_library", listLibrary],
   ["add_from_library", addFromLibrary],
@@ -325,7 +320,6 @@ const TOOLS: [string, (call: ToolCall) => Promise<Content[]>][] = [
   ["level_footage", levelFootage],
   ["measure_audio", measureAudio],
   ["smooth_slow_motion", smoothSlowMotion],
-  ["map_view", mapView],
   ["listen", listenTool],
 ];
 
@@ -463,7 +457,7 @@ async function claudeSetupRoute(context: RouteContext<App>): Promise<Response> {
 
 /**
  * The person's pick in the chats' model menu: GET reads it, PUT saves
- * `{revision, effort, hq_effort}`, or `{project, model}`: that project's own
+ * `{revision, effort, edit_effort}`, or `{project, model}`: that project's own
  * model (model_choice.ts).
  */
 async function modelChoiceRoute(context: RouteContext<App>): Promise<Response> {
@@ -572,10 +566,9 @@ async function takeMessage(context: RouteContext<App>, said: string, given: Reco
   // Sent from the editor: where its playhead is, read to the agent with the message.
   const frame = given.playhead === null ? Number.NaN : Number(given.playhead);
   const playhead = Number.isFinite(frame) ? frame : null;
-  // With the team's queued notes, but not while the turn still runs: send refuses, or (Edit V2) the message queues and takes them as it goes.
   const running = (seams.agentPanel(app).chat(id) as { running?: boolean }).running === true;
   // One that will queue (Edit V2, a turn running) reads its context when it goes (agent.ts sendQueuedNow), not now.
-  const read = running && app.store.get(id)?.project.hq === true ? "" : await messageContext(app, id, playhead, !running);
+  const read = running ? "" : await messageContext(app, id, playhead, true);
   const panel = seams.agentPanel(app);
   try {
     if (panel.message !== undefined) {
@@ -611,7 +604,7 @@ export async function messageContext(app: App, id: string, playhead: number | nu
   const said = broken.length === 0 ? "" : `\n\n(Edit, automatically) ${broken.join(" ")}`;
   const whereNow = said === "" || cleared === "" || cleared.startsWith("\n") ? `${said}${cleared}` : `${said}\n\n${cleared}`;
   // Its teaching draft (teaching_draft.ts), unseen by the person: the agent's own, read back with every message.
-  const drafted = live.project.hq === true && typeof live.project.channel === "string" && live.project.channel !== "" ? teachingDraft.context(teachingDraft.read(app.store, id)) : "";
+  const drafted = typeof live.project.channel === "string" && live.project.channel !== "" ? teachingDraft.context(teachingDraft.read(app.store, id)) : "";
   const where = drafted === "" ? whereNow : whereNow === "" ? drafted : `${whereNow}\n\n${drafted}`;
   const taken = !notes
     ? []
@@ -621,11 +614,7 @@ export async function messageContext(app: App, id: string, playhead: number | nu
       });
   if (taken.length === 0) return apart(where);
   void editNotes.requeueAfterTurn(app, id, taken.map((note) => note.id)).catch((error: unknown) => diag.warn("notes", `${id}: putting unanswered notes back: ${diag.messageOf(error)}`));
-  // Edit V2's are comments on the picture, numbered as the team sees them, and asks: done whatever the message says.
-  const told =
-    live.project.hq === true
-      ? editNotes.hqContext(live.project, taken, editNotes.numbered(await editNotes.list(app, id).catch(() => taken)))
-      : editNotes.context(live.project, taken);
+  const told = editNotes.context(live.project, taken, editNotes.numbered(await editNotes.list(app, id).catch(() => taken)));
   return apart(`${where}${where === "" ? "" : "\n\n"}${told}`);
 }
 

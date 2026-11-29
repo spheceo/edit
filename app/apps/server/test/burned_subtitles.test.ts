@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import type { App } from "../src/app.ts";
 import * as burned from "../src/burned_subtitles.ts";
 import * as removal from "../src/removal_lesson.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import { registerEditingTools } from "../src/edit_tools.ts";
 import "../src/subtitles_tools.ts";
 import { dispatch } from "../src/mcp/index.ts";
@@ -260,14 +260,14 @@ test("the agent is told which footage has subtitles burned in; ours are left off
       p.clips = p.clips.filter((clip) => !(clip.name ?? "").startsWith(burned.COVER));
       p.channel = "ch-taught";
     });
-    v2cloud.useSkillsForTests([{ name: removal.SKILL, key: v2cloud.ownKey("skill", "ch-taught--edit", removal.SKILL), text: removal.write({ remove: { subtitles: true, watermarks: false, text: false }, when: { subtitles: "automatic", watermarks: "automatic", text: "automatic" }, examples: [] }) }]);
+    agentLibrary.useSkillsForTests([{ name: removal.SKILL, key: agentLibrary.ownKey("skill", "ch-taught--edit", removal.SKILL), text: removal.write({ remove: { subtitles: true, watermarks: false, text: false }, when: { subtitles: "automatic", watermarks: "automatic", text: "automatic" }, examples: [] }) }]);
     try {
       const laid = (await call(app, "add_subtitles", { project_id: id, start: 0 })).text;
       expect(laid).not.toContain("burned_in_subtitles_covered");
       expect(laid).not.toContain("left_to_the_burned_in_subtitles");
       expect(store.get(id)!.project.clips.filter((clip) => (clip.name ?? "").startsWith(burned.COVER))).toEqual([]);
     } finally {
-      v2cloud.useSkillsForTests([]);
+      agentLibrary.useSkillsForTests([]);
     }
   } finally {
     cleanup();

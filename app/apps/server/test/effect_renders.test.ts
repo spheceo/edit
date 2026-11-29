@@ -64,9 +64,6 @@ test.skipIf(chrome === null)("an effect on the timeline is rendered from its cod
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     const dir = write(app, id, "bar", { "scene.html": GOOD });
     const added = await effects.add(app, id, "bar");
     expect(added.duration).toBe(2);
@@ -146,9 +143,6 @@ test.skipIf(chrome === null)("an effect plays footage it's given: seeked to each
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     // Footage: a counter on screen, a tone under it, three seconds.
     const clip = join(scratchDir, "clip.mp4");
     expect(Bun.spawnSync(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=3", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", clip]).exitCode).toBe(0);
@@ -205,9 +199,6 @@ test.skipIf(chrome === null)("a sound made from its code: rendered in the page, 
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     // Plain samples: half a second of 440 Hz.
     write(app, id, "beep", {
       "sound.html": `<script>window.sound = { render: (rate) => { const out = new Float32Array(rate / 2); for (let at = 0; at < out.length; at++) out[at] = 0.5 * Math.sin(2 * Math.PI * 440 * at / rate); return [out]; } };</script>`,
@@ -260,9 +251,6 @@ test.skipIf(chrome === null)("a page is waited for as long as it works to be rea
   effects.waits.quietMs = 1_500;
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     const page = (ready: string) => `<!doctype html><body style="margin:0"><canvas id="c" width="640" height="360"></canvas><script>
 window.duration = 1;
 window.ready = ${ready};
@@ -337,9 +325,6 @@ test.skipIf(chrome === null)("an effect with see-through parts renders with its 
   const before = addon === null ? null : useNative(wrap(require(addon) as Native));
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     const dir = write(app, id, "half", { "scene.html": SEE_THROUGH });
     // The agent's look says so, and shows it over a checkerboard.
     const looked = (await effects.look(app, id, "half", [0])).stills[0]!;
@@ -425,9 +410,6 @@ test.skipIf(chrome === null)("a render is made in chunks of its frames, joined b
     // Half a second a chunk (one keyframe interval): four of them, the third the first see-through.
     effects.chunkHooks.bytes = 16 * 1920 * 1080 * 1.5;
     expect(effects.chunkFrames({ width: 1920, height: 1080, fps: 30 })).toBe(15);
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     write(app, id, "turns", { "scene.html": TURNS_SEE_THROUGH });
     const added = await effects.add(app, id, "turns");
     await app.store.update(id, "test", (project) => {
@@ -479,9 +461,6 @@ test.skipIf(chrome === null)("renders take turns at a chunk's end: another proje
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   const bytes = effects.chunkHooks.bytes;
   const place = async (project: string, name: string, page: string) => {
-    await app.store.update(project, "test", (edited) => {
-      edited.hq = true;
-    });
     write(app, project, name, { "scene.html": page });
     const added = await effects.add(app, project, name);
     await app.store.update(project, "test", (edited) => {
@@ -565,9 +544,6 @@ test.skipIf(chrome === null)("a render made while someone watches is put in once
   playing.hooks.staleMs = 600_000;
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     write(app, id, "bar", { "scene.html": GOOD });
     const added = await effects.add(app, id, "bar");
     await app.store.update(id, "test", (project) => {
@@ -604,9 +580,6 @@ test.skipIf(chrome === null)("a render with no room on the disk for what it hold
   const free = storage.diskHooks.free;
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     write(app, id, "bar", { "scene.html": GOOD });
     const added = await effects.add(app, id, "bar");
     await app.store.update(id, "test", (project) => {
@@ -634,9 +607,6 @@ test.skipIf(chrome === null)("a render the hardware encoder refuses is made with
   const warn = spyOn(diag, "warn").mockImplementation((_area: string, line: string) => void said.push(line));
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     // NVENC with no card to open: FFmpeg's last line is "Nothing was written into output file" (Nov 22, the trial server).
     effects.encoderHooks.hardware = () => ["-c:v", "h264_nvenc", "-gpu", "99"];
     // Four seconds: two chunks, the second refused too had it been on the card.
@@ -683,9 +653,6 @@ test.skipIf(chrome === null)("a render that failed for a passing reason is the c
   });
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     write(app, id, "bar", { "scene.html": GOOD });
     const added = await effects.add(app, id, "bar");
     await app.store.update(id, "test", (project) => {
@@ -717,9 +684,6 @@ test.skipIf(chrome === null)("a render that fails names its effect and says what
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     const dir = write(app, id, "breaks", { "scene.html": GOOD });
     const added = await effects.add(app, id, "breaks");
     await app.store.update(id, "test", (project) => {
@@ -775,9 +739,6 @@ test.skipIf(chrome === null)("a render Chrome let down (it didn't start) is trie
   }) as typeof devtools.open);
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     write(app, id, "again", { "scene.html": GOOD });
     const added = await effects.add(app, id, "again");
     await app.store.update(id, "test", (project) => {
@@ -823,9 +784,6 @@ test.skipIf(chrome === null)("a page held up by the network (the relay unreachab
   effects.networkRetry.probeMs = 500;
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     // Ready once its one tile has come, as a map's find() is.
     const page = (ready: string) => `<!doctype html><body style="margin:0;background:#123"><script>
 window.duration = 1;
@@ -889,9 +847,6 @@ test.skipIf(chrome === null)("a render an export waits on goes on while footage 
   const beat = setInterval(() => playing.note("busy-play", true), 50);
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     write(app, id, "bar", { "scene.html": GOOD });
     const added = await effects.add(app, id, "bar");
     await app.store.update(id, "test", (project) => {

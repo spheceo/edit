@@ -21,14 +21,14 @@
 // turn: each turn is a new connection that lists the tools again (agent.ts,
 // `mcpServers` per turn; the server says `listChanged: false`, so nothing is
 // pushed mid-turn). Built so an end-of-turn add-on can later run in the
-// background and wake the agent itself (docs/v1-to-v2.md, "Add-ons"): these
+// background and wake the agent itself: these
 // tools only keep the item, and nothing here runs or waits on one.
 
 import * as addons from "./addons.ts";
 import type { App } from "./app.ts";
 import * as channels from "./channels.ts";
 import { handlerFor, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
-import * as v2cloud from "./v2_cloud.ts";
+import * as agentLibrary from "./agent_library.ts";
 
 /** Whether an add-on is for the channel's scripts, not its edits. */
 const forScripts = (name: addons.Name): boolean => addons.CATALOGUE[name].lane === "script";
@@ -62,8 +62,7 @@ const frameWords = (name: addons.Name): string => (addons.CATALOGUE[name].form =
 /** The project's channel, or the refusal that says why it has no add-ons. */
 function channelHere(app: App, projectId: string): { channel: string; project: addons.Of } {
   const project = app.store.get(projectId)?.project;
-  if (project?.hq !== true) throw new Error("Add-ons are a channel's, in Edit V2: this project isn't an Edit V2 one.");
-  if (typeof project.channel !== "string" || project.channel === "") {
+  if (typeof project?.channel !== "string" || project.channel === "") {
     throw new Error("This project isn't a channel's, so it has no add-ons: they're set on a channel. Say so to the person: an edit made for a channel (New edit, Channel) has them.");
   }
   return { channel: project.channel, project };
@@ -87,7 +86,7 @@ function whereFrom(one: addons.Effective, grouped: boolean): string {
 
 /** The channels and the library read again when they're old (a group joined, an add-on set by another teacher since). */
 async function fresh(): Promise<void> {
-  await Promise.all([v2cloud.refreshSkills(), channels.refresh()]);
+  await Promise.all([agentLibrary.refreshSkills(), channels.refresh()]);
 }
 
 /** `addons`: every add-on this channel could have (its edits' first, then its scripts'), on or off, where that comes from, and its settings. */
@@ -115,16 +114,16 @@ async function list({ app, args, projectId }: ToolCall): Promise<Content[]> {
       (differs && !never ? ` This project ${one.on ? `doesn't run it: it's for ${frameWords(one.name)}` : "runs it all the same: it was made with another kind of video's add-ons, and keeps them"}.` : "")
     );
   });
-  const unread = !v2cloud.enabled() || !v2cloud.teachingKnown() ? "\nWhat's set on this channel couldn't be read yet, so this is Edit's defaults: ask again in a moment." : "";
+  const unread = !agentLibrary.enabled() || !agentLibrary.teachingKnown() ? "\nWhat's set on this channel couldn't be read yet, so this is Edit's defaults: ask again in a moment." : "";
   return text(`This channel's add-ons, Edit's own code that runs by itself (set_addon switches one on or off, with its settings, when the person asks):\n${lines.join("\n")}${unread}`);
 }
 
 /** A teacher's tool: refused, in words, to anyone else (as remember is, effect_tools.ts). */
 function teacherOnly(): void {
-  if (!v2cloud.enabled()) throw new Error("V2's cloud needs this computer signed in to Edit: nothing is kept or shared signed out");
-  if (!v2cloud.teacher()) throw new Error("Setting a channel's add-ons is a teacher's to do (agent.teach; admins have it): this computer's account isn't one. Say so to the person: an admin can make them a teacher at accounts.spheceo.com.");
+  if (!agentLibrary.enabled()) throw new Error("The library needs this computer signed in to Edit: nothing is kept or shared signed out");
+  if (!agentLibrary.teacher()) throw new Error("Setting a channel's add-ons is a teacher's to do (agent.teach; admins have it): this computer's account isn't one. Say so to the person: an admin can make them a teacher at accounts.spheceo.com.");
   // Not read yet, an add-on set now could replace one the team set, unseen (as remember, Nov 16 audit).
-  if (!v2cloud.teachingKnown()) throw new Error("What's set on this channel couldn't be read from Edit's cloud yet, so nothing is set now. Say so to the person, and set it in a moment, once it reads.");
+  if (!agentLibrary.teachingKnown()) throw new Error("What's set on this channel couldn't be read from Edit's cloud yet, so nothing is set now. Say so to the person, and set it in a moment, once it reads.");
 }
 
 /** What the answer says about when it starts. */
@@ -167,10 +166,10 @@ async function setAddon({ app, args, projectId }: ToolCall): Promise<Content[]> 
   await fresh();
   const kept = channels.keptIn(channel, addons.CATALOGUE[name].lane, args.for);
   const skill = addons.skillOf(name);
-  const key = v2cloud.ownKey("skill", kept.place, skill);
+  const key = agentLibrary.ownKey("skill", kept.place, skill);
   // What wins for this channel now (its own, else its group's), and what's at the place it's kept (the version a save must be over).
   const before = addons.itemOf(channel, name);
-  const there = v2cloud.addonItems().find((one) => (one.key ?? v2cloud.skillKey(one.name)) === key);
+  const there = agentLibrary.addonItems().find((one) => (one.key ?? agentLibrary.skillKey(one.name)) === key);
   const thereRead = there === undefined ? null : addons.parse(name, there.text);
   const atPlace = thereRead === null || "error" in thereRead ? null : thereRead;
   // Merged over what's set where it's kept; a channel's own made for the first time starts from its group's, which it ran till now.
@@ -198,20 +197,20 @@ async function setAddon({ app, args, projectId }: ToolCall): Promise<Content[]> 
   let saved: { n: number };
   try {
     // Over the version read at that place (the one a save must be over), so another teacher's since is refused, not lost.
-    saved = await v2cloud.saveSkill(skill, addons.write(name, on, ok.settings), args.reason.trim(), addons.noteOf(name), {
+    saved = await agentLibrary.saveSkill(skill, addons.write(name, on, ok.settings), args.reason.trim(), addons.noteOf(name), {
       key,
       ...(there?.latest !== undefined ? { latest: there.latest } : {}),
     });
   } catch (error) {
     if (!(error instanceof Error) || !error.message.startsWith("Someone else changed")) throw error;
     // saveSkill's own words are a lesson's ("remember it again"): an add-on's are what it is now, and to ask again.
-    await v2cloud.refreshSkills();
+    await agentLibrary.refreshSkills();
     const now = addons.itemOf(channel, name);
     throw new Error(`Someone else set ${name} on this channel since this conversation read it, so nothing changed: ${now === null ? "it's at Edit's default now" : addons.summary(name, now.on, now.settings)} Tell the person, and set it again only if they still want theirs.`);
   }
   // Read again now, so this turn's next change, call and end see it (a failed read says so in the log and keeps the old).
-  v2cloud.forgetSkills();
-  await v2cloud.refreshSkills();
+  agentLibrary.forgetSkills();
+  await agentLibrary.refreshSkills();
   const now = addons.itemOf(channel, name);
   // Kept for the group while this channel has its own: the channel's still wins here.
   const shadowed = now !== null && now.key !== key && now.from === "channel";

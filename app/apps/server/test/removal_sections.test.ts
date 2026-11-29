@@ -17,7 +17,7 @@ import * as sections from "../src/removal_sections.ts";
 import * as removalSchedule from "../src/removal_schedule.ts";
 import * as blur from "../src/text_blur.ts";
 import * as tr from "../src/text_removal.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import { fixtureHome as stubbedHome } from "./helpers/home.ts";
 import { clip, media } from "./helpers/model.ts";
 
@@ -38,13 +38,13 @@ afterEach(() => {
   asks.reset();
   removalSchedule.reset();
   blur.reset();
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
 });
 
 /** Their subtitles taught out, for the projects of channel ch-taught. */
 function teach(): void {
   const lesson = removal.changed(null, { subtitles: true, watermarks: true }, []);
-  v2cloud.useSkillsForTests([{ name: removal.SKILL, key: v2cloud.ownKey("skill", "ch-taught--edit", removal.SKILL), text: removal.write(lesson) }]);
+  agentLibrary.useSkillsForTests([{ name: removal.SKILL, key: agentLibrary.ownKey("skill", "ch-taught--edit", removal.SKILL), text: removal.write(lesson) }]);
 }
 
 /**

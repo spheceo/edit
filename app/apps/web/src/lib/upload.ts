@@ -2,43 +2,8 @@
 // Edit, one file at a time.
 
 import { postFile, type Uploader } from "./chatFiles";
-import { placeMedia } from "./edit";
 import { clientId, useEditor } from "./store";
 import type { Project } from "./types";
-
-/** Folders and hidden files aren't uploads; anything else is (Oct 31: "all file types"): Edit converts what it can into media and keeps the rest as the project's files. */
-const UPLOADABLE = (file: File) => file.name !== "" && !file.name.startsWith(".") && (file.size > 0 || file.type !== "");
-
-/** Where to put an upload on the timeline once it lands (drop onto the timeline). */
-interface Placement {
-  frame: number;
-  track?: string;
-}
-
-interface Job {
-  file: File;
-  projectId: string;
-  placement?: Placement;
-}
-
-const queue: Job[] = [];
-let running = false;
-/** No bytes accepted for this long = the server isn't taking the upload. */
-const STALL_MS = 20_000;
-
-/** Queues files for upload. With `placement`, each lands on the timeline after the previous one. */
-export function uploadFiles(files: File[], placement?: Placement) {
-  const project = useEditor.getState().project;
-  if (!project) return;
-  const accepted = files.filter(UPLOADABLE);
-  const rejected = files.length - accepted.length;
-  if (rejected) useEditor.getState().toast(`Skipped ${rejected} empty file${rejected > 1 ? "s" : ""} or folder${rejected > 1 ? "s" : ""}.`, "error");
-  for (const [index, file] of accepted.entries()) {
-    // Only the first carries an explicit frame; the rest follow it.
-    queue.push({ file, projectId: project.id, placement: placement && { ...placement, frame: index === 0 ? placement.frame : -1 } });
-  }
-  void pump();
-}
 
 /**
  * The editor chat's uploader (lib/chatFiles.ts): the file into the project as
@@ -61,91 +26,10 @@ export interface ProjectFile {
   file?: string;
 }
 
-let followFrame = 0;
-
-async function pump() {
-  if (running) return;
-  running = true;
-  while (queue.length) {
-    const job = queue.shift()!;
-    try {
-      land(job, await send(job));
-    } catch (error) {
-      if ((error as Error).name === "AbortError") continue;
-      useEditor.getState().toastError(error, `upload ${job.file.name}`);
-    }
-  }
-  running = false;
-}
-
 /** What an upload became: media (`added`), or one of the project's files (`file`). */
 interface Landed {
   rev: number;
   added: string[];
   project: Project | null;
   file?: string;
-}
-
-function send(job: Job): Promise<Landed> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    const query = new URLSearchParams({ name: job.file.name, size: String(job.file.size), origin: `upload-${clientId}` });
-    xhr.open("POST", `/api/projects/${job.projectId}/upload?${query}`);
-    xhr.setRequestHeader("content-type", "application/octet-stream");
-    let stall: ReturnType<typeof setTimeout> | undefined;
-    const watch = () => {
-      clearTimeout(stall);
-      stall = setTimeout(() => {
-        reject(new Error("the server stopped accepting the upload (is `edit serve` up to date?)"));
-        xhr.abort();
-      }, STALL_MS);
-    };
-    const done = () => clearTimeout(stall);
-    watch();
-    xhr.upload.onprogress = watch;
-    // Bytes are all sent; the server is now probing the file (no timeout).
-    xhr.upload.onload = done;
-    xhr.onabort = () => {
-      done();
-      reject(Object.assign(new Error("cancelled"), { name: "AbortError" }));
-    };
-    xhr.onload = () => {
-      done();
-      const body = (() => {
-        try {
-          return JSON.parse(xhr.responseText);
-        } catch {
-          return { error: xhr.responseText };
-        }
-      })();
-      if (xhr.status >= 200 && xhr.status < 300) resolve(body);
-      else reject(new Error(body.error ?? `upload failed (${xhr.status})`));
-    };
-    xhr.onerror = () => {
-      done();
-      reject(new Error("connection lost"));
-    };
-    try { xhr.send(job.file); } catch (error) { done(); reject(error); }
-  });
-}
-
-function land(job: Job, result: Landed) {
-  if (result.file !== undefined) {
-    useEditor.getState().toast(`“${result.file}” is uploaded: the agent can read it.`, "info");
-    return;
-  }
-  const state = useEditor.getState();
-  if (!state.project || state.project.id !== job.projectId || result.project === null) return;
-  // The live event normally beats the HTTP response; catch up if it didn't.
-  if (state.rev < result.rev) state.adopt(result.rev, result.project);
-  const media = result.added[0];
-  if (!job.placement || !media) return;
-  const frame = job.placement.frame >= 0 ? job.placement.frame : followFrame;
-  let ids: string[] = [];
-  useEditor.getState().edit((draft) => {
-    ids = placeMedia(draft, media, frame, job.placement!.track);
-    const placed = draft.clips.find((clip) => clip.id === ids[0]);
-    followFrame = placed ? placed.start + placed.duration : frame;
-  });
-  useEditor.getState().select(ids);
 }

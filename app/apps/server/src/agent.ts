@@ -27,17 +27,15 @@ import * as jobs from "./jobs.ts";
 import * as reviewGuard from "./review_guard.ts";
 import { nowMs, writeAtomic } from "./files.ts";
 import { crashed, isBug } from "./guard.ts";
-import { HQ_NOTES } from "./agent_text.ts";
-import * as v2cloud from "./v2_cloud.ts";
+import * as agentLibrary from "./agent_library.ts";
 import * as channels from "./channels.ts";
 import * as addons from "./addons.ts";
 import * as addonTools from "./addon_tools.ts";
 import * as effects from "./effects.ts";
-import { INSTRUCTIONS, toolReference, toolsFor } from "./mcp/index.ts";
+import { toolReference, toolsFor } from "./mcp/index.ts";
 import { join, withExtension } from "./paths.ts";
 import { rateText } from "./project.ts";
 import { compareStrings, takeChars, charCount } from "./rust.ts";
-import { leftOver } from "./put_off.ts";
 import { nameOf, projectModel } from "@edit/types/models";
 
 import * as claudeUsage from "./claude_usage.ts";
@@ -80,7 +78,7 @@ export interface Entry {
 }
 
 /**
- * A message the person sent while an Edit V2 chat's turn ran (Sphe, Nov 11:
+ * A message the person sent while an edit chat's turn ran (Sphe, Nov 11:
  * "if the agent is still running… it gets queued up and you can cancel it or
  * then be able to click steer"): kept with the chat on the server, so leaving
  * the page or closing the editor changes nothing, and sent by the server as the
@@ -157,9 +155,7 @@ export interface Chat {
   dropped: boolean;
   /** The tools the Claude session last saw (tool_changes.ts): a resumed one is told what changed since. */
   tools: toolChanges.ToolSchema | null;
-  /** When the whole edit was done (its follow-ups too): from then on its turns are revisions (`turnModel`). Kept through a new chat; synced with it. */
-  built: number | null;
-  /** Edit V2: the person's messages waiting for the running turn to end, in order (`Queued`). Always empty elsewhere. */
+  /** The person's messages waiting for the running turn to end, in order. */
   queue: Queued[];
 }
 
@@ -187,7 +183,6 @@ function freshChat(): Chat {
     heard: 0,
     dropped: false,
     tools: null,
-    built: null,
     queue: [],
   };
 }
@@ -320,26 +315,15 @@ const PLAN_AFTER_START_MS = 30_000;
 
 /** Edit back this soon after it last noted a turn (jobs.json kind `turn`) was a restart: it carries on. */
 export const RESUME_WITHIN_MS = jobs.TURN_RESUME_MS;
-/** How long after a turn ends the person is told, so Edit's own next turn (a follow-up, the fresh-eyes pass) has started by then. */
+/** How long after a turn ends the person is told, so any queued turn can start first. */
 const SETTLE_MS = 3_000;
 
-/**
- * What a whole edit left that the team would catch (the audit's fixable
- * flags), as Edit's own follow-up message, or null when nothing's left: set
- * where the editing tools are (edit_tools.unfinishedNote).
- */
 export const agentHooks = {
-  unfinished: (_project: string): { note: string; count: number } | null => null,
   /** Before a turn: the edit's script comments brought up to its script (script_sync.catchUpComments). */
   beforeTurn: async (_project: string): Promise<void> => {},
-  /** The fresh-eyes final pass after a whole edit (off on a trial server: the teaching loop runs it as its own step). */
-  freshEyes: process.env.EDIT_TRIALS !== "1",
   /** What a queued message carries when it goes (media_tools.messageContext): what's at its playhead now, and the team's queued notes. */
   messageContext: async (_project: string, _playhead: number | null): Promise<string> => "",
 };
-
-/** Follow-ups Edit sends after one message at most, each only while the last cut the flags by a fifth or more. */
-export const MAX_FOLLOW_UPS = 3;
 
 /**
  * A sub-agent's chat is keyed by its project and its name (`<project>~review`):
@@ -355,29 +339,6 @@ export function subKey(project: string, name: string): string {
   if (!/^[a-z]+$/u.test(name)) throw new Error("a sub-agent's name is lowercase letters");
   return `${project}${SUB}${name}`;
 }
-/**
- * The fresh-eyes final pass: once a whole edit is done, a new agent that
- * didn't make it watches it through as the team would and fixes what it'd flag
- * (loop 6, Nov 1: 2–7 minutes, it closed what every trial's edit had left).
- */
-export const FRESH_EYES =
-  "Do the final pass on this edit with fresh eyes: watch it through as the team would (every cut, sound, subtitle and Windows screen), then fix everything you'd flag. " +
-  "What the team catches most: narration or the room's voice starting before the picture changes; a glimpse or a half-second clip; a cover (an audio section, a pause, an overlay) fading to show what's under it; a zoom that jumps at a cut; the same photo in cut-in after cut-in; a picture before the words that name it; the date title (the date first) and the countdown (from the date to the tape); a click off its pop-up; music too loud under the intro or changing mid-line; the ending (the last page held and faded, nothing after it).";
-
-
-/** A message asking for the edit again from the start: a build, on Opus, even once the edit is built. */
-const REBUILD = /\b(re-?do|re-?build|restart|start over|start again)\b[^.?!]*\bedit\b|\bfrom scratch\b/iu;
-
-/** Whether the project was shared for review on this Mac (reviews.ts keeps it in `<home>/reviews.json`). */
-function sharedForReview(home: string, project: string): boolean {
-  try {
-    const raw = JSON.parse(fs.readFileSync(join(home, "reviews.json"), "utf8")) as { shared?: Record<string, unknown> };
-    return raw.shared?.[project] !== undefined;
-  } catch {
-    return false;
-  }
-}
-
 /** Where the person's last message is in a chat's entries (-1 when there's none): Edit's own "(Edit, automatically)" ones don't count. */
 function lastAsked(entries: readonly Entry[]): number {
   for (let index = entries.length - 1; index >= 0; index--) {
@@ -386,11 +347,6 @@ function lastAsked(entries: readonly Entry[]): number {
     if (item.kind === "user" && item.by !== "edit" && !item.text.startsWith("(Edit, automatically)")) return index;
   }
   return -1;
-}
-
-/** Whether these entries ran a whole edit or its final pass (the edit-workflow or final-pass skill). */
-function ranWholeEdit(entries: readonly Entry[]): boolean {
-  return entries.some((item) => item.kind === "tool" && item.tool === "skill" && /edit-workflow|final-pass/u.test(item.text));
 }
 
 /** The chat's words while Edit waits out a busy model ("… Trying again in 20 s (1 of 3)."), Claude's own kept as the line's detail. */
@@ -476,9 +432,6 @@ export class Agents implements seams.AgentPanel {
   private authRetried = new Set<string>();
   /** How many times each chat's message was held for the plan's reset (`holdForPlan`), until the person sends another. */
   private planHolds = new Map<string, number>();
-  /** Each project's automatic follow-ups for the user's last message: its generation, how many, the flags left at the last. */
-  private followedUp = new Map<string, { generation: number; sent: number; count: number }>();
-  /** Chats Edit's own next turn is about to start in (a follow-up, the fresh-eyes pass): running, as far as a restart goes. */
   private queued = new Set<string>();
   /** Chats waiting to try a turn again after a busy model (`turnEnded`). */
   private retrying = new Set<string>();
@@ -492,10 +445,6 @@ export class Agents implements seams.AgentPanel {
   private resetAfter = new Set<string>();
   private dir: string;
   private chats = new Map<string, Chat>();
-  /** Each project's message already given a fresh-eyes pass (by generation). */
-  private reviewed = new Map<string, number>();
-  /** A sub-agent's chat key: its parent's chat and the card there. */
-  private subCards = new Map<string, { parent: string; card: string }>();
   private sending = new Map<string, Lock>();
   private nextGeneration = 1;
   /** The last "ready" status and when it was found (see `status`). */
@@ -773,7 +722,7 @@ export class Agents implements seams.AgentPanel {
 
   private save(project: string): void {
     const chat = this.withChat(project);
-    const snapshot = { provider: chat.provider, thread: chat.thread, model: chat.model, effort: chat.effort, ...(chat.tools === null ? {} : { tools: chat.tools }), ...(chat.built === null ? {} : { built: chat.built }), ...(chat.queue.length === 0 ? {} : { queue: chat.queue.map(queuedJson) }), entries: chat.entries.map(entryJson), savedAt: Date.now() };
+    const snapshot = { provider: chat.provider, thread: chat.thread, model: chat.model, effort: chat.effort, ...(chat.tools === null ? {} : { tools: chat.tools }), ...(chat.queue.length === 0 ? {} : { queue: chat.queue.map(queuedJson) }), entries: chat.entries.map(entryJson), savedAt: Date.now() };
     try {
       writeAtomic(this.store.chatPath(project), JSON.stringify(snapshot));
       this.onChatSaved?.(project);
@@ -796,7 +745,7 @@ export class Agents implements seams.AgentPanel {
 
   chat(project: string): Json {
     const chat = this.withChat(project);
-    return sorted({ entries: chat.entries.map(entryJson), running: chat.running, model: chat.model, effort: chat.effort, model_name: this.modelName(project), revising: this.revising(project), queue: chat.queue.map(queuedJson) });
+    return sorted({ entries: chat.entries.map(entryJson), running: chat.running, model: chat.model, effort: chat.effort, model_name: this.modelName(project), queue: chat.queue.map(queuedJson) });
   }
 
   /** One plain line of Edit's own at the end of a project's chat (house_words_pass.ts: "Muted 3 house words in the narration."): the person's alone, never sent to the agent. */
@@ -842,11 +791,8 @@ export class Agents implements seams.AgentPanel {
       chat.halted = true;
       this.abandon(project, "Stopped.");
     }
-    // A new chat on a built edit is still a revision.
-    const built = chat.built;
-    this.chats.set(project, { ...freshChat(), built });
+    this.chats.set(project, freshChat());
     fs.rmSync(this.store.chatPath(project), { force: true });
-    if (built !== null) this.save(project);
     this.emit(project, { event: "reset" });
   }
 
@@ -901,7 +847,7 @@ export class Agents implements seams.AgentPanel {
 
   /**
    * The person's message from the chat (`POST /api/projects/{id}/agent`): sent
-   * as `send` sends it, or, in an Edit V2 chat whose turn is running, queued
+   * as `send` sends it, or, in an edit chat whose turn is running, queued
    * (and returned) to go when it ends. `playhead`: the editor's frame, for when
    * a queued one goes (`context` is what's read with it if it goes now).
    * `sendId`: the id the page sent it with, kept on its entry and in the queue.
@@ -932,7 +878,7 @@ export class Agents implements seams.AgentPanel {
    * With nothing running it's sent now.
    */
   async steer(project: string, id: string): Promise<void> {
-    if (!this.isHq(project)) throw new Error("only an Edit V2 chat queues messages");
+    if (this.store.get(projectOf(project)) === null) throw new Error("no such project");
     if (this.steering.has(project)) throw new Error("already steering; a moment");
     if (!this.withChat(project).queue.some((one) => one.id === id)) throw new Error("that message isn't queued any more");
     this.steering.add(project);
@@ -1041,7 +987,7 @@ export class Agents implements seams.AgentPanel {
     replay = false,
     context = "",
     attached: Attached[] = [],
-    /** An Edit V2 chat's message: queued (at the end, or first for one taken out of the queue) when a turn is running. */
+    /** An edit chat's message: queued (at the end, or first for one taken out of the queue) when a turn is running. */
     queue: { front: boolean; item: Queued } | null = null,
   ): Promise<Queued | null> {
     const live = this.store.get(projectOf(project));
@@ -1051,7 +997,7 @@ export class Agents implements seams.AgentPanel {
     // Queued at once while a turn runs (Sphe, Nov 17: a message sent while the agent worked took seconds to show in
     // the queue): it never waits for the slot below, which a turn holds through its start (the cloud's comments and
     // skills, starting Claude Code), as nothing in that start changes where it goes.
-    if (this.queueing(project, generation, replay, queue, live.project.hq === true)) return this.enqueue(project, queue!);
+    if (this.queueing(project, generation, replay, queue)) return this.enqueue(project, queue!);
     let sending = this.sending.get(project);
     if (sending === undefined) {
       sending = new Lock();
@@ -1064,7 +1010,7 @@ export class Agents implements seams.AgentPanel {
       const chat = this.withChat(project);
       if (generation !== null && (chat.generation !== generation || chat.halted)) return null;
       if (chat.running) {
-        if (this.queueing(project, generation, replay, queue, live.project.hq === true)) return this.enqueue(project, queue!);
+        if (this.queueing(project, generation, replay, queue)) return this.enqueue(project, queue!);
         throw new Error("the agent is still working; stop it or wait");
       }
       if (generation === null) {
@@ -1091,8 +1037,8 @@ export class Agents implements seams.AgentPanel {
       this.watch();
       const current = chat.generation;
       this.emit(project, { event: "status", running: true });
-      // Who answers this turn, as the composer shows it (it rolls over from Opus to Sonnet once the edit is built).
-      this.emit(project, { event: "model", model_name: nameOf(chat.model ?? this.turnModel(project, text)), revising: this.revising(project, text) });
+      // Who answers this turn, as shown in the composer.
+      this.emit(project, { event: "model", model_name: nameOf(chat.model ?? this.turnModel(project)) });
       try {
         // A failure here leaves the edit as it was; the turn goes on.
         await agentHooks.beforeTurn(projectOf(project)).catch((error: unknown) => diag.warn("agent", `${project}: before the turn: ${diag.messageOf(error)}`));
@@ -1110,9 +1056,9 @@ export class Agents implements seams.AgentPanel {
     }
   }
 
-  /** Whether this send is the person's message to an Edit V2 chat whose turn is running: it waits in the queue. */
-  private queueing(project: string, generation: number | null, replay: boolean, queue: { front: boolean; item: Queued } | null, hq: boolean): boolean {
-    return queue !== null && generation === null && !replay && hq && this.withChat(project).running;
+  /** Whether this send is the person's message to an edit chat whose turn is running: it waits in the queue. */
+  private queueing(project: string, generation: number | null, replay: boolean, queue: { front: boolean; item: Queued } | null): boolean {
+    return queue !== null && generation === null && !replay && this.withChat(project).running;
   }
 
   /** Into the chat's queue (first for one taken out of it), saved and shown everywhere. */
@@ -1197,20 +1143,15 @@ export class Agents implements seams.AgentPanel {
     if (binary === null) throw new Error("Claude Code isn't installed. Choose Set up Claude.");
     chat.model = model ?? chat.model;
     chat.effort = effort ?? chat.effort;
-    const workspace = join(this.dir, "workspace");
-    fs.mkdirSync(workspace, { recursive: true });
-    // A video made the new way: its agent writes the graphics as code, so it runs in the project's effects folder
-    // with the file tools, each allowed there and nowhere else (checked against Claude Code 2.1.319, Nov 10: a write
-    // or a read outside the folder is refused, with nothing asked), and what it writes is on screen as it's saved.
-    const code = live.project.hq === true ? effects.workshop(this.store, projectOf(project)) : null;
+    const code = effects.workshop(this.store, projectOf(project));
     // What a teacher has saved since, read before the turn's instructions are made.
-    if (code !== null) await Promise.all([v2cloud.refreshSkills(), channels.refresh()]);
+    await Promise.all([agentLibrary.refreshSkills(), channels.refresh()]);
     const options: claude.Options = {
-      ...claude.baseOptions(binary, code ?? workspace),
-      model: chat.model ?? this.turnModel(project, text),
+      ...claude.baseOptions(binary, code),
+      model: chat.model ?? this.turnModel(project),
       // No built-in tools; Edit's own run without asking, anything else is refused.
-      tools: code === null ? [] : [...effects.FILE_TOOLS],
-      allowedTools: code === null ? ["mcp__edit"] : ["mcp__edit", ...effects.fileRules(code)],
+      tools: [...effects.FILE_TOOLS],
+      allowedTools: ["mcp__edit", ...effects.fileRules(code)],
       permissionMode: "dontAsk",
       mcpServers: { edit: { type: "http", url: `http://127.0.0.1:${this.port}/mcp?project=${projectOf(project)}` } },
       systemPrompt: agentInstructions(live.project),
@@ -1219,12 +1160,12 @@ export class Agents implements seams.AgentPanel {
       // driven by review notes, which nobody's watching, gets a tighter one (the audit, Oct 23).
       ...(reviewGuard.inReviewTurn(project) ? { maxTurns: REVIEW_MAX_TURNS, maxBudgetUsd: REVIEW_MAX_USD } : { maxTurns: MAX_TURNS }),
     };
-    // Edit V2 compacts near the model's whole window (1M), not near 180k (Sphe, Nov 12: picture-heavy work, "it compares a
+    // The edit agent compacts near the model's whole window (1M), not near 180k (Sphe, Nov 12: picture-heavy work, "it compares a
     // bunch of things at the same time", and compaction drops what it just studied; on trial: the turn log says its time and tokens).
     // Claude Code clamps it to the model's own window.
-    if (code !== null) options.env = { ...options.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(claude.HQ_COMPACT_WINDOW) };
-    // Edit V2 thinks at its own level (high until picked), the other chats at theirs; a caller naming a level gets it.
-    const level = live.project.hq === true ? (chat.effort ?? modelChoice.current().hq_effort) : (chat.effort ?? claude.effort() ?? "medium");
+    options.env = { ...options.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(claude.FULL_COMPACT_WINDOW) };
+    // The edit agent thinks at its own level (high until picked), the other chats at theirs; a caller naming a level gets it.
+    const level = chat.effort ?? modelChoice.current().edit_effort;
     if (claude.EFFORTS.includes(level)) options.effort = level as claude.Options["effort"];
     if (chat.thread !== null) options.resume = chat.thread;
     // A resumed session keeps the tool schemas it read: tell it once what this build changed (tool_changes.ts).
@@ -1291,13 +1232,14 @@ export class Agents implements seams.AgentPanel {
     try {
       for await (const message of running) {
         if (message.type === "result") result = message as unknown as Record<string, unknown>;
-        if (again !== null && editToolsFailed(message as unknown as Record<string, unknown>)) {
+        const raw = message as unknown as Record<string, unknown>;
+        if (again !== null && (editToolsFailed(raw) || editToolMissing(raw, turn))) {
           toolsMissing = true;
           await running.interrupt().catch(() => undefined);
           break;
         }
         try {
-          this.onClaudeMessage(project, generation, turn, message as unknown as Record<string, unknown>);
+          this.onClaudeMessage(project, generation, turn, raw);
         } catch (thrown) {
           diag.warn("agent", `a Claude message: ${isBug(thrown) ? crashed("handling Claude", thrown) : diag.messageOf(thrown)}`);
         }
@@ -1494,6 +1436,7 @@ export class Agents implements seams.AgentPanel {
           const known = turn.byUseId.get(block.tool_use_id);
           if (known === undefined) continue;
           const failed = block.is_error === true;
+          if (!failed) turn.succeeded += 1;
           this.upsert(
             project,
             entry({
@@ -1564,6 +1507,8 @@ export class Agents implements seams.AgentPanel {
   }
 
   async stop(project: string): Promise<void> {
+    const cancelled = effects.cancelRender(projectOf(project));
+    if (cancelled > 0) diag.info("agent", `${project}: cancelled ${cancelled} effect render(s) on stop`);
     this.authPending.delete(project);
     this.saveAuthPending();
     const chat = this.withChat(project);
@@ -1786,7 +1731,6 @@ export class Agents implements seams.AgentPanel {
     if (!this.quitting) this.noteRunning();
     this.emit(project, { event: "status", running: false });
     // A sub-agent's turn over: its card in the main chat says how it ended.
-    if (project.includes(SUB)) this.subFinished(project, error);
     this.settleLater(project);
   }
 
@@ -1837,9 +1781,7 @@ export class Agents implements seams.AgentPanel {
     }
     const said = [...since].reverse().find((item) => item.kind === "assistant" && item.text.trim() !== "");
     // Built by this message (markBuilt): its first draft, not a revision.
-    const built = chat.built !== null && chat.built >= message.at;
-    const title = built ? "The edit is ready" : "Changes are done";
-    notices.notify({ key: `agent:${root}:${outcome}`, title, body: said === undefined || built ? name : `${name}: ${notices.line(said.text)}`, path });
+    notices.notify({ key: `agent:${root}:${outcome}`, title: "Changes are done", body: said === undefined ? name : `${name}: ${notices.line(said.text)}`, path });
   }
 
   /** A turn ended (`error` null when it finished): a busy model's turn is picked up again a few times, else the chat is done. */
@@ -1894,8 +1836,7 @@ export class Agents implements seams.AgentPanel {
       return;
     }
     // Only a turn that ended as it should sends the queue on: after an error or a stop it waits, shown, to steer or cancel.
-    if (error === null && !halted && this.sendQueued(project)) return;
-    if (error === null && !halted) this.followUp(project, generation);
+    if (error === null && !halted) this.sendQueued(project);
   }
 
   /** The "Claude is busy. Trying again…" lines since the person's last message, marked done (a turn after them went through). */
@@ -1910,124 +1851,18 @@ export class Agents implements seams.AgentPanel {
     if (changed) this.save(project);
   }
 
-  /**
-   * A whole edit (or its final pass) that ended with flags the team would
-   * catch still in the audit gets one follow-up from Edit: the comp's round-2
-   * agent stopped with 18 bridges unillustrated, 12 long shots and 52 marked
-   * pictures, and said so, rather than fixing them.
-   */
-  private followUp(project: string, generation: number): void {
-    if (project.includes(SUB)) return;
-    // Edit V2 is prompted by the team alone (Sphe, Nov 13: "I really do just want prompts to be from our users, unless it's
-    // a server restart"): no follow-up, no fresh-eyes pass. Its own thoroughness is its notes' and V2's global skill's to ask for.
-    if (this.isHq(project)) return;
-    const before = this.followedUp.get(project);
-    const mine = before !== undefined && before.generation === generation ? before : null;
-    if (mine !== null && mine.sent >= MAX_FOLLOW_UPS) return void this.freshEyes(project, generation);
-    const chat = this.withChat(project);
-    // A whole edit or its final pass, in this message's turns (the user's last
-    // message and Edit's follow-ups after it).
-    const asked = lastAsked(chat.entries);
-    const whole = ranWholeEdit(chat.entries.slice(asked + 1));
-    if (!whole) return void this.notesLeft(project, generation, chat, asked, mine);
-    let left: { note: string; count: number } | null;
-    try {
-      left = agentHooks.unfinished(project);
-    } catch (error) {
-      diag.warn("agent", `checking what ${project}'s edit left: ${diag.messageOf(error)}`);
-      return;
-    }
-    if (left === null) return void this.freshEyes(project, generation);
-    // Another pass only while the last one got somewhere.
-    if (mine !== null && left.count > mine.count * 0.8) return void this.freshEyes(project, generation);
-    this.followedUp.set(project, { generation, sent: (mine?.sent ?? 0) + 1, count: left.count });
-    diag.info("agent", `${project}: the edit left ${left.count} flags; asking for them (${(mine?.sent ?? 0) + 1} of ${MAX_FOLLOW_UPS})`);
-    const note = left.note;
-    this.followLater(project, note, generation);
+  turnModel(project: string): string {
+    return projectModel(modelChoice.current(), projectOf(project)).id;
   }
 
-  /**
-   * Edit's own follow-up, a second on: counted as a running turn meanwhile
-   * (`queued`), or a dev server restart lands in the gap and cuts it (Nov 6).
-   */
-  private followLater(project: string, note: string, generation: number): void {
-    this.queued.add(project);
-    void (async () => {
-      try {
-        await timing.sleep(1000);
-        const later = this.withChat(project);
-        if (later.running || later.halted || later.generation !== generation) return;
-        await this.sendTurn(project, note, null, null, generation);
-      } catch (thrown) {
-        diag.warn("agent", `following up ${project}: ${diag.messageOf(thrown)}`);
-      } finally {
-        this.queued.delete(project);
-      }
-    })();
-  }
-
-  /**
-   * A turn answering the user's message that ended listing what it didn't get
-   * to ("Still open:", "not done") is sent back to them by Edit, as a review's
-   * unanswered notes are: Nov 6, the horror edit, the team's 22 notes in one
-   * message, and two turns in a row stopped after 6–8 minutes with half of them
-   * listed as still open. Only while each pass leaves fewer; a sub-agent's
-   * chat and Edit's own messages before the user's first don't count.
-   */
-  private notesLeft(project: string, generation: number, chat: Chat, asked: number, mine: { sent: number; count: number } | null): void {
-    // A review's notes are followed up by reviews.ts (each note answered or sent back), not here.
-    if (asked < 0 || reviewGuard.inReviewTurn(project)) return;
-    const last = [...chat.entries].reverse().find((item) => item.kind === "assistant");
-    if (last === undefined || chat.entries.indexOf(last) < asked) return;
-    const left = leftOver(last.text);
-    if (left.length === 0) return;
-    if (mine !== null && left.length > mine.count * 0.8) return;
-    this.followedUp.set(project, { generation, sent: (mine?.sent ?? 0) + 1, count: left.length });
-    diag.info("agent", `${project}: the turn left ${left.length} of the user's asks open; asking for them (${(mine?.sent ?? 0) + 1} of ${MAX_FOLLOW_UPS})`);
-    const note =
-      `(Edit, automatically) Your turn ended with ${left.length} of what was asked still open:\n${left.map((item) => `- ${takeChars(item, 300)}`).join("\n")}\n\n` +
-      "Do every one of them now, in this turn, in order; don't end the turn with a list of what's left. " +
-      "Leave one only when it can't be done in this video, and say in a line what stops it (no such footage, the team must choose, it would break another note), not that it wasn't got to. A tool that failed: call it again, or the next best way.";
-    this.followLater(project, note, generation);
-  }
-
-  /**
-   * Who answers a turn nobody named a model for: Opus builds the edit, and
-   * once it's built its revisions are Sonnet's (claude.REVISION_MODEL). Built
-   * means the whole edit and Edit's follow-ups to it are done (`built`, kept
-   * through a new chat), the video was shared for review, or, for a chat from
-   * before that was kept, a turn before this message did the whole edit. The
-   * fresh-eyes pass and a review's fixes are revisions; asking for the edit
-   * again from scratch is a build.
-   */
-  turnModel(project: string, text = ""): string {
-    // The project's own pick (Opus 5.5 until it has one, whatever another project's is: Sphe, Nov 16).
-    if (this.isHq(project)) return projectModel(modelChoice.current(), projectOf(project), true).id;
-    return this.revising(project, text) ? projectModel(modelChoice.current(), projectOf(project), false).id : claude.DEFAULT_MODEL;
-  }
-
-  /** An Edit V2 project: every turn, build or revision, on its own pick in the menu (Opus 5.5 until picked, at Edit V2's level), and messages sent while it works queue on the server. */
-  isHq(project: string): boolean {
-    return this.store.get(projectOf(project))?.project.hq === true;
-  }
-
-  /** Whether the next turn is a revision, on the person's pick (else a build, on Opus): the model menu offers the pick only then. */
-  revising(project: string, text = ""): boolean {
-    // Edit V2's menu always offers its models, on its own pick: not a build or a revision.
-    if (this.isHq(project)) return false;
-    if (project.endsWith(`${SUB}review`) || reviewGuard.inReviewTurn(project)) return true;
-    if (REBUILD.test(text)) return false;
-    return this.isBuilt(project);
-  }
-
-  /** The chat shows who answers next ("Opus 5.5", then the pick for revisions). */
+  /** The model selected for the edit's next turn. */
   modelName(project: string): string {
     return nameOf(this.withChat(project).model ?? this.turnModel(project));
   }
 
   /** Tells the chat who answers next. */
   private emitModel(project: string): void {
-    this.emit(project, { event: "model", model_name: this.modelName(project), revising: this.revising(project) });
+    this.emit(project, { event: "model", model_name: this.modelName(project) });
   }
 
   /** The person changed the model menu: every open chat shows who answers next. */
@@ -2035,69 +1870,7 @@ export class Agents implements seams.AgentPanel {
     for (const project of this.chats.keys()) this.emitModel(project);
   }
 
-  /** Whether the project's edit is built (see `turnModel`). */
-  isBuilt(project: string): boolean {
-    const chat = this.withChat(project);
-    if (chat.built !== null) return true;
-    if (sharedForReview(this.store.home, projectOf(project))) return true;
-    const before = chat.entries.slice(0, Math.max(lastAsked(chat.entries), 0));
-    return ranWholeEdit(before) || before.some((item) => item.kind === "subagent" && item.text.startsWith("Fresh-eyes"));
-  }
 
-  /** The whole edit and its follow-ups are done: the turns after it revise it. */
-  private markBuilt(project: string): void {
-    const chat = this.withChat(project);
-    if (chat.built !== null) return;
-    chat.built = Date.now();
-    this.save(project);
-    diag.info("agent", `${project}: the edit is built; its revisions are ${nameOf(projectModel(modelChoice.current(), projectOf(project), false).id)}'s`);
-    this.emitModel(project);
-  }
-
-  /**
-   * Starts the fresh-eyes final pass as a sub-agent once a whole edit (and
-   * Edit's follow-ups to it) is done: a new chat of its own on the project,
-   * shown in the main chat as a card that opens it. Once per message.
-   */
-  private freshEyes(project: string, generation: number): void {
-    const chat = this.withChat(project);
-    // Only after a whole edit or its final pass (as the follow-ups judge it).
-    if (!ranWholeEdit(chat.entries.slice(lastAsked(chat.entries) + 1))) return;
-    // The edit is done, follow-ups and all.
-    this.markBuilt(project);
-    if (agentHooks.freshEyes === false || this.reviewed.get(project) === generation) return;
-    this.reviewed.set(project, generation);
-    const key = subKey(project, "review");
-    if (this.withChat(key).running) return;
-    this.reset(key);
-    const card = newId("subagent");
-    this.subCards.set(key, { parent: project, card });
-    this.upsert(project, entry({ id: card, kind: "subagent", text: "Fresh-eyes final pass", status: "running", detail: key }));
-    this.save(project);
-    diag.info("agent", `${project}: the edit is done; a fresh-eyes final pass starts as a sub-agent`);
-    this.queued.add(key);
-    void (async () => {
-      await timing.sleep(1000);
-      try {
-        await this.sendTurn(key, FRESH_EYES, null, null, null);
-      } catch (thrown) {
-        this.subFinished(key, diag.messageOf(thrown));
-      } finally {
-        this.queued.delete(key);
-      }
-    })();
-  }
-
-  /** A sub-agent's turn ended: its card says so (done, or why not). */
-  private subFinished(key: string, error: string | null): void {
-    const card = this.subCards.get(key);
-    if (card === undefined) return;
-    const parent = this.withChat(card.parent);
-    const found = parent.entries.find((item) => item.id === card.card);
-    if (found === undefined) return;
-    this.upsert(card.parent, { ...found, status: error === null ? "done" : error === "Stopped." ? "stopped" : "failed", ...(error !== null && error !== "Stopped." ? { text: `Fresh-eyes final pass: ${error}` } : {}) });
-    this.save(card.parent);
-  }
 }
 
 /** The chat a turn job (jobs.json kind `turn`) was running in. */
@@ -2116,6 +1889,7 @@ class ClaudeTurn {
   blocks = new Map<number, { kind: string; id: string | null }>();
   calls = 0;
   tools = 0;
+  succeeded = 0;
   /** Tool calls by their tool_use id, for their results. */
   byUseId = new Map<string, { id: string; tool: string; args: unknown }>();
   /** Claude Code compacting the conversation: its chat line, and its size before, until the size after is known. */
@@ -2128,58 +1902,78 @@ class ClaudeTurn {
 /** The chat shows pictures (chat_pictures.ts). */
 const PICTURES = "Your reply is Markdown and shows pictures: ![what it is](its file), such as a picture a tool showed you (its file is named under it) or an exported still.";
 
-export function agentInstructions(project: Pick<Project, "name" | "style" | "settings" | "hq" | "channel" | "compilation">): string {
-  if (project.hq === true) return hqInstructions(project);
-  const { settings } = project;
-  // A video made the new way (effects.ts): its agent also writes code, in the project's effects folder and nowhere else.
-  const hands = "Edit only through the `edit` tools; you have no shell or files. ";
-  const waiting = "Slow tools (watch_footage, caption_speakers, map_view, export) answer when they're done: start them as early as their inputs allow and never call one again to check on it. ";
-  const tools = "The edit tools (call them directly; every one is listed here)";
-  return (
-    `You are the agent built into Edit, a video editor. The user is watching the editor while you work: every change you make through the \`edit\` tools appears live on their timeline and can be undone with ⌘Z. ` +
-    `${hands}The project is "${project.name}" (${settings.width}x${settings.height} at ${rateText(settings)} fps). ` +
-    "Every tool call is a round trip the user waits on, so work in as few as you can (see WORK FAST): start with get_edit_context (narrowed to the part you're working on; never get_project), make the changes you've decided in one apply_edit_plan and the tools that place sounds, images or text in one batch, then look once with the plan's review_frames or one contact_sheet and fix only what's actually wrong. Don't re-read what you've read or re-check work that hasn't changed. " +
-    "Independent tool calls (lookups, renders) can go in one step, side by side. " +
-    waiting +
-    "When the user asks you to start the edit or the editing workflow (in whatever words), load the edit-workflow skill and do the whole edit in that one turn, stage after stage, without stopping to ask; anything else in their message steers it. When asked to resume, recover or finish a partially edited/imported project, load resume-edit first and preserve completed work. For other requests, load the skill for the part you're working on (see SKILLS). " +
-    `Keep replies short: say what you changed and where (timecodes). ${PICTURES}\n\n${INSTRUCTIONS}\n\n${seams.styles.instructions(project.style)}\n\n${tools}:\n${toolReference(toolsFor(false))}`
-
-  );
+export function agentInstructions(project: Pick<Project, "name" | "style" | "settings" | "channel" | "compilation">): string {
+  return editInstructions(project);
 }
 
+/** The video agent's tool and engine mechanics for graphics, footage, maps, sound, and the library. */
+const VIDEO_INSTRUCTIONS = `VIDEO EDITING: follow your channel's skills and make new graphics as code. You have full control. It may start blank, its footage given in the chat (import_link a link, whole; files dropped in are media already) or a script (pull_script).
+
+When you are asked to change a graphic in a saved edit, inspect its clip and media first. Keep the clip's position and appearance outside the requested change. Adjust the existing clip or effect when it supports the change. Rebuild only the graphic that needs new code.
+
+EFFECTS. An effect is a folder of your working directory, \`<name>/scene.html\` (lower-case letters, digits and hyphens), with what it loads beside it. The page is the frame, edge to edge, and defines:
+
+    window.duration = 12;          // its length in seconds
+    window.ready = …;              // a Promise: its pictures, fonts and footage loaded
+    window.seek = (t) => { … };    // draws second t (a Promise when it seeks footage first)
+
+- Only seek(t) draws, and the same t is always the same picture: no animation loop, CSS animation, timer or clock; randomness from a hash of an index.
+- It loads only from its own folder and has no network: a picture or a still with effect_picture, moving footage, its sound's levels and the sound's wave itself with effect_footage (a reference's waveform is the sound's own shape: draw it from the wave, never make its bursts up), the path of something in the footage with effect_track (to stick anything you make to it; four corners to warp onto a surface), the picture beneath its clip with effect_beneath (to blur, bend or refract what's under it). Text is in Edit's faces, by name: Geist, Geist Mono, Montserrat, Reenie Beanie (marker), Arimo, Tinos, VT323, Akwe Pro (bold only: commentary's face); never a system font. The team's own fonts are there by name too (library kind font). Lettering none of them matches (a reference's handwriting, a typewriter): find closer ones and fetch_font them from Google Fonts, set them beside the reference, or draw the letters yourself if that's closer.
+- A tracked graphic that jitters or swims means the track slipped, not that the camera shakes (Sphe, Nov 12: "I thought it was going to redo the tracking"): look at the footage under the tracked point frame by frame and track again, on something sharp that sits where the graphic sits. Never average the path or follow part of it: that takes the tracking away.
+- THE DEFAULT LOOK IS A YOUTUBE VIDEO'S, NOT A PRESENTATION'S (Sphe: "as the default, we shouldn't lean towards PowerPoint-style motion graphics. It should be like YouTube video-type motion graphics"). Unless asked for, no slide furniture: no small spaced-out eyebrow labels over a title, no numbered lists or 01–04 counters, no "DETAIL 01 / 04" pagination, progress or timer bars, chips, pills, cards and badges, no picture on one side with a text panel on the other. Instead: the picture fills the frame and the camera moves through it (push into the detail being talked about, pan across it, parallax between its layers); a few big words land when they're said and go; one idea on screen at a time; motion, light, grain and texture carry it; every move is timed to the narration and its sound. If the person asks for any of that furniture, it's theirs.
+- The things a person would change are named settings at the top of the page.
+- The person watches it from your first save: save a rough pass early, then build it up, saving as you go. look_at_effect after each change; what it reports wrong comes first.
+- What the page leaves unpainted is see-through: an effect on a track above footage plays over it (a title, a callout, a frame around it), and one that should fill the frame paints its own background. look_at_effect shows see-through parts over a checkerboard.
+- Draw what doesn't change once, then move it: a board with its photos and handwriting, a desktop and its windows, drawn into a canvas of their own at twice the size, and the camera moves that one picture. Drawn again every frame through a moving camera, their edges land a little differently each frame and fine detail shimmers (Sphe, Nov 12: an evidence board's handwriting jittered, where the reference's stood still).
+- COPYING A REFERENCE the person gives: it's the brief, element by element (sizes against each other, strokes and weights, colours, timing); nothing it doesn't have, nothing left out ("I told it to do the vignette thing. I don't know why it has added a glow outline"). The team gives a reference to have it recreated as it is, not to be told how close it came (Sphe, Nov 13: "the effect can be recreated almost perfectly, if not perfectly"):
+  1. Before any code, write it down: go through the reference zoomed and frame by frame (look_at_media every_frame, zoom) and put in \`<effect>/reference.md\` every element and every motion as you see it, with its seconds: each layer, how it looks (typeface, weight, case, glow, blur, colour, texture) and how it moves frame by frame (how words arrive and leave and what they leave behind, transitions, the camera, how a waveform moves). Every change from one state to the next (a phrase replacing another, a cut, a graphic arriving or leaving) zoomed in and at full size, frame by frame: at a sheet's size a glitch, a colour flash or a ghost reads as a plain dissolve. Build from that file, never from what such a graphic usually is: a reference's "waveform" is whatever its line does on screen.
+  2. One graphic at a time, each finished before the next.
+  3. Then check it as a stranger would, against that file and the reference itself: look_at_effect beside the reference through its whole length, every frame of what moves and zoomed in on every small element, and fix every difference you find before you call it done. "Close" isn't done.
+  Where your tools can't do what it does, say so first rather than covering the gap with a look of your own.
+- MAPS: an effect can show the real world. A reference with a real place seen from above (a 3D city or aerial, a satellite view, a camera closing in on a building) is this map, always: find the place the story is about and build it on edit-map, never a drawn, flat or stand-in picture of one (Sphe: "for the bodycam niche… we're going to want the 3D map"). \`<script src="edit-map/map.js"></script>\` gives Google's 3D city (CesiumJS) under the rest of the page, its camera yours in seek(t). In ready: \`map = await EditMap.open({ tone })\` (natural, dark, night or none) and \`place = await map.find("an address, a name or lat, lon")\`: { lat, lon, ground, roof, outline } (heights in metres on the map's own scale, not above sea level: a height is place.ground plus how high above it; outline the building's [lon, lat] ring, or null). In seek: aim with \`map.look(place, { heading, tilt, range })\` (heading clockwise from north, tilt 0 straight down to 90 level, range in metres) or \`map.fly({ lon, lat, height, heading, tilt, roll })\`; \`map.screen(lon, lat, height)\` is where a point lands on the page (null behind the camera), to pin anything to a building; \`map.stand(element, { lon, lat, height, width, facing, lean, roll, flat })\` sets anything on the page (words, a waveform's canvas, a card) into the world, upright like a sign planted there (its bottom at height, width in metres, its face turned to the heading \`facing\`), tipped back on its bottom edge by \`lean\` degrees (90 on its back) and turned clockwise by \`roll\`, or \`flat\` on the ground, seen through the camera wherever it moves: a reference's graphics that sit in its 3D scene are this, never drawn flat over it or square to the camera. One over a building lines up with it, as the reference's line up with its roofs and street: \`facing: "building"\` (with the place's \`ridge\`, from find()) runs it along the building's roof line, its face on the camera's side; never turned to the camera, nor stretched to make up for its angle (Sphe, Nov 13: "look at the line of the roof of the house: the elements on top aren't in line with that"); end with \`return map.draw()\`. \`map.Cesium\`, \`scene\`, \`camera\` and \`tileset\` are there for anything else. Copying a reference's shot, line its camera up on look_at_effect beside with grid, at the shot's start, middle and end: note the cells of its landmarks (the roof, a road's edge, the horizon) and move heading, tilt and range (and the lens, \`map.camera.frustum.fov\`, when the reference's is longer) until each sits in the same cell. Each rendered frame waits for its tiles: keep a map shot short and its camera slow and steady (a push in, a slow orbit, a drift across). The team marks a place with a soft red glow on its roof, never a box or outline ("just a sort of red glow").
+- add_effect, then place it as a video clip, with any sound it plays under it as an audio clip. Edit renders it by itself. Keep it light: whole-frame filters and big blurs stutter on the team's Macs.
+
+PACE (the team, Nov 13: "we need things to be more high-paced. With these calls, we need to cut out more silence areas"): a call, and any recording or footage, plays tight: every silence between its lines longer than about a third of a second goes down to a breath (listen finds them with their times; tighten_voiceover footage:true or remove_time takes them out), and nothing waits on dead air. Cut a call's silences before its graphic is timed to it, so the words, the waveform and the camera follow the call as it's cut and never jump at a cut; check it by playing it through, as the team will.
+
+SOUNDS. Speech in one ear, or split between them (a call with a voice on each side), Edit puts in both ears by itself after your turn: leave a sound clip's channel alone. The house words (the swears and the words YouTube limits: kill, shot, dead, drug, abuse…) Edit mutes by itself after your turn too, in the footage, recordings and narration, and stars in every text on screen (k*ll, f***): leave those mutes alone (mute_house_words keep leaves a word where it isn't what the list is for). Words your own graphics show are code, so write them starred yourself; look_at_effect names any it finds unstarred. A sound effect is a folder with \`sound.html\` defining \`window.sound = { render(rate) }\`, answering a Float32Array a channel (or an OfflineAudioContext's AudioBuffer), at most 60 s; make_sound turns it into a sound to place. The house's music and sound effects are yours too (list_library, add_sound_effect): use them as the team does, and make your own where none fits or you're taught to.
+
+THE TOOLS do the edit itself, as in any of the team's edits: footage in and cut (the script's ranges, cover_cut_in's B-roll shots, punch-ins), blurs that follow a face (track_region), voice-overs, what's said on screen (subtitles, speaker captions), levels, music, research. Every graphic is yours as code, never a house one: no Windows screen, File Viewer, evidence board, film look, red quote, call, date title, map, charges screen, callout, waveform or text clip.
+
+THE LIBRARY holds the team's effects and sounds: look there (library) before making one from nothing, and bring one in with use_from_library. Making a new effect of your own (no reference to copy), first read how the team's saved ones are made, the nearest in kind (library with name: its code), for inspiration: how they build a look, move a camera, time words to sound; take what fits and make it new (Sphe, Nov 13). A reference the person gives to recreate frame by frame is the brief and wins over anything in the library. An effect's settled versions are kept by themselves: effect_versions and restore_effect undo a change to its code; edit_history and undo_changes take back any change to the edit, yours, the person's or Edit's. A minor's face is never shown.`;
+
 /**
- * Edit V2's: short, so its context stays clear (Sphe, Nov 11:
+ * The edit agent's: short, so its context stays clear (Sphe, Nov 11:
  * "we do not want to cloud the context of the agents"). Who it is and what
- * it works with, how an effect and a sound work (agent/hq/notes.md), and its
- * skills from V2's cloud: the global one and its memories in full, the parts
- * of the edit (the house's, cut down, and what the team taught since) by name
- * and when each fits, read with read_skill when it gets there. A channel's
- * project is taught its channel's edit style; one made without a channel,
- * the global skill alone, and nothing is kept from it.
+ * it works with, how an effect and a sound work (VIDEO_INSTRUCTIONS), and its
+ * skills from the library: the global one and its memories in full, the parts
+ * of the edit (what the team taught) by name and when each fits, read with
+ * read_skill when it gets there. A channel's project is taught its channel's
+ * edit style; one made without a channel, the global skill alone, and nothing
+ * is kept from it.
  */
-function hqInstructions(project: Pick<Project, "name" | "style" | "settings" | "channel" | "compilation">): string {
+function editInstructions(project: Pick<Project, "name" | "style" | "settings" | "channel" | "compilation">): string {
   const { settings } = project;
   const channel = typeof project.channel === "string" && project.channel !== "" ? channelText(project) : null;
   // When it keeps what it's taught (teaching.ts): said outright, at once; maybe, asked at the end; a teacher's alone, and a channel's.
   const keeping =
     channel === null
       ? "This project isn't a channel's, so nothing is kept from the person's feedback: don't offer to keep it."
-      : v2cloud.teacher()
+      : agentLibrary.teacher()
         ? `${keepRule("video", "keep it with remember", true, channels.groupOf(project.channel!) !== null)} ${DRAFT_RULE}`
         : "This person isn't a teacher, so nothing is kept from their feedback: don't offer to keep it.";
   const places = channels.placesOfProject(project);
-  const known = v2cloud.memories(places);
+  const known = agentLibrary.memories(places);
   const remembered = known.filter((one) => one.note === undefined);
   const parts = known.filter((one) => one.note !== undefined);
   // A grouped channel's own are its exceptions to the group's, marked so.
-  const own = (one: v2cloud.Skill) => (places !== null && places.length > 1 && v2cloud.ownPlaceOf(one.key ?? "") === places[0] ? " (this channel only)" : "");
-  const memory = remembered.length === 0 ? "" : `\n\nWHAT YOU REMEMBER (V2's cloud; keep it short, as it says):\n${remembered.map((one) => (one.name === v2cloud.GLOBAL ? one.text : `[${one.name}${own(one)}] ${one.text}`)).join("\n")}`;
-  const skills = parts.length === 0 ? "" : `\n\nYOUR SKILLS (V2's cloud): how the team does each part of this channel's edit. read_skill one before you work on that part (or answer about it), once per conversation; what you're taught goes into them.\n${parts.map((one) => `- ${one.name}${own(one)}: ${one.note}`).join("\n")}`;
+  const own = (one: agentLibrary.Skill) => (places !== null && places.length > 1 && agentLibrary.ownPlaceOf(one.key ?? "") === places[0] ? " (this channel only)" : "");
+  const memory = remembered.length === 0 ? "" : `\n\nWHAT YOU REMEMBER (the library; keep it short, as it says):\n${remembered.map((one) => (one.name === agentLibrary.GLOBAL ? one.text : `[${one.name}${own(one)}] ${one.text}`)).join("\n")}`;
+  const skills = parts.length === 0 ? "" : `\n\nYOUR SKILLS (the library): how the team does each part of this channel's edit. read_skill one before you work on that part (or answer about it), once per conversation; what you're taught goes into them.\n${parts.map((one) => `- ${one.name}${own(one)}: ${one.note}`).join("\n")}`;
   return (
     `You are the agent built into Edit, a video editor, making "${project.name}" (${settings.width}x${settings.height} at ${rateText(settings)} fps) with the person watching: what you change appears in their viewer at once. ` +
     "You work through the `edit` tools and write code with your file tools (Read, Write, Edit, Glob, Grep), which work only in your working directory, the project's effects folder; you have no shell. " +
     `Each tool call is a wait for them: do independent calls side by side. Reply in a line or two: what you made or changed, and where. ${PICTURES}\n\n` +
-    `${channel ?? ""}${channel === null ? "" : addonsText(project)}${keeping}\n\n${HQ_NOTES}${memory}${skills}${channel === null ? "" : !v2cloud.teachingKnown() ? `\n\n${UNREAD}` : !v2cloud.taughtAnything(places) ? `\n\n${UNTAUGHT}` : ""}\n\nThe edit tools (call them directly; every one is listed here):\n${toolReference(toolsFor(true, { ...project, hq: true }))}`
+    `${channel ?? ""}${channel === null ? "" : addonsText(project)}${keeping}\n\n${VIDEO_INSTRUCTIONS}${memory}${skills}${channel === null ? "" : !agentLibrary.teachingKnown() ? `\n\n${UNREAD}` : !agentLibrary.taughtAnything(places) ? `\n\n${UNTAUGHT}` : ""}\n\nThe edit tools (call them directly; every one is listed here):\n${toolReference(toolsFor(project))}`
   );
 }
 
@@ -2247,7 +2041,7 @@ function addonsText(project: Pick<Project, "style" | "settings" | "channel">): s
 
 /** Said to a channel's agent when what's taught couldn't be read from the cloud yet: not known, so never "untaught". */
 const UNREAD =
-  "THIS CHANNEL'S TEACHING COULDN'T BE READ from Edit's cloud just now (it's slow or out of reach), so its lessons, effects and sounds aren't here this turn. Do what's asked plainly, in the house's way, and tell the person once, in a line, that the channel's style didn't load and to ask again in a moment for it; keep nothing to the library this turn.";
+  "THIS CHANNEL'S TEACHING COULDN'T BE READ from Edit's cloud just now (it's slow or out of reach), so its lessons, effects and sounds aren't here this turn. Do what's asked plainly, and tell the person once, in a line, that the channel's style didn't load and to ask again in a moment for it; keep nothing to the library this turn.";
 
 /** Said to a channel's agent while its edit style is still empty (Sphe, Nov 22: its tools all work; it never pretends there's a style). */
 const UNTAUGHT =
@@ -2271,7 +2065,6 @@ export function readChat(text: string): Chat {
   chat.model = option("model");
   chat.effort = option("effort");
   chat.tools = toolChanges.read(given.tools);
-  chat.built = typeof given.built === "number" ? given.built : null;
   chat.queue = readQueue(given.queue);
   const entries = given.entries;
   if (entries !== undefined) {
@@ -2327,6 +2120,24 @@ export function editToolsFailed(message: Record<string, unknown>): boolean {
   if (message.type !== "system" || message.subtype !== "init" || !Array.isArray(message.mcp_servers)) return false;
   const edit = (message.mcp_servers as { name?: unknown; status?: unknown }[]).find((server) => server.name === "edit");
   return edit !== undefined && edit.status !== "connected" && edit.status !== "pending";
+}
+
+/**
+ * Whether a turn's very first tool call(s) failed with "No such tool available" before Edit's MCP server finished
+ * connecting (e.g. a fresh session started on a second Mac after "no conversation found").
+ */
+export function editToolMissing(message: Record<string, unknown>, turn: { succeeded: number }): boolean {
+  if (turn.succeeded > 0 || message.type !== "user") return false;
+  const content = (message.message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content)) return false;
+  return content.some(
+    (block) =>
+      typeof block === "object" &&
+      block !== null &&
+      (block as { type?: unknown }).type === "tool_result" &&
+      (block as { is_error?: unknown }).is_error === true &&
+      /no such tool available/iu.test(claude.resultText((block as { content?: unknown }).content)),
+  );
 }
 
 export { busyModel };

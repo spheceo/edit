@@ -25,14 +25,34 @@
 // All of it is ordinary clips, so the preview and the export draw it alike.
 
 import * as fs from "node:fs";
+import { deflateSync } from "node:zlib";
 
 import { clipFrom } from "./clips.ts";
 import { card, textStyle, widthOf } from "./commentary_graphics.ts";
-import { rgbaPng } from "./evidence_highlight.ts";
 import type { Project } from "./model.ts";
 import { native } from "./native/index.ts";
 import { join } from "./paths.ts";
 import { addTrack, freshId, mediaOf } from "./project.ts";
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) { crc ^= byte; for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1)); }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+function pngChunk(name: string, bytes: Uint8Array): Buffer {
+  const data = Buffer.concat([Buffer.from(name), bytes]); const prefix = Buffer.alloc(4); prefix.writeUInt32BE(bytes.length);
+  const suffix = Buffer.alloc(4); suffix.writeUInt32BE(crc32(data)); return Buffer.concat([prefix, data, suffix]);
+}
+/** An RGBA picture as PNG bytes, from a pixel function (0–255 each). */
+export function rgbaPng(width: number, height: number, pixel: (x: number, y: number) => [number, number, number, number] | null): Uint8Array {
+  const stride = width * 4 + 1; const raw = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const v = pixel(x, y); if (v === null || v[3] <= 0) continue;
+    const at = y * stride + 1 + x * 4; raw[at] = v[0]; raw[at + 1] = v[1]; raw[at + 2] = v[2]; raw[at + 3] = Math.min(255, Math.round(v[3]));
+  }
+  const header = Buffer.alloc(13); header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 6;
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk("IHDR", header), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))]);
+}
 
 type Args = Record<string, unknown>;
 const number = (a: Args, key: string, fallback: number) => (typeof a[key] === "number" && Number.isFinite(a[key]) ? (a[key] as number) : fallback);

@@ -11,6 +11,7 @@ import * as cloud from "../src/thumbnails/cloud.ts";
 import { withStops } from "../src/thumbnails/cloud.ts";
 import * as teamDocs from "../src/team_docs.ts";
 import * as jobs from "../src/jobs.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import * as run from "../src/thumbnails/run.ts";
 import { scratch } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
@@ -585,3 +586,22 @@ test("Claude on a thumbnail scans a YouTube video and grabs frames from it into 
     cleanup();
   }
 });
+
+test("thumbnail agent system prompt keeps only tool mechanics and the channel's Thumbnails lane, never the legacy house look", () => {
+  try {
+    agentLibrary.useSkillsForTests([
+      { name: "palette", text: "Warm amber highlights and bold white type.", key: agentLibrary.ownKey("skill", agentLibrary.laneKey("ch-thumb", "thumbnails"), "palette") },
+    ]);
+    const prompt = run.systemOf({ channel: "ch-thumb", lane: "thumbnails" });
+    expect(prompt).toContain("OpenArt");
+    expect(prompt).toContain("make_graphic");
+    expect(prompt).toContain("everything this channel's thumbnails are made from");
+    expect(prompt).toContain("Warm amber highlights and bold white type.");
+    for (const legacy of ["The house look", "bodycam-rec", "+0.60", "Arabic-font-2013", "where it differs from the guide above"]) {
+      expect(prompt).not.toContain(legacy);
+    }
+  } finally {
+    agentLibrary.useSkillsForTests([]);
+  }
+});
+

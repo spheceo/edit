@@ -15,15 +15,14 @@ const words = (said: [string, number, number][]): Transcript => ({ model: "scrib
 
 const STYLE = { font: "Geist", weight: 700, size: 96, color: [1, 1, 1, 1], tracking: 0, line_height: 1.15, glow: { enabled: false, color: null, radius: 46, strength: 0.5 } } as TextClip["style"];
 
-/** An Edit V2 project (or V1, `hq` false): bodycam footage saying "fucking", a narration take saying "killed… kill", and a caption saying "drug". */
-async function project(app: App, dir: string, hq = true): Promise<string> {
+/** A project with bodycam footage saying "fucking", a narration take saying "killed… kill", and a caption saying "drug". */
+async function project(app: App, dir: string): Promise<string> {
   const footage = `${dir}/bodycam.mp4`;
   const take = `${dir}/take.mp3`;
   write(app.media.paths(footage).transcript, serialize(words([["Stop", 1.0, 1.3], ["fucking", 1.35, 1.7], ["moving.", 1.75, 2.0]])));
   write(app.media.paths(take).transcript, serialize(words([["He", 0.0, 0.2], ["tried", 0.25, 0.5], ["to", 0.55, 0.65], ["kill", 0.7, 1.1], ["her.", 1.15, 1.4]])));
   const live = app.store.create("p", { width: 1920, height: 1080, fps: 30 });
   const edited = structuredClone(live.project) as Project;
-  if (hq) edited.hq = true;
   edited.media = [
     { id: "m", name: "bodycam", path: footage, kind: "video", duration: 60, width: 1920, height: 1080, fps: 30, has_audio: true },
     { id: "t", name: "take", path: take, kind: "audio", duration: 2, width: 0, height: 0, fps: 0, has_audio: true },
@@ -42,7 +41,7 @@ async function project(app: App, dir: string, hq = true): Promise<string> {
 
 const clip = (app: App, id: string, clipId: string) => app.store.get(id)!.project.clips.find((one) => one.id === clipId)!;
 
-test("a V2 turn's narration take saying a house word ends muted, its first sound kept; the footage and captions too; a second pass changes nothing", async () => {
+test("a turn's narration take saying a house word ends muted, its first sound kept; the footage and captions too; a second pass changes nothing", async () => {
   const { app, dir, store, cleanup } = fixtureHome("house-pass");
   try {
     const id = await project(app, dir);
@@ -75,19 +74,6 @@ test("a word kept unmuted stays unmuted, and a mute the agent made itself is nev
     });
     expect(await pass(app, id)).toEqual({ narration: 1, sound: 0, starred: 1 });
     expect((clip(app, id, "a") as AudioClip).mutes).toEqual([{ from: 1.75, to: 2.0 }]);
-  } finally {
-    cleanup();
-  }
-});
-
-test("a V1 project is left to its agent's mute_house_words", async () => {
-  const { app, dir, store, cleanup } = fixtureHome("house-pass-v1");
-  try {
-    const id = await project(app, dir, false);
-    const rev = store.get(id)!.rev;
-    expect(await pass(app, id)).toBeNull();
-    expect(store.get(id)!.rev).toBe(rev);
-    expect((clip(app, id, "vo") as AudioClip).mutes ?? []).toEqual([]);
   } finally {
     cleanup();
   }

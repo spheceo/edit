@@ -67,21 +67,21 @@ test("a channel's script makes that channel's V2 edit with Edit V2 off on this c
       const made = await importScript(app, written(app.store.home, CHANNEL.key));
       const project = app.store.get(made.project)!.project;
       // Narrated by a voice: bodycam (channels.styleOf), never the script's category's interrogation.
-      expect({ on, hq: project.hq, channel: project.channel, style: project.style }).toEqual({ on, hq: true, channel: CHANNEL.key, style: "bodycam" });
+      expect({ on, channel: project.channel, style: project.style }).toEqual({ on, channel: CHANNEL.key, style: "bodycam" });
     }
   } finally {
     cleanup();
   }
 });
 
-test("a script with no channel makes today's kind of edit, Edit V2 on or off", async () => {
+test("an older unassigned script produces a current edit", async () => {
   const { app, cleanup } = fixtureHome("handoff-no-channel");
   try {
     for (const on of [false, true]) {
       v2(app.store.home, on);
       const made = await importScript(app, written(app.store.home));
       const project = app.store.get(made.project)!.project;
-      expect({ on, hq: project.hq ?? false, channel: project.channel ?? null, style: project.style }).toEqual({ on, hq: false, channel: null, style: "interrogation" });
+      expect({ on, channel: project.channel ?? null, style: project.style }).toEqual({ on, channel: null, style: "interrogation" });
     }
   } finally {
     cleanup();
@@ -133,7 +133,7 @@ function essay(home: string, channel?: string): string {
   return id;
 }
 
-test("an edit from a channel's commentary is that channel's V2 edit that keeps what an essay's edit needs: its style's add-ons and the evidence for its research", async () => {
+test("an edit from a channel's commentary is that channel's edit that keeps what an essay's edit needs: its style's add-ons and the evidence for its research", async () => {
   const { app, cleanup } = fixtureHome("handoff-channel-essay");
   try {
     const addons = await import("../src/addons.ts");
@@ -143,7 +143,7 @@ test("an edit from a channel's commentary is that channel's V2 edit that keeps w
     for (const channel of [CHANNEL.key, undefined]) {
       const made = await importScript(app, essay(app.store.home, channel));
       const project = app.store.get(made.project)!.project;
-      expect({ hq: project.hq ?? false, channel: project.channel ?? null, style: project.style }).toEqual({ hq: channel !== undefined, channel: channel ?? null, style: "commentary" });
+      expect({ channel: project.channel ?? null, style: project.style }).toEqual({ channel: channel ?? null, style: "commentary" });
       // Not a bodycam edit's: YouTube footage in excerpts, the essay's checks, no case research turn.
       expect(["youtube-excerpts", "essay-checks", "post-details", "case-research"].map((name) => addons.has(project, name as never))).toEqual([true, true, true, false]);
       const seed = JSON.parse(fs.readFileSync(join(app.store.home, "research", made.project, "broll.json"), "utf8")) as { writer: { sources: { id: string }[] } };

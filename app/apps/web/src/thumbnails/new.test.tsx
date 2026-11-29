@@ -13,6 +13,10 @@ const chat = vi.fn<(id: string, text: string, images: string[]) => Promise<{ ok:
 const postFile = vi.fn<(url: string, file: File) => Promise<unknown>>();
 const navigate = vi.fn<(to: string) => void>();
 
+vi.mock("../lib/channels", async (original) => ({
+  ...(await original<typeof import("../lib/channels")>()),
+  loadChannels: vi.fn(async () => {}),
+}));
 vi.mock("../lib/thumbnails", async (original) => ({
   ...(await original<typeof import("../lib/thumbnails")>()),
   thumbnailsApi: { create: (...args: Parameters<typeof create>) => create(...args), change: (...args: Parameters<typeof change>) => change(...args), chat: (...args: Parameters<typeof chat>) => chat(...args) },
@@ -20,6 +24,7 @@ vi.mock("../lib/thumbnails", async (original) => ({
 vi.mock("../lib/chatFiles", async (original) => ({ ...(await original<typeof import("../lib/chatFiles")>()), postFile: (url: string, file: File) => postFile(url, file) }));
 vi.mock("../lib/route", async (original) => ({ ...(await original<typeof import("../lib/route")>()), navigate: (to: string) => navigate(to) }));
 
+const { useChannels } = await import("../lib/channels");
 const { NewThumbnail } = await import("./new");
 
 let root: Root;
@@ -39,6 +44,9 @@ function mount() {
       />,
     ),
   );
+  const channel = document.querySelector<HTMLButtonElement>('button[data-option][title="Test Channel"]');
+  expect(channel, document.body.textContent ?? "").not.toBeNull();
+  act(() => channel!.click());
 }
 
 /** Words typed into a field, as React hears them. */
@@ -68,6 +76,7 @@ async function submit(words: string) {
 describe("New thumbnail", () => {
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    useChannels.setState({ channels: [{ key: "ch-test", title: "Test Channel", avatar: null, lanes: {} }] as never });
     vi.stubGlobal("fetch", () => new Promise(() => {}));
     for (const one of [create, change, chat, postFile, navigate]) one.mockReset();
     closed = 0;

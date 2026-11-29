@@ -490,15 +490,13 @@ export class Store {
   }
 
   /**
-   * A new project of a given style (the kind of video); `hq`, an Edit V2 project (beta.ts);
-   * `test`, a test project (`Project::origin` "dev", dev_projects.ts): one a person didn't start.
+   * A new project of a given style (the kind of video); `test`, a test project
+   * (`Project::origin` "dev", dev_projects.ts): one a person didn't start.
    */
-  createAs(name: string, style: Style, settings: Settings, hq = false, test = false): Live {
+  createAs(name: string, style: Style, settings: Settings, test = false): Live {
     const id = `p${nowMs()}-${nextFileId()}`;
     const trimmed = name.trim() === "" ? "Untitled" : name.trim();
     const project = newProject(id, trimmed, settings, style);
-    // Only when on: an ordinary project's file stays as it was, with no `hq` key.
-    if (hq) project.hq = true;
     const by = creator();
     if (by !== null) project.created_by = by;
     if (test) project.origin = "dev";
@@ -754,17 +752,12 @@ export class Store {
   }
 
   /**
-   * Today's kind of edit made its channel's Edit V2 project (channel_move.ts,
-   * Sphe, Nov 21: "have v1 projects convert to v2 cleanly and be identical"):
-   * `hq`, `channel` and `removal_held` (its channel's removal doesn't start by
- * itself on it) set in one revision and nothing else. None of the house
-   * rules `update` and `commit` lay on every save run here (a project last
-   * saved before a rule landed would have its clips changed by the move
-   * itself), and a save the model would write out different anywhere else
-   * (the media resolver, its own serialization) is refused, never made.
-   * Throws an Error with the reason.
+   * Prepare an unassigned project for a channel (channel_move.ts): sets
+   * `channel` and `removal_held` in one revision and nothing else. None of the
+   * house rules `update` and `commit` lay on every save run here, and a save
+   * that would change anything else is refused. Throws an Error with the reason.
    */
-  async relabel(id: string, origin: string, fields: { hq: true; channel: string; removal_held: true }): Promise<{ live: Live; changed: boolean }> {
+  async relabel(id: string, origin: string, fields: { channel: string; removal_held: true }): Promise<{ live: Live; changed: boolean }> {
     if (this.get(id) === null) throw new Error(`no project ${id}`);
     const cloud = this.cloudHook;
     if (cloud !== null) {
@@ -777,12 +770,11 @@ export class Store {
     // Nothing awaited from here to the swap: what's read is what's saved, with those fields alone on top.
     const current = this.get(id);
     if (current === null) throw new Error("project was deleted while moving it");
-    if (current.project.hq === true) {
+    if (typeof current.project.channel === "string" && current.project.channel !== "") {
       if (current.project.channel !== fields.channel) throw new Error("This project already has a channel. Open it again.");
       return { live: current, changed: false };
     }
     const project = structuredClone(current.project) as Project;
-    project.hq = fields.hq;
     project.channel = fields.channel;
     project.removal_held = fields.removal_held;
     const refused = refusalOf(current.project, project);
@@ -1008,7 +1000,6 @@ function summaryOf(project: Project, modifiedMs: number): ProjectSummary {
   if (project.origin === "dev") summary.dev = true;
   if (project.origin === "dev" && project.shown === true) summary.shown = true;
   if (typeof project.note === "string" && project.note !== "") summary.note = project.note;
-  if (project.hq === true) summary.hq = true;
   if (typeof project.channel === "string" && project.channel !== "") summary.channel = project.channel;
   const missing = missingMedia(project);
   const used = usedMedia(project).length;

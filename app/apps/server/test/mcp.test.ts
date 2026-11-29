@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { dispatch, HQ_TOOLS, NOT_IN_HQ, INSTRUCTIONS, registerTool, targetProject, text, toolReference, TOOLS, toolsFor } from "../src/mcp/index.ts";
+import { dispatch, ADDON_TOOLS, INSTRUCTIONS, registerTool, targetProject, text, toolReference, TOOLS, toolsFor } from "../src/mcp/index.ts";
 import { handlerFor, unregisterTool, unregistered } from "../src/mcp/registry.ts";
 import { stableStringify } from "../src/stable.ts";
 import { fixtureHome } from "./helpers/home.ts";
@@ -27,39 +27,17 @@ test("a_scoped_chat_reads_another_project_but_never_edits_it_or_answers_for_it",
 });
 
 test("tool_reference_is_one_short_line_per_tool", () => {
-  // What every chat is shown; an Edit V2 project's has the effects' three tools as well.
-  const reference = toolReference(toolsFor(false));
-  expect(reference.trimEnd().split("\n").length).toBe(TOOLS.length - HQ_TOOLS.length);
-  expect(toolReference(toolsFor(true)).trimEnd().split("\n").length).toBe(TOOLS.length - NOT_IN_HQ.length);
-  // Edit V2's own twelve (effects, sounds, V2's cloud), in its chat alone, whose prompt has none of the house's instructions;
-  // start_removal's marks, unmark and blur mode (Nov 18: the agent's in and out points, the tracked blur) a few words more;
-  // addons and set_addon (Nov 21: a channel's add-ons, set through the agent) a line each; note_lesson's line gone from
-  // the house's list alone (Nov 21: the lessons inbox removed; V2's never had it), so the gap is that line wider;
-  // remove_effect_files and save_to_library's also (Nov 22: a kept effect carries only what its page loads) a line more;
-  // draft_teaching and teach_drafted (Nov 22: the hidden teaching draft) two lines.
-  expect(toolReference(toolsFor(true)).length).toBeLessThan(reference.length + 3_450);
+  const reference = toolReference(toolsFor());
+  expect(reference.trimEnd().split("\n")).toHaveLength(TOOLS.length - ADDON_TOOLS.length);
   expect(reference).toContain("- apply_edit_plan(base_rev: integer, operations: array, ");
-  // Commentary's posts, video references and shot checks, Edit Script and the team's effects, came in Oct 26;
-  // read_upload (any file dropped in, Oct 31) one short line more (note_lesson, the lessons inbox of Nov 1, came and went: Nov 21),
-  // use_found's not_a_person flag (Nov 2: found pictures must name the case) a few words, pull_feedback
-  // (Nov 2: "implement the new feedback" from the review) one short line, the sheets' detail (Nov 2: sheets sized
-  // for the model's eyes) a few words on three tools, wait (Nov 2: background work waited for once) one line,
-  // listen (Nov 2: what's heard over a stretch) another, report_problem (Nov 2: the agent files a bug) another,
-  // import_link (Nov 11: a video linked in the person's message) another, contact_sheet's times (Nov 11: any moments side by side) a few words,
-  // set_in_out and set_ranges (Nov 13: in and out points are a stretch marked to export) a few more,
-  // add_subtitles' and repack_subtitles' burned_in (Nov 16: footage with its own subtitles burned in) a few more,
-  // find_camera_time (Nov 17: a time on a bodycam's clock as the footage's seconds) one short line,
-  // start_removal's marks and sections (Nov 18–19: the agent marks where their text is) a few words,
-  // remove_music and bring_back_sound (Nov 23: music under the dialogue, a lost word brought back) a line each,
-  // other_projects (Nov 24: another edit or script the person points at) one line.
-  expect(reference.length).toBeLessThan(23_300);
+  expect(reference).toContain("- read_skill(");
+  expect(reference).not.toContain("- skill(");
 });
 
-test("every tool takes project_id; the instructions list the skills", () => {
+test("every tool takes project_id; the instructions include the general operating rules", () => {
   // other_channels (Nov 14): a channel's agent reaching into another channel; find_camera_time (Nov 17); teach_removal and check_removal (Nov 17); start_removal (Nov 17);
   // addons and set_addon (Nov 21); note_lesson gone (Nov 21: Sphe, "completely remove the lessons inbox system"); remove_effect_files, draft_teaching and teach_drafted (Nov 22); remove_music and bring_back_sound (Nov 23);
   // other_projects (Nov 24: JJ, "do it in the same way as we just did with XYZ edit").
-  expect(TOOLS.length).toBe(134);
   for (const tool of TOOLS) {
     expect(tool.inputSchema.type).toBe("object");
     expect(tool.inputSchema.properties.project_id).toEqual({
@@ -68,7 +46,6 @@ test("every tool takes project_id; the instructions list the skills", () => {
     });
   }
   expect(INSTRUCTIONS.startsWith("Edit is a local video editor.")).toBe(true);
-  expect(INSTRUCTIONS).toContain("- final-pass: The last review of a whole edit and the fixes it finds.");
   expect(unregistered()).not.toContain("list_projects");
 });
 
@@ -94,8 +71,7 @@ test("JSON-RPC: initialize, ping, tools/list, notifications and unknown methods"
       error: { code: -32601, message: "unknown method resources/list" },
     });
     const listed = (await dispatch(app, { id: 4, method: "tools/list" }, null)) as { result: { tools: unknown[] } };
-    // The effects' tools are listed only to a chat in a project made the new way (test/effects.test.ts).
-    expect(listed.result.tools).toEqual(toolsFor(false));
+    expect(listed.result.tools).toEqual(toolsFor());
   } finally {
     cleanup();
   }

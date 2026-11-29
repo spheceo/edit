@@ -38,12 +38,11 @@ interface View {
   scrollY: number;
   fitted: boolean;
   /** Graph editor instead of lanes (keyframe curves of the selected clip). */
-  graph: boolean;
   /** Width of whichever lanes are showing (timeline or graph), for the zoom bar. */
   lanes: number;
 }
 
-export const useView = create<View>(() => ({ ppf: 4, scrollX: 0, scrollY: 0, fitted: false, graph: false, lanes: 1 }));
+export const useView = create<View>(() => ({ ppf: 4, scrollX: 0, scrollY: 0, fitted: false, lanes: 1 }));
 
 /** Most zoomed in: pixels per frame. */
 export const MOST_PPF = 80;
@@ -281,22 +280,5 @@ function rulerLabel(seconds: number, fps: number, step: number) {
   const frames = Math.round((seconds - whole) * fps);
   return `${base}:${String(frames).padStart(2, "0")}`;
 }
-
-/** A drag-to-select box (timeline and graph editor). */
-export function drawMarquee(ctx: CanvasRenderingContext2D, drag: { x0: number; y0: number; x: number; y: number } | null) {
-  if (!drag) return;
-  const x = Math.min(drag.x0, drag.x);
-  const y = Math.min(drag.y0, drag.y);
-  const w = Math.abs(drag.x - drag.x0);
-  const h = Math.abs(drag.y - drag.y0);
-  if (w < 2 && h < 2) return;
-  ctx.fillStyle = "rgba(255,255,255,0.06)";
-  ctx.fillRect(x, y, w, h);
-  ctx.strokeStyle = "rgba(255,255,255,0.45)";
-  ctx.lineWidth = 1;
-  ctx.strokeRect(Math.round(x) + 0.5, Math.round(y) + 0.5, Math.round(w), Math.round(h));
-}
-
-/** The pointer left the window mid-drag (or the button came up unseen): let go of the playhead. */
 export const leftTheWindow = (event: { clientX: number; clientY: number; buttons: number }) =>
   event.buttons === 0 || event.clientX < 0 || event.clientY < 0 || event.clientX > window.innerWidth || event.clientY > window.innerHeight;

@@ -1732,19 +1732,13 @@ describe("preview seeks and lifetime", () => {
     preview.seekEnd();
     expect(playhead.frame).toBe(90);
     expect(playhead.playing).toBe(false);
-    // On a timeline, a click past the last clip still puts the playhead there.
+    // The timeline cannot seek past the end of the edit.
     preview.seek(500);
-    expect(playhead.frame).toBe(500);
+    expect(playhead.frame).toBe(90);
     // Away from the end, a jump while playing plays on.
     preview.play(); expect(playhead.frame).toBe(0);
     preview.seek(30);
     expect(playhead.playing).toBe(true);
-  });
-
-  it("holds a jump to the edit where there's no timeline (Edit V2)", () => {
-    preview.setProject({ ...fixture(), hq: true }, {}); draw();
-    preview.seek(500);
-    expect(playhead.frame).toBe(90);
   });
 
   it("keeps scrubbing responsive after playback reaches the end", () => {

@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test";
 import { toParsed, scriptStyle } from "../src/writer_handoff.ts";
 import { issues } from "../src/commentary_audit.ts";
-import { bumper, card, icon, label, leak, location, narrationLook, profile, punch, slide, text, tweet, tweetLayout, youtube, youtubeList } from "../src/commentary_graphics.ts";
-import { markerPng, rectOf } from "../src/evidence_highlight.ts";
+import { bumper, card, icon, label, leak, location, narrationLook, profile, punch, slide, text, youtube, youtubeList } from "../src/commentary_graphics.ts";
 import { compactCount, rangeOf } from "../src/commentary_sources.ts";
 import { quoteCue } from "../src/script.ts";
 import { clip, media, project } from "./helpers/model.ts";
@@ -75,17 +74,6 @@ test("portrait fact reveals retain one complete left-aligned layout and the prod
   expect(() => profile(p, { media: "person", start: 100, end: 200, lines: [{ text: "Late", at: 250 }] })).toThrow("inside the graphic");
 });
 
-test("evidence marker validates actual image coordinates and writes a transparent PNG annotation", () => {
-  const rect = { x: 5, y: 8, width: 40, height: 12 };
-  expect(rectOf(rect, 100, 50)).toEqual(rect);
-  expect(() => rectOf({ ...rect, x: 80 }, 100, 50)).toThrow("fit inside");
-  expect(() => rectOf({ ...rect, width: Infinity }, 100, 50)).toThrow("fit inside");
-  const png = markerPng(100, 50, rect);
-  expect([...png.slice(0,8)]).toEqual([137,80,78,71,13,10,26,10]);
-  expect(Buffer.from(png).readUInt32BE(16)).toBe(100);
-  expect(Buffer.from(png).readUInt32BE(20)).toBe(50);
-});
-
 test("a requested narration look automatically avoids source excerpts and existing chapter texture", () => {
   const p = project("looks"); p.style = "commentary";
   p.clips.push(clip({ id: "vo1", type: "audio", media: "m1", track: "a1", start: 0, duration: 90 }), clip({ id: "vo2", type: "audio", media: "m1", track: "a1", start: 150, duration: 90 }), clip({ id: "chapter", type: "adjustment", name: "Janitor · chapter texture", track: "v1", start: 150, duration: 30 }));
@@ -135,18 +123,6 @@ test("punch-ins jump and hold on the words, closing in on the person named", () 
   expect(c.keyframes?.y?.[2]?.value).toBeCloseTo(-540);
   expect(() => punch(p, { clip: "shot", at: [150, 155], focus: "centre" })).toThrow("12 frames");
   expect(() => punch(p, { clip: "shot", at: [400], focus: "centre" })).toThrow("inside the clip");
-});
-
-test("a rebuilt post's highlight bars sit on the phrase's own line, and a phrase not in the post is refused", () => {
-  const p = project("post"); p.style = "commentary";
-  const a = { name: "FearBuck", handle: "FearedBuck", time: "11h", text: "Kick Streamer N3on has been banned for threatening to R*pe & D*x a fan", highlight: ["threatening to R*pe & D*x a fan"], start: 0, end: 150 };
-  const laid = tweetLayout(p, a);
-  expect(laid.rects.length).toBeGreaterThanOrEqual(1);
-  for (const r of laid.rects) expect(r.x >= 0 && r.y >= 0 && r.x + r.width <= 1920 && r.y + r.height <= 1080).toBe(true);
-  const made = tweet(p, a, laid.rects.map((_, i) => `ink${i}`));
-  expect((made.clips as string[]).length).toBeGreaterThan(4);
-  expect(p.clips.find((c) => c.name === "Janitor · post highlight")).toMatchObject({ blend: "screen" });
-  expect(() => tweetLayout(p, { ...a, highlight: ["never said"] })).toThrow("isn't in the post");
 });
 
 test("a list of a channel's uploads arrives row by row", () => {
@@ -214,12 +190,4 @@ test("the guide's pieces: red words beside white, a location bottom left, a labe
   const down = p.clips.find((c) => c.id === "next")!;
   expect(down.keyframes?.y?.[0]?.value).toBe(-1080);
   expect(down.keyframes?.y?.at(-1)).toMatchObject({ frame: 14, value: 0 });
-});
-
-test("Rotate's filter turns a plane larger than the frame in perspective and crops it to the frame", async () => {
-  const { rotateFilter } = await import("../src/evidence_highlight.ts");
-  const filter = rotateFilter(1920, 1080, 30, 3, -14, -6, 1.04, 0.82);
-  expect(filter).toContain("pad=2688:1512");
-  expect(filter).toContain("sense=destination:eval=frame,crop=1920:1080");
-  expect(filter).toContain("min((in/30)/3.000,1)");
 });

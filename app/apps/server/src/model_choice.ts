@@ -48,7 +48,7 @@ export function save(given: unknown): ModelChoice {
   return next;
 }
 
-/** Saves `project`'s own model pick (one of `HQ_MODELS`; anything else takes it back to Opus 5.5). */
+/** Saves `project`'s own model pick (one of `EDIT_MODELS`; anything else takes it back to Opus 5.5). */
 export function pickFor(project: string, model: string): ModelChoice {
   return save(withProjectPick(current(), project, model));
 }

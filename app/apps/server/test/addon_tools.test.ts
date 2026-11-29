@@ -16,11 +16,11 @@ import type { App } from "../src/app.ts";
 import { useChannelsForTests, type Channel, type Group } from "../src/channels.ts";
 import * as cloud from "../src/cloud.ts";
 import { registerEffectTools } from "../src/effect_tools.ts";
-import { dispatch, HQ_TOOLS, NOT_IN_HQ, TOOLS, toolsFor } from "../src/mcp/index.ts";
+import { dispatch, ADDON_TOOLS, TOOLS, toolsFor } from "../src/mcp/index.ts";
 import { handlerFor, registerTool, text, unregisterTool } from "../src/mcp/registry.ts";
 import { STYLES, type Project, type Style } from "../src/model.ts";
 import { waiting } from "../src/teaching_gate.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
 
@@ -38,18 +38,18 @@ function channel(key: string, group?: string): Channel {
 
 const CHANNELS = [channel("alpha", "grp"), channel("beta", "grp"), channel("solo")];
 const GROUPS: Group[] = [{ key: "grp", lanes: { ideas: "", thumbnails: "", script: "", edit: "" }, channels: ["alpha", "beta"] }];
-const edit = (place: string) => v2cloud.laneKey(place, "edit");
+const edit = (place: string) => agentLibrary.laneKey(place, "edit");
 
 /** What the channels are taught: the global skill, and a lesson for the group and for solo (so they're taught). */
-const LESSONS: v2cloud.Skill[] = [
-  { name: v2cloud.GLOBAL, text: "Edit's own workings.", key: v2cloud.skillKey(v2cloud.GLOBAL) },
-  { name: "pins", text: "Pins are red.", key: v2cloud.ownKey("skill", edit("grp"), "pins") },
-  { name: "tone", text: "Calm.", key: v2cloud.ownKey("skill", edit("solo"), "tone") },
+const LESSONS: agentLibrary.Skill[] = [
+  { name: agentLibrary.GLOBAL, text: "Edit's own workings.", key: agentLibrary.skillKey(agentLibrary.GLOBAL) },
+  { name: "pins", text: "Pins are red.", key: agentLibrary.ownKey("skill", edit("grp"), "pins") },
+  { name: "tone", text: "Calm.", key: agentLibrary.ownKey("skill", edit("solo"), "tone") },
 ];
 
 /** An add-on's item as set_addon keeps it, at `place`. */
-function item(place: string, name: addons.Name, on: boolean, settings: Record<string, unknown> = {}): v2cloud.Skill {
-  return { name: addons.skillOf(name), text: addons.write(name, on, settings), note: addons.noteOf(name), key: v2cloud.ownKey("skill", place, addons.skillOf(name)), latest: 1 };
+function item(place: string, name: addons.Name, on: boolean, settings: Record<string, unknown> = {}): agentLibrary.Skill {
+  return { name: addons.skillOf(name), text: addons.write(name, on, settings), note: addons.noteOf(name), key: agentLibrary.ownKey("skill", place, addons.skillOf(name)), latest: 1 };
 }
 
 let mock: MockServer;
@@ -67,7 +67,7 @@ beforeAll(() => {
 afterAll(() => {
   cloud.convexRetry.baseMs = retry;
   useChannelsForTests([]);
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
   restoreEnv();
   mock.stop();
 });
@@ -76,19 +76,18 @@ beforeEach(() => {
   mock.cloud.convex.library.clear();
   mock.cloud.convex.libraryVersions.clear();
   useChannelsForTests(CHANNELS, GROUPS);
-  v2cloud.useSkillsForTests(LESSONS);
+  agentLibrary.useSkillsForTests(LESSONS);
 });
 
 afterEach(() => {
   accounts.resetForTests();
 });
 
-/** A project in a fixture home: V2 on a channel (or V1 when `channelKey` is null and `hq` false). */
-async function made(app: App, channelKey: string | null, options: { hq?: boolean; style?: Style; frame?: typeof WIDE } = {}): Promise<string> {
+/** A project in a fixture home, optionally on a channel. */
+async function made(app: App, channelKey: string | null, options: { style?: Style; frame?: typeof WIDE } = {}): Promise<string> {
   const id = app.store.create("Case", options.frame ?? WIDE).project.id;
   await app.store.update(id, "test", (p) => {
     p.style = options.style ?? "bodycam";
-    if (options.hq !== false) p.hq = true;
     if (channelKey !== null) p.channel = channelKey;
   });
   return id;
@@ -118,7 +117,7 @@ describe("set_addon", () => {
       expect(on.text).toContain("Kept as addon-horror-look (version 1)");
       expect(on.text).toContain("It runs from your next change");
       // The item in the library, at solo's own place, as addons.ts writes it.
-      const key = v2cloud.ownKey("skill", edit("solo"), "addon-horror-look");
+      const key = agentLibrary.ownKey("skill", edit("solo"), "addon-horror-look");
       expect(mock.cloud.convex.library.get(key)?.note).toBe(addons.noteOf("horror-look"));
       expect(mock.cloud.convex.libraryVersions.get(key)?.at(-1)?.text).toBe(addons.write("horror-look", true, {}));
       expect(addons.has(projectOf(app, id), "horror-look")).toBe(true);
@@ -135,7 +134,7 @@ describe("set_addon", () => {
       // Asked for what's already so: nothing saved.
       const again = await call(app, id, "set_addon", { name: "bodycam-intro", on: false, reason: "Sphe" });
       expect(again.text).toContain("nothing changed");
-      expect(mock.cloud.convex.libraryVersions.get(v2cloud.ownKey("skill", edit("solo"), "addon-bodycam-intro"))).toHaveLength(1);
+      expect(mock.cloud.convex.libraryVersions.get(agentLibrary.ownKey("skill", edit("solo"), "addon-bodycam-intro"))).toHaveLength(1);
     } finally {
       cleanup();
     }
@@ -149,7 +148,7 @@ describe("set_addon", () => {
       const solo = await made(app, "solo");
       const set = await call(app, alpha, "set_addon", { name: "post-details", on: true, reason: "Sphe: show the videos we talk about" });
       expect(set.text).toContain("for the group (alpha & beta)");
-      expect(mock.cloud.convex.library.has(v2cloud.ownKey("skill", edit("grp"), "addon-post-details"))).toBe(true);
+      expect(mock.cloud.convex.library.has(agentLibrary.ownKey("skill", edit("grp"), "addon-post-details"))).toBe(true);
       expect([alpha, beta, solo].map((id) => addons.has(projectOf(app, id), "post-details"))).toEqual([true, true, false]);
       // beta alone switches it off; the group's still holds on alpha.
       const own = await call(app, beta, "set_addon", { name: "post-details", on: false, for: "channel", reason: "Sphe: not on beta" });
@@ -209,8 +208,8 @@ describe("set_addon", () => {
       const loose = await made(app, null);
       expect((await call(app, loose, "set_addon", { name: "short-form", on: true, reason: "Sphe" })).text).toContain("This project isn't a channel's, so it has no add-ons");
       expect((await call(app, loose, "addons", {})).text).toContain("This project isn't a channel's");
-      const v1 = await made(app, null, { hq: false });
-      expect((await call(app, v1, "addons", {})).text).toContain("this project isn't an Edit V2 one");
+      const v1 = await made(app, null);
+      expect((await call(app, v1, "addons", {})).text).toContain("This project isn't a channel's");
       // Only the script's add-on above was kept.
       expect(mock.cloud.convex.library.size).toBe(1);
     } finally {
@@ -241,8 +240,8 @@ describe("set_addon", () => {
       const id = await made(app, "solo");
       await call(app, id, "set_addon", { name: "reverb-out", on: true, reason: "Sphe" });
       // Another teacher switches it off meanwhile, unseen by this conversation (what it read is still fresh).
-      const key = v2cloud.ownKey("skill", edit("solo"), "addon-reverb-out");
-      await v2cloud.saveSkill("addon-reverb-out", addons.write("reverb-out", false, {}), "Marc", addons.noteOf("reverb-out"), { key, latest: 1 });
+      const key = agentLibrary.ownKey("skill", edit("solo"), "addon-reverb-out");
+      await agentLibrary.saveSkill("addon-reverb-out", addons.write("reverb-out", false, {}), "Marc", addons.noteOf("reverb-out"), { key, latest: 1 });
       expect(addons.itemOf("solo", "reverb-out")).toMatchObject({ on: true, latest: 1 });
       // This conversation, asked for a setting, saves over version 1: refused, and told it's off now.
       const refused = await call(app, id, "set_addon", { name: "reverb-out", on: false, for: "channel", reason: "Sphe" });
@@ -257,7 +256,7 @@ describe("set_addon", () => {
 
 describe("addons", () => {
   test("lists every add-on, the edit's then the scripts', on or off, where each comes from, and its settings", async () => {
-    v2cloud.useSkillsForTests([...LESSONS, item(edit("grp"), "muted-words", true, { list: "horror" }), item(edit("alpha"), "bodycam-intro", false)]);
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("grp"), "muted-words", true, { list: "horror" }), item(edit("alpha"), "bodycam-intro", false)]);
     const { app, cleanup } = fixtureHome("addon-tools-list");
     try {
       const id = await made(app, "alpha");
@@ -274,13 +273,13 @@ describe("addons", () => {
       expect(line("short-form")).toContain('Takes forms: "short" (every project is a Short) or "both"');
       // On a channel set to Shorts only, a long video's check never runs, and isn't called on (Nov 21: the Shorts
       // channel's agent told the person five long-video checks were on there).
-      v2cloud.useSkillsForTests([...LESSONS, item(edit("solo"), "short-form", true)]);
+      agentLibrary.useSkillsForTests([...LESSONS, item(edit("solo"), "short-form", true)]);
       const shorts = (await call(app, await made(app, "solo"), "addons", {})).text.split("\n");
       const short = (name: string) => shorts.find((row) => row.startsWith(`- ${name} `))!;
       expect(short("windows-screens")).toContain("Never runs here: it's for long videos, and this channel makes only Shorts.");
       expect(short("windows-screens")).not.toContain("On here");
       expect(short("short-form")).toContain("On here (set for this channel)");
-      v2cloud.useSkillsForTests([...LESSONS, item(edit("grp"), "muted-words", true, { list: "horror" }), item(edit("alpha"), "bodycam-intro", false)]);
+      agentLibrary.useSkillsForTests([...LESSONS, item(edit("grp"), "muted-words", true, { list: "horror" }), item(edit("alpha"), "bodycam-intro", false)]);
       // One alone.
       const one = (await call(app, id, "addons", { name: "reverb-out" })).text;
       expect(one.split("\n").filter((row) => row.startsWith("- "))).toHaveLength(1);
@@ -293,7 +292,7 @@ describe("addons", () => {
 
 describe("the teaching gate", () => {
   test("addons and set_addon work on an untaught channel, and an add-on set alone leaves it untaught", async () => {
-    v2cloud.useSkillsForTests([LESSONS[0]!]);
+    agentLibrary.useSkillsForTests([LESSONS[0]!]);
     const { app, cleanup } = fixtureHome("addon-tools-gate");
     try {
       const id = await made(app, "solo");
@@ -318,7 +317,7 @@ describe("archive_in_library", () => {
       const refused = await call(app, id, "archive_in_library", { kind: "skill", name: "addon-reverb-out" });
       expect(refused.error).toBe(true);
       expect(refused.text).toBe("addon-reverb-out is one of this channel's add-ons, not a lesson: switch it off with set_addon (on: false), never put it away.");
-      expect(mock.cloud.convex.library.get(v2cloud.ownKey("skill", edit("solo"), "addon-reverb-out"))?.archived).toBeUndefined();
+      expect(mock.cloud.convex.library.get(agentLibrary.ownKey("skill", edit("solo"), "addon-reverb-out"))?.archived).toBeUndefined();
     } finally {
       cleanup();
     }
@@ -331,9 +330,9 @@ describe("what the agent is told", () => {
     try {
       for (const key of ["alpha", "solo"]) {
         const p = projectOf(app, await made(app, key));
-        v2cloud.useSkillsForTests(LESSONS);
+        agentLibrary.useSkillsForTests(LESSONS);
         const before = agentInstructions(p);
-        v2cloud.useSkillsForTests([...LESSONS, item(edit(key === "solo" ? "beta" : "solo"), "horror-look", true), item(v2cloud.laneKey(key, "script"), "court-script", true)]);
+        agentLibrary.useSkillsForTests([...LESSONS, item(edit(key === "solo" ? "beta" : "solo"), "horror-look", true), item(agentLibrary.laneKey(key, "script"), "court-script", true)]);
         expect(agentInstructions(p)).toBe(before);
         expect(before).not.toContain("ADD-ONS");
         // The two tools are in V2's list like every V2 tool; nothing else says add-on.
@@ -346,7 +345,7 @@ describe("what the agent is told", () => {
   });
 
   test("with items, it names those on for this project, each with when it runs, and says set_addon sets more", async () => {
-    v2cloud.useSkillsForTests([...LESSONS, item(edit("grp"), "post-details", true), item(edit("alpha"), "muted-words", true, { list: "horror", words: ["gizmo"] }), item(edit("alpha"), "bodycam-intro", false)]);
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("grp"), "post-details", true), item(edit("alpha"), "muted-words", true, { list: "horror", words: ["gizmo"] }), item(edit("alpha"), "bodycam-intro", false)]);
     const { app, cleanup } = fixtureHome("addon-tools-told");
     try {
       const said = agentInstructions(projectOf(app, await made(app, "alpha")));
@@ -370,42 +369,41 @@ describe("what the agent is told", () => {
 });
 
 describe("the tools an add-on gives back", () => {
-  const V1 = TOOLS.map((one) => one.name).filter((name) => !HQ_TOOLS.includes(name));
-  const V2 = TOOLS.map((one) => one.name).filter((name) => !NOT_IN_HQ.includes(name));
+  const BASE = TOOLS.map((one) => one.name).filter((name) => !ADDON_TOOLS.includes(name));
 
-  test("a V1 project's list is every tool but V2's, for each of the six styles, whatever a channel has set", async () => {
+  test("an unassigned project gets the base tools for each style", async () => {
     const { app, cleanup } = fixtureHome("addon-tools-v1");
     try {
       for (const items of [LESSONS, [...LESSONS, item(edit("solo"), "short-form", true), item(edit("grp"), "post-details", true)]]) {
-        v2cloud.useSkillsForTests(items);
+        agentLibrary.useSkillsForTests(items);
         for (const { value: style } of STYLES) {
-          const id = await made(app, null, { hq: false, style, frame: style === "shorts" ? TALL : WIDE });
-          expect([style, await listed(app, id)]).toEqual([style, V1]);
-          expect(toolsFor(false, projectOf(app, id))).toEqual(toolsFor(false));
+          const id = await made(app, null, { style, frame: style === "shorts" ? TALL : WIDE });
+          expect([style, await listed(app, id)]).toEqual([style, BASE]);
+          expect(toolsFor(projectOf(app, id))).toEqual(toolsFor());
         }
-        expect(await listed(app, null)).toEqual(V1);
+        expect(await listed(app, null)).toEqual(BASE);
       }
     } finally {
       cleanup();
     }
   });
 
-  test("a channel's project with nothing set has V2's list; with short-form on, reframe as well; a project without a channel V2's own", async () => {
+  test("enabled channel add-ons extend the base tool list", async () => {
     const { app, cleanup } = fixtureHome("addon-tools-list-v2");
     try {
       const solo = await made(app, "solo", { frame: TALL });
       const alpha = await made(app, "alpha");
       const loose = await made(app, null, { style: "shorts", frame: TALL });
-      expect(await listed(app, solo)).toEqual(V2);
-      expect(await listed(app, alpha)).toEqual(V2);
-      expect(await listed(app, loose)).toEqual(V2);
-      v2cloud.useSkillsForTests([...LESSONS, item(edit("solo"), "short-form", true), item(edit("grp"), "post-details", true), item(edit("grp"), "reverb-out", true)]);
-      expect(await listed(app, solo)).toEqual(TOOLS.map((one) => one.name).filter((name) => V2.includes(name) || name === "reframe"));
-      expect(await listed(app, alpha)).toEqual(TOOLS.map((one) => one.name).filter((name) => V2.includes(name) || ["youtube_reference", "tweet_reference", "commentary_reverb_out"].includes(name)));
-      expect(await listed(app, loose)).toEqual(V2);
+      expect(await listed(app, solo)).toEqual(BASE);
+      expect(await listed(app, alpha)).toEqual(BASE);
+      expect(await listed(app, loose)).toEqual(BASE);
+      agentLibrary.useSkillsForTests([...LESSONS, item(edit("solo"), "short-form", true), item(edit("grp"), "post-details", true), item(edit("grp"), "reverb-out", true)]);
+      expect(await listed(app, solo)).toEqual(TOOLS.map((one) => one.name).filter((name) => BASE.includes(name) || name === "reframe"));
+      expect(await listed(app, alpha)).toEqual(TOOLS.map((one) => one.name).filter((name) => BASE.includes(name) || ["youtube_reference", "tweet_reference", "commentary_reverb_out"].includes(name)));
+      expect(await listed(app, loose)).toEqual(BASE);
       // Switched off for alpha alone: its list is V2's again, beta's keeps them.
-      v2cloud.useSkillsForTests([...LESSONS, item(edit("grp"), "post-details", true), item(edit("alpha"), "post-details", false)]);
-      expect(await listed(app, alpha)).toEqual(V2);
+      agentLibrary.useSkillsForTests([...LESSONS, item(edit("grp"), "post-details", true), item(edit("alpha"), "post-details", false)]);
+      expect(await listed(app, alpha)).toEqual(BASE);
       expect(await listed(app, await made(app, "beta"))).toContain("youtube_reference");
     } finally {
       cleanup();
@@ -419,7 +417,7 @@ describe("the tools an add-on gives back", () => {
     const { app, cleanup } = fixtureHome("addon-tools-call");
     try {
       // solo's lesson in the cloud too, so it's still taught once set_addon reads the library again.
-      await v2cloud.saveSkill("tone", "Calm.", "test", undefined, { key: v2cloud.ownKey("skill", edit("solo"), "tone") });
+      await agentLibrary.saveSkill("tone", "Calm.", "test", undefined, { key: agentLibrary.ownKey("skill", edit("solo"), "tone") });
       const solo = await made(app, "solo", { frame: TALL });
       const without = await call(app, solo, "reframe", {});
       expect(without.error).toBe(true);
@@ -429,11 +427,11 @@ describe("the tools an add-on gives back", () => {
       expect(await call(app, solo, "reframe", {})).toEqual({ text: "reframed", error: false });
       expect(await listed(app, solo)).toContain("reframe");
       // On a channel making both, a long project hasn't it: refused, saying why.
-      v2cloud.useSkillsForTests([...LESSONS, item(edit("solo"), "short-form", true, { forms: "both" })]);
+      agentLibrary.useSkillsForTests([...LESSONS, item(edit("solo"), "short-form", true, { forms: "both" })]);
       const long = await made(app, "solo");
       expect((await call(app, long, "reframe", {})).text).toBe("reframe comes with this channel's Shorts add-on, which is on here for its Shorts only: this project is a long one.");
       // A V1 project and a V2 one without a channel answer as before.
-      expect(await call(app, await made(app, null, { hq: false }), "reframe", {})).toEqual({ text: "reframed", error: false });
+      expect(await call(app, await made(app, null), "reframe", {})).toEqual({ text: "reframed", error: false });
       expect(await call(app, await made(app, null), "reframe", {})).toEqual({ text: "reframed", error: false });
     } finally {
       cleanup();
@@ -447,7 +445,7 @@ describe("the tools an add-on gives back", () => {
     try {
       const moved = await made(app, "solo", { style: "commentary" });
       expect(addons.has(projectOf(app, moved), "post-details")).toBe(true);
-      expect(await listed(app, moved)).toEqual(TOOLS.map((one) => one.name).filter((name) => V2.includes(name) || ["youtube_reference", "tweet_reference", "commentary_reverb_out"].includes(name)));
+      expect(await listed(app, moved)).toEqual(TOOLS.map((one) => one.name).filter((name) => BASE.includes(name) || ["youtube_reference", "tweet_reference", "commentary_reverb_out"].includes(name)));
     } finally {
       cleanup();
     }

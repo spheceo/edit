@@ -92,8 +92,8 @@ function exportAt(ref: string): string {
   if (fs.existsSync(join(dir, ".ready"))) return app;
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  // All of app/ and agent/ (42 MB): the server reads assets, fonts and the agent's skills from beside it.
-  const paths = ["app", "agent"];
+  // All of app/ (and agent/ on older commits before prompts moved inline into TS).
+  const paths = git(["ls-tree", "--name-only", sha, "agent"]).trim() === "agent" ? ["app", "agent"] : ["app"];
   const archive = spawnSync("bash", ["-c", `git -C "$0" archive "$1" ${paths.map((one) => `'${one}'`).join(" ")} | tar -x -C "$2"`, REPO, sha, dir], { stdio: "inherit" });
   if (archive.status !== 0) fail(`couldn't export ${ref}`);
   // node_modules and the native addon from this checkout, read-only by symlink. @edit/types is the export's own.

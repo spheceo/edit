@@ -15,7 +15,7 @@ import { dispatch } from "../src/mcp/index.ts";
 import { messageContext } from "../src/media_tools.ts";
 import * as teachingConflicts from "../src/teaching_conflicts.ts";
 import * as draft from "../src/teaching_draft.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
 
@@ -39,7 +39,7 @@ afterAll(() => {
 
 afterEach(() => {
   accounts.resetForTests();
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
 });
 
 async function call(app: ReturnType<typeof fixtureHome>["app"], project: string, name: string, args: Record<string, unknown>) {
@@ -50,13 +50,12 @@ async function call(app: ReturnType<typeof fixtureHome>["app"], project: string,
 async function channelProject(app: ReturnType<typeof fixtureHome>["app"], channel: string | null) {
   const id = app.store.create("Shorts test", { width: 1080, height: 1920, fps: 30 }).project.id;
   await app.store.update(id, "test", (project) => {
-    project.hq = true;
     if (channel !== null) project.channel = channel;
   });
   return id;
 }
 
-const GLOBAL = { name: v2cloud.GLOBAL, text: "Edit's own workings.", key: v2cloud.skillKey(v2cloud.GLOBAL) };
+const GLOBAL = { name: agentLibrary.GLOBAL, text: "Edit's own workings.", key: agentLibrary.skillKey(agentLibrary.GLOBAL) };
 
 // The M1 trial, Nov 22: "I like that lower third. Also, I think every video here should open on the loudest line." was
 // kept at once (remember) for its "every video"; Sphe wants what's said in passing drafted and asked about at the end.
@@ -76,7 +75,7 @@ test("a day's drafting on an untaught channel becomes its first teaching, word f
   try {
     const id = await channelProject(app, "draft-ch");
     accounts.signedInForTests(["edit.bodycam", "agent.teach", "channel.draft-ch"]);
-    v2cloud.useSkillsForTests([GLOBAL]);
+    agentLibrary.useSkillsForTests([GLOBAL]);
     const dir = effects.folder(app.store, id, "blur-bars");
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(join(dir, "scene.html"), "<p>bars</p>");
@@ -126,7 +125,7 @@ test("the draft: a no drops one, what's taught already isn't drafted, a clash st
   try {
     const id = await channelProject(app, "rules-ch");
     accounts.signedInForTests(["edit.bodycam", "agent.teach", "channel.rules-ch"]);
-    v2cloud.useSkillsForTests([GLOBAL, { name: "pins", text: "Pins are red.", key: v2cloud.ownKey("skill", v2cloud.laneKey("rules-ch", "edit"), "pins") }]);
+    agentLibrary.useSkillsForTests([GLOBAL, { name: "pins", text: "Pins are red.", key: agentLibrary.ownKey("skill", agentLibrary.laneKey("rules-ch", "edit"), "pins") }]);
     expect((await call(app, id, "draft_teaching", { lessons: [{ name: "pins", text: "Pins are red.", said: "Sphe" }] })).text).toContain("pins is taught already, word for word: not drafted");
     await call(app, id, "draft_teaching", { lessons: [{ name: "pace", text: "Cut every two seconds.", said: "JJ" }, { name: "zooms", text: "Slow zooms on faces.", said: "JJ" }] });
     // The same name changes it; a no drops it.

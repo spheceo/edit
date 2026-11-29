@@ -10,20 +10,16 @@
 import * as fs from "node:fs";
 
 import type { App } from "./app.ts";
-import { subtitleStyle } from "./captions.ts";
-import { clipFrom } from "./clips.ts";
 import * as diag from "./diag.ts";
-import { rgbaPng } from "./evidence_highlight.ts";
 import { BLUR_PLATE } from "./framing.ts";
 import { fillsFrame, framingAt } from "./frames_fill.ts";
 import { importPaths } from "./import.ts";
 import * as library from "./library.ts";
 import { ORIGIN } from "./mcp/index.ts";
 import { registerTool, text } from "./mcp/registry.ts";
-import type { Clip, Keyframe, Project, TextStyle } from "./model.ts";
-import { native } from "./native/index.ts";
+import type { Clip, Project } from "./model.ts";
 import { join } from "./paths.ts";
-import { addTrack, clipEnd, duration as durationOf, footageMedia, fps as fpsOf, freshId, mediaOf, trackOf } from "./project.ts";
+import { clipEnd, duration as durationOf, footageMedia, fps as fpsOf, mediaOf, trackOf } from "./project.ts";
 import { f32 } from "./rust.ts";
 import * as seams from "./seams.ts";
 import * as faces from "./faces.ts";
@@ -167,167 +163,3 @@ export function issues(project: Project): Record<string, unknown>[] {
   }
   return out;
 }
-
-// ---------------------------------------------------------------------------
-// The callout, as the Shorts the team follows introduce someone (InOutNetwork's
-// "WANTED SUSPECT", frame by frame): the picture freezes on them, cut in
-// tighter and brighter, two lines of heavy white capitals with a deep shadow
-// above them (the last word bigger) and a white hand-drawn arrow curving down
-// to them; about a second, then the next shot. All of it at once, no
-// animation in: it lands on the cut. (Their second line is italic; Edit's text
-// has no italic yet, so it's upright.)
-
-type Point = [number, number];
-
-/** A white hand-drawn arrow from `tail` to `head` (px in its own box), bowing to one side, an open head. */
-export function curvedArrowPng(width: number, height: number, tail: Point, head: Point, k: number): Uint8Array {
-  const [dx, dy] = [head[0] - tail[0], head[1] - tail[1]];
-  const length = Math.hypot(dx, dy) || 1;
-  // The bow: a quarter of its length off the straight line, to the left of travel.
-  const control: Point = [(tail[0] + head[0]) / 2 + (dy / length) * length * 0.25, (tail[1] + head[1]) / 2 - (dx / length) * length * 0.25];
-  const points: Point[] = [];
-  for (let i = 0; i <= 64; i++) {
-    const t = i / 64;
-    points.push([(1 - t) ** 2 * tail[0] + 2 * (1 - t) * t * control[0] + t ** 2 * head[0], (1 - t) ** 2 * tail[1] + 2 * (1 - t) * t * control[1] + t ** 2 * head[1]]);
-  }
-  // The head's two strokes, back from the tip along the curve's last direction.
-  const [ex, ey] = [head[0] - points[60]![0], head[1] - points[60]![1]];
-  const en = Math.hypot(ex, ey) || 1;
-  const back: Point = [-ex / en, -ey / en];
-  const barb = 34 * k;
-  const turn = (v: Point, angle: number): Point => [v[0] * Math.cos(angle) - v[1] * Math.sin(angle), v[0] * Math.sin(angle) + v[1] * Math.cos(angle)];
-  const strokes: [Point, Point][] = [];
-  for (let i = 0; i < points.length - 1; i++) strokes.push([points[i]!, points[i + 1]!]);
-  for (const angle of [0.55, -0.55]) {
-    const v = turn(back, angle);
-    strokes.push([head, [head[0] + v[0] * barb, head[1] + v[1] * barb]]);
-  }
-  const thick = 4.5 * k;
-  const edge = 3 * k;
-  const distance = (x: number, y: number, a: Point, b: Point) => {
-    const [sx, sy] = [b[0] - a[0], b[1] - a[1]];
-    const t = Math.max(0, Math.min(1, ((x - a[0]) * sx + (y - a[1]) * sy) / (sx * sx + sy * sy || 1)));
-    return Math.hypot(x - (a[0] + t * sx), y - (a[1] + t * sy));
-  };
-  return rgbaPng(width, height, (x, y) => {
-    let near = Infinity;
-    for (const [a, b] of strokes) near = Math.min(near, distance(x + 0.5, y + 0.5, a, b));
-    if (near <= thick) return [255, 255, 255, 255];
-    if (near <= thick + edge) return [0, 0, 0, Math.round(120 * (1 - (near - thick) / edge))];
-    return null;
-  });
-}
-
-/** The callout's words: heavy white capitals with a deep soft shadow, no box. */
-function calloutStyle(width: number, height: number, size: number): TextStyle {
-  const k = width / 1080;
-  const base = subtitleStyle(width, height);
-  const style: TextStyle = {
-    ...base,
-    font: "Geist",
-    weight: 900,
-    size: Math.round(size * k),
-    color: [1, 1, 1, 1],
-    uppercase: true,
-    tracking: 0,
-    line_height: 1,
-    max_width: Math.round(width * 0.92),
-    shadow: { color: [0, 0, 0, 1], opacity: 0.9, distance: Math.round(6 * k), angle: 120, size: 0, blur: Math.round(20 * k) },
-  };
-  delete style.background;
-  delete style.label;
-  return style;
-}
-
-/**
- * A callout over the Short at timeline frame `at`, `hold` frames: the footage
- * there frozen and cut in `zoom` times about `point` (the person's head,
- * project px from the frame's centre), brightened, `text` above them and an
- * arrow down to them. Its clips' ids.
- */
-export async function callout(app: App, projectId: string, text: string, at: number, hold: number, point: Point, zoom: number): Promise<string[]> {
-  const live = app.store.get(projectId);
-  if (live === null) throw new Error("no such project");
-  const project = live.project;
-  const { width: W, height: H } = project.settings;
-  const fps = fpsOf(project);
-  const index = (track: string) => project.tracks.findIndex((one) => one.id === track);
-  const under = project.clips
-    .filter((clip): clip is Extract<Clip, { type: "video" }> => clip.type === "video" && clip.start <= at && at < clipEnd(clip) && mediaOf(project, clip.media)?.kind === "video" && trackOf(project, clip.track)?.hidden !== true)
-    .sort((a, b) => index(b.track) - index(a.track))[0];
-  if (under === undefined) throw new Error("no footage at that frame to freeze");
-  const media = mediaOf(project, under.media)!;
-  const seconds = under.source_in + ((at - under.start) / fps) * under.speed;
-  const dir = app.store.uploadsDir(projectId);
-  fs.mkdirSync(dir, { recursive: true });
-  const still = join(dir, `callout ${media.id} ${seconds.toFixed(2)}s.png`);
-  await native().saveStill(structuredClone(media), seconds, still);
-  const [, stills, errors] = await importPaths(app, projectId, [still], false, ORIGIN);
-  if (stills[0] === undefined) throw new Error(`couldn't freeze the frame: ${errors.join("; ")}`);
-  // The frame as it was, then cut in about the person, still filling the frame.
-  const { x, y, scale } = framingAt(under, at - under.start);
-  const fit = Math.min(W / media.width, H / media.height);
-  const framed = (z: number): [number, number, number] => {
-    const s = scale * z;
-    const [halfW, halfH] = [(media.width * fit * s) / 2, (media.height * fit * s) / 2];
-    const clamp = (value: number, half: number, frame: number) => Math.max(frame / 2 - half, Math.min(half - frame / 2, value));
-    return [clamp(point[0] - (point[0] - x) * z, halfW, W), clamp(point[1] - (point[1] - y) * z, halfH, H), s];
-  };
-  const [x0, y0, s0] = framed(zoom);
-  const [x1, y1, s1] = framed(zoom * 1.05);
-  const k = W / 1080;
-  // Where the person is in the frozen, cut-in picture.
-  const seen: Point = [x0 + (point[0] - x) * zoom, y0 + (point[1] - y) * zoom];
-  const words = text.trim().toUpperCase().split(/\s+/).filter(Boolean);
-  if (words.length === 0) throw new Error("text is the callout's words (\"WANTED SUSPECT\")");
-  const big = words.length === 1 ? words : words.slice(-1);
-  const small = words.length === 1 ? [] : words.slice(0, -1);
-  const bigY = Math.max(-H / 2 + 330 * k, seen[1] - 330 * k);
-  const smallY = bigY - 128 * k;
-  // The arrow: from under the words' left side, bowing down to just above the person.
-  const tail: Point = [Math.max(-W / 2 + 120 * k, seen[0] - 200 * k), bigY + 95 * k];
-  const head: Point = [seen[0] - 40 * k, Math.max(tail[1] + 60 * k, seen[1] - 70 * k)];
-  const pad = 60 * k;
-  const [bx0, by0] = [Math.min(tail[0], head[0]) - pad, Math.min(tail[1], head[1]) - pad];
-  const [bw, bh] = [Math.ceil(Math.abs(head[0] - tail[0]) + 2 * pad), Math.ceil(Math.abs(head[1] - tail[1]) + 2 * pad)];
-  const arrow = curvedArrowPng(bw, bh, [tail[0] - bx0, tail[1] - by0], [head[0] - bx0, head[1] - by0], k);
-  const arrowPath = join(dir, `callout arrow ${Bun.hash(arrow).toString(16).slice(0, 12)}.png`);
-  fs.writeFileSync(arrowPath, arrow);
-  const [, arrows] = await importPaths(app, projectId, [arrowPath], false, ORIGIN);
-  if (arrows[0] === undefined) throw new Error("couldn't draw the arrow");
-  const linear = (frame: number, value: number): Keyframe => ({ frame, value, ease: "linear" });
-  const [, made] = await app.store.update(projectId, ORIGIN, (edited) => {
-    const out: string[] = [];
-    const push = (fields: Record<string, unknown>) => {
-      const id = freshId(edited, "c");
-      edited.clips.push(clipFrom({ id, track: addTrack(edited, "video"), start: at, duration: hold, color: "blue", fade_in: 0, fade_out: 0, ...fields }));
-      out.push(id);
-    };
-    push({
-      type: "video", name: "Callout · frozen", media: stills[0], source_in: 0, speed: 1, opacity: 1,
-      transform: { x: x0, y: y0, scale: s0, rotation: 0 },
-      keyframes: { scale: [linear(0, s0), linear(hold - 1, s1)], x: [linear(0, x0), linear(hold - 1, x1)], y: [linear(0, y0), linear(hold - 1, y1)] },
-    });
-    push({ type: "adjustment", name: "Callout · brighter", opacity: 1, grade: { exposure: 0.3, contrast: 0.08, saturation: 0, temperature: 0, vignette: 0.3 } });
-    if (small.length > 0) push({ type: "text", name: "Callout · words", text: small.join(" "), style: calloutStyle(W, H, 104), transform: { x: 0, y: smallY, scale: 1, rotation: 0 } });
-    push({ type: "text", name: "Callout · words", text: big.join(" "), style: calloutStyle(W, H, 150), transform: { x: 0, y: bigY, scale: 1, rotation: 0 } });
-    const art = mediaOf(edited, arrows[0]!)!;
-    push({ type: "video", name: "Callout · arrow", media: arrows[0], source_in: 0, speed: 1, opacity: 1, transform: { x: bx0 + bw / 2, y: by0 + bh / 2, scale: 1 / Math.min(W / art.width, H / art.height), rotation: 0 } });
-    return out;
-  });
-  return made;
-}
-
-registerTool("shorts_callout", async ({ app, args, projectId }) => {
-  const words = typeof args.text === "string" ? args.text : "";
-  const at = typeof args.at === "number" ? Math.round(args.at) : null;
-  const point = Array.isArray(args.point) && args.point.length === 2 && args.point.every((v) => typeof v === "number") ? (args.point as Point) : null;
-  if (at === null || point === null) throw new Error("at (the timeline frame to freeze) and point ([x, y]: the person's head, project px from the frame's centre) are required");
-  const project = app.store.get(projectId)?.project;
-  const fps = project === undefined ? 30 : fpsOf(project);
-  const hold = typeof args.hold === "number" ? Math.round(args.hold) : Math.round(1.2 * fps);
-  if (hold < 12) throw new Error("hold is frames, at least 12");
-  const zoom = typeof args.zoom === "number" ? Math.min(2, Math.max(1, args.zoom)) : 1.25;
-  const made = await callout(app, projectId, words, at, hold, point, zoom);
-  return text(`callout clips ${made.join(", ")} at ${at}–${at + hold}: look at one frame that the arrow ends on them and the words are clear of their head`);
-});

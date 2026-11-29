@@ -9,10 +9,10 @@
 
 import * as lanes from "./lanes.ts";
 import { handlerFor, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
-import * as v2cloud from "./v2_cloud.ts";
+import * as agentLibrary from "./agent_library.ts";
 
 async function otherChannels({ app, args, projectId }: ToolCall): Promise<Content[]> {
-  if (!v2cloud.enabled()) throw new Error("Channels need this computer signed in to Edit.");
+  if (!agentLibrary.enabled()) throw new Error("Channels need this computer signed in to Edit.");
   const mine = app.store.get(projectId)?.project.channel ?? null;
   if (mine === null || mine === "") throw new Error("This project isn't a channel's: other_channels is for a channel's project.");
   const answer = await lanes.otherChannels(mine, "edit", args);

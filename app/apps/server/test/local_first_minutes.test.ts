@@ -115,7 +115,7 @@ function doc(video: string) {
 
 /** Imports `doc(video)` into a project (a V1 one: today's path; a channel project: the local path), and the seconds sent to Scribe for it. */
 async function imported(fixture: Fixture, video: string, channel: boolean): Promise<{ id: string; seconds: number }> {
-  const id = channel ? fixture.store.createAs("local", "bodycam", { width: 1280, height: 720, fps: 30 }, true).project.id : fixture.store.create("today", { width: 1280, height: 720, fps: 30 }).project.id;
+  const id = channel ? fixture.store.createAs("local", "bodycam", { width: 1280, height: 720, fps: 30 }).project.id : fixture.store.create("today", { width: 1280, height: 720, fps: 30 }).project.id;
   await fixture.store.update(id, "test", (project) => {
     if (channel) project.channel = "ch-test";
     project.script = doc(video);

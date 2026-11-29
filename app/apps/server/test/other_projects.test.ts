@@ -202,7 +202,7 @@ test("a turn fixing a review's notes has no other_projects, and a hidden test pr
     turnTools.close(token);
     // The hidden test script: not offered to a person's script, offered to a test one, and readable by id.
     expect(otherProjects.answer(store, { name: "kimberly" }, TROOPER, "script")).toContain("No project here is called anything like");
-    const test = store.createAs("Test Edit", "bodycam", SIZE, false, true).project.id;
+    const test = store.createAs("Test Edit", "bodycam", SIZE, true).project.id;
     expect(otherProjects.answer(store, { name: "kimberly" }, test, "edit")).toContain('SCRIPT "Kimberly Kessler Interrogation"');
     expect(otherProjects.answer(store, { id: KIMBERLY }, TROOPER, "script")).toContain('SCRIPT "Kimberly Kessler Interrogation"');
     // A script of a kind the signed-in person can't write isn't offered or read, by name or by id (writer/can.ts).

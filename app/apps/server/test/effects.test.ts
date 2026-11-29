@@ -11,7 +11,7 @@ import { fingerprint } from "../src/hash.ts";
 import { registerEffectTools } from "../src/effect_tools.ts";
 import { registerEditingTools } from "../src/edit_tools.ts";
 import { dispatch } from "../src/mcp/index.ts";
-import { HQ_TOOLS, NOT_IN_HQ, toolsFor, TOOLS } from "../src/mcp/registry.ts";
+import { ADDON_TOOLS, toolsFor, TOOLS } from "../src/mcp/registry.ts";
 import * as playing from "../src/playing.ts";
 import * as tools from "../src/tools.ts";
 import { respond } from "../src/http/server.ts";
@@ -19,7 +19,7 @@ import { buildRouter } from "../src/routes.ts";
 import * as seams from "../src/seams.ts";
 import * as cloudProjects from "../src/cloud_projects.ts";
 import * as relay from "../src/relay.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
 registerEffectTools();
@@ -213,7 +213,6 @@ test("a render saved under the key from before Nov 16 (the files' times) is take
     expect(effects.list(app.store, id)[0]!.old).toBe(before);
     fs.writeFileSync(join(app.store.uploadsDir(id), "bar-render.mp4"), "the render");
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.media.push({ id: "m1", name: "bar", path: join(app.store.uploadsDir(id), "bar-render.mp4"), kind: "video", duration: 2, width: 1920, height: 1080, fps: 30, has_audio: false, effect: "bar", effect_key: before });
       project.tracks.push({ id: "t1", kind: "video", name: "V1" } as unknown as (typeof project.tracks)[number]);
       project.clips.push({ id: "c1", type: "video", track: "t1", start: 0, duration: 60, media: "m1", source_in: 0 } as unknown as (typeof project.clips)[number]);
@@ -243,12 +242,12 @@ test("a render made on another computer whose code comes down on a first open is
   const sha = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
   // A key of another computer's (before Nov 16 a key had the files' times): nothing here can make it again.
   const theirs = "0123456789ab";
-  const item = v2cloud.effectKey(id, "bar");
+  const item = agentLibrary.effectKey(id, "bar");
   const version = { key: item, n: 3, files: [{ path: "scene.html", sha256: sha(GOOD), size: GOOD.length }], reason: "rendered", from: null, source: theirs, at: 0, by: null };
   const spies = [
     spyOn(relay, "cloudEnabled").mockReturnValue(true),
-    spyOn(v2cloud, "versions").mockResolvedValue([version]),
-    spyOn(v2cloud, "fetchInto").mockImplementation(async (_key, n, dir) => {
+    spyOn(agentLibrary, "versions").mockResolvedValue([version]),
+    spyOn(agentLibrary, "fetchInto").mockImplementation(async (_key, n, dir) => {
       // The version in use (here the render's own, which is what makes it this code's).
       expect(n).toBeNull();
       fs.mkdirSync(dir, { recursive: true });
@@ -262,7 +261,6 @@ test("a render made on another computer whose code comes down on a first open is
     fs.writeFileSync(render, "the render");
     const cloud = { source: "sha256:feed", original: `edit/exports/${id}/effect-bar-${theirs}.mp4`, proxy: `edit/exports/${id}/effect-bar-${theirs}.mp4`, size: 10 };
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.media.push({ id: "m1", name: "bar", path: render, kind: "video", duration: 2, width: 1920, height: 1080, fps: 30, has_audio: false, effect: "bar", effect_key: theirs, cloud } as (typeof project.media)[number]);
       project.tracks.push({ id: "t1", kind: "video", name: "V1" } as unknown as (typeof project.tracks)[number]);
       project.clips.push({ id: "c1", type: "video", track: "t1", start: 0, duration: 60, media: "m1", source_in: 0 } as unknown as (typeof project.clips)[number]);
@@ -293,7 +291,6 @@ test("while an effect's new code renders, the cloud keeps its last render: the c
     const cloud = { source: "sha256:feed", original: `edit/exports/${id}/effect-bar-aaaaaaaaaaaa.mp4`, proxy: `edit/exports/${id}/effect-bar-aaaaaaaaaaaa.mp4`, size: 10 };
     // Its render is of code since changed here (the key of older code).
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.media.push({ id: "m1", name: "bar", path: render, kind: "video", duration: 2, width: 1920, height: 1080, fps: 30, has_audio: false, effect: "bar", effect_key: "aaaaaaaaaaaa", stacked_alpha: true, cloud } as (typeof project.media)[number]);
       project.tracks.push({ id: "t1", kind: "video", name: "V1" } as unknown as (typeof project.tracks)[number]);
       project.clips.push({ id: "c1", type: "video", track: "t1", start: 0, duration: 60, media: "m1", source_in: 0 } as unknown as (typeof project.clips)[number]);
@@ -320,7 +317,7 @@ test("while an effect's new code renders, the cloud keeps its last render: the c
   }
 });
 
-test("the agent's file tools are allowed in the effects folder and nowhere else, and only an HQ project's chat has them", () => {
+test("the agent's file tools are allowed in the effects folder and nowhere else, in any edit", () => {
   const { app, cleanup, id } = hq("effects-rules");
   try {
     const dir = effects.workshop(app.store, id);
@@ -328,34 +325,26 @@ test("the agent's file tools are allowed in the effects folder and nowhere else,
     expect(effects.fileRules(dir)).toEqual([`Read(/${dir}/**)`, `Edit(/${dir}/**)`, `Write(/${dir}/**)`]);
     expect(effects.FILE_TOOLS).not.toContain("Bash");
     const project = app.store.get(id)!.project;
-    const plain = agentInstructions(project);
-    expect(plain).toContain("you have no shell or files");
-    for (const tool of HQ_TOOLS) expect(plain).not.toContain(`- ${tool}(`);
-    const made = agentInstructions({ ...project, hq: true });
-    expect(made).toContain("the project's effects folder; you have no shell");
-    expect(made).toContain("THIS IS AN EDIT V2 VIDEO");
-    for (const tool of HQ_TOOLS) expect(made).toContain(`- ${tool}(`);
-    expect(toolsFor(false).length).toBe(TOOLS.length - HQ_TOOLS.length);
-    // Every tool but the house's skills, sound effects and looks (it has its own) and other niches'.
-    expect(toolsFor(true).map((tool) => tool.name)).toEqual(TOOLS.map((tool) => tool.name).filter((name) => !NOT_IN_HQ.includes(name)));
-    for (const kept of ["cover_cut_in", "caption_speakers", "add_subtitles", "track_region", "capture_evidence", "set_keyframes", "pull_script", "add_sound_effect", "add_from_library"]) expect(NOT_IN_HQ).not.toContain(kept);
+    expect(agentInstructions(project)).toContain("the project's effects folder; you have no shell");
+    expect(agentInstructions(project)).toContain("VIDEO EDITING");
+    expect(toolsFor(project).some((tool) => tool.name === "look_at_effect")).toBe(true);
+    expect(toolsFor().map((tool) => tool.name)).toEqual(TOOLS.map((tool) => tool.name).filter((name) => !ADDON_TOOLS.includes(name)));
   } finally {
     cleanup();
   }
 });
 
-test("an effect's tools are refused outside an HQ project, and an export waits for an effect's render", async () => {
+test("an effect's tools require a scene.html, and an export waits for an effect's render", async () => {
   const { app, cleanup, id } = hq("effects-refused");
   try {
     const call = async (name: string, args: Record<string, unknown>) =>
       ((await dispatch(app, { id: 1, method: "tools/call", params: { name, arguments: args } }, id)) as { result: { content: { type: string; text?: string }[]; isError: boolean } }).result;
     const refused = await call("look_at_effect", { name: "bar" });
     expect(refused.isError).toBe(true);
-    expect(refused.content[0]!.text).toContain("Edit V2");
+    expect(refused.content[0]!.text).toContain('no effect "bar": it needs scene.html');
     const listed = (await dispatch(app, { id: 1, method: "tools/list" }, id)) as { result: { tools: { name: string }[] } };
-    expect(listed.result.tools.some((tool) => tool.name === "look_at_effect")).toBe(false);
+    expect(listed.result.tools.some((tool) => tool.name === "look_at_effect")).toBe(true);
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.media.push({ id: "m1", name: "bar", path: "/nowhere/bar.png", kind: "image", duration: 2, width: 1920, height: 1080, fps: 0, has_audio: false, effect: "bar" });
     });
     const now = (await dispatch(app, { id: 1, method: "tools/list" }, id)) as { result: { tools: { name: string }[] } };
@@ -388,9 +377,6 @@ test.skipIf(chrome === null)("look draws the page in Chrome: its length, the sti
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     write(app, id, "bar", { "scene.html": GOOD });
     const look = await effects.look(app, id, "bar", [0, 1]);
     expect(look.duration).toBe(2);
@@ -556,9 +542,6 @@ test.skipIf(chrome === null)("a look goes on through a play, below it: its Chrom
   playing.hooks.staleMs = 600_000;
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     write(app, id, "bar", { "scene.html": GOOD });
     effects.closeChrome();
     const before = await effects.look(app, id, "bar", [1]);
@@ -645,9 +628,6 @@ test.skipIf(chrome === null)("a look again at an effect whose code hasn't change
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     // Its page says, as it loads, when it loaded (the same words twice: the same page); a CSS animation runs on its own
     // clock (the runtime checks that at a page's first seek alone); a second past 1.5 throws.
     const kept = (stamp: string) => `<!doctype html><body style="margin:0;background:#123">

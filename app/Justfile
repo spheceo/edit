@@ -164,7 +164,7 @@ release: web (native "release") (window "release")
 # Restart the server yourself. `just serve-build-bin` skips the UI rebuild.
 serve-build: web serve-build-bin
 
-# The trial server for the in-app agent's trials and the teaching loop (scripts/trial-server.sh):
+# The trial server for the in-app agent's trials (scripts/trial-server.sh):
 # :7710, data in ~/.edit-trials, no bun --watch. start|stop|restart|status|code|log
 trial-server *args:
     scripts/trial-server.sh {{args}}
@@ -314,7 +314,7 @@ dev: wasm web-install firecrawl (native "debug")
     mkdir -p apps/web/dist
     source scripts/dev-env.sh
     # The server (scripts/dev-server.ts): a fresh one on each change to what it's made of (its source, the shared types,
-    # agent/, the addon `just native` swaps in), started again when it exits or stops answering for a minute. It was
+    # the addon `just native` swaps in), started again when it exits or stops answering for a minute. It was
     # `bun --watch`, which reloads in one process and ran out of file handles after a day of reloads (EMFILE), hanging
     # with 7700 closed (Nov 2, 3, and three times on Nov 4).
     bun scripts/dev-server.ts &

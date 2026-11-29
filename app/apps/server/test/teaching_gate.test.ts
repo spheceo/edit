@@ -14,7 +14,7 @@ import { registerMediaTools } from "../src/media_tools.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { agentInstructions } from "../src/agent.ts";
 import { waiting } from "../src/teaching_gate.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
 
@@ -38,7 +38,7 @@ afterAll(() => {
 
 afterEach(() => {
   accounts.resetForTests();
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
 });
 
 async function result(app: ReturnType<typeof fixtureHome>["app"], project: string, name: string, args: Record<string, unknown>) {
@@ -50,11 +50,10 @@ test("a channel not taught yet: the agent's tools all work there (Sphe, Nov 22),
   try {
     const id = app.store.create("Case", { width: 1920, height: 1080, fps: 30 }).project.id;
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.channel = "gate-ch";
     });
     accounts.signedInForTests(["edit.bodycam", "agent.teach", "channel.gate-ch"]);
-    v2cloud.useSkillsForTests([{ name: v2cloud.GLOBAL, text: "Edit's own workings.", key: v2cloud.skillKey(v2cloud.GLOBAL) }]);
+    agentLibrary.useSkillsForTests([{ name: agentLibrary.GLOBAL, text: "Edit's own workings.", key: agentLibrary.skillKey(agentLibrary.GLOBAL) }]);
     expect(waiting(app.store.get(id)!.project)).toBe(true);
     const clip = { type: "solid", start: 0, duration: 30, fill: [0, 0, 0, 1] };
     const added = await result(app, id, "add_clip", { clip });

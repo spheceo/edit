@@ -8,7 +8,7 @@ import { afterEach, expect, test } from "bun:test";
 import * as channels from "../src/channels.ts";
 import * as lanes from "../src/lanes.ts";
 import * as styles from "../src/script_styles.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 
 const CHANNEL = {
   key: "tedcases", youtubeId: "UC" + "a".repeat(22), handle: "inspectorted", title: "Inspector Ted", description: "", avatar: null, banner: null, uploads: null, subscribers: 1, videos: 1, views: 1, country: null, publishedAt: null, fetchedAt: 0,
@@ -20,7 +20,7 @@ const classic = styles.compose("Classic", "Plain storytelling.", []);
 const lesson = (name: string, text: string, note?: string) => ({ name, text, key: `skill:@tedcases--script/${name}`, ...(note ? { note } : {}) });
 
 afterEach(() => {
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
   channels.useChannelsForTests([]);
 });
 
@@ -84,34 +84,34 @@ test("a channel whose scripts are taught in words on its page has no default sty
   expect(styles.defaultIn(only, true)).toBeNull();
   expect(styles.defaultIn([...only, lesson("style-default", "style-dr-insanity")], true)).toBe("style-dr-insanity");
   channels.useChannelsForTests([{ ...CHANNEL, lanes: { ...CHANNEL.lanes, script: "short, plain sentences" } }]);
-  v2cloud.useSkillsForTests([lesson("style-dr-insanity", insanity, "A script style")]);
-  expect(lanes.section("tedcases", "script", "none", false, null)).not.toContain("THIS SCRIPT'S STYLE");
-  expect(lanes.section("tedcases", "script", "none", false, "style-dr-insanity")).toContain("THIS SCRIPT'S STYLE: Dr Insanity.");
+  agentLibrary.useSkillsForTests([lesson("style-dr-insanity", insanity, "A script style")]);
+  expect(lanes.section("tedcases", "script", "none", null)).not.toContain("THIS SCRIPT'S STYLE");
+  expect(lanes.section("tedcases", "script", "none", "style-dr-insanity")).toContain("THIS SCRIPT'S STYLE: Dr Insanity.");
 });
 
 test("a style kept for one channel of a group is that channel's: its default is kept there, and a style kept for the group never takes its examples", () => {
   channels.useChannelsForTests([{ ...CHANNEL, group: "gr-ted" } as typeof CHANNEL], [{ key: "gr-ted", lanes: { ideas: "", thumbnails: "", script: "", edit: "" }, channels: ["tedcases"] } as never]);
-  v2cloud.useSkillsForTests([{ ...lesson("style-dr-insanity", insanity, "A script style"), latest: 3 }]);
+  agentLibrary.useSkillsForTests([{ ...lesson("style-dr-insanity", insanity, "A script style"), latest: 3 }]);
   expect(lanes.styleScope("tedcases", "style-dr-insanity")).toBe("channel");
   expect(lanes.styleAt("tedcases", "style-dr-insanity", "channel")?.latest).toBe(3);
   expect(lanes.styleAt("tedcases", "style-dr-insanity")).toBeUndefined();
   expect(lanes.defaultScope("tedcases", "style-dr-insanity")).toBe("channel");
   // A group's style is the group's default, unless the channel keeps a default of its own.
-  v2cloud.useSkillsForTests([{ ...lesson("style-classic", classic), key: "skill:@gr-ted--script/style-classic" }]);
+  agentLibrary.useSkillsForTests([{ ...lesson("style-classic", classic), key: "skill:@gr-ted--script/style-classic" }]);
   expect(lanes.defaultScope("tedcases", "style-classic")).toBeUndefined();
-  v2cloud.useSkillsForTests([{ ...lesson("style-classic", classic), key: "skill:@gr-ted--script/style-classic" }, lesson("style-default", "style-classic")]);
+  agentLibrary.useSkillsForTests([{ ...lesson("style-classic", classic), key: "skill:@gr-ted--script/style-classic" }, lesson("style-default", "style-classic")]);
   expect(lanes.defaultScope("tedcases", "style-classic")).toBe("channel");
 });
 
 test("a script's writer reads its own style whole and only the others' names, beside the channel's lessons", () => {
   channels.useChannelsForTests([CHANNEL]);
-  v2cloud.useSkillsForTests([
+  agentLibrary.useSkillsForTests([
     lesson("names-first", "Say the suspect's name first."),
     lesson("style-dr-insanity", insanity, "A script style"),
     lesson("style-classic", classic, "A script style"),
     lesson("style-default", "style-classic"),
   ]);
-  const picked = lanes.section("tedcases", "script", "none", false, "style-dr-insanity");
+  const picked = lanes.section("tedcases", "script", "none", "style-dr-insanity");
   expect(picked).toContain("- names-first: Say the suspect's name first.");
   expect(picked).toContain("THIS SCRIPT'S STYLE: Dr Insanity.");
   expect(picked).toContain("Calm, clinical voice.");
@@ -123,7 +123,7 @@ test("a script's writer reads its own style whole and only the others' names, be
   expect(picked).not.toContain("- style-default");
   expect(picked).not.toContain("## style-dr-insanity");
   // Naming none: the default.
-  const fallback = lanes.section("tedcases", "script", "none", false, null);
+  const fallback = lanes.section("tedcases", "script", "none", null);
   expect(fallback).toContain("THIS SCRIPT'S STYLE: Classic (the channel's default).");
   expect(fallback).not.toContain("Calm, clinical voice.");
   // The other lanes never see a script's styles.
@@ -132,8 +132,8 @@ test("a script's writer reads its own style whole and only the others' names, be
 
 test("a channel with no styles is said as before", () => {
   channels.useChannelsForTests([CHANNEL]);
-  v2cloud.useSkillsForTests([lesson("names-first", "Say the suspect's name first.")]);
-  const text = lanes.section("tedcases", "script", "none", false, "style-dr-insanity");
+  agentLibrary.useSkillsForTests([lesson("names-first", "Say the suspect's name first.")]);
+  const text = lanes.section("tedcases", "script", "none", "style-dr-insanity");
   expect(text).toContain("- names-first");
   expect(text).not.toContain("STYLE:");
   expect(text).not.toContain("other script styles");

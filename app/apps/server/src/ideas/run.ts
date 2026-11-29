@@ -11,9 +11,8 @@
 
 import * as fs from "node:fs";
 
-import { NICHES, type Idea, type IdeaFrame, type IdeaImage, type IdeaRun, type IdeaTool, type IdeaTurn, type Niche, type Workspace } from "@edit/types/ideas";
+import { NICHES, type Idea, type IdeaFrame, type IdeaImage, type IdeaRun, type IdeaTool, type IdeaTurn, type Niche } from "@edit/types/ideas";
 
-import { ideasGuide } from "../agent_text.ts";
 import { inlinePictures, pictureFile } from "../chat_pictures.ts";
 import * as cloudStorage from "../cloud.ts";
 import * as diag from "../diag.ts";
@@ -673,15 +672,11 @@ function ideaText(idea: Idea): string {
     .join("\n");
 }
 
-/**
- * The workspace's craft (agent/ideas/<workspace>.md): Repack's Interrogation
- * teachings, or bodycam's adaptation of them; for a channel's idea, then its
- * Ideas lane (lanes.ts), whose lessons win where they differ.
- */
-const system = (workspace: Workspace, place: lanes.Place | null) => (place !== null ? TAUGHT + lanes.section(place.channel, "ideas", "tools", false) : ideasGuide(workspace) + lanes.section(null, "ideas"));
+/** Tool mechanics, followed by the channel's Ideas lane (lanes.ts). */
+export const system = (place: lanes.Place | null): string => SYSTEM + lanes.section(place?.channel, "ideas", "tools");
 
 /**
- * A channel's idea (Edit V2) is written only from what the channel was taught,
+ * A channel's idea is written only from what the channel was taught,
  * none of the house's craft (Sphe, Nov 18, as its scripts): how a run works and
  * hands its result back, and the channel's Ideas lane.
  */
@@ -698,8 +693,8 @@ export async function needsTeaching(idea: Pick<Idea, "channel" | "steer">): Prom
   return state === "untaught" && idea.steer.trim() === "" ? UNTAUGHT : null;
 }
 
-/** How a channel's run works, and nothing of how its ideas read (agent/ideas/*.md's craft is its lessons now). */
-const TAUGHT = `# Role
+/** How an ideas run works and what its tools do; how a channel's ideas read is its Ideas lane alone. */
+const SYSTEM = `# Role
 
 You help a producer title a YouTube video about one case for this channel: you repackage it into titles and a thumbnail guide. How this channel's titles, thumbnails and summaries are written is what it has been taught, below, and nothing else: there is no house style beside it. Where it says nothing, do plainly what the producer asks.
 
@@ -984,7 +979,7 @@ async function work(context: Context, id: string, what: IdeaRun["what"], options
       const prompt = session.taught ? `${ask}${await competitorsOf(idea.channel!)}` : ask;
       try {
         const answer = await live.within(running.turn, () =>
-          asking.ask({ model: modelFor(ideaBuilt(idea), modelChoice.current()).id, system: system(idea.workspace, session.place), prompt, tools: `http://127.0.0.1:${context.port}/mcp/ideas/${token}`, read: prepared.folder, maxTurns: 40, effort: modelChoice.current().effort, timeoutMs: 20 * 60_000, label: `Ideas ${id}`, signal, waiting: (line) => step(line ?? working) }),
+          asking.ask({ model: modelFor(ideaBuilt(idea), modelChoice.current()).id, system: system(session.place), prompt, tools: `http://127.0.0.1:${context.port}/mcp/ideas/${token}`, read: prepared.folder, maxTurns: 40, effort: modelChoice.current().effort, timeoutMs: 20 * 60_000, label: `Ideas ${id}`, signal, waiting: (line) => step(line ?? working) }),
         );
         const said = await inlinePictures((answer.text ?? running.turn.text).trim(), (source) => placePicture(id, source, [prepared.folder]));
         if (session.skipped !== null) return { state: "done" as const, text: session.skipped };

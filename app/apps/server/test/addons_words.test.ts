@@ -79,7 +79,6 @@ test.skipIf(!("mutedWords" in subtitles))("a channel's bodycam project with noth
   const { store, cleanup } = fixtureHome("addons-words-channel");
   try {
     const project = structuredClone(store.create("c", WIDE).project) as Project;
-    project.hq = true;
     project.channel = "inspector-ted";
     expect(mutedWords(project)).toEqual([]);
     project.channel = undefined;
@@ -95,7 +94,6 @@ async function withEffect(fixture: Fixture, style: Style, channel: string | null
   const edited = structuredClone(live.project) as Project;
   edited.style = style;
   if (channel !== null) {
-    edited.hq = true;
     edited.channel = channel;
   }
   await fixture.store.replace(edited.id, null, edited, "test");
@@ -152,7 +150,6 @@ async function scripted(fixture: Fixture, style: Style, channel: string | null, 
   await fixture.store.update(id, "test", (p) => {
     p.style = style;
     if (channel !== null) {
-      p.hq = true;
       p.channel = channel;
     }
     p.script = {
@@ -240,7 +237,6 @@ async function channelProject(app: App, dir: string): Promise<string> {
   write(app.media.paths(footage).transcript, serialize(words([["Stop", 1.0, 1.3], ["fucking", 1.35, 1.7], ["moving.", 1.75, 2.0]])));
   const live = app.store.create("p", WIDE);
   const edited = structuredClone(live.project) as Project;
-  edited.hq = true;
   edited.channel = "inspector-ted";
   edited.media = [{ id: "m", name: "bodycam", path: footage, kind: "video", duration: 60, width: 1920, height: 1080, fps: 30, has_audio: true }];
   edited.clips = [

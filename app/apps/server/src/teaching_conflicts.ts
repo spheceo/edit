@@ -9,7 +9,7 @@
 // (`settled`), and the agent changes the other so the two never stand together.
 
 import * as diag from "./diag.ts";
-import type { Skill } from "./v2_cloud.ts";
+import type { Skill } from "./agent_library.ts";
 
 /** One rule taught already that the new lesson can't stand beside. */
 export interface Conflict {

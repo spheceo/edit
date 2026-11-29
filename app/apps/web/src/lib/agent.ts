@@ -143,8 +143,6 @@ interface AgentState {
   modelName: string | null;
   /** Who answers this project's next turn: Opus while the edit is built, then the model menu's pick for its revisions (the server's `model_name`). */
   chatModel: string | null;
-  /** The next turn is a revision, so the model menu offers the pick (the server's `revising`). */
-  revising: boolean;
   /** A sub-agent's chat being viewed in place of the main one (the fresh-eyes pass): Back returns. */
   sub: SubChat | null;
   /** Edit V2: the messages waiting on the server for the running turn to end, in order (empty elsewhere). */
@@ -172,7 +170,6 @@ export const useAgent = create<AgentState>(() => ({
   activityAt: 0,
   modelName: readSetting("edit.agent.modelName"),
   chatModel: null,
-  revising: false,
   sub: null,
   queue: [],
   failed: null,
@@ -238,7 +235,7 @@ async function loadModelName() {
 }
 
 /** Chats already seen this session, so reopening the panel or a project is instant. */
-const chats = new Map<string, { entries: AgentEntry[]; running: boolean; chatModel?: string | null; revising?: boolean; queue?: QueuedMessage[] }>();
+const chats = new Map<string, { entries: AgentEntry[]; running: boolean; chatModel?: string | null; queue?: QueuedMessage[] }>();
 let openedSerial = 0;
 
 const json = async <T>(response: Response): Promise<T> => {
@@ -254,7 +251,7 @@ export async function openAgent(project: string) {
   const state = useAgent.getState();
   if (state.project !== project) {
     const cached = chats.get(project);
-    useAgent.setState({ project, loaded: Boolean(cached), entries: cached?.entries ?? [], running: cached?.running ?? false, chatModel: cached?.chatModel ?? null, revising: cached?.revising ?? false, sub: null, queue: cached?.queue ?? [], failed: null });
+    useAgent.setState({ project, loaded: Boolean(cached), entries: cached?.entries ?? [], running: cached?.running ?? false, chatModel: cached?.chatModel ?? null, sub: null, queue: cached?.queue ?? [], failed: null });
   } else if (state.failed !== null) {
     // Tried again: the chat's wait shows, not the failure.
     useAgent.setState({ failed: null, loaded: state.entries.length > 0 });
@@ -263,7 +260,7 @@ export async function openAgent(project: string) {
   const [status, chat] = await Promise.all([
     fetchRetrying("/api/agent").then((response) => json<AgentStatus>(response)),
     fetchRetrying(`/api/projects/${project}/agent`).then((response) =>
-      json<{ entries: AgentEntry[]; running: boolean; model_name?: string; revising?: boolean; queue?: QueuedMessage[] }>(response),
+      json<{ entries: AgentEntry[]; running: boolean; model_name?: string; queue?: QueuedMessage[] }>(response),
     ),
   ]).catch((error: unknown) => {
     failure = error;
@@ -282,7 +279,6 @@ export async function openAgent(project: string) {
     // A message still on its way (sentNow.ts) is a turn about to start.
     running: chat.running || sending(project, chat.entries),
     chatModel: chat.model_name ?? null,
-    revising: chat.revising === true,
     queue: staying(chat.queue ?? []),
     failed: null,
   });
@@ -504,7 +500,7 @@ function reduce(state: AgentState, event: AgentEvent, now: number): AgentState {
     case "queue":
       return { ...state, queue: Array.isArray(event.queue) ? staying(event.queue as QueuedMessage[]) : [] };
     case "model":
-      return { ...state, chatModel: typeof event.model_name === "string" ? event.model_name : null, revising: event.revising === true };
+      return { ...state, chatModel: typeof event.model_name === "string" ? event.model_name : null };
   }
   return state;
 }
@@ -522,7 +518,7 @@ const events = perFrame(() => {
   useAgent.setState(after, true);
   // What was sent here and now came back (by its id) stops showing as sent here.
   if (after.project !== null) settleSent(after.project, after.entries, after.queue);
-  if (after.project !== null) chats.set(after.project, { entries: after.entries, running: after.running, chatModel: after.chatModel, revising: after.revising, queue: after.queue });
+  if (after.project !== null) chats.set(after.project, { entries: after.entries, running: after.running, chatModel: after.chatModel, queue: after.queue });
 });
 
 /**
@@ -546,5 +542,5 @@ export const flushAgentEvents = () => events.flush();
 
 // Remember every loaded chat (including optimistic sends) for instant reopening.
 useAgent.subscribe((state) => {
-  if (state.project && state.loaded) chats.set(state.project, { entries: state.entries, running: state.running, chatModel: state.chatModel, revising: state.revising, queue: state.queue });
+  if (state.project && state.loaded) chats.set(state.project, { entries: state.entries, running: state.running, chatModel: state.chatModel, queue: state.queue });
 });

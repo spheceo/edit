@@ -41,9 +41,6 @@ test.skipIf(chrome === null)("look_at_effect every_frame: numbered sheets, the l
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     // Every frame of a stretch, tiled into numbered sheets: what only moves between frames shows there (Sphe, Nov 12: a board's
     // handwriting shimmered as it drifted, in no single still). At most 48 a look, and where to carry on is said.
     write(app, id, "counter", {

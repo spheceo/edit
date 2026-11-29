@@ -10,7 +10,7 @@
 // (`style-default`, whose text is a style's name), and the other styles stay
 // out of its instructions. Pure: lanes.ts reads the lessons and says them.
 
-import type { Skill } from "./v2_cloud.ts";
+import type { Skill } from "./agent_library.ts";
 
 export const PREFIX = "style-";
 /** The lesson that names the channel's default style (its text is the style's name). */

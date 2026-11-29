@@ -46,7 +46,6 @@ import * as addons from "./addons.ts";
 import { HOUSE_LOOK, LOOK_RANGE, markOf, type WatermarkLook } from "@edit/types/watermark";
 
 import type { App } from "./app.ts";
-import * as beta from "./beta.ts";
 import * as accounts from "./accounts.ts";
 import * as cloud from "./cloud.ts";
 import * as kinds from "./kinds.ts";
@@ -59,12 +58,12 @@ import { ApiError, bad, json } from "./http/errors.ts";
 import { readJson, type RouteContext, type Router } from "./http/router.ts";
 import * as relay from "./relay.ts";
 import { agentPanel } from "./seams.ts";
-import * as v2cloud from "./v2_cloud.ts";
+import * as agentLibrary from "./agent_library.ts";
 
-export const LANES = v2cloud.LANES;
-export type Lane = v2cloud.Lane;
-export const laneKey = v2cloud.laneKey;
-export const laneOf = v2cloud.laneOf;
+export const LANES = agentLibrary.LANES;
+export type Lane = agentLibrary.Lane;
+export const laneKey = agentLibrary.laneKey;
+export const laneOf = agentLibrary.laneOf;
 
 export type Narration = { kind: "voice"; id: string; name: string } | { kind: "recorded" };
 
@@ -158,12 +157,12 @@ export function channelName(channel: Channel): string {
 export const setUp = (channel: Channel) => channel.narration !== null;
 
 function needCloud(): void {
-  if (!v2cloud.enabled()) throw bad("Channels need this computer signed in to Edit.");
+  if (!agentLibrary.enabled()) throw bad("Channels need this computer signed in to Edit.");
 }
 
 export function needTeacher(): void {
   needCloud();
-  if (!v2cloud.teacher()) throw new ApiError(403, "Adding a channel or changing one is a teacher's: an admin can make you one at accounts.spheceo.com.");
+  if (!agentLibrary.teacher()) throw new ApiError(403, "Adding a channel or changing one is a teacher's: an admin can make you one at accounts.spheceo.com.");
 }
 
 /**
@@ -324,9 +323,9 @@ export async function watermarkOf(project: { channel?: string | null }, picked: 
 /** The read under way, which every caller shares (a turn starting while another's read was out got no channels, so no group). */
 let reading: Promise<void> | null = null;
 
-/** Reads the channels again, at most every 30 s (a turn's start asks), waiting at most v2cloud.SKILLS_WAIT_MS: a failure keeps what was read before, and is tried again in 5 s. */
+/** Reads the channels again, at most every 30 s (a turn's start asks), waiting at most agentLibrary.SKILLS_WAIT_MS: a failure keeps what was read before, and is tried again in 5 s. */
 export async function refresh(): Promise<void> {
-  if (!v2cloud.enabled()) return;
+  if (!agentLibrary.enabled()) return;
   if (reading === null && Date.now() - readAt < FRESH_MS) return;
   reading ??= (async () => {
     try {
@@ -341,7 +340,7 @@ export async function refresh(): Promise<void> {
   })();
   const now = reading;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([now, new Promise<void>((resolve) => (timer = setTimeout(resolve, v2cloud.SKILLS_WAIT_MS)))]);
+  await Promise.race([now, new Promise<void>((resolve) => (timer = setTimeout(resolve, agentLibrary.SKILLS_WAIT_MS)))]);
   clearTimeout(timer);
 }
 
@@ -362,10 +361,9 @@ export function useChannelsForTests(given: Channel[], groups: Group[] = []): voi
  * null when none is; refused unless V2 is on here (channels are V2's), this
  * computer is signed in, and the channel is there.
  */
-export async function channelFor(given: unknown, home: string): Promise<Channel | null> {
+export async function channelFor(given: unknown): Promise<Channel | null> {
   if (given === undefined || given === null || given === "") return null;
   if (typeof given !== "string") throw bad("channel is a channel's key");
-  if (!beta.read(home).v2) throw bad("Channels are Edit V2's: turn it on in Settings → Beta.");
   return activeChannel(given);
 }
 
@@ -511,6 +509,8 @@ export interface Taught {
   name: string;
   note: string | null;
   category: string | null;
+  /** The lesson's words (skills only, when read from the library). */
+  text?: string | null;
 }
 
 /**
@@ -520,13 +520,25 @@ export interface Taught {
  */
 export async function taughtOf(channel: string): Promise<Record<Lane, Taught[]>> {
   const kinds = ["skill", "template", "sound"] as const;
-  const all = (await Promise.all(kinds.map((kind) => v2cloud.list(kind)))).flat();
+  const [lists] = await Promise.all([
+    Promise.all(kinds.map((kind) => agentLibrary.list(kind))),
+    agentLibrary.enabled() ? agentLibrary.refreshSkills().catch(() => {}) : Promise.resolve(),
+  ]);
+  const all = lists.flat();
   const out = Object.fromEntries(LANES.map((lane) => [lane, [] as Taught[]])) as Record<Lane, Taught[]>;
   for (const item of all) {
-    if (item.kind === "skill" && v2cloud.isAddon(item.name)) continue;
-    const place = v2cloud.laneOf(v2cloud.ownPlaceOf(item.key) ?? "");
+    if (item.kind === "skill" && agentLibrary.isAddon(item.name)) continue;
+    const place = agentLibrary.laneOf(agentLibrary.ownPlaceOf(item.key) ?? "");
     if (place === null || place.channel !== channel) continue;
-    out[place.lane].push({ kind: item.kind as Taught["kind"], key: item.key, name: item.name, note: item.note, category: item.category });
+    const text = item.kind === "skill" ? agentLibrary.skillText(item.key) : null;
+    out[place.lane].push({
+      kind: item.kind as Taught["kind"],
+      key: item.key,
+      name: item.name,
+      note: item.note,
+      category: item.category,
+      ...(text !== null ? { text } : {}),
+    });
   }
   return out;
 }
@@ -597,16 +609,16 @@ export function routes(router: Router<App>): void {
   router
     .get("/api/channels/voices", async ({ app }: RouteContext<App>) => {
       const listing = (await asked(() => app.voices.voices(false))) as { voices?: unknown[] };
-      const given = v2cloud.enabled() ? await list().catch(() => knownChannels().filter((one) => !one.archived)) : [];
+      const given = agentLibrary.enabled() ? await list().catch(() => knownChannels().filter((one) => !one.archived)) : [];
       return json({ voices: listing.voices ?? [], used: usedVoices(given) });
     })
     .get("/api/channels", async ({ app }: RouteContext<App>) => {
-      if (!v2cloud.enabled()) return json({ channels: [], groups: [], teacher: false });
+      if (!agentLibrary.enabled()) return json({ channels: [], groups: [], teacher: false });
       const listed = await asked(() => list());
       // One given since this token was issued: a fresh token, so its work isn't refused meanwhile.
       void tokenCarries(listed.map((one) => one.key), app.store.home);
       await addons.ready(undefined, "the channels for New project");
-      return json({ channels: listed.map(withMade), groups: knownGroups(), teacher: v2cloud.teacher() });
+      return json({ channels: listed.map(withMade), groups: knownGroups(), teacher: agentLibrary.teacher() });
     })
     // A Trello board from a link pasted on a channel's page: its name, and the lists its ideas would be sent to.
     .get("/api/channels/board", async ({ url }: RouteContext<App>) => {
@@ -657,13 +669,13 @@ export function routes(router: Router<App>): void {
       return json(await asked(() => videosOf(channel.youtubeId!, url.searchParams.get("order") === "recent" ? "recent" : "top")));
     })
     .post("/api/channels/{key}/projects/{id}", async ({ app, params }: RouteContext<App>) => {
-      // Today's kind of edit made the channel's Edit V2 project (channel_move.ts, Nov 21), with Edit V2 on here only. By
+      // An older edit is prepared for the channel before it can move. By
       // whoever may work on it and has been given the channel, as New edit lets them make a project on it: unlike
       // moving a V2 project between channels (a teacher's, below), it changes nothing of what any channel is taught.
       const found = app.store.get(params.id!);
       if (found === undefined || found === null) throw new ApiError(404, "This edit isn't on this computer: open it here once, then move it.");
-      if (!found.project.hq) {
-        const channel = await channelFor(params.key!, app.store.home);
+      if (typeof found.project.channel !== "string" || found.project.channel === "") {
+        const channel = await channelFor(params.key!);
         if (channel === null) throw bad("channel is a channel's key");
         if (!(await tokenCarries([channel.key], app.store.home))) throw new ApiError(403, `${channel.title} isn't given to your account yet: ask an admin to give it to you on accounts.spheceo.com.`);
         // Read when asked: it reaches the job table and the agents, which reach the channels again as they load.
@@ -692,7 +704,7 @@ export function routes(router: Router<App>): void {
       const group = found === null ? null : { ...found, channels: found.channels.filter((key) => key === channel.key || !putAway(key)) };
       const [taught, shared] = await asked(() => Promise.all([taughtOf(channel.key), group === null ? null : taughtOf(group.key), addons.ready(undefined, `${channel.title}'s page`)]));
       // The add-ons set for it, by name (addons.ts `namesOn`): the page's one line, nothing to click, none on a channel with nothing set.
-      return json({ channel: withMade(channel), taught, group: group === null ? null : { ...group, taught: shared }, addons: addons.namesOn(channel.key), teacher: v2cloud.teacher() });
+      return json({ channel: withMade(channel), taught, group: group === null ? null : { ...group, taught: shared }, addons: addons.namesOn(channel.key), teacher: agentLibrary.teacher() });
     })
     .put("/api/channels/{key}", async (context: RouteContext<App>) => {
       needTeacher();
@@ -741,7 +753,7 @@ export function routes(router: Router<App>): void {
       needCloud();
       const group = (await asked(async () => (await cloud.query("groups:listGroups", {})) as Group[])).find((one) => one.key === params.key);
       if (group === undefined) throw new ApiError(404, `no group ${params.key}`);
-      return json({ group, taught: await asked(() => taughtOf(group.key)), teacher: v2cloud.teacher() });
+      return json({ group, taught: await asked(() => taughtOf(group.key)), teacher: agentLibrary.teacher() });
     })
     .post("/api/groups", async (context: RouteContext<App>) => {
       needTeacher();
@@ -792,7 +804,7 @@ export function routes(router: Router<App>): void {
 /** A group changed: the channels and what their agents know read again at the next ask. */
 function changed<T>(given?: T): T | undefined {
   forget();
-  v2cloud.forgetSkills();
+  agentLibrary.forgetSkills();
   return given;
 }
 

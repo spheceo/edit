@@ -7,8 +7,8 @@
 // HTTP API under /api/writer/, each route checked by can.ts; store.ts keeps
 // scripts at <home>/writer/scripts/<id>/script.json beside their files);
 // apps/web/src/writer/ is the page (script-mode.tsx); packages/edit-types/
-// src/writer.ts the shared types; agent/writer/ the script guides; test/
-// writer/ its tests. Its cloud is Edit's relay (/v1/cloud/writer/*,
+// src/writer.ts the shared types; test/writer/ its tests. Its cloud is Edit's
+// relay (/v1/cloud/writer/*,
 // apps/relay/src/writer_cloud.ts) over Convex `writer:*` and R2
 // `writer/scripts/<id>/`. The sign-in, Claude, hearing, YouTube, Drive, logs
 // and updates are Edit's own. An edit made from a script and the script
@@ -79,8 +79,8 @@ export function start(app: App, options: { trials?: boolean } = {}): void {
   storage.start(data, join(app.store.home, "projects"), app.store.cacheDir());
   // Each script and the edit made from it kept in step.
   scriptSync.start(app);
-  // Archives and restores heard from the cloud, acted on every 20 s.
-  setInterval(() => archive.react(app, data), 20_000);
+  // Archives and restores heard from the cloud, acted on every 2 min.
+  setInterval(() => archive.react(app, data), 120_000);
   for (const begin of starters) {
     try {
       begin(app);

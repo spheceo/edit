@@ -1,5 +1,4 @@
-// The agent's tools for coded effects (effects.ts; Edit V2, a project with
-// `hq`). It writes an effect's code itself, with its own file tools in the
+// The agent's tools for coded effects (effects.ts). It writes an effect's code itself, with its own file tools in the
 // project's effects folder (agent.ts); these are the three things code can't
 // do from there: see the page drawn, bring one of the project's pictures into
 // its folder, and put it among the project's media.
@@ -27,11 +26,10 @@ import { changeLesson, changedMost, lessonRefusal, MEMORY_MOST, PART_MOST } from
 import * as teachingConflicts from "./teaching_conflicts.ts";
 import * as draft from "./teaching_draft.ts";
 import * as lanes from "./lanes.ts";
-import * as v2cloud from "./v2_cloud.ts";
+import * as agentLibrary from "./agent_library.ts";
 
-/** An effect's name from a call, in a project made the new way. */
-function named(app: App, projectId: string, args: Record<string, unknown>): string {
-  if (app.store.get(projectId)?.project.hq !== true) throw new Error("coded effects are for Edit V2 projects: this project isn't one");
+/** An effect's name from a call. */
+function named(_app: App, _projectId: string, args: Record<string, unknown>): string {
   if (typeof args.name !== "string" || args.name === "") throw new Error("name is required: the effect's folder under effects/");
   return args.name;
 }
@@ -52,23 +50,27 @@ const UNBROKEN_MS = 2_000;
 
 /** How the page got ready, when this look loaded it and its code ran long without a break: "" otherwise. */
 /**
- * What a look's page threw: the code's to fix first, but the browser's WebGL not starting is this computer's, said as
- * such (`effects.NO_WEBGL_LINE`), so what's there stays and isn't swapped for another look.
+ * What a look's page threw: the code's to fix first, but the browser's WebGL not starting or map tiles being starved
+ * on a busy computer are the environment's, said as such (`effects.NO_WEBGL_LINE`, `effects.STARVED_TILES_LINE`), so
+ * what's there stays and isn't removed or rewritten.
  */
 function errorLines(errors: string[]): string[] {
   const computer = errors.filter(effects.noWebgl);
-  const own = errors.filter((error) => !effects.noWebgl(error));
+  const tiles = errors.filter((error) => !effects.noWebgl(error) && effects.starvedTiles(error));
+  const own = errors.filter((error) => !effects.noWebgl(error) && !effects.starvedTiles(error));
   return [
     ...(computer.length > 0 ? [`${effects.NO_WEBGL_LINE}\nWhat its page said:\n${computer.map((error) => `- ${error}`).join("\n")}`] : []),
+    ...(tiles.length > 0 ? [`${effects.STARVED_TILES_LINE}\nWhat its page said:\n${tiles.map((error) => `- ${error}`).join("\n")}`] : []),
     ...(own.length > 0 ? [`ERRORS its page threw (fix these first):\n${own.map((error) => `- ${error}`).join("\n")}`] : []),
   ];
 }
 
-/** A look that failed because this computer's browser couldn't start WebGL: said as such, never as the code's to fix. */
+/** A look that failed because this computer's browser couldn't start WebGL or map tiles were starved: never blamed on the code. */
 function toldOfWebgl(error: unknown): never {
   const said = error instanceof Error ? error.message : String(error);
-  if (!effects.noWebgl(said)) throw error;
-  throw new Error(`${effects.NO_WEBGL_LINE}\nWhat its page said: ${said}`);
+  if (effects.noWebgl(said)) throw new Error(`${effects.NO_WEBGL_LINE}\nWhat its page said: ${said}`);
+  if (effects.starvedTiles(said)) throw new Error(`${effects.STARVED_TILES_LINE}\nWhat its page said: ${said}`);
+  throw error;
 }
 
 function readyLine(look: effects.Look): string {
@@ -283,7 +285,7 @@ async function addEffect({ app, args, projectId }: ToolCall): Promise<Content[]>
   const added = await effects.add(app, projectId, name);
   const fps = app.store.get(projectId)!.project.settings.fps;
   const house = houseWords.effectLine(app.store, projectId, name);
-  return text(`${name} is media ${added.media}: ${fixed(added.duration, 2)} s (${Math.round(added.duration * fps)} frames). Place it like a video (add_clip or apply_edit_plan with media ${added.media}); the viewer plays its page live wherever its clip is, and a change to its code shows there at once. Edit's frames (render_frame, contact_sheet) show it once its render lands, a few seconds after its code stops changing.${house === null ? "" : `\n${house}`}`);
+  return text(`${name} is media ${added.media}: ${fixed(added.duration, 2)} s (${Math.max(1, Math.ceil(added.duration * fps - 1e-6))} frames). Place it like a video (add_clip or apply_edit_plan with media ${added.media}); the viewer plays its page live wherever its clip is, and a change to its code shows there at once. Edit's frames (render_frame, contact_sheet) show it once its render lands, a few seconds after its code stops changing.${house === null ? "" : `\n${house}`}`);
 }
 
 async function effectPicture({ app, args, projectId }: ToolCall): Promise<Content[]> {
@@ -307,16 +309,16 @@ async function effectFootage({ app, args, projectId }: ToolCall): Promise<Conten
   return text(lines.join("\n"));
 }
 
-/** V2's cloud is there (signed in), or the tool says why not. */
+/** Edit's library is there (signed in), or the tool says why not. */
 function cloudOn(): void {
-  if (!v2cloud.enabled()) throw new Error("V2's cloud needs this computer signed in to Edit: nothing is kept or shared signed out");
+  if (!agentLibrary.enabled()) throw new Error("The library needs this computer signed in to Edit: nothing is kept or shared signed out");
 }
 
 /** A teacher's tool: refused, in words, to anyone else. */
 function teacherOnly(what: string): void {
-  if (!v2cloud.teacher()) throw new Error(`${what} is a teacher's to do (agent.teach; admins have it): this computer's account isn't one. Say so to the person: an admin can make them a teacher at accounts.spheceo.com.`);
+  if (!agentLibrary.teacher()) throw new Error(`${what} is a teacher's to do (agent.teach; admins have it): this computer's account isn't one. Say so to the person: an admin can make them a teacher at accounts.spheceo.com.`);
   // Not read yet, a lesson kept now could replace one the team has, unseen (Nov 16 audit).
-  if (!v2cloud.teachingKnown()) throw new Error(`What's taught couldn't be read from Edit's cloud yet, so nothing is kept now. Say so to the person, and keep it in a moment, once it reads.`);
+  if (!agentLibrary.teachingKnown()) throw new Error(`What's taught couldn't be read from Edit's cloud yet, so nothing is kept now. Say so to the person, and keep it in a moment, once it reads.`);
 }
 
 const when = (at: number) => new Date(at).toISOString().replace("T", " ").slice(0, 16);
@@ -326,13 +328,13 @@ const when = (at: number) => new Date(at).toISOString().replace("T", " ").slice(
 /** The project's places in the library (its channel's edit lane, then its group's; null without a channel), the skills read fresh enough. */
 async function placeHere(app: App, projectId: string): Promise<string[] | null> {
   // The channels too: a group made (or joined) since the turn began decides where a lesson is kept (Nov 16 audit).
-  await Promise.all([v2cloud.refreshSkills(), channels.refresh()]);
+  await Promise.all([agentLibrary.refreshSkills(), channels.refresh()]);
   return channels.placesOfProject(app.store.get(projectId)?.project ?? {});
 }
 
 /**
  * Where what's taught here is kept: the channel's edit style, its group's
- * unless `given` says this channel alone (channels.ts `keptIn`). A V2 project
+ * unless `given` says this channel alone (channels.ts `keptIn`). An edit
  * made without a channel keeps nothing (it's taught the global skill alone),
  * refused in words for the person.
  */
@@ -345,10 +347,10 @@ function keptIn(app: App, projectId: string, given: unknown): { place: string; w
 async function effectVersions({ app, args, projectId }: ToolCall): Promise<Content[]> {
   const name = named(app, projectId, args);
   cloudOn();
-  const listed = await v2cloud.versions(v2cloud.effectKey(projectId, name));
-  if (listed.length === 0) return text(`${name} has no versions in V2's cloud yet: one is kept each time its code settles and renders.`);
-  const item = (await v2cloud.version(v2cloud.effectKey(projectId, name)))?.item;
-  return text(listed.map((one) => `- version ${one.n}${one.n === item?.current ? " (in use)" : ""}: ${when(one.at)}, ${v2cloud.whoIs(one.by)}${one.reason ? `, ${one.reason}` : ""}${one.from ? `, from ${one.from.key} version ${one.from.n}` : ""}, ${one.files?.length ?? 0} files`).join("\n"));
+  const listed = await agentLibrary.versions(agentLibrary.effectKey(projectId, name));
+  if (listed.length === 0) return text(`${name} has no versions in Edit's library yet: one is kept each time its code settles and renders.`);
+  const item = (await agentLibrary.version(agentLibrary.effectKey(projectId, name)))?.item;
+  return text(listed.map((one) => `- version ${one.n}${one.n === item?.current ? " (in use)" : ""}: ${when(one.at)}, ${agentLibrary.whoIs(one.by)}${one.reason ? `, ${one.reason}` : ""}${one.from ? `, from ${one.from.key} version ${one.from.n}` : ""}, ${one.files?.length ?? 0} files`).join("\n"));
 }
 
 async function restoreEffect({ app, args, projectId }: ToolCall): Promise<Content[]> {
@@ -356,10 +358,10 @@ async function restoreEffect({ app, args, projectId }: ToolCall): Promise<Conten
   cloudOn();
   const n = typeof args.version === "number" && Number.isInteger(args.version) ? args.version : null;
   if (n === null || n < 1) throw new Error("version is required: a version's number (effect_versions lists them)");
-  const key = v2cloud.effectKey(projectId, name);
-  const restored = await v2cloud.fetchInto(key, n, effects.folder(app.store, projectId, name));
+  const key = agentLibrary.effectKey(projectId, name);
+  const restored = await agentLibrary.fetchInto(key, n, effects.folder(app.store, projectId, name));
   if (restored === null) throw new Error(`${name} has no version ${n}`);
-  await v2cloud.setCurrent(key, n);
+  await agentLibrary.setCurrent(key, n);
   return text(`${name} is version ${n} again (${when(restored.at)}${restored.reason ? `, ${restored.reason}` : ""}): the viewer plays it now and it renders by itself. The newer versions are kept; effect_versions lists them.`);
 }
 
@@ -371,7 +373,7 @@ function kindArg(value: unknown): "template" | "sound" | "font" {
   throw new Error('kind is effect, sound or font');
 }
 
-const keyOf = (kind: "template" | "sound" | "font", name: string) => (kind === "template" ? v2cloud.templateKey(name) : kind === "font" ? v2cloud.fontKey(name) : v2cloud.soundKey(name));
+const keyOf = (kind: "template" | "sound" | "font", name: string) => (kind === "template" ? agentLibrary.templateKey(name) : kind === "font" ? agentLibrary.fontKey(name) : agentLibrary.soundKey(name));
 
 /** A name the library takes: lower-case letters, digits and hyphens. */
 function libraryName(value: unknown, what: string): string {
@@ -390,17 +392,17 @@ async function library({ app, args, projectId }: ToolCall): Promise<Content[]> {
   // things are done"): its note and brief, then its page's code, from a copy outside the project that's gone after.
   if (typeof args.name === "string" && kind !== "font") {
     const name = libraryName(args.name, "name");
-    const found = v2cloud.forPlace(await v2cloud.list(kind), here).find((one) => one.name === name);
+    const found = agentLibrary.forPlace(await agentLibrary.list(kind), here).find((one) => one.name === name);
     if (found === undefined) throw new Error(`no ${kind === "template" ? "effect" : "sound"} ${name} in the library this project can use (library lists them)`);
     const dir = fs.mkdtempSync(join(app.store.cacheDir(), "library-read-"));
     try {
-      const version = await v2cloud.fetchInto(found.key, null, join(dir, "item"));
+      const version = await agentLibrary.fetchInto(found.key, null, join(dir, "item"));
       const entry = join(dir, "item", kind === "template" ? effects.ENTRY : effects.SOUND_ENTRY);
       const code = version !== null && fs.existsSync(entry) ? fs.readFileSync(entry, "utf8") : "";
       const files = (version?.files ?? []).map((file) => file.path).filter((path) => path !== effects.ENTRY && path !== effects.SOUND_ENTRY);
       const most = 60_000;
       return text(
-        `${found.name} (version ${version?.n ?? "?"}; ${v2cloud.originOf(found, here)}) [${found.category ?? "no category"}]: ${found.note ?? ""}${found.brief ? `\nTo change it: ${found.brief}` : ""}` +
+        `${found.name} (version ${version?.n ?? "?"}; ${agentLibrary.originOf(found, here)}) [${found.category ?? "no category"}]: ${found.note ?? ""}${found.brief ? `\nTo change it: ${found.brief}` : ""}` +
           (files.length > 0 ? `\nBeside its page: ${files.slice(0, 40).join(", ")}${files.length > 40 ? ", …" : ""}` : "") +
           `\n\n${code.length > most ? `${code.slice(0, most)}\n… (${code.length - most} more characters: use_from_library brings it in whole)` : code}`,
       );
@@ -408,22 +410,22 @@ async function library({ app, args, projectId }: ToolCall): Promise<Content[]> {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
-  const all = await v2cloud.list(kind, args.archived === true);
-  const listed = (kind === "font" ? all : v2cloud.forPlace(all, here)).filter((one) => {
+  const all = await agentLibrary.list(kind, args.archived === true);
+  const listed = (kind === "font" ? all : agentLibrary.forPlace(all, here)).filter((one) => {
     const said = `${one.name} ${one.category ?? ""} ${one.note ?? ""}`.toLowerCase();
     return words.every((word) => said.includes(word));
   });
   const what = kind === "template" ? "effects" : kind === "font" ? "fonts" : "sounds";
   if (kind === "font") {
     const kept = await fonts.refreshCloud(app.store, true);
-    if (listed.length === 0) return text(words.length === 0 ? "No fonts in V2's cloud yet: fetch_font one, and it's kept (save_to_library kind font) when the person says to." : `No fonts match "${String(args.query)}".`);
+    if (listed.length === 0) return text(words.length === 0 ? "No fonts in Edit's library yet: fetch_font one, and it's kept (save_to_library kind font) when the person says to." : `No fonts match "${String(args.query)}".`);
     return text(listed.map((one) => {
       const font = kept.find((mine) => mine.slug === one.name);
       return `- ${one.name}${one.archived ? " (put away)" : ""}: "${font?.family ?? one.name}" (${font?.faces.map((face) => `${face.weight}${face.style === "italic" ? " italic" : ""}`).join(", ") ?? "?"}) [${one.category ?? "no category"}]: ${one.note ?? ""}`;
     }).join("\n") + "\nEach is there in every effect by its family name, as Edit's own faces are.");
   }
-  if (listed.length === 0) return text(words.length === 0 ? `No ${what} in V2's cloud yet: write one, and it's kept when the person says to.` : `No ${what} match "${String(args.query)}".`);
-  return text(listed.map((one) => `- ${one.name}${one.archived ? " (put away)" : ""} [${one.category ?? "no category"}; ${v2cloud.originOf(one, here)}]: ${one.note ?? ""}${one.brief ? ` To change it: ${one.brief}` : ""}`).join("\n"));
+  if (listed.length === 0) return text(words.length === 0 ? `No ${what} in Edit's library yet: write one, and it's kept when the person says to.` : `No ${what} match "${String(args.query)}".`);
+  return text(listed.map((one) => `- ${one.name}${one.archived ? " (put away)" : ""} [${one.category ?? "no category"}; ${agentLibrary.originOf(one, here)}]: ${one.note ?? ""}${one.brief ? ` To change it: ${one.brief}` : ""}`).join("\n"));
 }
 
 async function useFromLibrary({ app, args, projectId }: ToolCall): Promise<Content[]> {
@@ -438,10 +440,10 @@ async function useFromLibrary({ app, args, projectId }: ToolCall): Promise<Conte
   const n = typeof args.version === "number" && Number.isInteger(args.version) ? args.version : null;
   // The one of that name this channel uses (its own).
   const here = await placeHere(app, projectId);
-  const found = v2cloud.forPlace(await v2cloud.list(kind), here).find((one) => one.name === name);
+  const found = agentLibrary.forPlace(await agentLibrary.list(kind), here).find((one) => one.name === name);
   // Only this channel's (or its group's): another channel's comes in by other_channels' bring.
   if (found === undefined) throw new Error(`no ${kind === "template" ? "effect" : "sound"} ${name} in this channel's edit style (library lists them)`);
-  const from = await v2cloud.fetchInto(found.key, n, into);
+  const from = await agentLibrary.fetchInto(found.key, n, into);
   if (from === null) throw new Error(`no ${kind === "template" ? "effect" : "sound"} ${name}${n === null ? "" : ` version ${n}`} in the library`);
   effectKept.noteFrom(into, name);
   // Footage its own project handed it isn't kept (effect_kept.ts): this project gives its own, by the same name.
@@ -473,9 +475,9 @@ async function saveToLibrary({ app, args, projectId }: ToolCall): Promise<Conten
     // A font the project fetched (fetch_font), kept for every agent: its note says when it's the one to use.
     const font = fonts.projectFonts(app.store, projectId).find((one) => one.slug === name);
     if (font === undefined) throw new Error(`no font ${name} in this project: fetch_font it first (the project's are ${fonts.projectFonts(app.store, projectId).map((one) => one.slug).join(", ") || "none"})`);
-    const kept = await v2cloud.save(keyOf(kind, as), as, font.dir, { category: line("category", 40), note: line("note", 160), ...(typeof args.reason === "string" && args.reason !== "" ? { reason: args.reason } : {}) });
+    const kept = await agentLibrary.save(keyOf(kind, as), as, font.dir, { category: line("category", 40), note: line("note", 160), ...(typeof args.reason === "string" && args.reason !== "" ? { reason: args.reason } : {}) });
     await fonts.refreshCloud(app.store, true);
-    return text(kept.made ? `${as} ("${font.family}") is version ${kept.n} in the library: every V2 agent's effects, in every channel, have it by that name now. If the person said when to use it ("on evidence boards from now on"), remember that too.` : `${as} is already exactly this (version ${kept.n}).`);
+    return text(kept.made ? `${as} ("${font.family}") is version ${kept.n} in the library: every edit's effects, in every channel, have it by that name now. If the person said when to use it ("on evidence boards from now on"), remember that too.` : `${as} is already exactly this (version ${kept.n}).`);
   }
   const dir = effects.folder(app.store, projectId, name);
   const entry = kind === "template" ? effects.ENTRY : effects.SOUND_ENTRY;
@@ -489,7 +491,7 @@ async function saveToLibrary({ app, args, projectId }: ToolCall): Promise<Conten
   const files = effectKept.needed(dir, entry, (args.also as string[] | undefined) ?? []);
   await placeHere(app, projectId);
   const where = keptIn(app, projectId, args.for);
-  const kept = await v2cloud.save(v2cloud.ownKey(kind, where.place, as), as, dir, { category: line("category", 40), note: line("note", 160), brief: line("brief", 240), only: files.keep, ...(typeof args.reason === "string" && args.reason !== "" ? { reason: args.reason } : {}) });
+  const kept = await agentLibrary.save(agentLibrary.ownKey(kind, where.place, as), as, dir, { category: line("category", 40), note: line("note", 160), brief: line("brief", 240), only: files.keep, ...(typeof args.reason === "string" && args.reason !== "" ? { reason: args.reason } : {}) });
   const handed = effectKept.given(dir);
   const left =
     files.left.length === 0
@@ -513,9 +515,9 @@ async function archiveInLibrary({ app, args, projectId }: ToolCall): Promise<Con
   cloudOn();
   teacherOnly("Putting it away");
   const name = libraryName(args.name, "name");
-  if (args.kind === "skill" && name === v2cloud.GLOBAL) throw new Error("the global skill stays: it's Edit's own");
+  if (args.kind === "skill" && name === agentLibrary.GLOBAL) throw new Error("the global skill stays: it's Edit's own");
   // A channel's add-on is switched off by its own tool, whose item says so (put away, the group's would win again unseen; Nov 21).
-  if (args.kind === "skill" && v2cloud.isAddon(name)) throw new Error(`${name} is one of this channel's add-ons, not a lesson: switch it off with set_addon (on: false), never put it away.`);
+  if (args.kind === "skill" && agentLibrary.isAddon(name)) throw new Error(`${name} is one of this channel's add-ons, not a lesson: switch it off with set_addon (on: false), never put it away.`);
   // This channel's own (a font is every project's).
   const kind = args.kind === "skill" ? "skill" : kindArg(args.kind);
   let key = keyOf("font", name);
@@ -523,13 +525,13 @@ async function archiveInLibrary({ app, args, projectId }: ToolCall): Promise<Con
     keptIn(app, projectId, undefined);
     // The one of that name this channel uses: its own, else its group's.
     const places = (await placeHere(app, projectId)) ?? [];
-    const seen = v2cloud.forPlace(await v2cloud.list(kind, true), places).find((one) => one.name === name);
-    if (seen === undefined || !places.includes(v2cloud.ownPlaceOf(seen.key) ?? "")) throw new Error(`no ${kind === "template" ? "effect" : kind} ${name} in this channel's edit style`);
+    const seen = agentLibrary.forPlace(await agentLibrary.list(kind, true), places).find((one) => one.name === name);
+    if (seen === undefined || !places.includes(agentLibrary.ownPlaceOf(seen.key) ?? "")) throw new Error(`no ${kind === "template" ? "effect" : kind} ${name} in this channel's edit style`);
     key = seen.key;
   }
   const archived = args.archived !== false;
-  await v2cloud.archive(key, archived);
-  if (args.kind === "skill") v2cloud.forgetSkills();
+  await agentLibrary.archive(key, archived);
+  if (args.kind === "skill") agentLibrary.forgetSkills();
   if (args.kind === "font") await fonts.refreshCloud(app.store, true);
   return text(archived ? `${name} is put away: out of every list, its versions kept (archived: false brings it back).` : `${name} is back.`);
 }
@@ -539,9 +541,9 @@ async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> 
   cloudOn();
   teacherOnly("Remembering it for this channel's agents");
   const skill = libraryName(args.skill, "skill");
-  if (skill === v2cloud.GLOBAL) throw new Error("the global skill is Edit's own: give your own a name");
+  if (skill === agentLibrary.GLOBAL) throw new Error("the global skill is Edit's own: give your own a name");
   // A channel's add-ons and its removal are kept by their own tools, never written over by hand.
-  const reserved = v2cloud.reservedName(skill, "edit");
+  const reserved = agentLibrary.reservedName(skill, "edit");
   if (reserved !== null) throw new Error(reserved);
   if (args.change === undefined && (typeof args.text !== "string" || args.text.trim() === "")) throw new Error("text is required (or change, for part of a skill that's there)");
   if (typeof args.reason !== "string" || args.reason.trim() === "") throw new Error("reason is required: what the person said");
@@ -551,7 +553,7 @@ async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> 
   const where = keptIn(app, projectId, args.for);
   // A part's skill, or one already longer than a memory (the house rules, always in mind): saved whole again with the change,
   // or with change, just the lines that change (teaching.ts changeLesson), the rest word for word however long it is.
-  const before = v2cloud.skill(skill, places);
+  const before = agentLibrary.skill(skill, places);
   const changing = args.change !== undefined;
   if (changing && before === undefined) throw new Error(`there's no ${skill} to change: give its text to keep it as a new skill`);
   const changed = changing ? changeLesson(skill, before!.text, args.change) : { text: String(args.text).trim(), added: String(args.text).trim() };
@@ -561,15 +563,15 @@ async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> 
   if (refused !== null) throw new Error(refused);
   // What it contradicts is said first, and kept only once the person says which holds (teaching_conflicts.ts): for a change, the words it puts in.
   const settled = typeof args.settled === "string" && args.settled.trim() !== "";
-  const clashes = settled || changed.added === "" ? [] : await teachingConflicts.conflicts(skill, changed.added, v2cloud.memories(places));
+  const clashes = settled || changed.added === "" ? [] : await teachingConflicts.conflicts(skill, changed.added, agentLibrary.memories(places));
   if (clashes !== null && clashes.length > 0) throw new teachingConflicts.Clash(clashes);
   // A part keeps its note when it's saved somewhere else (a channel's own changed for its group).
-  const key = v2cloud.ownKey("skill", where.place, skill);
+  const key = agentLibrary.ownKey("skill", where.place, skill);
   const reason = settled ? `${args.reason.trim()} (settled against what was taught: ${String(args.settled).trim()})` : args.reason.trim();
-  const saved = await v2cloud.saveSkill(skill, changed.text, reason, note ?? before?.note, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}) });
+  const saved = await agentLibrary.saveSkill(skill, changed.text, reason, note ?? before?.note, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}) });
   // Kept for the group while this channel has its own of that name: the channel's still wins here.
-  const shadowed = places !== null && where.place !== places[0] && v2cloud.ownPlaceOf(before?.key ?? "") === places[0];
-  v2cloud.forgetSkills();
+  const shadowed = places !== null && where.place !== places[0] && agentLibrary.ownPlaceOf(before?.key ?? "") === places[0];
+  agentLibrary.forgetSkills();
   return text(`${changing ? "Changed" : "Remembered as"} ${skill} (version ${saved.n}) in this channel's edit style${where.words === "" ? "" : ` ${where.words}`}: its agents have it from their next turn.${shadowed ? ` This channel's own ${skill} still wins here: change that one (for: "channel") to change it for this channel.` : ""}${clashes === null ? teachingConflicts.UNCHECKED : ""}`);
 }
 
@@ -586,8 +588,8 @@ function said(value: unknown, what: string, most: number): string {
 }
 
 /** What's taught now in `lane` of the project's channel, by name (the channel's own winning over its group's). */
-function taughtIn(channel: string, lane: draft.Lane): v2cloud.Skill[] {
-  return lane === "edit" ? v2cloud.memories(channels.placesOf(channel, "edit")) : lanes.lessonsOf({ channel, lane });
+function taughtIn(channel: string, lane: draft.Lane): agentLibrary.Skill[] {
+  return lane === "edit" ? agentLibrary.memories(channels.placesOf(channel, "edit")) : lanes.lessonsOf({ channel, lane });
 }
 
 async function draftTeaching({ app, args, projectId }: ToolCall): Promise<Content[]> {
@@ -610,7 +612,7 @@ async function draftTeaching({ app, args, projectId }: ToolCall): Promise<Conten
   for (const given of list(args.lessons, "lessons")) {
     const name = libraryName(given.name, "a lesson's name");
     const lane = given.lane === undefined ? "edit" : typeof given.lane === "string" && (draft.LANES as readonly string[]).includes(given.lane) ? (given.lane as draft.Lane) : (() => { throw new Error(`${name}: lane is ${draft.LANES.join(", ")}`); })();
-    const reserved = v2cloud.reservedName(name, lane);
+    const reserved = agentLibrary.reservedName(name, lane);
     if (reserved !== null) throw new Error(reserved);
     const text = said(given.text, `${name}: text`, PART_MOST[lane]);
     const note = given.note === undefined || given.note === "" ? undefined : said(given.note, `${name}: note`, 160);
@@ -764,13 +766,13 @@ async function teachRemoval({ app, args, projectId }: ToolCall): Promise<Content
       ),
     );
   }
-  const before = v2cloud.skill(removal.SKILL, places);
+  const before = agentLibrary.skill(removal.SKILL, places);
   const lesson = removal.changed(before === undefined ? null : removal.parse(before.text), parts, examples, args.clear_examples === true, when);
-  const key = v2cloud.ownKey("skill", where.place, removal.SKILL);
-  const saved = await v2cloud.saveSkill(removal.SKILL, removal.write(lesson), args.reason.trim(), removal.NOTE, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}) });
+  const key = agentLibrary.ownKey("skill", where.place, removal.SKILL);
+  const saved = await agentLibrary.saveSkill(removal.SKILL, removal.write(lesson), args.reason.trim(), removal.NOTE, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}) });
   // Kept for the group while this channel has its own: the channel's still wins here.
-  const shadowed = places !== null && where.place !== places[0] && v2cloud.ownPlaceOf(before?.key ?? "") === places[0];
-  v2cloud.forgetSkills();
+  const shadowed = places !== null && where.place !== places[0] && agentLibrary.ownPlaceOf(before?.key ?? "") === places[0];
+  agentLibrary.forgetSkills();
   // Started at once on this project's footage (its mark learned first when watermarks are taught).
   void removalSchedule.ensure(app, projectId).catch(() => {});
   const read = examples.map((one) => `${one.action} ${one.kind}${one.text ? ` "${one.text}"` : ""}${one.box ? ` at ${one.box.join(" ")}` : " (no box: say where on the picture, box, to place it)"}`);
@@ -789,7 +791,7 @@ async function teachRemoval({ app, args, projectId }: ToolCall): Promise<Content
 async function readSkill({ app, args, projectId }: ToolCall): Promise<Content[]> {
   named(app, projectId, { name: "-" });
   const name = libraryName(args.name, "name");
-  const found = v2cloud.skill(name, await placeHere(app, projectId));
+  const found = agentLibrary.skill(name, await placeHere(app, projectId));
   if (found === undefined) throw new Error(`no skill ${name}: the ones there are listed in your instructions`);
   return text(found.text);
 }

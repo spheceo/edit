@@ -16,7 +16,6 @@ vi.mock("../lib/api", async () => {
   return { ...actual, request: (...args: unknown[]) => mocks.request(...args) };
 });
 
-import { useBeta } from "../lib/beta";
 import { useChannels, type Channel } from "../lib/channels";
 import type { ProjectSummary } from "../lib/types";
 import { Category } from "./HomeTable";
@@ -67,7 +66,6 @@ async function flush() {
 
 beforeEach(() => {
   mocks.request.mockReset();
-  useBeta.setState({ v2: true });
   useChannels.setState({ channels: [CHANNEL], groups: [], teacher: false, failed: null });
 });
 
@@ -80,19 +78,18 @@ afterEach(() => {
 });
 
 describe("Move to a channel", () => {
-  it("is offered for a V1 edit with Edit V2 on, and never with it off, for a V2 project or one that can't open", () => {
+  it("is offered for an unassigned edit, and never for one on a channel or one that can't open", () => {
     const open = vi.fn();
-    expect(moveItem(V1, true, open).map((one) => ("label" in one ? one.label : ""))).toEqual(["Move to a channel…"]);
-    expect(moveItem(V1, false, open)).toEqual([]);
-    expect(moveItem({ ...V1, hq: true, channel: "ch-cuffed" }, true, open)).toEqual([]);
-    expect(moveItem({ ...V1, problem: "unreadable" }, true, open)).toEqual([]);
-    const [item] = moveItem(V1, true, open);
+    expect(moveItem(V1, open).map((one) => ("label" in one ? one.label : ""))).toEqual(["Move to a channel…"]);
+    expect(moveItem({ ...V1, channel: "ch-cuffed" }, open)).toEqual([]);
+    expect(moveItem({ ...V1, problem: "unreadable" }, open)).toEqual([]);
+    const [item] = moveItem(V1, open);
     (item as { onSelect: () => void }).onSelect();
     expect(open).toHaveBeenCalledOnce();
   });
 
   it("picks a channel as New edit does, asks the server, and the row then shows the channel", async () => {
-    mocks.request.mockResolvedValue({ project: { id: "p1", channel: "ch-cuffed", hq: true, rev: 4 } });
+    mocks.request.mockResolvedValue({ project: { id: "p1", channel: "ch-cuffed", rev: 4 } });
     const onMoved = vi.fn();
     const onClose = vi.fn();
     render(<MoveToChannel project={V1} open onClose={onClose} onMoved={onMoved} />);

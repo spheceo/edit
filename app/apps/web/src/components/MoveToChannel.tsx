@@ -1,9 +1,4 @@
-// Today's kind of edit moved onto a channel from Home's ⋯ (Sphe, Nov 21:
-// "click on a v1 project, pick a channel and have it converted"): with Edit
-// V2 on here, a V1 edit's menu offers it, the channel is picked as New edit
-// picks one (`ChannelField`), and the server makes it that channel's Edit V2
-// project, its video the same (the server's channel_move.ts). Off, or for a
-// V2 project, nothing is offered.
+// Assign a saved edit to a channel from its menu on Home.
 
 import { ArrowRightLeft } from "lucide-react";
 import { useState } from "react";
@@ -16,9 +11,9 @@ import type { MenuItem } from "./ContextMenu";
 import { ChannelField } from "./NewWork";
 import { Button, Modal } from "./ui";
 
-/** The ⋯ item, for a V1 edit with Edit V2 on here; none otherwise. */
-export function moveItem(project: ProjectSummary, v2: boolean, open: () => void): MenuItem[] {
-  if (!v2 || project.hq === true || project.problem) return [];
+/** The menu item for an edit still awaiting preparation. */
+export function moveItem(project: ProjectSummary, open: () => void): MenuItem[] {
+  if ((typeof project.channel === "string" && project.channel !== "") || project.problem) return [];
   return [{ label: "Move to a channel…", icon: <ArrowRightLeft size={14} />, onSelect: open }];
 }
 

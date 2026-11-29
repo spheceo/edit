@@ -34,7 +34,7 @@ import * as cloudMedia from "../src/cloud_media.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import * as wm from "../src/watermark_removal.ts";
 import type { WatermarkRemoved } from "../src/native/index.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import * as found from "../src/found.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
@@ -54,7 +54,7 @@ afterEach(async () => {
   wm.useEngine(null);
   wm.useShelf(null);
   wm.reset();
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
 });
 
 // ---------------------------------------------------------------------------
@@ -376,7 +376,7 @@ async function labelledFootage(dir: string, seconds: number): Promise<string> {
 /** A channel's removal lesson, as teach_removal keeps it, for the projects of channel ch-taught. */
 function teach(remove: Partial<Record<removal.Kind, boolean>>, examples: removal.Example[] = [], when: Partial<Record<removal.Kind, removal.When>> = {}): void {
   const lesson = removal.changed(null, remove, examples, false, when);
-  v2cloud.useSkillsForTests([{ name: removal.SKILL, key: v2cloud.ownKey("skill", "ch-taught--edit", removal.SKILL), text: removal.write(lesson) }]);
+  agentLibrary.useSkillsForTests([{ name: removal.SKILL, key: agentLibrary.ownKey("skill", "ch-taught--edit", removal.SKILL), text: removal.write(lesson) }]);
 }
 
 /** A project of channel ch-taught with `file` on its timeline, its words read (a label that stays put). */
@@ -581,7 +581,7 @@ test("a part taught to run only when asked does nothing until the agent starts i
 test("asked for a stretch of the timeline, only those seconds of the footage there; a part never taught can be asked for too", async () => {
   const { app, dir, store, cleanup } = fixtureHome("removal-asked-span");
   reading({ 1: [LABEL], 3: [LABEL], 5: [LABEL], 7: [LABEL], 9: [LABEL], 11: [LABEL] });
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
   const reads: number[] = [];
   blurReads(reads);
   try {
@@ -631,7 +631,7 @@ test("after a restart the work resumes by itself, with no edit (Nov 17, Sphe's M
     // The restart: nothing in memory (the stopped server's queue gone), nothing edited since.
     stopping = false;
     wm.reset();
-    v2cloud.forgetSkills();
+    agentLibrary.forgetSkills();
     teach({ watermarks: true });
     expect(await removalSchedule.resume(app)).toBe(1);
     await wm.settled();
@@ -644,7 +644,7 @@ test("after a restart the work resumes by itself, with no edit (Nov 17, Sphe's M
     await wm.settled();
     expect(calls.length).toBe(4);
     // Untaught, or an old project: nothing resumes.
-    v2cloud.useSkillsForTests([]);
+    agentLibrary.useSkillsForTests([]);
     expect(await removalSchedule.resume(app)).toBe(0);
   } finally {
     cleanup();
@@ -760,7 +760,7 @@ test("after a start nothing else has read the channels: removal reads them itsel
   wm.useShelf(wm.shelfIn(join(dir, "shelf"), () => false));
   // The lesson is the group's; the channel's group is known only once the channels are read.
   const lesson = removal.changed(null, { watermarks: true }, []);
-  v2cloud.useSkillsForTests([{ name: removal.SKILL, key: v2cloud.ownKey("skill", "gr-caught--edit", removal.SKILL), text: removal.write(lesson) }]);
+  agentLibrary.useSkillsForTests([{ name: removal.SKILL, key: agentLibrary.ownKey("skill", "gr-caught--edit", removal.SKILL), text: removal.write(lesson) }]);
   channels.useChannelsForTests([], []);
   const read = spyOn(channels, "refresh").mockImplementation(async () => channels.useChannelsForTests([], [{ key: "gr-caught", lanes: { ideas: "", thumbnails: "", script: "", edit: "" }, channels: ["ch-taught"] }]));
   try {

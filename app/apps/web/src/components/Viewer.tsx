@@ -1,25 +1,24 @@
-import { ChartNoAxesGantt, Maximize, MessageSquarePlus, Minimize, Pause, Play, SkipBack, SkipForward, StepBack, StepForward, Volume1, Volume2, VolumeX } from "lucide-react";
+import { ChartNoAxesGantt, Maximize, MessageSquarePlus, Minimize, Pause, Play, Volume1, Volume2, VolumeX } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { useAgent } from "../lib/agent";
 import * as storyboard from "../lib/storyboard";
 import { api, mediaHost } from "../lib/api";
-import { paramAt, projectDuration, setParam } from "../lib/edit";
-import { clearInOut, inOutSpan, marked, useInOut } from "../lib/inOut";
+import { projectDuration } from "../lib/edit";
+import { marked } from "../lib/inOut";
 import { viewerMenu } from "../lib/menus";
 import { playhead, preview } from "../lib/playback";
 import { nativePreview } from "../lib/nativePreview";
 import { windowFullscreen } from "../lib/windowFullscreen";
 import { mediaVersions } from "../lib/mediaVersions";
 import { wantsLight } from "../lib/previewQuality";
-import { goToEnd, goToStart, SECTION_COLORS } from "../lib/timelineView";
+import { SECTION_COLORS } from "../lib/timelineView";
 import type { Project, Section } from "../lib/types";
 import { openMenu } from "./ContextMenu";
 import { importProgress } from "../lib/import_progress";
 import { numbers, openComment, openComments, setScrubbing, toggleNote, useNotes } from "../lib/notes";
 import { useEditor } from "../lib/store";
 import { setLevel, toggleMute, useVolume } from "../lib/volume";
-import { timecode } from "../lib/time";
 import { AnimatePresence, motion } from "motion/react";
 import { agentSpot } from "../lib/agentTurns";
 import { useEffects } from "../lib/effects";
@@ -27,11 +26,10 @@ import { useSeekFlash } from "../lib/seekFlash";
 import { cutsAfter, mapFrame, onViewed, pinFor, useWatching, type Pinned } from "../lib/watching";
 import { toggleTimeline, useTimelineShown } from "../lib/timelineShown";
 import { EffectLayer } from "./EffectLayer";
-import { NoteBoxLayer, NoteDraft } from "./NoteDraft";
 import { VideoComments } from "./VideoComments";
 import { ProblemView } from "./ProblemView";
 import { WaitingFiles } from "./WaitingFiles";
-import { cx, IconButton, Pulse } from "./ui";
+import { cx, IconButton } from "./ui";
 import { rate } from "../lib/types";
 
 // The stores the viewer reads, beside the player on the page's test handle (lib/playback.ts): a browser check plays a
@@ -108,17 +106,15 @@ export function Viewer() {
   const retrying = error?.startsWith("Preview decoding failed") === true;
   const shownError = retrying || (framed && error?.startsWith("Preview failed to start") === true) ? null : error;
   // Edit V2 watches like a video: its controls float over the picture, as a video site's do.
-  const hq = useEditor((state) => state.project?.hq === true);
   const playing = usePlaying();
-  const overlay = fullscreen || hq;
   const [idle, setIdle] = useState(false);
   const idleTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const wake = () => {
     setIdle(false);
     clearTimeout(idleTimer.current);
-    if (overlay) idleTimer.current = setTimeout(() => setIdle(true), IDLE_MS);
+    idleTimer.current = setTimeout(() => setIdle(true), IDLE_MS);
   };
-  useEffect(() => { wake(); return () => clearTimeout(idleTimer.current); }, [overlay]);
+  useEffect(() => { wake(); return () => clearTimeout(idleTimer.current); }, []);
 
   const versions = useEditor(selectVersions);
 
@@ -144,10 +140,10 @@ export function Viewer() {
   const pinned = pinFor(held, projectId);
   useEffect(() => {
     if (held !== null && pinned === null) useWatching.setState({ pinned: null });
-    if (!hq || !agentBusy || pinned !== null || project === null || dirty) return;
+    if (!agentBusy || pinned !== null || project === null || dirty) return;
     if (playback?.state !== "ready" || playback.rev !== rev || !playback.url) return;
     useWatching.setState({ pinned: { project, rev: rev ?? 0, playback } });
-  }, [hq, agentBusy, held, pinned, project, projectId, rev, dirty, playback]);
+  }, [agentBusy, held, pinned, project, projectId, rev, dirty, playback]);
   // Rendered here, it plays a chunk at a time as each lands, while it renders too.
   const streamed = playback?.stream === true && (playback.state === "ready" || playback.state === "rendering") && playback.rev === rev && !dirty;
   const smooth = pinned !== null
@@ -295,60 +291,51 @@ export function Viewer() {
   const importing = job !== null && job.state !== "done" ? importProgress(job) : null;
 
   // Full screen's controls go when the mouse rests; HQ's only while it plays, and when the mouse leaves the picture.
-  const hidden = fullscreen ? idle : hq && idle && playing;
+  const hidden = fullscreen ? idle : idle && playing;
   const stopped = useStopped();
   return (
     // A frame round the viewer, for Edit V2's working light: the thumbnail page's own glow and ring, round its edge and outside it, where nothing clips them.
     <div className="relative isolate flex min-h-0 min-w-0 flex-1 rounded-xl">
-      {hq && !fullscreen && <WorkingFrame native={native} />}
+      {!fullscreen && <WorkingFrame native={native} />}
       <section
         ref={(element) => { viewer = element; }}
-        onPointerMove={overlay ? wake : undefined}
-        onPointerLeave={hq && !fullscreen ? () => setIdle(true) : undefined}
+        onPointerMove={wake}
+        onPointerLeave={!fullscreen ? () => setIdle(true) : undefined}
         data-viewer-full={fullscreen && !pageFullscreen ? "" : undefined}
         className={fullscreen
           ? cx(pageFullscreen ? "relative flex bg-black" : cx("fixed inset-0 z-[1000] flex", native ? "bg-transparent" : "bg-black"), hidden && "cursor-none")
-          : cx("flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line", hq && "relative", hidden && "cursor-none", native ? "bg-transparent" : "bg-panel")}
+          : cx("flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line", "relative", hidden && "cursor-none", native ? "bg-transparent" : "bg-panel")}
       >
         <div ref={(element) => { wrapRef.current = element; setWrap(element); }} className={cx("relative min-h-0 flex-1", native ? "bg-transparent" : "bg-black")}>
-          {/* Fullscreen is for watching: a click plays or pauses instead of moving the selection. */}
-          {/* Drawn by Edit.app's window under the page when `native` (still here for its clicks and drags). */}
+          {/* Drawn by Edit.app's window under the page when native playback is available. */}
           <canvas ref={canvasRef} className={cx("absolute inset-0 size-full", native && "opacity-0")}
-            onPointerDown={(event) => { if (overlay) preview.toggle(); else dragTransform(event, wrapRef.current!); }}
+            onPointerDown={(event) => { if (event.button === 0) preview.toggle(); }}
             onContextMenu={(event) => { if (!fullscreen) openMenu(event, viewerMenu()); }}
           />
           {/* Smooth playback over the canvas; clicks go through to it. */}
           <video ref={videoRef} playsInline preload="auto" className={cx("pointer-events-none absolute inset-0 size-full object-contain", !smoothShown && "invisible")} />
-          {/* Coded effects (Edit V2) play here, each its own page over the picture. */}
+          {/* Coded effects play here, each its own page over the picture. */}
           {/* Not while a version is pinned: its render has its effects in, and the agent's newest stays out of view. */}
           {pinned === null && <EffectLayer wrap={wrap} />}
           <SeekFlash />
-          {/* A note being left here: its box over the picture, and the bubble it's written in at the bottom left. */}
-          {/* Edit V2: the team's comments pinned on the picture (the thumbnail page's), left while paused. */}
-          {!fullscreen && hq && <VideoComments wrap={wrap} />}
-          {!fullscreen && !hq && <NoteBoxLayer wrap={wrap} />}
-          {!fullscreen && !hq && <NoteDraft />}
+          {/* The team's comments pinned on the picture (the thumbnail page's), left while paused. */}
+          {!fullscreen && <VideoComments wrap={wrap} />}
           {shownError && (
             <div className="absolute inset-0 flex items-center justify-center p-8">
               <ProblemView error={shownError} doing="show the preview" className="max-w-[380px]" />
             </div>
           )}
           {/* Its first frame on the way: a video player's ring in the middle, no words (Sphe, Nov 12: not the logo's loader). */}
-          {/* Edit V2: the same ring while a frame or a held play waits, as a video player's (Sphe, Nov 11: the corner pill sat */}
+          {/* The same ring while a frame or a held play waits, as a video player's (Sphe, Nov 11: the corner pill sat */}
           {/* behind the controls); one element for both, so a first play held on a cold open keeps its ring as its first frame lands. */}
-          {!shownError && ((!framed && !empty) || (hq && framed && (buffering || retrying))) && (
+          {!shownError && ((!framed && !empty) || (framed && (buffering || retrying))) && (
             <div role="status" aria-label={framed ? "Loading the frame" : "Loading the preview"} className="appear-late pointer-events-none absolute inset-0 flex items-center justify-center">
               <Spinner />
             </div>
           )}
-          {!hq && !shownError && framed && (buffering || retrying) && (
-            <div role="status" className="appear-late pointer-events-none absolute bottom-3 right-3 flex items-center gap-2 rounded-md bg-black/70 px-2.5 py-1.5 text-[11px] text-muted">
-              <Pulse size={12} /> Loading frame…
-            </div>
-          )}
           {/* A play that stopped by itself: why, in one line, until the next play or jump. */}
           {stopped !== null && !shownError && (
-            <div role="status" className={cx("pointer-events-none absolute inset-x-0 flex justify-center px-4", hq || fullscreen ? "bottom-20" : "bottom-3")}>
+            <div role="status" className={cx("pointer-events-none absolute inset-x-0 flex justify-center px-4", "bottom-20")}>
               <motion.span initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.18, ease: "easeOut" }} className="rounded-md bg-black/75 px-3 py-1.5 text-[12.5px] text-white/90">{stopped}</motion.span>
             </div>
           )}
@@ -368,28 +355,20 @@ export function Viewer() {
               <span className="text-[11px] text-faint tabular">{Math.round(importing.fraction * 100)}% · {job?.back === true ? "the edit plays as its footage comes back" : "the edit appears here as soon as it’s laid out"}</span>
             </div>
           )}
-          {!error && empty && importing === null && !(hq && benchShown) && (
+          {!error && empty && importing === null && !benchShown && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[13px] text-faint">
               Import footage or add a title to start
             </div>
           )}
         </div>
-        {hq && !fullscreen && (
+        {!fullscreen && (
           <div className={cx("absolute right-2.5 top-2.5 transition-opacity duration-300", hidden && "pointer-events-none opacity-0")}>
             <CommentButton />
           </div>
         )}
-        {hq ? (
           <div className={cx("absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent pt-14 transition-opacity duration-300", hidden && "pointer-events-none opacity-0")}>
             <VideoControls fullscreen={fullscreen} />
           </div>
-        ) : (
-          <div className={fullscreen
-            ? cx("absolute inset-x-0 bottom-0 bg-black/75 backdrop-blur transition-opacity duration-300", hidden && "pointer-events-none opacity-0")
-            : native ? "bg-panel" : undefined}>
-            <Transport fullscreen={fullscreen} />
-          </div>
-        )}
       </section>
     </div>
   );
@@ -452,122 +431,6 @@ function useMarked(viewed: Project | null): { start: number; end: number; name: 
 /** The viewer's waiting ring, a video player's. */
 function Spinner() {
   return <span className="size-9 animate-spin rounded-full border-[3px] border-white/20 border-t-white/90 shadow-[0_0_24px_#0008]" />;
-}
-
-/** Drag the selected clip’s position directly on the canvas. */
-function dragTransform(event: React.PointerEvent, wrap: HTMLDivElement) {
-  const state = useEditor.getState();
-  const project = state.project;
-  const id = state.selection.length === 1 ? state.selection[0] : null;
-  const clip = id ? project?.clips.find((candidate) => candidate.id === id) : null;
-  if (!project || !clip || !("transform" in clip)) return;
-  const frame = Math.floor(playhead.frame);
-  if (frame < clip.start || frame >= clip.start + clip.duration) return;
-  const fit = Math.min(wrap.clientWidth / project.settings.width, wrap.clientHeight / project.settings.height);
-  const startX = paramAt(clip, "x", frame);
-  const startY = paramAt(clip, "y", frame);
-  const origin = { x: event.clientX, y: event.clientY };
-  const target = event.currentTarget as HTMLElement;
-  target.setPointerCapture(event.pointerId);
-  state.beginGesture();
-  const move = (moveEvent: PointerEvent) => {
-    let dx = (moveEvent.clientX - origin.x) / fit;
-    let dy = (moveEvent.clientY - origin.y) / fit;
-    if (moveEvent.shiftKey) {
-      if (Math.abs(dx) > Math.abs(dy)) dy = 0;
-      else dx = 0;
-    }
-    useEditor.getState().gesture((draft) => {
-      const live = draft.clips.find((candidate) => candidate.id === clip.id);
-      if (!live) return;
-      setParam(live, "x", Math.round(startX + dx), frame);
-      setParam(live, "y", Math.round(startY + dy), frame);
-    });
-  };
-  const up = () => {
-    target.removeEventListener("pointermove", move);
-    target.removeEventListener("pointerup", up);
-    target.removeEventListener("pointercancel", up);
-    useEditor.getState().endGesture();
-  };
-  target.addEventListener("pointermove", move);
-  target.addEventListener("pointerup", up);
-  target.addEventListener("pointercancel", up);
-}
-
-function Transport({ fullscreen }: { fullscreen: boolean }) {
-  const frame = useFrame();
-  const playing = usePlaying();
-  const fps = useEditor((state) => (state.project ? rate(state.project.settings) : 30));
-  const duration = useEditor((state) => (state.project ? projectDuration(state.project) : 0));
-  const points = useInOut();
-  const span = inOutSpan(duration, points);
-  const noting = useNotes((state) => state.draft !== null);
-  const speed = useSpeed();
-  return (
-    <div className="flex flex-col">
-      {fullscreen && <ScrubBar frame={frame} duration={duration} />}
-      <div className={cx("flex h-11 shrink-0 items-center px-3", !fullscreen && "border-t border-line")}>
-      <div className="w-[220px] font-mono text-[13px] text-fg tabular">{timecode(frame, fps)}</div>
-      <div className="flex flex-1 items-center justify-center gap-0.5">
-        <IconButton label="Go to start (Home)" onClick={goToStart}>
-          <SkipBack size={15} />
-        </IconButton>
-        <IconButton label="Previous frame (←)" onClick={() => preview.seek(playhead.frame - 1)}>
-          <StepBack size={15} />
-        </IconButton>
-        <button
-          aria-label={playing ? "Pause" : "Play"}
-          title="Play / pause (Space)"
-          onClick={() => preview.toggle()}
-          className="mx-1.5 flex size-8 items-center justify-center rounded-full bg-white text-black transition-transform duration-150 hover:scale-105 active:scale-95"
-        >
-          {playing ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" className="translate-x-px" />}
-        </button>
-        <IconButton label="Next frame (→)" onClick={() => preview.seek(playhead.frame + 1)}>
-          <StepForward size={15} />
-        </IconButton>
-        <IconButton label="Go to end (End)" onClick={goToEnd}>
-          <SkipForward size={15} />
-        </IconButton>
-      </div>
-      <div className="flex w-[220px] items-center justify-end gap-2">
-        {!fullscreen && (
-          <IconButton label={noting ? "Close the note" : "Leave a note here (Q)"} active={noting} aria-pressed={noting} onClick={toggleNote}>
-            <MessageSquarePlus size={15} />
-          </IconButton>
-        )}
-        {span ? (
-          <button
-            onClick={clearInOut}
-            title="In to out: marked to export (with any other marked stretch); play stops at the out point. Click (or ⌥X) to clear."
-            className="group flex items-center gap-1.5 font-mono text-[13px] text-fg tabular"
-          >
-            <span className="rounded bg-white/10 px-1 font-sans text-[10px] font-medium tracking-wide text-muted uppercase group-hover:bg-white/15 group-hover:text-fg">
-              In–Out
-            </span>
-            {timecode(span[1] - span[0], fps)}
-          </button>
-        ) : (
-          <div className="font-mono text-[13px] text-faint tabular">{timecode(duration, fps)}</div>
-        )}
-        {/* Watching an edit through in half the time; Script mode's monitor has the same button. */}
-        <IconButton
-          label={speed === 1 ? "Play at 2× speed (L while playing)" : "Play at normal speed (L while playing)"}
-          active={speed !== 1}
-          aria-pressed={speed !== 1}
-          onClick={() => preview.setSpeed(speed === 1 ? 2 : 1)}
-          className="font-mono text-[12px] tabular"
-        >
-          {speed}×
-        </IconButton>
-        <IconButton label={fullscreen ? "Exit full screen (F)" : "Full screen (F)"} onClick={toggleFullscreen}>
-          {fullscreen ? <Minimize size={15} /> : <Maximize size={15} />}
-        </IconButton>
-      </div>
-    </div>
-    </div>
-  );
 }
 
 /**

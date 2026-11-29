@@ -6,7 +6,7 @@ import { Decoder, videoTime } from "./decoder";
 import { note, recordTiming, tell } from "./diagnostics";
 import { AUDIO_CHUNK_SECONDS } from "./decoder.protocol";
 import { crossfadeGain, crossfades, type SoundEdges } from "@edit/types/crossfades";
-import { clipEnd, paramAt, projectDuration, validateClips, validateProject } from "./edit";
+import { clipEnd, projectDuration, validateClips, validateProject, volumeAt } from "./edit";
 import { peopleProblem } from "./people";
 import { mutePoints } from "./mutes";
 import { bounded, heardRun, nativeAvailable, nativePreview, NativeTimeout, playLine, sourcesRetryMs, type NativeDrawn, type NativeExcerpt, type NativeRun, type NativeWhere } from "./nativePreview";
@@ -752,7 +752,7 @@ class Preview {
    * otherwise silence a V1 edit with nothing on screen to undo it).
    */
   private heard(): number {
-    return this.project?.hq === true ? gainOf(useVolume.getState()) : 1;
+    return gainOf(useVolume.getState());
   }
   /** The volume last put on Edit.app's own player, so a project's change sends it once. */
   private nativeVolume: number | null = null;
@@ -1880,8 +1880,6 @@ class Preview {
     for (const id of changed) this.copied.delete(id);
     if (previous?.id !== project.id) this.framed = false;
     this.project = project;
-    // Into Edit V2 or out of it: the player's volume is heard there alone.
-    if ((previous?.hq === true) !== (project.hq === true)) this.applyVolume();
     this.error = null;
     this.refused = false;
     this.renderedFrame = null;
@@ -2027,8 +2025,7 @@ class Preview {
     if (resume) this.pause();
     this.direction = frame < playhead.frame ? -1 : 1;
     this.seekSerial++;
-    // Held to the edit only where there's no timeline (Edit V2): on one, a click past the last clip puts the playhead there.
-    playhead.frame = seekTarget(frame, this.project?.hq === true ? this.duration : 0);
+    playhead.frame = seekTarget(frame, this.duration);
     if (this.range !== null && (playhead.frame < this.range.start || playhead.frame > this.range.end)) this.clearRange();
     clearTimeout(this.persistTimer);
     this.persistTimer = setTimeout(() => this.remember(), 200);
@@ -2622,7 +2619,7 @@ class Preview {
         for (let sample = start + late * pace; sample <= end;) {
           const local = sample - clip.start;
           // The volume keys are the clip's own, from its start (a crossfade's lead holds the first).
-          let volume = 10 ** (paramAt(clip.clip, "volume_db", Math.max(sample, clip.clip.start)) / 20);
+          let volume = 10 ** (volumeAt(clip.clip, Math.max(sample, clip.clip.start)) / 20);
           // A cut's crossfade on the equal-power curve, else the clip's own fade: linear from silence at its start
           // and to silence at its end, as the export's (mix.rs fade_gain).
           if (crossIn > 0) volume *= crossfadeGain(local / crossIn);

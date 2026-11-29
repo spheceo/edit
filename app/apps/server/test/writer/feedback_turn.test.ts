@@ -15,7 +15,7 @@ import * as reviews from "../../src/writer/reviews.ts";
 import type { Note } from "../../src/writer/reviews.ts";
 import * as channels from "../../src/channels.ts";
 import * as styles from "../../src/script_styles.ts";
-import * as v2cloud from "../../src/v2_cloud.ts";
+import * as agentLibrary from "../../src/agent_library.ts";
 import * as store from "../../src/writer/store.ts";
 import * as turnTools from "../../src/writer/turn_tools.ts";
 import { fixtureHome } from "../helpers/home.ts";
@@ -246,7 +246,7 @@ test("use_style writes a channel's script in one of its styles from now on, and 
     fs.mkdirSync(dir, { recursive: true });
     store.write(dir, { ...script(), channel: "ch-test" });
     channels.useChannelsForTests([{ key: "ch-test", youtubeId: null, handle: null, title: "Test", description: "", avatar: null, banner: null, uploads: null, subscribers: 0, videos: 0, views: 0, country: null, publishedAt: null, fetchedAt: 0, narration: { kind: "recorded" }, compilation: false, lanes: { ideas: "", thumbnails: "", script: "", edit: "" }, archived: false, addedBy: null, at: 0 } as unknown as channels.Channel]);
-    v2cloud.useSkillsForTests([
+    agentLibrary.useSkillsForTests([
       { name: "style-dr-insanity", text: styles.compose("Dr Insanity", "Present tense, tease every cut-in.", []), note: "A script style", key: "skill:@ch-test--script/style-dr-insanity" },
       { name: "style-classic", text: styles.compose("Classic", "Plain storytelling.", []), note: "A script style", key: "skill:@ch-test--script/style-classic" },
       { name: "style-default", text: "style-classic", key: "skill:@ch-test--script/style-default" },
@@ -268,7 +268,7 @@ test("use_style writes a channel's script in one of its styles from now on, and 
     expect(missing.content[0]!.text).toContain("this channel's are Dr Insanity (dr-insanity), Classic (classic)");
     turnTools.close(token);
   } finally {
-    v2cloud.useSkillsForTests([]);
+    agentLibrary.useSkillsForTests([]);
     channels.useChannelsForTests([]);
     cleanup();
   }

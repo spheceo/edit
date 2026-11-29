@@ -14,7 +14,6 @@ import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "re
 
 import { channelApi, channelsOf, compact, groupApi, groupTitle, loadChannels, rowsOf, useChannels, type Channel, type Found, type Group, type Lane, type Narration, type Taught, type Used, type Voice } from "../lib/channels";
 import { useAccount } from "../lib/account";
-import { useBeta } from "../lib/beta";
 import { ProblemView } from "./ProblemView";
 import { Button, cx, DialogActions, DialogTitle, Modal, spring, Switch } from "./ui";
 import { VoicePicker } from "./VoicePicker";
@@ -74,18 +73,13 @@ export function ChannelsFailed({ className }: { className?: string }) {
   return <ProblemView error={signedOut ? "Sign in to Edit" : failed} doing="load the channels" onReload={() => void loadChannels()} className={className} />;
 }
 
-/**
- * The channels to make something for, as pills (an idea's, a thumbnail's):
- * picking the one picked again takes it off, so none stays a choice. Nothing
- * shows without V2 or with no channels.
- */
+/** Load the channel choices when a creation dialog opens. */
 export function useChannelChoice(open: boolean): Channel[] {
-  const v2 = useBeta((beta) => beta.v2);
   const channels = useChannels((state) => state.channels);
   useEffect(() => {
-    if (open && v2) void loadChannels();
-  }, [open, v2]);
-  return v2 ? (channels ?? []) : [];
+    if (open) void loadChannels();
+  }, [open]);
+  return channels ?? [];
 }
 
 export function ChannelPills({ channels, value, lane, onChange }: { channels: Channel[]; value: string | null; lane: Lane; onChange: (key: string | null) => void }) {

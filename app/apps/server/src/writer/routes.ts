@@ -897,7 +897,8 @@ const testOf = (given: { person?: unknown }): boolean => given.person !== true;
  * an interrogation's.
  */
 async function madeOf(app: App, given: { person?: unknown; channel?: unknown }, what: "footage" | "commentary" = "footage"): Promise<imports.Made & { kind: Kind | null }> {
-  const channel = await channels.channelFor(given.channel, app.store.home);
+  const channel = await channels.channelFor(given.channel);
+  if (channel === null && !testOf(given)) throw bad("Choose a channel for this script.");
   // The channel given is all a channel's script takes (can.ts, Nov 21); one given since this token was issued, a fresh one first.
   if (channel !== null && !(await channels.tokenCarries([channel.key], app.store.home))) throw new ApiError(403, `${channel.title} isn't given to your account yet: ask an admin to give it to you on accounts.spheceo.com.`);
   // What a channel's script can be is its channel's (Sphe, Nov 21: what New script offers on a channel comes from its

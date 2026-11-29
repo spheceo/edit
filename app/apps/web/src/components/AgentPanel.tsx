@@ -28,7 +28,6 @@ import { cancelSent, editSent, retrySent, useSentNow } from "../lib/sentNow";
 import { useNow } from "../lib/now";
 import { api, mediaUrl } from "../lib/api";
 import { copyImage, pngOf, saveFile } from "../lib/files";
-import { queued, useNotes } from "../lib/notes";
 import { playhead, preview } from "../lib/playback";
 import { projectUploader } from "../lib/upload";
 import { useEditor } from "../lib/store";
@@ -43,7 +42,6 @@ import type { Accept, ChatFile, Uploader } from "../lib/chatFiles";
 import type { ChatQuote } from "../lib/chatQuotes";
 import { PinChat, usePinChat, useStickToBottom } from "../lib/chatScroll";
 import { UserWords } from "./Quotes";
-import { NoteQueue } from "./NoteQueue";
 import { ProblemView } from "./ProblemView";
 import { Button, cx, Modal } from "./ui";
 import { RemovalRow } from "./RemovalRow";
@@ -194,7 +192,7 @@ const QuoteChat = createContext<string | null>(null);
 /** When the chat last streamed or changed, where it isn't the editor's agent (LiveStatus reads that one's itself). */
 const Activity = createContext<number | null>(null);
 
-/** A chat as its surface has it: the conversation, whether a turn runs, and the server's queue where it keeps one (Edit V2's). */
+/** A chat as its surface has it: the conversation, whether a turn runs, and the server's queue where it keeps one (the edit agent’s). */
 export interface ChatSource {
   entries: AgentEntry[];
   running: boolean;
@@ -221,8 +219,8 @@ export type ChatAdapter = {
   /** Where Quote and "Add to chat" put the words: the composer's, unless null (none). */
   quoteChat?: string | null;
   files?: { upload: Uploader; accept?: Accept } | null;
-  /** The model pill or menu (ChatComposer): `revising` gives the menu, `hq` Edit V2's, else the pill with `name`. */
-  model: { name?: string; revising?: boolean; hq?: boolean; project?: string };
+  /** The model pill or menu (ChatComposer): `revising` gives the menu, `editChat` the edit agent’s, else the pill with `name`. */
+  model: { name?: string; revising?: boolean; editChat?: boolean; project?: string };
   /** The agent asking something of the person (a reset), first on the composer's top edge. */
   ask?: ReactNode;
   /** On the composer's top edge after the queue: the team's notes, the untaught line. */
@@ -355,7 +353,7 @@ export function AgentChat({ adapter, above, children }: { adapter: ChatAdapter; 
               hint={adapter.hint}
               modelName={adapter.model.name}
               revising={adapter.model.revising}
-              hq={adapter.model.hq}
+              editChat={adapter.model.editChat}
               project={adapter.model.project}
               placeholder={adapter.placeholder}
               onSend={onSend}
@@ -391,10 +389,7 @@ function MainAgentPanel() {
   const failed = useAgent((state) => state.failed);
   const waiting = useAgent((state) => state.queue);
   const modelName = useAgent((state) => state.chatModel ?? state.modelName);
-  const revising = useAgent((state) => state.revising);
-  // Edit V2: its own model menu, every model at any time, and messages sent while it works queue on the server.
-  const hq = useEditor((state) => state.project?.hq === true);
-  const notes = useNotes((state) => queued(state.notes).length);
+  // Edits: its own model menu, every model at any time, and messages sent while it works queue on the server.
   const resetAsked = useEditor((state) => state.resetAsked);
   // A channel's project: what its lesson takes out of the footage runs in the background (RemovalRow).
   const channel = useEditor((state) => typeof state.project?.channel === "string" && state.project.channel !== "");
@@ -425,17 +420,16 @@ function MainAgentPanel() {
         composer: `project:${projectId ?? ""}`,
         source: { entries: chat, running, loaded, queue: waiting },
         // Where the playhead is goes with it: the agent starts there (the server reads it what's under it).
-        send: (message, files, quotes) => sendToAgent(message, playhead.frame, files, hq, quotes),
+        send: (message, files, quotes) => sendToAgent(message, playhead.frame, files, true, quotes),
         stop: () => void stopAgent().catch((error: unknown) => useEditor.getState().toastError(error, "stop the agent")),
-        ...(hq ? { queued: { cancel: cancelQueued, steer: steerQueued, edit: editQueued } } : {}),
+        queued: { cancel: cancelQueued, steer: steerQueued, edit: editQueued },
         times,
         quoteChat: projectId === undefined ? null : `project:${projectId}`,
         files: upload,
-        model: { name: modelName ?? undefined, revising, hq, project: projectId },
+        model: { name: modelName ?? undefined, editChat: true, project: projectId },
         ask: projectId !== undefined && resetAsked && <ResetCard projectId={projectId} />,
         tray: [
-          // Edit V2's are pinned on the picture and the progress bar instead.
-          notes > 0 && !hq && <NoteQueue key="notes" />,
+          // the edit agent’s are pinned on the picture and the progress bar instead.
           // Its import's first message waits until the channel is taught (Sphe, Nov 16): said while the chat is empty.
           untaught !== null && <UntaughtLine key="untaught" />,
         ],
@@ -812,7 +806,7 @@ const KIND_ICONS: Record<StepKind, LucideIcon> = {
 
 const toolIcon = (tool?: string) => TOOL_ICONS[tool ?? ""] ?? KIND_ICONS[stepKind(tool)];
 
-/** A call's icon: Read is a picture looked at to the thumbnail agent, a file read to Edit V2's. */
+/** A call's icon: Read is a picture looked at to the thumbnail agent, a file read to the edit agent’s. */
 const callIcon = (call: AgentEntry) => {
   const path = argsOf(call).file_path;
   return call.tool === "Read" && typeof path === "string" && !/\.(png|jpe?g|webp|gif|avif)$/iu.test(path) ? FileText : toolIcon(call.tool);

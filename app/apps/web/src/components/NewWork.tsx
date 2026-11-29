@@ -10,7 +10,6 @@ import { ChevronDown, FileText, Film, Image as ImageIcon, Lightbulb, type Lucide
 import { AnimatePresence, motion } from "motion/react";
 import { useState, type ReactNode } from "react";
 
-import { useBeta } from "../lib/beta";
 import { useChannels, type Channel, type Lane } from "../lib/channels";
 import { ChannelPicker, ChannelsFailed } from "./Channels";
 import { Button, cx, Modal, spring } from "./ui";
@@ -96,24 +95,11 @@ export function Field({ label, hint, children, className }: { label: string; hin
   );
 }
 
-/**
- * What the work is for. Edit V2: a channel, always (Sphe, Nov 16: "you pick a
- * channel, or you pick a placeholder channel, or you pick a group of
- * channels"; a group opens to its channels, ChannelPicker), never a niche.
- * Edit V1: `other`, the niche (today's kinds), and never a channel.
- */
-/**
- * The channel (Edit V2), or today's kinds (`other`) with it off. `also`: what
- * the work on the channel picked may be, under its picker, with V2 on only;
- * only a channel whose add-ons offer two ways has it (Nov 21: New edit's Long
- * form or Short form, New script's Footage or Commentary).
- */
-export function ChannelField({ kind, channels, value, onChange, other, also }: { kind: WorkKind; channels: Channel[]; value: string | null; onChange: (key: string | null) => void; other?: ReactNode; also?: ReactNode }) {
-  const v2 = useBeta((beta) => beta.v2);
+/** Pick the channel and show the formats it offers. */
+export function ChannelField({ kind, channels, value, onChange, also }: { kind: WorkKind; channels: Channel[]; value: string | null; onChange: (key: string | null) => void; also?: ReactNode }) {
   const loaded = useChannels((state) => state.channels !== null);
   const failed = useChannels((state) => state.failed !== null);
   const teacher = useChannels((state) => state.teacher);
-  if (!v2) return other === undefined ? null : <Field label="Kind">{other}</Field>;
   return (
     <Field label="Channel">
       {channels.length > 0 ? (
@@ -130,12 +116,6 @@ export function ChannelField({ kind, channels, value, onChange, other, also }: {
       )}
     </Field>
   );
-}
-
-/** Edit V2's work is a channel's: nothing starts until one is picked. */
-export function useChannelNeeded(channel: string | null): boolean {
-  const v2 = useBeta((beta) => beta.v2);
-  return v2 && channel === null;
 }
 
 /** What's rarely needed, folded: its names say what's inside; open by itself when something in it is set. */

@@ -236,8 +236,6 @@ export interface ProjectSummary {
   shown?: boolean;
   /** Its note (`Project::note`), left from Home's ⋯. */
   note?: string;
-  /** An Edit V2 project (`Project::hq`): its graphics are code the agent writes. */
-  hq?: boolean;
   /** The channel it's for (`Project::channel`): Home's filter, its Channel column. */
   channel?: string;
 }

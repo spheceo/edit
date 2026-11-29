@@ -34,19 +34,19 @@ export type Effort = (typeof EFFORTS)[number];
 /** Edit's own level: its work is mostly the house style applied again and again, which medium does as well as high in far less time. */
 export const DEFAULT_EFFORT: Effort = "medium";
 
-/** An Edit V2 project's turns until the person picks: Opus 5.5 (Sphe, Nov 16; Fable 5.2 until then), thinking high. */
-export const HQ_MODEL = OPUS;
-export const HQ_EFFORT: Effort = "high";
-/** What an Edit V2 chat can be asked of at any time, build or revision, in the menu's order (Sphe, Nov 11: "allow us to switch models at any time in edit v2"). */
-export const HQ_MODELS: readonly ClaudeModel[] = [FABLE, OPUS, SONNET];
+/** An edit's turns until the person picks: Opus 5.5, thinking high. */
+export const EDIT_MODEL = OPUS;
+export const EDIT_EFFORT: Effort = "high";
+/** Models available in an edit chat at any time, in menu order. */
+export const EDIT_MODELS: readonly ClaudeModel[] = [FABLE, OPUS, SONNET];
 
 /** The person's choice in the model menu. */
 export interface ModelChoice {
   /** Scripts' and ideas' revisions' model id (one of `REVISION_MODELS`). */
   revision: string;
   effort: Effort;
-  /** Edit V2's own thinking level, apart from the other chats'. */
-  hq_effort: Effort;
+  /** Edit chat's own thinking level, apart from the other chats'. */
+  edit_effort: Effort;
   /** Each project's own pick (project id → model id), oldest first; a project with none is on Opus 5.5. */
   projects: Record<string, string>;
 }
@@ -54,33 +54,29 @@ export interface ModelChoice {
 /** How many projects' picks are kept (the oldest go first). */
 export const PROJECT_PICKS = 500;
 
-export const DEFAULT_CHOICE: ModelChoice = { revision: OPUS.id, effort: DEFAULT_EFFORT, hq_effort: HQ_EFFORT, projects: {} };
+export const DEFAULT_CHOICE: ModelChoice = { revision: OPUS.id, effort: DEFAULT_EFFORT, edit_effort: EDIT_EFFORT, projects: {} };
 
 /** A saved or sent choice, anything unknown in it taken as the default. */
 export function readChoice(value: unknown): ModelChoice {
   const given = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
   const revision = REVISION_MODELS.find((model) => model.id === given.revision)?.id ?? DEFAULT_CHOICE.revision;
   const effort = EFFORTS.find((level) => level === given.effort) ?? DEFAULT_CHOICE.effort;
-  const hq_effort = EFFORTS.find((level) => level === given.hq_effort) ?? DEFAULT_CHOICE.hq_effort;
+  const rawEditEffort = given.edit_effort ?? given.hq_effort;
+  const edit_effort = EFFORTS.find((level) => level === rawEditEffort) ?? DEFAULT_CHOICE.edit_effort;
   const picks = typeof given.projects === "object" && given.projects !== null && !Array.isArray(given.projects) ? Object.entries(given.projects as Record<string, unknown>) : [];
-  const projects = Object.fromEntries(picks.filter((pick): pick is [string, string] => HQ_MODELS.some((model) => model.id === pick[1])).slice(-PROJECT_PICKS));
-  return { revision, effort, hq_effort, projects };
+  const projects = Object.fromEntries(picks.filter((pick): pick is [string, string] => EDIT_MODELS.some((model) => model.id === pick[1])).slice(-PROJECT_PICKS));
+  return { revision, effort, edit_effort, projects };
 }
 
 /** `choice` with `project`'s pick set to `model` (the newest kept), or taken back to Opus 5.5 when it isn't a model. */
 export function withProjectPick(choice: ModelChoice, project: string, model: string): ModelChoice {
   const { [project]: _was, ...rest } = choice.projects;
-  return readChoice({ ...choice, projects: HQ_MODELS.some((one) => one.id === model) ? { ...rest, [project]: model } : rest });
+  return readChoice({ ...choice, projects: EDIT_MODELS.some((one) => one.id === model) ? { ...rest, [project]: model } : rest });
 }
 
-/**
- * The model `project`'s chat runs on once it's built (an Edit V2 one's at any
- * time, of `HQ_MODELS`; else of `REVISION_MODELS`): its own pick, Opus 5.5
- * until it has one.
- */
-export function projectModel(choice: ModelChoice, project: string, hq: boolean): ClaudeModel {
-  const pick = choice.projects[project];
-  return (hq ? HQ_MODELS : REVISION_MODELS).find((model) => model.id === pick) ?? (hq ? HQ_MODEL : OPUS);
+/** An edit's own model pick. */
+export function projectModel(choice: ModelChoice, project: string): ClaudeModel {
+  return EDIT_MODELS.find((model) => model.id === choice.projects[project]) ?? EDIT_MODEL;
 }
 
 /** The model a revision runs on. */

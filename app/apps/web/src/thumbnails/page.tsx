@@ -169,7 +169,7 @@ export function ThumbnailScreen({ id }: { id: string }) {
     void load();
     const timer = setInterval(() => {
       if (!document.hidden) void load();
-    }, running ? 1_500 : 10_000);
+    }, running ? 2_500 : 45_000);
     return () => clearInterval(timer);
   }, [load, running]);
 

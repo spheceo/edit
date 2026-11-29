@@ -102,9 +102,6 @@ test.skipIf(chrome === null)("an effect reads the pixels of a picture and of foo
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   try {
     app.port = server.port!;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     // Footage of one known colour.
     const clip = join(scratch, "clip.mp4");
     expect(Bun.spawnSync(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0xC83214:s=640x360:r=30:d=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", clip]).exitCode).toBe(0);

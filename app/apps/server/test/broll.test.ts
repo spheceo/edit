@@ -272,16 +272,6 @@ test("the map page, its frames and its picture come back through the routes", as
   }
 });
 
-test("map_view without a place or a point says what it needs", async () => {
-  const { app, cleanup } = fixtureHome("map-args");
-  try {
-    const project = app.store.create("map", { width: 1920, height: 1080, fps: 30 }).project.id;
-    await expect(broll.mapView(app, project, {})).rejects.toThrow("give a place (an address or name) or lat and lon");
-  } finally {
-    cleanup();
-  }
-});
-
 test("a map's place and building are looked up once (each a billed Google call), failures asked again", async () => {
   const { app, cleanup } = fixtureHome("map-lookups");
   try {

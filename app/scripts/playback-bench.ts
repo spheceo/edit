@@ -172,7 +172,7 @@ async function facts(cdp: Cdp) {
     const hidden = new Set(p.tracks.filter((t) => t.hidden).map((t) => t.id));
     const video = p.clips.filter((c) => c.type === "video" && !hidden.has(c.track));
     const duration = Math.max(...p.clips.map((c) => c.start + c.duration));
-    return { id: p.id, name: p.name, hq: p.hq === true, fps, clips: p.clips.length, media: p.media.length, durationFrames: duration,
+    return { id: p.id, name: p.name, fps, clips: p.clips.length, media: p.media.length, durationFrames: duration,
       cuts: [...new Set(video.map((c) => c.start))].sort((a, b) => a - b),
       videoRanges: video.map((c) => [c.start, c.start + c.duration]) }; })()`);
 }

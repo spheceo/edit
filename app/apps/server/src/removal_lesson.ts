@@ -29,7 +29,7 @@
 import * as channels from "./channels.ts";
 import type { Project } from "./model.ts";
 import type { Box } from "./native/index.ts";
-import * as v2cloud from "./v2_cloud.ts";
+import * as agentLibrary from "./agent_library.ts";
 
 export const SKILL = "removal";
 export const NOTE = "What Edit takes out of the footage's picture for this channel (teach_removal keeps it; never by hand)";
@@ -151,14 +151,14 @@ export function kinds(lesson: Lesson | null): { blur: Kind[]; watermarks: Kind[]
  * didn't resume). Every removal path calls this before `lessonOf`.
  */
 export async function refresh(): Promise<void> {
-  await Promise.all([v2cloud.refreshSkills(), channels.refresh()]);
+  await Promise.all([agentLibrary.refreshSkills(), channels.refresh()]);
 }
 
-/** What a project's channel (or its group) is taught to take out, as last read (v2cloud's skills); null untaught or no channel. */
+/** What a project's channel (or its group) is taught to take out, as last read (agentLibrary's skills); null untaught or no channel. */
 export function lessonOf(project: Pick<Project, "channel">): Lesson | null {
   const places = channels.placesOfProject(project);
   if (places === null) return null;
-  const kept = v2cloud.skill(SKILL, places);
+  const kept = agentLibrary.skill(SKILL, places);
   return kept === undefined ? null : parse(kept.text);
 }
 

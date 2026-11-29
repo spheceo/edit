@@ -22,7 +22,7 @@ import { writeAtomic } from "../files.ts";
 import { isFile, join, parent } from "../paths.ts";
 import * as claude from "./claude.ts";
 import * as cloud from "./cloud.ts";
-import { GUIDE, write } from "./commentary.ts";
+import { write } from "./commentary.ts";
 import type { Job, Outcome } from "./jobs.ts";
 import { changeShelf, lessonsText, placedBlocks, scriptText, type Placed } from "./lessons.ts";
 import * as reviews from "./reviews.ts";
@@ -258,10 +258,9 @@ function shingles(text: string): Set<string> {
   return out;
 }
 
-/** Names the script uses that the guide doesn't: words its narration only ever capitalises, at least once mid-sentence, said at least twice. */
+/** Names the script uses: words its narration only ever capitalises, at least once mid-sentence, said at least twice. */
 function names(draft: Draft): string[] {
   const COMMON = ["youtube", "twitch", "twitter", "instagram", "tiktok", "kick", "reddit", "google", "discord", "internet", "janitor", "intro"];
-  const guide = new Set(normalise(GUIDE).split(" "));
   const counts = new Map<string, [number, boolean, boolean, string]>();
   for (const piece of draft.sections.flatMap((section) => section.paragraphs.flatMap((paragraph) => paragraph.pieces))) {
     if (piece.kind !== "say") continue;
@@ -281,15 +280,14 @@ function names(draft: Draft): string[] {
   }
   return [...counts.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .filter(([word, [count, always, inside]]) => always && inside && count >= 2 && !guide.has(word) && !COMMON.includes(word))
+    .filter(([word, [count, always, inside]]) => always && inside && count >= 2 && !COMMON.includes(word))
     .map(([, [, , , written]]) => written);
 }
 
 /** What in a lesson points at the script: phrases copied from it, and its names. */
 export function leaks(lesson: string, draft: Draft): string[] {
   const script = new Set(placedBlocks(draft).flatMap((block) => [...shingles(normalise(block.text))]));
-  const guide = shingles(normalise(GUIDE));
-  const found = [...shingles(normalise(lesson))].filter((run) => script.has(run) && !guide.has(run)).sort();
+  const found = [...shingles(normalise(lesson))].filter((run) => script.has(run)).sort();
   // Overlapping runs are one phrase; say a few.
   const phrases: string[] = [];
   for (const run of found) if (!phrases.some((phrase) => phrase.slice(1).split(" ").slice(0, 3).join(" ") === run.split(" ").slice(0, 3).join(" "))) phrases.push(`"${run}"`);

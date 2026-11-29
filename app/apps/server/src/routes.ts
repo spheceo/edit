@@ -74,7 +74,6 @@ import * as presence from "./presence.ts";
 import * as channels from "./channels.ts";
 import * as devProjects from "./dev_projects.ts";
 import * as channelMarks from "./channel_marks.ts";
-import * as beta from "./beta.ts";
 import * as effects from "./effects.ts";
 import * as exportSteps from "./export_steps.ts";
 import * as jobs from "./jobs.ts";
@@ -137,7 +136,6 @@ export function buildRouter(): Router<App> {
   devProjects.routes(router);
   channels.routes(router);
   channelMarks.routes(router);
-  beta.routes(router);
   effects.routes(router);
   removalSchedule.routes(router);
   background.routes(router);
@@ -517,7 +515,7 @@ function listProjects({ app }: Context): Response {
 const STYLES: Style[] = ["bodycam", "interrogation", "courtroom", "commentary", "horror", "shorts"];
 
 async function createChannelProject(context: Context, given: Record<string, unknown>, name: string, key: string, settings: { width: number; height: number; fps: number }): Promise<Response> {
-  const channel = await channels.channelFor(key, context.app.store.home);
+  const channel = await channels.channelFor(key);
   if (channel === null) throw bad("channel is a channel's key");
   const style = channels.styleOf(channel);
   // The channel given is all it takes, whatever its style (kinds.ts, Sphe, Nov 21: it had asked for `edit.<style>`
@@ -528,7 +526,7 @@ async function createChannelProject(context: Context, given: Record<string, unkn
   const frame = await channels.frameOf(channel, field<string>(given, "form", "string"), settings);
   let live;
   try {
-    live = context.app.store.createAs(name, style, frame, true, !person);
+    live = context.app.store.createAs(name, style, frame, !person);
   } catch (error) {
     throw bad(diag.messageOf(error));
   }
@@ -566,15 +564,9 @@ async function createProject(context: Context): Promise<Response> {
     return value;
   };
   const settings = { width: size("width"), height: size("height"), fps: size("fps") };
-  // A channel's (Nov 14, channels.ts): a V2 project of that channel, its kind of video from who narrates the channel's
-  // videos, and whether it's a compilation only when it isn't what the channel's usually are.
+  // A channel supplies the style and default format. Older remote callers can still create an unassigned edit.
   const channelKey = field<string>(given, "channel", "string");
   if (channelKey !== null) return createChannelProject(context, given, name!, channelKey, settings);
-  // Edit V2 without a channel (scripts and tests; Home makes V2 edits for a channel): only with the beta on, bodycam
-  // alone, taught nothing but the global skill.
-  const hq = field<boolean>(given, "hq", "boolean") === true;
-  if (hq && !beta.read(context.app.store.home).v2) throw bad("Edit V2 is off: turn it on in Settings → Beta.");
-  if (hq && style !== "bodycam") throw bad("Only a bodycam project can be Edit V2 without a channel.");
   if (!kinds.mayStart(style as Style)) throw new ApiError(403, kinds.cantMake(`edit.${style}`));
   let live;
   try {
@@ -582,7 +574,7 @@ async function createProject(context: Context): Promise<Response> {
     // is hidden on Home (Sphe, Nov 14: "projects created by me should by default just be at the forefront, but all
     // projects created by you should be test projects"). One made through remote control is the person's at that Mac.
     const person = devProjects.madeForPerson(context.request, field<boolean>(given, "person", "boolean"));
-    live = context.app.store.createAs(name, style as Style, settings, hq, !person);
+    live = context.app.store.createAs(name, style as Style, settings, !person);
   } catch (error) {
     throw bad(diag.messageOf(error));
   }

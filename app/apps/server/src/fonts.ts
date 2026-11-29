@@ -20,7 +20,7 @@ import * as r2 from "./cloud.ts";
 import * as diag from "./diag.ts";
 import { join } from "./paths.ts";
 import type { Store } from "./store.ts";
-import * as v2cloud from "./v2_cloud.ts";
+import * as agentLibrary from "./agent_library.ts";
 
 export interface Face {
   weight: number;
@@ -196,7 +196,7 @@ export async function bringDownProject(store: Store, project: string): Promise<s
     fs.mkdirSync(partial, { recursive: true });
   }
   const files = wanted.flatMap(([slug, names]) => names.map((file) => ({ slug, file })));
-  await v2cloud.eachAtOnce(files, ({ slug, file }) => r2.download(`${cloudPrefix(project)}${slug}/${file}`, join(`${join(projectDir(store, project), slug)}.partial`, file)));
+  await agentLibrary.eachAtOnce(files, ({ slug, file }) => r2.download(`${cloudPrefix(project)}${slug}/${file}`, join(`${join(projectDir(store, project), slug)}.partial`, file)));
   const brought: string[] = [];
   for (const [slug] of wanted) {
     const dir = join(projectDir(store, project), slug);
@@ -226,21 +226,21 @@ const FRESH_MS = 30_000;
 
 /** The library's fonts, read again when it's been a while (or `now`), each fetched here once. */
 export async function refreshCloud(store: Store, now = false): Promise<Font[]> {
-  if (!v2cloud.enabled()) return cloudFonts;
+  if (!agentLibrary.enabled()) return cloudFonts;
   if (!now && Date.now() - readAt < FRESH_MS) return cloudFonts;
   reading ??= (async () => {
     try {
-      const items = await v2cloud.list("font");
+      const items = await agentLibrary.list("font");
       const next: Font[] = [];
       for (const item of items) {
         const dir = join(store.cacheDir(), "v2-fonts", `${item.name}-v${item.current}`);
-        if (!fs.existsSync(join(dir, MANIFEST))) await v2cloud.fetchInto(v2cloud.fontKey(item.name), item.current, dir);
+        if (!fs.existsSync(join(dir, MANIFEST))) await agentLibrary.fetchInto(agentLibrary.fontKey(item.name), item.current, dir);
         const font = read(dir, item.name);
         if (font !== null) next.push(font);
       }
       cloudFonts = next;
     } catch (error) {
-      diag.warn("effects", `V2's cloud's fonts weren't read: ${diag.messageOf(error)}`);
+      diag.warn("effects", `The library's fonts weren't read: ${diag.messageOf(error)}`);
     } finally {
       // A refusal too waits the while before it's asked again, not once a page served.
       readAt = Date.now();

@@ -78,7 +78,7 @@ describe("the V2 player's Timeline button", () => {
     act(() => button()!.click());
     expect(useTimelineShown.getState().open).toBe(true);
     expect(button()!.getAttribute("aria-pressed")).toBe("true");
-    expect(localStorage.getItem("edit.v2.timeline")).toBe("open");
+    expect(localStorage.getItem("edit.timeline")).toBe("open");
     act(() => button()!.click());
     expect(useTimelineShown.getState().open).toBe(false);
     act(() => root!.render(<VideoControls fullscreen />));

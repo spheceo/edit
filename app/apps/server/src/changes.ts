@@ -22,7 +22,7 @@ import * as thread from "./thread.ts";
 const MOST = 300;
 
 /** What says which kind of project it is, whose channel, that its removal waits to be asked (set with them by a move onto a channel), and where its footage lives: never changed by undo_changes. */
-const IDENTITY = ["hq", "channel", "removal_held", "local_media"] as const;
+const IDENTITY = ["channel", "removal_held", "local_media"] as const;
 
 export interface Change {
   rev: number;
@@ -134,6 +134,15 @@ function summary(forward: patches.Patch): string {
   return parts.join("; ") || "nothing visible";
 }
 
+type PersonListener = (app: App, id: string, before: Project, after: Project) => void;
+const personListeners = new Set<PersonListener>();
+
+/** Notified synchronously when a person changes a project (before the 300-entry change ring buffer can drop older edits). */
+export function onPersonChange(listener: PersonListener): () => void {
+  personListeners.add(listener);
+  return () => personListeners.delete(listener);
+}
+
 function record(app: App, id: string, before: Project, after: Project, rev: number, origin: string): void {
   const forward = patches.diff(before, after);
   if (patches.empty(forward)) return;
@@ -149,6 +158,15 @@ function record(app: App, id: string, before: Project, after: Project, rev: numb
     undo: patches.diff(after, before),
     touched: [...patches.touched(forward)],
   };
+  if (change.by === "person") {
+    for (const listener of personListeners) {
+      try {
+        listener(app, id, before, after);
+      } catch (error) {
+        diag.warn("changes", `${id}: person-change listener: ${diag.messageOf(error)}`);
+      }
+    }
+  }
   const list = kept.get(id);
   if (list === undefined) {
     // Not read yet: added to the file's end, read when it's asked for (see `unread`).
@@ -257,7 +275,7 @@ function keptLines(app: App, id: string): string {
 export async function bringBack(app: App, id: string, name: string): Promise<string> {
   if (app.store.get(id) === null) throw new Error("no such project");
   const kept = app.store.keptVersion(id, name);
-  const own = ["id", "name", "drive", "created_by", "origin", "shown", "note", "hq", "channel", "removal_held", "local_media"] as const;
+  const own = ["id", "name", "drive", "created_by", "origin", "shown", "note", "channel", "removal_held", "local_media"] as const;
   // A restore: the kept version's clips are the edit as it was, removal's own among them (store.ts `restore`).
   await app.store.update(id, "agent", (project) => {
     const restored = structuredClone(kept) as unknown as Record<string, unknown>;

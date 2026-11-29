@@ -77,7 +77,7 @@ export const WORKING_KEYS = "edit/proxies/v720/";
  * Who takes the local path for a project's first import (Nov 22: new channel projects, Edit V2). Widening it later is
  * this one line; a project that already has its footage keeps the path it took.
  */
-const takesLocalMedia = (project: Project): boolean => project.hq === true && typeof project.channel === "string" && project.channel !== "";
+const takesLocalMedia = (project: Project): boolean => typeof project.channel === "string" && project.channel !== "";
 // In released builds since Nov 25: run on the M1 Air (PR #12's trial: VideoToolbox's copy, the window's switch to it,
 // a Drive file on today's path, caption removal waiting for the upload, an 8/2 Mbit/s line).
 
@@ -355,9 +355,15 @@ export function stretchCommand(input: string, probe: Probe, n: number, out: stri
   const frames = Math.max(1, end - first);
   const gop = String(Math.max(1, Math.round(fps * WORKING.keyframe_s)));
   const kbps = Math.round(bitrate / 1000);
-  // On a Mac, VideoToolbox (its speed first, as the pieces' encode: proxy_pieces.ts); elsewhere NVENC, else libx264.
-  const mac = tools.videoHardware() === "videotoolbox";
-  const codec = mac ? ["-c:v", "h264_videotoolbox", "-prio_speed", "1"] : tools.h264();
+  // On a Mac, VideoToolbox (its speed first, as the pieces' encode: proxy_pieces.ts); on Linux NVENC, quality-targeted
+  // VBR under the bitrate cap so copies match VideoToolbox's size instead of filling the whole cap; else libx264.
+  const hw = tools.videoHardware();
+  const codec =
+    hw === "videotoolbox"
+      ? ["-c:v", "h264_videotoolbox", "-prio_speed", "1", "-b:v", `${kbps}k`, "-maxrate", `${Math.round(kbps * 1.25)}k`, "-bufsize", `${kbps * 2}k`]
+      : hw === "nvenc"
+        ? ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-maxrate", `${kbps}k`, "-bufsize", `${kbps * 2}k`]
+        : [...tools.h264(), "-b:v", `${kbps}k`, "-maxrate", `${Math.round(kbps * 1.25)}k`, "-bufsize", `${kbps * 2}k`];
   return [
     tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-threads", "4",
     ...(from > 0 ? ["-ss", from.toFixed(6)] : []),
@@ -366,7 +372,6 @@ export function stretchCommand(input: string, probe: Probe, n: number, out: stri
     "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
     "-fps_mode", "cfr", "-r", String(fps), "-frames:v", String(frames),
     ...codec,
-    "-b:v", `${kbps}k`, "-maxrate", `${Math.round(kbps * 1.25)}k`, "-bufsize", `${kbps * 2}k`,
     "-g", gop, "-bf", "0", "-force_key_frames", `expr:gte(t,n_forced*${WORKING.keyframe_s})`,
     "-f", "mp4", out,
   ];

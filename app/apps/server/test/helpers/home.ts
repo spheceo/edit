@@ -52,7 +52,17 @@ export function fixtureHome(name = "fixture", options: Omit<AppOptions, "store">
   const native = freshNative(home);
   const store = Store.open(home);
   const app = createApp({ store, ...options });
-  return { dir, home, store, app, native, cleanup };
+  return {
+    dir,
+    home,
+    store,
+    app,
+    native,
+    cleanup: () => {
+      app.media.dispose();
+      cleanup();
+    },
+  };
 }
 
 /** Writes `bytes` at `path`, making its folder. */

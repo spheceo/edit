@@ -105,6 +105,7 @@ export interface Taught {
   name: string;
   note: string | null;
   category: string | null;
+  text?: string | null;
 }
 
 export interface Voice {

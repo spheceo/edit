@@ -484,19 +484,45 @@ function mostOf(...counts: (Record<Lane, number> | null)[]): Lane | null | undef
 
 const SHOWN = 8;
 
-/** What a lane was taught, two to a line, names and notes: the first few, then "and N more". */
+/** What a lane was taught, two to a line, names and notes: the first few, then "and N more". Clicking a lesson shows its words. */
 function TaughtItems({ items, lane }: { items: Taught[]; lane: Lane }) {
   const [all, setAll] = useState(false);
+  const [openKey, setOpenKey] = useState<string | null>(null);
   if (items.length === 0) return <p className="text-[12.5px] text-faint">Nothing taught yet</p>;
   const shown = all ? items : items.slice(0, SHOWN);
   return (
     <div className="grid grid-cols-2 gap-x-5 gap-y-1 @max-[520px]:grid-cols-1">
-      {shown.map((one) => (
-        <div key={one.key} className="min-w-0 truncate text-[12.5px]" title={[one.name, one.note].filter(Boolean).join(": ")}>
-          <span className="font-medium">{one.name}</span>
-          <span className="text-faint"> · {one.note || kindWord(one, lane)}</span>
-        </div>
-      ))}
+      {shown.map((one) => {
+        const body = one.kind === "skill" && typeof one.text === "string" && one.text.trim() !== "" ? one.text.trim() : null;
+        const expanded = body !== null && openKey === one.key;
+        if (body === null) {
+          return (
+            <div key={one.key} className="min-w-0 truncate text-[12.5px]" title={[one.name, one.note].filter(Boolean).join(": ")}>
+              <span className="font-medium">{one.name}</span>
+              <span className="text-faint"> · {one.note || kindWord(one, lane)}</span>
+            </div>
+          );
+        }
+        return (
+          <div key={one.key} className={cx("min-w-0 text-[12.5px]", expanded && "col-span-2 @max-[520px]:col-span-1")}>
+            <button
+              type="button"
+              onClick={() => setOpenKey(expanded ? null : one.key)}
+              aria-expanded={expanded}
+              className="flex max-w-full items-baseline gap-1 text-left transition-colors hover:text-fg"
+              title={[one.name, one.note].filter(Boolean).join(": ")}
+            >
+              <span className="truncate font-medium">{one.name}</span>
+              <span className="truncate text-faint"> · {one.note || kindWord(one, lane)}</span>
+            </button>
+            {expanded && (
+              <p className="mt-1 mb-1.5 rounded-lg border border-line bg-bg/60 px-2.5 py-2 text-[12px] leading-relaxed whitespace-pre-wrap text-secondary">
+                {body}
+              </p>
+            )}
+          </div>
+        );
+      })}
       {items.length > SHOWN && (
         <button onClick={() => setAll(!all)} className="justify-self-start text-[12.5px] text-faint transition-colors hover:text-fg">
           {all ? "Fewer" : `and ${items.length - SHOWN} more`}

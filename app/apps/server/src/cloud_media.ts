@@ -1022,13 +1022,19 @@ async function runUpload(upload: Upload, progressed: () => void, moving: () => v
       // The first report is what's up already; any later one is new.
       let reports = 0;
       let before = 0;
-      await cloud.uploadFile(upload.file, upload.originalKey, (sent) => {
-        if (++reports === 2) progressed();
-        else moving();
-        upSent.set(upload.file, sent);
-        if (reports > 1) slotSent += Math.max(sent - before, 0);
-        before = sent;
-      });
+      await cloud.uploadFile(
+        upload.file,
+        upload.originalKey,
+        (sent) => {
+          if (++reports === 2) progressed();
+          else moving();
+          upSent.set(upload.file, sent);
+          if (reports > 1) slotSent += Math.max(sent - before, 0);
+          before = sent;
+        },
+        undefined,
+        true,
+      );
     }
     if (upload.name === undefined) await putRecord({ source: upload.source, originalReady: true, size: upload.size, duration: upload.duration });
     else {
@@ -1043,7 +1049,7 @@ async function runUpload(upload: Upload, progressed: () => void, moving: () => v
     cloud.upEnded(upload.originalKey, true);
   }
   if (upload.proxy !== null && upload.local !== null) {
-    await cloud.uploadFile(upload.local, upload.proxy, moving);
+    await cloud.uploadFile(upload.local, upload.proxy, moving, undefined, true);
     // There now, said without asking: a look at its status mid-upload isn't answered "not in the cloud" (media.ts).
     keyIsThere(upload.proxy);
     // A local-first working copy is its project's media's own key, never the registry's proxy: the registry's is shared
@@ -2638,6 +2644,8 @@ export function fileOfSource(base: string): string | null {
 function fetchedOriginals(home: string, cache: string) {
   const scratch = scratchDir(cache);
   const originals = new Map<string, Promise<[Original, string | null]>>();
+  // Whole Drive copies brought down once to cut restored excerpts locally when there's room (not cutting straight from R2).
+  const driveLocals = new Map<string, Promise<string | null>>();
   const originalOf = (file: string, progress: (bytes: number, total: number | null, name: string) => void) => {
     let found = originals.get(file);
     if (found === undefined) {
@@ -2653,21 +2661,43 @@ function fetchedOriginals(home: string, cache: string) {
     }
     return found;
   };
+  const localForExcerpts = (file: string, original: Original): Promise<string | null> => {
+    let found = driveLocals.get(file);
+    if (found === undefined) {
+      found =
+        original.size > 0 && storage.spare(scratch, original.size, storage.KEEP_FREE_LEAST_BYTES) >= 0
+          ? wholeHere(cache, original).catch((error: unknown) => {
+              if (isBug(error)) throw error;
+              diag.warn("cloud", `${original.name}: couldn't bring it here to cut restored excerpts (${scrub(diag.messageOf(error))}); cutting from R2`);
+              return null;
+            })
+          : Promise.resolve(null);
+      driveLocals.set(file, found);
+    }
+    return found;
+  };
   return {
     /** `media` made again from `file` (its own source's, or a replacement for it): the whole file, or the excerpt its source's bounds name. */
     async remake(media: Media, file: string, progress: (bytes: number, total: number | null, name: string) => void): Promise<Made> {
       const [original, local] = await originalOf(file, progress);
-      const url = local ?? (await getUrl(original.key, 6 * HOUR));
       const bounds = /#(\d+)-(\d+)$/u.exec(media.cloud?.source ?? "");
-      if (bounds === null) return wholeMedia(cache, original, url);
+      if (bounds === null) {
+        const url = local ?? (await getUrl(original.key, 6 * HOUR));
+        return wholeMedia(cache, original, url);
+      }
+      const cutFrom = local ?? (await localForExcerpts(file, original)) ?? (await getUrl(original.key, 6 * HOUR));
       const ext = extension(media.cloud!.original) ?? "mp4";
-      return excerptMedia(cache, original, url, Number(bounds[1]) / 1000, Number(bounds[2]) / 1000, takeChars(fileStem(original.name) ?? "footage", 40), ext);
+      return excerptMedia(cache, original, cutFrom, Number(bounds[1]) / 1000, Number(bounds[2]) / 1000, takeChars(fileStem(original.name) ?? "footage", 40), ext);
     },
     async done(): Promise<void> {
       // A YouTube download is on R2 again: its copy here goes.
       for (const pending of originals.values()) {
         const [, local] = await pending.catch((): [null, null] => [null, null]);
         if (local !== null) fs.rmSync(parent(local) ?? local, { recursive: true, force: true });
+      }
+      for (const pending of driveLocals.values()) {
+        const file = await pending.catch(() => null);
+        if (file !== null) fs.rmSync(file, { force: true });
       }
     },
   };

@@ -83,9 +83,9 @@ function home(name: string, options: Parameters<typeof fixtureHome>[1] = {}): Fi
   return fixture;
 }
 
-/** A new channel project (Edit V2), as Home's New project makes one. */
+/** A new channel project, as Home's New project makes one. */
 function channelProject(fixture: Fixture, name = "local"): string {
-  const id = fixture.store.createAs(name, "bodycam", { width: 1280, height: 720, fps: 30 }, true).project.id;
+  const id = fixture.store.createAs(name, "bodycam", { width: 1280, height: 720, fps: 30 }).project.id;
   void fixture.store.update(id, "test", (project) => {
     project.channel = "ch-test";
   });
@@ -121,7 +121,7 @@ function filesUnder(dir: string): string[] {
   return out.sort();
 }
 
-/** The footage in the cloud stand-in (a V2 project's chat goes up too). */
+/** The footage in the cloud stand-in (a project's chat goes up too). */
 const footageUp = () => [...mock.cloud.objects.keys()].filter((key) => key.startsWith("edit/originals/") || key.startsWith("edit/proxies/"));
 
 /** The video id of a `youtube:<id>` file. */
@@ -138,10 +138,10 @@ test("the switch: a new channel project takes the local path at its first import
     const fresh = channelProject(fixture);
     expect(await localFirst.settle(fixture.app, fresh)).toBe(true);
     expect(fixture.store.get(fresh)!.project.local_media).toBe(true);
-    // A V1 project, and a V2 project without a channel.
+    // Projects without a channel.
     const v1 = fixture.store.create("v1", { width: 1280, height: 720, fps: 30 }).project.id;
     expect(await localFirst.settle(fixture.app, v1)).toBe(false);
-    const bare = fixture.store.createAs("bare", "bodycam", { width: 1280, height: 720, fps: 30 }, true).project.id;
+    const bare = fixture.store.createAs("bare", "bodycam", { width: 1280, height: 720, fps: 30 }).project.id;
     expect(await localFirst.settle(fixture.app, bare)).toBe(false);
     // A channel project that already has cloud footage keeps today's path for good.
     const old = channelProject(fixture, "old");
@@ -894,9 +894,10 @@ test("a working copy spends no more than its original (but for the floor a very 
   // A length that can't be read, or a source thinner than any copy should be: never under the least.
   expect(localFirst.workingRate(1e6, 0)).toBe(localFirst.WORKING.bitrate);
   expect(localFirst.workingRate(1e6, minutes(60))).toBe(localFirst.WORKING.least_bitrate);
-  // And it's what the encode is told.
+  // And it's what the encode is told (maxrate cap under CQ VBR on NVENC, -b:v on VideoToolbox/x264).
   const command = localFirst.stretchCommand("in.mp4", PROBE, 0, "out.mp4", thin);
-  expect(command[command.indexOf("-b:v") + 1]).toBe(`${Math.round(thin / 1000)}k`);
+  const nvenc = command.includes("h264_nvenc");
+  expect(command[command.indexOf(nvenc ? "-maxrate" : "-b:v") + 1]).toBe(`${Math.round(thin / 1000)}k`);
 });
 
 test("the same upload asked for again after its original landed, while its proxy still goes, is carried by the one going: no second row, nothing waited on", async () => {

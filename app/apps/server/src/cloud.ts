@@ -471,8 +471,8 @@ export const pace = {
   forPerson: (): string | null => forPerson(),
 };
 
-/** Import rows that bring footage down while they run (jobs.ts): a Drive link, a Writer case, an edit's missing footage. */
-const IMPORTS: readonly jobs.Kind[] = ["footage", "case", "media"];
+/** Import rows that bring footage down while they run (jobs.ts): a Drive link, a Writer case, an edit's missing footage, or a Script import. */
+const IMPORTS: readonly jobs.Kind[] = ["footage", "case", "media", "script"];
 let personSeen: { at: number; what: string | null } | null = null;
 
 /**

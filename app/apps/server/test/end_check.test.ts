@@ -19,7 +19,7 @@ import * as endCheck from "../src/end_check.ts";
 import { respond } from "../src/http/server.ts";
 import * as notices from "../src/notices.ts";
 import { buildRouter } from "../src/routes.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { clip, media } from "./helpers/model.ts";
 
@@ -31,9 +31,9 @@ function channel(key: string): Channel {
   } as Channel;
 }
 
-const place = v2cloud.laneKey("solo", "edit");
-const TAUGHT: v2cloud.Skill[] = [{ name: "tone", text: "Calm.", key: v2cloud.ownKey("skill", place, "tone") }];
-const ON: v2cloud.Skill = { name: addons.skillOf("end-check"), text: addons.write("end-check", true, {}), note: addons.noteOf("end-check"), key: v2cloud.ownKey("skill", place, addons.skillOf("end-check")), latest: 1 };
+const place = agentLibrary.laneKey("solo", "edit");
+const TAUGHT: agentLibrary.Skill[] = [{ name: "tone", text: "Calm.", key: agentLibrary.ownKey("skill", place, "tone") }];
+const ON: agentLibrary.Skill = { name: addons.skillOf("end-check"), text: addons.write("end-check", true, {}), note: addons.noteOf("end-check"), key: agentLibrary.ownKey("skill", place, addons.skillOf("end-check")), latest: 1 };
 
 const saved = { ...endCheck.timing };
 beforeAll(() => {
@@ -42,7 +42,7 @@ beforeAll(() => {
 afterEach(() => {
   endCheck.reset();
   Object.assign(endCheck.timing, saved);
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
 });
 afterAll(() => useChannelsForTests([]));
 
@@ -87,7 +87,6 @@ async function project(app: App, v2 = true): Promise<string> {
   const id = app.store.create("Case", { width: 1920, height: 1080, fps: 30 }).project.id;
   await app.store.update(id, "test", (p) => {
     if (v2) {
-      p.hq = true;
       p.channel = "solo";
     }
     p.media.push(media({ id: "m1", name: "tape", path: "/nowhere/tape.mp4", kind: "video", duration: 120, width: 1920, height: 1080, fps: 30 }));
@@ -103,7 +102,7 @@ const broll = (app: App, id: string, clipId: string, seconds: number, start = 30
   });
 
 function setUp(name: string, on = true) {
-  v2cloud.useSkillsForTests(on ? [...TAUGHT, ON] : TAUGHT);
+  agentLibrary.useSkillsForTests(on ? [...TAUGHT, ON] : TAUGHT);
   const fixture = fixtureHome(name);
   const agents = fixture.app.agents as Agents;
   const claude = fakeClaude(agents);
@@ -128,8 +127,8 @@ const shown = (agents: Agents, app: App, id: string) => [JSON.stringify(agents.c
 
 describe("off unless a channel sets it", () => {
   test("not on any V1 style's list, nor a channel's with nothing set", () => {
-    for (const style of ["bodycam", "interrogation", "courtroom", "commentary", "horror", "shorts"] as const) expect([style, addons.v1Of(style).includes("end-check")]).toEqual([style, false]);
-    v2cloud.useSkillsForTests(TAUGHT);
+    for (const style of ["bodycam", "interrogation", "courtroom", "commentary", "horror", "shorts"] as const) expect([style, addons.defaultsForStyle(style).includes("end-check")]).toEqual([style, false]);
+    agentLibrary.useSkillsForTests(TAUGHT);
     expect(addons.ofChannel("solo", "edit").find((one) => one.name === "end-check")).toEqual({ name: "end-check", on: false, from: "default", settings: {} });
   });
 
@@ -178,6 +177,7 @@ describe("on a channel that sets it", () => {
       // As the page is served it (GET /background), removal's line beside it when there's one.
       const served = await call("GET", `/api/projects/${id}/background`);
       expect(served.lines.map((one) => [one.key, one.label])).toEqual([["end-check", "Checking the edit"]]);
+      expect(await until(() => (linesOf(app, id)[0]?.total ?? 0) > 0)).toBe(true);
       expect(linesOf(app, id)[0]).toMatchObject({ done: 0, total: 1, unit: "files read" });
       expect(await until(() => linesOf(app, id).length === 0)).toBe(true);
       await Bun.sleep(200);

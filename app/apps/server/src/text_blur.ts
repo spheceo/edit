@@ -234,6 +234,8 @@ export interface Laid {
   from: number;
   to: number;
   samples: Sample[];
+  /** Its boxes the finder's, padded past the letters there already (found.ts): laid as they are, only feathered past them. */
+  padded?: boolean;
 }
 
 /**
@@ -275,9 +277,11 @@ export function blursFor(project: Project, clip: VideoClip, media: Media, tracks
         const fit = Math.min(width / mw, height / mh) * scale;
         const [x0, y0, x1, y1] = shown;
         const h = (y1 - y0) * mh * fit;
-        const pad = Math.max(PAD_LEAST * scaleOf, PAD * h) + feather;
+        // The finder's boxes are padded already: padded again by their own height, a mark's blur came out twice its
+        // words across and three times their height (Nov 29, At Work: a box of 1327×315 laid at 2171×557).
+        const pad = one.padded === true ? feather : Math.max(PAD_LEAST * scaleOf, PAD * h) + feather;
         // OCR's box stops short of a line's first and last letters (a letter showed at each end, Nov 18): a letter's width more across.
-        const across = pad + PAD_ACROSS * h;
+        const across = one.padded === true ? pad : pad + PAD_ACROSS * h;
         let rect: [number, number, number, number] = [((x0 + x1) / 2 - 0.5) * mw * fit + x, ((y0 + y1) / 2 - 0.5) * mh * fit + y, (x1 - x0) * mw * fit + 2 * across, h + 2 * pad];
         if (scale < 0.99) rect = markBlurs.insidePicture(project, clip, media, rect, into);
         values.x.push(rect[0]);
@@ -688,10 +692,11 @@ function wanted(app: App, project: Project): AdjustmentClip[] {
     if (clip.type !== "video") continue;
     // Where a strip took their words out, no blur over them; the finder's labels and marks there keep theirs (the strip is the captions' only).
     const mine = laid.get(clip.media)?.flatMap((one): Laid[] => {
-      if (!textStripCovers(project, clip.media, one.from, one.to)) return [one];
-      if (!found.isFound(one.samples)) return [];
+      const padded = found.isFound(one.samples);
+      if (!textStripCovers(project, clip.media, one.from, one.to)) return [{ ...one, padded }];
+      if (!padded) return [];
       const rest = besideCaptions(one.samples);
-      return rest === null ? [] : [{ ...one, samples: rest }];
+      return rest === null ? [] : [{ ...one, samples: rest, padded }];
     });
     const media = project.media.find((one) => one.id === clip.media);
     if (mine === undefined || media === undefined) continue;

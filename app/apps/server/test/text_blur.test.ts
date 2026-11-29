@@ -430,3 +430,19 @@ test("the person's Stop lets go of the project's tracks not started yet: another
     cleanup();
   }
 });
+
+test("the finder's boxes, padded already, are laid only feathered past them; a track's own reads get the letters' padding (Nov 29, At Work: a mark's box of 1327×315 laid at 2171×557)", () => {
+  const p = project();
+  p.clips[0] = clip({ id: "c1", track: "v1", start: 30, duration: 120, type: "video", media: "m", source_in: 0 });
+  const box: Box = [0.2, 0.7, 0.8, 0.95];
+  const samples = [
+    { t: 0, box, words: "", parts: [{ slot: "m0", box, words: "" }] },
+    { t: 3.9, box, words: "", parts: [{ slot: "m0", box, words: "" }] },
+  ];
+  const size = (padded: boolean) => blur.blursFor(p, p.clips[0] as VideoClip, p.media[0]!, [{ from: 0, to: 4, samples, padded }])[0]!.blur!;
+  const [w, h] = [0.6 * 1920, 0.25 * 1080];
+  expect(size(true).width).toBe(w + 16);
+  expect(size(true).height).toBe(h + 16);
+  expect(size(false).width).toBeGreaterThan(w + 150);
+  expect(size(false).height).toBeGreaterThan(h + 60);
+});

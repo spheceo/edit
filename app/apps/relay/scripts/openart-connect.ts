@@ -4,7 +4,13 @@
 // OpenArt through its MCP server; the relay holds the sign-in and every Edit
 // reaches OpenArt through it (`/v1/openart/mcp`), so no install ever has it.
 //
-//   bun scripts/openart-connect.ts [--env dev|prod] [--label mamagi-openart-1]
+//   bun scripts/openart-connect.ts [--env dev|prod] [--account 2]
+//
+// `--account n` is the team's account n (1 the first, the default): its values
+// are OPENART_<n>_CLIENT_ID and so on (account 1's have no number), labelled
+// mamagi-openart-<n> unless `--label` says otherwise, so a new account never
+// replaces one the team still uses (Nov 29). Add it to ACCOUNTS in the server's
+// thumbnails/openart.ts with the route /v1/openart/<n>/mcp.
 //
 // Registers a client with OpenArt (OAuth 2.1, PKCE, its dynamic
 // registration), prints the link to sign in with, and waits on this Mac
@@ -14,7 +20,7 @@
 // account's label go to Infisical (Platform, `/edit-relay`, that environment)
 // through files, never an argument or a log; then push them to the Worker:
 //
-//   bun scripts/push-secrets.ts --yes --only OPENART_CLIENT_ID,OPENART_REFRESH_TOKEN,OPENART_ACCOUNT
+//   bun scripts/push-secrets.ts --yes --only OPENART_CLIENT_ID,OPENART_REFRESH_TOKEN,OPENART_ACCOUNT   (account n: OPENART_<n>_…)
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -33,7 +39,11 @@ const flag = (name: string, fallback: string) => {
   return at >= 0 ? (args[at + 1] ?? fallback) : fallback;
 };
 const environment = flag("--env", "dev");
-const label = flag("--label", "mamagi-openart-1");
+const account = Number(flag("--account", "1"));
+if (!Number.isInteger(account) || account < 1 || account > 99) throw new Error("--account must be 1, 2, 3…");
+const label = flag("--label", `mamagi-openart-${account}`);
+const prefix = account === 1 ? "OPENART_" : `OPENART_${account}_`;
+const names = [`${prefix}CLIENT_ID`, `${prefix}REFRESH_TOKEN`, `${prefix}ACCOUNT`] as const;
 if (environment !== "dev" && environment !== "prod") throw new Error("--env must be dev or prod");
 
 type Metadata = { issuer: string; authorization_endpoint: string; token_endpoint: string; registration_endpoint: string };
@@ -107,7 +117,7 @@ console.log(`Signed in (access token for ${tokens.expires_in ?? "?"} s, scope ${
 // Each value from a file only this user can read, removed after.
 const dir = fs.mkdtempSync(join(os.tmpdir(), "openart-"));
 try {
-  const values: Record<string, string> = { OPENART_CLIENT_ID: clientId, OPENART_REFRESH_TOKEN: tokens.refresh_token, OPENART_ACCOUNT: label };
+  const values: Record<string, string> = { [names[0]]: clientId, [names[1]]: tokens.refresh_token, [names[2]]: label };
   const pairs = Object.entries(values).map(([key, value]) => {
     const path = join(dir, key);
     fs.writeFileSync(path, value, { mode: 0o600 });
@@ -118,5 +128,5 @@ try {
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }
-console.log(`Saved OPENART_CLIENT_ID, OPENART_REFRESH_TOKEN and OPENART_ACCOUNT (${label}) to Infisical ${environment} ${FOLDER}.`);
-console.log(`Now: bun scripts/push-secrets.ts${environment === "prod" ? " --env prod" : ""} --yes --only OPENART_CLIENT_ID,OPENART_REFRESH_TOKEN,OPENART_ACCOUNT`);
+console.log(`Saved ${names.join(", ")} (${label}) to Infisical ${environment} ${FOLDER}.`);
+console.log(`Now: bun scripts/push-secrets.ts${environment === "prod" ? " --env prod" : ""} --yes --only ${names.join(",")}`);

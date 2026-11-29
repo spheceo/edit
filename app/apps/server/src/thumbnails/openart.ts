@@ -16,7 +16,8 @@
 // relay holds it and the dev relay forwards to it (OPENART_UPSTREAM in
 // wrangler's [env.dev.vars]; OPENART_RELAY_TOKEN the same in both). A second
 // account is a line in ACCOUNTS plus its sign-in on the relay at its own
-// route; the one in use per Mac is in <home>/openart-account.json.
+// route (account n: /v1/openart/<n>/mcp, `openart-connect.ts --account n`);
+// the one in use per Mac is in <home>/openart-account.json.
 
 import * as fs from "node:fs";
 
@@ -38,7 +39,11 @@ const record = (value: unknown): Json | null => (value !== null && typeof value 
  * page's account menu; the first until someone picks another).
  */
 export type Account = { id: string; name: string; route: string };
-export const ACCOUNTS: Account[] = [{ id: "mamagi-openart-1", name: "OpenArt 1", route: "/v1/openart/mcp" }];
+export const ACCOUNTS: Account[] = [
+  { id: "mamagi-openart-1", name: "OpenArt 1", route: "/v1/openart/mcp" },
+  // Nov 29: a second team account, kept beside the first (the relay's OPENART_2_*).
+  { id: "mamagi-openart-2", name: "OpenArt 2", route: "/v1/openart/2/mcp" },
+];
 
 const CHOICE = "openart-account.json";
 let home: string | null = null;

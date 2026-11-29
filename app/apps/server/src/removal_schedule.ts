@@ -75,7 +75,7 @@ export async function resume(app: App): Promise<number> {
   for (const summary of app.store.list()) {
     if (summary.problem !== undefined || summary.modified_ms < since || summary.clips === 0) continue;
     const project = app.store.get(summary.id)?.project;
-    if (project === undefined || !project.channel || asks.inForce(removal.lessonOf(project), app.store.home, summary.id) === null) continue;
+    if (project === undefined || !project.channel || asks.isUnchangedFromCloud(app.store.home, summary.id, project) || asks.inForce(removal.lessonOf(project), app.store.home, summary.id) === null) continue;
     count += 1;
     await ensure(app, summary.id).catch((error: unknown) => diag.warn("removal", `${summary.id}: resuming: ${diag.messageOf(error)}`));
   }
@@ -106,6 +106,8 @@ const ensuring = new Map<string, Promise<void>>();
 async function ensureNow(app: App, id: string): Promise<void> {
   const live = app.store.get(id);
   if (live === null) return cloud.stopWaiting(id);
+  // Opened from the cloud with removal already done elsewhere and not re-cut here: stay quiet on open, resume, and export.
+  if (asks.isUnchangedFromCloud(app.store.home, id, live.project)) return;
   // A Reuse link to someone else's upload is a source played whole: planned as any footage (reuse_owner.ts).
   await reuseOwner.check(app, id).catch((error: unknown) => diag.warn("removal", `${id}: checking whose its Reuse links are: ${diag.messageOf(error)}`));
   // What this plan asks to wait for (uploads still going up from here) is all the project waits for once it's in.
@@ -668,8 +670,11 @@ export function backgroundOf(id: string): Status["background"] {
  */
 export function stop(app: App, id: string, kinds: readonly removal.Kind[] = removal.KINDS): void {
   const all = removal.KINDS.every((kind) => kinds.includes(kind));
-  if (all) asks.setStopped(app.store.home, id, true);
-  else asks.stopParts(app.store.home, id, [...kinds]);
+  if (all) {
+    clearTimeout(resting.get(id));
+    resting.delete(id);
+    asks.setStopped(app.store.home, id, true);
+  } else asks.stopParts(app.store.home, id, [...kinds]);
   if (kinds.includes("watermarks")) watermarkRemoval.stop(id);
   if (kinds.includes("subtitles") || kinds.includes("text")) {
     textRemoval.stopped(id);
@@ -791,13 +796,17 @@ let wakeGeneration = 0;
 /** Each project's removal to plan again once pieces RunPod refused may be sent again, by project and the minute it's due (`start`). */
 const retries = new Map<string, ReturnType<typeof setTimeout>>();
 
+let heldBackListener: ((id: string) => void) | null = null;
+
 /** Every project of a channel taught to take theirs out is brought up to date as soon as its edits rest, and again when the server starts (`resume`), here (not a save pulled from another Mac); every export waits for its pieces still out. */
 export function start(app: App): void {
   // A piece RunPod refused is held back a while (remover_cloud.ts `timing.refusedRetryMs`): its project's removal is planned again then (respecting a
   // Stop), so a topped-up account gets it done without an edit or an export to set it going.
   // One wake-up per project and minute it's due: each refusal's hold ends on its own (they come in bursts, the relay
   // failing a whole pool at once, so a handful at most), and a burst is planned again once, after the hold of its last.
-  removerCloud.heldBack.push((id) => {
+  const prevHeld = heldBackListener === null ? -1 : removerCloud.heldBack.indexOf(heldBackListener);
+  if (prevHeld >= 0) removerCloud.heldBack.splice(prevHeld, 1);
+  heldBackListener = (id) => {
     const hold = removerCloud.timing.refusedRetryMs;
     // A thirtieth of the hold (a minute of the half hour): refusals that close together share one wake-up, just after the last one's hold ends.
     const step = Math.max(1, Math.round(hold / 30));
@@ -810,7 +819,8 @@ export function start(app: App): void {
     }, slot * step - Date.now());
     timer.unref?.();
     retries.set(key, timer);
-  });
+  };
+  removerCloud.heldBack.push(heldBackListener);
   burned.theirs.takenOut = (project, one) => textRemoval.theirsTakenOut(app, project, one);
   readyWaits.push((ready, id, limitMs, signal) => waitForPieces(ready, id, limitMs, signal));
   // An original that went up from here: the projects that waited for it (cloud.ts `waitFor`: RunPod's finder read and
@@ -867,11 +877,14 @@ export function reset(): void {
   wentWithout.clear();
   for (const timer of retries.values()) clearTimeout(timer);
   retries.clear();
+  for (const timer of resting.values()) clearTimeout(timer);
+  resting.clear();
   looked.clear();
   active.clear();
   wakes.clear();
   replanning.clear();
   ensuring.clear();
+  textRemoval.resetState();
   wakeGeneration += 1;
   if (watcher !== null) clearInterval(watcher);
   watcher = null;

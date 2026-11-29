@@ -9,17 +9,28 @@
 // Asks are kept per project in `<home>/removal-asks.json`, so a restart picks
 // the work up again; the workers read them through `scope` and `inForce`.
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 
+import { isOverlay, TRACKED } from "./clean_strips.ts";
+import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
 import { writeAtomic } from "./files.ts";
+import type { Project } from "./model.ts";
 import { join } from "./paths.ts";
+import { trackOf } from "./project.ts";
 import * as removalHeld from "./removal_held.ts";
 import * as removal from "./removal_lesson.ts";
 
 export type Spans = [number, number][];
 /** Their watermark marked where it sits: a file's source seconds [from, to) and its box there (shares of the file's picture). */
 export type BoxMark = [number, number, [number, number, number, number]];
+
+export interface TrackRef {
+  source: string;
+  from: number;
+  to: number;
+}
 
 export interface Ask {
   at: number;
@@ -38,8 +49,19 @@ export interface Ask {
 const fileOf = (home: string) => join(home, "removal-asks.json");
 const stopFileOf = (home: string) => join(home, "removal-stopped.json");
 const partsFileOf = (home: string) => join(home, "removal-parts-stopped.json");
+const tracksFileOf = (home: string) => join(home, "removal-tracks.json");
+const cloudFileOf = (home: string) => join(home, "removal-cloud.json");
+const cloudStateKey = (id: string) => `edit/cleaned/projects/${id}.json`;
+
 type PartsStopped = Record<string, Partial<Record<removal.Kind, number>>>;
-let kept: { home: string; asks: Record<string, Ask[]>; stopped: Record<string, number>; parts: PartsStopped } | null = null;
+let kept: {
+  home: string;
+  asks: Record<string, Ask[]>;
+  stopped: Record<string, number>;
+  parts: PartsStopped;
+  tracks: Record<string, TrackRef[]>;
+  fromCloud: Record<string, string>;
+} | null = null;
 
 function read<T>(file: string): T | null {
   try {
@@ -51,7 +73,14 @@ function read<T>(file: string): T | null {
 
 function loaded(home: string): NonNullable<typeof kept> {
   if (kept?.home !== home) {
-    kept = { home, asks: read<Record<string, Ask[]>>(fileOf(home)) ?? {}, stopped: read<Record<string, number>>(stopFileOf(home)) ?? {}, parts: read<PartsStopped>(partsFileOf(home)) ?? {} };
+    kept = {
+      home,
+      asks: read<Record<string, Ask[]>>(fileOf(home)) ?? {},
+      stopped: read<Record<string, number>>(stopFileOf(home)) ?? {},
+      parts: read<PartsStopped>(partsFileOf(home)) ?? {},
+      tracks: read<Record<string, TrackRef[]>>(tracksFileOf(home)) ?? {},
+      fromCloud: read<Record<string, string>>(cloudFileOf(home)) ?? {},
+    };
   }
   return kept;
 }
@@ -63,6 +92,178 @@ function keep(file: string, value: unknown): void {
     writeAtomic(file, JSON.stringify(value));
   } catch (error) {
     diag.warn("removal", `keeping what was asked: ${diag.messageOf(error)}`);
+  }
+}
+
+/** Whether `project` already carries text blurs or cleaned strips from an earlier removal run. */
+export function hasExistingRemoval(project: Project): boolean {
+  return (
+    project.clips.some((clip) => clip.type === "adjustment" && (clip.name ?? "").startsWith(`${TRACKED} · `)) ||
+    project.media.some((media) => media.cleans != null)
+  );
+}
+
+/** Deterministic fingerprint of `project`'s visible footage clips (changes on re-cuts, unchanged by renames/audio/exports). */
+export function clipFingerprint(project: Project): string {
+  const mediaById = new Map(project.media.map((one) => [one.id, one]));
+  const rows = project.clips
+    .filter((clip): clip is Extract<Project["clips"][number], { type: "video" }> => clip.type === "video" && !isOverlay(clip) && trackOf(project, clip.track)?.hidden !== true)
+    .filter((clip) => {
+      const media = mediaById.get(clip.media);
+      return media !== undefined && media.kind === "video" && media.cleans == null && media.effect == null;
+    })
+    .map((clip) => [clip.id, clip.media, clip.track, clip.start, clip.duration, clip.source_in, clip.speed, clip.transform, clip.keyframes ?? null])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  return createHash("sha256").update(JSON.stringify(rows)).digest("hex").slice(0, 32);
+}
+
+/** Notes that `id` was downloaded from the cloud with removal already done elsewhere (stays quiet until re-cut or asked). */
+export function markFromCloud(home: string, id: string, project: Project): void {
+  const state = loaded(home).fromCloud;
+  state[id] = clipFingerprint(project);
+  keep(cloudFileOf(home), state);
+}
+
+/** Clears the cloud-opened quiet marker for `id` (after a re-cut, an explicit ask, or a Stop). */
+export function clearFromCloud(home: string, id: string): void {
+  const state = loaded(home).fromCloud;
+  if (state[id] === undefined) return;
+  delete state[id];
+  keep(cloudFileOf(home), state);
+}
+
+/**
+ * True when `id` arrived from the cloud with removal already done and its visible footage clips haven't been re-cut
+ * since. If its footage clips changed, automatically clears the marker and returns false so removal updates the re-cut.
+ */
+export function isUnchangedFromCloud(home: string, id: string, project: Project): boolean {
+  const state = loaded(home).fromCloud;
+  const saved = state[id];
+  if (saved === undefined) return false;
+  if (saved === clipFingerprint(project)) return true;
+  delete state[id];
+  keep(cloudFileOf(home), state);
+  return false;
+}
+
+/** Records a tracked blur span used by `id`, persisted locally and synced to R2 so another computer can re-lay re-cuts without re-tracking. */
+export function noteTrack(home: string, id: string, ref: TrackRef): void {
+  const state = loaded(home).tracks;
+  const list = state[id] ?? [];
+  const fromMs = Math.round(ref.from * 1000);
+  const toMs = Math.round(ref.to * 1000);
+  if (list.some((one) => one.source === ref.source && Math.round(one.from * 1000) === fromMs && Math.round(one.to * 1000) === toMs)) return;
+  state[id] = [...list, ref].slice(-500);
+  keep(tracksFileOf(home), state);
+  schedulePush(home, id);
+}
+
+/** Tracked blur spans recorded for `id`. */
+export function tracksOf(home: string, id: string): TrackRef[] {
+  return loaded(home).tracks[id] ?? [];
+}
+
+export interface CloudProjectState {
+  version: 1;
+  savedAt: number;
+  asks: Ask[];
+  stopped?: number;
+  parts?: Partial<Record<removal.Kind, number>>;
+  tracks?: TrackRef[];
+}
+
+const pushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function schedulePush(home: string, id: string): void {
+  if (!cloud.enabled()) return;
+  const key = `${home}|${id}`;
+  clearTimeout(pushTimers.get(key));
+  const timer = setTimeout(() => {
+    pushTimers.delete(key);
+    void pushCloudState(home, id);
+  }, 50);
+  timer.unref?.();
+  pushTimers.set(key, timer);
+}
+
+async function pushCloudState(home: string, id: string): Promise<void> {
+  if (!cloud.enabled()) return;
+  const state = loaded(home);
+  const payload: CloudProjectState = {
+    version: 1,
+    savedAt: Date.now(),
+    asks: state.asks[id] ?? [],
+    ...(state.stopped[id] !== undefined ? { stopped: state.stopped[id] } : {}),
+    ...(state.parts[id] !== undefined ? { parts: state.parts[id] } : {}),
+    ...(state.tracks[id]?.length ? { tracks: state.tracks[id] } : {}),
+  };
+  try {
+    await fetch(await cloud.presign(cloudStateKey(id), "PUT"), {
+      method: "PUT",
+      body: JSON.stringify(payload),
+      headers: { "content-type": "application/json" },
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (error) {
+    diag.warn("removal", `${id}: syncing removal state to cloud: ${diag.messageOf(error)}`);
+  }
+}
+
+/** Pulls project `id`'s synced removal state (`asks`, `stopped`, `parts`, `tracks`) from R2 and merges it into local state. */
+export async function pullCloudState(home: string, id: string): Promise<CloudProjectState | null> {
+  if (!cloud.enabled()) return null;
+  try {
+    const answer = await fetch(await cloud.presign(cloudStateKey(id), "GET"), { signal: AbortSignal.timeout(15_000) });
+    if (!answer.ok) return null;
+    const raw = (await answer.json().catch(() => null)) as Partial<CloudProjectState> | null;
+    if (raw === null || raw.version !== 1 || !Array.isArray(raw.asks)) return null;
+    const state = loaded(home);
+    if (raw.asks.length > 0) {
+      const local = state.asks[id] ?? [];
+      const seen = new Set(local.map((one) => `${one.at}:${one.mark ?? ""}:${JSON.stringify(one.kinds)}`));
+      const added = raw.asks.filter((one) => !seen.has(`${one.at}:${one.mark ?? ""}:${JSON.stringify(one.kinds)}`));
+      if (added.length > 0) {
+        state.asks[id] = [...local, ...added].sort((a, b) => a.at - b.at).slice(-50);
+        keep(fileOf(home), state.asks);
+      }
+    }
+    if (typeof raw.stopped === "number" && (state.stopped[id] === undefined || raw.stopped > state.stopped[id]!)) {
+      state.stopped[id] = raw.stopped;
+      keep(stopFileOf(home), state.stopped);
+    }
+    if (raw.parts !== undefined && typeof raw.parts === "object") {
+      const mergedParts = { ...state.parts[id] };
+      let changed = false;
+      for (const kind of removal.KINDS) {
+        const at = raw.parts[kind];
+        if (typeof at === "number" && (mergedParts[kind] === undefined || at > mergedParts[kind]!)) {
+          mergedParts[kind] = at;
+          changed = true;
+        }
+      }
+      if (changed) {
+        state.parts[id] = mergedParts;
+        keep(partsFileOf(home), state.parts);
+      }
+    }
+    if (Array.isArray(raw.tracks) && raw.tracks.length > 0) {
+      const local = state.tracks[id] ?? [];
+      const seen = new Set(local.map((one) => `${one.source}|${Math.round(one.from * 1000)}|${Math.round(one.to * 1000)}`));
+      const added = raw.tracks.filter(
+        (one) =>
+          typeof one?.source === "string" &&
+          typeof one.from === "number" &&
+          typeof one.to === "number" &&
+          !seen.has(`${one.source}|${Math.round(one.from * 1000)}|${Math.round(one.to * 1000)}`),
+      );
+      if (added.length > 0) {
+        state.tracks[id] = [...local, ...added].slice(-500);
+        keep(tracksFileOf(home), state.tracks);
+      }
+    }
+    return raw as CloudProjectState;
+  } catch {
+    return null;
   }
 }
 
@@ -88,10 +289,13 @@ export function liveAsks(home: string, id: string): Ask[] {
 /** The chat's Stop, kept across restarts; `false`: going again (an ask). */
 export function setStopped(home: string, id: string, stopped: boolean): void {
   const state = loaded(home).stopped;
-  if (stopped) state[id] = Date.now();
-  else if (state[id] === undefined) return;
+  if (stopped) {
+    state[id] = Date.now();
+    clearFromCloud(home, id);
+  } else if (state[id] === undefined) return;
   else delete state[id];
   keep(stopFileOf(home), state);
+  schedulePush(home, id);
 }
 
 /**
@@ -104,6 +308,7 @@ export function stopParts(home: string, id: string, kinds: removal.Kind[]): void
   const now = Date.now();
   state[id] = { ...state[id], ...Object.fromEntries(kinds.map((kind) => [kind, now])) };
   keep(partsFileOf(home), state);
+  schedulePush(home, id);
 }
 
 /** When part `kind` of project `id` was stopped alone, if it was. */
@@ -127,6 +332,8 @@ export function add(home: string, id: string, ask: Ask): void {
   const asks = all(home);
   asks[id] = [...(asks[id] ?? []), ask].slice(-50);
   keep(fileOf(home), asks);
+  clearFromCloud(home, id);
+  schedulePush(home, id);
 }
 
 /**
@@ -246,4 +453,6 @@ export function markedBoxes(home: string, id: string): Map<string, BoxMark[]> {
 /** For tests: nothing remembered here (the file stays). */
 export function reset(): void {
   kept = null;
+  for (const timer of pushTimers.values()) clearTimeout(timer);
+  pushTimers.clear();
 }

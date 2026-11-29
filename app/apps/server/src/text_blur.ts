@@ -27,12 +27,14 @@
 // gives way, and their subtitles count as gone (clean_strips.ts
 // `strippedFrames`).
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
 import type { App } from "./app.ts";
 import { isOverlay, TRACKED } from "./clean_strips.ts";
+import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
 import * as found from "./found.ts";
@@ -427,12 +429,17 @@ function wellPlaced(project: Project, lanes: Lanes, clip: Project["clips"][numbe
   return span === null || (at >= span[0] && at <= span[1]);
 }
 
+/** Whether `project` already has tracked text blurs laid on its timeline. */
+export const hasTrackedBlurs = (project: Project): boolean => project.clips.some(isTracked);
+
 /**
- * Lays exactly `want` (from `blursFor`) in `project`: those already there as
- * they'd be are kept (their ids and lanes), the rest of the tracked blurs go,
- * the missing are added. Whether anything changed.
+ * Lays `want` (from `blursFor`) in `project`: those already there as they'd be
+ * are kept (their ids and lanes), any existing tracked blur for which `keep`
+ * returns true stays untouched (e.g. files without a complete record on this
+ * computer, or pre-Stop blurs outside a partial post-Stop ask), the rest of the
+ * tracked blurs go, and the missing are added. Returns whether anything changed.
  */
-export function lay(project: Project, want: AdjustmentClip[]): boolean {
+export function lay(project: Project, want: AdjustmentClip[], keep: (clip: AdjustmentClip) => boolean = () => false): boolean {
   const standing = new Map<string, string[]>();
   const before = lanesOf(project);
   // One on a lane over our captions (laid before the lane rule) is laid again where it belongs.
@@ -450,10 +457,10 @@ export function lay(project: Project, want: AdjustmentClip[]): boolean {
     if (match !== undefined) kept.add(match);
     else missing.push(one);
   }
-  const gone = project.clips.filter((clip) => isTracked(clip) && !kept.has(clip.id));
+  const gone = project.clips.filter((clip): clip is AdjustmentClip => clip.type === "adjustment" && isTracked(clip) && !kept.has(clip.id) && !keep(clip));
   if (gone.length === 0 && missing.length === 0) return false;
   const emptied = new Set(gone.map((clip) => clip.track));
-  const leaving = new Set(gone);
+  const leaving = new Set<Project["clips"][number]>(gone);
   project.clips = project.clips.filter((clip) => !leaving.has(clip));
   const used = new Set(project.clips.map((clip) => clip.track));
   project.tracks = project.tracks.filter((track) => !emptied.has(track.id) || used.has(track.id));
@@ -472,12 +479,24 @@ export function lay(project: Project, want: AdjustmentClip[]): boolean {
 // ---------------------------------------------------------------------------
 // The work, in the background
 
+export interface EnsureOptions {
+  /** When true (stopped or part-stopped), existing tracked blurs outside newly-asked known spans are preserved. */
+  preserveExisting?: boolean;
+  /** Media ids this computer has a complete record for; blurs on any other media id are never removed. */
+  knownMedia?: Set<string>;
+}
+
 const pieces = new Map<string, Map<string, BlurPiece>>();
 /** Each project's last plans (a track that's done lays them again). */
 const plans = new Map<string, BlurPlan[]>();
+/** Each project's preservation options for `layNow`. */
+const optionsByProject = new Map<string, EnsureOptions>();
+/** Per-project stop generation: in-flight tracks from before a Stop are dropped instead of laid. */
+const stopGen = new Map<string, number>();
 /** Tracks read, by file and seconds. */
 const tracks = new Map<string, Sample[]>();
-/** Tracks to read, one at a time (OCR on the CPU, beside everything else). */
+/** Tracks already uploaded to R2 in this process (avoids repeat PUTs on lazy disk backfill). */
+const sharedTracks = new Set<string>();
 /** Tracks to read, each with its project (a media id like "m6" is only unique within one). */
 const queue: { key: string; project: string; run: () => Promise<void> }[] = [];
 let busy: Promise<void> | null = null;
@@ -485,6 +504,58 @@ let busy: Promise<void> | null = null;
 const trackKey = (source: string, from: number, to: number) => `${source}|${Math.round(from * 1000)}|${Math.round(to * 1000)}`;
 const fileOf = (app: App, source: string, from: number, to: number) =>
   join(app.store.cacheDir(), "cleaned", "tracks", source.replace(/[^a-z0-9]+/giu, "-").slice(0, 80), `${Math.round(from * 1000)}-${Math.round(to * 1000)}.v${VERSION}.json`);
+const cloudTrackKey = (source: string, from: number, to: number) =>
+  `edit/cleaned/tracks/${createHash("sha256").update(source).digest("hex").slice(0, 32)}/${Math.round(from * 1000)}-${Math.round(to * 1000)}.v${VERSION}.json`;
+
+function writeLocalTrack(app: App, source: string, from: number, to: number, samples: Sample[]): void {
+  const file = fileOf(app, source, from, to);
+  // Its folder (paths.join keeps ".." as a name: Nov 19, every track's file was made a folder and its write failed, EISDIR).
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  // A folder left in its place by a build before: empty, made by that mistake.
+  if (fs.statSync(file, { throwIfNoEntry: false })?.isDirectory() === true) fs.rmSync(file, { recursive: true, force: true });
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(samples));
+  fs.renameSync(`${file}.tmp`, file);
+  tracks.set(trackKey(source, from, to), samples);
+}
+
+async function saveCloudTrack(source: string, from: number, to: number, samples: Sample[]): Promise<void> {
+  if (!cloud.enabled()) return;
+  const key = trackKey(source, from, to);
+  try {
+    const put = await fetch(await cloud.presign(cloudTrackKey(source, from, to), "PUT"), {
+      method: "PUT",
+      body: JSON.stringify(samples),
+      headers: { "content-type": "application/json" },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (put.ok) sharedTracks.add(key);
+  } catch (error) {
+    diag.warn("removal", `track cache couldn't go up: ${diag.messageOf(error)}`);
+  }
+}
+
+async function fetchCloudTrack(app: App, source: string, from: number, to: number): Promise<Sample[] | null> {
+  if (!cloud.enabled()) return null;
+  try {
+    const answer = await fetch(await cloud.presign(cloudTrackKey(source, from, to), "GET"), { signal: AbortSignal.timeout(15_000) });
+    if (!answer.ok) return null;
+    const raw = (await answer.json().catch(() => null)) as Sample[] | null;
+    if (!Array.isArray(raw)) return null;
+    writeLocalTrack(app, source, from, to, raw);
+    sharedTracks.add(trackKey(source, from, to));
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+function shareKept(source: string, from: number, to: number, samples: Sample[]): void {
+  if (!cloud.enabled()) return;
+  const key = trackKey(source, from, to);
+  if (sharedTracks.has(key)) return;
+  sharedTracks.add(key);
+  void saveCloudTrack(source, from, to, samples);
+}
 
 function known(app: App, source: string, from: number, to: number): Sample[] | null {
   const key = trackKey(source, from, to);
@@ -499,10 +570,42 @@ function known(app: App, source: string, from: number, to: number): Sample[] | n
   try {
     const kept = JSON.parse(fs.readFileSync(fileOf(app, source, from, to), "utf8")) as Sample[];
     tracks.set(key, kept);
+    shareKept(source, from, to, kept);
     return kept;
   } catch {
     return null;
   }
+}
+
+/** Whether this computer already has a track (in memory, via finder, or on disk) for `(source, from, to)`. */
+export function hasKnownTrack(app: App, source: string, from: number, to: number): boolean {
+  return known(app, source, from, to) !== null;
+}
+
+/** Pulls missing tracks for `plans` from R2 into local cache so a moved project re-lays blurs without re-tracking. */
+export async function hydrate(app: App, given: BlurPlan[]): Promise<void> {
+  if (!cloud.enabled() || given.length === 0) return;
+  const missing: { source: string; from: number; to: number }[] = [];
+  const seen = new Set<string>();
+  for (const plan of given) {
+    for (const [from, to] of plan.spans) {
+      if (known(app, plan.source, from, to) !== null) continue;
+      const key = trackKey(plan.source, from, to);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      missing.push({ source: plan.source, from, to });
+    }
+  }
+  if (missing.length === 0) return;
+  await Promise.all(missing.map(({ source, from, to }) => fetchCloudTrack(app, source, from, to)));
+}
+
+/** Pulls referenced tracks (from a project's cloud removal state) from R2 into local cache. */
+export async function pullTracks(app: App, refs: { source: string; from: number; to: number }[]): Promise<void> {
+  if (!cloud.enabled() || refs.length === 0) return;
+  const missing = refs.filter(({ source, from, to }) => known(app, source, from, to) === null);
+  if (missing.length === 0) return;
+  await Promise.all(missing.map(({ source, from, to }) => fetchCloudTrack(app, source, from, to)));
 }
 
 // A file read again by the finder: the tracks made from its old boxes go.
@@ -512,6 +615,9 @@ found.whenRead.push((source) => {
 
 /** Called when one of a project's stretches is tracked (text_removal.ts cleans it then, where it's cleaned). */
 export const whenTracked: ((app: App, id: string) => void)[] = [];
+
+/** Called when a project saves or reuses a track (removal_asks.ts records its ref in the project's cloud state). */
+export const onTrackSaved: ((app: App, id: string, ref: { source: string; from: number; to: number }) => void)[] = [];
 
 /** Cached vertical bounds [minY, maxY] of each tracked stretch's surviving slots (null: no words). */
 const yRanges = new WeakMap<Sample[], [number, number] | null>();
@@ -614,16 +720,50 @@ function wanted(app: App, project: Project): AdjustmentClip[] {
   return out;
 }
 
-async function layNow(app: App, id: string): Promise<void> {
+/**
+ * Decides whether an existing tracked blur not matched by `want` must be kept:
+ * - Never remove tracked blurs for a footage file this computer has no complete record for yet (`knownMedia`),
+ *   or over source seconds whose track is still untracked;
+ * - On a stopped/part-stopped project (`preserveExisting`), preserve every existing blur outside the newly-asked known spans.
+ */
+function keepFor(app: App, project: Project, id: string): (clip: AdjustmentClip) => boolean {
+  const opts = optionsByProject.get(id);
+  const projectPlans = plans.get(id) ?? [];
+  const fps = fpsOf(project);
+  const videos = new Map<string, VideoClip>();
+  for (const clip of project.clips) if (clip.type === "video") videos.set(clip.id, clip);
+  return (clip) => {
+    const owner = videos.get(ownerOf(clip));
+    if (owner === undefined) return false;
+    if (opts?.knownMedia !== undefined && !opts.knownMedia.has(owner.media)) return true;
+    const speed = owner.speed || 1;
+    const clipFrom = owner.source_in + ((clip.start - owner.start) / fps) * speed;
+    const clipTo = owner.source_in + ((clipEnd(clip) - owner.start) / fps) * speed;
+    const mediaPlans = projectPlans.filter((plan) => plan.media.id === owner.media);
+    // Still tracking a span overlapping this existing blur: keep the existing blur until the new track arrives.
+    if (mediaPlans.some((plan) => plan.spans.some(([from, to]) => from < clipTo && to > clipFrom && known(app, plan.source, from, to) === null))) return true;
+    if (opts?.preserveExisting === true) {
+      const coveredByAsked = mediaPlans.some((plan) => plan.spans.some(([from, to]) => from < clipTo && to > clipFrom && known(app, plan.source, from, to) !== null));
+      if (!coveredByAsked) return true;
+    }
+    return false;
+  };
+}
+
+async function layNow(app: App, id: string, gen?: number): Promise<void> {
+  if (gen !== undefined && (stopGen.get(id) ?? 0) !== gen) return;
   const live = app.store.get(id);
   if (live === null) return;
   const want = wanted(app, live.project);
+  const keep = keepFor(app, live.project, id);
   // Nothing to change: no save (an unchanged save would still wake every watcher).
-  if (lay(structuredClone(live.project), want) === false) return;
+  if (lay(structuredClone(live.project), want, keep) === false) return;
   // A quick write to this project: only its own play holds it (playing.ts `whenProjectIdle`).
   await playing.whenProjectIdle(id);
+  if (gen !== undefined && (stopGen.get(id) ?? 0) !== gen) return;
   await app.store.update(id, "text removal", (project) => {
-    lay(project, wanted(app, project));
+    if (gen !== undefined && (stopGen.get(id) ?? 0) !== gen) return;
+    lay(project, wanted(app, project), keepFor(app, project, id));
   });
 }
 
@@ -632,16 +772,20 @@ async function layNow(app: App, id: string): Promise<void> {
  * of the blur's files): what's tracked is laid at once, what isn't is read in
  * the background and laid as each is done, what's no longer wanted goes.
  */
-export async function ensure(app: App, id: string, given: BlurPlan[]): Promise<void> {
+export async function ensure(app: App, id: string, given: BlurPlan[], options: EnsureOptions = {}): Promise<void> {
+  const gen = stopGen.get(id) ?? 0;
   plans.set(id, given);
+  optionsByProject.set(id, options);
   const mine = new Map<string, BlurPiece>();
   const was = pieces.get(id);
   for (const plan of given) {
     for (const [from, to] of plan.spans) {
       const key = `blur:${plan.media.id}@${Math.round(from * 1000)}-${Math.round(to * 1000)}`;
       const had = was?.get(key);
-      if (known(app, plan.source, from, to) !== null) {
+      const hit = known(app, plan.source, from, to);
+      if (hit !== null) {
         mine.set(key, { key, media: plan.media.id, name: plan.media.name, from, to, state: "done" });
+        if (!found.isFound(hit)) for (const listener of onTrackSaved) listener(app, id, { source: plan.source, from, to });
         continue;
       }
       if (had !== undefined && had.state !== "done") {
@@ -655,42 +799,46 @@ export async function ensure(app: App, id: string, given: BlurPlan[]): Promise<v
         key,
         project: id,
         run: async () => {
+          if ((stopGen.get(id) ?? 0) !== gen) return;
           piece.state = "running";
           try {
-            const size: [number, number] = [plan.media.width || 1920, plan.media.height || 1080];
-            const region = regionOf(plan);
+            let samples = await fetchCloudTrack(app, plan.source, from, to);
+            if ((stopGen.get(id) ?? 0) !== gen) return;
             const started = Date.now();
-            // Read on a rented CPU machine when the relay does removal there (remover_cloud.ts, the same text_track.ts), else here.
-            const key = removerCloud.keyOf(plan.media);
-            let samples: Sample[];
-            if (key !== undefined && (await removerCloud.on())) samples = await removerCloud.track(key, size, plan.media.fps || 30, region, plan, from, to);
-            else {
-              const input = await cloudMedia.originalInput(app.store.cacheDir(), plan.media);
-              const reading = reader.open(input, size, plan.media.fps || 30, region);
-              samples = await track(plan, from, to, (times, keep) => reading.read(times, keep)).finally(() => reading.close());
+            if (samples === null) {
+              const size: [number, number] = [plan.media.width || 1920, plan.media.height || 1080];
+              const region = regionOf(plan);
+              // Read on a rented CPU machine when the relay does removal there (remover_cloud.ts, the same text_track.ts), else here.
+              const cloudKey = removerCloud.keyOf(plan.media);
+              if (cloudKey !== undefined && (await removerCloud.on())) samples = await removerCloud.track(cloudKey, size, plan.media.fps || 30, region, plan, from, to);
+              else {
+                const input = await cloudMedia.originalInput(app.store.cacheDir(), plan.media);
+                const reading = reader.open(input, size, plan.media.fps || 30, region);
+                samples = await track(plan, from, to, (times, keep) => reading.read(times, keep)).finally(() => reading.close());
+              }
+              writeLocalTrack(app, plan.source, from, to, samples);
+              void saveCloudTrack(plan.source, from, to, samples);
+              diag.info("removal", `${id}: ${plan.media.name} ${Math.round(from)}–${Math.round(to)} s tracked for the blur in ${Math.round((Date.now() - started) / 1000)} s (${samples.length} reads, words in ${samples.filter((one) => one.box !== null).length})`);
             }
-            const file = fileOf(app, plan.source, from, to);
-            // Its folder (paths.join keeps ".." as a name: Nov 19, every track's file was made a folder and its write failed, EISDIR).
-            fs.mkdirSync(path.dirname(file), { recursive: true });
-            // A folder left in its place by a build before: empty, made by that mistake.
-            if (fs.statSync(file, { throwIfNoEntry: false })?.isDirectory() === true) fs.rmSync(file, { recursive: true, force: true });
-            fs.writeFileSync(file, JSON.stringify(samples));
-            tracks.set(trackKey(plan.source, from, to), samples);
             piece.state = "done";
-            diag.info("removal", `${id}: ${plan.media.name} ${Math.round(from)}–${Math.round(to)} s tracked for the blur in ${Math.round((Date.now() - started) / 1000)} s (${samples.length} reads, words in ${samples.filter((one) => one.box !== null).length})`);
+            if ((stopGen.get(id) ?? 0) !== gen) return;
+            for (const listener of onTrackSaved) listener(app, id, { source: plan.source, from, to });
           } catch (error) {
             piece.state = "failed";
             piece.why = diag.messageOf(error);
+            if ((stopGen.get(id) ?? 0) !== gen) return;
             diag.warn("removal", `${id}: ${plan.media.name} ${Math.round(from)}–${Math.round(to)} s couldn't be tracked for the blur: ${piece.why}`);
           }
-          await layNow(app, id).catch((error: unknown) => diag.warn("removal", `${id}: laying the tracked blur: ${diag.messageOf(error)}`));
+          if ((stopGen.get(id) ?? 0) !== gen) return;
+          await layNow(app, id, gen).catch((error: unknown) => diag.warn("removal", `${id}: laying the tracked blur: ${diag.messageOf(error)}`));
+          if ((stopGen.get(id) ?? 0) !== gen) return;
           for (const listener of whenTracked) listener(app, id);
         },
       });
     }
   }
   pieces.set(id, mine);
-  await layNow(app, id);
+  await layNow(app, id, gen);
   drain();
 }
 
@@ -716,14 +864,15 @@ function drain(): void {
 }
 
 /**
- * The person's Stop (removal_schedule.ts `stop`): the project's tracks not started yet are let go, so nothing more
- * is read for it (Nov 19: two stopped compilations' 190 queued tracks, ~2 h of footage, kept every other project's
- * waiting behind them); what's tracked and laid stays, a track under way finishes.
+ * The person's Stop (removal_schedule.ts `stop`): the project's tracks not started yet are let go, and any track
+ * already in flight is dropped when it finishes instead of laying onto the timeline or waking inpainting.
  */
 export function stop(id: string): void {
+  stopGen.set(id, (stopGen.get(id) ?? 0) + 1);
   for (let at = queue.length - 1; at >= 0; at--) if (queue[at]!.project === id) queue.splice(at, 1);
-  const mine = pieces.get(id);
-  if (mine !== undefined) for (const [key, piece] of mine) if (piece.state === "queued") mine.delete(key);
+  pieces.delete(id);
+  plans.delete(id);
+  optionsByProject.delete(id);
 }
 
 /** Resolves once nothing is being tracked (tests). */
@@ -735,6 +884,9 @@ export async function settled(): Promise<void> {
 export function reset(): void {
   pieces.clear();
   plans.clear();
+  optionsByProject.clear();
+  stopGen.clear();
   tracks.clear();
+  sharedTracks.clear();
   queue.length = 0;
 }

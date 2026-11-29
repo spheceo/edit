@@ -448,6 +448,22 @@ export function slowedFrom(project: Pick<Project, "media">, media: Media): Media
 }
 
 /**
+ * Synced `text_blur` tracks already recorded for project `id` and `source` that overlap `shown` and sit wholly
+ * within `within` (so a re-cut on another computer reuses the cloud track without re-tracking or spilling past a partial ask).
+ */
+function syncedSpansFor(app: App, id: string, source: string, shown: [number, number][], within: [number, number][]): [number, number][] {
+  const out: [number, number][] = [];
+  for (const ref of asks.tracksOf(app.store.home, id)) {
+    if (ref.source !== source) continue;
+    const hit = sections.intersect(shown, [[ref.from, ref.to]]);
+    if (hit.length === 0) continue;
+    if (sections.minus(hit, within).length > 0) continue;
+    if (blur.hasKnownTrack(app, source, ref.from, ref.to)) out.push([ref.from, ref.to]);
+  }
+  return out;
+}
+
+/**
  * What of each footage file has their text to take out now: the agent's
  * marks within what the lesson covers there (a channel taught it), else
  * what detection finds within what was asked (a file still being read is
@@ -492,6 +508,7 @@ async function wantedOf(app: App, project: Project): Promise<Wanted[]> {
     // Waiting on detection's proposals only when the agent marked nothing of this file itself.
     let unread = marking && unreadIds.has(id) && (explicit.get(id) ?? []).length === 0;
     const marksHere = marking && unreadIds.has(id) ? explicit : marks;
+    const withinAll = merged(removal.kinds(lesson).blur.flatMap((kind) => asks.scope(taught, app.store.home, project.id, kind, id, shown)));
     for (const kind of removal.kinds(lesson).blur) {
       if (unread) break;
       const within = asks.scope(taught, app.store.home, project.id, kind, id, shown);
@@ -507,12 +524,32 @@ async function wantedOf(app: App, project: Project): Promise<Wanted[]> {
       kinds.push(kind);
     }
     const marked = (boxes.get(id) ?? []).flatMap(([a, b, box]) => sections.intersect([[a, b]], shown).map(([x, y]): asks.BoxMark => [x, y, box]));
+    const source = await sourceOf(media);
+    const synced = syncedSpansFor(app, project.id, source, shown, withinAll);
+    // Reuse a synced cloud track when this computer doesn't have detection reads yet, or when a re-cut sits inside
+    // an already-tracked cloud stretch (blursFor clips the track to the clip's new source_in/duration with zero OCR).
+    if (unread && synced.length > 0) {
+      const spans = [...synced, ...sections.minus(merged(marked.map(([a, b]): [number, number] => [a, b])), merged(synced))].sort((a, b) => a[0] - b[0]);
+      wanted.push({ media, spans, kinds: removal.kinds(lesson).blur, marks: marked });
+      continue;
+    }
     if (unread && marked.length === 0) {
       void burned.warm(app.media, media);
       continue;
     }
     if (marking && unreadIds.has(id)) void burned.warm(app.media, media);
-    const spans = merged([...(unread ? [] : found), ...marked.map(([a, b]): [number, number] => [a, b])]);
+    let spans = merged([...(unread ? [] : found), ...marked.map(([a, b]): [number, number] => [a, b])]);
+    if (spans.length > 0 && synced.length > 0) {
+      spans = spans.map((span) => synced.find(([a, b]) => a <= span[0] && b >= span[1]) ?? span);
+      // Dedup identical synced track spans.
+      const seen = new Set<string>();
+      spans = spans.filter(([a, b]) => {
+        const key = `${Math.round(a * 1000)}-${Math.round(b * 1000)}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
     if (spans.length > 0) wanted.push({ media, spans, kinds: unread ? [] : kinds, marks: marked });
   }
   return wanted;
@@ -533,12 +570,14 @@ async function foundWanted(app: App, project: Project, lesson: removal.Lesson): 
     // A finished video of ours, reused: only where it's asked for by name.
     if (ours.has(id) && !pointed.has(id)) continue;
     const media = project.media.find((one) => one.id === id)!;
-    const read = found.foundOf(app, await sourceOf(media));
+    const source = await sourceOf(media);
+    const read = found.foundOf(app, source);
     const marked = (boxes.get(id) ?? []).flatMap(([a, b, box]) => sections.intersect([[a, b]], shown).map(([x, y]): asks.BoxMark => [x, y, box]));
     // Within what runs here: all the timeline shows of the file for a part that runs by itself, what was asked for else
     // (after the person's Stop, "just the intro" is just the intro).
     const within = merged(removal.kinds(lesson).blur.flatMap((kind) => asks.scope(taught, app.store.home, project.id, kind, id, shown)));
-    const theirs = read !== null && found.covers(read, shown) ? found.spansOf(read, within) : [];
+    const synced = read === null ? syncedSpansFor(app, project.id, source, shown, within) : [];
+    const theirs = read !== null && found.covers(read, shown) ? found.spansOf(read, within) : synced;
     // The finder's stretches as they are (each a piece no longer than the model takes); a marked box beyond them its own.
     const beyond = sections.minus(merged(marked.map(([a, b]): [number, number] => [a, b])), merged(theirs));
     const spans = [...theirs, ...beyond].sort((a, b) => a[0] - b[0]);
@@ -548,14 +587,20 @@ async function foundWanted(app: App, project: Project, lesson: removal.Lesson): 
 }
 
 /** What found.ts reads for `project`: each footage file it shows, its source, and for a slowed copy the file it was made from. */
-export async function findWants(project: Project): Promise<found.Want[]> {
+export async function findWants(project: Project, app?: App): Promise<found.Want[]> {
   const ours = reusedMedia(project);
   const out: found.Want[] = [];
   for (const [id, shown] of shownSeconds(project, true)) {
     if (ours.has(id)) continue;
     const media = project.media.find((one) => one.id === id)!;
+    const source = await sourceOf(media);
+    // If synced Mac tracks already cover everything shown of this file, don't start a fresh GPU finder scan for it.
+    if (app !== undefined && found.foundOf(app, source) === null) {
+      const synced = syncedSpansFor(app, project.id, source, shown, shown);
+      if (synced.length > 0 && sections.minus(shown, merged(synced)).length === 0) continue;
+    }
     const parent = slowedFrom(project, media);
-    out.push({ media, source: await sourceOf(media), shown, parent: parent === null ? null : { media: parent, source: await sourceOf(parent) } });
+    out.push({ media, source, shown, parent: parent === null ? null : { media: parent, source: await sourceOf(parent) } });
   }
   // A copy's parent the timeline doesn't show itself is read all the same (the copy reads as it): over the copy's own length.
   for (const want of [...out]) {
@@ -679,6 +724,42 @@ function modelPlan(app: App, project: Project, plans: blur.BlurPlan[]): inpaint.
   return subtitlesAsked(cleaned, (media, spans) => asks.scope(taught, app.store.home, project.id, "subtitles", media, spans), (source) => found.foundOf(app, source));
 }
 
+/** Projects whose cloud removal state has already been pulled in this process. */
+const pulledState = new Set<string>();
+
+/** Media ids in `project` for which this computer has a complete text-removal record (blurs on other media are never removed). */
+async function knownMediaOf(app: App, project: Project, plans: blur.BlurPlan[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  const plansByMedia = new Map<string, blur.BlurPlan[]>();
+  for (const plan of plans) plansByMedia.set(plan.media.id, [...(plansByMedia.get(plan.media.id) ?? []), plan]);
+  const asksList = asks.asksOf(app.store.home, project.id);
+  for (const [id, shown] of shownSeconds(project, true)) {
+    const media = project.media.find((one) => one.id === id);
+    if (media === undefined) continue;
+    const source = await sourceOf(media);
+    const mine = plansByMedia.get(id) ?? [];
+    if (found.available()) {
+      const read = found.foundOf(app, source);
+      if (read !== null && found.covers(read, shown)) {
+        out.add(id);
+        continue;
+      }
+      if (mine.length > 0 && mine.every((plan) => plan.spans.every(([from, to]) => blur.hasKnownTrack(app, plan.source, from, to)))) {
+        const covered = merged(mine.flatMap((plan) => plan.spans));
+        if (sections.minus(shown, covered).length === 0) out.add(id);
+      }
+      continue;
+    }
+    if (mine.length > 0) {
+      if (mine.every((plan) => plan.spans.every(([from, to]) => blur.hasKnownTrack(app, plan.source, from, to)))) out.add(id);
+      continue;
+    }
+    const unmarked = asksList.some((ask) => ask.mark === "remove" && (ask.media === "all" || ask.media[id] !== undefined));
+    if (burned.readsOf(media) !== null || unmarked) out.add(id);
+  }
+  return out;
+}
+
 /** Brings `id`'s tracked blurs, and where this machine has the model its cleaned stretches, up to what's marked now (removal_schedule.ts calls it as soon as edits rest). */
 export async function ensure(app: App, id: string): Promise<void> {
   // A Stop of their text while this plans: nothing from the plan (it was made before it).
@@ -686,22 +767,45 @@ export async function ensure(app: App, id: string): Promise<void> {
   const current = () => (textStops.get(id) ?? 0) === stopsBefore;
   // The relay's word on RunPod, fresh (a minute old at most) before planning what the model cleans.
   await inpaint.cloudOn();
-  const live = app.store.get(id);
-  if (live === null) return;
-  const taken = removal.kinds(inForceOf(app, live.project)).blur.length > 0;
+  if (typeof app.store?.get !== "function") return;
+  let live = app.store.get(id);
+  if (live === null || !current()) return;
+  const isStoppedNow = () =>
+    asks.isStopped(app.store.home, id) || asks.isPartStopped(app.store.home, id, "text") || asks.isPartStopped(app.store.home, id, "subtitles");
+  let taken = removal.kinds(inForceOf(app, live.project)).blur.length > 0;
+  // A stopped project with nothing asked since: leave every existing blur and strip untouched.
+  if (!taken && isStoppedNow()) return;
+  // Pull any synced cloud removal state & tracks for `id` once before planning on a new computer.
+  if (cloud.enabled() && !pulledState.has(id)) {
+    pulledState.add(id);
+    const pulled = await asks.pullCloudState(app.store.home, id);
+    if (pulled?.tracks !== undefined && pulled.tracks.length > 0) await blur.pullTracks(app, pulled.tracks);
+    if (!current()) return;
+    live = app.store.get(id);
+    if (live === null) return;
+    taken = removal.kinds(inForceOf(app, live.project)).blur.length > 0;
+    if (!taken && isStoppedNow()) return;
+  }
   // The files not read by the finder yet are read in the background (`whenFound` plans again as each is done).
   if (taken && found.available()) {
-    const wants = await findWants(live.project);
+    const wants = await findWants(live.project, app);
     // Stopped while it worked out what to read: no finder work for it.
+    if (!current()) return;
+    // Hydrate any shared R2 finder records before planning so a moved project reuses them immediately.
+    await found.hydrate(app, wants);
     if (!current()) return;
     found.ensure(app, id, wants);
   }
   const plans = taken ? await blurPlan(app, live.project) : [];
+  if (plans.length > 0) await blur.hydrate(app, plans);
   const cleaned = modelPlan(app, live.project, plans);
   if (!current()) return;
   if (taken && found.available()) await dropStale(app, id, plans, cleaned);
   if (!current()) return;
-  await blur.ensure(app, id, plans);
+  const stoppedNow = isStoppedNow();
+  const knownMedia = await knownMediaOf(app, live.project, plans);
+  if (!current()) return;
+  await blur.ensure(app, id, plans, { preserveExisting: stoppedNow, knownMedia });
   if (!current()) return;
   await inpaint.ensure(app, id, cleaned, masksOf(app, cleaned), rangeOf(app, cleaned), current);
 }
@@ -710,6 +814,11 @@ export async function ensure(app: App, id: string): Promise<void> {
 const textStops = new Map<string, number>();
 export function stopped(id: string): void {
   textStops.set(id, (textStops.get(id) ?? 0) + 1);
+}
+
+/** For tests: clears per-process pulled cloud state cache. */
+export function resetState(): void {
+  pulledState.clear();
 }
 
 /**
@@ -776,8 +885,12 @@ const planning = new Map<string, Promise<void>>();
 export const planningAfterRead = (id: string): boolean => planning.has(id);
 found.whenFound.push((app, id) => {
   if (planning.has(id)) return;
+  const stopsBefore = textStops.get(id) ?? 0;
   const run = new Promise<void>((resolve) => setTimeout(resolve, 500))
-    .then(() => ensure(app, id))
+    .then(() => {
+      if ((textStops.get(id) ?? 0) !== stopsBefore) return;
+      return ensure(app, id);
+    })
     .catch((error: unknown) => diag.warn("removal", `${id}: planning after a file was read: ${diag.messageOf(error)}`))
     .finally(() => planning.delete(id));
   planning.set(id, run);
@@ -824,16 +937,24 @@ const rangeOf =
     return Number.isFinite(minY) ? [minY, maxY] : null;
   };
 
+// Record each project's saved/reused tracks so they sync to R2 and travel with the project.
+blur.onTrackSaved.push((app, id, ref) => {
+  asks.noteTrack(app.store.home, id, ref);
+});
+
 /** Each project's stretches cleaned as soon as their tracks are read (one look at a time a project). */
 const cleaning = new Map<string, Promise<void>>();
 blur.whenTracked.push((app, id) => {
   if (!inpaint.available() || cleaning.has(id)) return;
+  const stopsBefore = textStops.get(id) ?? 0;
+  const current = () => (textStops.get(id) ?? 0) === stopsBefore;
   const run = (async () => {
     const live = app.store.get(id);
-    if (live === null) return;
+    if (live === null || !current()) return;
     const plans = removal.kinds(inForceOf(app, live.project)).blur.length === 0 ? [] : await blurPlan(app, live.project);
+    if (!current()) return;
     const cleaned = modelPlan(app, live.project, plans);
-    await inpaint.ensure(app, id, cleaned, masksOf(app, cleaned), rangeOf(app, cleaned));
+    await inpaint.ensure(app, id, cleaned, masksOf(app, cleaned), rangeOf(app, cleaned), current);
   })()
     .catch(() => {})
     .finally(() => cleaning.delete(id));

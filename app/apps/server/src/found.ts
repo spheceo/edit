@@ -43,6 +43,7 @@ import type { Media } from "./model.ts";
 import { native, type Box } from "./native/index.ts";
 import { join } from "./paths.ts";
 import { merged } from "./removal_sections.ts";
+import * as removalPriority from "./removal_priority.ts";
 import * as removerCloud from "./remover_cloud.ts";
 import { Semaphore } from "./semaphore.ts";
 import type { Sample } from "./text_track.ts";
@@ -688,14 +689,17 @@ interface ActiveRun {
   promise: Promise<void>;
   watchers: Set<string>;
   cancelled: boolean;
+  cancel?: () => void;
 }
 
 const pieces = new Map<string, Map<string, FindPiece>>();
+/** Per-project stop counter: a finder read begun before a Stop never delivers whenFound to that project (even if shared with another project). */
+const stopGen = new Map<string, number>();
 /** Non-cancelled runs currently queued or in progress, by source. */
 const reading = new Map<string, ActiveRun>();
 /** All unsettled runs (including cancelled ones still finishing cleanup/DELETE). */
 const inFlight = new Set<Promise<void>>();
-const queue: { parentSource: string | null; cancelled: () => boolean; run: () => Promise<void> }[] = [];
+const queue: { parentSource: string | null; watchers: () => Set<string>; cancelled: () => boolean; run: () => Promise<void> }[] = [];
 let running = 0;
 
 /** `find.py` on this computer's card, LOCAL_AT_ONCE at a time, even when RunPod is on and 6 cloud slots are open. */
@@ -714,13 +718,15 @@ export const piecesOf = (id: string): FindPiece[] => [...(pieces.get(id)?.values
 /** How many of the project's files are still being read. */
 export const outOf = (id: string): number => piecesOf(id).filter((one) => one.state === "queued" || one.state === "running").length;
 
-/** Stops finder work for project `id`: cancels queued/running RunPod jobs nobody else waits on. */
+/** Stops finder work for project `id`: cancels queued/running RunPod or local jobs nobody else waits on, and drops any shared in-flight callbacks for `id`. */
 export function stop(id: string): void {
+  stopGen.set(id, (stopGen.get(id) ?? 0) + 1);
   pieces.delete(id);
   for (const [source, active] of reading) {
     active.watchers.delete(id);
     if (active.watchers.size === 0) {
       active.cancelled = true;
+      active.cancel?.();
       // Detach immediately so any new `ensure` for this source starts a fresh run instead of joining the dying one.
       reading.delete(source);
     }
@@ -739,7 +745,10 @@ function drain(): void {
   const limit = standIn !== null ? 1 : removerCloud.now() ? CLOUD_AT_ONCE : LOCAL_AT_ONCE;
   while (running < limit && queue.length > 0) {
     // Never give a drain slot to a slowed copy while its parent run is still queued or running (prevents single-slot deadlocks).
-    const idx = queue.findIndex((item) => item.parentSource === null || !reading.has(item.parentSource));
+    // Among eligible items, a project whose export is waiting goes first (removal_priority.ts).
+    const eligible = (item: (typeof queue)[number]) => item.parentSource === null || !reading.has(item.parentSource);
+    const waited = queue.findIndex((item) => eligible(item) && [...item.watchers()].some((projectId) => removalPriority.isWaitedOn(projectId)));
+    const idx = waited >= 0 ? waited : queue.findIndex(eligible);
     if (idx === -1) break;
     const [item] = queue.splice(idx, 1);
     running += 1;
@@ -1040,13 +1049,14 @@ function stopFinder(child: ReturnType<typeof Bun.spawn>): void {
   child.kill();
 }
 
-async function python(app: App, args: string[]): Promise<unknown> {
+async function python(app: App, args: string[], onSpawn?: (kill: () => void) => void): Promise<unknown> {
   const command = [join(INSTALLED, "venv", "bin", "python"), join(scriptsDir(app), "find.py"), ...args];
   // setsid: a group of its own (its pid is the group's), so leaving stops its scans and their workers too. nice: reading a
   // file for their text waits behind what someone is waiting on now (Nov 27, mandalorian: two scans took 28 of 32 cores
   // and the LaMa clean, watermark cells and exports of four edits stood still for 40 minutes).
   const child = Bun.spawn(GROUPED ? ["setsid", "nice", "-n", "19", ...command] : command, { stdout: "pipe", stderr: "pipe", env: { ...process.env, PROCS: "2" } });
   finders.add(child);
+  onSpawn?.(() => stopFinder(child));
   void child.exited.then(() => finders.delete(child));
   const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   if (code !== 0) throw new Error((err.trim().split("\n").at(-1) ?? out.trim().split("\n").at(-1) ?? `the finder stopped (${code})`).slice(0, 300));
@@ -1073,7 +1083,7 @@ interface Want {
   parent: { media: Media; source: string } | null;
 }
 
-async function find(app: App, want: Want, stopped: () => boolean): Promise<void> {
+async function find(app: App, want: Want, stopped: () => boolean, onCancel?: (cancel: () => void) => void): Promise<void> {
   const root = join(app.store.cacheDir(), "cleaned", "finder");
   const mid = slug(want.source);
   const parent = want.parent === null ? null : slug(want.parent.source);
@@ -1131,7 +1141,7 @@ async function find(app: App, want: Want, stopped: () => boolean): Promise<void>
             fs.mkdirSync(root, { recursive: true });
             const spans = join(root, `${mid}.spans.json`);
             fs.writeFileSync(spans, JSON.stringify(spansToScan));
-            const asked = (await python(app, ["survey", root, mid, file, spans, ...(parent === null ? [] : ["--parent", parent])])) as { ask: Asked[]; sheets: string[] };
+            const asked = (await python(app, ["survey", root, mid, file, spans, ...(parent === null ? [] : ["--parent", parent])], onCancel)) as { ask: Asked[]; sheets: string[] };
             if (stopped()) throw new Error("stopped");
             // A judge that can't be reached leaves every answer "unclear": a label stays theirs, a one-off stays in.
             const verdicts = await judgeHooks.judge(join(root, "judge"), asked.ask, asked.sheets).catch((error: unknown) => {
@@ -1141,7 +1151,7 @@ async function find(app: App, want: Want, stopped: () => boolean): Promise<void>
             if (stopped()) throw new Error("stopped");
             const answers = join(root, `${mid}.verdicts.json`);
             fs.writeFileSync(answers, JSON.stringify(verdicts));
-            const done = (await python(app, ["finish", root, mid, answers, ...(parent === null ? [] : ["--parent", parent])])) as { found: string };
+            const done = (await python(app, ["finish", root, mid, answers, ...(parent === null ? [] : ["--parent", parent])], onCancel)) as { found: string };
             const parsed = JSON.parse(fs.readFileSync(done.found, "utf8")) as Found;
             const pstate = parent === null ? readLocalScanParentState(app, want.source) : null;
             fs.rmSync(spans, { force: true });
@@ -1167,10 +1177,35 @@ async function find(app: App, want: Want, stopped: () => boolean): Promise<void>
 }
 
 /**
+ * Pulls shared R2 finder records for any sources in `wants` not yet covering `shown` locally, so a project moved
+ * to another computer reuses the cloud record immediately instead of planning with an empty local cache.
+ */
+export async function hydrate(app: App, wants: { source: string; shown: [number, number][] }[]): Promise<void> {
+  if (standIn !== null || !cloud.enabled() || wants.length === 0) return;
+  const missing = new Map<string, [number, number][]>();
+  for (const want of wants) {
+    const local = foundOf(app, want.source);
+    if (local !== null && covers(local, want.shown)) continue;
+    missing.set(want.source, merged([...(missing.get(want.source) ?? []), ...want.shown]));
+  }
+  if (missing.size === 0) return;
+  await Promise.all(
+    [...missing.entries()].map(async ([source]) => {
+      const remote = await fetchCloudFound(source);
+      if (remote === null) return;
+      const local = foundOf(app, source);
+      if (local !== null && !covers(remote.found, local.covered)) return;
+      writeLocalFound(app, source, remote.found, remote.parentState ?? null);
+    }),
+  );
+}
+
+/**
  * Has every footage file `project` shows read by the finder (those not read yet, or shown beyond what it looked at), in
  * the background, a slowed copy after the file it was made from. `wants`: each file, its source and its shown seconds.
  */
 export function ensure(app: App, id: string, wants: Want[]): void {
+  const gen = stopGen.get(id) ?? 0;
   const mine = new Map<string, FindPiece>();
   const was = pieces.get(id);
   // Parents first.
@@ -1188,7 +1223,7 @@ export function ensure(app: App, id: string, wants: Want[]): void {
       // export waits for it meanwhile, its name in its step.
       for (const one of [want.media, ...(parentWaitingUpload ? [want.parent!.media] : [])]) if (one.cloud?.original !== undefined) cloud.waitFor(one.cloud.original, id, one.name);
       // Another machine may have read it already: its boxes need no upload from here (Nov 24, the review of PR #5).
-      lookShared(app, id, want);
+      lookShared(app, id, want, gen);
       continue;
     }
     const had = was?.get(key);
@@ -1213,6 +1248,7 @@ export function ensure(app: App, id: string, wants: Want[]): void {
       let failWhy: string | undefined;
       queue.push({
         parentSource: want.parent?.source ?? null,
+        watchers: () => run.watchers,
         cancelled: () => run.cancelled,
         run: async () => {
           const isStopped = () => run.cancelled;
@@ -1222,11 +1258,15 @@ export function ensure(app: App, id: string, wants: Want[]): void {
               for (const p of projPieces.values()) if (p.media === want.media.id && p.state === "queued") p.state = "running";
             }
             if (want.parent !== null && foundOf(app, want.parent.source) === null) throw new Error("the file it was slowed from couldn't be read");
-            await find(app, { ...want, shown }, isStopped);
+            await find(app, { ...want, shown }, isStopped, (kill) => {
+              run.cancel = kill;
+              if (run.cancelled) kill();
+            });
           } catch (error) {
             failWhy = diag.messageOf(error);
             if (!isStopped()) diag.warn("removal", `${want.media.name}: finder failed: ${failWhy}`);
           } finally {
+            run.cancel = undefined;
             if (reading.get(want.source) === run) reading.delete(want.source);
             inFlight.delete(promise);
             if (!isStopped()) {
@@ -1240,7 +1280,7 @@ export function ensure(app: App, id: string, wants: Want[]): void {
     }
     const joined = active;
     void joined.promise.then(() => {
-      if (joined.cancelled || !pieces.has(id)) return;
+      if (joined.cancelled || !joined.watchers.has(id) || (stopGen.get(id) ?? 0) !== gen || !pieces.has(id)) return;
       const now = foundOf(app, want.source);
       piece.state = now !== null && covers(now, want.shown) ? "done" : "failed";
       if (piece.state === "failed") piece.why = lastError.get(want.source) ?? "the file couldn't be read for what's laid over it";
@@ -1258,14 +1298,14 @@ const lookedShared = new Map<string, number>();
 const LOOK_SHARED_MS = 60_000;
 
 /** A file this machine can't read yet (not uploaded): R2's boxes for it, when they cover what `id` shows. */
-function lookShared(app: App, id: string, want: Want): void {
+function lookShared(app: App, id: string, want: Want, gen: number): void {
   if (!cloud.enabled()) return;
   const at = lookedShared.get(want.source);
   if (at !== undefined && Date.now() - at < LOOK_SHARED_MS) return;
   lookedShared.set(want.source, Date.now());
   const look = fetchCloudFound(want.source)
     .then((remote) => {
-      if (remote === null || !covers(remote.found, want.shown) || !pieces.has(id)) return;
+      if (remote === null || !covers(remote.found, want.shown) || (stopGen.get(id) ?? 0) !== gen || !pieces.has(id)) return;
       const here = foundOf(app, want.source);
       if (here !== null && (covers(here, want.shown) || !covers(remote.found, here.covered))) return;
       writeLocalFound(app, want.source, remote.found, remote.parentState ?? null);
@@ -1282,6 +1322,7 @@ export type { Want };
 /** For tests: nothing remembered. */
 export function reset(): void {
   pieces.clear();
+  stopGen.clear();
   kept.clear();
   reading.clear();
   inFlight.clear();

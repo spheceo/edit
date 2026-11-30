@@ -39,6 +39,9 @@ fn main() {
         "src/render.rs",
         "src/export.rs",
         "src/pipe_writer.rs",
+        "src/media.rs",
+        "src/excerpts.rs",
+        "src/mac_media.rs",
         "src/mac_media.m",
     ] {
         println!("cargo:rerun-if-changed={path}");
@@ -48,10 +51,20 @@ fn main() {
         "cargo:rustc-env=EDIT_RENDER_SOURCE={:016x}",
         hasher.finish()
     );
-    // What mixes and encodes an export's sound (the mixer, the model's mutes
-    // and fades, the tempo change).
+    // What mixes and encodes an export's sound: the mixer, the model's mutes
+    // and fades, the tempo change, the parts and codec render.rs and export.rs
+    // give it, and its decoders (FFmpeg's through util.rs, AVFoundation's).
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for path in ["../edit-core/src/eval.rs", "src/mix.rs", "src/tempo.rs"] {
+    for path in [
+        "../edit-core/src/eval.rs",
+        "src/mix.rs",
+        "src/tempo.rs",
+        "src/render.rs",
+        "src/export.rs",
+        "src/util.rs",
+        "src/mac_media.rs",
+        "src/mac_media.m",
+    ] {
         println!("cargo:rerun-if-changed={path}");
         hash_tree(Path::new(path), &mut hasher);
     }

@@ -942,6 +942,8 @@ const AAC_FRAME: usize = 1024;
 const CONTEXT: usize = 2 * AAC_FRAME;
 /// FFmpeg's AAC encoder's own delay, in frames (one AAC frame).
 const PRIMING: usize = AAC_FRAME;
+/// The frame before the sound's first, kept so the first decodes whole, and skipped as the encoder's delay.
+const LEAD_IN: usize = AAC_FRAME;
 /// AudioToolbox's AAC encoder's delay (`aac_at`, as AVAssetWriter's): 2112
 /// frames, so its blocks lead with 3008 frames of context, which brings the
 /// block's own first frame to the start of an AAC frame (5 frames in).
@@ -949,7 +951,7 @@ const AT_PRIMING: usize = 2112;
 const AT_CONTEXT: usize = 3008;
 /// What drawing a mix means for its kept blocks and the export's sound key: bump it by hand when a change makes
 /// an export sound different (the mixer, fades, mutes, the limiter, the loudness). See chunks.rs's `RENDER_VERSION`.
-pub const SOUND_VERSION: u32 = 1;
+pub const SOUND_VERSION: u32 = 2;
 /// A gating block of the loudness measure (BS.1770: 400 ms), and the step between them (100 ms).
 const GATE: usize = RATE * 2 / 5;
 const HOP: usize = RATE / 10;
@@ -1112,7 +1114,10 @@ fn adts_frames(stream: &[u8]) -> Result<Vec<&[u8]>, String> {
 /// One block encoded (AAC, ADTS) from `window`, its sound with `before` and
 /// `after` frames of its neighbours' either side: only the frames that play
 /// the block itself are kept, so blocks encoded apart join frame to frame as
-/// if encoded whole.
+/// if encoded whole. The edit's first block (none before it) keeps the frame
+/// before its own too: a decoder makes a frame's sound with the one before it,
+/// so without it the sound's first 1024 samples came out silent (Nov 30). The
+/// join marks that frame as the encoder's delay ([`LEAD_IN`]).
 fn encode_block(
     window: Vec<u8>,
     before: usize,
@@ -1189,8 +1194,8 @@ fn encode_block(
         ));
     }
     let all = adts_frames(&output.stdout)?;
-    let first = (priming + context) / AAC_FRAME;
-    let count = frames.div_ceil(AAC_FRAME);
+    let first = (priming + context) / AAC_FRAME - usize::from(before == 0);
+    let count = frames.div_ceil(AAC_FRAME) + usize::from(before == 0);
     let kept = all.get(first..first + count).ok_or_else(|| {
         format!(
             "the sound's encoder made {} frames, not {}",
@@ -1270,7 +1275,7 @@ impl Block {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (
-            "aac-block-v2",
+            "aac-block-v3",
             how.bitrate,
             how.audiotoolbox,
             gain.map(f64::to_bits),
@@ -1603,6 +1608,8 @@ fn render_kept_in(
     let mut gain = None;
     let mut held = false;
     let mut measured = f64::NEG_INFINITY;
+    // The measure a held gain was set for (`gain.json`'s, kept as it is).
+    let mut held_at = f64::NAN;
     let mut peak = 0.0_f64;
     let last_file = blocks.join("gain.json");
     if let Some(target) = loud {
@@ -1636,7 +1643,15 @@ fn render_kept_in(
             last.target == target && (last.measured - measured).abs() < GAIN_HOLD_LU
         });
         held = last.is_some();
-        gain = Some(last.map_or_else(|| normalising_gain(measured, target), |last| last.gain));
+        gain = Some(
+            last.as_ref()
+                .map_or_else(|| normalising_gain(measured, target), |last| last.gain),
+        );
+        // Held, it stays the measure the gain was set for: kept as the new one, small moves one way added up (0.8 LU
+        // after ten edits) and the gain never moved.
+        if let Some(last) = last {
+            held_at = last.measured;
+        }
     }
     let from_share = if measured_now > 0 { 0.5 } else { 0.0 };
     // Each minute encoded at the gain (through the limiter), its limited measure beside it for the check below.
@@ -1700,7 +1715,7 @@ fn render_kept_in(
     if let (Some(target), Some(gain)) = (loud, gain) {
         let last = LastGain {
             target,
-            measured,
+            measured: if held { held_at } else { measured },
             gain,
         };
         write_whole(
@@ -1738,6 +1753,9 @@ fn render_kept_in(
             "-loglevel",
             "error",
             "-y",
+            // The first block's frame before its own, the encoder's delay: an edit list skips it.
+            "-itsoffset",
+            &format!("-{:.9}", LEAD_IN as f64 / RATE as f64),
             "-f",
             "aac",
             "-i",
@@ -2583,6 +2601,103 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A kept sound starts at its first sample (Nov 30: the first block's
+    /// frame before its own was dropped, so its first 1024 samples decoded
+    /// silent): its first 20 ms are the mix's, not shifted, in FFmpeg's AAC and
+    /// AudioToolbox's, and its file starts at time 0.
+    #[test]
+    fn a_kept_sound_starts_on_its_first_sample() {
+        let dir = temp_dir("kept-start");
+        let tone = dir.join("tone.wav");
+        assert!(crate::util::ffmpeg_command()
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:sample_rate=48000:duration=3")
+            .args(["-ac", "2", "-c:a", "pcm_f32le"])
+            .arg(&tone)
+            .status()
+            .unwrap()
+            .success());
+        let parts = vec![part(&tone, segment(0.0, 2.0, 0.0))];
+        let total = RATE * 2;
+        let ideal = mixed_with(true, &parts, total);
+        let codecs: &[bool] = if has_audiotoolbox() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &audiotoolbox in codecs {
+            for loudness in [None, Some(-16.0)] {
+                let how = Kept {
+                    bitrate: 192_000,
+                    loudness,
+                    audiotoolbox,
+                    background: false,
+                };
+                let kept = dir.join(format!("start-{audiotoolbox}-{}.m4a", loudness.is_some()));
+                let blocks = dir.join(format!("blocks-{audiotoolbox}-{}", loudness.is_some()));
+                render_kept_in(
+                    45 * AAC_FRAME,
+                    &parts,
+                    total,
+                    &how,
+                    &kept,
+                    &blocks,
+                    &AtomicBool::new(false),
+                    |_| {},
+                )
+                .unwrap();
+                let out = crate::util::ffmpeg_command()
+                    .args(["-v", "error", "-i"])
+                    .arg(&kept)
+                    .args(["-f", "f32le", "-ac", "2", "-"])
+                    .output()
+                    .unwrap();
+                let heard = f32_samples(&out.stdout);
+                assert!(
+                    heard.len() / 2 >= total,
+                    "{audiotoolbox}: {} frames",
+                    heard.len() / 2
+                );
+                let span = RATE / 50 * 2;
+                let rms = |samples: &[f32]| {
+                    (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt()
+                };
+                // Brought to a loudness, the mix is that much louder: held against its own level.
+                let scale = rms(&heard[span..span * 10]) / rms(&ideal[span..span * 10]);
+                let error: Vec<f32> = heard[..span]
+                    .iter()
+                    .zip(&ideal[..span])
+                    .map(|(a, b)| a - b * scale)
+                    .collect();
+                assert!(
+                    rms(&heard[..span]) > 0.5 * rms(&ideal[..span]) * scale,
+                    "{audiotoolbox} {loudness:?}: the first 20 ms are silent"
+                );
+                assert!(
+                    rms(&error) < 0.15 * rms(&ideal[..span]) * scale,
+                    "{audiotoolbox} {loudness:?}: the first 20 ms are off by {}",
+                    rms(&error)
+                );
+                let start = crate::util::ffprobe_command()
+                    .args([
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "a:0",
+                        "-show_entries",
+                        "stream=start_time",
+                        "-of",
+                        "csv=p=0",
+                    ])
+                    .arg(&kept)
+                    .output()
+                    .unwrap();
+                assert_eq!(String::from_utf8_lossy(&start.stdout).trim(), "0.000000");
+            }
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// A minute limited in its own place is what the limiter makes of it into a new one.
     #[test]
     fn a_window_limited_in_place_is_the_limiters_output() {
@@ -2716,6 +2831,8 @@ mod tests {
         .unwrap();
         let again: LastGain = read_json(&blocks.join("gain.json")).unwrap();
         assert_eq!(again.gain, last.gain, "{last:?} then {again:?}");
+        // Held, the gain stays set for the measure it was set for: small moves one way don't add up.
+        assert_eq!(again.measured, last.measured, "{last:?} then {again:?}");
         let after = encodes(&blocks);
         assert_eq!(after.len(), before.len());
         assert_eq!(

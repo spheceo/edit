@@ -242,6 +242,12 @@ function imageContent(picture: EncodedImage, caption: string): Content[] {
   return image(picture.data, caption, picture.mime);
 }
 
+/** A caption with what its frames don't show yet (effects whose renders aren't made: effects.ts `notDrawn`). */
+function withNotDrawn(app: App, project: Project, frames: readonly number[], caption: string): string {
+  const missing = seams.broll.graphicsNotDrawn?.(app.store, project, frames) ?? null;
+  return missing === null ? caption : `${caption}\n${missing}`;
+}
+
 // ---------------------------------------------------------------------------
 // Registration
 
@@ -1146,7 +1152,7 @@ async function renderFrame({ app, args, projectId }: ToolCall): Promise<Content[
   );
   const rendered = images[0];
   if (rendered === undefined) throw new Error("nothing was rendered");
-  return imageContent(rendered, `frame ${frame} (${fixed(frame / fps, 2)}s)`);
+  return imageContent(rendered, withNotDrawn(app, found.project, [frame], `frame ${frame} (${fixed(frame / fps, 2)}s)`));
 }
 
 async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content[]> {
@@ -1184,7 +1190,7 @@ async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content
   const rendered = sheet[0];
   if (rendered === undefined) throw new Error("nothing was rendered");
   const times = frames.map((frame) => `${fixed(frame / fps, 2)}s`);
-  return imageContent(rendered, `${count} frames, left-to-right then down: ${times.join(", ")}`);
+  return imageContent(rendered, withNotDrawn(app, found.project, frames, `${count} frames, left-to-right then down: ${times.join(", ")}`));
 }
 
 /**
@@ -1223,7 +1229,7 @@ async function checkShots({ app, args, projectId }: ToolCall): Promise<Content[]
     return `${i + 1}. ${fixed(one.from / fps, 1)}–${fixed(one.to / fps, 1)}s ${one.id} ${c?.name ?? c?.type ?? ""}${m ? ` [${m.name}]` : ""}: ${words === "" ? "(no narration: its own sound or a pause)" : `"${words}"`}`;
   });
   const more = all.length > picked.length ? ` ${all.length - picked.length} more shots after these: check from ${fixed(picked[picked.length - 1]!.to / fps, 1)}s.` : "";
-  return imageContent(rendered, `${picked.length} shots, left to right then down, each with what's said over it. For each: does the picture show the person, event or thing the words name? Replace any that don't (an empty place, the wrong person, a mark or caption that contradicts the line).${more}\n${rows.join("\n")}`);
+  return imageContent(rendered, withNotDrawn(app, p, middles, `${picked.length} shots, left to right then down, each with what's said over it. For each: does the picture show the person, event or thing the words name? Replace any that don't (an empty place, the wrong person, a mark or caption that contradicts the line).${more}\n${rows.join("\n")}`));
 }
 
 /**
@@ -1591,7 +1597,7 @@ async function withReview(app: App, project: Project, input: ProjectInput, frame
             : await work(input);
       const rendered = sheet[0];
       if (rendered === undefined) throw new Error("nothing was rendered");
-      content.push(...imageContent(rendered, `Review frames, left to right then down: ${debugInts(frames)}`));
+      content.push(...imageContent(rendered, withNotDrawn(app, project, frames, `Review frames, left to right then down: ${debugInts(frames)}`)));
     } catch (error) {
       if (isBug(error)) throw error;
       report.review_error = diag.messageOf(error);

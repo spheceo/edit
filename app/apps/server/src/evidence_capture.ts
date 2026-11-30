@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import { join } from "./paths.ts";
-import { attach, chromeFonts, DEVTOOLS_PIPE, headlessCommand, PIPE_STDIO, type Page } from "./chrome_devtools.ts";
+import { attach, chromeFonts, DEVTOOLS_PIPE, watchPipes, headlessCommand, PIPE_STDIO, type Page } from "./chrome_devtools.ts";
 import * as isolate from "./isolate.ts";
 
 export interface Rect { x: number; y: number; width: number; height: number; }
@@ -331,6 +331,7 @@ export async function capture(url: string, path: string, phrase = "", selector =
   const command = headlessCommand(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--mute-audio", "--hide-scrollbars", "--window-size=1920,1400", DEVTOOLS_PIPE, `--user-data-dir=${profile}`, "about:blank"]);
   if (command === null) { fs.rmSync(profile, { recursive: true, force: true }); throw new Error("evidence capture needs Chrome installed"); }
   const child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdio: PIPE_STDIO });
+  watchPipes(child);
   let tab: Page | null = null;
   let pageLoaded: (() => void) | null = null;
   try {

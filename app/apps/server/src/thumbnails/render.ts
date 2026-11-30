@@ -13,7 +13,7 @@ import { rendererSource } from "./renderer_source.ts" with { type: "macro" };
 import * as diag from "../diag.ts";
 import * as isolate from "../isolate.ts";
 import { join } from "../paths.ts";
-import { attach, chromeFonts, DEVTOOLS_PIPE, headlessCommand, PIPE_STDIO, processList, type Page } from "../chrome_devtools.ts";
+import { attach, chromeFonts, DEVTOOLS_PIPE, watchPipes, headlessCommand, PIPE_STDIO, processList, type Page } from "../chrome_devtools.ts";
 
 let transpiled: string | null = null;
 
@@ -189,6 +189,7 @@ async function launch(origin: string): Promise<Browser> {
     throw new Error("Drawing a thumbnail needs Chrome installed.");
   }
   const child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdio: PIPE_STDIO });
+  watchPipes(child);
   started.add(child);
   void child.exited.then(() => started.delete(child));
   try {

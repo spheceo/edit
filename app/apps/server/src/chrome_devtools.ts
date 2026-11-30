@@ -456,6 +456,28 @@ export const PIPE_STDIO: ["ignore", "ignore", "ignore", "pipe", "pipe"] = ["igno
 /** A Chrome started with `DEVTOOLS_PIPE` on `PIPE_STDIO`: its pipe's two ends, and its end. */
 type Piped = { stdio: [unknown, unknown, unknown, ...unknown[]]; exited: Promise<unknown> };
 
+const pipesLetGo = new WeakSet<object>();
+/**
+ * Closes this server's two ends of a piped Chrome's DevTools pipe, once: Bun never closes them itself (Nov 30 review:
+ * 20 Chromes left 40 handles open after their ends, reads and a GC), so every Chrome would leak two until the server
+ * ran out. Once Chrome has gone (`watchPipes`), or as soon as a relay holds its own copies (`open`).
+ */
+export function letGoOfPipes(child: Piped): void {
+  if (pipesLetGo.has(child)) return;
+  pipesLetGo.add(child);
+  for (const fd of [child.stdio[3], child.stdio[4]]) {
+    if (typeof fd !== "number") continue;
+    try {
+      fs.closeSync(fd);
+    } catch {}
+  }
+}
+
+/** Every piped Chrome's ends go a moment after it has (after its last answer is read). */
+export function watchPipes(child: Piped): void {
+  void child.exited.then(() => setTimeout(() => letGoOfPipes(child), 1_000));
+}
+
 /** The command that runs a Chrome's relay (frame_capture.ts): the compiled `edit capture-frames`, or the file run by bun. */
 function relayCommand(socket: string): string[] {
   const compiled = Bun.main.startsWith("/$bunfs/") || Bun.main.startsWith("B:\\~BUN\\");
@@ -503,6 +525,7 @@ export async function open(opening: Opening): Promise<Page> {
     env: headlessEnv(opening.gpu === true && drawing.gpu),
   });
   started.add(child);
+  watchPipes(child);
   const release = opening.below === true ? playing.keepBelow(child.pid) : () => {};
   void child.exited.then(() => {
     started.delete(child);
@@ -513,6 +536,8 @@ export async function open(opening: Opening): Promise<Page> {
   const socket = opening.shared === true ? join(profile, "cdp") : null;
   const relay = socket === null ? null : Bun.spawn(relayCommand(socket), { stdio: ["pipe", "pipe", "ignore", child.stdio[3] as number, child.stdio[4] as number] });
   if (relay !== null) {
+    // The relay has its own copies of the pipe now.
+    letGoOfPipes(child);
     started.add(relay);
     void relay.exited.then(() => started.delete(relay));
   }

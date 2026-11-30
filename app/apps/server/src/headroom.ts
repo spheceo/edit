@@ -366,7 +366,25 @@ export function start(options: { idle?: () => boolean } = {}): void {
   if (timer === null && reading === null) void refresh().finally(schedule);
 }
 
+let quiet = false;
+/**
+ * `fn`'s reads without quickening the pace: the farm's heartbeat and its look for work on an idle machine (farm/index.ts)
+ * are fine with a reading up to a minute old, and asking every 15 s would read the machine every 5 s for good.
+ */
+export function quietly<T>(fn: () => T): T {
+  quiet = true;
+  try {
+    return fn();
+  } finally {
+    quiet = false;
+  }
+}
+
 function asked(): void {
+  if (quiet) {
+    if (timer === null && reading === null) start();
+    return;
+  }
   const was = askedAt;
   askedAt = hooks.now();
   // From the slow pace: read again soon, not a minute from the last.

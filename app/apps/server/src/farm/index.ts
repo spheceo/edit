@@ -17,7 +17,7 @@ import * as diag from "../diag.ts";
 import { encodersHere } from "../export_farm.ts";
 import * as speeds from "../export_speeds.ts";
 import { footageHeld } from "../footage_map.ts";
-import { headroom, mayRun, onHeadroomChange } from "../headroom.ts";
+import { headroom, mayRun, onHeadroomChange, quietly } from "../headroom.ts";
 import * as machine from "../machine.ts";
 import { join } from "../paths.ts";
 import * as relay from "../relay.ts";
@@ -81,9 +81,10 @@ async function claudeReady(kind: "own" | "boat"): Promise<boolean> {
 /** What this machine says of itself each heartbeat (editFarm:heartbeat's arguments). */
 export async function beatArgs(app: App): Promise<Record<string, unknown>> {
   const home = app.store.home;
-  const room = headroom();
-  const small = mayRun("small");
-  const heavy = mayRun("heavy");
+  // A minute-old reading is fine for the queue's placing (headroom.ts `quietly`).
+  const room = quietly(headroom);
+  const small = quietly(() => mayRun("small"));
+  const heavy = quietly(() => mayRun("heavy"));
   const held = await footageHeld(app);
   const measured = speeds.read(home);
   const kind = kindHere(home);
@@ -143,7 +144,8 @@ export function start(app: App): void {
       if (!accounts.hasSession()) throw new Error("not signed in: this machine takes no farm work until someone signs in");
       return beatArgs(app);
     },
-    mayRun,
+    // Fresh readings (every 5 s) only while it runs farm work: then the person coming back must be seen at once.
+    mayRun: (size, memoryBytes) => (made.busy() !== null ? mayRun(size, memoryBytes) : quietly(() => mayRun(size, memoryBytes))),
     onHeadroomChange,
     execute: (task, io) => execute(app, { backend, machineId }, task, io),
     afterBeat: async () => {

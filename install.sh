@@ -38,10 +38,11 @@ LINUX=""
 ARCHIVE="edit-$TARGET.tar.gz"
 VERSION="${EDIT_VERSION:-}"
 if [ "$VERSION" = nightly ]; then
-  # Newest first; drafts aren't listed without a login.
+  # Newest first; drafts aren't listed without a login. The newest with this machine's archive: Linux has nightlies
+  # since Nov 30, and a nightly whose Linux build failed ships the Mac's alone (release.yml).
   VERSION="$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=30" |
-    sed -n 's/.*"tag_name": *"\(nightly-[0-9]*\)".*/\1/p' | head -1)"
-  [ -n "$VERSION" ] || { echo "No nightly is out yet; leave EDIT_VERSION unset for the latest release." >&2; exit 1; }
+    grep -o "releases/download/nightly-[0-9]*/$ARCHIVE\"" | sed 's|releases/download/\(nightly-[0-9]*\)/.*|\1|' | head -1)"
+  [ -n "$VERSION" ] || { echo "No nightly for this machine is out yet; leave EDIT_VERSION unset for the latest release." >&2; exit 1; }
 fi
 case "$VERSION" in
   "" | latest) BASE="https://github.com/$REPO/releases/latest/download" ;;

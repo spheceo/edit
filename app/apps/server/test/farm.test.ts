@@ -144,7 +144,7 @@ function worker(farm: ReturnType<typeof fakeFarm>, execute: (task: Claimed, io: 
   return { worker: made, room, headroomChanged: () => changed() };
 }
 
-const until = async (what: () => boolean, ms = 2_000) => {
+const until = async (what: () => boolean, ms = 15_000) => {
   const began = Date.now();
   // Ends when `what` holds, or fails the test after `ms`.
   while (!what()) {

@@ -132,7 +132,7 @@ export async function call(
   const ends = LONG.has(name) || signal === undefined ? {} : { signal };
   const asked = typeof args.project_id === "string" ? args.project_id : null;
   // A turn driven by review notes edits its own video only (review_guard.ts).
-  const refused = reviewGuard.refusal(scope, name, asked !== null && asked !== "" ? asked : null);
+  const refused = reviewGuard.refusal(scope, name, asked !== null && asked !== "" ? asked : null, args);
   if (refused !== null) {
     app.store.emit({ type: "review-refused", project: scope, tool: name, message: `The agent was stopped from using ${name} while fixing review notes (notes come from people with the review link): ${scope}` });
     throw new Error(refused);

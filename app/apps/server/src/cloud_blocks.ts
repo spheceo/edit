@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 
 import * as diag from "./diag.ts";
 import { outOfSpace } from "./export_prep.ts";
+import * as memory from "./memory.ts";
 import { nextFileId } from "./files.ts";
 import * as mp4 from "./mp4_index.ts";
 import { join } from "./paths.ts";
@@ -301,6 +302,14 @@ function unhold(id: string): void {
   heldBytes -= known.byteLength;
   held.delete(id);
 }
+
+// No window and no work, or memory nearly out: the blocks held in memory go (R2 has them; a play reads them again).
+memory.whenShort("cloud blocks held in memory", () => {
+  const had = held.size > 0;
+  held.clear();
+  heldBytes = 0;
+  return had;
+});
 
 /** A block held in memory, now the most lately used; or null. */
 function heldBlock(id: string): Uint8Array | null {

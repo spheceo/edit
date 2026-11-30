@@ -33,7 +33,10 @@ import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
+import * as headroom from "./headroom.ts";
+import * as isolate from "./isolate.ts";
 import { nvidiaHere } from "./local_gpu.ts";
+import { memoryEstimate, trackMemory } from "./memory_record.ts";
 import type { Media } from "./model.ts";
 import type { Box } from "./native/index.ts";
 import { join } from "./paths.ts";
@@ -485,6 +488,16 @@ export function stop(id: string): void {
   drain();
 }
 
+/** Finder reads waiting for memory: the line is looked at again when headroom.ts's answers change (memory came back). */
+let roomWait: (() => void) | null = null;
+function waitForRoom(): void {
+  roomWait ??= headroom.onHeadroomChange(() => {
+    roomWait?.();
+    roomWait = null;
+    drain();
+  });
+}
+
 function drain(): void {
   // Settle queued items that were cancelled before starting so they don't occupy slots or linger in flight.
   for (let i = queue.length - 1; i >= 0; i--) {
@@ -495,6 +508,11 @@ function drain(): void {
   }
   const limit = standIn !== null ? 1 : LOCAL_AT_ONCE;
   while (running < limit && queue.length > 0) {
+    // Another read only with memory for it (the first unless memory is nearly out): looked at again as it changes.
+    if (standIn === null && headroom.roomForAnother(running, memoryEstimate("finder")) !== null) {
+      waitForRoom();
+      break;
+    }
     // Never give a drain slot to a slowed copy while its parent run is still queued or running (prevents single-slot deadlocks).
     // Among eligible items, a project whose export is waiting goes first (removal_priority.ts).
     const eligible = (item: (typeof queue)[number]) => item.parentSource === null || !reading.has(item.parentSource);
@@ -753,11 +771,17 @@ async function python(app: App, args: string[], onSpawn?: (kill: () => void) => 
   // setsid: a group of its own (its pid is the group's), so leaving stops its scans and their workers too. nice: reading a
   // file for their text waits behind what someone is waiting on now (Nov 27, mandalorian: two scans took 28 of 32 cores
   // and the LaMa clean, watermark cells and exports of four edits stood still for 40 minutes).
-  const child = Bun.spawn(GROUPED ? ["setsid", "nice", "-n", "19", ...command] : command, { stdout: "pipe", stderr: "pipe", env: { ...process.env, PROCS: "2" } });
+  // Linux: a scope of its own and a high out-of-memory score (isolate.ts), so running out of memory takes it, not Edit.
+  const child = Bun.spawn(isolate.heavyCommand(GROUPED ? ["setsid", "nice", "-n", "19", ...command] : command, "finder"), { stdout: "pipe", stderr: "pipe", env: { ...process.env, PROCS: "2" } });
   finders.add(child);
   onSpawn?.(() => stopFinder(child));
-  void child.exited.then(() => finders.delete(child));
+  const measured = trackMemory("finder", child.pid);
+  void child.exited.then(() => {
+    finders.delete(child);
+    measured();
+  });
   const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  if (code !== 0 && isolate.killedOutright(child.signalCode, code)) throw new Error(isolate.killedWords("The finder"));
   if (code !== 0) throw new Error((err.trim().split("\n").at(-1) ?? out.trim().split("\n").at(-1) ?? `the finder stopped (${code})`).slice(0, 300));
   const last = out.trim().split("\n").at(-1) ?? "";
   return JSON.parse(last);

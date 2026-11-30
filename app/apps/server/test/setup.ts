@@ -56,6 +56,12 @@ process.on("exit", () => fs.rmSync(own, { recursive: true, force: true }));
 import { diskHooks } from "../src/storage.ts";
 diskHooks.free = () => 1e12;
 diskHooks.total = () => 100e9;
+// And a roomy machine at rest (headroom.ts), never this one's memory, power or idle time: a CI Mac short of memory
+// would hold every export back. A test that measures headroom stands its own readers in.
+import { hooks as headroomHooks } from "../src/headroom.ts";
+headroomHooks.readMemory = async () => ({ pressure: 1, availableBytes: 48 * 1024 ** 3, totalBytes: 64 * 1024 ** 3 });
+headroomHooks.output = async () => "";
+headroomHooks.platform = "test";
 // On a Mac, the headless shell the installed Edit fetched (chrome_devtools.ts), so no test's Chrome is Google Chrome,
 // which pops into the Dock and out at every start (Sphe, Nov 30: a server run had the Dock jumping every few
 // seconds). Taken up again before each test: chrome_shell.test.ts leaves none behind. CI has none: Google Chrome.

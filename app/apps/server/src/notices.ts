@@ -73,6 +73,9 @@ export function disconnect(viewer: Viewer): void {
   viewers.delete(viewer);
 }
 
+/** Pages (and Edit.app's window) open on Edit now: none is Edit with no window (headroom.ts lets go of what it keeps warm). */
+export const viewersOpen = (): number => viewers.size;
+
 /** A message from a page: where it is and whether it has focus. Anything else is ignored. */
 export function heard(viewer: Viewer, text: string): void {
   let message: { type?: unknown; focused?: unknown; path?: unknown; system?: unknown; app?: unknown };

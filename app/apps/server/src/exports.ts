@@ -20,6 +20,7 @@ import { diskFull, freeOn, outOfSpace, shownProgress } from "./export_prep.ts";
 import * as speeds from "./export_speeds.ts";
 import { runPromise } from "./effect/runtime.ts";
 import * as jobs from "./jobs.ts";
+import { trackMemory } from "./memory_record.ts";
 import * as missingMedia from "./missing_media.ts";
 import * as playing from "./playing.ts";
 import { ioMessage, nowMs, writeAtomic } from "./files.ts";
@@ -2185,6 +2186,8 @@ export class ExportRegistry implements seams.Exports {
               running.job = job;
               if (running.cancelled) job.cancel();
               const looks = setInterval(looked, barLooks.everyMs);
+              // What it took, for the next export's estimate here (memory_record.ts): the engine renders in the server.
+              const measured = trackMemory("export");
               let how: "ended" | "abandoned" = "ended";
               try {
                 how = await watch.wait(job);
@@ -2199,6 +2202,7 @@ export class ExportRegistry implements seams.Exports {
                 stalled = watch.stalled;
                 engineOn = false;
                 clearInterval(looks);
+                measured();
               }
               if (running.cancelled) throw new Error("cancelled");
               // Stopped and never ended (Nov 20): the export ends here, from the server's side, its place given back and

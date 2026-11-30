@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import * as diag from "./diag.ts";
+import * as isolate from "./isolate.ts";
 import * as playing from "./playing.ts";
 import * as seams from "./seams.ts";
 import * as webkit from "./webkit_page.ts";
@@ -476,7 +477,8 @@ export async function open(opening: Opening): Promise<Page> {
     fs.rmSync(profile, { recursive: true, force: true });
     throw new Error(`${opening.what} needs Google Chrome installed.`);
   }
-  const child = Bun.spawn(opening.below === true ? playing.belowCommand(command) : command, {
+  // Linux: a scope of its own and a high out-of-memory score (isolate.ts): short of memory, Chrome goes, not Edit.
+  const child = Bun.spawn(isolate.heavyCommand(opening.below === true ? playing.belowCommand(command) : command, "chrome"), {
     stdin: "ignore",
     stdout: "ignore",
     stderr: "ignore",

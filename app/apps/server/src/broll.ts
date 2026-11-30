@@ -12,6 +12,7 @@ import * as os from "node:os";
 import type { App } from "./app.ts";
 import { parseTranscript } from "./captions_core.ts";
 import * as diag from "./diag.ts";
+import * as isolate from "./isolate.ts";
 import * as jobs from "./jobs.ts";
 import { notReady as effectsNotReady, remake as remakeEffectRender, waitForRenders as waitForEffectRenders } from "./effects.ts";
 import { copyFile, ioMessage } from "./files.ts";
@@ -1046,7 +1047,7 @@ async function renderMap(
       { gpu: true },
     );
     if (command === null) throw new Error("no Chrome");
-    child = Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: headlessEnv(true) });
+    child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: headlessEnv(true) });
   } catch (error) {
     answer = { error: `chrome: ${diag.messageOf(error)}` };
   }

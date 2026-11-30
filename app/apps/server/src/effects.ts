@@ -60,6 +60,7 @@ import * as devtools from "./chrome_devtools.ts";
 import * as webkit from "./webkit_page.ts";
 import * as frameCapture from "./frame_capture.ts";
 import * as diag from "./diag.ts";
+import * as memory from "./memory.ts";
 import * as cloudProjects from "./cloud_projects.ts";
 import * as effectCloud from "./effect_cloud.ts";
 import * as effectKept from "./effect_kept.ts";
@@ -703,6 +704,14 @@ function close(slot: Kept): void {
   // A Chrome that never started: its error went to the look that waited on it.
   void slot.page.then((page) => page.close()).catch(() => {});
 }
+
+// Memory nearly out, or no window and no work: the kept Chromes nothing is using go now, not five minutes on (the next
+// look opens one again, a second or two).
+memory.whenShort("effects' kept Chromes", () => {
+  const idle = kept.filter((slot) => slot.busy === 0);
+  for (const slot of idle) close(slot);
+  return idle.length > 0;
+});
 
 /** Opens `slot`'s Chrome at this size, its page and the screen's interval there. */
 function open(slot: Kept, width: number, height: number): void {

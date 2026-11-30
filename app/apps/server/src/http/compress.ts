@@ -7,6 +7,8 @@
 
 import * as zlib from "node:zlib";
 
+import * as memory from "../memory.ts";
+
 /** Types worth compressing. */
 function compressible(type: string | null): boolean {
   if (type === null) return false;
@@ -28,6 +30,12 @@ const SMALLEST = 1024;
 
 /** The UI's files compressed once (by path and encoding), as they're immutable for the process. */
 const kept = new Map<string, Uint8Array>();
+// With no window (or memory nearly out) they go: the next window's first load compresses them again.
+memory.whenShort("the UI's compressed files", () => {
+  const had = kept.size > 0;
+  kept.clear();
+  return had;
+});
 
 function accepts(request: Request, encoding: string): boolean {
   const given = request.headers.get("accept-encoding") ?? "";

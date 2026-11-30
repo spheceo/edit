@@ -39,6 +39,10 @@ import { registerEffectTools } from "./effect_tools.ts";
 import { registerChannelTools } from "./channel_tools.ts";
 import * as changes from "./changes.ts";
 import * as busy from "./busy.ts";
+import * as headroom from "./headroom.ts";
+import * as isolate from "./isolate.ts";
+import * as memoryRecord from "./memory_record.ts";
+import * as notices from "./notices.ts";
 import * as effects from "./effects.ts";
 import { prepareShell } from "./chrome_devtools.ts";
 import { messageContext, registerMediaTools } from "./media_tools.ts";
@@ -544,6 +548,11 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   console.log(`edit: data in ${home}`);
   // What runs now, the one answer (busy.ts `runningNow`): Script mode's imports, Claude's runs and shares keep it awake too.
   keepAwakeWhile(() => busy.runningNow(app)[0] ?? null);
+  // The machine's headroom and the memory guard: with no window and no work for a while, Edit lets go of what it keeps
+  // warm; its memory recorded every minute; heavy children kept apart from the server (Linux).
+  headroom.start({ idle: () => notices.viewersOpen() === 0 && busy.runningNow(app).length === 0 });
+  memoryRecord.start(home);
+  void isolate.prepare();
   // Once listening (the agents reach Edit's MCP on this port) and signed in
   // again (or 20 s on, signed out): the jobs and agent turns a restart cut short.
   // An export holds the hardware encoder (encoder.ts): an import's encode beside it isn't called stuck, and one that waits for it is woken when it ends.

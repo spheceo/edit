@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import { join } from "./paths.ts";
 import { chromeFonts, devToolsPort, headlessCommand } from "./chrome_devtools.ts";
+import * as isolate from "./isolate.ts";
 
 export interface Rect { x: number; y: number; width: number; height: number; }
 /** A capture; `lines`: each line of the phrase's words, in the picture's pixels (what highlight_evidence takes). */
@@ -329,7 +330,7 @@ export async function capture(url: string, path: string, phrase = "", selector =
   const profile = fs.mkdtempSync(join(os.tmpdir(), "edit-evidence-"));
   const command = headlessCommand(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--mute-audio", "--hide-scrollbars", "--window-size=1920,1400", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"]);
   if (command === null) { fs.rmSync(profile, { recursive: true, force: true }); throw new Error("evidence capture needs Chrome installed"); }
-  const child = Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+  const child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
   let socket: WebSocket | null = null;
   let next = 0;
   let pageLoaded: (() => void) | null = null;

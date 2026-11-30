@@ -11,6 +11,7 @@ import { HEIGHT, WIDTH, type Design } from "@edit/types/thumbnails";
 import { rendererSource } from "./renderer_source.ts" with { type: "macro" };
 
 import * as diag from "../diag.ts";
+import * as isolate from "../isolate.ts";
 import { join } from "../paths.ts";
 import { chromeFonts, devToolsPort, headlessCommand, processList } from "../chrome_devtools.ts";
 
@@ -187,7 +188,7 @@ async function launch(origin: string): Promise<Browser> {
     fs.rmSync(profile, { recursive: true, force: true });
     throw new Error("Drawing a thumbnail needs Chrome installed.");
   }
-  const child = Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+  const child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
   started.add(child);
   void child.exited.then(() => started.delete(child));
   try {

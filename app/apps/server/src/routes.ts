@@ -68,6 +68,7 @@ import * as exportsView from "./exports_view.ts";
 import * as editNotes from "./edit_notes.ts";
 import * as localFiles from "./local_files.ts";
 import * as memory from "./memory.ts";
+import * as memoryRecord from "./memory_record.ts";
 // The agent's report_problem tool (registered as it loads).
 import "./agent_reports.ts";
 import * as presence from "./presence.ts";
@@ -133,6 +134,7 @@ export function buildRouter(): Router<App> {
   exportsView.routes(router);
   presence.routes(router);
   memory.routes(router);
+  memoryRecord.routes(router);
   devProjects.routes(router);
   channels.routes(router);
   channelMarks.routes(router);

@@ -21,13 +21,20 @@
 // import's proxy and a preview don't (someone waits on them: Nov 3, imports
 // sat at 99% behind a queue of exports). Smooth playback's render takes a
 // place as an export does (exports.ts `takeTurn`), ahead of the ones in line.
+//
+// Memory is what the machine has available now, the same measure on a Mac and
+// on Linux (headroom.ts's reading, a few seconds old: macOS's own available
+// share; Linux's MemAvailable), never a program run on the server's thread.
+// While it's nearly out (headroom's `tight`) even the first export waits, for
+// at most `TIGHT_WAIT_MS`: someone asked for it, and a wait for ever is worse.
 
-import { spawnSync } from "node:child_process";
-import * as fs from "node:fs";
 import * as os from "node:os";
+import * as headroom from "./headroom.ts";
 import { THE_MACHINE, THIS_MACHINE } from "./machine.ts";
 
 const GB = 1024 ** 3;
+/** The longest the first export waits for memory that's nearly out; then it goes anyway. */
+export const TIGHT_WAIT_MS = 10 * 60_000;
 
 export interface Machine {
   /** The chip's name: "Apple M4 Pro". */
@@ -38,30 +45,24 @@ export interface Machine {
   availablePercent(): number | null;
   /** The last minute's load average. */
   load(): number;
+  /** The machine's memory level now (headroom.ts); none: never nearly out. */
+  level?(): "ok" | "low" | "tight";
 }
 
+/** When memory was first seen nearly out with the first export waiting on it (null: it isn't). */
+let tightSince: number | null = null;
+
 export const machine: Machine = {
-  chip: chipName(),
+  // Bun's own read of `machdep.cpu.brand_string` on a Mac ("Apple M4 Pro"), the CPU's model elsewhere: no program run for it.
+  chip: os.cpus()[0]?.model ?? "",
   totalBytes: os.totalmem(),
   cores: os.cpus().length,
   availablePercent: () => {
-    // Linux's MemAvailable (what can be had without swapping), never os.freemem's MemFree: the page cache keeps that near zero.
-    if (process.platform === "linux") {
-      try {
-        const meminfo = fs.readFileSync("/proc/meminfo", "utf8");
-        const kb = (name: string) => Number(new RegExp(`^${name}:\\s+(\\d+)`, "mu").exec(meminfo)?.[1] ?? Number.NaN);
-        const percent = (kb("MemAvailable") / kb("MemTotal")) * 100;
-        return Number.isFinite(percent) ? Math.round(percent) : null;
-      } catch {
-        return null;
-      }
-    }
-    if (process.platform !== "darwin") return (os.freemem() / os.totalmem()) * 100;
-    const read = spawnSync("sysctl", ["-n", "kern.memorystatus_level"], { encoding: "utf8", timeout: 2000 });
-    const level = Number.parseInt(read.stdout ?? "", 10);
-    return Number.isFinite(level) && level >= 0 && level <= 100 ? level : null;
+    const { availableBytes, totalBytes } = headroom.headroom().memory;
+    return totalBytes > 0 ? Math.round((availableBytes / totalBytes) * 100) : null;
   },
   load: () => os.loadavg()[0] ?? 0,
+  level: () => headroom.headroom().memory.level,
 };
 
 /** Memory as a teammate's report says it: macOS's own available share, never the free-pages count (it reads "0.1 GB free" on a Mac with half its memory to give: JJ's report, Nov 4). */
@@ -70,14 +71,6 @@ export function memorySummary(given: Machine = machine): string {
   return `${percent === null ? "?" : `${percent}%`} available of ${(given.totalBytes / 1e9).toFixed(1)} GB`;
 }
 
-function chipName(): string {
-  if (process.platform === "darwin") {
-    const read = spawnSync("sysctl", ["-n", "machdep.cpu.brand_string"], { encoding: "utf8", timeout: 2000 });
-    const name = (read.stdout ?? "").trim();
-    if (name !== "") return name;
-  }
-  return os.cpus()[0]?.model ?? "";
-}
 
 /** The video encode engines of a chip by its name: an Ultra four, a Max two, any other one (Apple's M1–M4, their Pros, and any chip not Apple's). */
 export function encodeEngines(chip: string): number {
@@ -94,8 +87,16 @@ export function mostAtOnce(given: Machine = machine, env: Record<string, string 
 }
 
 /** Why another export can't start beside the `running` ones now (null: it can). */
-export function noRoom(running: number, given: Machine = machine, env: Record<string, string | undefined> = process.env): string | null {
-  if (running === 0) return null;
+export function noRoom(running: number, given: Machine = machine, env: Record<string, string | undefined> = process.env, now = Date.now()): string | null {
+  if (running === 0) {
+    if (given.level?.() !== "tight") {
+      tightSince = null;
+      return null;
+    }
+    tightSince ??= now;
+    if (now - tightSince >= TIGHT_WAIT_MS) return null;
+    return `waiting for memory (${THIS_MACHINE} is nearly out)`;
+  }
   const most = mostAtOnce(given, env);
   if (running >= most) return most === 1 ? `waiting for the encoder (${THIS_MACHINE} has one)` : `waiting for an encoder (${THIS_MACHINE} has ${most})`;
   const percent = given.availablePercent();

@@ -22,7 +22,7 @@ import { copyImage, saveFile } from "../lib/files";
 import { useAccount } from "../lib/account";
 import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
-import { sourceUrl, thumbnailsApi, working, type Design, type OpenArtAccount, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
+import { sourceUrl, thumbnailsApi, working, type Design, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
 import { drawThumbnail, type Context as DrawContext } from "@edit/types/thumbnail_render";
 import { captionShadow, HEIGHT, WIDTH } from "@edit/types/thumbnails";
 import { Loader } from "../components/Logo";
@@ -434,7 +434,7 @@ function exportImage(image: Picture, type: Format): void {
 
 let scratch: CanvasRenderingContext2D | null = null;
 
-/** The way back, its name, the comment tool, its OpenArt account and Download: nothing else (Sphe, Nov 4: undo and redo are the agent's, the ⋯ went; delete is on the list). */
+/** The way back, its name, the comment tool, the team's OpenArt credits and Download: nothing else (Sphe, Nov 4: undo and redo are the agent's, the ⋯ went; delete is on the list). */
 function Header({ thumb, running, commenting, onCommenting, onTitle, onDownload }: { thumb: Thumbnail | null; running: boolean; commenting: boolean; onCommenting: () => void; onTitle: (title: string) => void; onDownload: (type: "image/png" | "image/jpeg") => void }) {
   const [title, setTitle] = useState(thumb?.title ?? "");
   useEffect(() => setTitle(thumb?.title ?? ""), [thumb?.title]);
@@ -481,7 +481,7 @@ function Header({ thumb, running, commenting, onCommenting, onTitle, onDownload 
           <MessageSquare size={14} /> Comment
         </button>
       )}
-      {thumb !== null && <OpenArtMenu thumb={thumb} running={running} />}
+      {thumb !== null && <OpenArtCredits running={running} />}
       {/* A JPEG by default (Sphe, Nov 4); the arrow beside it has PNG. */}
       <div className="mr-1.5 flex">
         <Button variant="subtle" size="sm" className="rounded-r-none" disabled={empty} onClick={() => onDownload("image/jpeg")}>
@@ -508,140 +508,24 @@ function Header({ thumb, running, commenting, onCommenting, onTitle, onDownload 
   );
 }
 
-const credits = (value: number) => `${value.toLocaleString()} credit${value === 1 ? "" : "s"}`;
-
-/** About how many pictures an account's credits make on the house's model, and whether that's running low (under twenty) or out. */
-function standing(account: OpenArtAccount, cost: number | null): { left: number | null; tone: "fine" | "low" | "out" } {
-  const left = account.credits !== null && cost !== null && cost > 0 ? Math.floor(account.credits / cost) : null;
-  return { left, tone: left === null ? "fine" : left < 1 ? "out" : left < 20 ? "low" : "fine" };
-}
-
-const toneText = { fine: "", low: "text-warning", out: "text-danger" } as const;
-
 /**
- * The team's OpenArt accounts (Sphe, Nov 4: "make things more clear in terms of
- * the credits and then maybe have an accounts switcher"; then "a much nicer
- * dropdown… animate it a bit better"): the one in use with its credits on the
- * button; its panel lists each account with its plan, credits and about how
- * many pictures they make, the others a click away, and what a picture costs
- * and this thumbnail has spent. Read again after each of Claude's turns.
+ * The team's OpenArt credits, all accounts together (Sphe, Nov 30: Edit picks
+ * the account, so the page names none and has nothing to switch): amber once
+ * they make fewer than twenty pictures on the house's model, red when none.
+ * Read when the page opens and again as each of Claude's turns ends.
  */
-function OpenArtMenu({ thumb, running }: { thumb: Thumbnail; running: boolean }) {
+function OpenArtCredits({ running }: { running: boolean }) {
   const [state, setState] = useState<OpenArtState | null>(null);
-  const [open, setOpen] = useState(false);
-  const toastError = useEditor((store) => store.toastError);
-  const box = useRef<HTMLDivElement>(null);
-  // Read when the page opens and again as each of Claude's turns ends (what it spent).
   const known = state !== null;
   useEffect(() => {
     if (running && known) return;
     void thumbnailsApi.openart().then(setState, () => {});
   }, [running, known]);
-  // Closed by a click anywhere else, or Escape.
-  useEffect(() => {
-    if (!open) return;
-    const away = (event: PointerEvent) => {
-      if (!box.current?.contains(event.target as Node)) setOpen(false);
-    };
-    const key = (event: KeyboardEvent) => event.key === "Escape" && setOpen(false);
-    window.addEventListener("pointerdown", away, true);
-    window.addEventListener("keydown", key);
-    return () => {
-      window.removeEventListener("pointerdown", away, true);
-      window.removeEventListener("keydown", key);
-    };
-  }, [open]);
   if (state === null) return null;
-  const inUse = state.accounts.find((one) => one.id === state.current) ?? state.accounts[0];
-  if (inUse === undefined) return null;
-  const cost = state.picture?.credits ?? null;
-  const shown = standing(inUse, cost);
-  const spent = thumb.images.reduce((sum, one) => sum + (one.credits ?? 0), 0);
-  const pick = (id: string) => {
-    if (id === inUse.id) return setOpen(false);
-    void thumbnailsApi.useOpenart(id).then(
-      (next) => {
-        setState(next);
-        setOpen(false);
-      },
-      (error: unknown) => toastError(error, "switch the account"),
-    );
-  };
-  return (
-    <div ref={box} className="relative mr-1">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen((was) => !was)}
-        className={cx("flex h-8 items-center gap-2 rounded-lg px-2.5 text-[12.5px] transition-colors", open ? "bg-active text-fg" : "text-secondary hover:bg-hover hover:text-fg")}
-      >
-        <span className="max-w-[140px] truncate text-muted">{inUse.name}</span>
-        <span className={cx("font-medium tabular", toneText[shown.tone])}>{inUse.credits === null ? "–" : credits(inUse.credits)}</span>
-        <motion.span animate={{ rotate: open ? 180 : 0 }} transition={spring} className="flex text-faint">
-          <ChevronDown size={13} />
-        </motion.span>
-      </button>
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            role="menu"
-            initial={{ opacity: 0, y: -6, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -4, scale: 0.98, transition: { duration: 0.12 } }}
-            transition={{ duration: 0.22, ease: [0.2, 0, 0, 1] }}
-            style={{ transformOrigin: "top right" }}
-            className="absolute top-[calc(100%+6px)] right-0 z-[70] w-[300px] rounded-xl border border-line-strong bg-raised p-1.5 shadow-[0_16px_40px_#000a]"
-          >
-            <div className="px-2.5 pt-1.5 pb-2 text-[11px] font-medium text-faint">OpenArt accounts</div>
-            {state.accounts.map((one, index) => {
-              const each = standing(one, cost);
-              const chosen = one.id === inUse.id;
-              return (
-                <motion.button
-                  key={one.id}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={chosen}
-                  disabled={running && !chosen}
-                  onClick={() => pick(one.id)}
-                  initial={{ opacity: 0, y: -3 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ ...spring, delay: 0.03 * (index + 1) }}
-                  className={cx("flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors disabled:opacity-40", chosen ? "bg-active" : "hover:bg-menu-hover")}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium text-fg">{one.name}</div>
-                    <div className="truncate text-[11.5px] text-faint">{one.plan ?? "OpenArt"}</div>
-                  </div>
-                  <div className="flex flex-col items-end">
-                    <span className={cx("text-[13px] tabular", one.credits === null ? "text-faint" : toneText[each.tone] || "text-fg")}>{one.credits === null ? "Not answering" : credits(one.credits)}</span>
-                    {each.left !== null && <span className="text-[11.5px] text-faint tabular">about {each.left.toLocaleString()} pictures</span>}
-                  </div>
-                  <span className="flex w-4 justify-end">{chosen && <Check size={14} className="text-fg" />}</span>
-                </motion.button>
-              );
-            })}
-            {(state.picture !== null || spent > 0) && (
-              <div className="mt-1.5 flex flex-col gap-1 border-t border-line px-2.5 pt-2.5 pb-1.5 text-[12px]">
-                {state.picture !== null && (
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="truncate text-muted">A picture on {state.picture.model}</span>
-                    <span className="shrink-0 text-secondary tabular">{credits(state.picture.credits)}</span>
-                  </div>
-                )}
-                {spent > 0 && (
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-muted">This thumbnail so far</span>
-                    <span className="shrink-0 text-secondary tabular">{credits(spent)}</span>
-                  </div>
-                )}
-              </div>
-            )}
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
-  );
+  const cost = state.picture?.credits ?? 0;
+  const left = cost > 0 ? Math.floor(state.credits / cost) : null;
+  const tone = left === null ? "text-secondary" : left < 1 ? "text-danger" : left < 20 ? "text-warning" : "text-secondary";
+  return <span className={cx("mr-2 text-[12.5px] font-medium tabular", tone)}>{`${state.credits.toLocaleString()} credit${state.credits === 1 ? "" : "s"}`}</span>;
 }
 
 // ---------------------------------------------------------------- the canvas

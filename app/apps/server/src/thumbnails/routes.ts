@@ -5,7 +5,7 @@
 // /mcp/thumbnails/<token> (run.ts), for the turns on this Mac only.
 
 import * as channels from "../channels.ts";
-import type { OpenArtAccount, OpenArtState, ThumbImage } from "@edit/types/thumbnails";
+import type { OpenArtState, ThumbImage } from "@edit/types/thumbnails";
 
 import { creator } from "../accounts.ts";
 import type { App } from "../app.ts";
@@ -35,20 +35,18 @@ const holderOf = (app: App): string => (process.env.EDIT_CLOUD_HOLDER ?? "").tri
 
 export const contextOf = (app: App): run.Context => ({ origin: `http://127.0.0.1:${app.port}`, port: app.port, cacheDir: app.store.cacheDir(), home: app.store.home, holder: holderOf(app), by: by() });
 
+/** The team's OpenArt credits, all accounts together, and what a picture costs on the house's model. */
 async function openartState(): Promise<Response> {
-  const accounts = await Promise.all(
-    openart.ACCOUNTS.map(async (one): Promise<OpenArtAccount> => {
-      const answer = await openart.account(undefined, one).catch((error: unknown) => {
-        diag.warn("thumbnails", `OpenArt ${one.id}: ${diag.messageOf(error)}`);
-        return { plan: null, credits: null };
-      });
-      return { id: one.id, name: one.name, ...answer };
-    }),
-  );
-  if (accounts.every((one) => one.credits === null && one.plan === null)) throw new ApiError(502, "OpenArt didn't answer.");
+  const credits = await openart.totalCredits();
+  if (credits === null) throw new ApiError(502, "OpenArt didn't answer.");
   const list = await openart.imageModels().catch(diag.warned("thumbnails", "OpenArt's image models (the picture's cost isn't shown)", []));
-  const model = list.find((one) => one.id === run.pickModel(list, false));
-  const state: OpenArtState = { accounts, current: openart.current().id, picture: model !== undefined && model.credits !== null ? { model: model.name, credits: model.credits } : null };
+  let model: openart.Model | undefined;
+  try {
+    model = list.find((one) => one.id === run.pickModel(list, false));
+  } catch {
+    // No account can afford the house's model: the credits say so.
+  }
+  const state: OpenArtState = { credits, picture: model !== undefined && model.credits !== null ? { model: model.name, credits: model.credits } : null };
   return json(state);
 }
 
@@ -119,20 +117,9 @@ export function routes(router: Router<App>): void {
       // Read by a graphic's sandboxed frame too (render.ts graphic): its origin is no one's, so the font says anyone may.
       return new Response(new Uint8Array(await Bun.file(file).arrayBuffer()), { headers: { "content-type": type, "cache-control": "public, max-age=604800", "access-control-allow-origin": "*" } });
     })
-    // The team's OpenArt accounts with their credits, the one in use on this Mac, and what a picture costs on it.
+    // The team's OpenArt credits (Edit picks the account each picture is made on: openart.ts).
     .get("/api/thumbnails/openart", () => {
       guard();
-      return openartState();
-    })
-    .put("/api/thumbnails/openart", async (context: Context) => {
-      guard();
-      const body = await readJson<{ account?: unknown }>(context);
-      if (typeof body.account !== "string") throw bad("account is one of the team's OpenArt accounts.");
-      try {
-        openart.choose(body.account);
-      } catch (error) {
-        throw bad(diag.messageOf(error));
-      }
       return openartState();
     })
     .get("/api/thumbnails/assets/{asset}/file", async ({ params, app }: Context) => {

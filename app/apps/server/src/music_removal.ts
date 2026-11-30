@@ -168,8 +168,24 @@ export function wavCommand(input: string, [from, to]: Stretch, out: string): str
   return [ffmpeg(), "-nostdin", "-v", "error", "-y", "-ss", seconds(from), "-t", seconds(to - from), "-i", input, "-vn", "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact", out];
 }
 
+/**
+ * How long one request may go unanswered before it's sent again (Woman Swears,
+ * Nov 30: a request the relay never answered held remove_music for good, and
+ * every call after it waited behind it until the agent's 15 minutes ran out,
+ * three times over). A minute and a half, or one and a half times the audio
+ * sent when that's longer: ElevenLabs answers 35 s of it in a few seconds.
+ */
+export const isolateTiming = {
+  answerMs: (seconds: number): number => Math.max(90, seconds * 1.5) * 1000,
+  /** After "too many at once" (the relay takes 30 a minute): long enough for its minute to move on. */
+  busyMs: 20_000,
+};
+
+/** Pieces sent at once: 36 of one footage, sent one by one, ran past the agent's 15 minutes by themselves. */
+export const AT_ONCE = 4;
+
 /** A stretch with its music taken out, and how many seconds were sent for it (none when it was kept from a try that failed later). */
-async function isolatedPiece(input: string, dir: string, [from, to]: Stretch, signal?: AbortSignal): Promise<{ file: string; sent: number }> {
+export async function isolatedPiece(input: string, dir: string, [from, to]: Stretch, signal?: AbortSignal): Promise<{ file: string; sent: number }> {
   const out = join(dir, `${Math.round(from * 1000)}-${Math.round(to * 1000)}.mp3`);
   if (fs.existsSync(out) && fs.statSync(out).size > 0) return { file: out, sent: 0 };
   const wav = `${out}.wav`;
@@ -177,22 +193,30 @@ async function isolatedPiece(input: string, dir: string, [from, to]: Stretch, si
   await run(wavCommand(input, [from, to], wav), { background: true, ...(signal === undefined ? {} : { signal }) });
   try {
     await paidWork.paid(async () => {
+      const within = isolateTiming.answerMs(to - from);
       for (let attempt = 0; ; attempt++) {
-        const answer = await fetch(`${relay.url()}/v1/isolate`, {
-          method: "POST",
-          headers: { ...(await relay.signedHeaders()), "content-type": "audio/wav" },
-          body: Bun.file(wav),
-          ...(signal === undefined ? {} : { signal }),
-        }).catch((error: unknown) => {
-          if (attempt >= 2) throw new Error(`${relay.UNREACHABLE}: ${diag.messageOf(error)}`);
+        // Each try has its own time: one the relay never answers is sent again, never waited on for good.
+        const late = AbortSignal.timeout(within);
+        const answer = await (async () => {
+          const response = await fetch(`${relay.url()}/v1/isolate`, {
+            method: "POST",
+            headers: { ...(await relay.signedHeaders()), "content-type": "audio/wav" },
+            body: Bun.file(wav),
+            signal: signal === undefined ? late : AbortSignal.any([signal, late]),
+          });
+          if (!response.ok) return response;
+          await Bun.write(partial, response);
+          await fs.promises.rename(partial, out);
+          return response;
+        })().catch((error: unknown) => {
+          if (signal?.aborted === true) throw error;
+          const why = late.aborted ? `no answer in ${Math.round(within / 1000)} s` : diag.messageOf(error);
+          if (attempt >= 2) throw new Error(`${relay.UNREACHABLE}: ${why}`);
           return null;
         });
-        if (answer?.ok === true) {
-          await Bun.write(partial, answer);
-          await fs.promises.rename(partial, out);
-          return;
-        }
-        if (answer !== null && (![502, 503, 504].includes(answer.status) || attempt >= 2)) {
+        if (answer?.ok === true) return;
+        // Busy (too many at once) or the relay's gateway: sent again after a wait.
+        if (answer !== null && (![429, 502, 503, 504].includes(answer.status) || attempt >= 2)) {
           const said = await answer.text().catch(() => "");
           let reason = said.slice(0, 300);
           try {
@@ -202,7 +226,7 @@ async function isolatedPiece(input: string, dir: string, [from, to]: Stretch, si
           }
           throw new Error(`music removal was refused (${answer.status}): ${reason}`);
         }
-        await Bun.sleep(2000 * (attempt + 1));
+        await Bun.sleep(answer?.status === 429 ? isolateTiming.busyMs : 2000 * (attempt + 1));
       }
     });
   } finally {
@@ -279,6 +303,15 @@ export async function removeMusic(app: App, id: string, from: number | null, to:
   const groups = soundsToClean(live.project, first, last);
   const sided = oneSidedIn(live.project, first, last);
   if (groups.size === 0) throw new Error(sided > 0 ? "the footage sound there plays one side of its source (left or right), which music removal can't keep apart" : "there's no footage sound in that span");
+  // A sound shorter than a request can be (a shutter's 0.2 s, imported rather than from the library) has no
+  // dialogue to clean: left as it is, never the error that failed the whole call after every footage was cleaned
+  // (Woman Swears, Nov 30).
+  const short = [...groups.keys()].flatMap((one) => {
+    const source = mediaOf(live.project, one);
+    return source !== undefined && source.duration < LEAST_SECONDS ? [source] : [];
+  });
+  for (const source of short) groups.delete(source.id);
+  if (groups.size === 0) throw new Error(`the only sound there is shorter than ${LEAST_SECONDS} s (${short.map((one) => one.name).join(", ")}): too short to have music taken out`);
   let paidSeconds = 0;
   let moved = 0;
   for (const originalId of groups.keys()) {
@@ -294,6 +327,7 @@ export async function removeMusic(app: App, id: string, from: number | null, to:
     seconds_sent: Math.round(paidSeconds * 10) / 10,
     cost_usd: Math.round((paidSeconds / 60) * 0.12 * 100) / 100,
     then: "Listen back. Where the team hears a word lost, use bring_back_sound at that moment.",
+    ...(short.length > 0 ? { left_as_they_are: short.map((one) => one.name), too_short: `under ${LEAST_SECONDS} s, with no dialogue to clean` } : {}),
     ...(sided > 0 ? { left_with_music: sided, why: "they play one side of their source (left or right): cleaning makes one channel, which would bring back the side left out" } : {}),
   };
 }
@@ -329,13 +363,26 @@ async function cleanSource(app: App, id: string, originalId: string, key: string
     const dir = join(app.store.cacheDir(), "music-removed", key);
     await fs.promises.mkdir(dir, { recursive: true });
     const input = await app.media.analysisInput(original.path);
-    const pieces: { file: string; from: number; to: number }[] = [];
     const sent = requests(need, original.duration);
-    for (const piece of sent) {
-      const { file, sent } = await isolatedPiece(input, dir, piece, signal);
-      pieces.push({ file, from: piece[0], to: piece[1] });
-      paidSeconds += sent;
-    }
+    // A few at once, in their order.
+    const pieces: { file: string; from: number; to: number }[] = new Array(sent.length);
+    let next = 0;
+    // One failed: no more are sent (those done stay on disk for the next try).
+    let failed = false;
+    await Promise.all(
+      Array.from({ length: Math.min(AT_ONCE, sent.length) }, async () => {
+        while (next < sent.length && !failed) {
+          const at = next++;
+          const piece = sent[at]!;
+          const { file, sent: seconds } = await isolatedPiece(input, dir, piece, signal).catch((error: unknown) => {
+            failed = true;
+            throw error;
+          });
+          pieces[at] = { file, from: piece[0], to: piece[1] };
+          paidSeconds += seconds;
+        }
+      }),
+    );
     const folder = join(app.store.uploadsDir(id), "music-removed");
     await fs.promises.mkdir(folder, { recursive: true });
     const out = join(folder, `${original.name.replace(/\.[^.]+$/u, "").replaceAll("/", "-")} (music removed ${Date.now()}).flac`);

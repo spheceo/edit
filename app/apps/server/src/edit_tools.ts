@@ -77,11 +77,13 @@ import {
   mergeClip,
   tidyTracks,
   reusedMedia,
+  asksColour,
   touchesPeople,
   trackLabel,
   trackOf,
 } from "./project.ts";
 import { asInt, byteLength, debugInts, debugStr, debugStrings, f32Saved as f32, fixed, isAlphanumeric, jsonForSerde, round, serdeParse, signed32, takeChars, trim } from "./rust.ts";
+import { APART_IN_TIME } from "./people.ts";
 import * as reviewGuard from "./review_guard.ts";
 import * as seams from "./seams.ts";
 import { reservedNameRefusal } from "./clean_strips.ts";
@@ -240,6 +242,12 @@ async function waitTool({ app, args, projectId }: ToolCall): Promise<Content[]> 
 /** An image as MCP content: the picture, then its caption. */
 function imageContent(picture: EncodedImage, caption: string): Content[] {
   return image(picture.data, caption, picture.mime);
+}
+
+/** A caption with what its frames don't show yet (effects whose renders aren't made: effects.ts `notDrawn`). */
+function withNotDrawn(app: App, project: Project, frames: readonly number[], caption: string): string {
+  const missing = seams.broll.graphicsNotDrawn?.(app.store, project, frames) ?? null;
+  return missing === null ? caption : `${caption}\n${missing}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -733,12 +741,20 @@ async function updateClips({ app, args, projectId }: ToolCall): Promise<Content[
     return [changed, people] as const;
   });
   if (changed.length === 0) return text("no clips matched; nothing changed");
+  // What the colour code is, said as it is: "one colour each, kept apart" had the agent recolouring people who share
+  // a role's colour minutes apart, and each try put back (Woman Swears, Nov 30: reported as a bug, twice).
   const said =
     people === null
       ? ""
-      : `\npeople (one colour each, kept apart; a colour too near someone else's was changed): ${stableStringify(people)}`;
+      : `\npeople (each in their role's colour everywhere; two share one only when their lines are never within ${PEOPLE_APART_MINUTES} minutes of each other, so never on screen near each other): ${stableStringify(people)}` +
+        (asksColour(patch as Args) && Array.isArray(people) && people.some((one) => ((one as { recoloured?: number }).recoloured ?? 0) > 0)
+          ? `\nA colour set by hand that isn't the person's role's goes back to it: that's the team's colour code, not a fault. For another colour, give the person another role (person + role).`
+          : "");
   return text(`updated ${changed.length} clip(s): ${changed.join(", ")}${said}`);
 }
+
+/** How far apart two people's lines must be to share a colour (people.ts), in minutes. */
+const PEOPLE_APART_MINUTES = APART_IN_TIME / 60;
 
 /** The roles a person can have (speakers.ts's, which the colour code goes by). */
 const PERSON_ROLES = ["officer", "leader", "suspect", "victim", "witness", "medic", "bystander", "other"];
@@ -1146,7 +1162,7 @@ async function renderFrame({ app, args, projectId }: ToolCall): Promise<Content[
   );
   const rendered = images[0];
   if (rendered === undefined) throw new Error("nothing was rendered");
-  return imageContent(rendered, `frame ${frame} (${fixed(frame / fps, 2)}s)`);
+  return imageContent(rendered, withNotDrawn(app, found.project, [frame], `frame ${frame} (${fixed(frame / fps, 2)}s)`));
 }
 
 async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content[]> {
@@ -1184,7 +1200,7 @@ async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content
   const rendered = sheet[0];
   if (rendered === undefined) throw new Error("nothing was rendered");
   const times = frames.map((frame) => `${fixed(frame / fps, 2)}s`);
-  return imageContent(rendered, `${count} frames, left-to-right then down: ${times.join(", ")}`);
+  return imageContent(rendered, withNotDrawn(app, found.project, frames, `${count} frames, left-to-right then down: ${times.join(", ")}`));
 }
 
 /**
@@ -1223,7 +1239,7 @@ async function checkShots({ app, args, projectId }: ToolCall): Promise<Content[]
     return `${i + 1}. ${fixed(one.from / fps, 1)}–${fixed(one.to / fps, 1)}s ${one.id} ${c?.name ?? c?.type ?? ""}${m ? ` [${m.name}]` : ""}: ${words === "" ? "(no narration: its own sound or a pause)" : `"${words}"`}`;
   });
   const more = all.length > picked.length ? ` ${all.length - picked.length} more shots after these: check from ${fixed(picked[picked.length - 1]!.to / fps, 1)}s.` : "";
-  return imageContent(rendered, `${picked.length} shots, left to right then down, each with what's said over it. For each: does the picture show the person, event or thing the words name? Replace any that don't (an empty place, the wrong person, a mark or caption that contradicts the line).${more}\n${rows.join("\n")}`);
+  return imageContent(rendered, withNotDrawn(app, p, middles, `${picked.length} shots, left to right then down, each with what's said over it. For each: does the picture show the person, event or thing the words name? Replace any that don't (an empty place, the wrong person, a mark or caption that contradicts the line).${more}\n${rows.join("\n")}`));
 }
 
 /**
@@ -1591,7 +1607,7 @@ async function withReview(app: App, project: Project, input: ProjectInput, frame
             : await work(input);
       const rendered = sheet[0];
       if (rendered === undefined) throw new Error("nothing was rendered");
-      content.push(...imageContent(rendered, `Review frames, left to right then down: ${debugInts(frames)}`));
+      content.push(...imageContent(rendered, withNotDrawn(app, project, frames, `Review frames, left to right then down: ${debugInts(frames)}`)));
     } catch (error) {
       if (isBug(error)) throw error;
       report.review_error = diag.messageOf(error);

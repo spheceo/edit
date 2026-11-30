@@ -851,6 +851,14 @@ export function freeTrackFrom(project: Project, kind: TrackKind, skip: number, s
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
+/** Whether a patch asks for a colour: the words' or their name label's. */
+export function asksColour(patch: Record<string, unknown>): boolean {
+  const style = patch.style;
+  if (typeof style !== "object" || style === null) return false;
+  const label = (style as Record<string, unknown>).label;
+  return (style as Record<string, unknown>).color !== undefined || (typeof label === "object" && label !== null && (label as Record<string, unknown>).color !== undefined);
+}
+
 /**
  * Whether a patch can change whose words a clip is or their colour (a label,
  * a colour, a clip name): then every person gets one colour again.

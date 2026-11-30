@@ -179,6 +179,32 @@ test("one call recolours every subtitle of one person", async () => {
   }
 });
 
+test("a colour set by hand off a person's role is put back, and the agent is told it's the colour code and how to change it (Woman Swears, Nov 30)", async () => {
+  const { app, id } = setUp("tools-person-role-colour");
+  const teal = [0, 0.898, 0.78, 1];
+  const line = (start: number) =>
+    clip({ id: `s${start}`, type: "text", track: projectOf(app, id).tracks[0]!.id, name: "Subtitle · Officer", start, duration: 30, text: "line", style: { color: teal, label: { text: "Officer:", color: teal } } });
+  await app.store.update(id, "test", (project) => {
+    project.clips.push(line(0), line(30));
+    savedPlanHooks.oneColourPerPerson(project);
+    project.people = project.people!.map((one) => ({ ...one, role: "officer" }));
+    savedPlanHooks.oneColourPerPerson(project);
+  });
+  Object.assign(planHooks, { oneColourPerPerson: savedPlanHooks.oneColourPerPerson });
+  try {
+    const purple = [0.48, 0.42, 1, 1];
+    const answer = await said(app, "update_clips", { label: "Officer:", patch: { style: { label: { color: purple } } } });
+    expect(answer).toContain("each in their role's colour everywhere; two share one only when their lines are never within 2 minutes of each other");
+    expect(answer).toContain("isn't the person's role's goes back to it: that's the team's colour code, not a fault. For another colour, give the person another role");
+    expect(answer).not.toContain("one colour each, kept apart");
+    expect(projectOf(app, id).people!.find((one) => one.label === "Officer:")!.color).toBe("#00e5c7");
+    // A change that asks for no colour says nothing of putting one back.
+    expect(await said(app, "update_clips", { label: "Officer:", patch: { opacity: 0.9 } })).not.toContain("goes back");
+  } finally {
+    Object.assign(planHooks, { oneColourPerPerson: () => [] });
+  }
+});
+
 test("a clip of footage added without its duration runs to its media's end; anything else is told to give one", async () => {
   const { app, id } = setUp("tools-clip-duration");
   // duration left out (the M1 trial, Nov 22: "missing field `duration`"): footage runs to its media's end; a solid is told what to give.

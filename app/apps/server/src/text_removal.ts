@@ -626,8 +626,8 @@ export function proposed(app: App, project: Project): sections.Proposed[] {
   return out.sort((x, y) => x.from - y.from);
 }
 
-/** The sections the model cleans (text_inpaint.ts), on RunPod or this machine's GPU: the intro and the first cases (Sphe, Nov 19); the rest is blurred. */
-export const INPAINT_CASES = 2;
+/** The sections the model cleans (text_inpaint.ts): the intro and the first case (Sphe, Nov 30: "the intro and case 1, and then blur the rest"; two from Nov 19); the rest is blurred. */
+export const INPAINT_CASES = 1;
 
 /**
  * Of the blur's stretches, those the model cleans: each marked stretch of a file the intro or the first

@@ -14,6 +14,7 @@ import * as keychain from "../src/keychain.ts";
 import type { App } from "../src/app.ts";
 import * as relay from "../src/relay.ts";
 import { baseRouter, respond } from "../src/http/server.ts";
+import { native, useNative } from "../src/native/index.ts";
 import * as windowFocus from "../src/window_focus.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
@@ -162,6 +163,50 @@ afterAll(() => {
 
 const kept = () => JSON.parse(fs.readFileSync(join(dir, "keychain.json"), "utf8")) as Record<string, string>;
 
+test("a denied legacy Keychain read never writes a token into that item or revives it after sign-out", () => {
+  const home = app.store.home;
+  const original = `home-${createHash("sha256").update(home).digest("hex").slice(0, 16)}`;
+  const items = new Map([[original, "first-token"]]);
+  let blocked = false;
+  const previous = useNative({
+    ...native(),
+    keychainGet(_service, id) {
+      if (blocked && id === original) return { status: -25293 };
+      const value = items.get(id);
+      return value === undefined ? { status: -25300 } : { status: 0, value };
+    },
+    keychainSet(_service, id, value) {
+      items.set(id, value);
+      return 0;
+    },
+    keychainDelete(_service, id) {
+      if (blocked && id === original) return -25244;
+      items.delete(id);
+      return 0;
+    },
+  });
+  try {
+    const store = keychain.macKeychain;
+    expect(store.get(home)).toBe("first-token");
+    store.set(home, "rotated-token");
+    expect([...items.keys()]).toEqual([original]);
+    blocked = true;
+    expect(store.get(home)).toBeNull();
+    store.set(home, "new-token");
+    expect(store.get(home)).toBe("new-token");
+    expect(items.get(original)).toBe("rotated-token");
+    store.remove(home);
+    blocked = false;
+    expect(store.get(home)).toBeNull();
+    store.set(home, "later-token");
+    expect(store.get(home)).toBe("later-token");
+    store.remove(home);
+    expect(items.size).toBe(0);
+  } finally {
+    useNative(previous);
+  }
+});
+
 test("signs in with PKCE through the loopback, keeps the refresh token in the keychain, and the relay sends the person's token", async () => {
   const authorize = new URL(accounts.begin(app));
   expect(authorize.pathname).toBe("/app/authorize");
@@ -181,10 +226,10 @@ test("signs in with PKCE through the loopback, keeps the refresh token in the ke
   expect((await relay.signedHeaders()).authorization).toMatch(/^Bearer eyJ/);
 });
 
-test.skipIf(process.platform === "darwin")("off macOS the sign-in is kept in the Edit home's sign-in.json, mode 600, one entry per home", async () => {
+test("source builds keep sign-in.json private and separate for each Edit home", async () => {
   const given = process.env.EDIT_KEYCHAIN_FILE;
   delete process.env.EDIT_KEYCHAIN_FILE;
-  const home = join(dir, "linux-home");
+  const home = join(dir, "source-home");
   try {
     expect(await keychain.get(home)).toBeNull();
     await keychain.set(home, "refresh-token-1");

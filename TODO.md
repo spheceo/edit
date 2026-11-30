@@ -34,4 +34,3 @@ The one list of work that isn't done. An item is deleted from this file when it'
 
 - **Akwe Pro Bold licence**: buy Desktop (and confirm App) licence from ROHH / Fontspring (`crates/edit-render/fonts/AkwePro-Bold.otf`).
 - **Channel editing defaults**: decide whether new edits on Courtroom, Horror and InternetJanitor should use the Courtroom, Horror and Commentary editing presets respectively. The channel's Kind of video setting controls which edit defaults and add-ons apply.
-- **"COURTROOM WATCH" watermark in source footage**: check whether the letters are still readable during dissolves. If they are, decide whether to strengthen the blur, cover the logo with a solid patch, or crop that part of the frame (`mark_blurs.ts`).

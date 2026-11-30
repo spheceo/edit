@@ -42,6 +42,7 @@ import { readExportFolder, saveExportFolder } from "./export_folder.ts";
 import { defaultExportPath } from "./server_seam.ts";
 import { UpdateError } from "./store.ts";
 import * as missingMedia from "./missing_media.ts";
+import * as footageMap from "./footage_map.ts";
 import * as archive from "./archive.ts";
 import * as avatars from "./avatars.ts";
 import * as kinds from "./kinds.ts";
@@ -165,6 +166,7 @@ export function buildRouter(): Router<App> {
     .get("/api/projects/{id}/media-status", mediaStatus)
 ;
   missingMedia.routes(router);
+  footageMap.routes(router);
   mediaRoutes(router);
   seams.research.routes(router);
   seams.captions.routes(router);

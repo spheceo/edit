@@ -13,6 +13,7 @@ import { native } from "./native/index.ts";
 import { runCli as updateCli, startArgs } from "./update.ts";
 import { BUILD } from "./version.ts";
 import { runSupport } from "./support_cli.ts";
+import { run as footageCli } from "./cli_footage.ts";
 import { allowNotifications, keepLauncher, windowCommand } from "./linux_desktop.ts";
 import { adoptShellEnv, portTaken, runWindow, windowHelper } from "./window.ts";
 
@@ -36,6 +37,11 @@ USAGE
   edit cloud backfill <project id> [--port N]
       Put every file a cloud project uses that isn't in the cloud yet there
       now, through the running Edit (it also happens by itself after saves).
+  edit footage where|pull|evict <project> [--json]
+      Which machines hold a project's footage; bring it here now (--wait follows
+      it); or let this machine's copy go now (never while it's open or working).
+  edit footage idle [--fresh]
+      Admins: R2 footage nobody has read in 14 days (a report; nothing is deleted).
   edit update
       Install the newest release (the editor also offers it, one click).
   edit launcher
@@ -184,6 +190,7 @@ export async function main(args: string[]): Promise<void> {
       await updateCli(env !== undefined ? env : defaultHome());
       return;
     }
+    case "footage": try { await footageCli(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "support":
       try { console.log(await runSupport(args.slice(1))); }
       catch (error) { fail(diag.messageOf(error)); }

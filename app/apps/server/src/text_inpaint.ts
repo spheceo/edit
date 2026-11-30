@@ -45,14 +45,6 @@ import workerSource from "./minimax_worker.py" with { type: "text" };
 export const REMOVER = join(os.homedir(), ".local", "share", "edit-remover");
 /** LaMa for the engine's caption clean (scripts/lama-onnx.py's ONNX): where it is, this machine cleans every stretch itself. */
 export const LAMA = join(REMOVER, "lama-v1.onnx");
-/**
- * Our own inpainter (Sphe, Nov 30: the aks repo's teacher_v6_p2, 16.6M parameters, on this machine's GPU), where it's
- * installed: `venv` its Python, `code` the repo's train/ folder, `model.pt` the checkpoint. Where it's here it cleans
- * every stretch still to clean, ahead of LaMa, MiniMax and RunPod, and takes their see-through watermark out with their
- * words. Strips already made stay (its strips are named as theirs are): a project's are made again only where they
- * were going to be anyway (a file the finder reads for the first time drops what was made before it).
- */
-export const AKS = join(REMOVER, "aks");
 /** Where it's kept in the cloud (205 MB, the same on every machine; Sphe, Nov 25: "yes" to R2), fetched once by `fetchLama`. */
 const LAMA_KEY = "edit/models/lama-v1.onnx";
 /** A new way of cleaning is a new name on the shelf. 2: cleaned over their watermark (`beneath`); 3: mid-screen subtitle band coverage. */
@@ -154,24 +146,10 @@ function fetchLama(): void {
     });
 }
 
-let aksInstalled: boolean | null = null;
-/** Whether our own inpainter cleans here: Linux, an NVIDIA GPU, and it installed (`AKS`); never under tests. */
-const aksHere = (): boolean => {
-  if (override !== null || process.env.NODE_ENV === "test") return false;
-  aksInstalled ??=
-    process.platform === "linux" &&
-    isFile(join(AKS, "venv", "bin", "python")) &&
-    isFile(join(AKS, "code", "eval_real.py")) &&
-    isFile(join(AKS, "model.pt")) &&
-    fs.existsSync("/dev/nvidiactl");
-  return aksInstalled;
-};
-
 let availableHere: boolean | null = null;
 /** Whether stretches are cleaned with a model: LaMa on this machine, on RunPod (the relay's flag), or MiniMax on this machine (Linux, the model installed, an NVIDIA GPU). */
 export function available(): boolean {
   if (override !== null) return true;
-  if (aksHere()) return true;
   if (lamaHere()) return true;
   if (cloudNow()) return true;
   if (availableHere !== null) return availableHere;
@@ -229,8 +207,6 @@ export function parseStrip(name: string, version: number = VERSION): { from: num
 export interface Beneath {
   file: string;
   from: number;
-  /** Its last source second (our own inpainter cleans their watermark itself over [from, to)). */
-  to: number;
   box: Box;
   /** Its key on R2, where RunPod's GPU reads it (none: not backed up yet). */
   key?: string;
@@ -241,7 +217,7 @@ export function beneathOf(project: { media: Media[] }, media: string, from: numb
   const strips = project.media
     .filter((one) => one.cleans != null && one.cleans.media === media && one.cleans.what === "watermark" && one.cleans.from < to && one.cleans.to > from)
     .sort((a, b) => a.cleans!.from - b.cleans!.from)
-    .map((one): Beneath => ({ file: one.path, from: one.cleans!.from, to: one.cleans!.to, box: one.cleans!.box, ...(cloudKeyOf(one) === undefined ? {} : { key: cloudKeyOf(one) }) }));
+    .map((one): Beneath => ({ file: one.path, from: one.cleans!.from, box: one.cleans!.box, ...(cloudKeyOf(one) === undefined ? {} : { key: cloudKeyOf(one) }) }));
   const under = strips.length === 0 ? "" : createHash("sha256").update(strips.map((one) => one.file.slice(one.file.lastIndexOf("/") + 1)).join("|")).digest("hex").slice(0, 10);
   return { strips, under };
 }
@@ -367,19 +343,15 @@ class Worker implements Cleaner {
   private idle: ReturnType<typeof setTimeout> | null = null;
   private next = 0;
 
-  /** `aks`: our own inpainter (`AKS`), else MiniMax. */
-  constructor(
-    private readonly home: string,
-    private readonly aks = false,
-  ) {}
+  constructor(private readonly home: string) {}
 
   private start(): Promise<void> {
     if (this.ready !== null) return this.ready;
     const script = join(this.home, "minimax_worker.py");
     fs.mkdirSync(this.home, { recursive: true });
     fs.writeFileSync(script, workerSource);
-    const python = join(this.aks ? AKS : REMOVER, "venv", "bin", "python");
-    const args = this.aks ? [python, "-I", script, "--aks", AKS] : [python, "-I", script, "--models", join(REMOVER, "weights"), "--repo", join(REMOVER, "repo")];
+    const python = join(REMOVER, "venv", "bin", "python");
+    const args = [python, "-I", script, "--models", join(REMOVER, "weights"), "--repo", join(REMOVER, "repo")];
     // Its own memory cap where systemd can give one, so a runaway takes only it down, never Edit or the desktop.
     const capped = Bun.which("systemd-run") !== null ? ["systemd-run", "--user", "--scope", "--quiet", "-p", `MemoryMax=${MEMORY_MAX}`, "-p", "MemorySwapMax=0", ...args] : args;
     const child = Bun.spawn(capped, { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
@@ -432,7 +404,7 @@ class Worker implements Cleaner {
           for (let at = buffer.indexOf("\n"); at >= 0; at = buffer.indexOf("\n")) {
             const line = buffer.slice(0, at).trim();
             buffer = buffer.slice(at + 1);
-            if (line.startsWith("minimax:") || line.startsWith("aks:")) diag.info("removal", line);
+            if (line.startsWith("minimax:")) diag.info("removal", line);
           }
         }
       })();
@@ -486,9 +458,7 @@ class LocalLama implements Cleaner {
 const lamaCleaner = new LocalLama();
 
 let worker: Worker | null = null;
-let aksWorker: Worker | null = null;
-const cleaner = (app: App): Cleaner =>
-  override ?? (aksHere() ? (aksWorker ??= new Worker(join(app.store.cacheDir(), "cleaned", "aks"), true)) : lamaHere() ? lamaCleaner : cloudNow() ? remoteCleaner : (worker ??= new Worker(join(app.store.cacheDir(), "cleaned", "minimax"))));
+const cleaner = (app: App): Cleaner => override ?? (lamaHere() ? lamaCleaner : cloudNow() ? remoteCleaner : (worker ??= new Worker(join(app.store.cacheDir(), "cleaned", "minimax"))));
 
 /** RunPod's GPUs, through the relay (apps/relay/src/remover.ts): the stretch's R2 keys go, its strip comes back by R2. */
 class RunPod implements Cleaner {
@@ -829,7 +799,7 @@ async function work(app: App, id: string, plan: InpaintPlan, piece: InpaintPiece
     // The person's Stop while it waited or the still clean ran: no model run is started for it, and nothing it made is laid.
     const wanted = () => pieces.get(id)?.get(piece.key) === piece;
     // A camera that doesn't move: the room's own picture, free. Anything else goes to the model.
-    const still = override === null && !aksHere() ? await finder.stillClean(app, plan.source, app.store.get(id)?.project.media ?? [], request, wanted) : null;
+    const still = override === null ? await finder.stillClean(app, plan.source, app.store.get(id)?.project.media ?? [], request, wanted) : null;
     if (!wanted()) {
       piece.state = "failed";
       piece.why = "stopped";
@@ -888,7 +858,7 @@ function drain(): void {
   // LaMa here takes two stretches at once: the engine keeps one model, held only while it fills a frame, so one
   // stretch's reading, motion and levelling go on while the other's frame is filled (Nov 27, mandalorian: one at a time,
   // LaMa was 124 s of a 472 s stretch and the 4060 sat mostly idle).
-  const most = aksHere() ? 1 : lamaHere() ? LOCAL_AT_ONCE : cloudNow() ? AT_ONCE_CLOUD : 1;
+  const most = lamaHere() ? LOCAL_AT_ONCE : cloudNow() ? AT_ONCE_CLOUD : 1;
   while (lanes.size < most && queue.length > 0) {
     // Its first stretch is taken off the queue before this line returns, so the count above is right.
     const lane = (async () => {

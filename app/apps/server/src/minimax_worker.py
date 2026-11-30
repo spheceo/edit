@@ -1,9 +1,6 @@
 """Their burned-in subtitles taken out of the picture on this computer's GPU (Sphe, Nov 19): MiniMax-Remover
 (zibojia/minimax-remover, a 6-step distilled Wan DiT) run by text_inpaint.ts, one process kept alive so the model is
-loaded once and sits in VRAM, serving one stretch at a time. With `--aks DIR` the model is our own instead (Sphe, Nov
-30): the aks repo's 16.6M-parameter video inpainter (teacher_v6_p2), which also takes their see-through watermarks out
-itself: the watermark strips under a stretch (`beneath`) aren't laid on it, their boxes are cleaned by the model with
-the picture under them seen (its see-through mode), and the strip covers them.
+loaded once and sits in VRAM, serving one stretch at a time.
 
 The protocol is JSON lines: a request on stdin, its answer on stdout (progress lines first, `"progress"`), the
 model's own chatter on stderr. A request:
@@ -136,52 +133,6 @@ class Model:
             x = x / self.inv_std + self.mean
             video = self.vae_run(lambda: self.vae.decode(x, return_dict=False)[0])
             out = video[0].clamp(-1, 1).add(1).mul(127.5).round().byte().permute(1, 2, 3, 0).cpu().numpy()
-        return out
-
-
-class AksModel:
-    """The aks inpainter (installed by text_inpaint.ts's AKS: `code` its train/ folder, `model.pt` the checkpoint, `venv`
-    its Python). It reads frames t-6…t+6 round each one, so a chunk is long and overlaps the next by more than that;
-    it was trained at 720 lines, so the band is scaled to that. Their words are filled (opaque: the holes blanked and
-    pre-filled); their see-through watermark is cleaned with the picture under it seen, in a crop round it."""
-
-    chunk = 121
-    overlap = 13
-    lines = 720
-    seethrough = True
-    pad4 = False
-
-    def __init__(self, home):
-        import torch
-        from pathlib import Path
-
-        sys.path.insert(0, os.path.join(home, "code"))
-        from eval_real import inpaint_crop
-        from infer_video import load_model, padded_crop_box
-
-        self.torch = torch
-        self.device = torch.device("cuda:0")
-        started = time.time()
-        self.model = load_model(Path(home) / "model.pt", self.device)
-        self.inpaint = inpaint_crop
-        self.crop_box = padded_crop_box
-        self.multiple = int(getattr(self.model, "size_multiple", 16))
-        log(f"aks: loaded in {time.time() - started:.1f} s, {torch.cuda.memory_allocated() / 2**30:.2f} GB on the GPU")
-
-    def infer(self, images, masks, through=None):
-        """images: uint8 [F, h, w, 3] at the model's size; masks: bool [F, h, w] (their words); through: bool [F, h, w]
-        (their see-through watermark) or None. The cleaned picture, uint8 [F, h, w, 3]."""
-        frames, h, w = masks.shape
-        out = np.ascontiguousarray(images)
-        if through is not None and through.any():
-            ys, xs = np.where(through.any(axis=0))
-            x0, y0, x1, y1 = self.crop_box((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1), w, h, 24, self.multiple)
-            crop = np.ascontiguousarray(out[:, y0:y1, x0:x1])
-            cleaned = self.inpaint(self.model, crop, through[:, y0:y1, x0:x1].astype(np.float32), False, 2, self.device)
-            out = out.copy()
-            out[:, y0:y1, x0:x1] = cleaned
-        if masks.any():
-            out = self.inpaint(self.model, np.ascontiguousarray(out), masks.astype(np.float32), True, 2, self.device)
         return out
 
 
@@ -588,62 +539,32 @@ def hold_edges(window, window_boxes, y0):
     return out
 
 
-def seethrough_of(req, width, height):
-    """Their see-through watermark boxes over the stretch, for a model that cleans them itself (`seethrough`): each
-    watermark strip's box (source pixels, grown a little) and the stretch's frames it's on [first, last)."""
-    fps, start, total = float(req["fps"]), float(req["from"]), len(req["masks"])
-    scale = height / 1080
-    out = []
-    for one in req.get("beneath", []):
-        x0, y0, x1, y1 = one["box"]
-        grow = 6 * scale
-        box = [max(0.0, x0 * width - grow), max(0.0, y0 * height - grow), min(width, x1 * width + grow), min(height, y1 * height + grow)]
-        first = max(0, int(math.floor((float(one["from"]) - start) * fps)))
-        end = one.get("to")
-        last = total if end is None else min(total, int(math.ceil((float(end) - start) * fps)))
-        if last > first:
-            out.append((box, first, last))
-    return out
-
-
 def clean(model, req, progress=lambda done, total: None):
     import cv2
 
     width, height, fps = int(req["width"]), int(req["height"]), float(req["fps"])
     masks = req["masks"]
     total = len(masks)
-    # A model that takes their see-through watermark out itself: its boxes, never the strips laid first.
-    through = seethrough_of(req, width, height) if getattr(model, "seethrough", False) else []
-    band = band_of(masks + [[box for box, _, _ in through]], width, height)
+    band = band_of(masks, width, height)
     if band is None:
         return {"box": None, "inferred": 0}
     y0, y1 = band
     bh = y1 - y0
     scale = height / 1080
-    chunk, overlap = getattr(model, "chunk", CHUNK), getattr(model, "overlap", OVERLAP)
-    # The model's size: the band scaled so it's at most PROC_WIDE across (or to the lines the model was trained at), sides in steps of 16.
-    lines = getattr(model, "lines", None)
-    k = min(1.0, PROC_WIDE / width) if lines is None else min(1.0, lines / height)
+    # The model's size: the band scaled so it's at most PROC_WIDE across, sides in steps of 16.
+    k = min(1.0, PROC_WIDE / width)
     pw, ph = step_up(width * k), step_up(bh * k)
-    source = Frames(req["ffmpeg"], req["input"], float(req["from"]), total, fps, width, y0, y1, req.get("matrix", "bt709"), req.get("input_args", []), height, [] if through else req.get("beneath", []))
+    source = Frames(req["ffmpeg"], req["input"], float(req["from"]), total, fps, width, y0, y1, req.get("matrix", "bt709"), req.get("input_args", []), height, req.get("beneath", []))
     strip = Strip(req["ffmpeg"], req["out"], width, bh, fps)
-
-    def through_mask(index):
-        m = np.zeros((bh, width), dtype=np.uint8)
-        for (bx0, by0, bx1, by1), first, last in through:
-            if first <= index < last:
-                m[max(0, int(by0) - y0):max(0, int(math.ceil(by1)) - y0), int(bx0):int(math.ceil(bx1))] = 255
-        return m
-
     inferred = 0
     try:
         # A window of frames (the chunk being cleaned and the overlap kept from the last), their masks, and what came out.
-        window, window_boxes, window_at = [], [], []
+        window, window_boxes = [], []
         written = 0
         held = None  # the last chunk's picture of the overlap frames (model size, uint8), crossfaded into the next
         next_frame = 0
         while written < total:
-            while len(window) < chunk and next_frame < total:
+            while len(window) < CHUNK and next_frame < total:
                 frame = source.read()
                 if frame is None:
                     # The file ended early: the rest is the original (see-through).
@@ -651,28 +572,22 @@ def clean(model, req, progress=lambda done, total: None):
                     break
                 window.append(frame)
                 window_boxes.append(masks[next_frame])
-                window_at.append(next_frame)
                 next_frame += 1
             if not window:
                 break
             count = len(window)
             last = next_frame >= total
-            keep = count if last else count - overlap
+            keep = count if last else count - OVERLAP
             eff_boxes = hold_edges(window, window_boxes, y0)
             window_masks = [mask_frame(frame, bs, y0, scale) for frame, bs in zip(window, eff_boxes)]
-            window_through = [through_mask(at) for at in window_at] if through else None
-            any_mask = any(m.any() for m in window_masks) or (window_through is not None and any(m.any() for m in window_through))
+            any_mask = any(m.any() for m in window_masks)
             if any_mask:
-                pad = (4 - ((count - 1) % 4)) % 4 if getattr(model, "pad4", True) else 0
+                pad = (4 - ((count - 1) % 4)) % 4
                 imgs = [cv2.resize(f, (pw, ph), interpolation=cv2.INTER_AREA) for f in window] + [None] * pad
                 ms = [cv2.resize(m, (pw, ph), interpolation=cv2.INTER_NEAREST) > 0 for m in window_masks] + [None] * pad
                 for i in range(count, count + pad):
                     imgs[i], ms[i] = imgs[count - 1], ms[count - 1]
-                if window_through is None:
-                    out = model.infer(np.stack(imgs), np.stack(ms))[:count]
-                else:
-                    ts = np.stack([cv2.resize(m, (pw, ph), interpolation=cv2.INTER_NEAREST) > 0 for m in window_through])
-                    out = model.infer(np.stack(imgs), np.stack(ms), ts)[:count]
+                out = model.infer(np.stack(imgs), np.stack(ms))[:count]
                 inferred += count
                 if held is not None:
                     for i in range(len(held)):
@@ -681,7 +596,7 @@ def clean(model, req, progress=lambda done, total: None):
             else:
                 out = None
             for i in range(keep):
-                m = window_masks[i] if window_through is None else np.maximum(window_masks[i], window_through[i])
+                m = window_masks[i]
                 if out is None or not m.any():
                     strip.write(None, None)
                 else:
@@ -693,7 +608,7 @@ def clean(model, req, progress=lambda done, total: None):
             written += keep
             progress(written, total)
             held = None if out is None or last else out[keep:count].copy()
-            window, window_boxes, window_at = window[keep:], eff_boxes[keep:], window_at[keep:]
+            window, window_boxes = window[keep:], eff_boxes[keep:]
             if last:
                 break
         # Frames never decoded (the file ended early) stay see-through, so the strip keeps its length.
@@ -708,7 +623,8 @@ def clean(model, req, progress=lambda done, total: None):
     return {"box": [0.0, y0 / height, 1.0, y1 / height], "inferred": inferred}
 
 
-def serve(model):
+def serve(models, repo, steps):
+    model = Model(models, repo, steps)
     say({"ready": True})
     for line in sys.stdin:
         line = line.strip()
@@ -727,7 +643,7 @@ def serve(model):
             result = clean(model, req, progress)
             say({"id": req["id"], "ok": True, **result, "seconds": round(time.time() - started, 1)})
         except Exception as error:  # noqa: BLE001 — every failure is said, the worker lives on
-            log(f"{tag}: {req.get('id')}: {error!r}")
+            log(f"minimax: {req.get('id')}: {error!r}")
             say({"id": req["id"], "ok": False, "error": str(error)[:400]})
         finally:
             model.torch.cuda.empty_cache()
@@ -737,10 +653,8 @@ if __name__ == "__main__":
     import argparse
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--aks", help="the aks inpainter's folder (text_inpaint.ts AKS): our own model, not MiniMax")
-    ap.add_argument("--models")
-    ap.add_argument("--repo")
+    ap.add_argument("--models", required=True)
+    ap.add_argument("--repo", required=True)
     ap.add_argument("--steps", type=int, default=STEPS)
     args = ap.parse_args()
-    tag = "aks" if args.aks else "minimax"
-    serve(AksModel(args.aks) if args.aks else Model(args.models, args.repo, args.steps))
+    serve(args.models, args.repo, args.steps)

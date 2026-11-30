@@ -48,7 +48,9 @@ export const LAMA = join(REMOVER, "lama-v1.onnx");
 /**
  * Our own inpainter (Sphe, Nov 30: the aks repo's teacher_v6_p2, 16.6M parameters, on this machine's GPU), where it's
  * installed: `venv` its Python, `code` the repo's train/ folder, `model.pt` the checkpoint. Where it's here it cleans
- * every stretch, ahead of LaMa, MiniMax and RunPod, and takes their see-through watermark out with their words.
+ * every stretch still to clean, ahead of LaMa, MiniMax and RunPod, and takes their see-through watermark out with their
+ * words. Strips already made stay (its strips are named as theirs are): a project's are made again only where they
+ * were going to be anyway (a file the finder reads for the first time drops what was made before it).
  */
 export const AKS = join(REMOVER, "aks");
 /** Where it's kept in the cloud (205 MB, the same on every machine; Sphe, Nov 25: "yes" to R2), fetched once by `fetchLama`. */
@@ -164,8 +166,6 @@ const aksHere = (): boolean => {
     fs.existsSync("/dev/nvidiactl");
   return aksInstalled;
 };
-/** A strip our own inpainter made is told from the others' by what it was cleaned with (`under`): theirs over the same seconds are made again. */
-const withModel = (under: string): string => (aksHere() ? createHash("sha256").update(["aks-teacher-v6-p2", under].join("|")).digest("hex").slice(0, 10) : under);
 
 let availableHere: boolean | null = null;
 /** Whether stretches are cleaned with a model: LaMa on this machine, on RunPod (the relay's flag), or MiniMax on this machine (Linux, the model installed, an NVIDIA GPU). */
@@ -740,7 +740,7 @@ async function ensureNow(app: App, id: string, given: InpaintPlan[], masksOf: Ma
     const fps = plan.media.fps || 30;
     const beneath = beneathOf(live.project, plan.media.id, from, to);
     const strips = beneath.strips;
-    const under = withModel(underWith(beneath.under, plan.marks ?? [], from, to));
+    const under = underWith(beneath.under, plan.marks ?? [], from, to);
     const getRange = () => rangeOf(plan.source, from0, to0);
     // Fast O(1) path: current-version strips never inspect tracks; legacy v2 strips only check the cached y-range (never expanding per-frame masks).
     if (current(live.project, plan.media.id, from, to, under, getRange)) {

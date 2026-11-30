@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { flags, table } from "../src/cli_client.ts";
-import { disableHost, enableHost, hostHooks, hostOn, keepOnPath, pathLine, plistText, service, startService, unitText } from "../src/host.ts";
+import { disableHost, enableHost, hostHooks, hostOn, keepOnPath, pathLine, plistText, service, startOnce, startService, unitText } from "../src/host.ts";
 import { idOfLink, matchProjects, shortId } from "../src/short_id.ts";
 
 const saved = { ...hostHooks };
@@ -28,6 +28,28 @@ beforeEach(() => {
 afterEach(() => {
   Object.assign(hostHooks, saved);
   fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("on a Mac, `edit` starts a server as a one-off launchd job, not the terminal's child: started once, never kept alive", () => {
+  hostHooks.platform = () => "darwin";
+  const edit = path.join(home, ".edit");
+  const log = path.join(edit, "logs", "serve.log");
+  expect(startOnce(edit, 7700, log)).toBe(true);
+  const file = path.join(edit, "launchd", "com.spheceo.edit.server.once.plist");
+  const plist = fs.readFileSync(file, "utf8");
+  expect(plist).toContain("<key>RunAtLoad</key>\n\t<true/>");
+  expect(plist).not.toContain("KeepAlive");
+  expect(plist).not.toContain("--service");
+  expect(plist).toContain(`<string>${log}</string>`);
+  expect(ran).toEqual([
+    ["launchctl", "bootout", "gui/501/com.spheceo.edit.server.once"],
+    ["launchctl", "bootstrap", "gui/501", file],
+  ]);
+  expect(hostOn(edit)).toBe(false);
+  hostHooks.run = () => ({ code: 5, out: "refused" });
+  expect(startOnce(edit, 7700, log)).toBe(false);
+  hostHooks.platform = () => "linux";
+  expect(startOnce(edit, 7700, log)).toBe(false);
 });
 
 test("a Mac's host mode is a LaunchAgent: loaded on, booted out off, kickstarted to start; another home has its own", () => {

@@ -10,6 +10,10 @@
 //   Edit holds it (the window's own server, say) and takes over when it goes: one server, never two.
 //   Edit.app's window (crates/edit-window) sees the plist and attaches to the service instead of starting a server;
 //   closing the window leaves it serving (and Edit leaves the Dock with the window), Quit stops it.
+// - Host mode off, `edit` starting a server on a Mac (`startOnce`): a one-off launchd job (`<home>/launchd/`), not a
+//   child of the terminal. However detached, a process a terminal starts stays in that terminal app's coalition, and
+//   Force Quit of the terminal from the Dock ends the whole coalition: Nov 30, Ghostty force-quit took down a server
+//   `edit projects` had started, and the thumbnail turns it was running (exit 143).
 // - `edit` on PATH from just installing (`keepOnPath`): a release links itself into Homebrew's bin when that's there
 //   and writable (on every Mac shell's PATH, no admin prompt), else into ~/.local/bin, adding one guarded PATH line to
 //   the login shell's rc file when that folder isn't on it yet. Done as Edit starts and by `edit launcher`.
@@ -97,8 +101,11 @@ export function serviceArgs(home: string, port: number): string[] {
 
 const xml = (text: string) => text.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
 
-/** The LaunchAgent: at login, again after a crash (not after a clean stop), as an app is (no background throttling). */
-export function plistText(name: string, args: string[], log: string, bundled: boolean): string {
+/**
+ * The LaunchAgent: at login, again after a crash (not after a clean stop), as an app is (no background throttling).
+ * `once`: started when loaded and never again (`startOnce`).
+ */
+export function plistText(name: string, args: string[], log: string, bundled: boolean, once = false): string {
   const strings = (values: string[]) => values.map((value) => `\t\t<string>${xml(value)}</string>`).join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -117,14 +124,7 @@ ${strings(args)}
 \t</dict>
 \t<key>RunAtLoad</key>
 \t<true/>
-\t<key>KeepAlive</key>
-\t<dict>
-\t\t<key>SuccessfulExit</key>
-\t\t<false/>
-\t</dict>
-\t<key>ThrottleInterval</key>
-\t<integer>10</integer>
-\t<key>ProcessType</key>
+${once ? "" : "\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n\t<key>ThrottleInterval</key>\n\t<integer>10</integer>\n"}\t<key>ProcessType</key>
 \t<string>Interactive</string>
 \t<key>StandardOutPath</key>
 \t<string>${xml(log)}</string>
@@ -215,6 +215,28 @@ export function startService(home: string): boolean {
   if (one === null || !fs.existsSync(one.file)) return false;
   if (one.kind === "launchd") return hostHooks.run(["launchctl", "kickstart", `gui/${hostHooks.uid()}/${one.name}`]).code === 0;
   return hostHooks.run(["systemctl", "--user", "start", `${one.name}.service`]).code === 0;
+}
+
+/**
+ * Starts `edit serve` on a Mac as a launchd job of its own, once (see the top of this file for why). The job stays
+ * loaded after the server ends, so a start boots the last one out first. False when not a Mac or launchd refused.
+ */
+export function startOnce(home: string, port: number, log: string): boolean {
+  const one = service(home);
+  if (one === null || one.kind !== "launchd") return false;
+  const name = `${one.name}.once`;
+  const file = join(home, "launchd", `${name}.plist`);
+  const program = [fs.realpathSync(process.execPath), ...(compiled() ? [] : [Bun.main])];
+  const args = [...program, "serve", ...(home === defaultHome() ? [] : ["--home", home]), ...(port === DEFAULT_PORT ? [] : ["--port", String(port)])];
+  try {
+    fs.mkdirSync(join(home, "launchd"), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, plistText(name, args, log, false, true));
+  } catch {
+    return false;
+  }
+  const domain = `gui/${hostHooks.uid()}`;
+  hostHooks.run(["launchctl", "bootout", `${domain}/${name}`]);
+  return hostHooks.run(["launchctl", "bootstrap", domain, file]).code === 0;
 }
 
 // ── `edit` on PATH ──

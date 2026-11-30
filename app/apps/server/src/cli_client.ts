@@ -2,14 +2,15 @@
 //
 // One server per machine (prod: port 7700): the command never serves anything itself. `server()` finds the one
 // running; asked to `start`, it starts one when there's none, headless: through the login service when host mode is
-// on (host.ts), else `edit serve` in the background (its output in `<home>/logs/serve.log`). The window attaches to
+// on (host.ts), else `edit serve` in the background (its output in `<home>/logs/serve.log`): on a Mac a one-off launchd
+// job (host.ts `startOnce`), so Force Quit of the terminal doesn't take it down. The window attaches to
 // the same server. `api()` calls it with JSON; its errors come back as thrown Errors in the server's words.
 // Output is a plain aligned table by default (`table`), JSON with `--json` (`flags`).
 
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 
-import { DEFAULT_PORT, defaultHome, hostOn, startService } from "./host.ts";
+import { DEFAULT_PORT, defaultHome, hostOn, startOnce, startService } from "./host.ts";
 import { join } from "./paths.ts";
 import { matchProjects, shortId } from "./short_id.ts";
 import { compiled } from "./update.ts";
@@ -54,12 +55,18 @@ async function startHeadless(): Promise<void> {
   const { port, home } = target;
   if (!(hostOn(home) && startService(home))) {
     fs.mkdirSync(join(home, "logs"), { recursive: true, mode: 0o700 });
+    if (startOnce(home, port, join(home, "logs", "serve.log"))) return started(port);
     const log = fs.openSync(join(home, "logs", "serve.log"), "a", 0o600);
     const args = [...program().slice(1), "serve", ...(home === defaultHome() ? [] : ["--home", home]), ...(port === DEFAULT_PORT ? [] : ["--port", String(port)])];
     // Its own session: it outlives this command and the terminal it ran in.
     spawn(program()[0]!, args, { detached: true, stdio: ["ignore", log, log] }).unref();
     fs.closeSync(log);
   }
+  await started(port);
+}
+
+/** Waits for a server just asked to start on `port` to answer. */
+async function started(port: number): Promise<void> {
   process.stderr.write(`edit: starting Edit on :${port}…\n`);
   if (!(await waitFor(port, false, START_MS))) throw new Error(`Edit didn't answer on :${port} within ${START_MS / 1000} s (edit logs says why)`);
 }

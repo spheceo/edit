@@ -8,19 +8,28 @@
 //   same on every machine, so they join by stream copy whoever made them) also go to R2 under
 //   `edit/render-chunks/<key>.mp4`, through the relay as every R2 object does: any machine reuses any machine's.
 //   A hardware profile's chunks (`hw-videotoolbox`, `hw-nvenc`) stay on the machine that made them.
-// - `planChunks` freezes the edit as it's exported (a snapshot: the project, its options and plan, its chunks) and
-//   puts it in R2 by its content, under the project's exports (`edit/exports/<project>/farm/<sha256>.json`: only who
-//   may open the project reads it), so any machine renders from the same edit. Exports never take or wait for the
-//   project's lock: they work from that snapshot.
+// - `planChunks` freezes the edit as it's exported (a snapshot: the project, its options and plan, its chunks, and
+//   the channel's watermark as the export lays it) and puts it in R2 by its content under one prefix,
+//   `edit/farm-snapshots/<project>/<sha256>.json` (the relay lets only who may open the project read it; one prefix,
+//   so an R2 lifecycle rule expires them), with the watermark's picture beside it, so any machine renders from the
+//   same edit. Exports never take or wait for the project's lock: they work from that snapshot.
+// - The watermark (Nov 30): an export of a channel's edit carries its picture over the story (channel_marks.ts). The
+//   snapshot keeps the edit as it is (what `assemble` exports, the registry laying the watermark again as any export
+//   does) and what the watermark adds (`drawn` puts it back), and every chunk is keyed with the picture by its bytes
+//   (exports.ts `pictureContent`), so a farm's or pre-rendered chunk is the one a local export of it makes.
 // - `renderChunk` renders one chunk on this machine from the snapshot, reading only the footage its frames use
 //   (cloud_media `forExport` for its span), into the chunk cache (and R2 when shared). The engine works its key out
 //   again and refuses a chunk it doesn't make the same (another build's drawing), never renders it as something else.
+// - A machine with no sign-in (a boat cluster's worker, farm/boat.ts) renders from a `ChunkJob` instead: the signed-in
+//   machine handing it out asks the relay for short-lived URLs (`chunkJob`: the snapshot, the footage that chunk reads,
+//   its picture, and where the chunk goes), and `renderJob` renders from those alone. Both end in `draw`, the one
+//   render path.
 // - `assemble` brings every chunk here and hands the export to the export registry as any export (exports.ts), told
 //   its picture is all in the chunk cache (`stitch`: its footage isn't cut, only its sound copied and mixed), so its
 //   file, listing, share and archive are a normal export's.
 // - The idle pre-render (`start`): while this machine has been left alone a while (headroom.ts says heavy work may
 //   run), the changed chunks of recently edited projects are rendered into the chunk cache, as their next Share
-//   would make them, so pressing Export mostly joins. Only chunks, never whole exports (export_ahead.ts says why);
+//   would make them (under the watermark it carries), so pressing Export mostly joins. Only chunks, never whole exports (export_ahead.ts says why);
 //   it stops the moment the machine is wanted, and never fills the cache past its budget.
 
 import { createHash } from "node:crypto";
@@ -30,14 +39,14 @@ import * as os from "node:os";
 import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
-import { lastChunks, planExport } from "./exports.ts";
+import { lastChunks, notePicture, pictureContent, pictureSha, planExport } from "./exports.ts";
 import * as speeds from "./export_speeds.ts";
 import { writeAtomic } from "./files.ts";
 import { headroom, mayRun, onHeadroomChange } from "./headroom.ts";
 import * as missingMedia from "./missing_media.ts";
-import type { ExportOptions, Media, Plan, Project } from "./model.ts";
+import type { Clip, ExportOptions, Media, Plan, Project, Track } from "./model.ts";
 import type { ExportStart } from "./native/index.ts";
-import { isFile, join } from "./paths.ts";
+import { extension, isFile, join } from "./paths.ts";
 import { jsonForSerde } from "./rust.ts";
 import * as seams from "./seams.ts";
 import { stableStringify } from "./stable.ts";
@@ -72,7 +81,12 @@ const STALE_PARTIAL_MS = 60 * 60_000;
 /** The idle pre-render: the machine left alone this long (seconds), and projects edited this recently (ms). */
 export const prerender = { idleSeconds: 15 * 60, recentMs: 2 * 24 * 3600_000, projects: 3, batch: 2, lookEveryMs: 60_000 };
 /** A snapshot's layout. */
-const SNAPSHOT_VERSION = 1;
+const SNAPSHOT_VERSION = 2;
+/** R2's farm snapshots (and their watermark pictures), one prefix for a lifecycle rule. */
+export const SNAPSHOT_PREFIX = "edit/farm-snapshots/";
+/** How long a URL in a `ChunkJob` lasts (s): the relay's most for anything but footage, which gets 6 h. */
+const JOB_URL_S = 3600;
+const FOOTAGE_URL_S = 6 * 3600;
 
 /** A frozen export: what every machine renders its chunks from and the one that assembles it joins. */
 export interface Snapshot {
@@ -88,9 +102,38 @@ export interface Snapshot {
   /** The chunks' files' extension. */
   extension: string;
   chunks: { key: string; from: number; to: number }[];
-  /** How the export is started when it's assembled (exports.ts `StartExtra`, what makes sense on any machine), and its file. */
-  extra: Pick<StartExtra, "keepLocal" | "share" | "note" | "replace">;
+  /** What each media is, by id, as every machine keys the chunks (`portableContents` of the edit as drawn). */
+  contents: Record<string, string>;
+  /** What the channel's watermark adds to `project` (channel_marks.ts `withWatermark`), and its picture in R2 by its bytes. */
+  watermark?: Overlay;
+  /** How the export is started when it's assembled (exports.ts `StartExtra`, what makes sense on any machine: its `watermark` is the mark), and its file. */
+  extra: Pick<StartExtra, "keepLocal" | "share" | "note" | "replace" | "watermark">;
   output?: string;
+}
+
+/** A watermark laid over an edit: its picture's media, track and clips, and the picture in R2. */
+export interface Overlay {
+  object: string;
+  sha256: string;
+  media: Media;
+  tracks: Track[];
+  clips: Clip[];
+}
+
+/** A chunk to render on a machine with no sign-in, from short-lived URLs alone (`chunkJob`, `renderJob`). */
+export interface ChunkJob {
+  /** The build that handed it out: chunks are only the same from the same build. */
+  build: string;
+  snapshot: { url: string; sha256: string };
+  chunk: { key: string; from: number; to: number };
+  encoder: EncoderProfile;
+  /** GETs of the originals its frames read, by media id. */
+  media: Record<string, string>;
+  /** A GET of the watermark's picture, when there is one. */
+  picture?: string;
+  /** A PUT of the chunk's object, and the object (`chunkObject`). */
+  put: string;
+  object: string;
 }
 
 // ------------------------------------------------------------------ encoders
@@ -125,9 +168,14 @@ export function chunkObject(key: string, extension: string): string {
   return `${CHUNK_PREFIX}${key}.${extension}`;
 }
 
-/** A snapshot's object in R2: under its project's exports, so only who may open the project reads it. */
+/** A snapshot's object in R2: by its project, so only who may open the project reads it (the relay's `projectOfKey`). */
 export function snapshotObject(project: string, hash: string): string {
-  return `edit/exports/${project}/farm/${hash}.json`;
+  return `${SNAPSHOT_PREFIX}${project}/${hash}.json`;
+}
+
+/** A watermark's picture in R2, beside its project's snapshots, by its bytes. */
+export function pictureObject(project: string, sha256: string, ext: string): string {
+  return `${SNAPSHOT_PREFIX}${project}/${sha256}.${ext}`;
 }
 
 /** Chunks an assemble is joining now: never trimmed from under it. */
@@ -217,6 +265,8 @@ export function portableContents(project: Project): Record<string, string> {
 }
 
 function portableContent(media: Media): string | null {
+  const known = pictureContent(media);
+  if (known !== null) return known;
   const picture = `${media.width}x${media.height}`;
   if (typeof media.effect === "string") {
     if (typeof media.effect_key !== "string") return null;
@@ -240,7 +290,7 @@ function usedMedia(project: Project, start: number, end: number): Media[] {
 
 // ------------------------------------------------------------------ snapshots
 
-function sha256(text: string): string {
+function sha256(text: string | Uint8Array): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
@@ -274,6 +324,8 @@ function asked(settings: unknown): { options: Partial<ExportOptions>; extra: Sna
   if (from.share === true) kept.share = true;
   if (from.replace === true) kept.replace = true;
   if (typeof from.note === "string") kept.note = from.note;
+  // The mark as exports.ts takes it (resolved for the project's channel as the export route does: channels.watermarkOf).
+  if (typeof from.watermark === "string" && from.watermark !== "") kept.watermark = from.watermark;
   return { options: options as Partial<ExportOptions>, extra: kept, ...(typeof output === "string" ? { output } : {}) };
 }
 
@@ -287,21 +339,60 @@ function estimate(app: App, seconds: number, fps: number, encoder: EncoderProfil
   return perFrame !== undefined ? perFrame * seconds * fps : seconds * 0.14;
 }
 
+/** What `marked` (`edit` with a watermark laid by channel_marks.ts `withWatermark`) adds to it; null when it added nothing. */
+export function overlayOf(edit: Project, marked: Project, object: (sha256: string, ext: string) => string): Overlay | null {
+  const media = marked.media.slice(edit.media.length);
+  if (media.length !== 1) return null;
+  const sha256 = pictureSha(media[0]!.path);
+  if (sha256 === null) throw new Error("the watermark's picture wasn't read");
+  return { object: object(sha256, extension(media[0]!.path) ?? "png"), sha256, media: media[0]!, tracks: marked.tracks.slice(edit.tracks.length), clips: marked.clips.slice(edit.clips.length) };
+}
+
+/** The snapshot's edit as its chunks show it: with its watermark (its picture at `picture`, this machine's copy), exactly as `withWatermark` laid it. */
+export function drawn(snapshot: Pick<Snapshot, "project" | "watermark">, picture?: string): Project {
+  const over = snapshot.watermark;
+  if (over === undefined) return snapshot.project;
+  const out = structuredClone(snapshot.project);
+  out.media.push({ ...over.media, ...(picture === undefined ? {} : { path: picture }) });
+  out.tracks.push(...over.tracks);
+  out.clips.push(...over.clips);
+  return out;
+}
+
+/** The watermark's picture here (`<cache>/watermarks/<sha256>.<ext>`), fetched by `get` when it isn't, checked by its bytes and noted as that picture. */
+async function pictureHere(cache: string, over: Overlay, get: (dest: string) => Promise<void>): Promise<string> {
+  const path = join(cache, "watermarks", `${over.sha256}.${extension(over.object) ?? "png"}`);
+  if (!isFile(path)) {
+    await fs.promises.mkdir(join(cache, "watermarks"), { recursive: true });
+    await get(path);
+  }
+  if (sha256(await fs.promises.readFile(path)) !== over.sha256) {
+    await fs.promises.rm(path, { force: true });
+    throw new Error("the watermark's picture came back different from what was frozen");
+  }
+  notePicture(path, over.sha256);
+  return path;
+}
+
 /**
- * Freezes project `projectId` as an export of `settings` (its options, and `output` and `extra` if wanted) in
- * `encoder`'s chunks: the snapshot goes to R2 by its content (and stays here), and its chunks are said with whether
- * they're already made (here, or in R2 for the shared profile), about how long each takes here, and the footage its
- * frames read.
+ * Freezes project `projectId` as an export of `settings` (its options, `extra.watermark` the channel's mark as the
+ * export route resolves it, and `output` and `extra` if wanted) in `encoder`'s chunks: the snapshot goes to R2 by its
+ * content (and stays here), and its chunks are said with whether they're already made (here, or in R2 for the shared
+ * profile), about how long each takes here, and the footage its frames read.
  */
 export async function planChunks(app: App, projectId: string, settings: unknown, encoder: EncoderProfile): Promise<{ snapshotKey: string; chunks: PlannedChunk[]; footageBytes: number }> {
   const live = app.store.get(projectId);
   if (live === null) throw new Error(`there's no project ${projectId} on this machine`);
   const shared = encoder === SHARED_PROFILE;
   if (shared && !cloud.enabled()) throw new Error("an export split across machines needs the cloud: sign in to Edit");
-  const project = missingMedia.playable(app.store.home, structuredClone(live.project) as Project);
+  const edit = missingMedia.playable(app.store.home, structuredClone(live.project) as Project);
   const wanted = asked(settings);
   const options: ExportOptions = { ...app.native.exportDefaults(), ...wanted.options, encoder };
-  const { plan, fps } = planExport(project, options, null);
+  const { plan, fps } = planExport(edit, options, null);
+  const cache = app.store.cacheDir();
+  // The watermark as the export lays it (exports.ts `begin`), its picture keyed by its bytes.
+  const project = wanted.extra.watermark === undefined ? edit : await seams.channelMarks.addWatermark({ library: app.library }, cache, edit, plan, wanted.extra.watermark);
+  const watermark = overlayOf(edit, project, (sha, ext) => pictureObject(edit.id, sha, ext));
   const contents = portableContents(project);
   const used = usedMedia(project, plan.start, plan.end);
   if (shared) {
@@ -315,26 +406,28 @@ export async function planChunks(app: App, projectId: string, settings: unknown,
   const snapshot: Snapshot = {
     version: SNAPSHOT_VERSION,
     build: BUILD,
-    name: project.name,
-    project,
+    name: edit.name,
+    project: edit,
     options,
     plan,
     fps,
     encoder: made.encoder,
     extension: made.extension,
     chunks: made.chunks.map(({ key, start, end }) => ({ key, from: start, to: end })),
+    contents,
+    ...(watermark === null ? {} : { watermark }),
     extra: wanted.extra,
     ...(wanted.output === undefined ? {} : { output: wanted.output }),
   };
   const text = stableStringify(snapshot);
   const hash = sha256(text);
-  const snapshotKey = snapshotObject(project.id, hash);
-  const cache = app.store.cacheDir();
+  const snapshotKey = snapshotObject(edit.id, hash);
   const local = snapshotFile(cache, hash);
   if (!isFile(local)) {
     await fs.promises.mkdir(join(cache, "farm-snapshots"), { recursive: true });
     writeAtomic(local, text);
   }
+  if (shared && watermark !== null && (await cloud.head(watermark.object)) === null) await cloud.uploadFile(watermark.media.path, watermark.object);
   if (shared && (await cloud.head(snapshotKey)) === null) {
     const bytes = new TextEncoder().encode(text);
     await cloud.uploadStream(cloud.bytesSource(bytes), snapshotKey, bytes.length);
@@ -346,7 +439,7 @@ export async function planChunks(app: App, projectId: string, settings: unknown,
     chunks.push({ ...chunk, estSeconds: estimate(app, (chunk.to - chunk.from) / fps, fps, made.encoder), cached });
   }
   const footageBytes = used.reduce((sum, media) => sum + (media.cloud?.size ?? 0), 0);
-  diag.info("export", `${project.name}: planned ${chunks.length} ${made.encoder} chunks (${chunks.filter((one) => one.cached).length} made already) as ${snapshotKey}`);
+  diag.info("export", `${edit.name}: planned ${chunks.length} ${made.encoder} chunks (${chunks.filter((one) => one.cached).length} made already${watermark === null ? "" : ", under its watermark"}) as ${snapshotKey}`);
   return { snapshotKey, chunks, footageBytes };
 }
 
@@ -371,42 +464,155 @@ async function sendUp(path: string, key: string, extension: string, signal?: Abo
   await cloud.uploadFile(path, object, () => {}, signal, true);
 }
 
+/** Refuses a chunk that isn't one of `snapshot`'s, or of another encoder: one export's chunks all come from one profile, or they don't join. */
+function checkChunk(snapshot: Snapshot, chunk: { key: string }, encoder: EncoderProfile): void {
+  if (encoder !== snapshot.encoder) throw new Error(`this export's chunks are ${snapshot.encoder}, not ${encoder}`);
+  if (!snapshot.chunks.some((one) => one.key === chunk.key)) throw new Error(`chunk ${chunk.key} isn't one of this export's`);
+}
+
+/** The one render of a chunk, wherever it's made: `project` (the snapshot's as drawn, its footage where this machine reads it) into `file`. */
+async function draw(app: App, snapshot: Snapshot, chunk: { key: string }, project: Project, excerpts: ExportStart["excerpts"], file: string, signal: AbortSignal): Promise<void> {
+  await runEngine(
+    app,
+    {
+      project: { json: jsonForSerde(project) },
+      options: snapshot.options,
+      plan: snapshot.plan,
+      output: file,
+      cacheDir: app.store.cacheDir(),
+      excerpts: excerpts ?? [],
+      contents: snapshot.contents,
+      renderOnly: [chunk.key],
+    },
+    signal,
+  );
+}
+
 /**
  * Renders `chunk` of the snapshot `snapshotKey` here, reading only the footage its frames use, into the chunk cache,
  * and for the shared profile into R2 too. A chunk already made (here, or in R2) is left as it is.
  */
 export async function renderChunk(app: App, snapshotKey: string, chunk: PlannedChunk, encoder: EncoderProfile, signal: AbortSignal): Promise<void> {
   const snapshot = await loadSnapshot(app, snapshotKey, signal);
-  // One export's chunks all come from one profile, or they don't join.
-  if (encoder !== snapshot.encoder) throw new Error(`this export's chunks are ${snapshot.encoder}, not ${encoder}`);
-  if (!snapshot.chunks.some((one) => one.key === chunk.key)) throw new Error(`chunk ${chunk.key} isn't one of this export's`);
+  checkChunk(snapshot, chunk, encoder);
   const cache = app.store.cacheDir();
   const file = chunkFile(cache, chunk.key, snapshot.extension);
   const shared = snapshot.encoder === SHARED_PROFILE;
   if (!isFile(file)) {
     if (shared && (await cloud.head(chunkObject(chunk.key, snapshot.extension), signal)) !== null) return;
-    const [exported, originals] = await seams.cloudMedia.forExport(snapshot.project, chunk.from, chunk.to, cache, () => signal.aborted, undefined, signal);
+    const over = snapshot.watermark;
+    const picture = over === undefined ? undefined : await pictureHere(cache, over, (dest) => cloud.download(over.object, dest, undefined, signal));
+    const [exported, originals] = await seams.cloudMedia.forExport(drawn(snapshot, picture), chunk.from, chunk.to, cache, () => signal.aborted, undefined, signal);
     try {
-      await runEngine(
-        app,
-        {
-          project: { json: jsonForSerde(exported) },
-          options: snapshot.options,
-          plan: snapshot.plan,
-          output: file,
-          cacheDir: cache,
-          excerpts: originals.excerpts ?? [],
-          contents: portableContents(snapshot.project),
-          renderOnly: [chunk.key],
-        },
-        signal,
-      );
+      await draw(app, snapshot, chunk, exported, originals.excerpts, file, signal);
     } finally {
       originals.release();
     }
   }
   if (shared) await sendUp(file, chunk.key, snapshot.extension, signal);
   void trimCache(cache).catch((error: unknown) => diag.warn("export", `keeping the chunk cache in its budget: ${diag.messageOf(error)}`));
+}
+
+/**
+ * The URLs a machine with no sign-in renders `chunk` from (`renderJob`), asked of the relay as whoever is signed in
+ * here: the snapshot, the original of each cloud media its frames read, the watermark's picture, and the chunk's PUT.
+ * Null when the chunk is in R2 already. Shared-profile chunks only: another machine's own encoder never joins.
+ */
+export async function chunkJob(app: App, snapshotKey: string, chunk: { key: string; from: number; to: number }, signal?: AbortSignal): Promise<ChunkJob | null> {
+  const snapshot = await loadSnapshot(app, snapshotKey, signal);
+  checkChunk(snapshot, chunk, SHARED_PROFILE);
+  const object = chunkObject(chunk.key, snapshot.extension);
+  if ((await cloud.head(object, signal)) !== null) return null;
+  const media: Record<string, string> = {};
+  for (const one of usedMedia(snapshot.project, chunk.from, chunk.to)) {
+    const where = one.cloud;
+    if (where === undefined || where === null || where.original === "") {
+      if (one.path.includes("://")) continue;
+      throw new Error(`${one.name} isn't in the cloud: this chunk can only be rendered where the edit was made`);
+    }
+    media[one.id] = await cloud.presign(where.original, "GET", FOOTAGE_URL_S, false, signal);
+  }
+  return {
+    build: BUILD,
+    snapshot: { url: await cloud.presign(snapshotKey, "GET", JOB_URL_S, false, signal), sha256: /([0-9a-f]{64})\.json$/u.exec(snapshotKey)![1]! },
+    chunk: { key: chunk.key, from: chunk.from, to: chunk.to },
+    encoder: SHARED_PROFILE,
+    media,
+    ...(snapshot.watermark === undefined ? {} : { picture: await cloud.presign(snapshot.watermark.object, "GET", JOB_URL_S, false, signal) }),
+    put: await cloud.presign(object, "PUT", JOB_URL_S, false, signal),
+    object,
+  };
+}
+
+/** `url`'s body into `dest` (a URL of a `ChunkJob`, never logged: it's a credential). */
+async function fetchTo(url: string, dest: string, signal?: AbortSignal): Promise<void> {
+  const answer = await fetch(url, signal === undefined ? {} : { signal });
+  if (!answer.ok) throw new Error(`fetching a file of the job: HTTP ${answer.status}`);
+  const partial = `${dest}.partial`;
+  await fs.promises.writeFile(partial, new Uint8Array(await answer.arrayBuffer()));
+  await fs.promises.rename(partial, dest);
+}
+
+/**
+ * Renders a `ChunkJob` here with no sign-in, from its URLs alone (`edit render-chunk`, on a boat cluster's worker): the
+ * snapshot checked by its hash, the footage read through its URLs (a still fetched: decoders read stills from files),
+ * the same `draw` as everywhere, and the chunk PUT where the job says. Its files here go after.
+ */
+export async function renderJob(app: App, job: ChunkJob, signal: AbortSignal): Promise<{ bytes: number }> {
+  if (job.build !== BUILD) throw new Error(`this machine runs ${BUILD}, and the job is ${job.build}'s: chunks are only the same from the same build`);
+  const cache = app.store.cacheDir();
+  const work = join(cache, "render-job");
+  await fs.promises.mkdir(work, { recursive: true });
+  try {
+    const answer = await fetch(job.snapshot.url, { signal });
+    if (!answer.ok) throw new Error(`fetching the export's snapshot: HTTP ${answer.status}`);
+    const text = await answer.text();
+    if (sha256(text) !== job.snapshot.sha256) throw new Error("the export's snapshot came back different from what was frozen");
+    const snapshot = JSON.parse(text) as Snapshot;
+    if (snapshot.version !== SNAPSHOT_VERSION) throw new Error(`the export's snapshot is of another layout (${snapshot.version}); this build reads ${SNAPSHOT_VERSION}`);
+    checkChunk(snapshot, job.chunk, job.encoder);
+    const over = snapshot.watermark;
+    if (over !== undefined && job.picture === undefined) throw new Error("the job didn't say where the watermark's picture is");
+    const picture = over === undefined ? undefined : await pictureHere(cache, over, (dest) => fetchTo(job.picture!, dest, signal));
+    const project = drawn(snapshot, picture);
+    for (const media of project.media) {
+      const url = job.media[media.id];
+      if (url === undefined) continue;
+      if (media.kind !== "image") {
+        // FFmpeg reads only the byte ranges it needs through the URL (as cloud_media `forExport` does when it cuts no excerpts).
+        media.path = url;
+        continue;
+      }
+      const still = join(work, `${sha256(media.id)}.${extension(media.cloud?.original ?? "") ?? "img"}`);
+      await fetchTo(url, still, signal);
+      media.path = still;
+    }
+    const file = chunkFile(cache, job.chunk.key, snapshot.extension);
+    await fs.promises.mkdir(cacheDir(cache), { recursive: true });
+    await draw(app, snapshot, job.chunk, project, [], file, signal);
+    const body = await fs.promises.readFile(file);
+    const put = await fetch(job.put, { method: "PUT", body, headers: { "content-type": "video/mp4" }, signal });
+    if (!put.ok) throw new Error(`putting the chunk: HTTP ${put.status}`);
+    await fs.promises.rm(file, { force: true });
+    return { bytes: body.length };
+  } finally {
+    await fs.promises.rm(work, { recursive: true, force: true });
+  }
+}
+
+/**
+ * `edit render-chunk <job>` (a boat cluster's worker, farm/boat.ts): the job, base64 JSON as the head sends it,
+ * rendered here with no sign-in and no server (`renderJob`); its answer one line of JSON. SIGTERM stops the render.
+ */
+export async function renderJobCli(encoded: string | undefined, home: string): Promise<void> {
+  if (encoded === undefined || encoded === "") throw new Error("edit render-chunk <job>");
+  const job = JSON.parse(Buffer.from(encoded, "base64").toString("utf8")) as ChunkJob;
+  const { native } = await import("./native/index.ts");
+  const cache = join(home, "cache");
+  const here = { native: native(), store: { cacheDir: () => cache, home } } as unknown as App;
+  const stop = new AbortController();
+  for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => stop.abort(new Error("stopped")));
+  console.log(JSON.stringify({ ok: true, key: job.chunk.key, ...(await renderJob(here, job, stop.signal)) }));
 }
 
 /** Waits `ms`, or less when `signal` ends it. */
@@ -486,26 +692,39 @@ function mayPrerender(app: App): string | null {
 }
 
 /**
- * The chunks of `project`'s next export not made yet: none in the chunk cache, none its last export holds (those are
- * copied out of it), in order.
+ * The chunks of `edit`'s next export not made yet: none in the chunk cache, none its last export holds (those are
+ * copied out of it), in order, and the edit as that export draws it: under the watermark its next share carries
+ * (reviews.ts `nextWatermarkOf`, a channel's own), laid as the export lays it. A watermark that can't be had now
+ * (Drive or the cloud not answering) makes nothing: chunks without it would be another export's.
  */
-async function chunksToMake(app: App, project: Project): Promise<{ options: ExportOptions; plan: Plan; extension: string; todo: { key: string; from: number; to: number }[] } | null> {
+async function chunksToMake(app: App, edit: Project): Promise<{ project: Project; options: ExportOptions; plan: Plan; extension: string; todo: { key: string; from: number; to: number }[] } | null> {
   if (app.native.exportChunks === undefined) return null;
   const options = nextExportOptions(app);
   let planned;
   try {
-    planned = planExport(project, options, null);
+    planned = planExport(edit, options, null);
   } catch {
     return null;
   }
+  const cache = app.store.cacheDir();
+  // Imported here: reviews.ts reaches most of the server.
+  const mark = await (await import("./reviews.ts")).nextWatermarkOf(app.store.home, edit);
+  let project = edit;
+  if (mark !== undefined) {
+    try {
+      project = await seams.channelMarks.addWatermark({ library: app.library }, cache, edit, planned.plan, mark);
+    } catch (error) {
+      diag.warn("export", `${edit.name}: its watermark couldn't be had, so nothing of it is made ahead: ${diag.messageOf(error)}`);
+      return null;
+    }
+  }
   const made = await app.native.exportChunks({ project: { json: jsonForSerde(project) }, options, plan: planned.plan, contents: portableContents(project) });
   if (made === null) return null;
-  const cache = app.store.cacheDir();
-  const last = new Set((lastChunks(cache, planned.chunks ?? project.id)?.chunks ?? []).map((one) => one.key));
+  const last = new Set((lastChunks(cache, planned.chunks ?? edit.id)?.chunks ?? []).map((one) => one.key));
   const todo = made.chunks
     .filter((one) => !last.has(one.key) && !isFile(chunkFile(cache, one.key, made.extension)))
     .map(({ key, start, end }) => ({ key, from: start, to: end }));
-  return { options, plan: planned.plan, extension: made.extension, todo };
+  return { project, options, plan: planned.plan, extension: made.extension, todo };
 }
 
 /** One pass of the idle pre-render: the recent projects' missing chunks, a few at a time, until `stop` or the budget. */
@@ -521,9 +740,9 @@ async function prerenderPass(app: App, stop: AbortSignal): Promise<number> {
   for (const summary of recent) {
     const live = app.store.get(summary.id);
     if (live === null) continue;
-    const project = missingMedia.playable(app.store.home, structuredClone(live.project) as Project);
-    const next = await chunksToMake(app, project);
+    const next = await chunksToMake(app, missingMedia.playable(app.store.home, structuredClone(live.project) as Project));
     if (next === null || next.todo.length === 0) continue;
+    const project = next.project;
     for (let at = 0; at < next.todo.length; at += prerender.batch) {
       if (stop.aborted || mayPrerender(app) !== null) return made;
       // Never past the budget: what's made ahead mustn't push out what's kept.

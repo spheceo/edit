@@ -236,6 +236,8 @@ export async function main(args: string[]): Promise<void> {
       return;
     }
     case "footage": try { await footageCli(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    // A boat cluster's worker renders one chunk from its job's URLs, signed out (export_farm.ts `renderJobCli`).
+    case "render-chunk": try { await (await import("./export_farm.ts")).renderJobCli(args[1], home()); } catch (error) { fail(diag.messageOf(error)); } return;
     case "export":
     case "do":
     case "tasks":

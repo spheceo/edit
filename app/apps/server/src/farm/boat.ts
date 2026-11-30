@@ -1,84 +1,122 @@
-// The farm's boat.dev machines (Sphe, Nov 30): Ubuntu VMs billed by the second, CPU only, that take export chunks
-// (`sw-x264`) when the team's own machines can't finish the queue sooner. This is their provider: it runs on the one
-// machine set up for it (`scripts/boat-farm.ts on`: the admin's, where the `boat` CLI is signed in), in a released
-// build on the live relay only (dev never drives the farm), and every `TICK_MS` scales the pool to the queue
-// (`farm/demand.ts` `queueDemand`).
+// The farm's boat.dev cluster (Sphe, Nov 30: "a sign in for each machine is ridiculous, we treat the boat cluster as
+// one big machine that needs one sign in"). boat.dev machines are Ubuntu VMs billed by the second, CPU only; the
+// cluster takes export chunks (`sw-x264`) when the team's own machines can't finish the queue sooner.
 //
 // One machine, one sign-in. Accounts' refresh tokens rotate on every use, and reusing a replaced one revokes the
-// whole chain (accounts docs/plan.md): forks of one signed-in snapshot would carry the same token, the first renewal
-// would kill every other fork's, and a second would revoke them all. So the pool is a fixed set of `BOAT.most`
-// sandboxes named `edit-farm-<n>`, each forked once from the template snapshot (`edit-farm-template`: Linux Edit
-// installed, `edit host on`, signed out), signed in once by device code (Sphe approves each once:
-// `scripts/boat-farm.ts add`), then stopped and resumed by demand. Each is its own device to accounts and its own
-// machine row to the farm (`kind: "boat"`, `boatHere`), so a kicked one is revoked alone, and this provider deletes
-// its sandbox too. Stopped, boat keeps a sandbox's disk 14 days and a sign-in lasts 30 days from its last use, so a
-// machine not run for `BOAT.keepAliveMs` is woken for a few minutes (Edit renews its sign-in as it starts).
+// whole chain (accounts docs/plan.md), so a signed-in machine is never forked. The cluster is:
+// - the head (`BOAT.head`): the only signed-in VM. Its Edit is the farm machine `kind: "boat"` with `slots` (the
+//   workers it may run: `Cluster.slots`), so the queue places up to that many chunks on it at once
+//   (editFarmPlace.ts in the accounts repo) and its worker (worker.ts) claims them all. Each chunk it runs on a worker:
+//   it asks the relay, as its signed-in self, for short-lived URLs of just what that chunk reads and where it goes
+//   (export_farm.ts `chunkJob`), and runs `edit render-chunk <job>` there (`renderJob`).
+// - workers: forks of the snapshot `BOAT.workerSnapshot` (Linux Edit, Mesa; never signed in, no Edit secrets, no
+//   boat credentials, `--no-env`), made as the head's chunks need them up to `slots`, within `boat limits` and
+//   `BOAT.startsPerMinute`, deleted `BOAT.idleStopMs` after their last chunk. They open connections to R2 alone
+//   (`BOAT.r2`) and none come in (`--inbound boat-only`); boat keeps no record of what they run (`--no-monitoring`),
+//   and a job's URLs last an hour (footage six). A worker on another build than the head is brought to the head's
+//   (its binaries pushed), and the snapshot saved again from it once it's idle.
+// - The head stops itself once nothing has been placed on it for `BOAT.headIdleMs` and the queue has no chunks
+//   waiting, its workers deleted first.
 //
-// What the provider does each tick, from `plan` (pure; tests drive it with the CLI mocked):
-// - wanted = enough machines for the chunks the team's free machines can't take, at least `workPerMachineS` of
-//   render each, at most `BOAT.most`; never past `boat limits` (active sandboxes, starts left this minute) nor
-//   `BOAT.startsPerMinute`, and nothing at all while the account can't start machines (no paid plan yet: boat
-//   answers `subscription_required`, said once in the log).
-// - resume the stopped machines it needs (`--ttl`: boat stops one by itself an hour after its last extension, so a
-//   provider gone, its Mac asleep, never leaves machines billing); extend those it keeps.
-// - stop a machine with no chunk of its own once nothing has needed it for `idleStopMs`.
-// - a machine that errs, won't resume, or doesn't report to the farm within `reportWithinMs` counts a failure (and
-//   is stopped); after `failuresBeforeDelete` in a row it's deleted and said in the log (`add` makes a new one).
-// - after each resume, the machine's Edit is asked to update itself (`/api/update` on its own loopback), since the
-//   farm hands work only to machines on the build the task asks for.
+// Credentials, the smallest exposure chosen: the head holds a boat API key limited to the cluster's environment
+// (`BOAT.env`, `boat api-key create --env`), since forking needs one; workers hold none. Waking the head is the
+// provider's, below: the only thing on a Mac that needs boat's own sign-in.
 //
-// What boat machines never get: Claude (the template has no Claude Code; agent tasks are never placed on `kind:
-// "boat"`), the boat account's stored secrets (`--no-env` at fork), connections in from the internet (`--inbound
-// boat-only`), or any sign-in but their own revocable farm-worker one.
+// The provider (`startBoat`), on the one machine set up for it (`scripts/boat-farm.ts on`: the admin's, where the
+// `boat` CLI is signed in), in a released build on the live relay only. Every `TICK_MS`:
+// - the head stopped and chunks waiting that the team's free machines won't take (`farm/demand.ts`), or the head not
+//   run for `BOAT.keepAliveMs` (its sign-in lasts 30 days from its last use; boat keeps a stopped disk 14): resumed,
+//   within `boat limits` (nothing while the account can't start machines: said once), and asked to update itself.
+// - the head started and never reporting to the farm within `reportWithinMs`, or up and silent that long: stopped
+//   with its workers (a failure counted; after `failuresBeforeRest` in a row it's left an hour).
+// - the cluster's machine kicked: every VM of it deleted (`setup` makes it again), and the head stops claiming at once
+//   (worker.ts `onRemoved` → `Cluster.shutDown`).
 //
-// To test once the $20 plan is paid: scripts/boat-farm.ts's top says exactly what Sphe runs, in order.
+// What boat machines never get: Claude (agent tasks are never placed on `kind: "boat"`), the boat account's stored
+// secrets (`--no-env`), connections in from the internet. Tests drive all of it with the boat CLI mocked.
+//
+// To test once boat's plan is paid: scripts/boat-farm.ts's top says exactly what Sphe runs, in order.
 
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
+import * as path from "node:path";
 
 import type { App } from "../app.ts";
+import * as cloud from "../cloud.ts";
 import * as diag from "../diag.ts";
+import * as exportFarm from "../export_farm.ts";
 import { writeAtomic } from "../files.ts";
 import { machinesHook, type MachineRow } from "../footage_map.ts";
 import { join, userHome } from "../paths.ts";
 import * as relay from "../relay.ts";
-import { RELEASE } from "../version.ts";
+import { BUILD, RELEASE } from "../version.ts";
 import { queueDemand } from "./demand.ts";
+import type { TaskIo } from "./worker.ts";
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 
-/** The pool's numbers, in one place. */
+/** The cluster's numbers, in one place. */
 export const BOAT = {
-  /** The boat CLI (installed by boat.dev's own installer). */
-  bin: join(userHome(), ".ascii", "bin", "boat"),
-  /** Machines in the pool at most (~12 `large` is what the farm was sized on, Nov 30). */
+  /** The boat CLI: boat.dev's installer's place on a Mac; on the head, the one boat's VMs carry on PATH. */
+  bin: fs.existsSync(join(userHome(), ".ascii", "bin", "boat")) ? join(userHome(), ".ascii", "bin", "boat") : "boat",
+  /** Workers at most (~12 `large` is what the farm was sized on, Nov 30). */
   most: 12,
-  /** 8 vCPU, 16 GB, twice `default`'s rate: one renders 60 s of 1080p `sw-x264` in about 21 s. */
-  type: "large",
+  /** A worker: 8 vCPU, 16 GB, twice `default`'s rate; one renders 60 s of 1080p `sw-x264` in about 21 s. */
+  workerType: "large",
+  workerCores: 8,
+  workerMemory: 16e9,
   /** Starts a minute at most, whatever `boat limits` allows ($20 plan: 12). */
   startsPerMinute: 12,
-  /** A machine nothing has needed this long is stopped. */
+  /** A worker without a chunk this long is deleted. */
   idleStopMs: 3 * MINUTE,
-  /** Seconds of chunk render that make starting one more machine worth its start (about a minute to resume). */
-  workPerMachineS: 120,
-  /** Boat stops a machine by itself this long after its last start or extension. */
+  /** The head stops itself once nothing was placed on it this long and no chunk waits. */
+  headIdleMs: 5 * MINUTE,
+  /** Seconds of chunk render that make waking the head worth it with nothing else free (about a minute to resume). */
+  workPerWake: 60,
+  /** Boat stops a VM by itself this long after its last start or extension: a head or worker left behind stops. */
   ttlS: 3600,
-  /** A kept machine's lifetime is extended again once this much of it has gone. */
+  /** A VM kept is extended again once this much of its lifetime has gone. */
   extendEveryMs: 20 * MINUTE,
-  /** A machine not run this long is woken briefly (its disk and sign-in kept: see the top). */
+  /** A head not run this long is woken briefly (its disk and sign-in kept: see the top). */
   keepAliveMs: 10 * DAY,
-  /** A resumed machine that hasn't reported to the farm this long after didn't start. */
+  /** A resumed head that hasn't reported to the farm this long after didn't start; an up one silent this long is stuck. */
   reportWithinMs: 5 * MINUTE,
-  /** Failures in a row after which a machine is deleted. */
-  failuresBeforeDelete: 3,
-  /** The pool's sandboxes are named so; the template that every one was forked from. */
-  prefix: "edit-farm-",
-  template: "edit-farm-template",
+  /** Failed wakes in a row after which the provider leaves the head an hour. */
+  failuresBeforeRest: 3,
+  restMs: 60 * MINUTE,
+  /** A chunk's render on a worker gives up after this long (s). */
+  chunkS: 1800,
+  /** The cluster's VMs and snapshot, and the boat environment they're in (an empty one: nothing of the account's). */
+  head: "edit-farm-head",
+  workerPrefix: "edit-farm-worker-",
+  workerSnapshot: "edit-farm-worker",
+  env: "edit-farm",
+  /** Where a worker may connect: R2, for its job's URLs. */
+  r2: ["*.r2.cloudflarestorage.com"],
+  /** Edit on a worker (scripts/boat-farm.ts installs it there). */
+  workerEdit: "/home/user/.local/bin/edit",
 };
 
-/** How often the provider looks at the queue. */
+/** How often the provider looks at the queue, and the head at its workers. */
 export const TICK_MS = 20_000;
+/** How often a chunk with no worker to wait for looks again for one to make. */
+const LOOK_MS = 5_000;
+
+/** Waits `ms`, or until `signal` stops it (then throws its reason). */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const quit = () => {
+      clearTimeout(timer);
+      reject(signal.reason instanceof Error ? signal.reason : new Error("cancelled"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", quit);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", quit, { once: true });
+  });
+}
 
 // ---------------------------------------------------------------------------
 // The boat CLI.
@@ -89,17 +127,20 @@ export interface Ran {
   stderr: string;
 }
 
-/** Seams for tests: the boat CLI, the queue, the farm's machine rows and the clock. */
+/** Seams for tests: the boat CLI, the queue, the farm's machine rows, a chunk's job and the clock. */
 export const hooks = {
-  run: (args: string[], timeoutMs = 120_000): Promise<Ran> =>
+  run: (args: string[], timeoutMs = 120_000, signal?: AbortSignal): Promise<Ran> =>
     new Promise((resolve) => {
-      execFile(BOAT.bin, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, BOAT_NO_UPDATE: "1" } }, (error, stdout, stderr) => {
+      execFile(BOAT.bin, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, BOAT_NO_UPDATE: "1" }, ...(signal === undefined ? {} : { signal }) }, (error, stdout, stderr) => {
         const code = error === null ? 0 : typeof (error as { code?: unknown }).code === "number" ? ((error as { code: number }).code) : 1;
         resolve({ code, stdout: String(stdout), stderr: String(stderr) || (error?.message ?? "") });
       });
     }),
   demand: () => queueDemand(),
   machines: (home: string): Promise<MachineRow[]> => machinesHook.list(home),
+  job: (app: App, snapshotKey: string, chunk: exportFarm.PlannedChunk, signal: AbortSignal) => exportFarm.chunkJob(app, snapshotKey, chunk, signal),
+  landed: async (job: exportFarm.ChunkJob): Promise<boolean> => (await cloud.head(job.object)) !== null,
+  renderHere: (app: App, snapshotKey: string, chunk: exportFarm.PlannedChunk, signal: AbortSignal) => exportFarm.renderChunk(app, snapshotKey, chunk, "sw-x264", signal),
   now: () => Date.now(),
 };
 
@@ -117,7 +158,7 @@ function answer(ran: Ran): Record<string, unknown> {
   return {};
 }
 
-class BoatRefused extends Error {
+export class BoatRefused extends Error {
   constructor(
     message: string,
     /** The account can't start machines (no plan, out of starts): not the machine's failure. */
@@ -145,7 +186,7 @@ export interface Sandbox {
 
 export type Up = "up" | "starting" | "stopped" | "stopping" | "error";
 
-/** Boat's states, as the provider counts them. */
+/** Boat's states, as the cluster counts them. */
 export function upOf(state: string): Up {
   if (state === "ready" || state === "idle" || state === "running") return "up";
   if (state === "stopped") return "stopped";
@@ -154,10 +195,11 @@ export function upOf(state: string): Up {
   return "starting";
 }
 
-export async function listPool(): Promise<Sandbox[]> {
+/** The cluster's sandboxes (the head and its workers). */
+export async function listCluster(): Promise<Sandbox[]> {
   const said = await boat(["list", "--all"]);
   const all = Array.isArray(said.sandboxes) ? (said.sandboxes as Sandbox[]) : [];
-  return all.filter((one) => typeof one.id === "string" && typeof one.name === "string" && one.name.startsWith(BOAT.prefix) && one.name !== BOAT.template);
+  return all.filter((one) => typeof one.id === "string" && typeof one.name === "string" && (one.name === BOAT.head || one.name.startsWith(BOAT.workerPrefix)));
 }
 
 export interface Limits {
@@ -168,7 +210,7 @@ export interface Limits {
   active: number;
   /** Starts left this minute. */
   startsLeft: number;
-  /** Whether `BOAT.type` machines may be started. */
+  /** Whether workers' type may be started. */
   typeOk: boolean;
 }
 
@@ -176,11 +218,11 @@ export async function limits(): Promise<Limits> {
   const said = await boat(["limits"]);
   const starts = (said.starts as { minute?: { remaining?: unknown } } | undefined)?.minute?.remaining;
   const types = Array.isArray(said.machineTypes) ? (said.machineTypes as { type?: unknown; available?: unknown; reason?: unknown }[]) : [];
-  const type = types.find((one) => one.type === BOAT.type);
+  const type = types.find((one) => one.type === BOAT.workerType);
   const blocked = typeof said.startBlockedReason === "string" ? said.startBlockedReason : typeof said.blockedReason === "string" ? said.blockedReason : null;
   return {
     canStart: said.canStart === true,
-    why: said.canStart === true ? (type?.available === false ? (typeof type.reason === "string" ? type.reason : `${BOAT.type} machines aren't available`) : null) : (blocked ?? "boat says no machine may start"),
+    why: said.canStart === true ? (type?.available === false ? (typeof type.reason === "string" ? type.reason : `${BOAT.workerType} machines aren't available`) : null) : (blocked ?? "boat says no machine may start"),
     maxActive: Number(said.maxActiveSandboxes ?? 0),
     active: Number(said.activeSandboxes ?? 0),
     startsLeft: typeof starts === "number" ? starts : 0,
@@ -188,31 +230,328 @@ export async function limits(): Promise<Limits> {
   };
 }
 
+const idOf = (value: Record<string, unknown>): string | null => (typeof value.id === "string" ? value.id : (JSON.stringify(value).match(/"(bx_[a-z0-9]+)"/)?.[1] ?? null));
+
 // ---------------------------------------------------------------------------
-// The plan (pure).
+// The head: its workers, one chunk on each at a time.
 
-/** What the provider keeps of each machine, across ticks and restarts (`<home>/farm/boat.json`). */
-export interface Kept {
-  failures: number;
-  /** When it last ran (resumed, or seen up). */
-  lastRunAt: number;
-  /** When it was last resumed by this provider (null: not since it last stopped). */
-  startedAt: number | null;
-  /** When the queue last needed it. */
-  neededAt: number;
-  /** When its lifetime was last extended. */
-  extendedAt: number;
-}
-
-export interface Machine extends Kept {
+/** A worker VM, as the head keeps it. */
+interface Box {
   id: string;
   name: string;
-  up: Up;
-  /** Its farm row: kicked by an admin, running a chunk, when it last reported (null: no row yet). */
-  kicked: boolean;
+  /** Running a chunk now. */
   busy: boolean;
-  seenAt: number | null;
+  /** When its last chunk ended (or it was made). */
+  idleSince: number;
+  extendedAt: number;
+  /** It was brought to the head's build by hand: the snapshot is saved again from it once it's idle. */
+  pushed: boolean;
 }
+
+/** What the head says of the cluster each heartbeat (farm/index.ts `beatArgs`). */
+export interface ClusterBeat {
+  slots: number;
+  cores: number;
+  memoryBytes: number;
+}
+
+export class Cluster {
+  readonly boxes = new Map<string, Box>();
+  /** Leases waiting for a worker, oldest first. */
+  private queue: { take: (box: Box) => void; fail: (error: Error) => void }[] = [];
+  /** Workers being made. */
+  private making = 0;
+  /** Starts made in the last minute. */
+  private starts: number[] = [];
+  private limit: { value: Limits | null; at: number } = { value: null, at: 0 };
+  /** When a chunk was last placed on or run by the head. */
+  lastWork: number;
+  private stopped = false;
+  /** When the head's own lifetime was last extended (boat stops it an hour after). */
+  private extendedAt: number;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private ticking = false;
+  /** The snapshot is being saved again (one at a time). */
+  private saving = false;
+
+  constructor(private readonly home: string) {
+    this.lastWork = hooks.now();
+    this.extendedAt = hooks.now();
+  }
+
+  /** Workers it may run now: `BOAT.most`, within boat's active sandboxes (the head is one); at least 1 (the head renders itself when no worker can be had). */
+  slots(): number {
+    const limit = this.limit.value;
+    if (limit === null) return BOAT.most;
+    if (!limit.canStart || !limit.typeOk) return 1;
+    return Math.max(1, Math.min(BOAT.most, limit.maxActive - 1));
+  }
+
+  beat(): ClusterBeat {
+    const slots = this.slots();
+    return { slots, cores: slots * BOAT.workerCores, memoryBytes: slots * BOAT.workerMemory };
+  }
+
+  /** Boat's limits, read again once a minute at most. */
+  async limits(force = false): Promise<Limits | null> {
+    if (!force && this.limit.value !== null && hooks.now() - this.limit.at < MINUTE) return this.limit.value;
+    try {
+      this.limit = { value: await limits(), at: hooks.now() };
+    } catch (error) {
+      diag.warn("farm", `boat limits: ${diag.messageOf(error)}`);
+    }
+    return this.limit.value;
+  }
+
+  /** Starts the head's own look every `TICK_MS`: idle workers deleted, kept ones extended, the head stopped when there's nothing. Workers left by an earlier run go first. */
+  start(): void {
+    if (this.timer !== null) return;
+    void (async () => {
+      try {
+        for (const one of await listCluster()) if (one.name.startsWith(BOAT.workerPrefix)) await boat(["delete", one.id, "--yes"]);
+      } catch (error) {
+        diag.warn("farm", `boat: clearing workers left behind: ${diag.messageOf(error)}`);
+      }
+      await this.limits(true);
+    })();
+    this.timer = setInterval(() => {
+      if (this.ticking) return;
+      this.ticking = true;
+      void this.tick()
+        .catch((error: unknown) => diag.warn("farm", `boat cluster: ${diag.messageOf(error)}`))
+        .finally(() => (this.ticking = false));
+    }, TICK_MS);
+    this.timer.unref?.();
+  }
+
+  /**
+   * Renders one chunk on a worker (`edit render-chunk` with its job's URLs alone), or here when boat won't start a
+   * worker (its plan, its limits). A chunk already in R2 is left as it is.
+   */
+  async render(app: App, snapshotKey: string, chunk: exportFarm.PlannedChunk, io: TaskIo): Promise<void> {
+    this.lastWork = hooks.now();
+    const job = await hooks.job(app, snapshotKey, chunk, io.signal);
+    if (job === null) return;
+    let box: Box;
+    try {
+      box = await this.lease(io.signal);
+    } catch (error) {
+      if (!(error instanceof BoatRefused && error.account)) throw error;
+      io.log(`rendered on the head: ${error.message}`);
+      return hooks.renderHere(app, snapshotKey, chunk, io.signal);
+    }
+    io.log(`on ${box.name}`);
+    try {
+      await this.exec(box, job, io.signal);
+    } finally {
+      this.giveBack(box);
+    }
+    if (!(await hooks.landed(job))) throw new Error(`${box.name} finished but the chunk isn't in the cloud`);
+  }
+
+  /**
+   * A free worker, made if none is and there's room; else the first given back. Ends when one is had, the cluster
+   * stops, or `signal` stops the task; with no worker at all and none to be made this minute, it looks again every
+   * `LOOK_MS`.
+   */
+  async lease(signal: AbortSignal): Promise<Box> {
+    for (;;) {
+      if (this.stopped) throw new Error("the boat cluster was stopped");
+      if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("cancelled");
+      const free = [...this.boxes.values()].find((box) => !box.busy);
+      if (free !== undefined) {
+        free.busy = true;
+        return free;
+      }
+      if (this.boxes.size + this.making < this.slots()) {
+        const now = hooks.now();
+        while (this.starts.length > 0 && now - this.starts[0]! >= MINUTE) this.starts.shift();
+        const limit = await this.limits();
+        if (limit !== null && (!limit.canStart || !limit.typeOk)) {
+          if (this.boxes.size + this.making === 0) throw new BoatRefused(limit.why ?? "boat says no machine may start", true);
+        } else if (this.starts.length < BOAT.startsPerMinute && (limit === null || Math.min(limit.startsLeft, limit.maxActive - limit.active) > 0)) {
+          this.starts.push(now);
+          this.making += 1;
+          try {
+            const box = await this.fork();
+            box.busy = true;
+            this.boxes.set(box.id, box);
+            return box;
+          } catch (error) {
+            this.limit.at = 0;
+            if (this.boxes.size === 0) throw error;
+            diag.warn("farm", `boat: making a worker: ${diag.messageOf(error)}; waiting for one of the others`);
+          } finally {
+            this.making -= 1;
+          }
+        }
+      }
+      if (this.boxes.size + this.making === 0) {
+        await pause(LOOK_MS, signal);
+        continue;
+      }
+      // Ends when a worker is given back (giveBack hands it straight over), the cluster stops, or the task does.
+      return new Promise<Box>((resolve, reject) => {
+        const quit = () => {
+          this.queue = this.queue.filter((one) => one !== waiter);
+          reject(signal.reason instanceof Error ? signal.reason : new Error("cancelled"));
+        };
+        const waiter = {
+          take: (box: Box) => {
+            signal.removeEventListener("abort", quit);
+            resolve(box);
+          },
+          fail: (error: Error) => {
+            signal.removeEventListener("abort", quit);
+            reject(error);
+          },
+        };
+        signal.addEventListener("abort", quit, { once: true });
+        this.queue.push(waiter);
+      });
+    }
+  }
+
+  giveBack(box: Box): void {
+    const next = this.queue.shift();
+    if (next !== undefined && this.boxes.has(box.id) && !this.stopped) {
+      next.take(box);
+      return;
+    }
+    box.busy = false;
+    box.idleSince = hooks.now();
+  }
+
+  /** A new worker from the snapshot, on the head's build (its binaries pushed when the snapshot's are another's). */
+  private async fork(): Promise<Box> {
+    const name = `${BOAT.workerPrefix}${hooks.now().toString(36)}${Math.floor(Math.random() * 1296).toString(36)}`;
+    const made = await boat(
+      ["new", "--from", BOAT.workerSnapshot, "--type", BOAT.workerType, "--name", name, "--environment", BOAT.env, "--no-env", "--no-monitoring", "--inbound", "boat-only", "--network", "allow", ...BOAT.r2.flatMap((host) => ["--allow", host]), "--ttl", String(BOAT.ttlS), "--wait"],
+      10 * MINUTE,
+    );
+    const id = idOf(made);
+    if (id === null) throw new Error("boat didn't say the new worker's id");
+    const box: Box = { id, name, busy: false, idleSince: hooks.now(), extendedAt: hooks.now(), pushed: false };
+    const version = await hooks.run(["exec", id, "--timeout", "60", "--", BOAT.workerEdit, "--version"], 90_000);
+    if (version.code !== 0 || !version.stdout.includes(BUILD)) {
+      // The snapshot is another build's: this one is given the head's own Edit (its folder: edit, edit-ffmpeg, edit-ffprobe).
+      const pushed = await hooks.run(["push", id, path.dirname(process.execPath), "--to", path.dirname(BOAT.workerEdit)], 10 * MINUTE);
+      if (pushed.code !== 0) {
+        await boat(["delete", id, "--yes"]).catch(() => {});
+        throw new Error(`bringing ${name} to ${BUILD}: ${pushed.stderr.trim().split("\n")[0] ?? "boat push failed"}`);
+      }
+      box.pushed = true;
+      diag.info("farm", `boat: ${name} brought to ${BUILD} (the worker snapshot is saved again once it's idle)`);
+    }
+    diag.info("farm", `boat: ${name} made (${this.boxes.size + 1} workers)`);
+    return box;
+  }
+
+  /** `edit render-chunk` on `box` with `job` (its URLs: never logged). Ends when it does, after `BOAT.chunkS`, or `signal` stops it there too. */
+  private async exec(box: Box, job: exportFarm.ChunkJob, signal: AbortSignal): Promise<void> {
+    const encoded = Buffer.from(JSON.stringify(job)).toString("base64");
+    const ran = await hooks.run(["exec", box.id, "--timeout", String(BOAT.chunkS), "--", BOAT.workerEdit, "render-chunk", encoded], (BOAT.chunkS + 60) * 1000, signal);
+    if (signal.aborted) {
+      // Stopped here: its render there too.
+      void hooks.run(["exec", box.id, "--timeout", "30", "--", "pkill", "-f", "edit render-chunk"]).catch(() => {});
+      throw signal.reason instanceof Error ? signal.reason : new Error("cancelled");
+    }
+    if (ran.code !== 0) throw new Error(`${box.name}: ${diag.scrub(ran.stderr.trim().split("\n").at(-1) ?? `exit ${ran.code}`)}`);
+  }
+
+  /** One look: idle workers deleted (or saved as the snapshot first), kept ones extended, and the head stopped when nothing wants it. */
+  async tick(): Promise<void> {
+    if (this.stopped) return;
+    const now = hooks.now();
+    for (const box of [...this.boxes.values()]) {
+      if (box.busy) {
+        if (now - box.extendedAt >= BOAT.extendEveryMs) {
+          await boat(["extend", box.id, "--ttl", String(BOAT.ttlS)]).then(() => (box.extendedAt = now), (error: unknown) => diag.warn("farm", `boat extend ${box.name}: ${diag.messageOf(error)}`));
+        }
+        continue;
+      }
+      if (now - box.idleSince < BOAT.idleStopMs) continue;
+      this.boxes.delete(box.id);
+      if (box.pushed && !this.saving) await this.saveSnapshot(box);
+      await boat(["delete", box.id, "--yes"]).catch((error: unknown) => diag.warn("farm", `boat delete ${box.name}: ${diag.messageOf(error)}`));
+    }
+    if (now - this.extendedAt >= BOAT.extendEveryMs) {
+      const here = boatHere(this.home);
+      if (here !== null) await boat(["extend", here.sandbox, "--ttl", String(BOAT.ttlS)]).then(() => (this.extendedAt = now), (error: unknown) => diag.warn("farm", `boat: extending the head: ${diag.messageOf(error)}`));
+    }
+    const demand = hooks.demand();
+    if ((await this.runningHere()) > 0 || demand.chunkTasksWaiting > 0) this.lastWork = now;
+    if (this.boxes.size === 0 && this.making === 0 && now - this.lastWork >= BOAT.headIdleMs) await this.shutDown("nothing wants it");
+  }
+
+  /** Tasks the head runs now (its worker claims what's placed on it at once). */
+  private async runningHere(): Promise<number> {
+    const { current } = await import("./index.ts");
+    return current()?.running.size ?? 0;
+  }
+
+  /** A worker brought to the head's build becomes the snapshot new workers come from (its Edit's, nothing else of its). */
+  private async saveSnapshot(box: Box): Promise<void> {
+    this.saving = true;
+    try {
+      await boat(["exec", box.id, "--timeout", "60", "--", "sh", "-c", "rm -rf ~/.edit"]);
+      await boat(["stop", box.id], 10 * MINUTE);
+      await boat(["snapshot", box.id, BOAT.workerSnapshot], 10 * MINUTE);
+      diag.info("farm", `boat: the worker snapshot is ${BUILD}'s now`);
+    } catch (error) {
+      diag.warn("farm", `boat: saving the worker snapshot from ${box.name}: ${diag.messageOf(error)}`);
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  /**
+   * The cluster ends here: every worker deleted, then the head stopped. Kicked (`forGood`), it takes nothing more in
+   * this run; idle, it carries on as it was should the head come back as it was (the provider wakes it).
+   */
+  async shutDown(why: string, forGood = false): Promise<void> {
+    if (this.stopped) return;
+    if (forGood) {
+      this.stopped = true;
+      if (this.timer !== null) clearInterval(this.timer);
+      for (const waiter of this.queue.splice(0)) waiter.fail(new Error(`the boat cluster stopped (${why})`));
+    }
+    diag.info("farm", `boat: the cluster stops (${why})`);
+    for (const box of [...this.boxes.values()]) {
+      this.boxes.delete(box.id);
+      await boat(["delete", box.id, "--yes"]).catch((error: unknown) => diag.warn("farm", `boat delete ${box.name}: ${diag.messageOf(error)}`));
+    }
+    const here = boatHere(this.home);
+    if (here !== null) await boat(["stop", here.sandbox]).catch((error: unknown) => diag.warn("farm", `boat: stopping the head: ${diag.messageOf(error)}`));
+    // Woken again as it was: a full idle wait before it stops itself again.
+    this.lastWork = hooks.now();
+  }
+}
+
+let cluster: Cluster | null = null;
+
+/** On the cluster's head: its cluster (started on first ask); null on any other machine. */
+export function clusterHere(app: Pick<App, "store">): Cluster | null {
+  if (boatHere(app.store.home)?.role !== "head") return null;
+  if (cluster === null) {
+    cluster = new Cluster(app.store.home);
+    cluster.start();
+  }
+  return cluster;
+}
+
+/** On a boat machine: what the setup wrote (`<home>/farm/boat-machine.json`); null on any other. The farm's heartbeat names the machine by it, with `kind: "boat"`. */
+export function boatHere(home: string): { sandbox: string; name: string; role: "head" } | null {
+  try {
+    const value = JSON.parse(fs.readFileSync(join(home, "farm", "boat-machine.json"), "utf8")) as { sandbox?: unknown; name?: unknown };
+    return typeof value.sandbox === "string" && typeof value.name === "string" ? { sandbox: value.sandbox, name: value.name, role: "head" } : null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The provider: wakes the head, and ends the cluster when it's kicked.
 
 export interface Demand {
   chunkTasksWaiting: number;
@@ -220,87 +559,68 @@ export interface Demand {
   ownMachinesFree: number;
 }
 
-export interface Plan {
-  /** Running machines kept for the queue (needed now). */
-  keep: string[];
-  resume: string[];
-  stop: string[];
-  remove: string[];
-  extend: string[];
-  /** Machines that failed this tick (stopped, a failure counted). */
-  failed: string[];
-  /** Why nothing could start, when something was wanted. */
-  held: string | null;
+/** Whether chunks wait that the team's free machines won't take, enough to wake the head for. */
+export function wanted(demand: Demand): boolean {
+  return demand.chunkTasksWaiting > demand.ownMachinesFree && demand.chunkSecondsWaiting >= BOAT.workPerWake;
 }
 
-/** Machines the queue wants: enough for the chunks the team's free machines won't take, `workPerMachineS` each at least. */
-export function wanted(demand: Demand): number {
-  const over = Math.max(0, demand.chunkTasksWaiting - demand.ownMachinesFree);
-  if (over === 0) return 0;
-  const byWork = Math.max(1, Math.ceil(Math.max(0, demand.chunkSecondsWaiting) / BOAT.workPerMachineS));
-  return Math.min(BOAT.most, over, byWork);
+/** What the provider keeps of the head, across ticks and restarts (`<home>/farm/boat.json`). */
+export interface Kept {
+  failures: number;
+  /** When it last ran (resumed, or seen up). */
+  lastRunAt: number;
+  /** When it was last resumed by this provider (null: not since it last stopped). */
+  startedAt: number | null;
+  /** Failed wakes in a row reached `failuresBeforeRest` at this time. */
+  restingSince: number | null;
 }
 
-/** What to do now with `pool` for `demand` within `limit`, `startsLastMinute` starts already made (see the top). */
-export function plan(pool: Machine[], demand: Demand, limit: Limits | null, startsLastMinute: number, now: number): Plan {
-  const out: Plan = { keep: [], resume: [], stop: [], remove: [], extend: [], failed: [], held: null };
-  const live = pool.filter((one) => {
-    if (one.kicked || one.failures >= BOAT.failuresBeforeDelete) {
-      out.remove.push(one.id);
-      return false;
-    }
-    return true;
-  });
-  // Started and never reported, or in error: a failure, and stopped.
-  for (const one of live) {
-    const late = (one.up === "up" || one.up === "starting") && one.startedAt !== null && now - one.startedAt > BOAT.reportWithinMs && (one.seenAt === null || one.seenAt < one.startedAt);
-    if (late || one.up === "error") out.failed.push(one.id);
-  }
-  const ok = live.filter((one) => !out.failed.includes(one.id));
-  const running = ok.filter((one) => one.up === "up" || one.up === "starting");
-  const want = wanted(demand);
-  // The ones kept: busy first, then the longest running (warm, with footage), up to what's wanted.
-  const kept = new Set([...running].sort((a, b) => Number(b.busy) - Number(a.busy) || (a.startedAt ?? a.lastRunAt) - (b.startedAt ?? b.lastRunAt)).slice(0, want).map((one) => one.id));
-  for (const one of running) {
-    if (one.busy) kept.add(one.id);
-    if (kept.has(one.id)) {
-      out.keep.push(one.id);
-      if (now - one.extendedAt >= BOAT.extendEveryMs) out.extend.push(one.id);
-    } else if (now - Math.max(one.neededAt, one.startedAt ?? 0) >= BOAT.idleStopMs) out.stop.push(one.id);
-  }
-  // More wanted than running: resume stopped machines, the most recently run first (nearest the build), within limits.
-  const stopped = ok.filter((one) => one.up === "stopped").sort((a, b) => b.lastRunAt - a.lastRunAt);
-  const keepAlive = stopped.filter((one) => now - one.lastRunAt >= BOAT.keepAliveMs);
-  const more = Math.max(0, want - running.length);
-  const asked = [...stopped.slice(0, more), ...keepAlive.filter((one) => !stopped.slice(0, more).includes(one))];
-  if (asked.length === 0) return out;
-  if (limit === null || !limit.canStart || !limit.typeOk) {
-    out.held = limit === null ? "boat didn't answer" : (limit.why ?? "boat says no machine may start");
-    return out;
-  }
-  const room = Math.min(limit.startsLeft, BOAT.startsPerMinute - startsLastMinute, limit.maxActive - limit.active);
-  out.resume = asked.slice(0, Math.max(0, room)).map((one) => one.id);
-  if (out.resume.length < asked.length) out.held = "boat's limits: more machines wait for the next minute";
-  return out;
+export interface HeadView extends Kept {
+  id: string;
+  up: Up;
+  /** Its farm row: kicked by an admin; when it last reported (null: no row yet). */
+  kicked: boolean;
+  seenAt: number | null;
 }
 
-// ---------------------------------------------------------------------------
-// The provider.
+export type Step = { kind: "resume" | "stop" | "end"; why: string } | { kind: "held"; why: string } | null;
+
+/** What to do now with the head for `demand` within `limit` (pure; see the top). */
+export function decide(head: HeadView, demand: Demand, limit: Limits | null, now: number): Step {
+  if (head.kicked) return { kind: "end", why: "it was kicked" };
+  const running = head.up === "up" || head.up === "starting";
+  if (running) {
+    const since = Math.max(head.startedAt ?? 0, head.seenAt ?? 0);
+    const silent = head.startedAt !== null ? (head.seenAt === null || head.seenAt < head.startedAt) && now - head.startedAt > BOAT.reportWithinMs : head.seenAt !== null && now - since > BOAT.reportWithinMs;
+    return silent ? { kind: "stop", why: head.startedAt !== null && (head.seenAt === null || head.seenAt < head.startedAt) ? "it never reported to the farm" : "it stopped reporting to the farm" } : null;
+  }
+  if (head.up === "error") return { kind: "stop", why: "it's in error" };
+  if (head.up !== "stopped") return null;
+  if (head.restingSince !== null && now - head.restingSince < BOAT.restMs) return null;
+  const keepAlive = now - head.lastRunAt >= BOAT.keepAliveMs;
+  if (!wanted(demand) && !keepAlive) return null;
+  if (limit === null) return { kind: "held", why: "boat didn't answer" };
+  if (!limit.canStart) return { kind: "held", why: limit.why ?? "boat says no machine may start" };
+  if (limit.startsLeft <= 0 || limit.maxActive - limit.active <= 0) return { kind: "held", why: "boat's limits: the head waits for the next minute" };
+  return { kind: "resume", why: keepAlive ? "keeping its sign-in alive" : "chunks wait" };
+}
 
 interface State {
-  /** Set by `scripts/boat-farm.ts on|off`: whether this machine drives the pool. */
+  /** Set by `scripts/boat-farm.ts on|off`: whether this machine wakes the cluster. */
   on: boolean;
-  machines: Record<string, Kept>;
+  head: Kept;
 }
 
 const stateFile = (home: string): string => join(home, "farm", "boat.json");
+const fresh = (now: number): Kept => ({ failures: 0, lastRunAt: now, startedAt: null, restingSince: null });
 
-export function readState(home: string): State {
+export function readState(home: string, now = hooks.now()): State {
   try {
     const value = JSON.parse(fs.readFileSync(stateFile(home), "utf8")) as Partial<State>;
-    return { on: value.on === true, machines: typeof value.machines === "object" && value.machines !== null ? value.machines : {} };
+    const head = typeof value.head === "object" && value.head !== null ? { ...fresh(now), ...value.head } : fresh(now);
+    return { on: value.on === true, head };
   } catch {
-    return { on: false, machines: {} };
+    return { on: false, head: fresh(now) };
   }
 }
 
@@ -309,102 +629,91 @@ function writeState(home: string, state: State): void {
   writeAtomic(stateFile(home), JSON.stringify(state, null, 1));
 }
 
-/** Starts made in the last minute (boat's per-minute limit, and `BOAT.startsPerMinute`). */
-const starts: number[] = [];
-/** What was last said of why nothing could start (said once, not every tick). */
+/** What was last said of why the head couldn't wake (said once, not every tick). */
 let saidHeld: string | null = null;
 
-/** After a resume: the machine's own Edit asked to update itself once it answers (it serves on its own loopback). */
+/** After a resume: the head's Edit asked to update itself once it answers (it serves on its own loopback). */
 export const AFTER_RESUME =
   "for i in $(seq 1 60); do curl -fsS http://127.0.0.1:7700/api/health >/dev/null 2>&1 && break; sleep 2; done; curl -fsS -X POST http://127.0.0.1:7700/api/update >/dev/null 2>&1 || true";
 
-/** One look at the queue and the pool, and what it calls for done (see the top). */
-export async function tick(home: string): Promise<Plan | null> {
+/** One look at the queue and the head, and what it calls for done (see the top). */
+export async function tick(home: string): Promise<Step> {
   const state = readState(home);
   if (!state.on) return null;
   const now = hooks.now();
-  const sandboxes = await listPool();
-  let rows: MachineRow[] = [];
-  try {
-    rows = await hooks.machines(home);
-  } catch (error) {
-    diag.warn("farm", `boat: the farm's machines didn't answer (${diag.messageOf(error)}); none counted busy`);
+  const boxes = await listCluster();
+  const box = boxes.find((one) => one.name === BOAT.head);
+  if (box === undefined) {
+    if (saidHeld !== "no head") diag.warn("farm", "boat: there's no cluster head (scripts/boat-farm.ts setup makes it)");
+    saidHeld = "no head";
+    return null;
   }
-  const pool: Machine[] = sandboxes.map((box) => {
-    const kept = state.machines[box.id] ?? { failures: 0, lastRunAt: now, startedAt: null, neededAt: 0, extendedAt: 0 };
-    const row = rows.find((one) => one.kind === "boat" && one.label === box.name);
-    const up = upOf(box.state);
-    const seenAt = row?.lastSeen ?? null;
-    // Reported since it was started: it works, whatever came before.
-    const failures = kept.startedAt !== null && seenAt !== null && seenAt >= kept.startedAt ? 0 : kept.failures;
-    return { ...kept, failures, lastRunAt: up === "up" ? now : kept.lastRunAt, id: box.id, name: box.name, up, kicked: row?.status === "kicked", busy: (row?.tasks?.length ?? 0) > 0, seenAt };
-  });
-  while (starts.length > 0 && now - starts[0]! >= MINUTE) starts.shift();
+  let row: MachineRow | undefined;
+  try {
+    row = (await hooks.machines(home)).find((one) => one.kind === "boat");
+  } catch (error) {
+    diag.warn("farm", `boat: the farm's machines didn't answer (${diag.messageOf(error)})`);
+    return null;
+  }
+  const up = upOf(box.state);
+  const kept = state.head;
+  const seenAt = row?.lastSeen ?? null;
+  // Reported since it was started: it works, whatever came before.
+  if (kept.startedAt !== null && seenAt !== null && seenAt >= kept.startedAt) Object.assign(kept, { failures: 0, restingSince: null });
+  if (up === "up") kept.lastRunAt = now;
+  if (up === "stopped") kept.startedAt = null;
+  const view: HeadView = { ...kept, id: box.id, up, kicked: row?.status === "kicked", seenAt };
   const demand = hooks.demand();
-  const wantsStart = pool.some((one) => one.up === "stopped") && (wanted(demand) > 0 || pool.some((one) => now - one.lastRunAt >= BOAT.keepAliveMs));
   let limit: Limits | null = null;
-  if (wantsStart) {
+  if (up === "stopped" && (wanted(demand) || now - kept.lastRunAt >= BOAT.keepAliveMs)) {
     try {
       limit = await limits();
     } catch (error) {
       diag.warn("farm", `boat limits: ${diag.messageOf(error)}`);
     }
   }
-  const todo = plan(pool, demand, limit, starts.length, now);
-  const machines: Record<string, Kept> = {};
-  const byId = new Map(pool.map((one) => [one.id, one]));
-  for (const one of pool) machines[one.id] = { failures: one.failures, lastRunAt: one.lastRunAt, startedAt: one.up === "stopped" ? null : one.startedAt, neededAt: one.neededAt, extendedAt: one.extendedAt };
-  const step = async (what: string, id: string, args: string[]) => {
+  const step = decide(view, demand, limit, now);
+  const workers = boxes.filter((one) => one.name.startsWith(BOAT.workerPrefix));
+  const quietly = async (args: string[]) => boat(args).catch((error: unknown) => diag.warn("farm", `boat ${args[0]}: ${diag.messageOf(error)}`));
+  if (step?.kind === "end") {
+    diag.warn("farm", "boat: the cluster was kicked: every machine of it deleted (scripts/boat-farm.ts setup makes it again)");
+    for (const one of [...workers, box]) await quietly(["delete", one.id, "--yes"]);
+  } else if (step?.kind === "stop") {
+    kept.failures += 1;
+    if (kept.failures >= BOAT.failuresBeforeRest) kept.restingSince = now;
+    diag.warn("farm", `boat: the head ${step.why}: stopped with its workers (${kept.failures} failures${kept.restingSince === now ? `; left for ${BOAT.restMs / MINUTE} minutes` : ""})`);
+    for (const one of workers) await quietly(["delete", one.id, "--yes"]);
+    await quietly(["stop", box.id]);
+    kept.startedAt = null;
+  } else if (step?.kind === "resume") {
     try {
-      await boat(args);
-      return true;
+      await boat(["resume", box.id, "--no-wait", "--ttl", String(BOAT.ttlS)]);
+      Object.assign(kept, { startedAt: now, lastRunAt: now });
+      diag.info("farm", `boat: the head woken (${step.why})`);
+      // Not waited on: the head's Edit updates itself once it answers.
+      void hooks.run(["exec", box.id, "--detach", "--", "sh", "-c", AFTER_RESUME]).catch(() => {});
     } catch (error) {
-      diag.warn("farm", `boat ${what} ${byId.get(id)?.name ?? id}: ${diag.messageOf(error)}`);
-      if (!(error instanceof BoatRefused && error.account)) machines[id]!.failures += 1;
-      return false;
+      diag.warn("farm", `boat resume: ${diag.messageOf(error)}`);
+      if (!(error instanceof BoatRefused && error.account)) kept.failures += 1;
     }
-  };
-  for (const id of todo.remove) {
-    const one = byId.get(id)!;
-    diag.warn("farm", `boat: ${one.name} ${one.kicked ? "was kicked" : `failed ${one.failures} times in a row`}: deleted (scripts/boat-farm.ts add makes another)`);
-    if (await step("delete", id, ["delete", id, "--yes"])) delete machines[id];
   }
-  for (const id of todo.failed) {
-    machines[id]!.failures += 1;
-    diag.warn("farm", `boat: ${byId.get(id)!.name} ${byId.get(id)!.up === "error" ? "is in error" : "never reported to the farm"}: stopped (${machines[id]!.failures} failures)`);
-    await step("stop", id, ["stop", id]);
-    machines[id]!.startedAt = null;
+  const held = step?.kind === "held" ? step.why : null;
+  if (held !== saidHeld) {
+    if (held !== null) diag.info("farm", `boat: ${held}`);
+    saidHeld = held;
   }
-  for (const id of todo.stop) {
-    if (await step("stop", id, ["stop", id])) machines[id]!.startedAt = null;
-  }
-  for (const id of todo.extend) {
-    if (await step("extend", id, ["extend", id, "--ttl", String(BOAT.ttlS)])) machines[id]!.extendedAt = now;
-  }
-  for (const id of todo.resume) {
-    starts.push(now);
-    if (!(await step("resume", id, ["resume", id, "--no-wait", "--ttl", String(BOAT.ttlS)]))) continue;
-    Object.assign(machines[id]!, { startedAt: now, lastRunAt: now, neededAt: now, extendedAt: now });
-    // Not waited on: the machine's Edit updates itself once it answers.
-    void hooks.run(["exec", id, "--detach", "--", "sh", "-c", AFTER_RESUME]).catch(() => {});
-  }
-  for (const id of todo.keep) machines[id]!.neededAt = now;
-  if (todo.held !== saidHeld) {
-    if (todo.held !== null) diag.info("farm", `boat: ${todo.held}`);
-    saidHeld = todo.held;
-  }
-  writeState(home, { on: true, machines });
-  return todo;
+  writeState(home, { on: true, head: kept });
+  return step;
 }
 
-/** Whether this server may drive the pool: a released build on the live relay, with the boat CLI here. */
-export function mayProvide(): boolean {
-  return RELEASE && relay.url() === relay.DEFAULT_RELAY && fs.existsSync(BOAT.bin);
+/** Whether this server may drive the cluster: a released build on the live relay, with the boat CLI here, and not the head itself. */
+export function mayProvide(home: string): boolean {
+  return RELEASE && relay.url() === relay.DEFAULT_RELAY && BOAT.bin !== "boat" && boatHere(home) === null;
 }
 
 /** Runs the provider every `TICK_MS` on this server, when it's the one set up for it (see the top). */
 export function startBoat(app: App): () => void {
-  if (!mayProvide()) return () => {};
+  if (!mayProvide(app.store.home)) return () => {};
   let running = false;
   const timer = setInterval(() => {
     if (running || !readState(app.store.home).on) return;
@@ -417,18 +726,8 @@ export function startBoat(app: App): () => void {
   return () => clearInterval(timer);
 }
 
-/** On a boat machine: its sandbox, as the setup wrote it (`<home>/farm/boat-machine.json`); null on any other. The farm's heartbeat names the machine by it, with `kind: "boat"`. */
-export function boatHere(home: string): { sandbox: string; name: string } | null {
-  try {
-    const value = JSON.parse(fs.readFileSync(join(home, "farm", "boat-machine.json"), "utf8")) as { sandbox?: unknown; name?: unknown };
-    return typeof value.sandbox === "string" && typeof value.name === "string" ? { sandbox: value.sandbox, name: value.name } : null;
-  } catch {
-    return null;
-  }
-}
-
 /** For tests. */
 export function reset(): void {
-  starts.length = 0;
   saidHeld = null;
+  cluster = null;
 }

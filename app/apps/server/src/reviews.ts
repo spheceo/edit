@@ -177,7 +177,7 @@ export function nextWatermark(home: string, project: Pick<Project, "id" | "style
 }
 
 /** `nextWatermark` with a channel's project's channels read again first when they're older than 30 s (an export about to start). */
-async function nextWatermarkOf(home: string, project: Project): Promise<string | undefined> {
+export async function nextWatermarkOf(home: string, project: Project): Promise<string | undefined> {
   if (typeof project.channel === "string" && project.channel !== "") await channels.refresh();
   return nextWatermark(home, project);
 }

@@ -1,11 +1,11 @@
 // Edit's farm on this machine (Sphe, Nov 30): a signed-in person's own
-// machines, and boat machines signed in as them, take tasks from one queue in
-// mamagi's Convex (editFarm.ts in the accounts repo). This starts the worker
-// (worker.ts) on a prod Edit only: never a dev server (its projects are dev's
-// and never go to the farm) nor a trial server. What this machine says of
-// itself each heartbeat is built here. A boat machine is one whose data
-// folder holds `farm.json` with `{"kind":"boat"}` (boat.ts writes it into the
-// snapshot); it never runs Claude.
+// machines, and a boat cluster's head signed in as them, take tasks from one
+// queue in mamagi's Convex (editFarm.ts in the accounts repo). This starts the
+// worker (worker.ts) on a prod Edit only: never a dev server (its projects are
+// dev's and never go to the farm) nor a trial server. What this machine says
+// of itself each heartbeat is built here. A boat cluster's head (boat.ts
+// `boatHere`) is one machine of `kind: "boat"` with a slot per worker it may
+// run (its cores and memory theirs); it never runs Claude.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -22,7 +22,7 @@ import * as machine from "../machine.ts";
 import { join } from "../paths.ts";
 import * as relay from "../relay.ts";
 import { BUILD } from "../version.ts";
-import { boatHere } from "./boat.ts";
+import { boatHere, clusterHere } from "./boat.ts";
 import { convex } from "./convex.ts";
 import { demandWanted, noteDemand, type Demand } from "./demand.ts";
 import { execute } from "./run.ts";
@@ -90,6 +90,8 @@ export async function beatArgs(app: App): Promise<Record<string, unknown>> {
   const kind = kindHere(home);
   const device = supportDevice(home);
   const why = !heavy.ok ? heavy.why : !small.ok ? small.why : undefined;
+  // A boat cluster: one machine of its workers' slots, cores and memory.
+  const cluster = clusterHere(app)?.beat();
   return {
     machineId: machine.id(),
     // A boat machine goes by its sandbox's name, which the boat provider (boat.ts) finds it by.
@@ -97,8 +99,9 @@ export async function beatArgs(app: App): Promise<Record<string, unknown>> {
     env: "prod",
     build: BUILD,
     platform: process.platform,
-    cores: os.cpus().length,
-    memoryBytes: os.totalmem(),
+    cores: cluster?.cores ?? os.cpus().length,
+    memoryBytes: cluster?.memoryBytes ?? os.totalmem(),
+    ...(cluster === undefined ? {} : { slots: cluster.slots }),
     encoders: encodersHere(),
     kind,
     claude: await claudeReady(kind),
@@ -146,6 +149,8 @@ export function start(app: App): void {
     mayRun: (size, memoryBytes) => (made.busy() !== null ? mayRun(size, memoryBytes) : quietly(() => mayRun(size, memoryBytes))),
     onHeadroomChange,
     execute: (task, io) => execute(app, { backend, machineId }, task, io),
+    // Kicked: a boat cluster ends at once (its workers deleted, its head stopped).
+    onRemoved: () => void clusterHere(app)?.shutDown("it was kicked", true),
     afterBeat: async () => {
       if (demandWanted()) noteDemand(await backend.query<Demand>("demand", {}));
     },

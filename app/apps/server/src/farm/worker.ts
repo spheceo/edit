@@ -76,6 +76,8 @@ export interface Deps {
   mayRun(size: "small" | "heavy", memoryBytes?: number): { ok: true } | { ok: false; why: string };
   onHeadroomChange(fn: () => void): () => void;
   execute(task: Claimed, io: TaskIo): Promise<unknown>;
+  /** Removed from the farm (kicked): what this machine runs beside the worker ends too (a boat cluster, boat.ts). */
+  onRemoved?(): void;
   /** Each beat, after the heartbeat (the demand's refresh, demand.ts). */
   afterBeat?(): Promise<void>;
   /** Whether someone is signed in here (none: no beat, no claim). */
@@ -176,6 +178,7 @@ export class Worker {
     if (/removed this machine/i.test(said)) {
       diag.warn("farm", `${said} It takes no more work.`);
       this.stop();
+      this.deps.onRemoved?.();
       return;
     }
     // Offline or signed out: said once a few minutes, not every beat.

@@ -759,6 +759,8 @@ function readsObject(path: string, object: string): boolean {
  */
 export function contentOf(media: Media, sizeOf: (path: string) => number | null = (path) => fs.statSync(path, { throwIfNoEntry: false })?.size ?? null): string | null {
   const picture = `${media.width}x${media.height}`;
+  const known = pictureContent(media);
+  if (known !== null) return known;
   if (typeof media.effect === "string") {
     if (typeof media.effect_key !== "string") return null;
     return `effect:${media.effect}:${media.effect_key}:${media.stacked_alpha === true ? "stacked" : "whole"}:${picture}`;
@@ -767,6 +769,29 @@ export function contentOf(media: Media, sizeOf: (path: string) => number | null 
   if (cloud === undefined || cloud === null || cloud.source === "" || cloud.original === "" || !(cloud.size > 0)) return null;
   const isIt = media.path.includes("://") ? readsObject(media.path, cloud.original) : sizeOf(media.path) === cloud.size;
   return isIt ? `cloud:${cloud.source}:${cloud.size}:${picture}` : null;
+}
+
+/**
+ * Pictures told by their bytes, by file (Nov 30): a channel's watermark (channel_marks.ts `addWatermark` notes its
+ * picture as it lays it), keyed by what it is rather than by its file here, so a chunk under a watermark is the same
+ * chunk whichever machine renders or joins it (export_farm.ts: the farm, the idle pre-render).
+ */
+const pictures = new Map<string, string>();
+
+/** `path` holds the picture whose bytes hash to `sha256`. */
+export function notePicture(path: string, sha256: string): void {
+  pictures.set(path, sha256);
+}
+
+/** The sha256 of the picture at `path`, when it's one noted. */
+export function pictureSha(path: string): string | null {
+  return pictures.get(path) ?? null;
+}
+
+/** A noted picture's content (`picture:<sha256>:<w>x<h>`), else null. */
+export function pictureContent(media: Media): string | null {
+  const sha = media.kind === "image" ? pictures.get(media.path) : undefined;
+  return sha === undefined ? null : `picture:${sha}:${media.width}x${media.height}`;
 }
 
 /** Each media of `project` that can be told by its content (`contentOf`), by id: what the engine keys its chunks by. */

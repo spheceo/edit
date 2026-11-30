@@ -276,11 +276,16 @@ describe("relay cloud endpoints", () => {
       return Response.json({ status: "success", value: { ok: 1 } });
     });
     vi.stubGlobal("fetch", upstream);
-    for (const key of ["edit/chats/p1.json", "edit/exports/p1/final.mp4", "edit/exports/playback/p1/abc.mp4", "edit/research/projects/p1/report.md"]) {
+    // The farm's snapshots of an export and their watermark pictures (Nov 30: one prefix for a lifecycle rule) are the project's too.
+    const snapshot = `edit/farm-snapshots/p1/${"a".repeat(64)}.json`;
+    for (const key of ["edit/chats/p1.json", "edit/exports/p1/final.mp4", "edit/exports/playback/p1/abc.mp4", "edit/research/projects/p1/report.md", snapshot, `edit/farm-snapshots/p1/${"b".repeat(64)}.png`]) {
       expect((await call("r2/url", { key }, { token: SUBS })).status).toBe(403);
       expect((await call("r2/url", { key }, { token: EDITOR })).status).toBe(200);
     }
     expect((await call("r2/url", { key: "edit/chats/p1.json", method: "PUT" }, { token: SUBS })).status).toBe(403);
+    expect((await call("r2/url", { key: snapshot, method: "PUT" }, { token: SUBS })).status).toBe(403);
+    expect((await call("r2/url", { key: snapshot, method: "PUT" }, { token: EDITOR })).status).toBe(200);
+    expect((await call("r2/url", { key: `edit/farm-snapshots/s1/${"a".repeat(64)}.json`, method: "PUT" }, { token: SUBS })).status).toBe(200);
     // The subtitler's own project's, and a project not in the cloud (anyone's to start).
     expect((await call("r2/url", { key: "edit/chats/s1.json" }, { token: SUBS })).status).toBe(200);
     expect((await call("r2/url", { key: "edit/chats/new.json", method: "PUT" }, { token: SUBS })).status).toBe(200);

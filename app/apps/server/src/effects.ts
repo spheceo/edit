@@ -57,6 +57,7 @@ import os from "node:os";
 import { join, sep } from "node:path";
 import type { App } from "./app.ts";
 import * as devtools from "./chrome_devtools.ts";
+import * as webkit from "./webkit_page.ts";
 import * as frameCapture from "./frame_capture.ts";
 import * as diag from "./diag.ts";
 import * as cloudProjects from "./cloud_projects.ts";
@@ -1742,6 +1743,20 @@ async function settled(app: App, project: string, name: string): Promise<void> {
 }
 
 /** One effect's render: what it's for and how far it's got. */
+/** What went wrong while WebKit loaded or drew a render's page (`inWebKit`): drawn again in Chrome. */
+const webkitFailures = new WeakSet<object>();
+
+/** `work` (loading or drawing a render's pages), whose failure, when they're WebKit's, is marked as WebKit's. */
+async function inWebKit<T>(render: Render, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    const theirs = !(error instanceof Outdated || error instanceof Cancelled || error instanceof RenderLimit || error instanceof DiskShort || error instanceof NetworkDown);
+    if (render.webkit === true && theirs && typeof error === "object" && error !== null) webkitFailures.add(error);
+    throw error;
+  }
+}
+
 interface Render {
   project: string;
   /** Its project's name, for a render waiting behind it. */
@@ -1766,6 +1781,9 @@ interface Render {
   made: number;
   /** Explicitly cancelled via `cancelRender`. */
   cancelled?: boolean;
+  /** Its pages are this Mac's WebKit (webkit_page.ts); `chrome`: it failed there, so it's drawn in Chrome from then on. */
+  webkit?: boolean;
+  chrome?: boolean;
   /** Immediately stops active capture processes and Chromes for this render. */
   abort?: () => void;
 }
@@ -2262,7 +2280,16 @@ export function renderNow(app: App, project: string, name: string): Promise<void
   render.done = once()
     .catch((error: unknown) => {
       if (render.cancelled) throw new Cancelled();
-      if (error instanceof Outdated || error instanceof Cancelled || error instanceof RenderLimit || failureKind(error) !== "passing") throw error;
+      if (error instanceof Outdated || error instanceof Cancelled || error instanceof RenderLimit) throw error;
+      // WebKit is the faster way, never the only one: whatever stopped it there, the render is drawn in Chrome, which
+      // the agent's looks are too, so what it's told about a page is Chrome's (the frames WebKit drew are kept).
+      if (render.webkit === true && webkitFailures.has(error as object)) {
+        render.webkit = false;
+        render.chrome = true;
+        diag.warn("effects", `${project}: ${name}'s render failed in WebKit (${diag.messageOf(error)}); drawing it in Chrome`);
+        return once();
+      }
+      if (failureKind(error) !== "passing") throw error;
       diag.warn("effects", `${project}: ${name}'s render stopped (${diag.messageOf(error)}); trying it again`);
       return once();
     })
@@ -2775,23 +2802,28 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       render.map = map;
       for (let at = 0; at < (map ? MAP_CHROMES : CHROMES); at++) {
         checkStop();
-        opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true }));
+        opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true, webkit: !map && render.chrome !== true }));
       }
+      render.webkit = opened.some((page) => webkit.isWebKit(page));
+      diag.info("effects", `${id}: ${name}'s frames drawn in ${render.webkit ? "WebKit" : "Chrome"} (${opened.length} pages)`);
       checkStop();
       // Nothing behind the page: what it leaves unpainted is see-through.
       await Promise.all(opened.map((page) => page.call("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } })));
-      const loaded = await Promise.all(opened.map((page, at) => load(page, `${url}${key}-${at}`, `${key}-${at}`, id, name)));
-      checkStop();
-      // A page whose WebGL wouldn't start here says so first (this computer's, whatever broke after it), then one whose
-      // window.ready failed (a map whose place wasn't found), not what breaks after either.
-      const said = (await Promise.all(opened.map(async (page) => withWebgl(page, await page.evaluate<string[]>("[...window.__edit.errors]"))))).flat();
-      const computer = said.find(noWebgl);
-      if (computer !== undefined) throw new Error(`its page couldn't start: ${computer}`);
-      const rejected = said.find((error) => error.startsWith("window.ready was rejected"));
-      if (rejected !== undefined) throw new Error(`its ${rejected}`);
+      const loaded = await inWebKit(render, async () => {
+        const loaded = await Promise.all(opened.map((page, at) => load(page, `${url}${key}-${at}`, `${key}-${at}`, id, name)));
+        checkStop();
+        // A page whose WebGL wouldn't start here says so first (this computer's, whatever broke after it), then one whose
+        // window.ready failed (a map whose place wasn't found), not what breaks after either.
+        const said = (await Promise.all(opened.map(async (page) => withWebgl(page, await page.evaluate<string[]>("[...window.__edit.errors]"))))).flat();
+        const computer = said.find(noWebgl);
+        if (computer !== undefined) throw new Error(`its page couldn't start: ${computer}`);
+        const rejected = said.find((error) => error.startsWith("window.ready was rejected"));
+        if (rejected !== undefined) throw new Error(`its ${rejected}`);
+        if (!(loaded[0]!.duration > 0)) throw new Error("its page has no window.duration");
+        if (!loaded[0]!.seek) throw new Error("its page has no window.seek(t)");
+        return loaded;
+      });
       const duration = loaded[0]!.duration;
-      if (!(duration > 0)) throw new Error("its page has no window.duration");
-      if (!loaded[0]!.seek) throw new Error("its page has no window.seek(t)");
       render.frames = Math.max(1, Math.ceil(duration * frame.fps - 1e-6));
       count = Math.ceil(render.frames / per);
       // Stacked already (said, or a chunk made so): the chunks made plain before that are drawn again.
@@ -2835,8 +2867,9 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
         const free = storage.freeBytes(dir);
         if (wanted.length > 0 && free - wanted.length * pixels * PNG_BYTES_A_PIXEL < WORK_FLOOR_BYTES) throw new DiskShort(WORK_FLOOR_BYTES + wanted.length * pixels * PNG_BYTES_A_PIXEL - free);
         // Each page draws its share (every page-th frame, so each works across the chunk) in a process of its own,
-        // its PNGs never on the server's thread (frame_capture.ts); a page with no address of its own draws here.
-        if (opened.every((page) => page.target !== undefined)) {
+        // its PNGs never on the server's thread (frame_capture.ts, or WebKit's own helper: webkit_page.ts); a page with no
+        // address of its own draws here.
+        if (opened.every((page) => page.target !== undefined || webkit.isWebKit(page))) {
           await captureShares(
             opened,
             wanted,
@@ -2962,7 +2995,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
         // 160–400% CPU beside a cold play of Cops Found 3 Bodies); for a few seconds only when an export waits on it.
         await giveWayToPlay(render.project, render.name);
         checkStop();
-        await drawChunk(n);
+        await inWebKit(render, () => drawChunk(n));
         drawnThisTurn += 1;
         await encoding;
         encoding = encodeChunk(n);
@@ -3104,11 +3137,16 @@ async function captureShares(
   registerKill?: (kill: () => void) => () => void,
 ): Promise<void> {
   const children: ReturnType<typeof Bun.spawn>[] = [];
+  /** WebKit's pages drawing their own shares (webkit_page.ts): stopped by closing them. */
+  const drawing: devtools.Page[] = [];
   let counted = 0;
   let stale = false;
   let stopped: Error | null = null;
+  // A page drawing its share stops only when the render does (or its code changed): one chunk's end leaves it for the next.
+  let ending = false;
   const killAll = () => {
     for (const each of children) each.kill();
+    if (!ending) for (const page of drawing) page.close();
   };
   const checkStop = (): boolean => {
     const err = stopError?.() ?? null;
@@ -3128,6 +3166,26 @@ async function captureShares(
   const one = async (page: devtools.Page, indexes: number[]) => {
     if (indexes.length === 0) return;
     if (checkStop()) throw stopped!;
+    if (webkit.isWebKit(page)) {
+      drawing.push(page);
+      let failed: unknown = null;
+      await page
+        .frames({ indexes, fps: frame.fps, dir, seekMs: waits.seekMs }, (_, bytes) => {
+          landed(bytes);
+          if (checkStop()) return;
+          if (++counted % 60 === 0 && outdated()) {
+            stale = true;
+            killAll();
+          }
+        })
+        .catch((error: unknown) => (failed = error));
+      if (stopped !== null) throw stopped;
+      const after = stopError?.() ?? null;
+      if (after !== null) throw after;
+      if (stale) throw new Outdated();
+      if (failed !== null) throw failed;
+      return;
+    }
     const spec: frameCapture.Spec = { target: page.target!, indexes, fps: frame.fps, width: frame.width, height: frame.height, dir, seekMs: waits.seekMs };
     const child = Bun.spawn(captureCommand(), { stdin: new Blob([JSON.stringify(spec)]), stdout: "pipe", stderr: "ignore" });
     children.push(child);
@@ -3171,6 +3229,7 @@ async function captureShares(
   } finally {
     if (timer !== null) clearInterval(timer);
     unregister?.();
+    ending = stopped === null && !stale;
     killAll();
   }
 }

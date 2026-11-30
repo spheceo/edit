@@ -1,0 +1,298 @@
+// edit-webkit: an effect's page drawn by this Mac's own WebKit, for apps/server/src/webkit_page.ts. Effects were drawn
+// in Chrome (its headless shell): this is the same page in the engine the editor's window already plays it in, with no
+// 200 MB download, nothing in the Dock, and its frames drawn ~1.4x faster (Nov 30, ten of the team's effects at 1080p:
+// 86-356 ms a frame in Chrome, 84-248 here). Renders only: maps stay in Chrome (their 3D city is WebGL, not tried here
+// yet), and so do the agent's looks (webkit_page.ts says why).
+//
+//   edit-webkit <width> <height>
+//
+// One JSON command a line on stdin, one JSON answer a line on stdout, each answer carrying its command's `id`:
+//
+//   {"id":1,"op":"load","url":"…"}                       {"id":1,"ok":true} once it's loaded (and {"event":"load"})
+//   {"id":2,"op":"resize","width":1920,"height":1080}    {"id":2,"ok":true}
+//   {"id":3,"op":"eval","expression":"…"}                {"id":3,"value":…}, its promise waited for, or {"id":3,"error":"…"}
+//   {"id":4,"op":"shot","x":0,"y":0,"width":…,"height":…,"scale":1}   {"id":4,"data":"<PNG, base64>"}
+//   {"id":5,"op":"frames","indexes":[…],"fps":30,"dir":"…","seekMs":60000}
+//       {"id":5,"frame":12,"bytes":81234} for each frame written to <dir>/frame-00012.png, then {"id":5,"ok":true}
+//
+// It ends when stdin closes, so a server that goes leaves none running.
+//
+// What WebKit draws unlike Chrome, set right here so the page and Edit's runtime (and every render's key) stay as
+// they are (each checked against Chrome on the team's effects, Nov 30):
+// - off screen, WebKit counts the page hidden and stops requestAnimationFrame, which the runtime waits two of after
+//   seeking a video: occlusion detection and hidden-page throttling are off;
+// - a canvas's `ctx.filter` is behind a flag (CanvasFiltersEnabled), and is drawn only for a canvas in the document:
+//   the page's detached canvases are kept in a hidden holder (SHIM);
+// - canvas drawn in WebKit's GPU process ignores `globalAlpha` under a shadow (a fading caption came out solid), and in
+//   the page's own process does so when the shadow was set after the alpha: canvas is drawn in the page's process and
+//   the alpha set again before each draw while a shadow is on (SHIM).
+
+import AppKit
+import WebKit
+
+/// A private WebKit setter taking a Bool, called only when this WebKit has it.
+func setBool(_ object: NSObject, _ name: String, _ value: Bool) {
+  let selector = NSSelectorFromString(name)
+  guard let method = class_getInstanceMethod(type(of: object), selector) else { return }
+  typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
+  unsafeBitCast(method_getImplementation(method), to: Setter.self)(object, selector, value)
+}
+
+/// WebKit's own feature switches (WKPreferences' `_features`), each set on or off by its key.
+func setFeatures(_ preferences: WKPreferences, _ wanted: [String: Bool]) {
+  let type: AnyClass = WKPreferences.self
+  let list = NSSelectorFromString("_features"), set = NSSelectorFromString("_setEnabled:forFeature:")
+  guard let features = class_getClassMethod(type, list), let setter = class_getInstanceMethod(type, set) else { return }
+  typealias List = @convention(c) (AnyClass, Selector) -> NSArray
+  typealias Set = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
+  for feature in unsafeBitCast(method_getImplementation(features), to: List.self)(type, list) {
+    guard let feature = feature as? NSObject, let key = feature.value(forKey: "key") as? String, let on = wanted[key] else { continue }
+    unsafeBitCast(method_getImplementation(setter), to: Set.self)(preferences, set, on, feature)
+  }
+}
+
+/// A private WebKit setter taking a CGFloat.
+func setFloat(_ object: NSObject, _ name: String, _ value: CGFloat) {
+  let selector = NSSelectorFromString(name)
+  guard let method = class_getInstanceMethod(type(of: object), selector) else { return }
+  typealias Setter = @convention(c) (AnyObject, Selector, CGFloat) -> Void
+  unsafeBitCast(method_getImplementation(method), to: Setter.self)(object, selector, value)
+}
+
+let SHIM = """
+(() => {
+  const proto = CanvasRenderingContext2D.prototype;
+  const get = HTMLCanvasElement.prototype.getContext;
+  let hold = null;
+  HTMLCanvasElement.prototype.getContext = function (...given) {
+    if (!this.isConnected) {
+      if (hold === null) {
+        hold = document.createElement("div");
+        hold.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;visibility:hidden;pointer-events:none";
+        document.documentElement.appendChild(hold);
+      }
+      hold.appendChild(this);
+    }
+    return get.apply(this, given);
+  };
+  const alpha = Object.getOwnPropertyDescriptor(proto, "globalAlpha");
+  const shadowed = (context) => context.shadowBlur > 0 || context.shadowOffsetX !== 0 || context.shadowOffsetY !== 0;
+  for (const name of ["fillText", "strokeText", "fill", "stroke", "fillRect", "strokeRect", "drawImage", "putImageData"]) {
+    const draw = proto[name];
+    proto[name] = function (...given) {
+      if (shadowed(this)) {
+        const value = alpha.get.call(this);
+        alpha.set.call(this, value === 1 ? 0.5 : 1);
+        alpha.set.call(this, value);
+      }
+      return draw.apply(this, given);
+    };
+  }
+})();
+"""
+
+final class Page: NSObject, WKNavigationDelegate {
+  var window: NSWindow!
+  var web: WKWebView!
+  var width: Int
+  var height: Int
+  var loading: (id: Int, done: (String?) -> Void)?
+
+  init(width: Int, height: Int) {
+    self.width = width
+    self.height = height
+    super.init()
+    let config = WKWebViewConfiguration()
+    config.mediaTypesRequiringUserActionForPlayback = []
+    setBool(config.preferences, "_setHiddenPageDOMTimerThrottlingEnabled:", false)
+    setBool(config.preferences, "_setPageVisibilityBasedProcessSuppressionEnabled:", false)
+    setFeatures(config.preferences, ["CanvasFiltersEnabled": true, "AcceleratedFiltersEnabled": true, "UseGPUProcessForCanvasRenderingEnabled": false])
+    config.userContentController.addUserScript(WKUserScript(source: SHIM, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+    web = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: height), configuration: config)
+    // Nothing behind the page: what it leaves unpainted is see-through, as Chrome's renders.
+    web.setValue(false, forKey: "drawsBackground")
+    // One device pixel a CSS pixel, as Chrome's renders, on a Retina screen too.
+    setFloat(web, "_setOverrideDeviceScaleFactor:", 1)
+    setBool(web, "_setWindowOcclusionDetectionEnabled:", false)
+    web.navigationDelegate = self
+    window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: width, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isOpaque = false
+    window.backgroundColor = .clear
+    window.ignoresMouseEvents = true
+    window.contentView = web
+    window.orderBack(nil)
+  }
+
+  func resize(_ width: Int, _ height: Int) {
+    self.width = width
+    self.height = height
+    window.setContentSize(NSSize(width: width, height: height))
+    web.frame = NSRect(x: 0, y: 0, width: width, height: height)
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finishLoad(nil) }
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finishLoad(error.localizedDescription) }
+  func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { finishLoad(error.localizedDescription) }
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    say(["event": "crashed"])
+    finishLoad("WebKit's page process ended")
+  }
+
+  private func finishLoad(_ error: String?) {
+    if error == nil { say(["event": "load"]) }
+    let waiting = loading
+    loading = nil
+    waiting?.done(error)
+  }
+
+  /// `expression`'s value, its promise waited for: JSON-ready, or what the page threw.
+  func evaluate(_ expression: String, _ done: @escaping (Any?, String?) -> Void) {
+    web.callAsyncJavaScript("return await (\n\(expression)\n)", arguments: [:], in: nil, in: .page) { result in
+      switch result {
+      case .success(let value): done(value, nil)
+      case .failure(let error):
+        let info = (error as NSError).userInfo
+        done(nil, (info["WKJavaScriptExceptionMessage"] as? String) ?? error.localizedDescription)
+      }
+    }
+  }
+
+  /// The page's pixels in `rect` (CSS pixels), `scale` times its size, as a CGImage with its alpha.
+  func snapshot(_ rect: NSRect, _ scale: CGFloat, _ done: @escaping (CGImage?, String?) -> Void) {
+    let config = WKSnapshotConfiguration()
+    config.rect = rect
+    config.afterScreenUpdates = true
+    let pixels = Int((rect.width * scale).rounded()), tall = Int((rect.height * scale).rounded())
+    // In points: the window's screen may be Retina, and the picture is wanted at exactly `pixels` wide.
+    config.snapshotWidth = NSNumber(value: Double(pixels) / Double(window.backingScaleFactor))
+    web.takeSnapshot(with: config) { image, error in
+      guard let image else { return done(nil, error?.localizedDescription ?? "WebKit drew nothing") }
+      var proposed = NSRect(x: 0, y: 0, width: image.size.width, height: image.size.height)
+      guard let drawn = image.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else { return done(nil, "WebKit's picture couldn't be read") }
+      if drawn.width == pixels && drawn.height == tall { return done(drawn, nil) }
+      // Any other size: drawn again at exactly the size asked for.
+      guard let context = CGContext(data: nil, width: pixels, height: tall, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return done(nil, "no room to draw the picture") }
+      context.interpolationQuality = .high
+      context.draw(drawn, in: CGRect(x: 0, y: 0, width: pixels, height: tall))
+      done(context.makeImage(), nil)
+    }
+  }
+}
+
+func png(_ image: CGImage) -> Data? {
+  let data = NSMutableData()
+  guard let out = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else { return nil }
+  CGImageDestinationAddImage(out, image, nil)
+  return CGImageDestinationFinalize(out) ? data as Data : nil
+}
+
+let output = FileHandle.standardOutput
+func say(_ message: [String: Any]) {
+  guard let data = try? JSONSerialization.data(withJSONObject: message, options: [.fragmentsAllowed]) else {
+    if let id = message["id"] { say(["id": id, "error": "its answer couldn't be written as JSON"]) }
+    return
+  }
+  output.write(data)
+  output.write(Data([0x0A]))
+}
+
+/// A value from the page as JSON takes it (WebKit's NSNull, numbers, strings, arrays and dictionaries are already).
+func plain(_ value: Any?) -> Any {
+  guard let value else { return NSNull() }
+  return JSONSerialization.isValidJSONObject([value]) ? value : String(describing: value)
+}
+
+let arguments = CommandLine.arguments
+let page = Page(width: Int(arguments.count > 1 ? arguments[1] : "") ?? 1920, height: Int(arguments.count > 2 ? arguments[2] : "") ?? 1080)
+
+/// Writes each frame of `indexes`: seeks the page's runtime to it, draws it, and writes its PNG whole (a frame cut short
+/// by a quit is never there half-written), one line a frame.
+func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ dir: String, _ seekMs: Int) {
+  var at = 0
+  func fail(_ error: String) { say(["id": id, "error": error]) }
+  func next() {
+    guard at < indexes.count else { return say(["id": id, "ok": true]) }
+    let index = indexes[at]
+    let time = Double(index) / fps
+    var answered = false
+    let late = DispatchWorkItem {
+      guard !answered else { return }
+      answered = true
+      page.evaluate("[...window.__edit.errors]") { value, _ in
+        let errors = (value as? [String]) ?? []
+        let when = String(format: "%.2f", time)
+        fail(errors.isEmpty ? "its page's seek(\(when)) never finished in \(seekMs / 1000) s" : "its page's seek(\(when)) never finished in \(seekMs / 1000) s, after it said: \(errors.joined(separator: "; "))")
+      }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(seekMs), execute: late)
+    page.evaluate("window.__edit.seek(\(time))") { value, error in
+      guard !answered else { return }
+      answered = true
+      late.cancel()
+      let when = String(format: "%.2f", time)
+      if let error { return fail("its page threw at \(when) s: \(error)") }
+      if let thrown = (value as? [String: Any])?["error"] as? String { return fail("its page threw at \(when) s: \(thrown)") }
+      page.snapshot(NSRect(x: 0, y: 0, width: page.width, height: page.height), 1) { image, error in
+        guard let image, let data = png(image) else { return fail(error ?? "WebKit drew nothing at \(when) s") }
+        let path = (dir as NSString).appendingPathComponent(String(format: "frame-%05d.png", index))
+        do {
+          try data.write(to: URL(fileURLWithPath: path + ".partial"))
+          _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: path), withItemAt: URL(fileURLWithPath: path + ".partial"))
+        } catch {
+          return fail("frame \(index) couldn't be written: \(error.localizedDescription)")
+        }
+        say(["id": id, "frame": index, "bytes": data.count])
+        at += 1
+        next()
+      }
+    }
+  }
+  next()
+}
+
+func handle(_ line: String) {
+  guard let data = line.data(using: .utf8), let command = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let id = command["id"] as? Int, let op = command["op"] as? String else {
+    return say(["error": "not a command: \(line.prefix(200))"])
+  }
+  switch op {
+  case "load":
+    guard let given = command["url"] as? String, let url = URL(string: given) else { return say(["id": id, "error": "no url"]) }
+    page.loading?.done("another page was loaded before this one finished")
+    page.loading = (id, { error in say(error == nil ? ["id": id, "ok": true] : ["id": id, "error": error!]) })
+    page.web.load(URLRequest(url: url))
+  case "resize":
+    page.resize(command["width"] as? Int ?? page.width, command["height"] as? Int ?? page.height)
+    say(["id": id, "ok": true])
+  case "eval":
+    page.evaluate(command["expression"] as? String ?? "undefined") { value, error in
+      say(error == nil ? ["id": id, "value": plain(value)] : ["id": id, "error": error!])
+    }
+  case "shot":
+    let rect = NSRect(x: command["x"] as? Double ?? 0, y: command["y"] as? Double ?? 0, width: command["width"] as? Double ?? Double(page.width), height: command["height"] as? Double ?? Double(page.height))
+    page.snapshot(rect, CGFloat(command["scale"] as? Double ?? 1)) { image, error in
+      guard let image, let data = png(image) else { return say(["id": id, "error": error ?? "WebKit drew nothing"]) }
+      say(["id": id, "data": data.base64EncodedString()])
+    }
+  case "frames":
+    frames(id, command["indexes"] as? [Int] ?? [], command["fps"] as? Double ?? 30, command["dir"] as? String ?? ".", command["seekMs"] as? Int ?? 60_000)
+  default:
+    say(["id": id, "error": "unknown op \(op)"])
+  }
+}
+
+let app = NSApplication.shared
+// Never in the Dock, never the app in front.
+app.setActivationPolicy(.prohibited)
+// Kept from App Nap, which slows a program with no window on screen to a crawl.
+let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep], reason: "drawing an effect's frames")
+DispatchQueue.global().async {
+  while let line = readLine() {
+    if line.isEmpty { continue }
+    DispatchQueue.main.async { handle(line) }
+  }
+  DispatchQueue.main.async {
+    ProcessInfo.processInfo.endActivity(activity)
+    exit(0)
+  }
+}
+app.run()

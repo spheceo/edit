@@ -303,8 +303,9 @@ jobs:
         with:
           path: |
             app/speech
+            app/webkit
             ~/Library/Caches/edit/dmgbuild
-          key: mac-tools-${{ matrix.target }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/edit-speech.swift', 'app/scripts/build-speech.sh', 'app/scripts/make-dmg.sh', 'app/scripts/dmg/background.swift') }}
+          key: mac-tools-${{ matrix.target }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/edit-speech.swift', 'app/scripts/build-speech.sh', 'app/scripts/edit-webkit.swift', 'app/scripts/build-webkit.sh', 'app/scripts/make-dmg.sh', 'app/scripts/dmg/background.swift') }}
       - name: Package
         run: |
           set -euo pipefail
@@ -325,6 +326,9 @@ jobs:
           if [ "${{ runner.os }}" = macOS ]; then
             [ -x speech/edit-speech ] || scripts/build-speech.sh speech/edit-speech
             cp speech/edit-speech package/
+            # The Mac's own WebKit effects are drawn in (apps/server/src/webkit_page.ts), built from scripts/edit-webkit.swift.
+            [ -x webkit/edit-webkit ] || scripts/build-webkit.sh webkit/edit-webkit
+            cp webkit/edit-webkit package/
           fi
           if [ "${{ runner.os }}" = macOS ] && [ ! -x ~/Library/Caches/edit/dmgbuild/bin/dmgbuild ]; then
             python3 -m venv ~/Library/Caches/edit/dmgbuild
@@ -350,7 +354,7 @@ jobs:
         run: |
           set -euo pipefail
           files=(edit edit-ffmpeg edit-ffprobe "qjs-${{ matrix.target }}" edit-firecrawl edit-firecrawl-LICENSE.txt)
-          if [ "${{ runner.os }}" = macOS ]; then files+=(edit-speech); fi
+          if [ "${{ runner.os }}" = macOS ]; then files+=(edit-speech edit-webkit); fi
           (tar -czf "dist/$NAME" -C package "${files[@]}" && cd dist && { sha256sum "$NAME" > "$NAME.sha256" 2>/dev/null || shasum -a 256 "$NAME" > "$NAME.sha256"; }) &
           archive=$!
           # Edit.app, the zip installed apps update from, and the disk image (scripts/package-app.sh):
@@ -363,6 +367,7 @@ jobs:
         with:
           path: |
             app/speech
+            app/webkit
             ~/Library/Caches/edit/dmgbuild
           key: ${{ steps.mac-cache.outputs.cache-primary-key }}
       # Handed to the upload job: this job's token can't write the release.

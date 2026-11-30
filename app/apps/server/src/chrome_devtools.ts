@@ -10,6 +10,7 @@ import { join } from "node:path";
 import * as diag from "./diag.ts";
 import * as playing from "./playing.ts";
 import * as seams from "./seams.ts";
+import * as webkit from "./webkit_page.ts";
 
 export interface Page {
   /** One DevTools command and its answer (`waitMs`: how long before it's given up on, a minute unless said). */
@@ -41,10 +42,15 @@ export interface Opening {
    * while one is watched here (`playing.belowCommand`, `keepBelow`), so the player plays as if it weren't there.
    */
   below?: boolean;
+  /** Drawn in this Mac's own WebKit when it's here (webkit_page.ts: effects' renders but maps'), else in Chrome. */
+  webkit?: boolean;
 }
 
 /** Whether `gpu` asks draw on the graphics card at all: tests on CI's virtual Macs turn it off (test/setup.ts). */
 export const drawing = { gpu: true };
+
+/** Whether an opening that asks for WebKit gets it (a Mac): tests on CI's virtual Macs keep Chrome (test/setup.ts). */
+export const webkitHooks = { wanted: process.platform === "darwin" };
 
 /** The Chromes this Edit started and hasn't closed: leaving closes them (an exit handler can't wait on a promise). */
 const started = new Set<ReturnType<typeof Bun.spawn>>();
@@ -437,6 +443,16 @@ async function sweepOrphans(profile: string): Promise<void> {
 
 /** A Chrome with one blank page, ready for commands. */
 export async function open(opening: Opening): Promise<Page> {
+  if (opening.webkit === true && webkitHooks.wanted) {
+    const binary = await webkit.helper();
+    if (binary !== null) {
+      try {
+        return await webkit.open(binary, opening);
+      } catch (error) {
+        diag.warn("webkit", `${diag.messageOf(error)}: drawn in Chrome instead`);
+      }
+    }
+  }
   await sweepOrphans(opening.profile);
   if (opening.gpu === true && drawing.gpu) await gpuChecked();
   const profile = fs.mkdtempSync(join(os.tmpdir(), opening.profile));

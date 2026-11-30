@@ -39,6 +39,7 @@ import * as cloud from "./cloud.ts";
 import * as cloudBlocks from "./cloud_blocks.ts";
 import { localPath, playbackSounds, prefetchProject, streamFromCloud } from "./cloud_media.ts";
 import * as diag from "./diag.ts";
+import * as memory from "./memory.ts";
 import * as missingMedia from "./missing_media.ts";
 import { ApiError, json, notFound } from "./http/errors.ts";
 import { serveFile } from "./http/files.ts";
@@ -337,6 +338,17 @@ function stop(current: Running): void {
   current.job?.cancel();
   current.waiting?.();
 }
+
+// Memory nearly out: a render under way stops and is asked again, as when it gives way to an export (`giveWay`); it
+// waits for its place until memory comes back (export_capacity.ts), then carries on from its chunks.
+memory.whenShort("smooth playback's render", (why) => {
+  const current = running;
+  if (why !== "tight" || current === null || current.cancelled || current.job === null) return false;
+  diag.info("playback", `${current.project}: smooth playback stops while memory is nearly out; it carries on after`);
+  if (!asked.has(current.project)) asked.set(current.project, current.rev);
+  stop(current);
+  return true;
+});
 
 /** Asked in the background (an agent's turn over): queued behind what's asked, never stopping a render or dropping an ask. */
 function requestQuietly(app: App, id: string): void {

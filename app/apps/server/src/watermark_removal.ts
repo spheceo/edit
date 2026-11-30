@@ -32,6 +32,8 @@ import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
+import * as headroom from "./headroom.ts";
+import { memoryEstimate } from "./memory_record.ts";
 import * as priority from "./removal_priority.ts";
 import { writeAtomic } from "./files.ts";
 import { ApiError, json } from "./http/errors.ts";
@@ -468,9 +470,22 @@ export function lookingAt(id: string): number {
   return count;
 }
 
+/** The line's wait for memory (`drain`), while it has one. */
+let roomWait: (() => void) | null = null;
+
 /** The queue: up to `limits.cells` at once, a file's cells first (its mark known), the next file to look at beside them (one at a time). */
 function drain(app: App): void {
   while (running < limits.cells) {
+    // Another cell only with memory for it now (the first unless memory is nearly out), whatever the machine's size;
+    // the line is looked at again when headroom.ts's answers change.
+    if (headroom.roomForAnother(running, memoryEstimate("watermark-cell")) !== null) {
+      roomWait ??= headroom.onHeadroomChange(() => {
+        roomWait?.();
+        roomWait = null;
+        drain(app);
+      });
+      break;
+    }
     // A project an export waits on goes first (removal_priority.ts).
     const job = priority.takeNext(queue);
     if (job !== undefined) {

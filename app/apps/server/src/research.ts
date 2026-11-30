@@ -19,6 +19,7 @@ import * as os from "node:os";
 
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
+import * as isolate from "./isolate.ts";
 import { ioMessage, writeAtomic } from "./files.ts";
 import { crashed, isBug } from "./guard.ts";
 import { importPaths } from "./import.ts";
@@ -251,7 +252,7 @@ async function chromeDump(url: string, waitMs = 6000): Promise<string> {
       url,
     ]);
     if (command === null) throw new Error("no Chrome");
-    child = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
   } catch (error) {
     throw new Error(`chrome: ${diag.messageOf(error)}`);
   }

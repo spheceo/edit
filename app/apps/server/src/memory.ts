@@ -12,14 +12,20 @@
 // here: what a report says of memory (Edit's part, the biggest apps), and the
 // Claude Code questions held to three at once while memory is short.
 //
+// Since Nov 30 also the whole machine's memory as headroom.ts reads it
+// (`readMemory`, `levelOf`: ok, low, tight), and what Edit lets go of when
+// it's tight or nobody needs Edit (`whenShort`, `letGo`).
+//
 //   GET /api/memory   { low: false } | { low: true, critical, app: { name, bytes } | null }
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
 import { json } from "./http/errors.ts";
 import type { Router } from "./http/router.ts";
+import * as thread from "./thread.ts";
 import { appBundle } from "./update.ts";
 
 /** macOS's `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warn, 4 critical. */
@@ -114,8 +120,7 @@ export function editUse(top: string, tree: string, server: number): { server: nu
   const kinds = new Map<string, { count: number; bytes: number }>();
   for (const row of rows) {
     if (row.pid === server || !mine.has(row.pid)) continue;
-    const name = row.comm.slice(row.comm.lastIndexOf("/") + 1);
-    const kind = /claude/i.test(row.comm) ? "Claude Code" : /^ff(mpeg|probe)$/.test(name) ? "FFmpeg" : "other";
+    const kind = processKind(row.comm);
     const one = kinds.get(kind) ?? { count: 0, bytes: 0 };
     one.count++;
     one.bytes += used.get(row.pid) ?? 0;
@@ -144,9 +149,10 @@ export async function useNow(): Promise<string | null> {
   return useLine(editUse(top, tree, process.pid), biggestApps(top, paths, editBundle()));
 }
 
-async function output(command: string[]): Promise<string> {
+/** A program's output, "" when it can't run; ended after `timeoutMs` (what ends a wait on it). */
+export async function output(command: string[], timeoutMs = 5_000): Promise<string> {
   try {
-    const child = Bun.spawn(command, { stdout: "pipe", stderr: "ignore" });
+    const child = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: timeoutMs });
     const text = await new Response(child.stdout).text();
     await child.exited;
     return text;
@@ -156,13 +162,126 @@ async function output(command: string[]): Promise<string> {
 }
 
 async function readPressure(): Promise<Pressure> {
-  if (process.platform === "linux") {
-    const read = (path: string) => fs.promises.readFile(path, "utf8").catch(() => "");
-    const [meminfo, psi] = await Promise.all([read("/proc/meminfo"), read("/proc/pressure/memory")]);
-    return linuxPressure(meminfo, psi);
+  return (await readMemory())?.pressure ?? 1;
+}
+
+// ── The whole machine's memory now ──
+//
+// What the machine has to give now, whoever holds the rest: headroom.ts reads it every few seconds for its level
+// (`levelOf`), export_capacity.ts for a second export, the memory record for its minutes. A Mac's in one `sysctl`
+// (macOS's own available share, never the free-pages count, and its pressure level); Linux's from /proc
+// (MemAvailable, never MemFree, and PSI's stalls). Never a blocking read.
+
+/** The machine's memory as read once: its pressure level, what's available now, and all of it. */
+export interface Reading {
+  pressure: Pressure;
+  availableBytes: number;
+  totalBytes: number;
+}
+
+/** A Mac's `sysctl -n kern.memorystatus_level kern.memorystatus_vm_pressure_level`: the available share (0–100), then the level. */
+export function macReading(text: string, totalBytes: number): Reading | null {
+  const [share, level] = text.trim().split(/\s+/u).map((one) => Number.parseInt(one, 10));
+  if (share === undefined || !Number.isFinite(share) || share < 0 || share > 100) return null;
+  return { pressure: level === 4 ? 4 : level === 2 ? 2 : 1, availableBytes: Math.round((share / 100) * totalBytes), totalBytes };
+}
+
+/** Linux's /proc/meminfo and /proc/pressure/memory as a reading (null without MemAvailable). */
+export function linuxReading(meminfo: string, psi: string): Reading | null {
+  const kb = (name: string) => Number(new RegExp(`^${name}:\\s+(\\d+)`, "mu").exec(meminfo)?.[1] ?? Number.NaN);
+  const available = kb("MemAvailable") * 1024;
+  const total = kb("MemTotal") * 1024;
+  if (!Number.isFinite(available) || !Number.isFinite(total) || total <= 0) return null;
+  return { pressure: linuxPressure(meminfo, psi), availableBytes: available, totalBytes: total };
+}
+
+/** How the machine's memory is read: a program's output, a file's text (tests stand in for both). */
+export const readHooks = {
+  platform: process.platform as string,
+  output: (command: string[]) => output(command),
+  file: (path: string) => fs.promises.readFile(path, "utf8").catch(() => ""),
+};
+
+/** This machine's memory now; null where it can't be read (neither a Mac nor Linux, or the read failed). */
+export async function readMemory(): Promise<Reading | null> {
+  if (readHooks.platform === "linux") {
+    const [meminfo, psi] = await Promise.all([readHooks.file("/proc/meminfo"), readHooks.file("/proc/pressure/memory")]);
+    return linuxReading(meminfo, psi);
   }
-  const level = Number.parseInt(await output(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"]), 10);
-  return level === 4 ? 4 : level === 2 ? 2 : 1;
+  if (readHooks.platform !== "darwin") return null;
+  return macReading(await readHooks.output(["sysctl", "-n", "kern.memorystatus_level", "kern.memorystatus_vm_pressure_level"]), os.totalmem());
+}
+
+/** The machine's memory in a word: enough (`ok`), short (`low`: no heavy work starts), or nearly out (`tight`: Edit lets go of what it can). */
+export type Level = "ok" | "low" | "tight";
+
+/** Under this much available the machine is nearly out, whatever its share or the system's level. */
+export const TIGHT_BYTES = 1024 ** 3;
+/** Under this much (or under `LOW_SHARE` of it all, when that's more) it's short. */
+export const LOW_BYTES = 2 * 1024 ** 3;
+export const LOW_SHARE = 0.08;
+
+/**
+ * The level from the judged pressure (`judge`: yellow for 30 s or red, over after a calm minute) and what's available
+ * now: tight on red or under 1 GB; low while the system says short or under 2 GB (8% of a big machine); else ok.
+ */
+export function levelOf(state: MemoryState, reading: Reading): Level {
+  if (state.critical || reading.availableBytes < TIGHT_BYTES) return "tight";
+  if (state.low || reading.availableBytes < Math.max(LOW_BYTES, LOW_SHARE * reading.totalBytes)) return "low";
+  return "ok";
+}
+
+// ── Letting go ──
+//
+// What Edit holds that it can give back and make again: the Chromes kept warm for effects' looks, a smooth playback
+// render under way (asked again, it carries on from its chunks). Each module says so as it loads (`whenShort`), and
+// is asked to let go (`letGo`) when memory gets tight, or once Edit has had no window and no work for a while
+// (headroom.ts says when). Then the JavaScript heap is collected.
+
+/** Why Edit lets go: the machine is nearly out of memory, or nobody needs Edit's warm things now. */
+export type LetGoWhy = "tight" | "idle";
+
+const shedders: { what: string; shed: (why: LetGoWhy) => boolean | void | Promise<boolean | void> }[] = [];
+
+/** `shed` lets go of `what` when asked (answering false when it held nothing); the function returned stops asking. */
+export function whenShort(what: string, shed: (why: LetGoWhy) => boolean | void | Promise<boolean | void>): () => void {
+  const one = { what, shed };
+  shedders.push(one);
+  return () => {
+    const at = shedders.indexOf(one);
+    if (at >= 0) shedders.splice(at, 1);
+  };
+}
+
+/** Asks everything that said it can let go (`whenShort`) to, then collects the heap: what let go, for the log. */
+export async function letGo(why: LetGoWhy): Promise<string[]> {
+  const went: string[] = [];
+  for (const one of [...shedders]) {
+    try {
+      if ((await one.shed(why)) !== false) went.push(one.what);
+    } catch (error) {
+      diag.warn("memory", `letting go of ${one.what}: ${diag.messageOf(error)}`);
+    }
+  }
+  // A full collection keeps the thread a moment (tens of ms on Edit's heap): only when nobody's using Edit, or memory is nearly out.
+  thread.note(`letting go of memory (${why})`);
+  Bun.gc(true);
+  diag.info("memory", `${why === "tight" ? "memory is nearly out" : "no window and no work"}: let go of ${went.length === 0 ? "nothing kept" : went.join(", ")}`);
+  return went;
+}
+
+/** What a process of Edit's is, by its command line: what the memory record and a report count it as. */
+export function processKind(command: string): string {
+  const program = command.trim().split(/\s+/u)[0] ?? "";
+  const name = program.slice(program.lastIndexOf("/") + 1);
+  if (/^ff(mpeg|probe)$/u.test(name)) return "FFmpeg";
+  if (/claude/iu.test(name) || /claude-code|claude-agent-sdk/iu.test(command)) return "Claude Code";
+  if (/chrom|Google Chrome|msedge/iu.test(command)) return "Chrome";
+  if (/find\.py|\/finder\//u.test(command)) return "finder";
+  if (/webkit/iu.test(name)) return "WebKit";
+  if (/^(Edit|edit-window)$/u.test(name)) return "window";
+  if (/^python/iu.test(name)) return "Python";
+  return "other";
 }
 
 /**

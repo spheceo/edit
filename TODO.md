@@ -28,6 +28,7 @@ The one list of work that isn't done. An item is deleted from this file when it'
 - **Native renders & heavy server load**: investigate the 222-min heap/GC stall under four concurrent Cuffed & Caught renders (hourly heap logging is now live in `cache_cleanup.ts`); move native renders (`effect_beneath`, exports) off loopback `/api/cloud/preview` to read local copies or R2 directly; move map 3D tile serving off the main server thread.
 - **Shared cloud export records**: export records are still per-computer, so deleting a link from another Mac can take the only cloud copy of an export recorded elsewhere.
 - **Unify fetch paths**: `footageToDisk` and `footageToCloud` (`script.ts`), `cutsBetterHere`/`wholeHere` (`cloud_media.ts`), and old-path `putHashed` waiting on the registry when offline (mostly retired once `local_first.ts` widens).
+- **Effects in WPE WebKit on Linux**: once Macs render effects in the system WebKit instead of Chrome (bench, Nov 30: ~1.9x faster frames on 10 real effects, same pixels but grain; needs canvas filters on and detached canvases held in the document), move Linux off Chrome onto WPE WebKit (headless, WebGL on the GPU) with its own small helper. Skia there vs CoreGraphics on a Mac, so check pixels across machines before mixing renders.
 - **Text removal & legacy subtitles**: ARRESTFLIX bottom mark, short "No" and glitch-transition subtitle blur coverage; partial 62–87% watermark blur ghosts; migrating pre-Nov-18 agent-coded subtitle graphics to `in_video` subtitles.
 
 ## For Sphe to decide

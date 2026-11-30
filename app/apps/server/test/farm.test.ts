@@ -282,6 +282,36 @@ test("a kicked machine stops taking work for good", async () => {
   expect(farm.named("claim")).toEqual([]);
 });
 
+test("signed out (or kicked, which ends the sign-in): what runs stops, and nothing is said or taken until someone signs in again", async () => {
+  const farm = fakeFarm();
+  let signedIn = true;
+  let stopped = false;
+  const made = new Worker({
+    backend: farm.backend,
+    machineId: "m1",
+    beat: async () => ({ machineId: "m1" }),
+    mayRun: () => ({ ok: true }),
+    onHeadroomChange: () => () => {},
+    execute: (_task, io) => new Promise((resolve) => io.signal.addEventListener("abort", () => resolve((stopped = true)))),
+    signedIn: () => signedIn,
+    every: { beatMs: 60_000, renewMs: 60_000, logMs: 60_000 },
+  });
+  workers.push(made);
+  made.start();
+  farm.place("t1");
+  await until(() => made.running.size === 1);
+  signedIn = false;
+  made.signedOut();
+  await until(() => stopped && made.running.size === 0);
+  const calls = farm.calls.length;
+  await made.beat();
+  await made.claim();
+  expect(farm.calls.length).toBe(calls);
+  signedIn = true;
+  await made.beat();
+  expect(farm.named("heartbeat").length).toBe(2);
+});
+
 // ---------------------------------------------------------------- what tasks are sent with
 
 function recording(answer: Record<string, unknown> = { taskId: "x", shortId: "abcde", state: "placed", machine: "studio", why: null }, collideFirst = 0) {

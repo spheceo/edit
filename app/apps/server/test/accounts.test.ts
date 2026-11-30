@@ -11,6 +11,7 @@ import { Duration, Effect, Schedule } from "effect";
 
 import * as accounts from "../src/accounts.ts";
 import * as keychain from "../src/keychain.ts";
+import * as machine from "../src/machine.ts";
 import type { App } from "../src/app.ts";
 import * as relay from "../src/relay.ts";
 import { baseRouter, respond } from "../src/http/server.ts";
@@ -101,6 +102,7 @@ beforeAll(() => {
         const n = (polls.get(body.device_code ?? "") ?? 0) + 1;
         polls.set(body.device_code ?? "", n);
         const script = deviceScript[n - 1] ?? "ok";
+        if (script === "kicked") return Response.json({ error: "access_denied", error_description: "An admin removed this machine from Edit." }, { status: 400 });
         if (script === "ok") return Response.json({ access_token: jwt({ perms: ["use"], email: "someone@gmail.com" }), token_type: "Bearer", expires_in: 3600, refresh_token: "refresh-device-aaaaaaaa", user: { email: "someone@gmail.com", name: "Someone", image: null } });
         return Response.json({ error: script }, { status: 400 });
       }
@@ -220,6 +222,8 @@ test("signs in with PKCE through the loopback, keeps the refresh token in the ke
   challenges.set("code-2", again.searchParams.get("code_challenge")!);
   const done = await accounts.finish(app, new URLSearchParams({ code: "code-2", state: again.searchParams.get("state")! }));
   expect(done).toEqual({ ok: true, message: "Signed in as someone@gmail.com." });
+  // The sign-in names this machine, so kicking it from the farm ends it (accounts' kickMachine).
+  expect(seen.findLast((one) => one.body.grant_type === "authorization_code")?.body.machine_id).toBe(machine.id());
   expect(accounts.status()).toMatchObject({ signed_in: true, person: { email: "someone@gmail.com", name: "Someone" }, perms: ["use", "cloud"] });
   expect(Object.values(kept())).toEqual(["refresh-1-aaaaaaaa"]);
   expect(await relay.token()).toBe(accounts.accessToken());
@@ -408,7 +412,17 @@ test("a device sign-in (headless, over Tailscale): a code to type, polled throug
   expect(accounts.status()).toMatchObject({ signed_in: true, device: null, person: { email: "someone@gmail.com" } });
   expect(told).toEqual([{ type: "account", account: expect.objectContaining({ signed_in: true, signing_in: false }) }]);
   expect(Object.values(kept())).toEqual(["refresh-device-aaaaaaaa"]);
+  expect(seen.filter((one) => one.body.device_code !== undefined).every((one) => one.body.machine_id === machine.id())).toBe(true);
 }, 20_000);
+
+test("a kicked machine's sign-in is turned down with the site's words, and nothing is kept", async () => {
+  fs.writeFileSync(join(dir, "keychain.json"), JSON.stringify({}));
+  deviceScript = ["kicked"];
+  await accounts.beginDevice(app, "edit serve");
+  await accounts.devicePolling();
+  expect(accounts.status()).toMatchObject({ signed_in: false, problem: "An admin removed this machine from Edit." });
+  expect(Object.values(kept())).toEqual([]);
+});
 
 test("a device sign-in turned down or run out stops and says so", async () => {
   fs.writeFileSync(join(dir, "keychain.json"), JSON.stringify({}));

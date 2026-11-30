@@ -31,7 +31,7 @@ The one list of work that isn't done. An item is deleted from this file when it'
   - The idle pre-render keys chunks as the Share makes them without a channel watermark: a channel with one gets nothing ahead. Put the watermark's media in the pre-render's project too.
   - Prove on a Mac: a Share after an idle pre-render joins mostly cached chunks; a plain export's time and quality as before (`export_bench`).
 
-- **The farm (`apps/server/src/farm/`, accounts `convex/editFarm.ts`)**: deploy mamagi (`bun run mamagi:deploy` from the accounts `farm` branch) before the first nightly that has it; then on two signed-in Macs, `edit export <id>` lands on the free one, a closed lid sends its task to the other within ~2 min, `edit task <id> cancel` stops it there at once, `edit on <mac> tasks` answers. A kick only refuses the machine's work and commands: a real revocation binds accounts' sign-ins (`accountSessions`) to a machine id so a kick also ends its refresh token.
+- **The farm (`apps/server/src/farm/`, accounts `convex/editFarm.ts`)**: deploy mamagi (`bun run mamagi:deploy` from the accounts `farm` branch) before the first nightly that has it; then on two signed-in Macs, `edit export <id>` lands on the free one, a closed lid sends its task to the other within ~2 min, `edit task <id> cancel` stops it there at once, `edit on <mac> tasks` answers. A kick ending the machine's sign-in is on accounts' `kick-revokes` branch: deploy its Convex (`mamagi:deploy`) first, then its Worker (`deploy`; Edit's tokens become 10 minutes), then the nightly; then kick a test Mac and see it signed out within 10 minutes and refused at sign-in until `unkick`.
 
 ## Deeper engineering (architectural / profiling)
 

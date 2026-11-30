@@ -139,11 +139,9 @@ export function start(app: App): void {
   const made = new Worker({
     backend,
     machineId,
-    beat: async () => {
-      // Signed out: nothing to say as nobody (the beat fails quietly and the next tries again).
-      if (!accounts.hasSession()) throw new Error("not signed in: this machine takes no farm work until someone signs in");
-      return beatArgs(app);
-    },
+    beat: async () => beatArgs(app),
+    // Signed out: nothing to say as nobody, and nothing taken.
+    signedIn: () => accounts.hasSession(),
     // Fresh readings (every 5 s) only while it runs farm work: then the person coming back must be seen at once.
     mayRun: (size, memoryBytes) => (made.busy() !== null ? mayRun(size, memoryBytes) : quietly(() => mayRun(size, memoryBytes))),
     onHeadroomChange,
@@ -154,6 +152,10 @@ export function start(app: App): void {
   });
   worker = made;
   busy.register(() => made.busy());
+  accounts.onSessionChange((what) => {
+    if (what === "signed-out") made.signedOut();
+    else if (what === "signed-in") void made.beat();
+  });
   made.start();
   diag.info("farm", `this machine takes farm work (${machineId.slice(0, 8)}, ${BUILD})`);
 }

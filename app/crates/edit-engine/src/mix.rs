@@ -1114,7 +1114,7 @@ fn adts_frames(stream: &[u8]) -> Result<Vec<&[u8]>, String> {
 /// the block itself are kept, so blocks encoded apart join frame to frame as
 /// if encoded whole.
 fn encode_block(
-    window: &[u8],
+    window: Vec<u8>,
     before: usize,
     after: usize,
     frames: usize,
@@ -1160,7 +1160,7 @@ fn encode_block(
     // Silence where a neighbour is missing (the edit's start and end), so every block starts `context` frames in.
     let input = [
         vec![0_u8; context.saturating_sub(before) * 8],
-        window.to_vec(),
+        window,
         vec![0_u8; context.saturating_sub(after) * 8],
     ];
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
@@ -1383,6 +1383,49 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&partial, path).map_err(|error| error.to_string())
 }
 
+/// `samples` written to `path` whole, a little at a time (no second copy of a minute's mix in memory).
+fn write_samples(path: &Path, samples: &[f32]) -> Result<(), String> {
+    let partial = path.with_extension(format!("{}.partial", std::process::id()));
+    {
+        let mut file = BufWriter::with_capacity(
+            1 << 20,
+            std::fs::File::create(&partial).map_err(|error| error.to_string())?,
+        );
+        for part in samples.chunks(RATE) {
+            file.write_all(&f32_bytes(part))
+                .map_err(|error| error.to_string())?;
+        }
+        file.flush().map_err(|error| error.to_string())?;
+    }
+    std::fs::rename(&partial, path).map_err(|error| error.to_string())
+}
+
+/// `window` through a fresh limiter, in its own place: the limiter's output
+/// trails its input by its look-ahead, so a second of it at a time is written
+/// back behind what's read.
+fn limit_in_place(window: &mut [f32]) {
+    let mut limiter = Limiter::default();
+    let mut out = Vec::with_capacity(RATE * 2 + LIMIT_LOOK * 2);
+    let mut written = 0;
+    let mut read = 0;
+    while read < window.len() {
+        let end = (read + RATE * 2).min(window.len());
+        out.clear();
+        limiter.process(window.get(read..end).unwrap_or_default(), &mut out);
+        read = end;
+        if let Some(into) = window.get_mut(written..written + out.len()) {
+            into.copy_from_slice(&out);
+        }
+        written += out.len();
+    }
+    out.clear();
+    limiter.finish(&mut out);
+    let rest = out.len().min(window.len().saturating_sub(written));
+    if let (Some(into), Some(from)) = (window.get_mut(written..written + rest), out.get(..rest)) {
+        into.copy_from_slice(from);
+    }
+}
+
 fn f32_bytes(samples: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(samples.len() * 4);
     for sample in samples {
@@ -1574,7 +1617,7 @@ fn render_kept_in(
             &|one| {
                 let window = mix_block(one)?;
                 let found = measure(&window, one.pre, one.from, one.frames)?;
-                write_whole(&one.scratch_path(blocks), &f32_bytes(&window))?;
+                write_samples(&one.scratch_path(blocks), &window)?;
                 write_whole(
                     &one.measure_path(blocks),
                     &serde_json::to_vec(&found).map_err(|error| error.to_string())?,
@@ -1614,11 +1657,7 @@ fn render_kept_in(
                     for sample in &mut window {
                         *sample *= factor;
                     }
-                    let mut limiter = Limiter::default();
-                    let mut limited = Vec::with_capacity(window.len() + LIMIT_LOOK * 2);
-                    limiter.process(&window, &mut limited);
-                    limiter.finish(&mut limited);
-                    window = limited;
+                    limit_in_place(&mut window);
                     let found = measure(&window, one.pre, one.from, one.frames)?;
                     write_whole(
                         &path.with_extension("lim"),
@@ -1628,13 +1667,10 @@ fn render_kept_in(
                 // The encode's own context before the block (less than the measure's).
                 let before = context.min(one.from);
                 let skip = (one.pre - before) * 2;
-                let aac = encode_block(
-                    &f32_bytes(window.get(skip..).unwrap_or_default()),
-                    before,
-                    one.after,
-                    one.frames,
-                    how,
-                )?;
+                let bytes = f32_bytes(window.get(skip..).unwrap_or_default());
+                // A minute's mix held once at a time (four workers: Sphe's M4 Air has 16 GB).
+                drop(window);
+                let aac = encode_block(bytes, before, one.after, one.frames, how)?;
                 write_whole(&path, &aac)
             },
         )?;
@@ -2545,6 +2581,21 @@ mod tests {
             assert!(frames.abs_diff(RATE * 6) < 1100, "{name}: {frames} frames");
         }
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A minute limited in its own place is what the limiter makes of it into a new one.
+    #[test]
+    fn a_window_limited_in_place_is_the_limiters_output() {
+        let window: Vec<f32> = (0..RATE * 5)
+            .map(|index| (index as f32 * 0.031).sin() * (1.0 + (index % 7919) as f32 / 2000.0))
+            .collect();
+        let mut limiter = Limiter::default();
+        let mut expected = Vec::new();
+        limiter.process(&window, &mut expected);
+        limiter.finish(&mut expected);
+        let mut limited = window.clone();
+        limit_in_place(&mut limited);
+        assert_eq!(limited, expected);
     }
 
     /// An export's sound brought to a loudness a minute at a time (Nov 30): the

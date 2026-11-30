@@ -1096,7 +1096,7 @@ mod tests {
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
     const RENDER_SOURCE_SEEN: &str = "83c6f4cb6de4a640";
-    const SOUND_SOURCE_SEEN: &str = "6264c2cb973f9ed1";
+    const SOUND_SOURCE_SEEN: &str = "82cce256b66dcbca";
 
     #[test]
     fn the_render_version_is_looked_at_when_the_render_code_changes() {

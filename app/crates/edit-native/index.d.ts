@@ -89,6 +89,22 @@ export declare function censorIssues(project: ProjectInput, start: boolean): Cen
  */
 export declare function censorWarm(path: string, read?: string | undefined | null): void
 
+export interface ChunkInput {
+  project: ExportProject
+  options: ExportOptions
+  plan: Plan
+  /** Media id → what it is (exports.ts `contentsOf`), as the export is given it. */
+  contents?: Record<string, string>
+}
+
+export interface ChunkPlan {
+  chunks: Array<PlannedChunk>
+  /** The encoder profile they're made with (`export::EncoderProfile`). */
+  encoder: string
+  /** The file each is kept as in the chunk cache, by key (`<cache>/render-chunks/<key>.<extension>`). */
+  extension: string
+}
+
 /** The cloud proxy's bitrate (bits/s) for a `width` × `height` picture. */
 export declare function cloudProxyBitrate(width: number, height: number): number
 
@@ -116,8 +132,18 @@ export interface EncodedImage {
   height: number
 }
 
+/** The encoder profiles this machine makes chunks with, best first (`export::encoders_here`). */
+export declare function encoderProfiles(): Promise<string[]>
+
 /** The encoders this FFmpeg has that the export dialog's choices depend on. */
 export declare function encoders(): Promise<Encoders>
+
+/**
+ * The chunks an export is made of, each keyed by its content, and their
+ * encoder profile (`render::export_chunks`); null when it isn't made in
+ * chunks. Off the server's thread: it evaluates every frame.
+ */
+export declare function exportChunks(input: ChunkInput): Promise<ChunkPlan | null>
 
 /** The export dialog's defaults (hardware encoding on the Mac). */
 export declare function exportDefaults(): ExportOptions
@@ -185,6 +211,12 @@ export interface ExportStart {
    * and background work run on beside it (`media::as_background`).
    */
   background?: boolean
+  /**
+   * Only these chunks (keys from `exportChunks`), rendered into the chunk
+   * cache, nothing joined and `output` left alone: the farm's chunk tasks
+   * and the idle pre-render (`render::render_chunks`).
+   */
+  renderOnly?: Array<string>
 }
 
 /** Frames looked at per second of source when finding faces. */
@@ -357,6 +389,13 @@ export interface NativeLog {
   ms?: number
   /** Why it failed, when it did. */
   failure?: string
+}
+
+export interface PlannedChunk {
+  key: string
+  /** Frames `[start, end)` of the timeline. */
+  start: number
+  end: number
 }
 
 export interface Prepared {

@@ -303,6 +303,15 @@ export async function removeMusic(app: App, id: string, from: number | null, to:
   const groups = soundsToClean(live.project, first, last);
   const sided = oneSidedIn(live.project, first, last);
   if (groups.size === 0) throw new Error(sided > 0 ? "the footage sound there plays one side of its source (left or right), which music removal can't keep apart" : "there's no footage sound in that span");
+  // A sound shorter than a request can be (a shutter's 0.2 s, imported rather than from the library) has no
+  // dialogue to clean: left as it is, never the error that failed the whole call after every footage was cleaned
+  // (Woman Swears, Nov 30).
+  const short = [...groups.keys()].flatMap((one) => {
+    const source = mediaOf(live.project, one);
+    return source !== undefined && source.duration < LEAST_SECONDS ? [source] : [];
+  });
+  for (const source of short) groups.delete(source.id);
+  if (groups.size === 0) throw new Error(`the only sound there is shorter than ${LEAST_SECONDS} s (${short.map((one) => one.name).join(", ")}): too short to have music taken out`);
   let paidSeconds = 0;
   let moved = 0;
   for (const originalId of groups.keys()) {
@@ -318,6 +327,7 @@ export async function removeMusic(app: App, id: string, from: number | null, to:
     seconds_sent: Math.round(paidSeconds * 10) / 10,
     cost_usd: Math.round((paidSeconds / 60) * 0.12 * 100) / 100,
     then: "Listen back. Where the team hears a word lost, use bring_back_sound at that moment.",
+    ...(short.length > 0 ? { left_as_they_are: short.map((one) => one.name), too_short: `under ${LEAST_SECONDS} s, with no dialogue to clean` } : {}),
     ...(sided > 0 ? { left_with_music: sided, why: "they play one side of their source (left or right): cleaning makes one channel, which would bring back the side left out" } : {}),
   };
 }

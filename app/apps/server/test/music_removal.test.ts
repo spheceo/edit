@@ -11,7 +11,7 @@ import * as relay from "../src/relay.ts";
 import { ffmpeg } from "../src/tools.ts";
 
 import type { Clip, Project } from "../src/model.ts";
-import { applyBringBack, buildFile, isolatedPiece, isolateTiming, layout, moveToCleaned, replaceCleaned, offWord, oneSidedIn, ORIGINAL_SOUND, outOfFades, playedIn, requests, soundsToClean, spanFrames } from "../src/music_removal.ts";
+import { applyBringBack, buildFile, isolatedPiece, removeMusic, isolateTiming, layout, moveToCleaned, replaceCleaned, offWord, oneSidedIn, ORIGINAL_SOUND, outOfFades, playedIn, requests, soundsToClean, spanFrames } from "../src/music_removal.ts";
 import { cleanedInfo, cleanedMarker, covers, enforceCleanedSound, merged, missing, soundSourceId, type Stretch } from "../src/music_removed.ts";
 import { footageOf, soundUses } from "../src/project.ts";
 import { footageSound } from "../src/subtitles.ts";
@@ -22,6 +22,7 @@ import { issues as commentaryIssues } from "../src/commentary_audit.ts";
 import { audit } from "../src/edit_plan.ts";
 import { soundEffectsLong } from "../src/edit_tools.ts";
 import { clip, media, project as newProject, stubNative } from "./helpers/model.ts";
+import { fixtureHome } from "./helpers/home.ts";
 
 beforeEach(stubNative);
 
@@ -596,3 +597,26 @@ test("a relay that never answers fails the request after its tries rather than h
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("a sound too short to clean (a shutter imported as a file) is left as it is, never failing the call after the footage was cleaned (Woman Swears, Nov 30)", async () => {
+  const { app, cleanup } = fixtureHome("music-short-sound");
+  try {
+    const id = app.store.create("Trial", { width: 1920, height: 1080, fps: 30 }).project.id;
+    const built = edit();
+    built.tracks.push({ id: "a9", kind: "audio", name: "A9", hidden: false, muted: false, locked: false } as unknown as (typeof built.tracks)[number]);
+    const a = "a9";
+    built.media.push(media({ id: "m3", name: "shutter.wav", path: "/nowhere/shutter.wav", kind: "audio", duration: 0.2, has_audio: true }));
+    built.clips.push(clip({ id: "shut", type: "audio", track: a, media: "m3", start: 2000, duration: 6, source_in: 0, speed: 1, volume_db: 0 }));
+    await app.store.update(id, "test", (project) => {
+      Object.assign(project, { media: built.media, tracks: built.tracks, clips: built.clips });
+    });
+    // The footage's sound is cleaned already: nothing is sent, and the shutter is said to be left.
+    const done = await removeMusic(app, id, null, null);
+    expect(done.left_as_they_are).toEqual(["shutter.wav"]);
+    expect(done.seconds_sent).toBe(0);
+    // Asked only where the shutter plays: said plainly.
+    await expect(removeMusic(app, id, 66.7, 66.8)).rejects.toThrow("the only sound there is shorter than 5 s (shutter.wav)");
+  } finally {
+    cleanup();
+  }
+});

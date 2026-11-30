@@ -60,7 +60,7 @@ export interface EdgeCache {
  * the proxy, from the edge's cache or from R2 (then kept there). Ranges only:
  * a whole proxy is hundreds of megabytes, past what the edge keeps.
  */
-export async function media(request: Request, url: URL, env: MediaEnv, r2: R2 | null, cache: EdgeCache | null, now = Date.now()): Promise<Response> {
+export async function media(request: Request, url: URL, env: MediaEnv, r2: R2 | null, cache: EdgeCache | null, now = Date.now(), read: (key: string) => void = () => {}): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") return new Response("GET only", { status: 405 });
   if (!env.MEDIA_SECRET || r2 === null) return new Response("media isn't set up on this relay", { status: 404 });
   let key: string;
@@ -74,6 +74,7 @@ export async function media(request: Request, url: URL, env: MediaEnv, r2: R2 | 
   if (!cacheable(key) || !Number.isInteger(exp) || exp * 1000 < now || !same(sig, await signature(env.MEDIA_SECRET, key, exp))) {
     return new Response("not a valid media address (or it has lapsed)", { status: 403 });
   }
+  if (request.method === "GET") read(key);
   const asked = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get("range") ?? "");
   if (asked === null) return new Response("a range (bytes=a-b) is needed", { status: 416 });
   const [from, to] = [Number(asked[1]), Number(asked[2])];

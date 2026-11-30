@@ -42,9 +42,9 @@ jobs:
     # check-rust`), the server's tests in two halves (`just check-tests 1/2`,
     # `2/2`), the acceptance run, and `just check-ts` on a Linux runner.
     # Linux's own parts (its Rust and its halves of the server's tests) run
-    # only for a stable release (`parts: linux`, release.yml): nightlies are
-    # the Mac's alone (Sphe, Nov 11: "exclude linux from the nightlies and
-    # only have it on the stable vx.x.x releases").
+    # only for a stable release (`parts: linux`, release.yml; Sphe, Nov 11).
+    # Nightlies build Linux too since Nov 30 but aren't held on these: the
+    # build's smoke test starts the Linux server, and Check's time stays the Mac's.
     strategy:
       fail-fast: false
       matrix:

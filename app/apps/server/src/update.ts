@@ -228,35 +228,34 @@ export class Updater implements UpdaterSeam {
 
 /**
  * Asks GitHub for the newest build on `channel`; null when this one is current
- * (or the newest has no build for this machine).
+ * (or the newest has no build for this machine). Linux takes nightlies too
+ * since Nov 30 (release.yml builds them); until then its nightly channel
+ * offered releases, as it had no nightly builds.
  */
-/**
- * The channel this machine is offered builds from. Linux has no nightlies
- * (release.yml builds Linux for releases only, Sphe, Nov 11), so on Linux the
- * nightly channel offers releases: asked for nightlies, it found each one's tag
- * without a build for it and took it for one still uploading, asking every
- * 3 minutes for good.
- */
-export function channelHere(channel: Channel, platform: NodeJS.Platform = process.platform): Channel {
-  return platform === "linux" ? "stable" : channel;
-}
-
 export async function check(channel: Channel, api = `https://api.github.com/repos/${REPO}/releases`, feed: string | null = FEED): Promise<Release | null> {
-  channel = channelHere(channel);
   // The feed's tags as they were at the last answer: unchanged, so is the answer.
   const tags = feed === null ? null : await feedTags(feed).catch(() => null);
   const last = lastAnswer.get(`${channel} ${api}`);
-  // A tag is in the feed as soon as it's pushed, ten minutes before its build
-  // is published: until then the feed doesn't change again, so ask sooner.
-  const wait = last !== undefined && building(last.tags, channel, last.release?.tag ?? null) ? ASK_WHILE_BUILDING_MS : ASK_ANYWAY_MS;
-  if (tags !== null && last !== undefined && last.tags === tags && Date.now() - last.at < wait) return last.release;
+  if (tags !== null && last !== undefined && last.tags === tags && Date.now() - last.at < askAgainAfter(last, channel)) return last.release;
   const release = await ask(channel, api);
-  if (tags !== null) lastAnswer.set(`${channel} ${api}`, { tags, release, at: Date.now() });
+  if (tags !== null) lastAnswer.set(`${channel} ${api}`, { tags, release, at: Date.now(), since: last !== undefined && last.tags === tags ? last.since : Date.now() });
   return release;
 }
 
-/** The last answer from the API for each channel, the feed's tags then, and when. */
-const lastAnswer = new Map<string, { tags: string; release: Release | null; at: number }>();
+/**
+ * How long after the last answer the API is asked again with the feed unchanged. A tag is in the feed as soon as it's
+ * pushed, ten minutes before its build is published: until then the feed doesn't change again, so it's asked sooner;
+ * but only for `BUILDING_MOST_MS` after the feed last changed, as a tag with no build for this machine past that
+ * (a nightly whose Linux leg failed: release.yml ships the Mac's alone) never gets one.
+ */
+export function askAgainAfter(last: { tags: string; release: Release | null; since: number }, channel: Channel, now = Date.now()): number {
+  return now - last.since < BUILDING_MOST_MS && building(last.tags, channel, last.release?.tag ?? null) ? ASK_WHILE_BUILDING_MS : ASK_ANYWAY_MS;
+}
+
+/** The last answer from the API for each channel, the feed's tags then, when, and since when the feed had those tags. */
+const lastAnswer = new Map<string, { tags: string; release: Release | null; at: number; since: number }>();
+/** A tag still building is waited on sooner for this long after it appeared (a nightly takes about 35 minutes). */
+const BUILDING_MOST_MS = 90 * 60_000;
 /** The API is asked again after this long even with the feed unchanged. */
 const ASK_ANYWAY_MS = 30 * 60_000;
 /**

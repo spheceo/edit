@@ -14,6 +14,7 @@ import { resumeImport } from "./drive_import.ts";
 import { createApp, hostname, type App } from "./app.ts";
 import { pauseForExports, setListening, smoothsFast } from "./broll.ts";
 import { makeRoomAsync, startCleaning } from "./cache_cleanup.ts";
+import { startBoat } from "./farm/boat.ts";
 import * as cloud from "./cloud.ts";
 import { setSmoothByDefault } from "./cutin.ts";
 import * as diag from "./diag.ts";
@@ -399,6 +400,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     // The cache kept by each project's state; a project with an effect rendering or removal pieces out is in work.
     busy.registerProjectWork((id) => effects.renderingLine(id) !== null || removalSchedule.progressOf(id).out > 0);
     startCleaning(app);
+    // The farm's boat.dev machines, on the one machine set up to drive them (farm/boat.ts).
+    startBoat(app);
     exportRoom.make = (wanted) => makeRoomAsync(app, wanted).then(() => {});
     seams.broll.stopLeftoverMaps?.();
     // Tools register here; the subtitles' and captions' register as their modules load (through seams).

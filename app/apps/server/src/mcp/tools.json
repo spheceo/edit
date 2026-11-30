@@ -1982,7 +1982,7 @@
     "name": "generate_voiceover"
   },
   {
-    "description": "Speaks one cut-in's narration again with the house voice and puts the new take in place of its voice-over, played at the speed that fits the cut-in as it is (0.85–1.2), so nothing else on the timeline moves; the script's cut-in text follows. Give text to change the words: a word the narration gets wrong (\"himself\" for a woman: \"herself\"), a name misspoken. The whole cut-in's text, not just the changed words. Its mutes are cleared: run mute_house_words after. Costs a paid ElevenLabs line; a take too far off the cut-in's length is refused (reword nearer it).",
+    "description": "Speaks one cut-in's narration again in the project's narrator (its channel's voice) and puts the new take in place of its voice-over, played at the speed that fits the cut-in as it is (0.85–1.2), so nothing else on the timeline moves; the script's cut-in text follows. A cut-in last spoken in another voice (the channel's narrator changed: \"use Sphe's voice\") takes the new voice's own length, the time at its end opening or closing to it; to move the whole narration, revoice every cut-in in one batch. Give text to change the words: a word the narration gets wrong (\"himself\" for a woman: \"herself\"), a name misspoken. The whole cut-in's text, not just the changed words. Its mutes are cleared: run mute_house_words after. Costs a paid ElevenLabs line; a take too far off the cut-in's length is refused (reword nearer it).",
     "inputSchema": {
       "properties": {
         "cut_in": {

@@ -3527,6 +3527,28 @@ export function notReady(store: Store, project: Project, start = 0, end = Number
   return null;
 }
 
+/**
+ * What the agent's frames (render_frame, contact_sheet, review_edit,
+ * check_shots) don't show yet, or null: each effect on a clip at one of
+ * `frames` whose render isn't of its code here, with where its render is.
+ * Until it lands Edit draws nothing in its place, and the frames said nothing
+ * of it (Killer Cop, Nov 30: its renders waited 30 to 54 minutes behind
+ * another project's, the agent's frames showed none of its pop-ups, map or
+ * date titles, and it reported them as broken and stopped with them placed).
+ */
+export function notDrawn(store: Store, project: Project, frames: readonly number[]): string | null {
+  if (frames.length === 0) return null;
+  const shownAt = (media: string) => project.clips.some((clip) => (clip as { media?: string }).media === media && frames.some((frame) => frame >= clip.start && frame < clip.start + clip.duration));
+  const lines: string[] = [];
+  for (const effect of needed(store, project.id)) {
+    if (effect.fresh || effect.current === null || !shownAt(effect.media.id)) continue;
+    const state = renderState(project.id, effect.name, effect.current.key);
+    lines.push(`${effect.name} (${state ?? "its render starts a few seconds after its code stops changing"})`);
+  }
+  if (lines.length === 0) return null;
+  return `Not in these frames yet, their renders not made: ${lines.join("; ")}. Edit draws nothing where they are until each render lands; their clips are placed and nothing needs fixing. look_at_effect shows one now, and wait lets a render land before you look again.`;
+}
+
 /** The Edit the effects run in (`start`): an export reaches the renders through it (`remake`). */
 let appHere: App | null = null;
 

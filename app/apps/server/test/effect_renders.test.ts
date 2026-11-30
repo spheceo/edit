@@ -375,6 +375,12 @@ test.skipIf(chrome === null)("an effect with see-through parts renders with its 
     expect(media.path.endsWith("half.clear.png")).toBe(true);
     expect(media.effect_key).toBeUndefined();
     expect(media.stacked_alpha).toBeUndefined();
+    // The agent's frames say it isn't drawn yet and why, rather than showing an empty place with nothing said.
+    expect(effects.notDrawn(app.store, app.store.get(id)!.project, [10])).toContain("half (");
+    if (addon !== null) {
+      const frame = ((await dispatch(app, { id: 1, method: "tools/call", params: { name: "render_frame", arguments: { frame: 10, max_size: 480 } } }, id)) as { result: { content: { type: string; text?: string }[] } }).result;
+      expect(frame.content.map((part) => part.text ?? "").join("\n")).toContain("Not in these frames yet, their renders not made: half (");
+    }
     // A page that paints every pixel is plain video, as before.
     expect((await effects.look(app, id, "half", [0])).stills[0]!.seeThrough).toBe(false);
     await seams.broll.waitForMaps(app, id, 90_000);

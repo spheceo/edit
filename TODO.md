@@ -22,6 +22,8 @@ The one list of work that isn't done. An item is deleted from this file when it'
   - Transient-prefix lifecycle rules are live in dev and prod. Audit remaining orphan objects before deleting them.
   - Turn on `footage:sweep` in the `accounts` repo (`convex/footage.ts` `SWEEP = { clear: false }`) once every Mac can restore archived footage.
 
+- **The farm (`apps/server/src/farm/`, accounts `convex/editFarm.ts`)**: deploy mamagi (`bun run mamagi:deploy` from the accounts `farm` branch) before the first nightly that has it; then on two signed-in Macs, `edit export <id>` lands on the free one, a closed lid sends its task to the other within ~2 min, `edit task <id> cancel` stops it there at once, `edit on <mac> tasks` answers. A kick only refuses the machine's work and commands: a real revocation binds accounts' sign-ins (`accountSessions`) to a machine id so a kick also ends its refresh token. Boat forks share their snapshot's `/etc/machine-id` (one farm machine for all of them): `boat.ts` must give each fork its own.
+
 ## Deeper engineering (architectural / profiling)
 
 - **Signed-in startup freeze (3–8 s)**: profile a signed-in prod home to find what still blocks startup now that change logs load lazily.

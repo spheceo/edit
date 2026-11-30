@@ -27,6 +27,8 @@ export interface Speeds {
   publish_spv?: number;
   /** Bytes a second footage comes down from the cloud at (footage_ready.ts). */
   download_bps?: number;
+  /** Seconds a second of video takes as a farm chunk (sw-x264, farm/run.ts), for placing the next ones. */
+  chunk_spv?: number;
 }
 
 /** How far each new measurement moves its figure. */
@@ -87,6 +89,12 @@ export function noteCopy(home: string, videoSeconds: number, seconds: number): v
 export function notePublish(home: string, videoSeconds: number, seconds: number): void {
   if (videoSeconds < 5 || seconds < 0.2) return;
   note(home, "publish_spv", seconds / videoSeconds);
+}
+
+/** A farm chunk of `videoSeconds` rendered in `seconds` (sw-x264). */
+export function noteChunk(home: string, videoSeconds: number, seconds: number): void {
+  if (videoSeconds < 5 || seconds < 0.5) return;
+  note(home, "chunk_spv", seconds / videoSeconds);
 }
 
 /** Footage coming down: `bytes` in `seconds` (a few seconds of a project being got ready here). */

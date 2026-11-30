@@ -1,0 +1,370 @@
+// The farm on Edit's side (farm/): whether an export splits, the worker's
+// claim → run → renew → finish, a cancel or a move stopping it at once, the
+// person coming back giving it back to the queue, a kicked machine stopping,
+// what a task is sent with (a dev Edit's projects never; a project only here
+// runs only here), `edit on`'s request, and the CLI's words. Convex's side is
+// tested in the accounts repo (test/farm.test.ts): placement, one claim per
+// task, leases, retries elsewhere.
+
+import { afterEach, expect, test } from "bun:test";
+
+import { where } from "../src/cli_farm.ts";
+import type { Backend } from "../src/farm/convex.ts";
+import { demandWanted, noteDemand, queueDemand } from "../src/farm/demand.ts";
+import { beatArgs, devEdit, farmRuns, kindHere } from "../src/farm/index.ts";
+import { type PoolMachine, shouldSplit, splitSeconds } from "../src/farm/plan.ts";
+import { createTask } from "../src/farm/routes.ts";
+import { type Claimed, Final, type TaskIo, Worker, Yield } from "../src/farm/worker.ts";
+import { editCommand, run } from "../src/remote_control.ts";
+import { shortId } from "../src/short_id.ts";
+import { fixtureHome } from "./helpers/home.ts";
+import * as fs from "node:fs";
+import { join } from "node:path";
+
+const boat = (i: number, over: Partial<PoolMachine> = {}): PoolMachine => ({ machineId: `boat${i}`, label: `boat ${i}`, freeIn: 0, spv: 1.2, fetchSeconds: 60, ...over });
+
+test("an export splits only when that finishes sooner: twelve free boat machines yes, one fast Mac no, a near tie no", () => {
+  // 5 min of 1080p: a boat machine alone takes ~355 s; twelve take a chunk each.
+  const twelve = Array.from({ length: 12 }, (_, i) => boat(i));
+  const decision = shouldSplit(twelve, 300, 355);
+  expect(decision.split).toBe(true);
+  expect(decision.machines).toBeGreaterThanOrEqual(10);
+  expect(decision.splitSeconds).toBeLessThan(120);
+  // An M4 exporting it whole in 42 s: twelve boat machines don't beat it.
+  expect(shouldSplit(twelve, 300, 42).split).toBe(false);
+  // One machine is no split at all; nor is a saving under the margin.
+  expect(shouldSplit([boat(0)], 300, 355).split).toBe(false);
+  const two = [boat(0, { spv: 0.5, fetchSeconds: 0 }), boat(1, { spv: 0.5, fetchSeconds: 0 })];
+  expect(splitSeconds(two, 300).machines).toBe(2);
+  expect(shouldSplit(two, 300, splitSeconds(two, 300).seconds * 1.05).split).toBe(false);
+  // A busy machine is used only once it would finish a chunk first.
+  expect(splitSeconds([boat(0, { fetchSeconds: 0 }), boat(1, { freeIn: 10_000 })], 300).machines).toBe(1);
+});
+
+test("the farm runs only on a prod Edit: not dev's relay, not a trial server", () => {
+  expect(farmRuns({})).toBe(true);
+  expect(farmRuns({ EDIT_RELAY_URL: "https://edit-relay-dev.sphe-g-personal.workers.dev" })).toBe(false);
+  expect(farmRuns({ EDIT_TRIALS: "1" })).toBe(false);
+  expect(devEdit({ EDIT_RELAY_URL: "https://edit-relay-dev.sphe-g-personal.workers.dev" })).toBe(true);
+  expect(devEdit({})).toBe(false);
+});
+
+test("queueDemand: zeros until asked, then what the heartbeats read, for five minutes after the last ask", () => {
+  expect(demandWanted(Date.now())).toBe(false);
+  expect(queueDemand()).toEqual({ chunkTasksWaiting: 0, chunkSecondsWaiting: 0, ownMachinesFree: 0 });
+  expect(demandWanted()).toBe(true);
+  noteDemand({ chunkTasksWaiting: 10, chunkSecondsWaiting: 300, ownMachinesFree: 1 });
+  expect(queueDemand().chunkTasksWaiting).toBe(10);
+  expect(demandWanted(Date.now() + 6 * 60_000)).toBe(false);
+});
+
+// ---------------------------------------------------------------- the worker
+
+type Call = { name: string; args: Record<string, unknown> };
+
+/** A stand-in for Convex's farm: tasks placed on one machine, claimed once, renewed while running here. */
+function fakeFarm(machineId = "m1") {
+  const calls: Call[] = [];
+  const tasks = new Map<string, Claimed & { state: string; machine?: string }>();
+  let listener: ((value: unknown) => void) | null = null;
+  let kicked = false;
+  const mine = () => [...tasks.values()].filter((t) => t.machine === machineId && (t.state === "placed" || t.state === "running"));
+  const backend: Backend = {
+    query: async <T>(name: string, args: Record<string, unknown>) => {
+      calls.push({ name, args });
+      return (name === "pool" ? [] : null) as T;
+    },
+    mutation: async <T>(name: string, args: Record<string, unknown>) => {
+      calls.push({ name, args });
+      if (kicked && name === "heartbeat") throw new Error("An admin removed this machine from the farm.");
+      if (name === "claim") {
+        const next = [...tasks.values()].find((t) => t.state === "placed" && t.machine === args.machineId);
+        if (next === undefined) return null as T;
+        next.state = "running";
+        listener?.(mine());
+        return { ...next } as T;
+      }
+      if (name === "renew") {
+        const t = tasks.get(String(args.taskId));
+        return { ok: t?.state === "running" && t.machine === args.machineId } as T;
+      }
+      if (name === "finish" || name === "release") {
+        const t = tasks.get(String(args.taskId));
+        if (t) t.state = name === "release" ? "queued" : args.ok === true ? "done" : "failed";
+        listener?.(mine());
+        return { ok: true } as T;
+      }
+      return { ok: true } as T;
+    },
+    watch: <T>(_name: string, _args: Record<string, unknown>, onValue: (value: T) => void) => {
+      listener = onValue as (value: unknown) => void;
+      onValue(mine() as T);
+      return () => (listener = null);
+    },
+  };
+  const place = (taskId: string, over: Partial<Claimed> = {}) => {
+    tasks.set(taskId, { taskId, shortId: shortId(taskId), owner: "sphe", kind: "export", projectId: "p1", what: "Export", args: "{}", needs: "heavy", estimates: { seconds: 60, memoryBytes: 0, footageBytes: 0 }, state: "placed", machine: machineId, ...over });
+    listener?.(mine());
+  };
+  return {
+    backend,
+    calls,
+    tasks,
+    place,
+    /** Convex says it's no longer this machine's (cancelled or moved). */
+    take: (taskId: string, state = "cancelled") => {
+      tasks.get(taskId)!.state = state;
+      listener?.(mine());
+    },
+    kick: () => (kicked = true),
+    named: (name: string) => calls.filter((one) => one.name === name),
+  };
+}
+
+const workers: Worker[] = [];
+afterEach(() => {
+  for (const one of workers.splice(0)) one.stop();
+});
+
+function worker(farm: ReturnType<typeof fakeFarm>, execute: (task: Claimed, io: TaskIo) => Promise<unknown>, room: { small: boolean; heavy: boolean } = { small: true, heavy: true }) {
+  let changed: () => void = () => {};
+  const made = new Worker({
+    backend: farm.backend,
+    machineId: "m1",
+    beat: async () => ({ machineId: "m1" }),
+    mayRun: (size) => (room[size] ? { ok: true } : { ok: false, why: "someone is using this machine" }),
+    onHeadroomChange: (fn) => {
+      changed = fn;
+      return () => {};
+    },
+    execute,
+    every: { beatMs: 60_000, renewMs: 20, logMs: 20 },
+  });
+  workers.push(made);
+  return { worker: made, room, headroomChanged: () => changed() };
+}
+
+const until = async (what: () => boolean, ms = 2_000) => {
+  const began = Date.now();
+  // Ends when `what` holds, or fails the test after `ms`.
+  while (!what()) {
+    if (Date.now() - began > ms) throw new Error("waited too long");
+    await Bun.sleep(5);
+  }
+};
+
+test("a placed task is claimed, run, its lease renewed with how far it is, its log sent, and reported done", async () => {
+  const farm = fakeFarm();
+  const { worker: w } = worker(farm, async (_task, io) => {
+    io.progress(0.5, "frames");
+    io.log("halfway");
+    await Bun.sleep(80);
+    return { path: "/x.mp4" };
+  });
+  w.start();
+  await until(() => farm.named("heartbeat").length > 0);
+  farm.place("t1");
+  await until(() => farm.named("finish").length > 0);
+  expect(farm.named("finish")[0]!.args).toMatchObject({ taskId: "t1", ok: true, result: JSON.stringify({ path: "/x.mp4" }) });
+  expect(farm.named("renew").some((one) => one.args.progress === 0.5 && one.args.step === "frames")).toBe(true);
+  expect(farm.named("log").flatMap((one) => (one.args.lines as { line: string }[]).map((l) => l.line))).toContain("halfway");
+  expect(w.running.size).toBe(0);
+});
+
+test("cancelled (or moved) in Convex: stopped here at once, nothing reported over it", async () => {
+  const farm = fakeFarm();
+  let stopped = false;
+  const { worker: w } = worker(farm, (_task, io) => new Promise((_, reject) => io.signal.addEventListener("abort", () => ((stopped = true), reject(io.signal.reason)))));
+  w.start();
+  await until(() => farm.named("heartbeat").length > 0);
+  farm.place("t1");
+  await until(() => w.running.size === 1);
+  farm.take("t1");
+  await until(() => stopped && w.running.size === 0);
+  expect(farm.named("finish")).toEqual([]);
+  expect(farm.named("release")).toEqual([]);
+});
+
+test("a renewal refused (its lease went elsewhere) stops it too", async () => {
+  const farm = fakeFarm();
+  let stopped = false;
+  const { worker: w } = worker(farm, (_task, io) => new Promise((_, reject) => io.signal.addEventListener("abort", () => ((stopped = true), reject(io.signal.reason)))));
+  w.start();
+  await until(() => farm.named("heartbeat").length > 0);
+  farm.place("t1");
+  await until(() => w.running.size === 1);
+  // Moved without `mine` saying so yet: only the renewal hears it.
+  farm.tasks.get("t1")!.machine = "m2";
+  await until(() => stopped);
+  expect(farm.named("finish")).toEqual([]);
+});
+
+test("the person comes back: heavy work is given back to the queue (no attempt counted); waiting work isn't", async () => {
+  const farm = fakeFarm();
+  const hang = (_task: Claimed, io: TaskIo) => new Promise((_, reject) => io.signal.addEventListener("abort", () => reject(io.signal.reason)));
+  const { worker: w, room, headroomChanged } = worker(farm, async (task, io) => {
+    if (task.taskId === "waits") io.waiting(true);
+    return hang(task, io);
+  });
+  w.start();
+  await until(() => farm.named("heartbeat").length > 0);
+  farm.place("waits");
+  await until(() => w.running.size === 1);
+  farm.place("t1", { needs: "small", kind: "export-chunk" });
+  await until(() => w.running.size === 2);
+  room.heavy = false;
+  room.small = false;
+  headroomChanged();
+  await until(() => farm.named("release").length === 1);
+  expect(farm.named("release")[0]!.args).toMatchObject({ taskId: "t1", why: "someone is using this machine", small: false, heavy: false });
+  expect(w.running.has("waits")).toBe(true);
+  expect(farm.named("finish")).toEqual([]);
+});
+
+test("nothing is claimed while the machine says no; a Yield gives it back, a Final failure isn't tried elsewhere", async () => {
+  const farm = fakeFarm();
+  const outcomes: Record<string, () => Promise<unknown>> = {
+    held: async () => {
+      throw new Yield("Lauana kept editing it for 30 minutes.");
+    },
+    gone: async () => {
+      throw new Final("The project p1 is gone.");
+    },
+    broke: async () => {
+      throw new Error("the encoder stopped");
+    },
+  };
+  const { worker: w, room, headroomChanged } = worker(farm, (task) => outcomes[task.taskId]!(), { small: false, heavy: false });
+  w.start();
+  await until(() => farm.named("heartbeat").length > 0);
+  farm.place("held");
+  await Bun.sleep(30);
+  expect(farm.named("claim")).toEqual([]);
+  room.small = true;
+  room.heavy = true;
+  headroomChanged();
+  await until(() => farm.named("release").length === 1);
+  expect(farm.named("release")[0]!.args.why).toBe("Lauana kept editing it for 30 minutes.");
+  farm.place("gone");
+  farm.place("broke");
+  await until(() => farm.named("finish").length === 2);
+  expect(farm.named("finish").map((one) => [one.args.taskId, one.args.retry])).toEqual([
+    ["gone", false],
+    ["broke", true],
+  ]);
+});
+
+test("Edit quitting gives what runs here back to the queue at once (its lease running out would count an attempt)", async () => {
+  const farm = fakeFarm();
+  const { worker: w } = worker(farm, (_task, io) => new Promise((_, reject) => io.signal.addEventListener("abort", () => reject(io.signal.reason))));
+  w.start();
+  await until(() => farm.named("heartbeat").length > 0);
+  farm.place("t1");
+  await until(() => w.running.size === 1);
+  const claims = farm.named("claim").length;
+  await w.releaseAll("Edit quit or restarted on that machine");
+  expect(farm.named("release").map((one) => one.args)).toEqual([{ machineId: "m1", taskId: "t1", why: "Edit quit or restarted on that machine", small: false, heavy: false }]);
+  await Bun.sleep(30);
+  expect(farm.named("finish")).toEqual([]);
+  // Nothing more is taken after it.
+  expect(farm.named("claim")).toHaveLength(claims);
+});
+
+test("a kicked machine stops taking work for good", async () => {
+  const farm = fakeFarm();
+  const { worker: w } = worker(farm, async () => null);
+  farm.kick();
+  w.start();
+  await until(() => farm.named("heartbeat").length === 1);
+  await Bun.sleep(20);
+  await w.beat();
+  expect(farm.named("heartbeat")).toHaveLength(1);
+  expect(farm.named("claim")).toEqual([]);
+});
+
+// ---------------------------------------------------------------- what tasks are sent with
+
+function recording(answer: Record<string, unknown> = { taskId: "x", shortId: "abcde", state: "placed", machine: "studio", why: null }, collideFirst = 0) {
+  const sent: Record<string, unknown>[] = [];
+  let collisions = collideFirst;
+  const backend = {
+    query: async () => [],
+    mutation: async (_name: string, args: Record<string, unknown>) => {
+      sent.push(args);
+      if (collisions-- > 0) throw new Error("Short id taken.");
+      return answer;
+    },
+    watch: () => () => {},
+  } as unknown as Backend;
+  return { backend, sent };
+}
+
+test("a task is sent with its project's length, footage and short id; a project only here runs only here", async () => {
+  const { app, cleanup } = fixtureHome("farm-create");
+  const before = process.env.EDIT_RELAY_URL;
+  delete process.env.EDIT_RELAY_URL;
+  try {
+    const id = app.store.create("Cops", { width: 1920, height: 1080, fps: 30 }).project.id;
+    const { backend, sent } = recording(undefined, 1);
+    await createTask(app, backend, { kind: "export", project: id });
+    // The first short id was taken: sent again with a new id.
+    expect(sent).toHaveLength(2);
+    const args = sent[1]!;
+    expect(args.shortId).toBe(shortId(String(args.taskId)));
+    expect(args).toMatchObject({ kind: "export", projectId: id, projectName: "Cops", what: "Export" });
+    // Not a cloud project: pinned to this machine.
+    expect(typeof args.pinned).toBe("string");
+    await expect(createTask(app, backend, { kind: "export", project: id, on: "elsewhere" })).rejects.toThrow(/only on/);
+    await createTask(app, backend, { kind: "agent", project: id, instruction: "  tighten   the intro " });
+    expect(sent.at(-1)).toMatchObject({ kind: "agent", what: "tighten the intro", args: JSON.stringify({ instruction: "tighten   the intro" }) });
+    await expect(createTask(app, backend, { kind: "agent", project: id })).rejects.toThrow(/Say what/);
+    await expect(createTask(app, backend, { kind: "delete", project: id })).rejects.toThrow(/kind/);
+    // A dev Edit's own projects never go; a prod project named by id may.
+    process.env.EDIT_RELAY_URL = "https://edit-relay-dev.sphe-g-personal.workers.dev";
+    await expect(createTask(app, backend, { kind: "export", project: id })).rejects.toThrow(/dev Edit/);
+    await createTask(app, backend, { kind: "export", project: "p1794436996566-38" });
+    expect(sent.at(-1)!.build).toBeUndefined();
+  } finally {
+    if (before === undefined) delete process.env.EDIT_RELAY_URL;
+    else process.env.EDIT_RELAY_URL = before;
+    cleanup();
+  }
+});
+
+test("the heartbeat says this machine's build, encoders, headroom, speeds and kind (boat from farm.json)", async () => {
+  const { app, cleanup } = fixtureHome("farm-beat");
+  try {
+    fs.writeFileSync(join(app.store.home, "remote-support.json"), JSON.stringify({ device: "dev-1", enabled: true }));
+    const beat = await beatArgs(app);
+    expect(beat).toMatchObject({ env: "prod", kind: "own", supportDevice: "dev-1", footage: { totalBytes: 0, projects: [] } });
+    expect((beat.encoders as string[]).includes("sw-x264")).toBe(true);
+    expect(beat.headroom).toMatchObject({ small: true, heavy: true });
+    fs.writeFileSync(join(app.store.home, "farm.json"), JSON.stringify({ kind: "boat" }));
+    expect(kindHere(app.store.home)).toBe("boat");
+    expect((await beatArgs(app)).claude).toBe(false);
+  } finally {
+    cleanup();
+  }
+});
+
+// ---------------------------------------------------------------- edit on
+
+test("edit on: the command there is this machine's own edit, quoted whole; it never hops on from there", async () => {
+  const line = editCommand({ store: { home: "/Users/jj/.edit" } } as never, ["do", "abc", "it's done"], "/Applications/Edit.app/Contents/Resources/edit", null);
+  expect(line).toBe(`EDIT_HOME='/Users/jj/.edit' '/Applications/Edit.app/Contents/Resources/edit' 'do' 'abc' 'it'\\''s done'`);
+  expect(editCommand({ store: { home: "/h" } } as never, ["tasks"], "/usr/bin/bun", "/src/main.ts")).toBe(`EDIT_HOME='/h' '/usr/bin/bun' '/src/main.ts' 'tasks'`);
+  const { app, cleanup } = fixtureHome("farm-on");
+  try {
+    await expect(run(app, JSON.stringify({ do: "edit", args: ["on", "studio", "sh", "ls"] }), "Sphe")).rejects.toThrow(/isn't run from afar/);
+    await expect(run(app, JSON.stringify({ do: "edit", args: [] }), "Sphe")).rejects.toThrow(/needs the command/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("edit tasks says where each is: its machine, its chunks' machines, or why it waits", () => {
+  const base = { taskId: "t", shortId: "abcde", kind: "export", projectId: "p", projectName: "Cops", what: "Export", pinned: null, progress: 0, step: null, error: null, attempts: 0, owner: "Sphe", createdAt: 0, startedAt: null, endedAt: null, chunks: null };
+  expect(where({ ...base, state: "queued", machine: null, why: "Waiting: studio is on battery." })).toBe("Waiting: studio is on battery.");
+  expect(where({ ...base, state: "placed", machine: "studio", why: null })).toBe("next on studio");
+  expect(where({ ...base, state: "running", machine: "studio", why: null, chunks: { total: 12, done: 3, running: 9, machines: 9 } })).toBe("3/12 chunks on 9 machines");
+});

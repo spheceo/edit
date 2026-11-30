@@ -48,6 +48,16 @@ USAGE
   edit remote resume <device-id> <project-or-script-id>
       Remote support is always on: enable registers this Edit again now. As an admin, help a teammate's: update it,
       get its diagnostics (what needs attention first), unstick everything stuck, restart it.
+  edit export <project> [--review] [--on <machine>] [--wait]
+  edit do <project> "<instruction>" [--on <machine>] [--wait]
+      An export (or a review link) or an agent turn on the farm: your own signed-in
+      machines; it goes where it finishes first. Answers its task id at once.
+  edit tasks [-f] [--all]
+  edit task <id> [logs [-f]|cancel|retry|move <machine>]
+  edit machines
+  edit machine <name> kick|drain|undrain|rename <new>
+  edit on <machine> <command…>
+      Any edit command (or sh …) on another machine; admins only, and its owner sees it.
   edit --version
 
 ENV
@@ -184,6 +194,14 @@ export async function main(args: string[]): Promise<void> {
       await updateCli(env !== undefined ? env : defaultHome());
       return;
     }
+    case "export":
+    case "do":
+    case "tasks":
+    case "task":
+    case "machines":
+    case "machine":
+    case "on":
+      return (await import("./cli_farm.ts")).run(args);
     case "support":
       try { console.log(await runSupport(args.slice(1))); }
       catch (error) { fail(diag.messageOf(error)); }

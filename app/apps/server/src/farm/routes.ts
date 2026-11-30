@@ -1,0 +1,211 @@
+// The farm's routes, for the `edit` command (cli_farm.ts) and the app's tasks
+// list: the queue, a task and its log, cancel, retry, move, the machines, and
+// `edit on` (any edit command, or `sh …`, on another machine, sent through
+// remote support's run channel: editSupport:requestRun, carried out there by
+// remote_control.ts, its answer read back from where it put it). What acts on
+// machines (kick, drain, rename, `on`) is for the command on this computer
+// only, as `edit remote` is; the app only lists and cancels. Every call goes
+// to prod's Convex as the person signed in here (convex.ts).
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+
+import type { App } from "../app.ts";
+import * as cloud from "../cloud.ts";
+import * as diag from "../diag.ts";
+import { ApiError, bad, json } from "../http/errors.ts";
+import { readJson, type RouteContext, type Router } from "../http/router.ts";
+import * as machine from "../machine.ts";
+import { join } from "../paths.ts";
+import { requireLocalCli } from "../remote_support.ts";
+import * as seams from "../seams.ts";
+import { shortId } from "../short_id.ts";
+import { BUILD } from "../version.ts";
+import { type Backend, convex, support } from "./convex.ts";
+import { devEdit } from "./index.ts";
+import { exportEstimates } from "./plan.ts";
+
+/** How long `edit on` waits for the other machine's answer by default, and at most. */
+const ON_WAIT_S = 180;
+const ON_WAIT_MAX_S = 3600;
+/** How often `edit on` looks at whether it's been answered. */
+const ON_POLL_MS = 2_000;
+/** An agent turn's guess before any is measured. */
+const TURN_S = 300;
+
+/** Tests put in their own. */
+export const backendFor = { make: (app: App): Backend => convex(app.store.home) };
+
+const failed = (error: unknown) => (error instanceof ApiError ? error : bad(diag.messageOf(error)));
+
+async function call<T>(work: () => Promise<T>): Promise<Response> {
+  try {
+    return json(await work());
+  } catch (error) {
+    throw failed(error);
+  }
+}
+
+type Created = { taskId: string; shortId: string; state: string; machine: string | null; why: string | null };
+
+/** A new task: an export, a review link or an agent turn, placed by Convex (or onto `on`). */
+export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; options?: unknown }): Promise<Created> {
+  const kind = given.kind;
+  if (kind !== "export" && kind !== "review" && kind !== "agent") throw bad("kind: export, review or agent");
+  if (typeof given.project !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/u.test(given.project)) throw bad("Name the project.");
+  const id = given.project;
+  const on = typeof given.on === "string" && given.on.trim() !== "" ? given.on.trim() : undefined;
+  const live = app.store.get(id);
+  // A dev Edit's projects are dev's: they never go to the farm (prod). A prod project named by id it may send.
+  if (devEdit() && live !== null) throw bad("This is dev Edit: its projects never go to the farm. Send it from the installed Edit.");
+  // A project only on this machine (not a cloud one) can run only here.
+  const cloudOne = live === null || seams.cloudProjects.synced(app, id) !== null;
+  if (!cloudOne && on !== undefined && on !== machine.id()) throw bad(`It's only on ${app.machine} (not in the cloud): it can run only here.`);
+  const pinned = on ?? (cloudOne ? undefined : machine.id());
+  let args: Record<string, unknown> = {};
+  let what = kind === "export" ? "Export" : "Review link";
+  let estimates = live === null ? { seconds: 0, memoryBytes: 2e9, footageBytes: 0 } : exportEstimates(live.project);
+  if (kind === "agent") {
+    const instruction = typeof given.instruction === "string" ? given.instruction.trim() : "";
+    if (instruction === "") throw bad("Say what the agent should do.");
+    if (instruction.length > 20_000) throw bad("An instruction is at most 20,000 characters.");
+    args = { instruction };
+    what = instruction.replace(/\s+/g, " ").slice(0, 300);
+    estimates = { seconds: TURN_S, memoryBytes: 1e9, footageBytes: 0 };
+  } else if (given.options !== undefined) {
+    if (typeof given.options !== "object" || given.options === null || Array.isArray(given.options)) throw bad("options: an object");
+    args = { options: given.options };
+  }
+  // A dev Edit's build isn't a prod one: its tasks run on whatever build the farm's machines are on.
+  const build = devEdit() ? undefined : BUILD;
+  // Ends when a short id isn't taken (a collision is one in millions: tried with a new id, three times at most).
+  for (let tries = 1; ; tries++) {
+    const taskId = crypto.randomUUID();
+    try {
+      return await backend.mutation<Created>("create", {
+        taskId,
+        shortId: shortId(taskId),
+        kind,
+        projectId: id,
+        ...(live === null ? {} : { projectName: live.project.name.slice(0, 300) }),
+        what,
+        args: JSON.stringify(args),
+        ...(pinned === undefined ? {} : { pinned }),
+        ...(build === undefined ? {} : { build }),
+        estimates,
+      });
+    } catch (error) {
+      if (tries >= 3 || !/short id taken/i.test(diag.messageOf(error))) throw error;
+    }
+  }
+}
+
+type Machine = { machineId: string; name: string; supportDevice: string | null; status: string };
+type Device = { deviceId: string; label: string; enabled: boolean; updatedAt: number };
+
+/** The remote-support device `name` names: a farm machine's, else a device's label (or a unique part of it). */
+async function deviceFor(app: App, backend: Backend, name: string): Promise<{ device: string; label: string }> {
+  const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const wanted = slug(name);
+  const machines = await backend.query<Machine[]>("machines", {});
+  const pick = <T>(all: T[], label: (one: T) => string, id: (one: T) => string): T[] => {
+    const exact = all.filter((one) => id(one) === name || slug(label(one)) === wanted);
+    return exact.length > 0 ? exact : all.filter((one) => wanted !== "" && slug(label(one)).includes(wanted));
+  };
+  const found = pick(machines.filter((m) => m.supportDevice !== null), (m) => m.name, (m) => m.machineId);
+  if (found.length === 1) return { device: found[0]!.supportDevice!, label: found[0]!.name };
+  if (found.length > 1) throw bad(`${name} could be ${found.map((m) => m.name).join(" or ")}`);
+  const devices = (await support<Device[]>(app.store.home, "query", "devices", {})).filter((d) => d.enabled).sort((a, b) => b.updatedAt - a.updatedAt);
+  const named = pick(devices, (d) => d.label, (d) => d.deviceId);
+  const labels = [...new Set(named.map((d) => slug(d.label)))];
+  if (named.length === 0) throw bad(`No machine is called ${name}: ${[...new Set([...machines.map((m) => m.name), ...devices.map((d) => d.label)])].join(", ")}`);
+  if (labels.length > 1) throw bad(`${name} could be ${[...new Set(named.map((d) => d.label))].join(" or ")}`);
+  return { device: named[0]!.deviceId, label: named[0]!.label };
+}
+
+/**
+ * `edit on <machine> <command…>`: the command run there (an edit command, or `sh …`), through remote support's run
+ * channel; its output once it's answered. Waits `wait` seconds at most (ends when that machine answers or fails it).
+ */
+export async function onMachine(app: App, backend: Backend, given: { machine?: unknown; args?: unknown; wait?: unknown; seconds?: unknown }): Promise<{ machine: string; output: string; commandId: string; state: string }> {
+  if (typeof given.machine !== "string" || given.machine.trim() === "") throw bad("Name the machine.");
+  if (!Array.isArray(given.args) || given.args.length === 0 || !given.args.every((one) => typeof one === "string")) throw bad("Give the command to run there.");
+  // `edit on studio edit tasks` is `edit on studio tasks`.
+  const args = (given.args as string[])[0] === "edit" ? (given.args as string[]).slice(1) : (given.args as string[]);
+  if (args.length === 0) throw bad("Give the command to run there.");
+  const seconds = typeof given.seconds === "number" ? given.seconds : undefined;
+  const wait = Math.min(ON_WAIT_MAX_S, Math.max(5, typeof given.wait === "number" ? given.wait : ON_WAIT_S));
+  const { device, label } = await deviceFor(app, backend, given.machine.trim());
+  const payload = args[0] === "sh" ? { do: "sh", command: args.slice(1).join(" "), ...(seconds === undefined ? {} : { seconds }) } : { do: "edit", args, ...(seconds === undefined ? {} : { seconds }) };
+  const commandId = crypto.randomUUID();
+  await support(app.store.home, "mutation", "requestRun", { deviceId: device, commandId, payload: JSON.stringify(payload), minutes: Math.max(1, Math.ceil(wait / 60)) });
+  const began = Date.now();
+  // Ends when that machine has answered (complete or failed), or `wait` has gone by.
+  for (;;) {
+    await Bun.sleep(ON_POLL_MS);
+    const history = await support<{ commandId: string; state: string; detail?: string }[]>(app.store.home, "query", "history", { deviceId: device });
+    const ours = history.find((one) => one.commandId === commandId);
+    if (ours?.state === "failed") throw bad(`${label}: ${ours.detail ?? "it failed"}`);
+    if (ours?.state === "complete") return { machine: label, output: await answerOf(ours.detail ?? ""), commandId, state: "complete" };
+    if (Date.now() - began > wait * 1000) {
+      return { machine: label, output: `${label} ${ours?.state === "claimed" ? "is still running it" : "hasn't taken it yet (is Edit running there?)"} after ${wait} s. It waits there for ${Math.ceil(wait / 60)} min.`, commandId, state: ours?.state ?? "pending" };
+    }
+  }
+}
+
+/** The answer a run put up beside the problem reports ("Sent: edit/reports/…"), else what it said. */
+async function answerOf(detail: string): Promise<string> {
+  const key = /edit\/reports\/[^\s]+\.txt/.exec(detail)?.[0];
+  if (key === undefined) return detail;
+  const dir = fs.mkdtempSync(join(os.tmpdir(), "edit-on-"));
+  const local = join(dir, "answer.txt");
+  try {
+    await cloud.download(key, local);
+    const text = fs.readFileSync(local, "utf8");
+    // The answer's own header (asked, machine, build, when) goes; a clean exit's output is shown as it came.
+    const body = text.replace(/^Asked:[\s\S]*?\n\n/, "");
+    return /^exit 0\n\nstdout:\n/.test(body) && !body.includes("\n\nstderr:\n") ? body.replace(/^exit 0\n\nstdout:\n/, "") : body;
+  } catch (error) {
+    return `${detail} (it couldn't be fetched from here: ${diag.messageOf(error)})`;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const id = (context: RouteContext<App>) => {
+  const given = context.params.id ?? "";
+  if (!/^[a-zA-Z0-9_-]{3,120}$/u.test(given)) throw bad("Give a task's id or short id.");
+  return given;
+};
+
+export function routes(router: Router<App>): void {
+  const b = (context: RouteContext<App>) => backendFor.make(context.app);
+  router.get("/api/farm/tasks", (context) => call(() => b(context).query("tasks", { all: context.query.get("all") === "1", ...(context.query.has("limit") ? { limit: Number(context.query.get("limit")) } : {}) })));
+  router.post("/api/farm/tasks", async (context) => {
+    const given = await readJson<Record<string, unknown>>(context);
+    return call(() => createTask(context.app, b(context), given ?? {}));
+  });
+  router.get("/api/farm/tasks/{id}", (context) => call(() => b(context).query("task", { task: id(context) })));
+  router.get("/api/farm/tasks/{id}/logs", (context) => call(() => b(context).query("logs", { task: id(context), after: Number(context.query.get("after") ?? 0) || 0 })));
+  router.post("/api/farm/tasks/{id}/cancel", (context) => call(() => b(context).mutation("cancel", { task: id(context) })));
+  router.post("/api/farm/tasks/{id}/retry", (context) => call(() => b(context).mutation("retry", { task: id(context) })));
+  router.post("/api/farm/tasks/{id}/move", async (context) => {
+    requireLocalCli(context);
+    const given = await readJson<{ machine?: unknown }>(context);
+    if (typeof given?.machine !== "string" || given.machine.trim() === "") throw bad("Name the machine.");
+    return call(() => b(context).mutation("move", { task: id(context), machine: given.machine as string }));
+  });
+  router.get("/api/farm/machines", (context) => call(() => b(context).query("machines", {})));
+  router.post("/api/farm/machines/{name}/{action}", async (context) => {
+    requireLocalCli(context);
+    const action = context.params.action ?? "";
+    if (!["kick", "drain", "undrain", "rename"].includes(action)) throw bad("kick, drain, undrain or rename");
+    const given = action === "rename" ? await readJson<{ name?: unknown }>(context) : null;
+    return call(() => b(context).mutation("machine", { machine: decodeURIComponent(context.params.name ?? ""), action, ...(typeof given?.name === "string" ? { name: given.name } : {}) }));
+  });
+  router.post("/api/farm/on", async (context) => {
+    requireLocalCli(context);
+    const given = await readJson<Record<string, unknown>>(context);
+    return call(() => onMachine(context.app, b(context), given ?? {}));
+  });
+}

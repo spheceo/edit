@@ -8,6 +8,7 @@
 //   call     any of Edit's own API routes, as this Mac (cancel an export, change a setting, …)
 //   agent    a message to a project's agent, shown in their chat as the admin's
 //   sh       a shell command on the Mac, for what's outside Edit (time-limited, its output scrubbed)
+//   edit     an `edit` command there, as typed on it (`edit on <machine> …`, cli_farm.ts), its output scrubbed
 //   help     a dialog over the whole window: who's working on their Edit, why, each step as it goes,
 //            through restarts, until "help-end" (or three hours)
 //   say      a line on their screen
@@ -33,7 +34,7 @@ import type { Router } from "./http/router.ts";
 import * as jobs from "./jobs.ts";
 import { join } from "./paths.ts";
 import { sendAnswer, respondTo } from "./remote_ask.ts";
-import { restartSelf } from "./update.ts";
+import { compiled, restartSelf } from "./update.ts";
 import * as windowFocus from "./window_focus.ts";
 
 /** What an admin asks, as the run's JSON. */
@@ -42,6 +43,7 @@ export type Request =
   | { do: "call"; method?: string; path: string; body?: unknown }
   | { do: "agent"; project: string; prompt: string }
   | { do: "sh"; command: string; seconds?: number }
+  | { do: "edit"; args: string[]; seconds?: number }
   | { do: "help"; message?: string }
   | { do: "help-end"; message?: string }
   | { do: "say"; message: string }
@@ -124,6 +126,15 @@ function tell(app: App, by: string, text: string): void {
 
 // ---------------------------------------------------------------- carrying out
 
+/** `edit` commands that only look (nothing said on the person's screen for them). */
+const LOOKS_ONLY = new Set(["status", "tasks", "task", "machines", "projects", "project", "logs", "jobs", "footage", "cache", "whoami", "-v", "--version", "version", "help"]);
+
+/** This machine's own `edit`, with `words`, as a shell line: the binary this server runs as (and its script, run by bun). */
+export function editCommand(app: Pick<App, "store">, words: string[], exe = process.execPath, main: string | null = compiled() ? null : Bun.main): string {
+  const quote = (word: string) => `'${word.replace(/'/g, `'\\''`)}'`;
+  return [`EDIT_HOME=${quote(app.store.home)}`, quote(exe), ...(main === null ? [] : [quote(main)]), ...words.map(quote)].join(" ");
+}
+
 /** The longest a shell command may take. */
 const SH_MAX_S = 600;
 /** What's kept of a command's or a call's output. */
@@ -176,6 +187,15 @@ export async function run(app: App, payload: string, by: string): Promise<string
     }
     case "sh":
       return sendAnswer(app, `sh: ${request.command}`, await shell(String(request.command ?? ""), request.seconds), began);
+    case "edit": {
+      const words = request.args;
+      if (!Array.isArray(words) || words.length === 0 || !words.every((one) => typeof one === "string")) throw new Error("edit needs the command's words.");
+      // From here it goes no further: `edit on` from afar would hop on to a third machine unseen.
+      if (words[0] === "on") throw new Error("edit on isn't run from afar.");
+      const line = `edit ${words.join(" ")}`;
+      if (!LOOKS_ONLY.has(words[0]!)) tell(app, who, `${who} ran "${line.slice(0, 200)}" on this computer`);
+      return sendAnswer(app, line, await shell(editCommand(app, words), request.seconds), began);
+    }
     case "help": {
       const help: Help = { by: who, message: (request.message ?? "").trim().slice(0, 600), started: Date.now(), steps: [] };
       setHelp(app, help);

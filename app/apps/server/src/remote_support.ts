@@ -413,7 +413,7 @@ export function start(app: App) {
 /** These routes delegate the host's account. Only the CLI on that Mac may use
  * them: a Tailscale visitor or a reverse-proxied/browser request is not that
  * operator, even when it presents an allowed Host header. */
-function requireLocalCli(context: RouteContext<App>) {
+export function requireLocalCli(context: RouteContext<App>) {
   const loopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(context.peerAddress ?? "");
   const proxied = [...context.request.headers.keys()].some(name => name === "forwarded" || name.startsWith("x-forwarded-") || name.startsWith("tailscale-"));
   if (!loopback || proxied || context.request.headers.has("origin") || context.request.headers.has("sec-fetch-site"))

@@ -5,7 +5,7 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api, type ExportActivity as Activity, type Exported } from "../lib/api";
 import { cardWords, exportedSince, exporting, ExportsActions, ExportsView, useExports } from "./ExportsView";
@@ -53,6 +53,8 @@ describe("the card and the lists", () => {
 
 describe("the view", () => {
   let root: Root | null = null;
+  // The farm's tasks above the exports (FarmTasks.tsx): none here.
+  beforeEach(() => void vi.spyOn(api, "farmTasks").mockResolvedValue([]));
   afterEach(() => {
     act(() => root?.unmount());
     root = null;

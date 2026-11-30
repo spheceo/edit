@@ -370,7 +370,8 @@ export function routes(router: Router<App>): void {
   router
     .get("/api/footage/held", async ({ app }) => json(await footageHeld(app)))
     .get("/api/footage/idle", async ({ url }) => json(await idleReport(url.searchParams.get("fresh") === "1")))
-    .get("/api/projects/{id}/footage", async ({ app, params }) => {
+    // (`/api/projects/{id}/footage` itself is archive.ts's: whether an archived project's footage can come back.)
+    .get("/api/projects/{id}/footage/where", async ({ app, params }) => {
       const id = params.id ?? "";
       const held = (await footageHeld(app)).projects[id] ?? { bytes: 0, complete: false };
       let where: Where[] | null = null;

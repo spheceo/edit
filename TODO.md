@@ -21,6 +21,8 @@ The one list of work that isn't done. An item is deleted from this file when it'
 - **Cloudflare R2 & footage sweep**:
   - Transient-prefix lifecycle rules are live in dev and prod. Audit remaining orphan objects before deleting them.
   - Turn on `footage:sweep` in the `accounts` repo (`convex/footage.ts` `SWEEP = { clear: false }`) once every Mac can restore archived footage.
+  - Decide whether R2 footage nobody has read in 14 days is deleted: the relay keeps each object's last read since its first deploy with `footage_use.ts`; read `edit footage idle` two weeks after that. Only a report until then.
+- **Boat farm, once boat's $20 plan is paid**: run the steps at the top of `scripts/boat-farm.ts` (template, `add 12` with a device-code approval each, `on`), then an export with every Mac busy; the pool's code is tested with the CLI mocked only (`test/boat.test.ts`).
 
 ## Deeper engineering (architectural / profiling)
 

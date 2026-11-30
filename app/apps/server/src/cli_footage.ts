@@ -46,7 +46,7 @@ export async function run(args: string[]): Promise<void> {
   const project = await resolveProject(query);
   const path = `/api/projects/${encodeURIComponent(project.id)}/footage`;
   if (what === "where") {
-    const footage = await api<Footage>("GET", path);
+    const footage = await api<Footage>("GET", `${path}/where`);
     const rows = (footage.where ?? []).map((one) => ({ machine: one.machine, footage: gb(one.bytes), all: one.complete ? "yes" : "no", seen: ago(one.lastSeen) }));
     const here = `Here: ${gb(footage.here.bytes)}${footage.here.complete ? ", all of what its timeline uses" : footage.here.bytes > 0 ? ", not all of what its timeline uses" : ""}.`;
     const elsewhere = footage.where === null ? `Other machines: not known (${footage.whereError ?? "the farm didn't answer"}).` : rows.length === 0 ? "No machine says it holds any." : table(rows, ["machine", "footage", "all", "seen"]);
@@ -68,7 +68,7 @@ export async function run(args: string[]): Promise<void> {
   while (!state.finished) {
     if (!given.json) console.log(`${project.name}: ${said(state)}`);
     await new Promise((resolve) => setTimeout(resolve, 3_000));
-    state = (await api<Footage>("GET", path)).pulling ?? { ...state, finished: true };
+    state = (await api<Footage>("GET", `${path}/where`)).pulling ?? { ...state, finished: true };
   }
   out(state, `${project.name}: ${said(state)}.`);
   if (state.error !== null) process.exitCode = 1;

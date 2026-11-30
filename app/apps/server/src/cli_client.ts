@@ -75,7 +75,7 @@ export function flags(args: string[]): { json: boolean; rest: string[]; get(name
 
 /** A project by its full id, or (in agent 1's version) a short id, a unique prefix or a link. */
 export async function resolveProject(idOrLink: string): Promise<{ id: string; shortId: string; name: string }> {
-  const projects = await api<{ id: string; name: string }[]>("GET", "/api/projects");
+  const { projects } = await api<{ projects: { id: string; name: string }[] }>("GET", "/api/projects");
   const found = projects.filter((one) => one.id === idOrLink || one.id.startsWith(idOrLink));
   if (found.length === 1) return { id: found[0]!.id, shortId: found[0]!.id, name: found[0]!.name };
   throw new Error(found.length === 0 ? `No project here is ${idOrLink}.` : `${idOrLink} could be ${found.map((one) => one.id).join(", ")}.`);

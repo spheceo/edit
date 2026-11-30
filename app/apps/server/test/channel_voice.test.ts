@@ -73,3 +73,39 @@ test("the voice-over of a channel's project is made in the channel's voice, and 
     expect(await voicedWith(channel, (app, id) => voiceover.revoice(app, id, 1, "New words."))).toEqual([voice]);
   }
 });
+
+test("a cut-in spoken again after its channel's narrator changed is spoken in the new narrator, and may change length", async () => {
+  // Nov 30, the 1957 murder edit: Daily Interrogation moved to Sphe's voice after its voice-over was made in the
+  // house voice; revoice_cut_in found that voice-over and spoke the line in the house voice again.
+  channels.useChannelsForTests([CHANNEL]);
+  const old = {
+    id: "vo", name: "Case (voice-over)", source: "", created_ms: 0, modified_ms: 0, next_id: 1,
+    voice: { voice_id: "v-house", voice_name: null, model_id: "m", stability: 0.5, similarity_boost: 0.75, style: 0, use_speaker_boost: true, speed: 1.15 },
+    lines: [{ id: "l1", label: "Cut-in 1", text: "Then it happened.", chosen: "t1", takes: [{ id: "t1", created_ms: 0, text: "Then it happened.", settings: { voice_id: "v-house" }, duration: 1, characters: 17 }] }],
+  };
+  const spokenIn: (string | null)[] = [];
+  const stand = {
+    list: () => [{ id: "vo" }],
+    get: () => old,
+    create: () => { throw new Error("the voice-over there is used"); },
+    save: () => {},
+    generate: async () => { spokenIn.push(old.voice.voice_id); throw new Error("stand-in speaks nothing"); },
+  };
+  const fixture = fixtureHome("channel-voice-changed", { services: { voices: stand as never } });
+  try {
+    const id = fixture.store.create("Case", { width: 640, height: 360, fps: 30 }).project.id;
+    old.source = id;
+    await fixture.store.update(id, "test", (project: Project) => {
+      project.channel = "drinsanity";
+      if (!project.tracks.some((track) => track.kind === "audio")) project.tracks.push({ id: "a1", kind: "audio", hidden: false, muted: false, locked: false });
+      const audio = project.tracks.find((track) => track.kind === "audio")!.id;
+      project.media.push(media({ id: "vo-media", name: "Narration", path: "/tmp/vo.wav", kind: "audio", duration: 5, has_audio: true }));
+      project.clips.push(clip({ id: "vo-clip", track: audio, start: 0, duration: 30, name: "Voice-over", type: "audio", media: "vo-media", source_in: 0 }));
+      project.script = { blocks: [{ kind: "narration", text: "Then it happened.", voiceover: "vo-clip" }] } as Project["script"];
+    });
+    await voiceover.revoice(fixture.app, id, 1, null).catch(() => {});
+    expect(spokenIn).toEqual(["v-channel"]);
+  } finally {
+    fixture.cleanup();
+  }
+});

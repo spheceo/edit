@@ -77,11 +77,13 @@ import {
   mergeClip,
   tidyTracks,
   reusedMedia,
+  asksColour,
   touchesPeople,
   trackLabel,
   trackOf,
 } from "./project.ts";
 import { asInt, byteLength, debugInts, debugStr, debugStrings, f32Saved as f32, fixed, isAlphanumeric, jsonForSerde, round, serdeParse, signed32, takeChars, trim } from "./rust.ts";
+import { APART_IN_TIME } from "./people.ts";
 import * as reviewGuard from "./review_guard.ts";
 import * as seams from "./seams.ts";
 import { reservedNameRefusal } from "./clean_strips.ts";
@@ -739,12 +741,20 @@ async function updateClips({ app, args, projectId }: ToolCall): Promise<Content[
     return [changed, people] as const;
   });
   if (changed.length === 0) return text("no clips matched; nothing changed");
+  // What the colour code is, said as it is: "one colour each, kept apart" had the agent recolouring people who share
+  // a role's colour minutes apart, and each try put back (Woman Swears, Nov 30: reported as a bug, twice).
   const said =
     people === null
       ? ""
-      : `\npeople (one colour each, kept apart; a colour too near someone else's was changed): ${stableStringify(people)}`;
+      : `\npeople (each in their role's colour everywhere; two share one only when their lines are never within ${PEOPLE_APART_MINUTES} minutes of each other, so never on screen near each other): ${stableStringify(people)}` +
+        (asksColour(patch as Args) && Array.isArray(people) && people.some((one) => ((one as { recoloured?: number }).recoloured ?? 0) > 0)
+          ? `\nA colour set by hand that isn't the person's role's goes back to it: that's the team's colour code, not a fault. For another colour, give the person another role (person + role).`
+          : "");
   return text(`updated ${changed.length} clip(s): ${changed.join(", ")}${said}`);
 }
+
+/** How far apart two people's lines must be to share a colour (people.ts), in minutes. */
+const PEOPLE_APART_MINUTES = APART_IN_TIME / 60;
 
 /** The roles a person can have (speakers.ts's, which the colour code goes by). */
 const PERSON_ROLES = ["officer", "leader", "suspect", "victim", "witness", "medic", "bystander", "other"];

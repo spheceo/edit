@@ -431,7 +431,7 @@ export function whitish(hexColour: string): boolean {
  * in the same scene.
  */
 /** Seconds two people's lines must be apart for them to share a colour. */
-const APART_IN_TIME = 120;
+export const APART_IN_TIME = 120;
 
 /** The least gap (frames) between two people's lines on the timeline. */
 function gapBetween(a: [number, number][], b: [number, number][]): number {

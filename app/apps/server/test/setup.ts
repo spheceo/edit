@@ -12,7 +12,7 @@ busyTiming.waitMs = 0;
 // CI's Macs are virtual: Chrome on their paravirtual graphics card draws a frame 2.5-3.5x slower than on the CPU
 // (Nov 16: a screenshot 280-330 ms against 130, a full-size JPEG 276 ms against 76; the effects tests ~4 minutes
 // of Check). A team Mac's card is what Edit draws on, so only tests there draw on the CPU.
-import { drawing } from "../src/chrome_devtools.ts";
+import { drawing, findShell } from "../src/chrome_devtools.ts";
 if (process.env.CI === "true" && process.platform === "darwin") drawing.gpu = false;
 // Edit asks Claude (ai_claude.ts, watch.ts); in tests the mock server's
 // stand-in model answers instead (mocks/model.ts).
@@ -54,3 +54,8 @@ process.on("exit", () => fs.rmSync(own, { recursive: true, force: true }));
 import { diskHooks } from "../src/storage.ts";
 diskHooks.free = () => 1e12;
 diskHooks.total = () => 100e9;
+// On a Mac, the headless shell the installed Edit fetched (chrome_devtools.ts), so no test's Chrome is Google Chrome,
+// which pops into the Dock and out at every start (Sphe, Nov 30: a server run had the Dock jumping every few
+// seconds). Taken up again before each test: chrome_shell.test.ts leaves none behind. CI has none: Google Chrome.
+const installedEdit = join(os.homedir(), ".edit");
+beforeEach(() => findShell(installedEdit));

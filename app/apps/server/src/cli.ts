@@ -1,8 +1,14 @@
 // The `edit` command: the desktop app, the server, and the small
 // commands beside them. `main.ts` runs it; this file only defines it, so
 // tests can call its parts.
+//
+// One server per machine: `edit serve` refuses to start beside an Edit already on its port (a login service's
+// `--service` waits for the port instead, and takes over when it frees), `edit app` opens onto the one running,
+// and every other command talks to it (cli_client.ts), starting it headless when none runs. Commands of their own
+// files (cli_farm.ts, cli_footage.ts…) export `run(args)` and are one `case` line each in `main`, below the marker.
 
 import fs from "node:fs";
+import { spawn } from "node:child_process";
 
 import * as accounts from "./accounts.ts";
 import * as diag from "./diag.ts";
@@ -15,17 +21,38 @@ import { BUILD } from "./version.ts";
 import { runSupport } from "./support_cli.ts";
 import { allowNotifications, keepLauncher, windowCommand } from "./linux_desktop.ts";
 import { adoptShellEnv, portTaken, runWindow, windowHelper } from "./window.ts";
+// After the server's modules (seams first): busy.ts loaded before them meets cloud_media.ts half made.
+import { ago, api, flags, health, resolveProject, server, size, table, target, waitFor } from "./cli_client.ts";
+import { DEFAULT_PORT, defaultHome, disableHost, enableHost, hostOn, keepOnPath, startService } from "./host.ts";
 
-export const DEFAULT_PORT = 7700;
+export { DEFAULT_PORT };
 
 export const HELP = `edit — a local, agent-driven video editor
 
 USAGE
-  edit [app] [--port N] [--home DIR]
-      Open the editor in its own window (the server below runs inside it; if
-      an Edit is already serving on the port, the window opens onto that).
+  edit [status]           This machine's Edit: server, sign-in, host mode, running work, memory
+  edit start | stop       Start Edit headless (one server per machine), or stop it
+  edit logs [-f] [-n N]   Its log (-f: follow)
+  edit host on | off      Background mode: Edit serves from login and after a reboot, and keeps
+                          serving with its window closed (Quit, edit stop or host off stop it)
+  edit login | logout | whoami
+                          The sign-in, shared with the app
+  edit projects           id · name · channel · cloud · machines · locked by · last change
+  edit project <id>       One project: its footage per machine, exports, review link, jobs
+  edit open <id|link>     Open a project in Edit's window
+  edit jobs [cancel <key>]
+                          This machine's durable work
+  edit cache [clean]      The cache's size, or clean it now
+  edit tool <name> ['<json>'] [--project <id>]
+                          Run one of the agent's MCP tools through the running Edit
+  A project <id> is its full id, its 5-letter short id, a unique prefix of 3+ letters, or a link.
+  Every command takes --json (for scripts), --port N and --home DIR.
+
+  edit app [--port N] [--home DIR]
+      Open the editor in its own window (onto the Edit running, else with its
+      server inside it, or the login service's in host mode).
   edit serve [--port N] [--host ADDR] [--home DIR]
-      Serve the editor. Binds 127.0.0.1 only.
+      Serve the editor in this terminal. Binds 127.0.0.1 only.
       Open http://localhost:7700 (WebGPU needs localhost or HTTPS; for other
       devices use \`tailscale serve --bg http://127.0.0.1:7700\`).
   edit mcp
@@ -39,8 +66,8 @@ USAGE
   edit update
       Install the newest release (the editor also offers it, one click).
   edit launcher
-      Linux: put Edit in the desktop's apps with its icon (install.sh does; Edit
-      keeps it current as it starts).
+      Put \`edit\` on PATH, and on Linux Edit in the desktop's apps with its icon
+      (install.sh does; Edit keeps both current as it starts).
   edit support <command> --url https://<device>.<tailnet>.ts.net
       Inspect or help an owner's already-shared Edit; \`edit support help\` says more.
   edit remote enable|devices|update|update-when-idle|diagnostics|unstick|restart|history [device-id]
@@ -48,7 +75,7 @@ USAGE
   edit remote resume <device-id> <project-or-script-id>
       Remote support is always on: enable registers this Edit again now. As an admin, help a teammate's: update it,
       get its diagnostics (what needs attention first), unstick everything stuck, restart it.
-  edit --version
+  edit -v | --version
 
 ENV
   EDIT_HOME   data directory (default ~/.edit)
@@ -93,11 +120,6 @@ function startWithWslDriver(): void {
   }
 }
 
-function defaultHome(): string {
-  const home = process.env.HOME;
-  return join(home !== undefined ? home : ".", ".edit");
-}
-
 /** Runs `edit <args>`. */
 export async function main(args: string[]): Promise<void> {
   const flag = (name: string) => {
@@ -117,29 +139,42 @@ export async function main(args: string[]): Promise<void> {
     return env !== undefined ? env : defaultHome();
   };
   const command = args[0];
+  // What the commands talk to (cli_client.ts).
+  target.port = port();
+  target.home = home();
   switch (command) {
-    case "serve":
+    case "serve": {
+      const at = port();
+      // One server per machine: never a second beside an Edit already on the port (it opened the store, started its
+      // work and marked itself running before failing to listen, and its exit cleared the first one's mark).
+      if (flag("--host") === undefined && portTaken(at)) {
+        if (!args.includes("--service")) fail(`port ${at} is taken: Edit already runs there (edit status), and one per machine is the rule`);
+        // The login service (host.ts): it waits for the Edit serving now (the window's own) and takes over when it goes.
+        console.error(`edit: port ${at} is taken; serving once it's free`);
+        while (portTaken(at)) await Bun.sleep(2_000);
+      }
       if (wslDriverWanted(process.env, fs.existsSync("/dev/dxg"))) startWithWslDriver();
-      // A bundle's window helper starts `edit serve` from Finder's bare environment.
+      // A bundle's window helper (or the login service, whose sign-in is the window's or `edit login`'s) starts
+      // `edit serve` from a bare environment.
       if (process.env.EDIT_ADOPT_SHELL_ENV === "1") adoptShellEnv();
-      // Headless (not Edit.app's window starting it): signing in is a code printed here.
+      // Headless in a terminal: signing in is a code printed here.
       else accounts.signInOnTerminal(true);
       keepLauncher();
-      start(home(), flag("--host") ?? null, port());
+      start(home(), flag("--host") ?? null, at);
       return;
+    }
     case "app":
-    case "--port":
-    case "--home":
-    case undefined:
-      app(home(), port());
+      await app(home(), port());
       return;
     case "mcp":
       console.log(mcpText(flag("--port") ?? String(DEFAULT_PORT)));
       return;
-    case "launcher":
-      if (process.platform !== "linux") fail("edit launcher is for Linux; a Mac opens Edit.app");
+    case "launcher": {
       keepLauncher();
+      const did = keepOnPath();
+      if (did !== null) console.log(`edit: ${did} (a new terminal has it)`);
       return;
+    }
     case "remote": {
       const given = args[1];
       const onDevice = ["update", "update-when-idle", "diagnostics", "resume", "unstick", "restart", "history", "probe"];
@@ -190,6 +225,7 @@ export async function main(args: string[]): Promise<void> {
       return;
     case "--version":
     case "-V":
+    case "-v":
     case "version":
       console.log(`edit ${BUILD}`);
       return;
@@ -198,13 +234,345 @@ export async function main(args: string[]): Promise<void> {
     case "help":
       process.stdout.write(HELP);
       return;
+    case undefined:
+    case "--port":
+    case "--home":
+    case "--json":
+    case "status":
+    case "start":
+    case "stop":
+    case "logs":
+    case "host":
+    case "login":
+    case "logout":
+    case "whoami":
+    case "projects":
+    case "project":
+    case "open":
+    case "jobs":
+    case "cache":
+    case "tool":
+      try {
+        await hostCommand(command === undefined || command.startsWith("-") ? "status" : command, flags(args.slice(command === undefined || command.startsWith("-") ? 0 : 1)));
+      } catch (error) {
+        fail(diag.messageOf(error));
+      }
+      return;
+    // Commands of their own files, one line each: case "<name>": await (await import("./cli_<file>.ts")).run(args.slice(1)); return;
     default:
       fail(`unknown command ${command}\n\n${HELP}`);
   }
 }
 
+type Flags = ReturnType<typeof flags>;
+
+/** Prints `value` as JSON with --json, else the human words. */
+function say(given: Flags, value: unknown, words: string): void {
+  console.log(given.json ? JSON.stringify(value, null, 2) : words);
+}
+
+/** The commands of this machine's Edit (host.ts serves their side). */
+async function hostCommand(command: string, given: Flags): Promise<void> {
+  const [first, second] = given.rest;
+  const { port, home } = target;
+  switch (command) {
+    case "status":
+      return status(given);
+    case "start": {
+      const before = await health();
+      await server({ start: true });
+      const now = await api<{ pid: number }>("GET", "/api/host/status");
+      return say(given, { running: true, port, pid: now.pid, started: before === null }, before === null ? `Edit is running on :${port} (pid ${now.pid})` : `Edit was already running on :${port} (pid ${now.pid})`);
+    }
+    case "stop": {
+      if ((await health()) === null) return say(given, { running: false }, "Edit isn't running");
+      await api("POST", "/api/host/stop");
+      const gone = await waitFor(port, true, 20_000);
+      if (!gone) throw new Error(`Edit on :${port} is still answering 20 s after being asked to stop`);
+      return say(given, { running: false, host: hostOn(home) }, hostOn(home) ? "Edit stopped (host mode stays on: it starts again at login; edit host off ends that)" : "Edit stopped");
+    }
+    case "logs":
+      return logs(join(home, "logs", "edit.log"), Number(given.get("n") ?? given.get("lines") ?? 50) || 50, given.has("f"));
+    case "host":
+      return hostMode(given, first);
+    case "login":
+      return login(given);
+    case "logout": {
+      const after = await api<Record<string, unknown>>("POST", "/api/account/sign-out");
+      return say(given, after, "Signed out");
+    }
+    case "whoami": {
+      const account = await api<{ signed_in?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean; perms?: string[] }>("GET", "/api/account");
+      if (account.signed_in !== true) {
+        say(given, account, "Not signed in (edit login)");
+        process.exit(1);
+      }
+      return say(given, account, `${account.person?.email ?? "?"}${account.admin === true ? " (admin)" : ""}`);
+    }
+    case "projects": {
+      const { projects } = await api<{ projects: Project[] }>("GET", "/api/host/projects?machines=1");
+      return say(given, projects, projects.length === 0 ? "No projects yet" : table(projects.map(projectRow), ["id", "name", "channel", "cloud", "machines", "locked by", "changed"]));
+    }
+    case "project":
+      if (first === undefined) throw new Error("usage: edit project <id>");
+      return project(given, first);
+    case "open":
+      if (first === undefined) throw new Error("usage: edit open <id|link>");
+      return openProject(given, first);
+    case "jobs":
+      return jobsCommand(given, first, second);
+    case "cache":
+      return cache(given, first);
+    case "tool":
+      if (first === undefined) throw new Error("usage: edit tool <name> ['<json>'] [--project <id>]");
+      return tool(given, first, second);
+  }
+}
+
+interface Project {
+  id: string;
+  short: string;
+  name: string;
+  channel: string | null;
+  cloud: boolean;
+  here: boolean;
+  locked_by: string | null;
+  modified_ms: number | null;
+  machines?: { machine: string; bytes: number; complete: boolean; lastSeen: number }[];
+}
+
+function projectRow(one: Project): Record<string, unknown> {
+  const machines = (one.machines ?? []).map((where) => `${where.machine}${where.complete ? "" : "*"}`);
+  return {
+    id: one.short,
+    name: one.name.length > 40 ? `${one.name.slice(0, 39)}…` : one.name,
+    channel: one.channel ?? "",
+    cloud: one.cloud ? "cloud" : "",
+    machines: machines.length > 0 ? machines.join(",") : one.here ? "here" : "",
+    "locked by": one.locked_by ?? "",
+    changed: ago(one.modified_ms),
+  };
+}
+
+async function status(given: Flags): Promise<void> {
+  const { port, home } = target;
+  const host = hostOn(home);
+  if ((await health()) === null) {
+    return say(given, { serving: false, port, host }, `Edit isn't running on :${port} (edit start starts it) · host mode ${host ? "on" : "off"}`);
+  }
+  const now = await api<{
+    pid: number; build: string; machine: string; up_ms: number; host: boolean; service: boolean; window: boolean; signed_in: boolean;
+    person: string | null; admin: boolean; running: string[]; jobs: number; rss: number; memory: unknown;
+  }>("GET", "/api/host/status");
+  const lines = [
+    `Edit ${now.build} on ${now.machine} · :${port} · pid ${now.pid} · up ${ago(Date.now() - now.up_ms)}`,
+    now.signed_in ? `Signed in as ${now.person ?? "?"}${now.admin ? " (admin)" : ""}` : "Not signed in (edit login)",
+    `Host mode ${now.host ? "on" : "off"}${now.window ? " · window open" : " · no window"}`,
+    now.running.length > 0 ? `Running: ${now.running.join("; ")}` : "Nothing running",
+    ...(now.jobs > 0 ? [`${now.jobs} job${now.jobs === 1 ? "" : "s"} to do (edit jobs)`] : []),
+    `Memory: the server holds ${size(now.rss)}${now.memory === null ? "" : ` · ${typeof now.memory === "string" ? now.memory : JSON.stringify(now.memory)}`}`,
+  ];
+  say(given, { serving: true, port, ...now }, lines.join("\n"));
+}
+
+/** `<log>`'s last `count` lines, and with `follow` what's written after, as it's written (a new file once it rotates). */
+async function logs(path: string, count: number, follow: boolean): Promise<void> {
+  let at = 0;
+  try {
+    const text = fs.readFileSync(path, "utf8");
+    process.stdout.write(`${text.split("\n").slice(-count - 1).join("\n")}`);
+    at = Buffer.byteLength(text);
+  } catch {
+    if (!follow) throw new Error(`no log at ${path} yet`);
+  }
+  while (follow) {
+    await Bun.sleep(500);
+    let bytes = 0;
+    try {
+      bytes = fs.statSync(path).size;
+    } catch {
+      continue;
+    }
+    // Rotated (edit.log set aside as edit.log.1): the new file from its start.
+    if (bytes < at) at = 0;
+    if (bytes === at) continue;
+    const fd = fs.openSync(path, "r");
+    const chunk = Buffer.alloc(bytes - at);
+    fs.readSync(fd, chunk, 0, chunk.length, at);
+    fs.closeSync(fd);
+    process.stdout.write(chunk);
+    at = bytes;
+  }
+}
+
+async function hostMode(given: Flags, what: string | undefined): Promise<void> {
+  const { port, home } = target;
+  if (what === "on") {
+    const running = await health();
+    const note = enableHost(home, port);
+    const words = [
+      "Host mode is on: Edit serves from login and after a reboot, and keeps serving with its window closed.",
+      ...(running !== null ? ["The Edit running now carries on; the login service takes over once it stops."] : []),
+      ...(note === null ? [] : [note]),
+    ];
+    return say(given, { host: true, note }, words.join("\n"));
+  }
+  if (what === "off") {
+    if (!hostOn(home)) return say(given, { host: false }, "Host mode is off");
+    // The service's server really stops (its window closes with it); a window's own server is left as it is.
+    if ((await health()) !== null) {
+      const now = await api<{ service?: boolean }>("GET", "/api/host/status");
+      if (now.service === true) {
+        await api("POST", "/api/host/stop");
+        await waitFor(port, true, 20_000);
+      }
+    }
+    disableHost(home);
+    return say(given, { host: false }, "Host mode is off: Edit runs only while its window is open (or edit start)");
+  }
+  if (what !== undefined) throw new Error("usage: edit host on|off");
+  const on = hostOn(home);
+  say(given, { host: on }, `Host mode is ${on ? "on (edit host off ends it)" : "off (edit host on: Edit serves from login, with its window closed too)"}`);
+}
+
+/** Signs in through the running Edit: its browser sign-in on this machine's screen, else a code for any browser. */
+async function login(given: Flags): Promise<void> {
+  type Account = { signed_in?: boolean; person?: { email?: string } | null; problem?: string | null; signing_in?: boolean; device?: { user_code: string; verification_uri: string; verification_uri_complete: string | null } | null };
+  const before = await api<Account>("GET", "/api/account");
+  if (before.signed_in === true) return say(given, before, `Already signed in as ${before.person?.email ?? "?"}`);
+  const ssh = process.env.SSH_CONNECTION !== undefined || process.env.SSH_TTY !== undefined;
+  const screen = !ssh && (process.platform === "darwin" || process.env.DISPLAY !== undefined || process.env.WAYLAND_DISPLAY !== undefined);
+  if (screen) {
+    const { url } = await api<{ url: string }>("POST", "/api/account/sign-in", {});
+    process.stderr.write(`edit: finish signing in in the browser that opened (or open ${url})\n`);
+  } else {
+    const asked = await api<Account>("POST", "/api/account/device", {});
+    if (asked.device == null) throw new Error(asked.problem ?? "couldn't start signing in");
+    process.stderr.write(`edit: to sign in, open ${asked.device.verification_uri} and enter ${asked.device.user_code}${asked.device.verification_uri_complete !== null ? `\n      (or open ${asked.device.verification_uri_complete})` : ""}\n`);
+  }
+  const until = Date.now() + 15 * 60_000;
+  while (Date.now() < until) {
+    await Bun.sleep(2_000);
+    const now = await api<Account>("GET", "/api/account");
+    if (now.signed_in === true) return say(given, now, `Signed in as ${now.person?.email ?? "?"}`);
+    if (now.signing_in !== true && now.problem) throw new Error(now.problem);
+  }
+  throw new Error("nobody finished signing in within 15 minutes; edit login starts again");
+}
+
+async function project(given: Flags, query: string): Promise<void> {
+  const found = await resolveProject(query);
+  const path = encodeURIComponent(found.id);
+  const [{ projects }, exports, review, { jobs }] = await Promise.all([
+    api<{ projects: Project[] }>("GET", "/api/host/projects?machines=1"),
+    api<{ name: string; path: string; finished_ms: number; bytes: number | null; missing: boolean; cloudKey?: string }[]>("GET", `/api/projects/${path}/exports`).catch(() => []),
+    api<{ review?: { url?: string } | null }>("GET", `/api/projects/${path}/review`).catch(() => null),
+    api<{ jobs: { key: string; kind: string; project: string; state: string; step?: string; updated_ms: number }[] }>("GET", "/api/host/jobs"),
+  ]);
+  const one = projects.find((row) => row.id === found.id)!;
+  const own = jobs.filter((job) => job.project === found.id);
+  const value = { ...one, exports, review: review?.review?.url ?? null, jobs: own };
+  const lines = [
+    `${one.name} · ${one.short} · ${one.id}`,
+    `Channel ${one.channel ?? "none"} · ${one.cloud ? `cloud${one.locked_by !== null ? `, being edited on ${one.locked_by}` : ""}` : "this machine only"} · changed ${ago(one.modified_ms) || "?"} ago`,
+    `Footage: ${(one.machines ?? []).map((where) => `${where.machine} ${size(where.bytes)}${where.complete ? "" : " (partly)"}`).join(", ") || (one.here ? "here" : "not on any machine yet")}`,
+    ...(value.review !== null ? [`Review: ${value.review}`] : []),
+    ...(exports.length > 0 ? ["Exports:", table(exports.slice(0, 5).map((made) => ({ file: made.missing ? `${made.name} (gone)` : made.path, size: made.bytes === null ? "" : size(made.bytes), when: `${ago(made.finished_ms)} ago` })), ["file", "size", "when"])] : []),
+    ...(own.length > 0 ? ["Jobs:", table(own.map((job) => ({ key: job.key, state: job.state, step: job.step ?? "" })), ["key", "state", "step"])] : []),
+  ];
+  say(given, value, lines.join("\n"));
+}
+
+/** Shows a project in Edit's window: the open one, told to; else a window opened onto it. */
+async function openProject(given: Flags, query: string): Promise<void> {
+  const found = await resolveProject(query);
+  const page = `/p/${encodeURIComponent(found.id)}`;
+  const { port, home } = target;
+  const { shown } = await api<{ shown: boolean }>("POST", "/api/host/open", { path: page });
+  if (!shown) {
+    const { bundle } = await api<{ bundle: string | null }>("GET", "/api/host/status");
+    const url = `http://127.0.0.1:${port}${page}`;
+    const command =
+      process.platform === "darwin"
+        ? bundle !== null
+          ? ["/usr/bin/open", "-a", bundle, "--args", "--port", String(port), "--page", url]
+          : ["/usr/bin/open", url]
+        : (windowCommand(home, port)?.map((arg) => (arg.startsWith("--app=") ? `${arg.replace(/\/$/u, "")}${page}` : arg)) ?? null);
+    if (command === null) throw new Error(`Edit's window is Google Chrome's, and there's none here: open ${url} in a browser`);
+    spawn(command[0]!, command.slice(1), { detached: true, stdio: "ignore" }).unref();
+  }
+  say(given, { opened: found.id }, `Opened ${found.name} (${found.shortId})`);
+}
+
+async function jobsCommand(given: Flags, what: string | undefined, key: string | undefined): Promise<void> {
+  type Job = { key: string; short: string; kind: string; state: string; step?: string; updated_ms: number; error?: string; why?: string; given_up?: string };
+  const { jobs } = await api<{ jobs: Job[] }>("GET", "/api/host/jobs");
+  if (what === "cancel") {
+    if (key === undefined) throw new Error("usage: edit jobs cancel <key>");
+    const matches = jobs.filter((job) => job.key === key).length === 1 ? [key] : jobs.filter((job) => job.key.startsWith(key)).map((job) => job.key);
+    if (matches.length !== 1) throw new Error(matches.length === 0 ? `no job ${key} (edit jobs lists them)` : `"${key}" matches ${matches.join(", ")}`);
+    const done = await api<{ cancelled: string }>("POST", "/api/host/jobs/cancel", { key: matches[0] });
+    return say(given, done, `Cancelled ${done.cancelled}`);
+  }
+  if (what !== undefined) throw new Error("usage: edit jobs [cancel <key>]");
+  say(
+    given,
+    jobs,
+    jobs.length === 0
+      ? "No jobs"
+      : table(
+          jobs.map((job) => ({ key: job.key, project: job.short, state: job.state, step: job.step ?? "", updated: ago(job.updated_ms), why: job.error ?? job.why ?? job.given_up ?? "" })),
+          ["key", "project", "state", "step", "updated", "why"],
+        ),
+  );
+}
+
+/** Runs `command` and answers its output (a CLI's process, not the server's thread). */
+async function output(command: string[]): Promise<string> {
+  const child = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+  const text = await new Response(child.stdout).text();
+  await child.exited;
+  return text;
+}
+
+async function cache(given: Flags, what: string | undefined): Promise<void> {
+  if (what === "clean") {
+    const report = await api<{ files: number; bytes: number }>("POST", "/api/host/cache/clean");
+    return say(given, report, `Cleaned ${report.files} file${report.files === 1 ? "" : "s"}: ${size(report.bytes)} freed`);
+  }
+  if (what !== undefined) throw new Error("usage: edit cache [clean]");
+  const dir = join(target.home, "cache");
+  const used = Number((await output(["du", "-sk", dir])).split(/\s/u)[0] ?? 0) * 1024;
+  const free = Number((await output(["df", "-k", target.home])).trim().split("\n").at(-1)?.split(/\s+/u)[3] ?? 0) * 1024;
+  say(given, { dir, bytes: used, free }, `The cache holds ${size(used)} (${dir}) · ${size(free)} free on its disk · edit cache clean cleans it now`);
+}
+
+/** One of the agent's MCP tools, through the running Edit's /mcp. */
+async function tool(given: Flags, name: string, json: string | undefined): Promise<void> {
+  let args: unknown = {};
+  if (json !== undefined) {
+    try {
+      args = JSON.parse(json);
+    } catch (error) {
+      throw new Error(`the tool's arguments aren't JSON: ${diag.messageOf(error)}`);
+    }
+  }
+  const scope = given.get("project");
+  const project = scope === undefined ? null : (await resolveProject(scope)).id;
+  const answer = await api<{ result?: { content?: { type: string; text?: string; mimeType?: string; data?: string }[]; isError?: boolean }; error?: { message?: string } }>(
+    "POST",
+    `/mcp${project === null ? "" : `?project=${encodeURIComponent(project)}`}`,
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+  );
+  if (answer.error !== undefined) throw new Error(answer.error.message ?? "the tool call failed");
+  const result = answer.result ?? {};
+  const words = (result.content ?? []).map((part) => (part.type === "text" ? (part.text ?? "") : `[${part.type}${part.mimeType ? ` ${part.mimeType}` : ""}${part.data ? `, ${size(Math.floor((part.data.length * 3) / 4))}` : ""}]`)).join("\n");
+  say(given, result, words);
+  if (result.isError === true) process.exit(1);
+}
+
 /** The desktop app: the same server, in this process, with a window onto it (on Linux, Chrome's). */
-function app(home: string, port: number): void {
+async function app(home: string, port: number): Promise<void> {
   // Its server runs in this process, as `edit serve`'s does.
   if (wslDriverWanted(process.env, fs.existsSync("/dev/dxg"))) startWithWslDriver();
   const url = `http://127.0.0.1:${port}/`;
@@ -216,8 +584,10 @@ function app(home: string, port: number): void {
   if (helper === null) allowNotifications(home, port);
   // Something already on the port is most likely another Edit (`edit serve`,
   // `just dev`, the app opened twice): open onto it rather than run a second
-  // server over the same projects.
-  if (!portTaken(port)) start(home, null, port);
+  // server over the same projects. In host mode the login service serves, and this is only its window.
+  if (!portTaken(port)) {
+    const service = hostOn(home) && startService(home) && (await waitFor(port, false, 30_000));
+    if (!service) start(home, null, port);
+  }
   runWindow(window);
 }
-

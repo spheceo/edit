@@ -56,7 +56,7 @@
 
 import * as fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import * as http from "node:http";
+import { serving, type Router } from "./http/router.ts";
 
 import type { App } from "./app.ts";
 import * as cloudBlocks from "./cloud_blocks.ts";
@@ -1997,7 +1997,8 @@ async function wholeHere(cache: string, original: Original): Promise<string> {
 // pieces that grow while the reads run on. Where an answer ends FFmpeg asks again from there (its `-reconnect`, as
 // after a dropped line, at once), FFmpeg 8 and 9 both. Past the excerpt only a piece is read, and the index only once.
 // Measured on the bad-day run's Axon file (two excerpts, unthrottled loopback): 42.0 MB fetched before, 23.1 after,
-// for 22.3 MB of excerpts and index.
+// for 22.3 MB of excerpts and index. The reader is a route on Edit's own port (Nov 30: one port per Edit, nothing else
+// listening), its answers streamed as FFmpeg takes them.
 
 /** An open-ended read outside what's known to be needed is answered this much at a time: the most one drop throws away. */
 const READER_PIECE = 256 * 1024;
@@ -2060,7 +2061,8 @@ interface Reader {
 /** Files by id: a hash of the key with this process's own secret, so the reader answers only addresses it gave. */
 const readFiles = new Map<string, ReadFile>();
 const readerSecret = randomUUID();
-let readerPort: Promise<number> | null = null;
+/** A process with no Edit server listening (a test): the reader answers on a listener of its own, else on Edit's port. */
+let ownReader: number | null = null;
 
 /** How long the reader waits on the cloud to say a file's layout (`layoutOf`): a hook for its test. */
 export const readerTiming = { layoutMs: 30_000 };
@@ -2086,9 +2088,9 @@ export async function readerFor(original: Original, url: string): Promise<Reader
     for (const piece of one.kept) kept -= piece.bytes.length;
     readFiles.delete(other);
   }
-  const port = await (readerPort ??= startReader());
+  const port = serving.port ?? (ownReader ??= startOwnReader());
   // The name kept, so what FFmpeg says (and a test) still names the file.
-  const base = `http://127.0.0.1:${port}/${id}/${encodeURIComponent(original.name.split(/[\\/]/u).pop() || "footage")}`;
+  const base = `http://127.0.0.1:${port}${READER_ROUTE.replace("{id}", id).replace("{name}", encodeURIComponent(original.name.split(/[\\/]/u).pop() || "footage"))}`;
   let released = false;
   const held = file;
   return {
@@ -2104,24 +2106,18 @@ export async function readerFor(original: Original, url: string): Promise<Reader
   };
 }
 
-function startReader(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer((request, response) => {
-      void answerRead(request, response).catch((error: unknown) => {
-        diag.warn("cloud", `reading footage for a cut: ${scrub(diag.messageOf(error))}`);
-        response.destroy();
-      });
-    });
-    server.on("error", (error) => {
-      readerPort = null;
-      reject(error);
-    });
-    server.listen(0, "127.0.0.1", () => {
-      // Never what keeps the process alive.
-      server.unref();
-      resolve((server.address() as { port: number }).port);
-    });
+function startOwnReader(): number {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (request) => {
+      const id = /^\/api\/cloud\/reader\/([^/]+)\//u.exec(new URL(request.url).pathname)?.[1];
+      return id === undefined ? new Response(null, { status: 404 }) : answerRead(request, id);
+    },
   });
+  // Never what keeps the process alive.
+  server.unref();
+  return server.port!;
 }
 
 /** A read of the cloud's address failed before or while it answered: what FFmpeg would have seen from R2's. */
@@ -2290,122 +2286,127 @@ function keepPiece(file: ReadFile, at: number, bytes: Uint8Array, moov: [number,
   file.windows.clear();
 }
 
-/** Writes `bytes` to FFmpeg, waiting while its socket is full; false once FFmpeg has gone (it seeked elsewhere). */
-function sendPiece(response: http.ServerResponse, bytes: Uint8Array): Promise<boolean> {
-  if (response.destroyed) return Promise.resolve(false);
-  if (response.write(bytes)) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    const done = () => {
-      response.off("drain", done);
-      response.off("close", done);
-      resolve(!response.destroyed);
-    };
-    response.once("drain", done);
-    response.once("close", done);
-  });
+/** The reader's route on Edit's own port: `/api/cloud/reader/<file's id>/<its name>`. */
+export const READER_ROUTE = "/api/cloud/reader/{id}/{name}";
+
+/** The reader answers on Edit's own port, as a route (`readerRoutes`). */
+export function readerRoutes(router: Router<App>): void {
+  router.get(READER_ROUTE, ({ request, params }) => answerRead(request, params.id ?? ""));
 }
 
 /**
  * One read FFmpeg asks of the reader: a bounded range as asked (the keyframe's reads of the index), an open-ended
  * one to where `reach` says, from what's kept and the cloud's address. A read of the cloud that fails before the
- * answer starts is passed on as it came (its status, or the connection dropped), and one that fails while it's sent
- * drops the connection: FFmpeg sees what it saw from R2's own address and does what it did (tries again, or fails).
+ * answer starts is passed on as it came (its status; 502 when the cloud never answered), and one that fails while it's
+ * sent drops the connection: FFmpeg sees what it saw from R2's own address and does what it did (tries again, or fails).
  */
-async function answerRead(request: http.IncomingMessage, response: http.ServerResponse): Promise<void> {
-  const address = new URL(request.url ?? "/", "http://127.0.0.1");
-  const file = readFiles.get(address.pathname.split("/")[1] ?? "");
-  if (file === undefined) {
-    response.writeHead(404).end();
-    return;
-  }
+export async function answerRead(request: Request, id: string): Promise<Response> {
+  const file = readFiles.get(id);
+  if (file === undefined) return new Response(null, { status: 404 });
+  const address = new URL(request.url);
   const from0 = address.searchParams.get("from");
   const to0 = address.searchParams.get("to");
   const window = from0 !== null && to0 !== null && Number.isFinite(Number(from0)) && Number.isFinite(Number(to0)) ? `${Number(from0)}-${Number(to0)}` : null;
-  const asked = /^bytes=(\d+)-(\d*)$/u.exec(request.headers.range ?? "bytes=0-");
-  if (asked === null) {
-    response.writeHead(416).end();
-    return;
-  }
+  const asked = /^bytes=(\d+)-(\d*)$/u.exec(request.headers.get("range") ?? "bytes=0-");
+  if (asked === null) return new Response(null, { status: 416 });
+  const failed = (error: unknown) =>
+    error instanceof Upstream && error.status !== null ? new Response(null, { status: error.status }) : new Response(scrub(diag.messageOf(error)), { status: 502 });
   let layout: Layout;
   try {
     layout = await layoutOf(file);
   } catch (error) {
-    if (error instanceof Upstream && error.status !== null) response.writeHead(error.status).end();
-    else response.destroy();
-    return;
+    return failed(error);
   }
   const from = Number(asked[1]);
-  if (from >= layout.size) {
-    response.writeHead(416, { "content-range": `bytes */${layout.size}` }).end();
-    return;
-  }
+  if (from >= layout.size) return new Response(null, { status: 416, headers: { "content-range": `bytes */${layout.size}` } });
   const stretches = windowOf(file, window);
   const end = asked[2] !== "" ? Math.min(Number(asked[2]), layout.size - 1) : reach(file, layout, from, stretches);
-  let started = false;
-  const start = () => {
-    if (started) return;
-    started = true;
-    response.writeHead(206, {
+  // FFmpeg gone (it seeked elsewhere): what's being read for it stops.
+  const gone = new AbortController();
+  request.signal.addEventListener("abort", () => gone.abort(), { once: true });
+  const parts = readStretch(file, layout, from, end, stretches, gone.signal);
+  // The first part read before the answer starts, so a cloud that fails first is answered as it failed.
+  let first: IteratorResult<Uint8Array> | null;
+  try {
+    first = await parts.next();
+  } catch (error) {
+    gone.abort();
+    return failed(error);
+  }
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const next = first ?? (await parts.next());
+        first = null;
+        if (next.done) controller.close();
+        else controller.enqueue(next.value);
+      } catch (error) {
+        // Dropped midway: the connection goes with it, and FFmpeg asks again from where it got to.
+        controller.error(error);
+      }
+    },
+    cancel() {
+      gone.abort();
+      void parts.return(undefined).catch(() => {});
+    },
+  });
+  return new Response(body, {
+    status: 206,
+    headers: {
       "content-type": layout.type,
       "content-length": String(end - from + 1),
       "content-range": `bytes ${from}-${end}/${layout.size}`,
       "accept-ranges": "bytes",
-    });
-  };
-  // FFmpeg gone: what's being read for it stops.
-  const gone = new AbortController();
-  response.on("close", () => gone.abort());
+      // FFmpeg seeks by opening the address again: no stale keep-alive connection behind it.
+      connection: "close",
+    },
+  });
+}
+
+/**
+ * The bytes `from..end` (inclusive), from what's kept and the cloud's address, as they come. The index, and a small
+ * piece (never a cut's own stretch, megabytes read once), are kept as they pass, even when FFmpeg leaves midway.
+ */
+async function* readStretch(file: ReadFile, layout: Layout, from: number, end: number, stretches: [number, number][], signal: AbortSignal): AsyncGenerator<Uint8Array> {
   let at = from;
   while (at <= end) {
     const { piece, after } = keptAt(file, at);
     if (piece !== null) {
-      start();
       const stop = Math.min(end + 1, piece.at + piece.bytes.length);
-      if (!(await sendPiece(response, piece.bytes.subarray(at - piece.at, stop - piece.at)))) return;
+      yield piece.bytes.subarray(at - piece.at, stop - piece.at);
       at = stop;
       continue;
     }
     const upto = Math.min(end, after - 1);
-    let answer: Response;
-    try {
-      answer = await upstream(file.url, at, upto, gone.signal);
-    } catch (error) {
-      if (!started && error instanceof Upstream && error.status !== null) response.writeHead(error.status).end();
-      else response.destroy();
-      return;
-    }
-    start();
-    // Kept as it passes: the index, and a small piece (never a cut's own stretch, megabytes read once).
+    const answer = await upstream(file.url, at, upto, signal);
     const keeping = (layout.moov !== null && at >= layout.moov[0] && at < layout.moov[1]) || (upto - at < READER_PIECES_KEPT && !stretches.some(([a, b]) => at >= a && at < b));
     const chunks: Uint8Array[] = [];
     const begun = at;
     const body = answer.body?.getReader();
     try {
       for (;;) {
-        const read = await body?.read();
+        let read: Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>> | undefined;
+        try {
+          read = await body?.read();
+        } catch {
+          // The cloud dropped it mid-answer: what came is kept, and FFmpeg asks again.
+          break;
+        }
         if (read === undefined || read.done) break;
         // Never past what was asked (and FFmpeg told).
         const bytes = read.value.subarray(0, Math.max(0, upto - at + 1));
         if (bytes.length === 0) break;
         if (keeping) chunks.push(bytes);
         at += bytes.length;
-        if (!(await sendPiece(response, bytes))) break;
+        yield bytes;
       }
-    } catch {
-      // The cloud dropped it mid-answer, or FFmpeg went: what came is kept, FFmpeg asks again.
     } finally {
       void body?.cancel().catch(() => {});
+      if (keeping && chunks.length > 0) keepPiece(file, begun, joinBytes(chunks), layout.moov);
     }
-    if (keeping && chunks.length > 0) keepPiece(file, begun, joinBytes(chunks), layout.moov);
-    if (response.destroyed) return;
-    if (at <= upto) {
-      // Short: dropped as R2's own would have been.
-      response.destroy();
-      return;
-    }
+    // Short: dropped as R2's own would have been.
+    if (at <= upto) throw new Upstream("the cloud's answer ended early", null);
   }
-  start();
-  response.end();
 }
 
 function joinBytes(chunks: Uint8Array[]): Uint8Array {

@@ -83,10 +83,9 @@ mv "$TMP/unpacked/edit" "$PREFIX/edit"
 
 echo
 echo "$("$PREFIX/edit" --version) is in $PREFIX/edit."
-case ":$PATH:" in
-  *":$PREFIX:"*) ;;
-  *) echo "Add it to your PATH (e.g. in ~/.zshrc):  export PATH=\"\$PATH:$PREFIX\"" ;;
-esac
+# `edit` on PATH (a link in Homebrew's bin, or ~/.local/bin and one line in the shell's rc), and on Linux Edit in
+# the desktop's apps: Edit keeps both as it starts too (apps/server/src/host.ts `keepOnPath`).
+"$PREFIX/edit" launcher || true
 if [ ! -x "$PREFIX/edit-ffmpeg" ] && ! command -v ffmpeg >/dev/null 2>&1; then
   if [ -n "$LINUX" ]; then echo "Edit needs FFmpeg for importing and export: sudo apt install ffmpeg"; else echo "Edit needs FFmpeg for importing and export: brew install ffmpeg"; fi
 fi
@@ -107,7 +106,6 @@ if [ -n "$LINUX" ]; then
       echo "Exports and imports use the NVIDIA card with its driver 610 or newer (this one is $driver): pick a newer one in Software & Updates → Additional Drivers"
     fi
   fi
-  "$PREFIX/edit" launcher || true
 fi
 echo
 if [ -n "$LINUX" ]; then

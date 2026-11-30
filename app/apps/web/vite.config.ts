@@ -149,6 +149,8 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    // 5173 or nothing: a second Vite on the next free port was a second address for the same Edit (Nov 30: one port each).
+    strictPort: true,
     // Reachable over Tailscale (and LAN) for remote dev; names below are allowed Host headers.
     host: "0.0.0.0",
     allowedHosts: [hostname().split(".")[0].toLowerCase(), ".ts.net"],

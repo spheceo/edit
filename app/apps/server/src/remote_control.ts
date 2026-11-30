@@ -206,6 +206,7 @@ export async function run(app: App, payload: string, by: string): Promise<string
     case "restart": {
       const held = request.hold && request.hold.length > 0 ? jobs.hold(app.store.home, kindsOf(request.hold)) : jobs.held(app.store.home);
       tell(app, who, `${who} is restarting Edit: it's back in a few seconds${held.length > 0 ? "" : ", and everything carries on"}`);
+      diag.info("remote", `${who} asked for a restart: restarting in 3 s`);
       setTimeout(() => void restartSelf(), 3_000).unref?.();
       return `Restarting in 3 s.${held.length > 0 ? ` Held (release starts them): ${held.join(", ")}.` : " Everything carries on after it."}`;
     }

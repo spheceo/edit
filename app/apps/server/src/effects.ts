@@ -2802,7 +2802,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       render.map = map;
       for (let at = 0; at < (map ? MAP_CHROMES : CHROMES); at++) {
         checkStop();
-        opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true, webkit: !map && render.chrome !== true }));
+        opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true, shared: true, webkit: !map && render.chrome !== true }));
       }
       render.webkit = opened.some((page) => webkit.isWebKit(page));
       diag.info("effects", `${id}: ${name}'s frames drawn in ${render.webkit ? "WebKit" : "Chrome"} (${opened.length} pages)`);

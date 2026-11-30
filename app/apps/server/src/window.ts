@@ -6,6 +6,7 @@
 // projects and exits.
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 
 import * as diag from "./diag.ts";
 import { embedded } from "./embedded.ts";
@@ -23,7 +24,8 @@ const KEYS = ["PATH", "CLAUDE_CONFIG_DIR", "GOOGLE_DRIVE_CLIENT_ID", "GOOGLE_DRI
  */
 export function adoptShellEnv(): void {
   if (process.stdin.isTTY === true) return;
-  const shell = process.env.SHELL ?? "/bin/zsh";
+  // A login service (host.ts) is given no SHELL: the user's own, as the system has it.
+  const shell = process.env.SHELL ?? (os.userInfo().shell || "/bin/zsh");
   let output: Bun.SyncSubprocess<"pipe", "ignore">;
   try {
     // A shell profile that waits on something mustn't keep the app from opening.
@@ -112,6 +114,13 @@ export function windowPid(): number | null {
   return open?.child.pid ?? null;
 }
 
+/** Closes the window this process opened (`edit stop`: the server is quitting by itself, so the close doesn't quit it). */
+export function closeWindow(): void {
+  const now = open;
+  open = null;
+  now?.child.kill();
+}
+
 export function runWindow(command: string[]): void {
   let restarting = false;
   // An update execs a new `edit app`, which opens a fresh window: this one goes first.
@@ -125,6 +134,7 @@ export function runWindow(command: string[]): void {
     void child.exited.then(async (code) => {
       // Reopened (reopenWindow): the new window carries on.
       if (restarting || open?.child !== child) return;
+      diag.info("edit", `the window closed${code === 0 ? "" : ` (code ${code})`}: quitting`);
       try {
         await seams.cloudProjects.shutdown();
       } catch (error) {

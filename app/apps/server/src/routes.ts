@@ -3,6 +3,7 @@
 // `buildRouter`, which puts them together with every package's routes.
 
 import * as windowFocus from "./window_focus.ts";
+import * as hostMode from "./host.ts";
 import * as linuxDesktop from "./linux_desktop.ts";
 import * as accounts from "./accounts.ts";
 import * as fs from "node:fs";
@@ -123,6 +124,8 @@ export function buildRouter(): Router<App> {
   remoteSupport.routes(router);
   remoteControl.routes(router);
   windowFocus.routes(router);
+  // The `edit` command's: status, stop, open, projects with short ids, jobs, cache (host.ts).
+  hostMode.routes(router);
   linuxDesktop.routes(router);
   writerHandoff.routes(router);
   writer.routes(router);
@@ -165,6 +168,8 @@ export function buildRouter(): Router<App> {
     .get("/api/projects/{id}/media-status", mediaStatus)
 ;
   missingMedia.routes(router);
+  // The cloud footage reader FFmpeg cuts excerpts through (cloud_media.ts `readerFor`), on this port.
+  cloudMedia.readerRoutes(router);
   mediaRoutes(router);
   seams.research.routes(router);
   seams.captions.routes(router);

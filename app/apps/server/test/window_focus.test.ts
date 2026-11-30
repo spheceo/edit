@@ -14,6 +14,20 @@ test("a window waiting is told to come to the front, and counts as open", async 
   expect((await asked).focus).toBe(true);
 });
 
+test("edit open shows a page in the window listening (or at its next poll), and edit stop tells it to quit", async () => {
+  expect(windowFocus.open("/p/abc")).toBe(false);
+  const asked = windowFocus.next(5_000);
+  expect(windowFocus.open("/p/abc")).toBe(true);
+  expect(await asked).toEqual({ focus: true, notices: [], open: "/p/abc" });
+  // Between polls: kept for the next one, once.
+  expect(windowFocus.open("/p/def")).toBe(true);
+  expect(await windowFocus.next(20)).toEqual({ focus: true, notices: [], open: "/p/def" });
+  expect(await windowFocus.next(20)).toEqual({ focus: false, notices: [] });
+  const quitting = windowFocus.next(5_000);
+  windowFocus.quit();
+  expect(await quitting).toEqual({ focus: false, notices: [], quit: true });
+});
+
 test("a poll with nothing to do is answered no, and a focus asked between polls is kept for the next one", async () => {
   expect((await windowFocus.next(20)).focus).toBe(false);
   windowFocus.focus();

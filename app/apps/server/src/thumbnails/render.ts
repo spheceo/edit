@@ -12,7 +12,7 @@ import { rendererSource } from "./renderer_source.ts" with { type: "macro" };
 
 import * as diag from "../diag.ts";
 import { join } from "../paths.ts";
-import { chromeFonts, devToolsPort, headlessCommand, processList } from "../chrome_devtools.ts";
+import { attach, chromeFonts, DEVTOOLS_PIPE, headlessCommand, PIPE_STDIO, processList, type Page } from "../chrome_devtools.ts";
 
 let transpiled: string | null = null;
 
@@ -139,7 +139,7 @@ window.ready = true;
 </script></body></html>`;
 }
 
-type Browser = { child: ReturnType<typeof Bun.spawn>; socket: WebSocket; profile: string; call: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>; origin: string; closed: boolean };
+type Browser = { child: ReturnType<typeof Bun.spawn>; page: Page; profile: string; call: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>; origin: string; readonly closed: boolean };
 
 let browser: Promise<Browser> | null = null;
 let idle: ReturnType<typeof setTimeout> | null = null;
@@ -182,12 +182,12 @@ process.on("exit", () => {
 async function launch(origin: string): Promise<Browser> {
   await sweepOrphans();
   const profile = fs.mkdtempSync(join(os.tmpdir(), PROFILE));
-  const command = headlessCommand(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--mute-audio", "--hide-scrollbars", "--window-size=1400,900", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"]);
+  const command = headlessCommand(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--mute-audio", "--hide-scrollbars", "--window-size=1400,900", DEVTOOLS_PIPE, `--user-data-dir=${profile}`, "about:blank"]);
   if (command === null) {
     fs.rmSync(profile, { recursive: true, force: true });
     throw new Error("Drawing a thumbnail needs Chrome installed.");
   }
-  const child = Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+  const child = Bun.spawn(command, { stdio: PIPE_STDIO });
   started.add(child);
   void child.exited.then(() => started.delete(child));
   try {
@@ -201,57 +201,9 @@ async function launch(origin: string): Promise<Browser> {
 }
 
 async function connect(child: Browser["child"], binary: string, profile: string, origin: string): Promise<Browser> {
-  const port = await devToolsPort(profile);
-  if (port === null) throw new Error("Chrome didn't start for the thumbnail.");
-  const tabs = (await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5000) })).json()) as { type: string; webSocketDebuggerUrl: string }[];
-  const target = tabs.find((one) => one.type === "page");
-  if (target === undefined) throw new Error("Chrome has no page for the thumbnail.");
-  const socket = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("Chrome's connection timed out")), 5000);
-    socket.onopen = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    socket.onerror = () => {
-      clearTimeout(timer);
-      reject(new Error("Chrome's connection failed"));
-    };
-  });
-  let next = 0;
-  const pending = new Map<number, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
-  socket.onmessage = (event) => {
-    let message: { id?: number; result?: Record<string, unknown>; error?: { message?: string } };
-    try {
-      message = JSON.parse(String(event.data)) as typeof message;
-    } catch {
-      return;
-    }
-    if (message.id === undefined) return;
-    const own = pending.get(message.id);
-    if (own === undefined) return;
-    pending.delete(message.id);
-    clearTimeout(own.timer);
-    if (message.error) own.reject(new Error(message.error.message ?? "Chrome refused"));
-    else own.resolve(message.result ?? {});
-  };
-  // Its own: an older Chrome closing never forgets the one that replaced it.
-  const self = { closed: false };
-  socket.onclose = () => {
-    self.closed = true;
-    for (const one of pending.values()) one.reject(new Error("Chrome closed"));
-    pending.clear();
-  };
-  const call = (method: string, params: Record<string, unknown> = {}) =>
-    new Promise<Record<string, unknown>>((resolve, reject) => {
-      const id = ++next;
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error(`Chrome ${method} timed out`));
-      }, 60_000);
-      pending.set(id, { resolve, reject, timer });
-      socket.send(JSON.stringify({ id, method, params }));
-    });
+  // Its own connection: an older Chrome closing never forgets the one that replaced it.
+  const page = await attach(child, "Drawing a thumbnail");
+  const call = (method: string, params: Record<string, unknown> = {}) => page.call(method, params);
   await call("Page.enable");
   await chromeFonts(binary, call);
   await call("Page.navigate", { url: `${origin}/api/thumbnails/renderer` });
@@ -262,7 +214,16 @@ async function connect(child: Browser["child"], binary: string, profile: string,
     if (Date.now() > ready) throw new Error("The thumbnail page didn't load in Chrome.");
     await Bun.sleep(100);
   }
-  return Object.assign(self, { child, socket, profile, call, origin });
+  return {
+    child,
+    page,
+    profile,
+    call,
+    origin,
+    get closed() {
+      return page.closed;
+    },
+  };
 }
 
 function close(): void {
@@ -270,7 +231,7 @@ function close(): void {
   browser = null;
   void open
     ?.then((one) => {
-      one.socket.close();
+      one.page.close();
       one.child.kill();
       fs.rmSync(one.profile, { recursive: true, force: true });
     })

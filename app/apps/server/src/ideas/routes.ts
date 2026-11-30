@@ -24,6 +24,7 @@ import { cleanGuide, cleanTitle, guideProblem, lengthStyle, titleProblem } from 
 import * as run from "./run.ts";
 import { stale } from "../run_lease.ts";
 import * as sources from "./sources.ts";
+import * as frames from "./frames.ts";
 
 type Context = RouteContext<App>;
 
@@ -420,6 +421,8 @@ async function fromCard(given: string, workspace: Workspace): Promise<string> {
 }
 
 export function routes(router: Router<App>): void {
+  // The case's video, read by FFmpeg for its frames (frames.ts).
+  frames.routes(router);
   router
     .get("/api/ideas/workspaces", () => {
       guard();

@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import { join } from "./paths.ts";
-import { chromeFonts, devToolsPort, headlessCommand } from "./chrome_devtools.ts";
+import { attach, chromeFonts, DEVTOOLS_PIPE, headlessCommand, PIPE_STDIO, type Page } from "./chrome_devtools.ts";
 
 export interface Rect { x: number; y: number; width: number; height: number; }
 /** A capture; `lines`: each line of the phrase's words, in the picture's pixels (what highlight_evidence takes). */
@@ -327,43 +327,17 @@ export async function capture(url: string, path: string, phrase = "", selector =
   const parsed = new URL(url);
   if (parsed.protocol !== "https:" || parsed.username || parsed.password) throw new Error("capture needs a public https source URL");
   const profile = fs.mkdtempSync(join(os.tmpdir(), "edit-evidence-"));
-  const command = headlessCommand(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--mute-audio", "--hide-scrollbars", "--window-size=1920,1400", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"]);
+  const command = headlessCommand(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--mute-audio", "--hide-scrollbars", "--window-size=1920,1400", DEVTOOLS_PIPE, `--user-data-dir=${profile}`, "about:blank"]);
   if (command === null) { fs.rmSync(profile, { recursive: true, force: true }); throw new Error("evidence capture needs Chrome installed"); }
-  const child = Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-  let socket: WebSocket | null = null;
-  let next = 0;
+  const child = Bun.spawn(command, { stdio: PIPE_STDIO });
+  let tab: Page | null = null;
   let pageLoaded: (() => void) | null = null;
-  const pending = new Map<number, { resolve: (r: Record<string, unknown>) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   try {
-    const port = await devToolsPort(profile);
-    if (port === null) throw new Error("Chrome did not start its capture endpoint");
-    const tabs = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5000) })).json() as { type: string; webSocketDebuggerUrl: string }[];
-    const target = tabs.find((t) => t.type === "page"); if (target === undefined) throw new Error("Chrome has no capture page");
-    socket = new WebSocket(target.webSocketDebuggerUrl);
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Chrome capture connection timed out")), 5000);
-      socket!.onopen = () => { clearTimeout(timer); resolve(); };
-      socket!.onerror = () => { clearTimeout(timer); reject(new Error("Chrome capture connection failed")); };
-    });
-    socket.onmessage = (event) => {
-      // One malformed frame must not throw out of the handler and strand its request.
-      let message: { id?: number; method?: string; result?: Record<string, unknown>; error?: { message?: string } };
-      try {
-        message = JSON.parse(String(event.data)) as typeof message;
-      } catch {
-        return;
-      }
-      if (message.method === "Page.loadEventFired") pageLoaded?.();
-      if (message.id === undefined) return;
-      const own = pending.get(message.id); if (own === undefined) return;
-      pending.delete(message.id); clearTimeout(own.timer);
-      if (message.error) own.reject(new Error(message.error.message ?? "Chrome capture failed")); else own.resolve(message.result ?? {});
-    };
-    const call = (method: string, params: Record<string, unknown> = {}, wait?: number): Promise<Record<string, unknown>> => new Promise((resolve, reject) => {
-      // A whole page (4200 px of an old archived site) takes Chrome longer than 20 s to draw.
-      const id = ++next; const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Chrome ${method} timed out`)); }, wait ?? (method === "Page.captureScreenshot" ? 90_000 : 20_000));
-      pending.set(id, { resolve, reject, timer }); socket!.send(JSON.stringify({ id, method, params }));
-    });
+    tab = await attach(child, "Evidence capture");
+    tab.on("Page.loadEventFired", () => pageLoaded?.());
+    const live = tab;
+    // A whole page (4200 px of an old archived site) takes Chrome longer than 20 s to draw.
+    const call = (method: string, params: Record<string, unknown> = {}, wait?: number): Promise<Record<string, unknown>> => live.call(method, params, wait ?? (method === "Page.captureScreenshot" ? 90_000 : 20_000));
     await call("Page.enable");
     await chromeFonts(command[0]!, call);
     // Chrome's own user agent, without "Headless": X answers a HeadlessChrome one with a 403, so a linked post never
@@ -437,8 +411,7 @@ export async function capture(url: string, path: string, phrase = "", selector =
     return { path, url: typeof data.url === "string" ? data.url : url, title: typeof data.title === "string" ? data.title : "", width: clip?.width ?? 1920, height: clip?.height ?? 1400,
       ...(found.length > 0 && clip ? { lines: linesIn(found, clip) } : {}) };
   } finally {
-    for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new Error("capture closed")); }
-    socket?.close(); child.kill();
+    tab?.close(); child.kill();
     const kill = setTimeout(() => child.kill(9), 3000);
     try { await child.exited; } finally { clearTimeout(kill); }
     fs.rmSync(profile, { recursive: true, force: true });

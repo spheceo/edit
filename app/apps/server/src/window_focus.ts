@@ -23,6 +23,10 @@
 // `relaunch`: it opens itself again from its bundle's path (the new one), onto
 // this server and the same page. A window that sends no build (older ones) is
 // never told to.
+//
+// And the `edit` command's asks: `open` a page in the window (`edit open`: it comes to the front on it, as a
+// notice's click does), and `quit` (`edit stop`, `edit host off`): the window closes without starting the server
+// again or stopping it itself, since the server is quitting on its own.
 
 import type { App } from "./app.ts";
 import type { Router } from "./http/router.ts";
@@ -51,6 +55,10 @@ export interface Answer {
   relaunch?: true;
   /** The Dock's badge, when the window shows another: unseen finished things, 0 for none. */
   badge?: number;
+  /** A page of Edit's to show (`edit open`). */
+  open?: string;
+  /** The server is stopping: the window closes and leaves it be. */
+  quit?: true;
 }
 
 /**
@@ -73,6 +81,8 @@ let waiting: Waiting[] = [];
 let lastAsked = 0;
 /** A focus asked while no window was waiting: given to the next poll that comes soon. */
 let owed = 0;
+/** An open or quit asked while no window was waiting: given to the next poll that comes soon. */
+let owedAsk: { open?: string; quit?: true; at: number } | null = null;
 /** Notices waiting for the next poll, with when they came. */
 let queued: { notice: WindowNotice; at: number }[] = [];
 /** The Dock badge's count. */
@@ -115,6 +125,29 @@ export function setBadge(count: number): void {
   told.forEach((one, index) => one.answer(withBadge({ focus: false, notices: index === 0 ? notices : [] }, one.shown)));
 }
 
+/** Shows `path` in Edit's window, in front; false when no window is listening. */
+export function open(path: string): boolean {
+  if (!attached()) return false;
+  ask({ open: path });
+  return true;
+}
+
+/** Tells Edit's window the server is stopping, so it closes and leaves the server be. */
+export function quit(): void {
+  if (attached()) ask({ quit: true });
+}
+
+function ask(what: { open?: string; quit?: true }): void {
+  const now = waiting;
+  waiting = [];
+  if (now.length === 0) {
+    owedAsk = { ...what, at: Date.now() };
+    return;
+  }
+  const notices = take();
+  now.forEach((one, index) => one.answer(withBadge({ focus: what.open !== undefined, notices: index === 0 ? notices : [], ...what }, one.shown)));
+}
+
 /** Hands the window a notification to post; false when no window is listening (headless, or Linux's Chrome window). */
 export function notify(notice: WindowNotice): boolean {
   if (!attached()) return false;
@@ -136,6 +169,12 @@ export function next(holdMs = HOLD_MS, asking: Asking = {}, build = BUILD): Prom
     return Promise.resolve({ focus: false, notices: [], relaunch: true });
   }
   const shown = asking.badge ?? null;
+  const asked = owedAsk !== null && Date.now() - owedAsk.at < 10_000 ? owedAsk : null;
+  owedAsk = null;
+  if (asked !== null) {
+    const { at: _at, ...what } = asked;
+    return Promise.resolve(withBadge({ focus: what.open !== undefined, notices: take(), ...what }, shown));
+  }
   const focusOwed = owed > 0 && Date.now() - owed < 10_000;
   if (focusOwed || queued.length > 0 || (shown !== null && shown !== badge)) {
     owed = 0;
@@ -172,6 +211,7 @@ export function resetForTests(): void {
   waiting = [];
   lastAsked = 0;
   owed = 0;
+  owedAsk = null;
   queued = [];
   badge = 0;
 }

@@ -1,0 +1,380 @@
+// What the farm's worker (worker.ts) does with each task it claims, through
+// Edit's own pipelines, as the app would ask for them (its routes on this
+// server, so an export, a share and an agent turn here are the ones people
+// see in the app):
+//
+//   export        the project brought here if it's only in the cloud (never
+//                 its lock: an export works from the edit as it is), then
+//                 split into chunks when that finishes sooner over the free
+//                 machines (plan.ts; all chunks sw-x264, the one profile any
+//                 machine makes alike), else exported whole here
+//   export-chunk  one chunk rendered into the shared chunk cache (export_farm.ts)
+//   review        the review link's flow: export, share, the link
+//   agent         a turn of the project's agent with the instruction, under the
+//                 project's edit lock (waited for while someone else edits it)
+//   command       an admin's run request, as remote_control.ts carries it out
+//
+// Every wait here names what ends it.
+
+import type { App } from "../app.ts";
+import { FROM_AFAR } from "../dev_projects.ts";
+import * as exportFarm from "../export_farm.ts";
+import * as speeds from "../export_speeds.ts";
+import * as exportSteps from "../export_steps.ts";
+import * as seams from "../seams.ts";
+import { shortId } from "../short_id.ts";
+import { BUILD } from "../version.ts";
+import type { Backend } from "./convex.ts";
+import { CHUNK_MEMORY, clock, type PoolMachine, shouldSplit } from "./plan.ts";
+import { type Claimed, Final, type TaskIo, Yield } from "./worker.ts";
+
+/** How often a running export, share or turn is looked at. */
+const POLL_MS = 2_000;
+/** An export asked for that shows no sign of starting in this long has failed to start. */
+const START_MS = 120_000;
+/** How long an agent task waits for someone else to stop editing its project before it gives it back to the queue. */
+const LOCK_WAIT_MS = 30 * 60_000;
+/** How often the project's lock is asked for again while waiting. */
+const LOCK_POLL_MS = 30_000;
+/** A turn that hasn't ended in this long is stopped. */
+const TURN_MAX_MS = 3 * 3600_000;
+/** An export's whole time per second of video before anything's measured here (an M4's). */
+const DEFAULT_EXPORT_SPV = 0.15;
+/** Frames a second, to turn export_speeds' seconds a frame into seconds a second of video. */
+const TYPICAL_FPS = 30;
+
+/** Waits `ms`, or until `signal` stops it (then throws its reason). */
+export function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    const stop = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
+/** One of this server's own routes, as the app calls it; a refusal throws its message. */
+export async function local<T>(app: App, method: string, path: string, body?: unknown): Promise<T> {
+  const answer = await fetch(`http://127.0.0.1:${app.port}${path}`, {
+    method,
+    headers: { [FROM_AFAR]: "1", ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    signal: AbortSignal.timeout(120_000),
+  });
+  const text = await answer.text();
+  let value: unknown = null;
+  try {
+    value = text === "" ? null : JSON.parse(text);
+  } catch {
+    value = text;
+  }
+  if (!answer.ok) {
+    const said = typeof value === "object" && value !== null && typeof (value as { error?: unknown }).error === "string" ? (value as { error: string }).error : text.slice(0, 300);
+    throw new Error(said || `HTTP ${answer.status} from ${path}`);
+  }
+  return value as T;
+}
+
+/** The project here, brought from the cloud first when it's only there (no lock taken). */
+async function bringHere(app: App, id: string): Promise<void> {
+  if (app.store.get(id) !== null) return;
+  try {
+    await seams.cloudProjects.fetch(app, id);
+  } catch (error) {
+    if (/no such project/i.test(String(error))) throw new Final(`The project ${id} is gone.`);
+    throw error;
+  }
+  if (app.store.get(id) === null) throw new Error(`The project ${id} isn't on ${app.machine} or in the cloud.`);
+}
+
+const parse = (args: string): Record<string, unknown> => {
+  try {
+    const value = JSON.parse(args) as unknown;
+    return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+};
+
+export interface RunDeps {
+  backend: Backend;
+  machineId: string;
+}
+
+export async function execute(app: App, deps: RunDeps, task: Claimed, io: TaskIo): Promise<unknown> {
+  switch (task.kind) {
+    case "export":
+      return exportTask(app, deps, task, io);
+    case "export-chunk":
+      return chunkTask(app, task, io);
+    case "review":
+      return reviewTask(app, task, io);
+    case "agent":
+      return agentTask(app, task, io);
+    case "command": {
+      const { run } = await import("../remote_control.ts");
+      const payload = parse(task.args).payload;
+      return { said: await run(app, typeof payload === "string" ? payload : "", task.ownerName ?? "An admin") };
+    }
+  }
+}
+
+// ---------------------------------------------------------------- exports
+
+/** Seconds an export of `videoSeconds` takes whole here, as this machine's exports have gone. */
+function wholeHere(app: App, videoSeconds: number): number {
+  const spf = speeds.read(app.store.home).export_spf;
+  return videoSeconds * (spf === undefined ? DEFAULT_EXPORT_SPV : spf * TYPICAL_FPS);
+}
+
+async function exportTask(app: App, deps: RunDeps, task: Claimed, io: TaskIo): Promise<unknown> {
+  const id = task.projectId!;
+  const args = parse(task.args);
+  await bringHere(app, id);
+  const options = typeof args.options === "object" && args.options !== null ? (args.options as Record<string, unknown>) : {};
+  const split = await splitPlan(app, deps, task, io);
+  if (split !== null) {
+    const settings = { ...app.native.exportDefaults(), ...options };
+    let planned: Awaited<ReturnType<typeof exportFarm.planChunks>> | null = null;
+    try {
+      planned = await exportFarm.planChunks(app, id, settings, "sw-x264");
+    } catch (error) {
+      io.log(`exporting whole: the chunks couldn't be planned (${String((error as Error).message ?? error)})`);
+    }
+    if (planned !== null) return splitExport(app, deps, task, io, planned);
+  }
+  return wholeExport(app, id, io, args);
+}
+
+/** Whether to split (a decision, logged) — null to export whole. */
+async function splitPlan(app: App, deps: RunDeps, task: Claimed, io: TaskIo): Promise<true | null> {
+  const video = task.estimates.seconds;
+  if (video <= 0) return null;
+  let pool: PoolMachine[];
+  try {
+    pool = await deps.backend.query<PoolMachine[]>("pool", { machineId: deps.machineId, projectId: task.projectId, footageBytes: task.estimates.footageBytes, build: BUILD, encoder: "sw-x264" });
+  } catch (error) {
+    io.log(`exporting whole: the farm's machines couldn't be read (${(error as Error).message})`);
+    return null;
+  }
+  const decision = shouldSplit(pool, video, wholeHere(app, video));
+  io.log(
+    decision.split
+      ? `splitting: about ${clock(decision.splitSeconds)} over ${decision.machines} machines, against ${clock(decision.wholeSeconds)} whole here`
+      : `exporting whole here: about ${clock(decision.wholeSeconds)}${Number.isFinite(decision.splitSeconds) ? ` (split: ${clock(decision.splitSeconds)} over ${decision.machines})` : ""}`,
+  );
+  return decision.split ? true : null;
+}
+
+type Planned = Awaited<ReturnType<typeof exportFarm.planChunks>>;
+
+/** Chunks to the farm, waited for, then joined here. */
+async function splitExport(app: App, deps: RunDeps, task: Claimed, io: TaskIo, planned: Planned): Promise<unknown> {
+  const total = planned.chunks.reduce((sum, c) => sum + Math.max(0, c.to - c.from), 0) || 1;
+  const missing = planned.chunks.filter((c) => !c.cached);
+  if (missing.length > 0) {
+    const chunks = missing.map((c) => {
+      const taskId = crypto.randomUUID();
+      const seconds = Math.max(0, c.to - c.from);
+      return {
+        taskId,
+        shortId: shortId(taskId),
+        chunkKey: c.key,
+        what: `${clock(c.from)}–${clock(c.to)}`,
+        args: JSON.stringify({ snapshotKey: planned.snapshotKey, chunk: c }),
+        estimates: { seconds, memoryBytes: CHUNK_MEMORY, footageBytes: Math.round(planned.footageBytes * (seconds / total)) },
+      };
+    });
+    await deps.backend.mutation("split", { machineId: deps.machineId, taskId: task.taskId, encoder: "sw-x264", build: BUILD, chunks });
+    io.log(`${chunks.length} chunks to render (${planned.chunks.length - chunks.length} already in the cache)`);
+    io.waiting(true);
+    await chunksDone(deps.backend, task.taskId, io);
+    io.waiting(false);
+  }
+  io.progress(0.95, "joining the chunks");
+  const done = await exportFarm.assemble(app, planned.snapshotKey, planned.chunks.map((c) => c.key), io.signal);
+  return { path: done.path, chunks: planned.chunks.length };
+}
+
+/** Ends when every chunk of `taskId` is done; the export's cancel or failure (its renewal refused) stops it first. */
+function chunksDone(backend: Backend, taskId: string, io: TaskIo): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let stop = () => {};
+    const quit = () => {
+      stop();
+      reject(io.signal.reason);
+    };
+    if (io.signal.aborted) return quit();
+    io.signal.addEventListener("abort", quit, { once: true });
+    stop = backend.watch<{ children: { state: string; progress: number }[] }>(
+      "task",
+      { task: taskId },
+      (task) => {
+        const live = task.children.filter((c) => c.state !== "cancelled");
+        const done = live.filter((c) => c.state === "done").length;
+        io.progress(live.length === 0 ? 0 : (live.reduce((sum, c) => sum + (c.state === "done" ? 1 : c.progress), 0) / live.length) * 0.9, `${done} of ${live.length} chunks`);
+        if (live.length > 0 && done === live.length) {
+          io.signal.removeEventListener("abort", quit);
+          stop();
+          resolve();
+        }
+      },
+      (error) => {
+        io.signal.removeEventListener("abort", quit);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function chunkTask(app: App, task: Claimed, io: TaskIo): Promise<unknown> {
+  const args = parse(task.args) as { snapshotKey?: string; chunk?: exportFarm.PlannedChunk };
+  if (typeof args.snapshotKey !== "string" || args.chunk === undefined) throw new Final("The chunk's request is incomplete.");
+  const began = performance.now();
+  io.progress(0, "rendering");
+  await exportFarm.renderChunk(app, args.snapshotKey, args.chunk, "sw-x264", io.signal);
+  const seconds = (performance.now() - began) / 1000;
+  speeds.noteChunk(app.store.home, args.chunk.to - args.chunk.from, seconds);
+  return { key: args.chunk.key, seconds: Math.round(seconds * 10) / 10 };
+}
+
+type ExportRow = { state: string; progress: number; path: string; error?: string; waiting?: string; phase?: string };
+
+/** The project exported whole here, as its Export button does; ends when its row says done, failed or cancelled, or the task is stopped (the export's Cancel is sent). */
+async function wholeExport(app: App, id: string, io: TaskIo, args: Record<string, unknown>): Promise<unknown> {
+  const began = Date.now();
+  const body = { ...(typeof args.options === "object" && args.options !== null ? { options: args.options } : {}), ...(typeof args.watermark === "string" ? { watermark: args.watermark } : {}) };
+  const asked = await local<{ path?: string; cancelled?: boolean }>(app, "POST", `/api/projects/${encodeURIComponent(id)}/export`, body);
+  if (asked?.cancelled === true) throw new Yield("The export was cancelled on this machine.");
+  const cancel = () => void local(app, "POST", `/api/projects/${encodeURIComponent(id)}/export/cancel`, {}).catch(() => {});
+  io.signal.addEventListener("abort", cancel, { once: true });
+  try {
+    let seen = false;
+    for (;;) {
+      await sleep(POLL_MS, io.signal);
+      const row = exportSteps.exportNow(app, id) as ExportRow | null;
+      const fresh = freshRow(app, id, began);
+      if (row !== null && (row.state === "queued" || row.state === "running")) seen = true;
+      if (row !== null) io.progress(row.progress, row.phase ?? row.waiting ?? row.state);
+      // A finished row counts once it's this export's: seen going, or updated since it was asked for.
+      if (row !== null && (seen || fresh)) {
+        if (row.state === "done") return { path: row.path };
+        if (row.state === "failed") throw new Error(row.error ?? "The export failed.");
+        if (row.state === "cancelled") throw new Yield("The export was cancelled on this machine.");
+      }
+      if (!seen && Date.now() - began > START_MS) throw new Error("The export didn't start.");
+    }
+  } finally {
+    io.signal.removeEventListener("abort", cancel);
+  }
+}
+
+/** Whether this project's export row in the registry changed since `since`. */
+function freshRow(app: App, id: string, since: number): boolean {
+  try {
+    const row = (app.exports.activity?.() ?? []).find((one) => one.id === id);
+    return row !== undefined && row.updated_ms >= since;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------- review links
+
+type ReviewView = { sharing: string | null; share: { state: string; started: number; url?: string; version?: number; error?: string } | null; review: { url: string } | null };
+
+/** The Share button's flow; ends when the share started here is done or failed, or the task is stopped (its Cancel sent). */
+async function reviewTask(app: App, task: Claimed, io: TaskIo): Promise<unknown> {
+  const id = task.projectId!;
+  await bringHere(app, id);
+  const began = Date.now() - 1_000;
+  await local(app, "POST", `/api/projects/${encodeURIComponent(id)}/share`, {});
+  const cancel = () => void local(app, "POST", `/api/projects/${encodeURIComponent(id)}/share/cancel`, {}).catch(() => {});
+  io.signal.addEventListener("abort", cancel, { once: true });
+  try {
+    for (;;) {
+      await sleep(POLL_MS, io.signal);
+      const view = await local<ReviewView>(app, "GET", `/api/projects/${encodeURIComponent(id)}/review`);
+      const share = view.share;
+      if (share === null || share.started < began) continue;
+      const exporting = exportSteps.exportNow(app, id) as ExportRow | null;
+      io.progress(exporting?.state === "running" ? exporting.progress * 0.8 : share.state === "done" ? 1 : 0.85, view.sharing ?? share.state);
+      if (share.state === "done") return { url: share.url ?? view.review?.url ?? null, version: share.version ?? null };
+      if (share.state === "failed") throw new Error(share.error ?? "The share failed.");
+    }
+  } finally {
+    io.signal.removeEventListener("abort", cancel);
+  }
+}
+
+// ---------------------------------------------------------------- agent turns
+
+type CloudStatus = { cloud: boolean; writable?: boolean; holder?: string | null };
+type Chat = { running: boolean; entries: { kind: string; text?: string; send_id?: string }[]; queue?: { send_id?: string }[] };
+
+/** A turn of the project's agent with the instruction, under its edit lock; ends when the turn does (or the task is stopped: the turn too). */
+async function agentTask(app: App, task: Claimed, io: TaskIo): Promise<unknown> {
+  const id = task.projectId!;
+  const given = parse(task.args).instruction;
+  const instruction = typeof given === "string" ? given.trim() : "";
+  if (instruction === "") throw new Final("The agent task has no instruction.");
+  // The turn runs on Claude's side (and the lock is only waited for): the person coming back here doesn't give it up.
+  io.waiting(true);
+  const project = encodeURIComponent(id);
+  const client = `farm-${task.taskId}`;
+  // Opening takes the lock (and brings a cloud-only project here); held as long as it's said to be open.
+  const open = (heartbeat: boolean) => local<CloudStatus>(app, "POST", `/api/projects/${project}/cloud/open`, { client, heartbeat });
+  let status = await open(false).catch((error: unknown) => {
+    if (/no such project/i.test(String(error))) throw new Final(`The project ${id} is gone.`);
+    throw error;
+  });
+  const waitedFrom = Date.now();
+  // Ends when the lock is ours (or the project isn't a cloud one), after LOCK_WAIT_MS (given back), or the task stops.
+  while (status.cloud && status.writable === false) {
+    if (Date.now() - waitedFrom > LOCK_WAIT_MS) throw new Yield(`${status.holder ?? "Someone"} kept editing it for ${LOCK_WAIT_MS / 60_000} minutes.`);
+    io.progress(0, `waiting for ${status.holder ?? "someone"} to stop editing it`);
+    await sleep(LOCK_POLL_MS, io.signal);
+    status = await open(false);
+  }
+  const keep = setInterval(() => void open(true).catch(() => {}), 20_000);
+  keep.unref?.();
+  const stopTurn = () => void local(app, "POST", `/api/projects/${project}/agent/stop`, {}).catch(() => {});
+  io.signal.addEventListener("abort", stopTurn, { once: true });
+  // One message an attempt: a retry (here or on another machine, whose chat came from the cloud) is a new message.
+  const sendId = `${task.taskId}-${task.attempts ?? 0}`;
+  try {
+    const by = task.ownerName ?? "Someone";
+    await local(app, "POST", `/api/projects/${project}/agent`, { text: `${by} (from the farm): ${instruction}`, send_id: sendId });
+    io.progress(0.1, "the agent is working");
+    const began = Date.now();
+    let started = false;
+    // Ends when the turn with this message is over, after TURN_MAX_MS, or the task stops.
+    for (;;) {
+      await sleep(POLL_MS, io.signal);
+      const chat = await local<Chat>(app, "GET", `/api/projects/${project}/agent`);
+      const at = chat.entries.findIndex((entry) => entry.send_id === sendId);
+      const queued = (chat.queue ?? []).some((one) => one.send_id === sendId);
+      const after = at < 0 ? [] : chat.entries.slice(at + 1);
+      if (at >= 0 && chat.running) started = true;
+      const answered = after.some((entry) => entry.kind === "assistant" || entry.kind === "error");
+      if (at >= 0 && !queued && !chat.running && (started || answered)) {
+        const error = after.find((entry) => entry.kind === "error");
+        if (error !== undefined) throw new Error(error.text ?? "The agent's turn failed.");
+        const said = after.filter((entry) => entry.kind === "assistant" && entry.text).map((entry) => entry.text!);
+        return { said: said.at(-1) ?? "" };
+      }
+      if (!started && !queued && Date.now() - began > START_MS) throw new Error("The agent's turn didn't start.");
+      if (Date.now() - began > TURN_MAX_MS) throw new Error(`The turn didn't end in ${TURN_MAX_MS / 3600_000} hours.`);
+    }
+  } finally {
+    clearInterval(keep);
+    io.signal.removeEventListener("abort", stopTurn);
+    await local(app, "POST", `/api/projects/${project}/cloud/close`, { client, heartbeat: false }).catch(() => {});
+  }
+}

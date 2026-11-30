@@ -41,6 +41,17 @@ USAGE
   edit projects           id · name · channel · cloud · machines · locked by · last change
   edit project <id>       One project: its footage per machine, exports, review link, jobs
   edit open <id|link>     Open a project in Edit's window
+  edit export <id> [--review] [--on <machine>] [--wait]
+                          Export (or make a review link) on the farm: your own signed-in machines,
+                          wherever it finishes first. Answers its task id at once
+  edit do <id> "<instruction>" [--on <machine>] [--wait]
+                          An agent turn on the project, on the farm
+  edit tasks [-f] [--all] The farm's queue (-f: live)
+  edit task <id> [logs [-f]|cancel|retry|move <machine>]
+  edit machines           Your machines: load, idle, power, encoders, disk, footage, task, up/down
+  edit machine <name> kick|drain|undrain|rename <new>
+  edit on <machine> <command…>
+                          Any edit command (or sh …) on another machine; admins only, its owner sees it
   edit jobs [cancel <key>]
                           This machine's durable work
   edit cache [clean]      The cache's size, or clean it now
@@ -226,6 +237,14 @@ export async function main(args: string[]): Promise<void> {
       return;
     }
     case "footage": try { await footageCli(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "export":
+    case "do":
+    case "tasks":
+    case "task":
+    case "machines":
+    case "machine":
+    case "on":
+      return (await import("./cli_farm.ts")).run(args);
     case "support":
       try { console.log(await runSupport(args.slice(1))); }
       catch (error) { fail(diag.messageOf(error)); }

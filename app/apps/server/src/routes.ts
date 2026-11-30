@@ -87,6 +87,7 @@ import * as effectCloud from "./effect_cloud.ts";
 import { BUILD, VERSION } from "./version.ts";
 import { jsonForSerde } from "./rust.ts";
 import * as remoteSupport from "./remote_support.ts";
+import * as farm from "./farm/routes.ts";
 
 type Context = RouteContext<App>;
 
@@ -124,6 +125,7 @@ export function buildRouter(): Router<App> {
   reset.routes(router);
   accounts.routes(router);
   remoteSupport.routes(router);
+  farm.routes(router);
   remoteControl.routes(router);
   windowFocus.routes(router);
   // The `edit` command's: status, stop, open, projects with short ids, jobs, cache (host.ts).

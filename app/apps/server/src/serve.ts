@@ -62,6 +62,7 @@ import * as agentSessions from "./agent_sessions.ts";
 import * as effectCloud from "./effect_cloud.ts";
 import * as exportAhead from "./export_ahead.ts";
 import * as exportFarm from "./export_farm.ts";
+import * as farm from "./farm/index.ts";
 import * as removalSchedule from "./removal_schedule.ts";
 import * as remoteAsk from "./remote_ask.ts";
 import * as reviews from "./reviews.ts";
@@ -479,6 +480,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     });
     // Projects archived on Repack: their big files freed here, and restores asked for done.
     if (!trials) optional("archive", () => archive.start(app));
+    // The farm (farm/): this machine takes tasks from the person's queue, on a prod Edit only.
+    optional("farm", () => farm.start(app));
     // Script mode: Writer's scripts on this Mac brought in once, and its background work.
     optional("writer", () => writer.start(app, { trials }));
     // Ideas: runs this Mac had going when it stopped, marked stopped in the cloud.
@@ -513,7 +516,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     void (async () => {
       try {
         // Edits' and scripts' locks let go together, inside the quit budget; the log's last lines go up beside them (at most 3 s).
-        await Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), logShip.finish()]);
+        await Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), logShip.finish(), farm.shutdown()]);
       } catch (error) {
         if (!seams.isUnavailable(error)) diag.warn("cloud", `on the way out: ${diag.messageOf(error)}`);
       }
@@ -536,7 +539,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     if (imports > 0) diag.info("update", `${imports} script import(s) stopped before restarting: they carry on after it`);
     jobs.freeze();
     // Saves pushed and locks let go, within the quit's budget.
-    await Promise.race([Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll()]).catch(() => undefined), Bun.sleep(TIMING.QUIT_BUDGET)]);
+    await Promise.race([Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), farm.shutdown()]).catch(() => undefined), Bun.sleep(TIMING.QUIT_BUDGET)]);
     // Every program this run started stops before the new run starts its own on the same files.
     const stopped = await stopChildren();
     if (stopped.length > 0) diag.info("update", `stopped ${stopped.length} process(es) before restarting (${[...new Set(stopped)].join(", ")}): their work carries on after it`);

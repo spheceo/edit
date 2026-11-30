@@ -555,7 +555,7 @@ test("a part taught to run only when asked does nothing until the agent starts i
     expect(said.content[0]!.text).toContain("Taking their watermarks, their labels and other text out of tape");
     expect(said.content[0]!.text).toContain("tight tracked blur");
     while (removalSchedule.progressOf(id).out === 0) await Bun.sleep(20);
-    expect(removalSchedule.statusOf(app, id).background?.label).toMatch(/^Removing their (text|watermarks)/u);
+    expect(removalSchedule.statusOf(app, id).background?.label).toMatch(/^(Blurring their text|Removing their watermarks)/u);
     expect(await removalSchedule.waitForPieces(app, id, 200).catch((error: unknown) => String(error))).toContain("still rendering");
     const waited = removalSchedule.waitForPieces(app, id, 60_000);
     gate.open();

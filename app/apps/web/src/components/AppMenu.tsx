@@ -1,4 +1,5 @@
-// The account menu (your avatar at the top right, or across the top of Home's sidebar: you, Manage account, Settings, Logs, Sign out; a ⋯ when signed out) and the dialogs it opens. Settings: who's signed in, notifications, YouTube, updates and the betas.
+// The account menu and its dialogs. Settings covers the account, notifications,
+// YouTube, exports, storage, and updates.
 
 import { ChevronDown, Ellipsis, LogIn, LogOut, ScrollText, Settings, UserRound } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -331,7 +332,7 @@ function NotificationsGroup() {
   );
 }
 
-/** Edit's settings, laid out as Writer's: who's signed in, then YouTube, updates and the betas; the build and Done at the foot. */
+/** Edit's settings, with the build number and Done at the foot. */
 function SettingsDialog() {
   const person = useAccount((state) => (state.account?.signed_in ? state.account.person : null));
   const status = useUpdate((state) => state.status);

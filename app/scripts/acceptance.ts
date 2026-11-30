@@ -285,6 +285,27 @@ const shot = async (page: Page, name: string) => {
   if (result?.data) writeFileSync(join(OUT, `${name}.png`), Buffer.from(result.data, "base64"));
 };
 
+/** This fixture has no channel and must still open in the current editor. */
+async function editorUi(page: Page): Promise<void> {
+  const ui = await page.js(`(async () => {
+    const paint = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const toggle = document.querySelector('button[aria-label="Timeline (T)"]');
+    const visible = document.querySelector('[data-timeline]') !== null;
+    if (!visible) toggle?.click();
+    await paint();
+    const labels = document.querySelector('[data-timeline]')?.textContent ?? "";
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true }));
+    await paint();
+    const settings = [...document.querySelectorAll('[role="dialog"]')].find((dialog) => dialog.querySelector('h2')?.textContent === "Settings");
+    const versionSwitch = /Edit V[12]/i.test(settings?.textContent ?? "");
+    [...settings?.querySelectorAll('button') ?? []].find((button) => button.textContent === "Done")?.click();
+    if (!visible) toggle?.click();
+    return { timeline: labels.includes("Footage") && labels.includes("Captions"), settings: settings !== undefined, versionSwitch };
+  })()`);
+  check("current editor timeline", ui.timeline, ui.timeline ? "Footage and Captions rows" : "the current Timeline button or rows are missing");
+  check("Settings uses one editor", ui.settings && !ui.versionSwitch, !ui.settings ? "Settings didn't open" : ui.versionSwitch ? "the old Edit V2 switch is still visible" : "no version switch");
+}
+
 async function pageChecks(id: string): Promise<void> {
   if (chromePath() === null) {
     record("the page's player", "skip", "no Chrome on this machine");
@@ -306,6 +327,7 @@ async function pageChecks(id: string): Promise<void> {
     }
     await sleep(50);
   }
+  await editorUi(page);
   // Every error the viewer shows on the way, not only the last (a new source clears it).
   const seen: string[] = [];
   const noteError = async () => {

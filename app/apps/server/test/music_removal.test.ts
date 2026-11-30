@@ -2,15 +2,16 @@
 // source's clock, and the team can bring a lost word back by crossfading to the
 // original, then lengthen, shorten or undo it (Sphe and JJ, Nov 23).
 
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import * as relay from "../src/relay.ts";
 import { ffmpeg } from "../src/tools.ts";
 
 import type { Clip, Project } from "../src/model.ts";
-import { applyBringBack, buildFile, layout, moveToCleaned, replaceCleaned, offWord, oneSidedIn, ORIGINAL_SOUND, outOfFades, playedIn, requests, soundsToClean, spanFrames } from "../src/music_removal.ts";
+import { applyBringBack, buildFile, isolatedPiece, isolateTiming, layout, moveToCleaned, replaceCleaned, offWord, oneSidedIn, ORIGINAL_SOUND, outOfFades, playedIn, requests, soundsToClean, spanFrames } from "../src/music_removal.ts";
 import { cleanedInfo, cleanedMarker, covers, enforceCleanedSound, merged, missing, soundSourceId, type Stretch } from "../src/music_removed.ts";
 import { footageOf, soundUses } from "../src/project.ts";
 import { footageSound } from "../src/subtitles.ts";
@@ -536,3 +537,62 @@ test.skipIf(Bun.which("ffmpeg") === null)("a piece laid between what's already c
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a request the relay never answers is sent again, and one refused as too many at once waits and goes again (Woman Swears, Nov 30)", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edit-isolate-"));
+  const input = path.join(dir, "in.wav");
+  Bun.spawnSync([ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=8", "-ac", "1", "-ar", "44100", input]);
+  let asked = 0;
+  // Answered only as the server stops (a stop waits for every request).
+  const hung: (() => void)[] = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: async (request) => {
+      asked++;
+      await request.arrayBuffer();
+      // The first is never answered; the second is refused as too many at once; the third is answered.
+      if (asked === 1) return new Promise<Response>((answer) => hung.push(() => answer(new Response("late"))));
+      if (asked === 2) return Response.json({ error: "Too many requests at once; try again in a minute." }, { status: 429 });
+      return new Response("cleaned", { headers: { "content-type": "audio/mpeg" } });
+    },
+  });
+  const timing = { ...isolateTiming };
+  const spies = [spyOn(relay, "url").mockReturnValue(`http://127.0.0.1:${server.port}`), spyOn(relay, "signedHeaders").mockResolvedValue({})];
+  isolateTiming.answerMs = () => 300;
+  isolateTiming.busyMs = 10;
+  try {
+    const piece = await isolatedPiece(input, dir, [0, 6]);
+    expect(asked).toBe(3);
+    expect(piece.sent).toBe(6);
+    expect(fs.readFileSync(piece.file, "utf8")).toBe("cleaned");
+  } finally {
+    Object.assign(isolateTiming, timing);
+    for (const spy of spies) spy.mockRestore();
+    for (const answer of hung) answer();
+    await server.stop(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a relay that never answers fails the request after its tries rather than holding it for good", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edit-isolate-"));
+  const input = path.join(dir, "in.wav");
+  Bun.spawnSync([ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=8", "-ac", "1", "-ar", "44100", input]);
+  let asked = 0;
+  const hung: (() => void)[] = [];
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => (asked++, new Promise<Response>((answer) => hung.push(() => answer(new Response("late"))))) });
+  const timing = { ...isolateTiming };
+  const spies = [spyOn(relay, "url").mockReturnValue(`http://127.0.0.1:${server.port}`), spyOn(relay, "signedHeaders").mockResolvedValue({})];
+  isolateTiming.answerMs = () => 200;
+  try {
+    await expect(isolatedPiece(input, dir, [0, 6])).rejects.toThrow("no answer in 0 s");
+    expect(asked).toBe(3);
+  } finally {
+    Object.assign(isolateTiming, timing);
+    for (const spy of spies) spy.mockRestore();
+    for (const answer of hung) answer();
+    await server.stop(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}, 20_000);

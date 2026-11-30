@@ -199,7 +199,7 @@ export function routes(router: Router<App>): void {
   router.post("/api/farm/machines/{name}/{action}", async (context) => {
     requireLocalCli(context);
     const action = context.params.action ?? "";
-    if (!["kick", "drain", "undrain", "rename"].includes(action)) throw bad("kick, drain, undrain or rename");
+    if (!["kick", "unkick", "drain", "undrain", "rename"].includes(action)) throw bad("kick, unkick, drain, undrain or rename");
     const given = action === "rename" ? await readJson<{ name?: unknown }>(context) : null;
     return call(() => b(context).mutation("machine", { machine: decodeURIComponent(context.params.name ?? ""), action, ...(typeof given?.name === "string" ? { name: given.name } : {}) }));
   });

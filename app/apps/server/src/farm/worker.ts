@@ -11,7 +11,10 @@
 // mayRun says no), what they'd feel is given back to the queue without
 // counting an attempt (`Yield`). A failure is reported and Convex tries it on
 // another machine, unless it's `Final` (the project's gone). Lines a task
-// logs go up in batches every LOG_MS. A kicked machine stops for good.
+// logs go up in batches every LOG_MS. A kicked machine stops for good. Signed
+// out (or the sign-in ended: a kick ends it too), what runs here stops, the
+// watch goes, and it does nothing (no beat, no claim, no line in the log)
+// until someone signs in again.
 
 import * as diag from "../diag.ts";
 import type { Backend } from "./convex.ts";
@@ -75,6 +78,8 @@ export interface Deps {
   execute(task: Claimed, io: TaskIo): Promise<unknown>;
   /** Each beat, after the heartbeat (the demand's refresh, demand.ts). */
   afterBeat?(): Promise<void>;
+  /** Whether someone is signed in here (none: no beat, no claim). */
+  signedIn?(): boolean;
   /** Tests make these short. */
   every?: { beatMs?: number; renewMs?: number; logMs?: number };
 }
@@ -136,10 +141,24 @@ export class Worker {
     );
   }
 
+  /** Nobody signed in here: nothing to say or take as nobody. */
+  private away(): boolean {
+    return this.deps.signedIn?.() === false;
+  }
+
+  /** The sign-in ended (signed out, or kicked: accounts.ts): what runs here stops and the watch goes; the beats wait, quietly, for a sign-in. */
+  signedOut(): void {
+    if (this.stopped) return;
+    this.watching?.();
+    this.watching = null;
+    for (const run of this.running.values()) this.end(run, { kind: "gone" });
+    diag.info("farm", "signed out: this machine takes no farm work until someone signs in");
+  }
+
   /** One heartbeat (one at a time); the watch for work starts after the first that lands. */
   beat(): Promise<void> {
     this.beating ??= (async () => {
-      if (this.stopped) return;
+      if (this.stopped || this.away()) return;
       try {
         await this.deps.backend.mutation("heartbeat", await this.deps.beat());
         if (this.watching === null) this.watch();
@@ -177,7 +196,7 @@ export class Worker {
         if (this.stopped) return;
         // Made again after REWATCH_MS (or at the next beat that lands, whichever is later).
         const timer = setTimeout(() => {
-          if (!this.stopped && this.watching === null) this.watch();
+          if (!this.stopped && !this.away() && this.watching === null) this.watch();
         }, REWATCH_MS);
         timer.unref?.();
       },
@@ -194,7 +213,7 @@ export class Worker {
 
   /** Claims what it may start now, one at a time, until Convex has nothing for it. */
   async claim(): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.away()) return;
     if (this.claiming) {
       this.again = true;
       return;

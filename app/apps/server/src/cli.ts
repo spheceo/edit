@@ -49,7 +49,8 @@ USAGE
   edit tasks [-f] [--all] The farm's queue (-f: live)
   edit task <id> [logs [-f]|cancel|retry|move <machine>]
   edit machines           Your machines: load, idle, power, encoders, disk, footage, task, up/down
-  edit machine <name> kick|drain|undrain|rename <new>
+  edit machine <name> kick|unkick|drain|undrain|rename <new>
+                          kick: no more work, and signed out of Edit there until an admin unkicks it
   edit on <machine> <command…>
                           Any edit command (or sh …) on another machine; admins only, its owner sees it
   edit footage where|pull|evict <id>

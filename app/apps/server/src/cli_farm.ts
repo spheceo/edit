@@ -7,7 +7,7 @@
 //   edit tasks [-f] [--all]                the queue (yours; everyone's for an admin with --all), live with -f
 //   edit task <id> [logs [-f]|cancel|retry|move <machine>]
 //   edit machines                          load, idle, power, encoders, footage held, build, what runs, up or down
-//   edit machine <name> kick|drain|undrain|rename <new>
+//   edit machine <name> kick|unkick|drain|undrain|rename <new>   kick also signs it out of Edit; unkick (admins) lets it back
 //   edit on <machine> <command…>           any edit command (or `sh …`) on that machine; admins only
 //
 // `--json` prints what the server answered instead of a table.
@@ -240,7 +240,7 @@ export async function run(args: string[]): Promise<void> {
       }
       case "machine": {
         const [name, action, ...more] = words;
-        if (name === undefined || action === undefined || !["kick", "drain", "undrain", "rename"].includes(action)) throw new Error("edit machine <name> kick|drain|undrain|rename <new>");
+        if (name === undefined || action === undefined || !["kick", "unkick", "drain", "undrain", "rename"].includes(action)) throw new Error("edit machine <name> kick|unkick|drain|undrain|rename <new>");
         if (action === "rename" && more.length === 0) throw new Error("edit machine <name> rename <new name>");
         const done = await api<{ name: string; status: string }>("POST", `/api/farm/machines/${encodeURIComponent(name)}/${action}`, action === "rename" ? { name: more.join(" ") } : {});
         print(given.json, done, () => `${done.name}: ${done.status}`);

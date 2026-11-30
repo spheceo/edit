@@ -3,7 +3,7 @@
 // that stretch of audio is laid where the cut-in is. The cut-in is lengthened
 // to it and everything after moves with it, so the timeline stays butted.
 
-import { voiceOf } from "./channels.ts";
+import { channelOf, voiceOf } from "./channels.ts";
 import * as fs from "node:fs";
 
 import type { App } from "./app.ts";
@@ -484,7 +484,10 @@ export async function revoice(app: App, id: string, cutIn: number, text: string 
   // Its words, for get_edit_context's cut-in timings and the mutes.
   const media = mediaOf(saved.project, mediaId);
   if (media !== undefined) await transcript(app, media);
-  return { ...report, rev: saved.rev, then: "run mute_house_words over the whole timeline (its mutes were cleared)" };
+  // Which voice spoke it, so the agent can say so (Nov 30: it asked Sphe to listen and confirm it was theirs).
+  const named = channelOf(saved.project);
+  const spokenBy = named?.narration?.kind === "voice" && named.narration.id === narrator ? named.narration.name : narrator === HOUSE_VOICE ? "the house voice" : narrator;
+  return { ...report, voice: spokenBy, rev: saved.rev, then: "run mute_house_words over the whole timeline (its mutes were cleared)" };
 }
 
 /** Whether any cut-in already plays a voice-over. */

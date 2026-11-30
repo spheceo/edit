@@ -9,6 +9,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 
+import { chunkBudget } from "../src/export_farm.ts";
 import * as localFirst from "../src/local_first.ts";
 import * as storage from "../src/storage.ts";
 
@@ -182,6 +183,26 @@ test("whole copies' fills beside a play, by the line's measured speed: four at r
     expect([mbit, playing >= before]).toEqual([mbit, true]);
     before = playing;
     lines.push(`${mbit === 0 ? "not measured" : `${mbit} Mbit/s`}: at rest 4 fills, held on its spinner 4, playing ${playing}${playing === 0 ? " (only the next minute's files, one at a time)" : " (and the next minute's files, at least one)"}`);
+  }
+  console.log(lines.join("\n"));
+});
+
+// Nov 30: the chunk cache (export_farm.ts) is a quarter of the room over what Edit keeps free, at most 8 GB: a cache,
+// never room taken from footage.
+test("on the team's Macs: what the chunk cache may hold, and more room never holds less", () => {
+  const lines: string[] = [];
+  for (const mac of MACS) {
+    const budget = chunkBudget(mac.free, 0);
+    expect([mac.who, budget <= Math.max(0, mac.free - 15 * GB)]).toEqual([mac.who, true]);
+    lines.push(`${mac.who}: has ${mac.free / GB} GB free; the chunk cache may hold ${(budget / GB).toFixed(1)} GB`);
+  }
+  expect(chunkBudget(17 * GB, 0)).toBeCloseTo(0.5 * GB, -6);
+  expect(chunkBudget(10 * GB, 0)).toBe(0);
+  let before = 0;
+  for (let free = 0; free <= 150 * GB; free += GB) {
+    const now = chunkBudget(free, 0);
+    expect(now >= before).toBe(true);
+    before = now;
   }
   console.log(lines.join("\n"));
 });

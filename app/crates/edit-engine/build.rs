@@ -25,8 +25,11 @@ fn hash_tree(path: &Path, hasher: &mut std::collections::hash_map::DefaultHasher
 
 fn main() {
     println!("cargo:rerun-if-changed=src/mac_media.m");
-    // What draws and encodes an export's picture: a chunk made by other code
-    // is never reused (chunks.rs).
+    // What draws and encodes an export's picture, and what mixes its sound:
+    // not part of any key (a nightly would throw every kept chunk away), but
+    // a test (chunks.rs `the_render_version_is_looked_at_when_the_render_code_changes`)
+    // fails when either changes, so whoever changed it decides whether
+    // `chunks::RENDER_VERSION` or `mix::SOUND_VERSION` goes up.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for path in [
         "../edit-render/src",
@@ -35,7 +38,7 @@ fn main() {
         "../edit-core/src/eval.rs",
         "src/render.rs",
         "src/export.rs",
-        "src/chunks.rs",
+        "src/pipe_writer.rs",
         "src/mac_media.m",
     ] {
         println!("cargo:rerun-if-changed={path}");
@@ -46,17 +49,9 @@ fn main() {
         hasher.finish()
     );
     // What mixes and encodes an export's sound (the mixer, the model's mutes
-    // and segments, the decoders): a sound made by other code is never reused.
+    // and fades, the tempo change).
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for path in [
-        "../edit-core/src",
-        "src/mix.rs",
-        "src/render.rs",
-        "src/export.rs",
-        "src/util.rs",
-        "src/mac_media.rs",
-        "src/mac_media.m",
-    ] {
+    for path in ["../edit-core/src/eval.rs", "src/mix.rs", "src/tempo.rs"] {
         println!("cargo:rerun-if-changed={path}");
         hash_tree(Path::new(path), &mut hasher);
     }

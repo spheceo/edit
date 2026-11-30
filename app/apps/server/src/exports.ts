@@ -60,6 +60,8 @@ export interface StartExtra {
   stretch?: boolean;
   /** A stretch's batch's row in jobs.json (ranges.ts): noted as moving as the stretch's render moves, as an export's own row is. */
   beats?: string;
+  /** Every chunk of its picture is in the chunk cache (export_farm.ts `assemble`): its footage isn't fetched or cut, only its sound copied. */
+  stitch?: boolean;
 }
 
 /**
@@ -124,6 +126,8 @@ interface Running {
   cancelQueued?: () => void;
   /** A batch's stretch (`StartExtra.stretch`). */
   stretch?: boolean;
+  /** Its picture all in the chunk cache (`StartExtra.stitch`). */
+  stitch?: boolean;
   /** The row in jobs.json its progress notes as moving (`beatRows`): its own, or a stretch's batch's. */
   beats?: string;
   /** About how big its file is (`exportBytes`), and a share's review copy beside it: what the disks are asked for again as it starts. */
@@ -1921,7 +1925,7 @@ export class ExportRegistry implements seams.Exports {
     const review = extra.share === true ? reviewBytes(Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1)) : 0;
     const beats = extra.stretch === true ? extra.beats : key;
     const note = extra.note || undefined;
-    const running: Running = { output: path, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), bytes: size, review, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
+    const running: Running = { output: path, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), ...(extra.stitch === true ? { stitch: true } : {}), bytes: size, review, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
     this.jobs.set(project.id, running);
     let upload = false;
     try {
@@ -2093,7 +2097,7 @@ export class ExportRegistry implements seams.Exports {
             let exported = reading;
             let originals: seams.Originals | null = null;
             try {
-              [exported, originals] = await seams.cloudMedia.forExport(reading, plan.start, plan.end, store.cacheDir(), () => running.cancelled, onPrep, running.stop.signal);
+              [exported, originals] = await seams.cloudMedia.forExport(reading, plan.start, plan.end, store.cacheDir(), () => running.cancelled, onPrep, running.stop.signal, running.stitch === true ? { picture: false } : {});
             } catch (error) {
               if (!seams.isUnavailable(error)) throw error;
             }

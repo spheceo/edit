@@ -7,4 +7,8 @@ export type Encoders = { videotoolbox: boolean,
 /**
  * An NVIDIA card's encoder, there and answering (FFmpeg lists it with no card or driver).
  */
-nvenc: boolean, hevc: boolean, prores: boolean, mp3: boolean, };
+nvenc: boolean, hevc: boolean, prores: boolean, mp3: boolean, 
+/**
+ * libx264: the shared encoder profile (`EncoderProfile::SwX264`).
+ */
+x264: boolean, };

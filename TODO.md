@@ -22,6 +22,13 @@ The one list of work that isn't done. An item is deleted from this file when it'
   - Transient-prefix lifecycle rules are live in dev and prod. Audit remaining orphan objects before deleting them.
   - Turn on `footage:sweep` in the `accounts` repo (`convex/footage.ts` `SWEEP = { clear: false }`) once every Mac can restore archived footage.
 
+- **Render farm's chunks (`export_farm.ts`)**:
+  - Add `edit/render-chunks/` (e.g. 30 days) and `edit/exports/*/farm/` snapshots (e.g. 7 days) to R2's transient-prefix lifecycle rules; nothing deletes them yet.
+  - The relay's `WRITABLE` has `edit/render-chunks/` (apps/relay/src/authz.ts): deploy the dev relay to try it as a non-admin; prod gets it with the next nightly. Admins write there already.
+  - Check `sw-x264`'s `veryfast` (`export::SW_X264_PRESET`) on real footage against `medium`; it's in every shared chunk's key.
+  - The idle pre-render keys chunks as the Share makes them without a channel watermark: a channel with one gets nothing ahead. Put the watermark's media in the pre-render's project too.
+  - Prove on a Mac: a Share after an idle pre-render joins mostly cached chunks; a plain export's time and quality as before (`export_bench`).
+
 ## Deeper engineering (architectural / profiling)
 
 - **Signed-in startup freeze (3–8 s)**: profile a signed-in prod home to find what still blocks startup now that change logs load lazily.

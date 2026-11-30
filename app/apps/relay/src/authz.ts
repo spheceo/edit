@@ -193,6 +193,8 @@ export const WRITABLE = [
   "edit/cleaned/",
   // An agent chat's pictures (chat_pictures.ts), by project and content, so another computer shows them.
   "edit/chat-pictures/",
+  // An export's chunks in the shared encoder profile (export_farm.ts), by content: any machine reuses any machine's.
+  "edit/render-chunks/",
   REPORTS, IDEAS, THUMBNAILS, CHANNELS,
 ];
 

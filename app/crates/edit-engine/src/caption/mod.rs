@@ -3,7 +3,7 @@
 //! behind it is still in the picture: legs, a basket, a shoe), only the letters and the darkest of their outline filled
 //! by LaMa, and the fill steadied along the camera's motion so it doesn't shimmer.
 //!
-//! Built Nov 25 to replace MiniMax on RunPod (slow, failing, paid): judged by eye on four moving bodycam stretches and the
+//! Built Nov 25 and judged by eye on four moving bodycam stretches and the
 //! Hitman notepad stretch ("this feels almost like vmake"), and scored against three stretches whose true picture under
 //! the caption is known (caption-removal-trial/score.py). Ported from caption-removal-trial/remove.py.
 //!

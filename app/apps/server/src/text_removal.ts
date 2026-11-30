@@ -671,7 +671,7 @@ export function proposed(app: App, project: Project): sections.Proposed[] {
   return out.sort((x, y) => x.from - y.from);
 }
 
-/** The sections the model cleans (text_inpaint.ts), on RunPod or this machine's GPU: the intro and the first cases (Sphe, Nov 19); the rest is blurred. */
+/** The sections the model cleans (text_inpaint.ts), on this machine: the intro and the first cases (Sphe, Nov 19); the rest is blurred. */
 export const INPAINT_CASES = 2;
 
 /**
@@ -765,8 +765,6 @@ export async function ensure(app: App, id: string): Promise<void> {
   // A Stop of their text while this plans: nothing from the plan (it was made before it).
   const stopsBefore = textStops.get(id) ?? 0;
   const current = () => (textStops.get(id) ?? 0) === stopsBefore;
-  // The relay's word on RunPod, fresh (a minute old at most) before planning what the model cleans.
-  await inpaint.cloudOn();
   if (typeof app.store?.get !== "function") return;
   let live = app.store.get(id);
   if (live === null || !current()) return;
@@ -787,7 +785,7 @@ export async function ensure(app: App, id: string): Promise<void> {
     if (!taken && isStoppedNow()) return;
   }
   // The files not read by the finder yet are read in the background (`whenFound` plans again as each is done).
-  if (taken && found.available()) {
+  if (taken && (found.available() || cloud.enabled())) {
     const wants = await findWants(live.project, app);
     // Stopped while it worked out what to read: no finder work for it.
     if (!current()) return;

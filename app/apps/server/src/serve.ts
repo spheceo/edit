@@ -452,7 +452,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     // Their see-through watermark out of the footage on the timeline, free, as soon as edits rest (a channel taught its mark).
     // What a channel is taught to take out of its footage (their subtitles, text, watermark), as soon as edits rest.
     optional("removal", () => {
-      // What the job table still has going up isn't on R2 for RunPod yet, put off or not (cloud_media.ts).
+      // Track pending uploads before local storage cleanup runs.
       seams.cloudMedia.noteOriginalsGoingUp(app.store.home);
       removalSchedule.start(app);
     });

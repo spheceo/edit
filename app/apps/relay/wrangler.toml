@@ -37,7 +37,6 @@ VOICES = "scribe"
 # Builds before Nov 11 read DIARIZE ("pyannote" with PYANNOTE_API_KEY); it stayed on for them until every Mac ran a later
 # build (checked Nov 22: the oldest Mac in use is on nightly-85, of Nov 18). Off since; "pyannote" needs VOICES set too.
 DIARIZE = "off"
-REMOVER = "pods"                   # their subtitles cleaned on pods rented from RunPod (remover.ts; Sphe, Nov 20); anything else: Edit's own GPU or the blur
 # Comma-separated voice IDs belonging to ELEVENLABS_VOICES_KEY; all others
 # (including the existing house voice) use ELEVENLABS_MAIN_KEY.
 ELEVENLABS_VOICES_IDS = "vVj9i7yXuhHiV9JHF0kj,QWUeV5PUhJjaGUhu0cKp"
@@ -151,14 +150,13 @@ new_sqlite_classes = ["ExportJobs"]
 tag = "v3-no-export-jobs"
 deleted_classes = ["ExportJobs"]
 
-# Their subtitles' stretches waiting and the RunPod pods rented for them (src/remover.ts).
-[[durable_objects.bindings]]
-name = "REMOVER_PODS"
-class_name = "RemoverPods"
-
 [[migrations]]
 tag = "v4-remover-pods"
 new_sqlite_classes = ["RemoverPods"]
+
+[[migrations]]
+tag = "v5-local-removal"
+deleted_classes = ["RemoverPods"]
 
 # ── dev: edit-relay-dev (Oct 31) ──────────────────────────────────────────
 # What `just dev` and agents call (EDIT_RELAY_URL), with Infisical dev's
@@ -183,7 +181,6 @@ crons = ["15 3 * * *"]
 MEDIA_HOST = "media-dev.spheceo.com"
 VOICES = "scribe"
 DIARIZE = "off"
-REMOVER = "pods"
 CONVEX_CALLER = "1"  # dev Convex (determined-heron-867) has accounts 6d2c2a2's convex/access.ts
 # Thumbnails' OpenArt: the live relay holds the team's one sign-in (openart.ts); dev asks it.
 OPENART_UPSTREAM = "https://edit-relay.sphe-g-personal.workers.dev"
@@ -249,10 +246,6 @@ service = "edit-relay"
 [[env.dev.durable_objects.bindings]]
 name = "BUDGET"
 class_name = "TranscriptionBudget"
-
-[[env.dev.durable_objects.bindings]]
-name = "REMOVER_PODS"
-class_name = "RemoverPods"
 
 [[env.dev.workflows]]
 name = "edit-drive-to-r2-dev"

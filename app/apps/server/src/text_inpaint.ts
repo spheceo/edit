@@ -1,10 +1,7 @@
 // Their subtitles taken out of the picture, not blurred, in the intro and the first two cases. Since Nov 25 a machine
 // with LaMa installed (`LAMA`) cleans every stretch itself, free, a Mac included: the engine's caption.rs brightens the
-// captions' soft shadow back and fills only the letters (Sphe on the trial: "this feels almost like vmake"); MiniMax,
-// here or on RunPod, is what a machine without it still uses. What follows is how that started (Sphe, Nov 19:
-// MiniMax-Remover, run here on this computer's GPU, judged spotless on Cuffed & Caught's footage, beating Vmake's
-// Smart). Only on a machine that has it (`available`: Linux with the model installed in REMOVER, an NVIDIA GPU); every
-// other machine, and every case after the second, keeps the tracked blur (text_blur.ts), with nothing to choose.
+// captions' soft shadow back and fills only the letters. Linux can also run MiniMax with the local weights
+// and an NVIDIA GPU. Without an available model, or after the first two cases, the tracked blur stays.
 //
 // Each marked stretch of a file shown in those sections (text_removal.ts `blurPlan`'s `inpaint`) is tracked first, as
 // for the blur (the same reads, kept the same way: text_blur's track is the mask, so the camera's stamp and the
@@ -12,13 +9,6 @@
 // the model (minimax_worker.py, one process kept alive while there's work, the model loaded once and kept on the GPU):
 // each frame's mask is their words' boxes from the track, grown; what comes back is a stacked see-through strip of
 // their band (`Media::cleans`, what clean_strips.ts lays over every clip of the file there, its tracked blur then off).
-// Where the relay cleans on RunPod (its /health `remover`, apps/relay/src/remover.ts; Sphe, Nov 19: "temporarily disable
-// the local GPU stuff, and then just quickly set up Runpod"), every Edit cleans there instead,
-// many stretches at once, and this machine's GPU isn't used (still the intro and first two cases only: Sphe, Nov 19).
-// Strips are kept by file and seconds, here and on R2 beside the rest (`edit/cleaned/<file>/<from>-<to>.minimax-…`),
-// so a re-cut, another project of the same case, or a restart lays them again with nothing run twice; what was
-// still being cleaned when the server stopped is planned again from the edit when it starts (removal_schedule
-// `resume`) and cleaned again.
 
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -30,13 +20,13 @@ import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
 import * as priority from "./removal_priority.ts";
 import * as finder from "./found.ts";
+import { nvidiaHere } from "./local_gpu.ts";
 import { probe } from "./media.ts";
 import type { Media } from "./model.ts";
 import { type Box, native } from "./native/index.ts";
 import { join } from "./paths.ts";
 import * as playing from "./playing.ts";
 import { freshId } from "./project.ts";
-import * as removerCloud from "./remover_cloud.ts";
 import * as seams from "./seams.ts";
 import * as tools from "./tools.ts";
 import workerSource from "./minimax_worker.py" with { type: "text" };
@@ -90,9 +80,6 @@ export interface InpaintPiece {
   /** waiting: its track (text_blur's) isn't read yet; it's blurred meanwhile. */
   state: "waiting" | "queued" | "running" | "done" | "failed";
   why?: string;
-  /** RunPod's refusal of a GPU for it (an empty account), and when: held back a while (remover_cloud.ts `timing.refusedRetryMs`) before it's sent again; gone once a try gets past it. */
-  refused?: string;
-  refusedAt?: number;
 }
 
 /** The track's boxes of their words over a stretch: text_blur hands it (its samples, per place). */
@@ -111,12 +98,6 @@ const isFile = (path: string) => {
   }
 };
 
-/** Whether the relay cleans on RunPod (remover_cloud.ts: one flag for cleaning, watermarks and the blur's tracks). */
-export const timing = removerCloud.timing;
-export const cloudOn = async (): Promise<boolean> => override === null && (await removerCloud.on());
-export const setCloudOnForTests = (value: boolean): void => removerCloud.setOnForTests(value);
-const cloudNow = (): boolean => override === null && removerCloud.now();
-
 /** Whether this machine could clean with LaMa: the addon has the caption clean (never under tests: a test never starts the real model). */
 const lamaCan = (): boolean => override === null && process.env.NODE_ENV !== "test" && native().captionClean !== undefined;
 /** Whether this machine cleans with LaMa: it could, and LaMa is here (else it's fetched: `fetchLama`). */
@@ -131,7 +112,7 @@ let fetching: Promise<void> | null = null;
 /**
  * LaMa fetched from the cloud once, in the background, the first time it's wanted on a machine that could use it and
  * is signed in; a download cut short carries on from where it stopped (cloud.ts `download`). Until it's here a stretch
- * is cleaned as before (RunPod, or blurred).
+ * is cleaned as before or left blurred.
  */
 function fetchLama(): void {
   if (fetching !== null || !cloud.enabled()) return;
@@ -147,21 +128,19 @@ function fetchLama(): void {
 }
 
 let availableHere: boolean | null = null;
-/** Whether stretches are cleaned with a model: LaMa on this machine, on RunPod (the relay's flag), or MiniMax on this machine (Linux, the model installed, an NVIDIA GPU). */
+/** Whether stretches are cleaned with a model: LaMa or MiniMax on this machine (Linux, the model installed, an NVIDIA GPU). */
 export function available(): boolean {
   if (override !== null) return true;
   if (lamaHere()) return true;
-  if (cloudNow()) return true;
   if (availableHere !== null) return availableHere;
   availableHere =
     // Under tests only a stand-in counts (`useCleaner`): a test never starts the real model on a machine that has it.
     process.env.NODE_ENV !== "test" &&
-    process.platform === "linux" &&
+    nvidiaHere() &&
     isFile(join(REMOVER, "venv", "bin", "python")) &&
     isFile(join(REMOVER, "weights", "transformer", "diffusion_pytorch_model.safetensors")) &&
     isFile(join(REMOVER, "weights", "vae", "diffusion_pytorch_model.safetensors")) &&
-    isFile(join(REMOVER, "repo", "transformer_minimax_remover.py")) &&
-    fs.existsSync("/dev/nvidiactl");
+    isFile(join(REMOVER, "repo", "transformer_minimax_remover.py"));
   return availableHere;
 }
 
@@ -208,8 +187,7 @@ export interface Beneath {
   file: string;
   from: number;
   box: Box;
-  /** Its key on R2, where RunPod's GPU reads it (none: not backed up yet). */
-  key?: string;
+
 }
 
 /** The file's watermark strips over source seconds [from, to) in `project`, and their hash for the shelf ("" with none). */
@@ -217,13 +195,10 @@ export function beneathOf(project: { media: Media[] }, media: string, from: numb
   const strips = project.media
     .filter((one) => one.cleans != null && one.cleans.media === media && one.cleans.what === "watermark" && one.cleans.from < to && one.cleans.to > from)
     .sort((a, b) => a.cleans!.from - b.cleans!.from)
-    .map((one): Beneath => ({ file: one.path, from: one.cleans!.from, box: one.cleans!.box, ...(cloudKeyOf(one) === undefined ? {} : { key: cloudKeyOf(one) }) }));
+    .map((one): Beneath => ({ file: one.path, from: one.cleans!.from, box: one.cleans!.box }));
   const under = strips.length === 0 ? "" : createHash("sha256").update(strips.map((one) => one.file.slice(one.file.lastIndexOf("/") + 1)).join("|")).digest("hex").slice(0, 10);
   return { strips, under };
 }
-
-/** A file's key on R2 (its original), if it has one RunPod may read (none while it's still going up from here). */
-const cloudKeyOf = removerCloud.keyOf;
 
 /** Whether a watermark piece of the file over [from, to) is still being made (watermark_removal.ts; removal_schedule.ts sets it): a stretch waits for it. */
 export const watermarks = { pending: (_id: string, _media: string, _from: number, _to: number): boolean => false };
@@ -299,11 +274,7 @@ async function keep(app: App, source: string, from: number, to: number, file: st
 // The worker
 
 interface Request {
-  /** The footage's key on R2 (RunPod reads it there), when it has one. */
-  inputKey?: string;
-  /** The piece it's for (a Stop cancels its RunPod job). */
-  piece?: string;
-  /** Whether the piece is still wanted: false once the person stopped it, even while its job was on the way (its id not back yet). */
+  /** Whether the piece is still wanted after a stop or a new plan. */
   wanted?: () => boolean;
   input: string;
   input_args: string[];
@@ -440,12 +411,11 @@ class Worker implements Cleaner {
 /** LaMa on this machine through the engine (caption.rs): one stretch at a time, the model kept loaded between them. */
 class LocalLama implements Cleaner {
   async clean(request: Request): Promise<Answer> {
-    const { inputKey: _key, piece: _piece, wanted: _wanted, ...rest } = request;
     const clean = native().captionClean;
     if (clean === undefined) return { ok: false, error: "this addon has no caption clean" };
     const started = Date.now();
     try {
-      const answer = await clean(JSON.stringify({ ...rest, found: "", plates: "", key: "" }), LAMA);
+      const answer = await clean(JSON.stringify({ ...request, found: "", plates: "", key: "" }), LAMA);
       // Where the stretch's time went (caption.rs's clock: decode, letters, brighten, motion, lama, write…), to find what sets the pace.
       const spent = Object.entries(answer.seconds ?? {}).map(([step, took]) => `${step} ${took} s`).join(", ");
       diag.info("removal", `LaMa on ${answer.provider ?? "?"}: ${answer.inferred} frames filled, ${answer.carried ?? 0} carried${spent === "" ? "" : ` (${spent})`}`);
@@ -458,81 +428,7 @@ class LocalLama implements Cleaner {
 const lamaCleaner = new LocalLama();
 
 let worker: Worker | null = null;
-const cleaner = (app: App): Cleaner => override ?? (lamaHere() ? lamaCleaner : cloudNow() ? remoteCleaner : (worker ??= new Worker(join(app.store.cacheDir(), "cleaned", "minimax"))));
-
-/** RunPod's GPUs, through the relay (apps/relay/src/remover.ts): the stretch's R2 keys go, its strip comes back by R2. */
-class RunPod implements Cleaner {
-  /** Each running piece's RunPod job and this caller's hold on it (a Stop cancels it: the GPU is paid by the second). */
-  readonly jobs = new Map<string, Held>();
-
-  async clean(request: Request): Promise<Answer> {
-    if (request.inputKey === undefined) return { ok: false, error: "the footage isn't in the cloud yet" };
-    const beneath = request.beneath.map((one) => (one.key === undefined ? null : { key: one.key, from: one.from, box: one.box }));
-    if (beneath.some((one) => one === null)) return { ok: false, error: "a watermark strip under it isn't in the cloud yet" };
-    const { from, fps, width, height, matrix, masks } = request;
-    const started = Date.now();
-    const job = (await removerCloud.call<Held & { out: string }>("POST", "/v1/remover/jobs", { kind: "clean", worker: workerSource, backlog: Math.round(waitingSeconds()), request: { input: request.inputKey, beneath, from, fps, width, height, matrix, masks } })).value;
-    if (request.piece !== undefined) this.jobs.set(request.piece, { id: job.id, sub: job.sub });
-    let misses = 0;
-    try {
-      for (;;) {
-        // Stopped while the job was on the way (Nov 24: a Stop then had no id to cancel, and nine stopped stretches
-        // each kept a lane, asking after their jobs until RunPod's refusal ten minutes later), or since: let go.
-        if (request.wanted?.() === false) {
-          await this.cancel(job);
-          return { ok: false, error: "stopped" };
-        }
-        await Bun.sleep(timing.pollMs);
-        if (request.piece !== undefined && !this.jobs.has(request.piece)) return { ok: false, error: "stopped" };
-        if (Date.now() - started > timing.deadlineMs) {
-          await this.cancel(job);
-          return { ok: false, error: "RunPod didn't finish it in 3 hours" };
-        }
-        let answer: Answer & { pending?: boolean; shared?: boolean };
-        try {
-          const asked = await removerCloud.call<Answer & { pending?: boolean; shared?: boolean }>("GET", `/v1/remover/jobs/${job.id}`);
-          answer = asked.value;
-          misses = 0;
-          if (asked.status === 202) continue;
-        } catch (error) {
-          // The model's own failure (502 with its words) ends it; the relay out of reach a moment is waited out.
-          if (error instanceof removerCloud.RelaySaid || ++misses >= 6) throw error;
-          continue;
-        }
-        if (answer.box != null) await cloud.download(job.out, request.out);
-        // Another caller's too (the same stretch sent twice is one job): the relay takes it away once both had time to read it.
-        if (answer.shared !== true) await cloud.remove([job.out]).catch(() => {});
-        return { ok: true, box: answer.box ?? null, inferred: answer.inferred, seconds: answer.seconds };
-      }
-    } finally {
-      if (request.piece !== undefined) this.jobs.delete(request.piece);
-    }
-  }
-
-  /** The piece's job stopped on RunPod (a person's Stop). */
-  stop(piece: string): void {
-    const job = this.jobs.get(piece);
-    if (job === undefined) return;
-    this.jobs.delete(piece);
-    void this.cancel(job);
-  }
-
-  /** Lets go of this caller's hold on the job (sent twice, a Stop lets go of it once: another caller's hold stays). */
-  private async cancel(job: Held): Promise<void> {
-    const sub = job.sub === undefined ? "" : `?sub=${encodeURIComponent(job.sub)}`;
-    await removerCloud.call("DELETE", `/v1/remover/jobs/${job.id}${sub}`).catch(() => {});
-  }
-}
-
-/** A RunPod job and this caller's hold on it (`sub`; a relay from before holds sends none). */
-interface Held {
-  id: string;
-  sub?: string;
-}
-
-const remoteCleaner = new RunPod();
-/** For tests: the RunPod cleaner itself. */
-export const runPodForTests: Cleaner = remoteCleaner;
+const cleaner = (app: App): Cleaner => override ?? (lamaHere() ? lamaCleaner : (worker ??= new Worker(join(app.store.cacheDir(), "cleaned", "minimax"))));
 
 // ---------------------------------------------------------------------------
 // Each project's stretches, one at a time
@@ -565,12 +461,8 @@ function giveUp(app: App, job: string): void {
   fs.writeFileSync(`${file}.tmp`, JSON.stringify([...jobs]));
   fs.renameSync(`${file}.tmp`, file);
 }
-const queue: { key: string; seconds: number; project: string; piece: InpaintPiece; run: () => Promise<void> }[] = [];
-/** Footage seconds still waiting here to be sent: the relay rents more GPUs when there's a lot (apps/relay/src/remover.ts). */
-const waitingSeconds = (): number => queue.reduce((sum, one) => sum + one.seconds, 0);
+const queue: { project: string; run: () => Promise<void> }[] = [];
 let busy: Promise<void> | null = null;
-/** Stretches cleaned at once: RunPod's workers (the account's 10), or this machine's one GPU. */
-const AT_ONCE_CLOUD = 10;
 /** Stretches LaMa cleans at once on this computer. */
 const LOCAL_AT_ONCE = 2;
 
@@ -692,7 +584,7 @@ async function ensureNow(app: App, id: string, given: InpaintPlan[], masksOf: Ma
   const mine = new Map<string, InpaintPiece>();
   // Every stretch of the plan is in the map before anything is awaited: one still running that the plan keeps stays
   // wanted (`work`'s check) while the rest are looked at, instead of being thrown away as stopped.
-  const all: { plan: InpaintPlan; from0: number; to0: number; first: number; frames: number; from: number; to: number; key: string; piece: InpaintPiece }[] = [];
+  const all: { plan: InpaintPlan; from0: number; to0: number; first: number; frames: number; from: number; to: number; piece: InpaintPiece }[] = [];
   for (const plan of given) {
     const fps = plan.media.fps || 30;
     for (const [from0, to0] of plan.spans) {
@@ -702,11 +594,11 @@ async function ensureNow(app: App, id: string, given: InpaintPlan[], masksOf: Ma
       const key = keyOf(plan.media.id, from, to);
       const piece: InpaintPiece = mine.get(key) ?? was?.get(key) ?? { key, media: plan.media.id, name: plan.media.name, from, to, state: "waiting" };
       mine.set(key, piece);
-      all.push({ plan, from0, to0, first, frames, from, to, key, piece });
+      all.push({ plan, from0, to0, first, frames, from, to, piece });
     }
   }
   pieces.set(id, mine);
-  for (const { plan, from0, to0, first, frames, from, to, key, piece } of all) {
+  for (const { plan, from0, to0, first, frames, from, to, piece } of all) {
     const fps = plan.media.fps || 30;
     const beneath = beneathOf(live.project, plan.media.id, from, to);
     const strips = beneath.strips;
@@ -742,17 +634,6 @@ async function ensureNow(app: App, id: string, given: InpaintPlan[], masksOf: Ma
       if (!stands()) return;
       continue;
     }
-    // RunPod refused a GPU for it: sent again once its hold (remover_cloud.ts `timing.refusedRetryMs`) has passed (each try is refused only after ten
-    // minutes); one cleaned meanwhile on another computer (the shelf, above) is laid at once.
-    // (Whatever its state: one waiting a moment on a watermark piece over it keeps its hold.)
-    if (piece.refusedAt !== undefined && Date.now() - piece.refusedAt < removerCloud.timing.refusedRetryMs) continue;
-    // Not on the shelf, and its original still going up from here while RunPod cleans: cleaned once it's up (removal_schedule.ts wakes it),
-    // where it was sent for a file R2 hadn't got and failed.
-    const original = plan.media.cloud?.original;
-    if (cloudNow() && original !== undefined && cloud.waitFor(original, id, plan.media.name)) {
-      piece.state = "waiting";
-      continue;
-    }
     // Only expand per-frame masks when we actually need to queue work.
     const boxes = masksOf(plan.source, from0, to0, fps, first, frames);
     if (boxes === null) {
@@ -760,7 +641,7 @@ async function ensureNow(app: App, id: string, given: InpaintPlan[], masksOf: Ma
       continue;
     }
     piece.state = "queued";
-    queue.push({ key, seconds: to - from, project: id, piece, run: () => work(app, id, plan, piece, from, to, first, boxes, strips, under) });
+    queue.push({ project: id, run: () => work(app, id, plan, piece, from, to, first, boxes, strips, under) });
     // Started at once, not when the whole plan is through: the rest of a plan can wait a long while (a stretch from the
     // shelf laid only once its project isn't playing), and every stretch queued before it, of every project, waited
     // with it (Nov 27, mandalorian: 312 stretches queued and both lanes idle for 25 minutes while a page played).
@@ -778,9 +659,6 @@ export function lanesNow(): { lanes: number; queued: number; queuedBy: Record<st
 
 async function work(app: App, id: string, plan: InpaintPlan, piece: InpaintPiece, from: number, to: number, first: number, boxes: Box[][], beneath: Beneath[], under: string): Promise<void> {
   piece.state = "running";
-  // A refusal from a try before is this try's to say again, or not.
-  delete piece.refused;
-  delete piece.refusedAt;
   const job = jobKey(plan.source, from, to);
   tries.set(job, (tries.get(job) ?? 0) + 1);
   const dir = join(app.store.cacheDir(), "cleaned", "work");
@@ -794,7 +672,6 @@ async function work(app: App, id: string, plan: InpaintPlan, piece: InpaintPiece
     const [width, height] = [plan.media.width || 1920, plan.media.height || 1080];
     const input = await cloudMedia.originalInput(app.store.cacheDir(), plan.media);
     const started = Date.now();
-    const inputKey = cloudKeyOf(plan.media);
     const request = { input, input_args: tools.urlArgs(input), from: first / fps, fps, width, height, matrix: matrixOf(height), masks: pixelsOf(boxes, width, height), out, beneath };
     // The person's Stop while it waited or the still clean ran: no model run is started for it, and nothing it made is laid.
     const wanted = () => pieces.get(id)?.get(piece.key) === piece;
@@ -805,7 +682,7 @@ async function work(app: App, id: string, plan: InpaintPlan, piece: InpaintPiece
       piece.why = "stopped";
       return;
     }
-    const answer: Answer = still ?? (await cleaner(app).clean({ ...(inputKey === undefined ? {} : { inputKey }), piece: `${id} ${piece.key}`, wanted, ...request }));
+    const answer: Answer = still ?? (await cleaner(app).clean({ ...request, wanted }));
     // Stopped meanwhile: nothing it made is laid, and no failure is said of it.
     if (!wanted()) {
       piece.state = "failed";
@@ -822,22 +699,6 @@ async function work(app: App, id: string, plan: InpaintPlan, piece: InpaintPiece
   } catch (error) {
     piece.state = "failed";
     piece.why = diag.messageOf(error);
-    // RunPod refusing it a GPU: held back a while rather than sent again at once, and no try spent; so is every stretch
-    // still waiting here to be sent (each would be refused only after another ten minutes at the relay).
-    if (removerCloud.refusal(error)) {
-      const at = Date.now();
-      Object.assign(piece, { refused: piece.why, refusedAt: at });
-      tries.set(job, Math.max(0, (tries.get(job) ?? 1) - 1));
-      removerCloud.held(id);
-      if (cloudNow()) {
-        const held = queue.splice(0, queue.length);
-        for (const one of held) {
-          Object.assign(one.piece, { state: "failed", why: piece.why, refused: piece.why, refusedAt: at });
-          removerCloud.held(one.project);
-        }
-        if (held.length > 0) diag.warn("removal", `${held.length} stretch(es) waiting to go to RunPod held back with the one it refused: ${piece.why}`);
-      }
-    }
     diag.warn("removal", `${id}: ${label} couldn't be cleaned by the model (it stays blurred): ${piece.why}`);
   } finally {
     fs.rmSync(out, { force: true });
@@ -858,7 +719,7 @@ function drain(): void {
   // LaMa here takes two stretches at once: the engine keeps one model, held only while it fills a frame, so one
   // stretch's reading, motion and levelling go on while the other's frame is filled (Nov 27, mandalorian: one at a time,
   // LaMa was 124 s of a 472 s stretch and the 4060 sat mostly idle).
-  const most = lamaHere() ? LOCAL_AT_ONCE : cloudNow() ? AT_ONCE_CLOUD : 1;
+  const most = lamaHere() ? LOCAL_AT_ONCE : 1;
   while (lanes.size < most && queue.length > 0) {
     // Its first stretch is taken off the queue before this line returns, so the count above is right.
     const lane = (async () => {
@@ -934,10 +795,9 @@ export async function reject(app: App, id: string, key: string, why: string): Pr
   return again ? "taken out; it's cleaned once more (blurred meanwhile)" : "taken out; it stays blurred";
 }
 
-/** The person's Stop: nothing more is cleaned (what's done is kept), and its stretches on RunPod are let go. */
+/** The person's Stop: nothing more is cleaned. Completed parts stay in the edit. */
 export function stop(id: string): void {
-  for (let at = queue.length - 1; at >= 0; at--) if (piecesOf(id).some((one) => one.key === queue[at]!.key)) queue.splice(at, 1);
-  for (const one of piecesOf(id)) remoteCleaner.stop(`${id} ${one.key}`);
+  for (let at = queue.length - 1; at >= 0; at--) if (queue[at]!.project === id) queue.splice(at, 1);
   pieces.delete(id);
 }
 

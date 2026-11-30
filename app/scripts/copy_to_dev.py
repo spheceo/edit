@@ -122,7 +122,7 @@ def main():
     for prefix in prefixes:
         keys.update(listed(src_s3, src_bucket, prefix))
     # The finder's boxes of each footage file (found.ts `cloudKeyOf`), where it read them: without them every copied
-    # project's footage is read again on RunPod (Nov 24, the M1 Air's run on Hitman's copy: 36 reads queued).
+    # project's footage can reuse cached finder results.
     for source in sources:
         key = f"edit/cleaned/found/{hashlib.sha256(source.encode()).hexdigest()[:32]}.v{FOUND_VERSION}.json"
         if size_of(src_s3, src_bucket, key) is not None:

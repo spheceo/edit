@@ -44,7 +44,6 @@ import type { AdjustmentClip, Keyframe, Media, Project, VideoClip } from "./mode
 import { native, type Box, type ScreenText } from "./native/index.ts";
 import { join } from "./paths.ts";
 import * as playing from "./playing.ts";
-import * as removerCloud from "./remover_cloud.ts";
 import { addTrack, clipEnd, fps as fpsOf, freshId, sample } from "./project.ts";
 import { round } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
@@ -808,14 +807,9 @@ export async function ensure(app: App, id: string, given: BlurPlan[], options: E
             if (samples === null) {
               const size: [number, number] = [plan.media.width || 1920, plan.media.height || 1080];
               const region = regionOf(plan);
-              // Read on a rented CPU machine when the relay does removal there (remover_cloud.ts, the same text_track.ts), else here.
-              const cloudKey = removerCloud.keyOf(plan.media);
-              if (cloudKey !== undefined && (await removerCloud.on())) samples = await removerCloud.track(cloudKey, size, plan.media.fps || 30, region, plan, from, to);
-              else {
-                const input = await cloudMedia.originalInput(app.store.cacheDir(), plan.media);
-                const reading = reader.open(input, size, plan.media.fps || 30, region);
-                samples = await track(plan, from, to, (times, keep) => reading.read(times, keep)).finally(() => reading.close());
-              }
+              const input = await cloudMedia.originalInput(app.store.cacheDir(), plan.media);
+              const reading = reader.open(input, size, plan.media.fps || 30, region);
+              samples = await track(plan, from, to, (times, keep) => reading.read(times, keep)).finally(() => reading.close());
               writeLocalTrack(app, plan.source, from, to, samples);
               void saveCloudTrack(plan.source, from, to, samples);
               diag.info("removal", `${id}: ${plan.media.name} ${Math.round(from)}–${Math.round(to)} s tracked for the blur in ${Math.round((Date.now() - started) / 1000)} s (${samples.length} reads, words in ${samples.filter((one) => one.box !== null).length})`);
@@ -849,15 +843,12 @@ export async function ensure(app: App, id: string, given: BlurPlan[], options: E
  * server stalled at its memory limit (each is one decoder now, its reads on 3 or 4 threads, screen_text.rs `Stretch`).
  */
 export const AT_ONCE = process.platform === "linux" ? Math.min(3, Math.max(1, Math.floor(os.cpus().length / 8))) : 1;
-/** Tracks read at once on rented CPU machines (each a few of a machine's cores there). */
-const CLOUD_AT_ONCE = 16;
-
 function drain(): void {
   if (busy !== null) return;
   const worker = async () => {
     for (let next = queue.shift(); next !== undefined; next = queue.shift()) await next.run();
   };
-  busy = Promise.all(Array.from({ length: removerCloud.now() ? CLOUD_AT_ONCE : AT_ONCE }, worker)).then(() => {}).finally(() => {
+  busy = Promise.all(Array.from({ length: AT_ONCE }, worker)).then(() => {}).finally(() => {
     busy = null;
     if (queue.length > 0) drain();
   });

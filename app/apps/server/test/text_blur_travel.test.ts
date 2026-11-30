@@ -19,7 +19,6 @@ import { join } from "../src/paths.ts";
 import * as asks from "../src/removal_asks.ts";
 import * as removal from "../src/removal_lesson.ts";
 import * as removalSchedule from "../src/removal_schedule.ts";
-import * as removerCloud from "../src/remover_cloud.ts";
 import * as blur from "../src/text_blur.ts";
 import * as tr from "../src/text_removal.ts";
 import * as wm from "../src/watermark_removal.ts";
@@ -37,7 +36,6 @@ afterEach(async () => {
   prevNative = null;
   blur.reader.open = ownOpen;
   found.useFinderForTests(null);
-  removerCloud.setOnForTests(null);
   blur.reset();
   found.reset();
   asks.reset();
@@ -211,7 +209,6 @@ test("Scenario 1: project moved to another computer keeps its blurs, and a re-cu
   const homeB = fixtureHome("blur-travel-b");
   installOcrReads({ 1: [LABEL], 3: [LABEL], 5: [LABEL], 7: [LABEL], 9: [LABEL] });
   teachText({ text: true });
-  removerCloud.setOnForTests(false);
   let ocrReadsA = 0;
   let ocrReadsB = 0;
   let activeComputer: "A" | "B" = "A";
@@ -294,7 +291,6 @@ test("Scenario 1: project moved to another computer keeps its blurs, and a re-cu
 test("Scenario 1b: lay() never removes existing tracked blurs for a file this computer has no record for (legacy project with no cloud record)", async () => {
   const home = fixtureHome("blur-legacy-preserve");
   teachText({ text: true });
-  removerCloud.setOnForTests(false);
   let findCalls = 0;
   let releaseGate = () => {};
   const gate = new Promise<void>((resolve) => (releaseGate = resolve));
@@ -336,7 +332,6 @@ test("Scenario 2: opening a project from the cloud doesn't restart removal that 
   const mock = mockRelay(cloudStore);
   const homeB = fixtureHome("blur-cloud-no-restart");
   teachText({ text: true });
-  removerCloud.setOnForTests(false);
   let findCalls = 0;
   found.useFinderForTests({
     find: async () => {
@@ -393,7 +388,6 @@ test("Scenario 2: opening a project from the cloud doesn't restart removal that 
 test("Scenario 3: a Stop holds — in-flight finder reads (even shared with another project) and in-flight tracks are dropped, and later edits, exports, or partial asks never wipe blurs that were there at the Stop", async () => {
   const home = fixtureHome("blur-stop-holds");
   teachText({ text: true });
-  removerCloud.setOnForTests(false);
   let releaseFinder = () => {};
   const finderGate = new Promise<void>((resolve) => (releaseFinder = resolve));
   let finderStarted = 0;
@@ -473,7 +467,6 @@ test("Scenario 3b: an in-flight blur track that finishes after Stop is dropped i
   const home = fixtureHome("blur-stop-inflight-track");
   installOcrReads({ 1: [LABEL], 3: [LABEL], 5: [LABEL], 7: [LABEL] });
   teachText({ text: true });
-  removerCloud.setOnForTests(false);
   let releaseTrack = () => {};
   const trackGate = new Promise<void>((resolve) => (releaseTrack = resolve));
   let started = false;

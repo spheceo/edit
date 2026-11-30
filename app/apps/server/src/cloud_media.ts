@@ -871,12 +871,6 @@ export function uploadsNow(): { file: string; originalKey: string; uploadOrigina
   return [...uploading.values()].map(({ upload }) => ({ file: upload.file, originalKey: upload.originalKey, uploadOriginal: upload.uploadOriginal, proxy: upload.proxy }));
 }
 
-/** How much of original `key` is up (0 to 1) by the upload sending it now; null when none is. */
-export function upShare(key: string): number | null {
-  const going = [...uploading.values()].find((one) => one.upload.uploadOriginal && one.upload.originalKey === key);
-  return going === undefined || !(going.upload.size > 0) ? null : Math.min(sentOf(going.upload.file) / going.upload.size, 1);
-}
-
 /** Whether an upload of `file` is still going (cache_cleanup leaves its copy alone). */
 export function uploadingNow(file: string): boolean {
   return uploading.has(file);
@@ -1064,8 +1058,7 @@ async function runUpload(upload: Upload, progressed: () => void, moving: () => v
 
 /**
  * Every original the job table has going up from here, noted as not in R2 yet (cloud.ts `goingUp`), as the server
- * starts: a row put off until later isn't started again (`resumeUpload`) until its time, and meanwhile RunPod would be
- * sent its key (remover_cloud.ts `keyOf`). One read of the table, before removal starts.
+ * starts. A job put off until later still protects its local copy until the upload is complete.
  */
 export function noteOriginalsGoingUp(home: string): void {
   for (const job of jobs.list(home, "upload")) {

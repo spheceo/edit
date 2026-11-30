@@ -6,10 +6,15 @@
 // piece); what counts as looked at; and the judge's answer read.
 
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import { dirname, join } from "node:path";
 
 import * as found from "../src/found.ts";
 import { boxAt } from "../src/text_blur.ts";
 import { slotsOf } from "../src/text_track.ts";
+import { fixtureHome } from "./helpers/home.ts";
+import { MockServer } from "./mocks/server.ts";
 
 const file = (masks: found.Mask[], covered: [number, number][] = [[0, 60]]): found.Found => ({ version: 1, width: 1000, height: 500, fps: 10, covered, masks });
 
@@ -131,9 +136,10 @@ test("stretches cleaned from the room's picture at once, by the Mac's memory and
 });
 
 // Nov 26, mandalorian under WSL: its card is /dev/dxg, not /dev/nvidiactl, so the finder installed there was counted
-// as missing and every read went to RunPod, then out of funds.
+// as missing.
 test("an NVIDIA card counts under WSL as on Linux's own driver, and the finder is here only with its venv and a card", async () => {
-  const { nvidiaHere, finderHere } = await import("../src/remover_cloud.ts");
+  const { nvidiaHere } = await import("../src/local_gpu.ts");
+  const { finderHere } = found;
   const os = await import("node:os");
   const venv = `${os.homedir()}/.local/share/edit-finder/venv/bin/python`;
   const only = (...paths: string[]) => (path: string) => paths.includes(path);
@@ -144,4 +150,51 @@ test("an NVIDIA card counts under WSL as on Linux's own driver, and the finder i
   expect(finderHere("linux", only("/dev/dxg", venv))).toBe(true);
   expect(finderHere("linux", only("/dev/dxg"))).toBe(false);
   expect(finderHere("linux", only(venv))).toBe(false);
+});
+
+test("a record read before Nov 24 is read as the rules say now: a label that was a caption's goes, a logo stays", async () => {
+  const { app, cleanup } = fixtureHome("found-older");
+  try {
+    const old = {
+      version: 1,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      covered: [[0, 100]],
+      masks: [...Array.from({ length: 25 }, (_, n): found.Mask => [n * 8, n * 8 + 7, 390, 905, 820, 980, "subtitle"]), [100, 160, 400, 910, 800, 970, "label"], [0, 2999, 1000, 910, 1400, 960, "label"]],
+    };
+    const file = join(app.store.cacheDir(), "cleaned", "found", "drive-before.v1.json");
+    fs.mkdirSync(dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(old));
+    const read = found.foundOf(app, "drive:before")!;
+    expect(read.masks.some((m) => m[0] === 100 && m[6] === "label")).toBe(false);
+    expect(read.masks).toContainEqual([0, 2999, 1000, 910, 1400, 960, "label"]);
+    expect(read.masks.filter((m) => m[6] === "subtitle")).toHaveLength(25);
+    // Still read, not scanned again: its coverage is what it was.
+    expect(found.covers(read, [[0, 100]])).toBe(true);
+    await found.settled();
+  } finally {
+    cleanup();
+  }
+});
+
+test("a machine without the local finder reuses shared finder records", async () => {
+  const mock = MockServer.start();
+  const restore = mock.useEnv({ EDIT_RELAY_TOKEN: "cloud-token" });
+  const { app, cleanup } = fixtureHome("found-shared");
+  try {
+    found.reset();
+    expect(found.available()).toBe(false);
+    const source = "drive:shared-finder";
+    const hash = createHash("sha256").update(source).digest("hex").slice(0, 32);
+    const shared = file([[20, 29, 100, 400, 500, 450, "subtitle"]]);
+    mock.objects.set(`edit/cleaned/found/${hash}.v1.json`, Buffer.from(JSON.stringify({ found: shared })));
+    await found.hydrate(app, [{ source, shown: [[10, 30]] }]);
+    expect(found.foundOf(app, source)).toEqual(shared);
+  } finally {
+    found.reset();
+    cleanup();
+    restore();
+    mock.stop();
+  }
 });

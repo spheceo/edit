@@ -178,6 +178,12 @@ test("on Linux: a desktop's idle time from logind, a server with no session alwa
   expect(headroom.mayRun("small")).toEqual({ ok: false, why: "on battery" });
 });
 
+/** Until `done` says so, or 2 s. */
+async function settled(done: () => boolean): Promise<void> {
+  const until = Date.now() + 2_000;
+  while (!done() && Date.now() < until) await Bun.sleep(10);
+}
+
 test("the guard lets go when memory gets tight, and once after two minutes of no window and no work", async () => {
   const state = { idle: "Display=\n", available: 20 * GB, now: 1_800_000_000_000 };
   linux(state);
@@ -192,6 +198,8 @@ test("the guard lets go when memory gets tight, and once after two minutes of no
     state.now += 5_000;
     await headroom.refresh();
     expect(headroom.headroom().memory.level).toBe("tight");
+    // The let-go runs after it (memory.ts `letGo`, behind whatever else said it can let go): waited for, 2 s at most.
+    await settled(() => asked.length > 0);
     expect(asked).toEqual(["tight"]);
     // Still tight: not again.
     state.now += 5_000;
@@ -203,6 +211,7 @@ test("the guard lets go when memory gets tight, and once after two minutes of no
     await headroom.refresh();
     state.now += headroom.IDLE_LET_GO_MS;
     await headroom.refresh();
+    await settled(() => asked.length > 1);
     expect(asked).toEqual(["tight", "idle"]);
     state.now += headroom.IDLE_LET_GO_MS;
     await headroom.refresh();

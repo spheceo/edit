@@ -209,7 +209,10 @@ async function makeProject(): Promise<string | null> {
     const { file, ...rest } = clip;
     await tool("add_clip", { project_id: id, clip: { ...rest, media: mediaOf(file), start: frames(clip.start), duration: frames(clip.duration) } });
   }
-  await tool("add_text", { project_id: id, text: fixture.title.text, start: fixture.title.start, duration: fixture.title.duration });
+  await tool("add_clip", {
+    project_id: id,
+    clip: { type: "text", text: fixture.title.text, color: "pink", start: frames(fixture.title.start), duration: frames(fixture.title.duration) },
+  });
   check("fixture project", true, `${fixture.clips.length} clips (two cuts), a title, ${lastFrame + 1} frames`);
   return id;
 }

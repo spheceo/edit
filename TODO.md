@@ -17,7 +17,7 @@ The one list of work that isn't done. An item is deleted from this file when it'
 - **Once every Mac is past nightly-97**:
   - Delete `wakeWhatPasses` and `carryOnOlder` (`serve.ts`, `script.ts`, `seams.ts`, `writer/missing.ts`), `ChooseRecordings.tsx` (`too_much`/`failed_recordings`), and `writer/missing.ts`'s `.missing-here` reader.
   - Remove `"Ready for changes"` dead code (`reviews.ts` `resumeShareJob`, Script mode's `ready` field on `review` jobs, relay allowlist `reviews:takeFix`/`declineFix`/`fixProgress`, and `accounts` cloud `reviewPage:requestFix`/`cancelFix`/`remove`).
-  - Remove lessons inbox cloud half (`edit:listLessons`/`noteLesson`/`closeLesson` in `accounts` and `apps/relay/src/authz.ts`, `editLessons` table).
+  - Retire the lessons inbox (`edit:listLessons`/`noteLesson`/`closeLesson` in `accounts` and the relay, then the `editLessons` table). Before dropping it, verify the current workflow covers the two open courtroom lessons: speaker labels on white uppercase subtitles, and matching audio mutes to starred words in sound-only footage.
 - **Cloudflare R2 & footage sweep**:
   - Transient-prefix lifecycle rules are live in dev and prod. Audit orphan objects before deleting them. All 417.3 GB in `repack/scripts/` matched 64 existing Repack scripts on Nov 30. Keep those folders until Repack's saved scripts are retired or their media is migrated.
   - Turn on `footage:sweep` in the `accounts` repo (`convex/footage.ts` `SWEEP = { clear: false }`) once every Mac can restore archived footage.

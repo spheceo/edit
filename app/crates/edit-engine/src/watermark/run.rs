@@ -1170,6 +1170,13 @@ pub fn remove(
                 ended = true;
                 break;
             }
+            // Read for the stretch's context, before any neighbour the reach keeps: let go unprepared (a large work
+            // box narrows its reach, and its read still starts where the whole reach would; Nov 30, a hundred such
+            // frames prepared at once were 2.4 GB before the first was restored).
+            if decoded + reach < next1 {
+                decoded += 1;
+                continue;
+            }
             let picture = Picture {
                 y: buffer.get(..ysize).map(<[u8]>::to_vec).unwrap_or_default(),
                 u: buffer

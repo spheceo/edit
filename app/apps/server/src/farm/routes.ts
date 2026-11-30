@@ -49,7 +49,7 @@ async function call<T>(work: () => Promise<T>): Promise<Response> {
 type Created = { taskId: string; shortId: string; state: string; machine: string | null; why: string | null };
 
 /** A new task: an export, a review link or an agent turn, placed by Convex (or onto `on`). */
-export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; options?: unknown }): Promise<Created> {
+export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; options?: unknown; watermark?: unknown }): Promise<Created> {
   const kind = given.kind;
   if (kind !== "export" && kind !== "review" && kind !== "agent") throw bad("kind: export, review or agent");
   if (typeof given.project !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/u.test(given.project)) throw bad("Name the project.");
@@ -76,6 +76,8 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
     if (typeof given.options !== "object" || given.options === null || Array.isArray(given.options)) throw bad("options: an object");
     args = { options: given.options };
   }
+  // The watermark it carries ("" none); none named: the one its next share would carry (run.ts `markOf`).
+  if (kind === "export" && typeof given.watermark === "string") args = { ...args, watermark: given.watermark };
   // A dev Edit's build isn't a prod one: its tasks run on whatever build the farm's machines are on.
   const build = devEdit() ? undefined : BUILD;
   // Ends when a short id isn't taken (a collision is one in millions: tried with a new id, three times at most).

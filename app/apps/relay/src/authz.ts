@@ -171,6 +171,9 @@ export function channelRefused(found: Caller, op: "read" | "write", key: string)
   return null;
 }
 
+/** The farm's snapshots of an export (`<prefix><project>/<sha256>.json`, and its watermark's picture beside it): a project's own keys. */
+export const FARM_SNAPSHOTS = "edit/farm-snapshots/";
+
 /** Older installed builds can still read their subtitle model. */
 export const READ_ONLY = ["edit/models/"];
 
@@ -195,6 +198,9 @@ export const WRITABLE = [
   "edit/chat-pictures/",
   // An export's chunks in the shared encoder profile (export_farm.ts), by content: any machine reuses any machine's.
   "edit/render-chunks/",
+  // A split export's frozen edit and its watermark's picture (export_farm.ts), by project: one prefix, so an R2
+  // lifecycle rule expires them (Nov 30; they were under the project's exports).
+  FARM_SNAPSHOTS,
   REPORTS, IDEAS, THUMBNAILS, CHANNELS,
 ];
 
@@ -203,7 +209,7 @@ export const LISTABLE = "edit/analysis/";
 
 /**
  * The project a key belongs to: its review's files, its cover, its chat, its
- * exports and smooth-playback renders, its research. Null for shared keys
+ * exports and smooth-playback renders, its research, the farm's snapshots of it. Null for shared keys
  * (footage, named by what it holds). Nov 4 (Sphe: "if we've given someone X
  * permissions, their account literally cannot access anything else"): a
  * project's chat, exports and research were readable by anyone signed in who
@@ -219,6 +225,7 @@ export function projectOfKey(key: string): string | null {
     /^edit\/exports\/playback\/([^/]+)\//,
     /^edit\/exports\/(?!playback\/)([^/]+)\//,
     /^edit\/research\/projects\/([^/]+)\//,
+    /^edit\/farm-snapshots\/([^/]+)\//,
   ];
   for (const pattern of patterns) {
     const found = pattern.exec(key)?.[1];

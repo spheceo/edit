@@ -22,14 +22,13 @@ The one list of work that isn't done. An item is deleted from this file when it'
   - Transient-prefix lifecycle rules are live in dev and prod. Audit remaining orphan objects before deleting them.
   - Turn on `footage:sweep` in the `accounts` repo (`convex/footage.ts` `SWEEP = { clear: false }`) once every Mac can restore archived footage.
   - Decide whether R2 footage nobody has read in 14 days is deleted: the relay keeps each object's last read since its first deploy with `footage_use.ts`; read `edit footage idle` two weeks after that. Only a report until then.
-- **Boat farm, once boat's $20 plan is paid**: run the steps at the top of `scripts/boat-farm.ts` (template, `add 12` with a device-code approval each, `on`), then an export with every Mac busy; the pool's code is tested with the CLI mocked only (`test/boat.test.ts`).
+- **Boat cluster, once boat's $20 plan is paid**: deploy mamagi from the accounts `boat-cluster` branch (heartbeat `slots`), then run the steps at the top of `scripts/boat-farm.ts` (`setup` with its one device-code approval, `on`), then an export with every Mac busy, and a kick. Tested with the CLI mocked only (`test/boat.test.ts`); unproven against boat: an env-scoped API key forking (`boat api-key create --env`, else a full-sandbox key on the head), `boat` on the head's PATH, `--network allow` reaching R2, and `boat push` of the head's Edit onto an older worker.
 
 - **Render farm's chunks (`export_farm.ts`)**:
-  - Add `edit/render-chunks/` (e.g. 30 days) and `edit/exports/*/farm/` snapshots (e.g. 7 days) to R2's transient-prefix lifecycle rules; nothing deletes them yet.
-  - The relay's `WRITABLE` has `edit/render-chunks/` (apps/relay/src/authz.ts): deploy the dev relay to try it as a non-admin; prod gets it with the next nightly. Admins write there already.
+  - Add R2 lifecycle rules: `edit/render-chunks/` 30 days, `edit/farm-snapshots/` 7 days; nothing deletes them yet. Snapshots made before Nov 30 under `edit/exports/<project>/farm/` can be deleted by hand.
+  - The relay's `WRITABLE` has `edit/render-chunks/` and `edit/farm-snapshots/` (apps/relay/src/authz.ts): deploy the dev relay to try it as a non-admin; prod gets it with the next nightly. Admins write there already.
   - Check `sw-x264`'s `veryfast` (`export::SW_X264_PRESET`) on real footage against `medium`; it's in every shared chunk's key.
-  - The idle pre-render keys chunks as the Share makes them without a channel watermark: a channel with one gets nothing ahead. Put the watermark's media in the pre-render's project too.
-  - Prove on a Mac: a Share after an idle pre-render joins mostly cached chunks; a plain export's time and quality as before (`export_bench`).
+  - Prove on a Mac: a split export of a channel with a watermark matches its local export (the watermark over the story, same chunk keys); and a Share after an idle pre-render joins mostly cached chunks; a plain export's time and quality as before (`export_bench`).
 
 - **The farm (`apps/server/src/farm/`, accounts `convex/editFarm.ts`)**: deploy mamagi (`bun run mamagi:deploy` from the accounts `farm` branch) before the first nightly that has it; then on two signed-in Macs, `edit export <id>` lands on the free one, a closed lid sends its task to the other within ~2 min, `edit task <id> cancel` stops it there at once, `edit on <mac> tasks` answers. A kick only refuses the machine's work and commands: a real revocation binds accounts' sign-ins (`accountSessions`) to a machine id so a kick also ends its refresh token.
 

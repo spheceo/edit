@@ -8,7 +8,10 @@
 //                 split into chunks when that finishes sooner over the free
 //                 machines (plan.ts; all chunks sw-x264, the one profile any
 //                 machine makes alike), else exported whole here
-//   export-chunk  one chunk rendered into the shared chunk cache (export_farm.ts)
+//                 (either way under the watermark its next share would carry,
+//                 a channel's own, unless the task names one: `markOf`)
+//   export-chunk  one chunk rendered into the shared chunk cache (export_farm.ts);
+//                 on a boat cluster's head, on one of its workers (boat.ts)
 //   review        the review link's flow: export, share, the link
 //   agent         a turn of the project's agent with the instruction, under the
 //                 project's edit lock (waited for while someone else edits it)
@@ -17,6 +20,7 @@
 // Every wait here names what ends it.
 
 import type { App } from "../app.ts";
+import * as channels from "../channels.ts";
 import { FROM_AFAR } from "../dev_projects.ts";
 import * as exportFarm from "../export_farm.ts";
 import * as speeds from "../export_speeds.ts";
@@ -24,6 +28,7 @@ import * as exportSteps from "../export_steps.ts";
 import * as seams from "../seams.ts";
 import { shortId } from "../short_id.ts";
 import { BUILD } from "../version.ts";
+import { clusterHere } from "./boat.ts";
 import type { Backend } from "./convex.ts";
 import { CHUNK_MEMORY, clock, type PoolMachine, shouldSplit } from "./plan.ts";
 import { type Claimed, Final, type TaskIo, Yield } from "./worker.ts";
@@ -138,9 +143,10 @@ async function exportTask(app: App, deps: RunDeps, task: Claimed, io: TaskIo): P
   const args = parse(task.args);
   await bringHere(app, id);
   const options = typeof args.options === "object" && args.options !== null ? (args.options as Record<string, unknown>) : {};
+  const mark = await markOf(app, id, args);
   const split = await splitPlan(app, deps, task, io);
   if (split !== null) {
-    const settings = { ...app.native.exportDefaults(), ...options };
+    const settings = { ...app.native.exportDefaults(), ...options, ...(mark === undefined ? {} : { extra: { watermark: mark } }) };
     let planned: Awaited<ReturnType<typeof exportFarm.planChunks>> | null = null;
     try {
       planned = await exportFarm.planChunks(app, id, settings, "sw-x264");
@@ -149,7 +155,18 @@ async function exportTask(app: App, deps: RunDeps, task: Claimed, io: TaskIo): P
     }
     if (planned !== null) return splitExport(app, deps, task, io, planned);
   }
-  return wholeExport(app, id, io, args);
+  return wholeExport(app, id, io, { ...args, watermark: mark ?? "" });
+}
+
+/**
+ * The watermark an export task carries, as the export route resolves it (channels.watermarkOf): the one the task names
+ * ("" none), else the one its next share would carry (reviews.ts `nextWatermarkOf`: a channel's project its own).
+ */
+async function markOf(app: App, id: string, args: Record<string, unknown>): Promise<string | undefined> {
+  const project = app.store.get(id)!.project;
+  const named = typeof args.watermark === "string" ? args.watermark : undefined;
+  const picked = named !== undefined ? named || undefined : await (await import("../reviews.ts")).nextWatermarkOf(app.store.home, project);
+  return channels.watermarkOf(project, picked);
 }
 
 /** Whether to split (a decision, logged) — null to export whole. */
@@ -238,7 +255,9 @@ async function chunkTask(app: App, task: Claimed, io: TaskIo): Promise<unknown> 
   if (typeof args.snapshotKey !== "string" || args.chunk === undefined) throw new Final("The chunk's request is incomplete.");
   const began = performance.now();
   io.progress(0, "rendering");
-  await exportFarm.renderChunk(app, args.snapshotKey, args.chunk, "sw-x264", io.signal);
+  const cluster = clusterHere(app);
+  if (cluster !== null) await cluster.render(app, args.snapshotKey, args.chunk, io);
+  else await exportFarm.renderChunk(app, args.snapshotKey, args.chunk, "sw-x264", io.signal);
   const seconds = (performance.now() - began) / 1000;
   speeds.noteChunk(app.store.home, args.chunk.to - args.chunk.from, seconds);
   return { key: args.chunk.key, seconds: Math.round(seconds * 10) / 10 };

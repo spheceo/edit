@@ -968,8 +968,6 @@ export interface BrollSeam {
   smoothInBackground(app: App, projectId: string, clipIds: string[]): string[];
   smoothSlowMotion(app: App, projectId: string, clipId: string): Promise<Json>;
   smoothingPending(projectId: string, project?: Project): string[];
-  /** Clips showing a render an older smoother made, smoothed again (broll.ts). */
-  smoothStaleAgain(app: App, projectId: string): Promise<string[]>;
   /** A still as 30 s of steady footage (off macOS, where pictures don't stay images). */
   /** `signal`: its asker's Cancel (a share's): the wait ends there, and lets go of the renders it put ahead. `range`: an export of those frames, which waits only for the graphics it shows. */
   waitForMaps(app: App, projectId: string, limitMs: number, signal?: AbortSignal, range?: readonly [number, number] | null): Promise<void>;

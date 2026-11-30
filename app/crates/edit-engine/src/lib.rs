@@ -12,7 +12,6 @@
 
 #[cfg(any(target_os = "macos", test))]
 mod behind;
-pub mod caption;
 pub mod censor;
 pub mod chunks;
 pub mod desktop;
@@ -38,7 +37,6 @@ pub mod render;
 pub mod screen_text;
 pub mod seats;
 pub mod sheet;
-pub mod still;
 pub mod tempo;
 #[cfg(not(target_os = "macos"))]
 pub mod text_model;

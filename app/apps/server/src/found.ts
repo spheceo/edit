@@ -35,13 +35,12 @@ import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
 import { nvidiaHere } from "./local_gpu.ts";
 import type { Media } from "./model.ts";
-import { native, type Box } from "./native/index.ts";
+import type { Box } from "./native/index.ts";
 import { join } from "./paths.ts";
 import { merged } from "./removal_sections.ts";
 import * as removalPriority from "./removal_priority.ts";
 import { Semaphore } from "./semaphore.ts";
 import type { Sample } from "./text_track.ts";
-import * as tools from "./tools.ts";
 import * as claude from "./writer/claude.ts";
 
 import assembleSource from "./finder/assemble.py" with { type: "text" };
@@ -60,7 +59,6 @@ import scanSource from "./finder/scan.py" with { type: "text" };
 import slowcopySource from "./finder/slowcopy.py" with { type: "text" };
 import thumbsSource from "./finder/thumbs.py" with { type: "text" };
 import zoneSource from "./finder/zone.py" with { type: "text" };
-import minimaxSource from "./minimax_worker.py" with { type: "text" };
 
 const SCRIPTS: Record<string, string> = {
   "assemble.py": assembleSource,
@@ -77,7 +75,6 @@ const SCRIPTS: Record<string, string> = {
   "roamtrack.py": roamtrackSource,
   "scan.py": scanSource,
   "slowcopy.py": slowcopySource,
-  "minimax_worker.py": minimaxSource,
   "thumbs.py": thumbsSource,
   "zone.py": zoneSource,
 };
@@ -165,89 +162,6 @@ export function foundOf(app: App, source: string): Found | null {
   } catch {
     return null;
   }
-}
-
-/**
- * Stretches cleaned from the room's picture at once: each holds about 0.8 GB with its FFmpegs at its peak (an M1 Air,
- * Nov 24: 0.5 GB the engine, 0.3 GB FFmpeg), so one on an 8 GB Mac, more with room for the rest of Edit and the
- * person's apps, at most half the cores (each is one core) and eight.
- */
-export function stillAtOnceFor(totalBytes: number, cores: number): number {
-  const gb = totalBytes / 2 ** 30;
-  return Math.max(1, Math.min(8, Math.floor(cores / 2), Math.floor((gb - 6) / 1.5)));
-}
-const stillSlots = new Semaphore(stillAtOnceFor(os.totalmem(), os.cpus().length));
-/** A video's first stretch makes its room plate; the rest of that video wait for it and read it. */
-const plating = new Map<string, Promise<unknown>>();
-
-export interface StillRequest {
-  input: string;
-  input_args: string[];
-  from: number;
-  fps: number;
-  width: number;
-  height: number;
-  matrix: string;
-  masks: number[][][];
-  out: string;
-  beneath: unknown[];
-}
-
-/**
- * Their captions out of a stretch filmed by a camera that doesn't move, from the room itself (the engine's still.rs,
- * wherever the addon is, a Mac included): free, on this machine, and the picture is the real one, where the model
- * doubled a notepad and melted hands (Nov 23, the Hitman video). Null when the stretch isn't a still shot or this
- * machine can't: the model takes it as before. The engine stops a stretch that takes over 20 minutes (still.rs `LONGEST`).
- */
-export async function stillClean(app: App, source: string, media: Media[], request: StillRequest, wanted: () => boolean = () => true): Promise<{ ok: true; box: Box | null; inferred: 0 } | null> {
-  const addon = native();
-  if (addon.stillClean === undefined || standIn !== null || foundOf(app, source) === null) return null;
-  const key = source.split("#")[0]!;
-  // Taken before anything is awaited: stretches of a video asked for together all found no plate being made and made
-  // it at once, each (Nov 24: five at a time on a 16 GB Mac; an 8 GB Mac's one still-clean turn hid it).
-  const before = plating.get(key);
-  let made = (): void => {};
-  if (before === undefined) {
-    const gate = new Promise<void>((resolve) => (made = resolve));
-    plating.set(key, gate);
-    void gate.then(() => {
-      if (plating.get(key) === gate) plating.delete(key);
-    });
-  }
-  const others = media.filter((one) => one.kind === "video" && one.cloud?.source !== undefined && one.cloud.source !== source && one.cloud.source.split("#")[0] === key && foundOf(app, one.cloud.source) !== null);
-  const also = await Promise.all(
-    others.map(async (one) => {
-      const input = await cloudMedia.originalInput(app.store.cacheDir(), one).catch(() => null);
-      return input === null ? null : { input, input_args: tools.urlArgs(input), found: fileOf(app, one.cloud!.source!) };
-    }),
-  );
-  const job = JSON.stringify({ ...request, found: fileOf(app, source), plates: join(app.store.cacheDir(), "cleaned", "plates"), key, also: also.filter((one) => one !== null) });
-  try {
-    await before;
-    // Still wanted once its turn comes: a stretch the person stopped while it waited (an 8 GB Mac has one turn) is
-    // never started (Nov 24, the M1 Air: two of Trooper's stopped stretches took that turn for minutes, one twice).
-    const going = stillSlots.with(async () => (wanted() ? await addon.stillClean!(job) : null));
-    const answer = await going;
-    if (answer === null) return null;
-    if (answer.still !== true) {
-      diag.info("removal", `${source} from ${Math.round(request.from)} s: not a still shot (${answer.why ?? "?"}), the model takes it`);
-      return null;
-    }
-    return { ok: true, box: answer.box ?? null, inferred: 0 };
-  } catch (error) {
-    diag.warn("removal", `${source} from ${Math.round(request.from)} s: the still clean stopped, the model takes it: ${diag.messageOf(error)}`);
-    return null;
-  } finally {
-    // The rest of the video go once the first's plate is made (or it failed: the next makes it then).
-    made();
-  }
-}
-
-/** Whether anything the model takes out (a caption or a note) is on between source seconds `from` and `to`. */
-export function captionsIn(found: Found, from: number, to: number): boolean {
-  const fps = found.fps > 0 ? found.fps : 30;
-  const [first, last] = [Math.floor(from * fps), Math.ceil(to * fps)];
-  return found.masks.some((mask) => (mask[6] === "subtitle" || mask[6] === "note") && mask[0] <= last && mask[1] >= first);
 }
 
 /** Whether the finder looked at all of `spans` (source seconds). */

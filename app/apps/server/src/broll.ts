@@ -311,7 +311,7 @@ export async function smoothSlowMotion(app: App, projectId: string, clipId: stri
     throw new Error(ioMessage(error));
   }
   const stem = fileStem(source.name) ?? "clip";
-  // Read once for the whole job, so its key, its note and what makes it agree.
+  // Read once for the whole job, so its key and what makes it agree.
   const gpu = app.native.smoothSupported() ? null : rife(app.store.home);
   const smoother = currentSmoother(app, gpu);
   const key = fingerprint([
@@ -328,7 +328,6 @@ export async function smoothSlowMotion(app: App, projectId: string, clipId: stri
     ...(tail === undefined ? [] : [`held-at-${fixed(stop, 4)}`]),
   ]);
   const out = join(dir, `${stem}-${fixed(speed, 2)}x-${key}.mp4`);
-  noteRender(app.store.home, fileName(out) ?? out, { smoother, source: source.id, source_in: clip.source_in, speed });
   if (!isFile(out)) {
     // A few renders at a time (see `smoothingSlots`); the rest wait their turn.
     const slot = await smoothingSlots.acquire();
@@ -477,71 +476,6 @@ function currentSmoother(app: App, gpu: Rife | null = app.native.smoothSupported
 /** Whether slowed shots smooth in seconds here (VideoToolbox on a Mac, RIFE on Linux's GPU), so they're smoothed unless asked not to. */
 export function smoothsFast(app: App): boolean {
   return app.native.smoothSupported() || rife(app.store.home) !== null;
-}
-
-/** Where a smoothed render came from and what made it, by its file name. */
-interface Render { smoother: string; source: string; source_in: number; speed: number }
-
-function rendersFile(home: string): string {
-  return join(home, "smooth-renders.json");
-}
-
-function renders(home: string): Record<string, Render> {
-  try {
-    return JSON.parse(fs.readFileSync(rendersFile(home), "utf8")) as Record<string, Render>;
-  } catch {
-    return {};
-  }
-}
-
-function noteRender(home: string, name: string, render: Render): void {
-  const all = renders(home);
-  all[name] = render;
-  try {
-    fs.writeFileSync(rendersFile(home), JSON.stringify(all));
-  } catch (error) {
-    diag.warn("broll", `noting smoothed render ${name}: ${ioMessage(error)}`);
-  }
-}
-
-/**
- * Clips showing a render an older smoother made on this machine, put back to
- * the slowed footage it came from and smoothed again: VideoToolbox's renders
- * before Nov 5 had every made frame far darker than the real ones, a flicker
- * four frames in five. Where a render came from, and what made it, is in this
- * machine's `smooth-renders.json`, so only renders made here are touched. A
- * render with no note here was made on another Mac (or before an install):
- * until Nov 15 it was traced by its name and first frame and smoothed again on
- * every Mac that opened the project, each rewriting the edit and saving it to
- * the cloud with no one editing (a cold Cops Realize on dev: ~20 revisions and
- * a conflicted copy). Returns the clips smoothed again.
- */
-export async function smoothStaleAgain(app: App, projectId: string): Promise<string[]> {
-  const live = app.store.get(projectId);
-  if (live === null || !app.native.smoothSupported()) return [];
-  const smoother = currentSmoother(app);
-  const notes = renders(app.store.home);
-  const project = live.project;
-  const back: { clip: string; media: string; source_in: number; speed: number }[] = [];
-  for (const clip of project.clips) {
-    if (clip.type !== "video" || Math.abs(clip.speed - 1) > 1e-6) continue;
-    const note = notes[mediaOf(project, clip.media)?.name ?? ""];
-    if (note === undefined || note.smoother === smoother || mediaOf(project, note.source) === undefined) continue;
-    // Its stretch: the render's own offset into it, at the speed it was made.
-    back.push({ clip: clip.id, media: note.source, source_in: note.source_in + clip.source_in * note.speed, speed: note.speed });
-  }
-  if (back.length === 0) return [];
-  await app.store.update(projectId, "agent", (draft) => {
-    for (const one of back) {
-      const clip = clipOf(draft, one.clip) as VideoClip | undefined;
-      if (clip === undefined) continue;
-      clip.media = one.media;
-      clip.source_in = one.source_in;
-      clip.speed = one.speed;
-    }
-  });
-  diag.info("broll", `${projectId}: smoothing ${back.length} clip(s) again, made by an older smoother`);
-  return smoothInBackground(app, projectId, back.map((one) => one.clip));
 }
 
 /** A clip that changed or went away before its smoothing landed: skipped, never a failure (it filled the log, Oct 28). */

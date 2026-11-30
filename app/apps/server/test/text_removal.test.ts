@@ -668,7 +668,7 @@ test("a run in the background: the chat row's numbers while it's out, then the a
     await removalSchedule.ensure(app, id);
     while (removalSchedule.progressOf(id).out === 0) await Bun.sleep(20);
     // The row's numbers and its Details.
-    expect(removalSchedule.statusOf(app, id).background).toMatchObject({ label: "Removing their text", done: 0, total: 1 });
+    expect(removalSchedule.statusOf(app, id).background).toMatchObject({ label: "Blurring their text", done: 0, total: 1 });
     expect(removalSchedule.pieceRows(id)).toEqual([expect.objectContaining({ key: "blur:m@0-8000", what: "blur", name: "tape", from: 0, to: 8 })]);
     gate.open();
     await blur.settled();
@@ -679,7 +679,7 @@ test("a run in the background: the chat row's numbers while it's out, then the a
     const until = Date.now() + 10_000;
     while (sent.length === 0 && Date.now() < until) await Bun.sleep(20);
     expect(sent.length).toBe(1);
-    expect(sent[0]).toStartWith(`${EDIT_EVENT} Their text is out of the footage (1 piece).`);
+    expect(sent[0]).toStartWith(`${EDIT_EVENT} Blurring their text finished (1 piece).`);
     expect(sent[0]).toContain("- tape: text 0–8 s");
     expect(sent[0]).toContain("lay OUR subtitles");
     await Bun.sleep(200);
@@ -806,21 +806,6 @@ test("stopped, then asked for a stretch: only that stretch is blurred, what ran 
     cleanup();
   }
 }, 120_000);
-
-test("after the person's Stop a cleaned strip stays unless what's asked since runs over its seconds (Nov 24, the Hitman edit: the intro's captions came back)", () => {
-  const strip = { id: "s", name: "s", path: "/s.mp4", kind: "video", duration: 20, cleans: { media: "m", from: 10, to: 30, box: [0, 0, 1, 0.9] } } as unknown as Media;
-  const media = { id: "m" } as Media;
-  // Going: the blur or the model's new strips take its place.
-  expect(tr.takesItsPlace([], strip, false)).toBe(true);
-  // Stopped: nothing asked there, so it stays; asked over its seconds, the new run takes them.
-  expect(tr.takesItsPlace([], strip, true)).toBe(false);
-  expect(tr.takesItsPlace([{ media, spans: [[40, 50]] }], strip, true)).toBe(false);
-  expect(tr.takesItsPlace([{ media: { id: "n" } as Media, spans: [[10, 30]] }], strip, true)).toBe(false);
-  // Asked over only part of it: the rest would lose its clean, so it stays; asked over all of it, the new run takes it.
-  expect(tr.takesItsPlace([{ media, spans: [[25, 35]] }], strip, true)).toBe(false);
-  expect(tr.takesItsPlace([{ media, spans: [[10, 20]] }, { media, spans: [[20, 30.05]] }], strip, true)).toBe(true);
-  expect(tr.takesItsPlace([{ media, spans: [[5, 35]] }], strip, true)).toBe(true);
-});
 
 test("ours go over their subtitles only where removal takes theirs out: taught to by itself, or asked for those seconds; not when stopped or taught to wait", async () => {
   const { app, store, cleanup } = fixtureHome("removal-theirs-taken");
@@ -1026,28 +1011,3 @@ test("an export waits for pieces still out, and the agent looks at each watermar
     cleanup();
   }
 }, 120_000);
-
-test("masksWithMarks covers the first and last whole frames when a mark starts or ends mid-frame", () => {
-  // 278.952 s at 30 fps falls inside frame 8368 (278.933..278.967 s): frame 0 of the stretch must still carry the mark
-  // or the temporal inpaint model copies the unmasked watermark from frame 0 onto every masked frame after it.
-  const box: [number, number, number, number] = [0.3, 0.78, 0.49, 0.95];
-  const empty = Array.from({ length: 101 }, () => [] as [number, number, number, number][]);
-  const out = tr.masksWithMarks(empty, [{ from: 278.952, to: 282.285333, box }], 30, 8368);
-  expect(out[0]).toEqual([box]);
-  expect(out[100]).toEqual([box]);
-});
-
-test("after their subtitles are stopped, text that goes on over the same seconds sends the model none of the stopped captions (CodeRabbit on #5)", () => {
-  const media = { id: "m" } as Media;
-  const plan = { media, source: "sha256:s", spans: [[10, 20], [40, 50]] as [number, number][], marks: [] };
-  // Subtitles on 12–14 s and 44–46 s (frames at 30 fps), a label the whole time.
-  const read = { version: 1, width: 1920, height: 1080, fps: 30, covered: [[0, 60]], masks: [[360, 419, 0, 900, 1920, 1000, "subtitle"], [1320, 1379, 0, 900, 1920, 1000, "subtitle"], [0, 1800, 0, 0, 300, 80, "label"]] } as unknown as found.Found;
-  const all = (_media: string, spans: [number, number][]) => spans;
-  // Asked of their subtitles everywhere: as planned.
-  expect(tr.subtitlesAsked([plan], all, () => read)).toEqual([plan]);
-  // Stopped after 30 s: the first stretch as planned; of the second, only the seconds with no subtitle of theirs.
-  const until30 = (_media: string, spans: [number, number][]) => spans.flatMap(([a, b]): [number, number][] => (a < 30 ? [[a, Math.min(b, 30)]] : []));
-  expect(tr.subtitlesAsked([plan], until30, () => read)[0]!.spans).toEqual([[10, 20], [40, 44], [46, 50]]);
-  // A file the finder hasn't read: left as it is.
-  expect(tr.subtitlesAsked([plan], until30, () => null)).toEqual([plan]);
-});

@@ -12,6 +12,7 @@ import type { App } from "../src/app.ts";
 import * as burned from "../src/burned_subtitles.ts";
 import * as cloudProjects from "../src/cloud_projects.ts";
 import * as found from "../src/found.ts";
+import { respond } from "../src/http/server.ts";
 import type { AdjustmentClip, Media, Project, VideoClip } from "../src/model.ts";
 import { native, useNative, type Native, type ScreenText } from "../src/native/index.ts";
 import { createStub } from "../src/native/stub.ts";
@@ -19,6 +20,7 @@ import { join } from "../src/paths.ts";
 import * as asks from "../src/removal_asks.ts";
 import * as removal from "../src/removal_lesson.ts";
 import * as removalSchedule from "../src/removal_schedule.ts";
+import { buildRouter } from "../src/routes.ts";
 import * as blur from "../src/text_blur.ts";
 import * as tr from "../src/text_removal.ts";
 import * as wm from "../src/watermark_removal.ts";
@@ -201,6 +203,86 @@ async function seedProject(app: App, id: string, clips: Project["clips"], mediaL
   app.store.putFromCloud(project, "test");
   return app.store.get(id)!.project;
 }
+
+test("switching projects and saving metadata keep old slow-motion footage and its tracked blurs", async () => {
+  const { app, store, dir, cleanup } = fixtureHome("blur-open");
+  const priorRest = removalSchedule.timing.restMs;
+  removalSchedule.timing.restMs = 10;
+  const off = removalSchedule.start(app);
+  teachText({ subtitles: true });
+  let finderReads = 0;
+  found.useFinderForTests({
+    find: async () => {
+      finderReads += 1;
+      return { ask: [], sheets: [] };
+    },
+    finish: async () => ({ version: 1, width: 1920, height: 1080, fps: 30, covered: [[0, 20]], masks: [] }),
+  });
+  try {
+    const original: Media = { id: "m1", name: "tape.mp4", path: join(dir, "tape.mp4"), kind: "video", duration: 20, width: 1920, height: 1080, fps: 30, has_audio: false };
+    const slowed: Media = { ...original, id: "m2", name: "tape-0.80x-aaaa11.mp4", path: join(dir, "tape-slowed.mp4") };
+    fs.writeFileSync(original.path, "original-footage");
+    fs.writeFileSync(slowed.path, "slowed-footage");
+    app.media.ensure = () => {};
+    const clip: VideoClip = { id: "c1", track: "v1", start: 0, duration: 300, color: "blue", fade_in: 0, fade_out: 0, type: "video", media: slowed.id, source_in: 0, speed: 1, transform: { x: 0, y: 0, scale: 1, rotation: 0 }, opacity: 1 };
+    const id = "p1795703164281-66";
+    const other = "p1795703164281-67";
+    await seedProject(app, id, [clip, makeBlur("b1", clip.id, 0, 300)], [original, slowed]);
+    await seedProject(app, other, [], []);
+    app.native.smoothSupported = () => true;
+    fs.writeFileSync(join(store.home, "smooth-renders.json"), JSON.stringify({ [slowed.name]: { smoother: "vt-frame-rate-conversion-v1", source: original.id, source_in: 2, speed: 0.8 } }));
+    const router = buildRouter();
+    const open = (id: string) => respond(app, router, new Request(`http://localhost:7700/api/projects/${id}`, { headers: { host: "localhost:7700" } }), null);
+    const before = store.get(id)!;
+    for (const project of [id, other, id]) expect((await open(project))?.status).toBe(200);
+    await Bun.sleep(40);
+    expect(store.get(id)?.rev).toBe(before.rev);
+    await store.update(id, "test", (project) => { project.name = "Renamed"; });
+    await Bun.sleep(40);
+    await found.settled();
+    expect(store.get(id)?.rev).toBe(before.rev + 1);
+    expect(store.get(id)?.project.clips).toEqual(before.project.clips);
+    expect(finderReads).toBe(0);
+    expect(removalSchedule.progressOf(id).out).toBe(0);
+    await store.update(id, "test", (project) => { project.clips[0]!.duration -= 30; });
+    const deadline = Date.now() + 1500;
+    while (finderReads === 0 && Date.now() < deadline) await Bun.sleep(20);
+    expect(finderReads).toBeGreaterThan(0);
+  } finally {
+    off();
+    await found.settled();
+    removalSchedule.timing.restMs = priorRest;
+    cleanup();
+  }
+});
+
+test("two projects that queue the same footage stretch share one blur track", async () => {
+  const { app, store, dir, cleanup } = fixtureHome("blur-shared-read");
+  let opens = 0;
+  const { promise: release, resolve } = Promise.withResolvers<void>();
+  blur.reader.open = () => {
+    opens += 1;
+    return { read: async (times) => { await release; return times.map(() => [LABEL]); }, close: () => {} };
+  };
+  try {
+    const file = join(dir, "tape.mp4");
+    fs.writeFileSync(file, "video-bytes");
+    const media: Media = { id: "m1", name: "tape.mp4", path: file, kind: "video", duration: 20, width: 1920, height: 1080, fps: 30, has_audio: false };
+    const clip: VideoClip = { id: "c1", track: "v1", start: 0, duration: 240, color: "blue", fade_in: 0, fade_out: 0, type: "video", media: media.id, source_in: 0, speed: 1, transform: { x: 0, y: 0, scale: 1, rotation: 0 }, opacity: 1 };
+    const ids = ["p1795703164281-68", "p1795703164281-69"];
+    for (const id of ids) await seedProject(app, id, [clip], [media]);
+    const given: blur.BlurPlan[] = [{ media, source: "test:shared-track", spans: [[0, 8]], band: null, labels: [LABEL.b], avoid: [], subtitles: false, text: true }];
+    await Promise.all(ids.map((id) => blur.ensure(app, id, given)));
+    resolve();
+    await blur.settled();
+    expect(opens).toBe(1);
+    for (const id of ids) expect(trackedBlurs(store.get(id)!.project).length).toBeGreaterThan(0);
+  } finally {
+    resolve();
+    await blur.settled();
+    cleanup();
+  }
+});
 
 test("Scenario 1: project moved to another computer keeps its blurs, and a re-cut places blurs accurately from the cloud record without re-tracking", async () => {
   const cloudStore = new Map<string, { project: Project; rev: number; updatedBy: string }>();

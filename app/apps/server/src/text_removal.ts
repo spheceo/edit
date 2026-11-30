@@ -36,7 +36,6 @@ import * as asks from "./removal_asks.ts";
 import * as removal from "./removal_lesson.ts";
 import * as sections from "./removal_sections.ts";
 import * as blur from "./text_blur.ts";
-import * as inpaint from "./text_inpaint.ts";
 import * as tools from "./tools.ts";
 
 // ---------------------------------------------------------------------------
@@ -671,59 +670,6 @@ export function proposed(app: App, project: Project): sections.Proposed[] {
   return out.sort((x, y) => x.from - y.from);
 }
 
-/** The sections the model cleans (text_inpaint.ts), on this machine: the intro and the first cases (Sphe, Nov 19); the rest is blurred. */
-export const INPAINT_CASES = 2;
-
-/**
- * Of the blur's stretches, those the model cleans: each marked stretch of a file the intro or the first
- * INPAINT_CASES cases show (by the file's seconds there: the same seconds reused in a later case are clean there too).
- */
-export function inpaintPlan(project: Project, plans: blur.BlurPlan[]): inpaint.InpaintPlan[] {
-  if (plans.length === 0 || !inpaint.available()) return [];
-  const fps = fpsOf(project);
-  const shown = new Map<string, [number, number][]>();
-  for (const part of sections.parts(project)) {
-    if (part.case !== null && part.case > INPAINT_CASES) continue;
-    for (const [id, spans] of shownBetween(project, part.start / fps, part.end / fps, true)) shown.set(id, merged([...(shown.get(id) ?? []), ...spans]));
-  }
-  return plans.flatMap((plan) => {
-    const within = shown.get(plan.media.id) ?? [];
-    const spans = plan.spans.filter((span) => sections.intersect([span], within).length > 0);
-    return spans.length === 0 ? [] : [{ media: plan.media, source: plan.source, spans, marks: plan.marks ?? [] }];
-  });
-}
-
-/**
- * The model's stretches cut to where their subtitles are still taken out. After the person stops their subtitles, their
- * text can go on over the same seconds (a label, a note), and a finder's stretch there holds the stopped captions too,
- * which the model would clean with it (CodeRabbit on #5). Where a stretch reaches past what's asked of their subtitles,
- * only seconds with no subtitle of theirs go to the model; the rest keep their blur. A file the finder hasn't read
- * (its stretches the agent's marks, each part to its own seconds already) is left as it is.
- */
-export function subtitlesAsked(plans: inpaint.InpaintPlan[], subtitlesWithin: (media: string, spans: [number, number][]) => [number, number][], foundOf: (source: string) => found.Found | null): inpaint.InpaintPlan[] {
-  return plans.flatMap((plan) => {
-    const read = foundOf(plan.source);
-    if (read === null) return [plan];
-    const fps = read.fps > 0 ? read.fps : 30;
-    const subtitled = merged(read.masks.filter((mask) => mask[6] === "subtitle").map((mask): [number, number] => [mask[0] / fps, (mask[1] + 1) / fps]));
-    const asked = subtitlesWithin(plan.media.id, plan.spans);
-    const spans = plan.spans.flatMap((span): [number, number][] => {
-      const beyond = sections.minus([span], asked).filter(([a, b]) => b - a >= 0.05);
-      if (beyond.length === 0) return [span];
-      return merged([...sections.intersect([span], asked), ...sections.minus(beyond, subtitled)]).filter(([a, b]) => b - a >= 0.05);
-    });
-    return spans.length === 0 ? [] : [{ ...plan, spans }];
-  });
-}
-
-/** `subtitlesAsked` for `project` now: what its lesson and asks take out of their subtitles, with this machine's finder results. */
-function modelPlan(app: App, project: Project, plans: blur.BlurPlan[]): inpaint.InpaintPlan[] {
-  const cleaned = inpaintPlan(project, plans);
-  const taught = lessonOf(project);
-  if (!removal.kinds(inForceOf(app, project)).blur.includes("subtitles")) return cleaned;
-  return subtitlesAsked(cleaned, (media, spans) => asks.scope(taught, app.store.home, project.id, "subtitles", media, spans), (source) => found.foundOf(app, source));
-}
-
 /** Projects whose cloud removal state has already been pulled in this process. */
 const pulledState = new Set<string>();
 
@@ -760,7 +706,7 @@ async function knownMediaOf(app: App, project: Project, plans: blur.BlurPlan[]):
   return out;
 }
 
-/** Brings `id`'s tracked blurs, and where this machine has the model its cleaned stretches, up to what's marked now (removal_schedule.ts calls it as soon as edits rest). */
+/** Brings the tracked blurs up to what's marked now. Existing cleaned strips remain usable. */
 export async function ensure(app: App, id: string): Promise<void> {
   // A Stop of their text while this plans: nothing from the plan (it was made before it).
   const stopsBefore = textStops.get(id) ?? 0;
@@ -796,16 +742,11 @@ export async function ensure(app: App, id: string): Promise<void> {
   }
   const plans = taken ? await blurPlan(app, live.project) : [];
   if (plans.length > 0) await blur.hydrate(app, plans);
-  const cleaned = modelPlan(app, live.project, plans);
-  if (!current()) return;
-  if (taken && found.available()) await dropStale(app, id, plans, cleaned);
   if (!current()) return;
   const stoppedNow = isStoppedNow();
   const knownMedia = await knownMediaOf(app, live.project, plans);
   if (!current()) return;
   await blur.ensure(app, id, plans, { preserveExisting: stoppedNow, knownMedia });
-  if (!current()) return;
-  await inpaint.ensure(app, id, cleaned, masksOf(app, cleaned), rangeOf(app, cleaned), current);
 }
 
 /** Each project's Stops of their text so far (removal_schedule `stop`): a plan begun before a later one lays nothing. */
@@ -817,64 +758,6 @@ export function stopped(id: string): void {
 /** For tests: clears per-process pulled cloud state cache. */
 export function resetState(): void {
   pulledState.clear();
-}
-
-/**
- * The strips of a file the finder has read that aren't a stretch the model cleans now are taken off: made before, from
- * marks and tracks (another method's, another version's, other seconds), each still counted as their words gone
- * (`stripCovers`), so the blur stood down over whatever it had left (Nov 22, the Boyfriends edit: a Vmake strip of Nov
- * 19 over 347–527 s with a blue subtitle still in it, shown sharp). The blur takes those seconds, and the model the
- * ones it cleans. Only while the model can be reached (its strips are what take their place), and after a Stop only
- * where something asked for since runs.
- */
-async function dropStale(app: App, id: string, plans: blur.BlurPlan[], cleaned: inpaint.InpaintPlan[]): Promise<void> {
-  if (!inpaint.available()) return;
-  const live = app.store.get(id);
-  if (live === null) return;
-  // The files whose stretches come from the finder's boxes.
-  const read = new Set<string>();
-  for (const plan of plans) if (found.foundOf(app, plan.source) !== null) read.add(plan.media.id);
-  const wanted = (media: Media): boolean =>
-    // Within a stretch the model cleans now (a strip is cut to whole frames, a few hundredths off its stretch's seconds:
-    // asked to match them, a 3-frame stretch's strip was taken off as soon as it was laid, and cleaned again, round and round).
-    cleaned.some((plan) => plan.media.id === media.cleans!.media && plan.spans.some(([from, to]) => media.cleans!.from >= from - 0.2 && media.cleans!.to <= to + 0.2));
-  // Cleaned again since: a later strip of the same seconds of the same file (the older one, sorted first by where it
-  // starts, was the one laid; one of Nov 19 was an empty file and failed every export).
-  const made = (media: Media): number => Number(media.id.slice(1));
-  const texts = live.project.media.filter((media) => media.cleans != null && (media.cleans.what ?? "text") === "text");
-  const again = (media: Media): boolean =>
-    texts.some((later) => made(later) > made(media) && later.cleans!.media === media.cleans!.media && later.cleans!.from <= media.cleans!.from + 0.2 && later.cleans!.to >= media.cleans!.to - 0.2);
-  // Nothing of theirs for the model there: a title taken for captions until the finder knew better (Nov 23, the Trooper
-  // video's case 2, where the strips had repainted the deputy's head). The blur over the title stands alone.
-  const empty = (media: Media): boolean => {
-    const plan = plans.find((one) => one.media.id === media.cleans!.media);
-    const boxes = plan === undefined ? null : found.foundOf(app, plan.source);
-    if (plan === undefined || boxes === null || (plan.marks ?? []).some((mark) => mark.from < media.cleans!.to && mark.to > media.cleans!.from)) return false;
-    return !found.captionsIn(boxes, media.cleans!.from, media.cleans!.to);
-  };
-  // The whole Stop, or their text's parts stopped alone (the text strips are theirs).
-  const stopped = asks.isStopped(app.store.home, id) || asks.isPartStopped(app.store.home, id, "subtitles") || asks.isPartStopped(app.store.home, id, "text");
-  const replaced = (media: Media): boolean => takesItsPlace(plans, media, stopped);
-  const stale = (media: Media): boolean => media.cleans != null && (media.cleans.what ?? "text") === "text" && read.has(media.cleans.media) && ((!wanted(media) && replaced(media)) || again(media) || empty(media));
-  const count = live.project.media.filter(stale).length;
-  if (count === 0) return;
-  await app.store.update(id, "text removal", (project) => {
-    project.media = project.media.filter((media) => !stale(media));
-  });
-  diag.info("removal", `${id}: ${count} strips made before the finder read their files taken off (the blur and the model's new strips take those seconds)`);
-}
-
-/**
- * Whether a strip outside what the model cleans now has something to take its place: the blur, or the model's new
- * strips. After the person's Stop only what was asked since is planned, so only a strip over those seconds does (Nov 24,
- * the Hitman edit: a Stop took off the intro's cleaned strips, nothing laid new ones, and its captions came back).
- */
-export function takesItsPlace(plans: Pick<blur.BlurPlan, "media" | "spans">[], strip: Media, stopped: boolean): boolean {
-  if (!stopped) return true;
-  const { media, from, to } = strip.cleans!;
-  // All of its seconds (a strip is cut to whole frames, a few hundredths off its stretch's).
-  const asked = merged(plans.filter((plan) => plan.media.id === media).flatMap((plan) => plan.spans));
-  return sections.minus([[from + 0.2, to - 0.2]], asked).length === 0;
 }
 
 // A file read by the finder: the project's plan again, with its boxes (one look at a time a project). Out until it's
@@ -894,69 +777,9 @@ found.whenFound.push((app, id) => {
   planning.set(id, run);
 });
 
-/**
- * text_inpaint's masks: their words' boxes from the track (text_blur `boxesOf`), with their watermark's boxes marked
- * there. Each mark's seconds cover the same whole frames as `framesOf` (Nov 19: a mark starting mid-frame left frame
- * 0 unmasked, and the temporal model copied ARRESTFLIX from frame 0 back onto every masked frame).
- */
-export function masksWithMarks(words: Box[][], marks: blur.Mark[], fps: number, first: number): Box[][] {
-  const covered = marks.map((one) => ({ ...inpaint.framesOf(one.from, one.to, fps), box: one.box }));
-  return words.map((boxes, k) => {
-    const frame = first + k;
-    return [...boxes, ...covered.filter((one) => frame >= one.first && frame < one.first + one.frames).map((one) => one.box)];
-  });
-}
-
-const masksOf =
-  (app: App, plans: inpaint.InpaintPlan[]): inpaint.MasksOf =>
-  (source, from, to, fps, first, frames) => {
-    const words = blur.boxesOf(app, source, from, to, fps, first, frames, true);
-    if (words === null) return null;
-    const marks = plans.filter((plan) => plan.source === source).flatMap((plan) => plan.marks ?? []);
-    return masksWithMarks(words, marks, fps, first);
-  };
-
-const rangeOf =
-  (app: App, plans: inpaint.InpaintPlan[]): inpaint.RangeOf =>
-  (source, from, to) => {
-    const trackRange = blur.yRangeOf(app, source, from, to, true);
-    if (trackRange === undefined) return undefined;
-    let minY = trackRange === null ? Infinity : trackRange[0];
-    let maxY = trackRange === null ? -Infinity : trackRange[1];
-    for (const plan of plans) {
-      if (plan.source !== source) continue;
-      for (const mark of plan.marks ?? []) {
-        if (mark.from < to && mark.to > from) {
-          if (mark.box[1] < minY) minY = mark.box[1];
-          if (mark.box[3] > maxY) maxY = mark.box[3];
-        }
-      }
-    }
-    return Number.isFinite(minY) ? [minY, maxY] : null;
-  };
-
 // Record each project's saved/reused tracks so they sync to R2 and travel with the project.
 blur.onTrackSaved.push((app, id, ref) => {
   asks.noteTrack(app.store.home, id, ref);
-});
-
-/** Each project's stretches cleaned as soon as their tracks are read (one look at a time a project). */
-const cleaning = new Map<string, Promise<void>>();
-blur.whenTracked.push((app, id) => {
-  if (!inpaint.available() || cleaning.has(id)) return;
-  const stopsBefore = textStops.get(id) ?? 0;
-  const current = () => (textStops.get(id) ?? 0) === stopsBefore;
-  const run = (async () => {
-    const live = app.store.get(id);
-    if (live === null || !current()) return;
-    const plans = removal.kinds(inForceOf(app, live.project)).blur.length === 0 ? [] : await blurPlan(app, live.project);
-    if (!current()) return;
-    const cleaned = modelPlan(app, live.project, plans);
-    await inpaint.ensure(app, id, cleaned, masksOf(app, cleaned), rangeOf(app, cleaned), current);
-  })()
-    .catch(() => {})
-    .finally(() => cleaning.delete(id));
-  cleaning.set(id, run);
 });
 
 // ---------------------------------------------------------------------------

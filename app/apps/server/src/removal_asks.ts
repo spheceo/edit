@@ -18,7 +18,6 @@ import * as diag from "./diag.ts";
 import { writeAtomic } from "./files.ts";
 import type { Project } from "./model.ts";
 import { join } from "./paths.ts";
-import { trackOf } from "./project.ts";
 import * as removalHeld from "./removal_held.ts";
 import * as removal from "./removal_lesson.ts";
 
@@ -103,18 +102,22 @@ export function hasExistingRemoval(project: Project): boolean {
   );
 }
 
-/** Deterministic fingerprint of `project`'s visible footage clips (changes on re-cuts, unchanged by renames/audio/exports). */
-export function clipFingerprint(project: Project): string {
+/** The visible footage. Include everything that can change a blur's geometry when comparing local saves. */
+export function clipFingerprint(project: Project, framing = false): string {
   const mediaById = new Map(project.media.map((one) => [one.id, one]));
+  const hidden = new Set(project.tracks.filter((track) => track.hidden).map((track) => track.id));
   const rows = project.clips
-    .filter((clip): clip is Extract<Project["clips"][number], { type: "video" }> => clip.type === "video" && !isOverlay(clip) && trackOf(project, clip.track)?.hidden !== true)
-    .filter((clip) => {
+    .flatMap((clip) => {
+      if (clip.type !== "video" || hidden.has(clip.track) || isOverlay(clip)) return [];
       const media = mediaById.get(clip.media);
-      return media !== undefined && media.kind === "video" && media.cleans == null && media.effect == null;
+      if (media === undefined || media.kind !== "video" || media.cleans != null || media.effect != null) return [];
+      const row: unknown[] = [clip.id, clip.media, clip.track, clip.start, clip.duration, clip.source_in, clip.speed, clip.transform, clip.keyframes ?? null];
+      if (framing) row.push(clip.crop, clip.fade_in, clip.fade_out, clip.opacity, media.cloud?.source ?? media.path, media.width, media.height);
+      return [row];
     })
-    .map((clip) => [clip.id, clip.media, clip.track, clip.start, clip.duration, clip.source_in, clip.speed, clip.transform, clip.keyframes ?? null])
     .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
-  return createHash("sha256").update(JSON.stringify(rows)).digest("hex").slice(0, 32);
+  // Cloud markers already on disk use the original shape.
+  return createHash("sha256").update(JSON.stringify(framing ? [project.settings, rows] : rows)).digest("hex").slice(0, 32);
 }
 
 /** Notes that `id` was downloaded from the cloud with removal already done elsewhere (stays quiet until re-cut or asked). */

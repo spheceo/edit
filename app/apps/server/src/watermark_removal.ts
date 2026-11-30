@@ -428,7 +428,6 @@ export async function ensure(app: App, id: string, hints: Hints = hintsFor.proje
   // Stopped while it planned: nothing queued from it.
   if ((stops.get(id) ?? 0) !== stopsBefore) return;
   for (const { media, source } of unknown) {
-    lookedFor.set(`${id}|${media.id}`, source);
     const waiting = looking.get(source);
     if (waiting !== undefined) {
       waiting.add(id);
@@ -463,15 +462,6 @@ export async function ensure(app: App, id: string, hints: Hints = hintsFor.proje
 }
 
 /** Files of `id` being looked at for their mark now or queued to be (an export waits for them as for pieces). */
-/** Each project's files queued or being looked at for their mark, by `project|media`: their source. */
-const lookedFor = new Map<string, string>();
-
-/** Whether project `id`'s file `media` is still being looked at for its mark (a stretch of it the model cleans waits). */
-export function lookingAtMedia(id: string, media: string): boolean {
-  const source = lookedFor.get(`${id}|${media}`);
-  return source !== undefined && looking.get(source)?.has(id) === true;
-}
-
 export function lookingAt(id: string): number {
   let count = 0;
   for (const waiting of looking.values()) if (waiting.has(id)) count += 1;
@@ -520,17 +510,8 @@ async function lookAt(app: App, look: Look): Promise<void> {
   }
   for (const project of waiting) {
     await ensure(app, project).catch((error: unknown) => diag.warn("watermark", `${project}: ${diag.messageOf(error)}`));
-    await looked.then(app, project).catch((error: unknown) => diag.warn("watermark", `${project}: ${diag.messageOf(error)}`));
   }
 }
-
-/**
- * The rest of a project waiting on a file's look, brought up to date after its cells (removal_schedule.ts: its
- * cleaning, whose stretches wait on the look). Nov 20: after a restart SMART Cops' 106 stretches
- * waited on their files' looks and nothing asked again once they were done; a project's saves had always asked
- * (its blurs laid again and again), until those stopped.
- */
-export const looked = { then: async (_app: App, _id: string): Promise<void> => {} };
 
 async function work(app: App, job: Job): Promise<void> {
   const run = engine();
@@ -661,7 +642,7 @@ export function piecesOf(id: string): Piece[] {
 /**
  * The person's Stop: nothing more of `id` is done; cleaned cells stay. A cell under way is let go at once (Nov 24, the
  * Trooper edit: 22 cells on rented machines stayed "running" after its Stop until Edit restarted, and held its export
- * and every restart behind them): a rented machine's job is called off, and one here finishes and is kept when clean.
+ * and every restart behind them): in-flight work may finish into the shared cache.
  */
 export function stop(id: string): void {
   stops.set(id, (stops.get(id) ?? 0) + 1);
@@ -694,7 +675,6 @@ export function reset(): void {
   stops.clear();
   running = 0;
   lookingNow = 0;
-  lookedFor.clear();
 }
 
 export function routes(router: Router<App>): void {

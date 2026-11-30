@@ -33,7 +33,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import type { App } from "./app.ts";
-import { isOverlay, TRACKED } from "./clean_strips.ts";
+import { isOverlay, textStripCovers, TRACKED } from "./clean_strips.ts";
 import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
@@ -47,7 +47,6 @@ import * as playing from "./playing.ts";
 import { addTrack, clipEnd, fps as fpsOf, freshId, sample } from "./project.ts";
 import { round } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
-import { stripCovers } from "./text_inpaint.ts";
 import { grow, same, slotsOf, track as trackRead, union, type Sample, type TrackPlan } from "./text_track.ts";
 
 export { TRACKED };
@@ -428,9 +427,6 @@ function wellPlaced(project: Project, lanes: Lanes, clip: Project["clips"][numbe
   return span === null || (at >= span[0] && at <= span[1]);
 }
 
-/** Whether `project` already has tracked text blurs laid on its timeline. */
-export const hasTrackedBlurs = (project: Project): boolean => project.clips.some(isTracked);
-
 /**
  * Lays `want` (from `blursFor`) in `project`: those already there as they'd be
  * are kept (their ids and lanes), any existing tracked blur for which `keep`
@@ -494,6 +490,8 @@ const optionsByProject = new Map<string, EnsureOptions>();
 const stopGen = new Map<string, number>();
 /** Tracks read, by file and seconds. */
 const tracks = new Map<string, Sample[]>();
+/** An OCR read in flight can serve more than one project. */
+const readingTracks = new Map<string, { result: Promise<Sample[] | null>; wanted: (() => boolean)[] }>();
 /** Tracks already uploaded to R2 in this process (avoids repeat PUTs on lazy disk backfill). */
 const sharedTracks = new Set<string>();
 /** Tracks to read, each with its project (a media id like "m6" is only unique within one). */
@@ -581,6 +579,37 @@ export function hasKnownTrack(app: App, source: string, from: number, to: number
   return known(app, source, from, to) !== null;
 }
 
+/** Recheck the cache when the job actually runs. Another project may have read it while it queued. */
+function acquireTrack(app: App, id: string, plan: BlurPlan, from: number, to: number, wanted: () => boolean): Promise<Sample[] | null> {
+  const { media, source } = plan;
+  const kept = known(app, source, from, to);
+  if (kept !== null) return Promise.resolve(kept);
+  const key = `${app.store.home}|${trackKey(source, from, to)}`;
+  const pending = readingTracks.get(key);
+  if (pending !== undefined) {
+    pending.wanted.push(wanted);
+    return pending.result;
+  }
+  const requests = [wanted];
+  const run = (async () => {
+    const cloudTrack = await fetchCloudTrack(app, source, from, to);
+    if (cloudTrack !== null) return cloudTrack;
+    const started = Date.now();
+    const size: [number, number] = [media.width || 1920, media.height || 1080];
+    if (!requests.some((current) => current())) return null;
+    const input = await cloudMedia.originalInput(app.store.cacheDir(), media);
+    if (!requests.some((current) => current())) return null;
+    const reading = reader.open(input, size, media.fps || 30, regionOf(plan));
+    const samples = await track(plan, from, to, (times, keep) => reading.read(times, keep)).finally(() => reading.close());
+    writeLocalTrack(app, source, from, to, samples);
+    void saveCloudTrack(source, from, to, samples);
+    diag.info("removal", `${id}: ${media.name} ${Math.round(from)}–${Math.round(to)} s tracked for the blur in ${Math.round((Date.now() - started) / 1000)} s (${samples.length} reads, words in ${samples.filter((one) => one.box !== null).length})`);
+    return samples;
+  })().finally(() => readingTracks.delete(key));
+  readingTracks.set(key, { result: run, wanted: requests });
+  return run;
+}
+
 /** Pulls missing tracks for `plans` from R2 into local cache so a moved project re-lays blurs without re-tracking. */
 export async function hydrate(app: App, given: BlurPlan[]): Promise<void> {
   if (!cloud.enabled() || given.length === 0) return;
@@ -612,56 +641,8 @@ found.whenRead.push((source) => {
   for (const key of [...tracks.keys()]) if (key.startsWith(`${source}|`) && found.isFound(tracks.get(key)!)) tracks.delete(key);
 });
 
-/** Called when one of a project's stretches is tracked (text_removal.ts cleans it then, where it's cleaned). */
-export const whenTracked: ((app: App, id: string) => void)[] = [];
-
 /** Called when a project saves or reuses a track (removal_asks.ts records its ref in the project's cloud state). */
 export const onTrackSaved: ((app: App, id: string, ref: { source: string; from: number; to: number }) => void)[] = [];
-
-/** Cached vertical bounds [minY, maxY] of each tracked stretch's surviving slots (null: no words). */
-const yRanges = new WeakMap<Sample[], [number, number] | null>();
-
-/**
- * Vertical extent [minY, maxY] of a tracked stretch's surviving slots (cached per track in O(1), never expanding per-frame
- * masks). Returns undefined while untracked, null when tracked with no surviving text.
- */
-export function yRangeOf(app: App, source: string, from: number, to: number, cleaned = false): [number, number] | null | undefined {
-  const samples = known(app, source, from, to);
-  if (samples === null) return undefined;
-  // Of the finder's boxes the model cleans the captions only (`cleanedSlots`).
-  const only = cleaned && found.isFound(samples);
-  if (!only && yRanges.has(samples)) return yRanges.get(samples)!;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const [name, slot] of slotsOf(samples)) {
-    if (only && !found.isCaption(name)) continue;
-    for (const sample of slot) {
-      if (sample.box === null) continue;
-      if (sample.box[1] < minY) minY = sample.box[1];
-      if (sample.box[3] > maxY) maxY = sample.box[3];
-    }
-  }
-  const range: [number, number] | null = Number.isFinite(minY) ? [minY, maxY] : null;
-  if (!only) yRanges.set(samples, range);
-  return range;
-}
-
-/**
- * Their words' boxes (shares) at each of a stretch's frames, from its track: frame k at source second (first + k) / fps,
- * a box for each place of theirs there (`slotsOf`, `boxAt`). Null while it isn't tracked. The mask text_inpaint.ts cleans by.
- */
-export function boxesOf(app: App, source: string, from: number, to: number, fps: number, first: number, frames: number, cleaned = false): Box[][] | null {
-  const samples = known(app, source, from, to);
-  if (samples === null) return null;
-  // `cleaned`: what the model takes out. Of the finder's boxes that's the captions and notes; their labels and marks
-  // stay with the blur (a label at the top and a caption at the bottom would be one band the height of the picture).
-  const only = cleaned && found.isFound(samples);
-  const slots = [...slotsOf(samples)].filter(([name]) => !only || found.isCaption(name)).map(([, slot]) => slot);
-  return Array.from({ length: frames }, (_, k) => slots.flatMap((one): Box[] => {
-    const box = boxAt(one, (first + k) / fps);
-    return box === null ? [] : [box];
-  }));
-}
 
 /** The project's stretches being tracked or tracked. */
 export function piecesOf(id: string): BlurPiece[] {
@@ -685,7 +666,7 @@ function laidOf(app: App, id: string): Map<string, Laid[]> {
   return out;
 }
 
-/** A finder's track without its captions (what the blur keeps where the model cleaned them), or null when that's nothing. Kept by track, so the blurs laid from it stay the same from one look to the next. */
+/** A finder's track without captions already covered by a saved subtitle strip. */
 const beside = new WeakMap<Sample[], Sample[] | null>();
 function besideCaptions(samples: Sample[]): Sample[] | null {
   if (beside.has(samples)) return beside.get(samples)!;
@@ -699,7 +680,7 @@ function besideCaptions(samples: Sample[]): Sample[] | null {
   return out;
 }
 
-/** The tracked blurs `project` should have now, over every clip of their footage (none where a strip took their words out: text_inpaint.ts). */
+/** The tracked blurs `project` should have now, over every clip of their footage (respecting existing subtitle strips). */
 function wanted(app: App, project: Project): AdjustmentClip[] {
   const laid = laidOf(app, project.id);
   const out: AdjustmentClip[] = [];
@@ -707,7 +688,7 @@ function wanted(app: App, project: Project): AdjustmentClip[] {
     if (clip.type !== "video") continue;
     // Where a strip took their words out, no blur over them; the finder's labels and marks there keep theirs (the strip is the captions' only).
     const mine = laid.get(clip.media)?.flatMap((one): Laid[] => {
-      if (!stripCovers(project, clip.media, one.from, one.to)) return [one];
+      if (!textStripCovers(project, clip.media, one.from, one.to)) return [one];
       if (!found.isFound(one.samples)) return [];
       const rest = besideCaptions(one.samples);
       return rest === null ? [] : [{ ...one, samples: rest }];
@@ -801,22 +782,11 @@ export async function ensure(app: App, id: string, given: BlurPlan[], options: E
           if ((stopGen.get(id) ?? 0) !== gen) return;
           piece.state = "running";
           try {
-            let samples = await fetchCloudTrack(app, plan.source, from, to);
-            if ((stopGen.get(id) ?? 0) !== gen) return;
-            const started = Date.now();
-            if (samples === null) {
-              const size: [number, number] = [plan.media.width || 1920, plan.media.height || 1080];
-              const region = regionOf(plan);
-              const input = await cloudMedia.originalInput(app.store.cacheDir(), plan.media);
-              const reading = reader.open(input, size, plan.media.fps || 30, region);
-              samples = await track(plan, from, to, (times, keep) => reading.read(times, keep)).finally(() => reading.close());
-              writeLocalTrack(app, plan.source, from, to, samples);
-              void saveCloudTrack(plan.source, from, to, samples);
-              diag.info("removal", `${id}: ${plan.media.name} ${Math.round(from)}–${Math.round(to)} s tracked for the blur in ${Math.round((Date.now() - started) / 1000)} s (${samples.length} reads, words in ${samples.filter((one) => one.box !== null).length})`);
-            }
+            const samples = await acquireTrack(app, id, plan, from, to, () => (stopGen.get(id) ?? 0) === gen);
+            if (samples === null) return;
             piece.state = "done";
             if ((stopGen.get(id) ?? 0) !== gen) return;
-            for (const listener of onTrackSaved) listener(app, id, { source: plan.source, from, to });
+            if (!found.isFound(samples)) for (const listener of onTrackSaved) listener(app, id, { source: plan.source, from, to });
           } catch (error) {
             piece.state = "failed";
             piece.why = diag.messageOf(error);
@@ -825,8 +795,6 @@ export async function ensure(app: App, id: string, given: BlurPlan[], options: E
           }
           if ((stopGen.get(id) ?? 0) !== gen) return;
           await layNow(app, id, gen).catch((error: unknown) => diag.warn("removal", `${id}: laying the tracked blur: ${diag.messageOf(error)}`));
-          if ((stopGen.get(id) ?? 0) !== gen) return;
-          for (const listener of whenTracked) listener(app, id);
         },
       });
     }
@@ -856,7 +824,7 @@ function drain(): void {
 
 /**
  * The person's Stop (removal_schedule.ts `stop`): the project's tracks not started yet are let go, and any track
- * already in flight is dropped when it finishes instead of laying onto the timeline or waking inpainting.
+ * already in flight can finish caching its track without laying it onto the timeline.
  */
 export function stop(id: string): void {
   stopGen.set(id, (stopGen.get(id) ?? 0) + 1);

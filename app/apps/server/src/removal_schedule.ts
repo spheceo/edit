@@ -44,7 +44,6 @@ import * as sections from "./removal_sections.ts";
 import { EDIT_EVENT } from "./edit_event.ts";
 import * as seams from "./seams.ts";
 import * as textBlur from "./text_blur.ts";
-import * as textInpaint from "./text_inpaint.ts";
 import * as textRemoval from "./text_removal.ts";
 import * as tools from "./tools.ts";
 import * as watermarkRemoval from "./watermark_removal.ts";
@@ -129,26 +128,14 @@ function hintsOf(app: App, id: string): watermarkRemoval.Hints {
 }
 
 watermarkRemoval.hintsFor.project = hintsOf;
-// A stretch the model cleans waits while their watermark there is still being taken out (it's cleaned over the result):
-// its own file's cells there, and its own file still being looked at for a mark, never another file's (Nov 19, the
-// Boyfriends intro: every stretch waited on the engine's look at each of the project's eleven files in turn).
-watermarkRemoval.looked.then = async (app, id) => {
-  const live = app.store.get(id);
-  if (live === null) return;
-  if (removal.kinds(asks.inForce(removal.lessonOf(live.project), app.store.home, id)).blur.length > 0) await textRemoval.ensure(app, id);
-};
-textInpaint.watermarks.pending = (id, media, from, to) =>
-  watermarkRemoval.piecesOf(id).some((one) => one.media === media && (one.state === "queued" || one.state === "running") && one.from < to && one.to > from) || watermarkRemoval.lookingAtMedia(id, media);
-
 /** Pieces out (queued or being done) and done, of both workers, for the line and the export's step. */
 export function progressOf(id: string): { done: number; out: number } {
   const marks = watermarkRemoval.piecesOf(id);
   // A file still being looked at for its mark counts as out: its pieces aren't known yet.
   const blurs = textBlur.piecesOf(id);
-  const cleans = textInpaint.piecesOf(id);
   // A file the finder is still reading counts as out too: its stretches aren't known yet (found.ts).
-  const out = marks.filter((one) => one.state === "queued" || one.state === "running").length + watermarkRemoval.lookingAt(id) + textBlur.outOf(id) + textInpaint.outOf(id) + found.outOf(id) + (textRemoval.planningAfterRead(id) ? 1 : 0);
-  const done = marks.filter((one) => one.state === "done" || one.state === "none").length + blurs.filter((one) => one.state === "done").length + cleans.filter((one) => one.state === "done").length;
+  const out = marks.filter((one) => one.state === "queued" || one.state === "running").length + watermarkRemoval.lookingAt(id) + textBlur.outOf(id) + found.outOf(id) + (textRemoval.planningAfterRead(id) ? 1 : 0);
+  const done = marks.filter((one) => one.state === "done" || one.state === "none").length + blurs.filter((one) => one.state === "done").length;
   return { done, out };
 }
 
@@ -158,7 +145,6 @@ export function outParts(id: string): Record<string, number | string[]> {
     marks: watermarkRemoval.piecesOf(id).filter((one) => one.state === "queued" || one.state === "running").length,
     looks: watermarkRemoval.lookingAt(id),
     blur: textBlur.outOf(id),
-    clean: textInpaint.outOf(id),
     finder: found.outOf(id),
     planning: textRemoval.planningAfterRead(id) ? 1 : 0,
   };
@@ -238,7 +224,6 @@ async function checkRemoval({ app, args, projectId }: ToolCall): Promise<Content
     const key = typeof one.piece === "string" ? one.piece : "";
     const why = typeof one.why === "string" && one.why.trim() !== "" ? one.why.trim() : "the agent saw it isn't clean";
     if (key.startsWith("watermark:")) said.push(`${key}: ${await watermarkRemoval.reject(app, projectId, key, why)}`);
-    else if (key.startsWith("clean:")) said.push(`${key}: ${await textInpaint.reject(app, projectId, key, why)}`);
     else if (key.startsWith("blur:")) said.push(`${key}: the tracked blur follows their words as read; if it misses some, mark that stretch again tighter`);
     else throw new Error(`no piece ${key}: the pieces are listed by check_removal`);
   }
@@ -250,8 +235,6 @@ async function checkRemoval({ app, args, projectId }: ToolCall): Promise<Content
     ...watermarkRemoval.piecesOf(projectId).map((one) => ({ key: `watermark:${one.media}@${Math.round(one.from * 1000)}`, media: one.media, name: one.name, from: one.from, to: one.to, state: one.state, why: one.error, what: "watermark" as const })),
     // The tracked blur's stretches: looked at with render_frame (nothing to compare), never rejected here.
     ...textBlur.piecesOf(projectId).map((one) => ({ key: one.key, media: one.media, name: one.name, from: one.from, to: one.to, state: one.state, why: one.why, what: "blur" as const })),
-    // Their subtitles taken out by the model (the intro and first cases where this machine has it): a strip, before and after.
-    ...textInpaint.piecesOf(projectId).map((one) => ({ key: one.key, media: one.media, name: one.name, from: one.from, to: one.to, state: one.state, why: one.why, what: "text" as const })),
   ];
   for (const piece of pieces) {
     rows.push(`${piece.key} · ${piece.name} ${Math.round(piece.from)}–${Math.round(piece.to)} s · ${piece.what} · ${piece.state}${piece.why ? ` (${piece.why})` : ""}`);
@@ -273,7 +256,7 @@ async function checkRemoval({ app, args, projectId }: ToolCall): Promise<Content
   const head =
     pieces.length === 0
       ? "Nothing has come back from removal yet (it runs by itself as footage is cut; get_edit_context says when pieces are out)."
-      : `${rows.join("\n")}\n\nLook at each after (right) against before (left): their text or mark gone, the camera's stamp the same, no ghost or smear. Reject a watermark piece that isn't clean (reject: [{piece, why}]): it's done once more, then left as it was and said; a blur that misses their words is marked again tighter (start_removal marks). Nothing to say when they're clean.`;
+      : `${rows.join("\n")}\n\nCompare the watermark before (left) and after (right). Check that the mark is gone and the camera stamp and picture are intact. Reject a watermark piece that needs another try (reject: [{piece, why}]). For tracked blurs, check that they cover the words throughout the stretch. Mark any missed seconds with start_removal.`;
   return [...text([...said, head].filter(Boolean).join("\n\n")), ...out];
 }
 
@@ -502,7 +485,7 @@ export function routes(router: Router<App>): void {
   router.get("/api/projects/{id}/removal", ({ app, params }) => {
     const id = params.id ?? "";
     if (app.store.get(id) === null) throw new ApiError(404, "no such project");
-    return json({ pieces: pieceRows(id), background: backgroundOf(id), stopped: asks.isStopped(app.store.home, id), lanes: textInpaint.lanesNow(), out: outParts(id) });
+    return json({ pieces: pieceRows(id), background: backgroundOf(id), stopped: asks.isStopped(app.store.home, id), out: outParts(id) });
   });
   router.post("/api/projects/{id}/removal/stop", async ({ app, params, request }) => {
     const id = params.id ?? "";
@@ -522,8 +505,7 @@ background.provide("removal", { line: (_app, id) => backgroundOf(id), stop, unde
 /** One piece of either worker, as the waiting row's Details lists it. */
 export interface PieceRow {
   key: string;
-  /** blur: the tracked blur; clean: their subtitles taken out by the model (text_inpaint.ts). */
-  what: "watermark" | "blur" | "clean";
+  what: "watermark" | "blur";
   media: string;
   name: string;
   from: number;
@@ -537,7 +519,6 @@ export function pieceRows(id: string): PieceRow[] {
   return [
     ...watermarkRemoval.piecesOf(id).map((one): PieceRow => ({ key: `watermark:${one.media}@${Math.round(one.from * 1000)}`, what: "watermark", media: one.media, name: one.name, from: one.from, to: one.to, state: one.state, ...(one.error ? { why: one.error } : {}) })),
     ...textBlur.piecesOf(id).map((one): PieceRow => ({ key: one.key, what: "blur", media: one.media, name: one.name, from: one.from, to: one.to, state: one.state, ...(one.why ? { why: one.why } : {}) })),
-    ...textInpaint.piecesOf(id).map((one): PieceRow => ({ key: one.key, what: "clean", media: one.media, name: one.name, from: one.from, to: one.to, state: one.state === "waiting" ? "queued" : one.state, ...(one.why ? { why: one.why } : {}) })),
   ];
 }
 
@@ -563,15 +544,12 @@ function noteRun(app: App, id: string): void {
   }
 }
 
-/** What's being taken out, in words: "their text and watermarks". */
-function whatOf(rows: PieceRow[]): string {
-  const text = rows.some((row) => row.what === "blur" || row.what === "clean");
+/** The row's label, using each kind's actual treatment. */
+function labelOf(rows: PieceRow[]): string {
+  const blurs = rows.some((row) => row.what === "blur");
   const marks = rows.some((row) => row.what === "watermark");
-  return text && marks ? "their text and watermarks" : marks ? "their watermarks" : "their text";
+  return blurs && marks ? "Blurring their text and removing watermarks" : marks ? "Removing their watermarks" : "Blurring their text";
 }
-
-/** The row's label: "Removing their text and watermarks" (it wraps in the chat, never cut). */
-const labelOf = (rows: PieceRow[]) => `Removing ${whatOf(rows)}`;
 
 /** The waiting row's numbers: what, how far, since when. */
 export function backgroundOf(id: string): Status["background"] {
@@ -597,7 +575,6 @@ export function stop(app: App, id: string, kinds: readonly removal.Kind[] = remo
   if (kinds.includes("subtitles") || kinds.includes("text")) {
     textRemoval.stopped(id);
     textBlur.stop(id);
-    textInpaint.stop(id);
     found.stop(id);
   }
   if (all) active.delete(id);
@@ -634,23 +611,19 @@ function byFile(rows: PieceRow[], withWhy = false): string {
   return [...files].map(([name, mine]) => `- ${name}: ${mine.map((row) => `${row.what === "watermark" ? "watermark" : "text"} ${seconds(row)}${withWhy && row.why ? ` (${row.why})` : ""}`).join(", ")}`).join("\n");
 }
 
-/** The agent's turn when a run is done: what was cleaned and what wasn't, and what to do now. */
+/** The agent's turn when a run is done. */
 export function wakeText(rows: PieceRow[]): string {
   const cleaned = rows.filter((row) => row.state === "done");
   const left = rows.filter((row) => row.state === "failed");
-  // Its first line is what the chat shows as Edit's event: "Their text and watermarks are out of the footage (24 pieces, 1 with the mark left)".
-  const what = whatOf(rows);
   const unblurred = left.filter((row) => row.what === "blur").length;
-  // A stretch the model couldn't clean keeps its tracked blur.
-  const blurredInstead = left.filter((row) => row.what === "clean").length;
-  const kept = left.length - unblurred - blurredInstead;
-  const said = [`${cleaned.length} piece${cleaned.length === 1 ? "" : "s"}`, ...(unblurred > 0 ? [`${unblurred} not blurred`] : []), ...(blurredInstead > 0 ? [`${blurredInstead} blurred instead`] : []), ...(kept > 0 ? [`${kept} with the mark left`] : [])].join(", ");
+  const kept = left.length - unblurred;
+  const said = [`${cleaned.length} piece${cleaned.length === 1 ? "" : "s"}`, ...(unblurred > 0 ? [`${unblurred} not blurred`] : []), ...(kept > 0 ? [`${kept} with the mark left`] : [])].join(", ");
   return (
-    `${EDIT_EVENT} ${what[0]!.toUpperCase()}${what.slice(1)} ${what === "their text" ? "is" : "are"} out of the footage (${said}).\n\n` +
-    (cleaned.length > 0 ? `Cleaned:\n${byFile(cleaned.slice(0, 60))}\n\n` : "") +
-    (left.length > 0 ? `Not clean, and why:\n${byFile(left.slice(0, 30), true)}\n\n` : "") +
-    "Now lay OUR subtitles, and the intro's titles and captions, wherever they're missing over the cleaned footage (add_subtitles with missing_only; the intro's as its lesson says), and look at your work (check_removal for any piece you haven't seen; render_frame on a blurred stretch, with ours over it). " +
-    "Only then tell the person in one plain message: what was cleaned, what was left and why, and that our subtitles are on. If there's nothing to add, just say what was cleaned."
+    `${EDIT_EVENT} ${labelOf(rows)} finished (${said}).\n\n` +
+    (cleaned.length > 0 ? `Finished pieces:\n${byFile(cleaned.slice(0, 60))}\n\n` : "") +
+    (left.length > 0 ? `Unfinished pieces:\n${byFile(left.slice(0, 30), true)}\n\n` : "") +
+    "Now lay OUR subtitles, and the intro's titles and captions, wherever they're missing over the treated footage (add_subtitles with missing_only; the intro's as its lesson says). Check that the blurs cover their words under ours and that any watermark work kept the camera stamp and picture intact. " +
+    "Then tell the person in one plain message what was blurred or removed, what was left and why, and that our subtitles are on. If there's nothing to add, say what was blurred or removed."
   );
 }
 
@@ -709,15 +682,23 @@ async function wake(app: App, id: string): Promise<void> {
 /** Bumped by `reset`: wake-ups waiting from before give up. */
 let wakeGeneration = 0;
 
-/** Every project of a channel taught to take theirs out is brought up to date as soon as its edits rest, and again when the server starts (`resume`), here (not a save pulled from another Mac); every export waits for its pieces still out. */
-export function start(app: App): void {
-  burned.theirs.takenOut = (project, one) => textRemoval.theirsTakenOut(app, project, one);
-  readyWaits.push((ready, id, limitMs, signal) => waitForPieces(ready, id, limitMs, signal));
+/** Update removal when footage changes here and resume interrupted work after startup. */
+export function start(app: App): () => void {
+  const previous = burned.theirs.takenOut;
+  const takenOut: typeof previous = (project, one) => textRemoval.theirsTakenOut(app, project, one);
+  burned.theirs.takenOut = takenOut;
+  const wait: (typeof readyWaits)[number] = (ready, id, limitMs, signal) => waitForPieces(ready, id, limitMs, signal);
+  readyWaits.push(wait);
   const later = setTimeout(() => void resume(app).catch((error: unknown) => diag.warn("removal", `resuming: ${diag.messageOf(error)}`)), timing.resumeMs);
   later.unref?.();
-  app.store.subscribe((event) => {
+  const off = app.store.subscribe((event) => {
     if (event.type !== "project" || typeof event.id !== "string" || event.origin === "cloud") return;
+    const before = (event.before as { project: Project } | undefined)?.project;
+    const after = event.project as Project | undefined;
+    // A save that only changes the name, media bookkeeping, or existing removal clips doesn't start another pass.
+    if (before !== undefined && after !== undefined && before.channel === after.channel && asks.clipFingerprint(before, true) === asks.clipFingerprint(after, true)) return;
     const id = event.id;
+    asks.clearFromCloud(app.store.home, id);
     clearTimeout(resting.get(id));
     const later = setTimeout(() => {
       resting.delete(id);
@@ -726,6 +707,13 @@ export function start(app: App): void {
     later.unref?.();
     resting.set(id, later);
   });
+  return () => {
+    off();
+    clearTimeout(later);
+    const index = readyWaits.indexOf(wait);
+    if (index !== -1) readyWaits.splice(index, 1);
+    if (burned.theirs.takenOut === takenOut) burned.theirs.takenOut = previous;
+  };
 }
 
 /** For tests. */

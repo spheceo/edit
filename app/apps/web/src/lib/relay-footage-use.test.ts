@@ -2,7 +2,7 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { forgetProjects } from "../../../relay/src/cloud";
-import { dueNote, forgetNoted, idleFootage, NOTE_EVERY_MS, useRoute, type Lister, type UseStorage } from "../../../relay/src/footage_use";
+import { dueNote, forgetNoted, idleFootage, NOTE_EVERY_MS, useRoute as footageUseRoute, type Lister, type UseStorage } from "../../../relay/src/footage_use";
 import relay, { type Env } from "../../../relay/src/index";
 
 const DAY = 86_400_000;
@@ -21,7 +21,7 @@ function memory(): UseStorage & { values: Map<string, unknown> } {
 
 /** The BUDGET binding with its "footage-used" instance over `storage` (as index.ts's TranscriptionBudget routes it). */
 function budget(storage: UseStorage, now: () => number) {
-  return { idFromName: (name: string) => name, get: () => ({ fetch: (request: Request) => useRoute(request, storage, now()) }) };
+  return { idFromName: (name: string) => name, get: () => ({ fetch: (request: Request) => footageUseRoute(request, storage, now()) }) };
 }
 
 let ADMIN = "";
@@ -54,7 +54,7 @@ describe("footage's last reads on R2 (footage_use.ts)", () => {
 
   it("keeps each key's latest read and when counting began; reads page through in order", async () => {
     const storage = memory();
-    const post = (path: string, body: unknown, now: number) => useRoute(new Request(`https://budget${path}`, { method: "POST", body: JSON.stringify(body) }), storage, now);
+    const post = (path: string, body: unknown, now: number) => footageUseRoute(new Request(`https://budget${path}`, { method: "POST", body: JSON.stringify(body) }), storage, now);
     await post("/footage/used", { keys: ["edit/proxies/drive/b.mp4", "edit/exports/x.mp4"], at: 50 }, 100);
     await post("/footage/used", { keys: ["edit/proxies/drive/b.mp4"], at: 20 }, 200);
     expect(storage.values.get("used:edit/proxies/drive/b.mp4")).toBe(50);

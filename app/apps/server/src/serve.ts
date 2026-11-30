@@ -60,6 +60,7 @@ import * as houseWordsPass from "./house_words_pass.ts";
 import * as agentSessions from "./agent_sessions.ts";
 import * as effectCloud from "./effect_cloud.ts";
 import * as exportAhead from "./export_ahead.ts";
+import * as exportFarm from "./export_farm.ts";
 import * as removalSchedule from "./removal_schedule.ts";
 import * as remoteAsk from "./remote_ask.ts";
 import * as reviews from "./reviews.ts";
@@ -465,6 +466,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     optional("effect renders", () => void effectCloud.start(app));
     // Exports made ahead: once a project's edits rest, its next share's export is made in the background, so the share reuses it.
     if (!trials) optional("export ahead", () => exportAhead.start(app));
+    if (!trials) optional("the chunk cache and the idle pre-render", () => exportFarm.start(app));
     // Their see-through watermark out of the footage on the timeline, free, as soon as edits rest (a channel taught its mark).
     // What a channel is taught to take out of its footage (their subtitles, text, watermark), as soon as edits rest.
     optional("removal", () => {

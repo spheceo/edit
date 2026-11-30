@@ -1,10 +1,15 @@
-//! A chunk's video file written by FFmpeg, off macOS: what `mac_media::Writer`
+//! A chunk's video file written by FFmpeg: what `mac_media::Writer`
 //! (AVAssetWriter on the media engine) is to a Mac, with the same calls, so a
 //! chunked export (`chunks.rs`) runs the same everywhere. Frames go in on
 //! FFmpeg's stdin as BT.709 TV-range 4:2:0, converted on the GPU
 //! (`Renderer::copy_output_yuv420_to`), or as RGBA that FFmpeg converts as
-//! every FFmpeg export does (`export::video_graph`); it encodes them on NVENC
-//! where an NVIDIA card answers, else with libx264, at the bitrate the export asks.
+//! every FFmpeg export does (`export::video_graph`); it encodes them with the
+//! export's encoder profile (`export::EncoderProfile`) at the bitrate it asks:
+//! NVENC, VideoToolbox through FFmpeg, or the shared libx264 at
+//! `export::SW_X264_PRESET` and two threads, which every machine (a Mac too)
+//! makes the same way, so the farm's chunks from any machines join.
+
+use crate::export::EncoderProfile;
 
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
@@ -23,6 +28,22 @@ pub struct WriterOptions {
     pub faststart: bool,
     /// Frames come as the GPU's 4:2:0 planes, not RGBA.
     pub yuv420: bool,
+    /// What encodes them.
+    pub profile: EncoderProfile,
+}
+
+#[cfg(target_os = "macos")]
+impl From<WriterOptions> for crate::mac_media::WriterOptions {
+    fn from(options: WriterOptions) -> Self {
+        Self {
+            hevc: options.hevc,
+            bitrate: options.bitrate,
+            key_interval: options.key_interval,
+            finished: options.finished,
+            faststart: options.faststart,
+            yuv420: options.yuv420,
+        }
+    }
 }
 
 pub struct Writer {
@@ -47,12 +68,55 @@ fn rate(fps: f64) -> String {
 
 impl Writer {
     /// The encoder its chunks are made with, for the export's log (Nov 22: it named none, "native video").
-    pub fn encoder(hevc: bool) -> &'static str {
-        match (crate::export::encoders().nvenc, hevc) {
-            (true, false) => "h264_nvenc",
-            (true, true) => "hevc_nvenc",
-            (false, false) => "libx264",
-            (false, true) => "libx265",
+    pub fn encoder(profile: EncoderProfile, hevc: bool) -> &'static str {
+        match (profile, hevc) {
+            (EncoderProfile::HwNvenc, false) => "h264_nvenc",
+            (EncoderProfile::HwNvenc, true) => "hevc_nvenc",
+            (EncoderProfile::HwVideotoolbox, false) => "h264_videotoolbox",
+            (EncoderProfile::HwVideotoolbox, true) => "hevc_videotoolbox",
+            (EncoderProfile::SwX264, false) => "libx264",
+            (EncoderProfile::SwX264, true) => "libx265",
+        }
+    }
+
+    /// The encoder's arguments for `options`.
+    fn codec_args(options: WriterOptions) -> Vec<String> {
+        let rate = options.bitrate.to_string();
+        let buffer = (options.bitrate * 2).to_string();
+        match options.profile {
+            EncoderProfile::HwNvenc => crate::export::nvenc_args(options.hevc, options.bitrate),
+            EncoderProfile::HwVideotoolbox => [
+                "-c:v",
+                Self::encoder(options.profile, options.hevc),
+                "-b:v",
+                &rate,
+                "-allow_sw",
+                "1",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            EncoderProfile::SwX264 => {
+                let mut args: Vec<String> = [
+                    "-c:v",
+                    Self::encoder(options.profile, options.hevc),
+                    "-preset",
+                    crate::export::SW_X264_PRESET,
+                    "-b:v",
+                    &rate,
+                    "-maxrate",
+                    &rate,
+                    "-bufsize",
+                    &buffer,
+                ]
+                .map(str::to_owned)
+                .to_vec();
+                if options.hevc {
+                    args.extend(["-x265-params", "log-level=error"].map(str::to_owned));
+                } else {
+                    args.extend(["-profile:v", "high"].map(str::to_owned));
+                }
+                args
+            }
         }
     }
 
@@ -63,7 +127,6 @@ impl Writer {
         fps: f64,
         options: WriterOptions,
     ) -> Result<Self, String> {
-        let encoders = crate::export::encoders();
         let mut command = crate::util::ffmpeg_command();
         command
             .args([
@@ -92,26 +155,7 @@ impl Writer {
                     crate::export::BT709
                 )
             })
-            .args(if encoders.nvenc {
-                crate::export::nvenc_args(options.hevc, options.bitrate)
-            } else {
-                let rate = options.bitrate.to_string();
-                let buffer = (options.bitrate * 2).to_string();
-                [
-                    "-c:v",
-                    if options.hevc { "libx265" } else { "libx264" },
-                    "-preset",
-                    "medium",
-                    "-b:v",
-                    &rate,
-                    "-maxrate",
-                    &rate,
-                    "-bufsize",
-                    &buffer,
-                ]
-                .map(str::to_owned)
-                .to_vec()
-            })
+            .args(Self::codec_args(options))
             .args([
                 "-g",
                 &options.key_interval.max(1).to_string(),
@@ -255,17 +299,120 @@ impl Drop for Writer {
 mod tests {
     use super::*;
 
+    /// Two chunks of the shared `sw-x264` profile, encoded by separate
+    /// FFmpegs (as two machines of the farm do, with the same bundled FFmpeg)
+    /// from different pictures, have the same codec setup and join by stream
+    /// copy into a file that decodes whole, every frame there.
+    #[test]
+    fn two_sw_x264_chunks_encoded_apart_join_by_stream_copy() {
+        let dir = std::env::temp_dir().join(format!("edit-sw-join-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (width, height, frames) = (320_u32, 180_u32, 45_i64);
+        let options = WriterOptions {
+            hevc: false,
+            bitrate: 2_000_000,
+            key_interval: 60,
+            finished: true,
+            faststart: false,
+            yuv420: false,
+            profile: EncoderProfile::SwX264,
+        };
+        let encode = |name: &str, paint: &dyn Fn(i64, u32, u32) -> [u8; 4]| {
+            let path = dir.join(name);
+            let mut writer = Writer::open(&path, width, height, 30.0, options).unwrap();
+            for index in 0..frames {
+                let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+                for y in 0..height {
+                    for x in 0..width {
+                        pixels.extend_from_slice(&paint(index, x, y));
+                    }
+                }
+                writer
+                    .frame(
+                        index,
+                        &pixels,
+                        width as usize * 4,
+                        crate::render::Order::Rgba,
+                    )
+                    .unwrap();
+            }
+            writer.finish(frames).unwrap();
+            path
+        };
+        // A flat red, then moving noise: the encoder's rate control has nothing in common between them.
+        let one = encode("one.mp4", &|_, _, _| [200, 30, 30, 255]);
+        let two = encode("two.mp4", &|index, x, y| {
+            let n = (x.wrapping_mul(7919)
+                ^ y.wrapping_mul(104_729)
+                ^ (index as u32).wrapping_mul(31)) as u8;
+            [n, n.wrapping_mul(3), 255 - n, 255]
+        });
+        assert_eq!(
+            crate::chunks::setup_hash(&one).unwrap(),
+            crate::chunks::setup_hash(&two).unwrap()
+        );
+        let pieces = vec![
+            (crate::chunks::Piece::File(one), frames),
+            (crate::chunks::Piece::File(two), frames),
+        ];
+        let list = dir.join("list.txt");
+        std::fs::write(
+            &list,
+            crate::chunks::concat_list(&pieces, 30.0, &crate::chunks::OldFile::default()).unwrap(),
+        )
+        .unwrap();
+        let joined = dir.join("joined.mp4");
+        let made = crate::util::ffmpeg_command()
+            .args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+            .arg(&list)
+            .args(["-map", "0:v:0", "-c", "copy", "-f", "mp4"])
+            .arg(&joined)
+            .output()
+            .unwrap();
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        assert_eq!(crate::chunks::frames_in(&joined).unwrap(), frames * 2);
+        // Decoded whole, with no decoder errors at the join.
+        let decoded = crate::util::ffmpeg_command()
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&joined)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success() && decoded.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// The export's log names the encoder its video is made with (Nov 22: "native video", none named).
     #[test]
     fn the_encoder_is_named_as_ffmpeg_knows_it() {
-        let nvenc = crate::export::encoders().nvenc;
         assert_eq!(
-            Writer::encoder(false),
-            if nvenc { "h264_nvenc" } else { "libx264" }
+            Writer::encoder(EncoderProfile::HwNvenc, false),
+            "h264_nvenc"
         );
-        assert_eq!(
-            Writer::encoder(true),
-            if nvenc { "hevc_nvenc" } else { "libx265" }
+        assert_eq!(Writer::encoder(EncoderProfile::SwX264, false), "libx264");
+        assert_eq!(Writer::encoder(EncoderProfile::SwX264, true), "libx265");
+        let options = WriterOptions {
+            hevc: false,
+            bitrate: 8_000_000,
+            key_interval: 60,
+            finished: true,
+            faststart: false,
+            yuv420: true,
+            profile: EncoderProfile::SwX264,
+        };
+        let args = Writer::codec_args(options);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-preset", crate::export::SW_X264_PRESET]),
+            "{args:?}"
         );
     }
 }

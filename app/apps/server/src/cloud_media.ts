@@ -3370,6 +3370,8 @@ export async function forExport(
   onPrep?: (phase: string, ratio: number) => void,
   /** Aborts any in-flight prep subprocesses or fetches immediately on cancel/preempt. */
   signal?: AbortSignal,
+  /** `picture: false`: the picture is all in the chunk cache (export_farm.ts `assemble`): no stills fetched or excerpts cut, only the sound copied. */
+  options: { picture?: boolean } = {},
 ): Promise<[Project, Originals]> {
   const stop = new AbortController();
   const isCancelled = () => stop.signal.aborted || cancelled();
@@ -3383,7 +3385,7 @@ export async function forExport(
   const originals = new ExportOriginals();
   try {
     if (isCancelled()) throw new Error("cancelled");
-    return await prepareForExport(project, start, end, cache, originals, isCancelled, onPrep, stop.signal);
+    return await prepareForExport(project, start, end, cache, originals, isCancelled, onPrep, stop.signal, options.picture !== false);
   } catch (error) {
     // What it held for the export it didn't hand over goes back to the cleaner.
     originals.release();
@@ -3403,6 +3405,7 @@ async function prepareForExport(
   cancelled: () => boolean,
   onPrep: ((phase: string, ratio: number) => void) | undefined,
   signal: AbortSignal,
+  picture = true,
 ): Promise<[Project, Originals]> {
   const out = structuredClone(project) as Project;
   const needed: [string, string][] = [];
@@ -3461,7 +3464,7 @@ async function prepareForExport(
   // URLs, and a still read through its URL failed the whole export (Nov 2:
   // Kroger, its saved paths another machine's cache, 17 min in: "ImageIO
   // couldn't decode the image").
-  const stills = needed.filter(([mediaId]) => mediaOf(project, mediaId)?.kind === "image");
+  const stills = picture ? needed.filter(([mediaId]) => mediaOf(project, mediaId)?.kind === "image") : [];
   const fetching = new Semaphore(4);
   const fetchedStills = await Promise.all(
     stills.map(async ([mediaId, key]): Promise<string | null> => {
@@ -3523,7 +3526,7 @@ async function prepareForExport(
     lastSaid = key;
     onPrep(line.phase, line.ratio);
   };
-  const excerpts = exportExcerpts.prepare(project, start, end, cache, urls, new Map(needed), cancelled, {
+  const excerpts = (picture ? exportExcerpts.prepare : async () => [])(project, start, end, cache, urls, new Map(needed), cancelled, {
     signal,
     onStep: (done, total) => {
       cut = { done, total };

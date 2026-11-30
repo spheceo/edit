@@ -5,12 +5,29 @@
 //! is encoded in chunks, each its own file starting on a keyframe, named by
 //! what's on screen in it: every frame's scene (`evaluate_seen`) with clip ids
 //! left out and media named by their content (`media_key`), the picture's
-//! settings, and the code that draws and encodes it (`EDIT_RENDER_SOURCE`,
-//! build.rs). A chunk ends on a cut whose frame's hash is a multiple of 16
-//! (one cut in sixteen: a chunk is about a minute of an edit), at least
-//! `MIN_SECONDS` in and at most `MAX_SECONDS`: content decides where chunks
-//! end, so trimming a clip changes the chunk around it and the ones after
-//! keep their boundaries rather than every chunk after the trim changing.
+//! settings, its encoder profile (`export::EncoderProfile::key`) and the
+//! version of what drawing and encoding mean ([`RENDER_VERSION`]). A chunk ends
+//! on a cut whose frame's hash is a multiple of [`CUT_EVERY`] (one cut in
+//! four), at least `MIN_SECONDS` in and at most `MAX_SECONDS`: content decides
+//! where chunks end, so trimming a clip changes the chunk around it and the
+//! ones after keep their boundaries rather than every chunk after the trim
+//! changing.
+//!
+//! Nov 30 (the render farm): chunks were up to 120 s and keyed by a hash of
+//! the code that draws them (`EDIT_RENDER_SOURCE`, build.rs), so a one-line
+//! change redid up to two minutes, and every nightly changed every key and
+//! threw every kept chunk away. Now a chunk is at most 30 s (the unit a farm
+//! machine takes, and what a change costs), and it's keyed by
+//! [`RENDER_VERSION`], bumped by hand when what an export looks like changes;
+//! a test (`the_render_version_is_looked_at_when_the_render_code_changes`)
+//! fails when that code changes, so whoever changed it decides.
+//!
+//! Chunks are also kept by content, whatever export made them, in the chunk
+//! cache ([`cache_dir`], `<cache>/render-chunks/<key>.mp4`): what the farm and
+//! the idle pre-render (apps/server/src/export_farm.ts) render into, and where
+//! an export looks after its own folder. The server keeps that folder within
+//! its budget, and the shared profile's chunks also in R2 (`edit/render-chunks/`),
+//! so any machine reuses any machine's.
 //!
 //! The finished file is the chunks joined without re-encoding (FFmpeg's
 //! concat), and the export remembers where each chunk sits in it
@@ -44,7 +61,14 @@ use crate::export::Plan;
 /// A chunk is at least this long unless the export is shorter...
 pub const MIN_SECONDS: f64 = 10.0;
 /// ...and at most this long.
-pub const MAX_SECONDS: f64 = 120.0;
+pub const MAX_SECONDS: f64 = 30.0;
+/// A chunk may end on a cut whose frame's hash is a multiple of this.
+pub const CUT_EVERY: u64 = 4;
+/// What drawing and encoding a frame mean. Bump it by hand when a change
+/// makes an export look different (the compositor, effects, text, colour,
+/// encoder settings): every chunk is made again. A change that doesn't leaves
+/// every kept chunk good, whatever the build.
+pub const RENDER_VERSION: u32 = 1;
 /// A new layout of the manifest or the keys is a new version.
 const VERSION: u32 = 1;
 const MANIFEST: &str = "manifest-v1.json";
@@ -126,7 +150,8 @@ fn clips(scene: &Scene) -> Vec<&str> {
 }
 
 /// Splits `plan`'s frames into chunks keyed by their content and `settings`
-/// (whatever else changes the encoded picture: size, codec, bitrate). `contents`
+/// (whatever else changes the encoded picture: size, codec, bitrate, encoder
+/// profile). `contents`
 /// names media by what they are, where the server knows it (exports.ts
 /// `contentsOf`: a graphic by its code, footage by its cloud source): the same
 /// picture attached again, or read from another place, keeps its chunks. Media
@@ -155,7 +180,8 @@ pub fn split(
             .clone()
     };
     let begin = || {
-        let mut one = hasher(env!("EDIT_RENDER_SOURCE"));
+        let mut one = hasher("render");
+        RENDER_VERSION.hash(&mut one);
         VERSION.hash(&mut one);
         settings.hash(&mut one);
         let mut two = hasher("second");
@@ -172,7 +198,7 @@ pub fn split(
         let now: Vec<String> = clips(&scene).into_iter().map(str::to_owned).collect();
         let length = frame - start;
         let cut = now != previous;
-        if length >= longest || (length >= shortest && cut && hash.is_multiple_of(16)) {
+        if length >= longest || (length >= shortest && cut && hash.is_multiple_of(CUT_EVERY)) {
             out.push(finish(start, frame, hashes));
             start = frame;
             hashes = begin();
@@ -379,6 +405,17 @@ pub fn take(dir: &Path, cancel: &AtomicBool) -> Result<Folder, String> {
 /// A chunk made by an earlier run (finished: written to `.partial` first).
 pub fn made(dir: &Path, key: &str, extension: &str) -> PathBuf {
     dir.join(format!("{key}.{extension}"))
+}
+
+/// The chunk cache: chunks by content, whatever export made them.
+pub fn cache_dir(cache: &Path) -> PathBuf {
+    cache.join("render-chunks")
+}
+
+/// Chunk `key` in the chunk cache, when it's there.
+pub fn cached(cache: &Path, key: &str, extension: &str) -> Option<PathBuf> {
+    let file = made(&cache_dir(cache), key, extension);
+    file.is_file().then_some(file)
 }
 
 /// The chunks an export is making, written as it starts
@@ -1049,6 +1086,26 @@ mod tests {
         assert_eq!(
             not_end_to_end(&[chunk(10, 40)], 10, 90).unwrap(),
             "the chunks end at frame 40, not 90"
+        );
+    }
+
+    /// The code that draws and encodes an export, as build.rs hashes it, when
+    /// [`RENDER_VERSION`] was last looked at. A failure here means that code
+    /// changed: if exports now look different (a fix in the compositor, an
+    /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
+    /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
+    /// reused; either way, set these to the hashes said.
+    const RENDER_SOURCE_SEEN: &str = "83c6f4cb6de4a640";
+    const SOUND_SOURCE_SEEN: &str = "82cce256b66dcbca";
+
+    #[test]
+    fn the_render_version_is_looked_at_when_the_render_code_changes() {
+        let (render, sound) = (env!("EDIT_RENDER_SOURCE"), env!("EDIT_SOUND_SOURCE"));
+        assert!(
+            render == RENDER_SOURCE_SEEN && sound == SOUND_SOURCE_SEEN,
+            "the code that draws or mixes an export changed: if exports now look or sound different, bump \
+             chunks::RENDER_VERSION or mix::SOUND_VERSION; either way set chunks.rs's RENDER_SOURCE_SEEN to \
+             {render:?} and SOUND_SOURCE_SEEN to {sound:?}"
         );
     }
 

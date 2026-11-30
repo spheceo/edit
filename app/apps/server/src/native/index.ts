@@ -167,6 +167,17 @@ export interface ExportStart {
   contents?: Record<string, string>;
   /** Smooth playback's render: it doesn't take the foreground, so imports and background work run on beside it. */
   background?: boolean;
+  /** Only these chunks (keys from `exportChunks`), rendered into the chunk cache; nothing joined, `output` left alone (export_farm.ts). */
+  renderOnly?: string[];
+}
+
+/** An export's chunks as the engine splits it (render.rs `export_chunks`): frames `[start, end)` each, keyed by content. */
+export interface ChunkPlan {
+  chunks: { key: string; start: number; end: number }[];
+  /** The encoder profile they're made with. */
+  encoder: "hw-videotoolbox" | "hw-nvenc" | "sw-x264";
+  /** Their files' extension in the chunk cache (`<cache>/render-chunks/<key>.<extension>`). */
+  extension: string;
 }
 
 /** Seconds `from..to` of the cloud object `object` (its URL without the query), in `path`, whose time 0 is `from`. */
@@ -280,6 +291,10 @@ export interface Native {
   exportPlanAsync?(project: ProjectInput, options: ExportOptions): Promise<{ plan: Plan; fps: number; chunks?: string | null }>; // A
   withExtension(path: string, format: Format): string; // S
   encoders(): Promise<Encoders>; // A
+  /** The chunks an export is made of and their encoder profile; null when it isn't made in chunks. Missing from an addon built before Nov 30. */
+  exportChunks?(input: { project: { json: string }; options: ExportOptions; plan: Plan; contents?: Record<string, string> }): Promise<ChunkPlan | null>; // A
+  /** The encoder profiles this machine makes chunks with, best first. Missing from an addon built before Nov 30. */
+  encoderProfiles?(): Promise<string[]>; // A
   readonly ExportJob: ExportJobClass; // T
 
   // Sound measurement

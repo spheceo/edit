@@ -16,7 +16,7 @@ use super::{chroma_gain, Curve};
 /// Candidates kept a pixel.
 const K: usize = 3;
 /// Flows worked out a frame at most (a second pass adds as many again for its holes).
-const MAX_FLOWS: usize = 24;
+pub const MAX_FLOWS: usize = 24;
 /// New flows a second pass may add for its holes (they mostly have no clean source anywhere).
 const MAX_FLOWS_AGAIN: usize = 4;
 /// Padding round the mark's pixels that's worked on.

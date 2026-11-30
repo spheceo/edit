@@ -26,6 +26,26 @@ const JUMP: f32 = 0.3;
 const GLOBAL_EVERY: usize = 8;
 /// Frames restored at once.
 const BLOCK: usize = 32;
+/// What a cell's window of frames may hold (bytes): each frame of it keeps its picture, its first pass and its
+/// prepared planes, about BYTES_PER_PX a pixel of the work box. Edit runs cells counting on ~1.7 GB each
+/// (watermark_removal.ts `cellsAtOnceFor`); a mark whose work box is large narrows its reach until the window fits
+/// (Nov 30, mandalorian: a 1340×916 work box at ±80 frames held ~20 GB a cell, two at once, and prod Edit was killed
+/// for memory every ten minutes).
+const CELL_BYTES: usize = 1200 << 20;
+/// A frame's keep, a pixel of the work box: YUV 4:2:0 picture and first pass (1.5 + 1.5), the matte and luma planes
+/// (f32, 4 + 4), chroma planes (f32 at a quarter, 2), masks and the 8-bit luma (4), the blend weight (4), and room.
+const BYTES_PER_PX: usize = 24;
+/// The flows kept from a frame's first pass for its second, a cell at most (bytes): past it, the second pass works
+/// out the few it needs for its holes (MAX_FLOWS_AGAIN) instead of reusing the first's.
+const FLOWS_BYTES: usize = 512 << 20;
+/// What the frames being restored at once may hold (bytes): a large work box restores fewer side by side.
+const RESTORING_BYTES: usize = 1024 << 20;
+/// The shortest reach a large work box is narrowed to (frames each way).
+const LEAST_REACH: usize = 8;
+/// The fewest frames a large work box restores at a time.
+const LEAST_BLOCK: usize = 4;
+/// Past this even at the least reach and block, the stretch isn't done here: its mark stays, Edit keeps running.
+const CELL_MOST_BYTES: usize = 2048 << 20;
 
 /// What a stretch's removal did.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -830,6 +850,62 @@ fn wait_for_foreground() {
     }
 }
 
+/// The frames a cell holds at once for a reach and a block: decoded a block and a reach ahead of the first pass, the
+/// second a reach behind it, each frame kept a reach past its second pass.
+fn window(reach: usize, block: usize) -> usize {
+    3 * reach + block + 2
+}
+
+/// The neighbours a cell keeps and the frames it restores at a time: `steps` up to the longest reach whose window
+/// (`window`, each frame BYTES_PER_PX a pixel of the work box that reach makes) fits CELL_BYTES, the block narrowed
+/// to LEAST_BLOCK first when even LEAST_REACH doesn't; an error when the least of both is past CELL_MOST_BYTES.
+fn within_budget(
+    steps: &[i32],
+    reach: usize,
+    work_for: impl Fn(&[i32], usize) -> Rect,
+) -> Result<(Vec<i32>, usize, usize, Rect), String> {
+    let mut cap = reach;
+    loop {
+        let kept: Vec<i32> = steps
+            .iter()
+            .copied()
+            .filter(|s| s.unsigned_abs() as usize <= cap)
+            .collect();
+        let longest = kept
+            .iter()
+            .map(|s| s.unsigned_abs() as usize)
+            .max()
+            .unwrap_or(1);
+        let rect = work_for(&kept, longest);
+        let frame = rect.w() * rect.h() * BYTES_PER_PX;
+        if frame * window(longest, BLOCK) <= CELL_BYTES {
+            return Ok((kept, longest, BLOCK, rect));
+        }
+        if longest <= LEAST_REACH {
+            let least = frame * window(longest, LEAST_BLOCK);
+            if least > CELL_MOST_BYTES {
+                return Err(format!(
+                    "its mark covers too much of the picture ({}×{} worked on) to take out here",
+                    rect.w(),
+                    rect.h()
+                ));
+            }
+            return Ok((kept, longest, LEAST_BLOCK, rect));
+        }
+        // The next step in: the longest neighbour kept goes.
+        cap = longest - 1;
+    }
+}
+
+/// The bytes a frame's kept flows hold.
+fn flows_bytes(flows: &Flows) -> usize {
+    flows
+        .pairs
+        .iter()
+        .map(|(_, _, f, b)| (f.u.data.len() + f.v.data.len() + b.u.data.len() + b.v.data.len()) * 4)
+        .sum()
+}
+
 /// Takes the mark out of `source`'s seconds [from, to): the strip written to `out` (an mp4: the restored box over its
 /// alpha), never touching `keep` (shares: the camera's stamp). None when the mark isn't in that stretch.
 #[allow(clippy::too_many_arguments)]
@@ -962,36 +1038,42 @@ pub fn remove(
         return Ok(None);
     };
     // The work box: every restored frame's flow box, and where each of its neighbours' scene moved it to.
-    let mut work_rect = strip;
-    for k in pass1.0.saturating_sub(reach)..(pass1.1 + reach).min(n) {
-        let Some(r) = places
-            .get(k)
-            .and_then(|place| touched(matte_box, *place, 3 + PAD + 2 + FLOW_MARGIN, fw, fh))
-        else {
-            continue;
-        };
-        work_rect = work_rect.union(r);
-        if k < pass1.0 || k >= pass1.1 {
-            continue;
-        }
-        for &step in &steps {
-            let j = k as i64 + i64::from(step);
-            if j < 0 || j as usize >= n {
+    let work_for = |steps: &[i32], reach: usize| -> Rect {
+        let mut work_rect = strip;
+        for k in pass1.0.saturating_sub(reach)..(pass1.1 + reach).min(n) {
+            let Some(r) = places
+                .get(k)
+                .and_then(|place| touched(matte_box, *place, 3 + PAD + 2 + FLOW_MARGIN, fw, fh))
+            else {
+                continue;
+            };
+            work_rect = work_rect.union(r);
+            if k < pass1.0 || k >= pass1.1 {
                 continue;
             }
-            let (dx, dy) = shift_of(k, j as usize);
-            let clamp = |v: isize, n: usize| v.clamp(0, n as isize) as usize;
-            let moved = Rect {
-                x0: clamp(r.x0 as isize + dx, fw) & !1,
-                y0: clamp(r.y0 as isize + dy, fh) & !1,
-                x1: clamp(r.x1 as isize + dx, fw) & !1,
-                y1: clamp(r.y1 as isize + dy, fh) & !1,
-            };
-            if moved.x1 > moved.x0 && moved.y1 > moved.y0 {
-                work_rect = work_rect.union(moved);
+            for &step in steps {
+                let j = k as i64 + i64::from(step);
+                if j < 0 || j as usize >= n {
+                    continue;
+                }
+                let (dx, dy) = shift_of(k, j as usize);
+                let clamp = |v: isize, n: usize| v.clamp(0, n as isize) as usize;
+                let moved = Rect {
+                    x0: clamp(r.x0 as isize + dx, fw) & !1,
+                    y0: clamp(r.y0 as isize + dy, fh) & !1,
+                    x1: clamp(r.x1 as isize + dx, fw) & !1,
+                    y1: clamp(r.y1 as isize + dy, fh) & !1,
+                };
+                if moved.x1 > moved.x0 && moved.y1 > moved.y0 {
+                    work_rect = work_rect.union(moved);
+                }
             }
         }
-    }
+        work_rect
+    };
+    // The reach the cell's memory allows (CELL_BYTES): the whole of it for a small work box, narrower for a large one.
+    let (steps, reach, block, work_rect) =
+        within_budget(&steps, reach, |steps, reach| work_for(steps, reach))?;
     let work = Work {
         x: work_rect.x0,
         y: work_rect.y0,
@@ -1043,9 +1125,20 @@ pub fn remove(
         work.w * work.h * 3 / 2,
         false,
     )?;
+    // Frames restored side by side: as many as the cores, fewer for a large work box (each holds its flows to up to
+    // MAX_FLOWS neighbours while it's restored, MAX_FLOWS × 16 bytes a pixel, within RESTORING_BYTES all told).
+    let restoring = (work.w * work.h).max(1) * (super::restore::MAX_FLOWS * 16 + 64);
     let threads = std::thread::available_parallelism()
         .map_or(2, std::num::NonZeroUsize::get)
-        .clamp(1, 16);
+        .clamp(1, 16)
+        .min((RESTORING_BYTES / restoring).max(1));
+    crate::log::info(
+        "watermark",
+        format!(
+            "{}×{} worked on, ±{reach} frames, {block} at a time, {threads} side by side",
+            work.w, work.h
+        ),
+    );
     let mut slots: Vec<Option<Slot>> = (0..n).map(|_| None).collect();
     let mut decoded = 0usize;
     let (cw, ch) = (work.w / 2, work.h / 2);
@@ -1053,6 +1146,8 @@ pub fn remove(
     let mut buffer = vec![0u8; ysize + 2 * cw * ch];
     let (mut next1, mut next2) = (pass1.0, k0);
     let (mut mark_px, mut filled_px) = (0usize, 0usize);
+    // The bytes of flows kept for second passes now (FLOWS_BYTES at most).
+    let mut flows_held = 0usize;
     let checker = Template::new(&matte);
     let (mut before, mut after) = (Vec::new(), Vec::new());
     let neighbours_of = |k: usize| -> Vec<(i32, usize, (isize, isize))> {
@@ -1068,7 +1163,7 @@ pub fn remove(
     while next2 < k1 {
         wait_for_foreground();
         // Frames read as far as the next block's neighbours reach.
-        let want = (next1 + BLOCK + reach).min(n);
+        let want = (next1 + block + reach).min(n);
         let mut fresh: Vec<(usize, Picture)> = Vec::new();
         while decoded < want && !ended {
             if !decoder.next(&mut buffer)? {
@@ -1126,7 +1221,7 @@ pub fn remove(
             }
         }
         // Pass 1 for the next block.
-        let end1 = (next1 + BLOCK).min(last1).min(decoded);
+        let end1 = (next1 + block).min(last1).min(decoded);
         if end1 > next1 {
             let block: Vec<usize> = (next1..end1).collect();
             let results: Vec<(usize, Option<Restored>, Flows)> = parallel(threads, block, |k| {
@@ -1179,7 +1274,23 @@ pub fn remove(
                     if holes.any() {
                         slot.second_bad = Some(holes.dilate(5));
                         slot.holes = Some(holes);
-                        slot.flows = Some(flows);
+                        // Kept for the second pass within FLOWS_BYTES, nearest neighbours first (they're worked out in that order).
+                        let mut flows = flows;
+                        let mut room = FLOWS_BYTES.saturating_sub(flows_held);
+                        let mut keep = 0;
+                        for (_, _, f, b) in &flows.pairs {
+                            let bytes = (f.u.data.len() + f.v.data.len() + b.u.data.len() + b.v.data.len()) * 4;
+                            if bytes > room {
+                                break;
+                            }
+                            room -= bytes;
+                            keep += 1;
+                        }
+                        flows.pairs.truncate(keep);
+                        if !flows.pairs.is_empty() {
+                            flows_held += flows_bytes(&flows);
+                            slot.flows = Some(flows);
+                        }
                     } else {
                         slot.second_bad = Some(Mask::new(region.w(), region.h()));
                     }
@@ -1320,12 +1431,21 @@ pub fn remove(
                 }
                 encoder.write(&frame)?;
             }
+            // Their flows done with: let go now, not when the frame leaves the window.
+            for slot in slots.iter_mut().take(end2).skip(next2).flatten() {
+                if let Some(flows) = slot.flows.take() {
+                    flows_held = flows_held.saturating_sub(flows_bytes(&flows));
+                }
+            }
             next2 = end2;
             progress(0.15 + 0.85 * ((next2 - k0) as f64 / (k1 - k0).max(1) as f64));
         }
         // Frames no one needs any more.
         let keep_from = next2.saturating_sub(reach);
         for slot in slots.iter_mut().take(keep_from) {
+            if let Some(flows) = slot.as_mut().and_then(|slot| slot.flows.take()) {
+                flows_held = flows_held.saturating_sub(flows_bytes(&flows));
+            }
             *slot = None;
         }
     }

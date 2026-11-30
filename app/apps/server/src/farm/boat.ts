@@ -99,7 +99,7 @@ export const hooks = {
       });
     }),
   demand: () => queueDemand(),
-  machines: (): Promise<MachineRow[]> => machinesHook.list(),
+  machines: (home: string): Promise<MachineRow[]> => machinesHook.list(home),
   now: () => Date.now(),
 };
 
@@ -326,7 +326,7 @@ export async function tick(home: string): Promise<Plan | null> {
   const sandboxes = await listPool();
   let rows: MachineRow[] = [];
   try {
-    rows = await hooks.machines();
+    rows = await hooks.machines(home);
   } catch (error) {
     diag.warn("farm", `boat: the farm's machines didn't answer (${diag.messageOf(error)}); none counted busy`);
   }

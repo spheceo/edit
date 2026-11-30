@@ -568,8 +568,6 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   }
   if (servers.length === 0) fail(`nothing to listen on (is port ${port} taken?)`);
   console.log(`edit: data in ${home}`);
-  // No window and no work for a while: what can be let go is (host.ts).
-  hostMode.watchIdle(app);
   // `edit` a command in this user's shells: a release, on its own data (not a trial server's).
   if (RELEASE && process.env.EDIT_TRIALS !== "1") {
     setTimeout(() => {

@@ -52,6 +52,9 @@ USAGE
   edit machine <name> kick|drain|undrain|rename <new>
   edit on <machine> <command…>
                           Any edit command (or sh …) on another machine; admins only, its owner sees it
+  edit footage where|pull|evict <id>
+                          Which machines hold its footage; bring it here (--wait); let this copy go
+  edit footage idle       Admins: R2 footage nobody has read in 14 days (a report; nothing is deleted)
   edit jobs [cancel <key>]
                           This machine's durable work
   edit cache [clean]      The cache's size, or clean it now
@@ -75,11 +78,6 @@ USAGE
   edit cloud backfill <project id> [--port N]
       Put every file a cloud project uses that isn't in the cloud yet there
       now, through the running Edit (it also happens by itself after saves).
-  edit footage where|pull|evict <project> [--json]
-      Which machines hold a project's footage; bring it here now (--wait follows
-      it); or let this machine's copy go now (never while it's open or working).
-  edit footage idle [--fresh]
-      Admins: R2 footage nobody has read in 14 days (a report; nothing is deleted).
   edit update
       Install the newest release (the editor also offers it, one click).
   edit launcher

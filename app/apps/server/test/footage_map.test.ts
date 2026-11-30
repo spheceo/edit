@@ -75,11 +75,11 @@ test("which machines hold a project's footage comes from their heartbeats, the m
       { machineId: "m3", label: "lost laptop", status: "kicked", lastSeen: 30, footage: { projects: { p1: { bytes: 99, complete: true } }, totalBytes: 99 } },
       { machineId: "m4", label: "", lastSeen: 40, footage: null },
     ];
-    expect(await footageWhere("p1")).toEqual([
+    expect(await footageWhere("p1", "/nonexistent")).toEqual([
       { machine: "edit-farm-1", bytes: 9, complete: true, lastSeen: 20 },
       { machine: "Sphe's M4", bytes: 5, complete: false, lastSeen: 10 },
     ]);
-    expect(await footageWhere("p2")).toEqual([]);
+    expect(await footageWhere("p2", "/nonexistent")).toEqual([]);
   } finally {
     machinesHook.list = saved;
   }

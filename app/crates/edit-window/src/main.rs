@@ -936,8 +936,9 @@ mod tests {
     /// `edit open` and `edit stop` come with the poll too.
     #[test]
     fn the_poll_carries_a_page_to_show_and_a_stop() {
-        let (port, _) =
-            serve_once("HTTP/1.1 200 OK\r\n\r\n{\"focus\":true,\"notices\":[],\"open\":\"/p/abc\"}");
+        let (port, _) = serve_once(
+            "HTTP/1.1 200 OK\r\n\r\n{\"focus\":true,\"notices\":[],\"open\":\"/p/abc\"}",
+        );
         let answer = ask_focus("127.0.0.1", port, None, 0).unwrap();
         assert_eq!(
             (answer.focus, answer.open.as_deref(), answer.quit),

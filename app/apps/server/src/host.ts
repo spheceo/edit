@@ -14,8 +14,7 @@
 //   and writable (on every Mac shell's PATH, no admin prompt), else into ~/.local/bin, adding one guarded PATH line to
 //   the login shell's rc file when that folder isn't on it yet. Done as Edit starts and by `edit launcher`.
 // - The CLI's routes (`/api/host/*`): status, stop, open in the window, projects with short ids, jobs, cache clean.
-// - With no window and no work for a while, what can be let go is (`whenIdle`): the JS heap collected, and whatever
-//   other modules register (agent 4's memory guard hooks in here).
+// - With no window and no work for a while, what can be let go is: headroom.ts's memory guard (memory.ts `letGo`).
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -324,48 +323,6 @@ export function keepOnPath(program = fs.realpathSync(process.execPath), env: Rec
 /** How the server quits (serve.ts sets it): `edit stop` and Quit in a host-mode window end here. */
 export const control: { quit: ((code: number, why: string) => void) | null } = { quit: null };
 
-/** No window and no work for this long: what can be let go is. */
-const IDLE_MS = 10 * 60_000;
-const droppers = new Set<() => void>();
-
-/** Work run once Edit has had no window and no work for `IDLE_MS` (again after each busy spell). */
-export function whenIdle(drop: () => void): () => void {
-  droppers.add(drop);
-  return () => droppers.delete(drop);
-}
-
-/** Watches for idle spells (serve.ts, once). */
-export function watchIdle(app: App): void {
-  let quietSince = Date.now();
-  let dropped = false;
-  const timer = setInterval(() => {
-    let working = true;
-    try {
-      working = windowFocus.attached() || busy.runningNow(app).length > 0;
-    } catch {
-      working = true;
-    }
-    if (working) {
-      quietSince = Date.now();
-      dropped = false;
-      return;
-    }
-    if (dropped || Date.now() - quietSince < IDLE_MS) return;
-    dropped = true;
-    for (const drop of droppers) {
-      try {
-        drop();
-      } catch (error) {
-        diag.warn("host", `letting go while idle: ${diag.messageOf(error)}`);
-      }
-    }
-    const before = process.memoryUsage().rss;
-    Bun.gc(true);
-    diag.info("host", `idle with no window: let go of what it could (${Math.round((before - process.memoryUsage().rss) / 1e6)} MB)`);
-  }, 60_000);
-  timer.unref?.();
-}
-
 /** A project row for the CLI: local and cloud merged. */
 export interface HostProject {
   id: string;
@@ -407,7 +364,7 @@ export async function projects(app: App, machines: boolean): Promise<HostProject
     diag.warn("host", `listing the cloud's projects: ${diag.messageOf(error)}`);
   }
   const out = [...rows.values()].sort((a, b) => (b.modified_ms ?? 0) - (a.modified_ms ?? 0));
-  if (machines) await Promise.all(out.map(async (row) => (row.machines = await footageWhere(row.id).catch(() => []))));
+  if (machines) await Promise.all(out.map(async (row) => (row.machines = await footageWhere(row.id, app.store.home).catch(() => []))));
   return out;
 }
 

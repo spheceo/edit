@@ -22,6 +22,7 @@ import * as machine from "../machine.ts";
 import { join } from "../paths.ts";
 import * as relay from "../relay.ts";
 import { BUILD } from "../version.ts";
+import { boatHere } from "./boat.ts";
 import { convex } from "./convex.ts";
 import { demandWanted, noteDemand, type Demand } from "./demand.ts";
 import { execute } from "./run.ts";
@@ -45,6 +46,7 @@ export function devEdit(env: Record<string, string | undefined> = process.env): 
 }
 
 export function kindHere(home: string): "own" | "boat" {
+  if (boatHere(home) !== null) return "boat";
   try {
     return (JSON.parse(fs.readFileSync(join(home, "farm.json"), "utf8")) as { kind?: unknown }).kind === "boat" ? "boat" : "own";
   } catch {
@@ -89,7 +91,8 @@ export async function beatArgs(app: App): Promise<Record<string, unknown>> {
   const why = !heavy.ok ? heavy.why : !small.ok ? small.why : undefined;
   return {
     machineId: machine.id(),
-    label: machine.name(),
+    // A boat machine goes by its sandbox's name, which the boat provider (boat.ts) finds it by.
+    label: boatHere(home)?.name ?? machine.name(),
     env: "prod",
     build: BUILD,
     platform: process.platform,

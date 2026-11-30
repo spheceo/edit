@@ -207,6 +207,7 @@ async function heldNow(app: App): Promise<Held> {
 /** For tests: nothing kept. */
 export function reset(): void {
   heldCache = null;
+  listed = null;
   saved.clear();
   pulling.clear();
 }
@@ -269,20 +270,34 @@ export interface MachineRow {
 }
 
 /**
- * The admin's machines as Convex has them. STUB until agent 2's farm lands: it reads `edit:machines` through the
- * relay (a query the relay must allow: authz.ts `EDIT_CALLS`), whose rows carry each machine's footage summary.
- * Agent 2's own reader replaces this body when the farm merges; tests set it.
+ * The signed-in person's machines as the farm's Convex has them (`editFarm:machines`), each with the footage summary
+ * its last heartbeat sent (farm/index.ts `beatArgs`: a list of the projects it holds most of). Tests set `list`.
  */
 export const machinesHook = {
-  list: async (): Promise<MachineRow[]> => {
-    const rows = await cloud.query("edit:machines", {});
-    return Array.isArray(rows) ? (rows as MachineRow[]) : [];
+  list: async (home: string): Promise<MachineRow[]> => {
+    // One read serves a whole `edit projects` listing (a project each asks), for 10 s.
+    if (listed !== null && Date.now() - listed.at < 10_000) return listed.rows;
+    const { convex } = await import("./farm/convex.ts");
+    type Row = { machineId: string; name: string; kind?: "own" | "boat"; status?: string; lastSeen: number; footage?: { totalBytes: number; projects: { id: string; bytes: number; complete: boolean }[] } | null; running?: { shortId: string }[] };
+    const rows = await convex(home).query<Row[]>("machines", {});
+    const out = rows.map((row) => ({
+      machineId: row.machineId,
+      label: row.name,
+      kind: row.kind,
+      status: row.status,
+      lastSeen: row.lastSeen,
+      footage: row.footage ? { totalBytes: row.footage.totalBytes, projects: Object.fromEntries(row.footage.projects.map((p) => [p.id, { bytes: p.bytes, complete: p.complete }])) } as Held : null,
+      tasks: (row.running ?? []).map((t) => t.shortId),
+    }));
+    listed = { at: Date.now(), rows: out };
+    return out;
   },
 };
+let listed: { at: number; rows: MachineRow[] } | null = null;
 
 /** The machines holding some of project `projectId`'s footage, the most first; a machine that's down or kicked isn't one. */
-export async function footageWhere(projectId: string): Promise<Where[]> {
-  const rows = await machinesHook.list();
+export async function footageWhere(projectId: string, home: string): Promise<Where[]> {
+  const rows = await machinesHook.list(home);
   return rows
     .flatMap((row) => {
       const held = row.footage?.projects?.[projectId];
@@ -377,7 +392,7 @@ export function routes(router: Router<App>): void {
       let where: Where[] | null = null;
       let whereError: string | null = null;
       try {
-        where = await footageWhere(id);
+        where = await footageWhere(id, app.store.home);
       } catch (error) {
         whereError = diag.messageOf(error);
       }

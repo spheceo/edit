@@ -1,9 +1,6 @@
-import { overall, type ExportSteps } from "@edit/types/export_steps";
-import { explain } from "@edit/types/problems";
+import type { ExportSteps } from "@edit/types/export_steps";
 
-import { currentWords, leftWords, onGraphics } from "./export-steps";
-
-/** What the card and the share chip read. A script share keeps its own stage. */
+/** What the share chip reads. A script share keeps its own stage. */
 export interface FaceJob {
   name: string;
   kind?: string;
@@ -27,64 +24,6 @@ export function activityLine(job: FaceJob): string | null {
   if (job.state === "queued") return job.waiting ?? "waiting for the renderer";
   if (job.state === "running" && typeof job.phase === "string" && job.phase !== "") return job.phase;
   return null;
-}
-
-function stageLine(stage: string | undefined): string {
-  const text = stage?.trim() || "sharing";
-  return `${capitalize(text)}…`;
-}
-
-/** The queue dialog's line. A running prep names itself; the bar already shows the percent. */
-export function exportLabel(job: FaceJob): string {
-  if (job.kind === "script") return stageLine(job.stage);
-  if (job.state === "queued") return `Queued · ${job.waiting ?? "waiting for the renderer"}`;
-  if (job.state === "running" && typeof job.phase === "string" && job.phase !== "") return capitalize(job.phase);
-  if (job.state === "running") return `Exporting · ${Math.round(job.progress * 100)}%`;
-  if (job.state === "done") return "Export ready";
-  if (job.state === "cancelled") return "Cancelled";
-  return job.error ? explain(job.error, "export it").title : "Export failed";
-}
-
-export interface CardFace {
-  percent: number | null;
-  /** Under "Exports". */
-  subtitle: string;
-  /** The hover: the edit's name plus the stage, when the stage took the subtitle. */
-  title: string;
-  attention: boolean;
-  /** On its graphics: the fill shimmers. */
-  graphics?: boolean;
-}
-
-/**
- * The card's one number: everything queued and running as one, each job
- * weighed by its whole time (`overall`; a queued edit counts as 0), and under
- * it what the one under way is on and the queue's time left (Sphe, Nov 17:
- * "Graphics 4 of 27 · ~9 min left"). Done fills the card; a failure doesn't.
- */
-export function cardFace(jobs: FaceJob[]): CardFace {
-  const going = jobs.filter((job) => job.state === "queued" || job.state === "running");
-  if (going.length > 0) {
-    const whole = overall(going);
-    const ratio = whole.progress;
-    const lead = going.find((job) => job.steps !== undefined && !job.steps.queued) ?? going.find((job) => job.steps !== undefined);
-    if (lead?.steps !== undefined) {
-      const left = leftWords(whole.left_s);
-      const subtitle = [going.length > 1 ? `${going.length} exports` : "", currentWords(lead.steps), left === null ? "" : left === "a moment" ? "almost done" : `${left} left`].filter(Boolean).join(" · ");
-      return { percent: Math.round(ratio * 100), subtitle, title: going.length === 1 ? `${lead.name}: ${subtitle}` : subtitle, attention: false, graphics: onGraphics(lead.steps) };
-    }
-    const rendering = going.filter((job) => job.state === "running").length;
-    const queued = going.filter((job) => job.state === "queued").length;
-    const line = going.length === 1 ? activityLine(going[0]!) : null;
-    const subtitle =
-      going.length === 1 ? (line ?? going[0]!.name) : [rendering ? `${rendering} exporting` : "", queued ? `${queued} queued` : ""].filter(Boolean).join(" · ");
-    const title = going.length === 1 && line !== null ? `${going[0]!.name}: ${line}` : subtitle;
-    return { percent: Math.round(ratio * 100), subtitle, title, attention: false };
-  }
-  if (jobs.some((job) => job.state === "failed")) return { percent: null, subtitle: "Needs attention", title: "Needs attention", attention: true };
-  if (jobs.some((job) => job.state === "done")) return { percent: 100, subtitle: "Exports ready", title: "Exports ready", attention: false };
-  if (jobs.some((job) => job.state === "cancelled")) return { percent: null, subtitle: "Cancelled", title: "Cancelled", attention: false };
-  return { percent: null, subtitle: "Exports", title: "Exports", attention: false };
 }
 
 /** Settings → Exports. `shown` is the folder with home as `~`. */

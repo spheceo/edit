@@ -634,11 +634,6 @@ pub fn with_below<T>(below: bool, work: impl FnOnce() -> T) -> T {
     work()
 }
 
-/// Marks this thread's decoders below a play from now on: a thread of its own (the renderer's).
-pub fn below_from_now() {
-    BELOW.with(|current| current.set(true));
-}
-
 /// A decoder this thread started for the agent: niced at once (Linux), or listed to go in the background state while a play is watched (a Mac).
 fn keep_below(pid: u32) {
     #[cfg(target_os = "linux")]

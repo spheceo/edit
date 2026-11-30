@@ -63,19 +63,6 @@ export function contentFrames() {
 }
 
 /**
- * Where a project opens: zoomed in on its start (a small zoom-bar thumb),
- * showing the edit if it's short, else about 30 seconds. Drag the thumb
- * bigger to zoom out.
- */
-export function initialPpf() {
-  const project = useEditor.getState().project;
-  const fps = (project ? rate(project.settings) : 30);
-  const end = project ? projectDuration(project) : 0;
-  const seconds = Math.min(30, Math.max(10, (end / fps) * 1.2));
-  return lanesWidth / (seconds * fps);
-}
-
-/**
  * Every zoom and scroll goes through here (as in Repack's lanes): never
  * further out than the whole edit, never scrolled past it. So the zoom bar's
  * thumb is the whole bar exactly when everything is in view.
@@ -231,19 +218,6 @@ function drawSpan(ctx: CanvasRenderingContext2D, ppf: number, scrollX: number, m
   };
   if (marks.in !== null) bracket(x0, 1);
   if (marks.out !== null) bracket(x1, -1);
-}
-
-/** Dims the lanes outside the in-to-out span, so what's in it stands out. */
-export function dimOutsideSpan(ctx: CanvasRenderingContext2D, width: number, height: number, ppf: number, scrollX: number, marks: Marks) {
-  if (!marks.span) return;
-  const x0 = Math.round(marks.span[0] * ppf - scrollX);
-  const x1 = Math.round(marks.span[1] * ppf - scrollX);
-  ctx.fillStyle = "rgba(0,0,0,0.5)";
-  if (x0 > 0) ctx.fillRect(0, RULER, Math.min(x0, width), height - RULER);
-  if (x1 < width) ctx.fillRect(Math.max(0, x1), RULER, width - Math.max(0, x1), height - RULER);
-  ctx.fillStyle = "rgba(255,255,255,0.35)";
-  if (marks.in !== null && x0 >= 0 && x0 <= width) ctx.fillRect(x0, RULER, 1, height - RULER);
-  if (marks.out !== null && x1 >= 0 && x1 <= width) ctx.fillRect(x1 - 1, RULER, 1, height - RULER);
 }
 
 /** The playhead: its line down the lanes and its head in the time scale (below the sections band). */

@@ -625,7 +625,6 @@ export function startShare(app: App, data: string, id: string): Promise<Script> 
   waitingPreview.delete(id);
   landed.delete(id);
   // The lists hear it at once: Home's row says it's sharing without waiting for its next look.
-  store.libraryChanged();
   return shareWork
     .run(app, data, id)
     .then((script) => {
@@ -659,7 +658,6 @@ export function startShare(app: App, data: string, id: string): Promise<Script> 
       dropped.delete(id);
       shareAbort.delete(id);
       // The lists hear it: Home's row and the open script stop saying "Sharing".
-      store.libraryChanged();
     });
 }
 
@@ -797,7 +795,6 @@ export async function removeLink(data: string, id: string): Promise<Script> {
     shareFailed.delete(id);
     const notes = typeof answer.notes === "number" ? answer.notes : 0;
     diag.info("writer", `${jobs.named(id, now.title)}: review link deleted (${link.url}, ${answer.removed === true ? `${link.version > 1 ? `v1 to v${link.version}` : "v1"}, ${notes} notes and replies` : "already gone from Repack"}; ${deleted} files deleted)`);
-    store.libraryChanged();
     return now;
   } finally {
     removing.delete(id);
@@ -911,17 +908,6 @@ function scanLinks(data: string): Record<string, string> {
     }
   }
   return links;
-}
-
-/** Open notes per script, for the cards' badges; approvals. */
-export function counts(data: string): { open: Record<string, number>; approved: Record<string, Approval> } {
-  const known = load(data);
-  const open: Record<string, number> = {};
-  for (const note of Object.values(known.notes).filter((one) => isRoot(one) && isOpen(one))) {
-    const script = note.scriptId ?? known.links[note.reviewId];
-    if (script !== undefined) open[script] = (open[script] ?? 0) + 1;
-  }
-  return { open, approved: known.approved };
 }
 
 /** A script's notes, oldest first, with their replies. */

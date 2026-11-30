@@ -27,13 +27,6 @@ const numberOf = (value: unknown): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
-/** `value` as lengths when it's one (the cloud's answer), else null. */
-export function asLengths(value: unknown): Lengths | null {
-  if (typeof value !== "object" || value === null) return null;
-  const { video, frames, audio } = value as Record<string, unknown>;
-  return { video: numberOf(video), frames: numberOf(frames), audio: numberOf(audio) };
-}
-
 /**
  * Ends the checks below when a share is cancelled (Nov 21: each FFmpeg here ran on to its end, up to a minute a point,
  * after the share's Cancel; reviews.ts passes the share's signal).

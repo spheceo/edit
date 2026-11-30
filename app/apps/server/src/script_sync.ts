@@ -542,7 +542,6 @@ export async function fromEdit(app: App, projectId: string): Promise<void> {
   script.updatedAt = Date.now();
   writerStore.write(dir, script);
   versions.keep(dir, "edit", before, script);
-  writerStore.libraryChanged();
   diag.info("script", `${projectId}: its script follows the edit (${versions.summary(versions.snapshotOf(before), versions.snapshotOf(script))})`);
 }
 

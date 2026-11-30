@@ -85,14 +85,6 @@ const drawn = (text: string) => text.replace(/[\\':]/gu, (one) => `\\${one}`);
 /** The grid's columns, lettered A on; its rows, numbered from 1, are as many as keep its cells near square. */
 export const GRID_COLUMNS = 12;
 
-/** The grid's cell a point of a `width`×`height` frame is in ("C4"), for its tests and its description. */
-export function gridCell(x: number, y: number, width: number, height: number): string {
-  const rows = Math.max(1, Math.round((GRID_COLUMNS * height) / width));
-  const column = Math.min(GRID_COLUMNS - 1, Math.floor((x / width) * GRID_COLUMNS));
-  const row = Math.min(rows - 1, Math.floor((y / height) * rows));
-  return `${String.fromCharCode(65 + column)}${row + 1}`;
-}
-
 /**
  * A see-through PNG of a lettered grid over a `width`×`height` frame (Sphe,
  * Nov 13, of matching a 3D map's angle to a reference: "imagine how, for us,

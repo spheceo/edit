@@ -1387,7 +1387,6 @@ async function pullOne(data: string, ledger: Ledger, row: Record<string, unknown
         diag.info("writer", `${jobs.named(id, title)}: deleted on ${ANOTHER_MACHINE} after it changed here, so here too; ${THIS_MACHINE}'s version is kept in kept/`);
       } else diag.info("writer", `${jobs.named(id, title)}: deleted on ${ANOTHER_MACHINE}, so here too`);
       fs.rmSync(dir, { recursive: true, force: true });
-      store.libraryChanged();
     }
     unkeptDeletes.delete(id);
     delete ledger.scripts[id];
@@ -1509,7 +1508,6 @@ async function pullOne(data: string, ledger: Ledger, row: Record<string, unknown
   const summary = row.summary as { kind?: unknown } | undefined;
   ledger.scripts[id] = { rev, body: hash(given), files, summary: typeof summary?.kind === "string" ? SUMMARY_VERSION : 0 };
   if (ledger.copied !== undefined) delete ledger.copied[id];
-  store.libraryChanged();
 }
 
 /** The cloud row's files, as this Mac would keep them. */

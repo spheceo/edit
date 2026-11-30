@@ -289,9 +289,3 @@ if (typeof window !== "undefined") {
     for (const list of Object.values(usePending.getState())) for (const one of list ?? []) if (one.state === "failed" && one.offline && one.resends) void deliver(one.id);
   });
 }
-
-/** Tests: every chat's messages forgotten. */
-export function resetSent(): void {
-  usePending.setState(() => ({}), true);
-  useReturned.setState(() => ({}), true);
-}

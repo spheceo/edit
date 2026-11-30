@@ -463,17 +463,6 @@ export async function addArticle(home: string, project: string, url: string, sum
   return [shownArticle(article), added];
 }
 
-/** Removes the found images with a status (new: unreviewed, rejected) and their files. */
-export function clear(home: string, project: string, status: string): number {
-  if (status === "kept") throw new Error("kept images stay (they're in the media bin)");
-  const index = readIndex(home, project);
-  const gone = index.filter((item) => item.status === status);
-  const kept = index.filter((item) => item.status !== status);
-  for (const item of gone) fs.rmSync(item.file, { force: true });
-  writeIndex(home, project, kept);
-  return gone.length;
-}
-
 /** Rejects found images (the agent's own pass before the user looks). */
 export function reject(home: string, project: string, ids: string[]): number {
   const index = readIndex(home, project);

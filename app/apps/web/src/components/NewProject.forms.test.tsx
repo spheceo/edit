@@ -40,7 +40,6 @@ vi.mock("../lib/route", () => ({ navigate: (...args: unknown[]) => mocks.navigat
 // Edit V2 on: every edit is made for a channel.
 vi.mock("../lib/account", () => ({
   useAccount: (select: (state: { account: null }) => unknown) => select({ account: null }),
-  editStyles: () => null,
   makesVideos: () => true,
   writesScripts: () => true,
 }));

@@ -48,4 +48,3 @@ export function courtroomNow(script: Pick<Script, "kind" | "channel">): boolean 
 export const isFoia = (format: Format): boolean => format.kind === "foia" && !format.compilation;
 export const isCourtroom = (format: Format): boolean => format.kind === "courtroom" && !format.compilation;
 export const isCourtCompilation = (format: Format): boolean => format.kind === "courtroom" && format.compilation;
-export const isFoiaCompilation = (format: Format): boolean => format.kind === "foia" && format.compilation;

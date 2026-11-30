@@ -28,7 +28,6 @@ import * as commentary from "./commentary.ts";
 import { blocksOf } from "./blocks.ts";
 import * as activity from "./activity.ts";
 import * as archive from "./archive.ts";
-import * as brief from "./brief.ts";
 import * as docs from "./docs.ts";
 import * as edits from "./edits.ts";
 import * as feedback from "./feedback.ts";
@@ -234,7 +233,6 @@ export function routes(router: Router<App>): void {
           });
       }),
     )
-    .get("/api/writer/library", () => json({ version: store.libraryVersion() }))
     .get("/api/writer/scripts/{id}", (context) => answer(() => detail(dataOf(context.app), readFor(dataOf(context.app), id(context)))))
     .post("/api/writer/scripts/{id}/prepare", (context) => answer(() => prepareScript(context)))
     // Whatever runs on it, its import or Claude, is stopped first: deleting is how a script no one wants stops.
@@ -247,7 +245,6 @@ export function routes(router: Router<App>): void {
         // The cloud's delete is recorded first: a crash between the two can't bring the script back.
         cloud.deleted(data, id(context));
         store.remove(data, id(context));
-        store.libraryChanged();
         return { ok: true };
       }),
     )
@@ -284,18 +281,6 @@ export function routes(router: Router<App>): void {
         const data = dataOf(context.app);
         checkFor(data, id(context));
         return { note: store.writeNote(store.scriptDir(data, id(context)), typeof note === "string" ? note : "") };
-      });
-    })
-    .put("/api/writer/scripts/{id}/kind", async (context) => {
-      const { kind } = await body<{ kind?: Kind }>(context);
-      return answer(() => {
-        const data = dataOf(context.app);
-        const script = readFor(data, id(context));
-        // An import or a build writes the script back when it ends, its kind with it.
-        idle(id(context));
-        if (jobs.running(id(context))) throw new Error("Claude is still writing this script.");
-        if (kind !== undefined) can.requireKind(script, kind);
-        return detail(data, edits.setKind(data, id(context), kind));
       });
     })
     .put("/api/writer/scripts/{id}/clips", async (context) => {
@@ -394,14 +379,6 @@ export function routes(router: Router<App>): void {
         return { ok: true };
       }),
     )
-    // Imports: each request holds until its import finishes or pauses for a choice; the page follows it in /api/writer/progress meanwhile.
-    .post("/api/writer/scripts/file", async (context) => {
-      const given = await body<{ path?: string; article?: string; title?: string; kind?: Kind; build?: string; person?: boolean; channel?: string }>(context);
-      return answer(async () => {
-        const made = await madeOf(context.app, given);
-        return detail(dataOf(context.app), await imports.fromFile(context.app, dataOf(context.app), String(given.path ?? ""), given.article ?? null, given.title ?? null, given.kind ?? made.kind, firstBuild(given.build), "started", made));
-      });
-    })
     .post("/api/writer/scripts/youtube", async (context) => {
       const given = await body<{ url?: string; article?: string; title?: string; kind?: Kind; build?: string; person?: boolean; channel?: string }>(context);
       return answer(async () => {
@@ -421,13 +398,6 @@ export function routes(router: Router<App>): void {
       return answer(async () => {
         const made = await madeOf(context.app, given);
         return detail(dataOf(context.app), await imports.fromCompilation(context.app, dataOf(context.app), String(given.title ?? ""), Array.isArray(given.urls) ? given.urls.map(String) : [], given.case === true, given.kind ?? made.kind, firstBuild(given.build), "started", made));
-      });
-    })
-    .post("/api/writer/scripts/brief", async (context) => {
-      const given = await body<{ text?: string; kind?: Kind; person?: boolean; channel?: string }>(context);
-      return answer(async () => {
-        const made = await madeOf(context.app, given);
-        return detail(dataOf(context.app), await imports.fromBrief(context.app, dataOf(context.app), String(given.text ?? ""), given.kind ?? made.kind, "started", made));
       });
     })
     .post("/api/writer/scripts/{id}/resume", async (context) => {
@@ -486,7 +456,6 @@ export function routes(router: Router<App>): void {
         return detail(dataOf(context.app), await reviews.removeLink(dataOf(context.app), id(context)));
       }),
     )
-    .get("/api/writer/reviews", ({ app }) => json(reviews.counts(dataOf(app))))
     .get("/api/writer/scripts/{id}/review", (context) => answer(() => reviewState(dataOf(context.app), id(context))))
     .put("/api/writer/scripts/{id}/review/approval", async (context) => {
       const given = await body<{ approve?: boolean }>(context);
@@ -683,10 +652,6 @@ export function routes(router: Router<App>): void {
     .post("/api/writer/videos/check", async (context) => {
       const given = await body<{ lines?: string[] }>(context);
       return answer(() => imports.checkVideos(context.app, Array.isArray(given.lines) ? given.lines.map(String) : []));
-    })
-    .post("/api/writer/briefs/read", async (context) => {
-      const given = await body<{ text?: string }>(context);
-      return answer(() => brief.parse(String(given.text ?? "")));
     })
     .post("/api/writer/trello/card", async (context) => {
       const given = await body<{ link?: string }>(context);

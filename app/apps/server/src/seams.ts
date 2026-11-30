@@ -477,7 +477,6 @@ export interface ResearchSeam {
   caseNames(app: App, project: Project): Promise<string[]>;
   /** The names last listed for the case, none asked for. */
   knownNames(app: App, project: Project): string[];
-  clear(home: string, project: string, status: string): number;
   collect(home: string, project: string, queries: string[], perQuery: number): Promise<[added: number, had: number, failed: number]>;
   collecting(project: string): boolean;
   items(home: string, project: string): ResearchItem[];

@@ -459,7 +459,7 @@ registerTool("start_removal", startRemoval);
 const resting = new Map<string, ReturnType<typeof setTimeout>>();
 
 /**
- * The chat's waiting row (GET /api/projects/{id}/text-removal): pieces out
+ * The chat's waiting row (background.ts): pieces out
  * of both workers counted ("Removing their text · 3 of 19 pieces"), null
  * when none is.
  */
@@ -472,26 +472,12 @@ export function statusOf(app: App, id: string): Status {
   return { background: backgroundOf(id) };
 }
 
-/** The parts named (`kinds`), every part when none are. */
-function kindsOf(given: unknown): removal.Kind[] {
-  if (given === undefined || given === null) return [...removal.KINDS];
-  if (!Array.isArray(given) || given.length === 0 || given.some((kind) => !removal.KINDS.includes(kind as removal.Kind))) throw new ApiError(400, 'kinds are "subtitles", "watermarks" and "text"');
-  return given as removal.Kind[];
-}
-
 export function routes(router: Router<App>): void {
-  router.get("/api/projects/{id}/text-removal", ({ app, params }) => json(statusOf(app, params.id ?? "")));
   // The chat's waiting row: its Details (every piece, its seconds, how it came out and the check) and its Stop.
   router.get("/api/projects/{id}/removal", ({ app, params }) => {
     const id = params.id ?? "";
     if (app.store.get(id) === null) throw new ApiError(404, "no such project");
     return json({ pieces: pieceRows(id), background: backgroundOf(id), stopped: asks.isStopped(app.store.home, id), out: outParts(id) });
-  });
-  router.post("/api/projects/{id}/removal/stop", async ({ app, params, request }) => {
-    const id = params.id ?? "";
-    if (app.store.get(id) === null) throw new ApiError(404, "no such project");
-    stop(app, id, kindsOf(((await request.json().catch(() => ({}))) as { kinds?: unknown }).kinds));
-    return json(statusOf(app, id));
   });
 }
 

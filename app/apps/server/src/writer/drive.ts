@@ -156,8 +156,6 @@ export class DrivePage extends Schema.TaggedError<DrivePage>()("DrivePage", { me
 
 service.kinds({ DriveNotShared: "later", NotRecordings: "permanent", DownloadShort: "temporary", DownloadCorrupt: "temporary", DrivePage: "later" });
 
-export type DriveError = DriveNotShared | NotRecordings | DownloadShort | DownloadCorrupt | DrivePage | service.ServiceError;
-
 /** The Promise side's switch for tests: no waits between tries. */
 export const timing = { instant: false };
 

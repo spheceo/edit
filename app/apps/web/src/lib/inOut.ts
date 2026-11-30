@@ -16,13 +16,6 @@ export interface Points {
 
 export const pointsOf = (project: Project | null | undefined): Points => ({ in: project?.mark_in ?? null, out: project?.mark_out ?? null });
 
-/** The open project's in and out points. */
-export function useInOut(): Points {
-  const start = useEditor((state) => state.project?.mark_in ?? null);
-  const out = useEditor((state) => state.project?.mark_out ?? null);
-  return { in: start, out };
-}
-
 /** Sets the in point at `frame`; an out point before it goes. */
 export function setIn(project: Project, frame: number) {
   project.mark_in = Math.max(0, Math.round(frame));

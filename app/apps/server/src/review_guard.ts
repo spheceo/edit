@@ -58,11 +58,6 @@ export function turnStarts(project: string, text: string): void {
   active.delete(project);
 }
 
-/** The review turn asked for didn't start (the agent was busy). */
-export function forgetNext(project: string): void {
-  pending.delete(project);
-}
-
 export function inReviewTurn(project: string | null): boolean {
   return project !== null && active.has(project);
 }

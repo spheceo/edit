@@ -199,7 +199,6 @@ test("a script's review link is deleted: Repack's review, its files under writer
     expect([...objects]).toEqual(["writer/reviews/s9/v1/script.json"]);
     expect(scriptReviews.notesOf(data, id)).toEqual([]);
     expect(scriptReviews.notesOf(data, "s9")).toHaveLength(1);
-    expect(scriptReviews.counts(data).open).toEqual({ s9: 1 });
     await expect(scriptReviews.removeLink(data, id)).rejects.toThrow("no review link");
   } finally {
     fs.rmSync(data, { recursive: true, force: true });
@@ -214,7 +213,8 @@ test("a script's notes go from the badges when its link was deleted elsewhere", 
     fs.writeFileSync(path.join(data, "reviews", "notes.json"), JSON.stringify({ cursor: 5, notes: { n1: note, n2: { ...note, id: "n2", reviewId: "r2", scriptId: "s2" } }, links: {}, tried: {}, attempts: {}, approved: {} }));
     relay("/v1/cloud/writer", { "reviews:open": () => [{ sourceId: "s2", reviewId: "r2", approved: null }], "reviews:changes": () => ({ notes: [], cursor: 5, more: false }) }, new Set());
     expect(await scriptReviews.poll(data)).toBe(true);
-    expect(scriptReviews.counts(data).open).toEqual({ s2: 1 });
+    expect(scriptReviews.notesOf(data, "s1")).toEqual([]);
+    expect(scriptReviews.notesOf(data, "s2")).toHaveLength(1);
   } finally {
     fs.rmSync(data, { recursive: true, force: true });
   }

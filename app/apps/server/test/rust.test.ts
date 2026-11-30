@@ -10,7 +10,6 @@ import {
   display,
   f32Saved as f32,
   fixed,
-  fixed32,
   idiv,
   jsonForSerde,
   round,
@@ -59,7 +58,6 @@ test("{:.N} rounds the exact value, ties to even, and keeps a negative zero's si
   expect(signed(0, 1)).toBe("+0.0");
   expect(signed(-3.25, 1)).toBe("-3.2");
   // An f32 field rounds its own f32 value.
-  expect(fixed32(-3.45, 1)).toBe("-3.5");
   expect(signed32(2.05, 1)).toBe("+2.0");
 });
 

@@ -550,15 +550,6 @@ export function researchRoutes(router: Router<App>): void {
     return sortedJson({ articles: research.articles(home, id), collecting: research.collecting(id), items: research.items(home, id) });
   });
   router.post("/api/projects/{id}/research", researchCollect);
-  router.post("/api/projects/{id}/research/clear", ({ app, params, query }) => {
-    const id = params.id ?? "";
-    projectOr404(app, id);
-    try {
-      return sortedJson({ removed: research.clear(app.store.home, id, query.get("status") ?? "new") });
-    } catch (error) {
-      throw badOf(error);
-    }
-  });
   router.post("/api/projects/{id}/research/{item}", researchReview);
   router.get("/api/projects/{id}/research/{item}/image", async ({ app, params, request }) => {
     // The project's own research only, and only a project the person may open (the audit, Oct 23).
@@ -600,22 +591,6 @@ export function routes(router: Router<App>): void {
     } catch (error) {
       if (isBug(error)) throw error;
       throw new ApiError(400, diag.messageOf(error));
-    }
-  });
-  // The team's voice-over recording, added after the import: placed on the cut-ins it reads (over the stand-in voice).
-  router.post("/api/projects/{id}/voiceover/place", async (context) => {
-    const { app } = context;
-    const id = context.params.id ?? "";
-    projectOr404(app, id);
-    const given = await readJson<{ media_ids?: unknown }>(context);
-    const media = Array.isArray(given?.media_ids) ? given.media_ids.filter((one): one is string => typeof one === "string") : null;
-    try {
-      await app.store.mayWrite(id);
-      const report = await voiceover.place(app, id, media);
-      const live = projectOr404(app, id);
-      return sortedJson({ report, project: live.project, rev: live.rev });
-    } catch (error) {
-      throw badOf(error);
     }
   });
   // Footage the import couldn't fetch: another link for it (`url`), or go on without it (`skip`).

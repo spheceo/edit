@@ -24,16 +24,6 @@ export interface Account {
   accounts: string;
 }
 
-/**
- * The edit styles the person may make full edits in (accounts' `edit.<style>`),
- * as the server's kinds.ts reads the token; null for all of them (an admin, or
- * nobody signed in).
- */
-export function editStyles(account: Account | null): Set<string> | null {
-  if (account === null || account.person === null || account.admin) return null;
-  return new Set(account.perms.filter((perm) => perm.startsWith("edit.")).map((perm) => perm.slice("edit.".length)));
-}
-
 const everything = (account: Account | null) => account === null || account.person === null || account.admin;
 
 /** Whether the account has a channel grant, including access by label. */

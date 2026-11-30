@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { accountAskAgainMs, accountGate, editStyles, makesVideos, writesScripts, type Account } from "./account";
+import { accountAskAgainMs, accountGate, makesVideos, writesScripts, type Account } from "./account";
 
 const signedIn = (perms: string[], admin = false) => ({ person: { email: "a@b.c", name: "A", image: null }, perms, admin }) as unknown as Account;
 
@@ -8,14 +8,11 @@ describe("what the signed-in person may do", () => {
   it("someone who only writes scripts makes no videos, so Home sends them to Scripts", () => {
     const writer = signedIn(["use", "scripts.foia-compilation"]);
     expect([makesVideos(writer), writesScripts(writer)]).toEqual([false, true]);
-    expect(editStyles(writer)).toEqual(new Set());
   });
 
   it("`use` alone opens nothing; an admin and nobody signed in have everything", () => {
     expect([makesVideos(signedIn(["use", "cloud"])), writesScripts(signedIn(["use", "cloud"]))]).toEqual([false, false]);
-    expect([makesVideos(signedIn(["use"], true)), writesScripts(signedIn(["use"], true)), editStyles(signedIn(["use"], true))]).toEqual([true, true, null]);
     expect([makesVideos(null), writesScripts(null)]).toEqual([true, true]);
-    expect([makesVideos(signedIn(["use", "video.subtitles"])), editStyles(signedIn(["use", "edit.bodycam"]))]).toEqual([true, new Set(["bodycam"])]);
   });
 });
 
@@ -26,7 +23,6 @@ describe("a channel given", () => {
     const channelOnly = signedIn(["use", "cloud", "channel.ch-ted"]);
     expect([makesVideos(channelOnly), writesScripts(channelOnly), makesIdeas(channelOnly)]).toEqual([true, true, true]);
     expect([makesVideos(signedIn(["use", "channel.ch-ted.label"])), writesScripts(signedIn(["use", "channel.ch-ted.label"]))]).toEqual([true, true]);
-    expect(editStyles(channelOnly)).toEqual(new Set());
     expect([makesVideos(signedIn(["use", "edit.bodycam"])), writesScripts(signedIn(["use", "scripts.interrogation"]))]).toEqual([true, true]);
   });
 });

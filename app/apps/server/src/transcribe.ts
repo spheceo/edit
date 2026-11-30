@@ -219,11 +219,6 @@ export class JobFailed extends Schema.TaggedError<JobFailed>()("JobFailed", { me
 
 /** Every way asking the relay can fail. */
 export type AskError = RelayBusy | GatewayDown | RelayUnreachable | RelayTimedOut | AllowanceUsedUp | TooLongForOneRequest | NamesRefused | TranscriptionRefused | AnswerUnreadable;
-/** And hearing one by link. */
-export type JobError = AskError | JobsUnavailable | JobFailed;
-
-/** Every way hearing a file can fail. */
-export type TranscribeError = Exclude<AskError, NamesRefused> | AudioUnreadable | TranscriptUnwritable;
 
 /** Whether asking again, later, could answer differently (what Retry should be offered for). */
 export const retryable = (error: { readonly _tag: string }): boolean => service.isTemporary(error);

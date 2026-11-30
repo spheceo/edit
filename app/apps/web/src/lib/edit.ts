@@ -71,10 +71,6 @@ const cubic = (a: number, b: number, c: number, d: number, u: number) => {
   const v = 1 - u;
   return v * v * v * a + 3 * v * v * u * b + 3 * v * u * u * c + u * u * u * d;
 };
-const cubicSlope = (a: number, b: number, c: number, d: number, u: number) => {
-  const v = 1 - u;
-  return 3 * v * v * (b - a) + 6 * v * u * (c - b) + 3 * u * u * (d - c);
-};
 
 /** Curve parameter at `frame` (frame is monotonic in it); same bisection as edit-core. */
 function solve(from: Keyframe, to: Keyframe, p1: number[], p2: number[], frame: number) {
@@ -89,18 +85,6 @@ function solve(from: Keyframe, to: Keyframe, p1: number[], p2: number[], frame: 
     u = 0.5 * (lo + hi);
   }
   return u;
-}
-
-/** Speed (value per frame) inside the segment at `frame`. */
-export function segmentSpeed(from: Keyframe, to: Keyframe, frame: number): number {
-  if (from.ease === "hold") return 0;
-  const [p1, p2] = controlPoints(from, to);
-  const u = solve(from, to, p1, p2, frame);
-  const dx = cubicSlope(from.frame, p1[0], p2[0], to.frame, u);
-  const dv = cubicSlope(from.value, p1[1], p2[1], to.value, u);
-  // At a zero-influence end dx vanishes; fall back to that end's handle speed.
-  if (Math.abs(dx) < 1e-6) return effectiveHandles(from, to)[u < 0.5 ? 0 : 1].speed;
-  return dv / dx;
 }
 
 /** Same as edit-core `sample`. */
@@ -118,8 +102,6 @@ export function sample(keys: Keyframe[], frame: number): number | undefined {
   }
   return keys[keys.length - 1].value;
 }
-
-export const isAnimated = (clip: Clip, param: string) => (clip.keyframes?.[param]?.length ?? 0) > 0;
 
 /** Value at absolute `frame`, honouring keyframes. */
 /** Audio level at a timeline frame, including animation already saved on the clip. */

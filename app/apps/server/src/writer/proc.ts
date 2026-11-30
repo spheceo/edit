@@ -36,8 +36,6 @@ export class ProgramTimedOut extends Schema.TaggedError<ProgramTimedOut>()("Prog
 /** The program exited with a code other than 0: its last line of errors. */
 export class ProgramFailed extends Schema.TaggedError<ProgramFailed>()("ProgramFailed", { exitCode: Schema.Number, message: Schema.String }) {}
 
-export type ProgramError = ProgramNotStarted | ProgramTimedOut | ProgramFailed;
-
 // Their kinds (effect/service.ts): a program that ran past its time may finish another time; one that
 // failed is read from its last words (a network read that dropped is temporary, a damaged file permanent).
 service.kinds({

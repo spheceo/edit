@@ -1253,14 +1253,6 @@ const mapSlot = new Semaphore(MAP_RENDERS_AT_ONCE);
 
 const num = (value: unknown): number | null => (typeof value === "number" ? value : null);
 
-/** The project's media that is the file `out` (by its path, or the name a map's file gives it), if any. */
-export function existingMedia(app: App, projectId: string, out: string): string | null {
-  const project = app.store.get(projectId)?.project;
-  if (project === undefined) return null;
-  const [path, name] = [canonical(out), fileName(out)];
-  return project.media.find((media) => media.path === path || (name !== null && media.name === name))?.id ?? null;
-}
-
 /** A moving map shot to make. */
 interface MapShotJob {
   key: string;

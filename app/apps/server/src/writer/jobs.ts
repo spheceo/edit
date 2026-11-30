@@ -444,9 +444,6 @@ export async function holdForRestart(ms = 10_000): Promise<string[]> {
   return held;
 }
 
-/** Whether Edit is about to restart itself: what ends now was cut off by it, and carries on after it. */
-export const restartUnderWay = (): boolean => restarting;
-
 /** Tests: as a fresh run, with no restart under way. */
 export function resetForTests(): void {
   restarting = false;

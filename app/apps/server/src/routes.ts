@@ -162,19 +162,6 @@ export function buildRouter(): Router<App> {
     .post("/api/projects/{id}/import", importMedia)
     .post("/api/projects/{id}/import-drive", importDriveMedia)
     .post("/api/projects/{id}/upload", uploadMedia, { bodyLimit: null })
-    // The files uploaded that aren't media (the media panel's Files), and one of them.
-    .get("/api/projects/{id}/files", ({ app, params }) => {
-      liveOr404(app, params.id!);
-      const kept = uploads.list(app.store.uploadsDir(params.id!)).filter((entry) => entry.file !== null && fs.existsSync(entry.file));
-      return json({ files: kept.map((entry) => ({ name: entry.name, at: entry.at, size: fs.statSync(entry.file!).size })) });
-    })
-    .get("/api/projects/{id}/files/{name}", (context) => {
-      liveOr404(context.app, context.params.id!);
-      const wanted = decodeURIComponent(context.params.name ?? "");
-      const found = uploads.list(context.app.store.uploadsDir(context.params.id!)).reverse().find((entry) => entry.file !== null && entry.name === wanted && fs.existsSync(entry.file));
-      if (found === undefined) throw notFound(`no file ${wanted}`);
-      return serveFile(context.request, found.file!);
-    })
     .get("/api/projects/{id}/media-status", mediaStatus)
 ;
   missingMedia.routes(router);

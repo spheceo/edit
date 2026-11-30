@@ -441,40 +441,6 @@ export function muteGain(mutes: Mute[], time: number): number {
   }, 1);
 }
 
-const MONTHS = [
-  "january",
-  "february",
-  "march",
-  "april",
-  "may",
-  "june",
-  "july",
-  "august",
-  "september",
-  "october",
-  "november",
-  "december",
-];
-
-/** Narration that opens with a date: "On July 13, 2024, …", "In March 2021, …". */
-export function isDateCard(text: string): boolean {
-  const lower = text.trimStart().toLowerCase();
-  let rest: string;
-  if (lower.startsWith("on ")) rest = lower.slice(3);
-  else if (lower.startsWith("in ")) rest = lower.slice(3);
-  else return false;
-  return rest
-    .split(/\s+/)
-    .filter((word) => word !== "")
-    .slice(0, 5)
-    .some((raw) => {
-      const word = raw.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
-      const year = word.length === 4 && /^[0-9]{4}$/.test(word) && (word.startsWith("19") || word.startsWith("20"));
-      const month = [...word].length >= 3 && MONTHS.some((name) => name.startsWith(word));
-      return year || month;
-    });
-}
-
 /** Audio this short is a sound effect, wherever it came from (edit-core's sections.rs). */
 const SOUND_EFFECT_SECONDS = 3.0;
 

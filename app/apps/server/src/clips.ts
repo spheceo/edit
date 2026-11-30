@@ -4,7 +4,7 @@
 // writes (fields in order, skipped ones left out), f32 fields rounded to f32,
 // so the tools see what they would after the addon saved it.
 
-import type { Clip, Keyframe, TextAnimation, TextStyle, Transform } from "./model.ts";
+import type { Clip, Keyframe, TextStyle } from "./model.ts";
 import {
   field,
   fillFields,
@@ -289,32 +289,6 @@ export function keyframesFrom(value: unknown): Keyframe[] {
 
 export function textStyleFrom(value: unknown): TextStyle {
   return readStruct(TEXT_STYLE, value) as unknown as TextStyle;
-}
-
-export function textAnimationFrom(value: unknown): TextAnimation {
-  return readStruct(TEXT_ANIMATION, value) as unknown as TextAnimation;
-}
-
-export function transformFrom(value: unknown): Transform {
-  return readStruct(TRANSFORM, value) as unknown as Transform;
-}
-
-/** The defaults as serde writes them (`serde_json::to_value(T::default())`). */
-export function defaultTextStyle(): TextStyle {
-  return textStyleFrom({});
-}
-
-export function defaultTextAnimation(): TextAnimation {
-  return textAnimationFrom({});
-}
-
-export function defaultTransform(): Transform {
-  return transformFrom({});
-}
-
-/** A clip colour (`ClipColor`) from JSON. */
-export function clipColorFrom(value: unknown): string {
-  return read({ enum: "ClipColor", variants: CLIP_COLORS }, value) as string;
 }
 
 /** Whether a field read is an Option that was None (for callers checking `isNone`). */

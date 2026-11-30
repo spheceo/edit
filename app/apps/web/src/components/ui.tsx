@@ -480,21 +480,6 @@ export function Badge({ tone = "neutral", children, title, className }: { tone?:
   );
 }
 
-/** One of a row of rounded choices (a thumbnail's versions); `active` is the one shown. */
-export function Chip({ active, className, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { active?: boolean }) {
-  return (
-    <button
-      type="button"
-      {...props}
-      className={cx(
-        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium transition-colors",
-        active ? "border-line-strong bg-active text-fg" : "border-line text-muted hover:bg-hover hover:text-fg",
-        className,
-      )}
-    />
-  );
-}
-
 // ---------------------------------------------------------------- dialogs' parts
 
 /** A dialog's title and the line under it, as every dialog in Edit has them. */

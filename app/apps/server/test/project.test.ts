@@ -11,7 +11,6 @@ import {
   freshId,
   inOut,
   insertTime,
-  isDateCard,
   isSoundEffect,
   marksCut,
   merge,
@@ -50,16 +49,6 @@ test("mutes_ramp_and_must_run_forwards", () => {
   expect(muteGain(mutes, 2.2)).toBe(0);
   expect(muteGain(mutes, 1.9)).toBe(1);
   expect(Math.abs(muteGain(mutes, 2.506) - 0.5)).toBeLessThan(1e-9);
-});
-
-test("date_cards", () => {
-  expect(isDateCard("On July 13, 2024, Kent police officers were dispatched")).toBe(true);
-  expect(isDateCard("In March 2021, a man called 911")).toBe(true);
-  expect(isDateCard("on the night of Dec. 3rd")).toBe(true);
-  expect(isDateCard("On 4 September, police")).toBe(true);
-  expect(isDateCard("This mother had absolutely no idea")).toBe(false);
-  expect(isDateCard("In a car crash, perhaps")).toBe(false);
-  expect(isDateCard("On the way home")).toBe(false);
 });
 
 test("sound_effects", () => {

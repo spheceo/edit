@@ -29,8 +29,6 @@ const TITLE_BAR: f64 = 43.0;
 const MENU_BAR: f64 = 31.0;
 /// The content area's inset from the window's sides and bottom.
 const INSET: f64 = 10.0;
-pub const LINE_SIZE: f64 = 42.0;
-pub const LINE_STEP: f64 = 74.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Window {

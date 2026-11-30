@@ -105,7 +105,6 @@ export async function create(data: string, title: string, links: string[], creat
   store.write(dir, script);
   // Not a person's (routes.ts): hidden on Home as a test script.
   if (made.test) store.writeTest(dir, true);
-  store.libraryChanged();
   return script;
 }
 

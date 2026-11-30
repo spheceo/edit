@@ -1,6 +1,4 @@
-import type { ExportStep, ExportSteps, StepState } from "@edit/types/export_steps";
-
-import { THIS_MACHINE } from "./platform";
+import type { ExportStep, StepState } from "@edit/types/export_steps";
 
 /**
  * An export's steps as rows (the Export dialog and the Exports queue, one
@@ -107,32 +105,4 @@ export function rowsOf(steps: ExportStep[]): StepRow[] {
     at = end;
   }
   return rows;
-}
-
-/** What it's on, for the Exports card: "Graphics 4 of 27", "Video", "Uploading". */
-export function currentWords(given: ExportSteps): string {
-  if (given.queued) return "Queued";
-  const step = given.steps.find((one) => one.state === "current");
-  if (step === undefined) return "Starting";
-  if (step.kind === "graphic") {
-    const graphics = given.steps.filter((one) => one.kind === "graphic");
-    return graphics.length === 1 ? "Graphics" : `Graphics ${graphics.indexOf(step) + 1} of ${graphics.length}`;
-  }
-  if (step.kind === "removal") return "Removing their text";
-  if (step.kind === "video") return "Video";
-  if (step.kind === "copy") return "Review copy";
-  if (step.kind === "upload") return "Uploading";
-  return "Saving";
-}
-
-/** Under a job's name in the queue: where it goes, and how long the video is. "Save to this Mac · ~/Movies/Edit · 1:48:29". */
-export function whereLine(given: ExportSteps): string {
-  const save = given.steps.find((one) => one.kind === "save");
-  const video = given.steps.find((one) => one.kind === "video");
-  return [given.where === "here" ? `Save to ${THIS_MACHINE}` : "Send for feedback", save?.label ?? "", video?.label ?? ""].filter((one) => one !== "").join(" · ");
-}
-
-/** Whether it's on its graphics now (the fill shimmers). */
-export function onGraphics(given: ExportSteps | null | undefined): boolean {
-  return given?.steps.some((one) => one.kind === "graphic" && one.state === "current") === true;
 }

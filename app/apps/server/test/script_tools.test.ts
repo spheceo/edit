@@ -217,12 +217,6 @@ test("the research routes answer", async () => {
     expect(await http("GET", "/api/projects/nope/research")).toEqual([404, { error: "no such project" }]);
     expect(await http("POST", `/api/projects/${id}/research`, { queries: ["  "] })).toEqual([400, { error: "say what to search for" }]);
     expect((await http("POST", `/api/projects/${id}/research`, {}))[0]).toBe(422);
-    expect(await http("POST", `/api/projects/${id}/research/clear?status=kept`)).toEqual([
-      400,
-      { error: "kept images stay (they're in the media bin)" },
-    ]);
-    // Nothing found yet: there's no folder to write the index in.
-    expect(await http("POST", `/api/projects/${id}/research/clear`)).toEqual([400, { error: "No such file or directory (os error 2)" }]);
     expect(await http("POST", `/api/projects/${id}/research/x`, { status: "maybe", origin: "ui" })).toEqual([
       400,
       { error: "status is new, kept or rejected" },

@@ -1,7 +1,7 @@
 import { produce } from "immer";
 import { describe, expect, it } from "vitest";
 
-import { presetHandles, sample, segmentSpeed, validateProject } from "./edit";
+import { presetHandles, sample, validateProject } from "./edit";
 import type { Clip, Keyframe, Project } from "./types";
 
 const video = (id: string, start: number, duration: number, extra: Partial<Clip> = {}): Clip =>
@@ -93,14 +93,11 @@ describe("keyframe curves (mirrors edit-core eval tests)", () => {
     expect(sample([key(0, 0, "linear"), key(30, 90, "linear")], 10)).toBeCloseTo(30, 2);
     expect(sample([key(0, 0, "in_out"), key(30, 100, "linear")], 15)).toBeCloseTo(50, 2);
     expect(sample([key(0, 0, "hold"), key(10, 10, "linear")], 9)).toBe(0);
-    expect(segmentSpeed(key(0, 0, "linear"), key(20, 100, "linear"), 7)).toBeCloseTo(5, 3);
   });
 
   it("lets handles shape a segment", () => {
     const fast = [key(0, 0, "linear", { handle_out: { speed: 10, influence: 0.3 } }), key(20, 100, "linear", { handle_in: { speed: 0, influence: 0.5 } })];
     expect(sample(fast, 4)!).toBeGreaterThan(30);
-    expect(segmentSpeed(fast[0], fast[1], 0.001)).toBeCloseTo(10, 1);
-    expect(segmentSpeed(fast[0], fast[1], 19.999)).toBeCloseTo(0, 1);
     // Explicit handles equal to a preset's give the preset's curve.
     const [out, inn] = presetHandles("in_out", 5);
     const explicit = [key(0, 0, "in_out", { handle_out: out }), key(20, 100, "linear", { handle_in: inn })];

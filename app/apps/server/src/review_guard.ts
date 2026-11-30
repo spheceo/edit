@@ -4,7 +4,8 @@
 // it found back onto the guest's review). For such a turn, and Edit's own
 // follow-ups after it, the agent edits this video and nothing else: the MCP
 // layer (`mcp/index.ts`) refuses other projects and every tool that reaches
-// outside it, and says so to the user. A message the team writes clears it.
+// outside it, and says so to the user. A message the team writes clears it, and
+// a link that message gave may still be brought in if its turn becomes one.
 
 import * as diag from "./diag.ts";
 
@@ -29,6 +30,16 @@ export const BLOCKED = new Set([
   "reset_edit",
 ]);
 
+/**
+ * The team's own message that started each project's turn. A link in it may still be brought in when pull_feedback
+ * makes that turn a review fix (Nov 30, the 1957 murder edit: Sphe's message gave Red Thread's video for JJ's
+ * subtitles note, "around 9:28 of this video you can see red threads subtitles", and import_link and import_broll
+ * were refused, so the note was left undone). Only the links the person gave: a guest's note still brings in nothing.
+ */
+const said = new Map<string, string>();
+/** Tools that bring in a link, allowed in a review fix for the links the team's own message gave. */
+const LINKED = new Set(["import_link", "import_broll"]);
+
 /** Projects whose next turn is a review fix (set before the message is sent). */
 const pending = new Set<string>();
 /** Projects whose current turn is a review fix (or Edit's follow-up to one). */
@@ -52,10 +63,33 @@ export function reviewTurnNow(project: string): void {
 export function turnStarts(project: string, text: string): void {
   if (pending.delete(project)) {
     active.add(project);
+    said.delete(project);
     return;
   }
   if (text.startsWith("(Edit, automatically)")) return;
   active.delete(project);
+  said.set(project, text);
+}
+
+/** A link as compared: a YouTube video by its id, any other by its host and path. */
+function linkKey(url: string): string | null {
+  const youtube = /(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:[^#\s]*&)?v=|shorts\/|live\/|embed\/))([\w-]{11})/iu.exec(url);
+  if (youtube !== null) return `youtube:${youtube[1]}`;
+  try {
+    const parsed = new URL(url);
+    return `${parsed.hostname.replace(/^www\./u, "")}${parsed.pathname.replace(/\/$/u, "")}`.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+/** Whether every link `args` brings in is one the team's message gave this turn. */
+function personGave(scope: string, tool: string, args: Record<string, unknown>): boolean {
+  const text = said.get(scope);
+  if (text === undefined || !LINKED.has(tool)) return false;
+  const given = new Set((text.match(/https?:\/\/[^\s<>"')\]]+/giu) ?? []).map(linkKey).filter((key): key is string => key !== null));
+  const urls = tool === "import_link" ? [args.url] : Array.isArray(args.ranges) ? args.ranges.map((range) => (range as { url?: unknown } | null)?.url) : [];
+  return urls.length > 0 && urls.every((url) => typeof url === "string" && given.has(linkKey(url) ?? ""));
 }
 
 export function inReviewTurn(project: string | null): boolean {
@@ -66,9 +100,9 @@ export function inReviewTurn(project: string | null): boolean {
  * Why `tool` (on `target`) is refused in a review-fix turn on `scope`, or null
  * when it's allowed. Logged, so the user sees it in Edit's log.
  */
-export function refusal(scope: string | null, tool: string, target: string | null): string | null {
+export function refusal(scope: string | null, tool: string, target: string | null, args: Record<string, unknown> = {}): string | null {
   if (!inReviewTurn(scope)) return null;
-  const why = BLOCKED.has(tool)
+  const why = BLOCKED.has(tool) && !personGave(scope!, tool, args)
     ? `${tool} isn't available while fixing review notes`
     : target !== null && target !== scope
       ? `another project (${target}) isn't available while fixing review notes`
@@ -82,4 +116,5 @@ export function refusal(scope: string | null, tool: string, target: string | nul
 export function resetForTests(): void {
   pending.clear();
   active.clear();
+  said.clear();
 }

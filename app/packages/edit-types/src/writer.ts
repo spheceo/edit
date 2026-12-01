@@ -296,13 +296,6 @@ export type ImportProgress = {
   retryAt?: number;
 };
 
-export type ClaudeStatus = {
-  installed: boolean;
-  loggedIn: boolean;
-  subscription: string | null;
-  message: string;
-};
-
 /** Repack's formats. A compilation is any of them over several videos. */
 export type Kind = "interrogation" | "foia" | "courtroom";
 
@@ -590,8 +583,6 @@ export type TrelloCard = {
   problem: string | null;
   scripted: boolean;
 };
-export type TrelloList = "raw" | "comp";
-export type TrelloCards = { list: string; cards: TrelloCard[] };
 /** A producer's brief as Writer read it (brief.rs): each link labelled by the line that names it. */
 export type BriefRole = "hearing" | "supporting" | "background" | "article";
 export type BriefLink = { url: string; label: string; role: BriefRole; part?: number };
@@ -667,7 +658,6 @@ export type ReviewNote = {
 };
 /** A review's approved version: the link takes no more notes, and Repack deletes the other versions' files (their notes stay). */
 export type ReviewApproval = { version: number; by: string; at: number };
-export type ReviewCounts = { open: Record<string, number>; approved: Record<string, ReviewApproval> };
 
 /** A stretch of a YouTube video a commentary plays, downloaded beside it (footage.rs). */
 export type FootagePiece = { video: string; fromMs: number; toMs: number; file: string };

@@ -16,11 +16,11 @@ vi.mock("../lib/api", async () => {
   return { ...actual, request: (...args: unknown[]) => mocks.request(...args) };
 });
 
-import { useBeta } from "../lib/beta";
 import { useChannels, type Channel } from "../lib/channels";
 import type { ProjectSummary } from "../lib/types";
 import { Category } from "./HomeTable";
 import { moveItem, MoveToChannel } from "./MoveToChannel";
+import { ProjectPreparation } from "./ProjectPreparation";
 
 const CHANNEL = { key: "ch-cuffed", youtubeId: "UC1", handle: "cuffed", title: "Cuffed & Caught", description: "", avatar: null, banner: null, subscribers: 1, videos: 1, views: 1, narration: null, compilation: true, lanes: { ideas: "", thumbnails: "", script: "", edit: "" }, at: 0 } as Channel;
 const V1 = { id: "p1", name: "Mom Sentenced", style: "courtroom", modified_ms: 0, duration_frames: 300, fps: 30, clips: 12 } as unknown as ProjectSummary;
@@ -41,6 +41,23 @@ function button(text: string): HTMLButtonElement {
   return found;
 }
 
+it("prepares a script before opening it, and asks once if the server needs its channel", async () => {
+  mocks.request.mockImplementation(async (method: string, _path: string, body?: { channel?: string }) => {
+    if (method === "GET") return { channels: [CHANNEL], groups: [], teacher: false };
+    return { state: body?.channel === CHANNEL.key ? "ready" : "choose-channel" };
+  });
+  const onReady = vi.fn();
+  render(<ProjectPreparation id="a1" lane="script" onReady={onReady} />);
+  expect(container!.textContent).toContain("Preparing your project…");
+  await flush();
+  expect(container!.textContent).toContain("Choose a channel for this script");
+  expect(onReady).not.toHaveBeenCalled();
+  act(() => button("Cuffed & Caught").click());
+  await act(async () => button("Continue").click());
+  expect(mocks.request).toHaveBeenLastCalledWith("POST", "/api/writer/scripts/a1/prepare", { channel: CHANNEL.key });
+  expect(onReady).toHaveBeenCalledOnce();
+});
+
 async function flush() {
   await act(async () => {
     for (let i = 0; i < 4; i++) await Promise.resolve();
@@ -49,7 +66,6 @@ async function flush() {
 
 beforeEach(() => {
   mocks.request.mockReset();
-  useBeta.setState({ v2: true });
   useChannels.setState({ channels: [CHANNEL], groups: [], teacher: false, failed: null });
 });
 
@@ -62,19 +78,18 @@ afterEach(() => {
 });
 
 describe("Move to a channel", () => {
-  it("is offered for a V1 edit with Edit V2 on, and never with it off, for a V2 project or one that can't open", () => {
+  it("is offered for an unassigned edit, and never for one on a channel or one that can't open", () => {
     const open = vi.fn();
-    expect(moveItem(V1, true, open).map((one) => ("label" in one ? one.label : ""))).toEqual(["Move to a channel…"]);
-    expect(moveItem(V1, false, open)).toEqual([]);
-    expect(moveItem({ ...V1, hq: true, channel: "ch-cuffed" }, true, open)).toEqual([]);
-    expect(moveItem({ ...V1, problem: "unreadable" }, true, open)).toEqual([]);
-    const [item] = moveItem(V1, true, open);
+    expect(moveItem(V1, open).map((one) => ("label" in one ? one.label : ""))).toEqual(["Move to a channel…"]);
+    expect(moveItem({ ...V1, channel: "ch-cuffed" }, open)).toEqual([]);
+    expect(moveItem({ ...V1, problem: "unreadable" }, open)).toEqual([]);
+    const [item] = moveItem(V1, open);
     (item as { onSelect: () => void }).onSelect();
     expect(open).toHaveBeenCalledOnce();
   });
 
   it("picks a channel as New edit does, asks the server, and the row then shows the channel", async () => {
-    mocks.request.mockResolvedValue({ project: { id: "p1", channel: "ch-cuffed", hq: true, rev: 4 } });
+    mocks.request.mockResolvedValue({ project: { id: "p1", channel: "ch-cuffed", rev: 4 } });
     const onMoved = vi.fn();
     const onClose = vi.fn();
     render(<MoveToChannel project={V1} open onClose={onClose} onMoved={onMoved} />);

@@ -1,11 +1,15 @@
 name: Release
 
 # `just publish` bumps the patch version, tags it and pushes; this builds the
-# Apple Silicon Mac archives and publishes the GitHub Release once they're up
-# (a draft until then, so updaters never see a half-built one). No Intel
-# build since Oct 29: the whole team is on Apple Silicon.
+# Apple Silicon Mac and x86-64 Linux archives and publishes the GitHub Release
+# once they're up (a draft until then, so updaters never see a half-built one).
+# No Intel Mac build since Oct 29: the whole team is on Apple Silicon.
 # `just nightly` tags `nightly-<N>`: the same build, published as a
 # pre-release with its number in it (installs on the Nightly channel take it).
+# Linux builds on nightlies too since Nov 30 (Sphe: the farm's Linux machines,
+# boat.dev's among them, run the same build as the Macs that send them work);
+# a nightly whose Linux leg fails still ships the Mac's (`upload`), and Linux
+# installs stay on the nightly before (update.ts).
 #
 # Run it by hand (Actions → Release → Run workflow) for a test build: the
 # archives land as workflow artifacts and nothing is released.
@@ -16,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       as:
-        description: "A test build as a nightly makes it (the Mac's alone) or as a release (Linux too, and Linux's tests)"
+        description: "A test build as a nightly makes it or as a release (Linux's tests too)"
         type: choice
         options: [release, nightly]
         default: release
@@ -170,17 +174,14 @@ jobs:
           gh release create "$TAG" --draft --prerelease --title "Edit $TAG" --notes-file notes.md
 
   build:
-    # The Mac's for a nightly, the Mac's and Linux's for a release (Sphe, Nov
-    # 11: Linux on stable releases only; Linux installs take releases only,
-    # update.ts channelHere). One axis, its list chosen by one expression:
-    # `exclude` can't take an entry `include` added (nightly-74's first run
-    # made no build job). A test build run by hand builds as `inputs.as` says.
-    # Linux on 22.04: glibc 2.35, so the addon loads on 22.04 and newer; its
-    # window is Chrome's (apps/server/src/linux_desktop.ts): no helper.
+    # The Mac's and Linux's, for a nightly as for a release (Nov 30; from Nov 11
+    # until then nightlies were the Mac's alone). Linux on 22.04: glibc 2.35, so
+    # the addon loads on 22.04 and newer; its window is Chrome's
+    # (apps/server/src/linux_desktop.ts): no helper.
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON((startsWith(github.ref_name, 'nightly-') || inputs.as == 'nightly') && '["aarch64-apple-darwin"]' || '["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]') }}
+        target: ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
     runs-on: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'ubuntu-22.04' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -303,8 +304,9 @@ jobs:
         with:
           path: |
             app/speech
+            app/webkit
             ~/Library/Caches/edit/dmgbuild
-          key: mac-tools-${{ matrix.target }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/edit-speech.swift', 'app/scripts/build-speech.sh', 'app/scripts/make-dmg.sh', 'app/scripts/dmg/background.swift') }}
+          key: mac-tools-${{ matrix.target }}-${{ steps.image.outputs.version }}-${{ hashFiles('app/scripts/edit-speech.swift', 'app/scripts/build-speech.sh', 'app/scripts/edit-webkit.swift', 'app/scripts/build-webkit.sh', 'app/scripts/make-dmg.sh', 'app/scripts/dmg/background.swift') }}
       - name: Package
         run: |
           set -euo pipefail
@@ -325,6 +327,9 @@ jobs:
           if [ "${{ runner.os }}" = macOS ]; then
             [ -x speech/edit-speech ] || scripts/build-speech.sh speech/edit-speech
             cp speech/edit-speech package/
+            # The Mac's own WebKit effects are drawn in (apps/server/src/webkit_page.ts), built from scripts/edit-webkit.swift.
+            [ -x webkit/edit-webkit ] || scripts/build-webkit.sh webkit/edit-webkit
+            cp webkit/edit-webkit package/
           fi
           if [ "${{ runner.os }}" = macOS ] && [ ! -x ~/Library/Caches/edit/dmgbuild/bin/dmgbuild ]; then
             python3 -m venv ~/Library/Caches/edit/dmgbuild
@@ -350,7 +355,7 @@ jobs:
         run: |
           set -euo pipefail
           files=(edit edit-ffmpeg edit-ffprobe "qjs-${{ matrix.target }}" edit-firecrawl edit-firecrawl-LICENSE.txt)
-          if [ "${{ runner.os }}" = macOS ]; then files+=(edit-speech); fi
+          if [ "${{ runner.os }}" = macOS ]; then files+=(edit-speech edit-webkit); fi
           (tar -czf "dist/$NAME" -C package "${files[@]}" && cd dist && { sha256sum "$NAME" > "$NAME.sha256" 2>/dev/null || shasum -a 256 "$NAME" > "$NAME.sha256"; }) &
           archive=$!
           # Edit.app, the zip installed apps update from, and the disk image (scripts/package-app.sh):
@@ -363,6 +368,7 @@ jobs:
         with:
           path: |
             app/speech
+            app/webkit
             ~/Library/Caches/edit/dmgbuild
           key: ${{ steps.mac-cache.outputs.cache-primary-key }}
       # Handed to the upload job: this job's token can't write the release.
@@ -379,10 +385,13 @@ jobs:
           name: ${{ env.NAME }}
           path: app/dist
 
-  # The only steps with a token that writes the release: its files, then its publishing.
+  # The only steps with a token that writes the release: its files, then its publishing. It runs when a build leg
+  # failed too, and decides: the Mac's archive is always needed, Linux's for a release; a nightly whose Linux leg
+  # failed ships the Mac's alone (the team's Macs never wait on Linux), and Linux installs keep the nightly before
+  # (update.ts `latestBuild` takes only a build with this machine's archive).
   upload:
     needs: build
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !cancelled()
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -395,13 +404,23 @@ jobs:
           pattern: dist-*
           merge-multiple: true
           path: dist
+      - name: Every archive the release needs is here
+        run: |
+          set -euo pipefail
+          ls -l dist
+          [ -f dist/edit-aarch64-apple-darwin.tar.gz ] || { echo "::error::The Mac's build failed: nothing is released."; exit 1; }
+          if [ ! -f dist/edit-x86_64-unknown-linux-gnu.tar.gz ]; then
+            if [ "$NIGHTLY" = true ]; then echo "::warning::Linux's build failed: $TAG ships for the Mac alone; Linux installs keep the nightly before."; else echo "::error::Linux's build failed: a release needs it."; exit 1; fi
+          fi
       - name: Upload to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$TAG" --clobber dist/*
 
   # A release (a v* tag, or a test build `as: release`) is checked on Linux
-  # too: Linux's parts of check.yml, which a push's Check leaves out.
+  # too: Linux's parts of check.yml, which a push's Check leaves out. A
+  # nightly's Linux build is held to its smoke test alone (build), so the
+  # nightly is as quick as the Mac's alone was.
   linux-check:
     if: (github.event_name == 'push' && startsWith(github.ref_name, 'v')) || (github.event_name == 'workflow_dispatch' && inputs.as == 'release')
     uses: ./.github/workflows/check.yml

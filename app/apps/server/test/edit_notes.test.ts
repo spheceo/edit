@@ -198,8 +198,8 @@ test("queued notes ride the next message, whatever it says (Sphe, Nov 3); the on
     expect(response?.status).toBe(200);
     expect(sent[0]!.text).toBe("tighten the intro");
     expect(sent[0]!.context).toContain("[app:n1] at 0:02");
-    expect(sent[0]!.context).toContain("implement the feedback");
-    expect(sent[0]!.context).toContain("don't fix them unasked");
+    expect(sent[0]!.context).toContain("do it, then settle it");
+    expect(sent[0]!.context).toContain("feedback_done");
     expect(db.rows[0]!.status).toBe("sent");
     running = false;
     const end = Date.now() + 5_000;
@@ -224,9 +224,6 @@ test("Edit V2's comments: numbered as the team sees them, a spot or an area, ask
   try {
     const db = mamagi();
     const id = await judge(app);
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     await editNotes.add(app, id, { text: "the ring is late", frame: 60, box: { x: 0.5, y: 0.25, w: 0.0025, h: 0.0025 } });
     await editNotes.add(app, id, { text: "make this card bigger", frame: 90, box: { x: 0.1, y: 0.6, w: 0.3, h: 0.2 } });
     const router = buildRouter();

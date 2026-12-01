@@ -28,6 +28,17 @@
 //! the same path (the new one), onto the same page, letting go of the server
 //! for the new window to take over (`leftover_server`). Opened again for a
 //! build, it never is again for that build.
+//!
+//! Host mode (`edit host on`, apps/server/src/host.ts): Edit's server is a
+//! login LaunchAgent, and the window only attaches to it. Opened with nothing
+//! serving, it asks launchd to start the service (its own server only if that
+//! fails); it never takes over or restarts the service's. Closing the window
+//! quits this program, so Edit leaves the Dock while the server keeps serving;
+//! Quit (Cmd-Q, the Dock's Quit) asks the server to stop too, which exits
+//! cleanly and so isn't started again until the next login or `edit start`.
+//! Either way the server can say `quit` (`edit stop`): the window closes and
+//! leaves the server, which is stopping itself. `open` (`edit open`) shows a
+//! page in front, as a notice's click does.
 
 #[cfg(target_os = "macos")]
 mod events;
@@ -63,7 +74,7 @@ fn main() {
             .cloned()
     };
     match flag("--url") {
-        Some(url) => run(&url, None, true, None),
+        Some(url) => run(&url, None, true, None, false),
         None => {
             let port = flag("--port")
                 .map(|port| {
@@ -71,7 +82,13 @@ fn main() {
                         .unwrap_or_else(|_| fail("--port must be a number"))
                 })
                 .unwrap_or(DEFAULT_PORT);
-            let server = start_server(port).or_else(|| leftover_server(port));
+            // Host mode: the login service serves (started now if it isn't); the window is only its window.
+            let host = host_mode();
+            let server = if host && start_service(port) {
+                None
+            } else {
+                start_server(port).or_else(|| leftover_server(port))
+            };
             let home = format!("http://127.0.0.1:{port}/");
             // Opened again (`relaunch`): the page it was on.
             let page = flag("--page")
@@ -82,6 +99,7 @@ fn main() {
                 server.map(|server| (server, port)),
                 false,
                 flag("--relaunched"),
+                host,
             );
         }
     }
@@ -97,35 +115,43 @@ fn same_origin(page: &str, home: &str) -> bool {
 
 /// Opens the editor at `url` and runs until the window closes (or, with
 /// `watch_stdin`, until stdin closes). `relaunched`: the server's build this
-/// window was opened again for.
+/// window was opened again for. `host`: the server is the login service's, and
+/// Quit (not closing the window) stops it.
 fn run(
     url: &str,
     server: Option<(Server, u16)>,
     watch_stdin: bool,
     relaunched: Option<String>,
+    host: bool,
 ) -> ! {
     let url: Url = url.parse().unwrap_or_else(|_| fail("bad URL"));
     #[cfg(target_os = "macos")]
     events::guard();
     let closing = Arc::new(AtomicBool::new(false));
+    // The window closed, or the server said it's stopping: what follows is no Quit to pass on.
+    let leaving = Arc::new(AtomicBool::new(false));
     let port = server.as_ref().map(|(_, port)| *port);
     let server = Arc::new(Mutex::new(server.map(|(server, _)| server)));
     if let Some(port) = port {
         let (server, closing) = (Arc::clone(&server), Arc::clone(&closing));
         std::thread::spawn(move || keep_serving(&server, &closing, port));
     }
-    // Only a server of this app's own is of the window's build.
-    let ours = port.map(|port| Ours {
-        server: Arc::clone(&server),
-        closing: Arc::clone(&closing),
-        port,
-    });
+    // Only a server of this app's own is of the window's build: one it runs, or the login service's (this app's too).
+    let ours = port
+        .or_else(|| url.port_or_known_default().filter(|_| host))
+        .map(|port| Ours {
+            server: Arc::clone(&server),
+            closing: Arc::clone(&closing),
+            leaving: Arc::clone(&leaving),
+            port,
+        });
     let build = Build {
         owns: ours.is_some(),
         mine: None,
         relaunched_for: relaunched,
     };
     let local = url.clone();
+    let told = Arc::clone(&leaving);
     let builder = tauri::Builder::default();
     // The native preview: the page's viewer drawn by the engine in a layer under it.
     #[cfg(target_os = "macos")]
@@ -168,7 +194,7 @@ fn run(
                 let handle = app.handle().clone();
                 let host = host.to_owned();
                 std::thread::spawn(move || {
-                    follow_focus(&handle, &host, port, build, ours.as_ref());
+                    follow_focus(&handle, &host, port, build, ours.as_ref(), &told);
                 });
             }
             let stays_inside = local.clone();
@@ -206,14 +232,26 @@ fn run(
         })
         .build(tauri::generate_context!())
         .unwrap_or_else(|error| fail(&format!("could not open the window: {error}")));
-    app.run(move |_, event| {
-        if let RunEvent::Exit = event {
+    let service_port = url.port_or_known_default();
+    app.run(move |_, event| match event {
+        // The window's close button (or Cmd-W): not a Quit, so a host-mode server keeps serving.
+        RunEvent::WindowEvent {
+            event: tauri::WindowEvent::CloseRequested { .. },
+            ..
+        } => leaving.store(true, Ordering::SeqCst),
+        RunEvent::Exit => {
             closing.store(true, Ordering::SeqCst);
             let running = server.lock().ok().and_then(|mut server| server.take());
             if let Some(running) = running {
                 stop(running);
+            } else if host && !leaving.load(Ordering::SeqCst) {
+                // Quit in host mode: the service's server stops too (cleanly, so launchd leaves it stopped).
+                if let Some(port) = service_port {
+                    ask_stop(port);
+                }
             }
         }
+        _ => {}
     });
     std::process::exit(0);
 }
@@ -294,6 +332,12 @@ struct Answer {
     relaunch: bool,
     #[serde(default)]
     badge: Option<i64>,
+    /// A page to show in front (`edit open`).
+    #[serde(default)]
+    open: Option<String>,
+    /// The server is stopping (`edit stop`): close, and leave it be.
+    #[serde(default)]
+    quit: bool,
 }
 
 /// What the window knows of its build, to open itself again when its server's isn't it.
@@ -336,11 +380,13 @@ impl Build {
     }
 }
 
-/// The server this window runs (or took over), for `relaunch` to leave running.
+/// The server this window runs (or took over, or the login service's), for `relaunch` to leave running.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct Ours {
     server: Arc<Mutex<Option<Server>>>,
     closing: Arc<AtomicBool>,
+    /// Set as this window goes without a Quit (opened again): a host-mode server isn't asked to stop.
+    leaving: Arc<AtomicBool>,
     port: u16,
 }
 
@@ -417,6 +463,7 @@ fn relaunch(handle: &AppHandle, ours: &Ours, build: &str) -> bool {
     }
     // Not stopped on the way out: the new window takes it over.
     ours.closing.store(true, Ordering::SeqCst);
+    ours.leaving.store(true, Ordering::SeqCst);
     let left = ours.server.lock().ok().and_then(|mut server| server.take());
     drop(left);
     handle.exit(0);
@@ -435,12 +482,33 @@ fn relaunch(_handle: &AppHandle, _ours: &Ours, _build: &str) -> bool {
 /// the Dock's badge set to the count it says (0 clears it).
 /// A server without the route (older) or not answering is asked again later.
 /// Told to `relaunch` at a quiet moment, it opens the window again.
-fn follow_focus(handle: &AppHandle, host: &str, port: u16, mut build: Build, ours: Option<&Ours>) {
+fn follow_focus(
+    handle: &AppHandle,
+    host: &str,
+    port: u16,
+    mut build: Build,
+    ours: Option<&Ours>,
+    leaving: &AtomicBool,
+) {
     let mut badge = 0;
     loop {
         let asking = build.to_send(quiet(handle)).map(str::to_owned);
         match ask_focus(host, port, asking.as_deref(), badge) {
             Ok(answer) => {
+                if answer.quit {
+                    // The server is stopping itself: never started again or stopped from here.
+                    leaving.store(true, Ordering::SeqCst);
+                    if let Some(ours) = ours {
+                        ours.closing.store(true, Ordering::SeqCst);
+                        let left = ours.server.lock().ok().and_then(|mut server| server.take());
+                        drop(left);
+                    }
+                    handle.exit(0);
+                    return;
+                }
+                if let Some(path) = answer.open.as_deref().filter(|path| path.starts_with('/')) {
+                    show_page(handle, path);
+                }
                 build.heard(&answer);
                 if let (Some(server), Some(ours)) = (build.relaunch_for(&answer), ours) {
                     if quiet(handle) {
@@ -509,6 +577,85 @@ fn open_in_browser(url: &Url) {
     if matches!(url.scheme(), "http" | "https" | "mailto") {
         let _ = Command::new("open").arg(url.as_str()).spawn();
     }
+}
+
+/// Brings the window forward on `path`, as a notice's click does (the page follows `edit:open`).
+fn show_page(handle: &AppHandle, path: &str) {
+    let Some(window) = handle.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    if let Ok(detail) = serde_json::to_string(path) {
+        let _ = window.eval(format!(
+            "window.dispatchEvent(new CustomEvent('edit:open', {{ detail: {detail} }}))"
+        ));
+    }
+}
+
+/// launchd's label for Edit's login service (apps/server/src/host.ts `service`, the default home's).
+const SERVICE: &str = "com.spheceo.edit.server";
+
+/// Whether host mode is on: the login service's LaunchAgent is there.
+fn host_mode() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::var_os("HOME").is_some_and(|home| {
+            PathBuf::from(home)
+                .join("Library/LaunchAgents")
+                .join(format!("{SERVICE}.plist"))
+                .is_file()
+        })
+}
+
+/// The login service serving on `port`: already, or started now (true once it answers). False when
+/// launchd couldn't start it, or it didn't answer in 30 s.
+#[cfg(unix)]
+fn start_service(port: u16) -> bool {
+    if TcpListener::bind(("127.0.0.1", port)).is_err() {
+        return true;
+    }
+    // SAFETY: getuid only reads this process's user id.
+    let uid = unsafe { libc::getuid() };
+    let started = Command::new("/bin/launchctl")
+        .args(["kickstart", &format!("gui/{uid}/{SERVICE}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !started {
+        eprintln!("edit: launchd couldn't start Edit's login service; starting the server here");
+        return false;
+    }
+    let asked = Instant::now();
+    while asked.elapsed() < Duration::from_secs(30) {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn start_service(_port: u16) -> bool {
+    false
+}
+
+/// Asks the server on `port` to stop (`POST /api/host/stop`): Quit in host mode.
+fn ask_stop(port: u16) {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = write!(
+        stream,
+        "POST /api/host/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    // Its answer, so the ask was read before this program goes.
+    let mut answer = [0_u8; 512];
+    let _ = stream.read(&mut answer);
 }
 
 /// The server behind the window: one it started, or one this same app left
@@ -784,6 +931,21 @@ mod tests {
             (answer.relaunch, answer.build.as_deref(), answer.badge),
             (true, Some("nightly-77"), Some(2))
         );
+    }
+
+    /// `edit open` and `edit stop` come with the poll too.
+    #[test]
+    fn the_poll_carries_a_page_to_show_and_a_stop() {
+        let (port, _) = serve_once(
+            "HTTP/1.1 200 OK\r\n\r\n{\"focus\":true,\"notices\":[],\"open\":\"/p/abc\"}",
+        );
+        let answer = ask_focus("127.0.0.1", port, None, 0).unwrap();
+        assert_eq!(
+            (answer.focus, answer.open.as_deref(), answer.quit),
+            (true, Some("/p/abc"), false)
+        );
+        let (port, _) = serve_once("HTTP/1.1 200 OK\r\n\r\n{\"focus\":false,\"quit\":true}");
+        assert!(ask_focus("127.0.0.1", port, None, 0).unwrap().quit);
     }
 
     fn told(relaunch: bool, build: &str) -> Answer {

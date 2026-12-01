@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 
 import type { Channel } from "../src/channels.ts";
 import * as channels from "../src/channels.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import { whereOf } from "../src/ideas/board.ts";
 import { isTaught, needsTeaching, UNTAUGHT } from "../src/ideas/run.ts";
 import { MockServer } from "./mocks/server.ts";
@@ -26,7 +26,7 @@ afterAll(() => {
 });
 
 afterEach(() => {
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
   channels.useChannelsForTests([]);
 });
 
@@ -35,14 +35,14 @@ const board = { boardId: "a".repeat(24), name: "Felons Ideas", url: "https://tre
 const card = { cardId: "c".repeat(24), url: "", lane: "x", list: "Ideas", sentAt: 0, sentBy: "Sphe" };
 
 test("a channel's idea waits to be told how while its ideas aren't taught; an angle tells it; a taught channel or none never waits", async () => {
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
   expect(isTaught({ channel: "ch-f" })).toBe(true);
   expect(await needsTeaching({ channel: "ch-f", steer: "" })).toBe(UNTAUGHT);
   expect(await needsTeaching({ channel: "ch-f", steer: "Lead with the betrayal." })).toBeNull();
   expect(await needsTeaching({ steer: "" })).toBeNull();
-  v2cloud.useSkillsForTests([{ name: "titles", text: "Short titles.", key: v2cloud.ownKey("skill", v2cloud.laneKey("ch-f", "ideas"), "titles") }]);
+  agentLibrary.useSkillsForTests([{ name: "titles", text: "Short titles.", key: agentLibrary.ownKey("skill", agentLibrary.laneKey("ch-f", "ideas"), "titles") }]);
   expect(await needsTeaching({ channel: "ch-f", steer: "" })).toBeNull();
-  v2cloud.useSkillsForTests([], [], false);
+  agentLibrary.useSkillsForTests([], [], false);
   expect(await needsTeaching({ channel: "ch-f", steer: "" })).toContain("couldn't be read");
 });
 

@@ -57,7 +57,7 @@ test("a save of a whole project keeps whether it's a test project", async () => 
   const { app, store, cleanup } = fixtureHome("dev-keep");
   try {
     const real = store.createAs("Base: Welfare Check", "bodycam", settings);
-    const trial = store.createAs("R1: Welfare Check", "bodycam", settings, false, true);
+    const trial = store.createAs("R1: Welfare Check", "bodycam", settings, true);
     // The teaching loop's copy: the real base's body saved over the trial's new project.
     const copied = { ...structuredClone(real.project), id: trial.project.id };
     expect((await ask(app, `/api/projects/${trial.project.id}`, { base_rev: trial.rev, project: copied, origin: "copy" }, "PUT")).status).toBe(200);
@@ -76,7 +76,7 @@ test("a test project is brought forth when asked for, and hidden again; a real o
   const { app, store, cleanup } = fixtureHome("dev-show");
   try {
     const real = store.createAs("Real", "bodycam", settings);
-    const trial = store.createAs("Skills check", "bodycam", settings, false, true);
+    const trial = store.createAs("Skills check", "bodycam", settings, true);
     expect((await ask(app, `/api/projects/${trial.project.id}/show`, {})).status).toBe(200);
     expect(store.list().find((summary) => summary.id === trial.project.id)).toMatchObject({ dev: true, shown: true });
     expect((await ask(app, `/api/projects/${trial.project.id}/hide`, {})).status).toBe(200);
@@ -91,7 +91,7 @@ test("a test project is brought forth when asked for, and hidden again; a real o
 test("a test project promoted is an ordinary project", async () => {
   const { app, store, cleanup } = fixtureHome("dev-promote");
   try {
-    const dev = store.createAs("Became real", "bodycam", settings, false, true);
+    const dev = store.createAs("Became real", "bodycam", settings, true);
     await ask(app, `/api/projects/${dev.project.id}/show`, {});
     expect((await ask(app, `/api/projects/${dev.project.id}/promote`, {})).status).toBe(200);
     expect(store.get(dev.project.id)?.project.origin).toBeUndefined();

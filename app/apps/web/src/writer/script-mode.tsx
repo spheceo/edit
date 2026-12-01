@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmHost } from "./confirm";
 
 import { Loader } from "../components/Logo";
+import { ProjectPreparation } from "../components/ProjectPreparation";
 import { closeScriptLock, getProgress, getScript, message, openScriptLock, takeOverScript } from "./api";
 import { CommentaryEditor } from "./commentary-view";
 import { Editor } from "./editor";
@@ -72,6 +73,7 @@ export function ScriptMode() {
   const [progress, setProgress] = useState<ImportProgress[]>([]);
   const [open, setOpen] = useState<Script | null>(() => lastOpened.get(route.id) ?? null);
   const [error, setError] = useState<string | null>(null);
+  const [prepared, setPrepared] = useState<string | null>(null);
   const [importNotice, setImportNotice] = useState<{ id: string; title: string } | null>(null);
   const acceptScript = (fresh: Script) => setOpen((current) => {
     if (current?.id === fresh.id && (fresh.revision < current.revision || (fresh.revision === current.revision && fresh.updatedAt < current.updatedAt))) return current;
@@ -163,6 +165,7 @@ export function ScriptMode() {
   // A script open here that another Mac changed comes down through the cloud
   // into its file; the open copy follows it.
   const opened = open && open.id === route.id ? open : null;
+  const needsPreparation = opened !== null && !opened.channel && !opened.archive && prepared !== opened.id;
   const shown = useRef(opened);
   shown.current = opened;
   useEffect(() => {
@@ -233,7 +236,14 @@ export function ScriptMode() {
   return (
     <div className="writer-root">
       <ConfirmHost />
-      {opened?.commentary ? (
+      {needsPreparation ? (
+        <ProjectPreparation key={scriptId} id={scriptId} lane="script" onReady={async () => {
+          const fresh = await getScript(scriptId);
+          if (shown.current?.id !== scriptId) return;
+          acceptScript(fresh);
+          setPrepared(scriptId);
+        }} />
+      ) : opened?.commentary ? (
         <CommentaryEditor key={opened.id} script={opened} onChange={setOpen} onBack={home} />
       ) : opened ? (
         <Editor key={opened.id} script={opened} onChange={setOpen} onBack={home} />

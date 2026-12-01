@@ -30,7 +30,7 @@ import { STYLES, type Project, type Style } from "../src/model.ts";
 import { mutedWords } from "../src/subtitles.ts";
 import { waiting } from "../src/teaching_gate.ts";
 import { serialize, type Transcript } from "../src/transcribe.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import { fixtureHome, write } from "./helpers/home.ts";
 import { clip, media, project as newProject, stubNative } from "./helpers/model.ts";
 import { MockServer } from "./mocks/server.ts";
@@ -52,18 +52,18 @@ function channel(key: string, narration: Channel["narration"] = { kind: "voice",
 const CHANNELS = [channel("alpha", undefined, "grp"), channel("beta", undefined, "grp"), channel("solo"), channel("taped", { kind: "recorded" })];
 const GROUPS: Group[] = [{ key: "grp", lanes: { ideas: "", thumbnails: "", script: "", edit: "" }, channels: ["alpha", "beta"] }];
 
-const edit = (place: string) => v2cloud.laneKey(place, "edit");
+const edit = (place: string) => agentLibrary.laneKey(place, "edit");
 
 /** An add-on's item as the tool that sets it keeps it (`addons.write`), at `place`. */
-function item(place: string, name: addons.Name, on: boolean, settings: Record<string, unknown> = {}, text = addons.write(name, on, settings)): v2cloud.Skill {
-  return { name: addons.skillOf(name), text, note: addons.noteOf(name), key: v2cloud.ownKey("skill", place, addons.skillOf(name)), latest: 1 };
+function item(place: string, name: addons.Name, on: boolean, settings: Record<string, unknown> = {}, text = addons.write(name, on, settings)): agentLibrary.Skill {
+  return { name: addons.skillOf(name), text, note: addons.noteOf(name), key: agentLibrary.ownKey("skill", place, addons.skillOf(name)), latest: 1 };
 }
 
 /** What every channel is taught today: the global skill, lessons, and removal; no add-on. */
-const LESSONS: v2cloud.Skill[] = [
-  { name: v2cloud.GLOBAL, text: "Edit's own workings.", key: v2cloud.skillKey(v2cloud.GLOBAL) },
-  { name: "pins", text: "Pins are red.", key: v2cloud.ownKey("skill", edit("grp"), "pins") },
-  { name: "removal", text: "Their subtitles get a tight blur.\n<removal>{\"remove\":{\"subtitles\":true}}</removal>", key: v2cloud.ownKey("skill", edit("solo"), "removal") },
+const LESSONS: agentLibrary.Skill[] = [
+  { name: agentLibrary.GLOBAL, text: "Edit's own workings.", key: agentLibrary.skillKey(agentLibrary.GLOBAL) },
+  { name: "pins", text: "Pins are red.", key: agentLibrary.ownKey("skill", edit("grp"), "pins") },
+  { name: "removal", text: "Their subtitles get a tight blur.\n<removal>{\"remove\":{\"subtitles\":true}}</removal>", key: agentLibrary.ownKey("skill", edit("solo"), "removal") },
 ];
 
 function on(channelKey: string | null, style: Style = "bodycam", frame = WIDE): Project {
@@ -98,7 +98,7 @@ afterAll(() => {
   Object.assign(hooks, saved);
   cloud.convexRetry.baseMs = retry;
   useChannelsForTests([]);
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
   restoreEnv();
   mock.stop();
 });
@@ -108,13 +108,13 @@ afterEach(() => {
   // The relay hung or unreachable on purpose: no outage left for the tests after.
   outages.forgetForTests();
   useChannelsForTests(CHANNELS, GROUPS);
-  v2cloud.useSkillsForTests(LESSONS);
+  agentLibrary.useSkillsForTests(LESSONS);
 });
 
 describe("nothing set: every answer is what it was", () => {
   test("no channel holds an item, and every project of every style, frame and channel has its style's list", () => {
     useChannelsForTests(CHANNELS, GROUPS);
-    v2cloud.useSkillsForTests(LESSONS);
+    agentLibrary.useSkillsForTests(LESSONS);
     for (const key of CHANNELS.map((one) => one.key)) {
       for (const lane of ["edit", "script"] as const) expect([key, lane, addons.itemsAt(key, lane).size]).toEqual([key, lane, 0]);
       expect(addons.ofChannel(key, "edit").every((one) => one.from === "default")).toBe(true);
@@ -122,17 +122,17 @@ describe("nothing set: every answer is what it was", () => {
     for (const style of ALL) {
       for (const frame of [WIDE, TALL]) {
         for (const key of [null, "alpha", "solo", "taped", "not-read"]) {
-          expect([style, frame.height, key, names(on(key, style, frame))]).toEqual([style, frame.height, key, addons.v1Of(style)]);
+          expect([style, frame.height, key, names(on(key, style, frame))]).toEqual([style, frame.height, key, addons.defaultsForStyle(style)]);
         }
       }
     }
   });
 
   test("the lessons a place knows, and whether it's taught, are as they were", () => {
-    expect(v2cloud.memories(channels.placesOf("alpha", "edit")).map((one) => one.name)).toEqual(["global", "pins"]);
-    expect(v2cloud.memories(channels.placesOf("solo", "edit")).map((one) => one.name)).toEqual(["global", "removal"]);
-    expect(v2cloud.taughtAnything(channels.placesOf("alpha", "edit"))).toBe(true);
-    expect(v2cloud.taughtAnything(channels.placesOf("taped", "edit"))).toBe(false);
+    expect(agentLibrary.memories(channels.placesOf("alpha", "edit")).map((one) => one.name)).toEqual(["global", "pins"]);
+    expect(agentLibrary.memories(channels.placesOf("solo", "edit")).map((one) => one.name)).toEqual(["global", "removal"]);
+    expect(agentLibrary.taughtAnything(channels.placesOf("alpha", "edit"))).toBe(true);
+    expect(agentLibrary.taughtAnything(channels.placesOf("taped", "edit"))).toBe(false);
   });
 });
 
@@ -149,9 +149,9 @@ describe("an item at a channel's place", () => {
   };
 
   test("addon-horror-look at alpha's own place: its bodycam project has it, and a real plan gets horror's pass; beta's and solo's don't", () => {
-    v2cloud.useSkillsForTests([...LESSONS, item(edit("alpha"), "horror-look", true)]);
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("alpha"), "horror-look", true)]);
     expect(addons.has(on("alpha"), "horror-look")).toBe(true);
-    expect(names(on("alpha"))).toEqual(addons.NAMES.filter((name) => name === "horror-look" || addons.v1Of("bodycam").includes(name)));
+    expect(names(on("alpha"))).toEqual(addons.NAMES.filter((name) => name === "horror-look" || addons.defaultsForStyle("bodycam").includes(name)));
     expect(backdrops(reel(on("alpha")))).toBe(1);
     expect(backdrops(reel(on("beta")))).toBe(0);
     expect(backdrops(reel(on("solo")))).toBe(0);
@@ -160,13 +160,13 @@ describe("an item at a channel's place", () => {
   });
 
   test("a group's item reaches both its channels, and no one else", () => {
-    v2cloud.useSkillsForTests([...LESSONS, item(edit("grp"), "horror-look", true)]);
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("grp"), "horror-look", true)]);
     expect(["alpha", "beta", "solo", "taped"].map((key) => [key, addons.has(on(key), "horror-look")])).toEqual([["alpha", true], ["beta", true], ["solo", false], ["taped", false]]);
     expect(addons.ofChannel("beta", "edit").find((one) => one.name === "horror-look")?.from).toBe("group");
   });
 
   test("a channel's on:false switches the group's off for that channel alone, and a default off too", () => {
-    v2cloud.useSkillsForTests([...LESSONS, item(edit("grp"), "horror-look", true), item(edit("alpha"), "horror-look", false), item(edit("beta"), "bodycam-intro", false)]);
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("grp"), "horror-look", true), item(edit("alpha"), "horror-look", false), item(edit("beta"), "bodycam-intro", false)]);
     expect(addons.has(on("alpha"), "horror-look")).toBe(false);
     expect(addons.has(on("beta"), "horror-look")).toBe(true);
     expect(addons.ofChannel("alpha", "edit").find((one) => one.name === "horror-look")).toMatchObject({ on: false, from: "channel" });
@@ -174,11 +174,11 @@ describe("an item at a channel's place", () => {
     expect(addons.has(on("beta"), "bodycam-intro")).toBe(false);
     expect(addons.has(on("alpha"), "bodycam-intro")).toBe(true);
     // A V1 project never reads them.
-    expect(names(on(null))).toEqual(addons.v1Of("bodycam"));
+    expect(names(on(null))).toEqual(addons.defaultsForStyle("bodycam"));
   });
 
   test("settings go over the defaults: muted words with the channel's own, courtroom text with another smallest size", () => {
-    v2cloud.useSkillsForTests([
+    agentLibrary.useSkillsForTests([
       ...LESSONS,
       item(edit("alpha"), "muted-words", true, { list: "horror", words: ["gizmo"] }),
       item(edit("solo"), "muted-words", true, { words: ["widget"] }),
@@ -220,15 +220,15 @@ describe("an item at a channel's place", () => {
         item(edit("alpha"), "bodycam-intro", false, {}, `<addon>${JSON.stringify({ v: 1, on: false, settings: { loud: true } })}</addon>`),
         // The script lane's add-on kept in the edit lane, and one Edit doesn't have.
         item(edit("alpha"), "court-script", true),
-        { ...item(edit("alpha"), "horror-look", true), name: "addon-made-up", key: v2cloud.ownKey("skill", edit("alpha"), "addon-made-up") },
+        { ...item(edit("alpha"), "horror-look", true), name: "addon-made-up", key: agentLibrary.ownKey("skill", edit("alpha"), "addon-made-up") },
       ];
-      v2cloud.useSkillsForTests([...LESSONS, ...bad]);
-      expect(names(on("alpha"))).toEqual(addons.v1Of("bodycam"));
+      agentLibrary.useSkillsForTests([...LESSONS, ...bad]);
+      expect(names(on("alpha"))).toEqual(addons.defaultsForStyle("bodycam"));
       expect(addons.itemsAt("alpha", "edit").size).toBe(0);
       expect(said().map((line) => line.level)).toEqual(bad.map(() => "warn"));
       // Asked again, and after the same items are read again: nothing said twice.
       names(on("alpha"));
-      v2cloud.useSkillsForTests([...LESSONS, ...bad]);
+      agentLibrary.useSkillsForTests([...LESSONS, ...bad]);
       names(on("alpha"));
       expect(said()).toHaveLength(bad.length);
     }
@@ -242,16 +242,15 @@ describe("an add-on is never a lesson", () => {
   }
 
   test("not one of the agent's lessons, nor read with read_skill, nor the lanes' lessons", async () => {
-    v2cloud.useSkillsForTests([...LESSONS, item(edit("alpha"), "horror-look", true), item(v2cloud.laneKey("alpha", "script"), "court-script", true)]);
-    expect(v2cloud.memories(channels.placesOf("alpha", "edit")).map((one) => one.name)).toEqual(["global", "pins"]);
-    expect(v2cloud.skill("addon-horror-look", channels.placesOf("alpha", "edit"))).toBeUndefined();
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("alpha"), "horror-look", true), item(agentLibrary.laneKey("alpha", "script"), "court-script", true)]);
+    expect(agentLibrary.memories(channels.placesOf("alpha", "edit")).map((one) => one.name)).toEqual(["global", "pins"]);
+    expect(agentLibrary.skill("addon-horror-look", channels.placesOf("alpha", "edit"))).toBeUndefined();
     expect(lanes.lessonsOf({ channel: "alpha", lane: "script" })).toEqual([]);
     expect(lanes.laneText({ channel: "alpha", lane: "script" })).not.toContain("addon-");
     const { app, cleanup } = fixtureHome("addons-library-read");
     try {
       const id = app.store.create("Case", WIDE).project.id;
       await app.store.update(id, "test", (p) => {
-        p.hq = true;
         p.channel = "alpha";
       });
       expect(await call(app, id, "read_skill", { name: "addon-horror-look" })).toContain("no skill addon-horror-look");
@@ -267,7 +266,6 @@ describe("an add-on is never a lesson", () => {
     try {
       const id = app.store.create("Case", WIDE).project.id;
       await app.store.update(id, "test", (p) => {
-        p.hq = true;
         p.channel = "alpha";
       });
       const saves = () => mock.cloud.convex.library.size;
@@ -284,22 +282,22 @@ describe("an add-on is never a lesson", () => {
   });
 
   test("an add-on alone doesn't make a channel taught (the teaching gate, the lanes, the channel's page)", async () => {
-    v2cloud.useSkillsForTests([LESSONS[0]!, item(edit("taped"), "horror-look", true), item(v2cloud.laneKey("taped", "script"), "court-script", true)]);
-    expect(v2cloud.taughtAnything(channels.placesOf("taped", "edit"))).toBe(false);
-    expect(waiting({ hq: true, channel: "taped" })).toBe(true);
+    agentLibrary.useSkillsForTests([LESSONS[0]!, item(edit("taped"), "horror-look", true), item(agentLibrary.laneKey("taped", "script"), "court-script", true)]);
+    expect(agentLibrary.taughtAnything(channels.placesOf("taped", "edit"))).toBe(false);
+    expect(waiting({ channel: "taped" })).toBe(true);
     expect(await lanes.teachingOf("taped", "script")).toBe("untaught");
     // The page's list of what's taught, from the library itself.
-    await v2cloud.saveSkill(addons.skillOf("held-broll"), addons.write("held-broll", true, {}), "test", addons.noteOf("held-broll"), { key: v2cloud.ownKey("skill", edit("taped"), addons.skillOf("held-broll")) });
-    await v2cloud.saveSkill("tone", "Calm.", "test", undefined, { key: v2cloud.ownKey("skill", edit("taped"), "tone") });
+    await agentLibrary.saveSkill(addons.skillOf("held-broll"), addons.write("held-broll", true, {}), "test", addons.noteOf("held-broll"), { key: agentLibrary.ownKey("skill", edit("taped"), addons.skillOf("held-broll")) });
+    await agentLibrary.saveSkill("tone", "Calm.", "test", undefined, { key: agentLibrary.ownKey("skill", edit("taped"), "tone") });
     expect((await channels.taughtOf("taped")).edit.map((one) => one.name)).toEqual(["tone"]);
   });
 });
 
 describe("the frame, on a channel that makes Shorts", () => {
-  const LONG = addons.v1Of("bodycam");
+  const LONG = addons.defaultsForStyle("bodycam");
 
   test('"both": a tall project has the Short\'s add-ons and not the long edit\'s, a wide one the reverse', () => {
-    v2cloud.useSkillsForTests([...LESSONS, item(edit("solo"), "short-form", true, { forms: "both" })]);
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("solo"), "short-form", true, { forms: "both" })]);
     expect(names(on("solo", "bodycam", TALL))).toEqual(["short-form"]);
     expect(names(on("solo", "bodycam", WIDE))).toEqual(LONG);
     expect(addons.setting(on("solo", "bodycam", TALL), "short-form", "forms")).toBe("both");
@@ -308,27 +306,27 @@ describe("the frame, on a channel that makes Shorts", () => {
   });
 
   test('"short": every project made there is a Short, with the Short\'s add-ons alone', () => {
-    v2cloud.useSkillsForTests([...LESSONS, item(edit("grp"), "short-form", true, { forms: "short" })]);
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("grp"), "short-form", true, { forms: "short" })]);
     for (const key of ["alpha", "beta"]) {
       expect([addons.formMade(key), addons.formMade(key, "long"), addons.formMade(key, "short")]).toEqual(["short", "short", "short"]);
       expect(names(on(key, "bodycam", TALL))).toEqual(["short-form"]);
     }
     // Set with no forms: the catalogue's default, "short".
-    v2cloud.useSkillsForTests([...LESSONS, item(edit("solo"), "short-form", true)]);
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("solo"), "short-form", true)]);
     expect(addons.formMade("solo", "long")).toBe("short");
   });
 
   test("a V1 edit moved onto a channel that hasn't set short-form keeps its style's list at any frame; none made there is a Short", () => {
-    v2cloud.useSkillsForTests([...LESSONS, item(edit("grp"), "short-form", true, { forms: "both" }), item(edit("alpha"), "horror-look", true)]);
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("grp"), "short-form", true, { forms: "both" }), item(edit("alpha"), "horror-look", true)]);
     for (const style of ALL) {
       for (const frame of [WIDE, TALL]) {
-        expect([style, frame.height, names(on("solo", style, frame))]).toEqual([style, frame.height, addons.v1Of(style)]);
-        expect([style, frame.height, names(on("taped", style, frame))]).toEqual([style, frame.height, addons.v1Of(style)]);
+        expect([style, frame.height, names(on("solo", style, frame))]).toEqual([style, frame.height, addons.defaultsForStyle(style)]);
+        expect([style, frame.height, names(on("taped", style, frame))]).toEqual([style, frame.height, addons.defaultsForStyle(style)]);
       }
     }
     expect([addons.formMade("solo", "short"), addons.formMade("taped", "short")]).toEqual(["long", "long"]);
     // A channel's short-form switched off over its group's: the frame no longer decides there.
-    v2cloud.useSkillsForTests([...LESSONS, item(edit("grp"), "short-form", true, { forms: "both" }), item(edit("alpha"), "short-form", false)]);
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("grp"), "short-form", true, { forms: "both" }), item(edit("alpha"), "short-form", false)]);
     expect(names(on("alpha", "bodycam", TALL))).toEqual(LONG);
     expect(names(on("beta", "bodycam", TALL))).toEqual(["short-form"]);
   });
@@ -344,7 +342,7 @@ describe("ready: the wait before a trigger outside a turn", () => {
   }
 
   test("without a channel, or signed out, it waits on nothing", async () => {
-    v2cloud.forgetSkills();
+    agentLibrary.forgetSkills();
     const asked = mock.requests.length;
     await addons.ready(on(null));
     await addons.ready(null);
@@ -352,8 +350,8 @@ describe("ready: the wait before a trigger outside a turn", () => {
   });
 
   test("the cloud hanging holds it READY_MS at most, then what was read before answers (an item kept, defaults where none)", async () => {
-    v2cloud.useSkillsForTests([...LESSONS, item(edit("alpha"), "horror-look", true)]);
-    v2cloud.forgetSkills();
+    agentLibrary.useSkillsForTests([...LESSONS, item(edit("alpha"), "horror-look", true)]);
+    agentLibrary.forgetSkills();
     const relay = hangingRelay();
     const url = process.env.EDIT_RELAY_URL;
     process.env.EDIT_RELAY_URL = relay.url;
@@ -364,27 +362,27 @@ describe("ready: the wait before a trigger outside a turn", () => {
       expect(took).toBeGreaterThanOrEqual(addons.READY_MS - 50);
       expect(took).toBeLessThan(addons.READY_MS + 1_000);
       expect(addons.has(on("alpha"), "horror-look")).toBe(true);
-      expect(names(on("beta"))).toEqual(addons.v1Of("bodycam"));
+      expect(names(on("beta"))).toEqual(addons.defaultsForStyle("bodycam"));
     } finally {
       relay.release();
       // The read under way ends (a failure, what was read kept) before the next test.
-      await v2cloud.refreshSkills();
+      await agentLibrary.refreshSkills();
       process.env.EDIT_RELAY_URL = url;
     }
   }, 15_000);
 
   test("the cloud unreachable: it comes back at once, never throws, and a channel read as nothing has its style's defaults", async () => {
-    v2cloud.useSkillsForTests([], [], false);
-    v2cloud.forgetSkills();
+    agentLibrary.useSkillsForTests([], [], false);
+    agentLibrary.forgetSkills();
     const url = process.env.EDIT_RELAY_URL;
     process.env.EDIT_RELAY_URL = "http://127.0.0.1:9";
     try {
       const began = performance.now();
       await addons.ready(on("alpha"), "alpha's case");
       expect(performance.now() - began).toBeLessThan(addons.READY_MS);
-      expect(v2cloud.teachingKnown()).toBe(false);
-      expect(names(on("alpha"))).toEqual(addons.v1Of("bodycam"));
-      expect(names(on("taped", "interrogation"))).toEqual(addons.v1Of("interrogation"));
+      expect(agentLibrary.teachingKnown()).toBe(false);
+      expect(names(on("alpha"))).toEqual(addons.defaultsForStyle("bodycam"));
+      expect(names(on("taped", "interrogation"))).toEqual(addons.defaultsForStyle("interrogation"));
     } finally {
       process.env.EDIT_RELAY_URL = url;
     }
@@ -396,8 +394,8 @@ describe("ready: the wait before a trigger outside a turn", () => {
     const heard = new Promise<number>((resolve) => (told = resolve));
     const agents = { status: async () => ({}), ask: async () => "", note: () => told(performance.now()) };
     const { app, dir, store, cleanup } = fixtureHome("addons-library-pass", { services: { agents: agents as never } });
-    v2cloud.useSkillsForTests(LESSONS);
-    v2cloud.forgetSkills();
+    agentLibrary.useSkillsForTests(LESSONS);
+    agentLibrary.forgetSkills();
     const relay = hangingRelay();
     const url = process.env.EDIT_RELAY_URL;
     try {
@@ -405,7 +403,6 @@ describe("ready: the wait before a trigger outside a turn", () => {
       write(app.media.paths(take).transcript, serialize(words([["He", 0.0, 0.2], ["tried", 0.25, 0.5], ["to", 0.55, 0.65], ["kill", 0.7, 1.1], ["her.", 1.15, 1.4]])));
       const id = store.create("p", WIDE).project.id;
       await store.update(id, "test", (p) => {
-        p.hq = true;
         p.channel = "alpha";
         p.media = [{ id: "t", name: "take", path: take, kind: "audio", duration: 2, width: 0, height: 0, fps: 0, has_audio: true }];
         const track = p.tracks.find((one) => one.kind === "audio" && one.id !== "a4")!.id;
@@ -423,7 +420,7 @@ describe("ready: the wait before a trigger outside a turn", () => {
       expect(at - ended).toBeLessThan(addons.READY_MS + 1_500);
     } finally {
       relay.release();
-      await v2cloud.refreshSkills();
+      await agentLibrary.refreshSkills();
       process.env.EDIT_RELAY_URL = url;
       cleanup();
     }

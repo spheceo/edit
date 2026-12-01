@@ -14,6 +14,7 @@ import { resumeImport } from "./drive_import.ts";
 import { createApp, hostname, type App } from "./app.ts";
 import { pauseForExports, setListening, smoothsFast } from "./broll.ts";
 import { makeRoomAsync, startCleaning } from "./cache_cleanup.ts";
+import { startBoat } from "./farm/boat.ts";
 import * as cloud from "./cloud.ts";
 import { setSmoothByDefault } from "./cutin.ts";
 import * as diag from "./diag.ts";
@@ -24,9 +25,10 @@ import * as lastRun from "./last_run.ts";
 import * as logShip from "./log_ship.ts";
 import { agentHooks } from "./agent.ts";
 import * as scriptSync from "./script_sync.ts";
-import { registerEditingTools, unfinishedNote } from "./edit_tools.ts";
+import { registerEditingTools } from "./edit_tools.ts";
 import { archiveGoing, archiveJob, dropLeftSnapshot, ExportRegistry, room as exportRoom, resumeSnapshot, type ExportRecord, type StartExtra } from "./exports.ts";
 import * as encoder from "./encoder.ts";
+import * as hostMode from "./host.ts";
 import * as jobs from "./jobs.ts";
 import * as missingMediaTries from "./missing_media.ts";
 import * as outages from "./outages.ts";
@@ -39,6 +41,10 @@ import { registerEffectTools } from "./effect_tools.ts";
 import { registerChannelTools } from "./channel_tools.ts";
 import * as changes from "./changes.ts";
 import * as busy from "./busy.ts";
+import * as headroom from "./headroom.ts";
+import * as isolate from "./isolate.ts";
+import * as memoryRecord from "./memory_record.ts";
+import * as notices from "./notices.ts";
 import * as effects from "./effects.ts";
 import { prepareShell } from "./chrome_devtools.ts";
 import { messageContext, registerMediaTools } from "./media_tools.ts";
@@ -50,11 +56,13 @@ import * as firstPrompt from "./first_prompt.ts";
 import * as researchCloud from "./research_cloud.ts";
 import * as playbackRender from "./playback_render.ts";
 import * as endCheck from "./end_check.ts";
-import * as hqEars from "./hq_ears.ts";
+import * as stereoPass from "./stereo_pass.ts";
 import * as houseWordsPass from "./house_words_pass.ts";
 import * as agentSessions from "./agent_sessions.ts";
 import * as effectCloud from "./effect_cloud.ts";
 import * as exportAhead from "./export_ahead.ts";
+import * as exportFarm from "./export_farm.ts";
+import * as farm from "./farm/index.ts";
 import * as removalSchedule from "./removal_schedule.ts";
 import * as remoteAsk from "./remote_ask.ts";
 import * as reviews from "./reviews.ts";
@@ -192,6 +200,8 @@ export function tailscaleName(): string | null {
 /** "edit: <why>" on stderr, exit 2. */
 export function fail(message: string): never {
   console.error(`edit: ${message}`);
+  // In the log too: Edit.app's window and a login service keep no stderr anyone reads.
+  diag.info("edit", `stopped: ${message}`);
   process.exit(2);
 }
 
@@ -315,6 +325,15 @@ export function start(home: string, host: string | null, port: number): { app: A
 
 function startHere(home: string, host: string | null, port: number): { app: App; servers: Server<unknown>[] } {
   diag.open(home);
+  // A stop asked for while starting is a quit too, said in the log (Nov 29: a run stopped 0.1 s after it started,
+  // before its handlers were there, and the next start would have called it a crash); the full quit takes over below.
+  let onSignal: (code: number, why: string) => void = (code, why) => {
+    diag.info("edit", `quitting while starting (${why})`);
+    lastRun.quitting();
+    process.exit(code);
+  };
+  process.on("SIGINT", () => onSignal(130, "SIGINT"));
+  process.on("SIGTERM", () => onSignal(143, "SIGTERM"));
   lastRun.begin(home);
   const ended = endLeftovers(process.pid, port);
   if (ended.length > 0) diag.info("edit", `ended ${ended.length} process(es) the last run left (${[...new Set(ended)].join(", ")}): their work starts again`);
@@ -399,6 +418,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     // The cache kept by each project's state; a project with an effect rendering or removal pieces out is in work.
     busy.registerProjectWork((id) => effects.renderingLine(id) !== null || removalSchedule.progressOf(id).out > 0);
     startCleaning(app);
+    // The farm's boat.dev machines, on the one machine set up to drive them (farm/boat.ts).
+    startBoat(app);
     exportRoom.make = (wanted) => makeRoomAsync(app, wanted).then(() => {});
     seams.broll.stopLeftoverMaps?.();
     // Tools register here; the subtitles' and captions' register as their modules load (through seams).
@@ -413,7 +434,6 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     effects.start(app);
     changes.start(app);
     // A whole edit that ends with fixable flags gets one follow-up from Edit.
-    agentHooks.unfinished = (project) => unfinishedNote(app, project);
     // The script's comments, written on any Mac, reach the edit before each agent turn.
     agentHooks.beforeTurn = (project) => scriptSync.catchUpComments(app, project);
     // An Edit V2 chat's queued message reads what's at its playhead, and takes the team's notes, as it goes.
@@ -440,7 +460,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     if (!trials) optional("retry after update", () => retryAfterUpdate.start(app));
     // Smooth playback: the open edit rendered small in the background, out of the way of exports.
     optional("playback", () => playbackRender.start(app));
-    optional("hq ears", () => hqEars.start(app));
+    optional("stereo pass", () => stereoPass.start(app));
     optional("house words", () => houseWordsPass.start(app));
     // A channel's end-of-turn check (its add-on end-check): the edit's checks where a turn changed it, in the background.
     optional("end check", () => endCheck.start(app));
@@ -450,15 +470,18 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     optional("effect renders", () => void effectCloud.start(app));
     // Exports made ahead: once a project's edits rest, its next share's export is made in the background, so the share reuses it.
     if (!trials) optional("export ahead", () => exportAhead.start(app));
+    if (!trials) optional("the chunk cache and the idle pre-render", () => exportFarm.start(app));
     // Their see-through watermark out of the footage on the timeline, free, as soon as edits rest (a channel taught its mark).
     // What a channel is taught to take out of its footage (their subtitles, text, watermark), as soon as edits rest.
     optional("removal", () => {
-      // What the job table still has going up isn't on R2 for RunPod yet, put off or not (cloud_media.ts).
+      // Track pending uploads before local storage cleanup runs.
       seams.cloudMedia.noteOriginalsGoingUp(app.store.home);
       removalSchedule.start(app);
     });
     // Projects archived on Repack: their big files freed here, and restores asked for done.
     if (!trials) optional("archive", () => archive.start(app));
+    // The farm (farm/): this machine takes tasks from the person's queue, on a prod Edit only.
+    optional("farm", () => farm.start(app));
     // Script mode: Writer's scripts on this Mac brought in once, and its background work.
     optional("writer", () => writer.start(app, { trials }));
     // Ideas: runs this Mac had going when it stopped, marked stopped in the cloud.
@@ -474,11 +497,13 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   };
   if (asked.length === 0) background();
   let quitting = false;
-  const quit = (code: number) => {
+  const quit = (code: number, why: string) => {
     // A second signal, or a cloud push that never answers, doesn't hold Edit open: Edit.app's window
     // kills what's left after 6 s (crates/edit-window), and macOS 27 shows Edit "running in background" meanwhile.
     if (quitting) process.exit(code);
     quitting = true;
+    // Why it stopped, every time: the restarts the team called random had nothing in the log saying why.
+    diag.info("edit", `quitting: ${why}`);
     lastRun.quitting();
     // TIMING.QUIT_BUDGET: one cloud call fits (sync_core.ts); a push left over is sent by the next start.
     setTimeout(() => process.exit(code), TIMING.QUIT_BUDGET).unref();
@@ -491,7 +516,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     void (async () => {
       try {
         // Edits' and scripts' locks let go together, inside the quit budget; the log's last lines go up beside them (at most 3 s).
-        await Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), logShip.finish()]);
+        await Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), logShip.finish(), farm.shutdown()]);
       } catch (error) {
         if (!seams.isUnavailable(error)) diag.warn("cloud", `on the way out: ${diag.messageOf(error)}`);
       }
@@ -514,14 +539,14 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     if (imports > 0) diag.info("update", `${imports} script import(s) stopped before restarting: they carry on after it`);
     jobs.freeze();
     // Saves pushed and locks let go, within the quit's budget.
-    await Promise.race([Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll()]).catch(() => undefined), Bun.sleep(TIMING.QUIT_BUDGET)]);
+    await Promise.race([Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), farm.shutdown()]).catch(() => undefined), Bun.sleep(TIMING.QUIT_BUDGET)]);
     // Every program this run started stops before the new run starts its own on the same files.
     const stopped = await stopChildren();
     if (stopped.length > 0) diag.info("update", `stopped ${stopped.length} process(es) before restarting (${[...new Set(stopped)].join(", ")}): their work carries on after it`);
     jobs.plannedRestart(app.store.home);
   });
-  process.on("SIGINT", () => quit(130));
-  process.on("SIGTERM", () => quit(143));
+  onSignal = quit;
+  hostMode.control.quit = quit;
   // A promise nobody waited on that failed: said in the log, where it used to go unseen (the audit, Oct 23).
   process.on("unhandledRejection", (reason) => diag.error("server", `unhandled failure: ${diag.messageOf(reason)}${reason instanceof Error && reason.stack ? `\n${reason.stack}` : ""}`));
   // A throw nobody caught (a timer's, a stream's): said in the log, and Edit carries on, as for a
@@ -543,8 +568,24 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   }
   if (servers.length === 0) fail(`nothing to listen on (is port ${port} taken?)`);
   console.log(`edit: data in ${home}`);
+  // `edit` a command in this user's shells: a release, on its own data (not a trial server's).
+  if (RELEASE && process.env.EDIT_TRIALS !== "1") {
+    setTimeout(() => {
+      try {
+        const did = hostMode.keepOnPath();
+        if (did !== null) diag.info("edit", `the edit command: ${did}`);
+      } catch (error) {
+        diag.warn("edit", `putting the edit command on PATH: ${diag.messageOf(error)}`);
+      }
+    }, 5_000).unref?.();
+  }
   // What runs now, the one answer (busy.ts `runningNow`): Script mode's imports, Claude's runs and shares keep it awake too.
   keepAwakeWhile(() => busy.runningNow(app)[0] ?? null);
+  // The machine's headroom and the memory guard: with no window and no work for a while, Edit lets go of what it keeps
+  // warm; its memory recorded every minute; heavy children kept apart from the server (Linux).
+  headroom.start({ idle: () => notices.viewersOpen() === 0 && busy.runningNow(app).length === 0 });
+  memoryRecord.start(home);
+  void isolate.prepare();
   // Once listening (the agents reach Edit's MCP on this port) and signed in
   // again (or 20 s on, signed out): the jobs and agent turns a restart cut short.
   // An export holds the hardware encoder (encoder.ts): an import's encode beside it isn't called stuck, and one that waits for it is woken when it ends.

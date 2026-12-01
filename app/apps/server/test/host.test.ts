@@ -1,0 +1,159 @@
+// host.ts and cli_client.ts: host mode's service files and commands, `edit` on PATH, short ids, and the command's
+// table and flags. launchctl and systemctl are stood in for: nothing here touches this machine's services.
+
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { flags, table } from "../src/cli_client.ts";
+import { disableHost, enableHost, hostHooks, hostOn, keepOnPath, pathLine, plistText, service, startOnce, startService, unitText } from "../src/host.ts";
+import { idOfLink, matchProjects, shortId } from "../src/short_id.ts";
+
+const saved = { ...hostHooks };
+let home: string;
+let ran: string[][];
+
+beforeEach(() => {
+  home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "edit-host-")));
+  ran = [];
+  hostHooks.userHome = () => home;
+  hostHooks.uid = () => 501;
+  hostHooks.run = (command) => {
+    ran.push(command);
+    return { code: 0, out: "" };
+  };
+});
+
+afterEach(() => {
+  Object.assign(hostHooks, saved);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("on a Mac, `edit` starts a server as a one-off launchd job, not the terminal's child: started once, never kept alive", () => {
+  hostHooks.platform = () => "darwin";
+  const edit = path.join(home, ".edit");
+  const log = path.join(edit, "logs", "serve.log");
+  expect(startOnce(edit, 7700, log)).toBe(true);
+  const file = path.join(edit, "launchd", "com.spheceo.edit.server.once.plist");
+  const plist = fs.readFileSync(file, "utf8");
+  expect(plist).toContain("<key>RunAtLoad</key>\n\t<true/>");
+  expect(plist).not.toContain("KeepAlive");
+  expect(plist).not.toContain("--service");
+  expect(plist).toContain(`<string>${log}</string>`);
+  expect(ran).toEqual([
+    ["launchctl", "bootout", "gui/501/com.spheceo.edit.server.once"],
+    ["launchctl", "bootstrap", "gui/501", file],
+  ]);
+  expect(hostOn(edit)).toBe(false);
+  hostHooks.run = () => ({ code: 5, out: "refused" });
+  expect(startOnce(edit, 7700, log)).toBe(false);
+  hostHooks.platform = () => "linux";
+  expect(startOnce(edit, 7700, log)).toBe(false);
+});
+
+test("a Mac's host mode is a LaunchAgent: loaded on, booted out off, kickstarted to start; another home has its own", () => {
+  hostHooks.platform = () => "darwin";
+  const edit = path.join(home, ".edit");
+  const one = service(edit)!;
+  expect(one).toEqual({ kind: "launchd", name: "com.spheceo.edit.server", file: path.join(home, "Library/LaunchAgents/com.spheceo.edit.server.plist") });
+  expect(service(path.join(home, "trial"))!.name).toMatch(/^com\.spheceo\.edit\.server-[a-z2-7]{5}$/);
+  expect(hostOn(edit)).toBe(false);
+  expect(enableHost(edit, 7700)).toBeNull();
+  expect(hostOn(edit)).toBe(true);
+  const plist = fs.readFileSync(one.file, "utf8");
+  expect(plist).toContain("<string>serve</string>\n\t\t<string>--service</string>");
+  expect(plist).toContain("<key>SuccessfulExit</key>\n\t\t<false/>");
+  expect(plist).toContain(`<string>${path.join(edit, "logs", "service.log")}</string>`);
+  expect(ran).toEqual([
+    ["launchctl", "bootout", "gui/501/com.spheceo.edit.server"],
+    ["launchctl", "bootstrap", "gui/501", one.file],
+  ]);
+  ran = [];
+  expect(startService(edit)).toBe(true);
+  disableHost(edit);
+  expect(ran).toEqual([
+    ["launchctl", "kickstart", "gui/501/com.spheceo.edit.server"],
+    ["launchctl", "bootout", "gui/501/com.spheceo.edit.server"],
+  ]);
+  expect(hostOn(edit)).toBe(false);
+  expect(startService(edit)).toBe(false);
+});
+
+test("Linux's host mode is a systemd user unit, enabled now and lingering; a refused bootstrap is said", () => {
+  hostHooks.platform = () => "linux";
+  const edit = path.join(home, ".edit");
+  const one = service(edit)!;
+  expect(one.name).toBe("edit");
+  hostHooks.run = (command) => {
+    ran.push(command);
+    return command[0] === "loginctl" ? { code: 1, out: "denied" } : { code: 0, out: "" };
+  };
+  expect(enableHost(edit, 7701)).toContain("sudo loginctl enable-linger");
+  const unit = fs.readFileSync(one.file, "utf8");
+  expect(unit).toMatch(/ExecStart=.* serve --service --port 7701\n/);
+  expect(unit).toContain("Restart=on-failure");
+  expect(ran.map((command) => command.slice(0, 3).join(" "))).toEqual(["systemctl --user daemon-reload", "systemctl --user enable", `loginctl enable-linger ${os.userInfo().username}`]);
+  hostHooks.platform = () => "darwin";
+  hostHooks.run = (command) => (command[1] === "bootstrap" ? { code: 5, out: "Bootstrap failed: 5: Input/output error" } : { code: 0, out: "" });
+  expect(() => enableHost(edit, 7700)).toThrow("Bootstrap failed: 5");
+});
+
+test("the service files quote what they must", () => {
+  expect(plistText("a&b", ["/Apps/Edit <1>.app/edit"], "/l", false)).toContain("<string>/Apps/Edit &lt;1&gt;.app/edit</string>");
+  expect(plistText("x", [], "/l", true)).toContain("<key>AssociatedBundleIdentifiers</key>");
+  expect(unitText(["/home/a b/edit", "serve"], "/l")).toContain('ExecStart="/home/a b/edit" serve\n');
+});
+
+test("edit goes on PATH: linked where a shell finds it, with one guarded PATH line when that folder isn't on PATH yet", () => {
+  hostHooks.platform = () => "linux";
+  const app = path.join(home, "Edit.app/Contents/Resources");
+  fs.mkdirSync(app, { recursive: true });
+  const program = path.join(app, "edit");
+  fs.writeFileSync(program, "");
+  const local = path.join(home, ".local/bin");
+  // Not on PATH: linked in ~/.local/bin, and zsh's rc gets the line once.
+  expect(keepOnPath(program, { PATH: "/usr/bin" }, "/bin/zsh")).toBe(`linked ${local}/edit; put ${local} on PATH in ${home}/.zshrc`);
+  expect(fs.realpathSync(path.join(local, "edit"))).toBe(program);
+  expect(fs.readFileSync(path.join(home, ".zshrc"), "utf8")).toContain('*) export PATH="$HOME/.local/bin:$PATH"');
+  expect(keepOnPath(program, { PATH: "/usr/bin" }, "/bin/zsh")).toBeNull();
+  // Already reachable through a folder on PATH: nothing to do.
+  expect(keepOnPath(program, { PATH: `/usr/bin:${local}` }, "/bin/bash")).toBeNull();
+  // Moved (Edit.app somewhere else): the link follows it; a file of someone else's is never replaced.
+  const moved = path.join(home, "Other/Edit.app/Contents/Resources");
+  fs.mkdirSync(moved, { recursive: true });
+  fs.writeFileSync(path.join(moved, "edit"), "");
+  expect(keepOnPath(path.join(moved, "edit"), { PATH: local })).toBe(`linked ${local}/edit`);
+  fs.rmSync(path.join(local, "edit"));
+  fs.writeFileSync(path.join(local, "edit"), "someone else's");
+  expect(keepOnPath(program, { PATH: local })).toBeNull();
+  expect(fs.readFileSync(path.join(local, "edit"), "utf8")).toBe("someone else's");
+  expect(pathLine("/usr/bin/fish", local, home, "linux").line).toContain('fish_add_path -g "$HOME/.local/bin"');
+  expect(pathLine("/bin/bash", "/x", home, "darwin").file).toBe(path.join(home, ".bash_profile"));
+});
+
+test("short ids: five base32 letters of the id's SHA-256, matched by id, short id, prefix or link", () => {
+  expect(shortId("p1794436996566-38")).toMatch(/^[a-z2-7]{5}$/);
+  const projects = [{ id: "p1794436996566-38" }, { id: "p1794436996566-39" }, { id: "p2000000000000-1" }];
+  const short = shortId(projects[0]!.id);
+  expect(matchProjects(short, projects)).toEqual([projects[0]!]);
+  expect(matchProjects(short.toUpperCase(), projects)).toEqual([projects[0]!]);
+  expect(matchProjects("p1794436996566-38", projects)).toEqual([projects[0]!]);
+  expect(matchProjects("http://127.0.0.1:7700/p/p2000000000000-1?x=1", projects)).toEqual([projects[2]!]);
+  expect(matchProjects("p1794", projects)).toHaveLength(2);
+  expect(matchProjects("p1", projects)).toEqual([]);
+  expect(matchProjects("nothing", projects)).toEqual([]);
+  expect(idOfLink("/p/p2000000000000-1")).toBe("p2000000000000-1");
+});
+
+test("the command's tables line up and its flags take values only where they should", () => {
+  expect(table([{ id: "ab", name: "One" }, { id: "abcd", name: null }], ["id", "name"])).toBe("id    name\nab    One\nabcd");
+  const given = flags(["export", "abc", "--on", "boat-1", "--wait", "--json", "--note=hi there", "-f", "x"]);
+  expect(given.rest).toEqual(["export", "abc", "x"]);
+  expect(given.json).toBe(true);
+  expect(given.get("on")).toBe("boat-1");
+  expect(given.get("note")).toBe("hi there");
+  expect(given.has("wait")).toBe(true);
+  expect(given.has("f")).toBe(true);
+  expect(given.get("wait")).toBeUndefined();
+});

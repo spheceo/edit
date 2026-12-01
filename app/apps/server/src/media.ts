@@ -140,8 +140,18 @@ export function isLocalCopy(cache: string, path: string): boolean {
 export class Processor {
   private statuses = new Map<string, MediaStatus>();
   private processing = new Set<string>();
+  private disposed = false;
+  private aborters = new Set<AbortController>();
 
   constructor(private store: Store) {}
+
+  /** Stops any in-flight background work (thumbnails, previews) and prevents new work from starting. */
+  dispose(): void {
+    this.disposed = true;
+    for (const controller of this.aborters) controller.abort();
+    this.aborters.clear();
+    this.processing.clear();
+  }
 
   paths(source: string): CachePaths {
     const dir = join(this.store.cacheDir(), mediaKey(source));
@@ -327,6 +337,7 @@ export class Processor {
    * already, which a copy capped at 1080 would halve).
    */
   ensure(source: string, probe: Probe, whole = false): void {
+    if (this.disposed) return;
     // A cloud proxy still being made in the cloud: nothing local to process
     // yet (playback streams it); processing runs when a fetch caches it.
     if (isLocalCopy(this.store.cacheDir(), source) && !isFile(source)) return;
@@ -355,9 +366,20 @@ export class Processor {
     // start once nothing plays here and no footage is waited on (playing.ts), file by file, never pulling the link and the CPU from a play someone watches
     // (kenobi, Nov 17). A preview copy an import needs before it plays at all starts at once.
     const copying = probe.kind === "video" && !whole && playbackKey(source) === null && this.status(source).proxy !== "ready";
-    const start = (): Promise<void> => slots.with(() => this.process(source, probe, paths, whole));
-    void (copying || playing.isIdle() ? start() : playing.whenIdle().then(start))
+    const start = (): Promise<void> =>
+      slots.with(async () => {
+        if (this.disposed) return;
+        const controller = new AbortController();
+        this.aborters.add(controller);
+        try {
+          await this.process(source, probe, paths, whole, controller.signal);
+        } finally {
+          this.aborters.delete(controller);
+        }
+      });
+    void (copying || playing.isIdle() ? start() : playing.whenIdle().then(() => (this.disposed ? undefined : start())))
       .catch((error: unknown) => {
+        if (this.disposed) return;
         // A crash mid-way leaves no stage "working" (and the file can be processed again).
         const said = isBug(error) ? crashMessage(error) : diag.messageOf(error);
         diag.error("media", `processing ${source} crashed: ${said}`);
@@ -402,9 +424,12 @@ export class Processor {
     void this.inputOf(source).then(() => native().loudnessWarm(source));
   }
 
-  private async process(source: string, probe: Probe, paths: CachePaths, whole = false): Promise<void> {
+  private async process(source: string, probe: Probe, paths: CachePaths, whole = false, signal?: AbortSignal): Promise<void> {
+    const stopped = () => this.disposed || signal?.aborted === true;
+    if (stopped()) return;
     const status = this.status(source);
     const input = await this.inputOf(source);
+    if (stopped()) return;
     const pictured = (kind: MediaKind) => kind === "video" || kind === "image";
     const failed = (error: unknown) => diag.scrub(diag.messageOf(error));
     if (pictured(probe.kind) && status.thumbs !== "ready") {
@@ -413,13 +438,15 @@ export class Processor {
       });
       try {
         const count = await diag.timeOnAsync("media", "media: thumbnails", source, () =>
-          probe.kind === "image" ? native().makeImageThumbs(source, paths) : makeThumbs(input, probe, paths),
+          probe.kind === "image" ? native().makeImageThumbs(source, paths) : makeThumbs(input, probe, paths, signal),
         );
+        if (stopped()) return;
         this.set(source, (s) => {
           s.thumbs = "ready";
           s.thumb_count = count;
         });
       } catch (error) {
+        if (stopped()) return;
         if (isBug(error)) throw error;
         this.set(source, (s) => {
           s.thumbs = "failed";
@@ -431,16 +458,19 @@ export class Processor {
         s.thumbs = "skipped";
       });
     }
+    if (stopped()) return;
     if (probe.has_audio && status.peaks !== "ready") {
       this.set(source, (s) => {
         s.peaks = "working";
       });
       try {
         await diag.timeOnAsync("media", "media: waveform", source, () => native().makePeaks(input, paths.peaks));
+        if (stopped()) return;
         this.set(source, (s) => {
           s.peaks = "ready";
         });
       } catch (error) {
+        if (stopped()) return;
         if (isBug(error)) throw error;
         this.set(source, (s) => {
           s.peaks = "failed";
@@ -452,6 +482,7 @@ export class Processor {
         s.peaks = "skipped";
       });
     }
+    if (stopped()) return;
     if (probe.kind === "image" || whole) {
       this.set(source, (s) => {
         s.proxy = "skipped";
@@ -476,11 +507,13 @@ export class Processor {
             }),
           ),
         );
+        if (stopped()) return;
         this.set(source, (s) => {
           s.proxy = "ready";
           s.proxy_progress = 1;
         });
       } catch (error) {
+        if (stopped()) return;
         if (isBug(error)) throw error;
         this.set(source, (s) => {
           s.proxy = "failed";
@@ -488,6 +521,7 @@ export class Processor {
         });
       }
     }
+    if (stopped()) return;
     // Then the light one, from the preview (already scaled and tagged).
     const proxied = this.status(source).proxy === "ready";
     if (probe.kind !== "video" || whole || playbackKey(source) !== null) {
@@ -502,10 +536,12 @@ export class Processor {
         await diag.timeOnAsync("media", "media: light preview", source, () =>
           native().makeLightPreview(source, paths, probe),
         );
+        if (stopped()) return;
         this.set(source, (s) => {
           s.light = "ready";
         });
       } catch (error) {
+        if (stopped()) return;
         if (isBug(error)) throw error;
         this.set(source, (s) => {
           s.light = "failed";
@@ -995,28 +1031,34 @@ export function lightPreview(source: string): string | null {
 /** Thumbnails this far apart (seconds) or more are each read where they are. */
 const LONG_THUMB_INTERVAL = 20;
 
-export async function makeThumbs(source: string, probe: Probe, paths: CachePaths): Promise<number> {
+export async function makeThumbs(source: string, probe: Probe, paths: CachePaths, signal?: AbortSignal): Promise<number> {
   const wanted = Math.min(Math.max(Math.ceil(probe.duration / 2), 1), 120);
   const interval = Math.max(probe.duration / wanted, 0.05);
   const framesDir = withExtension(paths.thumbs, "frames");
   fs.rmSync(framesDir, { recursive: true, force: true });
   fs.mkdirSync(framesDir, { recursive: true });
+  const runOpts = signal === undefined ? { background: true } : { background: true, signal };
   const read = (extra: string[], out: string, frames: number) =>
     tools.run([
       tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-skip_frame", "nokey",
       ...extra, "-protocol_whitelist", tools.protocols(source), ...tools.urlArgs(source), "-i", source, "-an",
       "-vf", frames === 1 ? `scale=-2:${THUMB_HEIGHT}` : `select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,${(interval * 0.99).toFixed(4)})',scale=-2:${THUMB_HEIGHT}`,
       "-fps_mode", "vfr", "-frames:v", String(frames), "-q:v", "5", out,
-    ], { background: true });
+    ], runOpts);
   if (interval >= LONG_THUMB_INTERVAL) {
     const frame = (n: number) => join(framesDir, `${String(n + 1).padStart(4, "0")}.jpg`);
     let next = 0;
     const one = async () => {
       for (let n = next++; n < wanted; n = next++) {
+        if (signal?.aborted === true) return;
         await read(["-ss", (n * interval).toFixed(3)], frame(n), 1).catch(() => {});
       }
     };
     await Promise.all(Array.from({ length: 4 }, one));
+    if (signal?.aborted === true) {
+      fs.rmSync(framesDir, { recursive: true, force: true });
+      throw new Error("aborted");
+    }
     // One that couldn't be read (past a file's real end) is its neighbour's, so each stays at its time.
     const made = Array.from({ length: wanted }, (_, n) => isFile(frame(n)));
     if (made.includes(true)) {
@@ -1054,7 +1096,7 @@ export async function makeThumbs(source: string, probe: Probe, paths: CachePaths
       "-q:v",
       "5",
       tmp,
-    ], { background: true });
+    ], runOpts);
   } finally {
     fs.rmSync(framesDir, { recursive: true, force: true });
   }

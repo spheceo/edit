@@ -23,12 +23,6 @@
 // cleans the captions' band, the blur keeps the rest (a label at the top and a
 // caption at the bottom would be one band the height of the picture).
 //
-// The finder runs on RunPod's GPU pool when RunPod removal is on (remover_cloud.ts:
-// every Mac gets the new finder, files scan side by side, and finished boxes are
-// shared on R2 by source so nothing is scanned twice). When RunPod is off it runs
-// locally where installed (Linux, an NVIDIA GPU, `~/.local/share/edit-finder/venv`);
-// elsewhere `available()` is false and removal goes on as before, by the agent's marks.
-
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -39,14 +33,17 @@ import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
+import * as headroom from "./headroom.ts";
+import * as isolate from "./isolate.ts";
+import { nvidiaHere } from "./local_gpu.ts";
+import { memoryEstimate, trackMemory } from "./memory_record.ts";
 import type { Media } from "./model.ts";
-import { native, type Box } from "./native/index.ts";
+import type { Box } from "./native/index.ts";
 import { join } from "./paths.ts";
 import { merged } from "./removal_sections.ts";
-import * as removerCloud from "./remover_cloud.ts";
+import * as removalPriority from "./removal_priority.ts";
 import { Semaphore } from "./semaphore.ts";
 import type { Sample } from "./text_track.ts";
-import * as tools from "./tools.ts";
 import * as claude from "./writer/claude.ts";
 
 import assembleSource from "./finder/assemble.py" with { type: "text" };
@@ -65,7 +62,6 @@ import scanSource from "./finder/scan.py" with { type: "text" };
 import slowcopySource from "./finder/slowcopy.py" with { type: "text" };
 import thumbsSource from "./finder/thumbs.py" with { type: "text" };
 import zoneSource from "./finder/zone.py" with { type: "text" };
-import minimaxSource from "./minimax_worker.py" with { type: "text" };
 
 const SCRIPTS: Record<string, string> = {
   "assemble.py": assembleSource,
@@ -82,7 +78,6 @@ const SCRIPTS: Record<string, string> = {
   "roamtrack.py": roamtrackSource,
   "scan.py": scanSource,
   "slowcopy.py": slowcopySource,
-  "minimax_worker.py": minimaxSource,
   "thumbs.py": thumbsSource,
   "zone.py": zoneSource,
 };
@@ -110,16 +105,12 @@ const AROUND_S = 0.25;
 export const LONGEST_S = 30;
 
 const INSTALLED = join(os.homedir(), ".local", "share", "edit-finder");
-/** Files scanned in parallel when the finder runs on RunPod. */
-const CLOUD_AT_ONCE = 6;
 /**
  * Files scanned in parallel on this computer's own card: two, as the finder reads a file through FFmpeg and leaves the
  * card mostly idle (Nov 26, mandalorian's 4060: 30% busy, 4.5 of 8 GB used, one file at a time, 12 to 45 min a file,
  * about 21 files for four compilations); not more, as a card past its memory hung NVIDIA's driver there on Nov 22.
  */
 const LOCAL_AT_ONCE = 2;
-let scriptsJsonCache: string | null = null;
-const scriptsJson = (): string => (scriptsJsonCache ??= JSON.stringify(SCRIPTS));
 
 // ---------------------------------------------------------------------------
 // Where it runs
@@ -136,18 +127,19 @@ export const useFinderForTests = (given: StandIn | null): void => {
 };
 
 let availableHere: boolean | null = null;
-/** Whether this machine has the local finder installed, on an NVIDIA card (natively or under WSL: remover_cloud.ts `finderHere`). */
+/** Whether this machine has the finder installed and a supported GPU. */
 function localAvailable(): boolean {
   if (availableHere !== null) return availableHere;
-  availableHere = process.env.NODE_ENV !== "test" && removerCloud.finderHere();
+  availableHere = process.env.NODE_ENV !== "test" && finderHere();
   return availableHere;
 }
 
-/** Whether Edit finds what's theirs with the finder: via RunPod (every OS) or locally (Linux + NVIDIA). */
+export function finderHere(platform: string = process.platform, has: (path: string) => boolean = fs.existsSync): boolean {
+  return nvidiaHere(platform, has) && has(join(INSTALLED, "venv", "bin", "python"));
+}
+
 export function available(): boolean {
-  if (standIn !== null) return true;
-  if (removerCloud.now()) return true;
-  return localAvailable();
+  return standIn !== null || localAvailable();
 }
 
 // ---------------------------------------------------------------------------
@@ -173,89 +165,6 @@ export function foundOf(app: App, source: string): Found | null {
   } catch {
     return null;
   }
-}
-
-/**
- * Stretches cleaned from the room's picture at once: each holds about 0.8 GB with its FFmpegs at its peak (an M1 Air,
- * Nov 24: 0.5 GB the engine, 0.3 GB FFmpeg), so one on an 8 GB Mac, more with room for the rest of Edit and the
- * person's apps, at most half the cores (each is one core) and eight.
- */
-export function stillAtOnceFor(totalBytes: number, cores: number): number {
-  const gb = totalBytes / 2 ** 30;
-  return Math.max(1, Math.min(8, Math.floor(cores / 2), Math.floor((gb - 6) / 1.5)));
-}
-const stillSlots = new Semaphore(stillAtOnceFor(os.totalmem(), os.cpus().length));
-/** A video's first stretch makes its room plate; the rest of that video wait for it and read it. */
-const plating = new Map<string, Promise<unknown>>();
-
-export interface StillRequest {
-  input: string;
-  input_args: string[];
-  from: number;
-  fps: number;
-  width: number;
-  height: number;
-  matrix: string;
-  masks: number[][][];
-  out: string;
-  beneath: unknown[];
-}
-
-/**
- * Their captions out of a stretch filmed by a camera that doesn't move, from the room itself (the engine's still.rs,
- * wherever the addon is, a Mac included): free, on this machine, and the picture is the real one, where the model
- * doubled a notepad and melted hands (Nov 23, the Hitman video). Null when the stretch isn't a still shot or this
- * machine can't: the model takes it as before. The engine stops a stretch that takes over 20 minutes (still.rs `LONGEST`).
- */
-export async function stillClean(app: App, source: string, media: Media[], request: StillRequest, wanted: () => boolean = () => true): Promise<{ ok: true; box: Box | null; inferred: 0 } | null> {
-  const addon = native();
-  if (addon.stillClean === undefined || standIn !== null || foundOf(app, source) === null) return null;
-  const key = source.split("#")[0]!;
-  // Taken before anything is awaited: stretches of a video asked for together all found no plate being made and made
-  // it at once, each (Nov 24: five at a time on a 16 GB Mac; an 8 GB Mac's one still-clean turn hid it).
-  const before = plating.get(key);
-  let made = (): void => {};
-  if (before === undefined) {
-    const gate = new Promise<void>((resolve) => (made = resolve));
-    plating.set(key, gate);
-    void gate.then(() => {
-      if (plating.get(key) === gate) plating.delete(key);
-    });
-  }
-  const others = media.filter((one) => one.kind === "video" && one.cloud?.source !== undefined && one.cloud.source !== source && one.cloud.source.split("#")[0] === key && foundOf(app, one.cloud.source) !== null);
-  const also = await Promise.all(
-    others.map(async (one) => {
-      const input = await cloudMedia.originalInput(app.store.cacheDir(), one).catch(() => null);
-      return input === null ? null : { input, input_args: tools.urlArgs(input), found: fileOf(app, one.cloud!.source!) };
-    }),
-  );
-  const job = JSON.stringify({ ...request, found: fileOf(app, source), plates: join(app.store.cacheDir(), "cleaned", "plates"), key, also: also.filter((one) => one !== null) });
-  try {
-    await before;
-    // Still wanted once its turn comes: a stretch the person stopped while it waited (an 8 GB Mac has one turn) is
-    // never started (Nov 24, the M1 Air: two of Trooper's stopped stretches took that turn for minutes, one twice).
-    const going = stillSlots.with(async () => (wanted() ? await addon.stillClean!(job) : null));
-    const answer = await going;
-    if (answer === null) return null;
-    if (answer.still !== true) {
-      diag.info("removal", `${source} from ${Math.round(request.from)} s: not a still shot (${answer.why ?? "?"}), the model takes it`);
-      return null;
-    }
-    return { ok: true, box: answer.box ?? null, inferred: 0 };
-  } catch (error) {
-    diag.warn("removal", `${source} from ${Math.round(request.from)} s: the still clean stopped, the model takes it: ${diag.messageOf(error)}`);
-    return null;
-  } finally {
-    // The rest of the video go once the first's plate is made (or it failed: the next makes it then).
-    made();
-  }
-}
-
-/** Whether anything the model takes out (a caption or a note) is on between source seconds `from` and `to`. */
-export function captionsIn(found: Found, from: number, to: number): boolean {
-  const fps = found.fps > 0 ? found.fps : 30;
-  const [first, last] = [Math.floor(from * fps), Math.ceil(to * fps)];
-  return found.masks.some((mask) => (mask[6] === "subtitle" || mask[6] === "note") && mask[0] <= last && mask[1] >= first);
 }
 
 /** Whether the finder looked at all of `spans` (source seconds). */
@@ -406,10 +315,10 @@ The list below gives each tile's words as a reader read them (often garbled) and
 Answer with one JSON object and nothing else, every tile's number to its word: {"0": "overlay", "1": "scene", ...}`;
 
 /** The judge's word on each thing asked (Opus, 64 tiles a question); anything it gave no word on is "unclear". */
-export async function judge(scratchDir: string, ask: Asked[], sheets: string[], sheetsB64?: string[]): Promise<Record<string, Verdict>> {
+export async function judge(scratchDir: string, ask: Asked[], sheets: string[]): Promise<Record<string, Verdict>> {
   const out: Record<string, Verdict> = {};
   if (ask.length === 0) return out;
-  const images = sheetsB64 ?? sheets.map((file) => fs.readFileSync(file).toString("base64"));
+  const images = sheets.map((file) => fs.readFileSync(file).toString("base64"));
   const PER = 4;
   for (let at = 0; at < images.length; at += PER) {
     const pictures = images.slice(at, at + PER);
@@ -446,14 +355,6 @@ export async function judge(scratchDir: string, ask: Asked[], sheets: string[], 
 export const judgeHooks = { judge };
 
 // ---------------------------------------------------------------------------
-// Cloud survey bundle → Found (pure TypeScript mirror of find.py finish + assemble.py build)
-
-export interface SurveyAsk extends Asked {
-  f: number;
-  masks?: Mask[];
-  note?: [number, number, number, number, number, number];
-}
-
 export interface ParentVerdicts {
   yes: [string, string, number][];
   labels: string[];
@@ -468,27 +369,6 @@ export interface ParentState {
   verdicts?: ParentVerdicts;
 }
 
-/** Everything `find.py survey --pack` writes on RunPod so Edit finishes on any OS with no Python. */
-export interface SurveyBundle {
-  version: 1;
-  width: number;
-  height: number;
-  fps: number;
-  frames: number;
-  covered: [number, number][];
-  baseMasks: Mask[];
-  baseNotes: [number, number, number, number, number, number][];
-  roamMasks: Mask[];
-  ask: SurveyAsk[];
-  sheetsB64: string[];
-  parentState?: ParentState;
-  /** What the survey read, each with its frame (find.py `finish` reads them for `off_titles` and `off_caption_labels`). */
-  reads?: Read[];
-}
-
-/** One line the survey read: [x0, y0, x1, y1, words, frame]. */
-export type Read = [number, number, number, number, string, number];
-
 /** numpy's `percentile` (linear between the two nearest). */
 function percentile(values: number[], q: number): number {
   const sorted = [...values].sort((a, b) => a - b);
@@ -497,59 +377,12 @@ function percentile(values: number[], q: number): number {
   return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (at - lo);
 }
 
-/** assemble.py `off_titles`, as it is: a channel's title across the top is a label cut to its band, not a caption. */
-export function offTitles(masks: Mask[], height: number, reads: Read[]): Mask[] {
-  const last = masks.reduce((most, m) => Math.max(most, m[1]), 0);
-  if (last <= 0) return masks;
-  const tops = masks.filter((m) => m[6] === "label" && m[3] < 0.12 * height && m[5] < 0.35 * height);
-  // The frames a top label is up (numpy's `on[a:b+1]`), as half-open stretches.
-  const on = merged(tops.map((m): [number, number] => [Math.max(0, m[0]), Math.min(last, m[1]) + 1])).reduce((sum, [a, b]) => sum + b - a, 0);
-  if (on < 0.25 * (last + 1)) return masks;
-  const band = Math.trunc(percentile(tops.map((m) => m[5]), 90));
-  const words = reads.filter((r) => (r[1] + r[3]) / 2 < 0.35 * height);
-  const fitted = (m: Mask): number => {
-    const inside = words.filter((r) => m[2] <= (r[0] + r[2]) / 2 && (r[0] + r[2]) / 2 <= m[4] && m[3] <= (r[1] + r[3]) / 2 && (r[1] + r[3]) / 2 <= m[5]).map((r) => r[3]);
-    if (inside.length < 5) return m[5];
-    const bottom = Math.trunc(percentile(inside, 90)) + 8;
-    return m[5] - m[3] > 1.25 * (bottom - m[3]) ? bottom : m[5];
-  };
-  const out: Mask[] = [];
-  const memo = new Map<string, number>();
-  for (let m of masks) {
-    if (m[6] === "subtitle" || m[6] === "note") {
-      if (m[3] < Math.min(band, 0.12 * height)) m = [m[0], m[1], m[2], m[3], m[4], Math.min(m[5], band), "label"];
-      else if (m[3] < 0.35 * height && m[1] - m[0] <= 6 && tops.some((t) => t[0] <= m[1] && m[0] <= t[1] && t[2] < m[4] && m[2] < t[4])) continue;
-    }
-    if (m[6] === "label" && m[3] < 0.12 * height && m[5] < 0.35 * height) {
-      const key = m.slice(2, 6).join(",");
-      if (!memo.has(key)) memo.set(key, fitted(m));
-      m = [m[0], m[1], m[2], m[3], m[4], memo.get(key)!, "label"];
-    }
-    out.push(m);
-  }
-  return out;
-}
-
-/**
- * assemble.py `off_caption_labels`, as it is: a label in the captions' place that is them (its words keep changing, or
- * it's up only while a caption covers it) goes. `reads` null: a record made before its reads were kept (Nov 24), whose
- * finish had them; only `worn`, which needs none, is asked again (it's the same answer on a record that had it).
- */
-export function offCaptionLabels(masks: Mask[], reads: Read[] | null): Mask[] {
+/** Drop a label entirely covered by a caption in an older saved finder record. */
+function offCaptionLabels(masks: Mask[]): Mask[] {
   const caps = masks.filter((m) => m[6] === "subtitle" || m[6] === "note");
-  if (caps.length < 20 || (reads !== null && reads.length === 0)) return masks;
+  if (caps.length < 20) return masks;
   const [x0, y0] = [percentile(caps.map((m) => m[2]), 5) - 10, percentile(caps.map((m) => m[3]), 5) - 10];
   const [x1, y1] = [percentile(caps.map((m) => m[4]), 95) + 10, percentile(caps.map((m) => m[5]), 95) + 10];
-  const here = (reads ?? [])
-    .map((r) => ({ cx: (r[0] + r[2]) / 2, cy: (r[1] + r[3]) / 2, text: String(r[4]).trim().toLowerCase(), f: r[5] }))
-    .filter((r) => x0 <= r.cx && r.cx <= x1 && y0 <= r.cy && r.cy <= y1);
-  const changing = (m: Mask): boolean => {
-    const said = here.filter((r) => m[2] <= r.cx && r.cx <= m[4] && m[3] <= r.cy && r.cy <= m[5] && m[0] <= r.f && r.f <= m[1]).map((r) => r.text);
-    if (said.length < 10) return false;
-    const counts = new Map<string, number>();
-    for (const text of said) counts.set(text, (counts.get(text) ?? 0) + 1);
-    return [...counts.values()].reduce((most, n) => Math.max(most, n), 0) <= 0.2 * said.length;
-  };
   const worn = (m: Mask): boolean => {
     const area = Math.max(1, (m[4] - m[2]) * (m[5] - m[3]));
     const spans: [number, number][] = [];
@@ -569,92 +402,14 @@ export function offCaptionLabels(masks: Mask[], reads: Read[] | null): Mask[] {
     gap = Math.max(gap, m[1] - end);
     return held >= 0.95 * (m[1] - m[0] + 1) && gap <= 8;
   };
-  return masks.filter((m) => !(m[6] === "label" && m[2] >= x0 && m[3] >= y0 && m[4] <= x1 && m[5] <= y1 && (changing(m) || worn(m))));
+  return masks.filter((m) => !(m[6] === "label" && m[2] >= x0 && m[3] >= y0 && m[4] <= x1 && m[5] <= y1 && worn(m)));
 }
 
 /** A record as the rules read it now (one made before Nov 24 may still hold a label that was a caption). */
 const asNow = (found: Found): Found => {
-  const masks = offCaptionLabels(found.masks, null);
+  const masks = offCaptionLabels(found.masks);
   return masks.length === found.masks.length ? found : { ...found, masks };
 };
-
-function padBox(b: [number, number, number, number], width: number, height: number): [number, number, number, number] {
-  const h = b[3] - b[1];
-  const py = Math.max(6, 0.12 * h);
-  const px = 0.3 * h;
-  return [Math.max(0, Math.trunc(b[0] - px)), Math.max(0, Math.trunc(b[1] - py)), Math.min(width, Math.trunc(b[2] + px)), Math.min(height, Math.trunc(b[3] + py))];
-}
-
-/**
- * Turns a RunPod `SurveyBundle` and the judge's verdicts into `Found`, matching `find.py finish` + `assemble.py build`
- * identically so Macs and Linux machines without Python need no second pod round-trip.
- */
-export function finishSurvey(bundle: SurveyBundle, verdicts: Record<string, Verdict>): { found: Found; parentVerdicts: ParentVerdicts } {
-  const yes: [string, string, number][] = [];
-  const labels: string[] = [];
-  const masks: Mask[] = [...bundle.baseMasks];
-  const one: [number, number, number, number, number, number][] = bundle.baseNotes.map((n) => [...n] as [number, number, number, number, number, number]);
-  let includeRoam = false;
-
-  for (let i = 0; i < bundle.ask.length; i++) {
-    const item = bundle.ask[i]!;
-    const v: Verdict = verdicts[String(i)] ?? "unclear";
-    if (item.kind === "label" || item.kind === "roamer") {
-      // A label the judge couldn't make out stays theirs (it held its place through scene changes); the camera's goes.
-      if (v === "overlay" || v === "unclear") {
-        labels.push(item.text);
-        if (item.kind === "label" && item.masks !== undefined) masks.push(...item.masks);
-        if (item.kind === "roamer") includeRoam = true;
-      }
-    } else if (v === "overlay") {
-      yes.push([item.kind, item.text, item.f]);
-      if (item.masks !== undefined) masks.push(...item.masks);
-      if (item.note !== undefined) one.push([...item.note] as [number, number, number, number, number, number]);
-    }
-  }
-  if (includeRoam) masks.push(...bundle.roamMasks);
-
-  // Merge notes & approved one-off lines on screen together into one block (assemble.py lines 115–124).
-  one.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3] || a[4] - b[4] || a[5] - b[5]);
-  const blocks: [number, number, number, number, number, number][] = [];
-  for (const o of one) {
-    let mergedInto = false;
-    for (const b of blocks) {
-      const h = Math.max(o[5] - o[3], b[5] - b[3]);
-      if (o[0] <= b[1] + 60 && Math.min(o[5], b[5]) - Math.max(o[3], b[3]) > -1.5 * h && Math.min(o[4], b[4]) - Math.max(o[2], b[2]) > -6 * h) {
-        b[1] = Math.max(b[1], o[1]);
-        b[2] = Math.min(b[2], o[2]);
-        b[3] = Math.min(b[3], o[3]);
-        b[4] = Math.max(b[4], o[4]);
-        b[5] = Math.max(b[5], o[5]);
-        mergedInto = true;
-        break;
-      }
-    }
-    if (!mergedInto) blocks.push([...o] as [number, number, number, number, number, number]);
-  }
-  for (const b of blocks) {
-    const box = padBox([b[2], b[3], b[4], b[5]], bundle.width, bundle.height);
-    const ex = Math.trunc(0.5 * (b[5] - b[3]));
-    masks.push([b[0] - 10, b[1] + 10, Math.max(0, box[0] - ex), box[1], Math.min(bundle.width, box[2] + ex), box[3], "note"]);
-  }
-
-  const last = Math.max(0, Math.trunc(bundle.frames) - 1);
-  const out: Mask[] = [];
-  for (const m of masks) {
-    if (m[1] >= 0 && m[0] <= last && m[4] > m[2] && m[5] > m[3]) {
-      out.push([Math.max(0, Math.trunc(m[0])), Math.min(last, Math.trunc(m[1])), Math.trunc(m[2]), Math.trunc(m[3]), Math.trunc(m[4]), Math.trunc(m[5]), m[6] === "note" ? "note" : m[6]]);
-    }
-  }
-  // find.py `finish` last: a title along the top made a label, and the labels that were captions gone (Nov 24: the pod
-  // sends its reads; a bundle without them, from before, has its labels asked again only by what needs none).
-  const reads = Array.isArray(bundle.reads) ? bundle.reads : null;
-  const finished = offCaptionLabels(offTitles(out, bundle.height, reads ?? []), reads);
-  return {
-    found: { version: 1, width: bundle.width, height: bundle.height, fps: bundle.fps, covered: bundle.covered, masks: finished },
-    parentVerdicts: { yes, labels },
-  };
-}
 
 /** The judge's answer read: the first JSON object in it, each known word kept. */
 export function readVerdicts(answer: string): Record<string, Verdict> {
@@ -688,17 +443,20 @@ interface ActiveRun {
   promise: Promise<void>;
   watchers: Set<string>;
   cancelled: boolean;
+  cancel?: () => void;
 }
 
 const pieces = new Map<string, Map<string, FindPiece>>();
+/** Per-project stop counter: a finder read begun before a Stop never delivers whenFound to that project (even if shared with another project). */
+const stopGen = new Map<string, number>();
 /** Non-cancelled runs currently queued or in progress, by source. */
 const reading = new Map<string, ActiveRun>();
 /** All unsettled runs (including cancelled ones still finishing cleanup/DELETE). */
 const inFlight = new Set<Promise<void>>();
-const queue: { parentSource: string | null; cancelled: () => boolean; run: () => Promise<void> }[] = [];
+const queue: { parentSource: string | null; watchers: () => Set<string>; cancelled: () => boolean; run: () => Promise<void> }[] = [];
 let running = 0;
 
-/** `find.py` on this computer's card, LOCAL_AT_ONCE at a time, even when RunPod is on and 6 cloud slots are open. */
+/** `find.py` on this computer's card, LOCAL_AT_ONCE at a time, . */
 const localGpu = new Semaphore(LOCAL_AT_ONCE);
 function withLocalGpu<T>(fn: () => Promise<T>): Promise<T> {
   return localGpu.with(fn);
@@ -714,18 +472,30 @@ export const piecesOf = (id: string): FindPiece[] => [...(pieces.get(id)?.values
 /** How many of the project's files are still being read. */
 export const outOf = (id: string): number => piecesOf(id).filter((one) => one.state === "queued" || one.state === "running").length;
 
-/** Stops finder work for project `id`: cancels queued/running RunPod jobs nobody else waits on. */
+/** Stops finder work for project `id`: cancels queued or running local jobs nobody else waits on, and drops any shared in-flight callbacks for `id`. */
 export function stop(id: string): void {
+  stopGen.set(id, (stopGen.get(id) ?? 0) + 1);
   pieces.delete(id);
   for (const [source, active] of reading) {
     active.watchers.delete(id);
     if (active.watchers.size === 0) {
       active.cancelled = true;
+      active.cancel?.();
       // Detach immediately so any new `ensure` for this source starts a fresh run instead of joining the dying one.
       reading.delete(source);
     }
   }
   drain();
+}
+
+/** Finder reads waiting for memory: the line is looked at again when headroom.ts's answers change (memory came back). */
+let roomWait: (() => void) | null = null;
+function waitForRoom(): void {
+  roomWait ??= headroom.onHeadroomChange(() => {
+    roomWait?.();
+    roomWait = null;
+    drain();
+  });
 }
 
 function drain(): void {
@@ -736,10 +506,18 @@ function drain(): void {
       void dead!.run().catch(() => {});
     }
   }
-  const limit = standIn !== null ? 1 : removerCloud.now() ? CLOUD_AT_ONCE : LOCAL_AT_ONCE;
+  const limit = standIn !== null ? 1 : LOCAL_AT_ONCE;
   while (running < limit && queue.length > 0) {
+    // Another read only with memory for it (the first unless memory is nearly out): looked at again as it changes.
+    if (standIn === null && headroom.roomForAnother(running, memoryEstimate("finder")) !== null) {
+      waitForRoom();
+      break;
+    }
     // Never give a drain slot to a slowed copy while its parent run is still queued or running (prevents single-slot deadlocks).
-    const idx = queue.findIndex((item) => item.parentSource === null || !reading.has(item.parentSource));
+    // Among eligible items, a project whose export is waiting goes first (removal_priority.ts).
+    const eligible = (item: (typeof queue)[number]) => item.parentSource === null || !reading.has(item.parentSource);
+    const waited = queue.findIndex((item) => eligible(item) && [...item.watchers()].some((projectId) => removalPriority.isWaitedOn(projectId)));
+    const idx = waited >= 0 ? waited : queue.findIndex(eligible);
     if (idx === -1) break;
     const [item] = queue.splice(idx, 1);
     running += 1;
@@ -797,7 +575,7 @@ async function fetchCloudFound(source: string): Promise<CloudFoundRecord | null>
 
 /**
  * A file's boxes read here before they were shared (the finder ran on this machine only, until Nov 24) go up the first
- * time they're loaded, so a Mac opening the same edit doesn't pay RunPod to read the same footage again.
+ * time they're loaded, so a Mac opening the same edit can reuse the result.
  */
 async function shareKept(app: App, source: string, found: Found): Promise<void> {
   if (standIn !== null || !cloud.enabled()) return;
@@ -856,7 +634,7 @@ function writeLocalFound(app: App, source: string, found: Found, parentState: Pa
 
 /**
  * Materializes `<cache>/cleaned/finder/f/scan/<mid>.*` and `f/verdicts.json` from a saved `ParentState`
- * so a local `find.py survey --parent` run can use a parent that was scanned on RunPod.
+ * so a local `find.py survey --parent` run can use a parent that was scanned on another machine.
  */
 export function writeLocalParentScanFiles(app: App, source: string, state: ParentState): void {
   const root = join(app.store.cacheDir(), "cleaned", "finder", "f");
@@ -946,58 +724,6 @@ export async function syncLocalParentScanFiles(app: App, source: string): Promis
   }
 }
 
-function readLocalParentState(app: App, source: string): ParentState | null {
-  const sidecarMtime = fileMtimeMs(parentFileOf(app, source));
-  const zoneMtime = fileMtimeMs(join(app.store.cacheDir(), "cleaned", "finder", "f", "scan", `${slug(source)}.zone.json`));
-  if (zoneMtime > sidecarMtime) {
-    return readLocalScanParentState(app, source) ?? readLocalParentSidecar(app, source);
-  }
-  return readLocalParentSidecar(app, source) ?? readLocalScanParentState(app, source);
-}
-
-async function resolveParentState(app: App, parent: { media: Media; source: string }, stopped: () => boolean): Promise<ParentState> {
-  const local = readLocalParentState(app, parent.source);
-  if (local !== null) return local;
-  const there = await fetchCloudEntry(parent.source);
-  // Stopped while R2 answered: nothing of it written, no one told (Nov 24, the review of PR #5).
-  if (stopped()) throw new Error("stopped");
-  const remote = there?.record ?? null;
-  if (remote?.parentState !== undefined) {
-    // Never overwrite a wider local Found record with a narrower remote one.
-    const existing = foundOf(app, parent.source);
-    if (existing !== null && !covers(remote.found, existing.covered)) writeLocalParentSidecar(app, parent.source, remote.parentState);
-    else writeLocalFound(app, parent.source, remote.found, remote.parentState);
-    return remote.parentState;
-  }
-  if (stopped()) throw new Error("stopped");
-  // Parent was read earlier without saved parent state (e.g., an older local build): scan parent on RunPod now.
-  const key = removerCloud.keyOf(parent.media);
-  if (key === undefined) throw new Error("the file it was slowed from isn't in the cloud yet");
-  const existing = foundOf(app, parent.source);
-  const spans: [number, number][] = existing !== null && existing.covered.length > 0 ? existing.covered : [[0, parent.media.duration ?? 0]];
-  const bundle = await removerCloud.find<SurveyBundle>(key, spans, scriptsJson(), null, stopped);
-  if (stopped()) throw new Error("stopped");
-  const verdicts = await judgeHooks
-    .judge(join(app.store.cacheDir(), "cleaned", "finder", "judge"), bundle.ask, [], bundle.sheetsB64)
-    .catch((error: unknown) => {
-      diag.warn("removal", `${parent.media.name}: the judge couldn't be asked (${diag.messageOf(error)}); what it would have settled is left as found`);
-      return {} as Record<string, Verdict>;
-    });
-  if (stopped()) throw new Error("stopped");
-  const { found: parentFound, parentVerdicts } = finishSurvey(bundle, verdicts);
-  const pstate: ParentState | null = bundle.parentState === undefined ? null : { ...bundle.parentState, verdicts: parentVerdicts };
-  // A project's own read of the parent may have finished while this one ran (it isn't one of `reading`'s): its state is
-  // the one kept, and a wider record of it is never replaced by this narrower one (Nov 24, the review of PR #5).
-  const since = readLocalParentState(app, parent.source);
-  if (since !== null) return since;
-  const now = foundOf(app, parent.source);
-  if (now === null || covers(parentFound, now.covered)) writeLocalFound(app, parent.source, parentFound, pstate);
-  else if (pstate !== null) writeLocalParentSidecar(app, parent.source, pstate);
-  await saveCloudFound(parent.source, parentFound, pstate, there);
-  if (pstate === null) throw new Error("the file it was slowed from produced no parent state");
-  return pstate;
-}
-
 /** The finder's scripts, written where its Python runs them (the same words every start, so only once). */
 function scriptsDir(app: App): string {
   const dir = join(app.store.cacheDir(), "cleaned", "finder", "src");
@@ -1040,15 +766,22 @@ function stopFinder(child: ReturnType<typeof Bun.spawn>): void {
   child.kill();
 }
 
-async function python(app: App, args: string[]): Promise<unknown> {
+async function python(app: App, args: string[], onSpawn?: (kill: () => void) => void): Promise<unknown> {
   const command = [join(INSTALLED, "venv", "bin", "python"), join(scriptsDir(app), "find.py"), ...args];
   // setsid: a group of its own (its pid is the group's), so leaving stops its scans and their workers too. nice: reading a
   // file for their text waits behind what someone is waiting on now (Nov 27, mandalorian: two scans took 28 of 32 cores
   // and the LaMa clean, watermark cells and exports of four edits stood still for 40 minutes).
-  const child = Bun.spawn(GROUPED ? ["setsid", "nice", "-n", "19", ...command] : command, { stdout: "pipe", stderr: "pipe", env: { ...process.env, PROCS: "2" } });
+  // Linux: a scope of its own and a high out-of-memory score (isolate.ts), so running out of memory takes it, not Edit.
+  const child = Bun.spawn(isolate.heavyCommand(GROUPED ? ["setsid", "nice", "-n", "19", ...command] : command, "finder"), { stdout: "pipe", stderr: "pipe", env: { ...process.env, PROCS: "2" } });
   finders.add(child);
-  void child.exited.then(() => finders.delete(child));
+  onSpawn?.(() => stopFinder(child));
+  const measured = trackMemory("finder", child.pid);
+  void child.exited.then(() => {
+    finders.delete(child);
+    measured();
+  });
   const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  if (code !== 0 && isolate.killedOutright(child.signalCode, code)) throw new Error(isolate.killedWords("The finder"));
   if (code !== 0) throw new Error((err.trim().split("\n").at(-1) ?? out.trim().split("\n").at(-1) ?? `the finder stopped (${code})`).slice(0, 300));
   const last = out.trim().split("\n").at(-1) ?? "";
   return JSON.parse(last);
@@ -1073,7 +806,7 @@ interface Want {
   parent: { media: Media; source: string } | null;
 }
 
-async function find(app: App, want: Want, stopped: () => boolean): Promise<void> {
+async function find(app: App, want: Want, stopped: () => boolean, onCancel?: (cancel: () => void) => void): Promise<void> {
   const root = join(app.store.cacheDir(), "cleaned", "finder");
   const mid = slug(want.source);
   const parent = want.parent === null ? null : slug(want.parent.source);
@@ -1081,7 +814,6 @@ async function find(app: App, want: Want, stopped: () => boolean): Promise<void>
   let found: Found;
   let parentState: ParentState | null = null;
   let fromCloudCache = false;
-  let viaRunPod = false;
   let seen: CloudEntry | null = null;
 
   if (standIn !== null) {
@@ -1098,63 +830,36 @@ async function find(app: App, want: Want, stopped: () => boolean): Promise<void>
       fromCloudCache = true;
     } else {
       const spansToScan = remote !== null ? merged([...remote.found.covered, ...want.shown]) : want.shown;
-      const key = removerCloud.keyOf(want.media);
-      const useRunPod = key !== undefined && (await removerCloud.on());
-      if (useRunPod) {
-        viaRunPod = true;
-        let parentKey: string | null = null;
-        if (want.parent !== null) {
-          const pstate = await resolveParentState(app, want.parent, stopped);
-          if (stopped()) throw new Error("stopped");
-          parentKey = await removerCloud.parentStateKey(JSON.stringify(pstate));
-        }
+      if (!localAvailable()) throw new Error("The local finder needs Linux with an NVIDIA GPU.");
+      // Download the footage before taking a GPU slot.
+      if (stopped()) throw new Error("stopped");
+      const { file, fetched } = await localFile(app, want.media);
+      const localResult = await withLocalGpu(async () => {
         if (stopped()) throw new Error("stopped");
-        const bundle = await removerCloud.find<SurveyBundle>(key, spansToScan, scriptsJson(), parentKey, stopped);
+        if (want.parent !== null) await syncLocalParentScanFiles(app, want.parent.source);
+        fs.mkdirSync(root, { recursive: true });
+        const spans = join(root, `${mid}.spans.json`);
+        fs.writeFileSync(spans, JSON.stringify(spansToScan));
+        const asked = (await python(app, ["survey", root, mid, file, spans, ...(parent === null ? [] : ["--parent", parent])], onCancel)) as { ask: Asked[]; sheets: string[] };
         if (stopped()) throw new Error("stopped");
-        const verdicts = await judgeHooks.judge(join(root, "judge"), bundle.ask, [], bundle.sheetsB64).catch((error: unknown) => {
+        // A judge that can't be reached leaves every answer "unclear": a label stays theirs, a one-off stays in.
+        const verdicts = await judgeHooks.judge(join(root, "judge"), asked.ask, asked.sheets).catch((error: unknown) => {
           diag.warn("removal", `${want.media.name}: the judge couldn't be asked (${diag.messageOf(error)}); what it would have settled is left as found`);
           return {} as Record<string, Verdict>;
         });
         if (stopped()) throw new Error("stopped");
-        const finished = finishSurvey(bundle, verdicts);
-        found = finished.found;
-        parentState = bundle.parentState === undefined ? null : { ...bundle.parentState, verdicts: finished.parentVerdicts };
-      } else if (localAvailable()) {
-        // The file comes down before it takes the card (a 700 MB original held it for minutes, the card idle), then
-        // LOCAL_AT_ONCE runs on the card at a time even when RunPod is enabled with 6 cloud slots.
-        if (stopped()) throw new Error("stopped");
-        const { file, fetched } = await localFile(app, want.media);
-        const localResult = await withLocalGpu(async () => {
-          if (stopped()) throw new Error("stopped");
-          if (want.parent !== null) await syncLocalParentScanFiles(app, want.parent.source);
-          {
-            fs.mkdirSync(root, { recursive: true });
-            const spans = join(root, `${mid}.spans.json`);
-            fs.writeFileSync(spans, JSON.stringify(spansToScan));
-            const asked = (await python(app, ["survey", root, mid, file, spans, ...(parent === null ? [] : ["--parent", parent])])) as { ask: Asked[]; sheets: string[] };
-            if (stopped()) throw new Error("stopped");
-            // A judge that can't be reached leaves every answer "unclear": a label stays theirs, a one-off stays in.
-            const verdicts = await judgeHooks.judge(join(root, "judge"), asked.ask, asked.sheets).catch((error: unknown) => {
-              diag.warn("removal", `${want.media.name}: the judge couldn't be asked (${diag.messageOf(error)}); what it would have settled is left as found`);
-              return {} as Record<string, Verdict>;
-            });
-            if (stopped()) throw new Error("stopped");
-            const answers = join(root, `${mid}.verdicts.json`);
-            fs.writeFileSync(answers, JSON.stringify(verdicts));
-            const done = (await python(app, ["finish", root, mid, answers, ...(parent === null ? [] : ["--parent", parent])])) as { found: string };
-            const parsed = JSON.parse(fs.readFileSync(done.found, "utf8")) as Found;
-            const pstate = parent === null ? readLocalScanParentState(app, want.source) : null;
-            fs.rmSync(spans, { force: true });
-            return { found: parsed, parentState: pstate };
-          }
-        }).finally(() => {
-          if (fetched) fs.rmSync(file, { force: true });
-        });
-        found = localResult.found;
-        parentState = localResult.parentState;
-      } else {
-        throw new Error("the file isn't in the cloud yet");
-      }
+        const answers = join(root, `${mid}.verdicts.json`);
+        fs.writeFileSync(answers, JSON.stringify(verdicts));
+        const done = (await python(app, ["finish", root, mid, answers, ...(parent === null ? [] : ["--parent", parent])], onCancel)) as { found: string };
+        const parsed = JSON.parse(fs.readFileSync(done.found, "utf8")) as Found;
+        const pstate = parent === null ? readLocalScanParentState(app, want.source) : null;
+        fs.rmSync(spans, { force: true });
+        return { found: parsed, parentState: pstate };
+      }).finally(() => {
+        if (fetched) fs.rmSync(file, { force: true });
+      });
+      found = localResult.found;
+      parentState = localResult.parentState;
     }
   }
   if (stopped()) throw new Error("stopped");
@@ -1162,8 +867,39 @@ async function find(app: App, want: Want, stopped: () => boolean): Promise<void>
   if (!fromCloudCache && standIn === null) await saveCloudFound(want.source, found, parentState, seen);
   const kinds = new Map<string, number>();
   for (const mask of found.masks) kinds.set(mask[6], (kinds.get(mask[6]) ?? 0) + 1);
-  const where = fromCloudCache ? "from the cloud cache" : viaRunPod ? "on RunPod" : "here";
+  const where = fromCloudCache ? "from the cloud cache" : "here";
   diag.info("removal", `${want.media.name}: read for what's laid over it ${where} in ${Math.round((Date.now() - started) / 1000)} s (${[...kinds].map(([kind, n]) => `${n} ${kind}`).join(", ") || "nothing of theirs"})`);
+}
+
+/**
+ * Pulls shared R2 finder records for any sources in `wants` not yet covering `shown` locally, so a project moved
+ * to another computer reuses the cloud record immediately instead of planning with an empty local cache.
+ */
+export async function hydrate(app: App, wants: { source: string; shown: [number, number][] }[]): Promise<void> {
+  if (standIn !== null || !cloud.enabled() || wants.length === 0) return;
+  const missing = new Set<string>();
+  const now = Date.now();
+  const localFinder = localAvailable();
+  for (const want of wants) {
+    const local = foundOf(app, want.source);
+    if (local !== null && covers(local, want.shown)) continue;
+    if (!localFinder) {
+      const last = lookedShared.get(want.source);
+      if (last !== undefined && now - last < LOOK_SHARED_MS) continue;
+      lookedShared.set(want.source, now);
+    }
+    missing.add(want.source);
+  }
+  if (missing.size === 0) return;
+  await Promise.all(
+    [...missing].map(async (source) => {
+      const remote = await fetchCloudFound(source);
+      if (remote === null) return;
+      const local = foundOf(app, source);
+      if (local !== null && !covers(remote.found, local.covered)) return;
+      writeLocalFound(app, source, remote.found, remote.parentState ?? null);
+    }),
+  );
 }
 
 /**
@@ -1171,6 +907,8 @@ async function find(app: App, want: Want, stopped: () => boolean): Promise<void>
  * the background, a slowed copy after the file it was made from. `wants`: each file, its source and its shown seconds.
  */
 export function ensure(app: App, id: string, wants: Want[]): void {
+  if (!available()) return;
+  const gen = stopGen.get(id) ?? 0;
   const mine = new Map<string, FindPiece>();
   const was = pieces.get(id);
   // Parents first.
@@ -1179,16 +917,6 @@ export function ensure(app: App, id: string, wants: Want[]): void {
     const found = foundOf(app, want.source);
     if (found !== null && covers(found, want.shown)) {
       mine.set(key, { key, media: want.media.id, name: want.media.name, state: "done" });
-      continue;
-    }
-    // On a machine without a local finder (e.g. a Mac), wait quietly if this file or its un-scanned parent isn't on R2 yet.
-    const parentWaitingUpload = want.parent !== null && foundOf(app, want.parent.source) === null && removerCloud.keyOf(want.parent.media) === undefined;
-    if (standIn === null && !localAvailable() && (removerCloud.keyOf(want.media) === undefined || parentWaitingUpload)) {
-      // Going up from here: read once it's up (the upload's landing wakes the project, removal_schedule.ts), and an
-      // export waits for it meanwhile, its name in its step.
-      for (const one of [want.media, ...(parentWaitingUpload ? [want.parent!.media] : [])]) if (one.cloud?.original !== undefined) cloud.waitFor(one.cloud.original, id, one.name);
-      // Another machine may have read it already: its boxes need no upload from here (Nov 24, the review of PR #5).
-      lookShared(app, id, want);
       continue;
     }
     const had = was?.get(key);
@@ -1213,6 +941,7 @@ export function ensure(app: App, id: string, wants: Want[]): void {
       let failWhy: string | undefined;
       queue.push({
         parentSource: want.parent?.source ?? null,
+        watchers: () => run.watchers,
         cancelled: () => run.cancelled,
         run: async () => {
           const isStopped = () => run.cancelled;
@@ -1222,11 +951,15 @@ export function ensure(app: App, id: string, wants: Want[]): void {
               for (const p of projPieces.values()) if (p.media === want.media.id && p.state === "queued") p.state = "running";
             }
             if (want.parent !== null && foundOf(app, want.parent.source) === null) throw new Error("the file it was slowed from couldn't be read");
-            await find(app, { ...want, shown }, isStopped);
+            await find(app, { ...want, shown }, isStopped, (kill) => {
+              run.cancel = kill;
+              if (run.cancelled) kill();
+            });
           } catch (error) {
             failWhy = diag.messageOf(error);
             if (!isStopped()) diag.warn("removal", `${want.media.name}: finder failed: ${failWhy}`);
           } finally {
+            run.cancel = undefined;
             if (reading.get(want.source) === run) reading.delete(want.source);
             inFlight.delete(promise);
             if (!isStopped()) {
@@ -1240,7 +973,7 @@ export function ensure(app: App, id: string, wants: Want[]): void {
     }
     const joined = active;
     void joined.promise.then(() => {
-      if (joined.cancelled || !pieces.has(id)) return;
+      if (joined.cancelled || !joined.watchers.has(id) || (stopGen.get(id) ?? 0) !== gen || !pieces.has(id)) return;
       const now = foundOf(app, want.source);
       piece.state = now !== null && covers(now, want.shown) ? "done" : "failed";
       if (piece.state === "failed") piece.why = lastError.get(want.source) ?? "the file couldn't be read for what's laid over it";
@@ -1253,28 +986,9 @@ export function ensure(app: App, id: string, wants: Want[]): void {
 
 const lastError = new Map<string, string>();
 
-/** When each file waiting for its upload was last looked for on R2 (once a minute at most: a project plans often). */
+/** Limit cache lookups on machines that cannot run the finder. */
 const lookedShared = new Map<string, number>();
 const LOOK_SHARED_MS = 60_000;
-
-/** A file this machine can't read yet (not uploaded): R2's boxes for it, when they cover what `id` shows. */
-function lookShared(app: App, id: string, want: Want): void {
-  if (!cloud.enabled()) return;
-  const at = lookedShared.get(want.source);
-  if (at !== undefined && Date.now() - at < LOOK_SHARED_MS) return;
-  lookedShared.set(want.source, Date.now());
-  const look = fetchCloudFound(want.source)
-    .then((remote) => {
-      if (remote === null || !covers(remote.found, want.shown) || !pieces.has(id)) return;
-      const here = foundOf(app, want.source);
-      if (here !== null && (covers(here, want.shown) || !covers(remote.found, here.covered))) return;
-      writeLocalFound(app, want.source, remote.found, remote.parentState ?? null);
-      for (const listener of whenFound) listener(app, id);
-    })
-    .catch(() => {})
-    .finally(() => inFlight.delete(look));
-  inFlight.add(look);
-}
 
 /** A project's want for each footage file it shows (text_removal.ts gives the sources and what's a slowed copy of what). */
 export type { Want };
@@ -1282,6 +996,7 @@ export type { Want };
 /** For tests: nothing remembered. */
 export function reset(): void {
   pieces.clear();
+  stopGen.clear();
   kept.clear();
   reading.clear();
   inFlight.clear();

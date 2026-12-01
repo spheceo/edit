@@ -68,15 +68,15 @@ test("a_new_project_takes_the_lock_then_pushes_after_a_pause", () => {
   // Edits keep coming: the push waits for a pause.
   expect(entry.step(at(t0, 1))).toBeNull();
   entry.wrote(at(t0, 1));
-  expect(entry.step(at(t0, 2))).toBeNull();
-  expect(entry.step(at(t0, 3))).toBe("Push");
+  expect(entry.step(at(t0, 6))).toBeNull();
+  expect(entry.step(at(t0, 7))).toBe("Push");
   // A change during the push keeps it dirty for another.
   const edits = entry.edits;
-  entry.wrote(at(t0, 3));
+  entry.wrote(at(t0, 7));
   entry.pushed(1, edits);
   expect(entry.saved.dirty).toBe(true);
   expect(entry.saved.rev).toBe(1);
-  expect(entry.step(at(t0, 6))).toBe("Push");
+  expect(entry.step(at(t0, 14))).toBe("Push");
   entry.pushed(2, entry.edits);
   expect(entry.saved.dirty).toBe(false);
   expect(entry.status(true).sync).toBe("synced");
@@ -103,7 +103,7 @@ test("a_held_lock_follows_presence_open_with_no_writes_for_ten_minutes_then_gone
       entry.renewedAt = at(t0, second);
     }
   }
-  expect(renewals).toBe(40);
+  expect(renewals).toBe(20);
   expect(entry.lock).toEqual({ kind: "held" });
   // The heartbeat stops (the tab went): let go once the TTL has passed, not before.
   expect(entry.step(at(t0, 600 + 74))).toBe("Renew");
@@ -185,11 +185,11 @@ test("someone_elses_lock_is_read_only_and_watched_while_open", () => {
   entry.viewers.set("ui", at(t0, 30));
   expect(entry.step(at(t0, 30))).toBe("Check");
   entry.checkedAt = at(t0, 30);
-  expect(entry.step(at(t0, 35))).toBeNull();
-  expect(entry.step(at(t0, 40))).toBe("Check");
+  expect(entry.step(at(t0, 55))).toBeNull();
+  expect(entry.step(at(t0, 60))).toBe("Check");
   // A pull asked for goes first, whatever the lock.
   entry.wantPull = true;
-  expect(entry.step(at(t0, 41))).toBe("Pull");
+  expect(entry.step(at(t0, 61))).toBe("Pull");
 });
 
 test("a_busy_entry_waits_and_cloud_off_says_so", () => {
@@ -256,7 +256,7 @@ test("settings_are_private_and_writes_follow_the_lock", () => {
     const refused = entry.permission(now);
     expect(refused.kind === "refuse" && refused.why.startsWith("kenobi is editing")).toBe(true);
     // Old news is checked again: they may have let go.
-    expect(entry.permission(at(now, 11))).toEqual({ kind: "ask" });
+    expect(entry.permission(at(now, 31))).toEqual({ kind: "ask" });
     entry.acquired("t", now);
     expect(entry.permission(now)).toEqual({ kind: "allow" });
     expect(Entry.fresh().permission(now)).toEqual({ kind: "allow" });
@@ -453,25 +453,6 @@ test("a conflict keeps this machine's changes aside for good and takes the cloud
     expect(said).toEqual({
       type: "cloud-conflict",
       id,
-      message: "“Case (my edit)” was changed on another computer meanwhile, so that version is open. Your last changes are kept on this computer.",
-    });
-  } finally {
-    cleanup();
-  }
-});
-
-test("in Edit V2 the conflict's line says the agent brings this machine's changes back (its tools do)", async () => {
-  const { app, store, projects, events, cleanup } = setup("cloud-conflict-v2");
-  try {
-    const id = store.create("Case", SETTINGS_1080).project.id;
-    await store.update(id, "test", (project) => void (project.hq = true));
-    await runStep(app, projects, id, "Acquire");
-    await runStep(app, projects, id, "Push");
-    mock.cloud.convex.saveElsewhere({ ...structuredClone(store.get(id)!.project), name: "Case (their edit)" } as unknown as Record<string, unknown>, "kenobi");
-    await store.update(id, "test", (project) => void (project.name = "Case (my edit)"));
-    await runStep(app, projects, id, "Push");
-    expect(store.kept(id)).toHaveLength(1);
-    expect(events.find((event) => event.type === "cloud-conflict")).toMatchObject({
       message: "“Case (my edit)” was changed on another computer meanwhile, so that version is open. Your last changes are kept on this computer: ask the agent to bring them back.",
     });
   } finally {
@@ -576,7 +557,7 @@ test("losing the lock with changes not pushed keeps them aside and goes read-onl
     expect(store.kept(id).map((one) => store.keptVersion(id, one.name).name)).toEqual(["unpushed"]);
     expect(events.find((event) => event.type === "cloud-conflict")).toMatchObject({
       id,
-      message: "kenobi took over “unpushed” before your last changes reached the cloud. They're kept on this computer.",
+      message: "kenobi took over “unpushed” before your last changes reached the cloud. They're kept on this computer: ask the agent to bring them back.",
     });
     // Heard at that renewal: the editor and the agent panel are told, and a turn running on it is stopped (agent.ts).
     expect(events.find((event) => event.type === "cloud-lost")).toMatchObject({ id, holder: "kenobi" });
@@ -708,3 +689,23 @@ test("a project's \"Sign in to Edit\" clears on its next call that works; anothe
   entry.succeeded();
   expect(entry.note).toEqual({ kind: "error", message: "the project file is too big (413)" });
 });
+
+test("a lapsed own lock stays marked lapsed until re-acquired or taken elsewhere (PR #14)", () => {
+  const entry = new Entry({ rev: 1, dirty: false });
+  expect(entry.lapsed).toBe(false);
+  entry.acquired("tok-1", 1_000);
+  expect(entry.lapsed).toBe(false);
+  entry.forgetLock();
+  expect(entry.lapsed).toBe(true);
+  // Re-acquiring clears lapsed after caller observed it was ours.
+  entry.acquired("tok-2", 2_000);
+  expect(entry.lapsed).toBe(false);
+  // Taken elsewhere or released clears lapsed so a later acquire counts as a takeover.
+  entry.forgetLock();
+  entry.elsewhere("other-mac", 3_000);
+  expect(entry.lapsed).toBe(false);
+  entry.forgetLock();
+  entry.released();
+  expect(entry.lapsed).toBe(false);
+});
+

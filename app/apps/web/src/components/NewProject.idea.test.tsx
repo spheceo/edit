@@ -46,7 +46,6 @@ vi.mock("../lib/beta", () => ({
 
 vi.mock("../lib/account", () => ({
   useAccount: (select: (state: { account: null }) => unknown) => select({ account: null }),
-  editStyles: () => null,
   makesVideos: () => true,
   writesScripts: () => true,
 }));

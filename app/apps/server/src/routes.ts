@@ -3,6 +3,7 @@
 // `buildRouter`, which puts them together with every package's routes.
 
 import * as windowFocus from "./window_focus.ts";
+import * as hostMode from "./host.ts";
 import * as linuxDesktop from "./linux_desktop.ts";
 import * as accounts from "./accounts.ts";
 import * as fs from "node:fs";
@@ -42,6 +43,7 @@ import { readExportFolder, saveExportFolder } from "./export_folder.ts";
 import { defaultExportPath } from "./server_seam.ts";
 import { UpdateError } from "./store.ts";
 import * as missingMedia from "./missing_media.ts";
+import * as footageMap from "./footage_map.ts";
 import * as archive from "./archive.ts";
 import * as avatars from "./avatars.ts";
 import * as kinds from "./kinds.ts";
@@ -68,13 +70,13 @@ import * as exportsView from "./exports_view.ts";
 import * as editNotes from "./edit_notes.ts";
 import * as localFiles from "./local_files.ts";
 import * as memory from "./memory.ts";
+import * as memoryRecord from "./memory_record.ts";
 // The agent's report_problem tool (registered as it loads).
 import "./agent_reports.ts";
 import * as presence from "./presence.ts";
 import * as channels from "./channels.ts";
 import * as devProjects from "./dev_projects.ts";
 import * as channelMarks from "./channel_marks.ts";
-import * as beta from "./beta.ts";
 import * as effects from "./effects.ts";
 import * as exportSteps from "./export_steps.ts";
 import * as jobs from "./jobs.ts";
@@ -85,6 +87,7 @@ import * as effectCloud from "./effect_cloud.ts";
 import { BUILD, VERSION } from "./version.ts";
 import { jsonForSerde } from "./rust.ts";
 import * as remoteSupport from "./remote_support.ts";
+import * as farm from "./farm/routes.ts";
 
 type Context = RouteContext<App>;
 
@@ -122,8 +125,11 @@ export function buildRouter(): Router<App> {
   reset.routes(router);
   accounts.routes(router);
   remoteSupport.routes(router);
+  farm.routes(router);
   remoteControl.routes(router);
   windowFocus.routes(router);
+  // The `edit` command's: status, stop, open, projects with short ids, jobs, cache (host.ts).
+  hostMode.routes(router);
   linuxDesktop.routes(router);
   writerHandoff.routes(router);
   writer.routes(router);
@@ -134,10 +140,10 @@ export function buildRouter(): Router<App> {
   exportsView.routes(router);
   presence.routes(router);
   memory.routes(router);
+  memoryRecord.routes(router);
   devProjects.routes(router);
   channels.routes(router);
   channelMarks.routes(router);
-  beta.routes(router);
   effects.routes(router);
   removalSchedule.routes(router);
   background.routes(router);
@@ -153,27 +159,23 @@ export function buildRouter(): Router<App> {
     .get("/api/projects", listProjects)
     .post("/api/projects", createProject)
     .get("/api/projects/{id}", getProject)
+    .post("/api/projects/{id}/prepare", async (context) => {
+      const { app, params } = context;
+      const project = liveOr404(app, params.id!).project;
+      const { prepareEdit } = await import("./channel_move.ts");
+      return json(await prepareEdit(app, project, (await body(context)).channel));
+    })
     .put("/api/projects/{id}", putProject)
     .delete("/api/projects/{id}", deleteProject)
     .post("/api/projects/{id}/import", importMedia)
     .post("/api/projects/{id}/import-drive", importDriveMedia)
     .post("/api/projects/{id}/upload", uploadMedia, { bodyLimit: null })
-    // The files uploaded that aren't media (the media panel's Files), and one of them.
-    .get("/api/projects/{id}/files", ({ app, params }) => {
-      liveOr404(app, params.id!);
-      const kept = uploads.list(app.store.uploadsDir(params.id!)).filter((entry) => entry.file !== null && fs.existsSync(entry.file));
-      return json({ files: kept.map((entry) => ({ name: entry.name, at: entry.at, size: fs.statSync(entry.file!).size })) });
-    })
-    .get("/api/projects/{id}/files/{name}", (context) => {
-      liveOr404(context.app, context.params.id!);
-      const wanted = decodeURIComponent(context.params.name ?? "");
-      const found = uploads.list(context.app.store.uploadsDir(context.params.id!)).reverse().find((entry) => entry.file !== null && entry.name === wanted && fs.existsSync(entry.file));
-      if (found === undefined) throw notFound(`no file ${wanted}`);
-      return serveFile(context.request, found.file!);
-    })
     .get("/api/projects/{id}/media-status", mediaStatus)
 ;
   missingMedia.routes(router);
+  // The cloud footage reader FFmpeg cuts excerpts through (cloud_media.ts `readerFor`), on this port.
+  cloudMedia.readerRoutes(router);
+  footageMap.routes(router);
   mediaRoutes(router);
   seams.research.routes(router);
   seams.captions.routes(router);
@@ -511,7 +513,7 @@ function listProjects({ app }: Context): Response {
 const STYLES: Style[] = ["bodycam", "interrogation", "courtroom", "commentary", "horror", "shorts"];
 
 async function createChannelProject(context: Context, given: Record<string, unknown>, name: string, key: string, settings: { width: number; height: number; fps: number }): Promise<Response> {
-  const channel = await channels.channelFor(key, context.app.store.home);
+  const channel = await channels.channelFor(key);
   if (channel === null) throw bad("channel is a channel's key");
   const style = channels.styleOf(channel);
   // The channel given is all it takes, whatever its style (kinds.ts, Sphe, Nov 21: it had asked for `edit.<style>`
@@ -522,7 +524,7 @@ async function createChannelProject(context: Context, given: Record<string, unkn
   const frame = await channels.frameOf(channel, field<string>(given, "form", "string"), settings);
   let live;
   try {
-    live = context.app.store.createAs(name, style, frame, true, !person);
+    live = context.app.store.createAs(name, style, frame, !person);
   } catch (error) {
     throw bad(diag.messageOf(error));
   }
@@ -560,15 +562,9 @@ async function createProject(context: Context): Promise<Response> {
     return value;
   };
   const settings = { width: size("width"), height: size("height"), fps: size("fps") };
-  // A channel's (Nov 14, channels.ts): a V2 project of that channel, its kind of video from who narrates the channel's
-  // videos, and whether it's a compilation only when it isn't what the channel's usually are.
+  // A channel supplies the style and default format. Older remote callers can still create an unassigned edit.
   const channelKey = field<string>(given, "channel", "string");
   if (channelKey !== null) return createChannelProject(context, given, name!, channelKey, settings);
-  // Edit V2 without a channel (scripts and tests; Home makes V2 edits for a channel): only with the beta on, bodycam
-  // alone, taught nothing but the global skill.
-  const hq = field<boolean>(given, "hq", "boolean") === true;
-  if (hq && !beta.read(context.app.store.home).v2) throw bad("Edit V2 is off: turn it on in Settings → Beta.");
-  if (hq && style !== "bodycam") throw bad("Only a bodycam project can be Edit V2 without a channel.");
   if (!kinds.mayStart(style as Style)) throw new ApiError(403, kinds.cantMake(`edit.${style}`));
   let live;
   try {
@@ -576,7 +572,7 @@ async function createProject(context: Context): Promise<Response> {
     // is hidden on Home (Sphe, Nov 14: "projects created by me should by default just be at the forefront, but all
     // projects created by you should be test projects"). One made through remote control is the person's at that Mac.
     const person = devProjects.madeForPerson(context.request, field<boolean>(given, "person", "boolean"));
-    live = context.app.store.createAs(name, style as Style, settings, hq, !person);
+    live = context.app.store.createAs(name, style as Style, settings, !person);
   } catch (error) {
     throw bad(diag.messageOf(error));
   }
@@ -584,18 +580,10 @@ async function createProject(context: Context): Promise<Response> {
   return json({ rev: live.rev, project: live.project });
 }
 
-/** Projects whose older smoothed renders were looked for this run (once each). */
-const smoothChecked = new Set<string>();
-
 function getProject({ app, params }: Context): Response {
   const id = params.id!;
   const live = liveOr404(app, id);
   app.store.setActive(id);
-  // Slow motion an older smoother rendered (flickering made frames, Nov 5) is smoothed again, in the background.
-  if (!smoothChecked.has(id)) {
-    smoothChecked.add(id);
-    void seams.broll.smoothStaleAgain(app, id).catch((error: unknown) => diag.warn("broll", `smoothing ${id} again: ${diag.messageOf(error)}`));
-  }
   for (const media of live.project.media) {
     // Cloud media are streamed inputs (a loopback URL, never a file here):
     // they still need their thumbnails and waveforms made from that stream

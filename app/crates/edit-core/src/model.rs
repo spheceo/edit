@@ -85,15 +85,10 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub note: Option<String>,
-    /// Made the new way (Edit V2, a beta): its graphics are code
-    /// the agent writes (`Media::effect`), played live from the playhead, and
-    /// its editor is the viewer and the chat. The style stays the kind of video.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub hq: bool,
-    /// The channel it's for (Nov 14, a key of mamagi's channels): a V2 project's
-    /// agent is taught that channel's edit style alone (its lane in V2's
-    /// library, `<channel>--edit`), and how its videos are made comes from the
-    /// channel. None for a project made without one.
+    /// The channel this edit belongs to (a key of mamagi's channels): its
+    /// agent is taught that channel's edit lane (`<channel>--edit`), and how
+    /// its videos are made comes from the channel. None for an older project
+    /// awaiting first-open preparation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub channel: Option<String>,
@@ -2010,7 +2005,6 @@ impl Project {
             origin: None,
             shown: false,
             note: None,
-            hq: false,
             channel: None,
             compilation: None,
             subtitle_look: None,
@@ -3209,15 +3203,16 @@ mod validation_tests {
         assert!(!serde_json::to_string(&p).unwrap().contains("\"drive\""));
     }
     #[test]
-    fn a_v2_project_from_before_still_loads_its_niche_dropped() {
-        // V2's niches went on Nov 14 (Sphe: "remove Bodycam HQ… we're moving towards the channels system"): a file
-        // that still names one loads, and is saved without it.
-        let mut p = project();
-        p.hq = true;
+    fn a_project_from_before_still_loads_with_legacy_fields_dropped() {
+        // Legacy `hq` and `niche` fields from older builds still load cleanly and are dropped on save.
+        let p = project();
         let mut value = serde_json::to_value(&p).unwrap();
+        value["hq"] = serde_json::json!(true);
         value["niche"] = serde_json::json!("bodycam-hq");
         let loaded: Project = serde_json::from_value(value).unwrap();
         assert_eq!(loaded, p);
-        assert!(!serde_json::to_string(&loaded).unwrap().contains("niche"));
+        let saved = serde_json::to_string(&loaded).unwrap();
+        assert!(!saved.contains("\"hq\""));
+        assert!(!saved.contains("niche"));
     }
 }

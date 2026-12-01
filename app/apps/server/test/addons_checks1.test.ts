@@ -92,7 +92,6 @@ const v1 = (style: Project["style"], frame = WIDE) => lay(newProject("p", "v1", 
 /** As routes.ts createChannelProject makes one: its style from the channel's narration, then its channel. */
 function made(given: Channel, frame = WIDE): Project {
   const p = newProject("p", "channel", frame, styleOf(given));
-  p.hq = true;
   p.channel = given.key;
   return lay(p);
 }
@@ -138,7 +137,6 @@ describe("a channel's project with nothing set is checked as a V1 project of its
   test("a channel not read yet: its project's stored style decides", () => {
     useChannelsForTests([]);
     const p = newProject("p", "channel", WIDE, "interrogation");
-    p.hq = true;
     p.channel = "recorded";
     expect(checked(lay(p))).toEqual(checked(v1("interrogation")));
   });

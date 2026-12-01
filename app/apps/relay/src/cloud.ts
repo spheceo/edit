@@ -16,6 +16,7 @@
  *   /v1/cloud/r2/copy               {from, to}  (one project's export or review file to another) → {ok, size}
  *   /v1/cloud/r2/delete             {keys: [...]}  (at most 40)            → {ok, deleted}
  *   /v1/cloud/r2/list               {prefix, cursor?}  (a page of ≤1000)   → {objects: [{key, size}], cursor?}
+ *   /v1/cloud/r2/idle               {fresh?}  (admins) footage nobody has read in 14 days: a report (footage_use.ts)
  *   /v1/cloud/convex                {kind: query|mutation|action, path: "edit:…", args?}
  *                                   → Convex's answer ({status: "success", value} | {status: "error", errorMessage})
  *   /v1/cloud/jobs/drive            {file, key}  → {id, status}: Drive file → R2 in the cloud (jobs.ts)
@@ -32,6 +33,7 @@ import { cancelJob, driveJob, jobStatus, type JobsEnv } from "./jobs";
 import { readable as scriptReadable, scriptKeyRefused, writerCloud } from "./writer_cloud";
 import { mediaUrl, type MediaEnv } from "./media";
 import { channelCall, channelsLive, liveChannels, type LiveChannelsEnv } from "./live_channels";
+import { lastIdleReport, makeIdleReport, noteRead, r2Lister } from "./footage_use";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
   R2_ACCOUNT_ID?: string;
@@ -89,7 +91,7 @@ function permissionOf(route: string): Permission | null {
   return null;
 }
 
-export async function cloud(request: Request, url: URL, env: CloudEnv & AuthEnv): Promise<Response> {
+export async function cloud(request: Request, url: URL, env: CloudEnv & AuthEnv, ctx?: { waitUntil(promise: Promise<unknown>): void }): Promise<Response> {
   // Script mode's scripts, reviews and lessons, under Writer's rules (writer_cloud.ts).
   if (url.pathname.startsWith("/v1/cloud/writer/")) {
     const found = await allow(request, env, "use", url.pathname.slice("/v1/".length));
@@ -154,7 +156,7 @@ export async function cloud(request: Request, url: URL, env: CloudEnv & AuthEnv)
   const r2 = r2Config(env);
   if (!r2) return json(503, { error: "Cloud storage is not configured on the relay yet." });
   try {
-    return await handler(body, r2, { found, env });
+    return await handler(body, r2, { found, env, ...(ctx === undefined ? {} : { later: (promise: Promise<unknown>) => ctx.waitUntil(promise) }) });
   } catch (error) {
     if (error instanceof BadRequest) return json(400, { error: error.message });
     if (error instanceof Forbidden) return json(403, { error: error.message });
@@ -210,6 +212,8 @@ async function jobOwner(env: CloudEnv, id: string, sub?: string): Promise<string
 interface Access {
   found: Caller;
   env: CloudEnv;
+  /** Work done after the answer (a footage read noted: footage_use.ts). */
+  later?: (promise: Promise<unknown>) => void;
 }
 
 /**
@@ -224,17 +228,9 @@ async function mayTouch(access: Access, op: "read" | "write", key: string): Prom
   if (project !== null) await mayOpen(access, project);
 }
 
-/**
- * The same read check as a presigned GET (Forbidden or Upstream when not): remover.ts asks it of every key a job's
- * machine is given a signed URL for (Nov 24: a find or clean job's input was held only to its shape).
- */
-export async function mayRead(found: Caller, env: CloudEnv, key: string): Promise<void> {
-  await mayTouch({ found, env }, "read", key);
-}
-
 /** Projects' summaries as the cloud last said, briefly: a project's files (its chat, covers, research) are presigned many times a minute. */
 const projectSummaries = new Map<string, { summary: unknown; at: number }>();
-const PROJECT_SUMMARY_MS = 30_000;
+const PROJECT_SUMMARY_MS = 120_000;
 
 /** Tests: forget the summaries kept. */
 export function forgetProjects(): void {
@@ -276,6 +272,8 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
     expires = Math.min(expires, maxExpires(method, key));
     // A proxy through the relay's edge cache when it's set up and asked for (media.ts), else straight to R2.
     const edge = method === "GET" && body.edge === true ? await mediaUrl(access.env, key, expires) : null;
+    // A machine reading footage: its last read kept (footage_use.ts), after the answer.
+    if (method === "GET") access.later?.(noteRead(access.env, key));
     return json(200, { url: edge ?? (await objectUrl(r2, method, key, {}, expires)), expires, ...(edge === null ? {} : { edge: true }) });
   },
 
@@ -393,6 +391,13 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
     if (!isAdmin(access.found) && !(await deletedReviewFiles(access, keys)) && !(await ownExports(access, keys))) throw new Forbidden("Only an admin can delete from Edit's cloud.");
     await Promise.all(keys.map((key) => r2Fetch(r2, "DELETE", key, {}, { allow404: true })));
     return json(200, { ok: true, deleted: keys.length });
+  },
+
+  // What a sweep would delete: footage nobody has read in 14 days (footage_use.ts). Only a report; admins only.
+  async idle(body, r2, access) {
+    if (!isAdmin(access.found)) throw new Forbidden("Only an admin can see the footage report.");
+    const kept = body.fresh === true ? null : await lastIdleReport(access.env);
+    return json(200, kept ?? (await makeIdleReport(access.env, r2Lister(r2))));
   },
 
   async list(body, r2, access) {
@@ -621,7 +626,9 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     if (given !== null && body.path === "edit:listProjects" && Array.isArray(value)) value = value.filter((card) => mayWork(shapeOf(isObject(card) ? card.summary : null), given));
     if (given !== null && body.path === "edit:getProject" && isObject(value) && !mayWork(shapeOf(value.summary), given)) return json(403, { error: UNAVAILABLE });
     // The edits' reviews and notes: only those of projects the caller may work on.
-    if (given !== null && (body.path === "reviews:open" || body.path === "reviews:changes")) {
+    // With CONVEX_CALLER=1, Convex's reviews:open and reviews:changes already filter by caller (`onlyTheirs`),
+    // so skipping the relay's fallback edit:listProjects scan avoids a full table read on every review poll.
+    if (given !== null && env.CONVEX_CALLER !== "1" && (body.path === "reviews:open" || body.path === "reviews:changes")) {
       const cards = await convexValueOf(env, "query", "edit:listProjects", {});
       if (!Array.isArray(cards)) return json(502, { error: "Convex couldn't list the projects to see whose reviews these are; Edit asks again." });
       const shapes = new Map(cards.filter(isObject).map((card) => [String(card.projectId ?? ""), card.summary ?? {}]));

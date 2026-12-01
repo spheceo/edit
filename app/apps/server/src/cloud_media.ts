@@ -56,7 +56,7 @@
 
 import * as fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import * as http from "node:http";
+import { serving, type Router } from "./http/router.ts";
 
 import type { App } from "./app.ts";
 import * as cloudBlocks from "./cloud_blocks.ts";
@@ -871,12 +871,6 @@ export function uploadsNow(): { file: string; originalKey: string; uploadOrigina
   return [...uploading.values()].map(({ upload }) => ({ file: upload.file, originalKey: upload.originalKey, uploadOriginal: upload.uploadOriginal, proxy: upload.proxy }));
 }
 
-/** How much of original `key` is up (0 to 1) by the upload sending it now; null when none is. */
-export function upShare(key: string): number | null {
-  const going = [...uploading.values()].find((one) => one.upload.uploadOriginal && one.upload.originalKey === key);
-  return going === undefined || !(going.upload.size > 0) ? null : Math.min(sentOf(going.upload.file) / going.upload.size, 1);
-}
-
 /** Whether an upload of `file` is still going (cache_cleanup leaves its copy alone). */
 export function uploadingNow(file: string): boolean {
   return uploading.has(file);
@@ -1022,13 +1016,19 @@ async function runUpload(upload: Upload, progressed: () => void, moving: () => v
       // The first report is what's up already; any later one is new.
       let reports = 0;
       let before = 0;
-      await cloud.uploadFile(upload.file, upload.originalKey, (sent) => {
-        if (++reports === 2) progressed();
-        else moving();
-        upSent.set(upload.file, sent);
-        if (reports > 1) slotSent += Math.max(sent - before, 0);
-        before = sent;
-      });
+      await cloud.uploadFile(
+        upload.file,
+        upload.originalKey,
+        (sent) => {
+          if (++reports === 2) progressed();
+          else moving();
+          upSent.set(upload.file, sent);
+          if (reports > 1) slotSent += Math.max(sent - before, 0);
+          before = sent;
+        },
+        undefined,
+        true,
+      );
     }
     if (upload.name === undefined) await putRecord({ source: upload.source, originalReady: true, size: upload.size, duration: upload.duration });
     else {
@@ -1043,7 +1043,7 @@ async function runUpload(upload: Upload, progressed: () => void, moving: () => v
     cloud.upEnded(upload.originalKey, true);
   }
   if (upload.proxy !== null && upload.local !== null) {
-    await cloud.uploadFile(upload.local, upload.proxy, moving);
+    await cloud.uploadFile(upload.local, upload.proxy, moving, undefined, true);
     // There now, said without asking: a look at its status mid-upload isn't answered "not in the cloud" (media.ts).
     keyIsThere(upload.proxy);
     // A local-first working copy is its project's media's own key, never the registry's proxy: the registry's is shared
@@ -1058,8 +1058,7 @@ async function runUpload(upload: Upload, progressed: () => void, moving: () => v
 
 /**
  * Every original the job table has going up from here, noted as not in R2 yet (cloud.ts `goingUp`), as the server
- * starts: a row put off until later isn't started again (`resumeUpload`) until its time, and meanwhile RunPod would be
- * sent its key (remover_cloud.ts `keyOf`). One read of the table, before removal starts.
+ * starts. A job put off until later still protects its local copy until the upload is complete.
  */
 export function noteOriginalsGoingUp(home: string): void {
   for (const job of jobs.list(home, "upload")) {
@@ -1998,7 +1997,8 @@ async function wholeHere(cache: string, original: Original): Promise<string> {
 // pieces that grow while the reads run on. Where an answer ends FFmpeg asks again from there (its `-reconnect`, as
 // after a dropped line, at once), FFmpeg 8 and 9 both. Past the excerpt only a piece is read, and the index only once.
 // Measured on the bad-day run's Axon file (two excerpts, unthrottled loopback): 42.0 MB fetched before, 23.1 after,
-// for 22.3 MB of excerpts and index.
+// for 22.3 MB of excerpts and index. The reader is a route on Edit's own port (Nov 30: one port per Edit, nothing else
+// listening), its answers streamed as FFmpeg takes them.
 
 /** An open-ended read outside what's known to be needed is answered this much at a time: the most one drop throws away. */
 const READER_PIECE = 256 * 1024;
@@ -2061,7 +2061,8 @@ interface Reader {
 /** Files by id: a hash of the key with this process's own secret, so the reader answers only addresses it gave. */
 const readFiles = new Map<string, ReadFile>();
 const readerSecret = randomUUID();
-let readerPort: Promise<number> | null = null;
+/** A process with no Edit server listening (a test): the reader answers on a listener of its own, else on Edit's port. */
+let ownReader: number | null = null;
 
 /** How long the reader waits on the cloud to say a file's layout (`layoutOf`): a hook for its test. */
 export const readerTiming = { layoutMs: 30_000 };
@@ -2087,9 +2088,9 @@ export async function readerFor(original: Original, url: string): Promise<Reader
     for (const piece of one.kept) kept -= piece.bytes.length;
     readFiles.delete(other);
   }
-  const port = await (readerPort ??= startReader());
+  const port = serving.port ?? (ownReader ??= startOwnReader());
   // The name kept, so what FFmpeg says (and a test) still names the file.
-  const base = `http://127.0.0.1:${port}/${id}/${encodeURIComponent(original.name.split(/[\\/]/u).pop() || "footage")}`;
+  const base = `http://127.0.0.1:${port}${READER_ROUTE.replace("{id}", id).replace("{name}", encodeURIComponent(original.name.split(/[\\/]/u).pop() || "footage"))}`;
   let released = false;
   const held = file;
   return {
@@ -2105,24 +2106,18 @@ export async function readerFor(original: Original, url: string): Promise<Reader
   };
 }
 
-function startReader(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer((request, response) => {
-      void answerRead(request, response).catch((error: unknown) => {
-        diag.warn("cloud", `reading footage for a cut: ${scrub(diag.messageOf(error))}`);
-        response.destroy();
-      });
-    });
-    server.on("error", (error) => {
-      readerPort = null;
-      reject(error);
-    });
-    server.listen(0, "127.0.0.1", () => {
-      // Never what keeps the process alive.
-      server.unref();
-      resolve((server.address() as { port: number }).port);
-    });
+function startOwnReader(): number {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (request) => {
+      const id = /^\/api\/cloud\/reader\/([^/]+)\//u.exec(new URL(request.url).pathname)?.[1];
+      return id === undefined ? new Response(null, { status: 404 }) : answerRead(request, id);
+    },
   });
+  // Never what keeps the process alive.
+  server.unref();
+  return server.port!;
 }
 
 /** A read of the cloud's address failed before or while it answered: what FFmpeg would have seen from R2's. */
@@ -2291,122 +2286,127 @@ function keepPiece(file: ReadFile, at: number, bytes: Uint8Array, moov: [number,
   file.windows.clear();
 }
 
-/** Writes `bytes` to FFmpeg, waiting while its socket is full; false once FFmpeg has gone (it seeked elsewhere). */
-function sendPiece(response: http.ServerResponse, bytes: Uint8Array): Promise<boolean> {
-  if (response.destroyed) return Promise.resolve(false);
-  if (response.write(bytes)) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    const done = () => {
-      response.off("drain", done);
-      response.off("close", done);
-      resolve(!response.destroyed);
-    };
-    response.once("drain", done);
-    response.once("close", done);
-  });
+/** The reader's route on Edit's own port: `/api/cloud/reader/<file's id>/<its name>`. */
+export const READER_ROUTE = "/api/cloud/reader/{id}/{name}";
+
+/** The reader answers on Edit's own port, as a route (`readerRoutes`). */
+export function readerRoutes(router: Router<App>): void {
+  router.get(READER_ROUTE, ({ request, params }) => answerRead(request, params.id ?? ""));
 }
 
 /**
  * One read FFmpeg asks of the reader: a bounded range as asked (the keyframe's reads of the index), an open-ended
  * one to where `reach` says, from what's kept and the cloud's address. A read of the cloud that fails before the
- * answer starts is passed on as it came (its status, or the connection dropped), and one that fails while it's sent
- * drops the connection: FFmpeg sees what it saw from R2's own address and does what it did (tries again, or fails).
+ * answer starts is passed on as it came (its status; 502 when the cloud never answered), and one that fails while it's
+ * sent drops the connection: FFmpeg sees what it saw from R2's own address and does what it did (tries again, or fails).
  */
-async function answerRead(request: http.IncomingMessage, response: http.ServerResponse): Promise<void> {
-  const address = new URL(request.url ?? "/", "http://127.0.0.1");
-  const file = readFiles.get(address.pathname.split("/")[1] ?? "");
-  if (file === undefined) {
-    response.writeHead(404).end();
-    return;
-  }
+export async function answerRead(request: Request, id: string): Promise<Response> {
+  const file = readFiles.get(id);
+  if (file === undefined) return new Response(null, { status: 404 });
+  const address = new URL(request.url);
   const from0 = address.searchParams.get("from");
   const to0 = address.searchParams.get("to");
   const window = from0 !== null && to0 !== null && Number.isFinite(Number(from0)) && Number.isFinite(Number(to0)) ? `${Number(from0)}-${Number(to0)}` : null;
-  const asked = /^bytes=(\d+)-(\d*)$/u.exec(request.headers.range ?? "bytes=0-");
-  if (asked === null) {
-    response.writeHead(416).end();
-    return;
-  }
+  const asked = /^bytes=(\d+)-(\d*)$/u.exec(request.headers.get("range") ?? "bytes=0-");
+  if (asked === null) return new Response(null, { status: 416 });
+  const failed = (error: unknown) =>
+    error instanceof Upstream && error.status !== null ? new Response(null, { status: error.status }) : new Response(scrub(diag.messageOf(error)), { status: 502 });
   let layout: Layout;
   try {
     layout = await layoutOf(file);
   } catch (error) {
-    if (error instanceof Upstream && error.status !== null) response.writeHead(error.status).end();
-    else response.destroy();
-    return;
+    return failed(error);
   }
   const from = Number(asked[1]);
-  if (from >= layout.size) {
-    response.writeHead(416, { "content-range": `bytes */${layout.size}` }).end();
-    return;
-  }
+  if (from >= layout.size) return new Response(null, { status: 416, headers: { "content-range": `bytes */${layout.size}` } });
   const stretches = windowOf(file, window);
   const end = asked[2] !== "" ? Math.min(Number(asked[2]), layout.size - 1) : reach(file, layout, from, stretches);
-  let started = false;
-  const start = () => {
-    if (started) return;
-    started = true;
-    response.writeHead(206, {
+  // FFmpeg gone (it seeked elsewhere): what's being read for it stops.
+  const gone = new AbortController();
+  request.signal.addEventListener("abort", () => gone.abort(), { once: true });
+  const parts = readStretch(file, layout, from, end, stretches, gone.signal);
+  // The first part read before the answer starts, so a cloud that fails first is answered as it failed.
+  let first: IteratorResult<Uint8Array> | null;
+  try {
+    first = await parts.next();
+  } catch (error) {
+    gone.abort();
+    return failed(error);
+  }
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const next = first ?? (await parts.next());
+        first = null;
+        if (next.done) controller.close();
+        else controller.enqueue(next.value);
+      } catch (error) {
+        // Dropped midway: the connection goes with it, and FFmpeg asks again from where it got to.
+        controller.error(error);
+      }
+    },
+    cancel() {
+      gone.abort();
+      void parts.return(undefined).catch(() => {});
+    },
+  });
+  return new Response(body, {
+    status: 206,
+    headers: {
       "content-type": layout.type,
       "content-length": String(end - from + 1),
       "content-range": `bytes ${from}-${end}/${layout.size}`,
       "accept-ranges": "bytes",
-    });
-  };
-  // FFmpeg gone: what's being read for it stops.
-  const gone = new AbortController();
-  response.on("close", () => gone.abort());
+      // FFmpeg seeks by opening the address again: no stale keep-alive connection behind it.
+      connection: "close",
+    },
+  });
+}
+
+/**
+ * The bytes `from..end` (inclusive), from what's kept and the cloud's address, as they come. The index, and a small
+ * piece (never a cut's own stretch, megabytes read once), are kept as they pass, even when FFmpeg leaves midway.
+ */
+async function* readStretch(file: ReadFile, layout: Layout, from: number, end: number, stretches: [number, number][], signal: AbortSignal): AsyncGenerator<Uint8Array> {
   let at = from;
   while (at <= end) {
     const { piece, after } = keptAt(file, at);
     if (piece !== null) {
-      start();
       const stop = Math.min(end + 1, piece.at + piece.bytes.length);
-      if (!(await sendPiece(response, piece.bytes.subarray(at - piece.at, stop - piece.at)))) return;
+      yield piece.bytes.subarray(at - piece.at, stop - piece.at);
       at = stop;
       continue;
     }
     const upto = Math.min(end, after - 1);
-    let answer: Response;
-    try {
-      answer = await upstream(file.url, at, upto, gone.signal);
-    } catch (error) {
-      if (!started && error instanceof Upstream && error.status !== null) response.writeHead(error.status).end();
-      else response.destroy();
-      return;
-    }
-    start();
-    // Kept as it passes: the index, and a small piece (never a cut's own stretch, megabytes read once).
+    const answer = await upstream(file.url, at, upto, signal);
     const keeping = (layout.moov !== null && at >= layout.moov[0] && at < layout.moov[1]) || (upto - at < READER_PIECES_KEPT && !stretches.some(([a, b]) => at >= a && at < b));
     const chunks: Uint8Array[] = [];
     const begun = at;
     const body = answer.body?.getReader();
     try {
       for (;;) {
-        const read = await body?.read();
+        let read: Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>> | undefined;
+        try {
+          read = await body?.read();
+        } catch {
+          // The cloud dropped it mid-answer: what came is kept, and FFmpeg asks again.
+          break;
+        }
         if (read === undefined || read.done) break;
         // Never past what was asked (and FFmpeg told).
         const bytes = read.value.subarray(0, Math.max(0, upto - at + 1));
         if (bytes.length === 0) break;
         if (keeping) chunks.push(bytes);
         at += bytes.length;
-        if (!(await sendPiece(response, bytes))) break;
+        yield bytes;
       }
-    } catch {
-      // The cloud dropped it mid-answer, or FFmpeg went: what came is kept, FFmpeg asks again.
     } finally {
       void body?.cancel().catch(() => {});
+      if (keeping && chunks.length > 0) keepPiece(file, begun, joinBytes(chunks), layout.moov);
     }
-    if (keeping && chunks.length > 0) keepPiece(file, begun, joinBytes(chunks), layout.moov);
-    if (response.destroyed) return;
-    if (at <= upto) {
-      // Short: dropped as R2's own would have been.
-      response.destroy();
-      return;
-    }
+    // Short: dropped as R2's own would have been.
+    if (at <= upto) throw new Upstream("the cloud's answer ended early", null);
   }
-  start();
-  response.end();
 }
 
 function joinBytes(chunks: Uint8Array[]): Uint8Array {
@@ -2638,6 +2638,8 @@ export function fileOfSource(base: string): string | null {
 function fetchedOriginals(home: string, cache: string) {
   const scratch = scratchDir(cache);
   const originals = new Map<string, Promise<[Original, string | null]>>();
+  // Whole Drive copies brought down once to cut restored excerpts locally when there's room (not cutting straight from R2).
+  const driveLocals = new Map<string, Promise<string | null>>();
   const originalOf = (file: string, progress: (bytes: number, total: number | null, name: string) => void) => {
     let found = originals.get(file);
     if (found === undefined) {
@@ -2653,21 +2655,43 @@ function fetchedOriginals(home: string, cache: string) {
     }
     return found;
   };
+  const localForExcerpts = (file: string, original: Original): Promise<string | null> => {
+    let found = driveLocals.get(file);
+    if (found === undefined) {
+      found =
+        original.size > 0 && storage.spare(scratch, original.size, storage.KEEP_FREE_LEAST_BYTES) >= 0
+          ? wholeHere(cache, original).catch((error: unknown) => {
+              if (isBug(error)) throw error;
+              diag.warn("cloud", `${original.name}: couldn't bring it here to cut restored excerpts (${scrub(diag.messageOf(error))}); cutting from R2`);
+              return null;
+            })
+          : Promise.resolve(null);
+      driveLocals.set(file, found);
+    }
+    return found;
+  };
   return {
     /** `media` made again from `file` (its own source's, or a replacement for it): the whole file, or the excerpt its source's bounds name. */
     async remake(media: Media, file: string, progress: (bytes: number, total: number | null, name: string) => void): Promise<Made> {
       const [original, local] = await originalOf(file, progress);
-      const url = local ?? (await getUrl(original.key, 6 * HOUR));
       const bounds = /#(\d+)-(\d+)$/u.exec(media.cloud?.source ?? "");
-      if (bounds === null) return wholeMedia(cache, original, url);
+      if (bounds === null) {
+        const url = local ?? (await getUrl(original.key, 6 * HOUR));
+        return wholeMedia(cache, original, url);
+      }
+      const cutFrom = local ?? (await localForExcerpts(file, original)) ?? (await getUrl(original.key, 6 * HOUR));
       const ext = extension(media.cloud!.original) ?? "mp4";
-      return excerptMedia(cache, original, url, Number(bounds[1]) / 1000, Number(bounds[2]) / 1000, takeChars(fileStem(original.name) ?? "footage", 40), ext);
+      return excerptMedia(cache, original, cutFrom, Number(bounds[1]) / 1000, Number(bounds[2]) / 1000, takeChars(fileStem(original.name) ?? "footage", 40), ext);
     },
     async done(): Promise<void> {
       // A YouTube download is on R2 again: its copy here goes.
       for (const pending of originals.values()) {
         const [, local] = await pending.catch((): [null, null] => [null, null]);
         if (local !== null) fs.rmSync(parent(local) ?? local, { recursive: true, force: true });
+      }
+      for (const pending of driveLocals.values()) {
+        const file = await pending.catch(() => null);
+        if (file !== null) fs.rmSync(file, { force: true });
       }
     },
   };
@@ -3346,6 +3370,8 @@ export async function forExport(
   onPrep?: (phase: string, ratio: number) => void,
   /** Aborts any in-flight prep subprocesses or fetches immediately on cancel/preempt. */
   signal?: AbortSignal,
+  /** `picture: false`: the picture is all in the chunk cache (export_farm.ts `assemble`): no stills fetched or excerpts cut, only the sound copied. */
+  options: { picture?: boolean } = {},
 ): Promise<[Project, Originals]> {
   const stop = new AbortController();
   const isCancelled = () => stop.signal.aborted || cancelled();
@@ -3359,7 +3385,7 @@ export async function forExport(
   const originals = new ExportOriginals();
   try {
     if (isCancelled()) throw new Error("cancelled");
-    return await prepareForExport(project, start, end, cache, originals, isCancelled, onPrep, stop.signal);
+    return await prepareForExport(project, start, end, cache, originals, isCancelled, onPrep, stop.signal, options.picture !== false);
   } catch (error) {
     // What it held for the export it didn't hand over goes back to the cleaner.
     originals.release();
@@ -3379,6 +3405,7 @@ async function prepareForExport(
   cancelled: () => boolean,
   onPrep: ((phase: string, ratio: number) => void) | undefined,
   signal: AbortSignal,
+  picture = true,
 ): Promise<[Project, Originals]> {
   const out = structuredClone(project) as Project;
   const needed: [string, string][] = [];
@@ -3437,7 +3464,7 @@ async function prepareForExport(
   // URLs, and a still read through its URL failed the whole export (Nov 2:
   // Kroger, its saved paths another machine's cache, 17 min in: "ImageIO
   // couldn't decode the image").
-  const stills = needed.filter(([mediaId]) => mediaOf(project, mediaId)?.kind === "image");
+  const stills = picture ? needed.filter(([mediaId]) => mediaOf(project, mediaId)?.kind === "image") : [];
   const fetching = new Semaphore(4);
   const fetchedStills = await Promise.all(
     stills.map(async ([mediaId, key]): Promise<string | null> => {
@@ -3499,7 +3526,7 @@ async function prepareForExport(
     lastSaid = key;
     onPrep(line.phase, line.ratio);
   };
-  const excerpts = exportExcerpts.prepare(project, start, end, cache, urls, new Map(needed), cancelled, {
+  const excerpts = (picture ? exportExcerpts.prepare : async () => [])(project, start, end, cache, urls, new Map(needed), cancelled, {
     signal,
     onStep: (done, total) => {
       cut = { done, total };

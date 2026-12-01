@@ -22,7 +22,7 @@ import * as kinds from "../src/kinds.ts";
 import type { Style } from "../src/model.ts";
 import { buildRouter } from "../src/routes.ts";
 import * as script from "../src/script.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import * as can from "../src/writer/can.ts";
 import * as writerStore from "../src/writer/store.ts";
 import { importScript } from "../src/writer_handoff.ts";
@@ -89,7 +89,7 @@ afterEach(() => {
   thumbRows.clear();
   ideasCloud.forget();
   thumbsCloud.forget();
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
   accounts.resetForTests();
 });
 
@@ -177,7 +177,7 @@ test("an edit: made on the channel with no kind of video, opened, listed, change
     const made = await call("POST", "/api/projects", { name: "Ted's case", channel: TED.key, ...SETTINGS });
     expect(made.status).toBe(200);
     const id = (made.body.project as { id: string }).id;
-    expect({ channel: store.get(id)!.project.channel, hq: store.get(id)!.project.hq }).toEqual({ channel: TED.key, hq: true });
+    expect(store.get(id)!.project.channel).toBe(TED.key);
     expect((await call("GET", `/api/projects/${id}`)).status).toBe(200);
     expect(((await call("GET", "/api/projects")).body.projects as { id: string }[]).map((one) => one.id)).toContain(id);
     // The agent's changes, and the person's.
@@ -199,14 +199,14 @@ test("an edit: made on the channel with no kind of video, opened, listed, change
   }
 });
 
-test("an edit from a channel's script, footage or commentary, with no kind of video; V1 scripts still by kind", async () => {
+test("an edit from a channel's script, footage or commentary, with no kind of video; unassigned scripts still by kind", async () => {
   const { app, store, cleanup } = fixtureHome("channel-access-handoff");
   try {
     on(app.store.home);
     mock.cloud.convex.channels = [TED, OTHER];
     accounts.signedInForTests(CHANNEL_ONLY);
     const footage = await importScript(app, written(app.store.home, { channel: TED.key }));
-    expect(store.get(footage.project)!.project).toMatchObject({ channel: TED.key, hq: true, style: "bodycam" });
+    expect(store.get(footage.project)!.project).toMatchObject({ channel: TED.key, style: "bodycam" });
     expect(store.unavailable(footage.project)).toBeNull();
     await expect(importScript(app, written(app.store.home))).rejects.toThrow(kinds.cantMake("edit.interrogation"));
     await expect(importScript(app, written(app.store.home, { channel: OTHER.key }))).rejects.toThrow("isn't given to your account");
@@ -225,7 +225,7 @@ test("a script: a channel's footage script and a commentary made on it, opened a
     // A commentary on the channel (Nov 21: commentary's home is the InternetJanitor channel), with no commentary grant.
     // Only on a channel whose add-on writes them (Sphe, Nov 21: what New script offers comes from the channel's add-ons).
     const both = addons.write("essay-script", true, { scripts: "both" });
-    v2cloud.useSkillsForTests([{ name: addons.skillOf("essay-script"), text: both, key: v2cloud.ownKey("skill", v2cloud.laneKey(TED.key, "script"), addons.skillOf("essay-script")), latest: 1 }]);
+    agentLibrary.useSkillsForTests([{ name: addons.skillOf("essay-script"), text: both, key: agentLibrary.ownKey("skill", agentLibrary.laneKey(TED.key, "script"), addons.skillOf("essay-script")), latest: 1 }]);
     const essay = await call("POST", "/api/writer/scripts/commentary", { title: "Why he's hated", links: [], channel: TED.key });
     expect(essay.status).toBe(200);
     expect(essay.body).toMatchObject({ channel: TED.key, sourceKind: "commentary" });

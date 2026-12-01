@@ -24,6 +24,7 @@ import { cleanGuide, cleanTitle, guideProblem, lengthStyle, titleProblem } from 
 import * as run from "./run.ts";
 import { stale } from "../run_lease.ts";
 import * as sources from "./sources.ts";
+import * as frames from "./frames.ts";
 
 type Context = RouteContext<App>;
 
@@ -420,6 +421,8 @@ async function fromCard(given: string, workspace: Workspace): Promise<string> {
 }
 
 export function routes(router: Router<App>): void {
+  // The case's video, read by FFmpeg for its frames (frames.ts).
+  frames.routes(router);
   router
     .get("/api/ideas/workspaces", () => {
       guard();
@@ -436,7 +439,7 @@ export function routes(router: Router<App>): void {
     .post("/api/ideas", async (context: Context) => {
       guard();
       const body = await readJson<{ links?: unknown; steer?: unknown; summary?: unknown; footage?: unknown; workspace?: unknown; channel?: unknown }>(context);
-      const channel = await channels.channelFor(body.channel, context.app.store.home);
+      const channel = await channels.channelFor(body.channel);
       // A channel's idea: the channel given is all it takes (Nov 21; one given since this token was issued, a fresh
       // token first), kept in a workspace of theirs when they have one. Any other: a workspace they work on.
       const workspace = channel !== null && (body.workspace === undefined || body.workspace === null || body.workspace === "") ? (workspacesOf()[0] ?? "interrogation") : workspaceIn(body.workspace);

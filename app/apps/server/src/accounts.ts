@@ -6,10 +6,16 @@
 // and `state`, the browser sent to `/app/authorize`, and the code back on
 // this server's own loopback address (`http://127.0.0.1:<port>/callback`),
 // exchanged at `/app/token`. The refresh token lives in the macOS Keychain
-// (keychain.ts), one per Edit home; the access token (a JWT, an hour) only
-// in memory, renewed quietly a few minutes before it runs out. Refresh
-// tokens rotate on every use, so one refresh runs at a time. Signing out
-// revokes the refresh token there and forgets it here.
+// (keychain.ts), one per Edit home; the access token (a JWT, 10 minutes for
+// Edit since Dec 2026) only in memory, renewed quietly 5 minutes before it
+// runs out. Refresh tokens rotate on every use, so one refresh runs at a
+// time. Signing out revokes the refresh token there and forgets it here.
+//
+// Each sign-in names this machine (`machine_id`, machine.ts), and the site
+// keeps it on the sign-in: kicking the machine from the farm (`edit machine
+// <name> kick`) ends it, so the next renewal is refused (`invalid_grant`: signed
+// out, said once, the farm's worker idle), and signing in again there is
+// refused until an admin unkicks it.
 //
 // While the team moves over, a signed-out Edit still uses the shared token
 // (relay.ts); once that goes, signing in is the only way in. Nothing here
@@ -27,6 +33,7 @@ import { idle, inArea, runPromise, runtime } from "./effect/runtime.ts";
 import * as service from "./effect/service.ts";
 import { readJson, type Router } from "./http/router.ts";
 import * as keychain from "./keychain.ts";
+import * as machine from "./machine.ts";
 import * as windowFocus from "./window_focus.ts";
 import { BUILD } from "./version.ts";
 
@@ -638,7 +645,7 @@ export async function beginDevice(app: App, via: string): Promise<NonNullable<St
     while (state.device === started && Date.now() < started.expires) {
       yield* idle(wait);
       if (state.device !== started) return;
-      const asked = yield* postEffect("/app/token", { grant_type: DEVICE_GRANT, device_code: device, client_id: CLIENT }, via).pipe(Effect.result);
+      const asked = yield* postEffect("/app/token", { grant_type: DEVICE_GRANT, device_code: device, client_id: CLIENT, machine_id: machine.id() }, via).pipe(Effect.result);
       if (asked._tag === "Failure") {
         // Offline for a moment: keep asking while the code lasts.
         yield* Effect.logWarning(`waiting for the device sign-in: ${asked.failure.message}`);
@@ -714,7 +721,7 @@ export async function finish(app: App, query: URLSearchParams): Promise<{ ok: bo
   const code = query.get("code");
   if (code === null || code === "") return { ok: false, message: "The accounts site sent no code back." };
   try {
-    const { status: answered, value } = await post("/app/token", { grant_type: "authorization_code", code, code_verifier: pending.verifier, redirect_uri: pending.redirect, client_id: CLIENT });
+    const { status: answered, value } = await post("/app/token", { grant_type: "authorization_code", code, code_verifier: pending.verifier, redirect_uri: pending.redirect, client_id: CLIENT, machine_id: machine.id() });
     if (answered !== 200) throw new Error(typeof value.error_description === "string" ? value.error_description : typeof value.error === "string" ? value.error : `the accounts site answered ${answered}`);
     await take(app.store.home, value);
     state.device = null;

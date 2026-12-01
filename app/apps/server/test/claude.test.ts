@@ -111,13 +111,10 @@ function agentsWith(home: ReturnType<typeof fixtureHome>, hangs = false) {
 
 const stream = (event: Record<string, unknown>) => ({ type: "stream_event", event, parent_tool_use_id: null });
 
-test("an Edit V2 project's turn runs in its effects folder with the file tools, allowed there and nowhere else", async () => {
+test("an edit project's turn runs in its effects folder with the file tools, allowed there and nowhere else", async () => {
   const home = fixtureHome("claude-hq");
   try {
     const project = home.store.create("HQ test", { width: 1920, height: 1080, fps: 30 }).project.id;
-    await home.store.update(project, "test", (made) => {
-      made.hq = true;
-    });
     const { agents, asked, queries } = agentsWith(home);
     await agents.send(project, "Make the evidence board", null, null);
     const { options } = asked[0]!;
@@ -129,11 +126,10 @@ test("an Edit V2 project's turn runs in its effects folder with the file tools, 
     expect(options.permissionMode).toBe("dontAsk");
     // It compacts near the model's whole window, not the other chats' 180k (Sphe, Nov 12).
     expect(options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1000000");
-    expect(String(options.systemPrompt)).toContain("THIS IS AN EDIT V2 VIDEO");
+    expect(String(options.systemPrompt)).toContain("VIDEO EDITING");
     // Opus 5.5 thinking high until the person picks in it, whatever another project's on (Sphe, Nov 16; Fable 5.2 until then).
     expect(options.model).toBe("claude-opus-5-5");
     expect(options.effort).toBe("high");
-    expect(agents.revising(project)).toBe(false);
     expect(agents.modelName(project)).toBe("Opus 5.5");
     expect(String(options.systemPrompt)).toContain("- look_at_effect(name: string, beside?: object, detail?: normal|full, end?: number, every_frame?: boolean, grid?: boolean, start?: number, times?: array, zoom?: object)");
     expect(String(options.systemPrompt)).toContain("- fetch_font(family: string, weights?: array)");
@@ -144,43 +140,35 @@ test("an Edit V2 project's turn runs in its effects folder with the file tools, 
 
     // Its own pick in the menu, at any time (Sphe, Nov 11): the next turn is on it, the other chats' pick untouched.
     modelChoice.pickFor(project, "claude-sonnet-5-5");
-    modelChoice.save({ ...modelChoice.current(), hq_effort: "medium" });
-    expect(JSON.parse(fs.readFileSync(`${home.home}/models.json`, "utf8"))).toEqual({ revision: "claude-opus-5-5", effort: "medium", hq_effort: "medium", projects: { [project]: "claude-sonnet-5-5" } });
+    modelChoice.save({ ...modelChoice.current(), edit_effort: "medium" });
+    expect(JSON.parse(fs.readFileSync(`${home.home}/models.json`, "utf8"))).toEqual({ revision: "claude-opus-5-5", effort: "medium", edit_effort: "medium", projects: { [project]: "claude-sonnet-5-5" } });
     expect(agents.modelName(project)).toBe("Sonnet 5.5");
-    expect(agents.revising(project)).toBe(false);
     await agents.send(project, "Make it red", null, null);
     expect(asked[1]!.options.model).toBe("claude-sonnet-5-5");
     expect(asked[1]!.options.effort).toBe("medium");
     expect(asked[1]!.options.resume).toBe("session-hq");
-    // The other chats' pick changed: HQ's stays.
+    // The other chats' pick changed: edit_effort stays.
     modelChoice.save({ ...modelChoice.current(), effort: "low" });
-    expect(modelChoice.current()).toMatchObject({ hq_effort: "medium", projects: { [project]: "claude-sonnet-5-5" } });
-    // A new Edit V2 project opens on Opus 5.5, though the last pick was Sonnet's (Sphe, Nov 16).
+    expect(modelChoice.current()).toMatchObject({ edit_effort: "medium", projects: { [project]: "claude-sonnet-5-5" } });
+    // A new project opens on Opus 5.5, though the last pick was Sonnet's (Sphe, Nov 16).
     const next = home.store.create("HQ next", { width: 1920, height: 1080, fps: 30 }).project.id;
-    await home.store.update(next, "test", (made) => {
-      made.hq = true;
-    });
     expect(agents.modelName(next)).toBe("Opus 5.5");
     expect(agents.turnModel(next)).toBe("claude-opus-5-5");
-    // Another project is as it was: Opus to build, at the other chats' level.
+    // Unassigned edits use their own model and the edit effort too.
     const other = home.store.create("Not HQ", { width: 1920, height: 1080, fps: 30 }).project.id;
     expect(agents.modelName(other)).toBe("Opus 5.5");
     await agents.send(other, "Tighten the intro", null, null);
-    expect(asked[2]!.options.model).toBe("opus");
-    expect(asked[2]!.options.effort).toBe("low");
+    expect(asked[2]!.options.model).toBe("claude-opus-5-5");
+    expect(asked[2]!.options.effort).toBe("medium");
   } finally {
     modelChoice.save({});
     home.cleanup();
   }
 });
 
-/** An Edit V2 project with the agent on Claude Code, for one test. */
+/** A project with the agent on Claude Code, for one test. */
 async function hqProject(name: string) {
-  const made = claudeProject(name);
-  await made.home.store.update(made.project, "test", (draft) => {
-    draft.hq = true;
-  });
-  return made;
+  return claudeProject(name);
 }
 
 /** A stand-in query's turn ending as it should. */
@@ -319,24 +307,6 @@ test("a queue left when Edit quit goes on after the turn a restart carries on", 
   }
 });
 
-test("any other project still refuses a message while its turn runs, exactly as before", async () => {
-  const { home, project, agents, asked } = claudeProject("claude-no-queue");
-  try {
-    await agents.send(project, "Go", null, null);
-    await expect(agents.message(project, "More", null, null, "", [], 10)).rejects.toThrow("the agent is still working; stop it or wait");
-    await expect(agents.send(project, "More", null, null)).rejects.toThrow("the agent is still working; stop it or wait");
-    await settle();
-    expect(asked.length).toBe(1);
-    expect(agents.withChat(project).queue).toEqual([]);
-    await expect(agents.steer(project, "queued-1")).rejects.toThrow("only an Edit V2 chat queues messages");
-    // Nothing queued in its file.
-    expect(JSON.parse(fs.readFileSync(home.store.chatPath(project), "utf8")).queue).toBeUndefined();
-  } finally {
-    agents.shutdown();
-    home.cleanup();
-  }
-});
-
 test("claude is the default provider and a turn streams text and edit tools onto the chat", async () => {
   const home = fixtureHome("claude");
   try {
@@ -346,17 +316,17 @@ test("claude is the default provider and a turn streams text and edit tools onto
     await agents.send(project, "Tighten the intro", null, null);
     const { prompt, options } = asked[0]!;
     expect(prompt).toBe("Tighten the intro");
-    expect(options.model).toBe("opus");
-    expect(options.effort).toBe("medium");
-    expect(options.tools).toEqual([]);
-    expect(options.allowedTools).toEqual(["mcp__edit"]);
+    expect(options.model).toBe("claude-opus-5-5");
+    expect(options.effort).toBe("high");
+    expect(options.tools).toEqual(["Read", "Write", "Edit", "Glob", "Grep"]);
+    expect(options.allowedTools).toContain("mcp__edit");
     expect(options.permissionMode).toBe("dontAsk");
     expect(options.settingSources).toEqual([]);
     expect(options.strictMcpConfig).toBe(true);
     expect(options.pathToClaudeCodeExecutable).toBe("/test/claude");
     expect(options.mcpServers).toEqual({ edit: { type: "http", url: `http://127.0.0.1:7700/mcp?project=${project}` } });
     expect(options.resume).toBeUndefined();
-    expect(options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("180000");
+    expect(options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1000000");
     expect(String(options.systemPrompt)).toContain("call them directly");
     expect(String(options.systemPrompt)).not.toContain("yield_time_ms");
 
@@ -474,7 +444,7 @@ test("a chat saved from the Codex days starts a new Claude conversation, and sto
 
     await agents.send(project, "Go", null, null);
     expect(asked[0]!.options.resume).toBeUndefined();
-    expect(asked[0]!.options.model).toBe("opus");
+    expect(asked[0]!.options.model).toBe("claude-opus-5-5");
 
     await agents.stop(project);
     expect(queries[0]!.interrupted()).toBe(true);
@@ -839,11 +809,11 @@ test("a resumed session is told once what changed in the tools; a fresh one isn'
     older.look_at_media = older.look_at_media!.filter((arg) => arg !== "pick");
     delete older.wait;
     delete older.listen;
-    agents.withChat(project).tools = toolChanges.schemaOf(older, now.skills.filter((skill) => skill !== "walkthrough"));
+    agents.withChat(project).tools = toolChanges.schemaOf(older);
     await agents.send(project, "Find a shot of the house", null, null);
     expect(asked[1]!.options.resume).toBe("session-1");
     expect(asked[1]!.prompt).toBe(
-      "(Edit updated since this chat last looked at its tools: look_at_media gained pick; new tools listen, wait; new skill walkthrough. Use what's new where it fits; the tools' current descriptions say how.)\n\nFind a shot of the house",
+      "(Edit updated since this chat last looked at its tools: look_at_media gained pick; new tools listen, wait. Use what's new where it fits; the tools' current descriptions say how.)\n\nFind a shot of the house",
     );
     await finish(1, "session-1");
     // Told once: the next turn on the same build carries no note.
@@ -910,164 +880,6 @@ test("files attached to a message: pictures go to Claude as pictures, the rest n
     ]);
     const saved = JSON.parse(JSON.stringify(agents.chat(project))) as { entries: { attachments?: unknown }[] };
     expect(saved.entries[0]!.attachments).toEqual(user.attachments);
-  } finally {
-    home.cleanup();
-  }
-});
-
-test("a whole edit done, a fresh-eyes final pass runs as a sub-agent: a card in the main chat that opens its own chat", async () => {
-  // The user, Nov 1: "launch it as a sub agent, that just has this message… click into the sub agent to view it and go back".
-  const home = fixtureHome("claude-fresh-eyes");
-  const sleep = timing.sleep;
-  const later = timing.later;
-  timing.sleep = async () => {};
-  timing.later = (_ms, work) => void Promise.resolve().then(work);
-  // The person is on Home, Edit in front: told by a toast once the whole edit, fresh eyes and all, is done.
-  const heard: { how: string; notice: notices.Notice }[] = [];
-  const viewer = notices.connect((text) => heard.push(JSON.parse(text) as (typeof heard)[number]));
-  notices.heard(viewer, JSON.stringify({ type: "attention", focused: true, path: "/" }));
-  try {
-    const project = home.store.create("Fresh eyes", { width: 1920, height: 1080, fps: 30 }).project.id;
-    const { agents, asked, queries } = agentsWith(home);
-    await agents.send(project, "Start the edit", null, null);
-    const q = queries[0]!;
-    q.push({ type: "system", subtype: "init", session_id: "session-main" });
-    q.push({ type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "tool_use", id: "toolu_skill", name: "mcp__edit__skill", input: { name: "edit-workflow" } }] } });
-    q.push({ type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "toolu_skill", content: [{ type: "text", text: "ok" }] }] } });
-    q.push({ type: "result", subtype: "success", is_error: false, usage: {} });
-    q.end();
-    for (let tries = 0; queries.length < 2 && tries < 100; tries++) await settle();
-    const main = agents.chat(project) as { entries: { kind: string; text: string; status?: string; detail?: string }[] };
-    const card = main.entries.find((item) => item.kind === "subagent")!;
-    expect(card).toMatchObject({ text: "Fresh-eyes final pass", status: "running", detail: `${project}~review` });
-    // Its own turn, with just the message, in its own chat and conversation.
-    expect(String(asked[1]!.prompt)).toContain("with fresh eyes");
-    expect(asked[1]!.options.resume).toBeUndefined();
-    const sub = agents.chat(`${project}~review`) as { entries: { kind: string }[]; running: boolean };
-    expect(sub.entries.map((item) => item.kind)).toEqual(["user"]);
-    expect(sub.running).toBe(true);
-    // The main turn's end isn't the edit's: nothing said while the pass runs.
-    expect(heard).toEqual([]);
-    const review = queries[1]!;
-    review.push({ type: "result", subtype: "success", is_error: false, usage: {} });
-    review.end();
-    await settle();
-    const after = agents.chat(project) as { entries: { kind: string; status?: string }[] };
-    expect(after.entries.find((item) => item.kind === "subagent")!.status).toBe("done");
-    expect(agents.runningProjects()).toEqual([]);
-    expect(heard).toEqual([{ type: "notice", how: "toast", notice: { key: expect.any(String), title: "The edit is ready", body: "Fresh eyes", path: `/p/${project}` } }] as never);
-  } finally {
-    timing.sleep = sleep;
-    timing.later = later;
-    notices.resetForTests();
-    home.cleanup();
-  }
-});
-
-test("opus builds the edit; once it's built, a revision is on the model menu's pick (Opus until picked), through a new chat (Sphe, Nov 7)", async () => {
-  const { home, project, agents, asked, queries } = claudeProject("claude-revision-model");
-  try {
-    await agents.send(project, "Start the edit", null, null);
-    expect(asked[0]!.options.model).toBe("opus");
-    expect(agents.chat(project)).toMatchObject({ model_name: "Opus 5.5" });
-    // The turn did the whole edit but left flags: Edit's follow-up to it is still the build, on Opus.
-    const chat = agents.withChat(project);
-    const before = agentHooks.unfinished;
-    const freshEyes = agentHooks.freshEyes;
-    agentHooks.unfinished = () => ({ note: "(Edit, automatically) The edit left 3 flags.", count: 3 });
-    agentHooks.freshEyes = false;
-    try {
-      chat.entries.push({ id: "t1", kind: "tool", tool: "skill", text: "edit-workflow", status: "done", at: 0, updated: 0 });
-      queries[0]!.push({ type: "result", subtype: "success", is_error: false, usage: {} });
-      queries[0]!.end();
-      await Bun.sleep(1100);
-      await settle();
-      expect(asked[1]!.prompt).toBe("(Edit, automatically) The edit left 3 flags.");
-      expect(asked[1]!.options.model).toBe("opus");
-      expect(chat.built).toBeNull();
-      // Nothing left after it: the edit is built, kept in the chat's file.
-      agentHooks.unfinished = () => null;
-      queries[1]!.push({ type: "result", subtype: "success", is_error: false, usage: {} });
-      queries[1]!.end();
-      await settle();
-    } finally {
-      agentHooks.unfinished = before;
-      agentHooks.freshEyes = freshEyes;
-    }
-    expect(chat.built).not.toBeNull();
-    expect(JSON.parse(fs.readFileSync(home.store.chatPath(project), "utf8")).built).toBe(chat.built);
-    expect(agents.chat(project)).toMatchObject({ model_name: "Opus 5.5", revising: true, effort: null });
-    expect(agents.turnModel(project, "Make the intro shorter")).toBe("claude-opus-5-5");
-    // Sonnet picked for the scripts and ideas: this project's own pick is still Opus (Sphe, Nov 16).
-    modelChoice.save({ revision: "claude-sonnet-5-5", effort: "high" });
-    expect(agents.turnModel(project, "Make the intro shorter")).toBe("claude-opus-5-5");
-    // Sonnet picked in this project's menu (kept in the home): its revisions are Sonnet's, at the picked level.
-    modelChoice.pickFor(project, "claude-sonnet-5-5");
-    expect(JSON.parse(fs.readFileSync(`${home.home}/models.json`, "utf8"))).toEqual({ revision: "claude-sonnet-5-5", effort: "high", hq_effort: "high", projects: { [project]: "claude-sonnet-5-5" } });
-    expect(agents.chat(project)).toMatchObject({ model_name: "Sonnet 5.5" });
-    // A new chat on the built edit still revises it.
-    agents.reset(project);
-    expect(agents.withChat(project).entries).toEqual([]);
-    expect(agents.turnModel(project, "Make the intro shorter")).toBe("claude-sonnet-5-5");
-    await agents.send(project, "Make the intro shorter", null, null);
-    expect(asked.at(-1)!.options.model).toBe("claude-sonnet-5-5");
-    expect(asked.at(-1)!.options.effort).toBe("high");
-    // Asking for it again from the start is a build.
-    expect(agents.turnModel(project, "Redo the whole edit from the top")).toBe("opus");
-    expect(agents.turnModel(project, "start over on this edit")).toBe("opus");
-    // The fresh-eyes pass is a revision.
-    expect(agents.turnModel(`${project}~review`)).toBe("claude-sonnet-5-5");
-  } finally {
-    modelChoice.save({});
-    home.cleanup();
-  }
-});
-
-test("a turn that ends listing what it didn't get to is sent back to it, only while each pass leaves fewer (Nov 6)", async () => {
-  const { home, project, agents, asked, queries } = claudeProject("claude-notes-left");
-  try {
-    await agents.send(project, "The team's notes: 1:21 profile, 1:58 words, 2:58 white text", null, null);
-    const chat = agents.withChat(project);
-    const ends = (n: number, text: string) => {
-      chat.entries.push({ id: `a${n}`, kind: "assistant", text, at: 0, updated: 0 });
-      queries[n]!.push({ type: "result", subtype: "success", is_error: false, usage: {} });
-      queries[n]!.end();
-    };
-    ends(0, "**Done**\n- 1:21 profile\n\n**Still open:**\n- 1:58 words: not done\n- 2:58 white text: not done");
-    await settle();
-    // In the second before the follow-up starts, the turn still counts as running: no restart lands in the gap.
-    expect(agents.withChat(project).running).toBe(false);
-    expect(agents.hasRunningTurns()).toBe(true);
-    await askedCount(asked, 2);
-    expect(asked[1]!.prompt).toStartWith("(Edit, automatically) Your turn ended with 2 of what was asked still open:\n- 1:58 words: not done\n- 2:58 white text");
-    // One fewer: asked again.
-    ends(1, "**Still open:**\n- 2:58 white text: not done");
-    await askedCount(asked, 3);
-    expect(asked[2]!.prompt).toStartWith("(Edit, automatically) Your turn ended with 1 of");
-    // No fewer: left to the user (nothing arrives: waited well past the follow-up's second).
-    ends(2, "**Still open:**\n- 2:58 white text: not done");
-    await Bun.sleep(2000);
-    await settle();
-    expect(asked.length).toBe(3);
-  } finally {
-    home.cleanup();
-  }
-});
-
-test("an edit shared for review is built, as is one a kept chat shows was done", () => {
-  const { home, project, agents } = claudeProject("claude-built-elsewhere");
-  try {
-    expect(agents.isBuilt(project)).toBe(false);
-    fs.writeFileSync(`${home.home}/reviews.json`, JSON.stringify({ cursor: 0, shared: { [project]: { reviewId: "r", url: "u", versions: [] } }, notes: {} }));
-    expect(agents.isBuilt(project)).toBe(true);
-    fs.rmSync(`${home.home}/reviews.json`);
-    // A chat from before the mark: a turn before the latest message did the whole edit.
-    agents.withChat(project).entries.push(
-      { id: "u1", kind: "user", text: "Start the edit", at: 0, updated: 0 },
-      { id: "t1", kind: "tool", tool: "skill", text: "edit-workflow", at: 0, updated: 0 },
-      { id: "u2", kind: "user", text: "Shorter intro", at: 0, updated: 0 },
-    );
-    expect(agents.isBuilt(project)).toBe(true);
   } finally {
     home.cleanup();
   }
@@ -1338,9 +1150,6 @@ test("a turn Edit starts itself after the person's (the end-of-turn check's fix,
   notices.heard(viewer, JSON.stringify({ type: "attention", focused: true, path: "/" }));
   try {
     const project = home.store.create("One notice", { width: 1920, height: 1080, fps: 30 }).project.id;
-    await home.store.update(project, "test", (made) => {
-      made.hq = true;
-    });
     const { agents, queries } = agentsWith(home);
     const answer = async (index: number, text: string) => {
       for (let tries = 0; queries.length <= index && tries < 100; tries++) await settle();

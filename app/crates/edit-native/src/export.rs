@@ -106,6 +106,78 @@ pub async fn encoders() -> napi::Result<serde_json::Value> {
     .await
 }
 
+#[napi(object)]
+pub struct ChunkInput {
+    pub project: ExportProject,
+    #[napi(ts_type = "ExportOptions")]
+    pub options: serde_json::Value,
+    #[napi(ts_type = "Plan")]
+    pub plan: serde_json::Value,
+    /// Media id → what it is (exports.ts `contentsOf`), as the export is given it.
+    pub contents: Option<std::collections::HashMap<String, String>>,
+}
+
+#[napi(object)]
+pub struct PlannedChunk {
+    pub key: String,
+    /// Frames `[start, end)` of the timeline.
+    pub start: f64,
+    pub end: f64,
+}
+
+#[napi(object)]
+pub struct ChunkPlan {
+    pub chunks: Vec<PlannedChunk>,
+    /// The encoder profile they're made with (`export::EncoderProfile`).
+    pub encoder: String,
+    /// The file each is kept as in the chunk cache, by key (`<cache>/render-chunks/<key>.<extension>`).
+    pub extension: String,
+}
+
+/// The chunks an export is made of, each keyed by its content, and their
+/// encoder profile (`render::export_chunks`); null when it isn't made in
+/// chunks. Off the server's thread: it evaluates every frame.
+#[napi(ts_return_type = "Promise<ChunkPlan | null>")]
+pub async fn export_chunks(input: ChunkInput) -> napi::Result<Option<ChunkPlan>> {
+    crate::blocking("planning an export's chunks", move || {
+        let project: Project = crate::project::parse(&input.project.json)?;
+        let options = options_of(input.options)?;
+        let plan: Plan =
+            serde_json::from_value(input.plan).map_err(|error| format!("plan: {error}"))?;
+        let contents = input.contents.unwrap_or_default();
+        let Some((chunks, profile)) =
+            edit_engine::render::export_chunks(&project, &options, &plan, &contents)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ChunkPlan {
+            chunks: chunks
+                .into_iter()
+                .map(|chunk| PlannedChunk {
+                    key: chunk.key,
+                    start: chunk.start as f64,
+                    end: chunk.end as f64,
+                })
+                .collect(),
+            encoder: profile.name().to_owned(),
+            extension: options.format.extension().to_owned(),
+        }))
+    })
+    .await
+}
+
+/// The encoder profiles this machine makes chunks with, best first (`export::encoders_here`).
+#[napi(ts_return_type = "Promise<string[]>")]
+pub async fn encoder_profiles() -> napi::Result<Vec<String>> {
+    crate::blocking("listing encoder profiles", || {
+        Ok(edit_engine::export::encoders_here()
+            .into_iter()
+            .map(|profile| profile.name().to_owned())
+            .collect())
+    })
+    .await
+}
+
 /// Every export running, so `shutdown` can cancel them.
 static RUNNING: Mutex<Vec<Weak<AtomicBool>>> = Mutex::new(Vec::new());
 
@@ -143,6 +215,10 @@ pub struct ExportStart {
     /// Smooth playback's render: it doesn't take the foreground, so imports
     /// and background work run on beside it (`media::as_background`).
     pub background: Option<bool>,
+    /// Only these chunks (keys from `exportChunks`), rendered into the chunk
+    /// cache, nothing joined and `output` left alone: the farm's chunk tasks
+    /// and the idle pre-render (`render::render_chunks`).
+    pub render_only: Option<Vec<String>>,
 }
 
 /// Seconds `from..to` of the cloud object `object` (its URL without the query), in `path`, whose time 0 is `from`.
@@ -208,6 +284,7 @@ impl ExportJob {
             edit_engine::excerpts::add(&object, list);
         }
         let contents = job.contents.unwrap_or_default();
+        let render_only = job.render_only;
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut running = RUNNING.lock();
@@ -224,6 +301,19 @@ impl ExportJob {
             }
             let started = Instant::now();
             let export = || {
+                if let Some(keys) = &render_only {
+                    return edit_engine::render::render_chunks(
+                        &project,
+                        &options,
+                        &plan,
+                        &cache,
+                        &contents,
+                        keys,
+                        &stop,
+                        &mut |progress| crate::report(&on_progress, f64::from(progress)),
+                    )
+                    .map(|_| ());
+                }
                 edit_engine::render::export_file_of(
                     &project,
                     &options,

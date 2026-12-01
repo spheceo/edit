@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as nodePath from "node:path";
 
-import { asLengths, copyProblem, decodeProblem, lengthsOf, oddPieces, reviewCopyProblem } from "../src/review_check.ts";
+import { copyProblem, decodeProblem, lengthsOf, oddPieces, reviewCopyProblem } from "../src/review_check.ts";
 import * as tools from "../src/tools.ts";
 
 test("a copy is refused unless its picture plays as the export's and its sound as its picture", () => {
@@ -26,8 +26,6 @@ test("a copy is refused unless its picture plays as the export's and its sound a
   const long = { video: 7344, frames: 220320, audio: 7344 };
   expect(copyProblem({ ...long }, long, 30)).toBeNull();
   // The cloud's measurements, as its JSON gives them.
-  expect(asLengths({ video: "12.5", frames: 375, audio: null })).toEqual({ video: 12.5, frames: 375, audio: null });
-  expect(asLengths(undefined)).toBeNull();
 });
 
 test("a copy joined with a piece's last frame held is caught from the file itself", async () => {

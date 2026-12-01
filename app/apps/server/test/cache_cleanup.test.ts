@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 
 import { createHash } from "node:crypto";
 
-import { cleanCache, cleanCloudPreviews, cleanPass, ownerToken } from "../src/cache_cleanup.ts";
+import { cleanCache, cleanCloudPreviews, cleanExports, cleanPass, ownerToken } from "../src/cache_cleanup.ts";
 import { ledger } from "../src/storage.ts";
 import { pin } from "../src/export_excerpts.ts";
 import { forget, markOpened } from "../src/opened.ts";
@@ -703,3 +703,51 @@ test("a file two projects use goes only once neither is in work, and with the la
     cleanup();
   }
 });
+
+test("cleanExports removes superseded plain R2 export archives once a newer export is a week old, never latest/review/effect keys", async () => {
+  const { store, app, cleanup } = fixtureHome("cache-exports-r2");
+  try {
+    const day = 24 * 3600 * 1000;
+    const now = Date.now();
+    const exportsDir = `${store.home}/exports`;
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const v1 = `${exportsDir}/v1.mp4`;
+    const v2 = `${exportsDir}/v2.mp4`;
+    const v3 = `${exportsDir}/v3.mp4`;
+    const v4 = `${exportsDir}/v4.mp4`;
+    fs.writeFileSync(v1, "1");
+    fs.writeFileSync(v2, "2");
+    fs.writeFileSync(v3, "3");
+    fs.writeFileSync(v4, "4");
+    for (const [p, age] of [[v1, 20 * day], [v2, 15 * day], [v3, 12 * day], [v4, 8 * day]] as const) {
+      const t = (now - age) / 1000;
+      fs.utimesSync(p, t, t);
+    }
+    fs.writeFileSync(`${store.home}/exports.json`, JSON.stringify({
+      p1: [
+        { path: v1, name: "v1.mp4", finished_ms: now - 20 * day, bytes: 1, cloudKey: "edit/exports/p1/v1.mp4" },
+        { path: v2, name: "v2.mp4", finished_ms: now - 15 * day, bytes: 1, cloudKey: "edit/reviews/p1/v2.mp4" },
+        { path: v3, name: "v3.mp4", finished_ms: now - 12 * day, bytes: 1, cloudKey: "edit/exports/p1/effect-abc.mov" },
+        { path: v4, name: "v4.mp4", finished_ms: now - 8 * day, bytes: 1, cloudKey: "edit/exports/p1/v4.mp4" },
+      ],
+      pRecent: [
+        { path: `${exportsDir}/r1.mp4`, name: "r1.mp4", finished_ms: now - 10 * day, bytes: 1, cloudKey: "edit/exports/pRecent/r1.mp4" },
+        { path: `${exportsDir}/r2.mp4`, name: "r2.mp4", finished_ms: now - 2 * day, bytes: 1, cloudKey: "edit/exports/pRecent/r2.mp4" },
+      ],
+    }));
+    const deleted: string[] = [];
+    await cleanExports(app, false, now, async (keys) => {
+      deleted.push(...keys);
+    });
+    expect(deleted).toEqual(["edit/exports/p1/v1.mp4"]);
+    const after = JSON.parse(fs.readFileSync(`${store.home}/exports.json`, "utf8")) as Record<string, { name: string; cloudKey?: string }[]>;
+    expect(after.p1?.find((r) => r.name === "v1.mp4")?.cloudKey).toBeUndefined();
+    expect(after.p1?.find((r) => r.name === "v2.mp4")?.cloudKey).toBe("edit/reviews/p1/v2.mp4");
+    expect(after.p1?.find((r) => r.name === "v3.mp4")?.cloudKey).toBe("edit/exports/p1/effect-abc.mov");
+    expect(after.p1?.find((r) => r.name === "v4.mp4")?.cloudKey).toBe("edit/exports/p1/v4.mp4");
+    expect(after.pRecent?.find((r) => r.name === "r1.mp4")?.cloudKey).toBe("edit/exports/pRecent/r1.mp4");
+  } finally {
+    cleanup();
+  }
+});
+

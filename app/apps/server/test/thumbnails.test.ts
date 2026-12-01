@@ -5,12 +5,13 @@ import { placesOf as graphicsPlaces, repoint } from "../src/thumbnails/graphics.
 import { graphicPage } from "../src/thumbnails/render.ts";
 import { addComment, canonical, commentOf, editComment, describeComments, designOf, labelOf, layerOf, makeVersion, openComments, record, removeVersion, step, switchVersion, takeFinal } from "../src/thumbnails/design.ts";
 import { baseBrief, changed, fresh, pickModel } from "../src/thumbnails/run.ts";
-import type { Model } from "../src/thumbnails/openart.ts";
+import type { Account, Model } from "../src/thumbnails/openart.ts";
 import { paramsOf, stateOf } from "../src/thumbnails/openart.ts";
 import * as cloud from "../src/thumbnails/cloud.ts";
 import { withStops } from "../src/thumbnails/cloud.ts";
 import * as teamDocs from "../src/team_docs.ts";
 import * as jobs from "../src/jobs.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import * as run from "../src/thumbnails/run.ts";
 import { scratch } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
@@ -306,20 +307,123 @@ test("undo and redo walk one timeline, the person's changes and Claude's alike",
   expect(labelOf(captioned, { layers: [...captioned.layers].reverse() })).toBe("reordered the layers");
 });
 
-test("the OpenArt account in use: the first until another of the team's is picked, kept on this Mac", async () => {
+test("the OpenArt account a picture goes on: the richest at first, kept while balances are close, left once it can't afford one or another has twice its credits", async () => {
   const openart = await import("../src/thumbnails/openart.ts");
+  const [one, two] = openart.ACCOUNTS as [Account, Account];
+  const credits = (a: number | null, b: number | null) => new Map([[one.id, a], [two.id, b]]);
+  expect(openart.pick(credits(100, 900), null, 0).id).toBe(two.id);
+  expect(openart.pick(credits(null, null), null, 0).id).toBe(one.id);
+  // Close balances never flip-flop.
+  expect(openart.pick(credits(1000, 1300), one, 20).id).toBe(one.id);
+  expect(openart.pick(credits(1300, 1000), two, 20).id).toBe(two.id);
+  // Clearly more (SWITCH_WHEN times) on the other: it takes over.
+  expect(openart.pick(credits(400, 400 * openart.SWITCH_WHEN), one, 20).id).toBe(two.id);
+  // The one in use can't afford the picture, or is empty: the one that can.
+  expect(openart.pick(credits(15, 25), one, 20).id).toBe(two.id);
+  expect(openart.pick(credits(0, 5), one, 0).id).toBe(two.id);
+  // Neither can: stays put (and OpenArt says so plainly).
+  expect(openart.pick(credits(5, 10), one, 20).id).toBe(one.id);
+  // The one in use not answering: one that did.
+  expect(openart.pick(credits(null, 50), one, 20).id).toBe(two.id);
+  // The old per-Mac choice is removed on start.
   const fs = await import("node:fs");
   const home = fs.mkdtempSync(`${(await import("node:os")).tmpdir()}/openart-`);
+  fs.writeFileSync(`${home}/openart-account.json`, JSON.stringify({ account: two.id }));
   openart.useHome(home);
-  expect(openart.current().id).toBe(openart.ACCOUNTS[0]!.id);
-  expect(() => openart.choose("someone-elses")).toThrow("There's no OpenArt account someone-elses");
-  openart.choose(openart.ACCOUNTS[0]!.id);
-  expect(JSON.parse(fs.readFileSync(`${home}/openart-account.json`, "utf8"))).toEqual({ account: openart.ACCOUNTS[0]!.id });
-  // A saved account the code no longer has falls back to the first.
-  fs.writeFileSync(`${home}/openart-account.json`, JSON.stringify({ account: "gone" }));
-  openart.useHome(home);
-  expect(openart.current().id).toBe(openart.ACCOUNTS[0]!.id);
+  expect(fs.existsSync(`${home}/openart-account.json`)).toBe(false);
+  expect(openart.current().id).toBe(one.id);
   fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("pictures move between the team's OpenArt accounts on their own: the richer, once more after a refusal for credit, a paid one on its own", async () => {
+  const { spyOn } = await import("bun:test");
+  const openart = await import("../src/thumbnails/openart.ts");
+  const fs = await import("node:fs");
+  const home = fs.mkdtempSync(`${(await import("node:os")).tmpdir()}/openart-switch-`);
+  const post = openart.transport.post;
+  const timing = { ...openart.timing };
+  const png = new Uint8Array([137, 80, 78, 71]);
+  const fetched = spyOn(globalThis, "fetch").mockImplementation((async () => new Response(png, { headers: { "content-type": "image/png" } })) as unknown as typeof fetch);
+  const [one, two] = openart.ACCOUNTS as [Account, Account];
+  const credits: Record<string, number> = { [one.id]: 1000, [two.id]: 1200 };
+  const refuse = new Set<string>();
+  let running = false;
+  const asked: string[] = [];
+  const reads: string[] = [];
+  openart.transport.post = async (body, _session, _signal, account) => {
+    const message = body as { id?: number; method: string; params?: { name?: string } };
+    const name = message.params?.name ?? message.method;
+    const answer = (value: unknown) => Response.json({ jsonrpc: "2.0", id: message.id, result: { structuredContent: value } }, { headers: { "mcp-session-id": `s-${account.id}` } });
+    if (name === "openart_account_get") {
+      reads.push(account.id);
+      return answer({ plan: "team", credits: credits[account.id] });
+    }
+    if (name === "openart_model_list") return answer({ models: [{ id: "nano-banana-pro", displayName: "Nano Banana Pro", modes: { image: [{ mode: "text2image", totalCredits: 20, affordable: true }] } }] });
+    if (name === "openart_model_form_get") return answer({ jsonSchema: { properties: { prompt: { type: "string" } } } });
+    if (name === "openart_generate_image") {
+      asked.push(account.id);
+      if (refuse.has(account.id)) return Response.json({ jsonrpc: "2.0", id: message.id, result: { isError: true, content: [{ type: "text", text: "Insufficient credits for this generation." }] } });
+      if (running) return answer({ status: "running", historyId: `h-${account.id}` });
+      credits[account.id]! -= 20;
+      return answer({ status: "completed", resources: [{ url: `https://cdn.openart.ai/${account.id}.png`, mediaType: "image" }] });
+    }
+    if (name === "openart_creation_get") return answer(running ? { status: "running", historyId: `h-${account.id}` } : { status: "completed", resources: [{ url: `https://cdn.openart.ai/${account.id}.png`, mediaType: "image" }] });
+    return answer({});
+  };
+  const request = (prompt: string) => ({ prompt, model: "nano-banana-pro", aspect: "16:9", references: [] });
+  try {
+    openart.useHome(home);
+    openart.timing.wait = 30;
+    openart.timing.poll = 5;
+    // The richer at first; the team's models are listed and priced.
+    expect((await openart.imageModels()).map((model) => [model.id, model.credits, model.affordable])).toEqual([["nano-banana-pro", 20, true]]);
+    expect(await openart.totalCredits()).toBe(2200);
+    const first = await openart.make(request("a"));
+    expect([first.account, first.credits]).toEqual([two.id, 20]);
+    openart.delivered(first.request);
+    // Close balances: it stays put, its credits read again after each picture.
+    credits[one.id] = 1500;
+    const readsBefore = reads.length;
+    expect((await openart.make(request("b"))).account).toBe(two.id);
+    expect(reads.length).toBeGreaterThan(readsBefore);
+    // Depleted: the other takes over, nobody choosing.
+    credits[two.id] = 10;
+    expect((await openart.make(request("c"))).account).toBe(one.id);
+    expect(openart.current().id).toBe(one.id);
+    // OpenArt refuses it for credit though the balance looked fine: asked once more on the other, and only once.
+    credits[two.id] = 2000;
+    refuse.add(one.id);
+    asked.length = 0;
+    expect((await openart.make(request("d"))).account).toBe(two.id);
+    expect(asked).toEqual([one.id, two.id]);
+    // Both refuse: said plainly after the one retry.
+    refuse.add(two.id);
+    credits[one.id] = 5000;
+    asked.length = 0;
+    await expect(openart.make(request("e"))).rejects.toThrow("Insufficient credits");
+    expect(asked).toEqual([one.id, two.id]);
+    refuse.clear();
+    // A picture already paid for (its job still going on its account) is picked up there, never asked again on the richer one.
+    openart.useHome(home);
+    credits[one.id] = 100;
+    credits[two.id] = 100;
+    running = true;
+    await expect(openart.make(request("g"))).rejects.toThrow("Ask for it again");
+    credits[two.id] = 90_000;
+    openart.useHome(home);
+    running = false;
+    asked.length = 0;
+    expect((await openart.make(request("g"))).account).toBe(one.id);
+    expect(asked).toEqual([]);
+    // A new ask goes on the richer.
+    expect((await openart.make(request("i"))).account).toBe(two.id);
+  } finally {
+    openart.transport.post = post;
+    Object.assign(openart.timing, timing);
+    fetched.mockRestore();
+    openart.forgetPending();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("removing a version: the ones after it move down a number, and what showed or was final moves to a neighbour", () => {
@@ -585,3 +689,22 @@ test("Claude on a thumbnail scans a YouTube video and grabs frames from it into 
     cleanup();
   }
 });
+
+test("thumbnail agent system prompt keeps only tool mechanics and the channel's Thumbnails lane, never the legacy house look", () => {
+  try {
+    agentLibrary.useSkillsForTests([
+      { name: "palette", text: "Warm amber highlights and bold white type.", key: agentLibrary.ownKey("skill", agentLibrary.laneKey("ch-thumb", "thumbnails"), "palette") },
+    ]);
+    const prompt = run.systemOf({ channel: "ch-thumb", lane: "thumbnails" });
+    expect(prompt).toContain("OpenArt");
+    expect(prompt).toContain("make_graphic");
+    expect(prompt).toContain("everything this channel's thumbnails are made from");
+    expect(prompt).toContain("Warm amber highlights and bold white type.");
+    for (const legacy of ["The house look", "bodycam-rec", "+0.60", "Arabic-font-2013", "where it differs from the guide above"]) {
+      expect(prompt).not.toContain(legacy);
+    }
+  } finally {
+    agentLibrary.useSkillsForTests([]);
+  }
+});
+

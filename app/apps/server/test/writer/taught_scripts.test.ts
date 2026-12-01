@@ -9,7 +9,7 @@ import type { Script, Word } from "@edit/types/writer";
 
 import * as accounts from "../../src/accounts.ts";
 import * as lanes from "../../src/lanes.ts";
-import * as v2cloud from "../../src/v2_cloud.ts";
+import * as agentLibrary from "../../src/agent_library.ts";
 import { formatOf } from "../../src/writer/formats.ts";
 import { heading } from "../../src/writer/pages.ts";
 import { audit, compile, formatOfScript, purposes, systemPrompt } from "../../src/writer/plan.ts";
@@ -31,11 +31,11 @@ afterAll(() => {
 
 afterEach(() => {
   accounts.resetForTests();
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
 });
 
 const CHANNEL = "ch-taught";
-const lesson = (name: string, text: string, note?: string): v2cloud.Skill => ({ name, text, key: v2cloud.ownKey("skill", v2cloud.laneKey(CHANNEL, "script"), name), ...(note === undefined ? {} : { note }) });
+const lesson = (name: string, text: string, note?: string): agentLibrary.Skill => ({ name, text, key: agentLibrary.ownKey("skill", agentLibrary.laneKey(CHANNEL, "script"), name), ...(note === undefined ? {} : { note }) });
 
 function script(channel?: string): Script {
   const words: Word[] = Array.from({ length: 40 }, (_, index) => ({ id: `w${index}`, text: `word${index}.`, startMs: index * 1_000, endMs: index * 1_000 + 600, speaker: "a" }));
@@ -43,7 +43,7 @@ function script(channel?: string): Script {
 }
 
 test("a channel's script reads none of the house's guides, only how a plan is written and what the channel was taught, its parts whole", () => {
-  v2cloud.useSkillsForTests([lesson("voice", "Narrate in the second person."), lesson("intro-guide", "Open on the confession, always.", "When writing the intro")]);
+  agentLibrary.useSkillsForTests([lesson("voice", "Narrate in the second person."), lesson("intro-guide", "Open on the confession, always.", "When writing the intro")]);
   const given = script(CHANNEL);
   const prompt = systemPrompt(given, formatOfScript(given));
   for (const house of ["PRODUCER'S CUT-IN GUIDE", "PRODUCER'S JUDGMENT CALLS", "WRITER'S HOUSE RULES", "INTERRO", "Editorial priority", "past tense", "em dash"]) expect(prompt).not.toContain(house);
@@ -54,9 +54,9 @@ test("a channel's script reads none of the house's guides, only how a plan is wr
   // A part comes whole: Script mode's agents have no read_skill.
   expect(prompt).toContain("## intro-guide (When writing the intro)\nOpen on the confession, always.");
   expect(prompt).not.toContain("read_skill");
-  // A script with no channel keeps the house's.
-  const house = script();
-  expect(systemPrompt(house, formatOfScript(house))).toContain("PRODUCER'S CUT-IN GUIDE");
+  // Even without a channel, there are no bundled house guides left in code.
+  const bare = script();
+  expect(systemPrompt(bare, formatOfScript(bare))).not.toContain("PRODUCER'S CUT-IN GUIDE");
 });
 
 test("a channel's kind is never its own: whatever it was stored as, it's written as the plain one", () => {
@@ -99,18 +99,18 @@ test("a channel's Doc has no house series, and its fresh read is against what it
 });
 
 test("a channel taught nothing builds only when told what to write; one whose lessons can't be read waits; any other builds", async () => {
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
   expect(await needsTeaching(script(CHANNEL), "")).toBe(UNTAUGHT);
   expect(await needsTeaching(script(CHANNEL), "Write it as an interrogation case.")).toBeNull();
   expect(await needsTeaching(script(), "")).toBeNull();
-  v2cloud.useSkillsForTests([lesson("voice", "Narrate plainly.")]);
+  agentLibrary.useSkillsForTests([lesson("voice", "Narrate plainly.")]);
   expect(await needsTeaching(script(CHANNEL), "")).toBeNull();
-  v2cloud.useSkillsForTests([], [], false);
+  agentLibrary.useSkillsForTests([], [], false);
   expect(await needsTeaching(script(CHANNEL), "")).toBe(UNREAD);
 });
 
 test("a guide brought over whole is never written over by a short lesson of the same name", async () => {
   accounts.signedInForTests(["agent.teach", `channel.${CHANNEL}`]);
-  v2cloud.useSkillsForTests([lesson("cut-in-guide", "x".repeat(5_000))]);
+  agentLibrary.useSkillsForTests([lesson("cut-in-guide", "x".repeat(5_000))]);
   await expect(lanes.keepLesson({ channel: CHANNEL, lane: "script" }, "cut-in-guide", "Shorter cut-ins.", "Sphe said so", "channel")).rejects.toThrow("cut-in-guide is a guide (5000 characters): change its lines with change");
 });

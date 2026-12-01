@@ -22,7 +22,7 @@ import { staticAsset } from "./assets.ts";
 import { compressed } from "./compress.ts";
 import { ApiError, notFound, text } from "./errors.ts";
 import { admitTailscale, checkHost, loopbackSibling, mediaPath, secure } from "./host.ts";
-import { Router, withPosition, type RouteContext } from "./router.ts";
+import { Router, serving, withPosition, type RouteContext } from "./router.ts";
 
 interface Socket {
   unsubscribe: (() => void) | null;
@@ -238,7 +238,7 @@ async function logged(method: string, route: string, path: string, ms: number, r
 
 /** Starts listening on `hostname:port` (one per address `bind_addresses` gives). */
 export function listen(app: App, router: Router<App>, hostname: string, port: number): Server<Socket> {
-  return Bun.serve<Socket>({
+  const server = Bun.serve<Socket>({
     hostname,
     port,
     // Uploads stream to disk with their own limits; the routes enforce the rest.
@@ -275,5 +275,9 @@ export function listen(app: App, router: Router<App>, hostname: string, port: nu
       },
     },
   });
+  // The first port asked for is where Edit's own programs are pointed (router.ts `serving`); a test's server on any
+  // free port (0) isn't, as it's gone once its test is.
+  if (port !== 0) serving.port ??= port;
+  return server;
 }
 

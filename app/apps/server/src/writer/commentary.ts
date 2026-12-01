@@ -10,7 +10,6 @@ import * as fs from "node:fs";
 
 import type { Adding, Cite, Commentary, Draft, NoteMark, Pacing, Paragraph, Piece, Role, Script, Section, Source, Word } from "@edit/types/writer";
 
-import { writerGuide } from "../agent_text.ts";
 import * as diag from "../diag.ts";
 import * as endpoints from "../endpoints.ts";
 import { safeFetch } from "../net_guard.ts";
@@ -32,8 +31,6 @@ import * as spelling from "./spelling.ts";
 import * as store from "./store.ts";
 
 export { WORDS_PER_MINUTE };
-
-export const GUIDE = writerGuide("commentary");
 
 /** The least share of narration a documentary-paced script carries (Turkey Tom's: 75%), and the most clips per ten minutes of narration (his: 16). */
 const DOCUMENTARY_NARRATION = 0.65;
@@ -108,7 +105,6 @@ export async function create(data: string, title: string, links: string[], creat
   store.write(dir, script);
   // Not a person's (routes.ts): hidden on Home as a test script.
   if (made.test) store.writeTest(dir, true);
-  store.libraryChanged();
   return script;
 }
 
@@ -512,21 +508,16 @@ const WRITER_HEAD = "You are the script writer for a commentary channel, the Int
 const WRITER_PLAN = "The answer:\n- open: the montage of short clips before the first word, as many as it needs (none if the video opens another way).\n- sections: in order. The first is headed \"Intro\" (its last paragraph ends on the channel line, unless the pacing says otherwise), then the numbered chapters (\"1. MrBeast's Evil Formula\"), then \"Ending\".\n- Each section's paragraphs are pieces in reading order: {\"kind\":\"say\",\"text\":\"…\"} is narration; {\"kind\":\"clip\",…} plays a clip at that point. A clip usually follows narration ending in \"…\", inside the same paragraph.\n- A clip: source is the ID of the source whose text holds the quote. video names the recording as the editor will find it, including which version when there are several (\"Exams Be Like (uncut, archive.org)\", \"Exams Be Like (current YouTube upload)\"). link is that recording's URL exactly as a source writes it, or leave it out. start and end are times in that recording, as the source gives them, written m:ss or h:mm:ss (round to the second; end after start). quote is the exact words spoken in the clip, copied from the source text: leave words out with \"…\" but never change, add or reorder one; empty only for a clip without speech. verify says what someone must confirm by ear or eye before the clip is used (the speaker, a misheard word), when the source gives reason to doubt it.\n- notes (optional, per paragraph): notes for the editor, each one or two sentences (what to show on screen, what to find, blur or bleep, the mood from here), each \"on\" the words of the paragraph's narration it goes under, copied exactly: the phrase or sentence it's about, never the whole paragraph.\n- quotes (optional, per paragraph): quote pop-ups, a few in the whole video (about one every two or three minutes of narration), each a whole line of someone's own words. Where someone's words carry the point but playing the clip isn't needed, the narration quotes them (\"He said it himself: \\\"I'm the most hated streamer alive.\\\"\") and the card types them out on screen. on is those words as the narration says them; who is who said them; source, video, link, start, end and quote are where they said it, checked against the source as a clip is.\n- checks: everything to confirm before recording, one line each, naming the clip or claim.\n- report: for the producer, two to four short sentences, under 100 words: where the evidence didn't support the brief, what you left out and why, anything you needed and couldn't find.\nNarration never uses an em dash. The app checks every quote against its source and every link against the sources; a plan that fails comes back to you to correct.";
 
 /**
- * A channel's commentary (Nov 21: commentary's home is the InternetJanitor
- * channel) is written as the channel's other scripts are, from its Script lane
- * alone (formats.ts `taught`, Sphe, Nov 18): not the house's guide
- * (agent/writer/commentary.md) nor the lessons its reviews kept (lessons.ts),
- * which a teacher brings into the lane; its lane is added in their place
- * (`writerSystem`, `reviseSystem`). How a commentary is written stays the
- * writer's for every script: the plan's shape, sources and quotes checked,
- * pacing, the story editor, the repair turns.
+ * A commentary script is written from its channel's Script lane (no bundled
+ * house guide). How a commentary is structured stays the writer's: the plan's
+ * shape, sources and quotes checked, pacing, the story editor, the repair turns.
  */
 const taught = (script: Pick<Script, "channel">): boolean => typeof script.channel === "string" && script.channel !== "";
 
-const systemPrompt = (title: string, pacing: Pacing, fromLane = false): string => `${WRITER_HEAD}\n${WRITER_PLAN}\nWorking title: ${title}${fromLane ? "" : `\n\nCOMMENTARY GUIDE\n${GUIDE}`}\n\n${instructions(pacing)}`;
+const systemPrompt = (title: string, pacing: Pacing): string => `${WRITER_HEAD}\n${WRITER_PLAN}\nWorking title: ${title}\n\n${instructions(pacing)}`;
 
 /** What past reviews taught, for a script of no channel (a channel's are in its lane). */
-const pastLessons = (script: Pick<Script, "channel">, lessons: string): string => (taught(script) || lessons.trim() === "" ? "" : `\n\nLESSONS FROM PAST REVIEWS (follow them as you follow the guide)\n${lessons.trim()}`);
+const pastLessons = (script: Pick<Script, "channel">, lessons: string): string => (taught(script) || lessons.trim() === "" ? "" : `\n\nLESSONS FROM PAST REVIEWS\n${lessons.trim()}`);
 
 const citeSchema = () => ({
   type: "object",
@@ -670,12 +661,12 @@ const tooLong = (error: unknown): Error => {
 
 /** The system prompt a writing turn (a build, or feedback applied) is given. */
 export async function writerSystem(script: Script, writing: Pick<Writing, "lessons" | "extra">): Promise<string> {
-  let system = systemPrompt(script.title, commentaryOf(script).pacing ?? "channel", taught(script));
+  let system = systemPrompt(script.title, commentaryOf(script).pacing ?? "channel");
   system += pastLessons(script, writing.lessons);
   if (writing.extra.trim() !== "") system += `\n\n${writing.extra.trim()}`;
   if (taught(script)) {
     await lanes.refresh();
-    system += lanes.section(script.channel, "script", "none", false, script.style ?? null);
+    system += lanes.section(script.channel, "script", "none", script.style ?? null);
   }
   return system;
 }
@@ -807,14 +798,14 @@ const REVISE_SCHEMA = {
 
 /** The system prompt a revision is given, before its sources; `tools`: the turn has the script's tools (turn_tools.ts). */
 export async function reviseSystem(script: Script, lessons: string, tools: boolean): Promise<string> {
-  let system = systemPrompt(script.title, commentaryOf(script).pacing ?? "channel", taught(script));
+  let system = systemPrompt(script.title, commentaryOf(script).pacing ?? "channel");
   system += pastLessons(script, lessons);
   // A channel's script with the turn's tools keeps lessons with remember, as every other agent does (revise.ts systemPrompt).
   const teach = tools && script.channel ? "tools" : "lesson";
   system += `\n\n${REVISE_NOTE}${tools ? `\n${TOOLS_NOTE}` : ""}${teach === "lesson" ? `\n${LESSON_RULE}` : ""}`;
   if (taught(script)) {
     await lanes.refresh();
-    system += lanes.section(script.channel, "script", teach, false, script.style ?? null);
+    system += lanes.section(script.channel, "script", teach, script.style ?? null);
   }
   return system;
 }

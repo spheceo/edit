@@ -5,12 +5,11 @@
 import { useChannelChoice } from "../components/Channels";
 import { channelStyle } from "../lib/channels";
 import { ProblemView } from "../components/ProblemView";
-import { AREA, ChannelField, FIELD, Field, More, NewShell, useChannelNeeded } from "../components/NewWork";
-import { useBeta } from "../lib/beta";
+import { AREA, ChannelField, FIELD, Field, More, NewShell } from "../components/NewWork";
 import { ArrowUpRight, CircleAlert, ExternalLink, Eye, Lightbulb, MessageSquare, Send, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
-import { Button, cx, Pulse, Switch, Tabs } from "../components/ui";
+import { Button, cx, Pulse, Switch } from "../components/ui";
 import { Category, CHIP, COLUMNS, contextMenu, CreatorCell, DoneStatus, FreshMark, KindMark, LengthCell, NAME, ROW, RowButtons, StatusCell, Updated, useDoneRow, withDone } from "../components/HomeTable";
 import { WORKSPACE_NAMES, type Workspace } from "@edit/types/ideas";
 import { ideasApi, NICHE, viewsLabel, type ChangeCard, type IdeaRow, type IdeasHome } from "../lib/ideas";
@@ -45,7 +44,7 @@ export function useIdeasHome(enabled: boolean): [IdeasHome | null, () => void, s
     refresh();
     const timer = setInterval(() => {
       if (!document.hidden) refresh();
-    }, busy ? 3_000 : 20_000);
+    }, busy ? 4_000 : 60_000);
     return () => clearInterval(timer);
   }, [busy, refresh, enabled]);
   return [home, refresh, error];
@@ -219,15 +218,10 @@ export function NewIdea({ open, onClose, onMade }: { open: boolean; onClose: () 
       setWorkspace((now) => (mine.length === 0 || mine.includes(now) ? now : mine[0]!));
     }, () => {});
   }, [open]);
-  const choose = (value: Workspace) => {
-    setWorkspace(value);
-    localStorage.setItem("ideas.workspace", value);
-  };
   // The channel it's for (V2's, always): its agent is taught that channel's Ideas lane.
   const channels = useChannelChoice(open);
   const [channel, setChannel] = useState<string | null>(null);
-  const unpicked = useChannelNeeded(channel);
-  const v2 = useBeta((beta) => beta.v2);
+  const unpicked = channel === null;
   const pick = (key: string | null) => {
     setChannel(key);
     // The channel's kind of video decides (where both are theirs): an interrogation channel's ideas are interrogation ones, bodycam's bodycam.
@@ -300,12 +294,6 @@ export function NewIdea({ open, onClose, onMade }: { open: boolean; onClose: () 
       <Field label="Cases" hint={`${KIND[workspace].what}, one a line`}>
         <textarea autoFocus value={links} onChange={(event) => setLinks(event.target.value)} placeholder="https://www.youtube.com/watch?v=…" rows={4} aria-label="Links" className={AREA} />
       </Field>
-      {workspaces.length > 1 && !v2 && (
-        <div className="flex items-center justify-between text-[12px] font-medium text-muted">
-          <span>Kind</span>
-          <Tabs framed id="new-idea-kind" label="Kind of idea" value={workspace} onChange={choose} tabs={workspaces.map((value) => ({ value, label: WORKSPACE_NAMES[value] }))} />
-        </div>
-      )}
       <More names={count <= 1 ? "angle, footage, summary" : "angle, summary"} set={steer !== "" || footage !== "" || summary}>
         <Field label="Angle" hint="optional">
           <input value={steer} onChange={(event) => setSteer(event.target.value)} placeholder={KIND[workspace].angle} className={FIELD} />

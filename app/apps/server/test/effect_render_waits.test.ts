@@ -134,7 +134,6 @@ test("an export of a range waits for and starts only the graphics it shows, and 
     const clip = (clipId: string, track: string, media: string, start: number, duration: number) => ({ id: clipId, type: "video", track, start, duration, media, source_in: 0, speed: 1 });
     const media = (mediaId: string, effect: string) => ({ id: mediaId, name: effect, path: `/nowhere/${effect}.png`, kind: "image", duration: 10, width: 1920, height: 1080, fps: 0, has_audio: false, effect });
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       for (const track of ["t1", "t2"]) project.tracks.push({ id: track, kind: "video", name: track, hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
       project.media.push(media("m1", "under") as never, media("m2", "over") as never, media("m3", "later") as never);
       project.clips.push(clip("c1", "t1", "m1", 500, 300) as never, clip("c2", "t2", "m2", 0, 900) as never, clip("c3", "t1", "m3", 17_592, 300) as never);

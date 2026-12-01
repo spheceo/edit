@@ -51,6 +51,7 @@ import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
 import { inArea, runtime } from "./effect/runtime.ts";
 import * as chatSync from "./chat_sync.ts";
+import * as removalAsks from "./removal_asks.ts";
 import * as researchCloud from "./research_cloud.ts";
 import * as teachingDraft from "./teaching_draft.ts";
 import { readState as readStateFile } from "./files.ts";
@@ -204,6 +205,8 @@ export class Entry {
   retryAt: number | null = null;
   failures = 0;
   offline = false;
+  /** Whether this machine's own lock just lapsed (`forgetLock`) and hasn't been taken by anyone else since. */
+  lapsed = false;
   /** The editor closed it: push now and let go. */
   closing = false;
   wantPull = false;
@@ -315,6 +318,7 @@ export class Entry {
   acquired(token: string, now: number): void {
     this.saved.token = token;
     this.lock = { kind: "held" };
+    this.lapsed = false;
     this.renewedAt = now;
     this.succeeded();
   }
@@ -323,6 +327,7 @@ export class Entry {
   elsewhere(holder: string, now: number): void {
     delete this.saved.token;
     this.lock = { kind: "elsewhere", holder };
+    this.lapsed = false;
     this.checkedAt = now;
     this.closing = false;
     this.succeeded();
@@ -332,11 +337,13 @@ export class Entry {
   forgetLock(): void {
     delete this.saved.token;
     this.lock = { kind: "unknown" };
+    this.lapsed = true;
   }
 
   released(): void {
     delete this.saved.token;
     this.lock = { kind: "unknown" };
+    this.lapsed = false;
     this.closing = false;
     this.renewedAt = null;
   }
@@ -648,8 +655,13 @@ export class Cloud implements CloudHook {
       });
       throw new Error(message);
     }
-    this.with(id, (entry) => entry.acquired(acquired.got, at));
-    hooks.held(id);
+    const wasOurs =
+      this.with(id, (entry) => {
+        const ours = entry.lock.kind === "held" || entry.lapsed;
+        entry.acquired(acquired.got, at);
+        return ours;
+      }) === true;
+    hooks.held(id, wasOurs);
     let meta: Meta | null;
     try {
       meta = await remote.get(id);
@@ -1220,8 +1232,13 @@ async function acquire(app: App, cloudProjects: Cloud, id: string, force: boolea
     return failure(app, cloudProjects, id, error);
   }
   if ("got" in acquired) {
-    cloudProjects.with(id, (entry) => entry.acquired(acquired.got, now()));
-    hooks.held(id);
+    const wasOurs =
+      cloudProjects.with(id, (entry) => {
+        const ours = entry.lock.kind === "held" || entry.lapsed;
+        entry.acquired(acquired.got, now());
+        return ours;
+      }) === true;
+    hooks.held(id, wasOurs);
     return catchUp(app, cloudProjects, id);
   }
   if (acquired.heldBy === holder) return;
@@ -1285,11 +1302,27 @@ async function pull(app: App, cloudProjects: Cloud, id: string): Promise<void> {
   // Changes made here since are kept, never overwritten.
   if (cloudProjects.dirty(id)) keepOurs(app, cloudProjects, id, null);
   cloudProjects.take(id, project, rev);
+  pullRemovalState(app, id, project);
   // Its footage is a step of its own, so renewing the lock never waits on a
   // long download.
   cloudProjects.with(id, (entry) => {
     entry.wantMedia = true;
   });
+}
+
+function pullRemovalState(app: App, id: string, project: Project): void {
+  if (removalAsks.hasExistingRemoval(project)) removalAsks.markFromCloud(app.store.home, id, project);
+  void removalAsks
+    .pullCloudState(app.store.home, id)
+    .then(async (state) => {
+      if (state?.tracks && state.tracks.length > 0) {
+        const textBlur = await import("./text_blur.ts");
+        await textBlur.pullTracks(app, state.tracks);
+      }
+    })
+    .catch((error: unknown) => {
+      diag.warn("cloud", `fetching ${id}'s removal state: ${diag.messageOf(error)}`);
+    });
 }
 
 /**
@@ -1312,8 +1345,7 @@ function keepOurs(app: App, cloudProjects: Cloud, id: string, tookOver: string |
   }
   diag.warn("cloud", `${id}: ${tookOver === null ? "a conflict" : `${displayName(tookOver)} took over`}; this machine's changes kept aside (projects/kept/${id}/${kept}.json)`);
   const name = live.project.name;
-  // Edit V2's agent has the tools to bring it back (registry.ts HQ_TOOLS); elsewhere it's only kept.
-  const back = live.project.hq === true ? ": ask the agent to bring them back" : "";
+  const back = ": ask the agent to bring them back";
   const message =
     tookOver !== null
       ? `${displayName(tookOver)} took over “${name}” before your last changes reached the cloud. They're kept on this computer${back}.`
@@ -1371,7 +1403,7 @@ async function ownSave(app: App, cloudProjects: Cloud, id: string): Promise<bool
 }
 
 /** Told when someone else takes over a project this machine held (the agent stops its turn there: agent.ts). */
-export const hooks: { tookOver: (app: App, id: string, holder: string) => void; held: (id: string) => void; outgoing: (app: App, id: string, project: Project) => Project } = {
+export const hooks: { tookOver: (app: App, id: string, holder: string) => void; held: (id: string, wasOurs: boolean) => void; outgoing: (app: App, id: string, project: Project) => Project } = {
   tookOver: (app, id, holder) => (app.agents as { lockLost?: (project: string, holder: string) => void } | undefined)?.lockLost?.(id, displayName(holder)),
   /** This machine took the project's lock: what only the computer editing it does may go now (effects.ts renders). */
   held: () => {},
@@ -1616,6 +1648,7 @@ async function download(app: App, cloudProjects: Cloud, id: string): Promise<voi
   const [project, rev] = fetched;
   madeOnKnown.set(id, madeOnName(meta?.updatedBy ?? null));
   cloudProjects.take(id, project, rev);
+  pullRemovalState(app, id, project);
   diag.info("cloud", `${id} downloaded from the cloud (rev ${rev})`);
   // The editor opens now; the footage follows in the background, and the research another Mac did.
   void cloudMedia.ensureLocal(app, id).catch((error: unknown) => {

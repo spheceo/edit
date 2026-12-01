@@ -12,7 +12,7 @@ import { cleanedInfo } from "./music_removed.ts";
 import type { Measured } from "./graphics.ts";
 
 import type { App } from "./app.ts";
-import { clipColorFrom, clipFrom, defaultTextAnimation, defaultTextStyle, defaultTransform, keyframesFrom, textAnimationFrom, textStyleFrom, transformFrom } from "./clips.ts";
+import { clipFrom, keyframesFrom } from "./clips.ts";
 import * as cutin from "./cutin.ts";
 import * as commentaryAudit from "./commentary_audit.ts";
 import { unusedNoteLinks } from "./note_links.ts";
@@ -42,7 +42,7 @@ import * as watermarks from "./watermarks.ts";
 import { ioMessage } from "./files.ts";
 import { isBug } from "./guard.ts";
 import type { Entry } from "./agent.ts";
-import { personSaid, squash } from "./hq_reference.ts";
+import { personSaid, squash } from "./map_source.ts";
 import { houseMedia, houseMediaSaved, importPaths } from "./import.ts";
 import * as ears from "./ears.ts";
 import * as horrorLook from "./horror_look.ts";
@@ -56,7 +56,7 @@ import * as localFirst from "./local_first.ts";
 import { probe as mediaProbe } from "./media.ts";
 import * as localPreviews from "./local_previews.ts";
 import { native, withProject, withProjectAsync, type EncodedImage, type ProjectInput, type SheetSpec } from "./native/index.ts";
-import { dirname, resolve as resolvePath } from "node:path";
+import { basename, dirname, resolve as resolvePath } from "node:path";
 
 import { listExports } from "./exports.ts";
 import { expandHome, isFile, join } from "./paths.ts";
@@ -74,7 +74,6 @@ import {
   freshId,
   inOut,
   insertTime,
-  merge,
   mergeClip,
   tidyTracks,
   reusedMedia,
@@ -83,6 +82,7 @@ import {
   trackOf,
 } from "./project.ts";
 import { asInt, byteLength, debugInts, debugStr, debugStrings, f32Saved as f32, fixed, isAlphanumeric, jsonForSerde, round, serdeParse, signed32, takeChars, trim } from "./rust.ts";
+import * as reviewGuard from "./review_guard.ts";
 import * as seams from "./seams.ts";
 import { reservedNameRefusal } from "./clean_strips.ts";
 import { read, readStruct, SerdeError, type Field, type Struct } from "./serde.ts";
@@ -94,7 +94,7 @@ import * as patches from "./patch.ts";
 import * as framePicks from "./frame_picks.ts";
 import * as frameCompare from "./frame_compare.ts";
 import * as progress from "./progress.ts";
-import * as styles from "./styles.ts";
+import * as thread from "./thread.ts";
 import { asKept } from "./kept_hearing.ts";
 import type { Transcript } from "./transcribe.ts";
 
@@ -132,7 +132,6 @@ export const hooks = {
   waitForMaps: (app: App, projectId: string, limitMs: number, range?: readonly [number, number] | null): Promise<void> =>
     seams.broll.waitForMaps(app, projectId, limitMs, undefined, range),
   mapExportWait: (): number => seams.broll.MAP_EXPORT_WAIT,
-  watchInBackground: (app: App, projectId: string): void => seams.watch.watchInBackground(app, projectId),
   defaultExportPath: (store: Store, project: Project): string => seams.server.defaultExportPath(store, project),
   /** Whether `path` is one of `projectId`'s own exports (Edit made it), so writing it again is fine. */
   ownExport: (app: App, projectId: string, path: string): boolean => listExports(app.store.home, projectId).some((one) => resolvePath(one.path) === path),
@@ -247,12 +246,10 @@ function imageContent(picture: EncodedImage, caption: string): Content[] {
 // Registration
 
 const TOOLS: [string, (call: ToolCall) => Promise<Content[]> | Content[]][] = [
-  ["skill", skill],
   ["get_edit_context", getEditContext],
   ["apply_edit_plan", applyEditPlan],
   ["review_edit", reviewEdit],
   ["get_project", getProject],
-  ["add_text", addText],
   ["add_clip", addClip],
   ["update_clip", updateClip],
   ["update_clips", updateClips],
@@ -263,6 +260,7 @@ const TOOLS: [string, (call: ToolCall) => Promise<Content[]> | Content[]][] = [
   ["close_gaps", closeGapsTool],
   ["set_keyframes", setKeyframes],
   ["import_media", importMedia],
+  ["remove_media", removeMedia],
   ["still_frame", stillFrame],
   ["markers", markersTool],
   ["add_sound_effect", addSoundEffect],
@@ -291,23 +289,6 @@ export const EDITING_TOOLS = TOOLS.map(([name]) => name);
 // ---------------------------------------------------------------------------
 // The tools
 
-function skill({ app, args, projectId }: ToolCall): Content[] {
-  const name = str(args.name);
-  if (name === null) throw new Error("name is required");
-  const style = live(app, projectId).project.style;
-  const found = styles.skill(style, name);
-  if (found === undefined) throw new Error(`no skill ${name}; there are ${styles.skillNames(style).join(", ")}`);
-  if (found.name === "edit-workflow") {
-    // Who says each line takes the watcher a minute or two: by the subtitles stage it's cached.
-    try {
-      hooks.watchInBackground(app, projectId);
-    } catch (error) {
-      diag.warn("watch", `${projectId}: ${diag.messageOf(error)}`);
-    }
-  }
-  return text(found.body);
-}
-
 /** Projects whose edit context an agent has asked for since the server started. */
 const contextAsked = new Set<string>();
 
@@ -322,7 +303,9 @@ async function getEditContext({ app, args, projectId }: ToolCall): Promise<Conte
     contextAsked.add(first.id);
     await burned.ready(app.media, burned.onTimeline(first).reading, burned.CONTEXT_WAIT_MS);
   }
-  return text(stableStringify(editContext(app, showAgent(live(app, projectId)), args)));
+  const shown = showAgent(live(app, projectId));
+  const audit = await auditedGently(app, shown.project, shown.rev);
+  return text(stableStringify(editContext(app, shown, args, audit)));
 }
 
 /**
@@ -469,7 +452,7 @@ async function applyEditPlan({ app, args, projectId }: ToolCall): Promise<Conten
   // Refused in a dry run as the save would refuse it (store.ts: the agent's clips never take a name removal owns).
   const reserved = reservedNameRefusal(before, project);
   if (reserved !== null) throw new Error(`${reserved} Nothing saved.`);
-  const audit = scopedAudit(audited(app, project, null), changedSpan(spans, clipSpans(project)), fpsOf(project));
+  const audit = scopedAudit(await auditedGently(app, project, null), changedSpan(spans, clipSpans(project)), fpsOf(project));
   let saved: { rev: number; project: Project };
   if (dryRun) {
     saved = { rev: current.rev, project };
@@ -571,7 +554,7 @@ async function reviewEdit({ app, args, projectId }: ToolCall): Promise<Content[]
   const found = showAgent(live(app, projectId));
   const report = {
     rev: found.rev,
-    audit: audited(app, found.project, found.rev),
+    audit: await auditedGently(app, found.project, found.rev),
     subtitle_coverage: hooks.subtitleCoverage(found.project, cachedTranscripts(app, found.project, true)),
     smoothing: hooks.smoothingPending(projectId, found.project),
     ...background(projectId),
@@ -627,46 +610,6 @@ function getProject({ app, args, projectId }: ToolCall): Content[] {
   return text(stableStringify({ ...head, project: { ...project, clips: shown } }));
 }
 
-async function addText({ app, args, projectId }: ToolCall): Promise<Content[]> {
-  const fps = fpsOf(live(app, projectId).project);
-  const startGiven = num(args.start);
-  if (startGiven === null) throw new Error("start is required");
-  const start = asInt(round(startGiven * fps));
-  const durationGiven = num(args.duration);
-  if (durationGiven === null) throw new Error("duration is required");
-  const length = Math.max(asInt(round(durationGiven * fps)), 1);
-  const style = serde("style: ", () => textStyleFrom(merge(defaultTextStyle() as never, (args.style ?? null) as never)));
-  const animation = serde("animation: ", () =>
-    textAnimationFrom(merge(defaultTextAnimation() as never, (args.animation ?? null) as never)),
-  );
-  const transform = serde("transform: ", () => transformFrom(merge(defaultTransform() as never, (args.transform ?? null) as never)));
-  const color = isNull(args.color) ? "pink" : serde("color: ", () => clipColorFrom(args.color));
-  const content = str(args.text);
-  if (content === null) throw new Error("text is required");
-  const track = str(args.track);
-  const [, clipId] = await app.store.update(projectId, ORIGIN, (project) => {
-    const on = track ?? freeTrack(project, "video", start, start + length);
-    const id = freshId(project, "c");
-    project.clips.push({
-      id,
-      track: on,
-      start,
-      duration: length,
-      color: color as Clip["color"],
-      fade_in: 0,
-      fade_out: 0,
-      type: "text",
-      text: content,
-      style,
-      transform,
-      animation,
-      opacity: 1,
-    });
-    return id;
-  });
-  return text(`added text clip ${clipId}`);
-}
-
 async function addClip({ app, args, projectId }: ToolCall): Promise<Content[]> {
   const given = args.clip;
   if (typeof given !== "object" || given === null || Array.isArray(given)) throw new Error("clip must be an object");
@@ -682,7 +625,7 @@ async function addClip({ app, args, projectId }: ToolCall): Promise<Content[]> {
       const media = project.media.find((one) => one.id === fields.media);
       const speed = typeof fields.speed === "number" && fields.speed > 0 ? fields.speed : 1;
       const from = typeof fields.source_in === "number" ? fields.source_in : 0;
-      const frames = media !== undefined && media.kind !== "image" && media.duration > from ? Math.floor(((media.duration - from) / speed) * fpsOf(project)) : 0;
+      const frames = media !== undefined && media.kind !== "image" && media.duration > from ? Math.floor(((media.duration - from) / speed) * fpsOf(project) + 1e-4) : 0;
       if (frames < 1) throw new Error("duration is required here: the clip's length in frames at the edit's fps (only a clip of footage or sound can leave it out, to run to its media's end)");
       fields.duration = frames;
     }
@@ -898,6 +841,30 @@ async function importMedia({ app, args, projectId }: ToolCall): Promise<Content[
   const place = bool(args.place) ?? false;
   const [, added, errors] = await importPaths(app, projectId, paths, place, ORIGIN);
   return text(`imported media ${debugStrings(added)}${errors.length === 0 ? "" : `; errors: ${debugStrings(errors)}`}`);
+}
+
+async function removeMedia({ app, args, projectId }: ToolCall): Promise<Content[]> {
+  const ids = strings(args.media_ids);
+  if (ids.length === 0) throw new Error("media_ids must list at least one media id");
+  const [, removed] = await app.store.update(projectId, ORIGIN, (project) => {
+    const missing = ids.filter((id) => !project.media.some((one) => one.id === id));
+    if (missing.length > 0) throw new Error(`no media ${missing.join(", ")}`);
+    const inUse = new Map<string, string[]>();
+    for (const clip of project.clips) {
+      if (!("media" in clip) || typeof clip.media !== "string" || !ids.includes(clip.media)) continue;
+      const list = inUse.get(clip.media) ?? [];
+      list.push(clip.id);
+      inUse.set(clip.media, list);
+    }
+    if (inUse.size > 0) {
+      const detail = [...inUse.entries()].map(([id, clips]) => `${id} (clips: ${clips.slice(0, 5).join(", ")}${clips.length > 5 ? ", …" : ""})`).join("; ");
+      throw new Error(`cannot remove media still used on the timeline: ${detail}. Delete those clips first.`);
+    }
+    const gone = new Set(ids);
+    project.media = project.media.filter((one) => !gone.has(one.id));
+    return ids;
+  });
+  return text(`removed ${removed.length} unused media item(s): ${removed.join(", ")}`);
 }
 
 async function stillFrame({ app, args, projectId }: ToolCall): Promise<Content[]> {
@@ -1259,18 +1226,56 @@ async function checkShots({ app, args, projectId }: ToolCall): Promise<Content[]
   return imageContent(rendered, `${picked.length} shots, left to right then down, each with what's said over it. For each: does the picture show the person, event or thing the words name? Replace any that don't (an empty place, the wrong person, a mark or caption that contradicts the line).${more}\n${rows.join("\n")}`);
 }
 
+/**
+ * Maps any timestamp inside frame `k` (`[k/fps, (k+1)/fps)`) to a seek time a quarter into frame `k`
+ * so nearest-frame decoders (FFmpeg & AVFoundation) always return frame `k` rather than rounding to `k+1`.
+ */
+export function floorFrameTime(time: number, fps: number, duration = 0): number {
+  if (!(fps > 0) || !Number.isFinite(time)) return Math.max(0, time);
+  const clamped = Math.max(0, time);
+  const maxFrame = duration > 0 ? Math.max(0, Math.ceil(duration * fps - 1e-6) - 1) : Number.POSITIVE_INFINITY;
+  const k = Math.min(Math.floor(clamped * fps + 1e-6), maxFrame);
+  return (k + 0.25) / fps;
+}
+
 async function lookAtMedia({ app, args, projectId }: ToolCall): Promise<Content[]> {
   const found = live(app, projectId);
   const mediaId = str(args.media_id);
-  if (mediaId === null) throw new Error("media_id is required");
-  const media = found.project.media.find((own) => own.id === mediaId);
-  if (media === undefined) throw new Error(`no media ${mediaId}`);
+  const rawPath = str(args.path);
+  let media: Media;
+  let labelId: string;
+  if (rawPath !== null && trim(rawPath) !== "") {
+    if (reviewGuard.inReviewTurn(projectId)) {
+      throw new Error("look_at_media with path isn't available while fixing review notes");
+    }
+    const file = resolvePath(expandHome(trim(rawPath)));
+    if (!isFile(file)) throw new Error(`no file at ${file}`);
+    const probed = await mediaProbe(file);
+    media = {
+      id: `file:${basename(file)}`,
+      name: basename(file),
+      path: file,
+      kind: probed.kind,
+      duration: probed.duration,
+      width: probed.width,
+      height: probed.height,
+      fps: probed.fps,
+      has_audio: probed.has_audio,
+    };
+    labelId = basename(file);
+  } else {
+    if (mediaId === null) throw new Error("media_id or path is required");
+    const existing = found.project.media.find((own) => own.id === mediaId);
+    if (existing === undefined) throw new Error(`no media ${mediaId}`);
+    media = existing;
+    labelId = mediaId;
+  }
   const start = Math.max(num(args.start) ?? 0, 0);
   // Past the file's end, the decoder only said "failed to fill whole buffer" (Nov 9: 55–160 s asked of a
   // 53 s range imported from 0:27–1:20 of its video, timed by the video's own clock).
   const long = media.kind === "image" ? 0 : media.duration;
   if (long > 0 && start >= long) {
-    throw new Error(`${mediaId} is ${fixed(long, 2)} s long: start inside it (its seconds count from this file's own start; an imported range starts at 0, not at its place in the source video)`);
+    throw new Error(`${labelId} is ${fixed(long, 2)} s long: start inside it (its seconds count from this file's own start; an imported range starts at 0, not at its place in the source video)`);
   }
   const end = long > 0 ? Math.min(num(args.end) ?? long, long) : num(args.end) ?? media.duration;
   const count = clamp(uint(args.count) ?? 12, 1, 24);
@@ -1280,23 +1285,30 @@ async function lookAtMedia({ app, args, projectId }: ToolCall): Promise<Content[
   // pick "auto": a frame each time the picture settles into a new state, at most count (frame_picks.ts).
   const auto = str(args.pick) === "auto" && media.kind === "video";
   const picked = auto ? framePicks.picks(await framePicks.grayOf(media.path, start, Math.min(end, media.duration || end)), start, count) : null;
-  const { image: sheet, times } = await native().mediaFrames({
+  const fps = media.kind === "video" && media.fps > 0 ? media.fps : 0;
+  const spanEnd = long > 0 ? Math.max(start, Math.min(end, long)) : Math.max(start, end);
+  const rawTimes =
+    picked !== null && picked.length > 0
+      ? picked.map((one) => one.time)
+      : Array.from({ length: count }, (_, index) => (count === 1 ? start : start + ((spanEnd - start) * index) / (count - 1)));
+  const decodeTimes = fps > 0 ? rawTimes.map((time) => floorFrameTime(time, fps, long)) : rawTimes;
+  const { image: sheet } = await native().mediaFrames({
     media: structuredClone(media),
     start,
     end,
-    count,
-    ...(picked === null || picked.length === 0 ? {} : { times: picked.map((one) => one.time) }),
+    count: decodeTimes.length,
+    times: decodeTimes,
     ...(budget === undefined ? {} : { budget }),
     ...(columns === undefined ? {} : { columns }),
     encode: "agent",
   });
-  const said = times.map((time) => `${fixed(time, 2)}s`);
+  const said = rawTimes.map((time) => `${fixed(time, 2)}s`);
   if (picked !== null && picked.length > 0) {
     const states = picked.map((one, index) => `${index + 1} ${fixed(one.from, 1)}–${fixed(one.to, 1)}s`).join(", ");
     const still = picked.length === 1 ? " The picture hardly changes here (a fixed camera): count without pick gives evenly spaced frames." : "";
-    return imageContent(sheet, `${mediaId}: ${picked.length} frame${picked.length === 1 ? "" : "s"}, one per picture the footage settles into (left-to-right then down), at ${said.join(", ")}; each stands for ${states}.${still}`);
+    return imageContent(sheet, `${labelId}: ${picked.length} frame${picked.length === 1 ? "" : "s"}, one per picture the footage settles into (left-to-right then down), at ${said.join(", ")}; each stands for ${states}.${still}`);
   }
-  return imageContent(sheet, `${mediaId}: ${said.length} frames, left-to-right then down, at ${said.join(", ")}`);
+  return imageContent(sheet, `${labelId}: ${said.length} frames, left-to-right then down, at ${said.join(", ")}`);
 }
 
 /** Every frame a look shows at most (4 s of 30 fps footage); the rest is the next look's, from where it stopped. */
@@ -1340,12 +1352,14 @@ async function studyMedia(media: Media, args: Args, start: number, end: number, 
     const shown = Math.min(count, most);
     times = Array.from({ length: shown }, (_, index) => (shown === 1 ? start : start + ((end - start) * index) / (shown - 1)));
   }
-  const frameOf = (time: number) => Math.floor(time * fps);
+  const frameOf = (time: number) => Math.floor(time * fps + 1e-6);
   const said = (time: number) => `frame ${frameOf(time)} (${fixed(time, 2)} s)`;
+  const decodeAt = (time: number) => (media.kind === "video" ? floorFrameTime(time, fps, media.duration) : time);
   const out: Content[] = [];
   if (full) {
     for (const time of times) {
-      const { image: picture } = await native().mediaFrames({ media: structuredClone(media), start: time, end: time, count: 1, times: [time], budget: FULL_BUDGET, encode: "agent" });
+      const at = decodeAt(time);
+      const { image: picture } = await native().mediaFrames({ media: structuredClone(media), start: at, end: at, count: 1, times: [at], budget: FULL_BUDGET, encode: "agent" });
       out.push(...imageContent(picture, `${media.id}: ${said(time)}, at full size`));
     }
   } else {
@@ -1356,13 +1370,14 @@ async function studyMedia(media: Media, args: Args, start: number, end: number, 
     const { budget, columns } = sheetSpec(args, [], Math.min(per, times.length));
     for (let at = 0; at < times.length; at += per) {
       const part = times.slice(at, at + per);
+      const decoded = part.map(decodeAt);
       const { image: sheet } = await native().mediaFrames({
         media: structuredClone(media),
         // Every frame of a stretch is a run of evenly spaced ones: read in one pass.
-        start: part[0]!,
-        end: part[part.length - 1]!,
-        count: part.length,
-        ...(steady ? {} : { times: part }),
+        start: decoded[0]!,
+        end: decoded[decoded.length - 1]!,
+        count: decoded.length,
+        ...(steady ? {} : { times: decoded }),
         ...(budget === undefined ? {} : { budget }),
         ...(columns === undefined ? {} : { columns }),
         encode: "agent",
@@ -1398,13 +1413,17 @@ async function zoomMedia(app: App, media: Media, args: Args, start: number, end:
     let rest = "";
     if (args.every_frame === true) {
       const count = Math.min(total, 24);
-      files = await frameCompare.framesOf(source.path, start, count, fps, w, h, dir, "z");
-      times = files.map((_, index) => start + index / fps);
       const first = Math.floor(start * fps + 1e-6);
-      if (count < total) rest = `Frames ${first + count}–${first + total - 1} are left: look again with start ${fixed(start + count / fps, 3)}.`;
+      const from = media.kind === "video" ? first / fps : start;
+      files = await frameCompare.framesOf(source.path, from, count, fps, w, h, dir, "z");
+      times = files.map((_, index) => from + index / fps);
+      if (count < total) rest = `Frames ${first + count}–${first + total - 1} are left: look again with start ${fixed((first + count) / fps, 3)}.`;
     } else {
       times = moments;
-      for (const [index, time] of times.entries()) files.push(...(await frameCompare.framesOf(source.path, time, 1, fps, w, h, dir, `z${index}-`)));
+      for (const [index, time] of times.entries()) {
+        const at = media.kind === "video" ? Math.floor(time * fps + 1e-6) / fps : time;
+        files.push(...(await frameCompare.framesOf(source.path, at, 1, fps, w, h, dir, `z${index}-`)));
+      }
     }
     const cells = files.map((file, index) => ({ files: [file], labels: [`${fixed(times[index] ?? start, 2)}s`] }));
     const pictures = await frameCompare.sheets(cells, region, shown, few ? 2 : 4, 4, dir, frameCompare.labelFont(app.store.cacheDir()));
@@ -1534,9 +1553,6 @@ async function exportTool({ app, args, projectId }: ToolCall): Promise<Content[]
   // How long it has left, so it's looked at once (progress.ts).
   const eta = progress.lookAgain(projectId, ["export"]);
   if (eta !== "") said += `${said.endsWith(".") ? "" : "."}${eta}`;
-  // What it goes without of what it would have waited for (RunPod refusing removal's machines): the person hears it from the agent.
-  const without = seams.broll.readyNote?.(exported) ?? null;
-  if (without !== null) said += `${said.endsWith(".") ? "" : "."} ${without}`;
   return text(said);
 }
 
@@ -1654,7 +1670,7 @@ export function desktopsSparse(project: Project): Json[] {
   }
   return [...screens.entries()]
     .filter(([, screen]) => screen.windows < FEWEST_WINDOWS)
-    .map(([name, screen]) => ({ kind: "desktop_sparse", desktop: name, start: screen.start, windows: screen.windows, at_least: FEWEST_WINDOWS, fix: "add windows that pop up as the narration names them: Photo Viewers of who and what's named, Video Players of the footage it describes (the desktop shot's windows in cover_cut_in)" }));
+    .map(([name, screen]) => ({ kind: "desktop_sparse", desktop: name, start: screen.start, windows: screen.windows, at_least: FEWEST_WINDOWS, fix: "add windows that pop up as the narration names them: Photo Viewers of who and what's named, Video Players of the footage it describes" }));
 }
 
 /** A File Viewer holds at least this many seconds; an outro charges screen, CHARGES_HOLD. */
@@ -2026,6 +2042,96 @@ export function audited(app: App, project: Project, rev: number | null): Args {
 }
 
 /**
+ * Same audit as `audited`, yielding the server's event loop (`thread.breather()`) between
+ * expensive stages so preview frames, tile proxies and HTTP requests stay responsive during
+ * end-of-turn and per-change checks.
+ */
+export async function auditedGently(app: App, project: Project, rev: number | null): Promise<Args> {
+  const breathe = thread.breather();
+  const audit = editPlan.audit(project) as Args & { issues: Json[] };
+  await breathe();
+  const heard = cachedTranscripts(app, project, false);
+  await breathe();
+  const onProject = <T>(work: (input: ProjectInput) => T): T =>
+    rev === null ? work({ json: jsonForSerde(project) }) : withProject(project.id, rev, () => jsonForSerde(project), work);
+  const sections = onProject((input) => native().sections(input));
+  await breathe();
+  const parts = sections.parts;
+  const teasers = parts.filter((part) => part.kind === "intro").map((part): [number, number] => [part.start, part.end]);
+  let extra: Json[];
+  if (addons.has(project, "essay-checks")) {
+    extra = [
+      ...(unusedNoteLinks(app, project) as Json[]),
+      ...hooks.offScript(project, heard),
+      ...hooks.cutMidWord(project, heard),
+      ...hooks.narrationCutOff(project, heard),
+      ...soundEffectsLong(project),
+      ...soundEffectsLateHit(project),
+      ...soundEffectsSeveralHits(project),
+      ...(markBlurs.offShot(project) as Json[]),
+    ];
+  } else {
+    const speech = [
+      ...hooks.calloutTiming(project, heard),
+      ...hooks.offScript(project, heard),
+      ...hooks.narrationInFootage(project, heard),
+      ...hooks.footageAhead(project, Math.max(0, ...parts.filter((part) => part.kind === "intro").map((part) => part.end))),
+      ...hooks.textNotSaid(project, heard),
+      ...hooks.textLate(project, heard),
+      ...hooks.unsubtitledSpeech(project, heard),
+      ...hooks.cutMidWord(project, heard),
+      ...hooks.narrationCutOff(project, heard),
+      ...hooks.deadAir(project, heard, teasers),
+    ];
+    await breathe();
+    const layout = [
+      ...(framing.interrogationIssues(project, parts, (at) => editPlan.cutSounds(project, at)) as Json[]),
+      ...seams.faces.punchInsOffFace(project, teasers),
+      ...introLong(project, teasers),
+      ...introWithoutArrest(project, heard, teasers),
+      ...windowsUnderused(project),
+      ...desktopsSparse(project),
+      ...graphicsShort(project, sections.outro ?? null),
+      ...textsShort(project),
+      ...viewersOverCuts(project),
+      ...(markBlurs.offShot(project) as Json[]),
+      ...soundEffectsLong(project),
+      ...soundEffectsLateHit(project),
+      ...soundEffectsSeveralHits(project),
+      ...risersOffCut(project),
+      ...(typing.typingSoundsOff(project) as Json[]),
+      ...(pointerIssues(project) as Json[]),
+      ...introUncaptioned(project, teasers),
+      ...twoLineSubtitles(project).map((one) => ({ kind: "subtitle_two_lines", clip: one.id, start: one.start, text: one.text, lines: 1, fix: "split it into one-line cues at a natural break (any edit to its text splits it itself), or shorten it" })),
+    ];
+    extra = [...speech, ...layout];
+  }
+  await breathe();
+  const { issues: censored, pending } = onProject((input) => native().censorIssues(input, true));
+  await breathe();
+  const picture = onscreen.issues(project);
+  const marks = watermarks.issues(project);
+  const borders = framing.pending(project);
+  await breathe();
+  const levels = footageLevels.issues(app, project);
+  audit.issues = editPlan.sortIssues([
+    ...audit.issues,
+    ...extra,
+    ...censored,
+    ...(picture.issues as Json[]),
+    ...(marks.issues as Json[]),
+    ...(levels.issues as Json[]),
+  ]);
+  if (levels.pending > 0) audit.footage_level_pending = levels.pending;
+  if (pending.length > 0) audit.censor_check_pending = pending;
+  const reading = [...new Set([...picture.pending, ...marks.pending, ...borders])].sort();
+  if (reading.length > 0) audit.picture_check_pending = reading;
+  const subtitled = project.clips.some((clip) => clip.type === "text" && (clip.name ?? "").startsWith("Subtitle"));
+  audit.issues = capIssues(audit.issues as Args[], subtitled);
+  return audit;
+}
+
+/**
  * The audit's flags the team would catch and an agent can fix, counted (not
  * repeated_broll, which a fixed camera often forces; not marks across the
  * people, which need a clean copy). cut_mid_word is one extend_clip.
@@ -2046,31 +2152,6 @@ export const FIXABLE = [
 
 /** Fixable flags that come once for the whole edit: one is enough for a follow-up. */
 export const WHOLE_EDIT = ["countdown_late", "end_new_picture", "intro_uncaptioned", "short_length", "short_unsubtitled", "short_no_music", "short_music_stops", "blur_off_shot", "teaser_wide", "intro_long", "intro_no_arrest", "windows_underused", "hook_unmarked", "tape_start_unmarked", "prologue_without_map", "commentary_uncovered_narration", "commentary_placeholder", "commentary_music_over_source", "commentary_text_heavy", "commentary_flash", "commentary_graphics_monotony"];
-
-/**
- * Edit's follow-up after a whole edit that left three or more fixable flags (or one of WHOLE_EDIT's)
- * (agent.followUp), or null.
- */
-export function unfinishedNote(app: App, projectId: string): { note: string; count: number } | null {
-  const found = app.store.get(projectId);
-  if (found === null) return null;
-  const audit = audited(app, found.project, found.rev) as { issues: Args[] };
-  const counts = new Map<string, number>();
-  for (const issue of audit.issues) {
-    const kind = String(issue.kind);
-    if (!FIXABLE.includes(kind)) continue;
-    const many = typeof issue.more === "number" ? issue.more : typeof issue.lines === "number" ? issue.lines : 1;
-    counts.set(kind, (counts.get(kind) ?? 0) + many);
-  }
-  const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
-  // Flags that are one for the whole edit count for the follow-up alone (a wide teaser in Helpful Wife's loop 3 round 3 went unasked).
-  if (total < 3 && ![...counts.keys()].some((kind) => WHOLE_EDIT.includes(kind))) return null;
-  const listed = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([kind, count]) => `${count} ${kind}`).join(", ");
-  return {
-    count: total,
-    note: `(Edit, automatically) The audit still lists what the team would catch: ${listed}. Fix every one you can, the final-pass skill's way (get_edit_context per stage, or per case, for the issues and their fixes; one apply_edit_plan per stage; the tools a plan can't do in one batch); a big job like re-covering bridges is part of this pass, not one for later. Then mute_house_words once and finish with what you couldn't fix and why.`,
-  };
-}
 
 /** The most issues of one kind an audit lists; the rest are counted. */
 export const ISSUES_PER_KIND = 25;
@@ -2178,7 +2259,7 @@ export function importStatus(app: App, p: Project): Args | null {
       : { state: job.state, note: job.state === "failed" ? (job.error ?? "the import stopped") : "Still importing: wait for it before editing." };
 }
 
-export function editContext(app: App, found: Live, args: Args): Args {
+export function editContext(app: App, found: Live, args: Args, preAudited?: Args): Args {
   const p = found.project;
   const fps = fpsOf(p);
   const total = durationOf(p);
@@ -2220,7 +2301,7 @@ export function editContext(app: App, found: Live, args: Args): Args {
   }
   if (ids !== null) {
     // A revision's lookup: just those clips, and where things stand.
-    return { rev: found.rev, duration_frames: total, clips, audit: audited(app, p, found.rev) };
+    return { rev: found.rev, duration_frames: total, clips, audit: preAudited ?? audited(app, p, found.rev) };
   }
   // Each label: its lines, colour and the transcript voices it covers.
   const speakers = hooks.peopleSummary(p);
@@ -2303,7 +2384,7 @@ export function editContext(app: App, found: Live, args: Args): Args {
       `${own.id} ${debugKind(own)} ${fixed(own.duration, 1)}s${own.has_audio ? " sound" : ""} "${takeChars(own.name, 60)}"${burnedRow(app, p, own)}`,
   );
   if (narrowed && listedMedia.length < p.media.length) media.push(`(${p.media.length - listedMedia.length} more media not used here)`);
-  const fullAudit = audited(app, p, found.rev) as Args & { issues: Args[] };
+  const fullAudit = (preAudited ?? audited(app, p, found.rev)) as Args & { issues: Args[] };
   const audit: Args = narrowed
     ? {
         ...fullAudit,
@@ -2583,7 +2664,6 @@ const SLOW = [
   "place_captions",
   "repack_subtitles",
   "watch_footage",
-  "map_view",
   "place_voiceovers",
   "collect_images",
   "transcribe",

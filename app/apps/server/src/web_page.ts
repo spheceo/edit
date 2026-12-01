@@ -12,6 +12,7 @@
 
 import { headlessBinary } from "./chrome_devtools.ts";
 import * as diag from "./diag.ts";
+import * as isolate from "./isolate.ts";
 import { THIS_MACHINE } from "./machine.ts";
 import { publicUrl } from "./net_guard.ts";
 import * as tools from "./tools.ts";
@@ -172,7 +173,8 @@ async function scrape(url: string, local: boolean): Promise<Scraped> {
   const chrome = headlessBinary();
   // Its own limit is per page; this one only ends a reader that never answers.
   const command = [binary, "scrape", url, "--timeout", "30000", "--user-agent", USER_AGENT, ...(local ? [] : ["--public-only"])];
-  const child = Bun.spawn(command, {
+  // The Chrome it starts is a heavy child (isolate.ts): it and the reader go before Edit when memory runs out.
+  const child = Bun.spawn(isolate.heavyCommand(command, "chrome"), {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",

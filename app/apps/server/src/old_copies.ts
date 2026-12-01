@@ -189,6 +189,5 @@ function foldScripts(app: App): number {
       diag.warn("copies", `${copy.id}: folding an old conflicted copy: ${diag.messageOf(error)}`);
     }
   }
-  if (folded > 0) scripts.libraryChanged();
   return folded;
 }

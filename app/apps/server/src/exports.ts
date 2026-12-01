@@ -20,6 +20,7 @@ import { diskFull, freeOn, outOfSpace, shownProgress } from "./export_prep.ts";
 import * as speeds from "./export_speeds.ts";
 import { runPromise } from "./effect/runtime.ts";
 import * as jobs from "./jobs.ts";
+import { trackMemory } from "./memory_record.ts";
 import * as missingMedia from "./missing_media.ts";
 import * as playing from "./playing.ts";
 import { ioMessage, nowMs, writeAtomic } from "./files.ts";
@@ -60,6 +61,8 @@ export interface StartExtra {
   stretch?: boolean;
   /** A stretch's batch's row in jobs.json (ranges.ts): noted as moving as the stretch's render moves, as an export's own row is. */
   beats?: string;
+  /** Every chunk of its picture is in the chunk cache (export_farm.ts `assemble`): its footage isn't fetched or cut, only its sound copied. */
+  stitch?: boolean;
 }
 
 /**
@@ -124,6 +127,8 @@ interface Running {
   cancelQueued?: () => void;
   /** A batch's stretch (`StartExtra.stretch`). */
   stretch?: boolean;
+  /** Its picture all in the chunk cache (`StartExtra.stitch`). */
+  stitch?: boolean;
   /** The row in jobs.json its progress notes as moving (`beatRows`): its own, or a stretch's batch's. */
   beats?: string;
   /** About how big its file is (`exportBytes`), and a share's review copy beside it: what the disks are asked for again as it starts. */
@@ -754,6 +759,8 @@ function readsObject(path: string, object: string): boolean {
  */
 export function contentOf(media: Media, sizeOf: (path: string) => number | null = (path) => fs.statSync(path, { throwIfNoEntry: false })?.size ?? null): string | null {
   const picture = `${media.width}x${media.height}`;
+  const known = pictureContent(media);
+  if (known !== null) return known;
   if (typeof media.effect === "string") {
     if (typeof media.effect_key !== "string") return null;
     return `effect:${media.effect}:${media.effect_key}:${media.stacked_alpha === true ? "stacked" : "whole"}:${picture}`;
@@ -762,6 +769,29 @@ export function contentOf(media: Media, sizeOf: (path: string) => number | null 
   if (cloud === undefined || cloud === null || cloud.source === "" || cloud.original === "" || !(cloud.size > 0)) return null;
   const isIt = media.path.includes("://") ? readsObject(media.path, cloud.original) : sizeOf(media.path) === cloud.size;
   return isIt ? `cloud:${cloud.source}:${cloud.size}:${picture}` : null;
+}
+
+/**
+ * Pictures told by their bytes, by file (Nov 30): a channel's watermark (channel_marks.ts `addWatermark` notes its
+ * picture as it lays it), keyed by what it is rather than by its file here, so a chunk under a watermark is the same
+ * chunk whichever machine renders or joins it (export_farm.ts: the farm, the idle pre-render).
+ */
+const pictures = new Map<string, string>();
+
+/** `path` holds the picture whose bytes hash to `sha256`. */
+export function notePicture(path: string, sha256: string): void {
+  pictures.set(path, sha256);
+}
+
+/** The sha256 of the picture at `path`, when it's one noted. */
+export function pictureSha(path: string): string | null {
+  return pictures.get(path) ?? null;
+}
+
+/** A noted picture's content (`picture:<sha256>:<w>x<h>`), else null. */
+export function pictureContent(media: Media): string | null {
+  const sha = media.kind === "image" ? pictures.get(media.path) : undefined;
+  return sha === undefined ? null : `picture:${sha}:${media.width}x${media.height}`;
 }
 
 /** Each media of `project` that can be told by its content (`contentOf`), by id: what the engine keys its chunks by. */
@@ -1920,10 +1950,8 @@ export class ExportRegistry implements seams.Exports {
     options = structuredClone(options);
     const review = extra.share === true ? reviewBytes(Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1)) : 0;
     const beats = extra.stretch === true ? extra.beats : key;
-    // What it goes without of what it would have waited for (RunPod refusing removal's machines), said beside it: worked
-    // out at each start, never kept with its arguments (a retry once the pieces are done would say it again).
-    const note = [extra.note, seams.broll.readyNote?.(project)].filter((one): one is string => typeof one === "string" && one !== "").join(" · ") || undefined;
-    const running: Running = { output: path, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), bytes: size, review, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
+    const note = extra.note || undefined;
+    const running: Running = { output: path, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), ...(extra.stitch === true ? { stitch: true } : {}), bytes: size, review, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
     this.jobs.set(project.id, running);
     let upload = false;
     try {
@@ -2095,7 +2123,7 @@ export class ExportRegistry implements seams.Exports {
             let exported = reading;
             let originals: seams.Originals | null = null;
             try {
-              [exported, originals] = await seams.cloudMedia.forExport(reading, plan.start, plan.end, store.cacheDir(), () => running.cancelled, onPrep, running.stop.signal);
+              [exported, originals] = await seams.cloudMedia.forExport(reading, plan.start, plan.end, store.cacheDir(), () => running.cancelled, onPrep, running.stop.signal, running.stitch === true ? { picture: false } : {});
             } catch (error) {
               if (!seams.isUnavailable(error)) throw error;
             }
@@ -2187,6 +2215,8 @@ export class ExportRegistry implements seams.Exports {
               running.job = job;
               if (running.cancelled) job.cancel();
               const looks = setInterval(looked, barLooks.everyMs);
+              // What it took, for the next export's estimate here (memory_record.ts): the engine renders in the server.
+              const measured = trackMemory("export");
               let how: "ended" | "abandoned" = "ended";
               try {
                 how = await watch.wait(job);
@@ -2201,6 +2231,7 @@ export class ExportRegistry implements seams.Exports {
                 stalled = watch.stalled;
                 engineOn = false;
                 clearInterval(looks);
+                measured();
               }
               if (running.cancelled) throw new Error("cancelled");
               // Stopped and never ended (Nov 20): the export ends here, from the server's side, its place given back and

@@ -55,14 +55,8 @@ vi.mock("../lib/route", () => ({
   navigate: (...args: unknown[]) => mocks.navigate(...args),
 }));
 
-vi.mock("../lib/beta", () => ({
-  loadBeta: vi.fn(async () => {}),
-  useBeta: (select: (state: { v2: boolean }) => unknown) => select({ v2: false }),
-}));
-
 vi.mock("../lib/account", () => ({
   useAccount: (select: (state: { account: null }) => unknown) => select({ account: null }),
-  editStyles: () => null,
   makesVideos: () => true,
   writesScripts: () => true,
 }));
@@ -76,9 +70,13 @@ vi.mock("../writer/can", () => ({
   }),
 }));
 
-vi.mock("../lib/channels", () => ({
+const channel = { key: "ch-test", title: "Test Channel", avatar: null, compilation: true, lanes: {}, addons: {} } as unknown as Channel;
+const essayChannel = { ...channel, key: "ch-essay", title: "Essay Channel", scripts: ["commentary"] } as unknown as Channel;
+
+import { useChannels, type Channel } from "../lib/channels";
+vi.mock("../lib/channels", async (original) => ({
+  ...(await original<typeof import("../lib/channels")>()),
   loadChannels: vi.fn(async () => {}),
-  useChannels: (select: (state: { channels: []; failed: null; teacher: boolean }) => unknown) => select({ channels: [], failed: null, teacher: false }),
 }));
 
 import { useEditor } from "../lib/store";
@@ -130,9 +128,14 @@ async function renderDialog(props: { work: "edit" | "script"; open?: boolean; on
   await flush();
 }
 
+function pickChannel(name = "Test Channel") {
+  act(() => findButton(new RegExp(name)).click());
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
+  useChannels.setState({ channels: [channel, essayChannel] });
   useEditor.setState({ toast: mocks.toast } as never);
   mocks.writerScripts.mockResolvedValue({
     scripts: [
@@ -177,6 +180,7 @@ describe("NewProject auto-start after import", () => {
   it("queues firstPrompt by default when starting an edit from a script, and skips it when turned off", async () => {
     const onClose = vi.fn();
     await renderDialog({ work: "edit", onClose });
+    pickChannel();
 
     await act(async () => {
       findButton(/Officer Stops Suspect/).click();
@@ -205,7 +209,7 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.importWriter).toHaveBeenCalledWith("script-1", {});
+    expect(mocks.importWriter).toHaveBeenCalledWith("script-1", { channel: "ch-test" });
     expect(mocks.firstPrompt).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(mocks.navigate).toHaveBeenCalledWith("/p/proj-from-script");
@@ -213,6 +217,7 @@ describe("NewProject auto-start after import", () => {
     // Reopening resets auto-start back to ON and queues firstPrompt again.
     await renderDialog({ work: "edit", open: false, onClose });
     await renderDialog({ work: "edit", open: true, onClose });
+    pickChannel();
     await act(async () => {
       findButton(/Officer Stops Suspect/).click();
     });
@@ -228,12 +233,13 @@ describe("NewProject auto-start after import", () => {
     const onClose = vi.fn();
     mocks.writerScripts.mockResolvedValue({ scripts: [] });
     await renderDialog({ work: "edit", onClose });
+    pickChannel();
 
     // Blank edit: no auto-start switch in More.
     await act(async () => {
       findButton(/^More/).click();
     });
-    expect(document.querySelectorAll('button[role="switch"]')).toHaveLength(0);
+    expect(document.body.textContent).not.toMatch(/Start editing after import/i);
 
     // Paste a Google Doc link: switch appears and defaults ON.
     const textarea = document.querySelector("textarea")!;
@@ -269,6 +275,7 @@ describe("NewProject auto-start after import", () => {
     mocks.checkVideos.mockResolvedValue([{ url: "https://youtu.be/abc123", title: "Suspect Chase", durationMs: 600_000, reuse: false, problem: null, warning: null }]);
     const onClose = vi.fn();
     await renderDialog({ work: "script", onClose });
+    pickChannel();
 
     const textarea = document.querySelector("textarea")!;
     await act(async () => {
@@ -290,13 +297,14 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Suspect Chase", "foia", undefined, undefined);
+    expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Suspect Chase", undefined, undefined, "ch-test");
     expect(mocks.toast).toHaveBeenCalledWith("“Suspect Chase”: importing its footage", "info");
 
     // 2. Single Drive folder, default ON -> passes "" so server builds after import
     mocks.checkVideos.mockResolvedValue([{ url: "https://drive.google.com/drive/folders/folder1", title: "Bodycam Folder", durationMs: 900_000, reuse: false, problem: null, warning: null }]);
     await renderDialog({ work: "script", open: false, onClose });
     await renderDialog({ work: "script", open: true, onClose });
+    pickChannel();
     await act(async () => {
       setInputValue(document.querySelector("textarea")!, "https://drive.google.com/drive/folders/folder1");
     });
@@ -309,7 +317,7 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.importDrive).toHaveBeenCalledWith("https://drive.google.com/drive/folders/folder1", undefined, "Bodycam Folder", "foia", "", undefined);
+    expect(mocks.importDrive).toHaveBeenCalledWith("https://drive.google.com/drive/folders/folder1", undefined, "Bodycam Folder", undefined, "", "ch-test");
     expect(mocks.toast).toHaveBeenCalledWith("“Bodycam Folder”: importing its footage, then writing the script", "info");
 
     // 3. Compilation, opted out -> passes undefined for build
@@ -318,6 +326,7 @@ describe("NewProject auto-start after import", () => {
     ]);
     await renderDialog({ work: "script", open: false, onClose });
     await renderDialog({ work: "script", open: true, onClose });
+    pickChannel();
     await act(async () => {
       setInputValue(document.querySelector("textarea")!, "https://youtu.be/vid1\nhttps://youtu.be/vid2");
     });
@@ -336,16 +345,14 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.importCompilation).toHaveBeenCalledWith("Case One", ["https://youtu.be/vid1", "https://youtu.be/vid2"], false, "foia", undefined, undefined);
+    expect(mocks.importCompilation).toHaveBeenCalledWith("Case One", ["https://youtu.be/vid1", "https://youtu.be/vid2"], false, undefined, undefined, "ch-test");
   });
 
   it("does not show the auto-start switch for commentary scripts", async () => {
     const onClose = vi.fn();
     await renderDialog({ work: "script", onClose });
+    pickChannel("Essay Channel");
 
-    await act(async () => {
-      findButton("Commentary").click();
-    });
     expect(document.querySelectorAll('button[role="switch"]')).toHaveLength(0);
     expect(Array.from(document.querySelectorAll("button")).some((b) => /^More/.test(b.textContent?.trim() ?? ""))).toBe(false);
 
@@ -358,7 +365,7 @@ describe("NewProject auto-start after import", () => {
     });
     await flush();
 
-    expect(mocks.createCommentary).toHaveBeenCalledWith("Essay Title", ["https://example.com/brief"]);
+    expect(mocks.createCommentary).toHaveBeenCalledWith("Essay Title", ["https://example.com/brief"], "ch-essay");
     expect(mocks.toast).toHaveBeenCalledWith("“Essay Title”: ready to script", "info");
   });
 });

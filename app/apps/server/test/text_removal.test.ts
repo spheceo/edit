@@ -15,7 +15,6 @@ import * as fs from "node:fs";
 import type { App } from "../src/app.ts";
 import * as burned from "../src/burned_subtitles.ts";
 import * as channels from "../src/channels.ts";
-import * as cloud from "../src/cloud.ts";
 import { enforceCleanStrips, NAME, strippedFrames, WATERMARK_NAME } from "../src/clean_strips.ts";
 import { beneathKey } from "../src/effect_inputs.ts";
 import type { Media, Project, VideoClip } from "../src/model.ts";
@@ -29,12 +28,11 @@ import * as removal from "../src/removal_lesson.ts";
 import { EDIT_EVENT } from "../src/edit_event.ts";
 import * as asks from "../src/removal_asks.ts";
 import * as removalSchedule from "../src/removal_schedule.ts";
-import * as removerCloud from "../src/remover_cloud.ts";
 import * as cloudMedia from "../src/cloud_media.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import * as wm from "../src/watermark_removal.ts";
 import type { WatermarkRemoved } from "../src/native/index.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import * as found from "../src/found.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
@@ -54,7 +52,7 @@ afterEach(async () => {
   wm.useEngine(null);
   wm.useShelf(null);
   wm.reset();
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
 });
 
 // ---------------------------------------------------------------------------
@@ -376,7 +374,7 @@ async function labelledFootage(dir: string, seconds: number): Promise<string> {
 /** A channel's removal lesson, as teach_removal keeps it, for the projects of channel ch-taught. */
 function teach(remove: Partial<Record<removal.Kind, boolean>>, examples: removal.Example[] = [], when: Partial<Record<removal.Kind, removal.When>> = {}): void {
   const lesson = removal.changed(null, remove, examples, false, when);
-  v2cloud.useSkillsForTests([{ name: removal.SKILL, key: v2cloud.ownKey("skill", "ch-taught--edit", removal.SKILL), text: removal.write(lesson) }]);
+  agentLibrary.useSkillsForTests([{ name: removal.SKILL, key: agentLibrary.ownKey("skill", "ch-taught--edit", removal.SKILL), text: removal.write(lesson) }]);
 }
 
 /** A project of channel ch-taught with `file` on its timeline, its words read (a label that stays put). */
@@ -557,7 +555,7 @@ test("a part taught to run only when asked does nothing until the agent starts i
     expect(said.content[0]!.text).toContain("Taking their watermarks, their labels and other text out of tape");
     expect(said.content[0]!.text).toContain("tight tracked blur");
     while (removalSchedule.progressOf(id).out === 0) await Bun.sleep(20);
-    expect(removalSchedule.statusOf(app, id).background?.label).toMatch(/^Removing their (text|watermarks)/u);
+    expect(removalSchedule.statusOf(app, id).background?.label).toMatch(/^(Blurring their text|Removing their watermarks)/u);
     expect(await removalSchedule.waitForPieces(app, id, 200).catch((error: unknown) => String(error))).toContain("still rendering");
     const waited = removalSchedule.waitForPieces(app, id, 60_000);
     gate.open();
@@ -581,7 +579,7 @@ test("a part taught to run only when asked does nothing until the agent starts i
 test("asked for a stretch of the timeline, only those seconds of the footage there; a part never taught can be asked for too", async () => {
   const { app, dir, store, cleanup } = fixtureHome("removal-asked-span");
   reading({ 1: [LABEL], 3: [LABEL], 5: [LABEL], 7: [LABEL], 9: [LABEL], 11: [LABEL] });
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
   const reads: number[] = [];
   blurReads(reads);
   try {
@@ -631,7 +629,7 @@ test("after a restart the work resumes by itself, with no edit (Nov 17, Sphe's M
     // The restart: nothing in memory (the stopped server's queue gone), nothing edited since.
     stopping = false;
     wm.reset();
-    v2cloud.forgetSkills();
+    agentLibrary.forgetSkills();
     teach({ watermarks: true });
     expect(await removalSchedule.resume(app)).toBe(1);
     await wm.settled();
@@ -644,7 +642,7 @@ test("after a restart the work resumes by itself, with no edit (Nov 17, Sphe's M
     await wm.settled();
     expect(calls.length).toBe(4);
     // Untaught, or an old project: nothing resumes.
-    v2cloud.useSkillsForTests([]);
+    agentLibrary.useSkillsForTests([]);
     expect(await removalSchedule.resume(app)).toBe(0);
   } finally {
     cleanup();
@@ -670,7 +668,7 @@ test("a run in the background: the chat row's numbers while it's out, then the a
     await removalSchedule.ensure(app, id);
     while (removalSchedule.progressOf(id).out === 0) await Bun.sleep(20);
     // The row's numbers and its Details.
-    expect(removalSchedule.statusOf(app, id).background).toMatchObject({ label: "Removing their text", done: 0, total: 1 });
+    expect(removalSchedule.statusOf(app, id).background).toMatchObject({ label: "Blurring their text", done: 0, total: 1 });
     expect(removalSchedule.pieceRows(id)).toEqual([expect.objectContaining({ key: "blur:m@0-8000", what: "blur", name: "tape", from: 0, to: 8 })]);
     gate.open();
     await blur.settled();
@@ -681,7 +679,7 @@ test("a run in the background: the chat row's numbers while it's out, then the a
     const until = Date.now() + 10_000;
     while (sent.length === 0 && Date.now() < until) await Bun.sleep(20);
     expect(sent.length).toBe(1);
-    expect(sent[0]).toStartWith(`${EDIT_EVENT} Their text is out of the footage (1 piece).`);
+    expect(sent[0]).toStartWith(`${EDIT_EVENT} Blurring their text finished (1 piece).`);
     expect(sent[0]).toContain("- tape: text 0–8 s");
     expect(sent[0]).toContain("lay OUR subtitles");
     await Bun.sleep(200);
@@ -760,7 +758,7 @@ test("after a start nothing else has read the channels: removal reads them itsel
   wm.useShelf(wm.shelfIn(join(dir, "shelf"), () => false));
   // The lesson is the group's; the channel's group is known only once the channels are read.
   const lesson = removal.changed(null, { watermarks: true }, []);
-  v2cloud.useSkillsForTests([{ name: removal.SKILL, key: v2cloud.ownKey("skill", "gr-caught--edit", removal.SKILL), text: removal.write(lesson) }]);
+  agentLibrary.useSkillsForTests([{ name: removal.SKILL, key: agentLibrary.ownKey("skill", "gr-caught--edit", removal.SKILL), text: removal.write(lesson) }]);
   channels.useChannelsForTests([], []);
   const read = spyOn(channels, "refresh").mockImplementation(async () => channels.useChannelsForTests([], [{ key: "gr-caught", lanes: { ideas: "", thumbnails: "", script: "", edit: "" }, channels: ["ch-taught"] }]));
   try {
@@ -808,21 +806,6 @@ test("stopped, then asked for a stretch: only that stretch is blurred, what ran 
     cleanup();
   }
 }, 120_000);
-
-test("after the person's Stop a cleaned strip stays unless what's asked since runs over its seconds (Nov 24, the Hitman edit: the intro's captions came back)", () => {
-  const strip = { id: "s", name: "s", path: "/s.mp4", kind: "video", duration: 20, cleans: { media: "m", from: 10, to: 30, box: [0, 0, 1, 0.9] } } as unknown as Media;
-  const media = { id: "m" } as Media;
-  // Going: the blur or the model's new strips take its place.
-  expect(tr.takesItsPlace([], strip, false)).toBe(true);
-  // Stopped: nothing asked there, so it stays; asked over its seconds, the new run takes them.
-  expect(tr.takesItsPlace([], strip, true)).toBe(false);
-  expect(tr.takesItsPlace([{ media, spans: [[40, 50]] }], strip, true)).toBe(false);
-  expect(tr.takesItsPlace([{ media: { id: "n" } as Media, spans: [[10, 30]] }], strip, true)).toBe(false);
-  // Asked over only part of it: the rest would lose its clean, so it stays; asked over all of it, the new run takes it.
-  expect(tr.takesItsPlace([{ media, spans: [[25, 35]] }], strip, true)).toBe(false);
-  expect(tr.takesItsPlace([{ media, spans: [[10, 20]] }, { media, spans: [[20, 30.05]] }], strip, true)).toBe(true);
-  expect(tr.takesItsPlace([{ media, spans: [[5, 35]] }], strip, true)).toBe(true);
-});
 
 test("ours go over their subtitles only where removal takes theirs out: taught to by itself, or asked for those seconds; not when stopped or taught to wait", async () => {
   const { app, store, cleanup } = fixtureHome("removal-theirs-taken");
@@ -940,70 +923,6 @@ test("a plan begun before a Stop of their text lays nothing after it", async () 
   }
 }, 120_000);
 
-test("a cell RunPod refused is planned again by itself when its hold ends, each refusal on its own: no edit or export sets it going", async () => {
-  const { app, dir, store, cleanup } = fixtureHome("removal-refused-retry");
-  teach({ watermarks: true });
-  const calls: string[] = [];
-  const stand = engine(calls);
-  const words = "RunPod wouldn't rent a CPU machine for 10 minutes (402: balance too low)";
-  // Each cell refused on its first try (as the relay fails a job it couldn't rent a machine for: its words, flagged),
-  // done on the next: the account topped up meanwhile.
-  // When each cell was refused, and when its next try started.
-  const refusedAt = new Map<number, number>();
-  const retriedAt = new Map<number, number>();
-  wm.useEngine({
-    ...stand,
-    remove: async (piece, ...rest) => {
-      if (refusedAt.has(piece.from)) {
-        retriedAt.set(piece.from, Date.now());
-        return stand.remove(piece, ...rest);
-      }
-      refusedAt.set(piece.from, Date.now());
-      calls.push(`refused ${piece.from}-${piece.to}`);
-      throw new removerCloud.RelaySaid(words, true);
-    },
-  });
-  wm.useShelf(wm.shelfIn(join(dir, "shelf"), () => false));
-  const hold = removerCloud.timing.refusedRetryMs;
-  removerCloud.timing.refusedRetryMs = 1500;
-  removalSchedule.timing.restMs = 50;
-  // Nor removal's resume after a start (it plans every project again): only the wake-ups send them again here.
-  const resume = removalSchedule.timing.resumeMs;
-  removalSchedule.timing.resumeMs = 600_000;
-  removalSchedule.start(app);
-  const cellOf = (id: string, from: number) => wm.piecesOf(id).find((piece) => piece.from === from);
-  const until = async (done: () => boolean, ms = 15_000) => {
-    const end = Date.now() + ms;
-    while (!done() && Date.now() < end) await Bun.sleep(25);
-    expect(done()).toBe(true);
-  };
-  try {
-    // A minute of footage, 20 s of it on the timeline: its first cell, refused.
-    const file = await labelledFootage(dir, 60);
-    const id = await labelledProject(app, file, 20);
-    await store.update(id, "test", (project) => {
-      project.media[0]!.duration = 60;
-    });
-    await until(() => cellOf(id, 0)?.refused === words);
-    // Later, the clip runs on to 45 s: its second cell, refused too, after the first.
-    await Bun.sleep(600);
-    await store.update(id, "test", (project) => {
-      (project.clips[0] as VideoClip).duration = 45 * 30;
-    });
-    await until(() => cellOf(id, 30)?.refused === words);
-    // Nothing here calls ensure: removal's own wake-ups send each again when its hold ends, each on its own (the
-    // first's wake-up, and the strip it lays saving the project, find the second still held).
-    await until(() => cellOf(id, 0)?.state === "done" && cellOf(id, 30)?.state === "done", 8000);
-    expect(refusedAt.get(30)! - refusedAt.get(0)!).toBeGreaterThanOrEqual(500);
-    for (const from of [0, 30]) expect(retriedAt.get(from)! - refusedAt.get(from)!).toBeGreaterThanOrEqual(1500);
-    expect(calls.filter((one) => one.startsWith("remove") || one.startsWith("refused"))).toEqual(["refused 0-30", "refused 30-60", "remove 0-30", "remove 30-60"]);
-  } finally {
-    removerCloud.timing.refusedRetryMs = hold;
-    removalSchedule.timing.resumeMs = resume;
-    cleanup();
-  }
-}, 60_000);
-
 test("removal starts by itself as soon as edits rest; a longer clip is blurred to its new end", async () => {
   const { app, dir, store, cleanup } = fixtureHome("removal-timing");
   reading({ 1: [LABEL], 3: [LABEL], 5: [LABEL], 7: [LABEL], 9: [LABEL], 11: [LABEL] });
@@ -1041,77 +960,6 @@ test("removal starts by itself as soon as edits rest; a longer clip is blurred t
     expect(removalSchedule.statusOf(app, project.id)).toEqual({ background: null });
   } finally {
     removalSchedule.timing.restMs = 2000;
-    cleanup();
-  }
-}, 120_000);
-
-// Nov 25, the reviews of turning local-first on (PR #12): what waits for an original to be on R2 (RunPod's finder read
-// and clean) had nothing to wake it once the upload landed, short of an edit, and an export didn't wait for it.
-test("a project waiting for an original going up from here: its export waits, naming it, and the upload landing wakes its removal", async () => {
-  const { app, dir, cleanup } = fixtureHome("removal-woken-by-upload");
-  reading({ 1: [LABEL], 3: [LABEL], 5: [LABEL], 7: [LABEL] });
-  teach({ text: true });
-  const reads: number[] = [];
-  blurReads(reads);
-  // Edits resting and the start's resume wake nothing during the test: only the upload does.
-  removalSchedule.timing.restMs = 600_000;
-  removalSchedule.timing.resumeMs = 600_000;
-  removalSchedule.start(app);
-  // Tracked here (the test has no relay): what matters is that it's woken.
-  removerCloud.setOnForTests(false);
-  const key = "edit/originals/youtube/wokenByUp1/tape.mp4";
-  try {
-    // Its original here at its key's place, as a local-first import keeps it.
-    const file = cloudMedia.localPath(app.store.cacheDir(), key);
-    fs.mkdirSync(file.slice(0, file.lastIndexOf("/")), { recursive: true });
-    fs.renameSync(await labelledFootage(dir, 8), file);
-    cloudMedia.rememberLocalOriginal(app.store.cacheDir(), key, file);
-    const live = app.store.create("p", { width: 1920, height: 1080, fps: 30 });
-    const project = structuredClone(live.project) as Project;
-    const media: Media = { id: "m", name: "tape", path: file, kind: "video", duration: 8, width: 320, height: 180, fps: 30, has_audio: false, cloud: { source: "youtube:wokenByUp1", original: key, proxy: key, size: 1 } };
-    project.media = [media];
-    project.channel = "ch-taught";
-    project.clips = [{ id: "f", track: "v1", start: 0, duration: 240, color: "blue", fade_in: 0, fade_out: 0, type: "video", media: "m", source_in: 0, speed: 1, transform: { x: 0, y: 0, scale: 1, rotation: 0 }, opacity: 1 } as VideoClip];
-    await app.store.replace(project.id, null, project, "test");
-    await burned.warm(app.media, media);
-    takeProposed(app, project.id);
-    // The finder (or the model) waits for it to land, as a Mac's does with it still going up.
-    cloud.goingUp(key);
-    expect(cloud.waitFor(key, project.id, "tape")).toBe(true);
-    expect(removalSchedule.progressOf(project.id).out).toBe(1);
-    expect(removalSchedule.exportLine(project.id)).toBe("Removing their text · waiting for tape to finish uploading");
-    expect(blurs(project.id)).toEqual([]);
-    // Up: the project that waited is brought up to date by itself, and nothing waits on it any more.
-    cloud.upEnded(key, true);
-    expect(cloud.waitedFor(project.id)).toEqual([]);
-    // Still out while what waited is planned again: an export looking in that moment doesn't slip through.
-    expect(removalSchedule.progressOf(project.id).out).toBeGreaterThan(0);
-    const until = Date.now() + 30_000;
-    while (!tracked(app, project.id) && Date.now() < until) await Bun.sleep(100);
-    await blur.settled();
-    expect(blurs(project.id)).toEqual([["m", 0, 8, "done"]]);
-    // Going up again, with removal on rented machines (a Mac's: no finder here): the export's own plan asks the finder,
-    // which waits for the upload, and the export waits with it ("still rendering" to the quick look).
-    cloud.goingUp(key);
-    removerCloud.setOnForTests(true);
-    expect(await removalSchedule.waitForPieces(app, project.id, 200).catch((error: unknown) => String(error))).toContain("still rendering");
-    expect(cloud.waitedFor(project.id)).toEqual(["tape"]);
-    // A file the finder has just read: out until the plan it starts is in, so an export doesn't slip between them.
-    for (const listener of found.whenFound) listener(app, project.id);
-    expect(removalSchedule.progressOf(project.id).out).toBeGreaterThan(1);
-    // Its clip taken off the timeline: an export no longer waits for that footage's upload.
-    await app.store.update(project.id, "agent", (p) => void (p.clips = []));
-    expect(await removalSchedule.waitForPieces(app, project.id, 5_000).then(() => "went", (error: unknown) => String(error))).toBe("went");
-    expect(cloud.waitedFor(project.id)).toEqual([]);
-    cloud.waitFor(key, project.id, "tape");
-    removalSchedule.stop(app, project.id, ["text"]);
-    expect(cloud.waitedFor(project.id)).toEqual([]);
-  } finally {
-    cloud.upEnded(key, false);
-    removalSchedule.timing.restMs = 2000;
-    removalSchedule.timing.resumeMs = 15_000;
-    removalSchedule.reset();
-    removerCloud.setOnForTests(null);
     cleanup();
   }
 }, 120_000);
@@ -1163,28 +1011,3 @@ test("an export waits for pieces still out, and the agent looks at each watermar
     cleanup();
   }
 }, 120_000);
-
-test("masksWithMarks covers the first and last whole frames when a mark starts or ends mid-frame", () => {
-  // 278.952 s at 30 fps falls inside frame 8368 (278.933..278.967 s): frame 0 of the stretch must still carry the mark
-  // or the temporal inpaint model copies the unmasked watermark from frame 0 onto every masked frame after it.
-  const box: [number, number, number, number] = [0.3, 0.78, 0.49, 0.95];
-  const empty = Array.from({ length: 101 }, () => [] as [number, number, number, number][]);
-  const out = tr.masksWithMarks(empty, [{ from: 278.952, to: 282.285333, box }], 30, 8368);
-  expect(out[0]).toEqual([box]);
-  expect(out[100]).toEqual([box]);
-});
-
-test("after their subtitles are stopped, text that goes on over the same seconds sends the model none of the stopped captions (CodeRabbit on #5)", () => {
-  const media = { id: "m" } as Media;
-  const plan = { media, source: "sha256:s", spans: [[10, 20], [40, 50]] as [number, number][], marks: [] };
-  // Subtitles on 12–14 s and 44–46 s (frames at 30 fps), a label the whole time.
-  const read = { version: 1, width: 1920, height: 1080, fps: 30, covered: [[0, 60]], masks: [[360, 419, 0, 900, 1920, 1000, "subtitle"], [1320, 1379, 0, 900, 1920, 1000, "subtitle"], [0, 1800, 0, 0, 300, 80, "label"]] } as unknown as found.Found;
-  const all = (_media: string, spans: [number, number][]) => spans;
-  // Asked of their subtitles everywhere: as planned.
-  expect(tr.subtitlesAsked([plan], all, () => read)).toEqual([plan]);
-  // Stopped after 30 s: the first stretch as planned; of the second, only the seconds with no subtitle of theirs.
-  const until30 = (_media: string, spans: [number, number][]) => spans.flatMap(([a, b]): [number, number][] => (a < 30 ? [[a, Math.min(b, 30)]] : []));
-  expect(tr.subtitlesAsked([plan], until30, () => read)[0]!.spans).toEqual([[10, 20], [40, 44], [46, 50]]);
-  // A file the finder hasn't read: left as it is.
-  expect(tr.subtitlesAsked([plan], until30, () => null)).toEqual([plan]);
-});

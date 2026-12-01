@@ -24,7 +24,9 @@
 // The logo goes on the timeline being exported, not into the project: a
 // locked top track over everything (subtitles too), at the look's opacity,
 // its x and y keyframed in straight lines from wall to wall (or still in the
-// bottom-right corner).
+// bottom-right corner). Its picture is keyed by its bytes in the export's
+// chunks (exports.ts `pictureContent`), so the farm's and the idle
+// pre-render's chunks of a channel's edit are the ones its export makes.
 //
 // Only over the story's footage (JJ, Nov 5: "we only want watermarks where
 // we have 'story'", and not on reuse cases): one picture clip per stretch of
@@ -36,6 +38,7 @@
 //                                  else {channel: null, channels: [{id, code, name}], usual}: the folder's
 //                                  pictures, and the one to start on (`usual`)
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 
 import { boxOf, HOUSE_LOOK, MARGIN, type Picture, readMark, startOf, uploadKey, type WatermarkLook } from "@edit/types/watermark";
@@ -44,6 +47,7 @@ import * as diag from "./diag.ts";
 import type { App } from "./app.ts";
 import * as channelList from "./channels.ts";
 import * as cloud from "./cloud.ts";
+import { notePicture } from "./exports.ts";
 import { ApiError, bad, json } from "./http/errors.ts";
 import { readBytes, type Router } from "./http/router.ts";
 import { curl, driveError, encode, quote } from "./library.ts";
@@ -281,6 +285,8 @@ export async function addWatermark(app: Pick<App, "library">, cacheDir: string, 
   const read = readMark(mark);
   if (read === null) throw new Error("that watermark isn't one Edit knows: pick it again");
   const picture = await pictureFile(app, cacheDir, read.picture);
+  // Keyed by its bytes, not its file here (exports.ts `pictureContent`): the same chunks on any machine.
+  notePicture(picture.path, createHash("sha256").update(await fs.promises.readFile(picture.path)).digest("hex"));
   const probe = await native().probe(picture.path);
   if (probe.kind !== "image") throw new Error(`${picture.name} watermark isn't a picture`);
   const logo: Media = { id: `watermark-${picture.code.toLowerCase()}`, name: `${picture.code} watermark`, path: picture.path, kind: "image", duration: probe.duration, width: probe.width, height: probe.height, fps: probe.fps, has_audio: false };

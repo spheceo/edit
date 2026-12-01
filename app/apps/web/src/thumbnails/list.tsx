@@ -35,7 +35,7 @@ export function ThumbnailGrid({ onMake }: { onMake: () => void }) {
     void load();
     const timer = setInterval(() => {
       if (!document.hidden) void load();
-    }, 10_000);
+    }, 45_000);
     return () => clearInterval(timer);
   }, [load]);
   const [deleting, setDeleting] = useState<ThumbRow | null>(null);

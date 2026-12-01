@@ -19,7 +19,7 @@ import type { Thumbnail, ThumbImage } from "@edit/types/thumbnails";
 import * as channels from "../channels.ts";
 import * as lanes from "../lanes.ts";
 import { join } from "../paths.ts";
-import * as v2cloud from "../v2_cloud.ts";
+import * as agentLibrary from "../agent_library.ts";
 import * as cloud from "./cloud.ts";
 import * as render from "./render.ts";
 
@@ -42,9 +42,9 @@ const SIZE = "graphic.json";
 export const placesOf = (place: lanes.Place | null): string[] => (place === null ? ["thumbnails"] : channels.placesOf(place.channel, "thumbnails"));
 
 /** The graphics a thumbnail may use: of each name, the nearest. */
-async function taughtGraphics(place: lanes.Place | null): Promise<v2cloud.Item[]> {
+async function taughtGraphics(place: lanes.Place | null): Promise<agentLibrary.Item[]> {
   const places = placesOf(place);
-  return v2cloud.forPlace((await v2cloud.list("template")).filter((one) => places.includes(v2cloud.ownPlaceOf(one.key) ?? "")), places);
+  return agentLibrary.forPlace((await agentLibrary.list("template")).filter((one) => places.includes(agentLibrary.ownPlaceOf(one.key) ?? "")), places);
 }
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,59}$/;
@@ -158,7 +158,7 @@ function size(value: unknown, what: string, most: number): number {
 
 /** One of the graphics tools, answered in words. */
 export async function call(turn: Turn, thumb: Thumbnail, name: string, args: Args): Promise<string> {
-  if (["graphics", "use_graphic", "save_graphic"].includes(name) && !v2cloud.enabled()) throw new Error("Taught graphics need this computer signed in to Edit.");
+  if (["graphics", "use_graphic", "save_graphic"].includes(name) && !agentLibrary.enabled()) throw new Error("Taught graphics need this computer signed in to Edit.");
   const image = (id: unknown): ThumbImage => {
     const found = thumb.images.find((one) => one.id === id);
     if (found === undefined) throw new Error(`There's no image ${String(id)}: give one of the thumbnail's image ids.`);
@@ -187,10 +187,10 @@ export async function call(turn: Turn, thumb: Thumbnail, name: string, args: Arg
     case "use_graphic": {
       const wanted = typeof args.name === "string" ? args.name.trim() : "";
       if (!NAME.test(wanted)) throw new Error("name is one the graphics tool lists.");
-      const key = (await taughtGraphics(turn.place)).find((one) => one.name === wanted)?.key ?? v2cloud.ownKey("template", placesOf(turn.place)[0]!, wanted);
+      const key = (await taughtGraphics(turn.place)).find((one) => one.name === wanted)?.key ?? agentLibrary.ownKey("template", placesOf(turn.place)[0]!, wanted);
       const dir = join(turn.folder, `graphic-${wanted}`);
       fs.rmSync(dir, { recursive: true, force: true });
-      const version = await v2cloud.fetchInto(key, null, dir);
+      const version = await agentLibrary.fetchInto(key, null, dir);
       if (version === null) throw new Error(`There's no graphic ${wanted}: graphics lists them.`);
       const code = fs.readFileSync(join(dir, CODE), "utf8");
       const kept = JSON.parse(fs.readFileSync(join(dir, SIZE), "utf8")) as { width?: number; height?: number };
@@ -198,7 +198,7 @@ export async function call(turn: Turn, thumb: Thumbnail, name: string, args: Arg
       return `${wanted} (version ${version.n}) is ${made.image.id} here (${made.image.width}×${made.image.height}): place it with an image layer. Read it: ${made.path}`;
     }
     case "save_graphic": {
-      if (!v2cloud.teacher()) throw new Error("Teaching a graphic is a teacher's to do (agent.teach; admins have it): this computer's account isn't one. Say so to the person: an admin can make them a teacher at accounts.spheceo.com.");
+      if (!agentLibrary.teacher()) throw new Error("Teaching a graphic is a teacher's to do (agent.teach; admins have it): this computer's account isn't one. Say so to the person: an admin can make them a teacher at accounts.spheceo.com.");
       const found = image(args.image);
       const wanted = typeof args.name === "string" ? args.name.trim() : "";
       if (!NAME.test(wanted)) throw new Error("name is lower-case letters, digits and hyphens (red-stamp).");
@@ -211,9 +211,9 @@ export async function call(turn: Turn, thumb: Thumbnail, name: string, args: Arg
       fs.writeFileSync(join(dir, SIZE), `${JSON.stringify({ width: found.width, height: found.height })}\n`);
       // A channel's: its group's unless it's for this channel alone.
       const where = turn.place === null ? { place: "thumbnails", words: "" } : channels.keptIn(turn.place.channel, "thumbnails", args.for);
-      const key = v2cloud.ownKey("template", where.place, wanted);
+      const key = agentLibrary.ownKey("template", where.place, wanted);
       const category = typeof args.category === "string" && args.category.trim() !== "" ? args.category.trim().slice(0, 40) : undefined;
-      const kept = await v2cloud.save(key, wanted, dir, { note, ...(category ? { category } : {}), ...(typeof args.reason === "string" && args.reason.trim() !== "" ? { reason: args.reason.trim() } : {}) });
+      const kept = await agentLibrary.save(key, wanted, dir, { note, ...(category ? { category } : {}), ...(typeof args.reason === "string" && args.reason.trim() !== "" ? { reason: args.reason.trim() } : {}) });
       const whose = turn.place === null ? "every thumbnail of no channel" : "this channel's thumbnails";
       return kept.made ? `${wanted} is version ${kept.n} of ${whose}' graphics${where.words === "" ? "" : `, ${where.words}`}: use_graphic brings it into any of them.` : `${wanted} is already exactly this (version ${kept.n}).`;
     }

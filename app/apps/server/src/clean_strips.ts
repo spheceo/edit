@@ -14,10 +14,8 @@
 // Where a strip covers a clip, a blur over the band (burned_subtitles.ts
 // `cover`) gives way: blurring the clean picture would undo it.
 //
-// Text strips come from the model (text_inpaint.ts, where this machine has
-// it); Vmake's, made before Nov 19 and kept on R2 (`edit/cleaned/…`), are
-// still laid so finished edits don't change. Watermark strips come from the
-// engine (watermark_removal.ts).
+// Saved subtitle strips still play in existing projects. New subtitle work
+// uses tracked blurs. Watermark strips come from watermark_removal.ts.
 
 import type { Clip, Keyframe, Media, Project, Track, VideoClip } from "./model.ts";
 import { clipEnd, fps as fpsOf, freshId, sample, trackOf } from "./project.ts";
@@ -46,6 +44,11 @@ export interface Cleans {
 type Strip = Media & { cleans: Cleans };
 
 const isStrip = (media: Media): media is Strip => (media as { cleans?: Cleans | null }).cleans != null;
+
+/** Whether an existing subtitle strip covers these source seconds. */
+export function textStripCovers(project: Pick<Project, "media">, media: string, from: number, to: number): boolean {
+  return project.media.some((one) => isStrip(one) && one.cleans.media === media && one.cleans.what !== "watermark" && one.cleans.from <= from + 0.05 && one.cleans.to >= to - 0.05);
+}
 export const isOverlay = (clip: Clip): boolean => clip.type === "video" && ((clip.name ?? "").startsWith(`${NAME} · `) || (clip.name ?? "").startsWith(`${WATERMARK_NAME} · `));
 const isWatermark = (strip: Strip): boolean => strip.cleans.what === "watermark";
 const ownerOf = (name: string | undefined): string | null => {

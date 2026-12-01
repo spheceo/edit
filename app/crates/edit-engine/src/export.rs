@@ -103,6 +103,103 @@ pub enum Preset {
     Youtube,
 }
 
+/// What a chunked export's picture is encoded with (Nov 30, the render farm).
+/// Every chunk of one export comes from one profile, so they join without
+/// re-encoding. The two hardware ones are this machine's own (a Mac's media
+/// engine, an NVIDIA card): their chunks stay on the machine that made them.
+/// `SwX264` is Edit's bundled FFmpeg's libx264 at fixed settings
+/// ([`SW_X264_PRESET`], two threads), the same on every machine, so chunks made
+/// on any mix of machines join into one file.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "kebab-case")]
+pub enum EncoderProfile {
+    HwVideotoolbox,
+    HwNvenc,
+    SwX264,
+}
+
+/// libx264's preset for [`EncoderProfile::SwX264`]: measured on boat (Nov 30)
+/// at 42 s against `medium`'s 62 s per 60 s of 1080p, the same size. Its
+/// quality on real footage is still Sphe's to check: changing it is changing
+/// every sw chunk (it's in their key).
+pub const SW_X264_PRESET: &str = "veryfast";
+
+impl EncoderProfile {
+    pub fn name(self) -> &'static str {
+        match self {
+            EncoderProfile::HwVideotoolbox => "hw-videotoolbox",
+            EncoderProfile::HwNvenc => "hw-nvenc",
+            EncoderProfile::SwX264 => "sw-x264",
+        }
+    }
+
+    /// What a chunk made with it is keyed by (chunks.rs): its name, and for
+    /// the shared one its preset and the x264 build that encodes it, so a
+    /// machine with another FFmpeg never joins its chunks with these.
+    pub fn key(self) -> String {
+        match self {
+            EncoderProfile::SwX264 => format!("sw-x264/{SW_X264_PRESET}/{}", x264_build()),
+            other => other.name().to_owned(),
+        }
+    }
+
+    /// Whether its chunks join with another machine's (and so go to the shared chunk cache).
+    pub fn shared(self) -> bool {
+        self == EncoderProfile::SwX264
+    }
+}
+
+/// The profiles this machine can encode a chunked export with, best first.
+pub fn encoders_here() -> Vec<EncoderProfile> {
+    let found = encoders();
+    let mut here = Vec::new();
+    if cfg!(target_os = "macos") {
+        here.push(EncoderProfile::HwVideotoolbox);
+    }
+    if found.nvenc {
+        here.push(EncoderProfile::HwNvenc);
+    }
+    if found.x264 {
+        here.push(EncoderProfile::SwX264);
+    }
+    here
+}
+
+/// The libx264 build this FFmpeg encodes with ("core 165 r3222"), read once
+/// from a two-frame encode's own SEI; "unknown" where it can't be told.
+pub fn x264_build() -> &'static str {
+    static BUILD: OnceLock<String> = OnceLock::new();
+    BUILD.get_or_init(|| {
+        let output = crate::util::ffmpeg_command()
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=64x64:r=30:d=0.07",
+                "-c:v",
+                "libx264",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let text = output
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        text.find("core ")
+            .and_then(|at| text.get(at..))
+            .and_then(|rest| rest.split(" - ").next())
+            .map_or_else(|| "unknown".to_owned(), |build| build.trim().to_owned())
+    })
+}
+
 /// YouTube's loudness (LUFS), unless the export asks for another.
 pub const YOUTUBE_LUFS: f64 = -14.0;
 /// YouTube's sound bitrate (AAC-LC stereo): YouTube asks 384 kbps, but no
@@ -147,6 +244,11 @@ pub struct ExportOptions {
     pub chapters: Vec<Chapter>,
     /// The house export, or YouTube's settings over these (`Preset`).
     pub preset: Preset,
+    /// The chunks' encoder, when the export says (the farm's split exports:
+    /// `sw-x264`); else this machine's own (`render::chunk_profile`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub encoder: Option<EncoderProfile>,
 }
 
 impl ExportOptions {
@@ -201,6 +303,7 @@ impl Default for ExportOptions {
             loudness: None,
             chapters: Vec::new(),
             preset: Preset::default(),
+            encoder: None,
         }
     }
 }
@@ -611,6 +714,8 @@ pub struct Encoders {
     pub hevc: bool,
     pub prores: bool,
     pub mp3: bool,
+    /// libx264: the shared encoder profile (`EncoderProfile::SwX264`).
+    pub x264: bool,
 }
 
 pub fn encoders() -> Encoders {
@@ -635,6 +740,7 @@ pub fn encoders() -> Encoders {
             hevc: has("libx265"),
             prores: has("prores_ks"),
             mp3: has("libmp3lame"),
+            x264: has("libx264"),
         }
     })
 }

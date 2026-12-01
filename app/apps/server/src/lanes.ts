@@ -16,7 +16,7 @@ import * as diag from "./diag.ts";
 import * as styles from "./script_styles.ts";
 import { CHANGE_ARG, changeLesson, changedMost, GUIDE_FROM, groupRule, keepRule, lessonRefusal, MEMORY_MOST, PART_MOST } from "./teaching.ts";
 import * as teachingConflicts from "./teaching_conflicts.ts";
-import * as v2cloud from "./v2_cloud.ts";
+import * as agentLibrary from "./agent_library.ts";
 
 /** The lanes this module serves; the edit's is effect_tools'. */
 export type WorkLane = "ideas" | "script" | "thumbnails";
@@ -36,13 +36,13 @@ export interface Place {
  * group's, the channel's winning by name (none of the edit's house, not even
  * the global skill: that's the edit's).
  */
-export function lessonsOf(place: Place): v2cloud.Skill[] {
+export function lessonsOf(place: Place): agentLibrary.Skill[] {
   const places = channels.placesOf(place.channel, place.lane);
-  return v2cloud.memories(places).filter((one) => places.includes(v2cloud.ownPlaceOf(one.key ?? "") ?? ""));
+  return agentLibrary.memories(places).filter((one) => places.includes(agentLibrary.ownPlaceOf(one.key ?? "") ?? ""));
 }
 
 /** Whether a lesson is the channel's own (not its group's). */
-const ownLesson = (one: v2cloud.Skill, place: Place) => v2cloud.ownPlaceOf(one.key ?? "") === v2cloud.laneKey(place.channel, place.lane);
+const ownLesson = (one: agentLibrary.Skill, place: Place) => agentLibrary.ownPlaceOf(one.key ?? "") === agentLibrary.laneKey(place.channel, place.lane);
 
 /**
  * Whether a channel's lane has been taught anything, read fresh: "unknown"
@@ -52,14 +52,14 @@ const ownLesson = (one: v2cloud.Skill, place: Place) => v2cloud.ownPlaceOf(one.k
  */
 export async function teachingOf(channel: string, lane: WorkLane): Promise<"taught" | "untaught" | "unknown"> {
   await refresh();
-  if (!v2cloud.enabled() || !v2cloud.teachingKnown()) return "unknown";
-  return v2cloud.taughtAnything(channels.placesOf(channel, lane)) ? "taught" : "untaught";
+  if (!agentLibrary.enabled() || !agentLibrary.teachingKnown()) return "unknown";
+  return agentLibrary.taughtAnything(channels.placesOf(channel, lane)) ? "taught" : "untaught";
 }
 
 /** Read fresh at a turn's start (at most every 30 s each). */
 export async function refresh(): Promise<void> {
-  if (!v2cloud.enabled()) return;
-  await Promise.all([v2cloud.refreshSkills(), channels.refresh()]);
+  if (!agentLibrary.enabled()) return;
+  await Promise.all([agentLibrary.refreshSkills(), channels.refresh()]);
 }
 
 /** Whether there's a channel: a script, an idea or a thumbnail may have none (made before channels, or of a kind of video without one). */
@@ -110,7 +110,7 @@ export function laneText(place: Place, teach: Teach = "tools", picked: string | 
       ? `THIS CHANNEL: ${introOf(place.channel)}. You're working on its ${word} style, its own${style === "" ? "" : `, which the team puts as: ${said(style)}`}. You're never given another channel's styles, nor this channel's other lanes.`
       : `THIS CHANNEL: ${introOf(place.channel)}. ${channels.groupText(place.channel, word)} You're working on its ${word} style: the group's${shared === "" ? "" : `, which the team puts as: ${said(shared)}`}${style === "" ? "" : `; for this channel alone: ${said(style)}`}. You're never given another channel's styles outside the group, nor this channel's other lanes.`,
   ];
-  const mineOnly = (one: v2cloud.Skill) => (group !== null && ownLesson(one, place) ? " (this channel only)" : "");
+  const mineOnly = (one: agentLibrary.Skill) => (group !== null && ownLesson(one, place) ? " (this channel only)" : "");
   if (group === null) {
     if (always.length > 0) lines.push(`What the team has taught you for ${channel?.title ?? place.channel}'s ${MANY[place.lane]} (always):\n${always.map((one) => `- ${one.name}: ${one.text}`).join("\n")}`);
   } else {
@@ -128,21 +128,21 @@ export function laneText(place: Place, teach: Teach = "tools", picked: string | 
     const said = styles.prompt(used, all, used !== null && used.name === defaultStyle(place));
     if (said !== "") lines.push(said);
   }
-  if (!v2cloud.teachingKnown()) lines.push(`THIS CHANNEL'S ${word.toUpperCase()} STYLE COULDN'T BE READ from Edit's cloud just now: do what's asked plainly, tell the person once that its style didn't load and to ask again in a moment, and keep nothing this time.`);
-  else if (!v2cloud.taughtAnything(channels.placesOf(place.channel, place.lane))) lines.push(`THIS CHANNEL'S ${word.toUpperCase()} STYLE ISN'T TAUGHT YET: do what's asked plainly, and build the style with the person as they say what it should be.`);
+  if (!agentLibrary.teachingKnown()) lines.push(`THIS CHANNEL'S ${word.toUpperCase()} STYLE COULDN'T BE READ from Edit's cloud just now: do what's asked plainly, tell the person once that its style didn't load and to ask again in a moment, and keep nothing this time.`);
+  else if (!agentLibrary.taughtAnything(channels.placesOf(place.channel, place.lane))) lines.push(`THIS CHANNEL'S ${word.toUpperCase()} STYLE ISN'T TAUGHT YET: do what's asked plainly, and build the style with the person as they say what it should be.`);
   if (teach === "none") return lines.join("\n\n");
   if (teach === "lesson") {
     // Script mode's revisions answer once with no tools: a lesson comes back in the answer (writer/lesson_note.ts) and is kept here.
     lines.push(
       // When to is LESSONS' (lesson_note.ts, beside this in the prompt); only where it goes is the lane's.
-      v2cloud.teacher()
+      agentLibrary.teacher()
         ? `A lesson of how this channel does its ${MANY[place.lane]} goes with scope "channel" and a name (lower-case words joined by hyphens; one of the names above changes that lesson): it's kept in this channel's ${word} style at once, so its next ${single} has it.${group === null ? "" : ` ${groupRule()}`}`
         : NOT_TEACHER,
     );
     return lines.join("\n\n");
   }
   lines.push(
-    `${v2cloud.teacher() ? keepRule(single, "keep it with remember, so the next of this channel's has it", true, group !== null) : NOT_TEACHER} ` +
+    `${agentLibrary.teacher() ? keepRule(single, "keep it with remember, so the next of this channel's has it", true, group !== null) : NOT_TEACHER} ` +
       `When they point you at another channel's way, or ask to start from another channel's style, find it with other_channels and bring it in as this channel's own, to change here.` +
       (place.lane === "script"
         ? ""
@@ -154,15 +154,13 @@ export function laneText(place: Place, teach: Teach = "tools", picked: string | 
 }
 
 /**
- * The lane's part of an agent's system prompt, after the house's guide: ""
+ * The lane's part of an agent's system prompt, after its tool mechanics: ""
  * for work that isn't a channel's.
  */
-export function section(channel: string | null | undefined, lane: WorkLane, teach: Teach = "tools", guide = true, style: string | null = null): string {
+export function section(channel: string | null | undefined, lane: WorkLane, teach: Teach = "tools", style: string | null = null): string {
   const place = placeOf(channel, lane);
   if (place === null) return "";
-  // `guide`: a house guide comes before it, which the lane outranks; without one (a channel's script, writer/formats.ts `taught`), the lane is all there is.
-  const lead = guide ? "What follows is this channel's own, taught by the team: where it differs from the guide above, it wins." : `What follows is everything this channel's ${MANY[lane]} are made from, taught by the team.`;
-  return `\n\n# This channel's ${MANY[lane]}\n${lead}\n\n${laneText(place, teach, style)}`;
+  return `\n\n# This channel's ${MANY[lane]}\nWhat follows is everything this channel's ${MANY[lane]} are made from, taught by the team.\n\n${laneText(place, teach, style)}`;
 }
 
 /** A lesson kept in a lane's style (its group's unless `given` "channel"): a teacher's (refused otherwise, in words for the person). */
@@ -185,10 +183,10 @@ export const defaultStyle = (place: Place): string | null => styles.defaultIn(le
 export const chosenStyle = (place: Place, picked: string | null | undefined): styles.Style | null => styles.chosen(lessonsOf(place), picked, laneWords(place));
 
 /** The key a style of that name kept now would have (`given`, as keepStyle takes it). */
-export const styleKey = (channel: string, name: string, given?: unknown): string => v2cloud.ownKey("skill", channels.keptIn(channel, "script", given).place, name);
+export const styleKey = (channel: string, name: string, given?: unknown): string => agentLibrary.ownKey("skill", channels.keptIn(channel, "script", given).place, name);
 
 /** The style of that name kept where a style kept now would go (`given`, as keepStyle takes it), or undefined: never one kept elsewhere (a channel's own, for its group). */
-export function styleAt(channel: string, name: string, given?: unknown): v2cloud.Skill | undefined {
+export function styleAt(channel: string, name: string, given?: unknown): agentLibrary.Skill | undefined {
   const key = styleKey(channel, name, given);
   return lessonsOf({ channel, lane: "script" }).find((one) => one.name === name && one.key === key);
 }
@@ -224,14 +222,14 @@ export async function keepStyle(channel: string, name: string, text: string, rea
   if (text.length > styles.MOST) throw new Error(`a style is at most ${styles.MOST.toLocaleString("en-US")} characters`);
   const place: Place = { channel, lane: "script" };
   const kept = channels.keptIn(channel, "script", given);
-  const key = v2cloud.ownKey("skill", kept.place, name);
+  const key = agentLibrary.ownKey("skill", kept.place, name);
   const before = lessonsOf(place).find((one) => one.name === name && one.key === key);
   // Saved over the version its learner read (`read`), never a newer one another teacher kept meanwhile, nor where it goes changed meanwhile (the channel moved group): said, and learned again.
   if (read !== null && read.key !== key) throw new Error("This channel's group changed while the style was learned, so it wasn't kept: ask again.");
   if (read !== null && read.latest === null && before !== undefined) throw new Error(`Someone else kept a ${name.slice(styles.PREFIX.length)} style while this was learned: ask again to add to theirs.`);
   const latest = read !== null ? read.latest : (before?.latest ?? null);
-  const saved = await v2cloud.saveSkill(name, text, reason, note, { key, ...(latest !== null ? { latest } : {}) });
-  v2cloud.forgetSkills();
+  const saved = await agentLibrary.saveSkill(name, text, reason, note, { key, ...(latest !== null ? { latest } : {}) });
+  agentLibrary.forgetSkills();
   return `Kept the style ${name} (version ${saved.n}) in ${nameOf(channel)}'s script style${kept.words === "" ? "" : `, ${kept.words}`}.`;
 }
 
@@ -243,11 +241,11 @@ export async function keepDefaultStyle(channel: string, name: string, reason: st
   await channels.refresh();
   const place: Place = { channel, lane: "script" };
   const kept = channels.keptIn(channel, "script", given);
-  const key = v2cloud.ownKey("skill", kept.place, styles.DEFAULT);
+  const key = agentLibrary.ownKey("skill", kept.place, styles.DEFAULT);
   const before = lessonsOf(place).find((one) => one.name === styles.DEFAULT && one.key === key);
   if (before?.text.trim() === name) return;
-  await v2cloud.saveSkill(styles.DEFAULT, name, reason, "Which script style this channel's scripts are written in when none is asked for", { key, ...(before?.latest !== undefined ? { latest: before.latest } : {}) });
-  v2cloud.forgetSkills();
+  await agentLibrary.saveSkill(styles.DEFAULT, name, reason, "Which script style this channel's scripts are written in when none is asked for", { key, ...(before?.latest !== undefined ? { latest: before.latest } : {}) });
+  agentLibrary.forgetSkills();
 }
 
 /** The `for` a lane's keeping tools take. */
@@ -312,13 +310,13 @@ export function toolsFor(lane: WorkLane): { name: string; description: string; i
 export const TOOL_NAMES = ["remember", "forget", "read_skill", "other_channels", "channel_videos"] as const;
 
 function needCloud(): void {
-  if (!v2cloud.enabled()) throw new Error("A channel's lessons need this computer signed in to Edit.");
+  if (!agentLibrary.enabled()) throw new Error("A channel's lessons need this computer signed in to Edit.");
 }
 
 function teacherOnly(what: string): void {
-  if (!v2cloud.teacher()) throw new Error(`${what} is a teacher's to do (agent.teach; admins have it): this computer's account isn't one. Say so to the person: an admin can make them a teacher at accounts.spheceo.com.`);
+  if (!agentLibrary.teacher()) throw new Error(`${what} is a teacher's to do (agent.teach; admins have it): this computer's account isn't one. Say so to the person: an admin can make them a teacher at accounts.spheceo.com.`);
   // Not read yet, a lesson kept now could replace one the team has, unseen (Nov 16 audit).
-  if (!v2cloud.teachingKnown()) throw new Error(`What's taught couldn't be read from Edit's cloud yet, so nothing is kept now. Say so to the person, and keep it in a moment, once it reads.`);
+  if (!agentLibrary.teachingKnown()) throw new Error(`What's taught couldn't be read from Edit's cloud yet, so nothing is kept now. Say so to the person, and keep it in a moment, once it reads.`);
 }
 
 function nameArg(value: unknown, what: string): string {
@@ -349,7 +347,7 @@ async function remember(args: Record<string, unknown>, place: Place): Promise<st
   await channels.refresh();
   const skill = nameArg(args.skill, "skill");
   // A channel's add-ons are kept by their own tool, never written over by hand.
-  const reserved = v2cloud.reservedName(skill, place.lane);
+  const reserved = agentLibrary.reservedName(skill, place.lane);
   if (reserved !== null) throw new Error(reserved);
   if (args.change === undefined && (typeof args.text !== "string" || args.text.trim() === "")) throw new Error("text is required (or change, for part of a lesson that's there)");
   // A script style is learned whole from its references (writer/style_learn.ts) and its default chosen with use_style: remember only changes a style's lines.
@@ -359,7 +357,7 @@ async function remember(args: Record<string, unknown>, place: Place): Promise<st
   const note = typeof args.note === "string" && args.note.trim() !== "" ? args.note.trim() : undefined;
   if (note !== undefined && note.length > 160) throw new Error("note is at most 160 characters: when to read it");
   const kept = channels.keptIn(place.channel, place.lane, args.for);
-  const key = v2cloud.ownKey("skill", kept.place, skill);
+  const key = agentLibrary.ownKey("skill", kept.place, skill);
   const before = lessonsOf(place).find((one) => one.name === skill && one.key === key) ?? lessonsOf(place).find((one) => one.name === skill);
   // Part of one that's there, changed in place (any length): the rest stays word for word.
   const changing = args.change !== undefined;
@@ -378,10 +376,10 @@ async function remember(args: Record<string, unknown>, place: Place): Promise<st
   const clashes = settled || changed.added === "" || styles.isStyle(skill) ? [] : await teachingConflicts.conflicts(skill, changed.added, lessonsOf(place).filter((one) => !styles.isStyle(one.name)));
   if (clashes !== null && clashes.length > 0) throw new teachingConflicts.Clash(clashes, "forget");
   const reason = settled ? `${args.reason.trim()} (settled against what was taught: ${String(args.settled).trim()})` : args.reason.trim();
-  const saved = await v2cloud.saveSkill(skill, changed.text, reason, note ?? before?.note, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}) });
+  const saved = await agentLibrary.saveSkill(skill, changed.text, reason, note ?? before?.note, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}) });
   // Kept for the group while this channel has its own of that name: the channel's still wins here.
-  const shadowed = kept.place !== v2cloud.laneKey(place.channel, place.lane) && lessonsOf(place).some((one) => one.name === skill && ownLesson(one, place));
-  v2cloud.forgetSkills();
+  const shadowed = kept.place !== agentLibrary.laneKey(place.channel, place.lane) && lessonsOf(place).some((one) => one.name === skill && ownLesson(one, place));
+  agentLibrary.forgetSkills();
   return `${changing ? "Changed" : "Kept as"} ${skill} (version ${saved.n}) in ${nameOf(place.channel)}'s ${WORD[place.lane]} style${kept.words === "" ? "" : `, ${kept.words}`}: its agents have it from their next turn.${shadowed ? ` This channel's own ${skill} still wins here: change that one (for: "channel") to change it for this channel.` : ""}${clashes === null ? teachingConflicts.UNCHECKED : ""}`;
 }
 
@@ -393,7 +391,7 @@ async function forget(args: Record<string, unknown>, place: Place): Promise<stri
   teacherOnly(`Putting away a lesson of this channel's ${MANY[place.lane]}`);
   const skill = nameArg(args.skill, "skill");
   if (typeof args.reason !== "string" || args.reason.trim() === "") throw new Error("reason is required: what the person said");
-  const reserved = v2cloud.reservedName(skill, place.lane);
+  const reserved = agentLibrary.reservedName(skill, place.lane);
   if (reserved !== null) throw new Error(reserved);
   if (skill === styles.DEFAULT || styles.isStyle(skill)) throw new Error(`${skill} is a script style: use_style chooses which one a script is written in, and its lines change with remember's change.`);
   const found = lessonsOf(place).find((one) => one.name === skill);
@@ -402,9 +400,9 @@ async function forget(args: Record<string, unknown>, place: Place): Promise<stri
   if (!ownLesson(found, place) && args.group !== true) throw new Error(`${skill} here is its group's, shared by every channel in the group: put it away with group: true only if the person means all of them; say so to them first.`);
   // One of that name further out (its group's, under this channel's own) takes its place: said, never "gone" (CodeRabbit on #11).
   const places = channels.placesOf(place.channel, place.lane);
-  const under = (await v2cloud.list("skill")).filter((one) => one.name === skill && one.key !== found.key && places.includes(v2cloud.ownPlaceOf(one.key) ?? ""));
-  await v2cloud.archive(found.key, true);
-  v2cloud.forgetSkills();
+  const under = (await agentLibrary.list("skill")).filter((one) => one.name === skill && one.key !== found.key && places.includes(agentLibrary.ownPlaceOf(one.key) ?? ""));
+  await agentLibrary.archive(found.key, true);
+  agentLibrary.forgetSkills();
   diag.info("lanes", `${place.channel} ${place.lane}: put away ${found.key} (${args.reason.trim()})`);
   const group = ownLesson(found, place) ? "" : ", its group's, so every channel in the group";
   if (under.length > 0) return `Put away this channel's own ${skill} from ${nameOf(place.channel)}'s ${WORD[place.lane]} style, but its group's ${skill} still applies here from the next turn. To drop that too, forget ${skill} with group: true: it goes for every channel in the group.`;
@@ -417,10 +415,10 @@ const STYLE_KINDS = ["skill", "template", "sound"] as const;
 const KIND_WORD: Record<(typeof STYLE_KINDS)[number], string> = { skill: "lesson", template: "graphic", sound: "sound" };
 
 /** A channel's lane: its own lessons and its group's (and, for the edit and thumbnails, the effects and sounds kept) in V2's library, its own winning by name. */
-async function styleOf(channel: string, lane: v2cloud.Lane): Promise<v2cloud.Item[]> {
+async function styleOf(channel: string, lane: agentLibrary.Lane): Promise<agentLibrary.Item[]> {
   const places = channels.placesOf(channel, lane);
-  const all = (await Promise.all(STYLE_KINDS.map((kind) => v2cloud.list(kind)))).flat();
-  return STYLE_KINDS.flatMap((kind) => v2cloud.forPlace(all.filter((item) => item.kind === kind && places.includes(v2cloud.ownPlaceOf(item.key) ?? "")), places));
+  const all = (await Promise.all(STYLE_KINDS.map((kind) => agentLibrary.list(kind)))).flat();
+  return STYLE_KINDS.flatMap((kind) => agentLibrary.forPlace(all.filter((item) => item.kind === kind && places.includes(agentLibrary.ownPlaceOf(item.key) ?? "")), places));
 }
 
 /**
@@ -459,7 +457,7 @@ function named(all: channels.Channel[], given: string): channels.Channel {
  * decision to go out and find it"): the other channels, one's style, or a
  * piece of it (or all of it, as a base) brought into this channel's own.
  */
-export async function otherChannels(mine: string, lane: v2cloud.Lane, args: Record<string, unknown>): Promise<string> {
+export async function otherChannels(mine: string, lane: agentLibrary.Lane, args: Record<string, unknown>): Promise<string> {
   return (await otherChannelsOutcome(mine, lane, args)).said;
 }
 
@@ -478,14 +476,14 @@ export interface Bring {
   unread: string[];
 }
 
-export async function otherChannelsOutcome(mine: string, lane: v2cloud.Lane, args: Record<string, unknown>): Promise<Bring> {
+export async function otherChannelsOutcome(mine: string, lane: agentLibrary.Lane, args: Record<string, unknown>): Promise<Bring> {
   const just = (said: string): Bring => ({ said, brought: [], here: [], held: [], unread: [] });
   const word = WORD[lane];
   const kindWord = (kind: string) => (lane === "edit" && kind === "template" ? "effect" : (KIND_WORD[kind as (typeof STYLE_KINDS)[number]] ?? kind));
   // A channel's add-ons (addons.ts) are no lesson: never listed or counted as one, and brought with the whole style
   // (a channel started from another runs what it ran), said as what they are.
-  const shown = (style: v2cloud.Item[]) => style.filter((one) => !(one.kind === "skill" && v2cloud.isAddon(one.name)));
-  const itemWords = (item: v2cloud.Item) => (item.kind === "skill" && v2cloud.isAddon(item.name) ? `add-on ${item.name.slice(v2cloud.ADDON_PREFIX.length)}` : `${kindWord(item.kind)} ${item.name}`);
+  const shown = (style: agentLibrary.Item[]) => style.filter((one) => !(one.kind === "skill" && agentLibrary.isAddon(one.name)));
+  const itemWords = (item: agentLibrary.Item) => (item.kind === "skill" && agentLibrary.isAddon(item.name) ? `add-on ${item.name.slice(agentLibrary.ADDON_PREFIX.length)}` : `${kindWord(item.kind)} ${item.name}`);
   const others = (await channels.list()).filter((one) => one.key !== mine);
   if (typeof args.channel !== "string" || args.channel.trim() === "") {
     if (others.length === 0) return just("There are no other channels.");
@@ -506,11 +504,11 @@ export async function otherChannelsOutcome(mine: string, lane: v2cloud.Lane, arg
   const mineNow = new Map((await styleOf(mine, lane)).map((one) => [`${one.kind}:${one.name}`, one]));
   // One of this channel's that is theirs as it is there (copied from their current version and unchanged here since,
   // or a lesson in the same words) is the one asked for, never held back: a graphic or sound brought before included (CodeRabbit on #10).
-  const sameAs = async (own: v2cloud.Item, theirs: v2cloud.Item) => {
-    const mineNow = (await v2cloud.version(own.key))?.version;
+  const sameAs = async (own: agentLibrary.Item, theirs: agentLibrary.Item) => {
+    const mineNow = (await agentLibrary.version(own.key))?.version;
     if (mineNow === undefined) return false;
     if (mineNow.from?.key === theirs.key && mineNow.from.n === theirs.current) return true;
-    return own.kind === "skill" && mineNow.text === (await v2cloud.version(theirs.key))?.version.text;
+    return own.kind === "skill" && mineNow.text === (await agentLibrary.version(theirs.key))?.version.text;
   };
   const alreadyHere: string[] = [];
   const brought: string[] = [];
@@ -522,7 +520,7 @@ export async function otherChannelsOutcome(mine: string, lane: v2cloud.Lane, arg
   // What's taught here before this bring, never the lessons brought with it: they come from one channel, where they
   // already stand together (Nov 25: Female Felons' style brought whole into Daily Interrogation held back its own
   // writing, judgment-calls and never-name-the-outlet as clashing with its other lessons).
-  const here = [...v2cloud.memories(channels.placesOf(mine, lane))];
+  const here = [...agentLibrary.memories(channels.placesOf(mine, lane))];
   const clashing: teachingConflicts.Conflict[] = [];
   const clashed: string[] = [];
   // One whose words couldn't be read from the cloud to copy: not here, so never said to be (CodeRabbit on #10).
@@ -537,7 +535,7 @@ export async function otherChannelsOutcome(mine: string, lane: v2cloud.Lane, arg
       continue;
     }
     // An add-on is never checked against the lessons: it's no lesson.
-    const text = item.kind === "skill" && !v2cloud.isAddon(item.name) ? (await v2cloud.version(item.key))?.version.text : undefined;
+    const text = item.kind === "skill" && !agentLibrary.isAddon(item.name) ? (await agentLibrary.version(item.key))?.version.text : undefined;
     if (typeof text === "string" && !settled) {
       const found = await teachingConflicts.conflicts(item.name, text, here);
       if (found === null) unchecked.push(item.name);
@@ -547,11 +545,11 @@ export async function otherChannelsOutcome(mine: string, lane: v2cloud.Lane, arg
         continue;
       }
     }
-    if (await v2cloud.copyItem(item, v2cloud.ownKey(item.kind as (typeof STYLE_KINDS)[number], place, item.name), `brought from ${from.title}'s ${word} style`)) {
+    if (await agentLibrary.copyItem(item, agentLibrary.ownKey(item.kind as (typeof STYLE_KINDS)[number], place, item.name), `brought from ${from.title}'s ${word} style`)) {
       brought.push(itemWords(item));
     } else unread.push(item.name);
   }
-  v2cloud.forgetSkills();
+  agentLibrary.forgetSkills();
   const said =
     (brought.length === 0 ? "Nothing new brought." : `Brought into this channel's own ${word} style${words === "" ? "" : ` (${words})`}, to change here: ${brought.join(", ")}.`) +
     (kept.length > 0 ? ` This channel has its own ${kept.join(", ")} already, kept as they are.` : "") +

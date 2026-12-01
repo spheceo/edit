@@ -36,7 +36,7 @@ import type { App } from "./app.ts";
 import * as background from "./background.ts";
 import * as diag from "./diag.ts";
 import { EDIT_EVENT } from "./edit_event.ts";
-import { audited, changedSpan, clipSpans, FIXABLE, scopedAudit, WHOLE_EDIT } from "./edit_tools.ts";
+import { audited, auditedGently, changedSpan, clipSpans, FIXABLE, scopedAudit, WHOLE_EDIT } from "./edit_tools.ts";
 import type { Project } from "./model.ts";
 import { fps as fpsOf } from "./project.ts";
 import * as seams from "./seams.ts";
@@ -85,6 +85,29 @@ background.provide(NAME, { line: lineOf, stop, underWay: (id) => checks.has(id) 
 export function found(app: App, from: Project, live: { rev: number; project: Project }): { issues: Record<string, unknown>[]; reading: number } {
   thread.note(`end check: the audit of ${live.project.id}`);
   const audit = hooks.audit(app, live.project, live.rev);
+  return summarizeFound(from, live, audit, () => kindsBefore(app, from));
+}
+
+async function foundAsync(app: App, from: Project, live: { rev: number; project: Project }): Promise<{ issues: Record<string, unknown>[]; reading: number }> {
+  thread.note(`end check: the audit of ${live.project.id}`);
+  const breathe = thread.breather();
+  const audit = hooks.audit === audited ? await auditedGently(app, live.project, live.rev) : hooks.audit(app, live.project, live.rev);
+  await breathe();
+  const [before, after] = [clipSpans(from), clipSpans(live.project)];
+  const scoped = scopedAudit(audit, changedSpan(before, after), fpsOf(live.project));
+  const fixable = (issue: Record<string, unknown>) => FIXABLE.includes(String(issue.kind));
+  const here = (scoped.issues as Record<string, unknown>[]).filter(fixable);
+  const whole = ((audit.issues ?? []) as Record<string, unknown>[]).filter((issue) => fixable(issue) && wholeEdit(issue) && !here.includes(issue));
+  const had = whole.length === 0 ? new Set<string>() : await kindsBeforeAsync(app, from);
+  return summarizeFound(from, live, audit, () => had);
+}
+
+function summarizeFound(
+  from: Project,
+  live: { rev: number; project: Project },
+  audit: Record<string, unknown>,
+  hadBefore: () => Set<string>,
+): { issues: Record<string, unknown>[]; reading: number } {
   const [before, after] = [clipSpans(from), clipSpans(live.project)];
   const scoped = scopedAudit(audit, changedSpan(before, after), fpsOf(live.project));
   const fixable = (issue: Record<string, unknown>) => FIXABLE.includes(String(issue.kind));
@@ -92,7 +115,7 @@ export function found(app: App, from: Project, live: { rev: number; project: Pro
   // What's of the whole edit (no place on the timeline, or a kind that's one for all of it: an intro without its captions)
   // is never near the change: it's said when the edit didn't have it before the turn, as the turn's own doing.
   const whole = ((audit.issues ?? []) as Record<string, unknown>[]).filter((issue) => fixable(issue) && wholeEdit(issue) && !here.includes(issue));
-  const had = whole.length === 0 ? new Set<string>() : kindsBefore(app, from);
+  const had = whole.length === 0 ? new Set<string>() : hadBefore();
   const issues = [...here, ...whole.filter((issue) => !had.has(String(issue.kind)))];
   const touched = new Set(
     live.project.clips.flatMap((clip) => {
@@ -120,6 +143,15 @@ function kindsBefore(app: App, from: Project): Set<string> {
   return kinds;
 }
 
+async function kindsBeforeAsync(app: App, from: Project): Promise<Set<string>> {
+  const known = before.get(from);
+  if (known !== undefined) return known;
+  const audit = hooks.audit === audited ? await auditedGently(app, from, null) : hooks.audit(app, from, null);
+  const kinds = new Set(((audit.issues ?? []) as Record<string, unknown>[]).filter(wholeEdit).map((issue) => String(issue.kind)));
+  before.set(from, kinds);
+  return kinds;
+}
+
 /** What a check reads of the edit (a test holds it while files are read), and the audit it reads. */
 export const hooks = { found, audit: audited };
 
@@ -140,9 +172,9 @@ function turnStarts(app: App, id: string): void {
   if (checks.delete(id)) diag.info("end check", `${id}: a turn started, so the check waits for its end`);
   if (began.has(id)) return;
   const live = app.store.get(id);
-  // Kept for every V2 turn, whether or not the add-on reads as on yet (one set in this very turn runs at its end): only
+  // Kept for every turn, whether or not the add-on reads as on yet (one set in this very turn runs at its end): only
   // a reference to the version already there, let go when the turn ends.
-  if (live === null || live.project.hq !== true) return;
+  if (live === null) return;
   began.set(id, { rev: live.rev, project: live.project });
 }
 
@@ -150,7 +182,7 @@ function turnStarts(app: App, id: string): void {
 function turnEnds(app: App, id: string): void {
   const from = began.get(id);
   const live = app.store.get(id);
-  if (from === undefined || live === null || live.project.hq !== true || !addons.has(live.project, NAME)) {
+  if (from === undefined || live === null || !addons.has(live.project, NAME)) {
     began.delete(id);
     return;
   }
@@ -184,7 +216,8 @@ async function run(app: App, id: string, from: Project): Promise<void> {
       await new Promise<void>((resolve) => setImmediate(resolve));
       const live = app.store.get(id);
       if (live === null || !on()) return;
-      result = hooks.found(app, from, live);
+      result = hooks.found === found ? await foundAsync(app, from, live) : hooks.found(app, from, live);
+      if (!on()) return;
       check.total = Math.max(check.total, check.done + result.reading);
       check.done = check.total - result.reading;
       if (result.reading === 0 || Date.now() >= until) break;

@@ -11,7 +11,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useChannelChoice } from "../components/Channels";
-import { AREA, Aside, ChannelField, FIELD, Field, NewShell, useChannelNeeded } from "../components/NewWork";
+import { AREA, Aside, ChannelField, FIELD, Field, NewShell } from "../components/NewWork";
 import { ProblemView } from "../components/ProblemView";
 import { cx } from "../components/ui";
 import { postFile } from "../lib/chatFiles";
@@ -80,7 +80,7 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
   }, [open]);
 
   const starts = guide.trim() !== "" || pictures.length > 0;
-  const unpicked = useChannelNeeded(channel);
+  const unpicked = channel === null;
   const ready = title.trim() !== "" && !busy && (!unpicked || made !== null);
 
   const create = async () => {

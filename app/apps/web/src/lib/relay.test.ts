@@ -276,11 +276,16 @@ describe("relay cloud endpoints", () => {
       return Response.json({ status: "success", value: { ok: 1 } });
     });
     vi.stubGlobal("fetch", upstream);
-    for (const key of ["edit/chats/p1.json", "edit/exports/p1/final.mp4", "edit/exports/playback/p1/abc.mp4", "edit/research/projects/p1/report.md"]) {
+    // The farm's snapshots of an export and their watermark pictures (Nov 30: one prefix for a lifecycle rule) are the project's too.
+    const snapshot = `edit/farm-snapshots/p1/${"a".repeat(64)}.json`;
+    for (const key of ["edit/chats/p1.json", "edit/exports/p1/final.mp4", "edit/exports/playback/p1/abc.mp4", "edit/research/projects/p1/report.md", snapshot, `edit/farm-snapshots/p1/${"b".repeat(64)}.png`]) {
       expect((await call("r2/url", { key }, { token: SUBS })).status).toBe(403);
       expect((await call("r2/url", { key }, { token: EDITOR })).status).toBe(200);
     }
     expect((await call("r2/url", { key: "edit/chats/p1.json", method: "PUT" }, { token: SUBS })).status).toBe(403);
+    expect((await call("r2/url", { key: snapshot, method: "PUT" }, { token: SUBS })).status).toBe(403);
+    expect((await call("r2/url", { key: snapshot, method: "PUT" }, { token: EDITOR })).status).toBe(200);
+    expect((await call("r2/url", { key: `edit/farm-snapshots/s1/${"a".repeat(64)}.json`, method: "PUT" }, { token: SUBS })).status).toBe(200);
     // The subtitler's own project's, and a project not in the cloud (anyone's to start).
     expect((await call("r2/url", { key: "edit/chats/s1.json" }, { token: SUBS })).status).toBe(200);
     expect((await call("r2/url", { key: "edit/chats/new.json", method: "PUT" }, { token: SUBS })).status).toBe(200);
@@ -294,6 +299,23 @@ describe("relay cloud endpoints", () => {
     expect(changes.value.notes.map((note) => note.sourceId)).toEqual(["s1"]);
     const all = (await (await call("convex", { kind: "query", path: "reviews:open" }, { token: ADMIN })).json()) as { value: unknown[] };
     expect(all.value).toHaveLength(3);
+  });
+
+  it("with CONVEX_CALLER=1, reviews:open and reviews:changes skip redundant edit:listProjects and writer:listScripts scans", async () => {
+    const called: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body ?? "{}")) as { path: string };
+      called.push(sent.path);
+      if (sent.path === "reviews:open") return Response.json({ status: "success", value: [{ sourceId: "s1" }] });
+      if (sent.path === "reviews:changes") return Response.json({ status: "success", value: { notes: [{ sourceId: "s1" }] } });
+      return Response.json({ status: "success", value: [] });
+    }));
+    const on = { ...env, CONVEX_CALLER: "1" } as Env;
+    expect((await call("convex", { kind: "query", path: "reviews:open" }, { token: SUBS, env: on })).status).toBe(200);
+    expect((await call("convex", { kind: "query", path: "reviews:changes", args: { cursor: 0 } }, { token: SUBS, env: on })).status).toBe(200);
+    expect((await call("writer/convex", { kind: "query", path: "reviews:open" }, { token: WRITER, env: on })).status).toBe(200);
+    expect((await call("writer/convex", { kind: "query", path: "reviews:changes", args: { cursor: 0 } }, { token: WRITER, env: on })).status).toBe(200);
+    expect(called).toEqual(["reviews:open", "reviews:changes", "reviews:open", "reviews:changes"]);
   });
 
   it("Script mode's cloud has its own limit, not the 4 a minute of maps and lookups", async () => {

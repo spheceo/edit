@@ -67,10 +67,6 @@ export const renameScript = (id: string, title: string) =>
 export const setScriptNote = (id: string, note: string) =>
   http<{ note: string }>(`/api/writer/scripts/${id}/note`, { ...json({ note }), method: "PUT" });
 
-/** Its category: the kind its next build, revision and edit are made as. */
-export const setScriptKind = (id: string, kind: Kind) =>
-  http<Script>(`/api/writer/scripts/${id}/kind`, { ...json({ kind }), method: "PUT" });
-
 export const resumeImport = (id: string, choice: Choice) =>
   http<Script>(`/api/writer/scripts/${id}/resume`, json(choice));
 
@@ -321,18 +317,6 @@ export function onReviews(then: () => void): () => void {
 export const restoreScript = (id: string) =>
   http<BuildStatus>(`/api/writer/scripts/${id}/restore`, json({}));
 
-/** Who's signed in (account.rs), at accounts.spheceo.com. */
-export type Person = { sub: string; email: string; name: string; image: string | null; perms: string[]; admin: boolean };
-export type AccountStatus = {
-  signedIn: boolean;
-  person: Person | null;
-  signingIn: boolean;
-  /** While signing in: the page to open, if the browser didn't. */
-  signInUrl: string | null;
-  /** Signing in with a code on another device: what to type, and where. */
-  code: { userCode: string; url: string; urlComplete: string | null } | null;
-  error: string | null;
-};
 /** A script starter's photo, kept on this Mac: a src for <img>, or null (show initials). */
 export const avatarSrc = async (_sub: string, picture: string): Promise<string | null> => `/api/avatar?url=${encodeURIComponent(picture)}`;
 

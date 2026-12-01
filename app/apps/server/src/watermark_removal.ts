@@ -32,6 +32,8 @@ import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
+import * as headroom from "./headroom.ts";
+import { memoryEstimate } from "./memory_record.ts";
 import * as priority from "./removal_priority.ts";
 import { writeAtomic } from "./files.ts";
 import { ApiError, json } from "./http/errors.ts";
@@ -41,7 +43,6 @@ import type { Media, Probe, Project } from "./model.ts";
 import { native, type Box, type WatermarkPiece, type WatermarkRemoved } from "./native/index.ts";
 import { join } from "./paths.ts";
 import * as playing from "./playing.ts";
-import * as removerCloud from "./remover_cloud.ts";
 import { freshId } from "./project.ts";
 import * as seams from "./seams.ts";
 import { folderOf, PREFIX, shownSeconds, sourceOf, stampOf } from "./text_removal.ts";
@@ -72,23 +73,6 @@ function engine(): Engine | null {
   if (addon.watermarkLearn === undefined || addon.watermarkRemove === undefined) return null;
   return { learn: addon.watermarkLearn.bind(addon), remove: (piece, onProgress) => addon.watermarkRemove!(piece, onProgress) };
 }
-
-/**
- * The engine for one file: rented CPU machines when the relay does removal there and the file is on R2
- * (remover_cloud.ts: the same engine, many cells at once), else this computer's.
- */
-function engineFor(media: Media): Engine | null {
-  if (engineOverride !== null) return engineOverride;
-  const key = removerCloud.keyOf(media);
-  if (key !== undefined && removerCloud.now()) return removerCloud.watermarkEngine(key);
-  return engine();
-}
-
-/** Cells and looks at once: this computer's few, or many on rented machines (each a machine's few cores there). */
-const CLOUD_CELLS = 24;
-const CLOUD_LOOKS = 8;
-const cellsAtOnce = () => (engineOverride === null && removerCloud.now() ? CLOUD_CELLS : limits.cells);
-const looksAtOnce = () => (engineOverride === null && removerCloud.now() ? CLOUD_LOOKS : 1);
 
 // ---------------------------------------------------------------------------
 // Each source's mark
@@ -168,7 +152,7 @@ async function keepMark(app: App, source: string, text: string): Promise<Mark> {
  * what the lesson keeps are never taken for a mark (`keep`).
  */
 export async function learn(app: App, media: Media, hint: Box | null = null, keep: Box[] = []): Promise<Mark> {
-  const run = engineFor(media);
+  const run = engine();
   if (run === null) throw new ApiError(409, "This Edit can't take watermarks out yet: update it.");
   const source = await sourceOf(media);
   const input = await cloudMedia.originalInput(app.store.cacheDir(), media);
@@ -299,9 +283,7 @@ export interface Piece {
   tries?: number;
   /** Given up on after its second try: never queued again here. */
   gaveUp?: boolean;
-  /** RunPod's refusal of a machine for it (an empty account), and when: held back a while (remover_cloud.ts `timing.refusedRetryMs`) before it's sent again. */
-  refused?: string;
-  refusedAt?: number;
+
 }
 
 /** A piece with more of the mark than this still found isn't clean: done once more, then left. */
@@ -448,7 +430,6 @@ export async function ensure(app: App, id: string, hints: Hints = hintsFor.proje
   // Stopped while it planned: nothing queued from it.
   if ((stops.get(id) ?? 0) !== stopsBefore) return;
   for (const { media, source } of unknown) {
-    lookedFor.set(`${id}|${media.id}`, source);
     const waiting = looking.get(source);
     if (waiting !== undefined) {
       waiting.add(id);
@@ -476,9 +457,6 @@ export async function ensure(app: App, id: string, hints: Hints = hintsFor.proje
     }
     // Stopped while a cached cell above was brought in: the rest stay unqueued (a Stop can't take out what isn't queued yet).
     if ((stops.get(id) ?? 0) !== stopsBefore) return;
-    // RunPod refused a machine for it: sent again once its hold (remover_cloud.ts `timing.refusedRetryMs`) has passed (each try is refused only after ten
-    // minutes); one done meanwhile on another computer (the shelf, above) is laid at once.
-    if (known?.state === "failed" && known.refusedAt !== undefined && Date.now() - known.refusedAt < removerCloud.timing.refusedRetryMs) continue;
     note(id, { media: cell.media.id, name: cell.media.name, from: cell.from, to: cell.to, state: "queued", tries: known?.tries ?? 0 });
     queue.push({ project: id, media: cell.media, source: cell.source, from: cell.from, to: cell.to, model: cell.model });
   }
@@ -486,24 +464,28 @@ export async function ensure(app: App, id: string, hints: Hints = hintsFor.proje
 }
 
 /** Files of `id` being looked at for their mark now or queued to be (an export waits for them as for pieces). */
-/** Each project's files queued or being looked at for their mark, by `project|media`: their source. */
-const lookedFor = new Map<string, string>();
-
-/** Whether project `id`'s file `media` is still being looked at for its mark (a stretch of it the model cleans waits). */
-export function lookingAtMedia(id: string, media: string): boolean {
-  const source = lookedFor.get(`${id}|${media}`);
-  return source !== undefined && looking.get(source)?.has(id) === true;
-}
-
 export function lookingAt(id: string): number {
   let count = 0;
   for (const waiting of looking.values()) if (waiting.has(id)) count += 1;
   return count;
 }
 
+/** The line's wait for memory (`drain`), while it has one. */
+let roomWait: (() => void) | null = null;
+
 /** The queue: up to `limits.cells` at once, a file's cells first (its mark known), the next file to look at beside them (one at a time). */
 function drain(app: App): void {
-  while (running < cellsAtOnce()) {
+  while (running < limits.cells) {
+    // Another cell only with memory for it now (the first unless memory is nearly out), whatever the machine's size;
+    // the line is looked at again when headroom.ts's answers change.
+    if (headroom.roomForAnother(running, memoryEstimate("watermark-cell")) !== null) {
+      roomWait ??= headroom.onHeadroomChange(() => {
+        roomWait?.();
+        roomWait = null;
+        drain(app);
+      });
+      break;
+    }
     // A project an export waits on goes first (removal_priority.ts).
     const job = priority.takeNext(queue);
     if (job !== undefined) {
@@ -516,7 +498,7 @@ function drain(app: App): void {
       });
       continue;
     }
-    if (lookingNow >= looksAtOnce()) break;
+    if (lookingNow >= 1) break;
     const look = looks.shift();
     if (look === undefined) break;
     running += 1;
@@ -543,20 +525,11 @@ async function lookAt(app: App, look: Look): Promise<void> {
   }
   for (const project of waiting) {
     await ensure(app, project).catch((error: unknown) => diag.warn("watermark", `${project}: ${diag.messageOf(error)}`));
-    await looked.then(app, project).catch((error: unknown) => diag.warn("watermark", `${project}: ${diag.messageOf(error)}`));
   }
 }
 
-/**
- * The rest of a project waiting on a file's look, brought up to date after its cells (removal_schedule.ts: its
- * cleaning, whose stretches wait on the look). Nov 20: after a restart SMART Cops' 106 stretches
- * waited on their files' looks and nothing asked again once they were done; a project's saves had always asked
- * (its blurs laid again and again), until those stopped.
- */
-export const looked = { then: async (_app: App, _id: string): Promise<void> => {} };
-
 async function work(app: App, job: Job): Promise<void> {
-  const run = engineFor(job.media);
+  const run = engine();
   const label = `${job.media.name} ${job.from}–${job.to} s`;
   const tries = (pieces.get(job.project)?.get(pieceKey(job.media.id, job.from))?.tries ?? 0) + 1;
   const piece: Piece = { media: job.media.id, name: job.media.name, from: job.from, to: job.to, state: "running", tries };
@@ -607,31 +580,10 @@ async function work(app: App, job: Job): Promise<void> {
     if (stopped()) return;
     piece.state = "failed";
     piece.error = diag.messageOf(error);
-    // RunPod refusing it a machine: held back a while rather than sent again at once, and no try spent; so is every cell
-    // still waiting here to be sent to RunPod (each would be refused only after another ten minutes at the relay).
-    if (removerCloud.refusal(error)) {
-      Object.assign(piece, { refused: piece.error, refusedAt: Date.now(), tries: Math.max(0, (piece.tries ?? 1) - 1) });
-      holdQueued(piece.error, piece.refusedAt!);
-      removerCloud.held(job.project);
-    }
     diag.warn("watermark", `${job.project}: ${label} wasn't cleaned (its watermark stays): ${piece.error}`);
   } finally {
     fs.rmSync(out, { force: true });
   }
-}
-
-/** The cells still waiting here to go to RunPod, failed as refused (`said`, at `at`) and taken off the queue: their account refused one. */
-function holdQueued(said: string, at: number): void {
-  // Those that would go to RunPod too (or to the stand-in engine that refused, in tests).
-  const held = queue.filter((job) => engineOverride !== null || (removerCloud.keyOf(job.media) !== undefined && removerCloud.now()));
-  if (held.length === 0) return;
-  for (const job of held) {
-    queue.splice(queue.indexOf(job), 1);
-    const known = pieces.get(job.project)?.get(pieceKey(job.media.id, job.from));
-    note(job.project, { media: job.media.id, name: job.media.name, from: job.from, to: job.to, state: "failed", error: said, refused: said, refusedAt: at, tries: known?.tries ?? 0 });
-    removerCloud.held(job.project);
-  }
-  diag.warn("watermark", `${held.length} cell(s) waiting to go to RunPod held back with the one it refused: ${said}`);
 }
 
 /** Puts a cell's strip in the project (clean_strips.ts lays it over the clips, under a text strip of the same frames). */
@@ -705,7 +657,7 @@ export function piecesOf(id: string): Piece[] {
 /**
  * The person's Stop: nothing more of `id` is done; cleaned cells stay. A cell under way is let go at once (Nov 24, the
  * Trooper edit: 22 cells on rented machines stayed "running" after its Stop until Edit restarted, and held its export
- * and every restart behind them): a rented machine's job is called off, and one here finishes and is kept when clean.
+ * and every restart behind them): in-flight work may finish into the shared cache.
  */
 export function stop(id: string): void {
   stops.set(id, (stops.get(id) ?? 0) + 1);
@@ -738,7 +690,6 @@ export function reset(): void {
   stops.clear();
   running = 0;
   lookingNow = 0;
-  lookedFor.clear();
 }
 
 export function routes(router: Router<App>): void {

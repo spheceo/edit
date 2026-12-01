@@ -12,11 +12,13 @@
 // Geometry that lands in the project (box sizes, places) is f32 as it was in
 // Rust (`f32` after every step), so the saved numbers come out the same.
 
+import * as fs from "node:fs";
 import * as addons from "./addons.ts";
 import type { App } from "./app.ts";
 import { cachedTranscript, hex, subtitleRow, transcriptOf } from "./captions_core.ts";
 import * as burned from "./burned_subtitles.ts";
 import * as diag from "./diag.ts";
+import { writeAtomic } from "./files.ts";
 import type { Clip, Media, Mute, Project, Rgba, Segment, TextStyle, Transform } from "./model.ts";
 import {
   addTrack,
@@ -1401,32 +1403,140 @@ export function handFixes(app: App, projectId: string, project: Project): HandFi
   };
 }
 
-function handFixSpans(app: App, projectId: string, project: Project): { deleted: { words: string; start: number; end: number }[]; lengthened: { words: string; start: number; end: number }[] } {
-  const ours = (clip: Clip) => clip.type === "text" && (clip.name ?? "").startsWith(NAME);
+type HandFixSpan = { words: string; start: number; end: number };
+type KeptHandFixes = { deleted: HandFixSpan[]; lengthened: HandFixSpan[] };
+
+const isOurSubtitle = (clip: Clip): boolean => clip.type === "text" && (clip.name ?? "").startsWith(NAME);
+const subtitleTextOf = (clip: Clip): string => (clip.type === "text" ? clip.text : "");
+
+function subtitleFixesFile(home: string, projectId: string): string {
+  return join(home, "projects", "subtitle-fixes", `${projectId}.json`);
+}
+
+function readKeptFixes(home: string, projectId: string): KeptHandFixes {
+  try {
+    const raw = JSON.parse(fs.readFileSync(subtitleFixesFile(home, projectId), "utf8")) as Partial<KeptHandFixes>;
+    const ok = (list: unknown): HandFixSpan[] =>
+      Array.isArray(list)
+        ? list.filter((one): one is HandFixSpan => typeof one === "object" && one !== null && typeof (one as HandFixSpan).words === "string" && typeof (one as HandFixSpan).start === "number" && typeof (one as HandFixSpan).end === "number")
+        : [];
+    return { deleted: ok(raw.deleted), lengthened: ok(raw.lengthened) };
+  } catch {
+    return { deleted: [], lengthened: [] };
+  }
+}
+
+function writeKeptFixes(home: string, projectId: string, kept: KeptHandFixes): void {
+  try {
+    const target = subtitleFixesFile(home, projectId);
+    fs.mkdirSync(join(home, "projects", "subtitle-fixes"), { recursive: true });
+    writeAtomic(target, JSON.stringify(kept));
+  } catch {
+    // Home directory removed or read-only (tests): keep running.
+  }
+}
+
+function upsertDeleted(list: HandFixSpan[], span: HandFixSpan): boolean {
+  if (list.some((one) => one.words === span.words && sameMoment(one, span.start, span.end))) return false;
+  list.push(span);
+  return true;
+}
+
+function upsertLengthened(list: HandFixSpan[], span: HandFixSpan): boolean {
+  const existing = list.find((one) => one.words === span.words && sameMoment(one, span.start, span.end));
+  if (existing !== undefined) {
+    if (span.end > existing.end) {
+      existing.end = span.end;
+      return true;
+    }
+    return false;
+  }
+  list.push(span);
+  return true;
+}
+
+/** Records a person's subtitle deletion, re-addition, or hold change into the durable sidecar immediately. */
+function notePersonSubtitleChange(app: App, projectId: string, before: Project, after: Project): void {
+  const prev = new Map(before.clips.filter(isOurSubtitle).map((clip) => [clip.id, clip]));
+  const next = new Map(after.clips.filter(isOurSubtitle).map((clip) => [clip.id, clip]));
+  let touched = false;
+  for (const [id, oldClip] of prev) {
+    const newClip = next.get(id);
+    if (newClip === undefined || clipEnd(newClip) !== clipEnd(oldClip) || newClip.start !== oldClip.start || subtitleTextOf(newClip) !== subtitleTextOf(oldClip)) {
+      touched = true;
+      break;
+    }
+  }
+  if (!touched) {
+    for (const id of next.keys()) {
+      if (!prev.has(id)) {
+        touched = true;
+        break;
+      }
+    }
+  }
+  if (!touched) return;
+  const kept = readKeptFixes(app.store.home, projectId);
+  let dirty = false;
+  for (const [id, oldClip] of prev) {
+    const newClip = next.get(id);
+    const oldWords = wordsKey(subtitleTextOf(oldClip));
+    const oldSpan: HandFixSpan = { words: oldWords, start: oldClip.start, end: clipEnd(oldClip) };
+    if (newClip === undefined) {
+      if (upsertDeleted(kept.deleted, oldSpan)) dirty = true;
+      const beforeLen = kept.lengthened.length;
+      kept.lengthened = kept.lengthened.filter((one) => !(one.words === oldWords && sameMoment(one, oldSpan.start, oldSpan.end)));
+      if (kept.lengthened.length !== beforeLen) dirty = true;
+    } else if (clipEnd(newClip) > clipEnd(oldClip)) {
+      if (upsertLengthened(kept.lengthened, { words: wordsKey(subtitleTextOf(newClip)), start: newClip.start, end: clipEnd(newClip) })) dirty = true;
+    } else if (clipEnd(newClip) < clipEnd(oldClip)) {
+      const words = wordsKey(subtitleTextOf(newClip));
+      const beforeLen = kept.lengthened.length;
+      kept.lengthened = kept.lengthened.filter((one) => !(one.words === words && sameMoment(one, newClip.start, clipEnd(oldClip))));
+      if (kept.lengthened.length !== beforeLen) dirty = true;
+    }
+  }
+  // A line added back by hand (or undone) clears any earlier recorded deletion of it.
+  for (const [id, newClip] of next) {
+    if (prev.has(id)) continue;
+    const words = wordsKey(subtitleTextOf(newClip));
+    const beforeLen = kept.deleted.length;
+    kept.deleted = kept.deleted.filter((one) => !(one.words === words && sameMoment(one, newClip.start, clipEnd(newClip))));
+    if (kept.deleted.length !== beforeLen) dirty = true;
+  }
+  if (dirty) writeKeptFixes(app.store.home, projectId, kept);
+}
+
+changes.onPersonChange(notePersonSubtitleChange);
+
+function handFixSpans(app: App, projectId: string, project: Project): KeptHandFixes {
   const net = new Map<string, { before: Clip | null; after: Clip | null }>();
-  for (const edit of changes.byHand(app, projectId, project, ours)) {
+  for (const edit of changes.byHand(app, projectId, project, isOurSubtitle)) {
     const id = (edit.after ?? edit.before)!.id;
     const seen = net.get(id);
     // Newest first: the first seen is the newest after; each older one moves the before back.
     if (seen === undefined) net.set(id, { ...edit });
     else seen.before = edit.before;
   }
-  const textOf = (clip: Clip) => (clip.type === "text" ? clip.text : "");
-  const here = project.clips.filter(ours);
-  const deleted: { words: string; start: number; end: number }[] = [];
-  const lengthened: { words: string; start: number; end: number }[] = [];
+  const here = project.clips.filter(isOurSubtitle);
+  const kept = readKeptFixes(app.store.home, projectId);
+  let dirty = false;
   for (const { before, after } of net.values()) {
     if (before === null) continue;
-    const words = wordsKey(textOf(before));
+    const words = wordsKey(subtitleTextOf(before));
     const span = { words, start: before.start, end: clipEnd(before) };
     if (after === null) {
-      // Put back since (their undo, or a line typed again): not a deletion.
-      if (!here.some((clip) => wordsKey(textOf(clip)) === words && sameMoment(span, clip.start, clipEnd(clip)))) deleted.push(span);
+      if (upsertDeleted(kept.deleted, span)) dirty = true;
     } else if (clipEnd(after) > clipEnd(before)) {
-      lengthened.push({ words: wordsKey(textOf(after)), start: after.start, end: clipEnd(after) });
+      if (upsertLengthened(kept.lengthened, { words: wordsKey(subtitleTextOf(after)), start: after.start, end: clipEnd(after) })) dirty = true;
     }
   }
-  return { deleted, lengthened };
+  // Lines put back since (their undo, or typed again) are no longer deleted.
+  const beforeDeleted = kept.deleted.length;
+  kept.deleted = kept.deleted.filter((span) => !here.some((clip) => wordsKey(subtitleTextOf(clip)) === span.words && sameMoment(span, clip.start, clipEnd(clip))));
+  if (kept.deleted.length !== beforeDeleted) dirty = true;
+  if (dirty) writeKeptFixes(app.store.home, projectId, kept);
+  return kept;
 }
 
 /**

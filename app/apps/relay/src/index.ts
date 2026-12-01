@@ -4,13 +4,12 @@ import { trelloCard, trelloCards } from "./trello";
 import { manifest } from "./manifest";
 import { cloud, emptyCleanups, r2Config, sweepFootage, type CloudEnv } from "./cloud";
 import { media, type EdgeCache } from "./media";
+import { makeIdleReport, noteRead, r2Lister, useRoute, type UseStorage } from "./footage_use";
 import { ideasRoute, mayIdeas, NO_IDEAS, youtubeCheck, youtubeSearch } from "./ideas";
 import { channelsRoute } from "./channels";
 import { fromOtherRelay, openartReady, openartRoute, openartToken, type OpenArtEnv } from "./openart";
 import { MAX_JOB_BYTES, transcribeJobs, type JobsEnv } from "./transcribe_jobs";
 import { diarizeJobs, diarizeOn, voicesOf, type DiarizeEnv } from "./diarize_jobs";
-import { removerJobs, removerOn, type RemoverEnv } from "./remover";
-export { RemoverPods } from "./remover";
 import { google, mayUseDrive } from "./google";
 import { holdsAnyChannel } from "./authz";
 import { ISOLATE_DAILY_SECONDS_PER_CLIENT, ISOLATE_DAILY_SECONDS_TOTAL, ISOLATE_MAX_BYTES, ISOLATE_MAX_SECONDS, ISOLATE_MIN_SECONDS, wavSeconds } from "./isolate";
@@ -53,7 +52,7 @@ declare const FixedLengthStream:{ new(size: number): { readable: ReadableStream<
  * Worker never buffers or parses either (keeps CPU tiny on any plan).
  */
 
-export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv, RemoverEnv {
+export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv {
   /** The team's Browser Use account (kept for later use; nothing in Edit uses it right now). */
   BROWSER_USE_API_KEY?: string;
   /** Transcription and the existing house voice. */
@@ -101,7 +100,8 @@ const MODEL = "scribe_v3";
 export default {
   /**
    * Every half hour (wrangler.toml `crons`): Edit's queued cloud files deleted (cloud.ts `emptyCleanups`); and once
-   * a day (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts).
+   * a day (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts) and the report of footage nobody
+   * has read in 14 days (footage_use.ts: a report only).
    */
   async scheduled(event: { cron?: string }, env: Env, ctx: { waitUntil(promise: Promise<unknown>): void }): Promise<void> {
     if (event.cron === FOOTAGE_SWEEP) {
@@ -111,6 +111,15 @@ export default {
           (error: unknown) => console.error(`footage sweep: ${error instanceof Error ? error.message : String(error)}`),
         ),
       );
+      const r2 = r2Config(env);
+      if (r2 !== null) {
+        ctx.waitUntil(
+          makeIdleReport(env, r2Lister(r2)).then(
+            (report) => console.log(`footage unread ${report.idleDays} days: ${report.count} of ${report.objects} objects, ${(report.bytes / 1e9).toFixed(1)} GB (a report: nothing deleted)`),
+            (error: unknown) => console.error(`footage unread report: ${error instanceof Error ? error.message : String(error)}`),
+          ),
+        );
+      }
       return;
     }
     ctx.waitUntil(
@@ -123,18 +132,22 @@ export default {
     );
   },
 
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: { waitUntil(promise: Promise<unknown>): void }): Promise<Response> {
     const url = new URL(request.url);
     // What Edit lets an admin grant (accounts.spheceo.com reads it): public, cached up to an hour.
     if (url.pathname === "/.well-known/spheceo-app.json" && request.method === "GET") {
       return new Response(JSON.stringify(manifest()), { headers: { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*", "cache-control": "public, max-age=3600" } });
     }
-    if (url.pathname === "/health") return json(200, { ok: true, transcription: Boolean(mainKey(env)), jobs: Boolean(mainKey(env) && env.ELEVENLABS_WEBHOOK_ID && env.R2_BUCKET), diarize: diarizeOn(env), voices: voicesOf(env), speech: Boolean(speechKey(env) || (extraVoiceIds(env).size && env.ELEVENLABS_VOICES_KEY)), maps: Boolean(env.GOOGLE_MAPS_KEY), cloud: Boolean(env.R2_BUCKET && env.CONVEX_URL), google: Boolean(env.GOOGLE_DOCS_REFRESH_TOKEN), proxy: Boolean(env.PROXY_URL), trello: Boolean(env.TRELLO_API_KEY && env.TRELLO_TOKEN), youtube: Boolean(env.YOUTUBE_API_KEY), openart: openartReady(env), remover: removerOn(env) });
-    if (url.pathname.startsWith("/v1/cloud/")) return cloud(request, url, env);
+    if (url.pathname === "/health") return json(200, { ok: true, transcription: Boolean(mainKey(env)), jobs: Boolean(mainKey(env) && env.ELEVENLABS_WEBHOOK_ID && env.R2_BUCKET), diarize: diarizeOn(env), voices: voicesOf(env), speech: Boolean(speechKey(env) || (extraVoiceIds(env).size && env.ELEVENLABS_VOICES_KEY)), maps: Boolean(env.GOOGLE_MAPS_KEY), cloud: Boolean(env.R2_BUCKET && env.CONVEX_URL), google: Boolean(env.GOOGLE_DOCS_REFRESH_TOKEN), proxy: Boolean(env.PROXY_URL), trello: Boolean(env.TRELLO_API_KEY && env.TRELLO_TOKEN), youtube: Boolean(env.YOUTUBE_API_KEY), openart: openartReady(env) });
+    if (url.pathname.startsWith("/v1/cloud/")) return cloud(request, url, env, ctx);
     // The team's Google Drive, with its sign-in kept here (google.ts): only the calls Edit makes.
     if (url.pathname.startsWith("/v1/google/")) return google(request, url, env);
     // Proxies by signed URL, cached at the edge (media.ts): no sign-in on each read, the URL is the grant.
-    if (url.pathname.startsWith("/v1/media/")) return media(request, url, env, r2Config(env), typeof caches === "undefined" ? null : (caches as unknown as { default: EdgeCache }).default);
+    if (url.pathname.startsWith("/v1/media/")) {
+      // Each proxy read through the edge is a read of that footage (footage_use.ts), noted after the answer.
+      const read = (key: string) => ctx?.waitUntil(noteRead(env, key));
+      return media(request, url, env, r2Config(env), typeof caches === "undefined" ? null : (caches as unknown as { default: EdgeCache }).default, Date.now(), read);
+    }
     if (url.pathname === "/v1/voices") return voices(request, env);
     if (url.pathname === "/v1/speech") return speech(request, env);
     if (url.pathname === "/v1/isolate") return isolate(request, env);
@@ -226,7 +239,8 @@ export default {
     }
     if (url.pathname.startsWith("/v1/transcribe/jobs") || url.pathname === "/v1/transcribe/webhook") return transcribeJobs(request, url, env);
     if (url.pathname.startsWith("/v1/diarize/jobs")) return diarizeJobs(request, url, env);
-    if (url.pathname.startsWith("/v1/remover/")) return removerJobs(request, url, env);
+    // Older clients may still be polling a job when the relay updates.
+    if (url.pathname.startsWith("/v1/remover/")) return json(503, { error: "Remote removal has ended. Edit can use local removal." });
     if (url.pathname !== "/v1/transcribe") return json(404, { error: "not found" });
     if (request.method !== "POST") return json(405, { error: "POST audio to /v1/transcribe" });
 
@@ -586,6 +600,8 @@ export class TranscriptionBudget {
   constructor(private state: BudgetState, private env: Env) {}
   async fetch(request: Request): Promise<Response> {
     if (new URL(request.url).pathname === "/openart") return openartToken(request, this.state.storage, this.env);
+    // The "footage-used" instance: footage's last reads and the unread report (footage_use.ts); never given an alarm.
+    if (new URL(request.url).pathname.startsWith("/footage/")) return useRoute(request, this.state.storage as unknown as UseStorage);
     if (new URL(request.url).pathname === "/maps") return this.mapSession(request);
     if (new URL(request.url).pathname === "/lookups") return this.lookup(request);
     if (new URL(request.url).pathname === "/owner") return this.owner(request);

@@ -32,10 +32,10 @@ We need to be on the same page with terminology. When communicating, use this la
 - **niche** means the type of content often used as a category, for example, bodycam.
 
 # In-app agent improvement
-When I hand you a project to take through Edit, pass on the team's feedback on the agent's work, ask for a trial or teaching loop, or you change anything in `agent/`, use the `in-app-agent` skill in `.agents/skills`. Its core rule is to go through Edit as a real user would and fix what breaks in the product, never by hand.
+When I hand you a project to take through Edit, pass on the team's feedback on the agent's work, ask for a trial or teaching loop, or you change the in-app agent's inline operating prompts, use the `in-app-agent` skill in `.agents/skills`. Its core rule is to go through Edit as a real user would and fix what breaks in the product, never by hand.
 
 # General Rules
-- Dev/prod setup, release rules, and the Mac manual test checklist live in `docs/dev.md`. Do not add a second `AGENTS.md` or log feature/incident history there.
+- Feature details go in a comment at the top of the code they describe, not in a separate doc. Work not yet done goes in `TODO.md` and is deleted when done. Do not add a second `AGENTS.md` or log feature/incident history here.
 - Try not to kill a running dev server unless absolutely necessary.
 - Try and have as few environment variables as possible. If something can just be hard-coded as a normal variable within the code, just do that.
 - Try not to create audit reports or endless documentation content. This must be done thoughtfully. Once you no longer need something docs-related, like a plan, you can then just remove it after you're done using it.
@@ -59,3 +59,36 @@ The usual case is a feature built here that then needs doing or checking on macO
 T3 Code can also render an HTML page inline in the chat, which is the way to show a UI prototype before building it. Its preview check, which screenshots the page first, needs the browser sandbox allowed on this machine once (`sudo env "PATH=$PATH" t3 browser setup --base-dir ~/.t3`); until then it fails on Ubuntu's AppArmor, and only the inline render works.
 
 You may be running in a worktree. Don't create worktrees yourself; I make them. If you're not in one, work on the branch you find yourself on and commit as the rules above say. If you are, you're probably on a separate branch: commit when you're done, and once we're happy with the work we'll open a pull request.
+
+# Development & Releases
+Rust is for the engine, player, and project model; TypeScript is for what waits on networks, disks, and people.
+
+## Commands (`just` from repo root or `app/`)
+- `just dev` — server (`:7700`) + Vite (`:5173`); `just dev-server` — server alone (auto-restarts on change/exit/hang)
+- `just native` / `just wasm` / `just types` — rebuild Rust napi addon, WASM engine, or `@edit/types` (`ts-rs`)
+- `just app` / `just check` / `just trial-server` (`:7710`, `~/.edit-trials`) / `just nightly` (with permission only)
+- Data lives in `~/.edit` (prod) or `~/.edit-dev` (`just dev`). Copy a prod project to dev read-only: `just copy-to-dev --list` / `<id or name>`.
+- On Linux, processes started in an agent shell end with the turn (even under `setsid nohup`); use `systemd-run --user --same-dir --unit=<name> …` to outlive a turn. A source server serves `apps/web/dist` (rebuild with `just wasm && just web`, no restart needed).
+
+## Dev vs Prod
+| | Dev (`just dev`, trial server, agents) | Prod (installed nightlies & releases) |
+|---|---|---|
+| Relay / Secrets | `edit-relay-dev` (`wrangler [env.dev]`) / Infisical `dev` `/edit-relay` | `edit-relay` / Infisical `prod` `/edit-relay` |
+| Convex / R2 | `determined-heron-867` (`development`) / `edit-dev` | `unique-shrimp-228` (prod) / Repack shared bucket |
+| Data / Channels | `~/.edit-dev` / **shared from prod** (`LIVE_RELAY`), teaching per env | `~/.edit` / prod list |
+
+Deploy dev relay manually (`npx wrangler deploy --env dev` in `app/apps/relay/`). **Never deploy the prod relay by hand** — tagging a nightly deploys it via `release.yml`.
+
+## Releases & Team-Mac Rules
+- **Nightlies only** unless told to bump a version (`just publish`). Push to `main`, wait for green CI (`check.yml`), then `just nightly` (max 1/day unless `--force "<reason>"`). Nightlies build Apple Silicon macOS; Linux builds on `v*` releases. Commit first clause becomes the nightly note (`app/scripts/nightly-notes.ts`).
+- **Changed limits/thresholds:** add to `apps/server/test/storage_machines.test.ts` and paste the per-Mac lines into the commit message.
+- **Every wait names what ends it** (checked by `apps/server/test/census.test.ts` and `remote_actions.ts` `selfCheck`); run relevant `just bad-day` cases before shipping.
+- **Never block the server's single thread:** no sync media I/O, sync subprocesses, or long loops without `breather()` (`apps/server/src/thread.ts`). Any ≥2 s hold logs `[thread]`.
+- **Run CI-style tests before pushing:** `bun test --timings=test/timings-mac.json --shard=N/3` in `app/apps/server` and `vitest run` in `app/apps/web`.
+
+## By hand on a Mac (before nightlies touching playback, sync, or imports)
+1. **Native player:** `just native && just web && cargo build -p edit-window --release`, then `bun scripts/acceptance.ts --native target/release/edit-window` (no frame >100 ms, `native=true`, every draw `Ok`).
+2. **Cold cloud cuts:** `rm -rf ~/.edit/cache/cloud`, open a cloud-only edit, play across 5 cuts, scrub twice (first frame ≤3 s, second scrub <100 ms/pos).
+3. **Full screen:** `F` while playing for 10 s, then `Esc` (no black frames).
+4. **Script mode:** play 10 s mid-script and scrub words (in sync, every word shows its frame).
+5. **Sleep/wake, Wi-Fi drop, 2 Macs:** verify import/export resume with one entry each in `jobs.json`, ~2 GB share upload resumes without resetting, offline rename syncs cleanly, and two teammates editing concurrently see updates within a minute.

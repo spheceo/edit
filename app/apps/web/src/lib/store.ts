@@ -12,15 +12,9 @@ import { validateProject } from "./edit";
 import { perFrame } from "./frame";
 import * as patches from "./patch";
 import { shareProject } from "./project-sharing";
-import { forgetSetting, readSetting, writeSetting } from "./storage";
+import { readSetting, writeSetting } from "./storage";
 import { forgetUnsaved, keepUnsaved, readUnsaved } from "./unsaved";
 import type { MediaStatus, Project, ScriptJob } from "./types";
-
-/** Until resized, the viewer and the timeline split their space half and half (below the top bar, its divider and padding). */
-export function defaultTimelineHeight() {
-  const available = Math.max(320, window.innerHeight - 56);
-  return Math.round(Math.min(Math.max(160, available - 160), Math.max(160, available / 2)));
-}
 
 export const clientId = `ui-${Math.random().toString(36).slice(2, 10)}`;
 
@@ -77,7 +71,6 @@ export interface PlaybackStatus {
   note?: "export" | "preview" | "preparing" | null;
 }
 
-export type Tool = "select" | "razor";
 
 interface EditorState {
   project: Project | null;
@@ -88,19 +81,12 @@ interface EditorState {
   future: Project[];
   /** Project before the current drag, so a gesture is one undo step. */
   gestureBase: Project | null;
-  selection: string[];
   /** An empty stretch of the timeline clicked on (frames), which Backspace closes. */
-  gap: [number, number] | null;
-  selectGap(gap: [number, number] | null): void;
   media: Record<string, MediaStatus>;
   exportState: ExportState | null;
   driveState: DriveState | null;
-  tool: Tool;
-  snapping: boolean;
-  showAgent: boolean;
   /** The project's script import (footage downloads), while one exists. */
   scriptJob: ScriptJob | null;
-  timelineHeight: number;
   /** The chat's width, set by dragging its edge. */
   /** The chat's width as dragged; null: its screen's default (ChatDock). */
   agentWidth: number | null;
@@ -123,13 +109,8 @@ interface EditorState {
   redo(): void;
   /** Takes a project the server changed at our request (an import, a script) as one undo step. */
   adopt(rev: number, project: Project): void;
-  select(ids: string[], mode?: "replace" | "toggle" | "add"): void;
-  setTool(tool: Tool): void;
-  toggle(key: "snapping" | "showAgent"): void;
-  setTimelineHeight(height: number): void;
   setAgentWidth(width: number | null): void;
   /** Back to the default height (the divider's double-click). */
-  resetTimelineHeight(): void;
   toast(text: string, tone?: Toast["tone"], action?: Toast["action"]): void;
   /** Says what went wrong in plain words; `doing` finishes "Couldn't …" when nothing better is known. */
   toastError(error: unknown, doing?: string): void;
@@ -369,17 +350,10 @@ export const useEditor = create<EditorState>((set, get) => ({
   past: [],
   future: [],
   gestureBase: null,
-  selection: [],
-  gap: null,
-  selectGap: (gap) => set({ gap, selection: [] }),
   media: {},
   exportState: null,
   driveState: null,
-  tool: "select",
-  snapping: true,
-  showAgent: readSetting("edit.showAgent") !== "false",
   scriptJob: null,
-  timelineHeight: Number(readSetting("edit.timelineHeight")) || defaultTimelineHeight(),
   agentWidth: Number(readSetting("edit.agentWidth")) || null,
   toasts: [],
   resetAsked: false,
@@ -392,7 +366,7 @@ export const useEditor = create<EditorState>((set, get) => ({
     forgetUnsavedRun();
     server = { rev, project };
     synced = project;
-    set({ project, rev, past: [], future: [], gestureBase: null, selection: [], dirty: false, saving: false, exportState: null, driveState: null, media: {}, scriptJob: null, resetAsked: false, playback: null });
+    set({ project, rev, past: [], future: [], gestureBase: null, dirty: false, saving: false, exportState: null, driveState: null, media: {}, scriptJob: null, resetAsked: false, playback: null });
     void restoreUnsaved(project.id);
   },
   close: () => {
@@ -401,7 +375,7 @@ export const useEditor = create<EditorState>((set, get) => ({
     forgetUnsavedRun();
     server = null;
     synced = null;
-    set({ project: null, rev: 0, past: [], future: [], gestureBase: null, dirty: false, saving: false, selection: [], media: {}, cloud: null, playback: null });
+    set({ project: null, rev: 0, past: [], future: [], gestureBase: null, dirty: false, saving: false, media: {}, cloud: null, playback: null });
   },
 
   edit: (recipe) => {
@@ -474,32 +448,9 @@ export const useEditor = create<EditorState>((set, get) => ({
     takeFromServer(rev, next, {}, true);
   },
 
-  select: (ids, mode = "replace") => {
-    const current = new Set(get().selection);
-    if (mode === "replace") return set({ selection: ids, gap: null });
-    for (const id of ids) {
-      if (mode === "toggle" && current.has(id)) current.delete(id);
-      else current.add(id);
-    }
-    set({ selection: [...current] });
-  },
-  setTool: (tool) => set({ tool }),
-  toggle: (key) => {
-    const value = !get()[key];
-    if (key === "showAgent") writeSetting("edit.showAgent", String(value));
-    set({ [key]: value } as Partial<EditorState>);
-  },
   setAgentWidth: (width) => {
     writeSetting("edit.agentWidth", width === null ? "" : String(Math.round(width)));
     set({ agentWidth: width });
-  },
-  setTimelineHeight: (height) => {
-    writeSetting("edit.timelineHeight", String(Math.round(height)));
-    set({ timelineHeight: height });
-  },
-  resetTimelineHeight: () => {
-    forgetSetting("edit.timelineHeight");
-    set({ timelineHeight: defaultTimelineHeight() });
   },
   toast: (text, tone = "info", action) => {
     if (tone === "error") return get().toastError(text);
@@ -849,7 +800,7 @@ export function connectEvents() {
       // our request (an import), taken now unless edits on screen are waiting
       // to save (their save then meets it and keeps both).
       if (event.origin === clientId && (state.dirty || inFlight !== null)) return;
-      takeFromServer(event.rev, full, { selection: state.selection.filter((id) => full.clips.some((clip) => clip.id === id)) });
+      takeFromServer(event.rev, full);
     } else if (event.type === "media" && project) {
       // Hundreds can come at once (a 300-media project's statuses): one update a frame (Nov 8, Marc's Mac: 503 in a quarter second).
       mediaHeard.set(event.path, event.status);

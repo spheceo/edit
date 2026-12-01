@@ -22,7 +22,7 @@ import { handlerFor, registerTool, text, TOOLS, toolsFor, withheld, type Content
 
 export { INSTRUCTIONS } from "./instructions.ts";
 export { toolReference } from "./reference.ts";
-export { HQ_TOOLS, image, NOT_IN_HQ, registerTool, text, TOOLS, toolsFor, withheld, type Content, type ToolCall, type ToolHandler } from "./registry.ts";
+export { image, ADDON_TOOLS, registerTool, text, TOOLS, toolsFor, withheld, type Content, type ToolCall, type ToolHandler } from "./registry.ts";
 export { stableStringify } from "../stable.ts";
 
 /** Who agent edits come from (clients skip their own echo by it). */
@@ -75,7 +75,7 @@ export async function dispatch(app: App, message: unknown, scope: string | null,
     case "tools/list": {
       // A channel's V2 project: V2's list and its add-ons' tools, as cached now (registry.ts toolsFor).
       const project = scope === null ? null : (app.store.get(scope)?.project ?? null);
-      result = { tools: toolsFor(project?.hq === true, project) };
+      result = { tools: toolsFor(project) };
       break;
     }
     case "tools/call": {

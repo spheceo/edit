@@ -10,7 +10,6 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { addQuote } from "../lib/chatQuotes";
-import { useEditor } from "../lib/store";
 
 type Picked = { from: string; text: string; left: number; top: number };
 
@@ -91,7 +90,6 @@ export function QuoteSelection({ chat }: { chat: string }) {
           addQuote(chat, { from: shown.from, text: shown.text });
           window.getSelection()?.removeAllRanges();
           setShown(null);
-          if (!useEditor.getState().showAgent) useEditor.getState().toggle("showAgent");
         }}
         className="flex h-7 items-center gap-1.5 rounded-[7px] px-2 text-[12px] whitespace-nowrap text-secondary transition-colors hover:bg-hover hover:text-fg"
       >

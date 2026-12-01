@@ -1,6 +1,6 @@
 // The V2 timeline's pictures and waveforms (Sphe, Nov 21: "having the image
 // previews, having the waveforms… like on v1 but have them work reliably this
-// time"). Why V1's weren't (docs/v1-to-v2.md, "The timeline in V2"): one sheet
+// time"). The old filmstrips used one sheet
 // of at most 120 keyframes per source, made once at import (never for some
 // media), so a short clip of a long source showed a neighbour's picture; a
 // see-through graphic's sheet showed its picture and its mask squashed together;

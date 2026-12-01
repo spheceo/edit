@@ -38,7 +38,7 @@ export function solid(id: string, trackId: string, start: number, duration: numb
 }
 
 export function projectOf(fields: { id?: string; tracks: Track[]; media: Media[]; clips: Clip[]; script?: unknown }): Project {
-  return { version: 1, id: fields.id ?? "p1", name: "Test", style: "bodycam", settings: { width: 1920, height: 1080, fps: 30 }, next_id: 1, hq: true, ...fields } as unknown as Project;
+  return { version: 1, id: fields.id ?? "p1", name: "Test", style: "bodycam", settings: { width: 1920, height: 1080, fps: 30 }, next_id: 1, ...fields } as unknown as Project;
 }
 
 /**

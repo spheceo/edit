@@ -1,9 +1,9 @@
 // What an idea's titles, thumbnail guide and summary keep to, checked in code
-// as well as asked for in the craft (agent/ideas/<workspace>.md, Repack's): the
-// channel's banned word and punctuation, never a quoted spoken line, the
-// length the team's approved titles run (Repack's titleLengthStyle), one title
-// never twice. A tool refuses what breaks them and says why, so Claude fixes
-// it in the same turn.
+// beside what the channel is taught in its Ideas lane: the channel's banned
+// word and punctuation, never a quoted spoken line, the length the team's
+// approved titles run (Repack's titleLengthStyle), one title never twice. A
+// tool refuses what breaks them and says why, so Claude fixes it in the same
+// turn.
 
 /** A title's words. */
 export const wordsIn = (title: string): number => title.trim().split(/\s+/).filter(Boolean).length;

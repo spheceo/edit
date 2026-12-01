@@ -25,28 +25,25 @@
 import type { App } from "./app.ts";
 import * as background from "./background.ts";
 import * as burned from "./burned_subtitles.ts";
-import { readyNotes, readyWaits } from "./broll.ts";
+import { readyWaits } from "./broll.ts";
 import { ApiError, json } from "./http/errors.ts";
 import type { Router } from "./http/router.ts";
-import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
 import * as found from "./found.ts";
 import { image, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
 import { framingAt } from "./frames_fill.ts";
 import type { Media, Project, VideoClip } from "./model.ts";
-import { clipEnd, fps as fpsOf, mediaOf, trackOf } from "./project.ts";
+import { clipEnd, fps as fpsOf, trackOf } from "./project.ts";
 import { isOverlay } from "./clean_strips.ts";
 import * as asks from "./removal_asks.ts";
 import * as removal from "./removal_lesson.ts";
-import * as removerCloud from "./remover_cloud.ts";
 import * as reuseOwner from "./reuse_owner.ts";
 import * as priority from "./removal_priority.ts";
 import * as sections from "./removal_sections.ts";
 import { EDIT_EVENT } from "./edit_event.ts";
 import * as seams from "./seams.ts";
 import * as textBlur from "./text_blur.ts";
-import * as textInpaint from "./text_inpaint.ts";
 import * as textRemoval from "./text_removal.ts";
 import * as tools from "./tools.ts";
 import * as watermarkRemoval from "./watermark_removal.ts";
@@ -67,15 +64,12 @@ const RESUME_WITHIN_MS = 14 * 86_400_000;
  */
 export async function resume(app: App): Promise<number> {
   await removal.refresh().catch(() => {});
-  // The relay asked first: the queues choose rented machines or this computer synchronously, by its last answer, and
-  // before any there was none (Nov 20: SMART Cops' two longest blurs, picked up at a restart, read here for an hour).
-  await removerCloud.on().catch(() => false);
   const since = Date.now() - RESUME_WITHIN_MS;
   let count = 0;
   for (const summary of app.store.list()) {
     if (summary.problem !== undefined || summary.modified_ms < since || summary.clips === 0) continue;
     const project = app.store.get(summary.id)?.project;
-    if (project === undefined || !project.channel || asks.inForce(removal.lessonOf(project), app.store.home, summary.id) === null) continue;
+    if (project === undefined || !project.channel || asks.isUnchangedFromCloud(app.store.home, summary.id, project) || asks.inForce(removal.lessonOf(project), app.store.home, summary.id) === null) continue;
     count += 1;
     await ensure(app, summary.id).catch((error: unknown) => diag.warn("removal", `${summary.id}: resuming: ${diag.messageOf(error)}`));
   }
@@ -89,8 +83,6 @@ export async function resume(app: App): Promise<number> {
  * nothing (theirs left, ours off them).
  */
 export function ensure(app: App, id: string): Promise<void> {
-  // One plan of a project at a time: a plan's waits on uploads are stamped with it (cloud.ts `planBegins`), and an
-  // older plan still going when a newer one began registered its waits as the newer one's, kept for good.
   const run = (ensuring.get(id) ?? Promise.resolve()).then(() => ensureNow(app, id));
   const settled = run.catch(() => {});
   ensuring.set(id, settled);
@@ -105,18 +97,16 @@ const ensuring = new Map<string, Promise<void>>();
 
 async function ensureNow(app: App, id: string): Promise<void> {
   const live = app.store.get(id);
-  if (live === null) return cloud.stopWaiting(id);
+  if (live === null) return;
+  // Opened from the cloud with removal already done elsewhere and not re-cut here: stay quiet on open, resume, and export.
+  if (asks.isUnchangedFromCloud(app.store.home, id, live.project)) return;
   // A Reuse link to someone else's upload is a source played whole: planned as any footage (reuse_owner.ts).
   await reuseOwner.check(app, id).catch((error: unknown) => diag.warn("removal", `${id}: checking whose its Reuse links are: ${diag.messageOf(error)}`));
-  // What this plan asks to wait for (uploads still going up from here) is all the project waits for once it's in.
-  const plan = cloud.planBegins(id);
   await removal.refresh();
   // The parts that run by themselves, and those asked for here (a part taught to wait for an ask does nothing until then).
   const lesson = asks.inForce(removal.lessonOf(live.project), app.store.home, id);
   if (lesson?.remove.watermarks === true) await watermarkRemoval.ensure(app, id);
   if (removal.kinds(lesson).blur.length > 0) await textRemoval.ensure(app, id);
-  cloud.planDone(id, plan);
-  keepWaits(app, id);
   noteRun(app, id);
 }
 
@@ -138,27 +128,14 @@ function hintsOf(app: App, id: string): watermarkRemoval.Hints {
 }
 
 watermarkRemoval.hintsFor.project = hintsOf;
-// A stretch the model cleans waits while their watermark there is still being taken out (it's cleaned over the result):
-// its own file's cells there, and its own file still being looked at for a mark, never another file's (Nov 19, the
-// Boyfriends intro: every stretch waited on the engine's look at each of the project's eleven files in turn).
-watermarkRemoval.looked.then = async (app, id) => {
-  const live = app.store.get(id);
-  if (live === null) return;
-  if (removal.kinds(asks.inForce(removal.lessonOf(live.project), app.store.home, id)).blur.length > 0) await textRemoval.ensure(app, id);
-};
-textInpaint.watermarks.pending = (id, media, from, to) =>
-  watermarkRemoval.piecesOf(id).some((one) => one.media === media && (one.state === "queued" || one.state === "running") && one.from < to && one.to > from) || watermarkRemoval.lookingAtMedia(id, media);
-
 /** Pieces out (queued or being done) and done, of both workers, for the line and the export's step. */
 export function progressOf(id: string): { done: number; out: number } {
   const marks = watermarkRemoval.piecesOf(id);
   // A file still being looked at for its mark counts as out: its pieces aren't known yet.
   const blurs = textBlur.piecesOf(id);
-  const cleans = textInpaint.piecesOf(id);
   // A file the finder is still reading counts as out too: its stretches aren't known yet (found.ts).
-  // A file still going up from here that the finder or the model waits for counts as out too (cloud.ts `waitFor`).
-  const out = marks.filter((one) => one.state === "queued" || one.state === "running").length + watermarkRemoval.lookingAt(id) + textBlur.outOf(id) + textInpaint.outOf(id) + found.outOf(id) + cloud.waitedFor(id).length + (replanning.get(id) ?? 0) + (textRemoval.planningAfterRead(id) ? 1 : 0);
-  const done = marks.filter((one) => one.state === "done" || one.state === "none").length + blurs.filter((one) => one.state === "done").length + cleans.filter((one) => one.state === "done").length;
+  const out = marks.filter((one) => one.state === "queued" || one.state === "running").length + watermarkRemoval.lookingAt(id) + textBlur.outOf(id) + found.outOf(id) + (textRemoval.planningAfterRead(id) ? 1 : 0);
+  const done = marks.filter((one) => one.state === "done" || one.state === "none").length + blurs.filter((one) => one.state === "done").length;
   return { done, out };
 }
 
@@ -168,10 +145,7 @@ export function outParts(id: string): Record<string, number | string[]> {
     marks: watermarkRemoval.piecesOf(id).filter((one) => one.state === "queued" || one.state === "running").length,
     looks: watermarkRemoval.lookingAt(id),
     blur: textBlur.outOf(id),
-    clean: textInpaint.outOf(id),
     finder: found.outOf(id),
-    uploads: cloud.waitedFor(id),
-    replanning: replanning.get(id) ?? 0,
     planning: textRemoval.planningAfterRead(id) ? 1 : 0,
   };
 }
@@ -179,100 +153,32 @@ export function outParts(id: string): Record<string, number | string[]> {
 /** The export's step while pieces are out: "3 of 19 pieces" (null when none is). */
 export function exportLine(id: string): string | null {
   const { done, out } = progressOf(id);
-  const up = cloud.waitsOf(id);
-  if (up.length > 0) {
-    // How far its upload is, so the line (and the export's row) moves while it goes.
-    const share = cloud.shareUp(up[0]!.key) ?? cloudMedia.upShare(up[0]!.key);
-    return `Removing their text · waiting for ${up[0]!.name}${up.length > 1 ? ` and ${up.length - 1} more` : ""} to finish uploading${share === null ? "" : ` (${Math.floor(share * 100)}%)`}`;
-  }
   return out === 0 ? null : `Removing their text · ${done} of ${done + out} pieces`;
 }
 
-/**
- * Said beside an export that goes without pieces RunPod refused a machine for (null: none): failed, they're not waited
- * for, and they're sent again when their hold ends (remover_cloud.ts `timing.refusedRetryMs`), from the export row and the
- * agent's export result.
- */
-/** A watermark piece's and a text piece's key among those an export went without. */
-const markKey = (one: watermarkRemoval.Piece): string => `mark ${one.media}@${one.from}`;
-const cleanKey = (one: textInpaint.InpaintPiece): string => `clean ${one.key}`;
-const sent = (one: { state: string }): boolean => one.state === "queued" || one.state === "running";
-
-/** Told each time an export's wait has looked at what's out (tests: what it has seen refused is kept by then). */
-export const waitHooks = { scanned: (_id: string): void => {} };
-
-/** Each project's pieces its last export wait went without while a retry had them out, with RunPod's words (`waitForPieces`). */
-const wentWithout = new Map<string, Map<string, string>>();
-
-export function exportNote(project: Project): string | null {
-  const id = project.id;
-  // Only footage still on the timeline (a piece of a clip cut out since stays in the list, never sent again); a refused
-  // stretch waiting a moment on a watermark piece over it is held all the same (text_inpaint.ts).
-  // Each footage clip's source seconds on the timeline: a refused piece counts where it overlaps one.
-  const fps = fpsOf(project);
-  const shown = project.clips.flatMap((clip) => (clip.type === "video" ? [{ media: clip.media, from: clip.source_in, to: clip.source_in + (clip.duration / fps) * (clip.speed || 1) }] : []));
-  const onTimeline = (one: { media: string; from: number; to: number }) => shown.some((span) => span.media === one.media && span.from < one.to && span.to > one.from);
-  // Held now, or sent again while the export's wait went on without it (its retry still out).
-  const retried = wentWithout.get(id) ?? new Map<string, string>();
-  const why = (one: { state: string; refused?: string }, key: string): string | undefined =>
-    (one.state === "failed" || one.state === "waiting") && one.refused !== undefined ? one.refused : sent(one) ? retried.get(key) : undefined;
-  const held = [
-    ...watermarkRemoval.piecesOf(id).map((one) => ({ one, said: why(one, markKey(one)) })),
-    ...textInpaint.piecesOf(id).map((one) => ({ one, said: why(one, cleanKey(one)) })),
-  ].filter(({ one, said }) => said !== undefined && onTimeline(one));
-  if (held.length === 0) return null;
-  const count = held.length;
-  // The relay's own sentence ("RunPod wouldn't rent a GPU for 10 minutes"), not RunPod's answer after it: that stays in the log.
-  const said = held[0]!.said!.split(" (")[0]!;
-  return `Going without ${count} piece${count === 1 ? "" : "s"} of their text and watermarks taken out, left as they are: RunPod won't rent the machines (${said}). They're tried again half an hour after that; once RunPod rents machines again (top up its account) and they're done, export again.`;
-}
-
-/**
- * Waits for `id`'s pieces still out before an export (broll's `waitForMaps`,
- * which every export goes through): caught up with the edit first, then
- * until none is out. Pieces RunPod refused a machine for aren't, until they're
- * sent again: the export goes on without them and says so (`exportNote`).
- */
 export async function waitForPieces(app: App, id: string, limitMs = timing.exportWaitMs, signal?: AbortSignal): Promise<void> {
   await ensure(app, id).catch((error: unknown) => diag.warn("removal", `${id}: ${diag.messageOf(error)}`));
   // While it waits, its pieces are taken ahead of projects nobody waits on (removal_priority.ts).
   const release = priority.waitedOn(id);
   try {
-    await waitForOut(app, id, limitMs, signal);
+    await waitForOut(id, limitMs, signal);
   } finally {
     release();
   }
 }
 
-async function waitForOut(app: App, id: string, limitMs: number, signal?: AbortSignal): Promise<void> {
+async function waitForOut(id: string, limitMs: number, signal?: AbortSignal): Promise<void> {
   const started = Date.now();
-  // Pieces this export has seen RunPod refuse: it goes without them, even once a background retry sends one again
-  // while it waits on the rest (their hold ending mid-wait); the removal line and later exports count them as ever.
-  const refused = new Map<string, string>();
-  const retried = (): string[] => {
-    for (const one of watermarkRemoval.piecesOf(id)) if (one.refused !== undefined) refused.set(markKey(one), one.refused);
-    for (const one of textInpaint.piecesOf(id)) if (one.refused !== undefined) refused.set(cleanKey(one), one.refused);
-    return [...watermarkRemoval.piecesOf(id).filter(sent).map(markKey), ...textInpaint.piecesOf(id).filter(sent).map(cleanKey)].filter((key) => refused.has(key));
-  };
-  for (;;) {
-    keepWaits(app, id);
-    const out = progressOf(id).out - retried().length;
-    waitHooks.scanned(id);
-    if (out <= 0) break;
+  while (progressOf(id).out > 0) {
     if (signal?.aborted === true) throw new Error("cancelled while waiting for their text to be taken out");
     // The quick look an export takes in its request: said "still rendering", it waits on in the background (routes.ts `whenReady`).
     if (limitMs <= 10_000 && Date.now() - started > limitMs) throw new Error("still rendering: their text is being taken out of the footage");
     if (Date.now() - started > Math.max(limitMs, timing.exportWaitMs)) {
-      const up = cloud.waitedFor(id);
-      throw new Error(up.length > 0 ? `${up[0]} is still uploading from this computer, and their text in it is taken out once it's up; export again then.` : "Their text is still being taken out of the footage; export again once the chat says it's done.");
+      throw new Error("Their text is still being taken out of the footage; export again once the chat says it is done.");
     }
     await Bun.sleep(1000);
   }
-  // What it went without while a retry had it out, for the export's note (`exportNote`).
-  wentWithout.set(id, new Map(retried().map((key) => [key, refused.get(key)!])));
-  const project = app.store.get(id)?.project;
-  const without = project === undefined ? null : exportNote(project);
-  if (without !== null) diag.warn("removal", `${id}: ${without}`);
+
 }
 
 // ---------------------------------------------------------------------------
@@ -318,7 +224,6 @@ async function checkRemoval({ app, args, projectId }: ToolCall): Promise<Content
     const key = typeof one.piece === "string" ? one.piece : "";
     const why = typeof one.why === "string" && one.why.trim() !== "" ? one.why.trim() : "the agent saw it isn't clean";
     if (key.startsWith("watermark:")) said.push(`${key}: ${await watermarkRemoval.reject(app, projectId, key, why)}`);
-    else if (key.startsWith("clean:")) said.push(`${key}: ${await textInpaint.reject(app, projectId, key, why)}`);
     else if (key.startsWith("blur:")) said.push(`${key}: the tracked blur follows their words as read; if it misses some, mark that stretch again tighter`);
     else throw new Error(`no piece ${key}: the pieces are listed by check_removal`);
   }
@@ -330,8 +235,6 @@ async function checkRemoval({ app, args, projectId }: ToolCall): Promise<Content
     ...watermarkRemoval.piecesOf(projectId).map((one) => ({ key: `watermark:${one.media}@${Math.round(one.from * 1000)}`, media: one.media, name: one.name, from: one.from, to: one.to, state: one.state, why: one.error, what: "watermark" as const })),
     // The tracked blur's stretches: looked at with render_frame (nothing to compare), never rejected here.
     ...textBlur.piecesOf(projectId).map((one) => ({ key: one.key, media: one.media, name: one.name, from: one.from, to: one.to, state: one.state, why: one.why, what: "blur" as const })),
-    // Their subtitles taken out by the model (the intro and first cases where this machine has it): a strip, before and after.
-    ...textInpaint.piecesOf(projectId).map((one) => ({ key: one.key, media: one.media, name: one.name, from: one.from, to: one.to, state: one.state, why: one.why, what: "text" as const })),
   ];
   for (const piece of pieces) {
     rows.push(`${piece.key} · ${piece.name} ${Math.round(piece.from)}–${Math.round(piece.to)} s · ${piece.what} · ${piece.state}${piece.why ? ` (${piece.why})` : ""}`);
@@ -353,7 +256,7 @@ async function checkRemoval({ app, args, projectId }: ToolCall): Promise<Content
   const head =
     pieces.length === 0
       ? "Nothing has come back from removal yet (it runs by itself as footage is cut; get_edit_context says when pieces are out)."
-      : `${rows.join("\n")}\n\nLook at each after (right) against before (left): their text or mark gone, the camera's stamp the same, no ghost or smear. Reject a watermark piece that isn't clean (reject: [{piece, why}]): it's done once more, then left as it was and said; a blur that misses their words is marked again tighter (start_removal marks). Nothing to say when they're clean.`;
+      : `${rows.join("\n")}\n\nCompare the watermark before (left) and after (right). Check that the mark is gone and the camera stamp and picture are intact. Reject a watermark piece that needs another try (reject: [{piece, why}]). For tracked blurs, check that they cover the words throughout the stretch. Mark any missed seconds with start_removal.`;
   return [...text([...said, head].filter(Boolean).join("\n\n")), ...out];
 }
 
@@ -556,7 +459,7 @@ registerTool("start_removal", startRemoval);
 const resting = new Map<string, ReturnType<typeof setTimeout>>();
 
 /**
- * The chat's waiting row (GET /api/projects/{id}/text-removal): pieces out
+ * The chat's waiting row (background.ts): pieces out
  * of both workers counted ("Removing their text · 3 of 19 pieces"), null
  * when none is.
  */
@@ -569,26 +472,12 @@ export function statusOf(app: App, id: string): Status {
   return { background: backgroundOf(id) };
 }
 
-/** The parts named (`kinds`), every part when none are. */
-function kindsOf(given: unknown): removal.Kind[] {
-  if (given === undefined || given === null) return [...removal.KINDS];
-  if (!Array.isArray(given) || given.length === 0 || given.some((kind) => !removal.KINDS.includes(kind as removal.Kind))) throw new ApiError(400, 'kinds are "subtitles", "watermarks" and "text"');
-  return given as removal.Kind[];
-}
-
 export function routes(router: Router<App>): void {
-  router.get("/api/projects/{id}/text-removal", ({ app, params }) => json(statusOf(app, params.id ?? "")));
   // The chat's waiting row: its Details (every piece, its seconds, how it came out and the check) and its Stop.
   router.get("/api/projects/{id}/removal", ({ app, params }) => {
     const id = params.id ?? "";
     if (app.store.get(id) === null) throw new ApiError(404, "no such project");
-    return json({ pieces: pieceRows(id), background: backgroundOf(id), stopped: asks.isStopped(app.store.home, id), lanes: textInpaint.lanesNow(), out: outParts(id) });
-  });
-  router.post("/api/projects/{id}/removal/stop", async ({ app, params, request }) => {
-    const id = params.id ?? "";
-    if (app.store.get(id) === null) throw new ApiError(404, "no such project");
-    stop(app, id, kindsOf(((await request.json().catch(() => ({}))) as { kinds?: unknown }).kinds));
-    return json(statusOf(app, id));
+    return json({ pieces: pieceRows(id), background: backgroundOf(id), stopped: asks.isStopped(app.store.home, id), out: outParts(id) });
   });
 }
 
@@ -602,8 +491,7 @@ background.provide("removal", { line: (_app, id) => backgroundOf(id), stop, unde
 /** One piece of either worker, as the waiting row's Details lists it. */
 export interface PieceRow {
   key: string;
-  /** blur: the tracked blur; clean: their subtitles taken out by the model (text_inpaint.ts). */
-  what: "watermark" | "blur" | "clean";
+  what: "watermark" | "blur";
   media: string;
   name: string;
   from: number;
@@ -617,7 +505,6 @@ export function pieceRows(id: string): PieceRow[] {
   return [
     ...watermarkRemoval.piecesOf(id).map((one): PieceRow => ({ key: `watermark:${one.media}@${Math.round(one.from * 1000)}`, what: "watermark", media: one.media, name: one.name, from: one.from, to: one.to, state: one.state, ...(one.error ? { why: one.error } : {}) })),
     ...textBlur.piecesOf(id).map((one): PieceRow => ({ key: one.key, what: "blur", media: one.media, name: one.name, from: one.from, to: one.to, state: one.state, ...(one.why ? { why: one.why } : {}) })),
-    ...textInpaint.piecesOf(id).map((one): PieceRow => ({ key: one.key, what: "clean", media: one.media, name: one.name, from: one.from, to: one.to, state: one.state === "waiting" ? "queued" : one.state, ...(one.why ? { why: one.why } : {}) })),
   ];
 }
 
@@ -643,15 +530,12 @@ function noteRun(app: App, id: string): void {
   }
 }
 
-/** What's being taken out, in words: "their text and watermarks". */
-function whatOf(rows: PieceRow[]): string {
-  const text = rows.some((row) => row.what === "blur" || row.what === "clean");
+/** The row's label, using each kind's actual treatment. */
+function labelOf(rows: PieceRow[]): string {
+  const blurs = rows.some((row) => row.what === "blur");
   const marks = rows.some((row) => row.what === "watermark");
-  return text && marks ? "their text and watermarks" : marks ? "their watermarks" : "their text";
+  return blurs && marks ? "Blurring their text and removing watermarks" : marks ? "Removing their watermarks" : "Blurring their text";
 }
-
-/** The row's label: "Removing their text and watermarks" (it wraps in the chat, never cut). */
-const labelOf = (rows: PieceRow[]) => `Removing ${whatOf(rows)}`;
 
 /** The waiting row's numbers: what, how far, since when. */
 export function backgroundOf(id: string): Status["background"] {
@@ -668,16 +552,16 @@ export function backgroundOf(id: string): Status["background"] {
  */
 export function stop(app: App, id: string, kinds: readonly removal.Kind[] = removal.KINDS): void {
   const all = removal.KINDS.every((kind) => kinds.includes(kind));
-  if (all) asks.setStopped(app.store.home, id, true);
-  else asks.stopParts(app.store.home, id, [...kinds]);
+  if (all) {
+    clearTimeout(resting.get(id));
+    resting.delete(id);
+    asks.setStopped(app.store.home, id, true);
+  } else asks.stopParts(app.store.home, id, [...kinds]);
   if (kinds.includes("watermarks")) watermarkRemoval.stop(id);
   if (kinds.includes("subtitles") || kinds.includes("text")) {
     textRemoval.stopped(id);
     textBlur.stop(id);
-    textInpaint.stop(id);
     found.stop(id);
-    // Nothing of its text waits for an upload now (planned again, a part left asks again).
-    cloud.stopWaiting(id);
   }
   if (all) active.delete(id);
   diag.info("removal", `${id}: ${all ? "stopped" : `${kinds.join(" and ")} stopped`} by the person`);
@@ -713,23 +597,19 @@ function byFile(rows: PieceRow[], withWhy = false): string {
   return [...files].map(([name, mine]) => `- ${name}: ${mine.map((row) => `${row.what === "watermark" ? "watermark" : "text"} ${seconds(row)}${withWhy && row.why ? ` (${row.why})` : ""}`).join(", ")}`).join("\n");
 }
 
-/** The agent's turn when a run is done: what was cleaned and what wasn't, and what to do now. */
+/** The agent's turn when a run is done. */
 export function wakeText(rows: PieceRow[]): string {
   const cleaned = rows.filter((row) => row.state === "done");
   const left = rows.filter((row) => row.state === "failed");
-  // Its first line is what the chat shows as Edit's event: "Their text and watermarks are out of the footage (24 pieces, 1 with the mark left)".
-  const what = whatOf(rows);
   const unblurred = left.filter((row) => row.what === "blur").length;
-  // A stretch the model couldn't clean keeps its tracked blur.
-  const blurredInstead = left.filter((row) => row.what === "clean").length;
-  const kept = left.length - unblurred - blurredInstead;
-  const said = [`${cleaned.length} piece${cleaned.length === 1 ? "" : "s"}`, ...(unblurred > 0 ? [`${unblurred} not blurred`] : []), ...(blurredInstead > 0 ? [`${blurredInstead} blurred instead`] : []), ...(kept > 0 ? [`${kept} with the mark left`] : [])].join(", ");
+  const kept = left.length - unblurred;
+  const said = [`${cleaned.length} piece${cleaned.length === 1 ? "" : "s"}`, ...(unblurred > 0 ? [`${unblurred} not blurred`] : []), ...(kept > 0 ? [`${kept} with the mark left`] : [])].join(", ");
   return (
-    `${EDIT_EVENT} ${what[0]!.toUpperCase()}${what.slice(1)} ${what === "their text" ? "is" : "are"} out of the footage (${said}).\n\n` +
-    (cleaned.length > 0 ? `Cleaned:\n${byFile(cleaned.slice(0, 60))}\n\n` : "") +
-    (left.length > 0 ? `Not clean, and why:\n${byFile(left.slice(0, 30), true)}\n\n` : "") +
-    "Now lay OUR subtitles, and the intro's titles and captions, wherever they're missing over the cleaned footage (add_subtitles with missing_only; the intro's as its lesson says), and look at your work (check_removal for any piece you haven't seen; render_frame on a blurred stretch, with ours over it). " +
-    "Only then tell the person in one plain message: what was cleaned, what was left and why, and that our subtitles are on. If there's nothing to add, just say what was cleaned."
+    `${EDIT_EVENT} ${labelOf(rows)} finished (${said}).\n\n` +
+    (cleaned.length > 0 ? `Finished pieces:\n${byFile(cleaned.slice(0, 60))}\n\n` : "") +
+    (left.length > 0 ? `Unfinished pieces:\n${byFile(left.slice(0, 30), true)}\n\n` : "") +
+    "Now lay OUR subtitles, and the intro's titles and captions, wherever they're missing over the treated footage (add_subtitles with missing_only; the intro's as its lesson says). Check that the blurs cover their words under ours and that any watermark work kept the camera stamp and picture intact. " +
+    "Then tell the person in one plain message what was blurred or removed, what was left and why, and that our subtitles are on. If there's nothing to add, say what was blurred or removed."
   );
 }
 
@@ -788,56 +668,23 @@ async function wake(app: App, id: string): Promise<void> {
 /** Bumped by `reset`: wake-ups waiting from before give up. */
 let wakeGeneration = 0;
 
-/** Each project's removal to plan again once pieces RunPod refused may be sent again, by project and the minute it's due (`start`). */
-const retries = new Map<string, ReturnType<typeof setTimeout>>();
-
-/** Every project of a channel taught to take theirs out is brought up to date as soon as its edits rest, and again when the server starts (`resume`), here (not a save pulled from another Mac); every export waits for its pieces still out. */
-export function start(app: App): void {
-  // A piece RunPod refused is held back a while (remover_cloud.ts `timing.refusedRetryMs`): its project's removal is planned again then (respecting a
-  // Stop), so a topped-up account gets it done without an edit or an export to set it going.
-  // One wake-up per project and minute it's due: each refusal's hold ends on its own (they come in bursts, the relay
-  // failing a whole pool at once, so a handful at most), and a burst is planned again once, after the hold of its last.
-  removerCloud.heldBack.push((id) => {
-    const hold = removerCloud.timing.refusedRetryMs;
-    // A thirtieth of the hold (a minute of the half hour): refusals that close together share one wake-up, just after the last one's hold ends.
-    const step = Math.max(1, Math.round(hold / 30));
-    const slot = Math.ceil((Date.now() + hold + step) / step);
-    const key = `${id}@${slot}`;
-    if (retries.has(key)) return;
-    const timer = setTimeout(() => {
-      retries.delete(key);
-      void ensure(app, id).catch((error: unknown) => diag.warn("removal", `${id}: after RunPod's refusal: ${diag.messageOf(error)}`));
-    }, slot * step - Date.now());
-    timer.unref?.();
-    retries.set(key, timer);
-  });
-  burned.theirs.takenOut = (project, one) => textRemoval.theirsTakenOut(app, project, one);
-  readyWaits.push((ready, id, limitMs, signal) => waitForPieces(ready, id, limitMs, signal));
-  // An original that went up from here: the projects that waited for it (cloud.ts `waitFor`: RunPod's finder read and
-  // clean) brought up to date now, with no edit needed to wake them.
-  const before = upListener === null ? -1 : cloud.whenUp.indexOf(upListener);
-  if (before >= 0) cloud.whenUp.splice(before, 1);
-  upListener = (key, waiting) => {
-    for (const id of waiting) {
-      diag.info("removal", `${id}: ${key} is up, so what waited for it goes`);
-      // Out until what waited is queued again: an export looking meanwhile still waits (`progressOf`).
-      replanning.set(id, (replanning.get(id) ?? 0) + 1);
-      ensure(app, id)
-        .catch((error: unknown) => diag.warn("removal", `${id}: after ${key} went up: ${diag.messageOf(error)}`))
-        .finally(() => {
-          const left = (replanning.get(id) ?? 1) - 1;
-          if (left > 0) replanning.set(id, left);
-          else replanning.delete(id);
-        });
-    }
-  };
-  cloud.whenUp.push(upListener);
-  readyNotes.push(exportNote);
+/** Update removal when footage changes here and resume interrupted work after startup. */
+export function start(app: App): () => void {
+  const previous = burned.theirs.takenOut;
+  const takenOut: typeof previous = (project, one) => textRemoval.theirsTakenOut(app, project, one);
+  burned.theirs.takenOut = takenOut;
+  const wait: (typeof readyWaits)[number] = (ready, id, limitMs, signal) => waitForPieces(ready, id, limitMs, signal);
+  readyWaits.push(wait);
   const later = setTimeout(() => void resume(app).catch((error: unknown) => diag.warn("removal", `resuming: ${diag.messageOf(error)}`)), timing.resumeMs);
   later.unref?.();
-  app.store.subscribe((event) => {
+  const off = app.store.subscribe((event) => {
     if (event.type !== "project" || typeof event.id !== "string" || event.origin === "cloud") return;
+    const before = (event.before as { project: Project } | undefined)?.project;
+    const after = event.project as Project | undefined;
+    // A save that only changes the name, media bookkeeping, or existing removal clips doesn't start another pass.
+    if (before !== undefined && after !== undefined && before.channel === after.channel && asks.clipFingerprint(before, true) === asks.clipFingerprint(after, true)) return;
     const id = event.id;
+    asks.clearFromCloud(app.store.home, id);
     clearTimeout(resting.get(id));
     const later = setTimeout(() => {
       resting.delete(id);
@@ -846,32 +693,24 @@ export function start(app: App): void {
     later.unref?.();
     resting.set(id, later);
   });
+  return () => {
+    off();
+    clearTimeout(later);
+    const index = readyWaits.indexOf(wait);
+    if (index !== -1) readyWaits.splice(index, 1);
+    if (burned.theirs.takenOut === takenOut) burned.theirs.takenOut = previous;
+  };
 }
-
-let upListener: ((key: string, waiting: string[]) => void) | null = null;
-
-/** `id` waits only for uploads of footage its timeline still shows (a clip taken off lets an export go without it). */
-function keepWaits(app: App, id: string): void {
-  const project = app.store.get(id)?.project;
-  if (project === undefined) return cloud.stopWaiting(id);
-  // A slowed copy's own file reads as its parent, so the parent's upload is waited for too (text_removal `slowedFrom`).
-  const media = project.clips.flatMap((clip) => ("media" in clip && typeof clip.media === "string" ? [mediaOf(project, clip.media)] : [])).filter((one) => one !== undefined);
-  const shown = new Set([...media, ...media.map((one) => textRemoval.slowedFrom(project, one))].map((one) => one?.cloud?.original));
-  cloud.keepWaiting(id, (key) => shown.has(key));
-}
-/** Projects being planned again after an upload they waited for landed, by how many such plans are under way. */
-const replanning = new Map<string, number>();
 
 /** For tests. */
 export function reset(): void {
-  wentWithout.clear();
-  for (const timer of retries.values()) clearTimeout(timer);
-  retries.clear();
+  for (const timer of resting.values()) clearTimeout(timer);
+  resting.clear();
   looked.clear();
   active.clear();
   wakes.clear();
-  replanning.clear();
   ensuring.clear();
+  textRemoval.resetState();
   wakeGeneration += 1;
   if (watcher !== null) clearInterval(watcher);
   watcher = null;

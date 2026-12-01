@@ -40,7 +40,7 @@ import * as lanes from "../lanes.ts";
 import { join, parent } from "../paths.ts";
 import * as styles from "../script_styles.ts";
 import * as transcribe from "../transcribe.ts";
-import * as v2cloud from "../v2_cloud.ts";
+import * as agentLibrary from "../agent_library.ts";
 import * as youtube from "../youtube.ts";
 import * as youtubeResearch from "../youtube_research.ts";
 import * as youtubeWords from "../youtube_words.ts";
@@ -648,7 +648,7 @@ export async function learnNow(home: string, dir: string, script: Script, work: 
   job.stage("Reading the ask");
   const [asks, askCost] = await hooks.intent(words, job.signal);
   if (!asks) return "not a style";
-  if (!v2cloud.teacher()) throw new Error("Learning a style keeps it for the channel's scripts, which is a teacher's to do: this computer's account isn't one. An admin can make you a teacher at accounts.spheceo.com.");
+  if (!agentLibrary.teacher()) throw new Error("Learning a style keeps it for the channel's scripts, which is a teacher's to do: this computer's account isn't one. An admin can make you a teacher at accounts.spheceo.com.");
   job.stage(references.length === 1 ? "Reading the reference" : `Reading ${references.length} references`);
   const [reads, missed, readCost] = await readAll(home, references, job);
   if (reads.length === 0) throw new Error(`Nothing could be read to learn from. ${missed.join(" ")}`);
@@ -672,7 +672,7 @@ export async function learnNow(home: string, dir: string, script: Script, work: 
   }
   // Where each scope's styles went as the learner was asked.
   const placesAtAsk = { group: channels.keptIn(channel, "script", undefined).place, channel: channels.keptIn(channel, "script", "channel").place };
-  const keyAtAsk = (name: string, given: "channel" | undefined) => v2cloud.ownKey("skill", placesAtAsk[given ?? "group"], name);
+  const keyAtAsk = (name: string, given: "channel" | undefined) => agentLibrary.ownKey("skill", placesAtAsk[given ?? "group"], name);
   job.stage("Learning the style");
   const prompt = [
     `THE PRODUCER'S MESSAGE\n${words}`,

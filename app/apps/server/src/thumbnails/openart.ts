@@ -16,8 +16,20 @@
 // relay holds it and the dev relay forwards to it (OPENART_UPSTREAM in
 // wrangler's [env.dev.vars]; OPENART_RELAY_TOKEN the same in both). A second
 // account is a line in ACCOUNTS plus its sign-in on the relay at its own
-// route (account n: /v1/openart/<n>/mcp, `openart-connect.ts --account n`);
-// the one in use per Mac is in <home>/openart-account.json.
+// route (account n: /v1/openart/<n>/mcp, `openart-connect.ts --account n`).
+//
+// Which account makes a picture is Edit's call, never the person's (Sphe,
+// Nov 30: "when an account is low or depleted, Edit uses the account with
+// significantly more credits, with nobody choosing"): each account's credits
+// are read (a minute old at most, read again after each picture) and pictures
+// stay on the one in use until it can't afford the picture's model or another
+// has SWITCH_WHEN times its credits (`pick`), so close balances never
+// flip-flop. A picture refused for credit is asked once more on another that
+// can afford it; a picture already paid for is picked up on the account it was
+// asked on. The model list Claude sees is the team's: a model is affordable
+// when any account can afford it. The old per-Mac choice
+// (<home>/openart-account.json, the page's account menu) is gone, its file
+// removed on start.
 
 import * as fs from "node:fs";
 
@@ -35,8 +47,7 @@ const record = (value: unknown): Json | null => (value !== null && typeof value 
 /**
  * The team's OpenArt accounts (Sphe, Nov 4: "these are accounts that we are
  * going to add ourselves in the code"): each one's sign-in lives on the relay,
- * at its own route. Pictures are made on the one in use on this Mac (the
- * page's account menu; the first until someone picks another).
+ * at its own route. Pictures are made on the one `pick` keeps in use.
  */
 export type Account = { id: string; name: string; route: string };
 export const ACCOUNTS: Account[] = [
@@ -45,37 +56,92 @@ export const ACCOUNTS: Account[] = [
   { id: "mamagi-openart-2", name: "OpenArt 2", route: "/v1/openart/2/mcp" },
 ];
 
-const CHOICE = "openart-account.json";
-let home: string | null = null;
-let chosen: Account = ACCOUNTS[0]!;
+/** Another account takes over pictures once it has this many times the credits of the one in use (or the one in use can't afford the picture). */
+export const SWITCH_WHEN = 2;
+/** How long each account's credits are trusted before they're read again. */
+export const BALANCE_MS = 60_000;
+/** How long reading an account's credits may take before it counts as unread. */
+const BALANCE_READ_MS = 20_000;
 
-/** Where this Mac keeps which account is in use (`<home>/openart-account.json`). */
+let home: string | null = null;
+let inUse: Account | null = null;
+let balances: { at: number; credits: Map<string, number | null> } | null = null;
+let reading: Promise<Map<string, number | null>> | null = null;
+
+/** Where this Mac keeps OpenArt's pending pictures; the account choice once kept there is removed. */
 export function useHome(dir: string): void {
   home = dir;
   pending = null;
+  inUse = null;
+  balances = null;
   try {
-    const saved = (JSON.parse(fs.readFileSync(join(dir, CHOICE), "utf8")) as { account?: unknown }).account;
-    chosen = ACCOUNTS.find((one) => one.id === saved) ?? ACCOUNTS[0]!;
+    fs.rmSync(join(dir, "openart-account.json"), { force: true });
   } catch {
-    chosen = ACCOUNTS[0]!;
+    // Not ours to remove: never read again either way.
   }
 }
 
-/** The account pictures are made on. */
-export const current = (): Account => chosen;
+/** The account pictures are made on now (the first until credits are read). */
+export const current = (): Account => inUse ?? ACCOUNTS[0]!;
 
-/** Use another of the team's accounts on this Mac. */
-export function choose(id: string): Account {
-  const found = ACCOUNTS.find((one) => one.id === id);
-  if (found === undefined) throw new Error(`There's no OpenArt account ${id}.`);
-  chosen = found;
-  if (home !== null) writeAtomic(join(home, CHOICE), JSON.stringify({ account: found.id }));
-  return found;
+/**
+ * Which account a picture costing `cost` is made on, from each account's
+ * credits (null: unread): the richest at first; then the one in use, unless
+ * it can't afford the picture (the richest that can takes over) or another
+ * has SWITCH_WHEN times its credits. Nothing read: the one in use.
+ */
+export function pick(credits: ReadonlyMap<string, number | null>, now: Account | null, cost: number): Account {
+  let richest: { one: Account; credits: number } | null = null;
+  for (const one of ACCOUNTS) {
+    const left = credits.get(one.id);
+    if (typeof left === "number" && (richest === null || left > richest.credits)) richest = { one, credits: left };
+  }
+  if (richest === null) return now ?? ACCOUNTS[0]!;
+  const mine = now === null ? undefined : credits.get(now.id);
+  if (now === null || typeof mine !== "number") return richest.one;
+  if (mine < cost) return richest.credits >= cost ? richest.one : now;
+  return richest.credits > mine && richest.credits >= SWITCH_WHEN * mine ? richest.one : now;
+}
+
+/** Each account's credits, read again once they're a minute old (one read at a time, shared). */
+async function creditsNow(): Promise<Map<string, number | null>> {
+  if (balances !== null && Date.now() - balances.at < BALANCE_MS) return balances.credits;
+  reading ??= (async () => {
+    const read = await Promise.all(
+      ACCOUNTS.map(async (one) => {
+        const answer = await account(AbortSignal.timeout(BALANCE_READ_MS), one).catch((error: unknown) => {
+          diag.warn("thumbnails", `OpenArt ${one.id}'s credits: ${diag.messageOf(error)}`);
+          return { credits: null };
+        });
+        return [one.id, answer.credits] as const;
+      }),
+    );
+    balances = { at: Date.now(), credits: new Map(read) };
+    return balances.credits;
+  })().finally(() => {
+    reading = null;
+  });
+  return reading;
+}
+
+/** The account a picture costing `cost` is made on now (`pick`), kept as the one in use. */
+async function accountFor(cost: number): Promise<Account> {
+  const credits = await creditsNow();
+  const next = pick(credits, inUse, cost);
+  if (inUse !== null && next.id !== inUse.id) diag.info("thumbnails", `OpenArt: pictures move to ${next.id} (${credits.get(next.id) ?? "?"} credits) from ${inUse.id} (${credits.get(inUse.id) ?? "?"})`);
+  inUse = next;
+  return next;
+}
+
+/** The team's credits left on OpenArt, all accounts together (null: none answered). */
+export async function totalCredits(): Promise<number | null> {
+  const known = [...(await creditsNow()).values()].filter((one): one is number => one !== null);
+  return known.length === 0 ? null : known.reduce((sum, one) => sum + one, 0);
 }
 
 /** Test hook: how a message reaches OpenArt (through the relay). */
 export const transport = {
-  post: async (body: unknown, session: string | null, signal?: AbortSignal, account: Account = chosen): Promise<Response> =>
+  post: async (body: unknown, session: string | null, signal: AbortSignal | undefined, account: Account): Promise<Response> =>
     fetch(`${relay.url()}${account.route}`, {
       method: "POST",
       headers: { ...(await relay.signedHeaders()), "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": PROTOCOL, ...(session ? { "mcp-session-id": session } : {}) },
@@ -136,8 +202,8 @@ async function open(account: Account, signal?: AbortSignal): Promise<string | nu
   return sessionId;
 }
 
-/** One of OpenArt's tools, on the account in use unless another is named: its answer's data (structured, or its text as JSON). */
-export async function tool(name: string, args: Json, signal?: AbortSignal, account: Account = chosen): Promise<Json> {
+/** One of OpenArt's tools on an account: its answer's data (structured, or its text as JSON). */
+export async function tool(name: string, args: Json, signal: AbortSignal | undefined, account: Account): Promise<Json> {
   for (let attempt = 0; ; attempt++) {
     const sessionId = await open(account, signal);
     const id = next++;
@@ -178,8 +244,36 @@ export type Model = { id: string; name: string; description: string; credits: nu
 /** Each account's models (what it can afford differs). */
 const models = new Map<string, { at: number; list: Model[] }>();
 
-/** OpenArt's image models on the account in use: what each costs from a prompt, and whether it takes pictures (edits). Kept ten minutes. */
-export async function imageModels(signal?: AbortSignal, account: Account = chosen): Promise<Model[]> {
+/**
+ * OpenArt's image models, the team's: what each costs from a prompt, whether
+ * it takes pictures (edits), and whether any account can afford it now (its
+ * credits read, else OpenArt's word). An account named: that one's alone.
+ */
+export async function imageModels(signal?: AbortSignal, which?: Account): Promise<Model[]> {
+  if (which !== undefined) return modelsOn(which, signal);
+  const credits = await creditsNow();
+  const lead = await accountFor(0);
+  const read = await Promise.allSettled(ACCOUNTS.map((one) => modelsOn(one, signal)));
+  const lists = ACCOUNTS.flatMap((one, index) => {
+    const answer = read[index]!;
+    if (answer.status === "fulfilled") return [{ one, list: answer.value }];
+    diag.warn("thumbnails", `OpenArt ${one.id}'s models: ${diag.messageOf(answer.reason)}`);
+    return [];
+  });
+  const base = lists.find((each) => each.one.id === lead.id) ?? lists[0];
+  if (base === undefined) throw (read.find((one) => one.status === "rejected") as PromiseRejectedResult).reason;
+  return base.list.map((model) => ({
+    ...model,
+    affordable: lists.some(({ one, list }) => {
+      const listed = list.find((each) => each.id === model.id);
+      const left = credits.get(one.id);
+      return listed !== undefined && (typeof left === "number" && listed.credits !== null ? left >= listed.credits : listed.affordable);
+    }),
+  }));
+}
+
+/** One account's image models (what it can afford differs), kept ten minutes. */
+async function modelsOn(account: Account, signal?: AbortSignal): Promise<Model[]> {
   const kept = models.get(account.id);
   if (kept !== undefined && Date.now() - kept.at < 10 * 60_000) return kept.list;
   const data = await tool("openart_model_list", {}, signal, account);
@@ -207,7 +301,7 @@ export async function imageModels(signal?: AbortSignal, account: Account = chose
 }
 
 /** An account's plan and the credits it has left. */
-export async function account(signal?: AbortSignal, which: Account = chosen): Promise<{ plan: string | null; credits: number | null }> {
+export async function account(signal: AbortSignal | undefined, which: Account): Promise<{ plan: string | null; credits: number | null }> {
   const data = await tool("openart_account_get", {}, signal, which);
   return { plan: typeof data.plan === "string" ? data.plan : null, credits: typeof data.credits === "number" ? data.credits : null };
 }
@@ -263,7 +357,7 @@ export function paramsOf(form: Json, prompt: string, aspect: string, references:
 
 /** The options a model's form offers (beyond the prompt and aspect), for Claude. */
 export async function formOf(model: string, edits: boolean, signal?: AbortSignal): Promise<{ aspects: string[]; options: string[]; maxReferences: number }> {
-  const form = await tool("openart_model_form_get", { model, mode: edits ? "image2image" : "text2image" }, signal);
+  const form = await tool("openart_model_form_get", { model, mode: edits ? "image2image" : "text2image" }, signal, current());
   const properties = record(record(form.jsonSchema)?.properties) ?? {};
   const aspectKey = Object.keys(properties).find((key) => ASPECT.test(key));
   const aspects = aspectKey === undefined ? [] : ((record(properties[aspectKey])?.enum as string[] | undefined) ?? []);
@@ -386,7 +480,7 @@ function keepPending(key: string, one: Pending | null): void {
 }
 
 /** What a request asks for, as a key: the same prompt, model, aspect, options and pictures on the same account. */
-export function requestKey(request: { prompt: string; model: string; aspect: string; references: Reference[]; options?: Json }, account: string): string {
+export function requestKey(request: Request, account: string): string {
   const hash = new Bun.CryptoHasher("sha256");
   hash.update(JSON.stringify([account, request.model, request.prompt, request.aspect, request.options ?? {}]));
   for (const one of request.references) hash.update(new Bun.CryptoHasher("sha256").update(one.bytes).digest("hex"));
@@ -403,17 +497,52 @@ export function forgetPending(): void {
   pending = null;
 }
 
+type Request = { prompt: string; model: string; aspect: string; references: Reference[]; options?: Json };
+
+/** What a picture on `model` costs, as OpenArt listed it on any account (0: not listed yet). */
+function costOf(model: string): number {
+  for (const kept of models.values()) {
+    const credits = kept.list.find((one) => one.id === model)?.credits;
+    if (typeof credits === "number") return credits;
+  }
+  return 0;
+}
+
+/** OpenArt refusing a picture for the account's credit (its words vary: credits, balance, insufficient, afford, quota). */
+export const outOfCredits = (error: unknown): boolean => /credit|insufficient|balance|afford|quota/i.test(diag.messageOf(error));
+
 /**
  * A picture made on OpenArt: from the prompt alone, or from the pictures given
  * (an edit: "remove every overlay and caption", "the same man, at night").
  * Waits until it's done (up to five minutes) and fetches it. A request asked
- * before and not delivered carries on from its job instead of paying again.
+ * before and not delivered carries on from its job, on its account, instead of
+ * paying again; a new one goes on the account `pick` keeps, and once more on
+ * another that can afford it when OpenArt refuses it for credit.
  */
-export async function make(request: { prompt: string; model: string; aspect: string; references: Reference[]; options?: Json }, signal?: AbortSignal): Promise<Made> {
-  const key = requestKey(request, chosen.id);
+export async function make(request: Request, signal?: AbortSignal): Promise<Made> {
+  for (const one of ACCOUNTS) {
+    const key = requestKey(request, one.id);
+    if (pendingList()[key] !== undefined) return makeOn(one, key, request, signal);
+  }
+  const cost = costOf(request.model);
+  const first = await accountFor(cost);
+  const key = requestKey(request, first.id);
+  try {
+    return await makeOn(first, key, request, signal);
+  } catch (error) {
+    // Only a picture never started is asked elsewhere: one OpenArt took is never paid for twice.
+    if (!outOfCredits(error) || signal?.aborted === true || pendingList()[key] !== undefined) throw error;
+    balances?.credits.set(first.id, 0);
+    const other = await accountFor(cost);
+    if (other.id === first.id) throw error;
+    diag.info("thumbnails", `OpenArt refused the picture on ${first.id} for credit (${diag.messageOf(error)}): asking ${other.id}`);
+    return makeOn(other, requestKey(request, other.id), request, signal);
+  }
+}
+
+/** The whole picture on one account (a pending one on its own, whichever is in use meanwhile). */
+async function makeOn(account: Account, key: string, request: Request, signal: AbortSignal | undefined): Promise<Made> {
   const before = pendingList()[key];
-  // The whole picture on one account, whichever is picked while it's made (a pending one on its own).
-  const account = ACCOUNTS.find((one) => one.id === before?.account) ?? chosen;
   const edits = request.references.length > 0;
   const mode = edits ? "image2image" : "text2image";
   const started = Date.now();
@@ -449,5 +578,7 @@ export async function make(request: { prompt: string; model: string; aspect: str
   const type = answer.headers.get("content-type")?.split(";")[0]?.trim() || "image/png";
   diag.info("thumbnails", `OpenArt made a picture on ${request.model} (${mode}) in ${((Date.now() - started) / 1000).toFixed(0)} s`);
   const listed = models.get(account.id)?.list.find((one) => one.id === request.model);
+  // Its credits are read again before the next picture.
+  balances = null;
   return { bytes, type, model: request.model, credits: listed?.credits ?? null, account: account.id, request: key };
 }

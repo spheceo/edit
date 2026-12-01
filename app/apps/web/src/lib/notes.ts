@@ -8,26 +8,16 @@
 import { create } from "zustand";
 
 import { api, type AppNote, type NoteBox } from "./api";
-import { playhead, preview } from "./playback";
+import { preview } from "./playback";
 import { useEditor } from "./store";
-import { liveFrame, viewedFrame } from "./watching";
+import { viewedFrame } from "./watching";
 
 /** How often the list is looked at anyway (notes left on another Mac). */
-const REFRESH_MS = 30_000;
-
-interface Draft {
-  /** The frame it's at (the playhead when it began). */
-  frame: number;
-  box: NoteBox | null;
-  /** Drawing the box on the picture. */
-  drawing: boolean;
-}
+const REFRESH_MS = 120_000;
 
 interface NotesState {
   project: string | null;
   notes: AppNote[];
-  /** The note being written on the player, or null. */
-  draft: Draft | null;
   /** Edit V2: the comment tool is up (the cursor pins a comment where it's clicked, while paused). */
   commenting: boolean;
   /** Edit V2: the comment open on the picture (its card showing), or null. */
@@ -36,7 +26,7 @@ interface NotesState {
   scrubbing: boolean;
 }
 
-export const useNotes = create<NotesState>(() => ({ project: null, notes: [], draft: null, commenting: false, opened: null, scrubbing: false }));
+export const useNotes = create<NotesState>(() => ({ project: null, notes: [], commenting: false, opened: null, scrubbing: false }));
 
 let timer: ReturnType<typeof setInterval> | null = null;
 if (typeof window !== "undefined") window.addEventListener("edit:notes", () => void loadNotes());
@@ -57,31 +47,20 @@ export async function loadNotes(project: string | null = useNotes.getState().pro
 /** Follows `project`'s notes (null: none open). */
 export function followNotes(project: string | null): void {
   if (useNotes.getState().project === project) return;
-  useNotes.setState({ project, notes: [], draft: null, commenting: false, opened: null });
+  useNotes.setState({ project, notes: [], commenting: false, opened: null });
   if (timer !== null) clearInterval(timer);
   timer = null;
   if (project === null) return;
   void loadNotes(project);
-  timer = setInterval(() => void loadNotes(), REFRESH_MS);
+  timer = setInterval(() => {
+    if (typeof document === "undefined" || !document.hidden) void loadNotes();
+  }, REFRESH_MS);
 }
 
 /** A note begins at the playhead: playback pauses so the moment holds. */
-export function startNote(): void {
-  if (useEditor.getState().project === null) return;
-  preview.pause();
-  // The edit's frame, also while a version's pinned for watching (lib/watching.ts).
-  useNotes.setState({ draft: { frame: liveFrame(Math.floor(playhead.frame)), box: null, drawing: false } });
-}
-
-export function cancelNote(): void {
-  useNotes.setState({ draft: null });
-}
-
 /** The note button: opens a note, or closes the one open (Sphe, Nov 3: no reaching for Escape). In Edit V2, the comment tool. */
 export function toggleNote(): void {
-  if (useEditor.getState().project?.hq === true) setCommenting(!useNotes.getState().commenting);
-  else if (useNotes.getState().draft === null) startNote();
-  else cancelNote();
+  setCommenting(!useNotes.getState().commenting);
 }
 
 // ---------------------------------------------------------------- Edit V2's comments
@@ -162,24 +141,6 @@ export function setScrubbing(on: boolean): void {
 
 export function setOpened(id: string | null): void {
   useNotes.setState({ opened: id });
-}
-
-export function setDraftBox(box: NoteBox | null, drawing = false): void {
-  const draft = useNotes.getState().draft;
-  if (draft !== null) useNotes.setState({ draft: { ...draft, box, drawing } });
-}
-
-/** Queues the note being written; the error's words if it couldn't. */
-export async function queueNote(text: string): Promise<string | null> {
-  const { draft, project } = useNotes.getState();
-  if (draft === null || project === null || text.trim() === "") return null;
-  try {
-    const note = await api.addNote(project, { text: text.trim(), frame: draft.frame, box: draft.box });
-    useNotes.setState((state) => ({ draft: null, notes: [...state.notes.filter((one) => one.id !== note.id), note] }));
-    return null;
-  } catch (error) {
-    return error instanceof Error ? error.message : String(error);
-  }
 }
 
 export async function removeNote(id: string): Promise<void> {

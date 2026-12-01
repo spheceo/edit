@@ -66,7 +66,6 @@ test.skipIf(addon === null)("a point tracked through the footage is written into
   try {
     const footage = crossing(fs.mkdtempSync(join(os.tmpdir(), "edit-track-")));
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.media.push({ id: "m1", name: "crossing", path: footage, kind: "video", duration: 4, width: 1280, height: 720, fps: 30, has_audio: false });
       project.tracks.push({ id: "t1", kind: "video", name: "V1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
       project.clips.push({ id: "c1", type: "video", track: "t1", start: 0, duration: 120, media: "m1", source_in: 0, speed: 1, transform: { x: 0, y: 0, scale: 1, rotation: 0 } } as unknown as (typeof project.clips)[number]);
@@ -101,7 +100,6 @@ test.skipIf(addon === null)("the picture beneath an effect is rendered into its 
   const { app, cleanup, id } = hq("effect-beneath");
   try {
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.media.push({ id: "m2", name: "glass", path: "/nowhere/glass.png", kind: "image", duration: 2, width: 1280, height: 720, fps: 0, has_audio: false, effect: "glass" });
       project.tracks.push({ id: "t1", kind: "video", name: "V1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
       project.tracks.push({ id: "t2", kind: "video", name: "V2", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
@@ -147,7 +145,6 @@ test.skipIf(addon === null)("what's beneath an effect longer than the footage un
   const { app, cleanup, id } = hq("effect-beneath-short");
   try {
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.media.push({ id: "m2", name: "title-card", path: "/nowhere/title.png", kind: "image", duration: 6, width: 1280, height: 720, fps: 0, has_audio: false, effect: "title-card" });
       project.tracks.push({ id: "t1", kind: "video", name: "V1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
       project.tracks.push({ id: "t2", kind: "video", name: "V2", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
@@ -179,7 +176,6 @@ test.skipIf(addon === null)("what's beneath an effect, opened on another compute
     };
     const cloud = { source: "sha256:0b1e", original: "edit/originals/sha256/0b1e/blue.png", proxy: "edit/originals/sha256/0b1e/blue.png", size: 100 };
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.media.push({ id: "m1", name: "blue", path: still("here.png"), kind: "image", duration: 3, width: 1280, height: 720, fps: 0, has_audio: false, cloud } as (typeof project.media)[number]);
       project.media.push({ id: "m2", name: "glass", path: "/nowhere/glass.png", kind: "image", duration: 1, width: 1280, height: 720, fps: 0, has_audio: false, effect: "glass" });
       project.tracks.push({ id: "t1", kind: "video", name: "V1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
@@ -235,7 +231,6 @@ test.skipIf(addon === null)("a mark keyed before the tracks' order counted is ta
   const { app, cleanup, id } = hq("effect-beneath-order");
   try {
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.media.push({ id: "m2", name: "glass", path: "/nowhere/glass.png", kind: "image", duration: 1, width: 1280, height: 720, fps: 0, has_audio: false, effect: "glass" });
       for (const track of ["t1", "t3", "t2"]) project.tracks.push({ id: track, kind: "video", name: track, hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
       project.clips.push({ id: "c0", type: "solid", track: "t1", start: 0, duration: 90, fill: [0, 0, 1, 1], opacity: 1 } as unknown as (typeof project.clips)[number]);

@@ -43,7 +43,7 @@ import { join } from "./paths.ts";
 import { DEFAULT_SETTINGS } from "./project.ts";
 import { stableStringify } from "./stable.ts";
 import { THE_MACHINE } from "./machine.ts";
-import * as v2cloud from "./v2_cloud.ts";
+import * as agentLibrary from "./agent_library.ts";
 
 /** A producer's comment on a Writer clip: on a cut-in's narration words, or a footage clip's timestamp (or its spoken words). */
 type WriterNote = { id?: string; text: string; anchor?: { quote: string } };
@@ -422,23 +422,14 @@ export function carryResearch(app: App, scriptId: string, projectId: string): vo
  */
 export type ImportFor = { channel?: unknown; compilation?: unknown; form?: unknown };
 
-/** The channel an edit of `given` is made for: the one asked for, else the script's own, whatever Edit V2's switch says here. */
-async function channelOfImport(app: App, given: { channel?: string }, asked: ImportFor): Promise<channels.Channel | null> {
-  if (asked.channel !== undefined && asked.channel !== null && asked.channel !== "") return channels.channelFor(asked.channel, app.store.home);
+async function channelOfImport(given: { channel?: string }, asked: ImportFor): Promise<channels.Channel | null> {
+  if (asked.channel !== undefined && asked.channel !== null && asked.channel !== "") return channels.channelFor(asked.channel);
   if (!given.channel) return null;
   return scriptsChannel(given.channel);
 }
 
-/**
- * A channel's script's own channel, read without Edit V2's switch (Nov 21, docs/v1-to-v2.md step 1: with the switch
- * off on a Mac, Start edit on a channel's script quietly made a V1 edit, out of its channel, its teaching and its
- * tools). The switch decides what a person may start fresh on this computer (channels.channelFor), not what a
- * channel's own script turns into; opening a V2 project never looks at it. Never quietly today's kind of edit
- * instead (Nov 16 audit): a V2 edit can't be made from one afterwards, so signed out, a blip, a channel put away or
- * one not given to this person is said, and nothing is made.
- */
 async function scriptsChannel(key: string): Promise<channels.Channel> {
-  if (!v2cloud.enabled()) throw bad("This script is a channel's: sign in to Edit on this computer, then start its edit again.");
+  if (!agentLibrary.enabled()) throw bad("This script is a channel's: sign in to Edit on this computer, then start its edit again.");
   let channel: channels.Channel;
   try {
     // Signed in: a connection that fails is said by channels.read in its own words, with what to do.
@@ -476,7 +467,7 @@ export async function importScript(app: App, id: string, asked: ImportFor = {}):
     writerShare.shareSoon(data, id);
     given = writerShare.withSharedKeys(writerStore.scriptDir(data, id), (await fetchScript(id, app.store.home)) as never, true) as unknown as typeof given;
   }
-  const channel = await channelOfImport(app, given, asked);
+  const channel = await channelOfImport(given, asked);
   const style = editStyleOf(given, channel);
   // A channel's edit: the channel given is all it takes, whatever its style (kinds.ts, Sphe, Nov 21: it had asked for
   // `edit.<style>` too); one given since this token was issued, a fresh token first. No channel: the kinds rule.
@@ -487,7 +478,7 @@ export async function importScript(app: App, id: string, asked: ImportFor = {}):
   // offers both); 16:9 with no channel, or on a channel without it, as always.
   const frame = channel === null ? DEFAULT_SETTINGS : await channels.frameOf(channel, asked.form === undefined || asked.form === null ? null : String(asked.form), DEFAULT_SETTINGS);
   const parsed = toParsed(await resolveWriterCases(given));
-  const live = app.store.createAs(given.title, style, frame, channel !== null);
+  const live = app.store.createAs(given.title, style, frame);
   if (channel !== null) {
     // Made with no channel, then given it: the moment between is the channel's (kinds.ts `startingOn`).
     await kinds.startingOn(channel.key, () =>

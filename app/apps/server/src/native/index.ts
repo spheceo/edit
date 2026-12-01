@@ -118,23 +118,6 @@ export interface WatermarkRemoved {
   took: number;
 }
 
-/** What the still clean of a stretch said (still.rs `clean`): its strip written to the job's `out` (its box in shares, null with no words), or why the stretch isn't a still shot it cleans. */
-export interface StillAnswer {
-  still: boolean;
-  box?: Box | null;
-  why?: string;
-}
-
-/** caption.rs `clean`'s answer: the strip's band (shares; null with no captions), frames LaMa filled and carried, the style's shadow it fitted and where LaMa ran (coreml, cuda or cpu). */
-export interface CaptionAnswer {
-  box: Box | null;
-  inferred: number;
-  carried?: number;
-  provider?: string;
-  /** The seconds each step took (decode, letters, brighten, motion, lama, write…). */
-  seconds?: Record<string, number>;
-}
-
 export interface RenderRequest {
   project: ProjectInput;
   frames: number[];
@@ -184,6 +167,17 @@ export interface ExportStart {
   contents?: Record<string, string>;
   /** Smooth playback's render: it doesn't take the foreground, so imports and background work run on beside it. */
   background?: boolean;
+  /** Only these chunks (keys from `exportChunks`), rendered into the chunk cache; nothing joined, `output` left alone (export_farm.ts). */
+  renderOnly?: string[];
+}
+
+/** An export's chunks as the engine splits it (render.rs `export_chunks`): frames `[start, end)` each, keyed by content. */
+export interface ChunkPlan {
+  chunks: { key: string; start: number; end: number }[];
+  /** The encoder profile they're made with. */
+  encoder: "hw-videotoolbox" | "hw-nvenc" | "sw-x264";
+  /** Their files' extension in the chunk cache (`<cache>/render-chunks/<key>.<extension>`). */
+  extension: string;
 }
 
 /** Seconds `from..to` of the cloud object `object` (its URL without the query), in `path`, whose time 0 is `from`. */
@@ -297,6 +291,10 @@ export interface Native {
   exportPlanAsync?(project: ProjectInput, options: ExportOptions): Promise<{ plan: Plan; fps: number; chunks?: string | null }>; // A
   withExtension(path: string, format: Format): string; // S
   encoders(): Promise<Encoders>; // A
+  /** The chunks an export is made of and their encoder profile; null when it isn't made in chunks. Missing from an addon built before Nov 30. */
+  exportChunks?(input: { project: { json: string }; options: ExportOptions; plan: Plan; contents?: Record<string, string> }): Promise<ChunkPlan | null>; // A
+  /** The encoder profiles this machine makes chunks with, best first. Missing from an addon built before Nov 30. */
+  encoderProfiles?(): Promise<string[]>; // A
   readonly ExportJob: ExportJobClass; // T
 
   // Sound measurement
@@ -326,10 +324,6 @@ export interface Native {
   watermarkLearn?(source: string, size: [number, number], duration: number, hint: Box | null, avoid: Box[], onProgress: (progress: number) => void): Promise<string>; // A
   /** A piece of footage's watermark taken out into a stacked strip at `piece.out` (watermark.rs `remove`); null when the mark isn't there. Missing from an addon built before it. */
   watermarkRemove?(piece: WatermarkPiece, onProgress: (progress: number) => void): Promise<WatermarkRemoved | null>; // A
-  /** Their captions out of a still camera's stretch (still.rs `clean`), from found.ts `stillClean`'s job (JSON). Missing from an addon built before it. */
-  stillClean?(job: string): Promise<StillAnswer>; // A
-  /** Their captions out of a stretch the still clean can't take (caption.rs `clean`: the shadow brightened back, the letters filled by LaMa at `model`), from text_inpaint.ts's request (JSON). Missing from an addon built before it. */
-  captionClean?(job: string, model: string): Promise<CaptionAnswer>; // A
   censorIssues(project: ProjectInput, start: boolean): { issues: unknown[]; pending: string[] }; // S (+BG)
   censorWarm(path: string, read?: string | null): void; // BG
   /** Whether a person is watching a play here (playing.ts): background analysis's FFmpeg stops while one is. Missing from an addon built before it (a dev server's). */

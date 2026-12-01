@@ -31,19 +31,19 @@
 // channel alone; `settings` are only those set, each over its default. One
 // item per add-on, so a channel's own wins over its group's by name and it can
 // differ from its group in one add-on alone. They're read with the lessons
-// (v2_cloud.ts `refreshSkills`) and never shown, kept or counted as lessons.
+// (agent_library.ts `refreshSkills`) and never shown, kept or counted as lessons.
 
 import type * as channelsModule from "./channels.ts";
 import * as diag from "./diag.ts";
 import type { Project, Style } from "./model.ts";
-import type * as v2cloudModule from "./v2_cloud.ts";
+import type * as libraryModule from "./agent_library.ts";
 
-/** What an add-on's item in the library is named: `addon-<name>` (v2_cloud.ts keeps these apart from lessons). */
+/** What an add-on's item in the library is named: `addon-<name>` (agent_library.ts keeps these apart from lessons). */
 export const ADDON_PREFIX = "addon-";
 
 /**
  * What this module reads of the channels and of the library, handed to it by those modules as they load
- * (channels.ts, v2_cloud.ts) instead of imported here. The places that ask `has` are small files the whole server
+ * (channels.ts, agent_library.ts) instead of imported here. The places that ask `has` are small files the whole server
  * leans on (framing.ts, onscreen.ts, people.ts, footage_levels.ts: media.ts imports the first), and importing
  * channels.ts from here closed a ring of imports through them (media -> framing -> addons -> channels -> ... ->
  * cloud_media -> media): a file in the ring that used another's export as it loaded met it before it existed
@@ -56,10 +56,10 @@ export const from = {
   /** A channel's style, as a project made in it now gets it; bodycam until it's read. */
   channelStyle: (_channel: string): Style => "bodycam",
   refreshChannels: (): Promise<unknown> => Promise.resolve(),
-  addonItems: (() => []) as typeof v2cloudModule.addonItems,
-  skillKey: ((name) => name) as typeof v2cloudModule.skillKey,
-  ownPlaceOf: ((_key) => null) as typeof v2cloudModule.ownPlaceOf,
-  laneOf: ((_place) => null) as typeof v2cloudModule.laneOf,
+  addonItems: (() => []) as typeof libraryModule.addonItems,
+  skillKey: ((name) => name) as typeof libraryModule.skillKey,
+  ownPlaceOf: ((_key) => null) as typeof libraryModule.ownPlaceOf,
+  laneOf: ((_place) => null) as typeof libraryModule.laneOf,
   enabled: (): boolean => false,
   refreshSkills: (): Promise<unknown> => Promise.resolve(),
 };
@@ -131,9 +131,9 @@ export interface BuiltIn {
   /** The tools it gives a V2 agent (they're in `mcp/registry.ts` `NOT_IN_HQ`; a V1 agent has every tool). */
   tools?: readonly string[];
   /** The V1 styles that have it: the V1 table, here and nowhere else. */
-  v1: readonly Style[];
+  styles: readonly Style[];
   /** Its settings for a V1 style, where they aren't the defaults. */
-  v1Settings?: Partial<Record<Style, Record<string, unknown>>>;
+  styleSettings?: Partial<Record<Style, Record<string, unknown>>>;
 }
 
 /** The settings each add-on takes, for `setting`'s types. */
@@ -152,42 +152,42 @@ export const CATALOGUE: Record<Name, BuiltIn> = {
     title: "Bodycam intro checks",
     description: "Says when the intro's teasers run past 40 seconds, or the intro doesn't end on the arrest (only for an edit not cut from a script).",
     lane: "edit", trigger: "change", does: { reports: true }, form: "long", settings: {},
-    v1: ["bodycam"],
+    styles: ["bodycam"],
   },
   // edit_tools.ts windowsUnderused, desktopsSparse: they count V1's `Desktop · …` clips.
   "windows-screens": {
     title: "Windows screen checks",
     description: "Says when the cut-ins have too few Windows screens (one for every six), or a screen has fewer than three windows on it.",
     lane: "edit", trigger: "change", does: { reports: true }, form: "long", settings: {},
-    v1: ["bodycam"],
+    styles: ["bodycam"],
   },
   // edit_tools.ts introUncaptioned.
   "intro-captions": {
     title: "Intro captions check",
     description: "Says when the intro's lines are plain subtitles instead of the speakers' captions.",
     lane: "edit", trigger: "change", does: { reports: true }, form: "long", settings: {},
-    v1: ["bodycam", "interrogation"],
+    styles: ["bodycam", "interrogation"],
   },
   // edit_plan.ts audit (no long_broll_shot), onscreen.ts issues (broll_recut).
   "held-broll": {
     title: "Held B-roll",
     description: "A fixed camera (a hearing, an interview room) is held and pushed in on, not cut up: says when its footage is cut up, and doesn't ask for long shots to be broken up.",
     lane: "edit", trigger: "change", does: { reports: true }, form: "long", settings: {},
-    v1: ["courtroom", "interrogation"],
+    styles: ["courtroom", "interrogation"],
   },
   // edit_plan.ts audit (longest bed, music_repeated), footage_levels.ts issues (music_mood).
   "interrogation-music": {
     title: "Interrogation music",
     description: "Music beds may run up to 90 seconds over a section and the same song carry across bridges (said only from six uses, not three); says when a drone or pulsing bed plays under a bridge's narration.",
     lane: "edit", trigger: "change", does: { reports: true }, form: "long", settings: {},
-    v1: ["interrogation"],
+    styles: ["interrogation"],
   },
   // edit_plan.ts audit (the tape's start, the end), framing.ts interrogationIssues.
   "interrogation-structure": {
     title: "Interrogation structure checks",
     description: "Says when the tape's start isn't felt (a riser, a hit, the music cut), the countdown is late, the video ends on a new picture after the last page, the teasers or the room are held too wide, the first hook comes in unmarked, the person questioned isn't introduced by name, or a bridge shows only the room.",
     lane: "edit", trigger: "change", does: { reports: true }, form: "long", settings: {},
-    v1: ["interrogation"],
+    styles: ["interrogation"],
   },
   // edit_plan.ts audit (small_text, subtitle_coloured), people.ts oneColourPerPerson (keeps them white).
   "courtroom-text": {
@@ -195,28 +195,28 @@ export const CATALOGUE: Record<Name, BuiltIn> = {
     description: "Words on screen big enough to read on a phone, and subtitles white whoever speaks: says when they aren't, and keeps unlabelled subtitles white.",
     lane: "edit", trigger: "change", does: { reports: true, fixes: true }, form: "long",
     settings: { smallest: { default: 60, words: "the smallest text on screen, in pixels at 1080p (a whole number from 20 to 200)", check: (value) => Number.isInteger(value) && (value as number) >= 20 && (value as number) <= 200 } },
-    v1: ["courtroom"],
+    styles: ["courtroom"],
   },
   // edit_plan.ts audit, edit_tools.ts audited and editContext, edit_review.ts narrationInFootage.
   "essay-checks": {
     title: "Narrated essay checks",
     description: "One narrator over chosen footage: the essay's checks (narration left uncovered, still sources, sameness, sounds without pictures) instead of the police edit's, and the video's chapters in the agent's overview.",
     lane: "edit", trigger: "change", does: { reports: true }, form: "long", settings: {},
-    v1: ["commentary", "horror"],
+    styles: ["commentary", "horror"],
   },
   // horror_look.ts fillReels, mosaicCensors, textOnTop, soundEdges, groundsWithCards; commentary_audit.ts pacing; commentary_sources.ts capture_evidence.
   "horror-look": {
     title: "Analog horror",
     description: "Tall videos shown whole over a blurred copy of themselves, censors as mosaics, sound edges softened, horror's checks, and pages captured whole around the words.",
     lane: "edit", trigger: "change", does: { reports: true, fixes: true }, form: "any", settings: {},
-    v1: ["horror"],
+    styles: ["horror"],
   },
   // commentary_sources.ts search_broll, import_broll.
   "no-competitor-footage": {
     title: "No competitor footage",
     description: "Never another channel's coverage of the story as footage: left out of the agent's searches, and refused when it's imported.",
     lane: "edit", trigger: "tool", does: { reports: true }, form: "any", settings: {},
-    v1: ["horror"],
+    styles: ["horror"],
   },
   // The two tools, off NOT_IN_HQ for this channel.
   "post-details": {
@@ -224,28 +224,28 @@ export const CATALOGUE: Record<Name, BuiltIn> = {
     description: "Brings in a YouTube video's or an X post's details (title, views, picture) for a graphic to show.",
     lane: "edit", trigger: "tool", does: { tool: true }, form: "any", settings: {},
     tools: ["youtube_reference", "tweet_reference"],
-    v1: ["commentary", "horror"],
+    styles: ["commentary", "horror"],
   },
   "reverb-out": {
     title: "Reverb out",
     description: "A clip's last words fade out in reverb over a fade to black.",
     lane: "edit", trigger: "tool", does: { tool: true }, form: "any", settings: {},
     tools: ["commentary_reverb_out"],
-    v1: ["commentary", "horror"],
+    styles: ["commentary", "horror"],
   },
   // script.ts followOn.
   "case-research": {
     title: "Research the case after import",
     description: "When the footage is in, the agent researches the case (articles, photos) before editing.",
     lane: "edit", trigger: "import", does: { asks: true }, form: "long", settings: {},
-    v1: ["bodycam", "interrogation", "courtroom"],
+    styles: ["bodycam", "interrogation", "courtroom"],
   },
   // script.ts footageToCloud.
   "youtube-excerpts": {
     title: "Only the parts of YouTube videos used",
     description: "YouTube footage comes in as the stretches the edit uses, never the whole video.",
     lane: "edit", trigger: "import", does: { fixes: true }, form: "any", settings: {},
-    v1: ["commentary", "horror"],
+    styles: ["commentary", "horror"],
   },
   // subtitles.ts styleTerms, in houseWords, muteHouseWords and house_words_pass.ts.
   "muted-words": {
@@ -256,8 +256,8 @@ export const CATALOGUE: Record<Name, BuiltIn> = {
       list: { default: "commentary", words: '"commentary" (Internet Janitor\'s words) or "horror" (those and their other forms)', check: (value) => value === "commentary" || value === "horror" },
       words: { default: [], words: "more words of the channel's own, a list", check: words },
     },
-    v1: ["commentary", "horror"],
-    v1Settings: { commentary: { list: "commentary" }, horror: { list: "horror" } },
+    styles: ["commentary", "horror"],
+    styleSettings: { commentary: { list: "commentary" }, horror: { list: "horror" } },
   },
   // end_check.ts: the audit (edit_tools.ts `audited`) where the turn changed the edit, its line in background.ts, the
   // agent woken without a word in the chat. Off everywhere until a channel sets it (Sphe, Nov 21: "the agent selecting
@@ -266,7 +266,7 @@ export const CATALOGUE: Record<Name, BuiltIn> = {
     title: "Check when a turn ends",
     description: "When a turn that changed the edit ends, Edit runs the edit's checks again where it changed, in the background; if something there is still wrong, the agent is started again with what was found, to fix it and say what it changed. Nothing shows when nothing is.",
     lane: "edit", trigger: "turn-end", does: { reports: true, background: true, asks: true }, form: "any", settings: {},
-    v1: [],
+    styles: [],
   },
   // edit_tools.ts bigCut, edit_plan.ts audit (shortsAudit), edit_review.ts narrationInFootage, script.ts followOn; the frame at New project.
   "short-form": {
@@ -275,15 +275,15 @@ export const CATALOGUE: Record<Name, BuiltIn> = {
     lane: "edit", trigger: "made", does: { shapes: true, reports: true, tool: true }, form: "short",
     settings: { forms: { default: "short", words: '"short" (every project is a Short) or "both" (New project offers long or Short)', check: (value) => value === "short" || value === "both" } },
     tools: ["reframe"],
-    v1: ["shorts"],
-    v1Settings: { shorts: { forms: "short" } },
+    styles: ["shorts"],
+    styleSettings: { shorts: { forms: "short" } },
   },
   // The script's kind: writer/formats.ts and everything that reads `kind`.
   "court-script": {
     title: "Courtroom script",
     description: "A script made in this channel is a courtroom case: the Doc's running time and total clip length, and court clip names.",
     lane: "script", trigger: "made", does: { shapes: true }, form: "any", settings: {},
-    v1: ["courtroom"],
+    styles: ["courtroom"],
   },
   // What New script makes on the channel, and the script routes' refusal of the other kind (writer/routes.ts
   // `madeOf`): a commentary is the writer/commentary.ts essay, from the channel's Script lane. V1's: New script's
@@ -294,15 +294,15 @@ export const CATALOGUE: Record<Name, BuiltIn> = {
     description: "A script made in this channel is a commentary: a narrated essay written from sources (videos, articles, posts), not from a case's footage.",
     lane: "script", trigger: "made", does: { shapes: true }, form: "any",
     settings: { scripts: { default: "commentary", words: '"commentary" (every script is a commentary) or "both" (New script offers a footage script or a commentary)', check: (value) => value === "commentary" || value === "both" } },
-    v1: ["commentary"],
+    styles: ["commentary"],
   },
 };
 
 export const NAMES = Object.keys(CATALOGUE) as Name[];
 
 /** Each V1 style's add-ons, read off the catalogue. */
-export function v1Of(style: Style): Name[] {
-  return NAMES.filter((name) => CATALOGUE[name].v1.includes(style));
+export function defaultsForStyle(style: Style): Name[] {
+  return NAMES.filter((name) => CATALOGUE[name].styles.includes(style));
 }
 
 /** What an add-on is asked of: a project (or a script, with no frame). */
@@ -329,7 +329,7 @@ export interface Item {
   /** Only those set; each over its default. */
   settings: Record<string, unknown>;
   from: "group" | "channel";
-  /** Its item in the library, and its newest version when read (a save over a newer one is refused: `v2cloud.saveSkill`'s `latest`). */
+  /** Its item in the library, and its newest version when read (a save over a newer one is refused: `agentLibrary.saveSkill`'s `latest`). */
   key: string;
   latest?: number;
 }
@@ -394,7 +394,7 @@ export function parse(name: Name, text: string): { on: boolean; settings: Record
 }
 
 /** The items as last read, each parsed once: by place, then name. Rebuilt only when the library's read again (a new array). */
-let index: { from: readonly v2cloudModule.Skill[]; at: Map<string, Map<Name, Omit<Item, "from">>> } = { from: [], at: new Map() };
+let index: { from: readonly libraryModule.Skill[]; at: Map<string, Map<Name, Omit<Item, "from">>> } = { from: [], at: new Map() };
 /** The items already said to be unreadable (by key and text), so each is said once. */
 const warned = new Set<string>();
 
@@ -456,7 +456,7 @@ function channelStyle(channel: string): Style {
 function defaults(name: Name, style: Style): Record<string, unknown> {
   const own = CATALOGUE[name];
   const given = Object.fromEntries(Object.entries(own.settings).map(([key, one]) => [key, one.default]));
-  return { ...given, ...own.v1Settings?.[style] };
+  return { ...given, ...own.styleSettings?.[style] };
 }
 
 /** A channel's lane, its defaults those of `style`. */
@@ -465,7 +465,7 @@ function lane(channel: string, which: BuiltIn["lane"], style: Style): Effective[
   return NAMES.filter((name) => CATALOGUE[name].lane === which).map((name) => {
     const item = items.get(name);
     const settings = defaults(name, style);
-    if (item === undefined) return { name, on: CATALOGUE[name].v1.includes(style), from: "default", settings };
+    if (item === undefined) return { name, on: CATALOGUE[name].styles.includes(style), from: "default", settings };
     return { name, on: item.on, from: item.from, settings: { ...settings, ...item.settings } };
   });
 }
@@ -481,7 +481,7 @@ const hasChannel = (project: Of): project is Of & { channel: string } => typeof 
 function holding(project: Of, name: Name): Effective | null {
   const own = CATALOGUE[name];
   if (!hasChannel(project)) {
-    return own.v1.includes(project.style) ? { name, on: true, from: "default", settings: defaults(name, project.style) } : null;
+    return own.styles.includes(project.style) ? { name, on: true, from: "default", settings: defaults(name, project.style) } : null;
   }
   // Its defaults are the style it was made with, never the channel's read now: a channel's own project got it from
   // the channel then (`styleOf`), a V1 edit moved onto the channel keeps its own (channel_move.ts), and the
@@ -566,7 +566,7 @@ export function setting<N extends keyof Settings, K extends keyof Settings[N]>(p
  * How long a trigger outside a turn waits for a channel's add-ons to be read
  * (an import's research turn, the end-of-turn pass). What's cached is good
  * enough: the read goes on behind and the next ask has it, and a turn's own
- * start waits longer anyway (`v2cloud.SKILLS_WAIT_MS`). A healthy read of the
+ * start waits longer anyway (`agentLibrary.SKILLS_WAIT_MS`). A healthy read of the
  * channels and the library is well under a second; three seconds lets a slow
  * line finish without letting a hung cloud hold the passes queued behind.
  */
@@ -585,7 +585,7 @@ export async function ready(project?: Of | null, who = "a channel's project"): P
   if (!from.enabled()) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    // Each read logs its own failure and keeps what it had (v2_cloud.ts, channels.ts).
+    // Each read logs its own failure and keeps what it had (agent_library.ts, channels.ts).
     const read = Promise.all([from.refreshSkills(), from.refreshChannels()]).then(
       () => "read" as const,
       () => "failed" as const,

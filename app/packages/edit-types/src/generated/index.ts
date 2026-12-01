@@ -13,6 +13,7 @@ export type * from "./Creator";
 export type * from "./Crop";
 export type * from "./DriveFile";
 export type * from "./Ease";
+export type * from "./EncoderProfile";
 export type * from "./Encoders";
 export type * from "./ExportOptions";
 export type * from "./Fill";

@@ -208,8 +208,6 @@ test.skipIf(ffmpeg === null || Bun.which("ffprobe") === null)(
       expect(media[0]!.name).toBe("Scene");
       expect(research.items(home, id)[0]!.status).toBe("kept");
       expect((await call(app, "reject_found", { ids: [item!.id] })).text).toBe("rejected 0");
-      expect(() => research.clear(home, id, "kept")).toThrow("kept images stay (they're in the media bin)");
-      expect(research.clear(home, id, "new")).toBe(0);
       expect((await call(app, "use_found", { found_id: "nope" })).text).toBe("no such found image");
     } finally {
       cleanup();

@@ -106,6 +106,31 @@ export function speech(): { path: string; build: string[] | null } | null {
   return { path, build: stale ? [join(app, "scripts/build-speech.sh"), path] : null };
 }
 
+/**
+ * edit-webkit, the Mac's own WebKit that effects are drawn in (`webkit_page.ts`, macOS only): found as `speech` finds
+ * edit-speech, a dev run's built from `scripts/edit-webkit.swift` (`scripts/build-webkit.sh`, as `just webkit` does).
+ */
+export function webkit(): { path: string; build: string[] | null } | null {
+  if (process.platform !== "darwin") return null;
+  let beside: string | null = null;
+  try {
+    beside = parent(fs.realpathSync(process.execPath));
+  } catch {
+    beside = null;
+  }
+  if (beside !== null) {
+    for (const candidate of [join(beside, "edit-webkit"), join(beside, "../Resources", "edit-webkit")]) {
+      if (isFile(candidate)) return { path: candidate, build: null };
+    }
+  }
+  const app = join(import.meta.dir, "../../..");
+  const source = join(app, "scripts/edit-webkit.swift");
+  if (!isFile(source)) return null;
+  const path = join(app, "target/webkit/edit-webkit");
+  const stale = !isFile(path) || fs.statSync(path).mtimeMs < fs.statSync(source).mtimeMs;
+  return { path, build: stale ? [join(app, "scripts/build-webkit.sh"), path] : null };
+}
+
 /** The video hardware FFmpeg encodes H.264 on here. */
 export type VideoHardware = "videotoolbox" | "nvenc";
 let hardware: VideoHardware | null | undefined;

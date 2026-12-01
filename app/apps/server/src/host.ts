@@ -1,0 +1,461 @@
+// Edit as this machine's one server, for the `edit` command (cli.ts, cli_client.ts) and host mode.
+//
+// - Host mode (`edit host on|off`, opt-in): Edit's server becomes a login service, a launchd LaunchAgent on a Mac
+//   (`~/Library/LaunchAgents/com.spheceo.edit.server.plist`) or a `systemd --user` unit on Linux
+//   (`~/.config/systemd/user/edit.service`, with lingering so it starts at boot without a login). It starts at login
+//   and after a reboot, and comes back after a crash (launchd KeepAlive on an unsuccessful exit, systemd
+//   Restart=on-failure); its stdout and stderr (a Bun panic, a native abort) go to `<home>/logs/service.log`, and the
+//   next start's log says how the last run ended (last_run.ts). A deliberate stop (`edit stop`, Quit in the window)
+//   exits 0, which neither restarts. The service runs `edit serve --service`, which waits for the port while another
+//   Edit holds it (the window's own server, say) and takes over when it goes: one server, never two.
+//   Edit.app's window (crates/edit-window) sees the plist and attaches to the service instead of starting a server;
+//   closing the window leaves it serving (and Edit leaves the Dock with the window), Quit stops it.
+// - Host mode off, `edit` starting a server on a Mac (`startOnce`): a one-off launchd job (`<home>/launchd/`), not a
+//   child of the terminal. However detached, a process a terminal starts stays in that terminal app's coalition, and
+//   Force Quit of the terminal from the Dock ends the whole coalition: Nov 30, Ghostty force-quit took down a server
+//   `edit projects` had started, and the thumbnail turns it was running (exit 143).
+// - `edit` on PATH from just installing (`keepOnPath`): a release links itself into Homebrew's bin when that's there
+//   and writable (on every Mac shell's PATH, no admin prompt), else into ~/.local/bin, adding one guarded PATH line to
+//   the login shell's rc file when that folder isn't on it yet. Done as Edit starts and by `edit launcher`.
+// - The CLI's routes (`/api/host/*`): status, stop, open in the window, projects with short ids, jobs, cache clean.
+// - With no window and no work for a while, what can be let go is: headroom.ts's memory guard (memory.ts `letGo`).
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+
+import * as accounts from "./accounts.ts";
+import type { App } from "./app.ts";
+import * as busy from "./busy.ts";
+import * as diag from "./diag.ts";
+import { footageWhere } from "./footage_map.ts";
+import { bad, json } from "./http/errors.ts";
+import { readJson, type Router } from "./http/router.ts";
+import * as jobs from "./jobs.ts";
+import * as memory from "./memory.ts";
+import { join, parent } from "./paths.ts";
+import { shortId } from "./short_id.ts";
+import { appBundle, compiled } from "./update.ts";
+import { BUILD } from "./version.ts";
+import { closeWindow } from "./window.ts";
+import * as windowFocus from "./window_focus.ts";
+
+export const DEFAULT_PORT = 7700;
+
+/** The bundle id launchd shows the service under in Login Items (Edit.app's own). */
+const BUNDLE_ID = "com.spheceo.edit";
+
+/** Commands host mode runs (launchctl, systemctl, loginctl): tests stand in for them. */
+export const hostHooks = {
+  run(command: string[]): { code: number; out: string } {
+    try {
+      const done = Bun.spawnSync(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+      return { code: done.exitCode ?? 1, out: `${done.stdout.toString()}${done.stderr.toString()}`.trim() };
+    } catch (error) {
+      return { code: 127, out: diag.messageOf(error) };
+    }
+  },
+  userHome: () => os.homedir(),
+  uid: () => process.getuid?.() ?? 0,
+  platform: () => process.platform,
+};
+
+/** Edit's data folder unless one is given: `~/.edit`. */
+export function defaultHome(): string {
+  return join(hostHooks.userHome(), ".edit");
+}
+
+/** The login service for the Edit on `home`: the default home's is plain, another home's (a test's) is its own. */
+export interface Service {
+  kind: "launchd" | "systemd";
+  /** launchd's label, or systemd's unit name without `.service`. */
+  name: string;
+  file: string;
+}
+
+export function service(home: string): Service | null {
+  const own = home === defaultHome() ? "" : `-${shortId(home)}`;
+  const platform = hostHooks.platform();
+  if (platform === "darwin") {
+    const name = `${BUNDLE_ID}.server${own}`;
+    return { kind: "launchd", name, file: join(hostHooks.userHome(), "Library", "LaunchAgents", `${name}.plist`) };
+  }
+  if (platform === "linux") {
+    const name = `edit${own}`;
+    const config = process.env.XDG_CONFIG_HOME;
+    return { kind: "systemd", name, file: join(config !== undefined && config !== "" ? config : join(hostHooks.userHome(), ".config"), "systemd", "user", `${name}.service`) };
+  }
+  return null;
+}
+
+/** Whether host mode is on for `home`. */
+export function hostOn(home: string): boolean {
+  const one = service(home);
+  return one !== null && fs.existsSync(one.file);
+}
+
+/** The program and arguments the service runs: this `edit` (a dev run: Bun and its script), serving `home` on `port`. */
+export function serviceArgs(home: string, port: number): string[] {
+  const program = [fs.realpathSync(process.execPath), ...(compiled() ? [] : [Bun.main])];
+  return [...program, "serve", "--service", ...(home === defaultHome() ? [] : ["--home", home]), ...(port === DEFAULT_PORT ? [] : ["--port", String(port)])];
+}
+
+const xml = (text: string) => text.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
+
+/**
+ * The LaunchAgent: at login, again after a crash (not after a clean stop), as an app is (no background throttling).
+ * `once`: started when loaded and never again (`startOnce`).
+ */
+export function plistText(name: string, args: string[], log: string, bundled: boolean, once = false): string {
+  const strings = (values: string[]) => values.map((value) => `\t\t<string>${xml(value)}</string>`).join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>Label</key>
+\t<string>${xml(name)}</string>
+\t<key>ProgramArguments</key>
+\t<array>
+${strings(args)}
+\t</array>
+\t<key>EnvironmentVariables</key>
+\t<dict>
+\t\t<key>EDIT_ADOPT_SHELL_ENV</key>
+\t\t<string>1</string>
+\t</dict>
+\t<key>RunAtLoad</key>
+\t<true/>
+${once ? "" : "\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n\t<key>ThrottleInterval</key>\n\t<integer>10</integer>\n"}\t<key>ProcessType</key>
+\t<string>Interactive</string>
+\t<key>StandardOutPath</key>
+\t<string>${xml(log)}</string>
+\t<key>StandardErrorPath</key>
+\t<string>${xml(log)}</string>
+${bundled ? `\t<key>AssociatedBundleIdentifiers</key>\n\t<string>${BUNDLE_ID}</string>\n` : ""}</dict>
+</plist>
+`;
+}
+
+/** The systemd user unit: started with the user's manager (at boot, with lingering), again after a crash. */
+export function unitText(args: string[], log: string): string {
+  const quoted = args.map((arg) => (/[\s"'\\$%]/u.test(arg) ? `"${arg.replace(/(["\\])/gu, "\\$1").replace(/%/gu, "%%")}"` : arg)).join(" ");
+  return `[Unit]
+Description=Edit's server
+After=network-online.target
+
+[Service]
+ExecStart=${quoted}
+Environment=EDIT_ADOPT_SHELL_ENV=1
+Restart=on-failure
+RestartSec=5
+# A stop asked for (SIGINT, SIGTERM: Edit quits with 130, 143) isn't a failure to restart after.
+SuccessExitStatus=130 143
+TimeoutStopSec=20
+StandardOutput=append:${log}
+StandardError=append:${log}
+
+[Install]
+WantedBy=default.target
+`;
+}
+
+function must(command: string[]): string {
+  const done = hostHooks.run(command);
+  if (done.code !== 0) throw new Error(`${command.join(" ")}: ${done.out || `exit ${done.code}`}`);
+  return done.out;
+}
+
+/** Turns host mode on: the service written and loaded (it starts now, or once the Edit serving now has gone). Answers a note to show, or null. */
+export function enableHost(home: string, port: number): string | null {
+  const one = service(home);
+  if (one === null) throw new Error("host mode is for a Mac or Linux");
+  const log = join(home, "logs", "service.log");
+  fs.mkdirSync(join(home, "logs"), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(parent(one.file)!, { recursive: true });
+  const args = serviceArgs(home, port);
+  if (one.kind === "launchd") {
+    let bundled = false;
+    try {
+      bundled = appBundle(fs.realpathSync(process.execPath)) !== null;
+    } catch {
+      bundled = false;
+    }
+    fs.writeFileSync(one.file, plistText(one.name, args, log, bundled));
+    const domain = `gui/${hostHooks.uid()}`;
+    // Loaded already (host mode turned on again, a new program path): loaded afresh.
+    hostHooks.run(["launchctl", "bootout", `${domain}/${one.name}`]);
+    must(["launchctl", "bootstrap", domain, one.file]);
+    return null;
+  }
+  fs.writeFileSync(one.file, unitText(args, log));
+  must(["systemctl", "--user", "daemon-reload"]);
+  must(["systemctl", "--user", "enable", "--now", `${one.name}.service`]);
+  // Started at boot without anyone logging in (a farm machine): lingering. Allowed for oneself on most systems.
+  const user = os.userInfo().username;
+  const linger = hostHooks.run(["loginctl", "enable-linger", user]);
+  return linger.code === 0 ? null : `Edit starts when ${user} logs in; to start it at boot too: sudo loginctl enable-linger ${user}`;
+}
+
+/** Turns host mode off: the service unloaded (which stops it) and removed. */
+export function disableHost(home: string): void {
+  const one = service(home);
+  if (one === null) return;
+  if (one.kind === "launchd") {
+    hostHooks.run(["launchctl", "bootout", `gui/${hostHooks.uid()}/${one.name}`]);
+    fs.rmSync(one.file, { force: true });
+    return;
+  }
+  hostHooks.run(["systemctl", "--user", "disable", "--now", `${one.name}.service`]);
+  fs.rmSync(one.file, { force: true });
+  hostHooks.run(["systemctl", "--user", "daemon-reload"]);
+}
+
+/** Starts the login service now (host mode on, nothing serving). False when it couldn't be asked to. */
+export function startService(home: string): boolean {
+  const one = service(home);
+  if (one === null || !fs.existsSync(one.file)) return false;
+  if (one.kind === "launchd") return hostHooks.run(["launchctl", "kickstart", `gui/${hostHooks.uid()}/${one.name}`]).code === 0;
+  return hostHooks.run(["systemctl", "--user", "start", `${one.name}.service`]).code === 0;
+}
+
+/**
+ * Starts `edit serve` on a Mac as a launchd job of its own, once (see the top of this file for why). The job stays
+ * loaded after the server ends, so a start boots the last one out first. False when not a Mac or launchd refused.
+ */
+export function startOnce(home: string, port: number, log: string): boolean {
+  const one = service(home);
+  if (one === null || one.kind !== "launchd") return false;
+  const name = `${one.name}.once`;
+  const file = join(home, "launchd", `${name}.plist`);
+  const program = [fs.realpathSync(process.execPath), ...(compiled() ? [] : [Bun.main])];
+  const args = [...program, "serve", ...(home === defaultHome() ? [] : ["--home", home]), ...(port === DEFAULT_PORT ? [] : ["--port", String(port)])];
+  try {
+    fs.mkdirSync(join(home, "launchd"), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, plistText(name, args, log, false, true));
+  } catch {
+    return false;
+  }
+  const domain = `gui/${hostHooks.uid()}`;
+  hostHooks.run(["launchctl", "bootout", `${domain}/${name}`]);
+  return hostHooks.run(["launchctl", "bootstrap", domain, file]).code === 0;
+}
+
+// ── `edit` on PATH ──
+
+/** Where an `edit` that's an Edit's own may be replaced: one Edit.app's, or a link to one gone. */
+function ours(at: string, program: string): boolean {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(at);
+  } catch {
+    return true;
+  }
+  if (!stat.isSymbolicLink()) return false;
+  const target = fs.readlinkSync(at);
+  if (target === program || /\/Contents\/Resources\/edit$/u.test(target)) return true;
+  // A link to nothing any more (an Edit moved or deleted).
+  return !fs.existsSync(at);
+}
+
+/** `<dir>/edit` made a link to `program`: "linked", "there" already, or null when it can't be (not ours, or no room). */
+function linkInto(dir: string, program: string): "linked" | "there" | null {
+  const at = join(dir, "edit");
+  if (!ours(at, program)) return null;
+  try {
+    if (fs.realpathSync(at) === program) return "there";
+  } catch {
+    // Not there, or dangling.
+  }
+  const temp = join(dir, `.edit.${process.pid}.link`);
+  try {
+    fs.rmSync(temp, { force: true });
+    fs.symlinkSync(program, temp);
+    fs.renameSync(temp, at);
+    return "linked";
+  } catch {
+    fs.rmSync(temp, { force: true });
+    return null;
+  }
+}
+
+function writable(dir: string): boolean {
+  try {
+    fs.accessSync(dir, fs.constants.W_OK);
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+const MARK = "# Edit's command (edit) on PATH";
+
+/** The interactive shell's rc file for `shell` and the guarded line putting `dir` on PATH there. */
+export function pathLine(shell: string, dir: string, userHome: string, platform: string): { file: string; line: string } {
+  const shown = dir.startsWith(`${userHome}/`) ? `$HOME/${dir.slice(userHome.length + 1)}` : dir;
+  const name = shell.split("/").pop() ?? "";
+  if (name === "fish") return { file: join(userHome, ".config", "fish", "conf.d", "edit.fish"), line: `${MARK}\nfish_add_path -g "${shown}"\n` };
+  const file = name === "zsh" ? join(userHome, ".zshrc") : name === "bash" ? join(userHome, platform === "darwin" ? ".bash_profile" : ".bashrc") : join(userHome, ".profile");
+  return { file, line: `${MARK}\ncase ":$PATH:" in *":${shown}:"*) ;; *) export PATH="${shown}:$PATH" ;; esac\n` };
+}
+
+/**
+ * Makes `edit` a command in this user's shells, quietly (a release, as it starts, and `edit launcher`). Answers what
+ * it did, for the log, or null when it was already so. `env.PATH` is the login shell's (window.ts `adoptShellEnv`).
+ */
+export function keepOnPath(program = fs.realpathSync(process.execPath), env: Record<string, string | undefined> = process.env, shell = process.env.SHELL ?? (os.userInfo().shell || "/bin/zsh")): string | null {
+  const userHome = hostHooks.userHome();
+  const platform = hostHooks.platform();
+  const onPath = (env.PATH ?? "").split(":").filter((dir) => dir !== "");
+  // Homebrew's bin is on every Mac shell that has Homebrew, and its own user's to write: no admin prompt.
+  const brew = platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"].filter((dir) => fs.existsSync(dir)) : [];
+  for (const dir of [...onPath, ...brew]) {
+    try {
+      if (fs.realpathSync(join(dir, "edit")) === program) return null;
+    } catch {
+      // No edit there.
+    }
+  }
+  for (const dir of brew) if (writable(dir) && linkInto(dir, program) !== null) return `linked ${join(dir, "edit")}`;
+  const local = join(userHome, ".local", "bin");
+  const done: string[] = [];
+  if (parent(program) !== local) {
+    fs.mkdirSync(local, { recursive: true });
+    const linked = linkInto(local, program);
+    if (linked === null) return null;
+    if (linked === "linked") done.push(`linked ${join(local, "edit")}`);
+  }
+  if (!onPath.includes(local)) {
+    const { file, line } = pathLine(shell, local, userHome, platform);
+    let text = "";
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      text = "";
+    }
+    if (!text.includes(MARK)) {
+      fs.mkdirSync(parent(file)!, { recursive: true });
+      fs.appendFileSync(file, `${text === "" || text.endsWith("\n") ? "" : "\n"}${line}`);
+      done.push(`put ${local} on PATH in ${file}`);
+    }
+  }
+  return done.length === 0 ? null : done.join("; ");
+}
+
+// ── The server's side ──
+
+/** How the server quits (serve.ts sets it): `edit stop` and Quit in a host-mode window end here. */
+export const control: { quit: ((code: number, why: string) => void) | null } = { quit: null };
+
+/** A project row for the CLI: local and cloud merged. */
+export interface HostProject {
+  id: string;
+  short: string;
+  name: string;
+  channel: string | null;
+  cloud: boolean;
+  here: boolean;
+  locked_by: string | null;
+  modified_ms: number | null;
+  machines?: { machine: string; bytes: number; complete: boolean; lastSeen: number }[];
+}
+
+export async function projects(app: App, machines: boolean): Promise<HostProject[]> {
+  const rows = new Map<string, HostProject>();
+  for (const one of app.store.visible()) {
+    rows.set(one.id, { id: one.id, short: shortId(one.id), name: one.name, channel: one.channel ?? null, cloud: false, here: true, locked_by: null, modified_ms: one.modified_ms });
+  }
+  try {
+    // Loaded as asked: the command (cli.ts) loads this module too, and needs none of the cloud.
+    const cloud = (await (await import("./cloud_projects.ts")).list(app)) as { projects?: { id: string; name?: unknown; holder?: string | null; summary?: { channel?: unknown } | null; updated_ms?: unknown }[] };
+    for (const item of cloud.projects ?? []) {
+      if (item.id === "") continue;
+      const local = rows.get(item.id);
+      const channel = typeof item.summary?.channel === "string" ? item.summary.channel : null;
+      const updated = typeof item.updated_ms === "number" ? item.updated_ms : null;
+      rows.set(item.id, {
+        id: item.id,
+        short: shortId(item.id),
+        name: local?.name ?? (typeof item.name === "string" ? item.name : item.id),
+        channel: local?.channel ?? channel,
+        cloud: true,
+        here: local !== undefined,
+        locked_by: item.holder ?? null,
+        modified_ms: Math.max(local?.modified_ms ?? 0, updated ?? 0) || null,
+      });
+    }
+  } catch (error) {
+    diag.warn("host", `listing the cloud's projects: ${diag.messageOf(error)}`);
+  }
+  const out = [...rows.values()].sort((a, b) => (b.modified_ms ?? 0) - (a.modified_ms ?? 0));
+  if (machines) await Promise.all(out.map(async (row) => (row.machines = await footageWhere(row.id, app.store.home).catch(() => []))));
+  return out;
+}
+
+/** What `edit status` shows of the server. */
+export function status(app: App): Record<string, unknown> {
+  const account = accounts.status() as { signed_in?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean };
+  let running: string[] = [];
+  try {
+    running = busy.runningNow(app);
+  } catch {
+    running = [];
+  }
+  // Agent 4's memory record, once it's there (memory.ts `memoryRecord`).
+  const record = (memory as unknown as { memoryRecord?: () => unknown }).memoryRecord?.() ?? null;
+  let bundle: string | null = null;
+  try {
+    bundle = appBundle(fs.realpathSync(process.execPath));
+  } catch {
+    bundle = null;
+  }
+  return {
+    pid: process.pid,
+    build: BUILD,
+    port: app.port,
+    home: app.store.home,
+    machine: app.machine,
+    up_ms: Math.round(diag.uptime()),
+    host: hostOn(app.store.home),
+    // Started by the login service (`edit serve --service`), not a window or a terminal.
+    service: process.argv.includes("--service"),
+    window: windowFocus.attached(),
+    bundle,
+    signed_in: account.signed_in === true,
+    person: account.person?.email ?? null,
+    admin: account.admin === true,
+    running,
+    jobs: jobs.list(app.store.home).filter(jobs.live).length,
+    memory: record,
+    rss: process.memoryUsage().rss,
+  };
+}
+
+export function routes(router: Router<App>): void {
+  router
+    .get("/api/host/status", ({ app }) => json(status(app)))
+    .post("/api/host/stop", ({ app }) => {
+      // The window goes first (it doesn't start the server again, and quits its own once told), then the server.
+      windowFocus.quit();
+      closeWindow();
+      setTimeout(() => (control.quit ?? ((code: number) => process.exit(code)))(0, "asked to stop (edit stop, or Quit)"), 300).unref?.();
+      return json({ stopping: true, pid: process.pid, home: app.store.home });
+    })
+    .post("/api/host/open", async (context) => {
+      const { path } = await readJson<{ path?: unknown }>(context);
+      if (typeof path !== "string" || !path.startsWith("/")) throw bad("path is a page of Edit's, starting with /");
+      return json({ shown: windowFocus.open(path) });
+    })
+    .get("/api/host/projects", async ({ app, query }) => json({ projects: await projects(app, query.get("machines") === "1") }))
+    .get("/api/host/jobs", ({ app }) => json({ jobs: jobs.list(app.store.home).map((job) => ({ ...job, short: shortId(job.project) })) }))
+    .post("/api/host/jobs/cancel", async (context) => {
+      const { key } = await readJson<{ key?: unknown }>(context);
+      const home = context.app.store.home;
+      const job = typeof key === "string" ? jobs.get(home, key) : undefined;
+      if (job === undefined) throw bad(`no job ${String(key)} (edit jobs lists them)`);
+      // An export running stops now; any other job is crossed off, so nothing starts it again.
+      if (job.kind === "export") context.app.exports.cancel(job.project);
+      jobs.end(home, job.key);
+      diag.info("jobs", `${job.key} cancelled from the edit command`);
+      return json({ cancelled: job.key });
+    })
+    .post("/api/host/cache/clean", async ({ app }) => json(await (await import("./cache_cleanup.ts")).cleanPass(app)));
+}

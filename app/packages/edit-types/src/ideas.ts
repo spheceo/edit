@@ -4,10 +4,9 @@
 // server keeps nothing of it on the Mac. One shape for the server and the UI.
 
 /**
- * The kinds of idea, each with its own craft (agent/ideas/<workspace>.md), board
- * and capability (`ideas.<workspace>`): Interrogation (Repack's teachings,
- * the Interrogation board), and bodycam (Nov 1: the same teachings adapted,
- * the Raw Channels board).
+ * The kinds of idea, each with its own board and capability
+ * (`ideas.<workspace>`): Interrogation (the Interrogation board) and bodycam
+ * (the Raw Channels board). Channel craft lives in the channel's Ideas lane.
  */
 export const WORKSPACES = ["interrogation", "bodycam"] as const;
 export type Workspace = (typeof WORKSPACES)[number];

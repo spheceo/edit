@@ -1,9 +1,9 @@
-// What Writer's house rules (agent/writer/house.md) ask of a script's
-// narration that a reading can find: outros short and final, cut-ins in their
-// length, no addresses, care with harm and children, no narrated flashbacks,
-// varied transitions, dated case openings, and people introduced by full name
-// before an outro. One line each, said as the team's notes say it. The
-// footage checks (intro clips) are with the team's in build.ts `teamFlags`.
+// Script narration checks that a reading can find: outros short and final,
+// cut-ins in their length, no addresses, care with harm and children, no
+// narrated flashbacks, varied transitions, dated case openings, and people
+// introduced by full name before an outro. One line each, said as the team's
+// notes say it. The footage checks (intro clips) are with the team's in
+// build.ts `teamFlags`.
 
 import type { Clip, Script } from "@edit/types/writer";
 

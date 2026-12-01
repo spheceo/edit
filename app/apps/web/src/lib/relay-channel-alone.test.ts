@@ -266,9 +266,6 @@ describe("what comes with a channel's work, and what doesn't (Nov 21)", () => {
     for (const who of ["channel", "label", "editor", "writer", "admin"]) expect((await asked(who)).status).toBe(200);
     for (const who of ["ideas", "subtitler"]) expect((await asked(who)).status).toBe(403);
     for (const who of ["ideas", "subtitler"]) expect((await get("/v1/youtube/check?ids=dQw4w9WgXcQ", who)).status).toBe(403);
-    // Cleaning footage on RunPod (removal runs on channels' edits): past the gate (off on this relay) for who holds a channel.
-    for (const who of ["channel", "label", "editor"]) expect((await post("/v1/remover/jobs", {}, who)).status).toBe(503);
-    for (const who of ["writer", "ideas", "subtitler"]) expect((await post("/v1/remover/jobs", {}, who)).status).toBe(403);
   });
 
   it("a channel's own files keep their rule: read in full, written by a teacher, never by its label alone", () => {

@@ -20,7 +20,7 @@ import { respond } from "../src/http/server.ts";
 import type { Project, Style } from "../src/model.ts";
 import { buildRouter } from "../src/routes.ts";
 import * as script from "../src/script.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import * as writerStore from "../src/writer/store.ts";
 import { importScript } from "../src/writer_handoff.ts";
 import { fixtureHome } from "./helpers/home.ts";
@@ -49,14 +49,14 @@ afterAll(() => {
   Object.assign(hooks, saved);
   started.mockRestore();
   renewed.mockRestore();
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
   restore();
   mock.stop();
 });
 
 afterEach(() => {
   mock.cloud.convex.channels = [];
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
   accounts.resetForTests();
 });
 
@@ -79,8 +79,8 @@ const WIDE = { width: 1920, height: 1080, fps: 30 };
 const TALL = { width: 1080, height: 1920, fps: 30 };
 
 /** `short-form` at a channel's edit lane, as the tool that sets add-ons keeps it. */
-function shortForm(key: string, forms: "short" | "both"): v2cloud.Skill {
-  return { name: addons.skillOf("short-form"), text: addons.write("short-form", true, { forms }), key: v2cloud.ownKey("skill", v2cloud.laneKey(key, "edit"), addons.skillOf("short-form")), latest: 1 };
+function shortForm(key: string, forms: "short" | "both"): agentLibrary.Skill {
+  return { name: addons.skillOf("short-form"), text: addons.write("short-form", true, { forms }), key: agentLibrary.ownKey("skill", agentLibrary.laneKey(key, "edit"), addons.skillOf("short-form")), latest: 1 };
 }
 
 /** The channels as the cloud has them, given to this person, with their add-ons in the library. */
@@ -88,7 +88,7 @@ function setUp(home: string): void {
   fs.writeFileSync(join(home, "beta.json"), JSON.stringify({ v2: true }));
   mock.cloud.convex.channels = ALL;
   accounts.signedInForTests(["use", "cloud", ...ALL.map((one) => `channel.${one.key}`)]);
-  v2cloud.useSkillsForTests([shortForm(SHORTS.key, "short"), shortForm(BOTH.key, "both"), shortForm(TAPED.key, "short")]);
+  agentLibrary.useSkillsForTests([shortForm(SHORTS.key, "short"), shortForm(BOTH.key, "both"), shortForm(TAPED.key, "short")]);
 }
 
 function routes(app: Parameters<typeof respond>[0]) {
@@ -132,7 +132,7 @@ describe("New edit on a channel", () => {
       const { id: _b, ...restB } = b!;
       expect(restB).toEqual(restA);
       // As createChannelProject made it before add-ons: the store's new project, given the channel.
-      const old = store.createAs("Ted's case", "bodycam", FORMAT, true).project;
+      const old = store.createAs("Ted's case", "bodycam", FORMAT).project;
       const { id: _c, origin: _o, ...restOld } = { ...old, channel: PLAIN.key };
       const { origin: _p, ...restNew } = restA;
       expect(restNew).toEqual(restOld);
@@ -158,7 +158,7 @@ describe("New edit on a channel", () => {
         const made = await call("POST", "/api/projects", { name: "A Short", channel: SHORTS.key, ...sent });
         expect(made.status).toBe(200);
         const project = store.get((made.body.project as { id: string }).id)!.project;
-        expect({ frame: frame(project), style: project.style, channel: project.channel, hq: project.hq }).toEqual({ frame: TALL, style: "bodycam", channel: SHORTS.key, hq: true });
+        expect({ frame: frame(project), style: project.style, channel: project.channel }).toEqual({ frame: TALL, style: "bodycam", channel: SHORTS.key });
       }
       expect(await call("POST", "/api/projects", { name: "x", channel: SHORTS.key, form: "long" })).toEqual({ status: 400, body: { error: "Shorts Placeholder makes Shorts only." } });
     } finally {
@@ -246,14 +246,12 @@ describe("a Short made on a channel does what V1's Short does", () => {
     const p = newProject("channel-short", TALL);
     p.style = style;
     p.channel = key;
-    p.hq = true;
     return p;
   };
   const longOn = (key: string, style: Style) => {
     const p = newProject("channel-long", WIDE);
     p.style = style;
     p.channel = key;
-    p.hq = true;
     return p;
   };
 
@@ -293,7 +291,7 @@ describe("a Short made on a channel does what V1's Short does", () => {
       expect(edit(v1)).toEqual(["short-form"]);
       expect(kinds(v1).some((kind) => kind.startsWith("short_"))).toBe(true);
       // A long edit on the channel offering both runs its narration's list, never a Short's.
-      expect(edit(longOn(BOTH.key, "bodycam"))).toEqual(addons.v1Of("bodycam"));
+      expect(edit(longOn(BOTH.key, "bodycam"))).toEqual(addons.defaultsForStyle("bodycam"));
     } finally {
       cleanup();
     }

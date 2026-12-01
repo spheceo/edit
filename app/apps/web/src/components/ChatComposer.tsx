@@ -7,7 +7,7 @@
 // notes, the agent asking to reset) sits in an island on its top edge, inset
 // from its sides and the same black (after Phi's composer and queue).
 // A message sent while Claude works waits in the queue and goes when it's done
-// (an Edit V2 chat's waits on the server, which sends it: `hq`).
+// (an Edit V2 chat's waits on the server, which sends it: `editChat`).
 // Words quoted into the chat (chatQuotes.ts) sit in the island until sent.
 
 import { AnimatePresence, motion } from "motion/react";
@@ -24,7 +24,7 @@ import { takeReturned, useReturnedOf } from "../lib/sentNow";
 import { formatBytes } from "../lib/time";
 import { useEditor } from "../lib/store";
 import { ClaudeMark } from "./ClaudeMark";
-import { BUILD_MODEL, DEFAULT_EFFORT, EFFORTS, effortName, HQ_EFFORT, HQ_MODELS, modelFor, projectModel, REVISION_MODELS } from "@edit/types/models";
+import { BUILD_MODEL, DEFAULT_EFFORT, EFFORTS, effortName, EDIT_EFFORT, EDIT_MODELS, modelFor, projectModel, REVISION_MODELS } from "@edit/types/models";
 import { loadModelChoice, pickModel, pickProjectModel, useModelChoice } from "../lib/models";
 import { cx, ProgressRing } from "./ui";
 
@@ -140,7 +140,7 @@ export function ChatComposer({
   onValueChange,
   allowEmpty = false,
   hint,
-  hq = false,
+  editChat = false,
   project,
 }: {
   running: boolean;
@@ -173,11 +173,11 @@ export function ChatComposer({
   /** A quiet word at the footer's right, before Send. */
   hint?: string;
   /**
-   * An Edit V2 chat: its own model menu, every model at any time,
+   * An edit chat: its own model menu, every model at any time,
    * and a message sent while it works goes to `onSend` at once, for the server
    * to queue (shown in `tray`), rather than waiting here.
    */
-  hq?: boolean;
+  editChat?: boolean;
   /** The project this chat is on: its model is its own pick (Opus 5.5 until picked in it), not the other chats'. */
   project?: string;
 }) {
@@ -356,7 +356,7 @@ export function ChatComposer({
     if (box !== null) box.replaceChildren();
     setEmpty(true);
     setText("");
-    if (!hq && (running || queue.length > 0)) {
+    if (!editChat && (running || queue.length > 0)) {
       useQueue.setState(({ chats }) => ({ chats: { ...chats, [chat]: [...(chats[chat] ?? []), { id: ++queuedId, text: sent, words: typed, files: given, quotes: said }] } }));
       return;
     }
@@ -510,7 +510,7 @@ export function ChatComposer({
             </>
           )}
           {/* A grey pill, its words light enough to read (Sphe, Nov 3); a chat with the model menu opens it there. */}
-          {hq ? <ModelMenu name={modelName} revising={false} hq project={project} /> : revising === undefined ? <ModelPill name={modelName ?? ""} /> : <ModelMenu name={modelName} revising={revising} project={project} />}
+          {editChat ? <ModelMenu name={modelName} revising={false} editChat project={project} /> : revising === undefined ? <ModelPill name={modelName ?? ""} /> : <ModelMenu name={modelName} revising={revising} project={project} />}
           {hint !== undefined && hint !== "" && <span className="ml-auto truncate text-[11.5px] text-faint">{hint}</span>}
           {showStop ? (
             <button
@@ -589,7 +589,7 @@ export interface QueueRow {
 /**
  * Messages waiting for the turn to end: each its words (a click takes it back
  * into the box to change: `onEdit`), × to take it back, and, where the chat
- * can (`onSteer`: Edit V2's, queued on the server), Steer, which stops the
+ * can (`onSteer`: the edit agent’s, queued on the server), Steer, which stops the
  * turn and sends it now. One that didn't reach the queue says so, with Retry.
  */
 export function QueueIsland({
@@ -806,18 +806,18 @@ function ModelPill({ name }: { name: string }) {
  * thinking levels, Medium marked as the default. While the chat is being built
  * the models aren't offered (a build is always Opus's). The levels are one
  * pick for every chat on this computer (lib/models.ts); a project's model is
- * its own (`project`: Opus 5.5 until picked in it). An Edit V2 chat's (`hq`)
+ * its own (`project`: Opus 5.5 until picked in it). An edit chat's (`editChat`)
  * offers every model at any time, at its own level (High until picked).
  */
-function ModelMenu({ name: given, revising, hq = false, project }: { name?: string; revising: boolean; hq?: boolean; project?: string }) {
+function ModelMenu({ name: given, revising, editChat = false, project }: { name?: string; revising: boolean; editChat?: boolean; project?: string }) {
   const [open, setOpen] = useState(false);
   const choice = useModelChoice();
-  // Edit V2's: every model, at any time.
-  const models = hq ? HQ_MODELS : revising ? REVISION_MODELS : [];
-  const own = project === undefined ? null : projectModel(choice, project, hq);
+  // the edit agent’s: every model, at any time.
+  const models = editChat ? EDIT_MODELS : revising ? REVISION_MODELS : [];
+  const own = project === undefined ? null : projectModel(choice, project);
   const model = own?.id ?? choice.revision;
-  const effort = hq ? choice.hq_effort : choice.effort;
-  const name = given || (own === null ? modelFor(revising, choice) : hq || revising ? own : BUILD_MODEL).name;
+  const effort = editChat ? choice.edit_effort : choice.effort;
+  const name = given || (own === null ? modelFor(revising, choice) : editChat || revising ? own : BUILD_MODEL).name;
   const pick = (id: string) => void (project === undefined ? pickModel({ revision: id }) : pickProjectModel(project, id));
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => void loadModelChoice(), []);
@@ -883,10 +883,10 @@ function ModelMenu({ name: given, revising, hq = false, project }: { name?: stri
               </>
             )}
             {EFFORTS.map((level) => (
-              <button key={level} type="button" role="menuitemradio" aria-checked={effort === level} className={row} onClick={() => void pickModel(hq ? { hq_effort: level } : { effort: level })}>
+              <button key={level} type="button" role="menuitemradio" aria-checked={effort === level} className={row} onClick={() => void pickModel(editChat ? { edit_effort: level } : { effort: level })}>
                 {tick(effort === level)}
                 {effortName(level)}
-                {level === (hq ? HQ_EFFORT : DEFAULT_EFFORT) && <span className="ml-auto text-[11px] text-faint">Default</span>}
+                {level === (editChat ? EDIT_EFFORT : DEFAULT_EFFORT) && <span className="ml-auto text-[11px] text-faint">Default</span>}
               </button>
             ))}
           </motion.div>

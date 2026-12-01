@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import { createApp, type App } from "../src/app.ts";
 import { Store } from "../src/store.ts";
 import { hooks as planHooks } from "../src/edit_plan.ts";
-import { addedClip, closeGaps, clipRow, EDITING_TOOLS, hooks, introLong, introWithoutArrest, lineSeconds, windowsUnderused, desktopsSparse, graphicsShort, registerEditingTools, resolveRefs, unfinishedNote } from "../src/edit_tools.ts";
+import { addedClip, closeGaps, clipRow, EDITING_TOOLS, hooks, introLong, introWithoutArrest, lineSeconds, windowsUnderused, desktopsSparse, graphicsShort, registerEditingTools, resolveRefs } from "../src/edit_tools.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { unregistered } from "../src/mcp/registry.ts";
 import type { Project } from "../src/model.ts";
@@ -194,13 +194,9 @@ test("a clip of footage added without its duration runs to its media's end; anyt
 
 test("adding, changing and removing clips answer", async () => {
   const { app, id } = setUp("tools-clips");
-  expect(await said(app, "add_text", { text: "Hello", start: 1, duration: 2 })).toMatch(/^added text clip c\d+$/);
+  expect(await said(app, "add_clip", { clip: { type: "text", text: "Hello", start: 30, duration: 60, color: "pink" } })).toMatch(/^added clip c\d+$/);
   const text = projectOf(app, id).clips[0]!;
   expect(text).toMatchObject({ type: "text", start: 30, duration: 60, color: "pink", track: projectOf(app, id).tracks[1]!.id });
-  expect(await refused(app, "add_text", { text: "x", start: 0, duration: 1, color: "mauve" })).toBe(
-    "color: unknown variant `mauve`, expected one of `blue`, `cyan`, `green`, `yellow`, `orange`, `red`, `purple`, `pink`",
-  );
-  expect(await refused(app, "add_text", { start: 0, duration: 1 })).toBe("text is required");
   expect(await said(app, "add_clip", { clip: { type: "solid", start: 0, duration: 30, fill: [0, 0, 0, 1] } })).toMatch(/^added clip c\d+$/);
   expect(await refused(app, "add_clip", { clip: { type: "video", start: 0, duration: 30 } })).toBe("clip: missing field `media`");
   expect(await refused(app, "add_clip", {})).toBe("clip must be an object");
@@ -363,7 +359,6 @@ test("a long commentary overview keeps timeline clips visible and full productio
   expect(overview.cut_ins).toHaveLength(82);
   expect(overview.cut_ins[0].text.length).toBe(160);
   expect(overview.audit.issue_counts.commentary_placeholder).toBe(82);
-  expect(unfinishedNote(app, id)?.note).toContain("commentary_placeholder");
   const chapter = JSON.parse(await said(app, "get_edit_context", { start: 0, end: 3 }));
   expect(chapter.cut_ins[0].text).toBe(narration);
   expect(chapter.cut_ins[0].notes).toContain(note);
@@ -604,7 +599,7 @@ test("a batch runs calls in order, fills in $N, and stops at the first failure",
   const { app, id } = setUp("tools-batch");
   const result = await tool(app, "batch", {
     calls: [
-      { tool: "add_text", args: { text: "Hi", start: 0, duration: 1 } },
+      { tool: "add_clip", args: { clip: { type: "text", text: "Hi", start: 0, duration: 30 } } },
       { tool: "set_keyframes", args: { clip_id: "$1", param: "opacity", keyframes: [{ frame: 0, value: 0 }] } },
       { tool: "export" },
       { tool: "tidy_tracks" },
@@ -614,7 +609,7 @@ test("a batch runs calls in order, fills in $N, and stops at the first failure",
   const texts = result.content.map((item) => item.text);
   const added = projectOf(app, id).clips[0]!.id;
   expect(texts).toEqual([
-    `[1] add_text: added text clip ${added}`,
+    `[1] add_clip: added clip ${added}`,
     `[2] set_keyframes: set opacity keyframes on ${added}`,
     "[3] export: FAILED: export can't run in a batch; call it on its own",
     "stopped; calls 4 to 4 didn't run",
@@ -630,22 +625,6 @@ test("a batch runs calls in order, fills in $N, and stops at the first failure",
   // Every call failed: the batch did.
   expect(await refused(app, "batch", { calls: [{ tool: "nope" }] })).toBe("[1] nope: FAILED: unknown tool nope");
   expect(await refused(app, "batch", {})).toBe("calls must be a list");
-});
-
-test("the workflow skill starts the watcher; an unknown skill lists the rest", async () => {
-  const { app } = setUp("tools-skill");
-  let watched = 0;
-  hooks.watchInBackground = () => {
-    watched += 1;
-  };
-  expect((await said(app, "skill", { name: "edit-workflow" })).startsWith("THE EDITING WORKFLOW")).toBe(true);
-  expect(watched).toBe(1);
-  expect(await said(app, "skill", { name: "final-pass" })).toContain("THE FINAL PASS");
-  expect(await said(app, "skill", { name: "resume-edit" })).toContain("RESUME THE EDIT");
-  expect(watched).toBe(1);
-  expect(await refused(app, "skill", { name: "nope" })).toBe(
-    "no skill nope; there are edit-workflow, cut-ins, feedback, final-pass, intro, music-and-sound, outro, research, resume-edit, subtitle-video, subtitles, transitions, walkthrough",
-  );
 });
 
 test("update_clip says when a clip's linked picture or sound kept its own timing", async () => {
@@ -972,3 +951,22 @@ test("a reference is studied frame by frame: every frame of a stretch, sheet aft
     useNative(before);
   }
 }, 120_000);
+
+test("floorFrameTime maps any timestamp in frame k to frame k (never k+1)", async () => {
+  const { floorFrameTime, desktopsSparse } = await import("../src/edit_tools.ts");
+  // Frame 14 at 30 fps spans [14/30, 15/30) = [0.4667, 0.5000).
+  // Middle/late in frame 14 (14.6/30 = 0.4867) must seek to (14 + 0.25)/30, NOT round to frame 15.
+  expect(floorFrameTime(14.6 / 30, 30, 2)).toBeCloseTo(14.25 / 30, 8);
+  expect(floorFrameTime(14.99 / 30, 30, 2)).toBeCloseTo(14.25 / 30, 8);
+  expect(floorFrameTime(15.0 / 30, 30, 2)).toBeCloseTo(15.25 / 30, 8);
+  // Clamps past duration to the last frame.
+  expect(floorFrameTime(2.0, 30, 2)).toBeCloseTo(59.25 / 30, 8);
+  // desktop_sparse fix does not mention V1's cover_cut_in.
+  const sparseProject = newProject("p", "t", { width: 1920, height: 1080, fps: 30 });
+  sparseProject.style = "bodycam";
+  sparseProject.clips.push({ id: "c1", type: "text", track: sparseProject.tracks[0]!.id, start: 0, duration: 90, name: "Officer Desktop · Notepad" } as unknown as Project["clips"][number]);
+  const sparse = desktopsSparse(sparseProject);
+  expect(sparse.length).toBe(1);
+  expect(String((sparse[0] as Record<string, unknown>).fix)).not.toContain("cover_cut_in");
+});
+

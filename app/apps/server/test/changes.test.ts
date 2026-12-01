@@ -22,9 +22,6 @@ test("the agent undoes any change: one alone, never over a later one to the same
   try {
     changes.start(app);
     const id = app.store.create("Undo", { width: 1920, height: 1080, fps: 30 }).project.id;
-    await app.store.update(id, "test", (project) => {
-      project.hq = true;
-    });
     const rev = () => app.store.get(id)!.rev;
     const clips = () => app.store.get(id)!.project.clips.map((clip) => `${clip.id}:${(clip as { opacity?: number }).opacity}`).join(" ");
     // The agent adds c1 then c2 (in its tool calls); the person adds c3; the agent changes c1.
@@ -69,7 +66,6 @@ test("a version kept aside is listed with the changes and brought back as the ed
     changes.start(app);
     const id = app.store.create("Case", { width: 1920, height: 1080, fps: 30 }).project.id;
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.clips.push(solid("ours", 0));
     });
     // This computer's version, overtaken (cloud_projects keepOurs), and an old "(conflicted copy)" folded in (old_copies).
@@ -95,7 +91,7 @@ test("a version kept aside is listed with the changes and brought back as the ed
     expect(answer.isError).toBe(false);
     expect(answer.content[0]!.text).toContain(`Brought back kept version ${overtaken}`);
     expect(clips()).toBe("ours");
-    expect(app.store.get(id)!.project).toMatchObject({ id, name: "Case", hq: true });
+    expect(app.store.get(id)!.project).toMatchObject({ id, name: "Case" });
     // One new change: undone, the cloud's is back.
     await call(app, id, "undo_changes", { revs: [app.store.get(id)!.rev] });
     expect(clips()).toBe("theirs");

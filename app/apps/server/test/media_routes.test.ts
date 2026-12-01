@@ -73,7 +73,7 @@ test("the agent panel's routes", async () => {
     const ask = asker(app);
     const project = app.store.create("p", { width: 1920, height: 1080, fps: 30 }).project.id;
     expect((await ask("GET", "/api/projects/nope/agent")).json()).toEqual({ error: "no such project" });
-    expect((await ask("GET", `/api/projects/${project}/agent`)).text).toBe('{"effort":null,"entries":[],"model":null,"model_name":"Opus 5.5","queue":[],"revising":false,"running":false}');
+    expect((await ask("GET", `/api/projects/${project}/agent`)).text).toBe('{"effort":null,"entries":[],"model":null,"model_name":"Opus 5.5","queue":[],"running":false}');
     const empty = await ask("POST", `/api/projects/${project}/agent`, { text: "  " });
     expect(empty.status).toBe(400);
     expect(empty.json()).toEqual({ error: "say something" });
@@ -85,7 +85,7 @@ test("the agent panel's routes", async () => {
 
 test("a message sent again with its send_id (its answer lost) is the same message: answered as taken, never sent twice", async () => {
   const { app, cleanup } = fixtureHome("routes-agent-once");
-  // A turn that takes a moment to start, and an Edit V2 queue: what the panel keeps, as agent.ts keeps it.
+  // A turn that takes a moment to start, and a queued message: what the panel keeps, as agent.ts keeps it.
   const entries: { kind: string; text: string; send_id?: string }[] = [];
   const queue: { id: string; text: string; send_id?: string }[] = [];
   const sent: string[] = [];
@@ -137,27 +137,27 @@ test("the model menu's pick: Opus at medium until picked, kept in the home, anyt
   const { app, home, cleanup } = fixtureHome("routes-models");
   try {
     const ask = asker(app);
-    const hq = { hq_effort: "high", projects: {} } as const;
-    expect((await ask("GET", "/api/models")).text).toBe('{"effort":"medium","hq_effort":"high","projects":{},"revision":"claude-opus-5-5"}');
-    expect((await ask("PUT", "/api/models", { revision: "claude-sonnet-5-5" })).json()).toEqual({ effort: "medium", revision: "claude-sonnet-5-5", ...hq });
-    expect((await ask("PUT", "/api/models", { effort: "max" })).json()).toEqual({ effort: "max", revision: "claude-sonnet-5-5", ...hq });
-    expect((await ask("PUT", "/api/models", { effort: "xhigh" })).json()).toEqual({ effort: "xhigh", revision: "claude-sonnet-5-5", ...hq });
-    expect(JSON.parse(fs.readFileSync(`${home}/models.json`, "utf8"))).toEqual({ revision: "claude-sonnet-5-5", effort: "xhigh", ...hq });
-    // Edit V2's level, kept apart from the other chats' (neither changes the other).
-    expect((await ask("PUT", "/api/models", { hq_effort: "low" })).json()).toEqual({ effort: "xhigh", revision: "claude-sonnet-5-5", hq_effort: "low", projects: {} });
-    expect((await ask("PUT", "/api/models", { effort: "medium" })).json()).toEqual({ effort: "medium", revision: "claude-sonnet-5-5", hq_effort: "low", projects: {} });
+    const edit = { edit_effort: "high", projects: {} } as const;
+    expect((await ask("GET", "/api/models")).text).toBe('{"edit_effort":"high","effort":"medium","projects":{},"revision":"claude-opus-5-5"}');
+    expect((await ask("PUT", "/api/models", { revision: "claude-sonnet-5-5" })).json()).toEqual({ effort: "medium", revision: "claude-sonnet-5-5", ...edit });
+    expect((await ask("PUT", "/api/models", { effort: "max" })).json()).toEqual({ effort: "max", revision: "claude-sonnet-5-5", ...edit });
+    expect((await ask("PUT", "/api/models", { effort: "xhigh" })).json()).toEqual({ effort: "xhigh", revision: "claude-sonnet-5-5", ...edit });
+    expect(JSON.parse(fs.readFileSync(`${home}/models.json`, "utf8"))).toEqual({ revision: "claude-sonnet-5-5", effort: "xhigh", ...edit });
+    // Edit's level, kept apart from the other chats' (neither changes the other).
+    expect((await ask("PUT", "/api/models", { edit_effort: "low" })).json()).toEqual({ effort: "xhigh", revision: "claude-sonnet-5-5", edit_effort: "low", projects: {} });
+    expect((await ask("PUT", "/api/models", { effort: "medium" })).json()).toEqual({ effort: "medium", revision: "claude-sonnet-5-5", edit_effort: "low", projects: {} });
     // A project's own model (Sphe, Nov 16): kept for it alone, the others' picks untouched; one not a model takes it back to Opus.
     expect((await ask("PUT", "/api/models", { project: "p1", model: "claude-fable-5-2" })).json()).toMatchObject({ revision: "claude-sonnet-5-5", projects: { p1: "claude-fable-5-2" } });
     expect((await ask("PUT", "/api/models", { project: "p2", model: "claude-sonnet-5-5" })).json()).toMatchObject({ projects: { p1: "claude-fable-5-2", p2: "claude-sonnet-5-5" } });
     expect((await ask("PUT", "/api/models", { project: "p2", model: "gpt-6" })).json()).toMatchObject({ projects: { p1: "claude-fable-5-2" } });
     expect((await ask("PUT", "/api/models", { project: 3, model: "claude-opus-5-5" })).status).toBe(400);
-    expect(JSON.parse(fs.readFileSync(`${home}/models.json`, "utf8"))).toEqual({ revision: "claude-sonnet-5-5", effort: "medium", hq_effort: "low", projects: { p1: "claude-fable-5-2" } });
-    // A saved file from before: its Mac-wide Edit V2 model is gone (a new project opens on Opus), its level kept.
+    expect(JSON.parse(fs.readFileSync(`${home}/models.json`, "utf8"))).toEqual({ revision: "claude-sonnet-5-5", effort: "medium", edit_effort: "low", projects: { p1: "claude-fable-5-2" } });
+    // A saved file from before: its Mac-wide model is gone (a new project opens on Opus), its legacy hq_effort kept as edit_effort.
     fs.writeFileSync(`${home}/models.json`, JSON.stringify({ revision: "claude-sonnet-5-5", effort: "low", hq_model: "claude-fable-5-2", hq_effort: "max" }));
     modelChoice.use(`${home}/elsewhere`);
     modelChoice.use(home);
-    expect(modelChoice.current()).toEqual({ revision: "claude-sonnet-5-5", effort: "low", hq_effort: "max", projects: {} });
-    expect((await ask("PUT", "/api/models", { revision: "gpt-6", effort: "ultra", hq_effort: "ultra" })).json()).toEqual({ effort: "medium", revision: "claude-opus-5-5", ...hq });
+    expect(modelChoice.current()).toEqual({ revision: "claude-sonnet-5-5", effort: "low", edit_effort: "max", projects: {} });
+    expect((await ask("PUT", "/api/models", { revision: "gpt-6", effort: "ultra", edit_effort: "ultra" })).json()).toEqual({ effort: "medium", revision: "claude-opus-5-5", ...edit });
     expect((await ask("PUT", "/api/models", ["x"])).status).toBe(400);
   } finally {
     modelChoice.save({});

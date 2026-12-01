@@ -64,6 +64,13 @@ lto = "thin"
 # only addresses). The addon is ~3 MB bigger (15.1 to 18.4 MB).
 strip = "debuginfo"
 
+# Proc macros and build scripts unstripped: macOS 27's dyld refuses a stripped
+# proc-macro dylib ("mis-aligned LINKEDIT string pool"), so every release build
+# on a Mac failed with "can't find crate for `thiserror_impl`" (Nov 30). They
+# run only at build time; nothing shipped changes.
+[profile.release.build-override]
+strip = "none"
+
 # The dev server's addon (`just serve-build`): release speed where it matters,
 # minutes less to link. No LTO and many codegen units with incremental
 # compilation, so a one-line change rebuilds just that crate's changed units.

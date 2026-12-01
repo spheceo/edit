@@ -36,25 +36,6 @@
     "name": "other_projects"
   },
   {
-    "description": "Load one part of the house style (the SKILLS list in the instructions): how the team does that part of an edit. Load it before working on that part, once per conversation. edit-workflow is the whole edit in one go, and also starts watching the footage in the background.",
-    "inputSchema": {
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "name"
-      ],
-      "type": "object"
-    },
-    "name": "skill"
-  },
-  {
     "description": "Start here, once per stage: the revision (base_rev), sections, tracks, media, cut-ins' narration with word timings (word@seconds), footage blocks with notes, script_comments (each at a frame), speaker line counts, mechanical issues, and the clips a line each (id, track, type, [start,end) frames, media@source seconds, text, keyframed params). Subtitles are only counted. section (intro, story = between intro and outro, outro) or start/end (seconds) narrow everything to that span; clip_ids returns those clips in full (keyframes too). include_transcript adds the span's cached speech. Never needs get_project.",
     "inputSchema": {
       "properties": {
@@ -92,7 +73,7 @@
     "name": "get_edit_context"
   },
   {
-    "description": "Apply a complete section or a revision in ONE atomic save. Requires base_rev from get_edit_context; a stale revision or invalid operation saves NOTHING. Operations run in memory; intermediate overlaps are allowed if the final project validates. ALL times in a plan are FRAMES (the model's own units; get_edit_context's cut-in words are seconds: multiply by fps). op add takes clip with start and duration (required; omit id and track to choose them; track \"new\" makes one, in update too). A clip's parent (a clip id: footage, a card, a text) makes it move with that clip, as parenting in After Effects: place it as it sits over the parent at rest (the parent's own transform) and the parent's keyframes and shake carry it, its blur's box and leader too. A box blur over a picture that moves (a card sliding in, a push-in) gets that picture as its parent by itself and stops at its edges; a label or arrow riding a moving card takes parent; update/delete/keyframes use select {ids?,track?,label?,media?,type?,name_prefix?,start?,end?} (all filters intersect); update takes patch, and moving or trimming one half of a linked pair moves the other with it, as delete removes both (unlinked: true to touch only the selected); keyframes takes param,keyframes; cover_cut_in takes the same cut_in/shots/look/into/push as cover_cut_in (a shot can be a desktop); transition builds a house transition at a cut in one line: kind drop (the vertical slam, 6 frames straddling at), flash (white, 6 frames, fading; with a shutter), dip (to black and back, frames 12 centred on at), open (the reverse dip that opens the video; no at), light_leak (warm orange light sweeping across and burning to white on the cut, 16 frames straddling at: the courtroom's flash) or burn (the picture burning out warm to near white and back, 12 frames straddling at, named \"Bridge flash\": the interrogation's); its sound goes in the batch; evidence_board builds a whole evidence board from start and end (frames: where the board begins and the next shot starts) and items [{media (an image's id), label (a short handwritten note, e.g. \"zip ties\"), at (the timeline frame of the first word that names it, the start of its phrase: that photo is centred and its shutter clicks then)}] (1–8, at increasing; illustrative: true adds a small \"Illustrative images\" in the corner; title: a handwritten heading over the first photo (\"Nevaeh's account\", \"Prior reports\"), written on as the board comes in; older plans' frames/pan per item still work): framed photos on paper and ONE continuous camera glide down them, easing a little as it passes each photo (to ~70% of its average speed) and picking up between (never a hold or a stop), picking up from a slow drift before the first and settling into one after the last, each note writing itself on as its photo arrives; returns end, centred and shutters: each photo's moment gets a \"board photo\" timeline marker and a quiet camera shutter whose click lands on it (shutters: false for none; a shutter already within 8 frames, such as the cut's, stands in) (EVIDENCE BOARD in the cut-ins skill); desktop builds the Windows screen (cut-ins skill), for what footage can't show: start, end (frames, at least 3 s), windows [{app photo_viewer|notepad|video_player|browser|dialog|email|messenger|forum, media (a picture for a photo_viewer, footage for a video_player, a page capture for a browser: Internet Explorer on the page, url its address bar, scroll: true to scroll slowly down a capture_evidence full_page one), lines (a notepad's 1–6 short notes as the narration says them; horror's XP windows type theirs on too: a dialog's message, 1–2 lines; an email's 1–8, \"From: Jonathan\", \"Subject: …\" (bold) then the message; a messenger's 1–8, \"Name: message\" each; a forum's 1–8 posts, \"Name: post\" each), at (the frame it opens) or said (the words naming it), x?, y? (centre, a share of the desktop), width?, z?, label? (\"illustrative image\"; never \"actual image\" in a window)}], open? (default true: the camera starts zoomed into a Video Player playing on from the footage before start, zooms out slowly, glides to each window as it opens, and at the end comes back to that same player, whose footage has changed to what plays after end, and zooms into it: the zoom out and in are the transitions), exit? (false: don't zoom back in): windows never overlap and a picture or footage is never in two windows; returns the windows and lines_at, marked \"desktop window opens\"/\"desktop line\" for clicks and typing; file_viewer {media, start, end, x?, y? (centre, px from the frame's centre; leave them out and every viewer opens in the same house place, right of centre: the team wants them \"in roughly the same position\"), width (share of the frame, 0.28), name? (white monospace on its bottom edge: \"LARRY SCOTT\"), source_in? for footage} floats a photo or footage in a thin dark \"File Viewer\" frame over a map or a scene (the team's map references), easing in and drifting slowly; film_look {start, end, tag? (\"actual photo\", \"reenactment\", \"illustrative\": shown as \"[ACTUAL PHOTO]\" bottom left), soft_edges? (tilt-shift blur top and bottom), strength? \"light\"} lays the team's overlay over what plays beneath (a photo full frame, a B-roll shot): grain, faint scan lines, a faded print, a heavy vignette, less colour; fill_frame {clips?, start?, end?} scales every picture with black round it (the audit's letterboxed: a 3:2 tape, a portrait photo, a punch-in moved off its picture) up to fill the frame, each push and punch-in kept, x/y kept inside the picture; ease_vignettes {start?, end?} fades every vignette that snaps on or off (the audit's vignette_snaps) over 12 frames where no other vignette carries on; red_quote {text (their exact words) or lines (2–3), start, end, face? [x, y] (a point on the speaker's head, px from the centre; left out, the face found in the footage under it, answered as face_found), at? [x, y], line_at?} the team's quote: red glowing words in curly quotes beside the speaker with a short red line to them, over the footage darkened and greyed with the light kept on them; annotate {start, end, notes [{text, at, point [x, y], from? [x, y]}] (1–5), tag?, look? (default true)} red handwritten notes with a line each to what they name in the picture beneath, written on one by one; call {start, end, color blue|red} a 911 call or voicemail: the picture darkened, a glowing waveform across it, the subtitles in the span turned into the caller's words under it (add subtitles first); markers takes add/remove as the markers tool; date_title builds the date cut-in's date from text (\"July 22, 2023\"), start and end: white Geist 600 ~120 centred with only the house drop shadow (no box, no glow), rising letter by letter and fading out, over an adjustment darkening the picture (darken: false leaves that out; the audit flags a boxed or glowing date as date_style); place_label builds the map's place label from text (the street or place only), start (the marker's reveal), end, map (the map's clip id; the building's track comes from the map itself, so building_track or building is only needed for a map rendered on another Mac): the house label (white Geist 600, opaque black box, red border, soft shadow) just above the building, pinned to it, fading in and out; title_collage builds a compilation's title card (a courtroom compilation, its title starting \"When…\") from title (the video's title; shown in capitals), photos (2–6 pictures' media ids, one per case: the person each is about; a still_frame of a hearing works), start, end, and optionally backdrop (a courtroom shot: footage, from backdrop_at seconds, or a picture): the photos cropped to one size and framed in white, half in a row above and the rest below, popping in one after another, the title between the rows in big white Geist 900 capitals with a soft glow, over the backdrop darkened and pushing in slowly (a dark wood-brown without one); the interrogation intro's graphics (Red Thread's look; INTERROGATION in your instructions): intro_captions {start, end, emphasis: [subtitle clip ids]} restyles the subtitles starting in the span as the teasers' captions: lines coming up word by word as they're said, flush left, in bodycam's caption look (glowing, on a see-through box with a soft drop shadow) in each speaker's colour, the emphasis lines (the lines that matter) in red words; countdown {start, end (the frame the interrogation tape rolls), label} \"INTERROGATION STARTS IN 01:18\" top left, ticking each second; fast_forward {start, end} over footage you play sped up there: black and white, the picture tearing in bursts, \"FF >>\" top right; pause {start, end, text, from?, side?} the room held still on the frame before (or `from`) with a slow push, greyed, the words typed small lower left (side \"right\" for lower right): a date, the story's turn or a line said over the interrogation, instead of words in the middle of the screen (add a shutter at start); disclaimer {start, end, text} \"DISCLAIMER\" in red over a short house text on black, ending where the tape rolls (only when the user asks for one); text_slam {text, start, end, color, darken} big red capitals coming up word by word as the narration says them over the picture darkened and grey; timeline_bar {from, to, start, end} two years in big red with a line drawing between them; date_title takes position \"bottom\" and place (the city, shown above the date) for the lower-third date over a top-down map; transition kind red_flash floods the picture red for 10 frames straddling at; blur_marks {clips?, leave? [the mark's text: one that isn't another outlet's, such as the court's own room tag or a camera label, left alone for good]} blurs every mark of another outlet still on screen (a channel's logo, a station's bug: the audit's watermarked_footage / watermarked_picture) with a blur stuck to its own shot, as a tracked mask: it starts and ends with the shot, follows its push-in, fades with its dissolve and is gone under a picture that covers it, and the still rectangles laid by hand over the same marks go (never lay a logo blur yourself; the audit flags a still one that outlives its shot as blur_off_shot); both_ears {select, side?} plays footage heard in one ear only (left or right), or split between them (a voice in each, as a call recorded on two sides), in both ears: the selected sound clips (or the sound linked to selected pictures; select.media takes a whole source) play the side of their source that carries the sound, or both mixed when it's split, found by measuring it, in both ears, in the preview and the export (side \"left\"/\"right\"/\"both\" to say it, \"stereo\" to put the source's own stereo back, kept as said; Edit V2 does this by itself after each turn, for sound that says no side); tidy_tracks needs no arguments. An operation's `as` names its result; later arguments use {\"$ref\":\"name\"} (added clip id) or {\"$ref\":\"name/shots/0/clip\"} (cover result). Examples: add as hero, then update select.ids [{\"$ref\":\"hero\"}]. dry_run validates without saving. Optional review_frames renders one contact sheet AFTER the commit; rendering failure is reported separately and never retries the edits. Returns revision, operation results, and mechanical issues. Prefer this over many batch/update calls. Commentary operations (all times frames): commentary_card {media,start,end,source_in?,background? (brand image media),label?,x?,y?,width?,height?,backdrop?} builds a sharp rounded glowing white-framed evidence image/video sliding up with a strong ease-out over a blurred dark copy or brand wallpaper, drifting gently; no source audio. commentary_text {text,start,end,motion? soft|slide|pop|typewriter,blur? (true),size? (76 at 1080),x?,y?,box?,align? left} makes selective house emphasis, fixed phrase geometry for soft character-opacity sweep, whole-block ease-out slide or pop. commentary_chapter {text,number,start,end} makes an episode-neutral chapter slate. commentary_look {start,end} puts subtle grain and vignette over narration visuals only. All remain editable layers; no mandatory Windows desktop for commentary. commentary_profile {media,name?,background?,start,end,lines:[{text,at}],size?} builds a portrait left and 1–5 short fact bullets right; at is each line’s absolute timeline frame. The complete final list is laid out left aligned from the first frame, so its word-timed reveals never recenter. More commentary operations: commentary_youtube {media (the video's frame or youtube_reference's thumbnail),source_in?,title,channel,meta? (\"1.8M views • 6 days ago\"),duration? (\"9:53\"),avatar?,verified?,start,end} shows a referenced YouTube video as the channel page shows it, over the dark channel background; commentary_label {text,start,end,corner? top_left|top_right,size?} a white-on-black corner label stating the obvious (\"*COMPLETE CRASHOUT*\"); commentary_bumper {avatar,subscribe?,line?,subline?,start,end} the Internet Janitor channel bumper (avatar, name, tagline, Subscribe) with the intro's line under it (brand media from search_broll {queries:[]}); commentary_punch {clip,at:[frames],scales?,x?,y?} hard punch-ins on a video clip at the words that earn them, held, no animated zoom (replaces its scale move); commentary_leak {at,media} the channel's real stock light leak on a cut (media: brand_light_leak; add a whoosh or shutter at the cut). commentary_youtube_list {items:[{media,source_in?,title,meta?,duration?}] (2–4),start,end} rebuilds a channel's list of videos (a screenshot of several uploads) in the channel style, rows arriving one after another. commentary_punch now needs x and y (the person being talked about, project px from centre) or focus \"centre\"; a person in one corner of a split screen needs scales like [1.6, 2.0]. transition kind dissolve {at, frames? (12)} is a clean cross-dissolve: the shot starting at at fades in over the outgoing one from its own lead-in (it needs footage before its in-point); use it, or a plain cut, rather than light leaks for most changes. From the commentary guide: commentary_text red:[words] colours critical words red; commentary_label near:[x,y] (beside the person it's about) and typewriter:true (Animations 8, 8.1); commentary_location {text,start,end} bottom left (Animation 6); commentary_icon {media,name?,role?,start,end,blur?} a flat icon popping up over the blurred picture with a name and role under it (Animation 9); commentary_slide {at,frames?} the picture starting at at slides down from the top (Animation 7; add_sound_effect whoosh-3 at that moment); commentary_card push (up to 1.4) zooms into the picture while it's highlighted. commentary_player {clip, at, end?, frames? (36), back? (22, or false), title, channel, subscribers?, meta?, avatar?, subscribe?}: the full-screen video pulls back, still playing, into the YouTube watch page around it (title, channel, subscribe), every layer moving as one camera, eased in and out, drifting while it holds and zooming smoothly back to full screen over its last `back` frames (back: false holds the page to the cut). commentary_counter {start, end, from, to, frames? (40), x, y, size?, font?, color?, background?, box?, prefix?, suffix?}: a number counting up fast, easing out (a live viewer count climbing), placed over the number in a screenshot. Horror projects (style horror) use the same commentary operations, with Edit's horror look: commentary_look {start,end} lays the analog look (grain, vignette, chromatic aberration, sharpened faces, saturated colour) over EVERY frame of the span, footage and source clips alike, replacing any look it meets so it stays on top (run it over the whole video once the pictures are placed, and again after adding more); commentary_card shows a screenshot as its retro copy (softened, faint grid, roughened edges, drop shadow; made for you, same pixel size so highlight_evidence rects still match) or, with photo:true, a picture of a person or place in a white outline with a glow; it slides up slowly with a blur that clears as it lands, and darkens (not replaces) the footage running behind it, so keep footage playing under every card. A page (an article, thread or channel at least 900 px wide) instead fills the frame close, slowly pushing in, focus:[x,y] (image px) the words read at the middle, or scroll:true gliding from its top to its bottom (a profile scrolled through); full:false keeps it a card (a post over footage). In horror: commentary_text {text,start,end, look: bold|sans|serif|caption|quote|vhs, motion: rise|type|words (each word at the frame the voice says it; words_at only for words it doesn't say: one frame per word), at: center|top|bottom|lower_left, background_blur?, sub?, color: yellow} is a title rising out of a blur (white; words on the voice come a short phrase at a time); commentary_chapter {text, sub} a chapter title over the picture blurred behind it; commentary_location a serif place name; commentary_label a VHS name tag on black, lower left; commentary_profile {media, side: left|right, quote | lines} a picture beside typed words; commentary_icon {icon: person|phone|folder|document|camera|building|sword|image|ticket|plane|envelope|door|glass, color, label (the word under it), sub? (a smaller line under that), count? (that many in a row, appearing one by one), exit? left|right|up (off screen over its last frames), x?, y?} an icon Edit draws over its word; commentary_lens {start,end,strength 0.1-1} After Effects' CC Lens; a desktop is an XP one (Internet Explorer on an old YouTube player for a video_player window); a region blur becomes a mosaic.",
+    "description": "Apply a complete section or a revision in ONE atomic save. Requires base_rev from get_edit_context; a stale revision or invalid operation saves NOTHING. Operations run in memory; intermediate overlaps are allowed if the final project validates. ALL times in a plan are FRAMES (the model's own units; get_edit_context's cut-in words are seconds: multiply by fps). op add takes clip with start and duration (required; omit id and track to choose them; track \"new\" makes one, in update too). A clip's parent (a clip id: footage, a card, a text) makes it move with that clip, as parenting in After Effects: place it as it sits over the parent at rest (the parent's own transform) and the parent's keyframes and shake carry it, its blur's box and leader too. A box blur over a picture that moves (a card sliding in, a push-in) gets that picture as its parent by itself and stops at its edges; a label or arrow riding a moving card takes parent; update/delete/keyframes use select {ids?,track?,label?,media?,type?,name_prefix?,start?,end?} (all filters intersect); update takes patch, and moving or trimming one half of a linked pair moves the other with it, as delete removes both (unlinked: true to touch only the selected); keyframes takes param,keyframes; cover_cut_in takes the same cut_in/shots/look/into/push as cover_cut_in (a shot can be a desktop); transition builds a house transition at a cut in one line: kind drop (the vertical slam, 6 frames straddling at), flash (white, 6 frames, fading; with a shutter), dip (to black and back, frames 12 centred on at), open (the reverse dip that opens the video; no at), light_leak (warm orange light sweeping across and burning to white on the cut, 16 frames straddling at: the courtroom's flash) or burn (the picture burning out warm to near white and back, 12 frames straddling at, named \"Bridge flash\": the interrogation's); its sound goes in the batch; evidence_board builds a whole evidence board from start and end (frames: where the board begins and the next shot starts) and items [{media (an image's id), label (a short handwritten note, e.g. \"zip ties\"), at (the timeline frame of the first word that names it, the start of its phrase: that photo is centred and its shutter clicks then)}] (1–8, at increasing; illustrative: true adds a small \"Illustrative images\" in the corner; title: a handwritten heading over the first photo (\"Nevaeh's account\", \"Prior reports\"), written on as the board comes in; older plans' frames/pan per item still work): framed photos on paper and ONE continuous camera glide down them, easing a little as it passes each photo (to ~70% of its average speed) and picking up between (never a hold or a stop), picking up from a slow drift before the first and settling into one after the last, each note writing itself on as its photo arrives; returns end, centred and shutters: each photo's moment gets a \"board photo\" timeline marker and a quiet camera shutter whose click lands on it (shutters: false for none; a shutter already within 8 frames, such as the cut's, stands in) (EVIDENCE BOARD in the cut-ins skill); desktop builds the Windows screen (cut-ins skill), for what footage can't show: start, end (frames, at least 3 s), windows [{app photo_viewer|notepad|video_player|browser|dialog|email|messenger|forum, media (a picture for a photo_viewer, footage for a video_player, a page capture for a browser: Internet Explorer on the page, url its address bar, scroll: true to scroll slowly down a capture_evidence full_page one), lines (a notepad's 1–6 short notes as the narration says them; horror's XP windows type theirs on too: a dialog's message, 1–2 lines; an email's 1–8, \"From: Jonathan\", \"Subject: …\" (bold) then the message; a messenger's 1–8, \"Name: message\" each; a forum's 1–8 posts, \"Name: post\" each), at (the frame it opens) or said (the words naming it), x?, y? (centre, a share of the desktop), width?, z?, label? (\"illustrative image\"; never \"actual image\" in a window)}], open? (default true: the camera starts zoomed into a Video Player playing on from the footage before start, zooms out slowly, glides to each window as it opens, and at the end comes back to that same player, whose footage has changed to what plays after end, and zooms into it: the zoom out and in are the transitions), exit? (false: don't zoom back in): windows never overlap and a picture or footage is never in two windows; returns the windows and lines_at, marked \"desktop window opens\"/\"desktop line\" for clicks and typing; file_viewer {media, start, end, x?, y? (centre, px from the frame's centre; leave them out and every viewer opens in the same house place, right of centre: the team wants them \"in roughly the same position\"), width (share of the frame, 0.28), name? (white monospace on its bottom edge: \"LARRY SCOTT\"), source_in? for footage} floats a photo or footage in a thin dark \"File Viewer\" frame over a map or a scene (the team's map references), easing in and drifting slowly; film_look {start, end, tag? (\"actual photo\", \"reenactment\", \"illustrative\": shown as \"[ACTUAL PHOTO]\" bottom left), soft_edges? (tilt-shift blur top and bottom), strength? \"light\"} lays the team's overlay over what plays beneath (a photo full frame, a B-roll shot): grain, faint scan lines, a faded print, a heavy vignette, less colour; fill_frame {clips?, start?, end?} scales every picture with black round it (the audit's letterboxed: a 3:2 tape, a portrait photo, a punch-in moved off its picture) up to fill the frame, each push and punch-in kept, x/y kept inside the picture; ease_vignettes {start?, end?} fades every vignette that snaps on or off (the audit's vignette_snaps) over 12 frames where no other vignette carries on; red_quote {text (their exact words) or lines (2–3), start, end, face? [x, y] (a point on the speaker's head, px from the centre; left out, the face found in the footage under it, answered as face_found), at? [x, y], line_at?} the team's quote: red glowing words in curly quotes beside the speaker with a short red line to them, over the footage darkened and greyed with the light kept on them; annotate {start, end, notes [{text, at, point [x, y], from? [x, y]}] (1–5), tag?, look? (default true)} red handwritten notes with a line each to what they name in the picture beneath, written on one by one; call {start, end, color blue|red} a 911 call or voicemail: the picture darkened, a glowing waveform across it, the subtitles in the span turned into the caller's words under it (add subtitles first); markers takes add/remove as the markers tool; date_title builds the date cut-in's date from text (\"July 22, 2023\"), start and end: white Geist 600 ~120 centred with only the house drop shadow (no box, no glow), rising letter by letter and fading out, over an adjustment darkening the picture (darken: false leaves that out; the audit flags a boxed or glowing date as date_style); place_label builds the map's place label from text (the street or place only), start (the marker's reveal), end, map (the map's clip id; the building's track comes from the map itself, so building_track or building is only needed for a map rendered on another Mac): the house label (white Geist 600, opaque black box, red border, soft shadow) just above the building, pinned to it, fading in and out; title_collage builds a compilation's title card (a courtroom compilation, its title starting \"When…\") from title (the video's title; shown in capitals), photos (2–6 pictures' media ids, one per case: the person each is about; a still_frame of a hearing works), start, end, and optionally backdrop (a courtroom shot: footage, from backdrop_at seconds, or a picture): the photos cropped to one size and framed in white, half in a row above and the rest below, popping in one after another, the title between the rows in big white Geist 900 capitals with a soft glow, over the backdrop darkened and pushing in slowly (a dark wood-brown without one); the interrogation intro's graphics (Red Thread's look; INTERROGATION in your instructions): intro_captions {start, end, emphasis: [subtitle clip ids]} restyles the subtitles starting in the span as the teasers' captions: lines coming up word by word as they're said, flush left, in bodycam's caption look (glowing, on a see-through box with a soft drop shadow) in each speaker's colour, the emphasis lines (the lines that matter) in red words; countdown {start, end (the frame the interrogation tape rolls), label} \"INTERROGATION STARTS IN 01:18\" top left, ticking each second; fast_forward {start, end} over footage you play sped up there: black and white, the picture tearing in bursts, \"FF >>\" top right; pause {start, end, text, from?, side?} the room held still on the frame before (or `from`) with a slow push, greyed, the words typed small lower left (side \"right\" for lower right): a date, the story's turn or a line said over the interrogation, instead of words in the middle of the screen (add a shutter at start); disclaimer {start, end, text} \"DISCLAIMER\" in red over a short house text on black, ending where the tape rolls (only when the user asks for one); text_slam {text, start, end, color, darken} big red capitals coming up word by word as the narration says them over the picture darkened and grey; timeline_bar {from, to, start, end} two years in big red with a line drawing between them; date_title takes position \"bottom\" and place (the city, shown above the date) for the lower-third date over a top-down map; transition kind red_flash floods the picture red for 10 frames straddling at; blur_marks {clips?, leave? [the mark's text: one that isn't another outlet's, such as the court's own room tag or a camera label, left alone for good]} blurs every mark of another outlet still on screen (a channel's logo, a station's bug: the audit's watermarked_footage / watermarked_picture) with a blur stuck to its own shot, as a tracked mask: it starts and ends with the shot, follows its push-in, fades with its dissolve and is gone under a picture that covers it, and the still rectangles laid by hand over the same marks go (never lay a logo blur yourself; the audit flags a still one that outlives its shot as blur_off_shot); both_ears {select, side?} plays footage heard in one ear only (left or right), or split between them (a voice in each, as a call recorded on two sides), in both ears: the selected sound clips (or the sound linked to selected pictures; select.media takes a whole source) play the side of their source that carries the sound, or both mixed when it's split, found by measuring it, in both ears, in the preview and the export (side \"left\"/\"right\"/\"both\" to say it, \"stereo\" to put the source's own stereo back, kept as said does this by itself after each turn, for sound that says no side); tidy_tracks needs no arguments. An operation's `as` names its result; later arguments use {\"$ref\":\"name\"} (added clip id) or {\"$ref\":\"name/shots/0/clip\"} (cover result). Examples: add as hero, then update select.ids [{\"$ref\":\"hero\"}]. dry_run validates without saving. Optional review_frames renders one contact sheet AFTER the commit; rendering failure is reported separately and never retries the edits. Returns revision, operation results, and mechanical issues. Prefer this over many batch/update calls. Commentary operations (all times frames): commentary_card {media,start,end,source_in?,background? (brand image media),label?,x?,y?,width?,height?,backdrop?} builds a sharp rounded glowing white-framed evidence image/video sliding up with a strong ease-out over a blurred dark copy or brand wallpaper, drifting gently; no source audio. commentary_text {text,start,end,motion? soft|slide|pop|typewriter,blur? (true),size? (76 at 1080),x?,y?,box?,align? left} makes selective house emphasis, fixed phrase geometry for soft character-opacity sweep, whole-block ease-out slide or pop. commentary_chapter {text,number,start,end} makes an episode-neutral chapter slate. commentary_look {start,end} puts subtle grain and vignette over narration visuals only. All remain editable layers; no mandatory Windows desktop for commentary. commentary_profile {media,name?,background?,start,end,lines:[{text,at}],size?} builds a portrait left and 1–5 short fact bullets right; at is each line’s absolute timeline frame. The complete final list is laid out left aligned from the first frame, so its word-timed reveals never recenter. More commentary operations: commentary_youtube {media (the video's frame or youtube_reference's thumbnail),source_in?,title,channel,meta? (\"1.8M views • 6 days ago\"),duration? (\"9:53\"),avatar?,verified?,start,end} shows a referenced YouTube video as the channel page shows it, over the dark channel background; commentary_label {text,start,end,corner? top_left|top_right,size?} a white-on-black corner label stating the obvious (\"*COMPLETE CRASHOUT*\"); commentary_bumper {avatar,subscribe?,line?,subline?,start,end} the Internet Janitor channel bumper (avatar, name, tagline, Subscribe) with the intro's line under it (brand media from search_broll {queries:[]}); commentary_punch {clip,at:[frames],scales?,x?,y?} hard punch-ins on a video clip at the words that earn them, held, no animated zoom (replaces its scale move); commentary_leak {at,media} the channel's real stock light leak on a cut (media: brand_light_leak; add a whoosh or shutter at the cut). commentary_youtube_list {items:[{media,source_in?,title,meta?,duration?}] (2–4),start,end} rebuilds a channel's list of videos (a screenshot of several uploads) in the channel style, rows arriving one after another. commentary_punch now needs x and y (the person being talked about, project px from centre) or focus \"centre\"; a person in one corner of a split screen needs scales like [1.6, 2.0]. transition kind dissolve {at, frames? (12)} is a clean cross-dissolve: the shot starting at at fades in over the outgoing one from its own lead-in (it needs footage before its in-point); use it, or a plain cut, rather than light leaks for most changes. From the commentary guide: commentary_text red:[words] colours critical words red; commentary_label near:[x,y] (beside the person it's about) and typewriter:true (Animations 8, 8.1); commentary_location {text,start,end} bottom left (Animation 6); commentary_icon {media,name?,role?,start,end,blur?} a flat icon popping up over the blurred picture with a name and role under it (Animation 9); commentary_slide {at,frames?} the picture starting at at slides down from the top (Animation 7; add_sound_effect whoosh-3 at that moment); commentary_card push (up to 1.4) zooms into the picture while it's highlighted. commentary_player {clip, at, end?, frames? (36), back? (22, or false), title, channel, subscribers?, meta?, avatar?, subscribe?}: the full-screen video pulls back, still playing, into the YouTube watch page around it (title, channel, subscribe), every layer moving as one camera, eased in and out, drifting while it holds and zooming smoothly back to full screen over its last `back` frames (back: false holds the page to the cut). commentary_counter {start, end, from, to, frames? (40), x, y, size?, font?, color?, background?, box?, prefix?, suffix?}: a number counting up fast, easing out (a live viewer count climbing), placed over the number in a screenshot. Horror projects (style horror) use the same commentary operations, with Edit's horror look: commentary_look {start,end} lays the analog look (grain, vignette, chromatic aberration, sharpened faces, saturated colour) over EVERY frame of the span, footage and source clips alike, replacing any look it meets so it stays on top (run it over the whole video once the pictures are placed, and again after adding more); commentary_card shows a screenshot as its retro copy (softened, faint grid, roughened edges, drop shadow; made for you, same pixel size so highlight_evidence rects still match) or, with photo:true, a picture of a person or place in a white outline with a glow; it slides up slowly with a blur that clears as it lands, and darkens (not replaces) the footage running behind it, so keep footage playing under every card. A page (an article, thread or channel at least 900 px wide) instead fills the frame close, slowly pushing in, focus:[x,y] (image px) the words read at the middle, or scroll:true gliding from its top to its bottom (a profile scrolled through); full:false keeps it a card (a post over footage). In horror: commentary_text {text,start,end, look: bold|sans|serif|caption|quote|vhs, motion: rise|type|words (each word at the frame the voice says it; words_at only for words it doesn't say: one frame per word), at: center|top|bottom|lower_left, background_blur?, sub?, color: yellow} is a title rising out of a blur (white; words on the voice come a short phrase at a time); commentary_chapter {text, sub} a chapter title over the picture blurred behind it; commentary_location a serif place name; commentary_label a VHS name tag on black, lower left; commentary_profile {media, side: left|right, quote | lines} a picture beside typed words; commentary_icon {icon: person|phone|folder|document|camera|building|sword|image|ticket|plane|envelope|door|glass, color, label (the word under it), sub? (a smaller line under that), count? (that many in a row, appearing one by one), exit? left|right|up (off screen over its last frames), x?, y?} an icon Edit draws over its word; commentary_lens {start,end,strength 0.1-1} After Effects' CC Lens; a desktop is an XP one (Internet Explorer on an old YouTube player for a video_player window); a region blur becomes a mosaic.",
     "inputSchema": {
       "properties": {
         "base_rev": {
@@ -370,54 +351,6 @@
       "type": "object"
     },
     "name": "get_project"
-  },
-  {
-    "description": "Add a text clip. Times in seconds. Picks a free video track above existing clips unless track is given.",
-    "inputSchema": {
-      "properties": {
-        "animation": {
-          "description": "TextAnimation.",
-          "type": "object"
-        },
-        "color": {
-          "description": "Timeline label colour.",
-          "type": "string"
-        },
-        "duration": {
-          "description": "Seconds.",
-          "type": "number"
-        },
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        },
-        "start": {
-          "description": "Seconds.",
-          "type": "number"
-        },
-        "style": {
-          "description": "Partial TextStyle.",
-          "type": "object"
-        },
-        "text": {
-          "type": "string"
-        },
-        "track": {
-          "description": "Track id (optional).",
-          "type": "string"
-        },
-        "transform": {
-          "type": "object"
-        }
-      },
-      "required": [
-        "text",
-        "start",
-        "duration"
-      ],
-      "type": "object"
-    },
-    "name": "add_text"
   },
   {
     "description": "Add any clip (video/audio/text/adjustment/solid/waveform) using the model in the server instructions. Omit id. duration is its length in frames at the edit's fps: left out, a clip of footage or sound runs from source_in to its media's end; a text, solid, adjustment or waveform needs it. If track is omitted a free track of the right kind is chosen (created if needed); track \"new\" puts it on a new track on top of the rest. A clip's parent (a clip id: footage, a card, a text) makes it move with that clip, as parenting in After Effects: place it as it sits over the parent at rest (the parent's own transform) and the parent's keyframes and shake carry it, its blur's box and leader too. A box blur over a picture that moves (a card sliding in, a push-in) gets that picture as its parent by itself and stops at its edges; a label or arrow riding a moving card takes parent.",
@@ -781,6 +714,29 @@
     "name": "import_media"
   },
   {
+    "description": "Remove unused media items from the project (e.g. a file imported by mistake). Refuses any media id still referenced by a clip on the timeline.",
+    "inputSchema": {
+      "properties": {
+        "media_ids": {
+          "description": "Media ids to remove (each must be unused on the timeline).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "media_ids"
+      ],
+      "type": "object"
+    },
+    "name": "remove_media"
+  },
+  {
     "description": "Keep a found image (from collect_images / look_at_found, by its id) and put it in the project's media; returns the media id to place, e.g. a mugshot for the outro. It must be this case's: its page has to name the case's people (or be a saved article), else nothing is kept and it says why.",
     "inputSchema": {
       "properties": {
@@ -849,7 +805,7 @@
     "name": "still_frame"
   },
   {
-    "description": "Look through a media file (the whole source, not just what's on the timeline): evenly spaced frames between start and end (seconds of the file) in one grid image. Each frame is labelled with its number and its time in the file, a ruler over each row. For finding B-roll moments that show what a cut-in says. Single moments in several files: one batch of them, not a call each. To study a reference frame by frame (a graphic or move the person wants you to learn from): every_frame shows each of the file's frames between start and end, count to a sheet, sheet after sheet (at most 120 frames a look: carry on from where it says); times shows the moments you name; detail \"full\" shows each frame as a picture of its own, as the file has it, to read every small element (at most 8 a look). Take the time it takes: all of the moments the person points to, every frame, and full size where small text or detail matters. zoom crops the frames to one region at the file's own pixels (the moments in times, or every_frame from start to end, at most 24).",
+    "description": "Look through a media file (the whole source, not just what's on the timeline) or an exported video on disk via path (no import needed): evenly spaced frames between start and end (seconds of the file) in one grid image. Each frame is labelled with its number and its time in the file, a ruler over each row. For finding B-roll moments that show what a cut-in says, or inspecting an export without importing it into the project. Single moments in several files: one batch of them, not a call each. To study a reference frame by frame (a graphic or move the person wants you to learn from): every_frame shows each of the file's frames between start and end, count to a sheet, sheet after sheet (at most 120 frames a look: carry on from where it says); times shows the moments you name; detail \"full\" shows each frame as a picture of its own, as the file has it, to read every small element (at most 8 a look). Take the time it takes: all of the moments the person points to, every frame, and full size where small text or detail matters. zoom crops the frames to one region at the file's own pixels (the moments in times, or every_frame from start to end, at most 24).",
     "inputSchema": {
       "properties": {
         "columns": {
@@ -864,6 +820,11 @@
           "type": "number"
         },
         "media_id": {
+          "description": "A project media id (omit if inspecting a local file via path).",
+          "type": "string"
+        },
+        "path": {
+          "description": "Optional: a local video or image path on disk (such as an exported video) to inspect directly without importing it into the project.",
           "type": "string"
         },
         "project_id": {
@@ -920,9 +881,7 @@
           }
         }
       },
-      "required": [
-        "media_id"
-      ],
+      "required": [],
       "type": "object"
     },
     "name": "look_at_media"
@@ -1151,95 +1110,6 @@
       "type": "object"
     },
     "name": "cover_cut_in"
-  },
-  {
-    "description": "A tilted 3D view of a place from Google's photorealistic 3D map (real buildings and trees, darker exposure and a vignette, the building at the place marked in glowing red), imported as footage: by default a moving shot, the camera slowly circling the building and closing in while aimed at it (it answers once the first frame and the building track are in, usually well under a minute, and renders the rest in the background: place it right away; the media is the first frame until the footage swaps in, and exports wait for it. Not in within a minute (maps ahead of it, a busy Mac): a dark frame stands in, the first frame and then the footage take its place by themselves, and labels on it pin themselves to the building then: never ask for it again), or a still. Give the place as an address or name (\"Kent Police Department, Kent, Washington\"; Google finds it and the building's outline) or lat/lon. Each new view is a paid map session (a few a day): get it right the first time, and asking for the same view again reuses the footage. Returns the media id, the address it found, whether the building was outlined and where it sits in the frame (`building`: x, top, bottom, left, right in timeline transform coordinates; for a moving shot also `building_track`, where it is every half second), to place text by it.",
-    "inputSchema": {
-      "properties": {
-        "heading": {
-          "description": "Compass direction the camera faces in degrees at the start; default -25.",
-          "type": "number"
-        },
-        "highlight": {
-          "description": "Mark the building in red (default true).",
-          "type": "boolean"
-        },
-        "highlight_after": {
-          "description": "Reveal the marker after this many source seconds, e.g. once a date title has faded away (default 0). Building tracking is returned even while hidden.",
-          "type": "number"
-        },
-        "highlight_fade": {
-          "description": "Marker reveal fade duration in seconds (default 0, immediate).",
-          "type": "number"
-        },
-        "lat": {
-          "type": "number"
-        },
-        "lon": {
-          "type": "number"
-        },
-        "orbit": {
-          "description": "Degrees the camera circles the building over the shot, positive to its right (default 15).",
-          "type": "number"
-        },
-        "pitch": {
-          "description": "Tilt from straight down in degrees; default 55.",
-          "type": "number"
-        },
-        "place": {
-          "type": "string"
-        },
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        },
-        "push": {
-          "description": "How much closer the camera ends, as a fraction of the range (default 0.12).",
-          "type": "number"
-        },
-        "range": {
-          "description": "Camera distance in metres at the start: 170 (default) close on the building, ~330 the block around it, 800+ the neighbourhood.",
-          "type": "number"
-        },
-        "seconds": {
-          "description": "Length of the moving shot in seconds: only as long as its clips will use, plus a second (default 6, at most 12). Every frame waits on map tiles, so a longer shot holds up the export.",
-          "type": "number"
-        },
-        "still": {
-          "description": "A still picture instead of a moving shot (30 s of footage, for a push-in).",
-          "type": "boolean"
-        },
-        "marker": {
-          "type": "string",
-          "enum": [
-            "building",
-            "dot"
-          ],
-          "description": "building (default): the building glowing red; dot: a glowing dot on the place (the team's map references)."
-        },
-        "marker_color": {
-          "type": "string",
-          "enum": [
-            "blue",
-            "yellow",
-            "red"
-          ],
-          "description": "The dot's colour (default blue)."
-        },
-        "tone": {
-          "type": "string",
-          "enum": [
-            "natural",
-            "dark",
-            "night"
-          ],
-          "description": "natural (default), dark (darker and greyer, so windows and labels stand out) or night (dark blue)."
-        }
-      },
-      "required": [],
-      "type": "object"
-    },
-    "name": "map_view"
   },
   {
     "description": "Mark moments to plan sounds on (no arguments: list them). A moment in a source (add {name, note?, media, time: source seconds} or {name, note?, clip, frame: the timeline frame where that clip shows it}) stays on that moment however its clips move; a moment of the edit itself (add {name, note?, frame}) stays on the timeline. Then place sounds on them by name (add_sound_effect / add_from_library markers). remove [{name?, media?, frame?}] removes every match. Also an apply_edit_plan op. Evidence boards mark each photo themselves. Returns the markers now set (name@frame; name media@seconds → frames shown).",
@@ -1535,7 +1405,7 @@
     }
   },
   {
-    "description": "The feedback to fix, called first whenever the user mentions it (\"do you see feedback?\"). Two kinds: the team's own notes left in Edit at the playhead ([app:id]: their moment now, the clip there, a box drawn on the picture), and the review's open notes from Repack (feedback.spheceo.com), when Edit hasn't handed them to you ([id]). Load the feedback skill, fix them, and call feedback_done / feedback_unfixed / feedback_answer after each, with the id as given. Only when asked: nothing is pulled by itself. Nothing is shared when your turn ends: say it's fixed in the edit and goes up on the review link when they ask you to put it up (share_for_review) or from Export → Send for feedback. Any of the team's own notes you didn't answer go back in their queue.",
+    "description": "The feedback to fix, called first whenever the user mentions it (\"do you see feedback?\"). Two kinds: the team's own notes left in Edit at the playhead ([app:id]: their moment now, the clip there, a box drawn on the picture), and the review's open notes from Repack (feedback.spheceo.com), when Edit hasn't handed them to you ([id]). Fix them (each note is also a pattern: find its cause and fix it everywhere it is), and call feedback_done / feedback_unfixed / feedback_answer after each, with the id as given. Only when asked: nothing is pulled by itself. Nothing is shared when your turn ends: say it's fixed in the edit and goes up on the review link when they ask you to put it up (share_for_review) or from Export → Send for feedback. Any of the team's own notes you didn't answer go back in their queue. A note changes only what it names (Sphe, Dec 1: JJ asked for one picture per case on a title card and the agent built a new graphic and dropped a case): keep the graphic or style that's there, its design, background, fonts, layout, timing and sounds, and change only what the note names, such as its pictures or words. If the graphic can't do it, say so with feedback_unfixed rather than building a different one.",
     "inputSchema": {
       "properties": {
         "again": {
@@ -2936,7 +2806,7 @@
           "type": "string"
         },
         "asked": {
-          "description": "Only for a picture from a map site in an Edit V2 project (refused there otherwise: its maps are edit-map's 3D city): the person's own words asking for that kind of map, quoted from their message.",
+          "description": "Only for a picture from a map site in an edit (refused there otherwise: its maps are edit-map's 3D city): the person's own words asking for that kind of map, quoted from their message.",
           "type": "string"
         }
       },
@@ -3053,72 +2923,12 @@
           "type": "integer"
         },
         "asked": {
-          "description": "Only for a picture from a map site in an Edit V2 project (refused there otherwise: its maps are edit-map's 3D city): the person's own words asking for that kind of map, quoted from their message.",
+          "description": "Only for a picture from a map site in an edit (refused there otherwise: its maps are edit-map's 3D city): the person's own words asking for that kind of map, quoted from their message.",
           "type": "string"
         }
       },
       "required": [
         "url"
-      ]
-    }
-  },
-  {
-    "name": "highlight_evidence",
-    "description": "Draw red marker ink over real screenshot words. on is commentary_card’s photo clip id; rects are exact image-pixel boxes x/y/width/height. start/end in timeline frames stay inside that card. Strokes reveal sequentially, Multiply keeps the source’s black text visible, and the marks inherit its slide/push and end with its shot. Does not alter or invent source text. dark:true for a dark post (X, dark mode: white words on black): the red goes behind the words with Screen, so they stay white on a red bar sweeping left to right, as the reference's tweets are highlighted. One rectangle per line of the quote: a rectangle over several lines is split into one mark per line (the lines read off the screenshot).",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        },
-        "on": {
-          "type": "string"
-        },
-        "start": {
-          "type": "integer"
-        },
-        "end": {
-          "type": "integer"
-        },
-        "draw_frames": {
-          "type": "integer"
-        },
-        "rects": {
-          "type": "array",
-          "maxItems": 8,
-          "items": {
-            "type": "object",
-            "properties": {
-              "x": {
-                "type": "number"
-              },
-              "y": {
-                "type": "number"
-              },
-              "width": {
-                "type": "number"
-              },
-              "height": {
-                "type": "number"
-              }
-            },
-            "required": [
-              "x",
-              "y",
-              "width",
-              "height"
-            ]
-          }
-        },
-        "dark": {
-          "description": "The screenshot is white text on a dark background. Default false (black text on white: Multiply).",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "on",
-        "rects"
       ]
     }
   },
@@ -3164,65 +2974,6 @@
       },
       "required": [
         "url"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "commentary_tweet",
-    "description": "A post on X rebuilt as our own graphic. It shows avatar, name, @handle · time, the post's words in crisp type and its picture, rising in together over the dark channel background, with red bars sweeping in behind the highlight phrases (white words stay white). Use it for every post the narration refers to instead of a blurry recording or screenshot of one. Details from tweet_reference, or read off a screenshot when the post is gone; the picture from capture_evidence or a still_frame crop. start/end are timeline frames. Words exactly as posted (house words starred), never reworded.",
-    "inputSchema": {
-      "properties": {
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        },
-        "name": {
-          "type": "string",
-          "description": "Display name."
-        },
-        "handle": {
-          "type": "string",
-          "description": "Without or with @."
-        },
-        "time": {
-          "type": "string",
-          "description": "As X shows it: \"11h\", \"Mar 3, 2025\"."
-        },
-        "text": {
-          "type": "string",
-          "description": "The post's words exactly."
-        },
-        "avatar": {
-          "type": "string",
-          "description": "Image media id."
-        },
-        "media": {
-          "type": "string",
-          "description": "The post's picture or video frame (media id)."
-        },
-        "source_in": {
-          "type": "number"
-        },
-        "highlight": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "Phrases of the text to highlight, in order (\"threatening to R*pe & D*x a fan\"), not the whole post."
-        },
-        "start": {
-          "type": "integer"
-        },
-        "end": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "name",
-        "text",
-        "start",
-        "end"
       ],
       "type": "object"
     }
@@ -3274,105 +3025,6 @@
         }
       },
       "required": [
-        "start",
-        "end"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "commentary_channel",
-    "description": "A YouTube channel's header as a small dark panel over the footage. Avatar, name, @handle · subscribers, the first line of its description and Subscribe rise in together, with the editorial caption below (the guide's Animation 3: CjTheseDays with MRBEAST'S BROTHER under it). Details from youtube_reference on the channel's link; subscribe from search_broll {queries:[]}'s brand_subscribe. Once per channel in a video.",
-    "inputSchema": {
-      "properties": {
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        },
-        "handle": {
-          "type": "string"
-        },
-        "subscribers": {
-          "type": "string",
-          "description": "As YouTube writes it: 4.1m."
-        },
-        "videos": {
-          "type": "string"
-        },
-        "description": {
-          "type": "string"
-        },
-        "avatar": {
-          "type": "string",
-          "description": "Image media id."
-        },
-        "subscribe": {
-          "type": "string",
-          "description": "brand_subscribe media id."
-        },
-        "caption": {
-          "type": "string",
-          "description": "The line under it."
-        },
-        "y": {
-          "type": "number"
-        },
-        "start": {
-          "type": "integer"
-        },
-        "end": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "name",
-        "start",
-        "end"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "commentary_rotate",
-    "description": "A channel's page in a slight 3D tilt that slowly turns. The guide's Animation 2 (\"Rotate\"): the page's dark-mode screenshot held on the YouTube ground (#1B1B1C), its plane turning about its vertical axis in perspective (default -14° to -6°, the right side away) with a slow push, rendered as a video and placed full frame. Once per channel in a video; not for every mention.",
-    "inputSchema": {
-      "properties": {
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        },
-        "media": {
-          "type": "string",
-          "description": "The channel page's screenshot (image media)."
-        },
-        "start": {
-          "type": "integer"
-        },
-        "end": {
-          "type": "integer"
-        },
-        "from": {
-          "type": "number",
-          "description": "Degrees at the start (default -14)."
-        },
-        "to": {
-          "type": "number",
-          "description": "Degrees at the end (default -6)."
-        },
-        "push": {
-          "type": "number",
-          "description": "Scale at the end (default 1.04)."
-        },
-        "width": {
-          "type": "number",
-          "description": "The screenshot's share of the frame's width (default 0.82)."
-        }
-      },
-      "required": [
-        "media",
         "start",
         "end"
       ],
@@ -3469,110 +3121,6 @@
         "case_number",
         "at"
       ]
-    }
-  },
-  {
-    "name": "commentary_arrow",
-    "description": "A red arrow drawn toward a person with their name at its tail. The words pop up, then the arrow draws from them to the person (the team: an arrow with text toward the left saying \"Paramount CEO\"; \"a red arrow with text towards Adin, which says Adin Ross\"). at: [x, y] the person's point (project px from the centre); side: where the words sit (left, right, above, below); track: {time, box: [x0, y0, x1, y1] top-left project px, boxes?} instead of at keeps arrow and words on the person as the camera moves (track_region), the arrow's point on the box's centre.",
-    "inputSchema": {
-      "properties": {
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        },
-        "text": {
-          "type": "string"
-        },
-        "at": {
-          "type": "array",
-          "items": {
-            "type": "number"
-          }
-        },
-        "side": {
-          "type": "string",
-          "enum": [
-            "left",
-            "right",
-            "above",
-            "below"
-          ]
-        },
-        "length": {
-          "type": "number",
-          "description": "Arrow length at 1080p (default 230)."
-        },
-        "size": {
-          "type": "number",
-          "description": "Words' size at 1080p (default 64)."
-        },
-        "track": {
-          "type": "object",
-          "properties": {
-            "time": {
-              "type": "number"
-            },
-            "box": {
-              "type": "array",
-              "items": {
-                "type": "number"
-              }
-            },
-            "boxes": {
-              "type": "array"
-            }
-          }
-        },
-        "start": {
-          "type": "integer"
-        },
-        "end": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "text",
-        "start",
-        "end"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "commentary_web",
-    "description": "The spider web of the people behind someone, as M's reference does it (Dr Insanity's, youtu.be/ppBajdOW9DU?t=69, measured frame by frame). One camera pulls back from the middle picture filling the frame (from_full, default true) and reveals the whole board at once, the other pictures flying in from the edges with motion blur; it keeps drifting out as it settles. Glowing red strings then grow out of the middle to the inner ring together (1.44 s in, or each one's at: the frame of the word naming them) and on out to the outer ring and round it 1.24 s after. Red-framed glowing pictures on black with a faint red haze and drifting dust, a name tag under each; blur: true keeps a person a mystery, picture and tag. The reference's board has 12 around the middle: 8-12 look like it (add pictures of the story without a name to fill it). centre: {media, name, source_in?} (the footage just on screen makes the pull-back seamless); nodes: 2-12 [{media, name?, blur?, at?, ring?: 2 (outside, beside the inner one listed before it; only when the six inner places are full or it hangs off that one), slot?: top|bottom|ul|ur|ll|lr|tl|tr|ml|mr|bl|br}]. Needs at least 3 s; put whoosh-3 on its start.",
-    "inputSchema": {
-      "properties": {
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        },
-        "centre": {
-          "type": "object"
-        },
-        "nodes": {
-          "type": "array",
-          "items": {
-            "type": "object"
-          }
-        },
-        "from_full": {
-          "type": "boolean"
-        },
-        "start": {
-          "type": "integer"
-        },
-        "end": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "centre",
-        "nodes",
-        "start",
-        "end"
-      ],
-      "type": "object"
     }
   },
   {
@@ -3689,47 +3237,6 @@
     "name": "import_music"
   },
   {
-    "description": "A Short's callout introducing someone (\"WANTED SUSPECT\"): a freeze cut in on them, the words above, an arrow to them. Once or twice a Short, on the person the story is about as they first appear: who they are in two or three words (\"WANTED SUSPECT\", \"DRUNK DRIVER\", \"THE MAYOR'S DAUGHTER\"). Their words keep playing under it.",
-    "inputSchema": {
-      "properties": {
-        "text": {
-          "description": "Two or three words; the last is the big line.",
-          "type": "string"
-        },
-        "at": {
-          "description": "The timeline frame to freeze.",
-          "type": "integer"
-        },
-        "point": {
-          "description": "[x, y]: the top of the person's head at that frame, project px from the frame's centre.",
-          "items": {
-            "type": "number"
-          },
-          "type": "array"
-        },
-        "hold": {
-          "description": "Frames it holds (default 1.2 s).",
-          "type": "integer"
-        },
-        "zoom": {
-          "description": "How much tighter the frozen frame is cut in (default 1.25, at most 2).",
-          "type": "number"
-        },
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "text",
-        "at",
-        "point"
-      ],
-      "type": "object"
-    },
-    "name": "shorts_callout"
-  },
-  {
     "description": "Add a cut-in the script doesn't have at a cut, ready for generate_voiceover. Then cover it and give it its transitions as any cut-in.",
     "inputSchema": {
       "properties": {
@@ -3755,7 +3262,7 @@
     "name": "add_cut_in"
   },
   {
-    "description": "Look at a coded effect (an Edit V2 project): stills of it at the seconds you give, drawn by the same page the viewer plays, with its length, what a frame costs to play from each of them on this computer (so you know it plays live), and everything its page gets wrong (an error it threw, a rule of the effect contract it breaks). Look after every change, at the moments the change touches: you can't see the effect any other way. The pictures come in the order of `times`. every_frame: each frame of a stretch (start–end, at most 48), for what moves between frames (a shimmer, a jitter, an ease): 24 frames or more are looked at frame by frame for you, and you get what moves and what moves wrongly in words with the frames that show it (detail \"full\": every frame yourself); beside {media_id, start}: each frame next to the reference's at the same moment (at most 24); grid: a lettered grid over both, to say where things sit; zoom: a region at full size; detail \"full\": stills at the frame's size.",
+    "description": "Look at a coded effect: stills of it at the seconds you give, drawn by the same page the viewer plays, with its length, what a frame costs to play from each of them on this computer (so you know it plays live), and everything its page gets wrong (an error it threw, a rule of the effect contract it breaks). Look after every change, at the moments the change touches: you can't see the effect any other way. The pictures come in the order of `times`. every_frame: each frame of a stretch (start–end, at most 48), for what moves between frames (a shimmer, a jitter, an ease): 24 frames or more are looked at frame by frame for you, and you get what moves and what moves wrongly in words with the frames that show it (detail \"full\": every frame yourself); beside {media_id, start}: each frame next to the reference's at the same moment (at most 24); grid: a lettered grid over both, to say where things sit; zoom: a region at full size; detail \"full\": stills at the frame's size.",
     "inputSchema": {
       "properties": {
         "name": {
@@ -3837,7 +3344,7 @@
   },
   {
     "name": "fetch_font",
-    "description": "Bring a Google Fonts family into this project (Edit V2), for its effects by name at once: when a reference's lettering is closer to a font Edit lacks. Fetch two or three candidates (search_web), set each beside the reference (look_at_effect beside, zoomed) before settling. All are open-licensed for video. save_to_library kind font keeps one for every agent.",
+    "description": "Bring a Google Fonts family into this project, for its effects by name at once: when a reference's lettering is closer to a font Edit lacks. Fetch two or three candidates (search_web), set each beside the reference (look_at_effect beside, zoomed) before settling. All are open-licensed for video. save_to_library kind font keeps one for every agent.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3863,7 +3370,7 @@
     }
   },
   {
-    "description": "Put a coded effect among the project's media (an Edit V2 project), so it's placed, moved and cut like footage: answers its media id and length. Place it with add_clip or apply_edit_plan as any video; the viewer plays its page live wherever its clip is. Call it again after changing the effect's length. Refused while the page has an error or breaks the effect contract (look_at_effect says which).",
+    "description": "Put a coded effect among the project's media, so it's placed, moved and cut like footage: answers its media id and length. Place it with add_clip or apply_edit_plan as any video; the viewer plays its page live wherever its clip is. Call it again after changing the effect's length. Refused while the page has an error or breaks the effect contract (look_at_effect says which).",
     "inputSchema": {
       "properties": {
         "name": {
@@ -3883,7 +3390,7 @@
     "name": "add_effect"
   },
   {
-    "description": "Give a coded effect one of the project's pictures (an Edit V2 project): a photo as it is, or a video's frame at `time`, copied into the effect's folder, the only place its page can load from. Answers the file's name to use in the page (beside scene.html) and its size in pixels.",
+    "description": "Give a coded effect one of the project's pictures: a photo as it is, or a video's frame at `time`, copied into the effect's folder, the only place its page can load from. Answers the file's name to use in the page (beside scene.html) and its size in pixels.",
     "inputSchema": {
       "properties": {
         "as": {
@@ -3915,7 +3422,7 @@
     "name": "effect_picture"
   },
   {
-    "description": "Give a coded effect moving footage or a sound's levels (Edit V2). A stretch of one of the project's videos is copied into the effect's folder as a video its page plays and seeks itself (seek(t) may return a Promise that resolves once the frame is shown), and its sound's levels as data, frame by frame (rms and 16 bands from low to high, each 0 to 1), for anything that moves with the sound, and the sound itself, its wave, to draw a waveform from. A sound gives only its levels and its wave. The sound itself goes on the timeline as an audio clip under the effect. Answers the files' names to load in the page and the footage's size.",
+    "description": "Give a coded effect moving footage or a sound's levels. A stretch of one of the project's videos is copied into the effect's folder as a video its page plays and seeks itself (seek(t) may return a Promise that resolves once the frame is shown), and its sound's levels as data, frame by frame (rms and 16 bands from low to high, each 0 to 1), for anything that moves with the sound, and the sound itself, its wave, to draw a waveform from. A sound gives only its levels and its wave. The sound itself goes on the timeline as an audio clip under the effect. Answers the files' names to load in the page and the footage's size.",
     "inputSchema": {
       "properties": {
         "as": {
@@ -3952,7 +3459,7 @@
   },
   {
     "name": "effect_track",
-    "description": "Track points in the footage under an effect and give the effect their path as data (Edit V2): Edit's tracker follows each box through the footage at the timeline (carried by the camera's own move, found again after it's lost or a cut), and writes <as>.track.js into the effect's folder, one entry a frame: each point's centre and size in frame pixels. The effect's code reads window.tracks.<as>.at(name, t) and draws there, so anything you make sticks to what's in the footage, never keyed by hand. One point follows something; two give its scale and turn; four at a surface's corners let you warp onto it (a screen, a wall, a car door). It answers where it lost a point: look there and track again with boxes.",
+    "description": "Track points in the footage under an effect and give the effect their path as data: Edit's tracker follows each box through the footage at the timeline (carried by the camera's own move, found again after it's lost or a cut), and writes <as>.track.js into the effect's folder, one entry a frame: each point's centre and size in frame pixels. The effect's code reads window.tracks.<as>.at(name, t) and draws there, so anything you make sticks to what's in the footage, never keyed by hand. One point follows something; two give its scale and turn; four at a surface's corners let you warp onto it (a screen, a wall, a car door). It answers where it lost a point: look there and track again with boxes.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4035,7 +3542,7 @@
   },
   {
     "name": "effect_beneath",
-    "description": "Give an effect the picture beneath it (Edit V2): what the tracks below its clip show over its span, rendered into its folder as beneath.mp4 (no sound; second t of it is second t of the effect), so its code can draw the footage itself, blurred, bent, refracted, magnified, shattered: a glass panel, a lens, a heat haze. Place the effect first. Edit keeps it in step by itself: when what's beneath changes or the clip moves, it's made again and the effect rendered again.",
+    "description": "Give an effect the picture beneath it: what the tracks below its clip show over its span, rendered into its folder as beneath.mp4 (no sound; second t of it is second t of the effect), so its code can draw the footage itself, blurred, bent, refracted, magnified, shattered: a glass panel, a lens, a heat haze. Place the effect first. Edit keeps it in step by itself: when what's beneath changes or the clip moves, it's made again and the effect rendered again.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4054,7 +3561,7 @@
     }
   },
   {
-    "description": "An effect's versions in V2's cloud (Edit V2). Every settled version of its code is kept there by itself once it renders, numbered, with when, who and why, and which one is in use: for going back (restore_effect) or seeing what changed.",
+    "description": "An effect's versions in Edit's library. Every settled version of its code is kept there by itself once it renders, numbered, with when, who and why, and which one is in use: for going back (restore_effect) or seeing what changed.",
     "inputSchema": {
       "properties": {
         "name": {
@@ -4074,7 +3581,7 @@
     "name": "effect_versions"
   },
   {
-    "description": "Put an effect's code back to one of its versions: this is how you undo a change to an effect (Edit V2). Its folder becomes that version's files, it plays and renders as it was, and the newer versions stay kept to come back to.",
+    "description": "Put an effect's code back to one of its versions: this is how you undo a change to an effect. Its folder becomes that version's files, it plays and renders as it was, and the newer versions stay kept to come back to.",
     "inputSchema": {
       "properties": {
         "name": {
@@ -4099,7 +3606,7 @@
     "name": "restore_effect"
   },
   {
-    "description": "Search V2's cloud for an effect or a sound to start from (Edit V2). Each comes with its category, when to use it and a brief on how to change it; only what's in use, unless you ask for what was put away. Look here before writing one from nothing. kind font lists the team's fonts, each there in every effect by its family name. Lists what this channel's edit style has of its own. With name: that one's note, brief and code, to see how the team builds such a thing.",
+    "description": "Search Edit's library for an effect or a sound to start from. Each comes with its category, when to use it and a brief on how to change it; only what's in use, unless you ask for what was put away. Look here before writing one from nothing. kind font lists the team's fonts, each there in every effect by its family name. Lists what this channel's edit style has of its own. With name: that one's note, brief and code, to see how the team builds such a thing.",
     "inputSchema": {
       "properties": {
         "archived": {
@@ -4136,7 +3643,7 @@
     "name": "library"
   },
   {
-    "description": "Bring an effect or a sound from V2's cloud into this project (Edit V2). Its files become a folder of yours (effects/<as>/) to place or change; a sound then needs make_sound.",
+    "description": "Bring an effect or a sound from Edit's library into this project. Its files become a folder of yours (effects/<as>/) to place or change; a sound then needs make_sound.",
     "inputSchema": {
       "properties": {
         "as": {
@@ -4174,7 +3681,7 @@
     "name": "use_from_library"
   },
   {
-    "description": "Keep an effect or a sound of this project's in V2's cloud for this channel's projects, or as its next version (a teacher's; Edit V2). Only when the person says to keep it or use it from now on. A font (kind font, name: its folder from fetch_font) is kept the same way, with a note on when it's the one to use; every agent's effects then have it by its family name. An effect or a sound is kept in this channel's edit style (a channel's project only): its group's when it's in one, unless for says this channel alone. Only the files its page loads go with it (never its references, tests or this video's footage).",
+    "description": "Keep an effect or a sound of this project's in Edit's library for this channel's projects, or as its next version (a teacher's). Only when the person says to keep it or use it from now on. A font (kind font, name: its folder from fetch_font) is kept the same way, with a note on when it's the one to use; every agent's effects then have it by its family name. An effect or a sound is kept in this channel's edit style (a channel's project only): its group's when it's in one, unless for says this channel alone. Only the files its page loads go with it (never its references, tests or this video's footage).",
     "inputSchema": {
       "properties": {
         "as": {
@@ -4241,7 +3748,7 @@
     "name": "save_to_library"
   },
   {
-    "description": "Take files out of an effect's folder in this project (Edit V2): the references, tests and footage it no longer needs. Its page stays. Kept again with save_to_library, the next version in the library is without them.",
+    "description": "Take files out of an effect's folder in this project: the references, tests and footage it no longer needs. Its page stays. Kept again with save_to_library, the next version in the library is without them.",
     "inputSchema": {
       "properties": {
         "name": {
@@ -4269,7 +3776,7 @@
     "name": "remove_effect_files"
   },
   {
-    "description": "Put an effect, a sound or a skill away in V2's cloud, or back (a teacher's; Edit V2). What the person means by deleting one, or by telling you to forget something you were told to remember (a memory is a skill): it leaves every list and every agent's mind, its versions kept. To forget one line of a longer skill, remember the skill again without it.",
+    "description": "Put an effect, a sound or a skill away in Edit's library, or back (a teacher's). What the person means by deleting one, or by telling you to forget something you were told to remember (a memory is a skill): it leaves every list and every agent's mind, its versions kept. To forget one line of a longer skill, remember the skill again without it.",
     "inputSchema": {
       "properties": {
         "archived": {
@@ -4303,7 +3810,7 @@
     "name": "archive_in_library"
   },
   {
-    "description": "Keep what the person said holds beyond this video, or said yes to keeping when you asked (never what they let pass unanswered), as one of your skills in V2's cloud (a teacher's; Edit V2). A memory is a line or two, in the person's words (at most 400 characters). A part of the edit's skill (one with a note, read with read_skill) is up to a whole guide, at most 12,000 characters. To change one that's there, any length, give change: just its lines that change, the rest kept word for word (a line goes with new \"\"; a whole memory: archive_in_library). It's kept in this channel's edit style (a channel's project only): its group's when it's in one, unless for says this channel alone.",
+    "description": "Keep what the person said holds beyond this video, or said yes to keeping when you asked (never what they let pass unanswered), as one of your skills in Edit's library (a teacher's). A memory is a line or two, in the person's words (at most 400 characters). A part of the edit's skill (one with a note, read with read_skill) is up to a whole guide, at most 12,000 characters. To change one that's there, any length, give change: just its lines that change, the rest kept word for word (a line goes with new \"\"; a whole memory: archive_in_library). It's kept in this channel's edit style (a channel's project only): its group's when it's in one, unless for says this channel alone.",
     "inputSchema": {
       "properties": {
         "project_id": {
@@ -4368,7 +3875,7 @@
     "name": "remember"
   },
   {
-    "description": "Your teaching draft for this project (Edit V2, a channel's): what could become the channel's teaching but isn't said to hold yet, kept unseen by the person until they say to teach it (teach_drafted). A lesson in its final words, ready to keep as it is, with its lane; an effect or a sound built here, with what keeping it needs. The same name changes one. asked: the names you asked about at the end of this turn. drop: names the person said no to, or told you to drop.",
+    "description": "Your teaching draft for this project (a channel's): what could become the channel's teaching but isn't said to hold yet, kept unseen by the person until they say to teach it (teach_drafted). A lesson in its final words, ready to keep as it is, with its lane; an effect or a sound built here, with what keeping it needs. The same name changes one. asked: the names you asked about at the end of this turn. drop: names the person said no to, or told you to drop.",
     "inputSchema": {
       "properties": {
         "lessons": {
@@ -4492,7 +3999,7 @@
     "name": "draft_teaching"
   },
   {
-    "description": "Keep your teaching draft in the channel, word for word, through the same tools a kept lesson and a kept effect take (a teacher's; Edit V2): when the person says yes to one you asked about (names), or to teach what you've talked about (all of it, names left out). What's kept leaves the draft; what's refused (it contradicts what's taught, say) stays, with why.",
+    "description": "Keep your teaching draft in the channel, word for word, through the same tools a kept lesson and a kept effect take (a teacher's): when the person says yes to one you asked about (names), or to teach what you've talked about (all of it, names left out). What's kept leaves the draft; what's refused (it contradicts what's taught, say) stays, with why.",
     "inputSchema": {
       "properties": {
         "names": {
@@ -4836,7 +4343,7 @@
     "name": "start_removal"
   },
   {
-    "description": "Read one of your skills in V2's cloud: the part of the edit it covers, as the team does it (Edit V2). Read it before working on that part, once per conversation; your instructions list them with when each fits.",
+    "description": "Read one of your skills in Edit's library: the part of the edit it covers, as the team does it. Read it before working on that part, once per conversation; your instructions list them with when each fits.",
     "inputSchema": {
       "properties": {
         "name": {
@@ -4855,7 +4362,7 @@
     "name": "read_skill"
   },
   {
-    "description": "Make a sound effect from its code (Edit V2): the folder's sound.html is rendered to a WAV and put among the project's media, or replaces the one made before. Answers its media id and length to place as an audio clip.",
+    "description": "Make a sound effect from its code: the folder's sound.html is rendered to a WAV and put among the project's media, or replaces the one made before. Answers its media id and length to place as an audio clip.",
     "inputSchema": {
       "properties": {
         "name": {
@@ -4876,7 +4383,7 @@
   },
   {
     "name": "edit_history",
-    "description": "The project's newest changes, newest first (Edit V2): each revision with when, who made it (you and which tool, the person, or Edit by itself) and what it changed. Then any versions kept aside: this computer's edit that another computer's overtook (a conflict, a takeover), or an old \"(conflicted copy)\" folded in. For undo_changes.",
+    "description": "The project's newest changes, newest first: each revision with when, who made it (you and which tool, the person, or Edit by itself) and what it changed. Then any versions kept aside: this computer's edit that another computer's overtook (a conflict, a takeover), or an old \"(conflicted copy)\" folded in. For undo_changes.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4894,7 +4401,7 @@
   },
   {
     "name": "undo_changes",
-    "description": "Take changes to the project back (Edit V2): revs, those changes alone (refused where a later change touched the same thing, so nothing done since is lost: it says which), or back_to, everything after that revision. Yours, the person's or Edit's, from edit_history. Or kept, a version edit_history lists as kept aside, brought back as the whole edit (when the person asks for their lost changes). It's one new change, itself undone the same way. An effect's code has its own versions (restore_effect).",
+    "description": "Take changes to the project back: revs, those changes alone (refused where a later change touched the same thing, so nothing done since is lost: it says which), or back_to, everything after that revision. Yours, the person's or Edit's, from edit_history. Or kept, a version edit_history lists as kept aside, brought back as the whole edit (when the person asks for their lost changes). It's one new change, itself undone the same way. An effect's code has its own versions (restore_effect).",
     "inputSchema": {
       "type": "object",
       "properties": {

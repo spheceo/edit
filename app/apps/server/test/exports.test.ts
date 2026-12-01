@@ -470,7 +470,6 @@ test("an export of an edit showing an effect not rendered from its code, or a ma
   try {
     const id = store.create("V2", { width: 64, height: 36, fps: 30 }).project.id;
     await store.update(id, "test", (p) => {
-      p.hq = true;
       p.media.push({ id: "m1", name: "board", path: `${dir}/board.clear.png`, kind: "image", duration: 2, width: 64, height: 36, fps: 0, has_audio: false, effect: "board" });
       p.clips.push(clip({ id: "c1", track: p.tracks[0]!.id, start: 0, duration: 60, type: "video", media: "m1" }));
     });

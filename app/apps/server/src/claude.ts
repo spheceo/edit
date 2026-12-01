@@ -147,7 +147,7 @@ export function planName(subscription: string): string {
  * their setup (settings, CLAUDE.md, hooks, MCP servers, claude.ai connectors).
  */
 /** Where Edit V2's agent compacts: the model's whole window (agent.ts). */
-export const HQ_COMPACT_WINDOW = 1_000_000;
+export const FULL_COMPACT_WINDOW = 1_000_000;
 
 export function baseOptions(binary: string, workspace: string): Options {
   return {

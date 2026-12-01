@@ -15,15 +15,15 @@ import { windowsUnderused } from "../src/edit_tools.ts";
 import { fillReels } from "../src/horror_look.ts";
 import type { Project } from "../src/model.ts";
 import { issues as shortIssues } from "../src/shorts.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import { clip, media, project as newProject, stubNative } from "./helpers/model.ts";
 
 const WIDE = { width: 1920, height: 1080, fps: 30 };
 const TALL = { width: 1080, height: 1920, fps: 30 };
 
 /** An add-on switched on at a channel's edit lane, as set_addon keeps it. */
-function on(channel: string, name: addons.Name, settings: Record<string, unknown> = {}): v2cloud.Skill {
-  return { name: addons.skillOf(name), text: addons.write(name, true, settings), key: v2cloud.ownKey("skill", v2cloud.laneKey(channel, "edit"), addons.skillOf(name)), latest: 1 };
+function on(channel: string, name: addons.Name, settings: Record<string, unknown> = {}): agentLibrary.Skill {
+  return { name: addons.skillOf(name), text: addons.write(name, true, settings), key: agentLibrary.ownKey("skill", agentLibrary.laneKey(channel, "edit"), addons.skillOf(name)), latest: 1 };
 }
 
 const saved = { ...hooks };
@@ -32,7 +32,7 @@ beforeAll(() => {
   hooks.oneColourPerPerson = () => [];
   hooks.textOnFaces = () => [];
   hooks.picturesOnFaces = () => [];
-  v2cloud.useSkillsForTests([
+  agentLibrary.useSkillsForTests([
     on("ch-horror", "horror-look"),
     on("ch-horror", "essay-checks"),
     on("ch-ij", "essay-checks"),
@@ -42,14 +42,13 @@ beforeAll(() => {
 });
 afterAll(() => {
   Object.assign(hooks, saved);
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
 });
 
 /** A channel's project: footage on v1, from 0 for `seconds`. */
 function channelProject(channel: string, seconds: number, size = WIDE): Project {
   const p = newProject("house-effects", size);
   p.channel = channel;
-  p.hq = true;
   p.media.push(media({ id: "news", name: "news.mp4", kind: "video", path: "/news.mp4", duration: 600, width: 1920, height: 1080 }));
   p.clips.push(clip({ id: "footage", type: "video", media: "news", track: "v1", start: 0, duration: seconds * 30, source_in: 0 }));
   return p;

@@ -2,15 +2,14 @@ import { flashSeek } from "../lib/seekFlash";
 import { useEffect, useRef, useState } from "react";
 
 import { useAgent } from "../lib/agent";
-import { addElement, addMarker, clipEnd, closeGap, deleteClips, duplicateClips, rippleDelete, splitAt } from "../lib/edit";
 import { playhead, preview } from "../lib/playback";
 import { api, ApiError } from "../lib/api";
 import { cloudApi } from "../lib/cloud";
 import { loadEffects } from "../lib/effects";
 import { clientId, connectEvents, leave, settled, syncExport, syncScriptJob, useEditor } from "../lib/store";
 import { clearIn, clearInOut, clearOut, markIn, markOut } from "../lib/inOut";
-import { goToEnd, goToStart, useView } from "../lib/timelineView";
-import { followNotes, startNote } from "../lib/notes";
+import { goToEnd, goToStart } from "../lib/timelineView";
+import { followNotes, toggleNote } from "../lib/notes";
 import { attachFiles } from "../lib/chatFiles";
 import { projectUploader } from "../lib/upload";
 import { ShareDialog } from "./ShareDialog";
@@ -22,10 +21,10 @@ import { ImportProblems } from "./MissingBanner";
 import { FootageBack } from "./FootageBack";
 import { FootageDialog, useFootage } from "./FootageReady";
 import { Timeline } from "./Timeline";
-import { V2Timeline } from "./V2Timeline";
-import { resetTimelineHeight as resetV2Height, setTimelineHeight as setV2Height, toggleTimeline, useTimelineShown } from "../lib/timelineShown";
+import { resetTimelineHeight as resetHeight, setTimelineHeight as setHeight, toggleTimeline, useTimelineShown } from "../lib/timelineShown";
 import { TopBar } from "./TopBar";
 import { PROBLEM_BUTTON, ProblemView } from "./ProblemView";
+import { ProjectPreparation } from "./ProjectPreparation";
 import { navigate } from "../lib/route";
 import { cx } from "./ui";
 import { Loader } from "./Logo";
@@ -38,9 +37,8 @@ const HEARTBEAT_MS = 30_000;
 
 export function Editor({ id }: { id: string }) {
   const project = useEditor((state) => state.project);
-  const timelineHeight = useEditor((state) => state.timelineHeight);
-  const v2Open = useTimelineShown((state) => state.open);
-  const v2Height = useTimelineShown((state) => state.height);
+  const timelineOpen = useTimelineShown((state) => state.open);
+  const timelineHeight = useTimelineShown((state) => state.height);
   const [resizing, setResizing] = useState(false);
   const agentWorking = useAgent((state) => state.running);
   const [importing, setImporting] = useState(false);
@@ -48,6 +46,7 @@ export function Editor({ id }: { id: string }) {
   const [error, setError] = useState<unknown>(null);
   // Try again after the project couldn't open: everything asked again.
   const [attempt, setAttempt] = useState(0);
+  const [preparation, setPreparation] = useState<{ id: string; ready: () => Promise<void> } | null>(null);
 
   // The team's notes on this edit, for the player and the row above the composer.
   useEffect(() => {
@@ -57,7 +56,26 @@ export function Editor({ id }: { id: string }) {
 
   useEffect(() => {
     let alive = true;
+    setPreparation(null);
     connectEvents();
+    const load = ({ rev, project }: Awaited<ReturnType<typeof api.project>>) => {
+      if (!alive) return;
+      useEditor.getState().load(rev, project);
+      setPreparation(null);
+      // Coded effects play live once their workshop is loaded.
+      void loadEffects(id).catch(() => {});
+      void syncScriptJob(id);
+      void syncExport(id);
+      void api.resetAsked(id)
+        .then(({ pending }) => alive && pending !== null && useEditor.setState({ resetAsked: true }))
+        .catch(() => {});
+      // Footage status arrives on its own; a failed read never blocks the editor.
+      const readMedia = (left: number) =>
+        api.mediaStatus(id)
+          .then(({ media }) => alive && useEditor.setState({ media }))
+          .catch(() => alive && left > 0 && setTimeout(() => void readMedia(left - 1), 3000));
+      void readMedia(3);
+    };
     // The project left last saves everything first (reopening it shows its last edits).
     // A cloud project: downloaded first if it’s only in the cloud, and its
     // lock asked for, so the editor knows whether it’s read-only.
@@ -70,31 +88,10 @@ export function Editor({ id }: { id: string }) {
         if (error instanceof ApiError && (error.status === 404 || error.status === 403)) throw error;
       })
       .then(() => api.project(id))
-      .then(({ rev, project }) => {
+      .then((current) => {
         if (!alive) return;
-        useEditor.getState().load(rev, project);
-        // A video made the new way: its coded effects, which the viewer plays live (lib/effects.ts). Without the
-        // list they show as their stills, and the next change to one brings it.
-        if (project.hq === true) void loadEffects(id).catch(() => {});
-        void syncScriptJob(id);
-        // Its export as the server has it: `load` starts it at none, and only a reconnect asked again, so after a
-        // reload a queued, graphics-waiting or failed export vanished and Export was refused as "already has an
-        // export running" (audit E9, Nov 21).
-        void syncExport(id);
-        // A reset the agent was already asking about when the page (re)loaded.
-        void api
-          .resetAsked(id)
-          .then(({ pending }) => alive && pending !== null && useEditor.setState({ resetAsked: true }))
-          // Noted by api.ts; the agent asks again in its turn if it still wants the reset.
-          .catch(() => {});
-        // The footage's states on their own: their failure never stands in for an editor that opened (events and a
-        // reconnect bring them too), asked again a few times meanwhile.
-        const readMedia = (left: number) =>
-          api
-            .mediaStatus(id)
-            .then(({ media }) => alive && useEditor.setState({ media }))
-            .catch(() => alive && left > 0 && setTimeout(() => void readMedia(left - 1), 3000));
-        void readMedia(3);
+        if ((typeof current.project.channel === "string" && current.project.channel !== "") || current.project.origin === "dev") load(current);
+        else setPreparation({ id, ready: async () => load(await api.project(id)) });
       })
       .catch((error: unknown) => alive && setError(error ?? new Error("Can't reach Edit's server")));
     // Still open (an editor that stops saying so lets the lock go).
@@ -118,6 +115,8 @@ export function Editor({ id }: { id: string }) {
   useDropToChat();
   // Footage not here enough to play smoothly from the start: a dialog over it until it is (FootageReady.tsx).
   const footage = useFootage(id, project?.id === id);
+
+  if (preparation?.id === id) return <ProjectPreparation key={id} id={id} lane="edit" onReady={preparation.ready} />;
 
   if (error !== null) {
     // Not this account's or gone (403, 404): trying again can't help; anything else can.
@@ -167,32 +166,16 @@ export function Editor({ id }: { id: string }) {
           <div className="flex min-h-0 flex-1">
             <Viewer />
           </div>
-          {project.hq !== true ? (
+          {timelineOpen && (
             <>
-              <ResizeBar resizing={resizing} setResizing={setResizing} height={timelineHeight} onHeight={(height) => useEditor.getState().setTimelineHeight(height)} onReset={() => useEditor.getState().resetTimelineHeight()} />
-              <div
-                className="shrink-0"
-                // A reset glides to the default; while dragged it follows the pointer at once.
-                style={{ height: timelineHeight, transition: resizing ? "none" : "height 0.32s cubic-bezier(0.2, 0.7, 0.2, 1)" }}
-              >
+              <ResizeBar resizing={resizing} setResizing={setResizing} height={timelineHeight} onHeight={setHeight} onReset={resetHeight} />
+              <div className="shrink-0" style={{ height: timelineHeight, transition: resizing ? "none" : "height 0.32s cubic-bezier(0.2, 0.7, 0.2, 1)" }}>
                 <Timeline />
               </div>
             </>
-          ) : (
-            // A video made the new way (Edit V2) is the viewer and the chat; its timeline, read only, is there for whoever
-            // turned it on with the player's Timeline button (Sphe, Nov 21), and nothing of it loads for anyone else.
-            v2Open && (
-              <>
-                <ResizeBar resizing={resizing} setResizing={setResizing} height={v2Height} onHeight={setV2Height} onReset={resetV2Height} />
-                <div className="shrink-0" style={{ height: v2Height, transition: resizing ? "none" : "height 0.32s cubic-bezier(0.2, 0.7, 0.2, 1)" }}>
-                  <V2Timeline />
-                </div>
-              </>
-            )
           )}
         </div>
-        {/* Edit V2's chat is wider until it's dragged (Sphe, Nov 12): its graphics talk takes room. */}
-        <ChatDock working={agentWorking} defaultWidth={project?.hq === true ? 440 : 340}>
+        <ChatDock working={agentWorking} defaultWidth={440}>
           <AgentPanel />
         </ChatDock>
       </div>
@@ -205,7 +188,7 @@ export function Editor({ id }: { id: string }) {
 }
 
 /**
- * Files dropped anywhere off the timeline (which places its own) are attached
+ * Files dropped anywhere in the editor are attached
  * to the chat's next message, as a drop on the composer is. No overlay over
  * the page: the composer shows it takes them (Sphe, Nov 3: the big "Drop to
  * upload to kenobi" in the middle "should go").
@@ -216,7 +199,7 @@ function useDropToChat() {
     const over = (event: DragEvent) => {
       if (hasFiles(event)) event.preventDefault();
     };
-    // Bubble phase: only drops nothing else handled (the timeline and the composer stop their own).
+    // Bubble phase: only drops that the composer hasn't handled.
     const drop = (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
@@ -352,16 +335,14 @@ function useShortcuts({ onImport, onExport }: { onImport: () => void; onExport: 
       const key = event.key.toLowerCase();
       const fps = rate(project.settings);
       const handled = () => event.preventDefault();
-      // A video made the new way: T opens and closes its timeline, as the player's Timeline button does (Sphe, Nov 21).
-      if (project.hq === true && !mod && !event.altKey && key === "t") {
+      // T opens and closes its timeline, as the player's Timeline button does (Sphe, Nov 21).
+      if (!mod && !event.altKey && key === "t") {
         handled();
         if (!event.repeat) toggleTimeline();
         return;
       }
-      // Its timeline is read only: the keys that select, cut and place on one do nothing there (a stray S would split a clip by hand).
-      if (project.hq === true && (mod ? ["a", "d", "k"].includes(key) : ["s", "backspace", "delete", "v", "c", "m", "n", "g"].includes(key))) return;
       // And it watches like a video: a video player's keys.
-      if (project.hq === true && !mod && !event.altKey && videoKey(event, fps)) return;
+      if (!mod && !event.altKey && videoKey(event, fps)) return;
 
       if (mod && key === "z") {
         handled();
@@ -370,83 +351,25 @@ function useShortcuts({ onImport, onExport }: { onImport: () => void; onExport: 
       } else if (mod && key === "y") {
         handled();
         state.redo();
-      } else if (mod && key === "a") {
-        handled();
-        state.select(project.clips.map((clip) => clip.id));
-      } else if (mod && key === "d") {
-        handled();
-        let created: string[] = [];
-        state.edit((draft) => {
-          created = duplicateClips(draft, state.selection);
-        });
-        state.select(created);
       } else if (mod && key === "i") {
         handled();
         onImport();
       } else if (mod && key === "e") {
         handled();
         onExport();
-      } else if ((mod && key === "k") || (!mod && key === "s")) {
-        handled();
-        const frame = Math.round(playhead.frame);
-        state.edit((draft) => splitAt(draft, frame, state.selection));
       } else if (mod) {
         return;
-      } else if (key === " ") {
-        handled();
-        preview.toggle();
-      } else if (key === "arrowleft" || key === "arrowright") {
-        handled();
-        preview.pause();
-        preview.seek(playhead.frame + (key === "arrowright" ? 1 : -1) * (event.shiftKey ? fps : 1));
-      } else if (key === "arrowup" || key === "arrowdown") {
-        handled();
-        const edges = [...new Set(project.clips.flatMap((clip) => [clip.start, clipEnd(clip)]))].sort((a, b) => a - b);
-        const current = Math.round(playhead.frame);
-        const target = key === "arrowdown" ? edges.find((edge) => edge > current) : [...edges].reverse().find((edge) => edge < current);
-        if (target !== undefined) preview.seek(target);
       } else if (key === "home") {
         handled();
         goToStart();
       } else if (key === "end") {
         handled();
         goToEnd();
-      } else if ((key === "backspace" || key === "delete") && !state.selection.length && state.gap !== null) {
-        // A gap clicked on: closed, everything after it sliding back (Sphe, Nov 8: "click on that gap between two clips and backspace").
+      } else if (key === "escape" && leaveWindowFullscreen()) {
         handled();
-        const gap = state.gap;
-        state.edit((draft) => closeGap(draft, gap));
-        state.selectGap(null);
-      } else if (key === "backspace" || key === "delete") {
-        if (!state.selection.length) return;
-        handled();
-        state.edit((draft) => (event.shiftKey ? rippleDelete(draft, state.selection) : deleteClips(draft, state.selection)));
-        state.select([]);
-      } else if (key === "escape") {
-        if (leaveWindowFullscreen()) { handled(); return; }
-        state.select([]);
-      } else if (key === "v") {
-        state.setTool("select");
-      } else if (key === "c") {
-        state.setTool("razor");
-      } else if (key === "m") {
-        handled();
-        const frame = Math.round(playhead.frame);
-        state.edit((draft) => addMarker(draft, state.selection, frame));
-      } else if (key === "n") {
-        state.toggle("snapping");
       } else if (key === "f") {
         handled();
         toggleFullscreen();
-      } else if (key === "g") {
-        useView.setState({ graph: !useView.getState().graph });
-      } else if (key === "t") {
-        handled();
-        let id = "";
-        state.edit((draft) => {
-          id = addElement(draft, "title", Math.round(playhead.frame));
-        });
-        state.select([id]);
       } else if (event.altKey && (event.code === "KeyI" || event.code === "KeyO" || event.code === "KeyX")) {
         // ⌥ changes the key’s character on a Mac, so match the physical key.
         handled();
@@ -463,7 +386,7 @@ function useShortcuts({ onImport, onExport }: { onImport: () => void; onExport: 
       } else if (key === "q") {
         // A note for the agent, at the playhead (lib/notes.ts).
         handled();
-        startNote();
+        toggleNote();
       } else if (key === "k") {
         preview.pause();
       } else if (key === "l") {

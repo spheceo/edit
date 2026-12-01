@@ -65,19 +65,3 @@ export function fingerprint(parts: string[]): string {
   const value = siphash(bytes) & 0xffff_ffff_ffffn;
   return value.toString(16).padStart(12, "0");
 }
-
-/**
- * `format!("{:?}", metadata.modified().ok())` on unix, as still_video puts a
- * file's mtime into its name: `Some(SystemTime { tv_sec: …, tv_nsec: … })`.
- */
-export function debugModified(mtimeNs: bigint | null): string {
-  if (mtimeNs === null) return "None";
-  const second = 1_000_000_000n;
-  let seconds = mtimeNs / second;
-  let nanos = mtimeNs % second;
-  if (nanos < 0n) {
-    seconds -= 1n;
-    nanos += second;
-  }
-  return `Some(SystemTime { tv_sec: ${seconds}, tv_nsec: ${nanos} })`;
-}

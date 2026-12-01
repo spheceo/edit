@@ -16,10 +16,9 @@ import type { Clip, Script, Word } from "@edit/types/writer";
 
 import * as accounts from "../src/accounts.ts";
 import * as addons from "../src/addons.ts";
-import { writerGuide } from "../src/agent_text.ts";
 import { respond } from "../src/http/server.ts";
 import { buildRouter } from "../src/routes.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import * as macSpeech from "../src/mac_speech.ts";
 import * as tools from "../src/tools.ts";
 import { timing } from "../src/transcribe.ts";
@@ -52,7 +51,7 @@ beforeAll(() => {
 
 afterAll(() => {
   macSpeech.timing.helper = undefined;
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
   restore();
   mock.stop();
 });
@@ -77,13 +76,13 @@ const ESSAY = channel("ch-janitor", "InternetJanitor");
 const MIXED = channel("ch-mixed", "Mixed Channel");
 const ALL = [PLAIN, COURT, ESSAY, MIXED];
 
-const item = (key: string, name: addons.Name, settings: Record<string, unknown> = {}): v2cloud.Skill => ({ name: addons.skillOf(name), text: addons.write(name, true, settings), key: v2cloud.ownKey("skill", v2cloud.laneKey(key, "script"), addons.skillOf(name)), latest: 1 });
+const item = (key: string, name: addons.Name, settings: Record<string, unknown> = {}): agentLibrary.Skill => ({ name: addons.skillOf(name), text: addons.write(name, true, settings), key: agentLibrary.ownKey("skill", agentLibrary.laneKey(key, "script"), addons.skillOf(name)), latest: 1 });
 /** The courtroom channel's one lesson: what its scripts are written from. */
 const LESSON = "Open on the judge's sharpest line, then the backstory.";
-const lesson = (key: string): v2cloud.Skill => ({ name: "court-voice", text: LESSON, key: v2cloud.ownKey("skill", v2cloud.laneKey(key, "script"), "court-voice") });
+const lesson = (key: string): agentLibrary.Skill => ({ name: "court-voice", text: LESSON, key: agentLibrary.ownKey("skill", agentLibrary.laneKey(key, "script"), "court-voice") });
 
 function setItems(): void {
-  v2cloud.useSkillsForTests([item(COURT.key, "court-script"), lesson(COURT.key), lesson(PLAIN.key), item(ESSAY.key, "essay-script"), item(MIXED.key, "essay-script", { scripts: "both" })]);
+  agentLibrary.useSkillsForTests([item(COURT.key, "court-script"), lesson(COURT.key), lesson(PLAIN.key), item(ESSAY.key, "essay-script"), item(MIXED.key, "essay-script", { scripts: "both" })]);
 }
 
 function signedIn(app: { store: { home: string } }): void {
@@ -189,7 +188,6 @@ describe("court-script", () => {
       "This is a Courtroom video",
       "18-25 minutes",
       "relax: let the hearing breathe",
-      formats.plain(writerGuide("courtroom")).trim().split("\n").find((line) => line.trim().length > 40)!.trim(),
     ];
     const prompts = [systemPrompt(court, formatOfScript(court)), reviseSystem(court, formatOfScript(court), false), reviseSystem(court, formatOfScript(court), true)];
     for (const prompt of prompts) {
@@ -201,9 +199,9 @@ describe("court-script", () => {
     expect(prompts[0]).toBe(systemPrompt(plain, formatOfScript(plain)));
     expect(prompts[1]).toBe(reviseSystem(plain, formatOfScript(plain), false));
     expect(freshEyesRequest(court.kind === "courtroom", true)).toBe(freshEyesRequest(false, true));
-    // A courtroom script of no channel keeps the house's.
-    const v1: Script = { ...script(COURT.key, "courtroom"), channel: undefined };
-    expect(systemPrompt(v1, formatOfScript(v1))).toContain("PRODUCER'S COURTROOM GUIDE");
+    // Even without a channel, there is no bundled courtroom guide left in code.
+    const bare: Script = { ...script(COURT.key, "courtroom"), channel: undefined };
+    expect(systemPrompt(bare, formatOfScript(bare))).not.toContain("PRODUCER'S COURTROOM GUIDE");
   });
 
   test("its plan: the relaxed second half joins nearby clips, its opening is its plan's, and the house's two-paragraph rule isn't asked", () => {
@@ -245,7 +243,7 @@ describe("court-script", () => {
       { id: `c${index}`, kind: "cut-in", startMs: 0, endMs: 3_000, narration: "A short line." } as Clip,
     ]).flat();
     // Its add-on gone from the channel: the stored kind stays, the build, the pages and the voices go plain together.
-    v2cloud.useSkillsForTests([lesson(COURT.key), lesson(PLAIN.key)]);
+    agentLibrary.useSkillsForTests([lesson(COURT.key), lesson(PLAIN.key)]);
     try {
       expect(formatOfScript(court).kind).toBe("interrogation");
       expect(pageCount(court, clips)).toBe(pageCount(plain, clips));

@@ -338,8 +338,5 @@ export function summarize(thumb: Thumbnail): ThumbSummary {
   };
 }
 
-/** One of the team's OpenArt accounts as the page shows it: its plan and credits left (null when OpenArt didn't answer). */
-export type OpenArtAccount = { id: string; name: string; plan: string | null; credits: number | null };
-
-/** The page's account menu: the team's accounts, the one in use, and what a picture costs on the house's model. */
-export type OpenArtState = { accounts: OpenArtAccount[]; current: string; picture: { model: string; credits: number } | null };
+/** The team's OpenArt credits left, all accounts together, and what a picture costs on the house's model. */
+export type OpenArtState = { credits: number; picture: { model: string; credits: number } | null };

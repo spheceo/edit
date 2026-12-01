@@ -138,7 +138,6 @@ function bare(style: Style, frame: typeof WIDE, onChannel: string | null): Proje
   const p = newProject("checks", frame);
   p.style = style;
   if (onChannel !== null) {
-    p.hq = true;
     p.channel = onChannel;
   }
   return p;
@@ -201,7 +200,7 @@ async function tool(app: Fixture["app"], name: string, args: Record<string, unkn
 async function twins(pair: Pair, fill: (p: Project) => void): Promise<{ v1: string; ours: string }> {
   const store = fixture!.store;
   const make = async (onChannel: string | null) => {
-    const live = store.createAs("checks", pair.style, pair.frame, onChannel !== null, true);
+    const live = store.createAs("checks", pair.style, pair.frame, true);
     const [after] = await store.update(live.project.id, "test", (p) => {
       if (onChannel !== null) p.channel = onChannel;
       fill(p);

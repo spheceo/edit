@@ -241,11 +241,31 @@ export interface BackgroundLine {
 }
 
 
+/** A task on the farm (the server's /api/farm/tasks, Convex's editFarm:tasks): yours, chunks folded into their export. */
+export interface FarmTask {
+  taskId: string;
+  shortId: string;
+  kind: "agent" | "export" | "export-chunk" | "review" | "command";
+  projectId: string | null;
+  projectName: string | null;
+  what: string;
+  state: "queued" | "placed" | "running" | "done" | "failed" | "cancelled";
+  machine: string | null;
+  progress: number;
+  step: string | null;
+  why: string | null;
+  error: string | null;
+  createdAt: number;
+  endedAt: number | null;
+  chunks: { total: number; done: number; running: number; machines: number } | null;
+  result?: string | null;
+}
+
 export const api = {
   projects: () => request<{ projects: ProjectSummary[] }>("GET", "/api/projects"),
   /** Home's New project: a person's (`byPerson`). */
   /** On a channel, its frame is the server's to decide (its add-ons), from `form` where it offers both; no frame is sent. */
-  createProject: (body: { name: string; style: Style; channel?: string; compilation?: boolean; form?: "long" | "short"; width?: number; height?: number; fps?: number }) =>
+  createProject: (body: { name: string; style?: Style; channel?: string; compilation?: boolean; form?: "long" | "short"; width?: number; height?: number; fps?: number }) =>
     request<Live>("POST", "/api/projects", { ...body, ...byPerson() }),
   project: (id: string) => request<Live>("GET", `/api/projects/${id}`),
   saveProject: (id: string, baseRev: number, project: Project, origin: string) =>
@@ -327,6 +347,9 @@ export const api = {
   /** Deletes one of them (its file too); the list after. */
   deleteExport: (id: string, path: string) => request<ExportRecord[]>("POST", `/api/projects/${id}/exports/delete`, { path }),
   cancelExport: (id: string) => request<{ cancelled: boolean }>("POST", `/api/projects/${id}/export/cancel`),
+  farmTasks: () => request<FarmTask[]>("GET", "/api/farm/tasks"),
+  cancelFarmTask: (id: string) => request<{ state: string }>("POST", `/api/farm/tasks/${id}/cancel`),
+  retryFarmTask: (id: string) => request<{ state: string }>("POST", `/api/farm/tasks/${id}/retry`),
   /** Exports the edit's marked stretches (the agent's set_ranges) to this computer: a video each, or one of them joined (ranges.ts). */
   exportRanges: (id: string, mode: RangesMode, options: ExportOptions, watermark: string | null) =>
     request<RangesBatch>("POST", `/api/projects/${id}/export-ranges`, { mode, options, watermark }),

@@ -25,11 +25,6 @@ export type ScreenText = { b: Box; t: string };
 /** What taking a watermark out of a piece did (watermark.rs `Removed`): the strip's box (shares), its frames and those with the mark, the share of the mark's pixels from neighbouring frames, how much of the mark is still found (0 gone, 1 untouched), seconds it took. */
 export type WatermarkRemoved = { region: Box; frames: number; marked: number; filled: number; left: number; took: number };
 
-/** What the still clean of a stretch said (still.rs `clean`): a strip was written to the job's `out` (its box in shares, null with no words), or why the stretch isn't a still shot it cleans (the model takes it). */
-export type StillAnswer = { still: boolean; box?: Box | null; why?: string };
-/** What the LaMa caption clean of a stretch said (caption.rs `clean`): the strip's band in shares (null with no captions), frames LaMa filled and carried along the motion, the shadow style it fitted, where LaMa ran (coreml, cuda or cpu), and the seconds each step took. */
-export type CaptionAnswer = { box: Box | null; inferred: number; carried?: number; style?: unknown; fit?: [number, number]; provider?: string; seconds?: Record<string, number> };
-
 /** One export, running on its own thread. */
 export declare class ExportJob {
   /** Starts exporting; progress (0–1) comes to `onProgress`. */
@@ -74,14 +69,6 @@ export interface CachePaths {
   light: string
 }
 
-/**
- * Their captions out of a stretch the still clean can't take (the engine's caption.rs `clean`: the shadow brightened
- * back, the letters filled by LaMa at `model`, steadied along the camera's motion), from `job` (the still clean's job,
- * text_inpaint.ts's request): on a thread of its own (utility, not background: an export waits on it), stopped once it has taken longer than a
- * stretch may.
- */
-export declare function captionClean(job: string, model: string): Promise<CaptionAnswer>
-
 export interface CensorCheck {
   issues: Array<any>
   /** Files not read yet (`censor_check_pending`). */
@@ -101,6 +88,22 @@ export declare function censorIssues(project: ProjectInput, start: boolean): Cen
  * its place (a pieced proxy's original), the result kept as `path`'s.
  */
 export declare function censorWarm(path: string, read?: string | undefined | null): void
+
+export interface ChunkInput {
+  project: ExportProject
+  options: ExportOptions
+  plan: Plan
+  /** Media id → what it is (exports.ts `contentsOf`), as the export is given it. */
+  contents?: Record<string, string>
+}
+
+export interface ChunkPlan {
+  chunks: Array<PlannedChunk>
+  /** The encoder profile they're made with (`export::EncoderProfile`). */
+  encoder: string
+  /** The file each is kept as in the chunk cache, by key (`<cache>/render-chunks/<key>.<extension>`). */
+  extension: string
+}
 
 /** The cloud proxy's bitrate (bits/s) for a `width` × `height` picture. */
 export declare function cloudProxyBitrate(width: number, height: number): number
@@ -129,8 +132,18 @@ export interface EncodedImage {
   height: number
 }
 
+/** The encoder profiles this machine makes chunks with, best first (`export::encoders_here`). */
+export declare function encoderProfiles(): Promise<string[]>
+
 /** The encoders this FFmpeg has that the export dialog's choices depend on. */
 export declare function encoders(): Promise<Encoders>
+
+/**
+ * The chunks an export is made of, each keyed by its content, and their
+ * encoder profile (`render::export_chunks`); null when it isn't made in
+ * chunks. Off the server's thread: it evaluates every frame.
+ */
+export declare function exportChunks(input: ChunkInput): Promise<ChunkPlan | null>
 
 /** The export dialog's defaults (hardware encoding on the Mac). */
 export declare function exportDefaults(): ExportOptions
@@ -198,6 +211,12 @@ export interface ExportStart {
    * and background work run on beside it (`media::as_background`).
    */
   background?: boolean
+  /**
+   * Only these chunks (keys from `exportChunks`), rendered into the chunk
+   * cache, nothing joined and `output` left alone: the farm's chunk tasks
+   * and the idle pre-render (`render::render_chunks`).
+   */
+  renderOnly?: Array<string>
 }
 
 /** Frames looked at per second of source when finding faces. */
@@ -370,6 +389,13 @@ export interface NativeLog {
   ms?: number
   /** Why it failed, when it did. */
   failure?: string
+}
+
+export interface PlannedChunk {
+  key: string
+  /** Frames `[start, end)` of the timeline. */
+  start: number
+  end: number
 }
 
 export interface Prepared {
@@ -593,13 +619,6 @@ export declare function smoothSupported(): boolean
  * keeping their speed (`edit_core::speed_span_holding`).
  */
 export declare function speedSpanHolding(project: ProjectInput, start: number, end: number, speed: number, hold: Array<string>): RippleResult
-
-/**
- * Their captions out of a stretch filmed by a camera that doesn't move (the engine's still.rs `clean`), from `job`
- * (found.ts `stillClean`'s JSON): on a thread of its own (utility, not background: an export waits on it), stopped once it has taken longer
- * than a stretch may.
- */
-export declare function stillClean(job: string): Promise<StillAnswer>
 
 export interface Stretch {
   /** Seconds into the sound. */

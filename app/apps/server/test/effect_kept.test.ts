@@ -14,7 +14,7 @@ import * as effectKept from "../src/effect_kept.ts";
 import * as effects from "../src/effects.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { Store } from "../src/store.ts";
-import * as v2cloud from "../src/v2_cloud.ts";
+import * as agentLibrary from "../src/agent_library.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
 
@@ -35,7 +35,7 @@ afterAll(() => {
 
 afterEach(() => {
   accounts.resetForTests();
-  v2cloud.useSkillsForTests([]);
+  agentLibrary.useSkillsForTests([]);
 });
 
 async function call(app: ReturnType<typeof fixtureHome>["app"], project: string, name: string, args: Record<string, unknown>) {
@@ -49,18 +49,17 @@ function write(dir: string, files: Record<string, string>) {
   }
 }
 
-const kept = async (key: string) => (await v2cloud.version(key))!.version.files!.map((one) => one.path);
+const kept = async (key: string) => (await agentLibrary.version(key))!.version.files!.map((one) => one.path);
 
 test("a kept effect carries what its page loads, not its references, tests or this video's footage; files come out of its folder, and a slimmer version is kept over a fat one", async () => {
   const { app, cleanup } = fixtureHome("effect-kept");
   try {
     const id = app.store.create("Shorts", { width: 1080, height: 1920, fps: 30 }).project.id;
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.channel = "kept-ch";
     });
     accounts.signedInForTests(["edit.bodycam", "agent.teach", "channel.kept-ch"]);
-    v2cloud.useSkillsForTests([{ name: v2cloud.GLOBAL, text: "Edit's own workings.", key: v2cloud.skillKey(v2cloud.GLOBAL) }]);
+    agentLibrary.useSkillsForTests([{ name: agentLibrary.GLOBAL, text: "Edit's own workings.", key: agentLibrary.skillKey(agentLibrary.GLOBAL) }]);
     const dir = effects.folder(app.store, id, "blur-bars");
     write(dir, {
       "scene.html": '<link rel="stylesheet" href="style.css"><video src="footage.mp4"></video><script src="bars.js"></script>',
@@ -106,11 +105,10 @@ test("an effect kept without its footage tells the project that brings it in to 
   try {
     const id = app.store.create("Shorts", { width: 1080, height: 1920, fps: 30 }).project.id;
     await app.store.update(id, "test", (project) => {
-      project.hq = true;
       project.channel = "use-ch";
     });
     accounts.signedInForTests(["edit.bodycam", "agent.teach", "channel.use-ch"]);
-    v2cloud.useSkillsForTests([{ name: v2cloud.GLOBAL, text: "Edit's own workings.", key: v2cloud.skillKey(v2cloud.GLOBAL) }]);
+    agentLibrary.useSkillsForTests([{ name: agentLibrary.GLOBAL, text: "Edit's own workings.", key: agentLibrary.skillKey(agentLibrary.GLOBAL) }]);
     const dir = effects.folder(app.store, id, "window");
     write(dir, { "scene.html": '<video src="desk.mp4"></video>', "desk.mp4": "y".repeat(55_000) });
     // Noted as before Nov 22, naming this project's media (the M1 trial: a kept effect's named m8, nothing elsewhere).

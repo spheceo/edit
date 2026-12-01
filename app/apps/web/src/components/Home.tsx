@@ -1,12 +1,11 @@
-import { Archive, Check, ChevronDown, ChevronRight, ListFilter, CloudDownload, CloudOff, Copy, ExternalLink, FileText, Film, FileVideo, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Search, Share2, Tag, Trash2, TriangleAlert, X } from "lucide-react";
+import { Archive, Check, ChevronDown, ChevronRight, ListFilter, CloudDownload, CloudOff, Copy, ExternalLink, FileText, Film, FileVideo, Lock, MessageSquare, Pencil, PenLine, Plus, Replace, RotateCw, Search, Share2, Trash2, TriangleAlert, X } from "lucide-react";
 import { motion } from "motion/react";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
-import { editStyles, makesVideos, useAccount, writesScripts } from "../lib/account";
+import { makesVideos, useAccount, writesScripts } from "../lib/account";
 import { api, type ProjectStatus, type WriterScriptRow } from "../lib/api";
 import { shareChip } from "../lib/export-face";
 import { hasImportLinks, importPaste } from "../lib/import-input";
-import { loadBeta, useBeta } from "../lib/beta";
 import { cloudApi, type CloudList, type CloudProject, type CloudStatus } from "../lib/cloud";
 import { copyDriveLink, openDrive, useDriveLink } from "../lib/drive";
 import { doneKey, useDone, type DoneKey } from "../lib/done";
@@ -15,21 +14,21 @@ import { editWork, ideaWork, newOrChanged, scriptWork, type Fresh } from "../lib
 import { navigate } from "../lib/route";
 import { clientId, connectEvents, useEditor } from "../lib/store";
 import { ago, shortDuration } from "../lib/time";
-import { NARRATION, STYLES, type Creator, type ProjectSummary, type Style } from "../lib/types";
+import { STYLES, type Creator, type ProjectSummary, type Style } from "../lib/types";
 import { CardTableRow, IdeaTableRow, ideaStage, NewIdea, NoIdeas, useIdeasHome } from "../ideas/home";
 import { makesIdeas } from "../lib/ideas";
 import { creeping, elapsed, STEPS, stepOf, stillLine } from "../writer/import-steps";
 import { prefetchScript } from "../writer/opened";
-import { CAN, useGrants } from "../writer/can";
+import { useGrants } from "../writer/can";
 import { SHAPES, type Shape, shapeOf } from "../writer/several";
-import type { Choice, Decision, Kind, ShareFailed, Sharing } from "../writer/types";
+import type { Choice, Decision, ShareFailed, Sharing } from "../writer/types";
 import { nowWords, stoppedWords } from "../writer/share-steps";
 import { useKept } from "../lib/kept";
 import { ProblemView } from "./ProblemView";
 import { explain } from "@edit/types/problems";
 import { ChannelAvatar } from "./Channels";
 import { ChannelsActions, ChannelsTitle, ChannelsView, useChannelsNav, type ChannelWork } from "./ChannelsHome";
-import { AREA, Aside, ChannelField, FIELD, Field, More, NewShell, useChannelNeeded } from "./NewWork";
+import { AREA, Aside, ChannelField, FIELD, Field, More, NewShell } from "./NewWork";
 import { loadChannels, useChannels, type Channel, type Form, type ScriptKind } from "../lib/channels";
 import { toggleMenu, type MenuItem } from "./ContextMenu";
 import { BY, Category, CATEGORY, CHIP, COLUMNS, contextMenu, CreatorCell, DoneContext, DoneStatus, FreshMark, KindMark, LENGTH, LengthCell, layoutFor, NAME, NoteMark, PILL, ROW, RowButtons, StatusCell, TableShape, Updated, useDoneRow, useNote, withDone } from "./HomeTable";
@@ -48,11 +47,6 @@ import { aboutWords, sizeWords } from "./FootageReady";
 import { isListed, promoteItem, TestBadge } from "./TestProjects";
 import { MoveToChannel, moveItem } from "./MoveToChannel";
 import { THIS_MACHINE } from "../lib/platform";
-
-// Every project is 1080p at 30 fps.
-const FORMAT = { width: 1920, height: 1080, fps: 30 };
-/** A YouTube Short's frame: 9:16. */
-const SHORTS_FORMAT = { width: 1080, height: 1920, fps: 30 };
 
 /** How long a project someone started stays in their Needs you before it goes to review. */
 const NEW_FOR_MS = 3 * 24 * 3600_000;
@@ -108,11 +102,6 @@ export function Home() {
     setWork(kind);
     setCreating(true);
   };
-  // Channels are V2's (the beta): Home's Channels, and Add channel over it.
-  const v2 = useBeta((beta) => beta.v2);
-  useEffect(() => {
-    void loadBeta().catch(() => {});
-  }, []);
   // Script mode's scripts: one list with the edits (the user, Oct 30: "merge the two applications as much as possible").
   const [scripts, setScripts] = useKept<WriterScriptRow[]>("home.scripts", []);
   // Scripts being written from videos, as Script mode's imports say.
@@ -154,14 +143,14 @@ export function Home() {
   const issues = localScripts.filter((row) => (row.status === "needs_choice" || row.status === "error") && !row.dismissedAt);
   const [query, setQuery] = useState("");
   // Ideas (Oct 31): the team's repackaging, a section of Home's for those who work on them.
-  // A channel given counts for each, with Edit V2 on (Sphe, Nov 21: "a channel I've given a person access to should be all they need").
-  const ideasAllowed = makesIdeas(account, v2);
+  // Access to a channel covers all four kinds of work for it.
+  const ideasAllowed = makesIdeas(account);
   const [ideasHome, refreshIdeas, ideasError] = useIdeasHome(ideasAllowed);
   const [ideaOpen, setIdeaOpen] = useState(false);
   // The places this person works in, and only those (Sphe, Nov 6: "almost a tunnel vision"): Ideas (and Thumbnails)
   // with the permission, Scripts when they write them, Edits when they make videos (or have edits they may open).
-  const makes = makesVideos(account, v2);
-  const writes = writesScripts(account, v2);
+  const makes = makesVideos(account);
+  const writes = writesScripts(account);
   const hasEdits = (projects?.length ?? 0) > 0 || (cloud?.projects?.length ?? 0) > 0;
   const edits = makes || hasEdits || (!ideasAllowed && !writes && scripts.length === 0);
   const places: Spot[] = [...(ideasAllowed ? (["ideas"] as const) : []), ...(writes || scripts.length > 0 ? (["scripts"] as const) : []), ...(edits ? (["edits"] as const) : [])];
@@ -170,7 +159,7 @@ export function Home() {
   const [where, setWhere] = useState<Where>(() => (window.location.pathname === "/ideas" ? "ideas" : window.location.pathname === "/thumbnails" ? "thumbnails" : window.location.pathname === "/channels" ? "channels" : savedWhere()));
   // This computer's exports: the sidebar's card and the Exports view.
   useWatchExports();
-  const shownWhere: Where = (placeOf(where).place !== null && !places.includes(placeOf(where).place!)) || (where === "thumbnails" && !ideasAllowed) || (where === "channels" && !v2) ? (places[0] ?? "edits") : where;
+  const shownWhere: Where = (placeOf(where).place !== null && !places.includes(placeOf(where).place!)) || (where === "thumbnails" && !ideasAllowed) ? (places[0] ?? "edits") : where;
   // Each section's New is its own kind (Sphe, Nov 14: no switching between them); elsewhere, an edit for someone who makes them.
   const newWork: "edit" | "script" | null = placeOf(shownWhere).place === "scripts" ? (writes ? "script" : null) : makes ? "edit" : writes ? "script" : null;
   const [thumbOpen, setThumbOpen] = useState(false);
@@ -180,13 +169,13 @@ export function Home() {
   // One kind of video only (Sphe, Nov 2: Mine/Everyone "turned into like a dropdown with filters like category"), remembered on this browser.
   const [kind, setKind] = useState<Style | null>(() => (STYLES.some((one) => one.value === localStorage.getItem(KIND)) ? (localStorage.getItem(KIND) as Style) : null));
   const done = useDone();
-  // One channel only (Sphe, Nov 14: the kind filter as a channel filter), remembered on this browser; V2's.
+  // One channel only (Sphe, Nov 14: the kind filter as a channel filter), remembered on this browser.
   const channelList = useChannels((state) => state.channels);
   const [channelPick, setChannelPick] = useState<string | null>(() => localStorage.getItem(CHANNEL));
-  const channelFilter = v2 && channelList?.some((one) => one.key === channelPick) ? channelPick : null;
+  const channelFilter = channelList?.some((one) => one.key === channelPick) ? channelPick : null;
   useEffect(() => {
-    if (v2) void loadChannels();
-  }, [v2]);
+    void loadChannels();
+  }, []);
   const [allDone, setAllDone] = useState(false);
   // How far back (Sphe, Nov 14: "the default view be this week's content"): this week unless widened, kept while the
   // window is open (sessionStorage), so opening a project and coming back doesn't narrow it again.
@@ -222,7 +211,7 @@ export function Home() {
       .projects()
       .then(setCloud)
       .catch((error: unknown) => setCloud((last) => (last === null ? null : { ...last, error: (error as Error).message, offline: true })));
-    if (writesScripts(useAccount.getState().account, useBeta.getState().v2)) {
+    if (writesScripts(useAccount.getState().account)) {
       void api
         .writerScripts()
         .then(({ scripts }) => setScripts(scripts.filter(isListed)))
@@ -247,9 +236,18 @@ export function Home() {
     // Home hears the server too: a client's review notes Edit had missed are said here as well.
     connectEvents();
     void refresh();
-    // Who’s editing what changes while the list is up.
-    const timer = setInterval(() => void refresh(), 20_000);
-    return () => clearInterval(timer);
+    // Who’s editing what changes while the list is up (paused while hidden; refreshed on return).
+    const timer = setInterval(() => {
+      if (!document.hidden) void refresh();
+    }, 60_000);
+    const onVisible = () => {
+      if (!document.hidden) void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -516,7 +514,7 @@ export function Home() {
   // The kinds in the list on screen (in Mine, yours), with how many of each: the filter's menu.
   const kinds = STYLES.map((one) => ({ ...one, count: items.filter((item) => item.kind === one.value && (!mine || item.mine) && ofChannel(item) && recent(item) && isIn(item, shownWhere)).length })).filter((one) => one.count > 0 || one.value === kind);
   // The channels, with how many of each are in the list on screen.
-  const channelCounts = v2 ? (channelList ?? []).map((one) => ({ value: one.key, label: one.title, count: items.filter((item) => item.channel === one.key && (!mine || item.mine) && (kind === null || item.kind === kind) && recent(item) && isIn(item, shownWhere)).length })) : [];
+  const channelCounts = (channelList ?? []).map((one) => ({ value: one.key, label: one.title, count: items.filter((item) => item.channel === one.key && (!mine || item.mine) && (kind === null || item.kind === kind) && recent(item) && isIn(item, shownWhere)).length }));
   // Nothing in this list: why, and where to look.
   const others = items.filter((item) => !item.mine && (kind === null || item.kind === kind) && recent(item) && isIn(item, shownWhere)).length;
   const otherKinds = kind === null ? 0 : items.filter((item) => item.kind !== kind && (!mine || item.mine) && recent(item) && isIn(item, shownWhere)).length;
@@ -535,7 +533,7 @@ export function Home() {
   return (
     <DoneContext.Provider value={done}>
       <div className="flex h-full bg-black p-2">
-        <HomeSidebar places={places} thumbnails={ideasAllowed} channels={v2} done={countOf("done")} where={searching ? ("" as Where) : shownWhere} onChoose={choose} open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
+        <HomeSidebar places={places} thumbnails={ideasAllowed} channels done={countOf("done")} where={searching ? ("" as Where) : shownWhere} onChoose={choose} open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
         <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel">
           <header className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line px-5">
             {!sidebarOpen && <OpenSidebar onOpen={() => setSidebarOpen(true)} />}
@@ -691,7 +689,7 @@ function FilterButton({ who, kind, kinds, period, channel, channels, disabled, o
           : []),
         ...PERIODS.map((one): MenuItem => ({ label: one.label, checked: period === one.value, onSelect: () => onPeriod(one.value) })),
         { separator: true },
-        // The channels first (V2's), then today's kinds.
+        // Channels first, followed by the saved categories.
         ...(channels.length > 0
           ? ([
               { label: "Every channel", checked: channel === null, onSelect: () => onChannel(null) },
@@ -814,8 +812,7 @@ function HomeList({ groups, solo, cross, lengthLabel }: { groups: { key: string;
     return () => watch.disconnect();
   }, []);
   const layout = layoutFor(width, solo);
-  // V2's work is a channel's; V1's column is its niche.
-  const v2 = useBeta((beta) => beta.v2);
+  // Unassigned rows show their saved category.
   const seen = useRef<Map<string, string> | null>(null);
   const [lately, setLately] = useState<{ added: Set<string>; renamed: Set<string> }>({ added: new Set(), renamed: new Set() });
   const rows = groups.flatMap((group) => group.items);
@@ -850,7 +847,7 @@ function HomeList({ groups, solo, cross, lengthLabel }: { groups: { key: string;
           <span role="columnheader">Name</span>
           <span role="columnheader">Status</span>
           <span role="columnheader" className={CATEGORY}>
-            {v2 ? "Channel" : "Niche"}
+            Channel
           </span>
           <span role="columnheader" className={BY}>
             By
@@ -941,16 +938,6 @@ function periodStart(period: Period): number {
   return days === null ? -Infinity : Date.now() - days * 24 * 3600_000;
 }
 
-/** What each kind of video makes: the New project pills' tooltips. */
-const STYLE_NOTES: Record<Style, string> = {
-  bodycam: "16:9 · a narrated bodycam case or compilation, in the house voice",
-  interrogation: "16:9 · an interrogation edit, narrated by your recording",
-  courtroom: "16:9 · a courtroom edit, narrated by your recording",
-  commentary: "16:9 · a narrated video essay with researched B-roll",
-  horror: "16:9 · a narrated internet-mystery documentary in an analog horror look",
-  shorts: "9:16 · a video’s highlights in 45–60 s, reframed on the subject, our subtitles, music",
-};
-
 export interface NoticeProps {
   tone: "warn" | "bad" | "info";
   text: string;
@@ -979,7 +966,6 @@ function useProject(project: ProjectSummary, onChanged: () => void, cloudOn: boo
   const [renaming, setRenaming] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [moving, setMoving] = useState(false);
-  const v2 = useBeta((beta) => beta.v2);
   const toast = useEditor((state) => state.toast);
   const drive = useDriveLink(project.id, project.drive);
   const inCloud = cloudOn && Boolean(status?.cloud);
@@ -995,21 +981,6 @@ function useProject(project: ProjectSummary, onChanged: () => void, cloudOn: boo
   // The cloud is only worth a word when something’s off.
   const cloudNews = inCloud && (editor !== null || status?.dirty === true || status?.sync === "offline");
 
-  // Its category (the kind of video its agent edits it as), among the styles this person edits; a Short's format is its own, so it stays one.
-  const account = useAccount((state) => state.account);
-  const allowed = editStyles(account);
-  const styles = STYLES.filter((one) => one.value !== "shorts" && (allowed === null || allowed.has(one.value) || one.value === project.style));
-  const recategorize = async (style: Style) => {
-    if (style === project.style) return;
-    try {
-      const live = await api.project(project.id);
-      await api.saveProject(project.id, live.rev, { ...live.project, style }, clientId);
-      markSeen(`edit:${project.id}`);
-      onChanged();
-    } catch (error) {
-      useEditor.getState().toastError(error, `change the category of “${project.name}”`);
-    }
-  };
   const rename = async (name: string) => {
     setRenaming(false);
     if (!name || name === project.name) return;
@@ -1052,12 +1023,7 @@ function useProject(project: ProjectSummary, onChanged: () => void, cloudOn: boo
     // Made from a script: that script, its other mode.
     ...(script !== null ? [{ label: "Open its script", icon: <FileText size={14} />, onSelect: () => navigate(`/scripts/${script}`) }] : []),
     { label: "Rename", icon: <Pencil size={14} />, onSelect: () => setRenaming(true) },
-    // Not for Edit V2: its graphics are code its agent wrote for the new way, which no other kind has.
-    ...(project.style !== "shorts" && project.hq !== true && !project.problem && styles.length > 1
-      ? [{ label: "Category", icon: <Tag size={14} />, submenu: styles.map((one) => ({ label: one.label, checked: one.value === project.style, onSelect: () => void recategorize(one.value) })) }]
-      : []),
-    // Today's kind of edit made a channel's Edit V2 project, with Edit V2 on here (MoveToChannel.tsx).
-    ...moveItem(project, v2, () => setMoving(true)),
+    ...moveItem(project, () => setMoving(true)),
     // Shared from here, many projects at once (an export that would wait here goes to the cloud).
     ...(project.problem ? [] : [{ label: "Share for review", icon: <Share2 size={14} />, onSelect: () => void share() }]),
     ...(drive
@@ -1716,13 +1682,6 @@ function TableRow({ subtitled, script = null, fresh, ...props }: CardProps & { s
   );
 }
 
-/** A footage script's kinds as Home's Category names them. */
-const KIND_LABEL: Record<Kind, string> = { interrogation: "Interrogation", foia: "Bodycam", courtroom: "Courtroom" };
-
-/** The kind a script's Category stands for (as writer_handoff's styleOf, turned round); a commentary has none. */
-const kindOfStyle = (style: Style | null): Kind | null => (style === "bodycam" ? "foia" : style === "interrogation" || style === "courtroom" ? style : null);
-
-/** A script with no edit yet: opening it opens the script; once written, Start the edit makes its video project. */
 export function ScriptTableRow({ script, importing, writing, sharing: given, shareFailed, here, fresh, onChanged, onImport }: { script: WriterScriptRow; importing?: Importing; writing: boolean; sharing: Sharing | null; shareFailed: ShareFailed | null; here: boolean; fresh: Fresh; onChanged: () => void; onImport?: () => void }) {
   const [starting, setStarting] = useState(false);
   // Shared for review from its ⋯, as an edit's row is (Sphe, Nov 22: "a very weird thing around sharing multiple
@@ -1761,26 +1720,6 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const failed = script.runFailed ?? null;
-  // Its category, changed (JJ, Nov 5: a compilation started as Bodycam was Interrogation): the kinds this person writes, a commentary none.
-  const grants = useGrants();
-  const current = kindOfStyle(script.style);
-  const kinds = script.compilation ? grants.compilationKinds : grants.singleKinds;
-  const recategorize = async (kind: Kind) => {
-    if (kind === current) return;
-    try {
-      const writer = await import("../writer/api");
-      await writer.setScriptKind(script.id, kind);
-      changedHere();
-      onChanged();
-    } catch (error) {
-      useEditor.getState().toastError(error, `change the category of “${script.title}”`);
-    }
-  };
-  const categoryItem: MenuItem[] =
-    // A channel's script has no category: it's written from what the channel was taught.
-    current !== null && kinds.length > 1 && !script.channel
-      ? [{ label: "Category", icon: <Tag size={14} />, submenu: kinds.map((kind) => ({ label: KIND_LABEL[kind], checked: kind === current, onSelect: () => void recategorize(kind) })) }]
-      : [];
   // Its ⋯ (and right click), as an edit's: open it, and (when this Mac has it) rename or delete it; Done's too.
   const marked = useDoneRow(doneKey("script", script.id), script.title || "Untitled script");
   // The person's own change from Home: not Changed for them.
@@ -1807,8 +1746,7 @@ export function ScriptTableRow({ script, importing, writing, sharing: given, sha
         ? ([
             { label: "Rename", icon: <Pencil size={14} />, onSelect: () => setRenaming(script.title) },
             ...note.items,
-            ...categoryItem,
-            { separator: true },
+                    { separator: true },
             { label: "Delete…", icon: <Trash2 size={14} />, danger: true, onSelect: () => setDeleting(true) },
           ] satisfies MenuItem[])
         : []),
@@ -2077,8 +2015,6 @@ const TRELLO = /trello\.com\/c\//i;
 const DRIVE = /drive\.google\.com/i;
 const LINK = /https?:\/\/\S+/gi;
 
-/** Script mode's kinds for Edit's styles (bodycam is a FOIA script there); shorts have none, commentary is its own. */
-const WRITER_KIND: Partial<Record<Style, "foia" | "interrogation" | "courtroom">> = { bodycam: "foia", interrogation: "interrogation", courtroom: "courtroom" };
 
 /** One source of a script to write, as Script mode checked it: a video or a reused case. */
 /** The forms a channel's new edits take: long form alone unless its add-on says (its row's `forms`). */
@@ -2099,14 +2035,8 @@ type Source = { url: string; title: string; durationMs: number | null; reuse: bo
  * on Home, then the script or edit workflow starts by itself (the user, Oct 30).
  */
 export function NewProject({ work, open, onClose, start = null }: { work: "edit" | "script"; open: boolean; onClose: () => void; start?: NewProjectStart | null }) {
-  const account = useAccount((state) => state.account);
-  const allowed = editStyles(account);
-  const grants = useGrants();
   const [title, setTitle] = useState("");
   const [text, setText] = useState("");
-  const [style, setStyle] = useState<Style>("bodycam");
-  const [picked, setPicked] = useState(false);
-  const v2 = useBeta((beta) => beta.v2);
   const [prompt, setPrompt] = useState("");
   /** Whether the agent starts automatically once footage import finishes (default on, matching normal usage). */
   const [autoStart, setAutoStart] = useState(true);
@@ -2151,24 +2081,15 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   // With none ready to edit (the team's scripts read, none built), a pasted Doc is the way in.
   const anyScripts = scripts === null || scripts.some((one) => one.built && isListed(one));
   const listed = !writing && from === "list" && anyScripts;
-  // Only the kinds this person may write or edit, as the server allows them.
-  const writable = (style: Style): boolean => {
-    if (style === "commentary") return grants.has(CAN.commentary);
-    const kind = WRITER_KIND[style];
-    return kind !== undefined && (grants.singleKinds.includes(kind) || grants.compilationKinds.includes(kind));
-  };
-  const styles = STYLES.filter((option) => (writing ? writable(option.value) : allowed === null || allowed.has(option.value)));
-  const kind = styles.some((option) => option.value === style) ? style : (styles[0]?.value ?? "bodycam");
-  // Scripts too (Sphe, Nov 14): an edit's, a script's, an idea's and a thumbnail's agent is taught its channel's lane.
-  const channel = v2 ? (channels?.find((one) => one.key === channelKey) ?? null) : null;
-  const unpicked = useChannelNeeded(channel?.key ?? null);
+  const channel = channels?.find((one) => one.key === channelKey) ?? null;
+  const unpicked = channel === null;
   // What a channel's work can be is its channel's, from its add-ons (Sphe, Nov 21: "because of the add-on it literally
   // changes the ui and allows you two paths"): a choice shows only where the channel offers two, and the one thing it
   // makes is made without asking. Its scripts: from a case's footage, or commentaries (`essay-script`); with no
   // channel, the Kind says. Its edits: long form, Shorts (`short-form`), or either; the server sets the frame.
   const scriptKinds = scriptsOf(channel);
   const forms = formsOf(channel);
-  const commentary = writing && (channel === null ? kind === "commentary" : scriptKinds.length > 1 ? essay : scriptKinds[0] === "commentary");
+  const commentary = writing && (scriptKinds.length > 1 ? essay : scriptKinds[0] === "commentary");
   /** The form asked for, sent only where the channel offers both. */
   const asked = !writing && channel !== null && forms.length > 1 ? { form } : {};
 
@@ -2186,9 +2107,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     setPreview(null);
     setError(null);
     setMade(null);
-    setPicked(start !== null);
-    // An idea's channel is its script's (Nov 21: the dialog started on none, and an idea made for a channel became a
-    // V1 script unless the person picked it again); still theirs to change.
+    // Start with the idea's channel when turning it into a script.
     setChannelKey(start?.channel ?? null);
     setCompilation(null);
     setEssay(start?.style === "commentary");
@@ -2197,9 +2116,6 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     setQuery("");
     setScriptId(null);
     typedTitle.current = start !== null;
-    // A switch made in Settings on this computer is seen as the dialog opens.
-    void loadBeta().catch(() => {});
-    if (start !== null) setStyle(start.style);
   }, [open]);
 
   // An edit's scripts: the team's, read as the dialog opens.
@@ -2217,8 +2133,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
 
   // The channels asked again as the dialog opens (one may have been added elsewhere).
   useEffect(() => {
-    if (open && v2) void loadChannels();
-  }, [open, v2]);
+    if (open) void loadChannels();
+  }, [open]);
 
   // Writing: the paste read into its sources (a Trello card into its videos), each checked, reuses ticked.
   useEffect(() => {
@@ -2306,23 +2222,17 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
       clearTimeout(timer);
     };
   }, [input, writing]);
-  const named = preview?.result?.style;
-  useEffect(() => {
-    if (named && !picked && (allowed === null || allowed.has(named))) setStyle(named);
-  }, [named, picked]);
-
   const footage = (sources ?? []).filter((one) => !one.reuse);
   const blocked = (sources ?? []).some((one) => one.problem !== null && !one.reuse);
   // Several videos make one case or a compilation (several.ts); one video alone is its case.
   const several = writing && !commentary && sources !== null && sources.length >= 2;
   // A channel's script has no kind, whoever narrates it (the server's formats.ts `taught`); several videos are one case or a compilation as the channel makes them.
-  const writerKind = channel !== null ? undefined : WRITER_KIND[kind];
   const videos = shapeOf({
-    kind: writerKind,
+    kind: undefined,
     reused: (sources ?? []).some((one) => one.reuse),
     title,
     picked: shape,
-    may: channel !== null ? { single: grants.singleKinds.length > 0, compilation: grants.compilationKinds.length > 0 } : { single: writerKind !== undefined && grants.singleKinds.includes(writerKind), compilation: writerKind !== undefined && grants.compilationKinds.includes(writerKind) },
+    may: { single: true, compilation: true },
     channel,
   });
   const editDoc = !writing && links.some((link) => DOC.test(link));
@@ -2360,6 +2270,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
 
   const create = async () => {
     if (busy || (!ready && made === null)) return;
+    if (channel === null && made === null) return;
     setBusy(true);
     setError(null);
     const extra = prompt.trim();
@@ -2377,6 +2288,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         await begin(made.project, made.message, made.then);
         return;
       }
+      if (channel === null) return;
       if (listed && pickedScript !== null) {
         // Already edited: its edit, rather than a second one.
         if (pickedScript.project !== null) {
@@ -2384,7 +2296,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
           navigate(`/p/${pickedScript.project}`);
           return;
         }
-        const { project } = await api.importWriter(pickedScript.id, channel !== null ? { channel: channel.key, ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}), ...asked } : {});
+        const { project } = await api.importWriter(pickedScript.id, { channel: channel.key, ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}), ...asked });
         if (autoStart) {
           // The edit workflow starts once its footage is in, as a pasted Doc's does.
           await begin(project, `Start the editing workflow.${extra ? `\n\n${extra}` : ""}`, "open");
@@ -2399,14 +2311,12 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         // The script workflow starts once the footage is in when `build` is given; omitted, the import stops ready to script.
         const buildNote = autoStart ? extra : undefined;
         const work = commentary
-          ? channel !== null
-            ? writer.createCommentary(title.trim(), links, channel.key)
-            : writer.createCommentary(title.trim(), links)
+          ? writer.createCommentary(title.trim(), links, channel.key)
           : footage.length === 1 && footage.length === sources!.length
             ? DRIVE.test(footage[0]!.url)
-              ? writer.importDrive(footage[0]!.url, undefined, title.trim(), writerKind, buildNote, channel?.key)
-              : writer.importYoutube(footage[0]!.url, undefined, title.trim(), writerKind, buildNote, channel?.key)
-            : writer.importCompilation(title.trim(), sources!.map((one) => (one.reuse ? ["REUSE", one.url, one.earlier].filter(Boolean).join(" ") : one.url)), videos.shape === "case", writerKind, buildNote, channel?.key);
+              ? writer.importDrive(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key)
+              : writer.importYoutube(footage[0]!.url, undefined, title.trim(), undefined, buildNote, channel.key)
+            : writer.importCompilation(title.trim(), sources!.map((one) => (one.reuse ? ["REUSE", one.url, one.earlier].filter(Boolean).join(" ") : one.url)), videos.shape === "case", undefined, buildNote, channel.key);
         // The server answers once the script exists, or refuses (a bad link, no access, three imports running);
         // the import then runs on Home. It used to answer only when the whole import ended, so this guessed with a
         // 1.5 s timer and a busy Mac's refusal after it was lost (JJ, Nov 1: a compilation started twice, no row and
@@ -2423,16 +2333,14 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         );
         return;
       }
-      // A channel's edit is its channel's kind, which the server checks.
-      if (channel === null && input !== "" && allowed !== null && !allowed.has(kind)) throw new Error("Your account can’t make full edits: an admin can give you an Edit style at accounts.spheceo.com.");
       const { project } = await api.createProject({
         name: title.trim(),
-        style: kind,
-        // A channel's frame is the server's, from its add-ons: only the form picked goes.
-        ...(channel !== null ? { channel: channel.key, ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}), ...asked } : kind === "shorts" ? SHORTS_FORMAT : FORMAT),
+        channel: channel.key,
+        ...(compilation !== null && compilation !== channel.compilation ? { compilation } : {}),
+        ...asked,
       });
       if (input === "") {
-        // A blank project: the first message, if there is one, goes to its agent at once (a V2 edit's footage comes in the chat).
+        // A blank project: the first message, if there is one, goes to its agent at once.
         if (extra !== "") await begin(project.id, extra, "open");
         else {
           onClose();
@@ -2460,33 +2368,6 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
       setBusy(false);
     }
   };
-
-  const label = "mb-1.5 block text-[12px] font-medium text-muted";
-  // Today's kinds (V1's niche).
-  const kindBlock = (labelled: boolean) => (
-        <div>
-          {labelled && <span className={label}>Kind</span>}
-          <div className="flex flex-wrap gap-1.5">
-            {styles.map((option) => (
-              <button
-                type="button"
-                key={option.value}
-                title={STYLE_NOTES[option.value]}
-                onClick={() => {
-                  setStyle(option.value);
-                  setPicked(true);
-                }}
-                className={cx(
-                  "flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors",
-                  kind === option.value ? "border-line-strong bg-raised text-fg" : "border-line text-muted hover:text-fg",
-                )}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-        </div>
-  );
 
   /** Two ways the channel's work can go, as today's Kind pills look: shown only on a channel that offers both. */
   const pills = <T,>(options: readonly (readonly [T, string, string])[], value: T, set: (value: T) => void) => (
@@ -2607,11 +2488,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
           ? commentary
             ? "Paste the sources: videos, articles, posts. The first is the brief."
             : "Paste the footage: YouTube or Drive videos, or a Trello card. A case the channel already covered goes in as a reuse."
-          : v2
-            ? "Paste the script’s Google Doc, or leave this empty to start blank and send the footage in the chat."
-            : NARRATION[kind] === "recording"
-              ? "Paste the script’s Google Doc, or all its text (copied from the Doc, links and all), and “Voice-over:” with the recording’s Drive link."
-              : "Paste the script’s Google Doc, or all its text (copied from the Doc, links and all). A finished video added under it goes in whole, as a reuse."
+          : "Paste the script’s Google Doc, or leave this empty to start blank and send the footage in the chat."
       }
       onChange={(event) => setText(event.target.value)}
       onPaste={(event) => {
@@ -2669,8 +2546,6 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         channels={channels ?? []}
         value={channelKey}
         onChange={pickChannel}
-        // An edit from a script is the script's kind: today's kinds are a pasted Doc's or a script's to write.
-        other={listed ? undefined : kindBlock(false)}
         also={choice}
       />
 

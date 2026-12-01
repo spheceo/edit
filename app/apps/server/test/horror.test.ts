@@ -241,13 +241,6 @@ test("an icon takes its label, a line under it, a row of them one by one and a w
   expect(() => icon(p, { start: 500, end: 600, media: "ic", exit: true })).not.toThrow();
 });
 
-test("horror's marker is red with torn edges and a glow, inside the screenshot", async () => {
-  const { roughMarkerPng } = await import("../src/evidence_highlight.ts");
-  const png = roughMarkerPng(400, 200, { x: 50, y: 80, width: 200, height: 30 });
-  expect(Buffer.from(png.slice(1, 4)).toString()).toBe("PNG");
-  expect(() => roughMarkerPng(400, 200, { x: 300, y: 80, width: 200, height: 30 })).toThrow("fit inside");
-});
-
 test("horror's audit: the same clip never twice, a page not a strip, competitors' uploads left out", async () => {
   const { competitor } = await import("../src/commentary_sources.ts");
   const p = horror();

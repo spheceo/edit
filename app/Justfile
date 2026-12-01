@@ -89,10 +89,10 @@ window profile="debug":
     if [ "{{profile}}" = release ]; then cargo build -p edit-window --release; else cargo build -p edit-window; fi
 
 # Edit.app (target/release/bundle/macos): the window helper (crates/edit-window)
-# is the app, with the Bun `edit`, FFmpeg, qjs and edit-speech in its Resources; opened, it
+# is the app, with the Bun `edit`, FFmpeg, qjs, edit-speech and edit-webkit in its Resources; opened, it
 # runs `Resources/edit serve`. Like `release`, it doesn't update itself.
 # Firecrawl Local (edit-firecrawl) goes in too, with its licence beside it.
-bundle: web ffmpeg quickjs firecrawl speech (native "release")
+bundle: web ffmpeg quickjs firecrawl speech webkit (native "release")
     #!/usr/bin/env bash
     set -euo pipefail
     host="$(rustc -vV | sed -n 's/^host: //p')"
@@ -107,11 +107,12 @@ bundle: web ffmpeg quickjs firecrawl speech (native "release")
     edit="$PWD/target/bundle-edit/edit"
     # Taken before the cd below: $PWD there is crates/edit-window (Nov 9: "resource path … doesn't exist").
     speech="$PWD/target/speech/edit-speech"
+    webkit="$PWD/target/webkit/edit-webkit"
     app="${CARGO_TARGET_DIR:-$PWD/target}/release/bundle/macos/Edit.app"
-    # FFmpeg, qjs (yt-dlp's JavaScript runtime) and edit-speech go into
+    # FFmpeg, qjs (yt-dlp's JavaScript runtime), edit-speech and edit-webkit go into
     # Edit.app/Contents/Resources beside edit (apps/server/src/tools.ts).
     (cd crates/edit-window && bunx @tauri-apps/cli@2 build --bundles app \
-        --config "{\"bundle\":{\"resources\":{\"$dir/ffmpeg\":\"edit-ffmpeg\",\"$dir/ffprobe\":\"edit-ffprobe\",\"$qjs\":\"qjs-$host\",\"$firecrawl\":\"edit-firecrawl\",\"$notice\":\"edit-firecrawl-LICENSE.txt\",\"$speech\":\"edit-speech\",\"$edit\":\"edit\"}}}")
+        --config "{\"bundle\":{\"resources\":{\"$dir/ffmpeg\":\"edit-ffmpeg\",\"$dir/ffprobe\":\"edit-ffprobe\",\"$qjs\":\"qjs-$host\",\"$firecrawl\":\"edit-firecrawl\",\"$notice\":\"edit-firecrawl-LICENSE.txt\",\"$speech\":\"edit-speech\",\"$webkit\":\"edit-webkit\",\"$edit\":\"edit\"}}}")
     # Signed as a whole, as package-app.sh does: unsigned, the window keeps the
     # linker's signature (edit_window-<hash>), and macOS refuses notifications
     # from a program whose signature isn't the bundle's com.spheceo.edit.
@@ -122,6 +123,12 @@ ffmpeg:
     #!/usr/bin/env bash
     host="$(rustc -vV | sed -n 's/^host: //p')"
     scripts/ffmpeg.sh "$host" "target/ffmpeg/$host"
+
+# edit-webkit, the Mac's own WebKit effects are drawn in (scripts/edit-webkit.swift,
+# apps/server/src/webkit_page.ts), for this Mac (target/webkit/edit-webkit); a dev run
+# builds it on demand
+webkit:
+    scripts/build-webkit.sh target/webkit/edit-webkit
 
 # edit-speech, the on-device word source (scripts/edit-speech.swift,
 # apps/server/src/mac_speech.ts), for this Mac (target/speech/edit-speech);
@@ -164,7 +171,7 @@ release: web (native "release") (window "release")
 # Restart the server yourself. `just serve-build-bin` skips the UI rebuild.
 serve-build: web serve-build-bin
 
-# The trial server for the in-app agent's trials and the teaching loop (scripts/trial-server.sh):
+# The trial server for the in-app agent's trials (scripts/trial-server.sh):
 # :7710, data in ~/.edit-trials, no bun --watch. start|stop|restart|status|code|log
 trial-server *args:
     scripts/trial-server.sh {{args}}
@@ -314,7 +321,7 @@ dev: wasm web-install firecrawl (native "debug")
     mkdir -p apps/web/dist
     source scripts/dev-env.sh
     # The server (scripts/dev-server.ts): a fresh one on each change to what it's made of (its source, the shared types,
-    # agent/, the addon `just native` swaps in), started again when it exits or stops answering for a minute. It was
+    # the addon `just native` swaps in), started again when it exits or stops answering for a minute. It was
     # `bun --watch`, which reloads in one process and ran out of file handles after a day of reloads (EMFILE), hanging
     # with 7700 closed (Nov 2, 3, and three times on Nov 4).
     bun scripts/dev-server.ts &

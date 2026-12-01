@@ -94,106 +94,16 @@ test("projects: create, read, replace with a stale rev, delete; refusals worded"
   }
 });
 
-test("projects: an Edit V2 project is made only with the beta on and only for bodycam; an ordinary project's file is unchanged", async () => {
-  const { app, home, cleanup } = fixtureHome("server-hq");
+test("projects: direct creation ignores legacy hq field", async () => {
+  const { app, cleanup } = fixtureHome("server-edit-format");
   try {
     const { send, jsonBody } = client(app);
-    const saved = (id: string) => fs.readFileSync(`${home}/projects/${id}.json`, "utf8");
-    const plain = (await (await send("/api/projects", jsonBody("POST", { name: "Plain" }))).json()) as { project: { id: string } };
-    expect(saved(plain.project.id)).not.toContain('"hq"');
-    const off = await send("/api/projects", jsonBody("POST", { name: "HQ", hq: true }));
-    expect([off.status, await off.json()]).toEqual([400, { error: "Edit V2 is off: turn it on in Settings → Beta." }]);
-    // This fixture's own home, never the machine's.
-    expect((await send("/api/beta", jsonBody("PUT", { v2: true }))).status).toBe(200);
-    const other = await send("/api/projects", jsonBody("POST", { name: "HQ", style: "courtroom", hq: true }));
-    expect([other.status, await other.json()]).toEqual([400, { error: "Only a bodycam project can be Edit V2 without a channel." }]);
-    expect((await send("/api/projects", jsonBody("POST", { name: "HQ", hq: "yes" }))).status).toBe(422);
-    const made = await send("/api/projects", jsonBody("POST", { name: "HQ", hq: true }));
-    const { project } = (await made.json()) as { project: { id: string; style: string; hq?: boolean } };
-    expect([made.status, project.style, project.hq]).toEqual([200, "bodycam", true]);
-    expect(saved(project.id)).toContain('"hq":true');
-    const { id: _hqId, name: _hqName, ...hqRest } = JSON.parse(saved(project.id)) as Record<string, unknown>;
-    const { id: _id, name: _name, ...plainRest } = JSON.parse(saved(plain.project.id)) as Record<string, unknown>;
-    expect(hqRest).toEqual({ ...plainRest, hq: true });
-    // Home's list says which is HQ.
-    const listed = (await (await send("/api/projects")).json()) as { projects: { id: string; hq?: boolean }[] };
-    expect(listed.projects.find((one) => one.id === project.id)?.hq).toBe(true);
-    expect(listed.projects.find((one) => one.id === plain.project.id)?.hq).toBeUndefined();
-    // With the beta off again, a plain create is as it was.
-    expect((await send("/api/beta", jsonBody("PUT", { v2: false }))).status).toBe(200);
-    const after = (await (await send("/api/projects", jsonBody("POST", { name: "Plain again", hq: false }))).json()) as { project: { id: string } };
-    expect(saved(after.project.id)).not.toContain('"hq"');
-  } finally {
-    cleanup();
-  }
-});
-
-const ffmpeg = Bun.which("ffmpeg");
-
-test.skipIf(ffmpeg === null)("an upload streams to the project's media folder and is imported; refusals say why", async () => {
-  const { dir, app, store, cleanup } = fixtureHome("server-upload");
-  try {
-    const sound = `${dir}/tone.wav`;
-    expect(Bun.spawnSync([ffmpeg!, "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", sound]).exitCode).toBe(0);
-    const bytes = fs.readFileSync(sound);
-    const id = store.create("p", { width: 1920, height: 1080, fps: 30 }).project.id;
-    const { send } = client(app);
-    const upload = (query: string, body: Uint8Array) => send(`/api/projects/${id}/upload?${query}`, { method: "POST", body });
-    const ok = await upload(`name=${encodeURIComponent("../tone.wav")}&size=${bytes.length}`, bytes);
-    const answer = (await ok.json()) as { rev: number; added: string[]; project: { media: { path: string; name: string }[] } };
-    expect(ok.status).toBe(200);
-    expect(answer.added.length).toBe(1);
-    const path = answer.project.media[0]!.path;
-    expect(path).toBe(`${fs.realpathSync(store.uploadsDir(id))}/tone.wav`);
-    expect(fs.readFileSync(path).equals(bytes)).toBe(true);
-    expect(fs.readdirSync(store.uploadsDir(id)).sort()).toEqual(["tone.wav", "uploads.json"]);
-    // The announced size is what's read.
-    const short = await upload(`name=tone.wav&size=${bytes.length + 10}`, bytes);
-    expect(await short.json()).toEqual({ error: `upload of tone.wav failed: received ${bytes.length} of ${bytes.length + 10} bytes` });
-    expect(fs.readdirSync(store.uploadsDir(id)).sort()).toEqual(["tone.wav", "uploads.json"]);
-    expect(await (await upload("name=.hidden.wav", bytes)).json()).toEqual({ error: "invalid file name" });
-    // Any file goes in (Oct 31): one that isn't media is kept as the project's file, listed and served.
-    const notes = new TextEncoder().encode("Victim: Jane Doe\nDate: 3 March 2024\n");
-    const kept = (await (await upload(`name=notes.txt&size=${notes.length}`, notes)).json()) as { added: string[]; file: string };
-    expect([kept.added, kept.file]).toEqual([[], "notes.txt"]);
-    const files = (await (await send(`/api/projects/${id}/files`)).json()) as { files: { name: string; size: number }[] };
-    expect(files.files.map((one) => [one.name, one.size])).toEqual([["notes.txt", notes.length]]);
-    expect(await (await send(`/api/projects/${id}/files/notes.txt`)).text()).toBe("Victim: Jane Doe\nDate: 3 March 2024\n");
-    const zero = await upload("name=a.wav&size=0", bytes);
-    expect(zero.status).toBe(413);
-    const missing = await send(`/api/projects/${id}/upload`, { method: "POST", body: bytes });
-    expect([missing.status, await missing.text()]).toEqual([400, "Failed to deserialize query string: missing field `name`"]);
-    // Its files: whole, and by range (the video element seeks with them).
-    const media = answer.project.media[0]!;
-    const mediaId = answer.added[0]!;
-    // (The original until its preview is made; the stub makes a small one.)
-    const whole = await send(`/api/projects/${id}/media/${mediaId}/audio`);
-    const all = Buffer.from(await whole.arrayBuffer());
-    expect([whole.status, whole.headers.get("cache-control"), Number(whole.headers.get("content-length"))]).toEqual([
-      200,
-      "no-cache",
-      all.length,
-    ]);
-    const part = await send(`/api/projects/${id}/media/${mediaId}/audio`, { headers: { range: "bytes=4-11" } });
-    expect([part.status, part.headers.get("content-range")]).toEqual([206, `bytes 4-11/${all.length}`]);
-    expect(Buffer.from(await part.arrayBuffer()).equals(all.subarray(4, 12))).toBe(true);
-    expect((await send(`/api/projects/${id}/media/${mediaId}/light`)).status).toBe(404);
-    expect(await (await send(`/api/projects/${id}/media/${mediaId}/nope`)).json()).toEqual({ error: "unknown media file" });
-    expect(await (await send(`/api/projects/${id}/media/none/audio`)).json()).toEqual({ error: "no such media" });
-    expect(media.name).toBe("tone.wav");
-    const statuses = (await (await send(`/api/projects/${id}/media-status`)).json()) as { media: Record<string, { stamps: unknown }> };
-    const paths = app.media.paths(media.path);
-    expect(statuses.media[mediaId]!.stamps).toEqual({ light: fileStamp(paths.light), preview: fileStamp(paths.proxyDone) });
-    // One URL, one file: once a preview is made, the source's URL still serves the source;
-    // the preview comes under its own (`v=preview~<stamp>`). The page's cached blocks of
-    // one file read as another's stalled its decoder (Oct 24).
-    fs.mkdirSync(parent(paths.audio)!, { recursive: true });
-    fs.writeFileSync(paths.audio, "the preview's sound");
-    fs.writeFileSync(paths.proxyDone, "");
-    const asSource = await send(`/api/projects/${id}/media/${mediaId}/audio?v=source`);
-    expect(Buffer.from(await asSource.arrayBuffer()).equals(bytes)).toBe(true);
-    const asPreview = await send(`/api/projects/${id}/media/${mediaId}/audio?v=preview~${fileStamp(paths.proxyDone)}`);
-    expect(await asPreview.text()).toBe("the preview's sound");
+    for (const body of [{ name: "Edit" }, { name: "Older caller", style: "courtroom", hq: false }]) {
+      const made = await send("/api/projects", jsonBody("POST", body));
+      expect(made.status).toBe(200);
+      const reply = (await made.json()) as { project: Record<string, unknown> };
+      expect("hq" in reply.project).toBe(false);
+    }
   } finally {
     cleanup();
   }

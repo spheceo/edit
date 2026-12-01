@@ -1,15 +1,19 @@
 // A headless Chrome that Edit drives over the DevTools protocol: started on a
 // profile of its own, one page, commands sent and answered by id. The one
 // place for it from Nov 10 (effects.ts is its first user); the two older
-// copies of this handshake (thumbnails/render.ts, evidence_capture.ts) are to
-// move onto it. Every headless Chrome Edit starts is `headlessCommand`'s.
+// copies of this handshake (thumbnails/render.ts, evidence_capture.ts) attach
+// through it. Every headless Chrome Edit starts is `headlessCommand`'s, and
+// each it drives speaks over its own pipe, not a port (`DEVTOOLS_PIPE`).
 
 import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import * as diag from "./diag.ts";
+import * as frameCapture from "./frame_capture.ts";
+import * as isolate from "./isolate.ts";
 import * as playing from "./playing.ts";
 import * as seams from "./seams.ts";
+import * as webkit from "./webkit_page.ts";
 
 export interface Page {
   /** One DevTools command and its answer (`waitMs`: how long before it's given up on, a minute unless said). */
@@ -20,7 +24,7 @@ export interface Page {
   on(event: string, listener: (params: Record<string, unknown>) => void): () => void;
   /** Chrome went away (it was closed, it crashed, its connection dropped). */
   readonly closed: boolean;
-  /** The page's own DevTools address, for a second connection from another process (frame_capture.ts); a tab's session has none. */
+  /** The page's address on its relay, for a second connection from another process (frame_capture.ts); only a `shared` opening's. */
   readonly target?: string;
   /** Chrome stopped and its profile removed. */
   close(): void;
@@ -41,10 +45,17 @@ export interface Opening {
    * while one is watched here (`playing.belowCommand`, `keepBelow`), so the player plays as if it weren't there.
    */
   below?: boolean;
+  /** Drawn in this Mac's own WebKit when it's here (webkit_page.ts: effects' renders but maps'), else in Chrome. */
+  webkit?: boolean;
+  /** Another process draws from the page too (a render's frames, frame_capture.ts): its Chrome gets a relay, and the page a `target`. */
+  shared?: boolean;
 }
 
 /** Whether `gpu` asks draw on the graphics card at all: tests on CI's virtual Macs turn it off (test/setup.ts). */
 export const drawing = { gpu: true };
+
+/** Whether an opening that asks for WebKit gets it (a Mac): tests on CI's virtual Macs keep Chrome (test/setup.ts). */
+export const webkitHooks = { wanted: process.platform === "darwin" };
 
 /** The Chromes this Edit started and hasn't closed: leaving closes them (an exit handler can't wait on a promise). */
 const started = new Set<ReturnType<typeof Bun.spawn>>();
@@ -435,8 +446,56 @@ async function sweepOrphans(profile: string): Promise<void> {
   }
 }
 
+/**
+ * DevTools over Chrome's own pipe (fd 3 to it, fd 4 from it), never a port: Edit listens on one port and nothing else
+ * (Nov 30). Every Chrome Edit drives is started with this switch and `PIPE_STDIO`, and reached with `attach`.
+ */
+export const DEVTOOLS_PIPE = "--remote-debugging-pipe";
+export const PIPE_STDIO: ["ignore", "ignore", "ignore", "pipe", "pipe"] = ["ignore", "ignore", "ignore", "pipe", "pipe"];
+
+/** A Chrome started with `DEVTOOLS_PIPE` on `PIPE_STDIO`: its pipe's two ends, and its end. */
+type Piped = { stdio: [unknown, unknown, unknown, ...unknown[]]; exited: Promise<unknown> };
+
+const pipesLetGo = new WeakSet<object>();
+/**
+ * Closes this server's two ends of a piped Chrome's DevTools pipe, once: Bun never closes them itself (Nov 30 review:
+ * 20 Chromes left 40 handles open after their ends, reads and a GC), so every Chrome would leak two until the server
+ * ran out. Once Chrome has gone (`watchPipes`), or as soon as a relay holds its own copies (`open`).
+ */
+export function letGoOfPipes(child: Piped): void {
+  if (pipesLetGo.has(child)) return;
+  pipesLetGo.add(child);
+  for (const fd of [child.stdio[3], child.stdio[4]]) {
+    if (typeof fd !== "number") continue;
+    try {
+      fs.closeSync(fd);
+    } catch {}
+  }
+}
+
+/** Every piped Chrome's ends go a moment after it has (after its last answer is read). */
+export function watchPipes(child: Piped): void {
+  void child.exited.then(() => setTimeout(() => letGoOfPipes(child), 1_000));
+}
+
+/** The command that runs a Chrome's relay (frame_capture.ts): the compiled `edit capture-frames`, or the file run by bun. */
+function relayCommand(socket: string): string[] {
+  const compiled = Bun.main.startsWith("/$bunfs/") || Bun.main.startsWith("B:\\~BUN\\");
+  return [...(compiled ? [process.execPath, "capture-frames"] : [process.execPath, join(import.meta.dir, "frame_capture.ts")]), "relay", socket];
+}
+
 /** A Chrome with one blank page, ready for commands. */
 export async function open(opening: Opening): Promise<Page> {
+  if (opening.webkit === true && webkitHooks.wanted) {
+    const binary = await webkit.helper();
+    if (binary !== null) {
+      try {
+        return await webkit.open(binary, opening);
+      } catch (error) {
+        diag.warn("webkit", `${diag.messageOf(error)}: drawn in Chrome instead`);
+      }
+    }
+  }
   await sweepOrphans(opening.profile);
   if (opening.gpu === true && drawing.gpu) await gpuChecked();
   const profile = fs.mkdtempSync(join(os.tmpdir(), opening.profile));
@@ -450,7 +509,7 @@ export async function open(opening: Opening): Promise<Page> {
       "--force-color-profile=srgb",
       // Room for the page at full size: a headless window loses some height to the browser's own frame.
       `--window-size=${opening.width + 64},${opening.height + 200}`,
-      "--remote-debugging-port=0",
+      DEVTOOLS_PIPE,
       `--user-data-dir=${profile}`,
       "about:blank",
     ],
@@ -460,26 +519,46 @@ export async function open(opening: Opening): Promise<Page> {
     fs.rmSync(profile, { recursive: true, force: true });
     throw new Error(`${opening.what} needs Google Chrome installed.`);
   }
-  const child = Bun.spawn(opening.below === true ? playing.belowCommand(command) : command, {
-    stdin: "ignore",
-    stdout: "ignore",
-    stderr: "ignore",
+  // Linux: a scope of its own and a high out-of-memory score (isolate.ts): short of memory, Chrome goes, not Edit.
+  const child = Bun.spawn(isolate.heavyCommand(opening.below === true ? playing.belowCommand(command) : command, "chrome"), {
+    stdio: PIPE_STDIO,
     env: headlessEnv(opening.gpu === true && drawing.gpu),
   });
   started.add(child);
+  watchPipes(child);
   const release = opening.below === true ? playing.keepBelow(child.pid) : () => {};
   void child.exited.then(() => {
     started.delete(child);
     release();
   });
+  // A page another process draws from (a render's, frame_capture.ts) is reached through a relay of its own, which
+  // the capture connects to as well; any other through the pipe itself.
+  const socket = opening.shared === true ? join(profile, "cdp") : null;
+  const relay = socket === null ? null : Bun.spawn(relayCommand(socket), { stdio: ["pipe", "pipe", "ignore", child.stdio[3] as number, child.stdio[4] as number] });
+  if (relay !== null) {
+    // The relay has its own copies of the pipe now.
+    letGoOfPipes(child);
+    started.add(relay);
+    void relay.exited.then(() => started.delete(relay));
+  }
   // The profile goes once Chrome has gone: removed while it was still closing, Chrome wrote parts of it back and
   // they were left (Nov 11, on kenobi: 169 profiles, 619 MB, from renders started and stopped).
   const stop = () => {
+    relay?.kill();
     child.kill();
     void child.exited.then(() => fs.rmSync(profile, { recursive: true, force: true }));
   };
   try {
-    return await connect(command[0]!, profile, opening, stop);
+    const connection = relay === null ? pipeClient(child, opening.what) : streamClient(relay.stdin, relay.stdout, opening.what);
+    const { session, targetId } = await firstPage(connection, opening.what);
+    const page = pageOn(connection, session, () => {
+      connection.close();
+      stop();
+    });
+    await page.call("Page.enable");
+    await chromeFonts(command[0]!, page.call);
+    await page.call("Emulation.setDeviceMetricsOverride", { width: opening.width, height: opening.height, deviceScaleFactor: 1, mobile: false });
+    return socket === null ? page : Object.assign(page, { target: frameCapture.pageAddress(socket, targetId) });
   } catch (error) {
     // A Chrome that never got as far as its page goes, with its profile: none is left running.
     stop();
@@ -488,43 +567,35 @@ export async function open(opening: Opening): Promise<Page> {
 }
 
 /**
- * The DevTools port a Chrome started with `--remote-debugging-port=0` and this
- * profile writes, once it has written it; null if it hasn't in 15 s. Chrome
- * makes the file before it writes the port in it, so it's the port that's
- * waited for, not the file (Check, Nov 11: an empty file read 180 ms in
- * failed a run as "Chrome didn't start").
+ * The first page of a Chrome started with `DEVTOOLS_PIPE` (`child`), attached: what thumbnails' and evidence's own
+ * Chromes are driven by. Closing it closes the connection only; the Chrome is its starter's to stop.
  */
-export async function devToolsPort(profile: string): Promise<number | null> {
-  const until = Date.now() + 15_000;
-  const portFile = join(profile, "DevToolsActivePort");
-  for (;;) {
-    let port = 0;
-    try {
-      port = Number(fs.readFileSync(portFile, "utf8").split("\n")[0]);
-    } catch {
-      port = 0;
-    }
-    if (Number.isInteger(port) && port > 0) return port;
-    if (Date.now() >= until) return null;
-    await Bun.sleep(50);
+export async function attach(child: Piped, what: string): Promise<Page> {
+  const connection = pipeClient(child, what);
+  try {
+    const { session } = await firstPage(connection, what);
+    return pageOn(connection, session, () => connection.close());
+  } catch (error) {
+    connection.close();
+    throw error;
   }
 }
 
-async function connect(binary: string, profile: string, opening: Opening, stop: () => void): Promise<Page> {
-  const port = await devToolsPort(profile);
-  if (port === null) throw new Error(`${opening.what}: Chrome didn't start.`);
-  const tabs = (await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5000) })).json()) as { type: string; webSocketDebuggerUrl: string }[];
-  const target = tabs.find((one) => one.type === "page");
-  if (target === undefined) throw new Error(`${opening.what}: Chrome has no page.`);
-  const socket = await client(target.webSocketDebuggerUrl, opening.what);
-  const page = pageOn(socket, null, () => {
-    socket.close();
-    stop();
-  });
-  await page.call("Page.enable");
-  await chromeFonts(binary, page.call);
-  await page.call("Emulation.setDeviceMetricsOverride", { width: opening.width, height: opening.height, deviceScaleFactor: 1, mobile: false });
-  return Object.assign(page, { target: target.webSocketDebuggerUrl });
+/** The page Chrome opened with (about:blank), attached as a flat session; Chrome that never answers in 15 s didn't start. */
+async function firstPage(connection: Client, what: string): Promise<{ session: string; targetId: string }> {
+  const until = Date.now() + 15_000;
+  for (;;) {
+    const listed = await connection.call("Target.getTargets", {}, null, 15_000).catch((error: unknown) => {
+      throw new Error(`${what}: Chrome didn't start (${diag.messageOf(error)}).`);
+    });
+    const target = (listed.targetInfos as { type: string; targetId: string }[] | undefined)?.find((one) => one.type === "page");
+    if (target !== undefined) {
+      const attached = await connection.call("Target.attachToTarget", { targetId: target.targetId, flatten: true }, null, 15_000);
+      return { session: String(attached.sessionId), targetId: target.targetId };
+    }
+    if (Date.now() >= until) throw new Error(`${what}: Chrome has no page.`);
+    await Bun.sleep(50);
+  }
 }
 
 /** One DevTools connection: commands by id (to a tab's session when given), its events to whoever listens. */
@@ -535,42 +606,33 @@ interface Client {
   close(): void;
 }
 
-async function client(url: string, what: string): Promise<Client> {
-  const socket = new WebSocket(url);
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${what}: Chrome's connection timed out.`)), 15_000);
-    socket.onopen = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    socket.onerror = () => {
-      clearTimeout(timer);
-      reject(new Error(`${what}: Chrome's connection failed.`));
-    };
+/** The connection on a piped Chrome's own two ends. */
+function pipeClient(child: Piped, what: string): Client {
+  const input = child.stdio[3];
+  const output = child.stdio[4];
+  if (typeof input !== "number" || typeof output !== "number") throw new Error(`${what}: Chrome has no DevTools pipe.`);
+  const sink = Bun.file(input).writer();
+  // Its end of the pipe let go once Chrome has gone, not as the connection closes: Google Chrome told by its pipe to
+  // close and stopped meanwhile left its renderers running for nobody (seen Nov 30).
+  void child.exited.then(() => {
+    try {
+      void sink.end();
+    } catch {}
   });
+  return streamClient(sink, Bun.file(output).stream(), what);
+}
+
+/**
+ * DevTools messages written to `sink` and read from `source`, each ended by a NUL: Chrome's pipe, or its relay's
+ * stdin and stdout. Written as they're asked, never held on the thread: a full pipe waits in the sink. Closing it
+ * only stops answering: the pipe is closed with the Chrome (or relay) it goes to.
+ */
+function streamClient(sink: Bun.FileSink, source: ReadableStream<Uint8Array>, what: string): Client {
   let next = 0;
   const pending = new Map<number, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   const listeners = new Set<(method: string, params: Record<string, unknown>, session: string | null) => void>();
-  socket.onmessage = (event) => {
-    let message: { id?: number; method?: string; params?: Record<string, unknown>; sessionId?: string; result?: Record<string, unknown>; error?: { message?: string } };
-    try {
-      message = JSON.parse(String(event.data)) as typeof message;
-    } catch {
-      return;
-    }
-    if (message.id === undefined) {
-      if (message.method !== undefined) for (const listener of listeners) listener(message.method, message.params ?? {}, message.sessionId ?? null);
-      return;
-    }
-    const own = pending.get(message.id);
-    if (own === undefined) return;
-    pending.delete(message.id);
-    clearTimeout(own.timer);
-    if (message.error) own.reject(new Error(message.error.message ?? "Chrome refused"));
-    else own.resolve(message.result ?? {});
-  };
   const state = { closed: false };
-  socket.onclose = () => {
+  const ended = () => {
     state.closed = true;
     for (const one of pending.values()) {
       clearTimeout(one.timer);
@@ -578,6 +640,27 @@ async function client(url: string, what: string): Promise<Client> {
     }
     pending.clear();
   };
+  void frameCapture
+    .readFrames(source, (raw) => {
+      let message: { id?: number; method?: string; params?: Record<string, unknown>; sessionId?: string; result?: Record<string, unknown>; error?: { message?: string } };
+      try {
+        message = JSON.parse(raw.toString()) as typeof message;
+      } catch {
+        return;
+      }
+      if (message.id === undefined) {
+        if (message.method !== undefined) for (const listener of listeners) listener(message.method, message.params ?? {}, message.sessionId ?? null);
+        return;
+      }
+      const own = pending.get(message.id);
+      if (own === undefined) return;
+      pending.delete(message.id);
+      clearTimeout(own.timer);
+      if (message.error) own.reject(new Error(message.error.message ?? "Chrome refused"));
+      else own.resolve(message.result ?? {});
+    })
+    .catch((error: unknown) => diag.warn("chrome", `${what}: reading Chrome: ${diag.messageOf(error)}`))
+    .finally(ended);
   return {
     call: (method, params, session, waitMs) =>
       new Promise((resolve, reject) => {
@@ -588,7 +671,14 @@ async function client(url: string, what: string): Promise<Client> {
           reject(new Error(`Chrome ${method} timed out`));
         }, waitMs);
         pending.set(id, { resolve, reject, timer });
-        socket.send(JSON.stringify({ id, method, params, ...(session !== null ? { sessionId: session } : {}) }));
+        try {
+          void sink.write(`${JSON.stringify({ id, method, params, ...(session !== null ? { sessionId: session } : {}) })}\0`);
+          void sink.flush();
+        } catch (error) {
+          pending.delete(id);
+          clearTimeout(timer);
+          reject(new Error(`Chrome ${method}: ${diag.messageOf(error)}`));
+        }
       }),
     on(listener) {
       listeners.add(listener);
@@ -598,10 +688,7 @@ async function client(url: string, what: string): Promise<Client> {
       return state.closed;
     },
     close() {
-      state.closed = true;
-      try {
-        socket.close();
-      } catch {}
+      ended();
     },
   };
 }

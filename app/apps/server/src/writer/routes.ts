@@ -15,6 +15,9 @@ import { serveFile } from "../http/files.ts";
 import { readJson, type RouteContext, type Router } from "../http/router.ts";
 import { isFile, join } from "../paths.ts";
 import { creator } from "../accounts.ts";
+import * as projectCloud from "../cloud.ts";
+import { CHOOSE, destination, linkedChannel, MOVED, READY } from "../prepare_channel.ts";
+import { validId } from "../store.ts";
 import * as build from "./build.ts";
 import * as turnTools from "./turn_tools.ts";
 import * as can from "./can.ts";
@@ -25,7 +28,6 @@ import * as commentary from "./commentary.ts";
 import { blocksOf } from "./blocks.ts";
 import * as activity from "./activity.ts";
 import * as archive from "./archive.ts";
-import * as brief from "./brief.ts";
 import * as docs from "./docs.ts";
 import * as edits from "./edits.ts";
 import * as feedback from "./feedback.ts";
@@ -165,6 +167,57 @@ function notWhileWriting(scriptId: string, what = "Claude is still working on th
   if (jobs.running(scriptId)) throw bad(what);
 }
 
+async function prepareScript(context: Context) {
+  const { app } = context;
+  const data = dataOf(app);
+  const scriptId = id(context);
+  const script = readFor(data, scriptId);
+  const dir = store.scriptDir(data, scriptId);
+  if (script.channel || store.readTest(dir).test || archive.archived(data, scriptId) || !projectCloud.enabled()) return READY;
+
+  const { channel: choice } = await body<{ channel?: unknown }>(context);
+  const project = script.edit?.project;
+  let linked: string | undefined;
+  if (choice === undefined && project && validId(project)) {
+    linked = app.store.get(project)?.project.channel ?? undefined;
+    if (!linked) linked = await linkedChannel("edit:getProject", { projectId: project });
+  }
+  const channel = await destination(app, choice, linked);
+  if (channel === null) return CHOOSE;
+
+  const checkIdle = () => {
+    if (imports.importing(scriptId) || jobs.running(scriptId) || reviews.shareState(scriptId).sharing) {
+      throw new ApiError(409, "Work is running on this script. Try again once it's finished.");
+    }
+  };
+  checkIdle();
+  await locks.reserveChannelMove(scriptId, cloud.lockHolderNow());
+  // The background sync may still have a newer revision to bring down.
+  // Applying the channel to an older body would otherwise create a conflict.
+  const row = await cloud.convex("query", "writer:getScript", { scriptId });
+  if (!row.ok) throw new ApiError(409, "Couldn't check the saved script. Try again in a moment.");
+  const remote = row.value as { rev?: number; deletedAt?: number | null; archived?: unknown } | null;
+  if (remote?.deletedAt != null) throw notFound("That script has been deleted.");
+  if (remote?.archived != null) return READY;
+  if ((remote?.rev ?? null) !== cloud.revOf(data, scriptId)) {
+    cloud.syncSoon();
+    throw new ApiError(409, "A newer copy of this script is syncing. Try again in a moment.");
+  }
+  const current = readFor(data, scriptId);
+  if (current.channel) {
+    if (current.channel !== channel.key) throw new ApiError(409, "This script already has a channel. Open it again.");
+    return READY;
+  }
+  if (choice === undefined && current.edit?.project !== project) {
+    throw new ApiError(409, "This script's linked edit changed. Try again.");
+  }
+  locks.requireChannelLease(scriptId);
+  checkIdle();
+  store.assignChannel(dir, channel.key);
+  cloud.syncSoon();
+  return MOVED;
+}
+
 export function routes(router: Router<App>): void {
   router
     .get("/api/writer/scripts", ({ app }) =>
@@ -180,8 +233,8 @@ export function routes(router: Router<App>): void {
           });
       }),
     )
-    .get("/api/writer/library", () => json({ version: store.libraryVersion() }))
     .get("/api/writer/scripts/{id}", (context) => answer(() => detail(dataOf(context.app), readFor(dataOf(context.app), id(context)))))
+    .post("/api/writer/scripts/{id}/prepare", (context) => answer(() => prepareScript(context)))
     // Whatever runs on it, its import or Claude, is stopped first: deleting is how a script no one wants stops.
     .delete("/api/writer/scripts/{id}", (context) =>
       answer(async () => {
@@ -192,7 +245,6 @@ export function routes(router: Router<App>): void {
         // The cloud's delete is recorded first: a crash between the two can't bring the script back.
         cloud.deleted(data, id(context));
         store.remove(data, id(context));
-        store.libraryChanged();
         return { ok: true };
       }),
     )
@@ -229,18 +281,6 @@ export function routes(router: Router<App>): void {
         const data = dataOf(context.app);
         checkFor(data, id(context));
         return { note: store.writeNote(store.scriptDir(data, id(context)), typeof note === "string" ? note : "") };
-      });
-    })
-    .put("/api/writer/scripts/{id}/kind", async (context) => {
-      const { kind } = await body<{ kind?: Kind }>(context);
-      return answer(() => {
-        const data = dataOf(context.app);
-        const script = readFor(data, id(context));
-        // An import or a build writes the script back when it ends, its kind with it.
-        idle(id(context));
-        if (jobs.running(id(context))) throw new Error("Claude is still writing this script.");
-        if (kind !== undefined) can.requireKind(script, kind);
-        return detail(data, edits.setKind(data, id(context), kind));
       });
     })
     .put("/api/writer/scripts/{id}/clips", async (context) => {
@@ -339,14 +379,6 @@ export function routes(router: Router<App>): void {
         return { ok: true };
       }),
     )
-    // Imports: each request holds until its import finishes or pauses for a choice; the page follows it in /api/writer/progress meanwhile.
-    .post("/api/writer/scripts/file", async (context) => {
-      const given = await body<{ path?: string; article?: string; title?: string; kind?: Kind; build?: string; person?: boolean; channel?: string }>(context);
-      return answer(async () => {
-        const made = await madeOf(context.app, given);
-        return detail(dataOf(context.app), await imports.fromFile(context.app, dataOf(context.app), String(given.path ?? ""), given.article ?? null, given.title ?? null, given.kind ?? made.kind, firstBuild(given.build), "started", made));
-      });
-    })
     .post("/api/writer/scripts/youtube", async (context) => {
       const given = await body<{ url?: string; article?: string; title?: string; kind?: Kind; build?: string; person?: boolean; channel?: string }>(context);
       return answer(async () => {
@@ -366,13 +398,6 @@ export function routes(router: Router<App>): void {
       return answer(async () => {
         const made = await madeOf(context.app, given);
         return detail(dataOf(context.app), await imports.fromCompilation(context.app, dataOf(context.app), String(given.title ?? ""), Array.isArray(given.urls) ? given.urls.map(String) : [], given.case === true, given.kind ?? made.kind, firstBuild(given.build), "started", made));
-      });
-    })
-    .post("/api/writer/scripts/brief", async (context) => {
-      const given = await body<{ text?: string; kind?: Kind; person?: boolean; channel?: string }>(context);
-      return answer(async () => {
-        const made = await madeOf(context.app, given);
-        return detail(dataOf(context.app), await imports.fromBrief(context.app, dataOf(context.app), String(given.text ?? ""), given.kind ?? made.kind, "started", made));
       });
     })
     .post("/api/writer/scripts/{id}/resume", async (context) => {
@@ -431,7 +456,6 @@ export function routes(router: Router<App>): void {
         return detail(dataOf(context.app), await reviews.removeLink(dataOf(context.app), id(context)));
       }),
     )
-    .get("/api/writer/reviews", ({ app }) => json(reviews.counts(dataOf(app))))
     .get("/api/writer/scripts/{id}/review", (context) => answer(() => reviewState(dataOf(context.app), id(context))))
     .put("/api/writer/scripts/{id}/review/approval", async (context) => {
       const given = await body<{ approve?: boolean }>(context);
@@ -628,10 +652,6 @@ export function routes(router: Router<App>): void {
     .post("/api/writer/videos/check", async (context) => {
       const given = await body<{ lines?: string[] }>(context);
       return answer(() => imports.checkVideos(context.app, Array.isArray(given.lines) ? given.lines.map(String) : []));
-    })
-    .post("/api/writer/briefs/read", async (context) => {
-      const given = await body<{ text?: string }>(context);
-      return answer(() => brief.parse(String(given.text ?? "")));
     })
     .post("/api/writer/trello/card", async (context) => {
       const given = await body<{ link?: string }>(context);
@@ -842,7 +862,8 @@ const testOf = (given: { person?: unknown }): boolean => given.person !== true;
  * an interrogation's.
  */
 async function madeOf(app: App, given: { person?: unknown; channel?: unknown }, what: "footage" | "commentary" = "footage"): Promise<imports.Made & { kind: Kind | null }> {
-  const channel = await channels.channelFor(given.channel, app.store.home);
+  const channel = await channels.channelFor(given.channel);
+  if (channel === null && !testOf(given)) throw bad("Choose a channel for this script.");
   // The channel given is all a channel's script takes (can.ts, Nov 21); one given since this token was issued, a fresh one first.
   if (channel !== null && !(await channels.tokenCarries([channel.key], app.store.home))) throw new ApiError(403, `${channel.title} isn't given to your account yet: ask an admin to give it to you on accounts.spheceo.com.`);
   // What a channel's script can be is its channel's (Sphe, Nov 21: what New script offers on a channel comes from its

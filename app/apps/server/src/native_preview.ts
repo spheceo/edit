@@ -40,6 +40,7 @@
 import * as fs from "node:fs";
 
 import type { App } from "./app.ts";
+import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import { PLAYBACK_ROUTE } from "./cloud_playback.ts";
 import * as diag from "./diag.ts";
@@ -378,6 +379,45 @@ async function pieceExcerpts(id: string, cache: string, base: string, played: [n
   return { here: out, coming };
 }
 
+/** Sound copies checked in R2: keys being checked now, and keys absent lately (retried after `RETRY_MS`). */
+const soundChecking = new Set<string>();
+const soundAbsent = new Map<string, number>();
+
+/**
+ * Fetches `original`'s sound copy (`edit/sound/…`, ~1% of the original) behind the first ask when R2 already has it
+ * (made by an export or smooth playback). Once it lands, `onLanded` notifies `projectId`'s window to mix locally
+ * instead of streaming audio over loopback.
+ */
+function fetchSoundBehind(cache: string, original: string | undefined, projectId: string): void {
+  if (original === undefined || original === "" || !cloud.enabled()) return;
+  const sKey = cloudMedia.soundKey(original);
+  const copy = cloudMedia.localPath(cache, sKey);
+  if (isFile(copy) || soundChecking.has(sKey)) return;
+  if (Date.now() - (soundAbsent.get(sKey) ?? 0) < RETRY_MS) return;
+  soundChecking.add(sKey);
+  void cloud
+    .head(sKey)
+    .then(
+      (there) => {
+        soundChecking.delete(sKey);
+        if (there === null) {
+          soundAbsent.set(sKey, Date.now());
+          return;
+        }
+        let keys = streaming.get(projectId);
+        if (keys === undefined) {
+          keys = new Set();
+          streaming.set(projectId, keys);
+        }
+        keys.add(sKey);
+        fetchWhole(sKey, copy, there.size);
+      },
+      () => {
+        soundChecking.delete(sKey);
+      },
+    );
+}
+
 /**
  * A streamed media's sound on this Mac: its original here (`localOriginal`, the file it was imported from, or one an
  * export fetched), else the original's sound copy an export or smooth playback fetched (`soundKey`). Both are on the
@@ -457,7 +497,15 @@ export async function nativeSources(app: App, project: Project): Promise<Respons
         }
       }
       if (media.kind !== "audio") sources[media.id] = source;
-      if (sound) sounds[media.id] = source.startsWith("http") ? (soundHere(cache, media.cloud?.original) ?? source) : source;
+      if (sound) {
+        if (source.startsWith("http")) {
+          const localSound = soundHere(cache, media.cloud?.original);
+          if (localSound === null && heard.has(media.id)) fetchSoundBehind(cache, media.cloud?.original, project.id);
+          sounds[media.id] = localSound ?? source;
+        } else {
+          sounds[media.id] = source;
+        }
+      }
       continue;
     }
     const paths = app.media.paths(media.path);
@@ -499,4 +547,6 @@ export function reset(): void {
   cutting.clear();
   cutFailed.clear();
   cutShort.clear();
+  soundChecking.clear();
+  soundAbsent.clear();
 }

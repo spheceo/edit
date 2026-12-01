@@ -44,9 +44,8 @@ export const thumbnailsApi = {
   editComment: (id: string, comment: string, change: { x?: number; y?: number; text?: string }) => call<{ thumb: Thumbnail; rev: number }>("PUT", `${base(id)}/comments/${encodeURIComponent(comment)}`, change),
   removeComment: (id: string, comment: string) => call<{ thumb: Thumbnail; rev: number }>("DELETE", `${base(id)}/comments/${encodeURIComponent(comment)}`),
   takeFinal: (id: string, version: string) => call<{ thumb: Thumbnail; rev: number }>("POST", `${base(id)}/versions/final`, { version }),
-  /** The team's OpenArt accounts with their credits, and the one in use on this Mac. */
+  /** The team's OpenArt credits, all accounts together. */
   openart: () => call<OpenArtState>("GET", "/api/thumbnails/openart"),
-  useOpenart: (account: string) => call<OpenArtState>("PUT", "/api/thumbnails/openart", { account }),
 };
 
 /** Where a layer's picture is: the thumbnail's image, or the library's. */

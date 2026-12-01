@@ -135,11 +135,6 @@ export function signed(x: number, digits: number): string {
   return text.startsWith("-") || Number.isNaN(x) ? text : `+${text}`;
 }
 
-/** An f32 field's `{:.N}`: the f32's own exact value is what Rust rounded. */
-export function fixed32(x: number, digits: number): string {
-  return fixed(Math.fround(x), digits);
-}
-
 /** An f32 field's `{:+.N}`. */
 export function signed32(x: number, digits: number): string {
   return signed(Math.fround(x), digits);

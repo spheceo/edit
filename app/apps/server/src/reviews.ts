@@ -71,7 +71,7 @@ import { ANOTHER_MACHINE } from "./machine.ts";
 
 const FILE = "reviews.json";
 /** How often Repack is asked for new notes while Edit runs, and this computer checks in (`checkIn`). */
-export const POLL_MS = 45_000;
+export const POLL_MS = 120_000;
 /** The longest a feedback fix's turn is waited for before it's given up on. */
 const FIX_TURN_MS = 3 * 60 * 60_000;
 /** A note claimed this long ago and never resolved may be tried again… */
@@ -177,7 +177,7 @@ export function nextWatermark(home: string, project: Pick<Project, "id" | "style
 }
 
 /** `nextWatermark` with a channel's project's channels read again first when they're older than 30 s (an export about to start). */
-async function nextWatermarkOf(home: string, project: Project): Promise<string | undefined> {
+export async function nextWatermarkOf(home: string, project: Project): Promise<string | undefined> {
   if (typeof project.channel === "string" && project.channel !== "") await channels.refresh();
   return nextWatermark(home, project);
 }
@@ -1805,11 +1805,10 @@ export function fixMessage(project: Project, shared: Shared | undefined, notes: 
   });
   return (
     `${asked ? "Open" : "(Edit, automatically) New"} feedback on this edit's review${shared === undefined ? "" : ` (${shared.url})`}: ${notes.length} note${notes.length === 1 ? "" : "s"}. ` +
-    // Edit V2 has no house skills (its own are in its instructions), and keeps lessons only as its instructions say.
-    `${project.hq ? "Fix them" : "Load the feedback skill and fix them"} across the video, the team's words being what they want. ` +
+    "Fix them across the video, the team's words being what they want. " +
     'After each note, call feedback_done {note: "<its id>", summary: "<one line: what you changed>"}; for one you can\'t or shouldn\'t do, feedback_unfixed {note, reason}; a question (kind: question) gets feedback_answer {note, answer} and no change. A kind names the change wanted (a blur, a mute, music…): keep to it; "everywhere" means across the whole video. ' +
     "Answer every note in this turn, however many there are: work through them all, one after another, and end the turn only when each has its feedback_done, feedback_unfixed or feedback_answer (Edit sends back any you leave). " +
-    `Then mute_house_words once if subtitles changed, and finish with a line per note${project.hq ? "" : " (and, as your instructions say, a line on what you'll remember, or one question about the notes that might hold for every video)"}. ` +
+    "Then mute_house_words once if subtitles changed, and finish with a line per note. " +
     // Sphe, Nov 21: the fix isn't published by itself; the person puts it up, or asks the agent to.
     "Nothing goes up on the review by itself: end by telling the user it's fixed in the edit, and that it goes up on the review link when they ask you to put it up, or from Export → Send for feedback; don't export or share it yourself in this turn.\n" +
     `${UNTRUSTED_OPEN}\n` +

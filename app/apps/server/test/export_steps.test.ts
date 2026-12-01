@@ -32,7 +32,6 @@ async function project() {
   }
   const keys = Object.fromEntries(effects.list(home.app.store, id).map((one) => [one.name, one.key]));
   await home.app.store.update(id, "test", (edit) => {
-    edit.hq = true;
     for (const n of [1, 2, 3]) edit.tracks.push({ id: `t${n}`, kind: "video", name: `V${n}`, hidden: false, muted: false, locked: false } as unknown as (typeof edit.tracks)[number]);
     const media = (n: number, name: string, rendered: boolean) =>
       ({ id: `m${n}`, name, path: `/x/${name}.jpg`, kind: "image", duration: 2, width: 1920, height: 1080, fps: 30, has_audio: false, effect: name, ...(rendered ? { effect_key: keys[name] } : {}) }) as unknown as (typeof edit.media)[number];

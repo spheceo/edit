@@ -9,10 +9,15 @@
 
 import { afterEach, expect, test } from "bun:test";
 
+import * as headroom from "../src/headroom.ts";
+import { chunkBudget } from "../src/export_farm.ts";
 import * as localFirst from "../src/local_first.ts";
+import * as memory from "../src/memory.ts";
+import * as record from "../src/memory_record.ts";
 import * as storage from "../src/storage.ts";
 
 const GB = 1e9;
+const GiB = 1024 ** 3;
 
 /** The team's Macs (their reports, Nov 19). Marc's disk size isn't in his report: the Air's 494 GB, assumed. */
 const MACS = [
@@ -182,6 +187,57 @@ test("whole copies' fills beside a play, by the line's measured speed: four at r
     expect([mbit, playing >= before]).toEqual([mbit, true]);
     before = playing;
     lines.push(`${mbit === 0 ? "not measured" : `${mbit} Mbit/s`}: at rest 4 fills, held on its spinner 4, playing ${playing}${playing === 0 ? " (only the next minute's files, one at a time)" : " (and the next minute's files, at least one)"}`);
+  }
+  console.log(lines.join("\n"));
+});
+
+// Nov 30: memory's levels (memory.ts `levelOf`) and what heavy work needs beside it (headroom.ts `decide`), on the
+// team's machines: ok, low (no heavy work starts) or tight (Edit lets go of what it keeps warm; even the first export
+// waits, ten minutes at most). More memory available never gives a worse level.
+const MEMORY = [
+  { who: "kenobi (the test M1)", total: 8 * GiB },
+  { who: "Sphe's M4 Air", total: 16 * GiB },
+  { who: "JJ's MacBook Pro (M4 Pro)", total: 24 * GiB },
+  // Its memory isn't in a report here: assumed.
+  { who: "mandalorian (Linux)", total: 32 * GiB },
+];
+
+test("memory on the team's machines: ok, low or tight by what's available now, and what a farm export needs", () => {
+  const lines: string[] = [];
+  const rank = { ok: 0, low: 1, tight: 2 };
+  for (const machine of MEMORY) {
+    let before = 2;
+    let lowUnder = 0;
+    let tightUnder = 0;
+    for (let available = 0; available <= machine.total; available += 0.25 * GiB) {
+      const level = memory.levelOf(memory.calm, { pressure: 1, availableBytes: available, totalBytes: machine.total });
+      expect([machine.who, available, rank[level] <= before]).toEqual([machine.who, available, true]);
+      before = rank[level];
+      if (level === "tight") tightUnder = available + 0.25 * GiB;
+      if (level !== "ok") lowUnder = available + 0.25 * GiB;
+    }
+    const needs = record.DEFAULT_ESTIMATES.export! + headroom.RESERVE_BYTES;
+    lines.push(`${machine.who} (${machine.total / GiB} GB): tight under ${tightUnder / GiB} GB available, low under ${lowUnder / GiB} GB; a farm export (${record.DEFAULT_ESTIMATES.export! / GiB} GB until learned) needs ${needs / GiB} GB available`);
+  }
+  console.log(lines.join("\n"));
+});
+
+// Nov 30: the chunk cache (export_farm.ts) is a quarter of the room over what Edit keeps free, at most 8 GB: a cache,
+// never room taken from footage.
+test("on the team's Macs: what the chunk cache may hold, and more room never holds less", () => {
+  const lines: string[] = [];
+  for (const mac of MACS) {
+    const budget = chunkBudget(mac.free, 0);
+    expect([mac.who, budget <= Math.max(0, mac.free - 15 * GB)]).toEqual([mac.who, true]);
+    lines.push(`${mac.who}: has ${mac.free / GB} GB free; the chunk cache may hold ${(budget / GB).toFixed(1)} GB`);
+  }
+  expect(chunkBudget(17 * GB, 0)).toBeCloseTo(0.5 * GB, -6);
+  expect(chunkBudget(10 * GB, 0)).toBe(0);
+  let before = 0;
+  for (let free = 0; free <= 150 * GB; free += GB) {
+    const now = chunkBudget(free, 0);
+    expect(now >= before).toBe(true);
+    before = now;
   }
   console.log(lines.join("\n"));
 });

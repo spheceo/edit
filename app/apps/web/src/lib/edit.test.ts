@@ -1,22 +1,7 @@
 import { produce } from "immer";
 import { describe, expect, it } from "vitest";
 
-import {
-  addElement,
-  changeVolume,
-  clipEnd,
-  duplicateClips,
-  freshId,
-  presetHandles,
-  removeTrack,
-  rippleDelete,
-  sample,
-  segmentSpeed,
-  setSpeed,
-  splitAt,
-  validateProject,
-  volumeOf,
-} from "./edit";
+import { presetHandles, sample, validateProject } from "./edit";
 import type { Clip, Keyframe, Project } from "./types";
 
 const video = (id: string, start: number, duration: number, extra: Partial<Clip> = {}): Clip =>
@@ -55,15 +40,6 @@ function project(clips: Clip[]): Project {
   };
 }
 
-it("creates safe IDs even with an outdated counter and reserved links", () => {
-  const p = project([video("c1", 0, 30, { link: "l2" })]);
-  p.next_id = 1; expect(freshId(p, "c")).toBe("c2");
-  p.next_id = 2; expect(freshId(p, "l")).toBe("l3");
-  p.next_id = Number.MAX_SAFE_INTEGER; expect(freshId(p, "c")).toBe("c9007199254740991");
-  expect(freshId(p, "c")).toBe("c2");
-  expect(validateProject(p)).toBeNull();
-});
-
 it("takes every script file edit-core takes: Drive, YouTube, a post, a finished video, a shared master", () => {
   const files = ["1H9hY3w4LjzWlSAqY8hfp3I5Ft5PP0X9Y", "youtube:MeT7tyZqfiw", "post:aHR0cHM6Ly93d3cuaW5zdGFncmFtLmNvbS9wL0RVNnE5V2VFalJYLw", "feedback:9YYjQzHWrP9lh4nJWSs8DA", "review:p1793003918016-1/8", `sha256:${"a".repeat(64)}`];
   for (const file of files) {
@@ -78,95 +54,12 @@ it("takes every script file edit-core takes: Drive, YouTube, a post, a finished 
   }
 });
 
-/** No two clips overlap on a track (edit-core's `validate` contract). */
-function assertNoOverlaps(p: Project) {
-  for (const a of p.clips)
-    for (const b of p.clips)
-      if (a !== b && a.track === b.track) expect(a.start >= clipEnd(b) || b.start >= clipEnd(a)).toBe(true);
-}
-
 describe("timeline operations", () => {
-  it("duplicates after the selection, overwriting what's there", () => {
-    const next = produce(project([video("a", 0, 30), video("b", 30, 30), video("c", 60, 60)]), (draft) => {
-      duplicateClips(draft, ["a", "b"]);
-    });
-    const copies = next.clips.filter((clip) => !["a", "b", "c"].includes(clip.id));
-    expect(copies.map((clip) => clip.start).sort()).toEqual([60, 90]);
-    // "c" was overwritten from 60 to 120 by the copies.
-    expect(next.clips.find((clip) => clip.id === "c")).toBeUndefined();
-    assertNoOverlaps(next);
-  });
-
-  it("ripple delete closes the gap only on the affected track", () => {
-    const next = produce(project([video("a", 0, 30), video("b", 30, 20), video("c", 50, 10), video("d", 40, 30, { track: "v2" })]), (draft) => {
-      rippleDelete(draft, ["b"]);
-    });
-    expect(next.clips.find((clip) => clip.id === "c")!.start).toBe(30);
-    expect(next.clips.find((clip) => clip.id === "d")!.start).toBe(40);
-    assertNoOverlaps(next);
-  });
-
-  it("speed keeps the source span when there's room", () => {
-    const next = produce(project([video("a", 0, 30), video("b", 90, 30)]), (draft) => {
-      setSpeed(draft, ["a"], 0.5);
-    });
-    expect(next.clips.find((clip) => clip.id === "a")!.duration).toBe(60);
-    assertNoOverlaps(next);
-  });
-
-  it("slowing a clip stops at its neighbour instead of covering it", () => {
-    const next = produce(project([video("a", 0, 30), video("b", 30, 30)]), (draft) => {
-      setSpeed(draft, ["a"], 0.5);
-    });
-    expect(next.clips.find((clip) => clip.id === "a")!.duration).toBe(30);
-    expect(next.clips.find((clip) => clip.id === "b")!.start).toBe(30);
-    assertNoOverlaps(next);
-  });
-
-  it("a clip's volume moves its level and every volume key by the same, and a picture's linked sound with it", () => {
-    const sound = (id: string, extra: Partial<Clip> = {}): Clip =>
-      ({ id, track: "a1", start: 0, duration: 60, color: "green", fade_in: 0, fade_out: 0, type: "audio", media: "m1", source_in: 0, speed: 1, volume_db: -18, ...extra }) as Clip;
-    const base = project([
-      video("v", 0, 60, { link: "pair" } as Partial<Clip>),
-      sound("s", { link: "pair" } as Partial<Clip>),
-      sound("music", { start: 60, volume_db: -24, keyframes: { volume_db: [{ frame: 0, value: -24, ease: "linear" }, { frame: 30, value: -30, ease: "linear" }] } }),
-    ]);
-    const music = base.clips.find((clip) => clip.id === "music")!;
-    // With keys, the loudest of them is the clip's level; a picture has none of its own.
-    expect(volumeOf(music)).toBe(-24);
-    expect(volumeOf(base.clips.find((clip) => clip.id === "v")!)).toBeNull();
-    const next = produce(base, (draft) => {
-      changeVolume(draft, ["v", "music"], 4.5);
-    });
-    expect(volumeOf(next.clips.find((clip) => clip.id === "s")!)).toBe(-13.5);
-    const louder = next.clips.find((clip) => clip.id === "music")!;
-    expect(louder.keyframes!.volume_db.map((key) => key.value)).toEqual([-19.5, -25.5]);
-    expect(volumeOf(louder)).toBe(-19.5);
-    expect(validateProject(next)).toBeNull();
-  });
-
   it("validation catches overlaps", () => {
     const base = project([video("a", 0, 30), video("b", 40, 30)]);
     expect(validateProject(base)).toBeNull();
     const broken = produce(base, (draft) => void (draft.clips[0].duration = 50));
     expect(validateProject(broken)).toMatch(/overlap/);
-  });
-
-  it("split keeps linked partners together", () => {
-    const next = produce(project([video("a", 0, 60, { link: "l1" }), { ...video("b", 0, 60, { link: "l1" }), track: "a1", type: "audio", volume_db: 0 } as Clip]), (draft) => {
-      splitAt(draft, 20, ["a"]);
-    });
-    expect(next.clips).toHaveLength(4);
-    const rights = next.clips.filter((clip) => clip.start === 20);
-    expect(new Set(rights.map((clip) => clip.link)).size).toBe(1);
-    expect(rights[0].link).not.toBe("l1");
-  });
-
-  it("only removes empty tracks that aren't the last of their kind", () => {
-    const base = project([video("a", 0, 30)]);
-    expect(produce(base, (draft) => void expect(removeTrack(draft, "v1")).toBe(false)).tracks).toHaveLength(3);
-    expect(produce(base, (draft) => void removeTrack(draft, "v2")).tracks).toHaveLength(2);
-    expect(produce(base, (draft) => void expect(removeTrack(draft, "a1")).toBe(false)).tracks).toHaveLength(3);
   });
 });
 
@@ -200,70 +93,15 @@ describe("keyframe curves (mirrors edit-core eval tests)", () => {
     expect(sample([key(0, 0, "linear"), key(30, 90, "linear")], 10)).toBeCloseTo(30, 2);
     expect(sample([key(0, 0, "in_out"), key(30, 100, "linear")], 15)).toBeCloseTo(50, 2);
     expect(sample([key(0, 0, "hold"), key(10, 10, "linear")], 9)).toBe(0);
-    expect(segmentSpeed(key(0, 0, "linear"), key(20, 100, "linear"), 7)).toBeCloseTo(5, 3);
   });
 
   it("lets handles shape a segment", () => {
     const fast = [key(0, 0, "linear", { handle_out: { speed: 10, influence: 0.3 } }), key(20, 100, "linear", { handle_in: { speed: 0, influence: 0.5 } })];
     expect(sample(fast, 4)!).toBeGreaterThan(30);
-    expect(segmentSpeed(fast[0], fast[1], 0.001)).toBeCloseTo(10, 1);
-    expect(segmentSpeed(fast[0], fast[1], 19.999)).toBeCloseTo(0, 1);
     // Explicit handles equal to a preset's give the preset's curve.
     const [out, inn] = presetHandles("in_out", 5);
     const explicit = [key(0, 0, "in_out", { handle_out: out }), key(20, 100, "linear", { handle_in: inn })];
     const preset = [key(0, 0, "in_out"), key(20, 100, "linear")];
     for (const frame of [2, 7, 13, 18]) expect(sample(explicit, frame)).toBeCloseTo(sample(preset, frame)!, 4);
   });
-});
-
-it("adds subtitles with glow and no name only in subtitle projects", () => {
-  const edit = project([video("c1", 0, 300)]);
-  const normalId = addElement(edit, "subtitle", 0);
-  const normal = edit.clips.find((clip) => clip.id === normalId)!;
-  if (normal.type !== "text") throw new Error("Expected subtitle text");
-  expect(normal.style.glow.enabled).toBe(false);
-  expect(normal.style.label?.text).toBe("Speaker:");
-
-  const subs = project([video("c1", 0, 300), { ...normal, id: "c2", start: 0 }]);
-  const subId = addElement(subs, "subtitle", 0);
-  const subtitle = subs.clips.find((clip) => clip.id === subId)!;
-  if (subtitle.type !== "text") throw new Error("Expected subtitle text");
-  expect(subtitle.style.glow.enabled).toBe(true);
-  expect(subtitle.style.label).toBeUndefined();
-});
-
-// Sphe, Nov 8: "we can click on that gap between two clips and backspace"; Marc: "Being able to select silence and
-// delete it so all the elements afterwards move up would be really helpful."
-it("a track's gap, deleted, comes out of the whole timeline: a music bed across it is cut, everything after moves up", async () => {
-  const { gapAt, closeGap } = await import("./edit");
-  const project = {
-    settings: { width: 1920, height: 1080, fps: 30 },
-    tracks: [{ id: "v1", kind: "video" }, { id: "a1", kind: "audio" }, { id: "m", kind: "audio" }],
-    clips: [
-      { id: "a", track: "v1", start: 0, duration: 100, type: "video", media: "x", source_in: 0, speed: 1, fade_in: 0, fade_out: 0 },
-      { id: "b", track: "v1", start: 150, duration: 50, type: "video", media: "x", source_in: 10, speed: 1, fade_in: 0, fade_out: 0 },
-      { id: "s", track: "a1", start: 90, duration: 20, type: "audio", media: "y", source_in: 0, speed: 1, fade_in: 0, fade_out: 0 },
-      { id: "bed", track: "m", start: 0, duration: 300, type: "audio", media: "z", source_in: 0, speed: 1, fade_in: 0, fade_out: 0 },
-    ],
-    media: [],
-    markers: [{ frame: 160, name: "slam" }],
-    mark_out: 190,
-    // Marked to export: the footage after the gap, and a stretch wholly in it (gone with it).
-    ranges: [{ start: 150, end: 200, name: "After" }, { start: 110, end: 140, name: "Gap" }],
-  } as unknown as Parameters<typeof closeGap>[0];
-  expect(gapAt(project, "v1", 50)).toBeNull();
-  expect(gapAt(project, "v1", 130)).toEqual([100, 150]);
-  expect(gapAt(project, "v1", 250)).toBeNull();
-  closeGap(project, [100, 150]);
-  const clip = (id: string) => project.clips.find((one) => one.id === id)!;
-  expect(clip("b").start).toBe(100);
-  // The sound that ran into the gap ends at its start; the bed plays on without the cut stretch.
-  expect(clip("s").start + clip("s").duration).toBe(100);
-  expect(clip("bed").duration).toBe(100);
-  const rest = project.clips.find((one) => one.track === "m" && one.id !== "bed")!;
-  expect([rest.start, rest.duration]).toEqual([100, 150]);
-  expect(project.mark_out).toBe(140);
-  expect(project.ranges).toEqual([{ start: 100, end: 150, name: "After" }]);
-  expect(project.markers?.[0]?.frame).toBe(110);
-  expect(gapAt(project, "v1", 120)).toBeNull();
 });

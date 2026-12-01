@@ -12,22 +12,22 @@ import * as os from "node:os";
 import type { App } from "./app.ts";
 import { parseTranscript } from "./captions_core.ts";
 import * as diag from "./diag.ts";
+import * as isolate from "./isolate.ts";
 import * as jobs from "./jobs.ts";
 import { notReady as effectsNotReady, remake as remakeEffectRender, waitForRenders as waitForEffectRenders } from "./effects.ts";
 import { copyFile, ioMessage } from "./files.ts";
 import { isBug } from "./guard.ts";
 import { fingerprint } from "./hash.ts";
-import { importPaths } from "./import.ts";
 import { probe as probeFile } from "./media.ts";
 import { Semaphore } from "./semaphore.ts";
 import type { Clip, Media, Probe, Project, VideoClip } from "./model.ts";
 import { gpuChecked, headlessBinary, headlessCommand, headlessEnv } from "./chrome_devtools.ts";
 import { canonical, fileName, fileStem, isFile, join, withExtension } from "./paths.ts";
 import * as progress from "./progress.ts";
-import { measuredTrack, repinPlaceLabels } from "./graphics.ts";
+import { repinPlaceLabels } from "./graphics.ts";
 import { clipMedia, clipOf, fps as fpsOf, freshId, mediaOf } from "./project.ts";
 import * as relay from "./relay.ts";
-import { compareStrings, display, fixed, round, serdeParse, toI64, trim } from "./rust.ts";
+import { compareStrings, display, fixed, serdeParse, trim } from "./rust.ts";
 import * as seams from "./seams.ts";
 import * as seats from "./seats.ts";
 import type { Store } from "./store.ts";
@@ -60,9 +60,6 @@ const USER_AGENT = "edit-video-editor/0.1 (+https://github.com/spheceo/edit)";
 export const MAP_LOOK = 1;
 /** When look 1 (commit 691916c) went in: a map measured before it and not saying its look is look 0. */
 const MAP_LOOK_1_MS = 1_792_572_512_000;
-
-/** The longest moving map shot. */
-export const MAP_MOST_SECONDS = 12.0;
 
 /** How long things take (tests shorten the waits). */
 export const timing = {
@@ -315,7 +312,7 @@ export async function smoothSlowMotion(app: App, projectId: string, clipId: stri
     throw new Error(ioMessage(error));
   }
   const stem = fileStem(source.name) ?? "clip";
-  // Read once for the whole job, so its key, its note and what makes it agree.
+  // Read once for the whole job, so its key and what makes it agree.
   const gpu = app.native.smoothSupported() ? null : rife(app.store.home);
   const smoother = currentSmoother(app, gpu);
   const key = fingerprint([
@@ -332,7 +329,6 @@ export async function smoothSlowMotion(app: App, projectId: string, clipId: stri
     ...(tail === undefined ? [] : [`held-at-${fixed(stop, 4)}`]),
   ]);
   const out = join(dir, `${stem}-${fixed(speed, 2)}x-${key}.mp4`);
-  noteRender(app.store.home, fileName(out) ?? out, { smoother, source: source.id, source_in: clip.source_in, speed });
   if (!isFile(out)) {
     // A few renders at a time (see `smoothingSlots`); the rest wait their turn.
     const slot = await smoothingSlots.acquire();
@@ -481,71 +477,6 @@ function currentSmoother(app: App, gpu: Rife | null = app.native.smoothSupported
 /** Whether slowed shots smooth in seconds here (VideoToolbox on a Mac, RIFE on Linux's GPU), so they're smoothed unless asked not to. */
 export function smoothsFast(app: App): boolean {
   return app.native.smoothSupported() || rife(app.store.home) !== null;
-}
-
-/** Where a smoothed render came from and what made it, by its file name. */
-interface Render { smoother: string; source: string; source_in: number; speed: number }
-
-function rendersFile(home: string): string {
-  return join(home, "smooth-renders.json");
-}
-
-function renders(home: string): Record<string, Render> {
-  try {
-    return JSON.parse(fs.readFileSync(rendersFile(home), "utf8")) as Record<string, Render>;
-  } catch {
-    return {};
-  }
-}
-
-function noteRender(home: string, name: string, render: Render): void {
-  const all = renders(home);
-  all[name] = render;
-  try {
-    fs.writeFileSync(rendersFile(home), JSON.stringify(all));
-  } catch (error) {
-    diag.warn("broll", `noting smoothed render ${name}: ${ioMessage(error)}`);
-  }
-}
-
-/**
- * Clips showing a render an older smoother made on this machine, put back to
- * the slowed footage it came from and smoothed again: VideoToolbox's renders
- * before Nov 5 had every made frame far darker than the real ones, a flicker
- * four frames in five. Where a render came from, and what made it, is in this
- * machine's `smooth-renders.json`, so only renders made here are touched. A
- * render with no note here was made on another Mac (or before an install):
- * until Nov 15 it was traced by its name and first frame and smoothed again on
- * every Mac that opened the project, each rewriting the edit and saving it to
- * the cloud with no one editing (a cold Cops Realize on dev: ~20 revisions and
- * a conflicted copy). Returns the clips smoothed again.
- */
-export async function smoothStaleAgain(app: App, projectId: string): Promise<string[]> {
-  const live = app.store.get(projectId);
-  if (live === null || !app.native.smoothSupported()) return [];
-  const smoother = currentSmoother(app);
-  const notes = renders(app.store.home);
-  const project = live.project;
-  const back: { clip: string; media: string; source_in: number; speed: number }[] = [];
-  for (const clip of project.clips) {
-    if (clip.type !== "video" || Math.abs(clip.speed - 1) > 1e-6) continue;
-    const note = notes[mediaOf(project, clip.media)?.name ?? ""];
-    if (note === undefined || note.smoother === smoother || mediaOf(project, note.source) === undefined) continue;
-    // Its stretch: the render's own offset into it, at the speed it was made.
-    back.push({ clip: clip.id, media: note.source, source_in: note.source_in + clip.source_in * note.speed, speed: note.speed });
-  }
-  if (back.length === 0) return [];
-  await app.store.update(projectId, "agent", (draft) => {
-    for (const one of back) {
-      const clip = clipOf(draft, one.clip) as VideoClip | undefined;
-      if (clip === undefined) continue;
-      clip.media = one.media;
-      clip.source_in = one.source_in;
-      clip.speed = one.speed;
-    }
-  });
-  diag.info("broll", `${projectId}: smoothing ${back.length} clip(s) again, made by an older smoother`);
-  return smoothInBackground(app, projectId, back.map((one) => one.clip));
 }
 
 /** A clip that changed or went away before its smoothing landed: skipped, never a failure (it filled the log, Oct 28). */
@@ -1116,7 +1047,7 @@ async function renderMap(
       { gpu: true },
     );
     if (command === null) throw new Error("no Chrome");
-    child = Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: headlessEnv(true) });
+    child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: headlessEnv(true) });
   } catch (error) {
     answer = { error: `chrome: ${diag.messageOf(error)}` };
   }
@@ -1218,18 +1149,6 @@ export function remakeEffect(projectId: string, name: string, key: string, unrea
  */
 /** What else an export waits for before it starts, given the same limit (removal_schedule.ts: pieces of their text still being taken out). */
 export const readyWaits: ((app: App, projectId: string, limitMs: number, signal?: AbortSignal) => Promise<void>)[] = [];
-
-/** What an export goes without of what it would have waited for, said beside it (removal_schedule.ts: pieces RunPod won't rent machines for). */
-export const readyNotes: ((project: Project) => string | null)[] = [];
-
-/** The first of `readyNotes`' lines for `project` (null: it has everything it waits for). */
-export function readyNote(project: Project): string | null {
-  for (const note of readyNotes) {
-    const said = note(project);
-    if (said !== null) return said;
-  }
-  return null;
-}
 
 export async function waitForMaps(app: App, projectId: string, limitMs: number, signal?: AbortSignal, range?: readonly [number, number] | null): Promise<void> {
   // A coded effect (Edit V2) exports as its render, made from its code as it is: waited for here by every
@@ -1334,207 +1253,6 @@ export const MAP_RENDERS_AT_ONCE = os.totalmem() >= 16 * 2 ** 30 ? 2 : 1;
 const mapSlot = new Semaphore(MAP_RENDERS_AT_ONCE);
 
 const num = (value: unknown): number | null => (typeof value === "number" ? value : null);
-const bool = (value: unknown): boolean | null => (typeof value === "boolean" ? value : null);
-const clamp = (x: number, low: number, high: number) => Math.min(Math.max(x, low), high);
-
-/**
- * A tilted 3D view of `place` (or `lat`/`lon`) from Google's photorealistic
- * map, the building there in red, as footage in the project: by default a
- * moving shot (the camera circling the building and closing in), or a still.
- * Returns the media and where the building is. The same view again reuses the
- * footage (each new one is a billed map session).
- *
- * A moving shot answers as soon as its first frame is in and the building's
- * place in every frame is known: its media is that first frame, standing in
- * while the rest renders in the background, and becomes the footage when
- * it's done (exports wait for it). A render cut short keeps its frames, and
- * the same call again carries on from them.
- */
-export async function mapView(app: App, projectId: string, given: Json): Promise<Json> {
-  const args = (typeof given === "object" && given !== null ? given : {}) as Record<string, unknown>;
-  const live = app.store.get(projectId);
-  if (live === null) throw new Error("no such project");
-  const project: Project = live.project;
-  const place = typeof args.place === "string" ? args.place : null;
-  const lat0 = num(args.lat);
-  const lon0 = num(args.lon);
-  const range = clamp(num(args.range) ?? 170.0, 60.0, 3000.0);
-  const pitch = clamp(num(args.pitch) ?? 55.0, 0.0, 80.0);
-  const heading = num(args.heading) ?? -25.0;
-  const mark = bool(args.highlight) ?? true;
-  const still = bool(args.still) ?? false;
-  // Every frame waits on tiles (0.15–1.9 s each), so a shot is only as long
-  // as its clips: Oct 21's 20-second Franklin Ave shot, 7 s of it used, held
-  // up the export for most of an hour.
-  const seconds = clamp(num(args.seconds) ?? 6.0, 1.0, MAP_MOST_SECONDS);
-  const highlightAfter = clamp(num(args.highlight_after) ?? 0.0, 0.0, seconds);
-  const highlightFade = clamp(num(args.highlight_fade) ?? 0.0, 0.0, seconds);
-  const orbit = clamp(num(args.orbit) ?? 15.0, -90.0, 90.0);
-  const push = clamp(num(args.push) ?? 0.12, 0.0, 0.6);
-  // The team's map references: a glowing dot on the place instead of the
-  // building lit red, and darker or night-tinted maps.
-  const marker = typeof args.marker === "string" ? args.marker : "building";
-  if (!["building", "dot"].includes(marker)) throw new Error("marker is building (the building glowing red) or dot (a glowing dot on the place)");
-  const markerColor = typeof args.marker_color === "string" ? args.marker_color : "blue";
-  if (!["blue", "yellow", "red"].includes(markerColor)) throw new Error("marker_color is blue, yellow or red");
-  const tone = typeof args.tone === "string" ? args.tone : "natural";
-  if (!["natural", "dark", "night"].includes(tone)) throw new Error("tone is natural, dark (darker and greyer) or night (dark blue)");
-  const { width, height } = project.settings;
-  const fps = fpsOf(project);
-  const frames = still ? 0 : Math.max(toI64(round(seconds * fps)), 0);
-  let lat: number;
-  let lon: number;
-  let found: string;
-  if (lat0 !== null && lon0 !== null) {
-    [lat, lon] = [lat0, lon0];
-    found = place ?? `${fixed(lat, 5)}, ${fixed(lon, 5)}`;
-  } else if (place !== null) {
-    [lat, lon, found] = (await lookedUp(app, `geocode ${place}`, () => geocode(place)))!;
-  } else {
-    throw new Error("give a place (an address or name) or lat and lon");
-  }
-  const ring = mark ? await buildingOutline(app, lat, lon) : null;
-  const config: Record<string, unknown> = {
-    lat: new F64(lat),
-    lon: new F64(lon),
-    range: new F64(range),
-    heading: new F64(heading),
-    // The page wants the camera's angle below the horizon.
-    pitch: new F64(90.0 - pitch),
-    highlight: mark,
-    ring: ring === null ? null : ring.map(([x, y]) => [new F64(x), new F64(y)]),
-    highlight_after: new F64(highlightAfter),
-    highlight_fade: new F64(highlightFade),
-    fps,
-    width,
-    height,
-    relay: relay.url(),
-  };
-  // Only when asked, so older maps keep their cached renders.
-  if (marker !== "building") {
-    config.marker = marker;
-    config.marker_color = markerColor;
-  }
-  if (tone !== "natural") config.tone = tone;
-  if (frames > 0) {
-    config.frames = frames;
-    config.orbit = new F64(orbit);
-    config.push = new F64(push);
-  }
-  const dir = join(app.store.uploadsDir(projectId), "maps");
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-  } catch (error) {
-    throw new Error(ioMessage(error));
-  }
-  // A capture-page change (including its baked-in grade) must not reuse
-  // footage made with the previous look.
-  const key = fingerprint([rustJson(config), "google-3d", MAP_PAGE]);
-  const out = join(dir, `map-${key}.${frames > 0 ? "mp4" : "png"}`);
-  const job: MapShotJob = { key, config, width, height, fps, frames, dir };
-  writeJob(job);
-  // What the page measured is kept beside the footage, for reuse.
-  const measured = withExtension(out, "json");
-  let info: Json;
-  let media: string;
-  let rendering = false;
-  if (isFile(out)) {
-    let kept: Json = null;
-    try {
-      kept = serdeParse(fs.readFileSync(measured, "utf8"));
-    } catch {
-      kept = null;
-    }
-    info = kept;
-    if (frames > 0) {
-      // A stand-in still in the project (its swap never happened) becomes
-      // the footage, so clips placed on it play the shot.
-      const first = join(dir, `map-${key}-first.jpg`);
-      if (isFile(first) || isFile(waitOf(first))) await swapInMap(app, projectId, first, out);
-    }
-    // Asked again: the media it already is (in a cloud project its path is
-    // the cloud copy now, so importing the file again made a second media
-    // of the same name, and an agent took one map for another).
-    media = existingMedia(app, projectId, out) ?? (await importOne(app, projectId, out));
-  } else if (frames === 0) {
-    const shots = join(dir, `map-${key}.frames`);
-    try {
-      fs.mkdirSync(shots, { recursive: true });
-    } catch (error) {
-      throw new Error(ioMessage(error));
-    }
-    let made: [Uint8Array, Json];
-    try {
-      made = await renderMap(app, config, width, height, shots, null);
-    } finally {
-      fs.rmSync(shots, { recursive: true, force: true });
-    }
-    const [picture, measuredInfo] = made;
-    try {
-      fs.writeFileSync(out, picture);
-    } catch (error) {
-      throw new Error(ioMessage(error));
-    }
-    try {
-      fs.writeFileSync(measured, stableStringify(withLook(measuredInfo)));
-    } catch {
-      // Only for reuse.
-    }
-    info = measuredInfo;
-    media = await importOne(app, projectId, out);
-  } else {
-    [info, media, rendering] = await movingMap(app, projectId, job);
-  }
-  const { building, track } = measuredTrack(info, width, height, fps);
-  let note =
-    frames > 0
-      ? "A moving shot (frames/fps seconds): the camera circles the building and closes in at a constant speed by itself, so place it as a video clip at scale 1 from source_in 0 with no scale keyframes. `building` is where the marked building sits on the first frame and `building_track` where it is every half second (frame = frames into the footage), in timeline transform coordinates: keyframe a label's x and y at those frames (ease linear) to keep it pinned. The marker can reveal after a date title using `highlight_after` and `highlight_fade` in source seconds; tracking remains available throughout."
-      : "30 s of footage of the still: place it as a video clip (it fills the frame) and push in slowly with scale keyframes. `building` is where the marked building sits in the frame (timeline transform coordinates at scale 1; a push-in to s moves a point p to p*s).";
-  // The camera aims at the place, so its marker sits in the middle of the
-  // first frame: one far from it is drawn in the wrong place (the 1.5x
-  // drawing buffer bug put Tarrytown PD's outline over the station's tracks).
-  const [bx, by] = [building?.x ?? 0, ((building?.top ?? 0) + (building?.bottom ?? 0)) / 2];
-  if (building !== null && building !== undefined && (Math.abs(bx) > width * 0.15 || Math.abs(by) > height * 0.2)) {
-    note += ` CHECK: the marker sits off the middle of the frame (x ${bx}, y ${round(by)} from the centre) where the camera aims at the place: look at a frame; if it isn't on the place, call map_view again with the building's own lat/lon.`;
-  }
-  if (rendering && info === null) {
-    note +=
-      " Its first frame isn't in yet (maps ahead of it, or a busy Mac), so a dark frame stands in for it: place it now and go on, never call map_view again for it. The first frame, then the moving shot, take the same media id's place by themselves; a place_label on it needs no track and pins itself to the building when it's in. get_edit_context lists it under smoothing until it's done, and exports wait for it.";
-  } else if (rendering) {
-    note +=
-      " It's still rendering in the background: place it now (the media is its first frame until the footage is done, then the same media id is the moving shot by itself; get_edit_context lists it under smoothing until then, and exports wait for it).";
-  }
-  if (rendering) note += progress.lookAgain(projectId, ["map"]);
-  return {
-    media,
-    place: found,
-    lat,
-    lon,
-    frames,
-    fps,
-    building_outlined: ring !== null,
-    building,
-    building_track: track,
-    rendering,
-    note,
-  };
-}
-
-/** The project's media that is the file `out` (by its path, or the name a map's file gives it), if any. */
-export function existingMedia(app: App, projectId: string, out: string): string | null {
-  const project = app.store.get(projectId)?.project;
-  if (project === undefined) return null;
-  const [path, name] = [canonical(out), fileName(out)];
-  return project.media.find((media) => media.path === path || (name !== null && media.name === name))?.id ?? null;
-}
-
-/** Adds one file to the project's media (or finds it there). */
-async function importOne(app: App, projectId: string, path: string): Promise<string> {
-  const [, added, errors] = await importPaths(app, projectId, [path], false, "agent");
-  const first = added[0];
-  if (first === undefined) throw new Error(errors.join("; "));
-  return first;
-}
 
 /** A moving map shot to make. */
 interface MapShotJob {
@@ -1582,51 +1300,6 @@ const waitOf = (first: string) => first.replace(/-first\.jpg$/, "-wait-first.jpg
 /** Its first frame, which stands in for it until it's done. */
 const jobFirst = (job: MapShotJob) => join(job.dir, `map-${job.key}-first.jpg`);
 const jobShots = (job: MapShotJob) => join(job.dir, `map-${job.key}.frames`);
-
-/**
- * Starts (or joins) the moving shot's render and waits for its first frame
- * and building track: the first frame goes in as the shot's media for now.
- * Returns what the page measured, the media, and whether it's still rendering.
- */
-async function movingMap(app: App, projectId: string, job: MapShotJob): Promise<[Json, string, boolean]> {
-  const render = startRender(app, job, projectId);
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const late = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), timing.mapReadyWaitMs);
-  });
-  const ready = await Promise.race([render.ready.wait(), late]);
-  if (timer !== null) clearTimeout(timer);
-  if (ready !== null && "error" in ready) throw new Error(ready.error);
-  const out = jobOut(job);
-  const first = jobFirst(job);
-  // Not in yet (maps ahead of it, a busy Mac): a dark frame stands in for
-  // its first frame, which takes its place when it comes (place labels on it
-  // pinned again then), so the agent places it and goes on.
-  let info: Json = null;
-  let standIn = first;
-  if (ready !== null) info = ready.ok;
-  else if (!isFile(first)) {
-    standIn = waitOf(first);
-    if (!isFile(standIn)) {
-      const made = await ffmpeg(["-y", "-v", "error", "-f", "lavfi", "-i", `color=c=0x0b0f14:s=${job.width}x${job.height}`, "-frames:v", "1", standIn], 30_000);
-      if (!made.ok) throw new Error(`the map's stand-in: ${made.stderr.trim().split("\n").pop() ?? "ffmpeg failed"}`);
-    }
-  }
-  const media = await importOne(app, projectId, standIn);
-  {
-    // Read with the render's failure, so one that failed meanwhile is never
-    // left looking as if it were still rendering.
-    let maps = mapsPending.get(projectId);
-    if (maps === undefined) {
-      maps = new Map();
-      mapsPending.set(projectId, maps);
-    }
-    maps.set(first, { media, error: render.failed });
-  }
-  // It may have finished meanwhile (its own swap found no stand-in yet).
-  if (isFile(out)) await swapInMap(app, projectId, first, out);
-  return [info, media, !isFile(out)];
-}
 
 /**
  * Starts the moving shot's render in the background (or joins the one under
@@ -2070,8 +1743,3 @@ export function repinLabels(project: Project, mediaId: string, before: Json, aft
 
 /** For tests: the state of map stand-ins and smoothing. */
 export const state = { mapsPending, smoothing, mapRenders, mapJobs, mapRedos };
-
-/** Stringifies a map_view answer as the tool answers it (`to_string_pretty`, keys sorted). */
-export function pretty(value: Json): string {
-  return stableStringify(value, 2);
-}

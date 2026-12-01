@@ -91,16 +91,10 @@ shown?: boolean,
  */
 note?: string, 
 /**
- * Made the new way (Edit V2, a beta): its graphics are code
- * the agent writes (`Media::effect`), played live from the playhead, and
- * its editor is the viewer and the chat. The style stays the kind of video.
- */
-hq?: boolean, 
-/**
- * The channel it's for (Nov 14, a key of mamagi's channels): a V2 project's
- * agent is taught that channel's edit style alone (its lane in V2's
- * library, `<channel>--edit`), and how its videos are made comes from the
- * channel. None for a project made without one.
+ * The channel this edit belongs to (a key of mamagi's channels): its
+ * agent is taught that channel's edit lane (`<channel>--edit`), and how
+ * its videos are made comes from the channel. None for an older project
+ * awaiting first-open preparation.
  */
 channel?: string, 
 /**

@@ -1,7 +1,4 @@
 // @vitest-environment happy-dom
-// The V2 timeline in the editor (Sphe, Nov 21: "if you never toggle it, you never see it and if you do toggle it you
-// do see it until you un toggle"): off for a V2 project until it's turned on, nothing of it asked of the server
-// meanwhile; on, it stays on across a reopening; V1 projects keep their timeline as it always was.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -44,7 +41,6 @@ vi.mock("./FootageBack", () => ({ FootageBack: () => null }));
 vi.mock("./FileBrowser", () => ({ FileBrowser: () => null }));
 vi.mock("./ShareDialog", () => ({ ShareDialog: () => null }));
 vi.mock("./FootageReady", () => ({ useFootage: () => ({ phase: "ready", card: null, answer: null, openNow: () => {} }), FootageDialog: () => null }));
-vi.mock("./Timeline", () => ({ Timeline: () => <div data-v1-timeline />, ZoomBar: () => null }));
 
 import { useEditor } from "../lib/store";
 import { hooks as loaderHooks, timelineMedia } from "../lib/timelineMedia";
@@ -92,15 +88,12 @@ afterEach(() => {
   timelineMedia.clear();
 });
 
-function edit(hq: boolean): Project {
-  return {
-    ...projectOf({
-      tracks: [track("v1", "video"), track("subs", "video", true), track("a1", "audio")],
-      media: [media("f1")],
-      clips: [video("c1", "v1", 0, 900, "f1"), audio("c2", "a1", 0, 900, "f1"), text("c3", "subs", 0, 60, "Hello")],
-    }),
-    hq,
-  } as Project;
+function edit(): Project {
+  return projectOf({
+    tracks: [track("v1", "video"), track("subs", "video", true), track("a1", "audio")],
+    media: [media("f1")],
+    clips: [video("c1", "v1", 0, 900, "f1"), audio("c2", "a1", 0, 900, "f1"), text("c3", "subs", 0, 60, "Hello")],
+  });
 }
 
 async function open(project: Project) {
@@ -124,37 +117,36 @@ async function reopen(project: Project) {
 
 const key = (key: string) => act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })));
 
-describe("the V2 timeline in the editor", () => {
-  it("is off until it's turned on: a V2 project opens as before, asking the server for no pictures or waveforms", async () => {
-    const container = await open(edit(true));
+describe("the timeline in the editor", () => {
+  it("is off until it's turned on: the editor opens, asking the server for no pictures or waveforms", async () => {
+    const container = await open(edit());
     expect(container.querySelector("[data-viewer]")).not.toBeNull();
-    expect(container.querySelector("[data-v2-timeline]")).toBeNull();
-    expect(container.querySelector("[data-v1-timeline]")).toBeNull();
+    expect(container.querySelector("[data-timeline]")).toBeNull();
     expect(fetched.filter((url) => url.includes("/frames") || url.includes("/peaks"))).toEqual([]);
   });
 
   it("turned on (the player's button, or T) it shows and asks for its pictures; it stays on after a reopening; turned off it's gone", async () => {
-    let container = await open(edit(true));
+    let container = await open(edit());
     act(() => toggleTimeline());
-    expect(container.querySelector("[data-v2-timeline]")).not.toBeNull();
+    expect(container.querySelector("[data-timeline]")).not.toBeNull();
     expect(fetched.some((url) => url.includes("/media/f1/frames?"))).toBe(true);
     expect(fetched.some((url) => url.includes("/media/f1/peaks"))).toBe(true);
     // Remembered: reopened, and read again from this computer's storage.
-    expect(localStorage.getItem("edit.v2.timeline")).toBe("open");
-    container = await reopen(edit(true));
-    expect(container.querySelector("[data-v2-timeline]")).not.toBeNull();
+    expect(localStorage.getItem("edit.timeline")).toBe("open");
+    container = await reopen(edit());
+    expect(container.querySelector("[data-timeline]")).not.toBeNull();
     vi.resetModules();
     expect((await import("../lib/timelineShown")).useTimelineShown.getState().open).toBe(true);
     // T, the button's key, turns it off again, and that's remembered too.
     key("t");
-    expect(container.querySelector("[data-v2-timeline]")).toBeNull();
-    expect(localStorage.getItem("edit.v2.timeline")).toBeNull();
-    container = await reopen(edit(true));
-    expect(container.querySelector("[data-v2-timeline]")).toBeNull();
+    expect(container.querySelector("[data-timeline]")).toBeNull();
+    expect(localStorage.getItem("edit.timeline")).toBeNull();
+    container = await reopen(edit());
+    expect(container.querySelector("[data-timeline]")).toBeNull();
   });
 
-  it("V1's editing keys still do nothing in a V2 project with its timeline open", async () => {
-    await open(edit(true));
+  it("retired editing shortcuts leave the edit untouched", async () => {
+    await open(edit());
     act(() => toggleTimeline());
     const before = useEditor.getState().project;
     for (const one of ["s", "Backspace", "Delete", "c", "v", "m", "n", "g"]) key(one);
@@ -163,15 +155,6 @@ describe("the V2 timeline in the editor", () => {
     expect(useEditor.getState().rev).toBe(1);
   });
 
-  it("leaves V1 projects as they were: their timeline is always there, whatever the V2 choice", async () => {
-    let container = await open(edit(false));
-    expect(container.querySelector("[data-v1-timeline]")).not.toBeNull();
-    expect(container.querySelector("[data-v2-timeline]")).toBeNull();
-    act(() => toggleTimeline());
-    container = await reopen(edit(false));
-    expect(container.querySelector("[data-v1-timeline]")).not.toBeNull();
-    expect(container.querySelector("[data-v2-timeline]")).toBeNull();
-  });
 });
 
 // Audit E9 (Nov 21): opening the editor (a reload, or back from another project) reset the export to nothing and only
@@ -185,7 +168,7 @@ describe("the export's state when the editor opens", () => {
 
   it("is asked of the server on load and shown", async () => {
     exportNow.state = { state: "queued", progress: 0, path: "/x.mp4", waiting: "rendering the cutfx-21 effect" };
-    const project = edit(false);
+    const project = edit();
     await open(project);
     expect(exportNow.asked).toContain(`GET /api/projects/${project.id}/export`);
     expect(useEditor.getState().exportState).toMatchObject({ state: "queued", waiting: "rendering the cutfx-21 effect" });

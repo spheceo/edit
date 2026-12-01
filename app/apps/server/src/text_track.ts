@@ -1,6 +1,5 @@
 // Their text found in a stretch of footage, read by read (text_blur.ts's tracks): which words read are theirs, in
-// which places, and the reads asked of the engine (`track`). Nothing of Edit's server here: the cloud's CPU machines
-// run the same (app/scripts/remover-runpod/cpu.ts, Nov 20), so a track made there is the track made here.
+// which places, and the reads asked of the engine (`track`).
 
 import type { Box, ScreenText } from "./native/index.ts";
 import { round } from "./rust.ts";

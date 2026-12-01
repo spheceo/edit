@@ -481,7 +481,7 @@ export function createStub(): Stub {
       return `${path}.${wanted}`;
     },
     async encoders() {
-      return { videotoolbox: false, nvenc: false, hevc: false, prores: false, mp3: false };
+      return { videotoolbox: false, nvenc: false, hevc: false, prores: false, mp3: false, x264: false };
     },
     ExportJob: {
       start(_job: ExportStart): ExportJob {

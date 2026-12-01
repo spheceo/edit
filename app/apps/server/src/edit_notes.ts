@@ -215,7 +215,7 @@ function lines(project: Project, notes: AppNote[], numbers: Map<string, number> 
     .join("\n");
 }
 
-const FIX = 'Load the feedback skill and fix them across the video, as you would a review\'s; after each, feedback_done {note: "<its id, app: and all>", summary}, or feedback_unfixed {note, reason}; a question gets feedback_answer {note, answer}.';
+const FIX = 'Fix them across the video, as you would a review\'s; after each, feedback_done {note: "<its id, app: and all>", summary}, or feedback_unfixed {note, reason}; a question gets feedback_answer {note, answer}.';
 
 /** The agent's message for the team's own notes: each with its [app:id], its moment now, the clip there and the box. */
 export function message(project: Project, notes: AppNote[]): string {
@@ -223,25 +223,11 @@ export function message(project: Project, notes: AppNote[]): string {
 }
 
 /**
- * The team's queued notes, attached to a message of whatever it says (Sphe,
- * Nov 3: they go on the next message; "implement the feedback" isn't needed to
- * send them): if the message asks for them, the feedback skill's fix; if not,
- * the agent says it sees them and asks, and leaves them alone.
- */
-export function context(project: Project, notes: AppNote[]): string {
-  return (
-    `The team's own notes, left in Edit at these moments (${notes.length}). ` +
-    `If their message asks to implement the feedback, ${FIX.charAt(0).toLowerCase()}${FIX.slice(1)} ` +
-    `If it doesn't, say you see them and ask whether to implement them; don't fix them unasked.\n${lines(project, notes)}`
-  );
-}
-
-/**
  * Edit V2's comments, pinned on the picture (Sphe, Nov 11: the thumbnail
  * comments system on the player; the agent pulls the unsettled ones when its
  * turn starts): asks, done on this turn, each settled once done.
  */
-export function hqContext(project: Project, notes: AppNote[], numbers: Map<string, number>): string {
+export function context(project: Project, notes: AppNote[], numbers: Map<string, number>): string {
   return (
     `The team's comments, pinned on the picture at these moments (${notes.length}): they're asks. ` +
     "Look at each one's moment (render_frame at its time, or contact_sheet with times to compare it with another), do it, then settle it: " +

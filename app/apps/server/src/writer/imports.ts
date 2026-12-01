@@ -26,7 +26,6 @@ import * as durableJobs from "../jobs.ts";
 import * as steps from "../import_steps.ts";
 import { isFile, join } from "../paths.ts";
 import { isUrl } from "../tools.ts";
-import * as brief from "./brief.ts";
 import * as can from "./can.ts";
 import * as casefiles from "./casefiles.ts";
 import * as claude from "./claude.ts";
@@ -428,39 +427,6 @@ export function fromCompilation(app: App, data: string, title: string, urls: str
   return compilationWith(app, data, title, urls, oneCase, kind, null, [], then, answer, made);
 }
 
-/**
- * A producer's brief, pasted as it came (brief.ts): its first line the title,
- * its prose the producer's notes (filed first among the research, so no
- * search runs), its web pages read as articles, and its videos one case: a
- * single video imported as itself, several joined as one Courtroom case.
- */
-export async function fromBrief(app: App, data: string, text: string, kind: Kind | null, answer: Answer = "finished", made: Made = {}): Promise<Script> {
-  const parsed = brief.parse(text);
-  if (parsed.title === "") throw new Error("Put the script's title on the brief's first line.");
-  const videos = brief.videosOf(parsed);
-  if (videos.length === 0) throw new Error("The brief has no YouTube or Drive video to import.");
-  const articles: Research["articles"] = [];
-  if (parsed.notes.trim() !== "") articles.push(research.given(parsed.notes));
-  for (const link of brief.articlesOf(parsed)) {
-    try {
-      articles.push(...(await research.provided(link.url)).articles);
-    } catch (error) {
-      diag.warn("writer", `${parsed.title}: the brief's article ${link.url} couldn't be read: ${diag.messageOf(error)}`);
-    }
-  }
-  const found: Research | null = articles.length > 0 ? { articles, queries: [], at: Date.now() } : null;
-  diag.info("writer", `${parsed.title}: from a brief, ${videos.length} videos (${videos.map((link) => link.label || "unlabelled").join(", ")}), ${parsed.notes === "" ? "no" : "with"} notes`);
-  const [only] = videos;
-  if (videos.length === 1 && only !== undefined) {
-    const script = only.url.includes("drive.google.com") ? (drive.parse(only.url), newScript(parsed.title, "drive", only.url, "")) : (youtube.checkUrl(only.url), newScript(parsed.title, "youtube", only.url, ""));
-    script.title = [...parsed.title].slice(0, 180).join("");
-    return start(app, data, script, found, kind, null, answer, made);
-  }
-  if (kind !== null && kind !== "courtroom") throw new Error("A brief with several videos is one Courtroom case. For a compilation, use Compilation.");
-  const labels: Label[] = videos.map((link) => ({ label: link.label, role: link.role, ...(link.part !== undefined ? { part: link.part } : {}) }));
-  return compilationWith(app, data, parsed.title, videos.map((link) => link.url), true, "courtroom", found, labels, null, answer, made);
-}
-
 async function compilationWith(app: App, data: string, title: string, given: string[], oneCase: boolean, kind: Kind | null, found: Research | null, labels: Label[], then: Script["firstBuild"] | null = null, answer: Answer = "finished", made: Made = {}): Promise<Script> {
   const name = title.trim();
   if (name === "" || [...name].length > 180) throw new Error("Give it a title (up to 180 characters).");
@@ -508,7 +474,6 @@ async function start(app: App, data: string, script: Script, found: Research | n
     store.write(dir, script);
     // Not a person's (`test`, routes.ts): hidden on Home from the start, before the import runs.
     if (made.test) store.writeTest(dir, true);
-    store.libraryChanged();
     // The producer's article is the case's research: no search runs.
     if (found !== null) research.keep(dir, found);
   } catch (error) {
@@ -1967,7 +1932,6 @@ export async function complete(app: App, data: string, id: string, job: jobs.Job
   fresh.updatedAt = Date.now();
   store.write(dir, fresh);
   versions.keep(dir, "claude", kept, fresh);
-  store.libraryChanged();
   return [`Transcription completed: ${Math.max(fresh.words.length - before, 0)} words added; ${fresh.words.length} words in total. Existing cuts, narration and spelling corrections kept.`, 0];
 }
 
@@ -1999,6 +1963,5 @@ export async function retrySpeakers(_app: App, data: string, id: string, job: jo
   store.write(dir, fresh);
   watch.applied(dir);
   versions.keep(dir, "claude", before, fresh);
-  store.libraryChanged();
   return [said, cost];
 }

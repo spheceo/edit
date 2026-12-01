@@ -33,13 +33,6 @@ export function scriptDir(data: string, id: string): string {
 
 export const proxyPath = (dir: string): string => join(dir, "proxy.mp4");
 
-/** Goes up whenever a script arrives, goes or changes other than through the open page, so the library follows. */
-let library = 0;
-export const libraryVersion = (): number => library;
-export function libraryChanged(): void {
-  library++;
-}
-
 /** The shared keys a save keeps (the cloud's, set when it starts). */
 export const hooks = {
   withSharedKeys: (_dir: string, script: Script): Script => script,
@@ -49,19 +42,22 @@ export const hooks = {
   mayWrite: (_id: string): void => {},
 };
 
-export function read(dir: string): Script {
+function readBody(dir: string): Script {
   let text: string;
   try {
     text = fs.readFileSync(join(dir, "script.json"), "utf8");
   } catch {
     throw new Error("That script is missing.");
   }
-  let script: Script;
   try {
-    script = JSON.parse(text) as Script;
+    return JSON.parse(text) as Script;
   } catch {
     throw new Error("That script could not be read.");
   }
+}
+
+export function read(dir: string): Script {
+  const script = readBody(dir);
   script.words ??= [];
   script.clips ??= [];
   script.overview ??= [];
@@ -85,6 +81,14 @@ export function write(dir: string, script: Script): void {
   fs.mkdirSync(dir, { recursive: true });
   writeAtomic(join(dir, "script.json"), JSON.stringify(body(hooks.withSharedKeys(dir, script)), null, 2));
   hooks.written(script);
+}
+
+/** Relabel the saved body without normalizing it or sending changes to its linked edit. */
+export function assignChannel(dir: string, channel: string): void {
+  const script = readBody(dir);
+  hooks.mayWrite(script.id);
+  const moved = { ...script, channel, revision: (script.revision ?? 0) + 1, updatedAt: Date.now() };
+  writeAtomic(join(dir, "script.json"), JSON.stringify(moved, null, 2));
 }
 
 /**
@@ -175,7 +179,6 @@ export function writeTest(dir: string, test: boolean, shown = false): void {
   if (!fs.existsSync(join(dir, "script.json"))) throw new Error("That script isn't on this computer.");
   if (!test && !fs.existsSync(join(dir, TEST_FILE))) return;
   writeAtomic(join(dir, TEST_FILE), JSON.stringify({ test, shown: test && shown, at: Date.now() }));
-  libraryChanged();
 }
 
 /**
@@ -203,7 +206,6 @@ export function writeNote(dir: string, note: string): string {
   if (!fs.existsSync(join(dir, "script.json"))) throw new Error("That script isn't on this computer.");
   if (given === "" && !fs.existsSync(join(dir, NOTE_FILE))) return given;
   writeAtomic(join(dir, NOTE_FILE), JSON.stringify({ note: given, at: Date.now() }));
-  libraryChanged();
   return given;
 }
 

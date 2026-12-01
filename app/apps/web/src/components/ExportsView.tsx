@@ -5,7 +5,8 @@
 // a failure's Retry, the one under way's steps), then what finished since the
 // view was last opened, with All exports for the rest. Only this computer's
 // exports, and only those whose files are still here (the server's
-// exports_view.ts); opening the view is what clears Home's "Exported".
+// exports_view.ts); opening the view is what clears Home's "Exported". The
+// farm's tasks (FarmTasks.tsx) sit above them while there are any.
 
 import type { ExportActivity as Activity, Exported } from "../lib/api";
 import { Copy, Download, FolderSearch } from "lucide-react";
@@ -24,6 +25,7 @@ import { cancelScriptShare } from "../writer/api";
 import { ChannelAvatar } from "./Channels";
 import { loadExportFolder, openExportFolder, useExportFolder } from "./ExportFolder";
 import { ExportSteps } from "./ExportSteps";
+import { FarmTasks } from "./FarmTasks";
 import { FolderPicker } from "./FolderBrowser";
 import { ProblemView } from "./ProblemView";
 import { Button, cx, DialogTitle, Modal } from "./ui";
@@ -320,6 +322,7 @@ export function ExportsView({ channelOf, onViewed }: { channelOf: (project: stri
   const older = (files?.length ?? 0) - fresh.length;
   return (
     <div className="-mx-4 -mt-3 flex flex-col">
+      <FarmTasks />
       {going.length > 0 && (
         <section>
           <div className="flex items-center gap-1.5 border-t border-line px-4 pt-4 pb-2 text-[13px] font-medium text-muted">

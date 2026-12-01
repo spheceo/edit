@@ -275,7 +275,7 @@ describe("the V1 table, site by site (the site's own code)", () => {
 
 describe("the catalogue", () => {
   test("each style's list, as the design's table has it", () => {
-    expect(Object.fromEntries(ALL.map((style) => [style, addons.v1Of(style)]))).toEqual({
+    expect(Object.fromEntries(ALL.map((style) => [style, addons.defaultsForStyle(style)]))).toEqual({
       bodycam: ["bodycam-intro", "windows-screens", "intro-captions", "case-research"],
       interrogation: ["intro-captions", "held-broll", "interrogation-music", "interrogation-structure", "case-research"],
       courtroom: ["held-broll", "courtroom-text", "case-research", "court-script"],
@@ -291,14 +291,14 @@ describe("the catalogue", () => {
       expect([style, addons.has(v1(style), "end-check"), addons.has(v1(style, TALL), "end-check")]).toEqual([style, false, false]);
       expect([style, addons.has(onChannel("unset-channel", WIDE, style), "end-check")]).toEqual([style, false]);
     }
-    expect(addons.CATALOGUE["end-check"]).toMatchObject({ lane: "edit", trigger: "turn-end", v1: [], form: "any", settings: {} });
+    expect(addons.CATALOGUE["end-check"]).toMatchObject({ lane: "edit", trigger: "turn-end", styles: [], form: "any", settings: {} });
   });
 
   test("every default passes its own check, and every V1 setting too", () => {
     for (const name of addons.NAMES) {
       const own = addons.CATALOGUE[name];
       for (const [key, one] of Object.entries(own.settings)) expect([name, key, one.check(one.default)]).toEqual([name, key, true]);
-      for (const given of Object.values(own.v1Settings ?? {})) {
+      for (const given of Object.values(own.styleSettings ?? {})) {
         for (const [key, value] of Object.entries(given)) expect([name, key, own.settings[key]?.check(value)]).toEqual([name, key, true]);
       }
     }
@@ -329,7 +329,7 @@ function onChannel(key: string, frame = WIDE, style: Style = "bodycam"): Project
 const on = (p: Project) => addons.NAMES.filter((name) => addons.has(p, name));
 const onEdit = (p: Project) => on(p).filter((name) => addons.CATALOGUE[name].lane === "edit");
 /** A style's edit-lane add-ons. */
-const EDIT_LANE = (style: Style) => addons.v1Of(style).filter((name) => addons.CATALOGUE[name].lane === "edit");
+const EDIT_LANE = (style: Style) => addons.defaultsForStyle(style).filter((name) => addons.CATALOGUE[name].lane === "edit");
 
 describe("a channel's project with no add-ons set", () => {
   const CHANNELS = [
@@ -419,15 +419,15 @@ describe("form filtering", () => {
   test("on a channel that hasn't set short-form, a project keeps its style's list whatever its frame", () => {
     useChannelsForTests([channel("recorded", { kind: "recorded" }), channel("voiced", { kind: "voice", id: "v", name: "Andrew" })]);
     for (const frame of [WIDE, TALL]) {
-      expect(on(onChannel("voiced", frame, "bodycam"))).toEqual(addons.v1Of("bodycam"));
-      expect(on(onChannel("recorded", frame, "interrogation"))).toEqual(addons.v1Of("interrogation"));
-      expect(on(onChannel("voiced", frame, "shorts"))).toEqual(addons.v1Of("shorts"));
-      expect(on(onChannel("voiced", frame, "horror"))).toEqual(addons.v1Of("horror"));
-      expect(on(onChannel("voiced", frame, "courtroom"))).toEqual(addons.v1Of("courtroom"));
+      expect(on(onChannel("voiced", frame, "bodycam"))).toEqual(addons.defaultsForStyle("bodycam"));
+      expect(on(onChannel("recorded", frame, "interrogation"))).toEqual(addons.defaultsForStyle("interrogation"));
+      expect(on(onChannel("voiced", frame, "shorts"))).toEqual(addons.defaultsForStyle("shorts"));
+      expect(on(onChannel("voiced", frame, "horror"))).toEqual(addons.defaultsForStyle("horror"));
+      expect(on(onChannel("voiced", frame, "courtroom"))).toEqual(addons.defaultsForStyle("courtroom"));
     }
   });
 
   test("a V1 project keeps its style's list whatever its frame, as the code does today", () => {
-    for (const style of ALL) expect([style, on(v1(style, TALL))]).toEqual([style, addons.v1Of(style)]);
+    for (const style of ALL) expect([style, on(v1(style, TALL))]).toEqual([style, addons.defaultsForStyle(style)]);
   });
 });

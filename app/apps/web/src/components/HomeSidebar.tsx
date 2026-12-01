@@ -145,7 +145,7 @@ export function HomeSidebar({ places, thumbnails, channels, done, where, onChoos
             {thumbnails && item("thumbnails", "Thumbnails", ImageIcon)}
             {PLACES.filter((place) => place.key !== "ideas" && places.includes(place.key)).map((place) => item(place.key, place.label, place.icon))}
           </div>
-          {/* The team's channels (V2's): what every place's work is for, below the places. */}
+          {/* The team's channels: what every place's work is for, below the places. */}
           {channels && <div className="mt-3 flex flex-col gap-0.5">{item("channels", "Channels", Tv)}</div>}
         </nav>
         {/*

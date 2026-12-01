@@ -1,11 +1,11 @@
 // The dev server, kept running (`just dev`, `just dev-server`). Each change to
 // what the server is made of starts a fresh server: its source, the shared
-// types, the agent's text (read in at build time) and the native addon `just
-// native` swaps in. Not `bun --watch`, which reloads inside one process and
-// keeps a handle on every file it has seen: after a day of reloads it ran out
-// (EMFILE, Nov 2, 3 and 4 2026) and hung with 7700 closed, three times on Nov 4
-// alone, until someone killed it. A fresh process each time can't pile them
-// up, and the watch here is a handful of directory watchers.
+// types, and the native addon `just native` swaps in. Not `bun --watch`, which
+// reloads inside one process and keeps a handle on every file it has seen:
+// after a day of reloads it ran out (EMFILE, Nov 2, 3 and 4 2026) and hung
+// with 7700 closed, three times on Nov 4 alone, until someone killed it. A
+// fresh process each time can't pile them up, and the watch here is a handful
+// of directory watchers.
 //
 // A change while the server is in the middle of something (Claude on a
 // thumbnail, an export: /api/health's busy) waits for it, at most 20 minutes,
@@ -29,7 +29,6 @@ const HEALTH = `http://127.0.0.1:${PORT}/api/health`;
 const WATCHED: { dir: string; recursive: boolean; matches: (file: string) => boolean }[] = [
   { dir: join(ROOT, "apps/server/src"), recursive: true, matches: (file) => /\.(ts|tsx|json|html|css|js)$/.test(file) },
   { dir: join(ROOT, "packages/edit-types/src"), recursive: true, matches: (file) => /\.ts$/.test(file) },
-  { dir: join(ROOT, "../agent"), recursive: true, matches: (file) => /\.md$/.test(file) },
   // `just native` renames the new addon into place.
   { dir: join(ROOT, "crates/edit-native"), recursive: false, matches: (file) => file.endsWith(".node") },
 ];

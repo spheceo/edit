@@ -6,13 +6,8 @@ import type {
   Clip,
   Creator,
   DriveFile,
-  Glitch,
-  Glow,
   Settings,
-  Shake,
-  ShakePreset,
   Style,
-  TextBox,
 } from "@edit/types";
 
 export type {
@@ -70,58 +65,6 @@ export function rate(settings: Settings): number {
 }
 
 export const CLIP_COLORS = ["blue", "cyan", "green", "yellow", "orange", "red", "purple", "pink"] as const;
-
-export const HOUSE_GLOW: Glow = {
-  enabled: true,
-  color: null,
-  radius: 46,
-  strength: 0.5,
-};
-
-export const HOUSE_BOX: TextBox = {
-  color: [0, 0, 0, 1],
-  opacity: 0.75,
-  pad_x: 12,
-  pad_y: 8,
-  border_color: [1, 1, 1, 1],
-};
-
-export type ShakeSettings = Required<Omit<Shake, "preset">>;
-
-/** `shake` with `change` made (no shake yet: no preset, only the numbers given, as serde reads it). */
-export function changedShake(shake: Shake | undefined, change: Partial<Shake>): Shake {
-  return { preset: "none", ...shake, ...change };
-}
-
-/** `glitch` with `change` made (none yet: edit-core's defaults for the rest). */
-export function changedGlitch(glitch: Glitch | undefined, change: Partial<Glitch>): Glitch {
-  return { amount: 0, slices: 6, rgb: 0.08, ...glitch, ...change };
-}
-
-/** Mirrors edit-core `ShakePreset::settings`. */
-export const SHAKE_PRESETS: Record<ShakePreset, ShakeSettings & { label: string }> = {
-  none: { label: "None", amount: 0, frequency: 8, rotation: 0, direction: "both", envelope: "steady", motion_blur: 1, edges: "mirror", motion: "wiggle" },
-  handheld: { label: "Handheld", amount: 8, frequency: 1.2, rotation: 0.4, direction: "both", envelope: "steady", motion_blur: 0, edges: "zoom", motion: "wiggle" },
-  vertical: { label: "Vertical drop", amount: 540, frequency: 0, rotation: 0, direction: "vertical", envelope: "steady", motion_blur: 2, edges: "mirror", motion: "drop" },
-  horizontal: { label: "Horizontal whip", amount: 540, frequency: 0, rotation: 0, direction: "horizontal", envelope: "steady", motion_blur: 2, edges: "mirror", motion: "drop" },
-  impact: { label: "Impact", amount: 160, frequency: 30, rotation: 3, direction: "both", envelope: "hit", motion_blur: 1.5, edges: "mirror", motion: "wiggle" },
-  earthquake: { label: "Earthquake", amount: 60, frequency: 16, rotation: 1.5, direction: "both", envelope: "steady", motion_blur: 1, edges: "mirror", motion: "wiggle" },
-};
-
-/** Every number of a shake: the preset's unless given. */
-export function resolvedShake(shake: Shake | undefined): ShakeSettings {
-  const { label: _label, ...preset } = SHAKE_PRESETS[shake?.preset ?? "none"];
-  return {
-    amount: shake?.amount ?? preset.amount,
-    frequency: shake?.frequency ?? preset.frequency,
-    rotation: shake?.rotation ?? preset.rotation,
-    direction: shake?.direction ?? preset.direction,
-    envelope: shake?.envelope ?? preset.envelope,
-    motion_blur: shake?.motion_blur ?? preset.motion_blur,
-    edges: shake?.edges ?? preset.edges,
-    motion: shake?.motion ?? preset.motion,
-  };
-}
 
 /** Each kind of clip, as its own type. */
 export type VideoClip = Extract<Clip, { type: "video" }>;
@@ -236,8 +179,6 @@ export interface ProjectSummary {
   shown?: boolean;
   /** Its note (`Project::note`), left from Home's ⋯. */
   note?: string;
-  /** An Edit V2 project (`Project::hq`): its graphics are code the agent writes. */
-  hq?: boolean;
   /** The channel it's for (`Project::channel`): Home's filter, its Channel column. */
   channel?: string;
 }

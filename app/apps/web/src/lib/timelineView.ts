@@ -38,12 +38,11 @@ interface View {
   scrollY: number;
   fitted: boolean;
   /** Graph editor instead of lanes (keyframe curves of the selected clip). */
-  graph: boolean;
   /** Width of whichever lanes are showing (timeline or graph), for the zoom bar. */
   lanes: number;
 }
 
-export const useView = create<View>(() => ({ ppf: 4, scrollX: 0, scrollY: 0, fitted: false, graph: false, lanes: 1 }));
+export const useView = create<View>(() => ({ ppf: 4, scrollX: 0, scrollY: 0, fitted: false, lanes: 1 }));
 
 /** Most zoomed in: pixels per frame. */
 export const MOST_PPF = 80;
@@ -61,19 +60,6 @@ export function contentFrames() {
   const fps = (project ? rate(project.settings) : 30);
   const end = project ? projectDuration(project) : 0;
   return Math.max(end * 1.05, playhead.frame + fps, fps * 60);
-}
-
-/**
- * Where a project opens: zoomed in on its start (a small zoom-bar thumb),
- * showing the edit if it's short, else about 30 seconds. Drag the thumb
- * bigger to zoom out.
- */
-export function initialPpf() {
-  const project = useEditor.getState().project;
-  const fps = (project ? rate(project.settings) : 30);
-  const end = project ? projectDuration(project) : 0;
-  const seconds = Math.min(30, Math.max(10, (end / fps) * 1.2));
-  return lanesWidth / (seconds * fps);
 }
 
 /**
@@ -234,19 +220,6 @@ function drawSpan(ctx: CanvasRenderingContext2D, ppf: number, scrollX: number, m
   if (marks.out !== null) bracket(x1, -1);
 }
 
-/** Dims the lanes outside the in-to-out span, so what's in it stands out. */
-export function dimOutsideSpan(ctx: CanvasRenderingContext2D, width: number, height: number, ppf: number, scrollX: number, marks: Marks) {
-  if (!marks.span) return;
-  const x0 = Math.round(marks.span[0] * ppf - scrollX);
-  const x1 = Math.round(marks.span[1] * ppf - scrollX);
-  ctx.fillStyle = "rgba(0,0,0,0.5)";
-  if (x0 > 0) ctx.fillRect(0, RULER, Math.min(x0, width), height - RULER);
-  if (x1 < width) ctx.fillRect(Math.max(0, x1), RULER, width - Math.max(0, x1), height - RULER);
-  ctx.fillStyle = "rgba(255,255,255,0.35)";
-  if (marks.in !== null && x0 >= 0 && x0 <= width) ctx.fillRect(x0, RULER, 1, height - RULER);
-  if (marks.out !== null && x1 >= 0 && x1 <= width) ctx.fillRect(x1 - 1, RULER, 1, height - RULER);
-}
-
 /** The playhead: its line down the lanes and its head in the time scale (below the sections band). */
 export function drawPlayhead(ctx: CanvasRenderingContext2D, px: number, height: number, band = BAND) {
   const ruler = band + SCALE;
@@ -281,22 +254,5 @@ function rulerLabel(seconds: number, fps: number, step: number) {
   const frames = Math.round((seconds - whole) * fps);
   return `${base}:${String(frames).padStart(2, "0")}`;
 }
-
-/** A drag-to-select box (timeline and graph editor). */
-export function drawMarquee(ctx: CanvasRenderingContext2D, drag: { x0: number; y0: number; x: number; y: number } | null) {
-  if (!drag) return;
-  const x = Math.min(drag.x0, drag.x);
-  const y = Math.min(drag.y0, drag.y);
-  const w = Math.abs(drag.x - drag.x0);
-  const h = Math.abs(drag.y - drag.y0);
-  if (w < 2 && h < 2) return;
-  ctx.fillStyle = "rgba(255,255,255,0.06)";
-  ctx.fillRect(x, y, w, h);
-  ctx.strokeStyle = "rgba(255,255,255,0.45)";
-  ctx.lineWidth = 1;
-  ctx.strokeRect(Math.round(x) + 0.5, Math.round(y) + 0.5, Math.round(w), Math.round(h));
-}
-
-/** The pointer left the window mid-drag (or the button came up unseen): let go of the playhead. */
 export const leftTheWindow = (event: { clientX: number; clientY: number; buttons: number }) =>
   event.buttons === 0 || event.clientX < 0 || event.clientY < 0 || event.clientX > window.innerWidth || event.clientY > window.innerHeight;

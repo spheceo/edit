@@ -11,38 +11,35 @@ import { createHash } from "node:crypto";
 
 import { toolsFor } from "./mcp/registry.ts";
 import { stableStringify } from "./stable.ts";
-import { allSkillNames } from "./styles.ts";
 
-/** The tools' arguments by tool, and the skills, as a session reads them. */
+/** The arguments by tool, as a session reads them. */
 export interface ToolSchema {
   hash: string;
   tools: Record<string, string[]>;
-  skills: string[];
 }
 
 /** The schema of the build that's running. */
 export function current(): ToolSchema {
   const tools: Record<string, string[]> = {};
-  // Without the effects' tools: a chat is told of new tools as it resumes, and those are only an Edit V2 project's, whose chat has them listed from its first turn.
-  for (const tool of toolsFor(false)) tools[tool.name] = Object.keys(tool.inputSchema?.properties ?? {}).filter((arg) => arg !== "project_id").sort();
-  return schemaOf(tools, [...allSkillNames()].sort());
+  for (const tool of toolsFor()) tools[tool.name] = Object.keys(tool.inputSchema?.properties ?? {}).filter((arg) => arg !== "project_id").sort();
+  return schemaOf(tools);
 }
 
-export function schemaOf(tools: Record<string, string[]>, skills: string[]): ToolSchema {
-  const hash = createHash("sha256").update(stableStringify({ tools, skills })).digest("hex").slice(0, 16);
-  return { hash, tools, skills };
+export function schemaOf(tools: Record<string, string[]>): ToolSchema {
+  const hash = createHash("sha256").update(stableStringify(tools)).digest("hex").slice(0, 16);
+  return { hash, tools };
 }
 
 /** A schema as saved with a chat, or null when it isn't one. */
 export function read(value: unknown): ToolSchema | null {
   if (typeof value !== "object" || value === null) return null;
   const given = value as Record<string, unknown>;
-  if (typeof given.hash !== "string" || typeof given.tools !== "object" || given.tools === null || !Array.isArray(given.skills)) return null;
+  if (typeof given.hash !== "string" || typeof given.tools !== "object" || given.tools === null) return null;
   const tools: Record<string, string[]> = {};
   for (const [name, args] of Object.entries(given.tools as Record<string, unknown>)) {
     if (Array.isArray(args)) tools[name] = args.filter((arg): arg is string => typeof arg === "string");
   }
-  return { hash: given.hash, tools, skills: given.skills.filter((skill): skill is string => typeof skill === "string") };
+  return { hash: given.hash, tools };
 }
 
 const list = (names: string[]) => names.join(", ");
@@ -63,8 +60,6 @@ export function changes(before: ToolSchema, after: ToolSchema): string {
   }
   if (added.length > 0) parts.push(`new tool${added.length === 1 ? "" : "s"} ${list(added)}`);
   if (removed.length > 0) parts.push(`gone: ${list(removed)}`);
-  const skills = after.skills.filter((skill) => !before.skills.includes(skill));
-  if (skills.length > 0) parts.push(`new skill${skills.length === 1 ? "" : "s"} ${list(skills)}`);
   if (parts.length === 0) return "";
   return `(Edit updated since this chat last looked at its tools: ${parts.join("; ")}. Use what's new where it fits; the tools' current descriptions say how.)`;
 }

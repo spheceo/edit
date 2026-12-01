@@ -942,6 +942,77 @@ const AAC_FRAME: usize = 1024;
 const CONTEXT: usize = 2 * AAC_FRAME;
 /// FFmpeg's AAC encoder's own delay, in frames (one AAC frame).
 const PRIMING: usize = AAC_FRAME;
+/// The frame before the sound's first, kept so the first decodes whole, and skipped as the encoder's delay.
+const LEAD_IN: usize = AAC_FRAME;
+/// AudioToolbox's AAC encoder's delay (`aac_at`, as AVAssetWriter's): 2112
+/// frames, so its blocks lead with 3008 frames of context, which brings the
+/// block's own first frame to the start of an AAC frame (5 frames in).
+const AT_PRIMING: usize = 2112;
+const AT_CONTEXT: usize = 3008;
+/// What drawing a mix means for its kept blocks and the export's sound key: bump it by hand when a change makes
+/// an export sound different (the mixer, fades, mutes, the limiter, the loudness). See chunks.rs's `RENDER_VERSION`.
+pub const SOUND_VERSION: u32 = 2;
+/// A gating block of the loudness measure (BS.1770: 400 ms), and the step between them (100 ms).
+const GATE: usize = RATE * 2 / 5;
+const HOP: usize = RATE / 10;
+/// Sound before a block mixed with it when it's brought to a loudness: a gating block's worth for the
+/// measure, and more to settle the meter's filter and the limiter (whose release is 100 ms).
+const LOUD_BEFORE: usize = GATE + HOP;
+/// A mix measured within this of the last one's loudness (LU) keeps the last one's gain, so a small change in
+/// a long edit leaves its other minutes as they were (each minute's encode is at its gain).
+const GAIN_HOLD_LU: f64 = 0.1;
+
+/// How a kept sound is made (`render_kept`).
+#[derive(Clone, Copy, Debug)]
+pub struct Kept {
+    /// AAC at this many bits a second.
+    pub bitrate: u32,
+    /// Brought to this integrated loudness (LUFS) through the limiter, as `render` does.
+    pub loudness: Option<f64>,
+    /// AudioToolbox's AAC (the Mac's, through FFmpeg's `aac_at`): what a Mac's
+    /// export was encoded with whole (AVAssetWriter), rather than FFmpeg's own.
+    pub audiotoolbox: bool,
+    /// Smooth playback's: encoded at a lower priority.
+    pub background: bool,
+}
+
+impl Kept {
+    /// FFmpeg's AAC at `bitrate`, as it is, behind the person's work (smooth playback's).
+    pub fn plain(bitrate: u32) -> Self {
+        Self {
+            bitrate,
+            loudness: None,
+            audiotoolbox: false,
+            background: true,
+        }
+    }
+
+    /// Context before and after a block, and the encoder's delay.
+    fn lead(&self) -> (usize, usize) {
+        if self.audiotoolbox {
+            (AT_CONTEXT, AT_PRIMING)
+        } else {
+            (CONTEXT, PRIMING)
+        }
+    }
+}
+
+/// Whether this FFmpeg has AudioToolbox's AAC encoder (a Mac's).
+pub fn has_audiotoolbox() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        cfg!(target_os = "macos")
+            && crate::util::ffmpeg_command()
+                .args(["-hide_banner", "-encoders"])
+                .stdin(Stdio::null())
+                .output()
+                .is_ok_and(|output| {
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .any(|line| line.split_whitespace().nth(1) == Some("aac_at"))
+                })
+    })
+}
 
 /// `parts` (seconds into a span) cut to `[offset, offset + seconds)` of it,
 /// as [`parts`] cuts a timeline's: each one's start, length, source and
@@ -972,22 +1043,48 @@ pub fn cut(parts: &[Part], offset: f64, seconds: f64) -> Vec<Part> {
 
 /// What a block of the mix sounds like, as a name: its parts (files by
 /// content, never by clip or media id, so a clip split or renamed that plays
-/// the same is the same) and its length.
+/// the same is the same) and its length. A fade (or crossfade) that isn't
+/// heard in the block isn't part of it, nor the clip's length when its fade
+/// out isn't (Nov 30: a fade added at a clip's end made every minute of the
+/// clip again).
 fn block_key(parts: &[Part], frames: usize) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    "sound-block-v1".hash(&mut hasher);
-    env!("EDIT_SOUND_SOURCE").hash(&mut hasher);
+    "sound-block-v2".hash(&mut hasher);
+    SOUND_VERSION.hash(&mut hasher);
     frames.hash(&mut hasher);
     for part in parts {
         crate::chunks::content_key(&part.path).hash(&mut hasher);
         let mut segment = part.segment.clone();
         segment.clip.clear();
         segment.media.clear();
+        let fade_in = if segment.cross_in > 0.0 {
+            segment.cross_in
+        } else {
+            segment.fade_in
+        };
+        let fade_out = if segment.cross_out > 0.0 {
+            segment.cross_out
+        } else {
+            segment.fade_out
+        };
+        let hears_in = fade_in > 0.0 && part.elapsed < fade_in;
+        let hears_out =
+            fade_out > 0.0 && part.original - (part.elapsed + segment.duration) < fade_out;
+        if !hears_in {
+            segment.fade_in = 0.0;
+            segment.cross_in = 0.0;
+        }
+        if !hears_out {
+            segment.fade_out = 0.0;
+            segment.cross_out = 0.0;
+        }
+        // Where in its clip it plays matters only to a fade or a volume curve heard here.
+        let clock = hears_in || hears_out || !segment.volume_keys.is_empty();
         format!(
             "{segment:?}|{}|{}",
-            part.elapsed.to_bits(),
-            part.original.to_bits()
+            if clock { part.elapsed } else { 0.0 }.to_bits(),
+            if hears_out { part.original } else { 0.0 }.to_bits()
         )
         .hash(&mut hasher);
     }
@@ -1014,19 +1111,22 @@ fn adts_frames(stream: &[u8]) -> Result<Vec<&[u8]>, String> {
     Ok(frames)
 }
 
-/// One block encoded (FFmpeg's AAC, ADTS, at nice 10: smooth playback is
-/// background work) from `window`, its sound with `before` and `after`
-/// frames of its neighbours' either side: only the frames that play the
-/// block itself are kept, so blocks encoded apart join frame to frame as if
-/// encoded whole.
+/// One block encoded (AAC, ADTS) from `window`, its sound with `before` and
+/// `after` frames of its neighbours' either side: only the frames that play
+/// the block itself are kept, so blocks encoded apart join frame to frame as
+/// if encoded whole. The edit's first block (none before it) keeps the frame
+/// before its own too: a decoder makes a frame's sound with the one before it,
+/// so without it the sound's first 1024 samples came out silent (Nov 30). The
+/// join marks that frame as the encoder's delay ([`LEAD_IN`]).
 fn encode_block(
-    window: &[u8],
+    window: Vec<u8>,
     before: usize,
     after: usize,
     frames: usize,
-    bitrate: u32,
+    how: &Kept,
 ) -> Result<Vec<u8>, String> {
-    let mut command = if cfg!(unix) && Path::new("/usr/bin/nice").exists() {
+    let (context, priming) = how.lead();
+    let mut command = if how.background && cfg!(unix) && Path::new("/usr/bin/nice").exists() {
         let mut nice = Command::new("/usr/bin/nice");
         nice.args(["-n", "10"]).arg(crate::util::ffmpeg());
         nice
@@ -1049,9 +1149,9 @@ fn encode_block(
         ])
         .args([
             "-c:a",
-            "aac",
+            if how.audiotoolbox { "aac_at" } else { "aac" },
             "-b:a",
-            &bitrate.to_string(),
+            &how.bitrate.to_string(),
             "-f",
             "adts",
             "pipe:1",
@@ -1062,11 +1162,11 @@ fn encode_block(
         .spawn()
         .map_err(|error| format!("ffmpeg: {error}"))?;
     let mut stdin = child.stdin.take().ok_or("ffmpeg stdin")?;
-    // Silence where a neighbour is missing (the edit's start and end), so every block starts CONTEXT frames in.
+    // Silence where a neighbour is missing (the edit's start and end), so every block starts `context` frames in.
     let input = [
-        vec![0_u8; (CONTEXT - before) * 8],
-        window.to_vec(),
-        vec![0_u8; (CONTEXT - after) * 8],
+        vec![0_u8; context.saturating_sub(before) * 8],
+        window,
+        vec![0_u8; context.saturating_sub(after) * 8],
     ];
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
         for part in &input {
@@ -1094,8 +1194,8 @@ fn encode_block(
         ));
     }
     let all = adts_frames(&output.stdout)?;
-    let first = (PRIMING + CONTEXT) / AAC_FRAME;
-    let count = frames.div_ceil(AAC_FRAME);
+    let first = (priming + context) / AAC_FRAME - usize::from(before == 0);
+    let count = frames.div_ceil(AAC_FRAME) + usize::from(before == 0);
     let kept = all.get(first..first + count).ok_or_else(|| {
         format!(
             "the sound's encoder made {} frames, not {}",
@@ -1106,8 +1206,8 @@ fn encode_block(
     Ok(kept.concat())
 }
 
-/// Mixes `parts` (`total` frames) and encodes it (AAC at `bitrate`) to
-/// `output`, keeping the encoded sound in `blocks` a minute at a time, each
+/// Mixes `parts` (`total` frames) and encodes it to `output` (AAC, as `how`
+/// says), keeping the encoded sound in `blocks` a minute at a time, each
 /// named by what plays in it and around it: a minute that sounds as it did
 /// last time is used as it is, and the others are mixed and encoded four at
 /// once. Smooth playback mixed and encoded a 92-minute edit's whole sound
@@ -1117,10 +1217,19 @@ fn encode_block(
 /// and only its own frames kept, so the minutes join frame to frame. (A
 /// change that moves what follows it, a trim, is heard differently from there
 /// on, and those minutes are made again, four at a time.)
+///
+/// Nov 30: an export's own sound too, not only smooth playback's (a change
+/// anywhere mixed and encoded the whole sound again, minutes of a long edit).
+/// Brought to a loudness, each minute's measure (BS.1770's 400 ms gating
+/// blocks that end in it, `<key>.loud`) is kept with it, so the whole mix's
+/// loudness is known without mixing what didn't change; the gain is the last
+/// sound's while the loudness moved under [`GAIN_HOLD_LU`] (`gain.json`), so
+/// the unchanged minutes' encodes, made at that gain, are kept too. Each
+/// minute goes through the limiter with half a second of the sound before it.
 pub fn render_kept(
     parts: &[Part],
     total: usize,
-    bitrate: u32,
+    how: &Kept,
     output: &Path,
     blocks: &Path,
     cancel: &AtomicBool,
@@ -1130,7 +1239,7 @@ pub fn render_kept(
         BLOCK_FRAMES,
         parts,
         total,
-        bitrate,
+        how,
         output,
         blocks,
         cancel,
@@ -1139,14 +1248,204 @@ pub fn render_kept(
 }
 
 /// One block of a kept sound: where it plays, its sound with its
-/// neighbours' (`before` and `after` frames of theirs), and its file.
+/// neighbours' (`pre` frames before it, `after` after), and its key.
 struct Block {
+    from: usize,
     frames: usize,
     window: Vec<Part>,
     window_frames: usize,
-    before: usize,
+    pre: usize,
     after: usize,
-    path: PathBuf,
+    key: String,
+}
+
+impl Block {
+    /// Its loudness measure (`Measured`).
+    fn measure_path(&self, blocks: &Path) -> PathBuf {
+        blocks.join(format!("{}.loud", self.key))
+    }
+
+    /// Its mix, kept for this run between its measure and its encode.
+    fn scratch_path(&self, blocks: &Path) -> PathBuf {
+        blocks.join(format!("{}.{}.mix", self.key, std::process::id()))
+    }
+
+    /// Its encode at `gain` dB (none: the mix as it is).
+    fn encoded_path(&self, blocks: &Path, how: &Kept, gain: Option<f64>) -> PathBuf {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (
+            "aac-block-v3",
+            how.bitrate,
+            how.audiotoolbox,
+            gain.map(f64::to_bits),
+            &self.key,
+        )
+            .hash(&mut hasher);
+        blocks.join(format!("{:016x}.aac", hasher.finish()))
+    }
+}
+
+/// A block's loudness: the energies (mean square, K-weighted, both ears) of
+/// the gating blocks that end in it, and its highest true peak (linear).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Measured {
+    energies: Vec<f64>,
+    peak: f64,
+}
+
+/// The loudness (LUFS) of a gating block's energy.
+fn lufs(energy: f64) -> f64 {
+    -0.691 + 10.0 * energy.log10()
+}
+
+/// The integrated loudness (LUFS) of gating blocks' energies, gated as BS.1770
+/// says (absolute at −70 LUFS, then 10 LU under the mean of those).
+fn integrated(energies: &[f64]) -> f64 {
+    let mean = |list: &[f64]| list.iter().sum::<f64>() / list.len() as f64;
+    let heard: Vec<f64> = energies
+        .iter()
+        .copied()
+        .filter(|energy| lufs(*energy) > -70.0)
+        .collect();
+    if heard.is_empty() {
+        return f64::NEG_INFINITY;
+    }
+    let gate = lufs(mean(&heard)) - 10.0;
+    let loud: Vec<f64> = heard
+        .into_iter()
+        .filter(|energy| lufs(*energy) > gate)
+        .collect();
+    if loud.is_empty() {
+        f64::NEG_INFINITY
+    } else {
+        lufs(mean(&loud))
+    }
+}
+
+/// `window` (stereo, starting `pre` frames before a block at `from` of
+/// `frames`) measured as [`Measured`]: each gating block ending in the block
+/// (on the mix's 100 ms grid), read from the meter as it's fed.
+fn measure(window: &[f32], pre: usize, from: usize, frames: usize) -> Result<Measured, String> {
+    let mut meter =
+        ebur128::EbuR128::new(2, RATE as u32, ebur128::Mode::M | ebur128::Mode::TRUE_PEAK)
+            .map_err(|error| format!("loudness meter: {error}"))?;
+    let start = from - pre;
+    let mut fed = start;
+    let mut out = Measured::default();
+    let mut end = (from / HOP + 1) * HOP;
+    while end <= from + frames {
+        let slice = window
+            .get((fed - start) * 2..(end - start) * 2)
+            .ok_or("the mix came out short")?;
+        meter
+            .add_frames_f32(slice)
+            .map_err(|error| format!("loudness meter: {error}"))?;
+        fed = end;
+        if end >= GATE {
+            let loudness = meter
+                .loudness_momentary()
+                .map_err(|error| format!("loudness: {error}"))?;
+            out.energies.push(if loudness.is_finite() {
+                10_f64.powf((loudness + 0.691) / 10.0)
+            } else {
+                0.0
+            });
+        }
+        end += HOP;
+    }
+    if let Some(rest) = window.get((fed - start) * 2..) {
+        meter
+            .add_frames_f32(rest)
+            .map_err(|error| format!("loudness meter: {error}"))?;
+    }
+    out.peak = (0..2)
+        .filter_map(|channel| meter.true_peak(channel).ok())
+        .fold(0.0_f64, f64::max);
+    Ok(out)
+}
+
+/// The gain a kept sound was last made at, for the loudness it measured then.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct LastGain {
+    target: f64,
+    measured: f64,
+    gain: f64,
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Writes `bytes` to `path` whole (beside it first, then renamed).
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let partial = path.with_extension(format!(
+        "{}.{}.partial",
+        path.extension().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    std::fs::write(&partial, bytes).map_err(|error| error.to_string())?;
+    std::fs::rename(&partial, path).map_err(|error| error.to_string())
+}
+
+/// `samples` written to `path` whole, a little at a time (no second copy of a minute's mix in memory).
+fn write_samples(path: &Path, samples: &[f32]) -> Result<(), String> {
+    let partial = path.with_extension(format!("{}.partial", std::process::id()));
+    {
+        let mut file = BufWriter::with_capacity(
+            1 << 20,
+            std::fs::File::create(&partial).map_err(|error| error.to_string())?,
+        );
+        for part in samples.chunks(RATE) {
+            file.write_all(&f32_bytes(part))
+                .map_err(|error| error.to_string())?;
+        }
+        file.flush().map_err(|error| error.to_string())?;
+    }
+    std::fs::rename(&partial, path).map_err(|error| error.to_string())
+}
+
+/// `window` through a fresh limiter, in its own place: the limiter's output
+/// trails its input by its look-ahead, so a second of it at a time is written
+/// back behind what's read.
+fn limit_in_place(window: &mut [f32]) {
+    let mut limiter = Limiter::default();
+    let mut out = Vec::with_capacity(RATE * 2 + LIMIT_LOOK * 2);
+    let mut written = 0;
+    let mut read = 0;
+    while read < window.len() {
+        let end = (read + RATE * 2).min(window.len());
+        out.clear();
+        limiter.process(window.get(read..end).unwrap_or_default(), &mut out);
+        read = end;
+        if let Some(into) = window.get_mut(written..written + out.len()) {
+            into.copy_from_slice(&out);
+        }
+        written += out.len();
+    }
+    out.clear();
+    limiter.finish(&mut out);
+    let rest = out.len().min(window.len().saturating_sub(written));
+    if let (Some(into), Some(from)) = (window.get_mut(written..written + rest), out.get(..rest)) {
+        into.copy_from_slice(from);
+    }
+}
+
+fn f32_bytes(samples: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 4);
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
+fn f32_samples(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|four| f32::from_le_bytes(*four))
+        .collect()
 }
 
 /// For tests: each block a worker makes (its file), and the blocks folder whose workers panic.
@@ -1155,69 +1454,30 @@ static TEST_MADE: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec
 #[cfg(test)]
 static TEST_PANIC_IN: parking_lot::Mutex<Option<PathBuf>> = parking_lot::Mutex::new(None);
 
-/// `render_kept` in blocks of `block` frames (whole AAC frames).
-#[allow(clippy::too_many_arguments)]
-fn render_kept_in(
-    block: usize,
-    parts: &[Part],
-    total: usize,
-    bitrate: u32,
-    output: &Path,
+/// Runs `work` on each of `todo`, a few at once, until one fails or `cancel`;
+/// `progress` hears the share done. A worker's panic is its block's failure:
+/// uncaught, its worker ended without a word and the wait, counting finished
+/// blocks, went round for ever.
+fn each_block(
+    todo: &[&Block],
     blocks: &Path,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(f32),
+    progress: &mut dyn FnMut(f32),
+    work: &(dyn Fn(&Block) -> Result<(), String> + Sync),
 ) -> Result<(), String> {
-    use std::hash::{Hash, Hasher};
-    let began = Instant::now();
-    std::fs::create_dir_all(blocks).map_err(|error| error.to_string())?;
-    let plan: Vec<Block> = (0..total.div_ceil(block))
-        .map(|index| {
-            let from = index * block;
-            let frames = block.min(total - from);
-            let before = CONTEXT.min(from);
-            let after = CONTEXT.min(total - from - frames);
-            let window_frames = before + frames + after;
-            let window = cut(
-                parts,
-                (from - before) as f64 / RATE as f64,
-                window_frames as f64 / RATE as f64,
-            );
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (
-                "aac-block-v1",
-                bitrate,
-                before,
-                after,
-                block_key(&window, window_frames),
-            )
-                .hash(&mut hasher);
-            let path = blocks.join(format!("{:016x}.aac", hasher.finish()));
-            Block {
-                frames,
-                window,
-                window_frames,
-                before,
-                after,
-                path,
-            }
-        })
-        .collect();
-    // Each file made once: identical minutes (silence, a looped bed) are one block, and two workers writing one
-    // `.partial` had one's rename fail under the other.
-    let mut seen = std::collections::HashSet::new();
-    let todo: Vec<&Block> = plan
-        .iter()
-        .filter(|one| !one.path.exists() && seen.insert(one.path.clone()))
-        .collect();
+    if todo.is_empty() {
+        return Ok(());
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let finished = std::sync::atomic::AtomicUsize::new(0);
     let failure = parking_lot::Mutex::new(None::<String>);
     let workers = std::thread::available_parallelism()
         .map_or(2, |count| count.get() / 3)
         .clamp(1, 4)
-        .min(todo.len().max(1));
+        .min(todo.len());
     // The export's decoders, so its Cancel ends the ones these workers start too.
     let decoders = crate::util::decoders();
+    let _ = blocks;
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let decoders = decoders.clone();
@@ -1229,39 +1489,13 @@ fn render_kept_in(
                     let Some(one) = todo.get(next.fetch_add(1, Ordering::AcqRel)) else {
                         return;
                     };
-                    // A panic is this block's failure: uncaught, its worker ended without a word and the wait below,
-                    // counting finished blocks, went round for ever.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                        || -> Result<(), String> {
-                            #[cfg(test)]
-                            {
-                                TEST_MADE.lock().push(one.path.clone());
-                                if TEST_PANIC_IN.lock().as_deref() == Some(blocks) {
-                                    panic!("a worker's panic");
-                                }
-                            }
-                            let mut window = Vec::with_capacity(one.window_frames * 8);
-                            mix(
-                                &one.window,
-                                one.window_frames,
-                                cancel,
-                                |_| {},
-                                |samples| {
-                                    for sample in samples {
-                                        window.extend_from_slice(&sample.to_le_bytes());
-                                    }
-                                    Ok(())
-                                },
-                            )?;
-                            let aac =
-                                encode_block(&window, one.before, one.after, one.frames, bitrate)?;
-                            let partial = one
-                                .path
-                                .with_extension(format!("aac.{}.partial", std::process::id()));
-                            std::fs::write(&partial, aac).map_err(|error| error.to_string())?;
-                            std::fs::rename(&partial, &one.path).map_err(|error| error.to_string())
-                        },
-                    ))
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        #[cfg(test)]
+                        if TEST_PANIC_IN.lock().as_deref() == Some(blocks) {
+                            panic!("a worker's panic");
+                        }
+                        work(one)
+                    }))
                     .unwrap_or_else(|_| Err("the sound's mix stopped unexpectedly".to_owned()));
                     match result {
                         Ok(()) => {
@@ -1278,15 +1512,224 @@ fn render_kept_in(
             && failure.lock().is_none()
             && !cancel.load(Ordering::Acquire)
         {
-            progress(finished.load(Ordering::Acquire) as f32 / todo.len() as f32 * 0.95);
+            progress(finished.load(Ordering::Acquire) as f32 / todo.len() as f32);
             std::thread::sleep(Duration::from_millis(200));
         }
     });
     if cancel.load(Ordering::Acquire) {
         return Err("cancelled".to_owned());
     }
-    if let Some(error) = failure.into_inner() {
-        return Err(error);
+    match failure.into_inner() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// `render_kept` in blocks of `block` frames (whole AAC frames).
+#[allow(clippy::too_many_arguments)]
+fn render_kept_in(
+    block: usize,
+    parts: &[Part],
+    total: usize,
+    how: &Kept,
+    output: &Path,
+    blocks: &Path,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(f32),
+) -> Result<(), String> {
+    use std::hash::{Hash, Hasher};
+    let began = Instant::now();
+    std::fs::create_dir_all(blocks).map_err(|error| error.to_string())?;
+    let (context, _) = how.lead();
+    let plan: Vec<Block> = (0..total.div_ceil(block))
+        .map(|index| {
+            let from = index * block;
+            let frames = block.min(total - from);
+            let pre = if how.loudness.is_some() {
+                LOUD_BEFORE.max(context)
+            } else {
+                context
+            }
+            .min(from);
+            let after = context.min(total - from - frames);
+            let window_frames = pre + frames + after;
+            let window = cut(
+                parts,
+                (from - pre) as f64 / RATE as f64,
+                window_frames as f64 / RATE as f64,
+            );
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            ("kept-v2", pre, after, block_key(&window, window_frames)).hash(&mut hasher);
+            Block {
+                from,
+                frames,
+                window,
+                window_frames,
+                pre,
+                after,
+                key: format!("{:016x}", hasher.finish()),
+            }
+        })
+        .collect();
+    // Each file made once: identical minutes (silence, a looped bed) are one block, and two workers writing one
+    // `.partial` had one's rename fail under the other.
+    let unique = |wanted: &dyn Fn(&Block) -> bool| -> Vec<&Block> {
+        let mut seen = std::collections::HashSet::new();
+        plan.iter()
+            .filter(|one| wanted(one) && seen.insert(one.key.clone()))
+            .collect()
+    };
+    let mix_block = |one: &Block| -> Result<Vec<f32>, String> {
+        #[cfg(test)]
+        TEST_MADE.lock().push(blocks.join(&one.key));
+        // Mixed for its measure this run: read back, not mixed again.
+        if let Ok(bytes) = std::fs::read(one.scratch_path(blocks)) {
+            if bytes.len() == one.window_frames * 8 {
+                return Ok(f32_samples(&bytes));
+            }
+        }
+        let mut window = Vec::with_capacity(one.window_frames * 2);
+        mix(
+            &one.window,
+            one.window_frames,
+            cancel,
+            |_| {},
+            |samples| {
+                window.extend_from_slice(samples);
+                Ok(())
+            },
+        )?;
+        Ok(window)
+    };
+    let loud = how.loudness;
+    let mut made_now = 0;
+    let mut measured_now = 0;
+    // Brought to a loudness: every minute's measure (kept, or mixed now and its mix kept for its encode).
+    let mut gain = None;
+    let mut held = false;
+    let mut measured = f64::NEG_INFINITY;
+    // The measure a held gain was set for (`gain.json`'s, kept as it is).
+    let mut held_at = f64::NAN;
+    let mut peak = 0.0_f64;
+    let last_file = blocks.join("gain.json");
+    if let Some(target) = loud {
+        let todo = unique(&|one| read_json::<Measured>(&one.measure_path(blocks)).is_none());
+        measured_now = todo.len();
+        let share = if todo.is_empty() { 0.0 } else { 0.5 };
+        each_block(
+            &todo,
+            blocks,
+            cancel,
+            &mut |done| progress(done * share),
+            &|one| {
+                let window = mix_block(one)?;
+                let found = measure(&window, one.pre, one.from, one.frames)?;
+                write_samples(&one.scratch_path(blocks), &window)?;
+                write_whole(
+                    &one.measure_path(blocks),
+                    &serde_json::to_vec(&found).map_err(|error| error.to_string())?,
+                )
+            },
+        )?;
+        let mut energies = Vec::new();
+        for one in &plan {
+            let found: Measured = read_json(&one.measure_path(blocks))
+                .ok_or("a minute of the sound's measure went missing")?;
+            energies.extend(found.energies);
+            peak = peak.max(found.peak);
+        }
+        measured = integrated(&energies);
+        let last = read_json::<LastGain>(&last_file).filter(|last| {
+            last.target == target && (last.measured - measured).abs() < GAIN_HOLD_LU
+        });
+        held = last.is_some();
+        gain = Some(
+            last.as_ref()
+                .map_or_else(|| normalising_gain(measured, target), |last| last.gain),
+        );
+        // Held, it stays the measure the gain was set for: kept as the new one, small moves one way added up (0.8 LU
+        // after ten edits) and the gain never moved.
+        if let Some(last) = last {
+            held_at = last.measured;
+        }
+    }
+    let from_share = if measured_now > 0 { 0.5 } else { 0.0 };
+    // Each minute encoded at the gain (through the limiter), its limited measure beside it for the check below.
+    let mut tries = 0;
+    loop {
+        let todo = unique(&|one| !one.encoded_path(blocks, how, gain).exists());
+        made_now += todo.len();
+        let factor = gain.map(|gain| 10_f64.powf(gain / 20.0) as f32);
+        each_block(
+            &todo,
+            blocks,
+            cancel,
+            &mut |done| progress(from_share + done * (0.95 - from_share)),
+            &|one| {
+                let mut window = mix_block(one)?;
+                let path = one.encoded_path(blocks, how, gain);
+                if let Some(factor) = factor {
+                    for sample in &mut window {
+                        *sample *= factor;
+                    }
+                    limit_in_place(&mut window);
+                    let found = measure(&window, one.pre, one.from, one.frames)?;
+                    write_whole(
+                        &path.with_extension("lim"),
+                        &serde_json::to_vec(&found).map_err(|error| error.to_string())?,
+                    )?;
+                }
+                // The encode's own context before the block (less than the measure's).
+                let before = context.min(one.from);
+                let skip = (one.pre - before) * 2;
+                let bytes = f32_bytes(window.get(skip..).unwrap_or_default());
+                // A minute's mix held once at a time (four workers: Sphe's M4 Air has 16 GB).
+                drop(window);
+                let aac = encode_block(bytes, before, one.after, one.frames, how)?;
+                write_whole(&path, &aac)
+            },
+        )?;
+        // As `render` does: the limiter's cuts take a little loudness with them; measured after it and corrected
+        // (not when it never touches the mix, nor when the gain is the last sound's, corrected then).
+        let (Some(target), Some(now)) = (loud, gain) else {
+            break;
+        };
+        let untouched = 20.0 * peak.max(1e-9).log10() + now <= f64::from(LIMIT_CEILING_DB);
+        if untouched || held || tries >= 2 {
+            break;
+        }
+        tries += 1;
+        let mut energies = Vec::new();
+        for one in &plan {
+            let found: Measured =
+                read_json(&one.encoded_path(blocks, how, gain).with_extension("lim"))
+                    .ok_or("a minute of the sound's limited measure went missing")?;
+            energies.extend(found.energies);
+        }
+        let after = integrated(&energies);
+        if !after.is_finite() || (target - after).abs() < 0.2 {
+            break;
+        }
+        gain = Some((now + (target - after)).clamp(-30.0, 40.0));
+    }
+    if let (Some(target), Some(gain)) = (loud, gain) {
+        let last = LastGain {
+            target,
+            measured: if held { held_at } else { measured },
+            gain,
+        };
+        write_whole(
+            &last_file,
+            &serde_json::to_vec(&last).map_err(|error| error.to_string())?,
+        )?;
+        crate::log::info(
+            "export",
+            format!(
+                "loudness {measured:.1} LUFS, true peak {:.1} dBTP: {gain:+.1} dB to {target:.1} LUFS{}",
+                20.0 * peak.max(1e-9).log10(),
+                if held { " (the last sound's gain)" } else { "" }
+            ),
+        );
     }
     // The minutes' frames end to end, put in an .m4a as they are.
     let joined = output.with_extension("adts.partial");
@@ -1296,8 +1739,11 @@ fn render_kept_in(
             std::fs::File::create(&joined).map_err(|error| error.to_string())?,
         );
         for one in &plan {
-            file.write_all(&std::fs::read(&one.path).map_err(|error| error.to_string())?)
-                .map_err(|error| error.to_string())?;
+            file.write_all(
+                &std::fs::read(one.encoded_path(blocks, how, gain))
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
         }
         file.flush().map_err(|error| error.to_string())?;
     }
@@ -1307,6 +1753,9 @@ fn render_kept_in(
             "-loglevel",
             "error",
             "-y",
+            // The first block's frame before its own, the encoder's delay: an edit list skips it.
+            "-itsoffset",
+            &format!("-{:.9}", LEAD_IN as f64 / RATE as f64),
             "-f",
             "aac",
             "-i",
@@ -1335,20 +1784,28 @@ fn render_kept_in(
     crate::log::info(
         "export",
         format!(
-            "the sound: {} of {} minutes as before, {} made now ({} at once) in {}",
-            plan.len() - todo.len(),
+            "the sound: {} of {} minutes as before, {} made now ({} measured) in {}",
+            plan.len().saturating_sub(made_now),
             plan.len(),
-            todo.len(),
-            workers,
+            made_now,
+            measured_now,
             crate::log::human(began.elapsed())
         ),
     );
-    // What this sound no longer has goes (another edit's, or one cut short).
-    let kept: std::collections::HashSet<&Path> =
-        plan.iter().map(|one| one.path.as_path()).collect();
+    // What this sound no longer has goes (another edit's, a mix kept for this run, one cut short).
+    let mut kept: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    kept.insert(last_file);
+    for one in &plan {
+        let encoded = one.encoded_path(blocks, how, gain);
+        kept.insert(encoded.with_extension("lim"));
+        kept.insert(encoded);
+        if loud.is_some() {
+            kept.insert(one.measure_path(blocks));
+        }
+    }
     if let Ok(entries) = std::fs::read_dir(blocks) {
         for entry in entries.flatten() {
-            if !kept.contains(entry.path().as_path()) {
+            if !kept.contains(&entry.path()) {
                 std::fs::remove_file(entry.path()).ok();
             }
         }
@@ -2144,6 +2601,321 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A kept sound starts at its first sample (Nov 30: the first block's
+    /// frame before its own was dropped, so its first 1024 samples decoded
+    /// silent): its first 20 ms are the mix's, not shifted, in FFmpeg's AAC and
+    /// AudioToolbox's, and its file starts at time 0.
+    #[test]
+    fn a_kept_sound_starts_on_its_first_sample() {
+        let dir = temp_dir("kept-start");
+        let tone = dir.join("tone.wav");
+        assert!(crate::util::ffmpeg_command()
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:sample_rate=48000:duration=3")
+            .args(["-ac", "2", "-c:a", "pcm_f32le"])
+            .arg(&tone)
+            .status()
+            .unwrap()
+            .success());
+        let parts = vec![part(&tone, segment(0.0, 2.0, 0.0))];
+        let total = RATE * 2;
+        let ideal = mixed_with(true, &parts, total);
+        let codecs: &[bool] = if has_audiotoolbox() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &audiotoolbox in codecs {
+            for loudness in [None, Some(-16.0)] {
+                let how = Kept {
+                    bitrate: 192_000,
+                    loudness,
+                    audiotoolbox,
+                    background: false,
+                };
+                let kept = dir.join(format!("start-{audiotoolbox}-{}.m4a", loudness.is_some()));
+                let blocks = dir.join(format!("blocks-{audiotoolbox}-{}", loudness.is_some()));
+                render_kept_in(
+                    45 * AAC_FRAME,
+                    &parts,
+                    total,
+                    &how,
+                    &kept,
+                    &blocks,
+                    &AtomicBool::new(false),
+                    |_| {},
+                )
+                .unwrap();
+                let out = crate::util::ffmpeg_command()
+                    .args(["-v", "error", "-i"])
+                    .arg(&kept)
+                    .args(["-f", "f32le", "-ac", "2", "-"])
+                    .output()
+                    .unwrap();
+                let heard = f32_samples(&out.stdout);
+                assert!(
+                    heard.len() / 2 >= total,
+                    "{audiotoolbox}: {} frames",
+                    heard.len() / 2
+                );
+                let span = RATE / 50 * 2;
+                let rms = |samples: &[f32]| {
+                    (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt()
+                };
+                // Brought to a loudness, the mix is that much louder: held against its own level.
+                let scale = rms(&heard[span..span * 10]) / rms(&ideal[span..span * 10]);
+                let error: Vec<f32> = heard[..span]
+                    .iter()
+                    .zip(&ideal[..span])
+                    .map(|(a, b)| a - b * scale)
+                    .collect();
+                assert!(
+                    rms(&heard[..span]) > 0.5 * rms(&ideal[..span]) * scale,
+                    "{audiotoolbox} {loudness:?}: the first 20 ms are silent"
+                );
+                assert!(
+                    rms(&error) < 0.15 * rms(&ideal[..span]) * scale,
+                    "{audiotoolbox} {loudness:?}: the first 20 ms are off by {}",
+                    rms(&error)
+                );
+                let start = crate::util::ffprobe_command()
+                    .args([
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "a:0",
+                        "-show_entries",
+                        "stream=start_time",
+                        "-of",
+                        "csv=p=0",
+                    ])
+                    .arg(&kept)
+                    .output()
+                    .unwrap();
+                assert_eq!(String::from_utf8_lossy(&start.stdout).trim(), "0.000000");
+            }
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A minute limited in its own place is what the limiter makes of it into a new one.
+    #[test]
+    fn a_window_limited_in_place_is_the_limiters_output() {
+        let window: Vec<f32> = (0..RATE * 5)
+            .map(|index| (index as f32 * 0.031).sin() * (1.0 + (index % 7919) as f32 / 2000.0))
+            .collect();
+        let mut limiter = Limiter::default();
+        let mut expected = Vec::new();
+        limiter.process(&window, &mut expected);
+        limiter.finish(&mut expected);
+        let mut limited = window.clone();
+        limit_in_place(&mut limited);
+        assert_eq!(limited, expected);
+    }
+
+    /// An export's sound brought to a loudness a minute at a time (Nov 30): the
+    /// minutes' measures are the whole mix's, the result is the whole `render`'s
+    /// (the same gain and limiter), and a change too small to move the loudness
+    /// keeps the gain, so only the minutes it's heard in are encoded again.
+    #[test]
+    fn a_kept_sound_brought_to_a_loudness_is_the_whole_mixs_and_keeps_its_gain() {
+        let dir = temp_dir("kept-loud");
+        let tone = dir.join("tone.wav");
+        assert!(crate::util::ffmpeg_command()
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:sample_rate=48000:duration=10")
+            .args(["-ac", "2", "-c:a", "pcm_f32le"])
+            .arg(&tone)
+            .status()
+            .unwrap()
+            .success());
+        let decoded = |file: &Path| -> Vec<f32> {
+            let out = crate::util::ffmpeg_command()
+                .args(["-v", "error", "-i"])
+                .arg(file)
+                .args(["-f", "f32le", "-ac", "2", "-"])
+                .output()
+                .unwrap();
+            f32_samples(&out.stdout)
+        };
+        let mut faded = segment(0.0, 4.0, 0.0);
+        faded.fade_in = 1.5;
+        faded.volume_db = -12.0;
+        let mut quiet = segment(3.0, 5.0, 2.0);
+        quiet.volume_db = -20.0;
+        let parts = vec![part(&tone, faded), part(&tone, quiet.clone())];
+        let total = RATE * 8;
+        let block = 45 * AAC_FRAME;
+        let target = -16.0;
+        let how = Kept {
+            bitrate: 128_000,
+            loudness: Some(target),
+            audiotoolbox: false,
+            background: false,
+        };
+        let cancel = AtomicBool::new(false);
+        let blocks = dir.join("blocks");
+        let kept = dir.join("kept.m4a");
+        render_kept_in(block, &parts, total, &how, &kept, &blocks, &cancel, |_| {}).unwrap();
+        // Its minutes' measure is the whole mix's.
+        let ideal = mixed_with(true, &parts, total);
+        let mut whole = ebur128::EbuR128::new(2, RATE as u32, ebur128::Mode::I).unwrap();
+        whole.add_frames_f32(&ideal).unwrap();
+        let last: LastGain = read_json(&blocks.join("gain.json")).unwrap();
+        assert!(
+            (last.measured - whole.loudness_global().unwrap()).abs() < 0.05,
+            "{} against {}",
+            last.measured,
+            whole.loudness_global().unwrap()
+        );
+        // As the whole sound mixed and encoded at once comes out.
+        let codec: Vec<String> = ["-c:a", "aac", "-b:a", "128000"]
+            .map(str::to_owned)
+            .to_vec();
+        let at_once = dir.join("whole.m4a");
+        render(
+            &parts,
+            total,
+            Some(target),
+            &Encoding {
+                codec: &codec,
+                aac: None,
+            },
+            &at_once,
+            &dir.join("scratch.f32"),
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let (heard, reference) = (decoded(&kept), decoded(&at_once));
+        let range = RATE / 10 * 2..total * 2;
+        let rms = (heard[range.clone()]
+            .iter()
+            .zip(&reference[range])
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f32>()
+            / (total * 2) as f32)
+            .sqrt();
+        assert!(rms < 0.01, "{rms}");
+        let mut meter = ebur128::EbuR128::new(2, RATE as u32, ebur128::Mode::I).unwrap();
+        meter.add_frames_f32(&heard).unwrap();
+        assert!(
+            (meter.loudness_global().unwrap() - target).abs() < 0.5,
+            "{}",
+            meter.loudness_global().unwrap()
+        );
+        // The last fifth of a second faded out: the loudness hardly moves, the gain is kept, and only the last
+        // minute (here: block) is encoded again.
+        let encodes = |blocks: &Path| -> Vec<String> {
+            std::fs::read_dir(blocks)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".aac"))
+                .collect()
+        };
+        let before = encodes(&blocks);
+        let mut faded_out = quiet;
+        faded_out.fade_out = 0.2;
+        let changed = vec![parts[0].clone(), part(&tone, faded_out)];
+        render_kept_in(
+            block,
+            &changed,
+            total,
+            &how,
+            &dir.join("again.m4a"),
+            &blocks,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let again: LastGain = read_json(&blocks.join("gain.json")).unwrap();
+        assert_eq!(again.gain, last.gain, "{last:?} then {again:?}");
+        // Held, the gain stays set for the measure it was set for: small moves one way don't add up.
+        assert_eq!(again.measured, last.measured, "{last:?} then {again:?}");
+        let after = encodes(&blocks);
+        assert_eq!(after.len(), before.len());
+        assert_eq!(
+            after.iter().filter(|name| before.contains(name)).count(),
+            before.len() - 1,
+            "{before:?} then {after:?}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A Mac's kept sound is AudioToolbox's AAC (as AVAssetWriter's whole
+    /// sound was): its longer delay is led into so its minutes still join
+    /// frame to frame.
+    #[test]
+    fn a_kept_sound_in_audiotoolboxs_aac_joins_cleanly() {
+        if !has_audiotoolbox() {
+            return;
+        }
+        let dir = temp_dir("kept-at");
+        let tone = dir.join("tone.wav");
+        assert!(crate::util::ffmpeg_command()
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:sample_rate=48000:duration=6")
+            .args(["-ac", "2", "-c:a", "pcm_f32le"])
+            .arg(&tone)
+            .status()
+            .unwrap()
+            .success());
+        let parts = vec![part(&tone, segment(0.0, 5.0, 0.5))];
+        let total = RATE * 5;
+        let block = 45 * AAC_FRAME;
+        let how = Kept {
+            bitrate: 256_000,
+            loudness: None,
+            audiotoolbox: true,
+            background: false,
+        };
+        let kept = dir.join("kept.m4a");
+        render_kept_in(
+            block,
+            &parts,
+            total,
+            &how,
+            &kept,
+            &dir.join("blocks"),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        let out = crate::util::ffmpeg_command()
+            .args(["-v", "error", "-i"])
+            .arg(&kept)
+            .args(["-f", "f32le", "-ac", "2", "-"])
+            .output()
+            .unwrap();
+        let heard = f32_samples(&out.stdout);
+        assert!(
+            heard.len() / 2 >= total && heard.len() / 2 < total + 2 * AAC_FRAME,
+            "{} frames",
+            heard.len() / 2
+        );
+        let ideal = mixed_with(true, &parts, total);
+        let error = |from: usize| -> f32 {
+            let span = RATE / 100;
+            let range = from.saturating_sub(span / 2) * 2..(from + span / 2) * 2;
+            let (a, b) = (&ideal[range.clone()], &heard[range]);
+            (a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>() / a.len() as f32).sqrt()
+        };
+        let joins: Vec<usize> = (1..total.div_ceil(block))
+            .map(|index| index * block)
+            .collect();
+        let worst_join = joins.iter().map(|&at| error(at)).fold(0.0_f32, f32::max);
+        let typical = joins
+            .iter()
+            .map(|&at| error(at - block / 2))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            worst_join < 2.0 * typical + 1e-3 && worst_join < 0.01,
+            "at a join {worst_join}, elsewhere up to {typical}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// The Nov 21 audit: identical minutes (silence here) shared one file, and two workers wrote one `.partial`; a
     /// worker's panic left the wait counting finished blocks going round for ever.
     #[test]
@@ -2157,7 +2929,7 @@ mod tests {
             block,
             &[],
             total,
-            128_000,
+            &Kept::plain(128_000),
             &dir.join("silent.m4a"),
             &blocks,
             &cancel,
@@ -2184,7 +2956,7 @@ mod tests {
                 block,
                 &[],
                 total,
-                128_000,
+                &Kept::plain(128_000),
                 &output,
                 &panicking,
                 &cancel,
@@ -2247,7 +3019,7 @@ mod tests {
             block,
             &parts,
             total,
-            128_000,
+            &Kept::plain(128_000),
             &kept,
             &blocks,
             &cancel,
@@ -2306,7 +3078,7 @@ mod tests {
             block,
             &changed,
             total,
-            128_000,
+            &Kept::plain(128_000),
             &again,
             &blocks,
             &cancel,

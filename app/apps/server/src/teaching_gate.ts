@@ -13,17 +13,16 @@
 // projects and V2 ones without a channel never wait.
 
 import * as channels from "./channels.ts";
-import * as v2cloud from "./v2_cloud.ts";
+import * as agentLibrary from "./agent_library.ts";
 
-/** What's read of a project: whether it's Edit V2's, and its channel. */
-type Of = { hq?: boolean | null; channel?: string | null };
+/** What's read of a project: its channel. */
+type Of = { channel?: string | null };
 
 /** Whether `project` waits for its channel to be taught, as last read (never from a read that failed or hasn't come). */
 export function waiting(project: Of): boolean {
-  if (project.hq !== true) return false;
   const places = channels.placesOfProject(project);
-  if (places === null || !v2cloud.enabled() || !v2cloud.teachingKnown()) return false;
-  return !v2cloud.taughtAnything(places);
+  if (places === null || !agentLibrary.enabled() || !agentLibrary.teachingKnown()) return false;
+  return !agentLibrary.taughtAnything(places);
 }
 
 /**
@@ -32,7 +31,7 @@ export function waiting(project: Of): boolean {
  * leaves it not waiting: unknown is never untaught.
  */
 export async function stillWaiting(project: Of): Promise<boolean> {
-  if (project.hq !== true || channels.placesOfProject(project) === null || !v2cloud.enabled()) return false;
-  if (!v2cloud.teachingKnown() || waiting(project)) await v2cloud.refreshSkills();
+  if (channels.placesOfProject(project) === null || !agentLibrary.enabled()) return false;
+  if (!agentLibrary.teachingKnown() || waiting(project)) await agentLibrary.refreshSkills();
   return waiting(project);
 }

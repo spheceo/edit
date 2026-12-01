@@ -209,6 +209,15 @@ describe("the last nightlies against today's relay", () => {
   }, 120_000);
 });
 
+it("tells older clients to fall back to local removal", async () => {
+  const health = await relay.fetch(new Request("https://relay.test/health"), env);
+  expect((await health.json() as { remover?: boolean }).remover).toBeUndefined();
+
+  const job = await relay.fetch(new Request("https://relay.test/v1/remover/jobs/old-job"), env);
+  expect(job.status).toBe(503);
+  expect(await job.json()).toMatchObject({ error: expect.stringContaining("local removal") });
+});
+
 describe("the comb", () => {
   it("finds routes with their methods, built paths, cloud functions with their kinds, and edit/ prefixes", () => {
     const found = asks([

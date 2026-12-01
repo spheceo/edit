@@ -6,6 +6,13 @@
 import { ApiError } from "./errors.ts";
 import { serdeParse } from "../rust.ts";
 
+/**
+ * The port this process's Edit answers on, once `listen` (server.ts) has it. A program Edit hands a local address
+ * (FFmpeg reading cloud footage or a YouTube video) is given a route on it, never a port of its own (Nov 30: one port
+ * per Edit). Null in a process with no Edit server listening (a test): there the address gets a listener of its own.
+ */
+export const serving = { port: null as number | null };
+
 /** axum's default body limit for extracted bodies (2 MiB); routes may raise or lift it. */
 export const DEFAULT_BODY_LIMIT = 2 << 20;
 

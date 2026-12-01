@@ -14,7 +14,7 @@ import * as addons from "./addons.ts";
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
 import * as effects from "./effects.ts";
-import { speech } from "./hq_ears.ts";
+import { speech } from "./stereo_pass.ts";
 import type { Media, Mute, Project } from "./model.ts";
 import { join } from "./paths.ts";
 import { clipEnd, duration } from "./project.ts";
@@ -75,13 +75,13 @@ function apply(project: Project, adds: ReadonlyMap<string, [string, Mute[]]>, ke
 const changed = (passed: Passed) => passed.narration + passed.sound + passed.starred > 0;
 
 /**
- * Mutes and stars the house words over an Edit V2 project's whole timeline,
+ * Mutes and stars the house words over a project's whole timeline,
  * adding to what's there (never taking a mute away): what it did, or null
  * when the edit was already right (nothing saved).
  */
 export async function pass(app: App, projectId: string): Promise<Passed | null> {
   const live = app.store.get(projectId);
-  if (live === null || live.project.hq !== true) return null;
+  if (live === null) return null;
   const project = live.project as Project;
   const end = Math.max(duration(project), ...project.clips.map(clipEnd), 1);
   // Only what's heard already: a file not transcribed yet is never transcribed or waited on here.
@@ -111,7 +111,7 @@ export function line(passed: Passed): string {
   return `${parts.join(", and ")}.`;
 }
 
-/** Runs the pass when an Edit V2 turn that changed the edit ends, one project at a time; the person hears of it in a line when it did something. */
+/** Runs the pass when an edit turn that changed the edit ends, one project at a time; the person hears of it in a line when it did something. */
 export function start(app: App): void {
   let chain = Promise.resolve();
   // The project's revision when its turn began: a turn that changed nothing isn't looked at again.
@@ -120,7 +120,7 @@ export function start(app: App): void {
     if (event.type !== "agent" || event.event !== "status" || typeof event.project !== "string") return;
     const root = event.project.split("~")[0]!;
     const live = app.store.get(root);
-    if (live === null || live.project.hq !== true) return;
+    if (live === null) return;
     if (event.running === true) {
       if (!began.has(root)) began.set(root, live.rev);
       return;

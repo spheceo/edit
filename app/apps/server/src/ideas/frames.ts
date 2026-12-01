@@ -16,11 +16,15 @@
 // that asked for them, and each ask through the proxy has one of its own.
 // FFmpeg can't take the proxy itself (through it, it stood still for minutes
 // on the first try, Nov 2), so it reads the video from a forwarder on this Mac
-// that asks for each range that way: about 8 s and 1–2 MB a frame. The proxy's
-// address is a credential: never in a line.
+// that asks for each range that way: about 8 s and 1–2 MB a frame. The
+// forwarder is a route on Edit's own port (`FORWARD_ROUTE`; Nov 30: one port
+// per Edit). The proxy's address is a credential: never in a line.
 
 import * as fs from "node:fs";
+import { randomUUID } from "node:crypto";
 
+import type { App } from "../app.ts";
+import { serving, type Router } from "../http/router.ts";
 import { join } from "../paths.ts";
 import * as tools from "../tools.ts";
 import * as youtube from "../youtube.ts";
@@ -167,27 +171,13 @@ export async function grab(found: Video, times: number[], dir: string, signal?: 
   if (found.stream === null) throw new Error("YouTube offers no picture stream for this video to take frames from.");
   const stream = found.stream;
   fs.mkdirSync(dir, { recursive: true });
-  // FFmpeg reads the video from here; each range it asks for is fetched the way the video's details came.
-  const forwarder = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    idleTimeout: 120,
-    async fetch(request) {
-      const range = request.headers.get("range") ?? undefined;
-      const answer = await looks.fetch(stream, { way: found.way, proxy: found.proxy, ...(range === undefined ? {} : { range }), ...(signal ? { signal } : {}) });
-      const headers = new Headers();
-      for (const name of ["content-type", "content-length", "content-range", "accept-ranges"]) {
-        const value = answer.headers.get(name);
-        if (value !== null) headers.set(name, value);
-      }
-      // FFmpeg seeks with a new request on the same connection, which this server
-      // never answered after a streamed body ("End of file", Nov 2): one connection each.
-      headers.set("connection", "close");
-      return new Response(answer.body, { status: answer.status, headers });
-    },
-  });
+  // FFmpeg reads the video from Edit's own port (a listener of its own where no Edit listens: a test), by a token
+  // only this grab knows; each range it asks for is fetched the way the video's details came.
+  const token = randomUUID();
+  forwarding.set(token, { stream, way: found.way, ...(found.proxy === undefined ? {} : { proxy: found.proxy }), ...(signal ? { signal } : {}) });
+  const own = serving.port === null ? Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 120, fetch: (request) => forward(request, token) }) : null;
   try {
-    const source = `http://127.0.0.1:${forwarder.port}/video.mp4`;
+    const source = `http://127.0.0.1:${own?.port ?? serving.port}${FORWARD_ROUTE.replace("{token}", token)}`;
     const out: { asked: number; at: number; path: string }[] = [];
     // Three at a time: each is its own reads of the video.
     for (let index = 0; index < times.length; index += 3) {
@@ -195,8 +185,36 @@ export async function grab(found: Video, times: number[], dir: string, signal?: 
     }
     return out;
   } finally {
-    void forwarder.stop(true);
+    forwarding.delete(token);
+    void own?.stop(true);
   }
+}
+
+/** Videos FFmpeg is reading now (`grab`), by the token in their address. */
+const forwarding = new Map<string, { stream: string; way: Video["way"]; proxy?: string; signal?: AbortSignal }>();
+
+/** The forwarder's route on Edit's port: a grab's video, a range at a time. */
+export const FORWARD_ROUTE = "/api/ideas/frames/{token}/video.mp4";
+
+export function routes(router: Router<App>): void {
+  router.get(FORWARD_ROUTE, ({ request, params }) => forward(request, params.token ?? ""));
+}
+
+/** One range FFmpeg asks of a grab's video, fetched the way the video's details came. */
+async function forward(request: Request, token: string): Promise<Response> {
+  const video = forwarding.get(token);
+  if (video === undefined) return new Response(null, { status: 404 });
+  const range = request.headers.get("range") ?? undefined;
+  const answer = await looks.fetch(video.stream, { way: video.way, ...(video.proxy === undefined ? {} : { proxy: video.proxy }), ...(range === undefined ? {} : { range }), ...(video.signal ? { signal: video.signal } : {}) });
+  const headers = new Headers();
+  for (const name of ["content-type", "content-length", "content-range", "accept-ranges"]) {
+    const value = answer.headers.get(name);
+    if (value !== null) headers.set(name, value);
+  }
+  // FFmpeg seeks with a new request on the same connection, which this server
+  // never answered after a streamed body ("End of file", Nov 2): one connection each.
+  headers.set("connection", "close");
+  return new Response(answer.body, { status: answer.status, headers });
 }
 
 /** The sharpest frame around `at`: one FFmpeg run writes the frames full size and a small grey copy of each to measure. */

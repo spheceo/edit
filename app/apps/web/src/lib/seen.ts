@@ -14,7 +14,7 @@ import { onPath } from "./route";
 export const useSeen = create<{ on: boolean; seen: Record<string, number> }>(() => ({ on: false, seen: {} }));
 
 /** An open thing's mark is kept this fresh while it's on screen. */
-const AGAIN_MS = 60_000;
+const AGAIN_MS = 300_000;
 
 /** Reads the marks again (Home's refresh); one that doesn't answer leaves the last. */
 export async function loadSeen(): Promise<void> {

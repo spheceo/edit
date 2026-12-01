@@ -1,19 +1,14 @@
 // Script mode's lessons: a revision answers once with no tools, so its
 // structured answer carries an optional `lesson`, a lasting preference or
 // correction the producer or a reviewer gave, and the server keeps it in the
-// script's channel's Script lane (lanes.ts). Nothing else keeps one: the
-// team's lessons inbox it once went to is gone (Sphe, Nov 21: "completely
-// remove the lessons inbox system… we'll be using v2's cloud for lessons and
-// v1 will soon be deprecated").
+// script's channel's Script lane (lanes.ts). Nothing else keeps one.
 
 import type { Script } from "@edit/types/writer";
 
-import * as beta from "../beta.ts";
 import * as diag from "../diag.ts";
-import { parent } from "../paths.ts";
 import * as teachingConflicts from "../teaching_conflicts.ts";
 import * as lanes from "../lanes.ts";
-import * as v2cloud from "../v2_cloud.ts";
+import * as agentLibrary from "../agent_library.ts";
 
 /** The answer's optional `lesson` property (left out: nothing that should outlast this script). */
 export const LESSON_SCHEMA = {
@@ -44,17 +39,11 @@ export function lessonOf(plan: Record<string, unknown> | null): Record<string, u
 /** A lesson's name as the library keeps it: lower-case words joined by hyphens. */
 const slug = (text: string): string => text.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60).replace(/-+$/g, "");
 
-/**
- * Keeps `lesson` with the script it was said on; the line to add to the reply, or "" when there was none. `data` is
- * Writer's data folder, in Edit's home: with Edit V2 on there (Sphe, Nov 16: "once you've enabled Edit V2, things don't
- * go into a Teams lessons inbox"), every lesson of a channel's script is kept in that channel's Script lane, whatever its
- * scope; without it, only one of how that channel does its scripts (scope "channel"). Anything else is kept nowhere.
- */
-export async function keep(script: Script, lesson: Record<string, unknown> | null, data?: string): Promise<string> {
+/** Save the lesson in the script’s channel and return the line to add to the reply. */
+export async function keep(script: Script, lesson: Record<string, unknown> | null, _data?: string): Promise<string> {
   if (lesson === null) return "";
-  const v2 = data !== undefined && beta.read(parent(data) ?? data).v2;
-  // A channel's script: a lesson of how that channel does its scripts is kept in its Script lane at once (lanes.ts).
-  if ((lesson.scope === "channel" || v2) && script.channel) {
+  // A channel's script: every lasting lesson is kept in its Script lane at once (lanes.ts).
+  if (script.channel) {
     const named = typeof lesson.name === "string" && lesson.name.trim() !== "" ? lesson.name : typeof lesson.lesson === "string" ? lesson.lesson.split(/\s+/u).slice(0, 5).join(" ") : "";
     const name = slug(named);
     try {
@@ -70,11 +59,10 @@ export async function keep(script: Script, lesson: Record<string, unknown> | nul
       }
       diag.warn("lessons", `${script.title}: the channel's lesson wasn't kept: ${diag.messageOf(error)}`);
       // The agent's words for why (a teacher's to do, too long) are its own: the person reads a plain line.
-      return v2cloud.teacher() ? "\n\nThat sounds like a lesson for this channel's scripts, but it couldn't be kept just now: say it again in a moment." : "";
+      return agentLibrary.teacher() ? "\n\nThat sounds like a lesson for this channel's scripts, but it couldn't be kept just now: say it again in a moment." : "";
     }
   }
-  // A script without a channel, or a V1 lesson for every script: nowhere keeps it since the inbox went (Nov 21), and the
-  // reply says so, as the model is told the app adds the line.
-  diag.info("lessons", `${script.title}: a lesson not kept: ${script.channel ? "it isn't one of how this channel does its scripts" : "this script isn't a channel's"}`);
-  return script.channel ? "\n\nOnly a lesson of how this channel does its scripts is kept for later ones, so that stays this script's." : "\n\nThis script isn't a channel's, so nothing is kept from it for later scripts.";
+  // A script without a channel has nowhere to keep a lesson, and the reply says so.
+  diag.info("lessons", `${script.title}: a lesson not kept: this script isn't a channel's`);
+  return "\n\nThis script isn't a channel's, so nothing is kept from it for later scripts.";
 }

@@ -34,7 +34,7 @@ import { join } from "./paths.ts";
 export const TIMING = {
   HEARTBEAT: 30_000,
   VIEWER_TTL: 75_000,
-  RENEW_EVERY: 15_000,
+  RENEW_EVERY: 30_000,
   LEASE: 120_000,
   QUICK: 15_000,
   /** How long a body upload may take. */
@@ -44,9 +44,9 @@ export const TIMING = {
   WINDOW_KILL: 6_000,
   LINGER: 15_000,
   /** A push waits this long after the last change. */
-  DEBOUNCE: 2_000,
+  DEBOUNCE: 6_000,
   /** How often a project someone else holds is looked at while it's open here. */
-  CHECK_EVERY: 10_000,
+  CHECK_EVERY: 30_000,
 } as const;
 
 export type Timing = { readonly [K in keyof typeof TIMING]: number };

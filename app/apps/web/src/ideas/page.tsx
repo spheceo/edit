@@ -96,7 +96,7 @@ export function IdeaScreen({ id }: { id: string }) {
     void load();
     const timer = setInterval(() => {
       if (!document.hidden) void load();
-    }, active ? 1_500 : checking ? 2_000 : 15_000);
+    }, active ? 2_500 : checking ? 3_000 : 60_000);
     return () => clearInterval(timer);
   }, [load, active, checking]);
   // The reviewers' comments, read fresh from the card when it's waiting on changes.

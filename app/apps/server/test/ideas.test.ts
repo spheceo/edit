@@ -168,10 +168,6 @@ test("each workspace is its own capability and craft: bodycam ideas are Repack's
   expect(workspacesOf(null)).toEqual(["interrogation", "bodycam"]);
   expect(run.fresh("i9-test", "Sphe", { workspace: "bodycam", sources: [], steer: "", wantsSummary: false }).workspace).toBe("bodycam");
   expect(run.fresh("i9-test", "Sphe", { sources: [], steer: "", wantsSummary: false }).workspace).toBe("interrogation");
-  const { ideasGuide } = await import("../src/agent_text.ts");
-  expect(ideasGuide("interrogation")).toContain("You write compelling YouTube titles for true-crime interrogation videos.");
-  expect(ideasGuide("bodycam")).toContain("You write compelling YouTube titles for true-crime bodycam videos.");
-  expect(ideasGuide("bodycam")).toContain("Raw Channels");
 });
 
 test("a person's change: their reworded title stays the main one, theirs by name, and an idea is ready only with titles, a guide and its case", () => {

@@ -42,9 +42,9 @@ jobs:
     # check-rust`), the server's tests in two halves (`just check-tests 1/2`,
     # `2/2`), the acceptance run, and `just check-ts` on a Linux runner.
     # Linux's own parts (its Rust and its halves of the server's tests) run
-    # only for a stable release (`parts: linux`, release.yml): nightlies are
-    # the Mac's alone (Sphe, Nov 11: "exclude linux from the nightlies and
-    # only have it on the stable vx.x.x releases").
+    # only for a stable release (`parts: linux`, release.yml; Sphe, Nov 11).
+    # Nightlies build Linux too since Nov 30 but aren't held on these: the
+    # build's smoke test starts the Linux server, and Check's time stays the Mac's.
     strategy:
       fail-fast: false
       matrix:
@@ -259,37 +259,3 @@ jobs:
         with:
           path: app/.rust-passed
           key: ${{ needs.rust-passed.outputs.key }}
-
-  # Edit.app's own player, which needs a Mac with a screen (a CI Mac has no
-  # window): the same acceptance run with the window helper's self-check
-  # (EDIT_PREVIEW_CHECK, crates/edit-window/src/preview.rs), failing on a
-  # frame over 100 ms or the page drawing instead. It waits for a Mac of the
-  # team's enrolled as a self-hosted runner with the labels below and the
-  # repository variable EDIT_MAC_RUNNER set to true (Settings → Secrets and
-  # variables → Actions → Variables); until then it is skipped, so Check never
-  # queues for a runner that isn't there.
-  native:
-    needs: check
-    if: vars.EDIT_MAC_RUNNER == 'true'
-    runs-on: [self-hosted, macOS, edit]
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          clean: false
-      - name: Build (the addon and the window helper, release; the UI)
-        run: |
-          set -euo pipefail
-          bun install --frozen-lockfile
-          just wasm web native
-          cargo build -p edit-window --release
-      - name: Acceptance (native player)
-        env:
-          OUT: ${{ runner.temp }}/acceptance-native
-        run: bun scripts/acceptance.ts --native target/release/edit-window
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: acceptance-native
-          path: ${{ runner.temp }}/acceptance-native
-          if-no-files-found: ignore

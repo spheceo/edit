@@ -21,11 +21,65 @@ use std::time::{Duration, Instant};
 use edit_core::{audio_segments, evaluate_seen, AudioSegment, Layer, Media, Project, Scene};
 use edit_render::{frame::Framing, text::BUNDLED_FONTS, wgpu, wgpu::WriteOnly, Renderer};
 
-use crate::export::{ExportOptions, Format, Plan};
-#[cfg(target_os = "macos")]
-use crate::mac_media::{Writer as ChunkWriter, WriterOptions};
-#[cfg(not(target_os = "macos"))]
-use crate::pipe_writer::{Writer as ChunkWriter, WriterOptions};
+use crate::export::{EncoderProfile, ExportOptions, Format, Plan};
+use crate::pipe_writer::WriterOptions;
+
+/// A chunk's encoder: the Mac's AVAssetWriter for its own hardware profile,
+/// FFmpeg (`pipe_writer`) for every other, on a Mac too (the farm's shared
+/// `sw-x264` chunks).
+enum ChunkWriter {
+    #[cfg(target_os = "macos")]
+    Mac(crate::mac_media::Writer),
+    Pipe(Box<crate::pipe_writer::Writer>),
+}
+
+impl ChunkWriter {
+    fn encoder(profile: EncoderProfile, hevc: bool) -> &'static str {
+        #[cfg(target_os = "macos")]
+        if profile == EncoderProfile::HwVideotoolbox {
+            return crate::mac_media::Writer::encoder(hevc);
+        }
+        crate::pipe_writer::Writer::encoder(profile, hevc)
+    }
+
+    fn open(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: f64,
+        options: WriterOptions,
+    ) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        if options.profile == EncoderProfile::HwVideotoolbox {
+            return crate::mac_media::Writer::open(path, width, height, fps, options.into())
+                .map(Self::Mac);
+        }
+        crate::pipe_writer::Writer::open(path, width, height, fps, options)
+            .map(|writer| Self::Pipe(Box::new(writer)))
+    }
+
+    fn frame(
+        &mut self,
+        index: i64,
+        pixels: &[u8],
+        stride: usize,
+        order: Order,
+    ) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Mac(writer) => writer.frame(index, pixels, stride, order),
+            Self::Pipe(writer) => writer.frame(index, pixels, stride, order),
+        }
+    }
+
+    fn finish(&mut self, frames: i64) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Mac(writer) => writer.finish(frames),
+            Self::Pipe(writer) => writer.finish(frames),
+        }
+    }
+}
 
 /// The GPU device renderers draw with. On a Mac each renderer has its own;
 /// on Linux they share one, made once: NVIDIA's driver (615) deadlocked when
@@ -2874,13 +2928,7 @@ fn export_chunked(
     let extension = options.format.extension();
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let framed = framing(project, options, plan);
-    let mut key = format!(
-        "{:?}|{}x{}|{}|{}|{}",
-        options.format, plan.width, plan.height, settings.bitrate, settings.key_interval, fps
-    );
-    if let Some(framed) = framed {
-        key.push_str(&format!("|{:?}", framed.fill));
-    }
+    let key = chunk_settings(project, options, plan, settings);
     let list = crate::log::time_on("export", "export: chunks", &project.id, || {
         Ok::<_, String>(chunks::split(project, plan, &key, contents))
     })?;
@@ -2889,10 +2937,24 @@ fn export_chunked(
     // opens and has the frames its place in the plan says. A short or long one
     // went into every export of its stretch, failing each join ("joined 33826
     // frames, not 33786", Marc) until the folder was cleared days later.
+    // The chunk cache's (`chunks::cache_dir`: rendered ahead while the machine
+    // was idle, or by the farm), when the run may reuse.
+    let cached = |key: &str| {
+        reuse_last
+            .then(|| chunks::cached(cache, key, extension))
+            .flatten()
+    };
     let kept: Vec<(PathBuf, i64)> = list
         .iter()
-        .map(|chunk| (chunks::made(dir, &chunk.key, extension), chunk.frames()))
-        .filter(|(file, _)| file.exists())
+        .flat_map(|chunk| {
+            [
+                Some(chunks::made(dir, &chunk.key, extension)).filter(|file| file.exists()),
+                cached(&chunk.key),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|file| (file, chunk.frames()))
+        })
         .collect();
     for (file, why) in chunks::not_whole(&kept) {
         crate::log::warn(
@@ -2909,7 +2971,10 @@ fn export_chunked(
     let mut copied = 0;
     for chunk in &list {
         let file = chunks::made(dir, &chunk.key, extension);
-        if file.exists() {
+        if let Some(file) = Some(file.clone())
+            .filter(|file| file.exists())
+            .or_else(|| cached(&chunk.key))
+        {
             copied += chunk.frames();
             pieces.push((Piece::File(file), chunk.frames()));
             continue;
@@ -2968,7 +3033,7 @@ fn export_chunked(
                 (Some(_), Some(_)) => "is the last export's",
                 (Some(_), None) => "is mixed again",
             },
-            ChunkWriter::encoder(settings.hevc)
+            ChunkWriter::encoder(settings.profile, settings.hevc)
         ),
     );
     let rendering = todo.iter().map(|chunk| chunk.frames()).sum::<i64>() as f32;
@@ -3240,6 +3305,126 @@ fn export_chunked(
     Ok((list, sound_key))
 }
 
+/// Whatever else than what's on screen changes a chunk's encoded picture, as
+/// its key holds it (`chunks::split`): the format, size, bitrate, keyframes,
+/// rate, framing and the encoder profile (`EncoderProfile::key`).
+fn chunk_settings(
+    project: &Project,
+    options: &ExportOptions,
+    plan: &Plan,
+    settings: WriterOptions,
+) -> String {
+    let mut key = format!(
+        "{:?}|{}x{}|{}|{}|{}",
+        options.format,
+        plan.width,
+        plan.height,
+        settings.bitrate,
+        settings.key_interval,
+        project.fps()
+    );
+    if let Some(framed) = framing(project, options, plan) {
+        key.push_str(&format!("|{:?}", framed.fill));
+    }
+    key.push_str(&format!("|{}", settings.profile.key()));
+    key
+}
+
+/// The chunks an export of `project` as `options` ask is made of, in order,
+/// and the profile they're encoded with (the farm's plan, the idle
+/// pre-render's); none when it isn't made in chunks (a GIF, a rate of its
+/// own, software encoding not asked for as a profile).
+pub fn export_chunks(
+    project: &Project,
+    options: &ExportOptions,
+    plan: &Plan,
+    contents: &HashMap<String, String>,
+) -> Result<Option<(Vec<crate::chunks::Chunk>, EncoderProfile)>, String> {
+    let Some(settings) = native_options(project, options, plan, false)? else {
+        return Ok(None);
+    };
+    let key = chunk_settings(project, options, plan, settings);
+    Ok(Some((
+        crate::chunks::split(project, plan, &key, contents),
+        settings.profile,
+    )))
+}
+
+/// Renders the chunks named `keys` of an export of `project` (of
+/// [`export_chunks`]'s list, worked out again here: a key this machine
+/// doesn't make the same is an error, never a wrong chunk) into the chunk
+/// cache (`chunks::cache_dir`), each `<key>.mp4` once whole; those already
+/// there are left as they are. The farm's chunk tasks and the idle pre-render
+/// (apps/server/src/export_farm.ts); the export that follows finds them there.
+#[allow(clippy::too_many_arguments)]
+pub fn render_chunks(
+    project: &Project,
+    options: &ExportOptions,
+    plan: &Plan,
+    cache: &Path,
+    contents: &HashMap<String, String>,
+    keys: &[String],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<Vec<PathBuf>, String> {
+    use crate::chunks;
+    let settings =
+        native_options(project, options, plan, false)?.ok_or("this export isn't made in chunks")?;
+    let extension = options.format.extension();
+    let key = chunk_settings(project, options, plan, settings);
+    let list = chunks::split(project, plan, &key, contents);
+    let dir = chunks::cache_dir(cache);
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let mut files = Vec::new();
+    let mut todo: Vec<&chunks::Chunk> = Vec::new();
+    for key in keys {
+        let chunk = list
+            .iter()
+            .find(|chunk| chunk.key == *key)
+            .ok_or_else(|| format!("chunk {key} isn't one this machine makes of the edit"))?;
+        let file = chunks::made(&dir, key, extension);
+        if !file.exists() && !todo.iter().any(|one| one.key == *key) {
+            todo.push(chunk);
+        }
+        files.push(file);
+    }
+    if !todo.is_empty() {
+        let ranges: Vec<(i64, i64)> = todo.iter().map(|chunk| (chunk.start, chunk.end)).collect();
+        let sink = Sink::Chunks(ChunkSink {
+            todo: todo
+                .iter()
+                .map(|chunk| {
+                    (
+                        chunk.start,
+                        chunk.end,
+                        chunks::made(&dir, &chunk.key, extension),
+                    )
+                })
+                .collect(),
+            open: None,
+            size: (plan.width, plan.height),
+            framing: framing(project, options, plan),
+            fps: project.fps(),
+            settings,
+        });
+        crate::log::time_on("export", "export: chunks ahead", &project.id, || {
+            render_frames(project, &ranges, sink, cache, cancel, progress)
+        })?;
+        let made: Vec<(PathBuf, i64)> = todo
+            .iter()
+            .map(|chunk| (chunks::made(&dir, &chunk.key, extension), chunk.frames()))
+            .collect();
+        if let Some((file, why)) = chunks::not_whole(&made).into_iter().next() {
+            let _ = std::fs::remove_file(&file);
+            return Err(format!(
+                "a chunk came out wrong ({why}): {}",
+                file.display()
+            ));
+        }
+    }
+    Ok(files)
+}
+
 /// Joins the chunks in the concat list `list`, the sound (its first sound
 /// stream: a mix or the last export) and chapters into `output`.
 fn join_chunks(
@@ -3465,9 +3650,11 @@ fn export_with(
 /// Mixes `parts` (`seconds` long) into `destination`: the file itself for a
 /// sound format, else the sound a join copies in.
 /// `blocks`: where a chunked export keeps its sound a minute at a time
-/// (`mix::render_kept`): smooth playback's renders (background exports)
-/// only, whose sound nothing measures for loudness; a real export's sound is
-/// mixed and encoded whole, as before.
+/// (`mix::render_kept`), so a change mixes and encodes again only the minutes
+/// it's heard in (Nov 30; before, only smooth playback's renders did, and a
+/// real export's sound was mixed and encoded whole on any change). Its AAC is
+/// the Mac's AudioToolbox, as AVAssetWriter's whole sound was, where there is
+/// one; smooth playback's stays FFmpeg's, behind the person's work.
 #[allow(clippy::too_many_arguments)]
 fn mix_sound(
     project: &Project,
@@ -3500,10 +3687,15 @@ fn mix_sound(
         crate::util::killed_on_cancel(cancel, || {
             let total = (seconds * crate::mix::RATE as f64).round() as usize;
             match (blocks, options.target_loudness(), encoding.aac) {
-                (Some(blocks), None, Some(bitrate)) if crate::media::is_background() => {
-                    crate::mix::render_kept(
-                        parts, total, bitrate, &mixing.0, blocks, cancel, progress,
-                    )
+                (Some(blocks), loudness, Some(bitrate)) => {
+                    let background = crate::media::is_background();
+                    let how = crate::mix::Kept {
+                        bitrate,
+                        loudness,
+                        audiotoolbox: !background && crate::mix::has_audiotoolbox(),
+                        background,
+                    };
+                    crate::mix::render_kept(parts, total, &how, &mixing.0, blocks, cancel, progress)
                 }
                 (_, loudness, _) => crate::mix::render(
                     parts, total, loudness, &encoding, &mixing.0, &scratch.0, cancel, progress,
@@ -3527,7 +3719,7 @@ pub fn sound_key(
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     "sound-v3".hash(&mut hasher);
-    env!("EDIT_SOUND_SOURCE").hash(&mut hasher);
+    crate::mix::SOUND_VERSION.hash(&mut hasher);
     for part in parts {
         let heard = contents
             .get(&part.segment.media)
@@ -3765,7 +3957,7 @@ fn native_options(
     plan: &Plan,
     alone: bool,
 ) -> Result<Option<WriterOptions>, String> {
-    if !options.hardware
+    if (!options.hardware && options.encoder.is_none())
         || std::env::var_os("EDIT_FFMPEG_VIDEO").is_some()
         || !matches!(options.format, Format::H264 | Format::Hevc)
         // A rate asked for that isn't the edit's own (30 for a 29.97 edit
@@ -3776,11 +3968,14 @@ fn native_options(
     {
         return Ok(None);
     }
-    // Off a Mac the chunks are FFmpeg's (`pipe_writer`): HEVC needs NVENC or libx265.
-    let encoders = crate::export::encoders();
-    if !cfg!(target_os = "macos")
-        && options.format == Format::Hevc
-        && !(encoders.nvenc || encoders.hevc)
+    let profile = chunk_profile(options);
+    if !crate::export::encoders_here().contains(&profile) {
+        return Err(format!("this machine can't encode {}", profile.name()));
+    }
+    // FFmpeg's software HEVC needs libx265.
+    if options.format == Format::Hevc
+        && profile == EncoderProfile::SwX264
+        && !crate::export::encoders().hevc
     {
         return Ok(None);
     }
@@ -3791,7 +3986,25 @@ fn native_options(
         finished: true,
         faststart: alone,
         yuv420: false,
+        profile,
     }))
+}
+
+/// The encoder profile a chunked export's picture is made with: the one it
+/// asks for (the farm's split exports: `sw-x264`), else this machine's own
+/// hardware, as before (the media engine on a Mac, NVENC where an NVIDIA card
+/// answers), else the shared libx264.
+pub fn chunk_profile(options: &ExportOptions) -> EncoderProfile {
+    if let Some(profile) = options.encoder {
+        return profile;
+    }
+    if cfg!(target_os = "macos") {
+        EncoderProfile::HwVideotoolbox
+    } else if crate::export::encoders().nvenc {
+        EncoderProfile::HwNvenc
+    } else {
+        EncoderProfile::SwX264
+    }
 }
 
 /// Where an export's chunks and its manifest go (`chunks::folder`): the
@@ -3878,7 +4091,17 @@ fn native_writer(
     let Some(settings) = native_options(project, options, plan, alone)? else {
         return Ok(None);
     };
-    match crate::mac_media::Writer::open(output, plan.width, plan.height, project.fps(), settings) {
+    // Another profile asked for (the farm's `sw-x264`) is never the media engine's.
+    if settings.profile != EncoderProfile::HwVideotoolbox {
+        return Ok(None);
+    }
+    match crate::mac_media::Writer::open(
+        output,
+        plan.width,
+        plan.height,
+        project.fps(),
+        settings.into(),
+    ) {
         Ok(writer) => Ok(Some(writer)),
         Err(error) => {
             crate::log::warn(
@@ -3895,8 +4118,8 @@ fn native_writer(
 struct ChunkSink {
     /// Frames `[start, end)` and the file, in the order they're rendered.
     todo: VecDeque<(i64, i64, PathBuf)>,
-    /// The chunk being written: its frames, file, writer and frames written.
-    open: Option<(i64, i64, PathBuf, ChunkWriter, i64)>,
+    /// The chunk being written: its frames, file, the file it's written to until whole, writer and frames written.
+    open: Option<(i64, i64, PathBuf, PathBuf, ChunkWriter, i64)>,
     size: (u32, u32),
     /// The render framed to `size` (`framing`), when that isn't the project's.
     framing: Option<Framing>,
@@ -3905,8 +4128,16 @@ struct ChunkSink {
 }
 
 impl ChunkSink {
+    /// Where a chunk is written until it's whole: its own name in the chunk
+    /// cache, which another render (the farm's, the idle pre-render's) may be
+    /// writing beside it.
     fn partial(path: &Path) -> PathBuf {
-        path.with_extension("partial.mp4")
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        path.with_extension(format!(
+            "{}-{}.partial.mp4",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
     }
 
     fn write(&mut self, frame: i64, pixels: &[u8], stride: usize) -> Result<(), String> {
@@ -3929,16 +4160,12 @@ impl ChunkSink {
             if frame != start {
                 return Err("a chunk's frames came out of order".to_owned());
             }
-            let writer = ChunkWriter::open(
-                &Self::partial(&path),
-                self.size.0,
-                self.size.1,
-                self.fps,
-                self.settings,
-            )?;
-            self.open = Some((start, end, path, writer, 0));
+            let partial = Self::partial(&path);
+            let writer =
+                ChunkWriter::open(&partial, self.size.0, self.size.1, self.fps, self.settings)?;
+            self.open = Some((start, end, path, partial, writer, 0));
         }
-        let Some((start, _, _, writer, written)) = self.open.as_mut() else {
+        let Some((start, _, _, _, writer, written)) = self.open.as_mut() else {
             return Err("no chunk is open".to_owned());
         };
         writer.frame(frame - *start, pixels, stride, Order::Rgba)?;
@@ -3948,16 +4175,19 @@ impl ChunkSink {
 
     /// Finishes the open chunk; one cut short is removed, never kept.
     fn close(&mut self) -> Result<(), String> {
-        let Some((start, end, path, mut writer, written)) = self.open.take() else {
+        let Some((start, end, path, partial, mut writer, written)) = self.open.take() else {
             return Ok(());
         };
-        let partial = Self::partial(&path);
         if written != end - start {
             drop(writer);
             let _ = std::fs::remove_file(&partial);
             return Err("the export stopped part-way through a chunk".to_owned());
         }
-        writer.finish(written)?;
+        if let Err(error) = writer.finish(written) {
+            drop(writer);
+            let _ = std::fs::remove_file(&partial);
+            return Err(error);
+        }
         std::fs::rename(&partial, &path).map_err(|error| error.to_string())
     }
 
@@ -3967,6 +4197,16 @@ impl ChunkSink {
             Ok(())
         } else {
             Err("the export stopped before every chunk was made".to_owned())
+        }
+    }
+}
+
+impl Drop for ChunkSink {
+    /// Cut short (cancelled, failed): the chunk being written goes with its encoder, never left half-written.
+    fn drop(&mut self) {
+        if let Some((_, _, _, partial, writer, _)) = self.open.take() {
+            drop(writer);
+            let _ = std::fs::remove_file(partial);
         }
     }
 }
@@ -5935,14 +6175,103 @@ mod tests {
             "{}",
             duration(&three, "a:0")
         );
-        // Nothing's left in the chunk folder but the manifest and the plan.
+        // Nothing's left in the chunk folder but the manifest, the plan and the sound's minutes.
         let mut left: Vec<String> = std::fs::read_dir(crate::chunks::folder(&cache, "chunky"))
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, vec!["manifest-v1.json", "plan-v1.json"]);
+        assert_eq!(left, vec!["manifest-v1.json", "plan-v1.json", "sound"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The farm (Nov 30): an export's chunks rendered apart, in two goes as two
+    /// machines would (`render_chunks`, the shared `sw-x264` profile), into the
+    /// chunk cache, are joined by the export without its footage: every chunk
+    /// is found there, none is rendered, and every frame is where it belongs.
+    #[test]
+    fn chunks_rendered_apart_are_joined_without_their_footage() {
+        let dir = temp_dir("chunks-ahead");
+        let red = source(&dir, "red.mp4", "red", 0.5);
+        let blue = source(&dir, "blue.mp4", "blue", 1.0);
+        let options = ExportOptions {
+            encoder: Some(EncoderProfile::SwX264),
+            ..ExportOptions::default()
+        };
+        let project = cuts(&red, &blue, &[], 0);
+        let plan = export_plan(&project, &options).unwrap();
+        // Keyed by what the media are, not by their files (which go below).
+        let contents = HashMap::from([
+            ("r".to_owned(), "cloud:red".to_owned()),
+            ("b".to_owned(), "cloud:blue".to_owned()),
+        ]);
+        let cache = dir.join("cache");
+        let (list, profile) = export_chunks(&project, &options, &plan, &contents)
+            .unwrap()
+            .unwrap();
+        assert_eq!(profile, EncoderProfile::SwX264);
+        assert!(list.len() >= 4, "{list:?}");
+        assert!(
+            list.iter()
+                .all(|chunk| chunk.frames() as f64 <= crate::chunks::MAX_SECONDS * 30.0),
+            "{list:?}"
+        );
+        let keys: Vec<String> = list.iter().map(|chunk| chunk.key.clone()).collect();
+        let (first, second) = keys.split_at(keys.len() / 2);
+        for half in [first, second] {
+            let files = render_chunks(
+                &project,
+                &options,
+                &plan,
+                &cache,
+                &contents,
+                half,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+            assert!(files.iter().all(|file| file.is_file()));
+        }
+        // A key this machine doesn't make of the edit is refused, never rendered as something else.
+        assert!(render_chunks(
+            &project,
+            &options,
+            &plan,
+            &cache,
+            &contents,
+            &["0123456789abcdef0123456789abcdef".to_owned()],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .is_err());
+        // The footage gone (its sound mixed from copies): nothing can be rendered, only joined.
+        let sounds = HashMap::from([
+            ("r".to_owned(), dir.join("red-sound.mp4")),
+            ("b".to_owned(), dir.join("blue-sound.mp4")),
+        ]);
+        std::fs::rename(&red, &sounds["r"]).unwrap();
+        std::fs::rename(&blue, &sounds["b"]).unwrap();
+        let output = dir.join("joined.mp4");
+        export_file_of(
+            &project,
+            &options,
+            &plan,
+            &output,
+            &cache,
+            &sounds,
+            &contents,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(manifest(&cache).output, output, "made of chunks");
+        shows(&output, |frame| (frame / 30) % 2 == 1, 3000);
+        assert!(
+            (duration(&output, "a:0") - 100.0).abs() < 0.05,
+            "{}",
+            duration(&output, "a:0")
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

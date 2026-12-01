@@ -33,6 +33,14 @@
 //   own copies are ever taken: ledger.ts `evictable`). Opened again, it comes
 //   back as any cloud footage does (footage_ready.ts: "Getting the footage
 //   ready", with its progress).
+// - Nobody's copies of R2's footage (`<cache>/cloud/`, no project here uses
+//   it: footage a farm task brought down for a project this machine doesn't
+//   have, footage_map.ts) untouched 7 days: let go as a done project's is
+//   (Nov 30), not only for room, so a machine that renders for the farm
+//   doesn't keep every export's footage until its disk is short.
+// - Let go by hand (`edit footage evict <id>`: `evictProject`): as a done
+//   project's, at once, its copies of the last hours too; never while it's open
+//   or has work running, its originals only once R2 holds them.
 // - Script mode's copies of its recordings (writer/streamed.ts, Nov 21): kept
 //   so Start the edit cuts from them; for room only, after nobody's copies and
 //   before any project's (first of all when work asks for room and they alone
@@ -353,6 +361,8 @@ export interface Limits {
   entries?: Entry[];
   /** Originals R2 has said it holds at their size (`confirmOriginals`): only these of a done project's go. */
   confirmed?: Set<string>;
+  /** Projects let go by hand now (`evictProject`): as done ones, their files written in the last hours too. */
+  evict?: ReadonlySet<string>;
 }
 
 export interface CleanReport {
@@ -801,7 +811,7 @@ interface Survey {
  * never one that's pinned, on its way up, written lately, half-written, a block folder's note, a script's original,
  * or not Edit's own copy.
  */
-function* survey(app: App, entries: Entry[], now: number, done: Set<string>, known?: Used | null): Steps<Survey> {
+function* survey(app: App, entries: Entry[], now: number, done: Set<string>, known?: Used | null, evict: ReadonlySet<string> = new Set()): Steps<Survey> {
   const cache = app.store.cacheDir();
   const home = app.store.home;
   const pending = pendingUploads(home);
@@ -827,7 +837,9 @@ function* survey(app: App, entries: Entry[], now: number, done: Set<string>, kno
     if (!entry.evictable || ledgerOf.tierOf(entry.kind) === null || entry.path.startsWith(scriptCopies)) continue;
     const name = entry.path.slice(entry.path.lastIndexOf("/") + 1);
     if (PARTIAL.test(name) || (name === "meta.json" && entry.path.includes("/cloud/blocks/"))) continue;
-    if (now - entry.at < fresh || pinned(entry.path) || scripts.has(entry.path)) continue;
+    // Written lately stays, but a project let go by hand gives up even its newest copies (it isn't in work: `evictProject`).
+    const letGo = entry.owners.length > 0 && entry.owners.every((id) => evict.has(id));
+    if ((now - entry.at < fresh && !letGo) || pinned(entry.path) || scripts.has(entry.path)) continue;
     if (pending === null || pending.has(entry.path) || uploadingNow(entry.path)) continue;
     let group: Group;
     if (entry.owners.length === 0) {
@@ -908,6 +920,9 @@ function originalKeyOf(cache: string, path: string, downloads: Map<string, strin
   return downloads.get(path) ?? null;
 }
 
+/** A copy of an R2 object here (`<cache>/cloud/…`) untouched a week: let go though no project here uses it (see the top). */
+const staleCloudCopy = (cache: string, entry: Entry, now: number): boolean => entry.path.startsWith(`${join(cache, "cloud")}/`) && now - entry.at >= LET_GO_MS;
+
 /** HEADs asked of R2 in one pass at most (the rest wait for the next). */
 const CONFIRM_MOST = 200;
 
@@ -921,6 +936,7 @@ export async function confirmOriginals(
   done: Set<string>,
   now = Date.now(),
   head: (key: string) => Promise<{ size: number } | null> = (key) => cloud.head(key),
+  evict: ReadonlySet<string> = new Set(),
 ): Promise<Set<string>> {
   const confirmed = new Set<string>();
   const cache = app.store.cacheDir();
@@ -931,14 +947,17 @@ export async function confirmOriginals(
   const short = diskHooks.free(cache) < keepFreeBytes(cache);
   // A local-first project's (idle or in work) only as room gets short, so their used stretches are ready by then.
   const soon = diskHooks.free(cache) < keepFreeBytes(cache) + LOCAL_SOON_BYTES;
-  const surveyed = await gently(survey(app, entries, now, done));
+  const surveyed = await gently(survey(app, entries, now, done, undefined, evict));
   const local = surveyed.inUse === null ? new Map<string, LocalFile>() : localFiles(cache, surveyed.inUse);
   const asked = new Set<string>();
   for (const group of surveyed.groups) {
     const localToo = soon && (group.state === "idle" || group.state === "work");
-    if (group.state !== "done" && !(group.state === "nobody's" && short) && !localToo) continue;
+    // Nobody's untouched a week go at any pass (see the top), so they're asked about too.
+    const nobodys = group.state === "nobody's";
+    if (group.state !== "done" && !nobodys && !localToo) continue;
     for (const entry of group.files) {
       if (ledgerOf.tierOf(entry.kind) !== 2) continue;
+      if (nobodys && !short && !staleCloudCopy(cache, entry, now)) continue;
       if (group.state !== "done" && group.state !== "nobody's" && local.get(entry.path)?.source.original !== entry.path) continue;
       const key = originalKeyOf(cache, entry.path, downloads);
       if (key !== null && cloud.validKey(key)) {
@@ -1191,7 +1210,7 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
   // By project state (see the top).
   if (inUse === null) scriptCopies();
   else {
-    const { groups } = yield* survey(app, entries, now, done, inUse);
+    const { groups } = yield* survey(app, entries, now, done, inUse, limits.evict);
     const take = function* (entry: Entry): Steps<void> {
       const before = report.files;
       yield* remove(entry.path);
@@ -1279,6 +1298,11 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
     // Let go (done on Home, or idle a week, or deleted): all of its copies at each pass, its originals once R2 has them.
     for (const group of groups.filter((one) => one.state === "done")) {
       for (const entry of group.files) if (tierOf(entry) !== 2 || confirmed.has(entry.path)) yield* take(entry);
+    }
+    // Nobody's untouched a week, the same way (see the top): only R2's copies (`<cache>/cloud/`), never a legacy preview
+    // in a media folder, which may be the only copy of a project's footage whose file is on a drive not plugged in.
+    for (const entry of groups.find((one) => one.state === "nobody's")?.files ?? []) {
+      if (staleCloudCopy(cache, entry, now) && (tierOf(entry) !== 2 || confirmed.has(entry.path))) yield* take(entry);
     }
     // Short of what's to be kept free: nobody's copies, the oldest first; then Script mode's copies; then the projects
     // not in work, whole, the one worked on longest ago first, each its derived copies and then its proxies.
@@ -1376,13 +1400,29 @@ const HISTORY_KEPT_EACH = 3;
 /** How much project history may take before its oldest saves go (it was a quarter of the cache's budget until Nov 18). */
 export const HISTORY_BYTES = 1_000_000_000;
 
+/** Whether `key` is a plain export archive owned by `project` (never a review copy, effect render, font, or playback file). */
+function ownExportArchiveKey(project: string, key: string | undefined): key is string {
+  if (key === undefined) return false;
+  const prefix = `edit/exports/${project}/`;
+  if (!key.startsWith(prefix)) return false;
+  const rest = key.slice(prefix.length);
+  return rest.length > 0 && !rest.includes("/") && !rest.startsWith("effect-");
+}
+
 /**
  * Older exports of each project that are no longer wanted (export_retention.ts):
  * with `dryRun` only logged ("would delete …"). Each file goes off the thread
  * first (an export is gigabytes; its unlink is the disk's wait), then the list
  * marks it removed (`apply` finds it gone, and only marks and says it).
+ * Superseded plain R2 export archives (`edit/exports/<project>/<file>`) whose
+ * project has a newer export at least a week old are also removed from R2.
  */
-export async function cleanExports(app: App, dryRun: boolean, now = Date.now()): Promise<{ files: number; bytes: number; decisions: retention.Decision[] }> {
+export async function cleanExports(
+  app: App,
+  dryRun: boolean,
+  now = Date.now(),
+  removeCloud?: (keys: string[]) => Promise<void>,
+): Promise<{ files: number; bytes: number; decisions: retention.Decision[] }> {
   const home = app.store.home;
   let records: Record<string, retention.Kept[]> = {};
   try {
@@ -1426,7 +1466,80 @@ export async function cleanExports(app: App, dryRun: boolean, now = Date.now()):
     }
     removed.push(decision);
   }
-  return { ...retention.apply(home, removed, false), decisions };
+  const applied = retention.apply(home, removed, false);
+  await cleanSupersededCloudExports(app, home, now, removeCloud);
+  return { ...applied, decisions };
+}
+
+/**
+ * Deletes superseded plain R2 export archives (`edit/exports/<project>/<file>`) once a newer export of the same
+ * project is at least `retention.AFTER_MS` (7 days) old. Never deletes the newest export, never touches `edit/reviews/`,
+ * `effect-*`, `fonts/`, or `playback/`, and skips any key still referenced by a kept export record.
+ */
+async function cleanSupersededCloudExports(
+  app: App,
+  home: string,
+  now: number,
+  removeCloud?: (keys: string[]) => Promise<void>,
+): Promise<void> {
+  const drop = removeCloud ?? (cloud.enabled() ? (keys: string[]) => cloud.remove(keys) : null);
+  if (drop === null) return;
+  const file = join(home, "exports.json");
+  let records: Record<string, retention.Kept[]>;
+  try {
+    records = JSON.parse(await fs.promises.readFile(file, "utf8")) as Record<string, retention.Kept[]>;
+  } catch {
+    return;
+  }
+  const staleByProject = new Map<string, Set<string>>();
+  for (const [project, own] of Object.entries(records)) {
+    const ordered = [...own].sort((a, b) => a.finished_ms - b.finished_ms);
+    if (ordered.length < 2) continue;
+    const keptKeys = new Set<string>();
+    const candidates: string[] = [];
+    ordered.forEach((record, index) => {
+      const later = ordered.slice(index + 1);
+      const superseded = later.some((one) => now - one.finished_ms >= retention.AFTER_MS);
+      if (superseded && ownExportArchiveKey(project, record.cloudKey) && !busyExport(app, project, record.path)) {
+        candidates.push(record.cloudKey);
+      } else if (record.cloudKey !== undefined) {
+        keptKeys.add(record.cloudKey);
+      }
+    });
+    const toDelete = new Set(candidates.filter((key) => !keptKeys.has(key)));
+    if (toDelete.size > 0) staleByProject.set(project, toDelete);
+  }
+  if (staleByProject.size === 0) return;
+  const cleared = new Map<string, Set<string>>();
+  for (const [project, keys] of staleByProject) {
+    const list = [...keys];
+    try {
+      await drop(list);
+      cleared.set(project, keys);
+      diag.info("export", `${project}: removed ${list.length} superseded cloud export archive(s)`);
+    } catch (error) {
+      diag.warn("export", `${project}: couldn't remove superseded cloud export archive(s): ${diag.messageOf(error)}`);
+    }
+  }
+  if (cleared.size === 0) return;
+  try {
+    const fresh = JSON.parse(await fs.promises.readFile(file, "utf8")) as Record<string, retention.Kept[]>;
+    let changed = false;
+    for (const [project, keys] of cleared) {
+      for (const record of fresh[project] ?? []) {
+        if (record.cloudKey !== undefined && keys.has(record.cloudKey)) {
+          delete record.cloudKey;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      const { writeAtomic } = await import("./files.ts");
+      writeAtomic(file, JSON.stringify(fresh, null, 1));
+    }
+  } catch (error) {
+    diag.warn("export", `couldn't clear removed cloud export keys from exports.json: ${diag.messageOf(error)}`);
+  }
 }
 
 /** Whether an export's file is in use: being exported, read, shared or uploaded to Drive. */
@@ -1596,6 +1709,65 @@ export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Pr
   });
 }
 
+/** The ledger's kinds that are a project's footage. */
+const FOOTAGE: ReadonlySet<ledgerOf.Kind> = new Set<ledgerOf.Kind>(["original", "proxy", "pieces", "excerpts"]);
+
+/** What `evictProject` did: the bytes of the project's footage that went, and why some stayed (null: none did). */
+export interface Evicted {
+  freed: number;
+  files: number;
+  kept: string | null;
+}
+
+/**
+ * Lets project `id`'s local copies go now (`edit footage evict`): the hourly pass with it taken as done and its newest
+ * copies not kept for being new (`Limits.evict`), after any pass running. Refused while it's open here or has work
+ * running; its originals go only once R2 says it holds them at their size, a person's own files never (as any pass).
+ */
+export function evictProject(app: App, id: string, now = Date.now(), head?: (key: string) => Promise<{ size: number } | null>): Promise<Evicted> {
+  return inLane(async () => {
+    if (busy.workingNow(app)(id) || now - (openedTimes(app.store.home)[id] ?? 0) < OPEN_NOW) {
+      return { freed: 0, files: 0, kept: "it's open here or has work running; close it, or let the work finish, then try again" };
+    }
+    const cache = app.store.cacheDir();
+    thread.note("a project's footage let go by hand");
+    ledger.useRoots(ledgerOf.rootsOf(app.store.home, cache));
+    const entries = await ledger.rebuild();
+    const evict = new Set([id]);
+    const done = new Set([...doneLately, id]);
+    const confirmed = await confirmOriginals(app, entries, done, now, head, evict);
+    await cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed, evict }, done);
+    // Its own footage that went (the pass may take others' let-go copies beside it, as the hourly pass would).
+    const breathe = thread.breather();
+    let freed = 0;
+    let files = 0;
+    let left = 0;
+    for (const entry of entries) {
+      await breathe();
+      if (!entry.owners.includes(id) || !entry.evictable || !FOOTAGE.has(entry.kind)) continue;
+      // The pass forgets each file it takes from the ledger (it was handed the ledger's own entries).
+      if (ledger.get(entry.path) !== undefined) left += 1;
+      else {
+        freed += entry.bytes;
+        files += 1;
+      }
+    }
+    diag.info("cache", `${id}: its footage let go by hand, ${(freed / 1e9).toFixed(2)} GB${left > 0 ? `; ${left} files kept` : ""}`);
+    return {
+      freed,
+      files,
+      kept: left > 0 ? `${left} of its files stay: originals R2 hasn't said it holds yet, uploads not landed, or files an export is reading` : null,
+    };
+  });
+}
+
+/** Process memory (RSS and V8/JSC heap) in MB, logged alongside the hourly cache summary. */
+export function heapSummary(): string {
+  const m = process.memoryUsage();
+  const mb = (n: number) => `${Math.round(n / (1024 * 1024))} MB`;
+  return `rss ${mb(m.rss)}, heap ${mb(m.heapUsed)}/${mb(m.heapTotal)}`;
+}
+
 /** Cleans now and then: a few minutes after the start, then hourly (a day of imports and exports filled the disk). */
 export function startCleaning(app: App): () => void {
   // Work with no room asks the cleaner for it (storage.ts `askForRoom`, `admit`).
@@ -1623,12 +1795,12 @@ export function startCleaning(app: App): () => void {
             yield* scriptOriginals(app.store.home);
           })());
         });
-        diag.info("cache", `this computer holds ${ledger.summary()} of Edit's`);
+        diag.info("cache", `this computer holds ${ledger.summary()} of Edit's (${heapSummary()})`);
         return;
       }
       const report = await cleanPass(app);
       if (report.files > 0) diag.info("cache", `freed ${(report.bytes / 1e9).toFixed(2)} GB: ${report.files} files (no project uses them, half-written, of projects let go, or of projects not in work to keep ${(keepFreeBytes(app.store.cacheDir()) / 1e9).toFixed(0)} GB free)`);
-      diag.info("cache", `this computer holds ${ledger.summary()} of Edit's`);
+      diag.info("cache", `this computer holds ${ledger.summary()} of Edit's (${heapSummary()})`);
     } catch (error) {
       diag.warn("cache", `cleaning the cache: ${diag.messageOf(error)}`);
     } finally { running = false; }

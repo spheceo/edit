@@ -61,14 +61,13 @@ import "./commentary_sources.ts";
 import "./links.ts";
 import "./music_removal.ts";
 import "./ranges.ts";
-import "./evidence_highlight.ts";
+import "./commentary_effects.ts";
 import "./reframe.ts";
 import "./shorts.ts";
 import "./motion_review.ts";
 import * as sfxModule from "./sfx.ts";
 import type { Store } from "./store.ts";
 import type { BurnedIn } from "./burned_subtitles.ts";
-import * as stylesModule from "./styles.ts";
 import type { Transcript, Word } from "./transcribe.ts";
 
 /** What a seam does until its package lands. */
@@ -216,7 +215,8 @@ export interface CloudMediaSeam {
   /** A finished video of ours (`review:<project>/<version>`) among the originals, fetched from its review once; the local copy too (the caller removes it). */
   reviewOriginal(file: string, scratch: string, progress: (bytes: number, total: number | null, name: string) => void): Promise<[Original, string | null]>;
   /** `project` as an export of frames start..end reads it: cloud media pointing at their originals (presigned URLs). */
-  forExport(project: Project, start: number, end: number, cache: string, cancelled?: () => boolean, onPrep?: (phase: string, ratio: number) => void, signal?: AbortSignal): Promise<[Project, Originals]>;
+  /** `picture: false`: every chunk of its picture is in the chunk cache already (export_farm.ts `assemble`): only the sound is prepared. */
+  forExport(project: Project, start: number, end: number, cache: string, cancelled?: () => boolean, onPrep?: (phase: string, ratio: number) => void, signal?: AbortSignal, options?: { picture?: boolean }): Promise<[Project, Originals]>;
   /** The cloud stills a render of `project` reads, fetched again where the cache dropped them. */
   restoreStills(app: App, project: Project): Promise<void>;
   /** Puts a file from this machine in the cloud (deduplicated by content) and returns the media to add; footage's uploads finish in the background. */
@@ -478,7 +478,6 @@ export interface ResearchSeam {
   caseNames(app: App, project: Project): Promise<string[]>;
   /** The names last listed for the case, none asked for. */
   knownNames(app: App, project: Project): string[];
-  clear(home: string, project: string, status: string): number;
   collect(home: string, project: string, queries: string[], perQuery: number): Promise<[added: number, had: number, failed: number]>;
   collecting(project: string): boolean;
   items(home: string, project: string): ResearchItem[];
@@ -810,11 +809,6 @@ export const watch: WatchSeam = watchModule;
 // ---------------------------------------------------------------------------
 // Editing tools and plans
 
-export interface StylesSeam {
-  /** What the agent's instructions say about the project's style. */
-  instructions(style: Style): string;
-}
-
 export interface SfxSeam {
   /** The marker a placed sound lines up on the cut. */
   readonly HIT: string;
@@ -864,7 +858,6 @@ export interface EditingSeam {
   timelineTranscript(app: App, project: Project): string;
 }
 
-export const styles: StylesSeam = stylesModule;
 export const sfx: SfxSeam = sfxModule;
 // Required when first called: edit_tools.ts reaches the other seams itself.
 export const editing: EditingSeam = {
@@ -971,18 +964,13 @@ export interface BrollSeam {
   remakeEffect?(projectId: string, name: string, key: string, unreadable: boolean): Promise<void>;
   /** A place for a coded effect's map: where it is, its address and its building's outline. */
   findPlace(app: App, place: string): Promise<{ lat: number; lon: number; address: string; outline: [number, number][] | null }>;
-  mapView(app: App, projectId: string, args: Json): Promise<Json>;
   mediaTranscript(app: App, media: Media, from: number, to: number, words: boolean): Promise<string>;
   smoothInBackground(app: App, projectId: string, clipIds: string[]): string[];
   smoothSlowMotion(app: App, projectId: string, clipId: string): Promise<Json>;
   smoothingPending(projectId: string, project?: Project): string[];
-  /** Clips showing a render an older smoother made, smoothed again (broll.ts). */
-  smoothStaleAgain(app: App, projectId: string): Promise<string[]>;
   /** A still as 30 s of steady footage (off macOS, where pictures don't stay images). */
   /** `signal`: its asker's Cancel (a share's): the wait ends there, and lets go of the renders it put ahead. `range`: an export of those frames, which waits only for the graphics it shows. */
   waitForMaps(app: App, projectId: string, limitMs: number, signal?: AbortSignal, range?: readonly [number, number] | null): Promise<void>;
-  /** What an export goes without of what waitForMaps would wait for (null: nothing), said beside the export. */
-  readyNote?(project: Project): string | null;
   /** Starts again the moving map shot whose stand-in is `first`, from its frames; false when it can't. */
   resumeMap?(app: App, projectId: string, first: string): boolean;
   stopLeftoverMaps?(): number;

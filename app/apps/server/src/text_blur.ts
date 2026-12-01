@@ -37,6 +37,7 @@ import { isOverlay, textStripCovers, TRACKED } from "./clean_strips.ts";
 import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
+import * as failure from "./failure.ts";
 import * as found from "./found.ts";
 import { framingAt } from "./frames_fill.ts";
 import * as markBlurs from "./mark_blurs.ts";
@@ -47,6 +48,7 @@ import * as playing from "./playing.ts";
 import { addTrack, clipEnd, fps as fpsOf, freshId, sample } from "./project.ts";
 import { round } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
+import { NotHeldHere } from "./store.ts";
 import { grow, same, slotsOf, track as trackRead, union, type Sample, type TrackPlan } from "./text_track.ts";
 
 export { TRACKED };
@@ -109,9 +111,43 @@ export interface BlurPiece {
   name: string;
   from: number;
   to: number;
-  state: "queued" | "running" | "done" | "failed";
+  /** waiting: for a sign-in, or for this computer to be the one editing the project (`waits`); done again then. */
+  state: "queued" | "running" | "done" | "failed" | "waiting";
   why?: string;
 }
+
+// ---------------------------------------------------------------------------
+// Waiting, never failing, for what passes (Dec 1, #23 and #35)
+
+/** What a piece of either worker says while it waits for a sign-in. */
+export const WAITING_FOR_SIGN_IN = "waiting for a sign-in";
+/** What a piece says while the project isn't this computer's to change (another computer, or nobody here, edits it). */
+export const WAITING_FOR_PROJECT = "laid once this computer is editing the project";
+
+/**
+ * Whether reading `media`'s full picture here needs Edit's cloud while there is none (signed out): footage whose
+ * original is in the cloud and not on this computer, read through a link the relay signs only for a signed-in person.
+ * Until Dec 1 a restart signed out ran every resumed piece into the relay's 401 and kept it failed ("its watermark
+ * stays", "couldn't be tracked for the blur"), for good (#23).
+ */
+export function needsSignIn(cache: string, media: Pick<Media, "cloud">): boolean {
+  if (cloud.enabled()) return false;
+  const key = media.cloud?.original;
+  return typeof key === "string" && key !== "" && cloudMedia.localOriginal(cache, key) === null;
+}
+
+/** Whether `error` is the relay refusing the sign-in (signed out, or a sign-in it won't take): passing, never a piece's failure. */
+export function signInRefused(error: unknown): boolean {
+  if (error instanceof failure.SignedOut) return true;
+  const said = diag.messageOf(error);
+  return /\(401\)\s*$/u.test(said) || said.includes("Sign in to Edit");
+}
+
+/**
+ * Told when a project's pieces wait (removal_schedule.ts sets it, and brings the project up to date again once
+ * signed in, or once this computer edits it): `signin`, or `project` for one this computer doesn't hold.
+ */
+export const waits = { onWait: (_id: string, _why: "signin" | "project"): void => {} };
 
 /** One stretch of a file being read in time order (`reader.open`). */
 export interface Reading {
@@ -651,6 +687,8 @@ export function piecesOf(id: string): BlurPiece[] {
 
 /** How many of the project's stretches are still being tracked. */
 export const outOf = (id: string): number => piecesOf(id).filter((one) => one.state === "queued" || one.state === "running").length;
+/** How many of the project's stretches wait (for a sign-in, or for this computer to edit the project). */
+export const waitingOf = (id: string): number => piecesOf(id).filter((one) => one.state === "waiting").length;
 
 /** Each file's tracked stretches the timeline needs now (only those read). */
 function laidOf(app: App, id: string): Map<string, Laid[]> {
@@ -741,10 +779,24 @@ async function layNow(app: App, id: string, gen?: number): Promise<void> {
   // A quick write to this project: only its own play holds it (playing.ts `whenProjectIdle`).
   await playing.whenProjectIdle(id);
   if (gen !== undefined && (stopGen.get(id) ?? 0) !== gen) return;
-  await app.store.update(id, "text removal", (project) => {
-    if (gen !== undefined && (stopGen.get(id) ?? 0) !== gen) return;
-    lay(project, wanted(app, project), keepFor(app, project, id));
-  });
+  try {
+    // Edit's own write: never taking the lock of a project this computer doesn't hold (Dec 1, #35). Its tracks stay
+    // here and are laid once it does.
+    await app.store.update(
+      id,
+      "text removal",
+      (project) => {
+        if (gen !== undefined && (stopGen.get(id) ?? 0) !== gen) return;
+        lay(project, wanted(app, project), keepFor(app, project, id));
+      },
+      undefined,
+      { background: true },
+    );
+  } catch (error) {
+    if (!(error instanceof NotHeldHere)) throw error;
+    diag.info("removal", `${id}: its tracked blurs wait: ${error.message}`);
+    waits.onWait(id, "project");
+  }
 }
 
 /**
@@ -780,7 +832,15 @@ export async function ensure(app: App, id: string, given: BlurPlan[], options: E
         project: id,
         run: async () => {
           if ((stopGen.get(id) ?? 0) !== gen) return;
+          // Its footage only the cloud has, signed out: it waits for the sign-in, never read into the relay's refusal.
+          if (known(app, plan.source, from, to) === null && needsSignIn(app.store.cacheDir(), plan.media)) {
+            piece.state = "waiting";
+            piece.why = WAITING_FOR_SIGN_IN;
+            waits.onWait(id, "signin");
+            return;
+          }
           piece.state = "running";
+          delete piece.why;
           try {
             const samples = await acquireTrack(app, id, plan, from, to, () => (stopGen.get(id) ?? 0) === gen);
             if (samples === null) return;
@@ -788,6 +848,14 @@ export async function ensure(app: App, id: string, given: BlurPlan[], options: E
             if ((stopGen.get(id) ?? 0) !== gen) return;
             if (!found.isFound(samples)) for (const listener of onTrackSaved) listener(app, id, { source: plan.source, from, to });
           } catch (error) {
+            // The relay refused the sign-in: it waits for one and is tracked then (#23), never kept failed.
+            if (signInRefused(error)) {
+              piece.state = "waiting";
+              piece.why = WAITING_FOR_SIGN_IN;
+              diag.info("removal", `${id}: ${plan.media.name} ${Math.round(from)}–${Math.round(to)} s waits for a sign-in to be tracked for the blur`);
+              waits.onWait(id, "signin");
+              return;
+            }
             piece.state = "failed";
             piece.why = diag.messageOf(error);
             if ((stopGen.get(id) ?? 0) !== gen) return;

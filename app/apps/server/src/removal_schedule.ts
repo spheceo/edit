@@ -22,8 +22,13 @@
 //     pieces" among its steps): footage of a channel taught to take theirs out
 //     never goes out uncleaned while a piece is coming.
 
+import * as accounts from "./accounts.ts";
 import type { App } from "./app.ts";
 import * as background from "./background.ts";
+import * as cloud from "./cloud.ts";
+import * as cloudProjects from "./cloud_projects.ts";
+import * as failure from "./failure.ts";
+import * as jobs from "./jobs.ts";
 import * as burned from "./burned_subtitles.ts";
 import { readyWaits } from "./broll.ts";
 import { ApiError, json } from "./http/errors.ts";
@@ -100,6 +105,14 @@ async function ensureNow(app: App, id: string): Promise<void> {
   if (live === null) return;
   // Opened from the cloud with removal already done elsewhere and not re-cut here: stay quiet on open, resume, and export.
   if (asks.isUnchangedFromCloud(app.store.home, id, live.project)) return;
+  // Signed out with its footage in the cloud, or a cloud project this computer isn't editing: nothing is done or laid
+  // now, and it's brought up to date once that changes (`heldBack`, Dec 1, #23 and #35).
+  const why = heldBack(app, id);
+  if (why !== null) {
+    holdBack(app, id, why);
+    return;
+  }
+  waiting.delete(id);
   // A Reuse link to someone else's upload is a source played whole: planned as any footage (reuse_owner.ts).
   await reuseOwner.check(app, id).catch((error: unknown) => diag.warn("removal", `${id}: checking whose its Reuse links are: ${diag.messageOf(error)}`));
   await removal.refresh();
@@ -108,6 +121,86 @@ async function ensureNow(app: App, id: string): Promise<void> {
   if (lesson?.remove.watermarks === true) await watermarkRemoval.ensure(app, id);
   if (removal.kinds(lesson).blur.length > 0) await textRemoval.ensure(app, id);
   noteRun(app, id);
+}
+
+// ---------------------------------------------------------------------------
+// Waiting for a sign-in, or for this computer to edit the project (Dec 1, #23 and #35)
+
+/** Projects whose removal waits, and on what: a sign-in, or this computer to be the one editing the cloud project. */
+const waiting = new Map<string, { why: "signin" | "project"; said: string; since: number; pieces: boolean; refused: boolean }>();
+/** How often a waiting project is looked at again (besides a sign-in, which wakes them all at once). */
+export const waitTiming = { everyMs: 15_000, refusedMs: 5 * 60_000 };
+let waitTimer: ReturnType<typeof setInterval> | null = null;
+let waitApp: App | null = null;
+
+/**
+ * Why project `id`'s removal can't go on here now, or null: signed out with footage only the cloud has (every piece
+ * would be refused "Sign in to Edit (401)" and, until Dec 1, kept failed: "its watermark stays", #23), or a cloud
+ * project this computer doesn't hold (Edit's own work never takes its lock: kenobi, restarted, took SMART Cops from
+ * mandalorian mid-export, #35).
+ */
+export function heldBack(app: App, id: string): { why: "signin" | "project"; said: string } | null {
+  const refusal = cloudProjects.cloudOf(app)?.backgroundRefusal(id) ?? null;
+  if (refusal === "signed out") return { why: "signin", said: textBlur.WAITING_FOR_SIGN_IN };
+  if (refusal !== null) return { why: "project", said: `waiting for this computer to edit it (${refusal})` };
+  const project = app.store.get(id)?.project;
+  if (project !== undefined && project.media.some((one) => textBlur.needsSignIn(app.store.cacheDir(), one))) return { why: "signin", said: textBlur.WAITING_FOR_SIGN_IN };
+  return null;
+}
+
+/**
+ * Notes `id` as waiting (once), and looks at it again by itself until it can go on. `pieces`: pieces of it wait (a
+ * worker said so), not only its next look (a restart's resume of a project nobody here has open).
+ */
+function holdBack(app: App, id: string, held: { why: "signin" | "project"; said: string }, pieces = false): void {
+  const was = waiting.get(id);
+  if (was?.why !== held.why) diag.info("removal", `${id}: its removal waits: ${held.said}`);
+  // Refused its sign-in while one is kept (being renewed, or cut off): not looked at again on every beat (`lookAgain`).
+  waiting.set(id, { ...held, since: was?.since ?? Date.now(), pieces: pieces || was?.pieces === true, refused: held.why === "signin" && cloud.enabled() });
+  waitApp = app;
+  if (waitTimer === null) {
+    waitTimer = setInterval(() => lookAgain("looked at again"), waitTiming.everyMs);
+    waitTimer.unref?.();
+  }
+}
+
+/** Each waiting project that can go on now is brought up to date (a sign-in, this computer taking the project). */
+function lookAgain(why: string): void {
+  const app = waitApp;
+  if (app === null) return;
+  for (const id of [...waiting.keys()]) {
+    if (app.store.get(id) === null) {
+      waiting.delete(id);
+      continue;
+    }
+    if (heldBack(app, id) !== null) continue;
+    // Refused its sign-in while one is kept (being renewed, or cut off): tried again at the next sign-in, or in a few
+    // minutes, never every look into the same refusal.
+    const wait = waiting.get(id)!;
+    if (wait.refused && why !== "signed in" && Date.now() - wait.since < waitTiming.refusedMs) continue;
+    waiting.delete(id);
+    diag.info("removal", `${id}: its removal goes on (${why})`);
+    void ensure(app, id).catch((error: unknown) => diag.warn("removal", `${id}: ${diag.messageOf(error)}`));
+  }
+  if (waiting.size === 0 && waitTimer !== null) {
+    clearInterval(waitTimer);
+    waitTimer = null;
+  }
+}
+
+/** Removal under way and waiting, as `edit jobs` lists it beside the job table (jobs.ts `show`). */
+function shown(): jobs.Shown[] {
+  const out: jobs.Shown[] = [];
+  const now = Date.now();
+  // A project nobody here has open is listed only when pieces of it wait: every recent one waits so after a restart.
+  for (const [id, wait] of waiting) if (wait.why === "signin" || wait.pieces) out.push({ key: `removal:${id}`, kind: "removal", project: id, state: "waiting", why: wait.said, updated_ms: wait.since });
+  for (const id of active.keys()) {
+    if (waiting.has(id)) continue;
+    const { done, out: left, waiting: held } = progressOf(id);
+    if (left === 0 && held === 0) continue;
+    out.push({ key: `removal:${id}`, kind: "removal", project: id, state: left > 0 ? "running" : "waiting", step: `${done} of ${done + left + held} pieces`, ...(left === 0 ? { why: textBlur.WAITING_FOR_SIGN_IN } : {}), updated_ms: active.get(id)?.startedAt ?? now });
+  }
+  return out;
 }
 
 /**
@@ -128,15 +221,19 @@ function hintsOf(app: App, id: string): watermarkRemoval.Hints {
 }
 
 watermarkRemoval.hintsFor.project = hintsOf;
-/** Pieces out (queued or being done) and done, of both workers, for the line and the export's step. */
-export function progressOf(id: string): { done: number; out: number } {
+/**
+ * Pieces out (queued or being done), done, and waiting (for a sign-in, or this computer to edit the project), of both
+ * workers, for the line and the export's step. Only those out are work running here (busy.ts): a wait keeps nothing awake.
+ */
+export function progressOf(id: string): { done: number; out: number; waiting: number } {
   const marks = watermarkRemoval.piecesOf(id);
   // A file still being looked at for its mark counts as out: its pieces aren't known yet.
   const blurs = textBlur.piecesOf(id);
   // A file the finder is still reading counts as out too: its stretches aren't known yet (found.ts).
   const out = marks.filter((one) => one.state === "queued" || one.state === "running").length + watermarkRemoval.lookingAt(id) + textBlur.outOf(id) + found.outOf(id) + (textRemoval.planningAfterRead(id) ? 1 : 0);
   const done = marks.filter((one) => one.state === "done" || one.state === "none").length + blurs.filter((one) => one.state === "done").length;
-  return { done, out };
+  const held = marks.filter((one) => one.state === "waiting").length + textBlur.waitingOf(id);
+  return { done, out, waiting: held };
 }
 
 /** What `progressOf`'s out is made of, for the removal line's detail: which part an export still waits on. */
@@ -157,6 +254,9 @@ export function exportLine(id: string): string | null {
 }
 
 export async function waitForPieces(app: App, id: string, limitMs = timing.exportWaitMs, signal?: AbortSignal): Promise<void> {
+  // An export asked for here of a project nobody here edits: it's the person's own (an export, a share), so the
+  // project is taken as an edit here would take it, its removal then going on (Edit's own work alone never does, #35).
+  if (heldBack(app, id)?.why === "project") await app.store.mayWrite(id).catch((error: unknown) => diag.info("removal", `${id}: its removal stays as it is for this export: ${diag.messageOf(error)}`));
   await ensure(app, id).catch((error: unknown) => diag.warn("removal", `${id}: ${diag.messageOf(error)}`));
   // While it waits, its pieces are taken ahead of projects nobody waits on (removal_priority.ts).
   const release = priority.waitedOn(id);
@@ -169,7 +269,12 @@ export async function waitForPieces(app: App, id: string, limitMs = timing.expor
 
 async function waitForOut(id: string, limitMs: number, signal?: AbortSignal): Promise<void> {
   const started = Date.now();
-  while (progressOf(id).out > 0) {
+  for (;;) {
+    const now = progressOf(id);
+    // Pieces only a sign-in lets go on (or the whole project's removal waiting on one): the export waits for the
+    // sign-in too and goes by itself then (failure.ts "signin"), never out with their watermark in it (#23).
+    if (now.out === 0 && (waiting.get(id)?.why === "signin" || (now.waiting > 0 && !cloud.enabled()))) throw new failure.SignedOut("Sign in to Edit to go on: their watermarks and text are taken out once you're signed in, then it exports.");
+    if (now.out === 0) break;
     if (signal?.aborted === true) throw new Error("cancelled while waiting for their text to be taken out");
     // The quick look an export takes in its request: said "still rendering", it waits on in the background (routes.ts `whenReady`).
     if (limitMs <= 10_000 && Date.now() - started > limitMs) throw new Error("still rendering: their text is being taken out of the footage");
@@ -677,6 +782,13 @@ export function start(app: App): () => void {
   readyWaits.push(wait);
   const later = setTimeout(() => void resume(app).catch((error: unknown) => diag.warn("removal", `resuming: ${diag.messageOf(error)}`)), timing.resumeMs);
   later.unref?.();
+  // A piece that waits (either worker) waits with its project; a sign-in lets every one waiting on it go at once.
+  waitApp = app;
+  textBlur.waits.onWait = (id, why) => holdBack(app, id, { why, said: why === "signin" ? textBlur.WAITING_FOR_SIGN_IN : textBlur.WAITING_FOR_PROJECT }, true);
+  const unshow = jobs.show(shown);
+  const offSession = accounts.onSessionChange((what) => {
+    if (what === "signed-in") lookAgain("signed in");
+  });
   const off = app.store.subscribe((event) => {
     if (event.type !== "project" || typeof event.id !== "string" || event.origin === "cloud") return;
     const before = (event.before as { project: Project } | undefined)?.project;
@@ -695,6 +807,8 @@ export function start(app: App): () => void {
   });
   return () => {
     off();
+    unshow();
+    offSession();
     clearTimeout(later);
     const index = readyWaits.indexOf(wait);
     if (index !== -1) readyWaits.splice(index, 1);
@@ -714,4 +828,8 @@ export function reset(): void {
   wakeGeneration += 1;
   if (watcher !== null) clearInterval(watcher);
   watcher = null;
+  waiting.clear();
+  if (waitTimer !== null) clearInterval(waitTimer);
+  waitTimer = null;
+  waitApp = null;
 }

@@ -35,6 +35,7 @@ import * as jobs from "./jobs.ts";
 import { join } from "./paths.ts";
 import * as reviews from "./reviews.ts";
 import * as seams from "./seams.ts";
+import { displayName } from "./sync_core.ts";
 import { BUILD } from "./version.ts";
 import { THIS_MACHINE } from "./machine.ts";
 
@@ -155,14 +156,28 @@ async function skipped(app: App, item: Item): Promise<string | null> {
     if (failedExports(home)[item.project] === undefined) return "it has exported since";
     if (app.exports.runningFor?.(item.project) != null) return "an export of it is running";
   }
+  let holder: string | null;
   try {
-    await app.store.mayWrite(item.project);
+    holder = await holders.of(app, item.project);
   } catch (error) {
-    const holder = cloudProjects.heldBy(diag.messageOf(error));
-    return holder !== null ? `the project is open on ${holder}` : `who holds the project couldn't be told (${diag.messageOf(error)})`;
+    return `who holds the project couldn't be told (${diag.messageOf(error)})`;
   }
-  return null;
+  return holder !== null ? `the project is open on ${holder}` : null;
 }
+
+/**
+ * Who else holds a cloud project now (their name), asked without taking its lock: a retry is Edit's own work, and
+ * asking by taking the lock took a project nobody here had open from whoever was about to open it (Dec 1, #35: a
+ * restarted kenobi's own work took SMART Cops from mandalorian). Null when nobody else does, or it's only here.
+ */
+export const holders = {
+  of: async (app: App, id: string): Promise<string | null> => {
+    const here = cloudProjects.cloudOf(app);
+    if (here === null || !here.isCloud(id)) return null;
+    const holder = (await cloudProjects.remote.get(id))?.holder ?? null;
+    return holder === null || holder === here.holder() ? null : displayName(holder);
+  },
+};
 
 /** The project's chunk cache gone, so its next export renders fresh. */
 function freshChunks(app: App, project: string): void {

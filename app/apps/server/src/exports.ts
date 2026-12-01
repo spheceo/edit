@@ -413,6 +413,21 @@ export function waitsOn(kind: failure.Kind | null): boolean {
   return kind === "room" || kind === "quota" || kind === "limit" || kind === "signin" || kind === "encoder";
 }
 
+/** What an export of footage only the cloud has says while this Edit is signed out: it waits for the sign-in. */
+export const SIGN_IN_TO_EXPORT = "Sign in to Edit to go on: the export reads its footage from the cloud, and goes by itself once you're signed in.";
+
+/**
+ * Why an export of `project`'s frames `start`–`end` can't read its footage now, or null: signed out (no cloud at all),
+ * with a clip there whose footage is only a cloud address here (its picture streamed through this Edit's previews,
+ * which answer only signed in). Footage on this computer exports signed out as ever.
+ */
+export function signedOutFor(project: Project, start: number, end: number): string | null {
+  if (cloud.enabled()) return null;
+  const shown = new Set(project.clips.filter((clip) => clip.start < end && clip.start + clip.duration > start).map((clip) => (clip as { media?: unknown }).media));
+  const remote = project.media.some((media) => shown.has(media.id) && media.cloud != null && media.path.includes("://"));
+  return remote ? SIGN_IN_TO_EXPORT : null;
+}
+
 /** An engine job told to stop that never ended (`abandon`): passing trouble, tried again by itself on a fresh job. */
 export class EngineAbandoned extends failure.StoodStill {}
 
@@ -2119,6 +2134,11 @@ export class ExportRegistry implements seams.Exports {
             // holds them from then on; a snapshot carried on after a restart, an export waiting in line).
             // Footage the person went on without plays nothing, its time kept (missing_media.playable): never a file it can't read.
             const reading = missingMedia.playable(store.home, located(project, store.get(id)?.project ?? null, remade));
+            // Footage only the cloud has, signed out: nothing reads it (the relay refuses, the previews answer 503), so it
+            // waits for a sign-in and goes by itself then, never failing through its chunks, the chunks again and the
+            // whole export first (Dec 1, #23: kenobi restarted signed out and ran its resumed export into all three).
+            const needsSignIn = signedOutFor(reading, plan.start, plan.end);
+            if (needsSignIn !== null) throw new failure.SignedOut(needsSignIn);
             // Cloud footage: the originals, not the proxies (read from R2 for the export), signed afresh each try.
             let exported = reading;
             let originals: seams.Originals | null = null;
@@ -2344,6 +2364,9 @@ export class ExportRegistry implements seams.Exports {
       diag.record("export", "export", took, `${project.name}: ${result.error}`);
       // The engine never ended a job it was told to stop, or an effect's render took too long to make again: it waits
       // and goes again by itself, a fresh job (jobs.ts `wait`, the export resumer), as trouble that passes.
+      // Signed out meanwhile (or refused the sign-in) under a read from the cloud: it waits for a sign-in, not the passing
+      // schedule's next try into the same refusal (#23).
+      if (!cloud.enabled() && failure.surely(failedWith ?? result.error) === "passing") failedWith = new failure.SignedOut(SIGN_IN_TO_EXPORT);
       if (failedWith instanceof EngineAbandoned || failedWith instanceof RemakeTimedOut) jobs.wait(this.home, running.key, failedWith);
       // The line dropped while it read its footage from the cloud (failure.ts knows the words: nothing it doesn't
       // recognise waits here, an export's own refusals are plain errors): it waits and goes again by itself, at once

@@ -6,7 +6,6 @@ import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 
 import * as fs from "node:fs";
 
-import { readOnly } from "../src/cloud_projects.ts";
 import { chunkFolder, ExportRegistry, failedExports, timelineHash, type ExportFailure } from "../src/exports.ts";
 import * as jobs from "../src/jobs.ts";
 import * as reviews from "../src/reviews.ts";
@@ -215,11 +214,15 @@ test("never on a project another computer holds, nor a share on an approved revi
     const state = JSON.parse(fs.readFileSync(`${home}/reviews.json`, "utf8")) as { shared: Record<string, Record<string, unknown>> };
     state.shared[mom]!.approved = { version: 1, by: "JJ", at: 2 };
     fs.writeFileSync(`${home}/reviews.json`, JSON.stringify(state));
-    (app.store as unknown as { mayWrite: unknown }).mayWrite = async (id: string) => {
-      if (id === cops) throw new Error(readOnly("Sphe's MacBook Air"));
-    };
+    // Asked without taking its lock (Dec 1, #35): a retry is Edit's own work, and never takes a project nobody here has open.
+    const taken: string[] = [];
+    (app.store as unknown as { mayWrite: unknown }).mayWrite = async (id: string) => void taken.push(id);
+    const asked = retry.holders.of;
+    retry.holders.of = async (_app, id) => (id === cops ? "Sphe's MacBook Air" : null);
     expect(await retry.step(app, actions)).toBe("skipped: v1 of its review was approved");
     expect(await retry.step(app, actions)).toBe("skipped: the project is open on Sphe's MacBook Air");
+    expect(taken).toEqual([]);
+    retry.holders.of = asked;
     expect(done).toEqual([]);
     expect(retry.pending(home)).toEqual([]);
     // Its approval taken back: the retry goes on.

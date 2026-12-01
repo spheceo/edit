@@ -39,7 +39,7 @@ import * as os from "node:os";
 import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
-import { lastChunks, notePicture, pictureContent, pictureSha, planExport } from "./exports.ts";
+import { lastChunks, notePicture, pictureContent, pictureSha, planExport, signedOutFor } from "./exports.ts";
 import * as speeds from "./export_speeds.ts";
 import { writeAtomic } from "./files.ts";
 import { headroom, mayRun, onHeadroomChange } from "./headroom.ts";
@@ -740,6 +740,8 @@ async function prerenderPass(app: App, stop: AbortSignal): Promise<number> {
   for (const summary of recent) {
     const live = app.store.get(summary.id);
     if (live === null) continue;
+    // Signed out, footage only the cloud has can't be read: left for after the sign-in, never tried into its refusal (#23).
+    if (signedOutFor(live.project, 0, Number.POSITIVE_INFINITY) !== null) continue;
     const next = await chunksToMake(app, missingMedia.playable(app.store.home, structuredClone(live.project) as Project));
     if (next === null || next.todo.length === 0) continue;
     const project = next.project;

@@ -952,3 +952,37 @@ test("cancelling a running export while forExport is in flight aborts prep, rele
     cleanup();
   }
 });
+
+test("signed out, an export of footage only the cloud has waits for a sign-in before anything renders, never run through its chunks, the chunks again and the whole export into the refusal (Dec 1, #23)", async () => {
+  const token = process.env.EDIT_RELAY_TOKEN;
+  delete process.env.EDIT_RELAY_TOKEN;
+  const { dir, home, store, app, native, cleanup } = fixtureHome("export-signed-out");
+  const registry = new ExportRegistry(home);
+  app.exports = registry;
+  const plan = spyOn(native, "exportPlan").mockReturnValue({ plan: { start: 0, end: 30, width: 64, height: 36, audio: false }, fps: 30 });
+  const archive = spyOn(exportCloud, "enabled").mockReturnValue(false);
+  const render = spyOn(native.ExportJob, "start").mockImplementation(() => ({ cancel: () => {}, wait: async () => { throw new Error("could not decode <url> failed to fill whole buffer"); } }));
+  const free = room.free;
+  room.free = () => 1e15;
+  try {
+    const id = store.create("SMART Cops", { width: 64, height: 36, fps: 30 }).project.id;
+    await store.update(id, "test", (p) => {
+      p.media.push({ id: "m", name: "tape", path: "http://127.0.0.1:7700/api/cloud/preview/edit/proxies/x.mp4", kind: "video", duration: 60, width: 64, height: 36, fps: 30, has_audio: false, cloud: { source: "sha256:abc", original: "edit/originals/sha256/abc.mp4", proxy: "edit/proxies/x.mp4", size: 1 } });
+      p.clips.push(clip({ id: "c", track: p.tracks[0]!.id, start: 0, duration: 30, type: "video", media: "m" }));
+    });
+    await registry.start(store, app.library, store.get(id)!.project, native.exportDefaults(), `${dir}/out.mp4`, { drive: false, keepLocal: true });
+    for (let tries = 0; registry.runningFor(id) !== null && tries < 200; tries++) await Bun.sleep(5);
+    expect(render).not.toHaveBeenCalled();
+    // Waiting for the sign-in (woken by it: jobs.ts `wakePassing` takes "signin"), not failed with a Retry to press.
+    const job = jobs.get(home, jobs.keyOf("export", id));
+    expect(job).toMatchObject({ state: "waiting" });
+    expect(job!.why).toMatch(/^Sign in to Edit/);
+  } finally {
+    if (token !== undefined) process.env.EDIT_RELAY_TOKEN = token;
+    room.free = free;
+    render.mockRestore();
+    archive.mockRestore();
+    plan.mockRestore();
+    cleanup();
+  }
+});

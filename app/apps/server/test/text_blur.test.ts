@@ -430,3 +430,43 @@ test("the person's Stop lets go of the project's tracks not started yet: another
     cleanup();
   }
 });
+
+test("a stretch refused its sign-in waits for one, never kept failed, and is tracked once the next pass comes (Dec 1, #23: kenobi signed out, every stretch 'couldn't be tracked for the blur … (401)')", async () => {
+  const { app, cleanup } = fixtureHome("text-blur-sign-in");
+  const own = blur.reader.open;
+  const told = blur.waits.onWait;
+  const waits: string[] = [];
+  blur.waits.onWait = (id, why) => void waits.push(`${id} ${why}`);
+  try {
+    let refuse = true;
+    let reads = 0;
+    blur.reader.open = () => ({
+      read: async (times) => {
+        if (refuse) throw new Error("Sign in to Edit (this relay answers signed-in people only). (401)");
+        reads += 1;
+        return times.map(() => []);
+      },
+      close: () => {},
+    });
+    const footage = media({ id: "m6", name: "tape.mp4", path: join(app.store.home, "tape.mp4"), kind: "video", duration: 600, width: 1920, height: 1080, fps: 30 }) as Media;
+    const plan: blur.BlurPlan = { media: footage, source: "sha256:tape", spans: [[0, 2]], band: [0.2, 0.8, 0.8, 0.95], labels: [], avoid: [], subtitles: true, text: false };
+    const id = app.store.create("Signed out", { width: 1920, height: 1080, fps: 30 }).project.id;
+    await blur.ensure(app, id, [plan]);
+    await blur.settled();
+    expect(blur.piecesOf(id).map((one) => [one.state, one.why])).toEqual([["waiting", blur.WAITING_FOR_SIGN_IN]]);
+    expect(waits).toEqual([`${id} signin`]);
+    // Neither out (nothing runs, nothing keeps the Mac awake) nor failed: it waits.
+    expect(blur.outOf(id)).toBe(0);
+    expect(blur.waitingOf(id)).toBe(1);
+    // Signed in: the next pass tracks it.
+    refuse = false;
+    await blur.ensure(app, id, [plan]);
+    await blur.settled();
+    expect(reads).toBeGreaterThan(0);
+    expect(blur.piecesOf(id).map((one) => one.state)).toEqual(["done"]);
+  } finally {
+    blur.reader.open = own;
+    blur.waits.onWait = told;
+    cleanup();
+  }
+});

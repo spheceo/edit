@@ -16,6 +16,8 @@ import * as cloudMedia from "../src/cloud_media.ts";
 import type { Media, Project, VideoClip } from "../src/model.ts";
 import type { WatermarkPiece, WatermarkRemoved } from "../src/native/index.ts";
 import { join } from "../src/paths.ts";
+import { NotHeldHere } from "../src/store.ts";
+import * as textBlur from "../src/text_blur.ts";
 import * as tools from "../src/tools.ts";
 import * as wm from "../src/watermark_removal.ts";
 import { fixtureHome } from "./helpers/home.ts";
@@ -548,3 +550,63 @@ test.skipIf(process.env.EDIT_WATERMARK_REAL === undefined)("real footage: the ma
     cleanup();
   }
 }, 1_800_000);
+
+test("a cell refused its sign-in waits for one, and one cleaned for a project this computer doesn't hold waits on the shelf: neither is failed, and both go on once that's over (Dec 1, #23 and #35)", async () => {
+  const { app, dir, store, cleanup } = fixtureHome("watermark-waits");
+  const calls: WatermarkPiece[] = [];
+  const engine = standIn(calls);
+  let refuse = true;
+  wm.useEngine({
+    ...engine,
+    remove: async (piece) => {
+      if (refuse) throw new Error("Sign in to Edit (this relay answers signed-in people only). (401)");
+      return engine.remove(piece, () => {}, () => false);
+    },
+  });
+  wm.useShelf(wm.shelfIn(join(dir, "shelf"), () => false));
+  // The project is another computer's for Edit's own work until `held`; a write by a person is never refused here.
+  let held = true;
+  const background: boolean[] = [];
+  store.attachCloud({
+    mayWrite: async (id: string, asked?: boolean) => {
+      background.push(asked === true);
+      if (asked === true && !held) throw new NotHeldHere(id, "mandalorian is editing it");
+    },
+    wrote: () => {},
+    created: () => {},
+  });
+  const waits: string[] = [];
+  const told = textBlur.waits.onWait;
+  textBlur.waits.onWait = (id, why) => void waits.push(`${id} ${why}`);
+  try {
+    const marked = join(dir, "marked.mp4");
+    fs.writeFileSync(marked, "a stand-in tape with a mark");
+    const id = await project(app, [marked], 20);
+    background.length = 0;
+    await wm.ensure(app, id);
+    await wm.settled();
+    // Refused its sign-in (kenobi, restarted signed out): waiting, never "its watermark stays".
+    expect(wm.piecesOf(id).map((piece) => [piece.state, piece.error])).toEqual([["waiting", textBlur.WAITING_FOR_SIGN_IN]]);
+    expect(waits).toEqual([`${id} signin`]);
+    // Signed in, but the project is another computer's now: cleaned, kept on the shelf, not laid, not failed.
+    refuse = false;
+    held = false;
+    await wm.ensure(app, id);
+    await wm.settled();
+    expect(calls.length).toBe(1);
+    expect(wm.piecesOf(id).map((piece) => [piece.state, piece.error])).toEqual([["waiting", textBlur.WAITING_FOR_PROJECT]]);
+    expect(waits).toEqual([`${id} signin`, `${id} project`]);
+    expect(store.get(id)!.project.media.some((media) => media.cleans?.what === "watermark")).toBe(false);
+    // Laid from the shelf once this computer edits it, nothing cleaned again; every strip laid as Edit's own write.
+    held = true;
+    await wm.ensure(app, id);
+    await wm.settled();
+    expect(calls.length).toBe(1);
+    expect(wm.piecesOf(id).map((piece) => piece.state)).toEqual(["done"]);
+    expect(store.get(id)!.project.media.filter((media) => media.cleans?.what === "watermark").length).toBe(1);
+    expect(background.length > 0 && background.every((one) => one)).toBe(true);
+  } finally {
+    textBlur.waits.onWait = told;
+    cleanup();
+  }
+}, 60_000);

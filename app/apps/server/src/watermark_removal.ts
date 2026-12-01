@@ -45,6 +45,8 @@ import { join } from "./paths.ts";
 import * as playing from "./playing.ts";
 import { freshId } from "./project.ts";
 import * as seams from "./seams.ts";
+import { NotHeldHere } from "./store.ts";
+import { needsSignIn, signInRefused, WAITING_FOR_PROJECT, WAITING_FOR_SIGN_IN, waits } from "./text_blur.ts";
 import { folderOf, PREFIX, shownSeconds, sourceOf, stampOf } from "./text_removal.ts";
 
 /** Seconds of a file each strip covers (its cells start at 0, 30, 60…). */
@@ -273,8 +275,11 @@ export interface Piece {
   name: string;
   from: number;
   to: number;
-  /** done: its strip is laid; none: the mark isn't there; failed: it stays as it was (said in `error`). */
-  state: "queued" | "running" | "done" | "none" | "failed";
+  /**
+   * done: its strip is laid; none: the mark isn't there; failed: it stays as it was (said in `error`); waiting: for a
+   * sign-in, or for this computer to edit the project (its cell kept on the shelf), done or laid then (said in `error`).
+   */
+  state: "queued" | "running" | "done" | "none" | "failed" | "waiting";
   left?: number;
   filled?: number;
   seconds?: number;
@@ -450,8 +455,16 @@ export async function ensure(app: App, id: string, hints: Hints = hintsFor.proje
     if (cell.done !== null) {
       note(id, { media: cell.media.id, name: cell.media.name, from: cell.from, to: cell.to, state: cell.done.box === null ? "none" : "done" });
       if (cell.done.box !== null) {
-        const file = await shelfOf(app).bring(cell.source, cell.done);
-        await place(app, id, cell.media, cell.from, cell.done.box, file);
+        try {
+          const file = await shelfOf(app).bring(cell.source, cell.done);
+          await place(app, id, cell.media, cell.from, cell.done.box, file);
+        } catch (error) {
+          // Kept on the shelf: brought down once signed in, laid once this computer edits the project (#23, #35).
+          const why = signInRefused(error) ? "signin" : error instanceof NotHeldHere ? "project" : null;
+          if (why === null) throw error;
+          note(id, { media: cell.media.id, name: cell.media.name, from: cell.from, to: cell.to, state: "waiting", error: why === "signin" ? WAITING_FOR_SIGN_IN : WAITING_FOR_PROJECT });
+          waits.onWait(id, why);
+        }
       }
       continue;
     }
@@ -518,6 +531,13 @@ async function lookAt(app: App, look: Look): Promise<void> {
     const mark = await markOf(app, look.source);
     if (mark === null || (isNone(mark) && look.hint !== null)) await learn(app, look.media, look.hint, look.keep);
   } catch (error) {
+    // Refused the sign-in: looked at again once signed in, not in twelve hours (#23).
+    if (signInRefused(error)) {
+      diag.info("watermark", `${look.media.name}: looking for its mark waits for a sign-in`);
+      for (const project of waiting) waits.onWait(project, "signin");
+      looking.delete(look.source);
+      return;
+    }
     lookFailed.set(look.source, Date.now());
     diag.warn("watermark", `${look.media.name}: looking for its mark: ${diag.messageOf(error)}`);
   } finally {
@@ -535,6 +555,13 @@ async function work(app: App, job: Job): Promise<void> {
   const piece: Piece = { media: job.media.id, name: job.media.name, from: job.from, to: job.to, state: "running", tries };
   note(job.project, piece);
   const stopped = () => job.stopped === true;
+  // Its footage only the cloud has, signed out: it waits for the sign-in, never run into the relay's refusal (#23).
+  if (needsSignIn(app.store.cacheDir(), job.media)) {
+    piece.state = "waiting";
+    piece.error = WAITING_FOR_SIGN_IN;
+    waits.onWait(job.project, "signin");
+    return;
+  }
   const dir = join(app.store.cacheDir(), "cleaned", "work");
   fs.mkdirSync(dir, { recursive: true });
   const out = join(dir, `${job.project}-${job.media.id}-${Math.round(job.from * 1000)}-${++workFiles}.watermark.mp4`);
@@ -578,6 +605,17 @@ async function work(app: App, job: Job): Promise<void> {
     diag.info("watermark", `${job.project}: ${label} in ${piece.seconds} s (${Math.round(found.filled * 100)}% rebuilt from its neighbours, ${Math.round(found.left * 100)}% of the mark left)`);
   } catch (error) {
     if (stopped()) return;
+    // The relay refused the sign-in (Dec 1, #23: "wasn't cleaned (its watermark stays) … (401)", read as final): it waits
+    // for one and is done then. Cleaned, but the project isn't this computer's to change now (#35): its cell is on the
+    // shelf and laid once this computer edits it. Neither failed.
+    const why = signInRefused(error) ? "signin" : error instanceof NotHeldHere ? "project" : null;
+    if (why !== null) {
+      piece.state = "waiting";
+      piece.error = why === "signin" ? WAITING_FOR_SIGN_IN : WAITING_FOR_PROJECT;
+      diag.info("watermark", `${job.project}: ${label} ${why === "signin" ? "waits for a sign-in" : `is laid later (${diag.messageOf(error)})`}`);
+      waits.onWait(job.project, why);
+      return;
+    }
     piece.state = "failed";
     piece.error = diag.messageOf(error);
     diag.warn("watermark", `${job.project}: ${label} wasn't cleaned (its watermark stays): ${piece.error}`);
@@ -591,6 +629,7 @@ async function place(app: App, id: string, footage: Media, from: number, box: Bo
   const probed: Probe = await probe(file);
   await playing.whenProjectIdle(id);
   const to = from + probed.duration;
+  // Edit's own write: never taking the lock of a project this computer doesn't hold (Dec 1, #35); `NotHeldHere` then.
   await app.store.update(id, "watermark removal", (project) => {
     if (!project.media.some((one) => one.id === footage.id)) return;
     project.media = project.media.filter((one) => !(one.cleans?.media === footage.id && one.cleans.what === "watermark" && Math.abs(one.cleans.from - from) < 0.01));
@@ -608,7 +647,7 @@ async function place(app: App, id: string, footage: Media, from: number, box: Bo
       cleans: { media: footage.id, from, to, box: box.map((value) => Math.round(value * 1e4) / 1e4) as Box, what: "watermark" },
     };
     project.media.push(strip);
-  });
+  }, undefined, { background: true });
   app.media.ensure(file, probed, true);
   try {
     if (cloud.enabled()) seams.cloudMedia.backfillSoon(app, id);
@@ -619,9 +658,15 @@ async function place(app: App, id: string, footage: Media, from: number, box: Bo
 
 /** Takes the watermark strip of footage `media`'s cell at `from` out of project `id`. */
 async function unlay(app: App, id: string, media: string, from: number): Promise<void> {
-  await app.store.update(id, "watermark removal", (project) => {
-    project.media = project.media.filter((one) => !(one.cleans?.media === media && one.cleans.what === "watermark" && Math.abs(one.cleans.from - from) < 0.01));
-  });
+  await app.store.update(
+    id,
+    "watermark removal",
+    (project) => {
+      project.media = project.media.filter((one) => !(one.cleans?.media === media && one.cleans.what === "watermark" && Math.abs(one.cleans.from - from) < 0.01));
+    },
+    undefined,
+    { background: true },
+  );
 }
 
 /**

@@ -14,7 +14,8 @@ import * as diag from "./diag.ts";
 import type { Clip, Project } from "./model.ts";
 import * as patches from "./patch.ts";
 import { join } from "./paths.ts";
-import { registerTool, text, handlerFor } from "./mcp/registry.ts";
+import { callers, registerTool, text, handlerFor, type Caller } from "./mcp/registry.ts";
+import { clipEnd, fps as fpsOf } from "./project.ts";
 import { agentCalls } from "./store.ts";
 import * as thread from "./thread.ts";
 
@@ -30,6 +31,11 @@ export interface Change {
   /** Who: "agent" (with its tool), "person", or Edit's own name for what it did ("effects", "cloud"…). */
   by: string;
   tool?: string;
+  /** An agent's: which ("edit", Edit's own; else an outside MCP client's name, mcp/registry.ts `Caller.key`). Older changes have none. */
+  client?: string;
+  /** The clips it really changed or added (moved along alone isn't a change), and where each of those and each it removed was: what a note's fix is made of (reviews.ts). */
+  clips?: string[];
+  spans?: [number, number][];
   /** What changed, in a line. */
   what: string;
   /** Takes this change back. */
@@ -143,17 +149,47 @@ export function onPersonChange(listener: PersonListener): () => void {
   return () => personListeners.delete(listener);
 }
 
+/**
+ * The clips a change really changed or added (one only moved along by a
+ * ripple, its start alone different, isn't), and the stretches they and the
+ * ones it removed covered: [after's for changed and added, before's for
+ * removed]. Read off its patch, so a ripple over 1,821 clips costs a compare each.
+ */
+export function clipsChanged(before: Project, forward: patches.Patch): { clips: string[]; spans: [number, number][] } {
+  const list = forward.lists.clips;
+  if (list === undefined || (list.put.length === 0 && list.remove.length === 0)) return { clips: [], spans: [] };
+  const was = new Map(before.clips.map((clip) => [clip.id, clip]));
+  const same = (a: object, b: object) => JSON.stringify({ ...a, start: 0 }) === JSON.stringify({ ...b, start: 0 });
+  const clips: string[] = [];
+  const spans: [number, number][] = [];
+  for (const item of list.put as Project["clips"]) {
+    const old = was.get(item.id);
+    if (old !== undefined && same(old, item)) continue;
+    clips.push(item.id);
+    spans.push([item.start, clipEnd(item)]);
+  }
+  for (const removed of list.remove) {
+    const old = was.get(removed);
+    if (old !== undefined) spans.push([old.start, clipEnd(old)]);
+  }
+  return { clips, spans };
+}
+
 function record(app: App, id: string, before: Project, after: Project, rev: number, origin: string): void {
   const forward = patches.diff(before, after);
   if (patches.empty(forward)) return;
   const call = agentCalls.getStore();
   const agent = call?.active === true;
+  const caller = agent ? callers.getStore() : undefined;
+  const changed = clipsChanged(before, forward);
   const change: Change = {
     rev,
     at: Date.now(),
     // The editor's saves come as its connection ("ui-…"); Edit's own work as a word (effects, cloud, script…).
     by: agent ? "agent" : origin.startsWith("ui-") || origin === "" ? "person" : origin,
     ...(agent && call?.tool !== undefined ? { tool: call.tool } : {}),
+    ...(caller !== undefined ? { client: caller.key } : {}),
+    ...(changed.clips.length > 0 || changed.spans.length > 0 ? changed : {}),
     what: summary(forward),
     undo: patches.diff(after, before),
     touched: [...patches.touched(forward)],
@@ -200,9 +236,9 @@ const started = new WeakSet<object>();
 /** Keeps every project's changes from now on, and gives the agent its tools for them (once). */
 export function start(app: App): void {
   if (handlerFor("edit_history") === undefined) {
-    registerTool("edit_history", ({ app, args, projectId }) => {
+    registerTool("edit_history", ({ app, args, projectId, caller }) => {
       const count = typeof args.count === "number" && Number.isInteger(args.count) ? Math.min(100, Math.max(1, args.count)) : 15;
-      return text(history(app, projectId, count));
+      return text(history(app, projectId, count, caller));
     });
     registerTool("undo_changes", async ({ app, args, projectId }) => {
       const revs = Array.isArray(args.revs) ? (args.revs as unknown[]).filter((one): one is number => typeof one === "number" && Number.isInteger(one)) : undefined;
@@ -233,13 +269,31 @@ function when(at: number): string {
   return `${new Date(at).toLocaleDateString("en-GB", { day: "numeric", month: "short" })} ${clock(at)}`;
 }
 
-/** The newest `count` changes, newest first, as the agent reads them; then the versions kept aside, if any. */
-export function history(app: App, id: string, count: number): string {
+/**
+ * Who made a change, as `reader` reads it: "you" for its own, "Edit's agent"
+ * for Edit's in-app agent's, an outside client by its name (Dec 1, #28: an
+ * outside client found Edit's agent's deletes listed as its own). An agent's
+ * change kept before callers were told apart is "you", as it always read.
+ */
+export function whoMade(one: Pick<Change, "by" | "client">, reader: Caller | undefined): string {
+  if (one.by === "person") return "the person";
+  if (one.by !== "agent") return `Edit (${one.by})`;
+  if (one.client === undefined || one.client === (reader?.key ?? "edit")) return "you";
+  return one.client === "edit" ? "Edit's agent" : `another agent (${one.client}, over MCP)`;
+}
+
+/** The changes after `rev` (oldest first), as kept: the last MOST. */
+export function since(app: App, id: string, rev: number): Change[] {
+  return changesOf(app, id).filter((one) => one.rev > rev);
+}
+
+/** The newest `count` changes, newest first, as the agent reads them (`reader`: who's asking); then the versions kept aside, if any. */
+export function history(app: App, id: string, count: number, reader?: Caller): string {
   const list = changesOf(app, id);
   const lines = list
     .slice(-count)
     .reverse()
-    .map((one) => `- rev ${one.rev}, ${clock(one.at)}, ${one.by === "agent" ? `you (${one.tool ?? "a tool"})` : one.by === "person" ? "the person" : `Edit (${one.by})`}: ${one.what}`);
+    .map((one) => `- rev ${one.rev}, ${clock(one.at)}, ${one.by === "agent" ? `${whoMade(one, reader)} (${one.tool ?? "a tool"})` : whoMade(one, reader)}: ${one.what}`);
   const changed = list.length === 0 ? "No changes kept yet for this project." : `The newest changes (undo_changes takes their revs):\n${lines.join("\n")}`;
   const kept = keptLines(app, id);
   return kept === "" ? changed : `${changed}\n\n${kept}`;
@@ -375,8 +429,110 @@ export function byHand(app: App, id: string, now: Project, pick: (clip: Clip) =>
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// A note's fix: what was changed for it
+
+/**
+ * Each note an agent took (pull_feedback, or a message's queued notes): the
+ * revision it was taken at, when, and who took it (`Caller.key`), by the id
+ * the agent is given (a review note's, or "app:<id>"). Its fix is what changed
+ * since, by that caller, the person or Edit, never another agent's (Dec 1,
+ * #33: an outside client's first feedback_done was credited with the whole
+ * round, Edit's agent's work in it, and the four after it with nothing).
+ */
+const taken = new Map<string, { project: string; rev: number; at: number; by: string }>();
+/** Per project, each revision already in a note's fix, and whose: never in another's too. */
+const credited = new Map<string, Map<number, string>>();
+
+/** Stretches a second apart or closer, one. */
+function merged(spans: [number, number][], join: number): [number, number][] {
+  const out: [number, number][] = [];
+  for (const span of [...spans].sort((a, b) => a[0] - b[0])) {
+    const last = out[out.length - 1];
+    if (last !== undefined && span[0] <= last[1] + join) last[1] = Math.max(last[1], span[1]);
+    else out.push([...span]);
+  }
+  return out;
+}
+
+/** Notes taken by `by` on `project` now (at the live revision): their fixes are counted from here. Starts keeping changes if nothing has yet. */
+export function noteTaken(app: App, project: string, notes: string[], by: string): void {
+  start(app);
+  const rev = app.store.get(project)?.rev ?? 0;
+  for (const note of notes) {
+    taken.set(note, { project, rev, at: Date.now(), by });
+    // Taken again: what it was credited with before is free for it (or another) again.
+    for (const [at, owner] of credited.get(project) ?? []) if (owner === note) credited.get(project)!.delete(at);
+  }
+}
+
+/** A note answered without a fix (left, or a question answered): it's no longer open. */
+export function noteSettled(note: string): void {
+  taken.delete(note);
+}
+
+/**
+ * A note's fix, as `by` marks it done: `given.clips` (ids) or `given.ranges`
+ * (frames) when the caller says which, else every change since the note was
+ * taken (`takenAt`, ms, when that isn't known here: a restart since) that's
+ * not another agent's and not in another note's fix. `others`: the notes this
+ * caller took that are still open, when the fix was worked out (some of it may
+ * be theirs).
+ */
+export function fixFor(app: App, project: string, note: string, by: string, given: { clips?: string[]; ranges?: [number, number][] } = {}, takenAt?: number): { clips: string[]; ranges: [number, number][]; others: number } {
+  const live = app.store.get(project);
+  if (live === null) throw new Error("no such project");
+  const join = Math.round(fpsOf(live.project));
+  const mine = credited.get(project) ?? new Map<number, string>();
+  credited.set(project, mine);
+  for (const [rev, owner] of mine) if (owner === note) mine.delete(rev);
+  const from = taken.get(note);
+  const changes = (from !== undefined ? since(app, project, from.rev) : takenAt !== undefined ? changesOf(app, project).filter((one) => one.at >= takenAt) : [])
+    .filter((one) => !(one.by === "agent" && one.client !== undefined && one.client !== by))
+    .filter((one) => mine.get(one.rev) === undefined);
+  const now = new Map(live.project.clips.map((clip) => [clip.id, clip]));
+  const spanNow = (id: string): [number, number] | null => {
+    const clip = now.get(id);
+    return clip === undefined ? null : [clip.start, clipEnd(clip)];
+  };
+  // Each change's clips (where they are now, or were) and the stretches it covered.
+  const pieces = changes.map((one) => {
+    const ids = one.clips ?? [];
+    const spans = (one.spans ?? []).map((span, index): [number, number] => (index < ids.length ? (spanNow(ids[index]!) ?? span) : span));
+    return { rev: one.rev, ids, spans };
+  });
+  let chosen = pieces;
+  let ranges: [number, number][];
+  let clips: string[];
+  if (given.clips !== undefined && given.clips.length > 0) {
+    const wanted = new Set(given.clips);
+    const unknown = given.clips.filter((id) => !now.has(id) && !pieces.some((piece) => piece.ids.includes(id)));
+    if (unknown.length > 0) throw new Error(`no clip ${unknown.slice(0, 5).join(", ")} in the edit or in what changed since the note was taken`);
+    chosen = pieces.filter((piece) => piece.ids.some((id) => wanted.has(id)));
+    clips = [...wanted];
+    ranges = merged(clips.flatMap((id) => {
+      const span = spanNow(id) ?? pieces.flatMap((piece) => piece.ids.flatMap((one, index) => (one === id ? [piece.spans[index]!] : [])))[0];
+      return span === undefined ? [] : [span];
+    }), join);
+  } else if (given.ranges !== undefined && given.ranges.length > 0) {
+    const over = (span: [number, number]) => given.ranges!.some(([start, end]) => span[0] < end && start < span[1]);
+    chosen = pieces.filter((piece) => piece.spans.some(over));
+    ranges = merged(given.ranges.map(([start, end]): [number, number] => [Math.max(0, Math.round(start)), Math.max(Math.round(start) + 1, Math.round(end))]), join);
+    clips = [...new Set(chosen.flatMap((piece) => piece.ids.filter((id) => now.has(id) && over(spanNow(id)!))))];
+  } else {
+    clips = [...new Set(pieces.flatMap((piece) => piece.ids.filter((id) => now.has(id))))];
+    ranges = merged(pieces.flatMap((piece) => piece.spans), join);
+  }
+  for (const piece of chosen) mine.set(piece.rev, note);
+  taken.delete(note);
+  const others = [...taken.entries()].filter(([, one]) => one.project === project && one.by === by).length;
+  return { clips, ranges, others };
+}
+
 /** Tests: forget what's kept in memory (the files stay). */
 export function forgetForTests(): void {
   kept.clear();
   unread.clear();
+  taken.clear();
+  credited.clear();
 }

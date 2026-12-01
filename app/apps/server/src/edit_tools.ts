@@ -47,8 +47,8 @@ import { houseMedia, houseMediaSaved, importPaths } from "./import.ts";
 import * as ears from "./ears.ts";
 import * as horrorLook from "./horror_look.ts";
 import * as markers from "./markers.ts";
-import { call, ORIGIN } from "./mcp/index.ts";
-import { handlerFor, image, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
+import { agentRunning, call, ORIGIN } from "./mcp/index.ts";
+import { handlerFor, image, registerTool, text, type Caller, type Content, type ToolCall } from "./mcp/registry.ts";
 import type { AudioClip, Clip, ExportOptions, Marker, Media, Project } from "./model.ts";
 import * as addons from "./addons.ts";
 import { closeMarks } from "@edit/types/marks";
@@ -253,7 +253,7 @@ const TOOLS: [string, (call: ToolCall) => Promise<Content[]> | Content[]][] = [
   ["add_clip", addClip],
   ["update_clip", updateClip],
   ["update_clips", updateClips],
-  ["batch", ({ app, args, scope }) => runBatch(app, args, scope)],
+  ["batch", ({ app, args, scope, caller }) => runBatch(app, args, scope, caller)],
   ["cover_cut_in", coverCutIn],
   ["set_in_out", setInOut],
   ["delete_clips", deleteClips],
@@ -292,7 +292,7 @@ export const EDITING_TOOLS = TOOLS.map(([name]) => name);
 /** Projects whose edit context an agent has asked for since the server started. */
 const contextAsked = new Set<string>();
 
-async function getEditContext({ app, args, projectId }: ToolCall): Promise<Content[]> {
+async function getEditContext({ app, args, projectId, caller }: ToolCall): Promise<Content[]> {
   // What only the agent's work needs of the footage starts now, not when the project opened (media.ts `warmForAgent`).
   const first = live(app, projectId).project;
   const ours = reusedMedia(first);
@@ -305,7 +305,10 @@ async function getEditContext({ app, args, projectId }: ToolCall): Promise<Conte
   }
   const shown = showAgent(live(app, projectId));
   const audit = await auditedGently(app, shown.project, shown.rev);
-  return text(stableStringify(editContext(app, shown, args, audit)));
+  const context = editContext(app, shown, args, audit);
+  // An outside client is told when Edit's own agent is working on the project, so its plan doesn't race it (#28).
+  const running = caller?.inApp === false ? agentRunning(app, projectId) : null;
+  return text(stableStringify(running === null ? context : { agent_running: running, ...context }));
 }
 
 /**
@@ -2183,6 +2186,61 @@ export function capIssues(issues: Args[], subtitled: boolean): Args[] {
   return out;
 }
 
+/** An issue's fields that only say where it is: issues alike in everything else are one row (`groupAlike`). */
+const WHERE = new Set(["clip", "clips", "start", "end", "at", "frame", "line", "seconds", "text"]);
+/** Alike issues of a kind this many or more are one row. */
+const GROUP_AT = 4;
+
+/**
+ * The audit as get_edit_context reads it: issues of a kind alike in all but
+ * where they are (the same fix for each), four or more, one row counting them
+ * with where each is, and the count of more after them folded in (Dec 1, #34:
+ * 40 rows of one flag buried the rest). Issues needing their own fix stay one
+ * a row. The audit itself (end checks, review_edit) keeps every row.
+ */
+export function groupAlike(issues: Args[]): Args[] {
+  const keyOf = (issue: Args) => stableStringify(Object.fromEntries(Object.entries(issue).filter(([key]) => !WHERE.has(key))));
+  const alike = new Map<string, Args[]>();
+  for (const issue of issues) {
+    if (issue.more !== undefined) continue;
+    const key = keyOf(issue);
+    alike.set(key, [...(alike.get(key) ?? []), issue]);
+  }
+  const grouped = new Map([...alike].filter(([, group]) => group.length >= GROUP_AT));
+  if (grouped.size === 0) return issues;
+  // A kind whose every row shown is one group: its "N more after these" is that group's too.
+  const groupsOf = (kind: unknown) => [...grouped.values()].filter((group) => group[0]!.kind === kind);
+  const shownOf = (kind: unknown) => issues.filter((issue) => issue.kind === kind && issue.more === undefined).length;
+  const out: Args[] = [];
+  for (const issue of issues) {
+    if (issue.more !== undefined) {
+      const groups = groupsOf(issue.kind);
+      if (groups.length === 1 && groups[0]!.length === shownOf(issue.kind)) continue;
+      out.push(issue);
+      continue;
+    }
+    const key = keyOf(issue);
+    const group = grouped.get(key);
+    if (group === undefined) {
+      out.push(issue);
+      continue;
+    }
+    if (group[0] !== issue) continue;
+    const same = Object.fromEntries(Object.entries(issue).filter(([field]) => !WHERE.has(field)));
+    const more = issues.find((one) => one.more !== undefined && one.kind === issue.kind);
+    const extra = more !== undefined && groupsOf(issue.kind).length === 1 && group.length === shownOf(issue.kind) ? Number(more.more) : 0;
+    const where = (field: string) => group.map((one) => one[field]).filter((value) => value !== undefined);
+    out.push({
+      ...same,
+      count: group.length + extra,
+      ...(where("clip").length > 0 ? { clips: where("clip") } : {}),
+      ...(where("start").length > 0 ? { starts: where("start") } : where("at").length > 0 ? { at: where("at") } : {}),
+      note: `${group.length + extra} alike${extra > 0 ? ` (${group.length} listed)` : ""}: the same fix for each`,
+    });
+  }
+  return out;
+}
+
 /** A transcript file as it reads, or null. */
 function readTranscript(path: string): Transcript | null {
   let value: unknown;
@@ -2420,7 +2478,7 @@ export function editContext(app: App, found: Live, args: Args, preAudited?: Args
     ...(comments.length > 0 ? { script_comments: comments.sort((a, b) => Number((a as Args).at ?? 0) - Number((b as Args).at ?? 0)) } : {}),
     footage_blocks: footage,
     cut_ins: cutIns.filter((cutIn) => cutIn !== null),
-    audit,
+    audit: { ...audit, issues: groupAlike(audit.issues as Args[]) },
     smoothing: hooks.smoothingPending(p.id, p),
     ...background(p.id),
   };
@@ -2689,7 +2747,7 @@ const SIDE_BY_SIDE = [
 type Outcome = { ok: Content[] } | { error: string };
 
 /** Runs tool calls one after another for `batch`: "$N" arguments become the id of the clip call N added. */
-export async function runBatch(app: App, args: Args, scope: string | null): Promise<Content[]> {
+export async function runBatch(app: App, args: Args, scope: string | null, caller?: Caller): Promise<Content[]> {
   if (!Array.isArray(args.calls)) throw new Error("calls must be a list");
   const calls = args.calls as unknown[];
   const keepGoing = bool(args.keep_going) ?? false;
@@ -2716,7 +2774,7 @@ export async function runBatch(app: App, args: Args, scope: string | null): Prom
     return (async (): Promise<Outcome> => {
       if (ready !== null) return { error: ready };
       try {
-        return { ok: await diag.timeAsync("agent", `tool ${name}`, () => call(app, name, objectOf(callArgs), scope)) };
+        return { ok: await diag.timeAsync("agent", `tool ${name}`, () => call(app, name, objectOf(callArgs), scope, undefined, caller)) };
       } catch (error) {
         if (isBug(error)) throw error;
         return { error: diag.messageOf(error) };

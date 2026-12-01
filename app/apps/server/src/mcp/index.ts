@@ -18,11 +18,11 @@ import { readJson, type RouteContext } from "../http/router.ts";
 import { stableStringify } from "../stable.ts";
 import { VERSION } from "../version.ts";
 import { INSTRUCTIONS } from "./instructions.ts";
-import { handlerFor, registerTool, text, TOOLS, toolsFor, withheld, type Content } from "./registry.ts";
+import { callers, handlerFor, IN_APP, registerTool, text, TOOLS, toolsFor, withheld, type Caller, type Content } from "./registry.ts";
 
 export { INSTRUCTIONS } from "./instructions.ts";
 export { toolReference } from "./reference.ts";
-export { image, ADDON_TOOLS, registerTool, text, TOOLS, toolsFor, withheld, type Content, type ToolCall, type ToolHandler } from "./registry.ts";
+export { image, ADDON_TOOLS, IN_APP, registerTool, text, TOOLS, toolsFor, withheld, type Caller, type Content, type ToolCall, type ToolHandler } from "./registry.ts";
 export { stableStringify } from "../stable.ts";
 
 /** Who agent edits come from (clients skip their own echo by it). */
@@ -34,24 +34,60 @@ export function rejectGet(): Response {
   return plain("POST JSON-RPC to /mcp", 405);
 }
 
-/** `POST /mcp`: one message or a batch; `?project=<id>` pins every tool call to one project. */
+/**
+ * Who's on a connection: Edit's own agent (its turns connect with
+ * `?by=edit`, agent.ts) or another MCP client, named by its `initialize`
+ * (Dec 1, #28: an outside client's edits and Edit's agent's both read "you" in
+ * edit_history). `session`: the one its `initialize` just began, said back in
+ * the `Mcp-Session-Id` header so the client's later calls carry it.
+ */
+export interface Who {
+  caller: Caller;
+  session: string | null;
+}
+
+/** The clients by their session (`Mcp-Session-Id`), the newest SESSIONS_KEPT; one not known (a restart since) is just "mcp". */
+const sessions = new Map<string, string>();
+const SESSIONS_KEPT = 500;
+
+/** The client's own name from `initialize` (clientInfo.name), short and plain; "mcp" when it gave none. Never "edit", which is Edit's agent. */
+export function clientName(params: Record<string, unknown>): string {
+  const info = params.clientInfo;
+  const given = typeof info === "object" && info !== null && typeof (info as { name?: unknown }).name === "string" ? (info as { name: string }).name : "";
+  const name = given.replace(/[^\w .@/-]/gu, "").trim().slice(0, 60);
+  return name === "" ? "mcp" : name === IN_APP.key ? `${name} (mcp)` : name;
+}
+
+/** Who's calling on this request: `?by=edit` is Edit's own agent; anything else an outside client, by its session. */
+export function whoOf(by: string | null, session: string | null): Who {
+  if (by === IN_APP.key) return { caller: IN_APP, session: null };
+  return { caller: { inApp: false, key: (session === null ? undefined : sessions.get(session)) ?? "mcp" }, session: null };
+}
+
+/** `POST /mcp`: one message or a batch; `?project=<id>` pins every tool call to one project, `?by=edit` is Edit's own agent. */
 export async function handle(context: RouteContext<App>): Promise<Response> {
   const scope = context.query.get("project");
+  const who = whoOf(context.query.get("by"), context.request.headers.get("mcp-session-id"));
   const body = await readJson<unknown>(context);
+  const headers = (): Record<string, string> | undefined => (who.session === null ? undefined : { "mcp-session-id": who.session });
   if (Array.isArray(body)) {
     const out: unknown[] = [];
     for (const message of body) {
-      const reply = await dispatch(context.app, message, scope, context.request.signal);
+      const reply = await dispatch(context.app, message, scope, context.request.signal, who);
       if (reply !== null) out.push(reply);
     }
-    return out.length === 0 ? empty(202) : json(out);
+    return out.length === 0 ? empty(202) : json(out, 200, headers());
   }
-  const reply = await dispatch(context.app, body, scope, context.request.signal);
-  return reply === null ? empty(202) : json(reply);
+  const reply = await dispatch(context.app, body, scope, context.request.signal, who);
+  return reply === null ? empty(202) : json(reply, 200, headers());
 }
 
-/** The answer to one JSON-RPC message; null for a notification (no id). */
-export async function dispatch(app: App, message: unknown, scope: string | null, signal?: AbortSignal): Promise<unknown> {
+/**
+ * The answer to one JSON-RPC message; null for a notification (no id).
+ * `who`: the connection's caller; not given (a test), a scoped call is Edit's
+ * own agent's and an unscoped one an outside client's.
+ */
+export async function dispatch(app: App, message: unknown, scope: string | null, signal?: AbortSignal, who: Who = { caller: scope === null ? { inApp: false, key: "mcp" } : IN_APP, session: null }): Promise<unknown> {
   if (typeof message !== "object" || message === null || !("id" in message)) return null;
   const { id, method, params } = message as { id: unknown; method?: unknown; params?: unknown };
   const name = typeof method === "string" ? method : "";
@@ -67,6 +103,14 @@ export async function dispatch(app: App, message: unknown, scope: string | null,
         serverInfo: { name: "edit", version: VERSION },
         instructions: INSTRUCTIONS,
       };
+      // An outside client's session, so its calls say who made them (edit_history, a note's fix).
+      if (!who.caller.inApp) {
+        const session = crypto.randomUUID();
+        sessions.set(session, clientName(given));
+        while (sessions.size > SESSIONS_KEPT) sessions.delete(sessions.keys().next().value!);
+        who.session = session;
+        who.caller = { inApp: false, key: sessions.get(session)! };
+      }
       break;
     }
     case "ping":
@@ -83,11 +127,11 @@ export async function dispatch(app: App, message: unknown, scope: string | null,
       const args =
         given.arguments !== undefined && given.arguments !== null ? (given.arguments as Record<string, unknown>) : {};
       try {
-        const content = await diag.timeAsync("agent", `tool ${tool}`, () => call(app, tool, args, scope, signal));
-        result = { content, isError: false };
+        const content = await diag.timeAsync("agent", `tool ${tool}`, () => call(app, tool, args, scope, signal, who.caller));
+        result = { content: withAgentRunning(app, tool, args, scope, who.caller, content), isError: false };
       } catch (error) {
         const said = isBug(error) ? crashed(`tool ${tool}`, error) : diag.messageOf(error);
-        result = { content: [{ type: "text", text: said }], isError: true };
+        result = { content: withAgentRunning(app, tool, args, scope, who.caller, [{ type: "text", text: said }]), isError: true };
       }
       break;
     }
@@ -95,6 +139,48 @@ export async function dispatch(app: App, message: unknown, scope: string | null,
       return { jsonrpc: "2.0", id, error: { code: -32601, message: `unknown method ${name}` } };
   }
   return { jsonrpc: "2.0", id, result };
+}
+
+/**
+ * Edit's own agent's turn on `project` while one runs: since when (ISO) and
+ * what started it, its first words (Dec 1, #28: an outside client planned on
+ * a revision while Edit's agent edited the same project under it, and nothing
+ * said so). Null when none runs.
+ */
+export function agentRunning(app: App, project: string): { since: string; why: string } | null {
+  type Seen = { running?: boolean; entries?: readonly { kind?: string; text?: string; at?: number; by?: string }[] };
+  const panel = app.agents as unknown as { turn?(project: string): Seen; chat(project: string): unknown };
+  let turn: Seen;
+  try {
+    turn = panel.turn !== undefined ? panel.turn(project) : (panel.chat(project) as Seen);
+  } catch {
+    return null;
+  }
+  if (turn?.running !== true) return null;
+  const asked = [...(turn.entries ?? [])].reverse().find((entry) => entry.kind === "user");
+  const words = (asked?.text ?? "").replace(/\s+/gu, " ").trim();
+  const said = words.length > 160 ? `${words.slice(0, 159)}…` : words;
+  return {
+    since: new Date(typeof asked?.at === "number" && asked.at > 0 ? asked.at : Date.now()).toISOString(),
+    why: asked === undefined ? "a turn of Edit's agent" : `${asked.by === "edit" || said.startsWith("(Edit") ? "Edit started it" : "the person asked"}: ${said}`,
+  };
+}
+
+/** Tools that say `agent_running` in their own answer (get_edit_context's JSON); every other tool's answer gets it as a last line. */
+const SAYS_RUNNING = new Set(["get_edit_context"]);
+
+/** An outside client's answer, with Edit's agent's turn on the project when one runs (`agentRunning`); Edit's agent's own answers as they are. */
+function withAgentRunning(app: App, tool: string, args: Record<string, unknown>, scope: string | null, caller: Caller, content: Content[]): Content[] {
+  if (caller.inApp || SAYS_RUNNING.has(tool) || handlerFor(tool)?.noProject === true) return content;
+  let project: string;
+  try {
+    project = app.store.resolve(targetProject(scope, typeof args.project_id === "string" ? args.project_id : null, tool));
+  } catch {
+    return content;
+  }
+  const running = agentRunning(app, project);
+  if (running === null) return content;
+  return [...content, { type: "text", text: stableStringify({ agent_running: { ...running, note: "Edit's own agent is working on this project now: the edit can change under you. Read get_edit_context again before planning on a revision; agent_running is gone from it once the turn ends." } }) }];
 }
 
 /** Tools a scoped connection may point at another project: they only read it. */
@@ -126,6 +212,7 @@ export async function call(
   args: Record<string, unknown>,
   scope: string | null,
   signal?: AbortSignal,
+  caller: Caller = IN_APP,
 ): Promise<Content[]> {
   const registered = handlerFor(name);
   // A long tool's run is shared by every call asking the same (`once`): one caller going doesn't stop it for the rest.
@@ -137,7 +224,7 @@ export async function call(
     app.store.emit({ type: "review-refused", project: scope, tool: name, message: `The agent was stopped from using ${name} while fixing review notes (notes come from people with the review link): ${scope}` });
     throw new Error(refused);
   }
-  if (registered?.noProject === true) return registered.handler({ app, args, projectId: "", scope, ...ends });
+  if (registered?.noProject === true) return registered.handler({ app, args, projectId: "", scope, caller, ...ends });
   const projectId = app.store.resolve(targetProject(scope, asked, name));
   if (registered === undefined) {
     if (TOOLS.some((tool) => tool.name === name)) throw new Error(`${name} is not available`);
@@ -151,7 +238,7 @@ export async function call(
   const asAgent = async (): Promise<Content[]> => {
     const state = { active: true, tool: name };
     try {
-      return withPictureFiles(join(app.store.cacheDir(), TOOL_PICTURES), projectId, await agentCalls.run(state, () => registered.handler({ app, args, projectId, scope, ...ends })));
+      return withPictureFiles(join(app.store.cacheDir(), TOOL_PICTURES), projectId, await callers.run(caller, () => agentCalls.run(state, () => registered.handler({ app, args, projectId, scope, caller, ...ends }))));
     } finally {
       state.active = false;
     }

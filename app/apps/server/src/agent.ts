@@ -1153,7 +1153,8 @@ export class Agents implements seams.AgentPanel {
       tools: [...effects.FILE_TOOLS],
       allowedTools: ["mcp__edit", ...effects.fileRules(code)],
       permissionMode: "dontAsk",
-      mcpServers: { edit: { type: "http", url: `http://127.0.0.1:${this.port}/mcp?project=${projectOf(project)}` } },
+      // `by=edit`: its calls are Edit's own agent's (mcp/index.ts `whoOf`), told apart from an outside client's.
+      mcpServers: { edit: { type: "http", url: `http://127.0.0.1:${this.port}/mcp?project=${projectOf(project)}&by=edit` } },
       systemPrompt: agentInstructions(live.project),
       includePartialMessages: true,
       // A stop for a runaway turn (a whole edit is a few hundred tool calls); a turn

@@ -49,7 +49,8 @@ import { shareLine } from "./export_prep.ts";
 import * as speeds from "./export_speeds.ts";
 import * as effects from "./effects.ts";
 import { readState, writeAtomic } from "./files.ts";
-import { registerTool, text, type ToolCall } from "./mcp/registry.ts";
+import { IN_APP, registerTool, text, type Caller, type ToolCall } from "./mcp/registry.ts";
+import * as noteFixes from "./changes.ts";
 import type { Clip, ExportOptions, Project, ScriptJob } from "./model.ts";
 import { join } from "./paths.ts";
 import { defaultExportPath } from "./server_seam.ts";
@@ -78,8 +79,6 @@ const FIX_TURN_MS = 3 * 60 * 60_000;
 const RETRY_MS = 30 * 60_000;
 /** …this many times in all; then it's left for the team (the audit, Oct 23: a new Opus turn every 30 minutes, forever). */
 export const MAX_ATTEMPTS = 2;
-/** Times one feedback fix sends a note to the agent while its turns end without answering it. */
-const FIX_TRIES = 4;
 /** Changed stretches closer than this (frames: a second) are one band. */
 const JOIN_SECONDS = 1;
 
@@ -1807,7 +1806,7 @@ export function fixMessage(project: Project, shared: Shared | undefined, notes: 
     `${asked ? "Open" : "(Edit, automatically) New"} feedback on this edit's review${shared === undefined ? "" : ` (${shared.url})`}: ${notes.length} note${notes.length === 1 ? "" : "s"}. ` +
     "Fix them across the video, the team's words being what they want. " +
     'After each note, call feedback_done {note: "<its id>", summary: "<one line: what you changed>"}; for one you can\'t or shouldn\'t do, feedback_unfixed {note, reason}; a question (kind: question) gets feedback_answer {note, answer} and no change. A kind names the change wanted (a blur, a mute, music…): keep to it; "everywhere" means across the whole video. ' +
-    "Answer every note in this turn, however many there are: work through them all, one after another, and end the turn only when each has its feedback_done, feedback_unfixed or feedback_answer (Edit sends back any you leave). " +
+    "Answer every note in this turn, however many there are: work through them all, one after another, and end the turn only when each has its feedback_done, feedback_unfixed or feedback_answer (any you leave stay open, and the person is told). " +
     "Then mute_house_words once if subtitles changed, and finish with a line per note. " +
     // Sphe, Nov 21: the fix isn't published by itself; the person puts it up, or asks the agent to.
     "Nothing goes up on the review by itself: end by telling the user it's fixed in the edit, and that it goes up on the review link when they ask you to put it up, or from Export → Send for feedback; don't export or share it yourself in this turn.\n" +
@@ -1835,39 +1834,6 @@ function clock(seconds: number): string {
 }
 
 /**
- * What changed between two versions of a project, as clip ids and merged
- * stretches (frames): clips added, removed, or changed in anything but where
- * they start (a ripple that only moves the rest along isn't a change).
- */
-export function changes(before: Project, after: Project): { clips: string[]; ranges: [number, number][] } {
-  const was = new Map(before.clips.map((clip) => [clip.id, clip]));
-  const now = new Map(after.clips.map((clip) => [clip.id, clip]));
-  const same = (a: Clip, b: Clip) => JSON.stringify({ ...a, start: 0 }) === JSON.stringify({ ...b, start: 0 });
-  const touched: Clip[] = [];
-  const ids: string[] = [];
-  for (const [id, clip] of now) {
-    const old = was.get(id);
-    if (old === undefined || !same(old, clip)) {
-      touched.push(clip);
-      ids.push(id);
-    }
-  }
-  for (const [id, clip] of was) if (!now.has(id)) touched.push(clip);
-  const join = Math.round(JOIN_SECONDS * fpsOf(after));
-  const spans = touched.map((clip): [number, number] => [clip.start, clipEnd(clip)]).sort((a, b) => a[0] - b[0]);
-  const ranges: [number, number][] = [];
-  for (const span of spans) {
-    const last = ranges[ranges.length - 1];
-    if (last !== undefined && span[0] <= last[1] + join) last[1] = Math.max(last[1], span[1]);
-    else ranges.push([...span]);
-  }
-  return { clips: ids, ranges };
-}
-
-/** The project as it was when the agent began each project's current note (its fix is the difference). */
-const checkpoints = new Map<string, Project>();
-
-/**
  * The note an agent means: its id, or a start of it only one of the
  * project's notes has (Oct 30: a turn resumed after a restart had only the
  * ids' starts, and the review refused them all); a reply is its note's (the
@@ -1886,26 +1852,25 @@ export function noteIdOf(home: string, projectId: string, given: string): string
 }
 
 /**
- * Records the agent's fix of a note: what changed since the last one, kept
- * here with the note (the timeline shows it). Nothing is said on the review
+ * Records the agent's fix of a note: what it says it changed (`which`), else
+ * what changed since the note was taken that's no other agent's and no other
+ * note's (changes.ts `fixFor`), kept here with the note (the timeline shows it). Nothing is said on the review
  * yet: the note reads as fixed there once a version carrying the fix is up
  * (`markCarried`), as a fix is no longer shared by itself (Sphe, Nov 21). It
  * stays open here too, as the review has it (a look at the review must not
  * take it for reopened), and leaves Home's count (`openCounts`).
  */
-export async function done(app: App, projectId: string, given: string, summary: string): Promise<Note["fix"]> {
+export async function done(app: App, projectId: string, given: string, summary: string, by: string = IN_APP.key, which: Which = {}): Promise<NonNullable<Note["fix"]> & { others: number }> {
   const live = app.store.get(projectId);
   if (live === null) throw new Error("no such project");
   const home = app.store.home;
   const noteId = noteIdOf(home, projectId, given);
   const note = read(home).notes[noteId];
   if (note === undefined || note.project !== projectId) throw new Error(`no note ${noteId} on this project's review`);
-  const before = checkpoints.get(projectId) ?? live.project;
-  const changed = changes(before, live.project);
+  const { others, ...changed } = noteFixes.fixFor(app, projectId, noteId, by, which, note.claimed);
   // Repack's limit is 2000 characters: what's written there is short anyway.
   const said = summary.length > 1900 ? `${summary.slice(0, 1899)}…` : summary;
   const fix = { ...changed, summary: said, at: Date.now() };
-  checkpoints.set(projectId, structuredClone(live.project));
   update(home, (saved) => {
     const own = saved.notes[noteId];
     if (own === undefined) return;
@@ -1914,8 +1879,11 @@ export async function done(app: App, projectId: string, given: string, summary: 
     // version carries the new fix all the same.
     own.pending = { version: null };
   });
-  return fix;
+  return { ...fix, others };
 }
+
+/** What a fix was, as the agent says it (feedback_done's clips or ranges): ids, or frames. */
+type Which = { clips?: string[]; ranges?: [number, number][] };
 
 /**
  * A version went up as `version`, its edit taken at `taken`: each note fixed
@@ -1995,8 +1963,7 @@ export async function unfixed(app: App, projectId: string, given: string, reason
     const own = saved.notes[noteId];
     if (own !== undefined) own.unfixed = reason;
   });
-  const live = app.store.get(projectId);
-  if (live !== null) checkpoints.set(projectId, structuredClone(live.project));
+  noteFixes.noteSettled(noteId);
 }
 
 // ---------------------------------------------------------------------------
@@ -2414,31 +2381,33 @@ export async function adopt(app: App, projectId: string): Promise<Shared | undef
  * fixed on the review once that version is up (`markCarried`). Any of the
  * team's own notes the turn didn't answer go back in their queue. The only way
  * the agent is set on the notes. `again`: notes the agent left before are taken too.
+ *
+ * `caller`: who asked. Only Edit's own agent's turn is followed (`followFix`);
+ * an outside MCP client's pull takes the notes for that client and starts
+ * nothing (Dec 1, #28: an outside client's pull had Edit start its own paid
+ * turn on the notes while the client was still reading them). `peek`: the
+ * open notes read back, nothing taken or claimed.
  */
-export async function pullFeedback(app: App, projectId: string, again = false): Promise<string> {
+export async function pullFeedback(app: App, projectId: string, again = false, options: { caller?: Caller; peek?: boolean } = {}): Promise<string> {
   const live = app.store.get(projectId);
   if (live === null) throw new Error("no such project");
   if (!cloud.enabled()) throw new Error("pulling the feedback needs Edit's cloud (sign in)");
+  const caller = options.caller ?? IN_APP;
+  if (options.peek === true) return peekFeedback(app, projectId, again);
   const home = app.store.home;
   const said: string[] = [];
   // The team's own notes first: they don't wait on the review.
-  const own = await editNotes.take(app, projectId, again);
+  const own = await editNotes.take(app, projectId, again, caller.key);
   const shared = read(home).shared[projectId] ?? (await adopt(app, projectId));
   let mine: Note[] = [];
   let taken = 0;
-  let before = timelineHash(live.project);
   if (shared === undefined) {
     if (own.length === 0) said.push("This project hasn't been shared for review, and the team left no notes in Edit to fix.");
   } else if (readying.has(projectId)) {
     said.push("The review's notes are being fixed already (an earlier pull): leave them to that run.");
   } else {
     await poll(app);
-    const state = read(home);
-    const open = Object.values(state.notes)
-      .filter((note) => note.project === projectId && note.parentId === null && note.fromApp !== true && note.status === "open" && note.fix === undefined)
-      .filter((note) => note.asks?.intent !== "fyi")
-      .sort((a, b) => (a.ms ?? 0) - (b.ms ?? 0) || a.createdAt - b.createdAt);
-    const left = open.filter((note) => note.unfixed !== undefined);
+    const { open, left } = openNotes(home, projectId);
     const wanted = again ? open : open.filter((note) => note.unfixed === undefined);
     if (wanted.length === 0) {
       said.push(`No open notes to fix on the review (${shared.url})${left.length > 0 ? `: ${left.length} you left before (feedback_unfixed); pull_feedback {again: true} takes those too` : ""}.`);
@@ -2455,14 +2424,13 @@ export async function pullFeedback(app: App, projectId: string, again = false): 
     }
   }
   if (own.length === 0 && mine.length === 0) return `${said.join(" ")} Nothing to fix: say so to the user.`;
-  before = timelineHash(live.project);
-  checkpoints.set(projectId, structuredClone(live.project));
+  const before = timelineHash(live.project);
   const parts: string[] = [];
   if (own.length > 0) {
     parts.push(editNotes.message(live.project, own));
     const ids = own.map((note) => note.id);
-    void editNotes.requeueAfterTurn(app, projectId, ids).catch((error: unknown) => diag.warn("notes", `${live.project.name}: putting unanswered notes back: ${diag.messageOf(error)}`));
-    diag.info("notes", `${live.project.name}: asked in the chat: the agent is fixing ${own.length} of the team's note(s)`);
+    if (caller.inApp) void editNotes.requeueAfterTurn(app, projectId, ids).catch((error: unknown) => diag.warn("notes", `${live.project.name}: putting unanswered notes back: ${diag.messageOf(error)}`));
+    diag.info("notes", `${live.project.name}: ${caller.inApp ? "asked in the chat: the agent is" : `${caller.key} (over MCP) is`} fixing ${own.length} of the team's note(s)`);
   }
   if (mine.length > 0) {
     update(home, (saved) => {
@@ -2474,23 +2442,64 @@ export async function pullFeedback(app: App, projectId: string, again = false): 
         if (again) delete one.unfixed;
       }
     });
+    const ids = mine.map((note) => note.id);
+    noteFixes.noteTaken(app, projectId, ids, caller.key);
     const state = read(home);
     const replies = Object.values(state.notes).filter((note) => note.project === projectId && note.parentId !== null);
     const stills = await boxStills(home, projectId, shared, mine);
-    reviewGuard.reviewTurnNow(projectId);
-    const ids = mine.map((note) => note.id);
-    readying.add(projectId);
-    noteFix(home, projectId, { reviewId: null, noteIds: ids, before, at: Date.now() });
-    diag.info("review", `${live.project.name}: asked in the chat: the agent is fixing ${mine.length} review note(s)`);
-    void followFix(app, projectId, null, ids)
-      .catch((error: unknown) => diag.warn("review", `${live.project.name}: the pulled feedback: ${diag.messageOf(error)}`))
-      .finally(() => {
-        noteFix(home, projectId, null);
-        readying.delete(projectId);
-      });
+    if (caller.inApp) {
+      reviewGuard.reviewTurnNow(projectId);
+      readying.add(projectId);
+      noteFix(home, projectId, { reviewId: null, noteIds: ids, before, at: Date.now() });
+      diag.info("review", `${live.project.name}: asked in the chat: the agent is fixing ${mine.length} review note(s)`);
+      void followFix(app, projectId, null, ids)
+        .catch((error: unknown) => diag.warn("review", `${live.project.name}: the pulled feedback: ${diag.messageOf(error)}`))
+        .finally(() => {
+          noteFix(home, projectId, null);
+          readying.delete(projectId);
+        });
+    } else {
+      diag.info("review", `${live.project.name}: ${caller.key} (over MCP) took ${mine.length} review note(s) to fix; Edit's agent isn't set on them`);
+    }
     parts.push(fixMessage(live.project, shared, mine, replies, stills, true) + (taken > 0 ? `\n(${taken} more open note(s) are being fixed by another run and aren't yours.)` : ""));
   }
   if (said.length > 0) parts.push(said.join(" "));
+  return parts.join("\n\n");
+}
+
+/** The review's open notes on a project, oldest moment first (not replies, not the app's own, not FYIs), and those of them left before (feedback_unfixed). */
+function openNotes(home: string, projectId: string): { open: Note[]; left: Note[] } {
+  const open = Object.values(read(home).notes)
+    .filter((note) => note.project === projectId && note.parentId === null && note.fromApp !== true && note.status === "open" && note.fix === undefined)
+    .filter((note) => note.asks?.intent !== "fyi")
+    .sort((a, b) => (a.ms ?? 0) - (b.ms ?? 0) || a.createdAt - b.createdAt);
+  return { open, left: open.filter((note) => note.unfixed !== undefined) };
+}
+
+/**
+ * pull_feedback {peek: true}: the open notes, the team's in Edit and the
+ * review's, read back as pull_feedback would give them, and nothing taken:
+ * none claimed, none marked sent, no turn followed (Dec 1, #28: an outside
+ * client wanted to read the notes and ask the person before changing anything).
+ */
+async function peekFeedback(app: App, projectId: string, again: boolean): Promise<string> {
+  const live = app.store.get(projectId)!;
+  const home = app.store.home;
+  const own = (await editNotes.list(app, projectId)).filter((note) => note.status === "queued" || (again && note.status === "left"));
+  const shared = read(home).shared[projectId] ?? (await adopt(app, projectId));
+  if (shared !== undefined) await poll(app);
+  const { open } = openNotes(home, projectId);
+  const notes = again ? open : open.filter((note) => note.unfixed === undefined);
+  const fixing = notes.filter((note) => note.claimed !== undefined).length;
+  const parts = [
+    `Read only (peek): nothing was taken. pull_feedback without peek takes these before you fix them.${fixing > 0 ? ` ${fixing} of the review's are being fixed already (taken by an earlier pull).` : ""}`,
+  ];
+  if (own.length > 0) parts.push(editNotes.message(live.project, own));
+  if (shared !== undefined && notes.length > 0) {
+    const replies = Object.values(read(home).notes).filter((note) => note.project === projectId && note.parentId !== null);
+    parts.push(fixMessage(live.project, shared, notes, replies, {}, true));
+  }
+  if (parts.length === 1) parts.push(shared === undefined ? "This project hasn't been shared for review, and the team left no notes in Edit." : `No open notes on the review (${shared.url}), and none of the team's waiting in Edit.`);
   return parts.join("\n\n");
 }
 
@@ -2576,16 +2585,18 @@ export function onLatest(home: string, project: string): Note[] {
  * the agent fixes things, it shouldn't just automatically publish as V2"): the
  * person puts it up from the Export dialog or asks the agent to, and the notes
  * it fixed read as fixed on the review once that version is up
- * (`markCarried`). Notes the turn left unanswered are sent back to it first.
- * Notes that came in while it worked wait for the next pull, as any do.
- * `reviewId`: an older build's Ready for changes, carried over a restart: its
- * page is told how the fixes go up.
+ * (`markCarried`). Notes the turn left unanswered stay open, taken again by
+ * the next pull, and the chat says so in a line: no turn is started for them
+ * (Dec 1, #28: the send-back started a $75 turn nobody asked for, on an
+ * outside client's pull; Sphe: no automatic follow-ups, the team's prompts are
+ * theirs). Notes that came in while it worked wait for the next pull, as any
+ * do. `reviewId`: an older build's Ready for changes, carried over a restart:
+ * its page is told how the fixes go up.
  */
-async function followFix(app: App, project: string, reviewId: string | null, noteIds: string[], every = followMs, sent: Record<string, number> = {}, last: string[] | null = null): Promise<void> {
+async function followFix(app: App, project: string, reviewId: string | null, noteIds: string[], every = followMs): Promise<void> {
   const home = app.store.home;
-  const panel = seams.agentPanel(app);
   const mine = noteIds.flatMap((id) => (read(home).notes[id] ? [read(home).notes[id]!] : []));
-  // Follow the turn (and Edit's own follow-ups to it) to its end, saying how many notes are answered.
+  // Follow the turn to its end, saying how many notes are answered.
   const began = Date.now();
   let said = 0;
   let quiet = 0;
@@ -2597,63 +2608,31 @@ async function followFix(app: App, project: string, reviewId: string | null, not
       said = answered;
       await progress(reviewId, { stage: answered < mine.length ? `Fixing note ${answered + 1} of ${mine.length}` : "Checking the fixes", done: answered });
     }
-    // Ended when it's stopped running for two looks in a row (a follow-up turn may start between).
+    // Ended when it's stopped running for two looks in a row (a queued message's turn may start between).
     quiet = turnOf(app, project).running === true ? 0 : quiet + 1;
     if (quiet >= 2) break;
   }
   if (Date.now() - began >= FIX_TURN_MS) throw new Error("the agent's turn ran for three hours without ending");
   const after = app.store.get(project);
   if (after === null) throw new Error("the project went while it was being fixed");
-  // Notes the turn ended without answering (no feedback_done, feedback_unfixed
-  // or feedback_answer) go back to the agent (Nov 6, JJ's Cops Realize: the
-  // turn compacted 2 minutes in, fixed 7 of 31 notes, said "this round is not
-  // finished", and v2 went up with the other 22 untouched). Each is sent
-  // FIX_TRIES times at most, and only while the last send got some answered;
-  // what's still unanswered then is left on the page, saying so, never shown
-  // as queued.
   const notesNow = read(home).notes;
   const unanswered = noteIds.filter((id) => {
     const note = notesNow[id];
     return note !== undefined && note.status === "open" && note.fix === undefined && note.unfixed === undefined;
   });
   if (unanswered.length > 0) {
-    const stuck = last !== null && last.every((id) => unanswered.includes(id));
-    const again = stuck ? [] : unanswered.filter((id) => (sent[id] ?? 1) < FIX_TRIES);
-    if (again.length > 0) {
-      const state = read(home);
-      const left = again.flatMap((id) => (state.notes[id] ? [state.notes[id]!] : []));
-      update(home, (saved) => {
-        for (const id of again) {
-          const own = saved.notes[id];
-          if (own === undefined) continue;
-          own.claimed = Date.now();
-          own.attempts = (own.attempts ?? 0) + 1;
-        }
-      });
-      const replies = Object.values(state.notes).filter((note) => note.project === project && note.parentId !== null);
-      reviewGuard.reviewTurnNext(project);
-      await panel.send(
-        project,
-        `(Edit, automatically) Your turn ended with ${again.length} of the ${noteIds.length} notes unanswered: no feedback_done, feedback_unfixed or feedback_answer for them. ` +
-          "Fix every one of them now, in this turn, and answer each; don't end the turn with a list of what's left.\n" +
-          fixMessage(after.project, state.shared[project], left, replies, await boxStills(home, project, state.shared[project], left)),
-        null,
-        null,
-      );
-      diag.info("review", `${after.project.name}: the feedback fix's turn left ${unanswered.length} of ${noteIds.length} note(s) unanswered; sent ${again.length} back to the agent`);
-      const tried = { ...sent };
-      for (const id of again) tried[id] = (tried[id] ?? 1) + 1;
-      await progress(reviewId, { stage: `Fixing the ${again.length} note${again.length === 1 ? "" : "s"} still open`, done: noteIds.length - unanswered.length });
-      await followFix(app, project, reviewId, noteIds, every, tried, again);
-      return;
+    // Not "being fixed" any more: open, for the next pull to take.
+    update(home, (saved) => {
+      for (const id of unanswered) delete saved.notes[id]?.claimed;
+    });
+    for (const id of unanswered) noteFixes.noteSettled(id);
+    const line = `${unanswered.length} of the ${noteIds.length} review notes weren't answered in that turn: they're still open. Ask to pull the feedback again to carry on.`;
+    try {
+      seams.agentPanel(app).note?.(project, line);
+    } catch (error) {
+      diag.warn("review", `${after.project.name}: saying what's left in the chat: ${diag.messageOf(error)}`);
     }
-    const tries = Math.max(...unanswered.map((id) => sent[id] ?? 1));
-    diag.warn("review", `${after.project.name}: ${unanswered.length} note(s) still unanswered after ${tries} tr${tries === 1 ? "y" : "ies"}; left open on the review`);
-    for (const id of unanswered) {
-      await unfixed(app, project, id, `Edit's agent didn't get to this note (asked ${tries} time${tries === 1 ? "" : "s"}): it's tried again when the team pulls the feedback in Edit.`).catch((error: unknown) =>
-        diag.warn("review", `${after.project.name}: leaving ${id} open: ${diag.messageOf(error)}`),
-      );
-    }
+    diag.info("review", `${after.project.name}: the feedback fix's turn left ${unanswered.length} of ${noteIds.length} note(s) unanswered; left open, nothing sent back`);
   }
   const fixed = read(home).notes;
   const count = noteIds.filter((id) => fixed[id]?.fix !== undefined).length;
@@ -2760,34 +2739,57 @@ export function forReviewer(given: string): string {
 }
 
 /**
- * One of the team's own notes (edit_notes.ts) the agent fixed: what changed
- * since the note before, kept with it, as a review note's fix is.
+ * One of the team's own notes (edit_notes.ts) the agent fixed: what it says
+ * it changed, else what changed since it was taken (changes.ts `fixFor`),
+ * kept with it, as a review note's fix is.
  */
-async function appDone(app: App, projectId: string, id: string, summary: string): Promise<Note["fix"]> {
-  const live = app.store.get(projectId);
-  if (live === null) throw new Error("no such project");
-  const changed = changes(checkpoints.get(projectId) ?? live.project, live.project);
+async function appDone(app: App, projectId: string, id: string, summary: string, by: string, which: Which): Promise<NonNullable<Note["fix"]> & { others: number }> {
+  const { others, ...changed } = noteFixes.fixFor(app, projectId, `${editNotes.PREFIX}${id}`, by, which);
   await editNotes.done(app, projectId, id, { summary, ...changed });
-  checkpoints.set(projectId, structuredClone(live.project));
-  return { ...changed, summary, at: Date.now() };
+  return { ...changed, summary, at: Date.now(), others };
 }
 
-registerTool("feedback_done", async ({ app, args, projectId }: ToolCall) => {
+/** feedback_done's `clips` (ids) and `ranges` ([start, end] seconds, made frames), when the agent says which its fix was. */
+function whichOf(args: Record<string, unknown>, fps: number): Which {
+  const out: Which = {};
+  if (args.clips !== undefined) {
+    if (!Array.isArray(args.clips) || !args.clips.every((one) => typeof one === "string")) throw new Error("clips is a list of clip ids");
+    if (args.clips.length > 0) out.clips = args.clips as string[];
+  }
+  if (args.ranges !== undefined) {
+    const ok = Array.isArray(args.ranges) && args.ranges.every((one) => Array.isArray(one) && one.length === 2 && one.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0) && one[1] > one[0]);
+    if (!ok) throw new Error("ranges is a list of [start, end] in timeline seconds, end after start");
+    if ((args.ranges as unknown[]).length > 0) out.ranges = (args.ranges as [number, number][]).map(([start, end]) => [Math.round(start * fps), Math.round(end * fps)]);
+  }
+  if (out.clips !== undefined && out.ranges !== undefined) throw new Error("give clips or ranges, not both");
+  return out;
+}
+
+registerTool("feedback_done", async ({ app, args, projectId, caller }: ToolCall) => {
   const note = str(args.note);
   const given = str(args.summary);
   if (note === null || given === null) throw new Error("note (its id) and summary (one line: what you changed) are required");
+  const live = app.store.get(projectId);
+  if (live === null) throw new Error("no such project");
+  const fps = fpsOf(live.project);
+  const which = whichOf(args, fps);
+  const by = (caller ?? IN_APP).key;
   const own = editNotes.idOf(note);
   const summary = own === null ? forReviewer(given) : given.slice(0, 1900);
-  const fix = own === null ? await done(app, projectId, note, summary) : await appDone(app, projectId, own, summary);
-  const fps = fpsOf(app.store.get(projectId)!.project);
+  const fix = own === null ? await done(app, projectId, note, summary, by, which) : await appDone(app, projectId, own, summary, by, which);
+  const said = which.clips !== undefined || which.ranges !== undefined;
   return text(
     stableStringify({
       note,
-      changed: (fix?.ranges ?? []).map(([start, end]) => `${fixed(start / fps, 2)}–${fixed(end / fps, 2)}s`),
-      clips: fix?.clips.length ?? 0,
+      changed: fix.ranges.map(([start, end]) => `${fixed(start / fps, 2)}–${fixed(end / fps, 2)}s`),
+      clips: fix.clips.length,
       // Where it stands, as the agent says it (Nov 22: it said "the note is marked done" before it was on the site).
       status: own === null ? REVIEW_NOTE_FIXED : "done on the team's note in Edit",
-      ...(fix !== undefined && fix.ranges.length === 0 ? { warning: "nothing changed since the last note: was it fixed?" } : {}),
+      ...(fix.ranges.length === 0
+        ? { warning: "nothing you changed since you took this note is left that isn't another note's or another agent's: if its fix was earlier, or Edit's agent made it, say which with clips or ranges" }
+        : !said && fix.others > 0
+          ? { check: `${fix.others} other note${fix.others === 1 ? "" : "s"} you took ${fix.others === 1 ? "is" : "are"} still open, and this is everything you changed since you took it: if some of it was theirs, call feedback_done again with this note's clips or ranges` }
+          : {}),
     }),
   );
 });
@@ -2810,8 +2812,7 @@ registerTool("feedback_unfixed", async ({ app, args, projectId }: ToolCall) => {
   const own = editNotes.idOf(note);
   if (own !== null) {
     await editNotes.left(app, projectId, own, given.slice(0, 1900));
-    const live = app.store.get(projectId);
-    if (live !== null) checkpoints.set(projectId, structuredClone(live.project));
+    noteFixes.noteSettled(`${editNotes.PREFIX}${own}`);
     return text(`left ${note}, saying why on the note`);
   }
   const reason = forReviewer(given);
@@ -2833,6 +2834,7 @@ registerTool("feedback_answer", async ({ app, args, projectId }: ToolCall) => {
   const inApp = editNotes.idOf(asked);
   if (inApp !== null) {
     await editNotes.done(app, projectId, inApp, { summary: `Answer: ${given.slice(0, 1890)}`, clips: [], ranges: [] });
+    noteFixes.noteSettled(`${editNotes.PREFIX}${inApp}`);
     return text(`answered ${asked} on the note`);
   }
   const answer = forReviewer(given);
@@ -2849,10 +2851,13 @@ registerTool("feedback_answer", async ({ app, args, projectId }: ToolCall) => {
       found.fix = { clips: [], ranges: [], summary: `Answer: ${answer}`, at: Date.now() };
     }
   });
+  noteFixes.noteSettled(note);
   return text(`answered ${note} on the review`);
 });
 
-registerTool("pull_feedback", async ({ app, args, projectId }: ToolCall) => text(args.done === true ? await doneFeedback(app, projectId) : await pullFeedback(app, projectId, args.again === true)));
+registerTool("pull_feedback", async ({ app, args, projectId, caller }: ToolCall) =>
+  text(args.done === true ? await doneFeedback(app, projectId) : await pullFeedback(app, projectId, args.again === true, { caller: caller ?? IN_APP, peek: args.peek === true })),
+);
 
 /**
  * The review's notes already fixed, each with what was done for it, taking

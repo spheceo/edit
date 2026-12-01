@@ -62,7 +62,25 @@ export function fitTypingSounds(project: Project): number {
   return changed;
 }
 
-/** Typing sounds that start before or after their line, or play on once it's typed (`typing_sound_off`). */
+/**
+ * Whether a coded effect (Edit V2: its picture drawn from its code) shows
+ * under `clip`: its lines type as its code says, and nothing of that is known
+ * here (no typewriter text clips, no "desktop line" markers).
+ */
+function overCodedEffect(project: Project, clip: Clip): boolean {
+  const coded = new Set(project.media.filter((one) => typeof one.effect === "string" && one.effect !== "").map((one) => one.id));
+  if (coded.size === 0) return false;
+  return project.clips.some((other) => other.type === "video" && coded.has(other.media) && other.start < clipEnd(clip) && clip.start < clipEnd(other));
+}
+
+/**
+ * Typing sounds that start before or after their line, or play on once it's
+ * typed (`typing_sound_off`). One over a coded effect with no typewriter line
+ * of its own isn't checked: the effect's lines type as its code says, which
+ * isn't known here (Dec 1, #34: every typewriter sound over a "sheet" effect
+ * was flagged, ~40 of them, timed right frame by frame, and the fix said to
+ * delete them).
+ */
 export function typingSoundsOff(project: Project): Record<string, unknown>[] {
   const lines = typedLines(project);
   const out: Record<string, unknown>[] = [];
@@ -74,6 +92,7 @@ export function typingSoundsOff(project: Project): Record<string, unknown>[] {
     if (line === null) {
       // Typing under nothing being typed: it was placed off its line (or the line moved).
       const under = lines.find(([from, to]) => from < clipEnd(clip) && clip.start < to) ?? null;
+      if (under === null && overCodedEffect(project, clip)) continue;
       out.push({ kind: "typing_sound_off", clip: clip.id, start: clip.start, ...(under !== null ? { line: under, fix: `start ${under[0]}, duration ${under[1] - under[0]}, source_in 0 (its line's first letter to its last)` } : { fix: "no line types here: delete it, or place it on a line's \"desktop line\" marker" }) });
       continue;
     }

@@ -35,7 +35,7 @@ test("a_plan_holds_over_the_agents_own_sounds_and_starring", () => {
   expect(onlySoundChanged(was, withClips([card, { ...card, id: "k3", name: "Horror · screenshot", start: 100 }]))).toBe(false);
 });
 
-import { capIssues, ISSUES_PER_KIND } from "../src/edit_tools.ts";
+import { capIssues, groupAlike, ISSUES_PER_KIND } from "../src/edit_tools.ts";
 
 test("an_audit_stays_readable_however_much_it_finds", () => {
   const many = Array.from({ length: 819 }, (_, at) => ({ kind: "unsubtitled_speech", start: at }));
@@ -50,4 +50,27 @@ test("an_audit_stays_readable_however_much_it_finds", () => {
   const later = capIssues([...many, ...cuts], true);
   expect(later.length).toBe(2 * (ISSUES_PER_KIND + 1));
   expect(later.at(-2)).toEqual({ kind: "unsubtitled_speech", more: 819 - ISSUES_PER_KIND, note: `${819 - ISSUES_PER_KIND} more unsubtitled_speech after these (fix these, then look again)` });
+});
+
+// Dec 1, #34: 40 rows of one flag, the same fix each, buried the audit's other findings.
+test("get_edit_context's audit gives issues alike but for where they are as one row with their count; ones needing their own fix stay apart", () => {
+  const fix = "no line types here: delete it, or place it on a line's \"desktop line\" marker";
+  const alike = Array.from({ length: 40 }, (_, at) => ({ kind: "typing_sound_off", clip: `t${at}`, start: at * 10, fix }));
+  const own = [{ kind: "typing_sound_off", clip: "x", start: 5, line: [6, 20], fix: "start 6, duration 14, source_in 0" }];
+  const loud = [{ kind: "music_loud", start: 3, fix: "-6 dB" }];
+  const read = groupAlike(capIssues([...own, ...alike, ...loud], true));
+  const grouped = read.filter((issue) => issue.count !== undefined);
+  expect(grouped).toHaveLength(1);
+  // The kind's first ISSUES_PER_KIND rows are the audit's (capIssues): one is the one with its own fix.
+  expect(grouped[0]).toMatchObject({ kind: "typing_sound_off", count: ISSUES_PER_KIND - 1, fix });
+  expect((grouped[0]!.clips as string[]).length).toBe(ISSUES_PER_KIND - 1);
+  // The one with its own fix and the other kind, as they were; the kind's "more after these" is still said (not all of it is the group).
+  expect(read).toContainEqual(own[0]!);
+  expect(read).toContainEqual(loud[0]!);
+  expect(read.filter((issue) => issue.more !== undefined)).toHaveLength(1);
+  // All of a kind alike: its "more after these" is folded into the count.
+  const only = groupAlike(capIssues(alike, true));
+  expect(only).toEqual([expect.objectContaining({ kind: "typing_sound_off", count: 40, note: `40 alike (${ISSUES_PER_KIND} listed): the same fix for each` })]);
+  // Fewer than four alike: each its own row.
+  expect(groupAlike(alike.slice(0, 3))).toEqual(alike.slice(0, 3));
 });

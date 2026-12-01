@@ -17,6 +17,7 @@
 import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
+import { noteTaken } from "./changes.ts";
 import { ApiError } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
 import type { Clip, Project } from "./model.ts";
@@ -141,15 +142,18 @@ export async function remove(app: App, projectId: string, id: string): Promise<v
   changed(app, projectId);
 }
 
-/** The project's queued notes, sent to the agent now (with `again`, the ones it left before too). */
-export async function take(app: App, projectId: string, again = false): Promise<AppNote[]> {
+/** The project's queued notes, sent to the agent now (with `again`, the ones it left before too); `by`: who took them (mcp/registry.ts `Caller.key`), whose changes are their fixes. */
+export async function take(app: App, projectId: string, again = false, by = "edit"): Promise<AppNote[]> {
   need();
   if (again) {
     const left = ((await cloud.query("edit:listNotes", { projectId })) as AppNote[]).filter((note) => note.status === "left");
     for (const note of left) await cloud.mutation("edit:resolveNote", { projectId, id: note.id, status: "queued" });
   }
   const sent = ((await cloud.mutation("edit:sendNotes", { projectId })) as AppNote[] | null) ?? [];
-  if (sent.length > 0) changed(app, projectId);
+  if (sent.length > 0) {
+    noteTaken(app, projectId, sent.map((note) => `${PREFIX}${note.id}`), by);
+    changed(app, projectId);
+  }
   return sent;
 }
 

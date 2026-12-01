@@ -6,6 +6,9 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import * as fs from "node:fs";
 
 import * as machine from "../src/machine.ts";
+import { callers, IN_APP, type Caller } from "../src/mcp/registry.ts";
+import { dispatch, whoOf, type Who } from "../src/mcp/index.ts";
+import { agentCalls } from "../src/store.ts";
 import * as reviewGuard from "../src/review_guard.ts";
 import * as reviews from "../src/reviews.ts";
 import { fixtureHome } from "./helpers/home.ts";
@@ -180,6 +183,84 @@ test("a review shared from another Mac is taken in from the cloud and pulled her
     running = false;
     const end = Date.now() + 5_000;
     while (Date.now() < end && (await reviews.pullFeedback(app, id).catch((error: Error) => error.message)).includes("being fixed already")) await Bun.sleep(20);
+  } finally {
+    cleanup();
+  }
+});
+
+// Dec 1, #28 and #33: an outside MCP client pulled the notes, and Edit started
+// its own $75 turn on them while the client was still reading; edit_history
+// called both agents "you"; and the client's first feedback_done was credited
+// with the whole round, Edit's agent's work in it.
+test("an outside client's pull starts nothing, peek takes nothing, Edit's agent at work is said, history tells them apart, and each note's fix is its own", async () => {
+  const { app, home, cleanup } = fixtureHome("pull-outside");
+  const id = app.store.create("Cops", { width: 1920, height: 1080, fps: 30 }).project.id;
+  const solid = (clip: string, start: number) => ({ id: clip, type: "solid", track: "v1", start, duration: 30, fill: [0, 0, 0, 1], opacity: 1, color: "blue", fade_in: 0, fade_out: 0 }) as never;
+  await app.store.update(id, "test", (project) => void project.clips.push(solid("c1", 0), solid("c2", 300), solid("c3", 600)));
+  let running = false;
+  const sent: string[] = [];
+  const said: string[] = [];
+  const turn = () => ({ running, entries: [{ kind: "user", text: "(Edit, background) the removal finished", at: Date.parse("2026-12-01T21:04:02Z"), by: "edit" }] });
+  (app as unknown as { agents: unknown }).agents = { chat: turn, turn, send: async (_project: string, text: string) => void sent.push(text), note: (_project: string, text: string) => void said.push(text) };
+  try {
+    fs.writeFileSync(`${home}/reviews.json`, JSON.stringify({ cursor: 0, notes: {}, shared: { [id]: { reviewId: "r1", url: "https://feedback.test/r/x", versions: [{ n: 1, timeline: "t", path: "/nowhere.mp4", fps: 30, durationMs: 10_000, clips: [] }] } } }));
+    const note = (noteId: string, text: string) => ({ noteId, reviewId: "r1", sourceId: id, parentId: null, anchor: { kind: "time", ms: 1000 }, status: "open", fromApp: false, version: 1, author: "Marc", text, createdAt: 1, updatedAt: 1 });
+    const calls = convex({
+      "reviews:changes": () => ({ notes: [note("n1", "cut too early"), note("n2", "louder music")], cursor: 1, more: false }),
+      "reviews:open": () => [{ sourceId: id, reviewId: "r1", approved: null }],
+      "reviews:claim": (args) => ({ claimed: args.noteIds }),
+    });
+    // The client says who it is; its later calls carry its session.
+    const greeting = whoOf(null, null);
+    await dispatch(app, { id: 1, method: "initialize", params: { clientInfo: { name: "codex" } } }, null, undefined, greeting);
+    const outside = whoOf(null, greeting.session);
+    expect(outside.caller).toEqual({ inApp: false, key: "codex" });
+    expect(whoOf("edit", greeting.session).caller.inApp).toBe(true);
+    const tool = async (name: string, args: Record<string, unknown>, who: Who | null = outside) => {
+      const reply = (await (who === null ? dispatch(app, { id: 2, method: "tools/call", params: { name, arguments: args } }, id) : dispatch(app, { id: 2, method: "tools/call", params: { name, arguments: { project_id: id, ...args } } }, null, undefined, who))) as { result: { content: { text: string }[]; isError: boolean } };
+      if (reply.result.isError) throw new Error(reply.result.content[0]!.text);
+      return reply.result.content.map((one) => one.text);
+    };
+    // A peek reads them and takes nothing.
+    const peeked = (await tool("pull_feedback", { peek: true }))[0]!;
+    expect(peeked).toContain("Read only (peek)");
+    expect(peeked).toContain("[n1]");
+    expect(calls.some((call) => call.path === "reviews:claim")).toBe(false);
+    expect(reviews.read(home).notes.n1!.claimed).toBeUndefined();
+    // The pull takes them for the client: no review turn, nothing followed, nothing sent to Edit's agent.
+    const pulled = (await tool("pull_feedback", {}))[0]!;
+    expect(pulled).toContain("[n1]");
+    expect(pulled).toContain("[n2]");
+    expect(reviewGuard.inReviewTurn(id)).toBe(false);
+    await Bun.sleep(200);
+    expect(sent).toEqual([]);
+    expect(said).toEqual([]);
+    expect(reviews.read(home).notes.n1!.claimed).toBeNumber();
+    // The client fixes both notes; Edit's agent changes c2 meanwhile.
+    const as = (caller: Caller, work: () => Promise<unknown>) => callers.run(caller, () => agentCalls.run({ active: true, tool: "update_clip" }, work));
+    const fade = (clip: string) => (project: { clips: { id: string; fade_in?: number }[] }) => void (project.clips.find((one) => one.id === clip)!.fade_in = 5);
+    await as(outside.caller, () => app.store.update(id, "agent", fade("c1") as never));
+    await as(IN_APP, () => app.store.update(id, "agent", fade("c2") as never));
+    await as(outside.caller, () => app.store.update(id, "agent", fade("c3") as never));
+    // Marked after both were fixed: n2 says which was its own, n1 gets what's left of the client's, never Edit's agent's c2.
+    const n2 = JSON.parse((await tool("feedback_done", { note: "n2", summary: "music up", clips: ["c3"] }))[0]!) as { changed: string[]; clips: number };
+    expect(n2).toMatchObject({ changed: ["20.00–21.00s"], clips: 1 });
+    const n1 = JSON.parse((await tool("feedback_done", { note: "n1", summary: "cut later" }))[0]!) as { changed: string[]; clips: number; warning?: string };
+    expect(n1).toMatchObject({ changed: ["0.00–1.00s"], clips: 1 });
+    expect(n1.warning).toBeUndefined();
+    expect(reviews.read(home).notes.n1!.fix!.clips).toEqual(["c1"]);
+    // History: the client's own changes are "you", Edit's agent's are named; Edit's agent reads the client by name.
+    const theirs = (await tool("edit_history", {}))[0]!;
+    expect(theirs).toContain("you (update_clip)");
+    expect(theirs).toContain("Edit's agent (update_clip)");
+    const ours = (await tool("edit_history", {}, null))[0]!;
+    expect(ours).toContain("another agent (codex, over MCP) (update_clip)");
+    // Edit's agent at work: the client's answers end with it; Edit's own agent isn't told of itself.
+    running = true;
+    const busy = await tool("edit_history", {});
+    expect(JSON.parse(busy.at(-1)!).agent_running).toMatchObject({ since: "2026-12-01T21:04:02.000Z", why: "Edit started it: (Edit, background) the removal finished" });
+    expect((await tool("edit_history", {}, null)).some((one) => one.includes("agent_running"))).toBe(false);
+    running = false;
   } finally {
     cleanup();
   }

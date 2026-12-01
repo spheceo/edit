@@ -1,7 +1,7 @@
 // This computer's check-in (saying whether it's busy, for accounts' Computers
 // page; the review page's "Ready for changes" that it also answered is gone,
-// Nov 22). A fix the team pulls sends back the notes its turn left
-// unanswered; a share's export follows one already running.
+// Nov 22). A fix the team pulls leaves the notes its turn didn't answer open
+// and starts no turn for them; a share's export follows one already running.
 
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 
@@ -193,29 +193,23 @@ test("a share whose export goes without a word (its process died, the event lost
   }
 }, 30_000);
 
-// Nov 6, JJ's Cops Realize: the turn fixed 7 of 31 notes, ended saying "this
-// round is not finished", and v2 was shared with the other 22 untouched. Asked
-// through Ready for changes then; through pull_feedback now, the only way the
-// agent is set on the notes (Nov 21), and nothing is shared at the end.
-test("a pulled fix whose turn ends with notes unanswered sends them back; one never answered is left saying so; nothing is shared", async () => {
+// Nov 6, JJ's Cops Realize: the turn fixed 7 of 31 notes and ended; Edit then
+// sent the rest back as turns of its own. Dec 1 (#28): that send-back started
+// a $75 turn nobody asked for, on an outside client's pull. Now the notes left
+// stay open for the next pull, and the chat says so in a line; no turn starts.
+test("a pulled fix whose turn ends with notes unanswered starts no turn: they stay open for the next pull, and the chat says so; nothing is shared", async () => {
   const { app, home, cleanup } = fixtureHome("ready-unanswered");
   const live = app.store.createAs("Cops", "bodycam", { width: 1920, height: 1080, fps: 30 });
   const id = live.project.id;
   // The turn that called pull_feedback is running.
   let running = true;
   const sent: string[] = [];
+  const notes: string[] = [];
   let exports = 0;
   idle(app, {
     chat: () => ({ running }),
-    send: async (project: string, text: string) => {
-      sent.push(text);
-      running = true;
-      setTimeout(() => {
-        // The first send back answers n2; the next answers nothing.
-        const which = sent.length === 1 ? ["n2"] : [];
-        void Promise.all(which.map((one) => reviews.unfixed(app, project, one, "answered"))).then(() => (running = false));
-      }, 30);
-    },
+    send: async (_project: string, text: string) => void sent.push(text),
+    note: (_project: string, text: string) => void notes.push(text),
   });
   (app as unknown as { exports: unknown }).exports = { running: () => false, runningFor: () => null, cancel: () => false, start: async () => void exports++ };
   try {
@@ -231,19 +225,24 @@ test("a pulled fix whose turn ends with notes unanswered sends them back; one ne
     await reviews.unfixed(app, id, "n1", "answered");
     running = false;
     const end = Date.now() + 15_000;
-    while (!calls.some((call) => call.path === "reviews:status" && call.args.noteId === "n3") && Date.now() < end) await Bun.sleep(20);
+    while (notes.length === 0 && Date.now() < end) await Bun.sleep(20);
     await reviews.settledForTests();
-    // Sent back twice: n2 and n3, then n3 alone; a send that answered nothing ends it.
-    expect(sent).toHaveLength(2);
-    expect(sent[0]).toContain("Your turn ended with 2 of the 3 notes unanswered");
-    expect(sent[0]).toContain("[n2]");
-    expect(sent[0]).not.toContain("[n1]");
-    expect(sent[1]).toContain("[n3]");
-    expect(sent[1]).not.toContain("[n2]");
-    const left = calls.filter((call) => call.path === "reviews:status" && call.args.noteId === "n3");
-    expect(left).toHaveLength(1);
-    expect(String(left[0]!.args.details)).toContain("didn't get to this note");
-    expect(String(left[0]!.args.details)).toContain("when the team pulls the feedback in Edit");
+    expect(sent).toEqual([]);
+    expect(notes).toEqual(["2 of the 3 review notes weren't answered in that turn: they're still open. Ask to pull the feedback again to carry on."]);
+    // Open, not "being fixed", and nothing said on the review for them.
+    const state = reviews.read(home).notes;
+    expect(state.n2).toMatchObject({ status: "open" });
+    expect(state.n2!.claimed).toBeUndefined();
+    expect(state.n3!.claimed).toBeUndefined();
+    expect(calls.filter((call) => call.path === "reviews:status").map((call) => call.args.noteId)).toEqual(["n1"]);
+    // The next pull takes them again.
+    running = true;
+    const again = await reviews.pullFeedback(app, id);
+    expect(again).toContain("[n2]");
+    expect(again).toContain("[n3]");
+    expect(again).not.toContain("[n1]");
+    running = false;
+    await reviews.settledForTests();
     expect(exports).toBe(0);
     expect(calls.some((call) => call.path === "reviews:publish" || call.path === "reviews:fixProgress")).toBe(false);
   } finally {

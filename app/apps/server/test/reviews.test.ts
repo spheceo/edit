@@ -3,12 +3,14 @@
 
 import { expect, test } from "bun:test";
 
+import { clipsChanged } from "../src/changes.ts";
 import type { Project } from "../src/model.ts";
+import * as patches from "../src/patch.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { boxStills, changes, clearOthers, fixMessage, frameNow, fullKeyOf, givenUp, heard, MAX_ATTEMPTS, noteIdOf, posterSecond, putOff, read, restoreArchived, shareable, waiting, type Note, type Version } from "../src/reviews.ts";
+import { boxStills, clearOthers, fixMessage, frameNow, fullKeyOf, givenUp, heard, MAX_ATTEMPTS, noteIdOf, posterSecond, putOff, read, restoreArchived, shareable, waiting, type Note, type Version } from "../src/reviews.ts";
 import { insertTime } from "../src/project.ts";
 import { fixtureHome, scratch } from "./helpers/home.ts";
 import * as tools from "../src/tools.ts";
@@ -104,9 +106,9 @@ test("a fix's changes are the clips added, removed or changed, not the ones a ri
   const sa = after.clips.find((one) => one.id === "sa")!;
   if (sa.type === "audio") sa.volume_db = -6;
   insertTime(after, 300, 15, new Set(["a", "sa"]), new Set());
-  const found = changes(before, after);
+  const found = clipsChanged(before, patches.diff(before, after));
   expect(found.clips.sort()).toEqual(["a", "sa"]);
-  expect(found.ranges).toEqual([[0, 315]]);
+  expect([...new Set(found.spans.map((span) => span.join("–")))]).toEqual(["0–315"]);
 });
 
 test("approving a version deletes the exports shared as the others, never the approved one's", () => {

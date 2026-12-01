@@ -40,3 +40,18 @@ test("a typing sound far from its line is flagged with the line it plays over", 
   expect(fitTypingSounds(p)).toBe(0);
   expect((typingSoundsOff(p) as Record<string, unknown>[]).map((issue) => issue.line)).toEqual([[100, 121]]);
 });
+
+// Dec 1, #34: every typewriter sound over a coded "sheet" effect was flagged (~40), each timed right frame by frame:
+// the effect's lines type as its code says, which the audit can't see.
+test("a typing sound over a coded effect with no typewriter line isn't checked; one over nothing is still flagged", () => {
+  const p = project();
+  p.clips = p.clips.filter((clip) => clip.id !== "line");
+  const sound = p.clips.find((clip) => clip.id === "snd") as AudioClip;
+  expect((typingSoundsOff(p) as Record<string, unknown>[]).map((issue) => String(issue.fix))).toEqual(['no line types here: delete it, or place it on a line\'s "desktop line" marker']);
+  p.media.push({ id: "papers", name: "case-papers", path: "/papers.mp4", kind: "video", duration: 10, width: 1920, height: 1080, fps: 30, has_audio: false, effect: "case-papers" } as never);
+  p.clips.push({ id: "sheet", track: p.tracks[0]!.id, start: 50, duration: 300, color: "blue", fade_in: 0, fade_out: 0, type: "video", media: "papers", source_in: 0, speed: 1 } as never);
+  expect(typingSoundsOff(p)).toEqual([]);
+  // Past the effect's end: flagged again.
+  Object.assign(sound, { start: 400 });
+  expect(typingSoundsOff(p)).toHaveLength(1);
+});

@@ -324,7 +324,7 @@ test("claude is the default provider and a turn streams text and edit tools onto
     expect(options.settingSources).toEqual([]);
     expect(options.strictMcpConfig).toBe(true);
     expect(options.pathToClaudeCodeExecutable).toBe("/test/claude");
-    expect(options.mcpServers).toEqual({ edit: { type: "http", url: `http://127.0.0.1:7700/mcp?project=${project}` } });
+    expect(options.mcpServers).toEqual({ edit: { type: "http", url: `http://127.0.0.1:7700/mcp?project=${project}&by=edit` } });
     expect(options.resume).toBeUndefined();
     expect(options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1000000");
     expect(String(options.systemPrompt)).toContain("call them directly");

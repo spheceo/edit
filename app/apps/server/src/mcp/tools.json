@@ -36,7 +36,7 @@
     "name": "other_projects"
   },
   {
-    "description": "Start here, once per stage: the revision (base_rev), sections, tracks, media, cut-ins' narration with word timings (word@seconds), footage blocks with notes, script_comments (each at a frame), speaker line counts, mechanical issues, and the clips a line each (id, track, type, [start,end) frames, media@source seconds, text, keyframed params). Subtitles are only counted. section (intro, story = between intro and outro, outro) or start/end (seconds) narrow everything to that span; clip_ids returns those clips in full (keyframes too). include_transcript adds the span's cached speech. Never needs get_project.",
+    "description": "Start here, once per stage: the revision (base_rev), sections, tracks, media, cut-ins' narration with word timings (word@seconds), footage blocks with notes, script_comments (each at a frame), speaker line counts, mechanical issues, and the clips a line each (id, track, type, [start,end) frames, media@source seconds, text, keyframed params). Subtitles are only counted. section (intro, story = between intro and outro, outro) or start/end (seconds) narrow everything to that span; clip_ids returns those clips in full (keyframes too). include_transcript adds the span's cached speech. Never needs get_project. Issues alike but for where they are come as one row with their count. To an outside MCP client, agent_running {since, why} says Edit's own agent is working on the project now (its other tools' answers end with it too).",
     "inputSchema": {
       "properties": {
         "clip_ids": {
@@ -1405,7 +1405,7 @@
     }
   },
   {
-    "description": "The feedback to fix, called first whenever the user mentions it (\"do you see feedback?\"). Two kinds: the team's own notes left in Edit at the playhead ([app:id]: their moment now, the clip there, a box drawn on the picture), and the review's open notes from Repack (feedback.spheceo.com), when Edit hasn't handed them to you ([id]). Fix them (each note is also a pattern: find its cause and fix it everywhere it is), and call feedback_done / feedback_unfixed / feedback_answer after each, with the id as given. Only when asked: nothing is pulled by itself. Nothing is shared when your turn ends: say it's fixed in the edit and goes up on the review link when they ask you to put it up (share_for_review) or from Export → Send for feedback. Any of the team's own notes you didn't answer go back in their queue. A note changes only what it names (Sphe, Dec 1: JJ asked for one picture per case on a title card and the agent built a new graphic and dropped a case): keep the graphic or style that's there, its design, background, fonts, layout, timing and sounds, and change only what the note names, such as its pictures or words. If the graphic can't do it, say so with feedback_unfixed rather than building a different one.",
+    "description": "The feedback to fix, called first whenever the user mentions it (\"do you see feedback?\"). Two kinds: the team's own notes left in Edit at the playhead ([app:id]: their moment now, the clip there, a box drawn on the picture), and the review's open notes from Repack (feedback.spheceo.com), when Edit hasn't handed them to you ([id]). Fix them (each note is also a pattern: find its cause and fix it everywhere it is), and call feedback_done / feedback_unfixed / feedback_answer after each, with the id as given. Only when asked: nothing is pulled by itself. Nothing is shared when your turn ends: say it's fixed in the edit and goes up on the review link when they ask you to put it up (share_for_review) or from Export → Send for feedback. Any of the team's own notes you didn't answer go back in their queue. peek: true reads them without taking them. An outside MCP client's pull takes them for that client: Edit's agent isn't set on them. A note changes only what it names (Sphe, Dec 1: JJ asked for one picture per case on a title card and the agent built a new graphic and dropped a case): keep the graphic or style that's there, its design, background, fonts, layout, timing and sounds, and change only what the note names, such as its pictures or words. If the graphic can't do it, say so with feedback_unfixed rather than building a different one.",
     "inputSchema": {
       "properties": {
         "again": {
@@ -1419,6 +1419,10 @@
         "done": {
           "description": "Read back the review's notes already fixed, each with what was done for it, taking nothing: for \"remember all of this for the future\".",
           "type": "boolean"
+        },
+        "peek": {
+          "description": "Read the open notes only: nothing is taken or claimed and no one is set on them (to show the user before changing anything). Pull again without peek to fix them.",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -1426,7 +1430,7 @@
     "name": "pull_feedback"
   },
   {
-    "description": "Marks a Repack review note fixed. Call it after each note Edit set you on, before the next: Edit works out what you changed since the note before (the clips and their stretch of the timeline), keeps it with the note so the timeline shows the change and the reviewer's words over it, and marks the note done on the review with your summary once a version carrying the fix is shared.",
+    "description": "Marks a Repack review note fixed. Call it after each note Edit set you on, before the next: Edit works out what you changed for it (the clips and their stretch of the timeline): the clips or ranges you give, else what changed since you took the note that isn't another agent's or another note's fix. It keeps that with the note so the timeline shows the change and the reviewer's words over it, and marks the note done on the review with your summary once a version carrying the fix is shared.",
     "inputSchema": {
       "properties": {
         "note": {
@@ -1440,6 +1444,23 @@
         "summary": {
           "description": "One line: what you changed for it.",
           "type": "string"
+        },
+        "clips": {
+          "description": "The clips its fix changed or added, by id: when several notes were fixed before marking them, so each gets its own.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ranges": {
+          "description": "Or the stretches its fix was, [start, end] in timeline seconds.",
+          "items": {
+            "items": {
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -4383,7 +4404,7 @@
   },
   {
     "name": "edit_history",
-    "description": "The project's newest changes, newest first: each revision with when, who made it (you and which tool, the person, or Edit by itself) and what it changed. Then any versions kept aside: this computer's edit that another computer's overtook (a conflict, a takeover), or an old \"(conflicted copy)\" folded in. For undo_changes.",
+    "description": "The project's newest changes, newest first: each revision with when, who made it (you and which tool, Edit's agent or another agent over MCP by its name, the person, or Edit by itself) and what it changed. Then any versions kept aside: this computer's edit that another computer's overtook (a conflict, a takeover), or an old \"(conflicted copy)\" folded in. For undo_changes.",
     "inputSchema": {
       "type": "object",
       "properties": {

@@ -2,6 +2,8 @@
 // tools.json, and each package registers the handlers for its tools here. A
 // declared tool nobody has registered answers that it isn't registered.
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import * as addons from "../addons.ts";
 import type { App } from "../app.ts";
 import declared from "./tools.json" with { type: "json" };
@@ -11,8 +13,27 @@ export type Content =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string };
 
+/**
+ * Who a tool call came from: Edit's own agent (the turn's connection,
+ * agent.ts) or another MCP client, by the name its `initialize` gave
+ * (clientInfo.name; "mcp" when it gave none). `key` tells them apart in what's
+ * kept (changes.ts, a note's fix): "edit", or the client's name.
+ */
+export interface Caller {
+  inApp: boolean;
+  key: string;
+}
+
+/** Edit's own agent, as its turns call (and what a call that says nothing of who it is counts as). */
+export const IN_APP: Caller = { inApp: true, key: "edit" };
+
+/** Who's making the tool call under way (mcp/index.ts `call`): what its saves are kept as (changes.ts). */
+export const callers = new AsyncLocalStorage<Caller>();
+
 export interface ToolCall {
   app: App;
+  /** Who called (`IN_APP` when not said). */
+  caller?: Caller;
   /** The tool's arguments (`{}` when none were sent). */
   args: Record<string, unknown>;
   /** The project it works on (resolved: explicit, the scope's, the UI's, else the most recent). */

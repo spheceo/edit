@@ -687,8 +687,9 @@ export interface Inserted {
  * across it plays on longer (its keyframes and words past `at` moving with
  * the rest). For a cut that clips a word: the clips in `lengthen` end at `at`
  * and play on into the new frames (the out point that cut "sir." short), so
- * the cut moves to `at + frames` and the subtitles ending on it, and a flash,
- * dip or whoosh across it, go with it; the clips in `early` start at `at` and
+ * the cut moves to `at + frames` and the subtitles and captions ending on it,
+ * and a flash, dip, coded effect or whoosh across it or ending on it (on any
+ * track), go with it; the clips in `early` start at `at` and
  * start that much sooner in their source (an in point that cut into a word),
  * the cut staying at `at` with the subtitles starting on it. A bed or a shot
  * whose source runs out ends where it did.
@@ -714,6 +715,23 @@ export function insertTime(project: Project, at: number, frames: number, lengthe
     if (media === undefined || media.kind === "image" || !(media.duration > 0)) return Number.POSITIVE_INFINITY;
     return media.duration - (clip.source_in + (clip.duration / fps) * clip.speed);
   };
+  const cutStays = early.size > 0;
+  // What marks a cut, not a stretch: a short flash, dip or coded effect (v1-flash) on any track, or a sound effect.
+  const mark = (clip: Clip) => {
+    if (subtitles.has(clip.track) || clip.duration > short) return false;
+    if (clip.type === "solid" || clip.type === "adjustment") return true;
+    if (clip.type === "video") return mediaOf(project, clip.media)?.effect !== undefined;
+    if (clip.type !== "audio") return false;
+    const media = footageMedia(project, clip);
+    return media?.kind === "audio";
+  };
+  // A sound or picture that ends on the cut to lead into it (a whoosh, a flash out): never a voice-over piece.
+  const leadsIn = (clip: Clip) => {
+    if (!mark(clip)) return false;
+    if (clip.type !== "audio") return true;
+    const media = mediaOf(project, clip.media);
+    return media !== undefined && isSoundEffect(media);
+  };
   for (const clip of project.clips) {
     const end = clipEnd(clip);
     const speed = clip.type === "video" || clip.type === "audio" ? clip.speed : 1;
@@ -725,23 +743,29 @@ export function insertTime(project: Project, at: number, frames: number, lengthe
       clip.duration += frames;
       shift(clip.keyframes, 0);
       done.lengthened++;
-    } else if (subtitles.has(clip.track) && cutMoves && clip.start < at && Math.abs(end - at) <= 1) {
-      // The subtitle of the word that now finishes.
+    } else if ((subtitles.has(clip.track) || clip.type === "text") && cutMoves && clip.start < at && Math.abs(end - at) <= 1) {
+      // The subtitle or caption of the word that now finishes (a caption is on any track: #29).
       clip.duration += frames;
       done.lengthened++;
-    } else if (subtitles.has(clip.track) && !cutMoves && Math.abs(clip.start - at) <= 1) {
+    } else if (cutMoves && clip.start < at && Math.abs(end - at) <= 1 && leadsIn(clip)) {
+      // A whoosh or flash that ends on the cut: still ends on it.
+      clip.start += frames;
+      done.moved++;
+    } else if ((subtitles.has(clip.track) || (cutStays && clip.type === "text")) && !cutMoves && Math.abs(clip.start - at) <= 1) {
       clip.start = Math.min(clip.start, at);
       clip.duration += frames;
       shiftWords(clip, 1);
       done.lengthened++;
+    } else if (cutStays && !cutMoves && Math.abs(clip.start - at) <= 1 && mark(clip)) {
+      // A flash or whoosh on an in point that stays: it stays with it.
     } else if (clip.start >= at) {
       clip.start += frames;
       done.moved++;
     } else if (end > at) {
       const own = at - clip.start;
-      const sound = clip.type === "audio" && footageMedia(project, clip)?.kind === "audio";
-      const mark = clip.type !== "video" && (clip.type !== "audio" || sound) && !subtitles.has(clip.track) && clip.duration <= short;
-      if (mark) {
+      // A short text across a plain insertion stays as it was; across a cut that moves, its words go on with the speech.
+      const shortText = clip.type === "text" && !subtitles.has(clip.track) && clip.duration <= short && !cutMoves && !cutStays;
+      if (mark(clip) || shortText) {
         // A flash, a dip, a whoosh across the cut: with the cut.
         if (cutMoves) {
           clip.start += frames;

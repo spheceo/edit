@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 import type { Clip, Ease, Keyframe, Media, Project } from "../src/model.ts";
 import {
   addTrack,
+  clipEnd,
   clipOf,
   ease,
   freshId,
@@ -230,4 +231,37 @@ test("insert_time lengthens a cut that clips a word and moves the rest on", () =
   insertTime(p, 106, 3, new Set(), new Set(["pb", "sb"]));
   expect([at("pb"), at("sb"), at("next")]).toEqual([[106, 53], [106, 53], [106, 23]]);
   expect((clipOf(p, "sb") as Extract<Clip, { type: "audio" }>).source_in).toBeCloseTo(199.9, 6);
+});
+
+test("insert_time carries a coded flash, a caption and a whoosh on the cut with it (#29)", () => {
+  const p = newProject("p", "t", SETTINGS);
+  p.media.push({ id: "m", name: "interview", path: "/tmp/i.mp4", kind: "video", duration: 600, width: 1920, height: 1080, fps: 30, has_audio: true, markers: [] } as Media);
+  p.media.push({ id: "fx", name: "v1-flash", path: "/tmp/flash.mov", kind: "video", duration: 0.2, width: 1920, height: 1080, fps: 30, has_audio: false, markers: [], effect: "v1-flash" } as Media);
+  p.media.push({ id: "shutter", name: "shutter", path: "/tmp/s.wav", kind: "audio", duration: 0.5, width: 0, height: 0, fps: 0, has_audio: true, markers: [] } as Media);
+  const [v1, v2, v3, a1, a2] = p.tracks.map((track) => track.id) as [string, string, string, string, string];
+  const media = (id: string, type: "video" | "audio", track: string, start: number, duration: number, source: string, source_in: number, link?: string): Clip =>
+    ({ id, track, start, duration, color: "blue", fade_in: 0, fade_out: 0, type, media: source, source_in, speed: 1, ...(link ? { link } : {}), ...(type === "audio" ? { volume_db: 0 } : { opacity: 1 }) }) as unknown as Clip;
+  const caption = (id: string, start: number, duration: number): Clip =>
+    ({ id, track: v2, start, duration, color: "blue", fade_in: 0, fade_out: 0, type: "text", name: `Caption · ${id}`, text: "You're not investigating me." }) as unknown as Clip;
+  p.clips.push(
+    media("pa", "video", v1, 0, 99, "m", 10, "la"),
+    media("sa", "audio", a1, 0, 99, "m", 10, "la"),
+    media("pb", "video", v1, 99, 60, "m", 200, "lb"),
+    media("sb", "audio", a1, 99, 60, "m", 200, "lb"),
+    media("flash", "video", v3, 96, 6, "fx", 0),
+    media("click", "audio", a2, 96, 5, "shutter", 0),
+    media("whoosh", "audio", addTrack(p, "audio"), 93, 6, "shutter", 0),
+    caption("cap", 68, 31),
+  );
+  insertTime(p, 99, 9, new Set(["pa", "sa"]), new Set());
+  const at = (id: string) => [clipOf(p, id)!.start, clipEnd(clipOf(p, id)!)];
+  expect(at("click")).toEqual([105, 110]);
+  expect(at("flash")).toEqual([105, 111]);
+  expect(at("cap")).toEqual([68, 108]);
+  expect(at("whoosh")).toEqual([102, 108]);
+  // The whoosh leading into the cut still ends on it.
+  // An in point that stays: the flash starting on it stays too, a caption starting on it starts there.
+  p.clips.push(media("flash2", "video", v3, 108, 6, "fx", 0), caption("cap2", 108, 20));
+  insertTime(p, 108, 3, new Set(), new Set(["pb", "sb"]));
+  expect([at("pb"), at("flash2"), at("cap2")]).toEqual([[108, 171], [108, 114], [108, 131]]);
 });

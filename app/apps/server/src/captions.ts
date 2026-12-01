@@ -69,6 +69,10 @@ export { routes } from "./captions_tools.ts";
 
 /** Names caption clips so a second run replaces the first. */
 const NAME = "Caption";
+/** Half a head's height, as a share of the frame's: what a caption sits under at a point given with no face found there. */
+const HEAD = 0.06;
+/** A caption asked onto a side with nobody found there: its centre this share of the frame's width from the middle. */
+const SIDE = 0.25;
 /** Where a callout's line ends below a face: this share of the face's height under its chin (the neck). */
 const NECK = 0.15;
 /** How long a finished caption stays up after its last word (seconds). */
@@ -478,7 +482,9 @@ function key(frame: number, value: number): Keyframe {
  * included) and stays below the top band where bodycam stamps sit; narrowed
  * so the lines stack before giving up; smoothed, and still when the face
  * hardly moves. Otherwise bottom middle, or the first place clear of every
- * face seen while it's up.
+ * face seen while it's up. `asked`: the agent named the speaker (a point or
+ * a side), so it goes under them even alone on screen, and at the narrowest
+ * width when no width keeps clear of every face.
  */
 export function layOut(
   text: string,
@@ -486,6 +492,7 @@ export function layOut(
   frame: [number, number],
   glimpses: Glimpse[],
   speakerClear: boolean,
+  asked = false,
 ): Laid {
   const faces = seams.faces;
   const k = frame[1] / 1080.0;
@@ -496,8 +503,8 @@ export function layOut(
   // Oct 29, on card 2's teasers: "when we can only see one subject … we just
   // have them in the bottom middle. We don't change their position").
   const others = followed.some((g) => g.faces.some((face) => faces.overlap(face, g.speaker!) <= 0.0));
-  if (speakerClear && followed.length > 0 && others) {
-    widths: for (const share of WIDTHS) {
+  if (speakerClear && followed.length > 0 && (others || asked)) {
+    widths: for (const [tried, share] of WIDTHS.entries()) {
       const width = round(f32(f32(frame[0]) * share));
       const size = captionSize(text, { ...style, max_width: width });
       let points: [number, number][] = followed.map((g) => {
@@ -514,7 +521,7 @@ export function layOut(
         const area: Face = [f32(x - size[0] / 2.0), f32(y - size[1] / 2.0), f32(x + size[0] / 2.0), f32(y + size[1] / 2.0)];
         const all = g.speaker === null ? g.faces : [...g.faces, g.speaker];
         const covers = all.some((face) => faces.overlap(area, faces.grown(face)) > 0.0);
-        if (area[1] < band || covers) continue widths;
+        if ((area[1] < band || covers) && !(asked && tried === WIDTHS.length - 1)) continue widths;
       }
       const n = points.length;
       let mx = 0.0;
@@ -1677,8 +1684,10 @@ export type Under = seams.Under;
  * house way without retyping them (see `layOut`): under the speaker's face
  * only when the face detector sees it clearly through the line, else bottom
  * middle, never on a face. `under` says whose face a caption goes under (by
- * clip id); the rest keep the face they already sit beside when it's clearly
- * visible. Returns where each went.
+ * clip id): a point (under it even with no face found there: a back of a
+ * head) or a side of the frame; the rest keep the face they already sit
+ * beside when it's clearly visible, and keep their place when no face is
+ * found by them and they sit on none. Returns where each went.
  */
 export async function placeCaptions(app: App, projectId: string, from: number, to: number, under: Map<string, Under>): Promise<unknown> {
   const started = performance.now();
@@ -1753,10 +1762,21 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
   const faces = seams.faces;
   const laidOut: [string, Laid, string][] = [];
   const report: unknown[] = [];
+  // A head around a point the agent gave (project pixels from the frame's centre): what the caption sits under when no face is found there (a back of a head, #30).
+  const head = (x: number, y: number): Face => {
+    const half = f32(HEAD * frame[1]);
+    return [f32(x - half), f32(y - half), f32(x + half), f32(y + half)];
+  };
   for (const job of jobs) {
     const found = job.footage === null ? undefined : seen.get(job.footage[0]);
+    const named = under.has(job.id);
+    const asked = job.under;
     let track: [number, Face][] = [];
     let why: string;
+    // Under the point given when no face is found at it.
+    let pointed: Face | null = asked.kind === "at" ? head(f32(asked.x - frame[0] / 2.0), f32(asked.y - frame[1] / 2.0)) : null;
+    // A caption by itself, unnamed, that sits on a face: moving it off is better than where it is.
+    let onFace = false;
     if (job.footage !== null && found !== undefined) {
       const [, media, fit, pictureStart, sourceIn, speed] = job.footage;
       const toIndex = (frame: number) => toI64(round((sourceIn + ((frame - pictureStart) / fps) * speed) * faces.RATE));
@@ -1766,7 +1786,6 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
         f32((x - f32(fit.x)) / fitK / Math.max(media[0], 1) + 0.5),
         f32((y - f32(fit.y)) / fitK / Math.max(media[1], 1) + 0.5),
       ];
-      const asked = job.under;
       if (asked.kind === "bottom") {
         why = "asked: bottom middle";
       } else if (asked.kind === "at") {
@@ -1774,7 +1793,18 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
         const d = f32(0.005);
         const target: Face = [f32(sx - d), f32(sy - d), f32(sx + d), f32(sy + d)];
         track = speakerTrack(found, job.indexes, toIndex(job.start), target);
-        why = track.length === 0 ? "no face found at that point" : "the face asked for";
+        why = track.length === 0 ? "the point given" : "the face asked for";
+      } else if (asked.kind === "side") {
+        // The biggest face on that side of the frame; none: that side, low.
+        const middle = toIndex(job.start + Math.trunc((job.end - job.start) / 2));
+        const centre = (face: Face) => {
+          const box = faces.inFrame(media, fit, framePx, face);
+          return (box[0] + box[2]) / 2.0;
+        };
+        const area = (face: Face) => (face[2] - face[0]) * (face[3] - face[1]);
+        const there = (found.get(middle) ?? []).filter((face) => (asked.side === "left" ? centre(face) < 0.0 : centre(face) > 0.0)).sort((a, b) => area(b) - area(a));
+        if (there[0] !== undefined) track = speakerTrack(found, job.indexes, middle, there[0]);
+        why = track.length === 0 ? `the ${asked.side} side asked for` : `the face on the ${asked.side}`;
       } else {
         // The face it sits just beside now, unless it covers a face (then
         // where it was is no guide to whose line it is).
@@ -1788,7 +1818,7 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
           f32(ny + f32(f32(h) / 2.0)),
         ];
         const here: [Face, Face][] = (found.get(middle) ?? []).map((face) => [face, faces.inFrame(media, fit, framePx, face)]);
-        const onOne = here.some(([, face]) => faces.overlap(area, face) > 0.0);
+        onFace = here.some(([, face]) => faces.overlap(area, face) > 0.0);
         let beside: [number, Face] | null = null;
         for (const [shareBox, face] of here) {
           const dx = Math.max(f32(area[0] - face[2]), f32(face[0] - area[2]), 0.0);
@@ -1796,18 +1826,20 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
           const distance = f32(Math.sqrt(f32(f32(dx * dx) + f32(dy * dy))));
           if (distance <= f32(f32(0.75) * f32(face[3] - face[1])) && (beside === null || distance < beside[0])) beside = [distance, shareBox];
         }
-        if (beside !== null && !onOne) {
+        if (beside !== null && !onFace) {
           track = speakerTrack(found, job.indexes, middle, beside[1]);
           why = "the face it sat beside";
-        } else if (onOne) {
+        } else if (onFace) {
           why = "it sat on a face: whose line it is isn't known";
         } else {
           why = "no face beside it";
         }
       }
     } else {
-      why = "no footage analysed under it";
+      why = asked.kind === "at" ? "the point given" : asked.kind === "side" ? `the ${asked.side} side asked for` : "no footage analysed under it";
     }
+    if (track.length > 0) pointed = null;
+    const placed = asked.kind === "at" || asked.kind === "side";
     let clear = faces.clearlyVisible(track, job.indexes.length);
     let glimpsed: Glimpse[] = [];
     if (job.footage !== null) {
@@ -1825,9 +1857,33 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
       }
       if (source !== undefined) keepOffBurned(glimpsed, source, media, fit, framePx, span[0], span[1]);
     }
-    const laid = layOut(job.text, job.style, frame, glimpsed, clear);
-    if (track.length > 0 && !clear) why = "the face isn't clearly visible through the line";
-    else if (clear && !laid.under_face) why = "no room under the face without covering one";
+    if (pointed !== null) {
+      // Still, under the point, clear of every face seen while it's up.
+      glimpsed = glimpsed.length === 0 ? [{ frame: 0, faces: [], speaker: pointed }] : glimpsed.map((one) => ({ ...one, speaker: pointed }));
+    }
+    let laid: Laid;
+    if (asked.kind === "side" && track.length === 0) {
+      // Nobody found on that side: low on it, where that person sits.
+      const [w] = captionSize(job.text, job.style);
+      const margin = frame[1] * 0.04;
+      const x = (asked.side === "left" ? -1 : 1) * frame[0] * SIDE;
+      laid = {
+        x: f32(clamp(x, -frame[0] / 2.0 + w / 2.0 + margin, frame[0] / 2.0 - w / 2.0 - margin)),
+        y: f32(CAPTION_BOTTOM * frame[1]),
+        max_width: job.style.max_width ?? round(f32(f32(frame[0]) * WIDTHS[0]!)),
+        keys: null,
+        under_face: false,
+      };
+    } else {
+      laid = layOut(job.text, job.style, frame, glimpsed, clear || placed, placed);
+      if (track.length > 0 && !clear && !placed) why = "the face isn't clearly visible through the line";
+      else if ((clear || placed) && !laid.under_face) why = "no room under the face without covering one";
+    }
+    // Unnamed, with nobody found to sit under and on no face: no better than where it is (it may sit by someone the detector can't see).
+    if (!named && track.length === 0 && !onFace && !laid.under_face) {
+      report.push({ clip: job.id, text: job.text, kept: true, why: `kept where it was (${why})` });
+      continue;
+    }
     report.push({ clip: job.id, text: job.text, under_face: laid.under_face, why });
     laidOut.push([job.id, laid, why]);
   }
@@ -1861,6 +1917,7 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
     captions: moved,
     under_the_speakers_face: underFaces,
     bottom_middle: laidOut.length - underFaces,
+    kept_in_place: jobs.length - laidOut.length,
     each: report,
   };
 }

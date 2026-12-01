@@ -706,7 +706,7 @@ export const faces: FacesSeam = facesModule;
 // Captions, watching, review
 
 /** Where place_captions puts a caption. */
-export type Under = { kind: "auto" } | { kind: "bottom" } | { kind: "at"; x: number; y: number };
+export type Under = { kind: "auto" } | { kind: "bottom" } | { kind: "at"; x: number; y: number } | { kind: "side"; side: "left" | "right" };
 
 export interface CaptionsSeam {
   /** The house caption look (bodycam's speaker captions): Montserrat with a glow in its colour, a see-through box with a wide soft shadow. */

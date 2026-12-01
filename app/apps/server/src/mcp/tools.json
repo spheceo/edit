@@ -2260,7 +2260,7 @@
     "name": "one_line_subtitles"
   },
   {
-    "description": "Lays the intro's speaker captions (\"Caption · <who>\") out again the house way without retyping them: under the speaker's face only when the face detector sees it clearly through the line (followed by the detector, smoothed, never covering any face), else bottom middle (clear of faces). By default a caption keeps the face it already sits beside, if that face is clearly visible; one that sat on a face, or by none, goes bottom middle. Pass `under` for the lines where that isn't the speaker. Returns each caption's place and why. Seconds; default the whole timeline.",
+    "description": "Lays the intro's speaker captions (\"Caption · <who>\") out again the house way without retyping them: under the speaker's face only when the face detector sees it clearly through the line (followed by the detector, smoothed, never covering any face), else bottom middle (clear of faces). By default a caption keeps the face it already sits beside, if that face is clearly visible; one that sat on a face goes bottom middle; one with no face found by it keeps its place. Pass `under` for the lines where that isn't the speaker: a point or a side puts the caption under that person even alone on screen, and under the point itself when no face is found there (a back of a head). Returns each caption's place and why. Seconds; default the whole timeline.",
     "inputSchema": {
       "properties": {
         "end": {
@@ -2276,7 +2276,7 @@
           "type": "number"
         },
         "under": {
-          "description": "Clip id → \"bottom\" (the speaker is off screen or unclear), \"auto\", or [x, y]: a point on the speaker's face at the caption's first frame, project pixels from the top-left.",
+          "description": "Clip id → \"bottom\" (the speaker is off screen or unclear), \"auto\", \"left\" or \"right\" (the side of the frame the speaker sits on: the biggest face there, else low on that side), or [x, y]: a point on the speaker's head at the caption's first frame, project pixels from the top-left (their face, or the back of their head: the caption goes under it either way).",
           "type": "object"
         }
       },

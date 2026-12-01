@@ -141,6 +141,9 @@ test("a_caption_sits_under_a_clear_speaker_and_never_on_a_face", () => {
   const other: Face = [-150.0, 0.0, 150.0, 200.0];
   const crowded = Array.from({ length: 6 }, (_, i) => glimpse(i * 15.0, [face, other], face));
   expect(layOut("told me that,", style, frame, crowded, true).under_face).toBe(false);
+  // Asked for (a point or a side the agent gave, #30): under them alone on screen, and over someone else's face when nothing else fits.
+  expect(layOut("told me that,", style, frame, alone, true, true)).toMatchObject({ under_face: true, keys: null });
+  expect(layOut("told me that,", style, frame, crowded, true, true).under_face).toBe(true);
   // A face at the bottom middle moves the fallback aside.
   const low: Face = [-120.0, 250.0, 120.0, 520.0];
   const text = "in that moment, but if I lose my baby";
@@ -448,9 +451,29 @@ test("caption_speakers asks Claude who speaks and lays the intro's captions out 
     // place_captions lays them out again (no faces analysed under them here).
     const placed = await call(app, "place_captions", { project_id: id, under: { [captions[0]!.id]: "bottom" } });
     expect(placed.isError).toBe(false);
-    expect(JSON.parse(placed.text)).toMatchObject({ captions: 2, under_the_speakers_face: 0, bottom_middle: 2 });
+    // The one not named, with no face found by it, keeps its place (#30).
+    expect(JSON.parse(placed.text)).toMatchObject({ captions: 1, under_the_speakers_face: 0, bottom_middle: 1, kept_in_place: 1 });
     expect((await call(app, "place_captions", { project_id: id, under: { x: [1] } })).text).toBe("under.x: a point is [x, y]");
-    expect((await call(app, "place_captions", { project_id: id, under: { x: 3 } })).text).toBe('under.x: "bottom", "auto" or [x, y]');
+    expect((await call(app, "place_captions", { project_id: id, under: { x: 3 } })).text).toBe('under.x: "bottom", "auto", "left", "right" or [x, y]');
+    // A point with no face found at it (the back of a head, #30): under that point all the same; the other stays put.
+    const caption = (n: number) => store.get(id)!.project.clips.find((clip): clip is TextClip => clip.id === captions[n]!.id)!;
+    const other = structuredClone(caption(1).transform);
+    const point = JSON.parse((await call(app, "place_captions", { project_id: id, under: { [captions[0]!.id]: [1480, 510] } })).text) as { each: Record<string, unknown>[] };
+    expect(point.each).toEqual([
+      { clip: captions[0]!.id, text: "Stop moving now.", under_face: true, why: "the point given" },
+      { clip: captions[1]!.id, text: "Okay.", kept: true, why: "kept where it was (no footage analysed under it)" },
+    ]);
+    // Centred under the point (520 px right of the middle, 30 above), its top just below the head around it.
+    const { x, y } = caption(0).transform;
+    expect(Math.abs(x - 520)).toBeLessThan(1);
+    expect(y - captionSize("Stop moving now.", caption(0).style)[1] / 2).toBeGreaterThan(-30 + 0.06 * 1080);
+    expect(y).toBeLessThan(250);
+    expect(caption(1).transform).toEqual(other);
+    // A side: nobody found there, low on that side.
+    const side = JSON.parse((await call(app, "place_captions", { project_id: id, under: { [captions[1]!.id]: "left" } })).text) as { each: Record<string, unknown>[] };
+    expect(side.each[1]).toEqual({ clip: captions[1]!.id, text: "Okay.", under_face: false, why: "the left side asked for" });
+    expect(caption(1).transform.x).toBe(-480);
+    expect(caption(0).transform.x).toBe(x);
     // The in-video look (Sphe, Nov 18): Gabarito in each speaker's colour, no box, kept on the project for later runs.
     expect((await call(app, "caption_speakers", { project_id: id, look: "boxed" })).text).toContain('look is "house"');
     const colourOf = (who: string) => store.get(id)!.project.clips.find((clip): clip is TextClip => clip.type === "text" && clip.name === `Caption · ${who}`)!.style.color;

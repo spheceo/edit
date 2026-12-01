@@ -142,13 +142,15 @@ registerTool("place_captions", async ({ app, args, projectId }) => {
         choice = { kind: "bottom" };
       } else if (value === "auto") {
         choice = { kind: "auto" };
+      } else if (value === "left" || value === "right") {
+        choice = { kind: "side", side: value };
       } else if (Array.isArray(value)) {
         if (value.length !== 2) throw new Error(`under.${clip}: a point is [x, y]`);
         const [x, y] = [number(value[0]), number(value[1])];
         if (x === null || y === null) throw new Error("under points are [x, y] numbers");
         choice = { kind: "at", x, y };
       } else {
-        throw new Error(`under.${clip}: "bottom", "auto" or [x, y]`);
+        throw new Error(`under.${clip}: "bottom", "auto", "left", "right" or [x, y]`);
       }
       under.set(clip, choice);
     }

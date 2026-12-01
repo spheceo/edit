@@ -4,8 +4,9 @@
 //
 // One server per machine: `edit serve` refuses to start beside an Edit already on its port (a login service's
 // `--service` waits for the port instead, and takes over when it frees), `edit app` opens onto the one running,
-// and every other command talks to it (cli_client.ts), starting it headless when none runs. Commands of their own
-// files (cli_farm.ts, cli_footage.ts…) export `run(args)` and are one `case` line each in `main`, below the marker.
+// and every other command talks to it (cli_client.ts). Commands that ask it to do something start it headless when
+// none runs; commands that only read never do (`STARTS`). Commands of their own files (cli_farm.ts, cli_footage.ts…)
+// export `run(args)` and are one `case` line each in `main`, below the marker.
 
 import fs from "node:fs";
 import { spawn } from "node:child_process";
@@ -16,14 +17,14 @@ import { join } from "./paths.ts";
 import * as seams from "./seams.ts";
 import { fail, start } from "./serve.ts";
 import { native } from "./native/index.ts";
-import { runCli as updateCli, startArgs } from "./update.ts";
+import { startArgs } from "./update.ts";
 import { BUILD } from "./version.ts";
 import { runSupport } from "./support_cli.ts";
 import { run as footageCli } from "./cli_footage.ts";
 import { allowNotifications, keepLauncher, windowCommand } from "./linux_desktop.ts";
 import { adoptShellEnv, portTaken, runWindow, windowHelper } from "./window.ts";
 // After the server's modules (seams first): busy.ts loaded before them meets cloud_media.ts half made.
-import { ago, api, flags, health, resolveProject, server, size, table, target, waitFor } from "./cli_client.ts";
+import { ago, api, find, flags, health, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, waitFor } from "./cli_client.ts";
 import { DEFAULT_PORT, defaultHome, disableHost, enableHost, hostOn, keepOnPath, startService } from "./host.ts";
 
 export { DEFAULT_PORT };
@@ -32,10 +33,13 @@ export const HELP = `edit — a local, agent-driven video editor
 
 USAGE
   edit [status]           This machine's Edit: server, sign-in, host mode, running work, memory
-  edit start | stop       Start Edit headless (one server per machine), or stop it
+  edit start | stop       Start Edit headless (one server per machine, owned by the system, not this
+                          terminal), or stop it (a busy one too). Only commands that ask Edit to do
+                          something start it; the ones that read never do
   edit logs [-f] [-n N]   Its log (-f: follow)
   edit host on | off      Background mode: Edit serves from login and after a reboot, and keeps
-                          serving with its window closed (Quit, edit stop or host off stop it)
+                          serving with its window closed (Quit, edit stop or host off stop it);
+                          any install, Edit.app or a lone edit binary
   edit login | logout | whoami
                           The sign-in, shared with the app
   edit projects           id · name · channel · cloud · machines · locked by · last change
@@ -59,8 +63,15 @@ USAGE
   edit jobs [cancel <key>]
                           This machine's durable work
   edit cache [clean]      The cache's size, or clean it now
-  edit tool <name> ['<json>'] [--project <id>]
-                          Run one of the agent's MCP tools through the running Edit
+  edit tool <name> ['<json>'] [--project <id>] [-o <file|dir/>]
+                          Run one of the agent's MCP tools through the running Edit; a picture it
+                          answers is a file (its path printed: the cache's, or -o's)
+  edit tool --list | <name> --help
+                          The tools, or one's arguments with an example
+  edit frame <id> <time> [-o <file>]
+                          One frame as it exports: 12.5 (seconds), 1:02.5, or 300f (a frame number)
+  edit sheet <id> <start> <end> [-n 12] [-o <file>]
+                          Frames from start to end (seconds) in one picture
   A project <id> is its full id, its 5-letter short id, a unique prefix of 3+ letters, or a link.
   Every command takes --json (for scripts), --port N and --home DIR.
 
@@ -79,8 +90,11 @@ USAGE
   edit cloud backfill <project id> [--port N]
       Put every file a cloud project uses that isn't in the cloud yet there
       now, through the running Edit (it also happens by itself after saves).
-  edit update
-      Install the newest release (the editor also offers it, one click).
+  edit update [--channel nightly|stable | --to <tag>] [--check] [--restart]
+      Install the newest build (the editor also offers it, one click) where this
+      edit lives, its tools with it, keeping the last one as edit.prev; --to a tag
+      (nightly-107, v0.2.0) installs that one, older too; --check only says what's
+      newest; --restart starts the Edit running now again on the new one.
   edit launcher
       Put \`edit\` on PATH, and on Linux Edit in the desktop's apps with its icon
       (install.sh does; Edit keeps both current as it starts).
@@ -96,6 +110,9 @@ USAGE
 ENV
   EDIT_HOME   data directory (default ~/.edit)
   EDIT_HOSTS  extra Host names to accept, comma-separated
+  EDIT_KEYCHAIN_FILE
+              keep the sign-in in this file, not the Keychain (a headless install);
+              the data folder remembers it, so later starts need it no more
   EDIT_RELAY_URL, EDIT_RELAY_TOKEN
               another relay (default Edit's), and the token it wants (cloud needs it;
               else a saved one, else the one built into releases)
@@ -158,6 +175,7 @@ export async function main(args: string[]): Promise<void> {
   // What the commands talk to (cli_client.ts).
   target.port = port();
   target.home = home();
+  target.start = startsServer(command, args.slice(1));
   switch (command) {
     case "serve": {
       const at = port();
@@ -230,11 +248,7 @@ export async function main(args: string[]): Promise<void> {
         fail(diag.messageOf(error));
       }
       return;
-    case "update": {
-      const env = process.env.EDIT_HOME;
-      await updateCli(env !== undefined ? env : defaultHome());
-      return;
-    }
+    case "update": await (await import("./cli_update.ts")).run(args.slice(1)); return;
     case "footage": try { await footageCli(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     // A boat cluster's worker renders one chunk from its job's URLs, signed out (export_farm.ts `renderJobCli`).
     case "render-chunk": try { await (await import("./export_farm.ts")).renderJobCli(args[1], home()); } catch (error) { fail(diag.messageOf(error)); } return;
@@ -278,7 +292,6 @@ export async function main(args: string[]): Promise<void> {
     case "open":
     case "jobs":
     case "cache":
-    case "tool":
       try {
         await hostCommand(command === undefined || command.startsWith("-") ? "status" : command, flags(args.slice(command === undefined || command.startsWith("-") ? 0 : 1)));
       } catch (error) {
@@ -286,9 +299,24 @@ export async function main(args: string[]): Promise<void> {
       }
       return;
     // Commands of their own files, one line each: case "<name>": await (await import("./cli_<file>.ts")).run(args.slice(1)); return;
+    case "tool": case "frame": case "sheet": await (await import("./cli_tool.ts")).run(args); return;
     default:
       fail(`unknown command ${command}\n\n${HELP}`);
   }
+}
+
+/**
+ * Whether `edit <command> <rest>` starts Edit when none runs: the commands that ask it to do something do, the ones
+ * that only read never do (Dec 1, #21: `edit whoami` started prod, signed out, from a shell without its settings).
+ * A command not listed here starts one for a call that changes something, not for a read (cli_client.ts `api`).
+ */
+export function startsServer(command: string | undefined, rest: string[]): boolean | null {
+  const reads = ["status", "stop", "logs", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine", "cache"];
+  if (command === undefined || command.startsWith("-") || reads.includes(command)) return false;
+  if (command === "tool") return !rest.includes("--list") && !rest.includes("--help") && !rest.includes("-h");
+  if (command === "footage") return rest[0] === "pull";
+  if (["start", "login", "open", "export", "do", "on", "frame", "sheet"].includes(command)) return true;
+  return null;
 }
 
 type Flags = ReturnType<typeof flags>;
@@ -306,17 +334,18 @@ async function hostCommand(command: string, given: Flags): Promise<void> {
     case "status":
       return status(given);
     case "start": {
-      const before = await health();
-      await server({ start: true });
-      const now = await api<{ pid: number }>("GET", "/api/host/status");
-      return say(given, { running: true, port, pid: now.pid, started: before === null }, before === null ? `Edit is running on :${port} (pid ${now.pid})` : `Edit was already running on :${port} (pid ${now.pid})`);
+      const { started } = await server({ start: true, quiet: true });
+      // The sign-in, said loudly when there's none: a signed-out server's cloud work waits for one (#23).
+      const account = await signedIn();
+      const pid = account?.pid ?? (await find(1_000).then((found) => ("pid" in found ? found.pid : null)));
+      const words = `Edit ${started ? "is running" : "was already running"} on :${port}${pid === null ? "" : ` (pid ${pid})`}, ${signInLine(account)}`;
+      return say(given, { running: true, port, pid, started, signed_in: account === undefined ? null : account !== null, person: account?.person ?? null }, words);
     }
     case "stop": {
-      if ((await health()) === null) return say(given, { running: false }, "Edit isn't running");
-      await api("POST", "/api/host/stop");
-      const gone = await waitFor(port, true, 20_000);
-      if (!gone) throw new Error(`Edit on :${port} is still answering 20 s after being asked to stop`);
-      return say(given, { running: false, host: hostOn(home) }, hostOn(home) ? "Edit stopped (host mode stays on: it starts again at login; edit host off ends that)" : "Edit stopped");
+      const done = await stopServer();
+      if (!done.stopped) return say(given, { running: false }, "Edit isn't running");
+      const how = done.forced ? ` (too busy to stop when asked: stopped from outside${done.pid === null ? "" : `, pid ${done.pid}`})` : "";
+      return say(given, { running: false, host: hostOn(home), pid: done.pid, forced: done.forced }, hostOn(home) ? `Edit stopped${how} (host mode stays on: it starts again at login; edit host off ends that)` : `Edit stopped${how}`);
     }
     case "logs":
       return logs(join(home, "logs", "edit.log"), Number(given.get("n") ?? given.get("lines") ?? 50) || 50, given.has("f"));
@@ -350,9 +379,6 @@ async function hostCommand(command: string, given: Flags): Promise<void> {
       return jobsCommand(given, first, second);
     case "cache":
       return cache(given, first);
-    case "tool":
-      if (first === undefined) throw new Error("usage: edit tool <name> ['<json>'] [--project <id>]");
-      return tool(given, first, second);
   }
 }
 
@@ -384,8 +410,12 @@ function projectRow(one: Project): Record<string, unknown> {
 async function status(given: Flags): Promise<void> {
   const { port, home } = target;
   const host = hostOn(home);
-  if ((await health()) === null) {
-    return say(given, { serving: false, port, host }, `Edit isn't running on :${port} (edit start starts it) · host mode ${host ? "on" : "off"}`);
+  const found = await find(10_000);
+  if (found.state === "stopped") return say(given, { serving: false, port, host }, `Edit isn't running on :${port} (edit start starts it) · host mode ${host ? "on" : "off"}`);
+  if (found.state === "other") return say(given, { serving: false, port, host, taken: true }, `Something that isn't Edit holds :${port} · host mode ${host ? "on" : "off"}`);
+  if (found.state !== "answering") {
+    const why = found.state === "starting" ? "is starting" : "hasn't answered for 10 s: busy (edit logs says with what)";
+    return say(given, { serving: true, answering: false, starting: found.state === "starting", port, pid: found.pid, host }, `Edit runs on :${port} (pid ${found.pid}) but ${why} · host mode ${host ? "on" : "off"}`);
   }
   const now = await api<{
     pid: number; build: string; machine: string; up_ms: number; host: boolean; service: boolean; window: boolean; signed_in: boolean;
@@ -393,13 +423,13 @@ async function status(given: Flags): Promise<void> {
   }>("GET", "/api/host/status");
   const lines = [
     `Edit ${now.build} on ${now.machine} · :${port} · pid ${now.pid} · up ${ago(Date.now() - now.up_ms)}`,
-    now.signed_in ? `Signed in as ${now.person ?? "?"}${now.admin ? " (admin)" : ""}` : "Not signed in (edit login)",
+    now.signed_in ? `Signed in as ${now.person ?? "?"}${now.admin ? " (admin)" : ""}` : "NOT SIGNED IN: cloud work (footage, cleaning, renders, exports) waits until edit login",
     `Host mode ${now.host ? "on" : "off"}${now.window ? " · window open" : " · no window"}`,
-    now.running.length > 0 ? `Running: ${now.running.join("; ")}` : "Nothing running",
+    now.running.length > 0 ? `Running: ${now.running.join("; ")}` : found.health.busy.length > 0 ? `Busy: ${found.health.busy.join("; ")}` : "Nothing running",
     ...(now.jobs > 0 ? [`${now.jobs} job${now.jobs === 1 ? "" : "s"} to do (edit jobs)`] : []),
     `Memory: the server holds ${size(now.rss)}${now.memory === null ? "" : ` · ${typeof now.memory === "string" ? now.memory : JSON.stringify(now.memory)}`}`,
   ];
-  say(given, { serving: true, port, ...now }, lines.join("\n"));
+  say(given, { serving: true, answering: true, port, ...now }, lines.join("\n"));
 }
 
 /** `<log>`'s last `count` lines, and with `follow` what's written after, as it's written (a new file once it rotates). */
@@ -572,30 +602,6 @@ async function cache(given: Flags, what: string | undefined): Promise<void> {
   const used = Number((await output(["du", "-sk", dir])).split(/\s/u)[0] ?? 0) * 1024;
   const free = Number((await output(["df", "-k", target.home])).trim().split("\n").at(-1)?.split(/\s+/u)[3] ?? 0) * 1024;
   say(given, { dir, bytes: used, free }, `The cache holds ${size(used)} (${dir}) · ${size(free)} free on its disk · edit cache clean cleans it now`);
-}
-
-/** One of the agent's MCP tools, through the running Edit's /mcp. */
-async function tool(given: Flags, name: string, json: string | undefined): Promise<void> {
-  let args: unknown = {};
-  if (json !== undefined) {
-    try {
-      args = JSON.parse(json);
-    } catch (error) {
-      throw new Error(`the tool's arguments aren't JSON: ${diag.messageOf(error)}`);
-    }
-  }
-  const scope = given.get("project");
-  const project = scope === undefined ? null : (await resolveProject(scope)).id;
-  const answer = await api<{ result?: { content?: { type: string; text?: string; mimeType?: string; data?: string }[]; isError?: boolean }; error?: { message?: string } }>(
-    "POST",
-    `/mcp${project === null ? "" : `?project=${encodeURIComponent(project)}`}`,
-    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
-  );
-  if (answer.error !== undefined) throw new Error(answer.error.message ?? "the tool call failed");
-  const result = answer.result ?? {};
-  const words = (result.content ?? []).map((part) => (part.type === "text" ? (part.text ?? "") : `[${part.type}${part.mimeType ? ` ${part.mimeType}` : ""}${part.data ? `, ${size(Math.floor((part.data.length * 3) / 4))}` : ""}]`)).join("\n");
-  say(given, result, words);
-  if (result.isError === true) process.exit(1);
 }
 
 /** The desktop app: the same server, in this process, with a window onto it (on Linux, Chrome's). */

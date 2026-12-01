@@ -1,0 +1,211 @@
+// `edit tool`, `edit frame` and `edit sheet`: the agent's MCP tools from a shell, through this machine's running
+// Edit (its `/mcp`), for a person or an agent with no window (#27):
+//
+//   tool --list              every tool and what it does (from this build's own list: no server needed)
+//   tool <name> --help       its arguments, and an example call
+//   tool <name> ['<json>']   a call; `--project <id>` pins it to a project. A picture it answers is a file: the one
+//                            the server keeps for the agent (`<home>/cache/tool-pictures/…`), or `-o`'s (a file, or
+//                            a folder to put each in)
+//   frame <id> <time>        one frame as it exports (render_frame): 12.5 (seconds), 1:02.5, or 300f (a frame)
+//   sheet <id> <start> <end> frames from start to end in one picture (contact_sheet), `-n` of them (default 12)
+//
+// A call waits its turn on a busy server (cli_client.ts), as long as the tool takes.
+
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import { resolve } from "node:path";
+
+import { api, flags, resolveProject, table, target } from "./cli_client.ts";
+import { join, parent } from "./paths.ts";
+import declared from "./mcp/tools.json" with { type: "json" };
+
+interface Schema {
+  type?: string;
+  description?: string;
+  enum?: unknown[];
+  items?: Schema;
+  properties?: Record<string, Schema>;
+}
+
+interface Declared {
+  name: string;
+  description: string;
+  inputSchema: { properties?: Record<string, Schema>; required?: string[] };
+}
+
+const TOOLS = declared as unknown as Declared[];
+
+type Part = { type: string; text?: string; mimeType?: string; data?: string };
+
+type Flags = ReturnType<typeof flags>;
+
+export async function run(args: string[]): Promise<void> {
+  const [command, ...rest] = args;
+  const given = flags(rest);
+  try {
+    if (command === "frame") return await frame(given);
+    if (command === "sheet") return await sheet(given);
+    return await tool(given);
+  } catch (error) {
+    console.error(`edit: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(2);
+  }
+}
+
+/** A tool's description, to its first sentence's end (the list's column). */
+function firstLine(text: string, most = 100): string {
+  const sentence = /^.*?[.!?](?=\s|$)/u.exec(text)?.[0] ?? text;
+  return sentence.length > most ? `${sentence.slice(0, most - 1)}…` : sentence;
+}
+
+/** A value of `schema`'s type to show in an example. */
+function sample(name: string, schema: Schema): unknown {
+  if (schema.enum !== undefined && schema.enum.length > 0) return schema.enum[0];
+  switch (schema.type) {
+    case "number":
+      return name === "end" ? 10 : name === "start" || name === "time" ? 2.5 : 1.5;
+    case "integer":
+      return name === "count" ? 12 : 1;
+    case "boolean":
+      return true;
+    case "array":
+      return schema.items === undefined ? [] : [sample(name, schema.items)];
+    case "object":
+      return Object.fromEntries(Object.entries(schema.properties ?? {}).map(([key, value]) => [key, sample(key, value)]));
+    default:
+      return `<${name}>`;
+  }
+}
+
+/** An example call of `one`: its required arguments, else its first two (a project by `--project`). */
+export function exampleOf(one: Declared): string {
+  const properties = Object.entries(one.inputSchema.properties ?? {}).filter(([name]) => name !== "project_id");
+  const required = one.inputSchema.required ?? [];
+  const shown = required.length > 0 ? properties.filter(([name]) => required.includes(name)) : properties.slice(0, 2);
+  const args = Object.fromEntries(shown.map(([name, schema]) => [name, sample(name, schema)]));
+  const json = Object.keys(args).length === 0 ? "" : ` '${JSON.stringify(args)}'`;
+  return `edit tool ${one.name}${json}${one.inputSchema.properties?.project_id !== undefined ? " --project <id>" : ""}`;
+}
+
+/** `edit tool <name> --help`: what it does, its arguments, an example. */
+export function helpOf(one: Declared): string {
+  const properties = Object.entries(one.inputSchema.properties ?? {});
+  const required = one.inputSchema.required ?? [];
+  const typeOf = (schema: Schema): string => (schema.enum !== undefined ? schema.enum.map((value) => JSON.stringify(value)).join("|") : schema.type === "array" ? `${schema.items?.type ?? "any"}[]` : (schema.type ?? "any"));
+  const rows = properties.map(([name, schema]) => ({
+    argument: `${name}${required.includes(name) ? "" : "?"}`,
+    type: typeOf(schema),
+    what: name === "project_id" ? "The project (or --project <id>)." : (schema.description ?? ""),
+  }));
+  return [`${one.name}: ${one.description}`, "", rows.length === 0 ? "No arguments." : table(rows, ["argument", "type", "what"]), "", `Example: ${exampleOf(one)}`].join("\n");
+}
+
+async function tool(given: Flags): Promise<void> {
+  const [name, json] = given.rest;
+  if (given.has("list") || name === "help" || name === "list") {
+    const rows = TOOLS.map((one) => ({ name: one.name, what: firstLine(one.description) }));
+    console.log(given.json ? JSON.stringify(TOOLS.map((one) => ({ name: one.name, description: one.description })), null, 2) : table(rows, ["name", "what"]));
+    return;
+  }
+  if (name === undefined) throw new Error("usage: edit tool <name> ['<json>'] [--project <id>] [-o <file>], edit tool <name> --help, or edit tool --list");
+  const one = TOOLS.find((candidate) => candidate.name === name);
+  if (given.has("help") || given.has("h")) {
+    if (one === undefined) throw new Error(`no tool ${name} (edit tool --list lists them)`);
+    console.log(given.json ? JSON.stringify(one, null, 2) : helpOf(one));
+    return;
+  }
+  let args: Record<string, unknown> = {};
+  if (json !== undefined) {
+    try {
+      args = JSON.parse(json) as Record<string, unknown>;
+    } catch (error) {
+      throw new Error(`the tool's arguments aren't JSON: ${error instanceof Error ? error.message : String(error)}${one === undefined ? "" : `\n\n${helpOf(one)}`}`);
+    }
+  }
+  const scope = given.get("project");
+  const project = scope === undefined ? null : (await resolveProject(scope)).id;
+  await call(given, name, args, project);
+}
+
+/** `edit frame <id> <time>`. */
+async function frame(given: Flags): Promise<void> {
+  const [query, at] = given.rest;
+  if (query === undefined || at === undefined) throw new Error("usage: edit frame <project> <time> [-o <file>] (time: 12.5 seconds, 1:02.5, or 300f for a frame)");
+  const { id } = await resolveProject(query);
+  const frameNumber = /^(?:f(\d+)|(\d+)f)$/iu.exec(at);
+  const where = frameNumber !== null ? { frame: Number(frameNumber[1] ?? frameNumber[2]) } : { time: seconds(at) };
+  await call(given, "render_frame", { project_id: id, ...where }, null);
+}
+
+/** `edit sheet <id> <start> <end>`. */
+async function sheet(given: Flags): Promise<void> {
+  const [query, from, to] = given.rest;
+  if (query === undefined || from === undefined || to === undefined) throw new Error("usage: edit sheet <project> <start> <end> [-n 12] [-o <file>] (seconds, or 1:02.5)");
+  const { id } = await resolveProject(query);
+  const count = given.get("n") ?? given.get("--n") ?? given.get("count");
+  if (count !== undefined && !/^\d+$/u.test(count)) throw new Error("-n is how many frames: a number");
+  await call(given, "contact_sheet", { project_id: id, start: seconds(from), end: seconds(to), ...(count === undefined ? {} : { count: Number(count) }) }, null);
+}
+
+/** "12.5", "1:02.5" or "1:02:03" as seconds. */
+export function seconds(text: string): number {
+  const parts = text.replace(/s$/u, "").split(":");
+  if (parts.length > 3 || !parts.every((part) => /^\d+(?:\.\d+)?$/u.test(part))) throw new Error(`"${text}" isn't a time: 12.5 (seconds), 1:02.5 or 1:02:03`);
+  return parts.reduce((total, part) => total * 60 + Number(part), 0);
+}
+
+/** Calls tool `name` and prints its answer: its words, and each picture as a file's path. Exit 1 when it refused. */
+async function call(given: Flags, name: string, args: Record<string, unknown>, project: string | null): Promise<void> {
+  const answer = await api<{ result?: { content?: Part[]; isError?: boolean }; error?: { message?: string } }>(
+    "POST",
+    `/mcp${project === null ? "" : `?project=${encodeURIComponent(project)}`}`,
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+  );
+  if (answer.error !== undefined) throw new Error(answer.error.message ?? "the tool call failed");
+  const result = answer.result ?? {};
+  const parts = pictureFiles(result.content ?? [], given.get("o") ?? given.get("out"));
+  if (given.json) console.log(JSON.stringify({ ...result, content: parts }, null, 2));
+  else console.log(parts.map((part) => (part.type === "text" ? (part.text ?? "") : part.type === "image" ? (part as { file: string }).file : `[${part.type}]`)).join("\n"));
+  if (result.isError === true) process.exit(1);
+}
+
+/**
+ * The answer with each picture as a file in place of its bytes: `out` (a second picture beside it as `name-2.jpg`; a
+ * folder: each in it by its own name),
+ * else the file the server kept for it (its "(file: …)" line after it), else one written to the cache here.
+ */
+export function pictureFiles(content: Part[], out: string | undefined): (Part | { type: "image"; mimeType: string; file: string; bytes: number })[] {
+  const parts: (Part | { type: "image"; mimeType: string; file: string; bytes: number })[] = [];
+  let pictures = 0;
+  for (let at = 0; at < content.length; at++) {
+    const part = content[at]!;
+    if (part.type !== "image" || part.data === undefined) {
+      parts.push(part);
+      continue;
+    }
+    const bytes = Buffer.from(part.data, "base64");
+    const kept = /^\(file: (.+)\)$/u.exec(content[at + 1]?.type === "text" ? (content[at + 1]!.text ?? "") : "")?.[1];
+    if (kept !== undefined) at += 1;
+    pictures += 1;
+    const extension = part.mimeType === "image/png" ? "png" : part.mimeType === "image/webp" ? "webp" : "jpg";
+    let file: string;
+    const named = `${createHash("sha256").update(bytes).digest("hex").slice(0, 16)}.${extension}`;
+    if (out !== undefined) {
+      // A folder (one there, or a path ending in /): each picture in it by its own name.
+      const folder = out.endsWith("/") || (fs.existsSync(out) && fs.statSync(out).isDirectory());
+      file = resolve(folder ? join(out, named) : pictures === 1 ? out : out.replace(/(\.[^./]+)?$/u, (dot) => `-${pictures}${dot}`));
+      const dir = parent(file);
+      if (dir !== null && dir !== "") fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(file, bytes);
+    } else if (kept !== undefined && fs.existsSync(kept)) {
+      file = kept;
+    } else {
+      const dir = join(target.home, "cache", "tool-pictures", "cli");
+      fs.mkdirSync(dir, { recursive: true });
+      file = join(dir, named);
+      fs.writeFileSync(file, bytes);
+    }
+    parts.push({ type: "image", mimeType: part.mimeType ?? `image/${extension}`, file, bytes: bytes.length });
+  }
+  return parts;
+}

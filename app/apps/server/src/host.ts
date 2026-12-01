@@ -10,10 +10,13 @@
 //   Edit holds it (the window's own server, say) and takes over when it goes: one server, never two.
 //   Edit.app's window (crates/edit-window) sees the plist and attaches to the service instead of starting a server;
 //   closing the window leaves it serving (and Edit leaves the Dock with the window), Quit stops it.
-// - Host mode off, `edit` starting a server on a Mac (`startOnce`): a one-off launchd job (`<home>/launchd/`), not a
-//   child of the terminal. However detached, a process a terminal starts stays in that terminal app's coalition, and
-//   Force Quit of the terminal from the Dock ends the whole coalition: Nov 30, Ghostty force-quit took down a server
-//   `edit projects` had started, and the thumbnail turns it was running (exit 143).
+// - Host mode off, `edit` starting a server (`startOnce`): owned by the system's service manager, not by whatever ran
+//   `edit`. On a Mac a one-off launchd job (`<home>/launchd/`): however detached, a process a terminal starts stays in
+//   that terminal app's coalition, and Force Quit of the terminal from the Dock ends the whole coalition (Nov 30,
+//   Ghostty force-quit took down a server `edit projects` had started), and an agent's session ending ended one it
+//   started (Dec 1, #25). On Linux a transient `systemd-run --user` unit, as a process an agent's shell starts ends
+//   with its turn however it's detached. Either is given the caller's `EDIT_*` settings (and its display) from a
+//   private file, and adopts the login shell's PATH and keys as host mode does. No service manager: a detached child.
 // - `edit` on PATH from just installing (`keepOnPath`): a release links itself into Homebrew's bin when that's there
 //   and writable (on every Mac shell's PATH, no admin prompt), else into ~/.local/bin, adding one guarded PATH line to
 //   the login shell's rc file when that folder isn't on it yet. Done as Edit starts and by `edit launcher`.
@@ -105,8 +108,11 @@ const xml = (text: string) => text.replace(/&/gu, "&amp;").replace(/</gu, "&lt;"
  * The LaunchAgent: at login, again after a crash (not after a clean stop), as an app is (no background throttling).
  * `once`: started when loaded and never again (`startOnce`).
  */
-export function plistText(name: string, args: string[], log: string, bundled: boolean, once = false): string {
+export function plistText(name: string, args: string[], log: string, bundled: boolean, once = false, env: Record<string, string> = {}): string {
   const strings = (values: string[]) => values.map((value) => `\t\t<string>${xml(value)}</string>`).join("\n");
+  const vars = Object.entries({ ...env, EDIT_ADOPT_SHELL_ENV: "1" })
+    .map(([key, value]) => `\t\t<key>${xml(key)}</key>\n\t\t<string>${xml(value)}</string>`)
+    .join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -119,8 +125,7 @@ ${strings(args)}
 \t</array>
 \t<key>EnvironmentVariables</key>
 \t<dict>
-\t\t<key>EDIT_ADOPT_SHELL_ENV</key>
-\t\t<string>1</string>
+${vars}
 \t</dict>
 \t<key>RunAtLoad</key>
 \t<true/>
@@ -209,34 +214,102 @@ export function disableHost(home: string): void {
   hostHooks.run(["systemctl", "--user", "daemon-reload"]);
 }
 
-/** Starts the login service now (host mode on, nothing serving). False when it couldn't be asked to. */
+/**
+ * Starts the login service now (host mode on, nothing serving). False when it couldn't be asked to. A service `edit
+ * stop` booted out (it was too busy to stop when asked) is loaded again, which starts it.
+ */
 export function startService(home: string): boolean {
   const one = service(home);
   if (one === null || !fs.existsSync(one.file)) return false;
-  if (one.kind === "launchd") return hostHooks.run(["launchctl", "kickstart", `gui/${hostHooks.uid()}/${one.name}`]).code === 0;
+  if (one.kind === "launchd") {
+    const domain = `gui/${hostHooks.uid()}`;
+    return hostHooks.run(["launchctl", "kickstart", `${domain}/${one.name}`]).code === 0 || hostHooks.run(["launchctl", "bootstrap", domain, one.file]).code === 0;
+  }
   return hostHooks.run(["systemctl", "--user", "start", `${one.name}.service`]).code === 0;
 }
 
 /**
- * Starts `edit serve` on a Mac as a launchd job of its own, once (see the top of this file for why). The job stays
- * loaded after the server ends, so a start boots the last one out first. False when not a Mac or launchd refused.
+ * Stops the login service's server through its manager, for a server too busy to be asked (`edit stop`): a signal
+ * would read as a crash, which launchd's KeepAlive starts again. launchd's is booted out (loaded again at the next
+ * login, or by `startService`); systemd's stopped. False when host mode is off or the manager refused.
  */
-export function startOnce(home: string, port: number, log: string): boolean {
+export function stopService(home: string): boolean {
   const one = service(home);
-  if (one === null || one.kind !== "launchd") return false;
-  const name = `${one.name}.once`;
-  const file = join(home, "launchd", `${name}.plist`);
+  if (one === null || !fs.existsSync(one.file)) return false;
+  if (one.kind === "launchd") return hostHooks.run(["launchctl", "bootout", `gui/${hostHooks.uid()}/${one.name}`]).code === 0;
+  return hostHooks.run(["systemctl", "--user", "stop", `${one.name}.service`]).code === 0;
+}
+
+/** What a server `edit` starts is given of the caller's environment: its `EDIT_*` settings, and its display on Linux. */
+export function passedEnv(env: Record<string, string | undefined> = process.env): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined || value === "" || value.includes("\n") || key === "EDIT_ADOPT_SHELL_ENV") continue;
+    if (key.startsWith("EDIT_") || ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"].includes(key)) out[key] = value;
+  }
+  return out;
+}
+
+/** `env` as a systemd EnvironmentFile: each value double-quoted, with what's special inside quotes escaped. */
+export function envFileText(env: Record<string, string>): string {
+  return Object.entries(env)
+    .map(([key, value]) => `${key}="${value.replace(/([\\"`$])/gu, "\\$1")}"\n`)
+    .join("");
+}
+
+/** The transient unit or job `startOnce` starts the server of `home` as, or null where there's no service manager. */
+export function onceName(home: string): string | null {
+  const one = service(home);
+  if (one === null) return null;
+  return one.kind === "launchd" ? `${one.name}.once` : `${one.name}-once`;
+}
+
+/**
+ * Starts `edit serve` as a job of the service manager's own, once (see the top of this file for why): a launchd job
+ * on a Mac (it stays loaded after the server ends, so a start boots the last one out first), a transient systemd
+ * user unit on Linux (collected once it ends). False when there's no manager to ask or it refused.
+ */
+export function startOnce(home: string, port: number, log: string, env: Record<string, string> = passedEnv()): boolean {
+  const one = service(home);
+  const name = onceName(home);
+  if (one === null || name === null) return false;
   const program = [fs.realpathSync(process.execPath), ...(compiled() ? [] : [Bun.main])];
   const args = [...program, "serve", ...(home === defaultHome() ? [] : ["--home", home]), ...(port === DEFAULT_PORT ? [] : ["--port", String(port)])];
+  const dir = join(home, one.kind === "launchd" ? "launchd" : "systemd");
+  const file = join(dir, one.kind === "launchd" ? `${name}.plist` : `${name}.env`);
   try {
-    fs.mkdirSync(join(home, "launchd"), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, plistText(name, args, log, false, true));
+    // Private: the settings may carry a relay token.
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, one.kind === "launchd" ? plistText(name, args, log, false, true, env) : envFileText({ ...env, EDIT_ADOPT_SHELL_ENV: "1" }), { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
   } catch {
     return false;
   }
-  const domain = `gui/${hostHooks.uid()}`;
-  hostHooks.run(["launchctl", "bootout", `${domain}/${name}`]);
-  return hostHooks.run(["launchctl", "bootstrap", domain, file]).code === 0;
+  if (one.kind === "launchd") {
+    const domain = `gui/${hostHooks.uid()}`;
+    hostHooks.run(["launchctl", "bootout", `${domain}/${name}`]);
+    return hostHooks.run(["launchctl", "bootstrap", domain, file]).code === 0;
+  }
+  // A unit of the same name that failed stays listed until reset; nothing serves (the caller checked), so none runs.
+  hostHooks.run(["systemctl", "--user", "reset-failed", `${name}.service`]);
+  const unit = [
+    "systemd-run", "--user", "--quiet", "--collect", "--same-dir", `--unit=${name}`,
+    `--property=EnvironmentFile=${file}`,
+    `--property=StandardOutput=append:${log}`, `--property=StandardError=append:${log}`,
+    // Edit stops its own children as it quits; anything left after 20 s goes with it.
+    "--property=KillMode=mixed", "--property=TimeoutStopSec=20", "--property=SuccessExitStatus=130 143",
+    ...args,
+  ];
+  return hostHooks.run(unit).code === 0;
+}
+
+/** Unloads the one-off job a server `edit` started ran as, once that server has stopped (a Mac's stays loaded). */
+export function endOnce(home: string): void {
+  const one = service(home);
+  const name = onceName(home);
+  if (one === null || name === null) return;
+  if (one.kind === "launchd") hostHooks.run(["launchctl", "bootout", `gui/${hostHooks.uid()}/${name}`]);
+  else hostHooks.run(["systemctl", "--user", "stop", `${name}.service`]);
 }
 
 // ── `edit` on PATH ──

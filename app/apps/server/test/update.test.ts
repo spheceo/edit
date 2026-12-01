@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import * as fs from "node:fs";
 
-import { ahead, appBundle, askAgainAfter, assetTarget, building, feedTags, installApp, enabled, latestBuild, newer, programs, readChannel, swapAll, Updater } from "../src/update.ts";
+import { ahead, appBundle, askAgainAfter, assetTarget, building, feedTags, installApp, enabled, latestBuild, newer, newest, programs, readChannel, swapAll, tagged, Updater } from "../src/update.ts";
 import { scratch } from "./helpers/home.ts";
 
 test("newer_compares_numerically", () => {
@@ -89,6 +89,8 @@ test("every_program_in_the_archive_is_swapped_in", () => {
     expect(swapAll(unpacked, running)).toBe(running);
     const read = (name: string) => fs.readFileSync(`${installed}/${name}`, "utf8");
     expect(read("edit-installed-as")).toBe("new edit");
+    // The one it replaced, kept beside it: a way back by hand (#24).
+    expect(read("edit-installed-as.prev")).toBe("old edit");
     expect(read("edit-ffmpeg")).toBe("new ffmpeg");
     expect(read("edit-ffprobe")).toBe("new ffprobe");
     expect(read("edit-window")).toBe("new window");
@@ -182,4 +184,31 @@ test("a tag with no build for this machine is waited on sooner only for a while"
   expect(askAgainAfter(last, "nightly", 10 * 60_000)).toBe(3 * 60_000);
   // Past them it never will be (a nightly whose Linux leg failed ships the Mac's alone): every 30 minutes, as usual.
   expect(askAgainAfter(last, "nightly", 2 * 3_600_000)).toBe(30 * 60_000);
+});
+
+test("edit update finds a channel's newest whether or not it's ahead, and any tag, older ones too (#24)", async () => {
+  const asset = { name: `edit-${assetTarget()}.tar.gz`, browser_download_url: "https://example.invalid/edit.tar.gz", size: 10, digest: "sha256:abc" };
+  const releases: Record<string, unknown> = {
+    "nightly-106": { tag_name: "nightly-106", published_at: "2026-11-30T00:00:00Z", assets: [asset] },
+    "nightly-107": { tag_name: "nightly-107", published_at: "2026-12-01T00:00:00Z", assets: [asset] },
+    "nightly-1": { tag_name: "nightly-1", published_at: "2026-10-01T00:00:00Z", assets: [] },
+  };
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/releases") return Response.json(Object.values(releases));
+      const tag = /^\/releases\/tags\/(.+)$/u.exec(path)?.[1];
+      return tag !== undefined && releases[tag] !== undefined ? Response.json(releases[tag]) : new Response("Not Found", { status: 404 });
+    },
+  });
+  const api = `http://localhost:${server.port}/releases`;
+  try {
+    expect(await newest("nightly", api)).toEqual({ tag: "nightly-107", url: asset.browser_download_url, size: 10, sha256: "abc" });
+    expect((await tagged("nightly-106", api)).tag).toBe("nightly-106");
+    await expect(tagged("nightly-999", api)).rejects.toThrow("there's no release nightly-999");
+    await expect(tagged("nightly-1", api)).rejects.toThrow("nightly-1 has no build for this machine");
+  } finally {
+    void server.stop(true);
+  }
 });

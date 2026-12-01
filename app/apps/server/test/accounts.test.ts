@@ -250,6 +250,27 @@ test("source builds keep sign-in.json private and separate for each Edit home", 
   }
 });
 
+test("a home signed in through EDIT_KEYCHAIN_FILE stays signed in when started without it (#21)", async () => {
+  const given = process.env.EDIT_KEYCHAIN_FILE;
+  const home = join(dir, "headless-home");
+  const own = join(dir, "headless-keychain.json");
+  try {
+    process.env.EDIT_KEYCHAIN_FILE = own;
+    await keychain.set(home, "refresh-headless-1");
+    expect(fs.statSync(join(home, "sign-in.where")).mode & 0o777).toBe(0o600);
+    // Started again from a shell (or launchd) without it: the same sign-in, from the same file.
+    delete process.env.EDIT_KEYCHAIN_FILE;
+    expect(await keychain.get(home)).toBe("refresh-headless-1");
+    await keychain.set(home, "refresh-headless-2");
+    expect(JSON.parse(fs.readFileSync(own, "utf8"))).toEqual({ [`home-${createHash("sha256").update(home).digest("hex").slice(0, 16)}`]: "refresh-headless-2" });
+    // The file gone: the home's own store, as before.
+    fs.rmSync(own);
+    expect(await keychain.get(home)).toBeNull();
+  } finally {
+    process.env.EDIT_KEYCHAIN_FILE = given;
+  }
+});
+
 test("renews with the kept refresh token and keeps the rotated one; a refused one signs out", async () => {
   await accounts.renew(app.store.home);
   expect(accounts.status()).toMatchObject({ signed_in: true, perms: ["use"] });

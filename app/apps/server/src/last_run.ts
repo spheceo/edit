@@ -5,7 +5,9 @@
 // the next start finds a mark left by another process and says so in the log,
 // with macOS's crash report for it when there is one (a native crash, a Bun
 // panic, or the system stopping it for memory). An update's restart execs in
-// place: the same process, so not a stop.
+// place: the same process, so not a stop. The mark is also how the `edit`
+// command knows a server runs while it's too busy to answer (cli_client.ts
+// `runningMark`): its pid and port.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -15,7 +17,7 @@ import { join } from "./paths.ts";
 import { BUILD } from "./version.ts";
 import { THE_MACHINE } from "./machine.ts";
 
-type Mark = { pid: number; started: number; build: string };
+type Mark = { pid: number; started: number; build: string; port?: number };
 
 const MARK = "running.json";
 
@@ -69,7 +71,7 @@ export function tailBefore(path: string, count: number): string[] {
 }
 
 /** Notes this run as running, after saying in the log how the one before it ended, if it didn't quit. */
-export function begin(home: string, reports = join(os.homedir(), "Library", "Logs", "DiagnosticReports")): void {
+export function begin(home: string, reports = join(os.homedir(), "Library", "Logs", "DiagnosticReports"), port?: number): void {
   const path = join(home, "logs", MARK);
   let last: Mark | null = null;
   try {
@@ -88,7 +90,7 @@ export function begin(home: string, reports = join(os.homedir(), "Library", "Log
   }
   try {
     fs.mkdirSync(join(home, "logs"), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path, JSON.stringify({ pid: process.pid, started: Date.now(), build: BUILD } satisfies Mark), { mode: 0o600 });
+    fs.writeFileSync(path, JSON.stringify({ pid: process.pid, started: Date.now(), build: BUILD, ...(port === undefined ? {} : { port }) } satisfies Mark), { mode: 0o600 });
     marked = path;
   } catch (error) {
     diag.warn("edit", `couldn't mark this run as running: ${diag.messageOf(error)}`);

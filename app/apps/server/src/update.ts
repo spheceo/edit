@@ -9,7 +9,11 @@
 // open editor reloads once the new version answers.
 //
 // Only release builds update themselves (the workflow builds with
-// `--define EDIT_RELEASE=true`); a dev build would otherwise swap out bun.
+// `--define EDIT_RELEASE=true`); a source run would otherwise swap out bun.
+// `edit update` (cli_update.ts) installs from the command line, where the
+// `edit` it runs as lives: the newest on a channel, or a tag (`newest`,
+// `tagged`), a local `v0.0.0` build too once a channel or tag is named. An
+// install keeps the binary it replaces as `edit.prev` beside it.
 
 import * as fs from "node:fs";
 
@@ -60,7 +64,7 @@ export function readChannel(home: string): Channel {
   }
 }
 
-function writeChannel(home: string, channel: Channel): void {
+export function writeChannel(home: string, channel: Channel): void {
   try {
     fs.mkdirSync(home, { recursive: true });
     fs.writeFileSync(join(home, "update.json"), `${JSON.stringify({ channel })}\n`);
@@ -232,7 +236,7 @@ export class Updater implements UpdaterSeam {
  * since Nov 30 (release.yml builds them); until then its nightly channel
  * offered releases, as it had no nightly builds.
  */
-export async function check(channel: Channel, api = `https://api.github.com/repos/${REPO}/releases`, feed: string | null = FEED): Promise<Release | null> {
+export async function check(channel: Channel, api = API, feed: string | null = FEED): Promise<Release | null> {
   // The feed's tags as they were at the last answer: unchanged, so is the answer.
   const tags = feed === null ? null : await feedTags(feed).catch(() => null);
   const last = lastAnswer.get(`${channel} ${api}`);
@@ -292,21 +296,40 @@ export async function feedTags(url: string): Promise<string> {
   return [...body.matchAll(/\/releases\/tag\/([^"<\s]+)/g)].map((match) => match[1]!).sort().join(" ");
 }
 
-async function ask(channel: Channel, api: string): Promise<Release | null> {
+const API = `https://api.github.com/repos/${REPO}/releases`;
+
+async function ask(channel: Channel, api: string, onlyAhead = true): Promise<Release | null> {
   if (channel === "stable") {
     const [code, body] = await fetchText(`${api}/latest`);
     if (code === 404) return null; // nothing released yet
     if (code !== 200) throw new Error(`GitHub answered ${code}: ${body.trim()}`);
     const value = parseJson(body);
     if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("unexpected answer: not a release");
-    return offered(value as Record<string, unknown>);
+    return offered(value as Record<string, unknown>, onlyAhead);
   }
   const [code, body] = await fetchText(`${api}?per_page=30`);
   if (code !== 200) throw new Error(`GitHub answered ${code}: ${body.trim()}`);
   const list = parseJson(body);
   if (!Array.isArray(list)) throw new Error("unexpected answer: not a list of releases");
   const newest = latestBuild(list as Record<string, unknown>[]);
-  return newest === null ? null : offered(newest);
+  return newest === null ? null : offered(newest, onlyAhead);
+}
+
+/** The newest build on `channel` for this machine, ahead of this one or not (null: none out yet). */
+export function newest(channel: Channel, api = API): Promise<Release | null> {
+  return ask(channel, api, false);
+}
+
+/** The build tagged `tag` ("nightly-107", "v0.2.0") for this machine, newer or older than this one. */
+export async function tagged(tag: string, api = API): Promise<Release> {
+  const [code, body] = await fetchText(`${api}/tags/${encodeURIComponent(tag)}`);
+  if (code === 404) throw new Error(`there's no release ${tag}`);
+  if (code !== 200) throw new Error(`GitHub answered ${code}: ${body.trim()}`);
+  const value = parseJson(body);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("unexpected answer: not a release");
+  const found = await offered(value as Record<string, unknown>, false);
+  if (found === null) throw new Error(`${tag} has no build for this machine (${assetName()})`);
+  return found;
 }
 
 /**
@@ -363,11 +386,11 @@ function parseJson(body: string): unknown {
   }
 }
 
-/** `value` (a GitHub release) as an update, when it's ahead of this build. */
-async function offered(value: Record<string, unknown>): Promise<Release | null> {
+/** `value` (a GitHub release) as an update, when it's ahead of this build (or as it is, `onlyAhead` false). */
+async function offered(value: Record<string, unknown>, onlyAhead = true): Promise<Release | null> {
   const tag = value.tag_name;
   if (typeof tag !== "string") throw new Error("a release without a tag");
-  if (!ahead(tag)) return null;
+  if (onlyAhead && !ahead(tag)) return null;
   const name = assetName();
   const assets = Array.isArray(value.assets) ? (value.assets as Record<string, unknown>[]) : [];
   const asset = assets.find((candidate) => candidate?.name === name);
@@ -587,7 +610,8 @@ export function programs(unpacked: string): string[] {
 /**
  * Swaps every program in `unpacked` in beside `running`: the others first, so
  * the new `edit` finds its own FFmpeg and helpers, then `edit` itself over
- * `running`. Returns the binary to restart into.
+ * `running`, the one it replaces kept as `<running>.prev` (`edit.prev`: a
+ * way back by hand). Returns the binary to restart into.
  */
 export function swapAll(unpacked: string, running: string): string {
   const binary = join(unpacked, "edit");
@@ -601,8 +625,24 @@ export function swapAll(unpacked: string, running: string): string {
   const dir = parent(running);
   if (dir === null || dir === "") throw new Error("the running binary has no folder");
   for (const name of programs(unpacked)) swapIn(join(unpacked, name), dir, join(dir, name), name);
+  keepPrevious(running);
   swapIn(binary, dir, running, "edit");
   return running;
+}
+
+/** `exe` kept as `<exe>.prev`: a second name for the same file (the swap then renames over `exe`), else a copy. */
+function keepPrevious(exe: string): void {
+  const previous = `${exe}.prev`;
+  try {
+    fs.rmSync(previous, { force: true });
+    try {
+      fs.linkSync(exe, previous);
+    } catch {
+      fs.copyFileSync(exe, previous);
+    }
+  } catch (error) {
+    diag.warn("update", `couldn't keep ${exe} as ${previous}: ${ioMessage(error)}`);
+  }
 }
 
 /** Fetches `url` into `path` with curl, reporting 0–1 as the file grows. */
@@ -701,31 +741,4 @@ function restart(exe: string): never {
 export async function restartSelf(): Promise<never> {
   await prepare();
   restart(process.execPath);
-}
-
-/** `edit update`. */
-export async function runCli(home: string): Promise<void> {
-  if (!enabled()) {
-    console.log(`This build of Edit (${BUILD}) doesn't update itself; pull and rebuild.`);
-    return;
-  }
-  let release: Release | null;
-  try {
-    release = await check(readChannel(home));
-  } catch (error) {
-    console.error(`edit: could not check for updates: ${diag.messageOf(error)}`);
-    process.exit(1);
-  }
-  if (release === null) {
-    console.log(`Edit is up to date (${BUILD}, ${readChannel(home)} channel).`);
-    return;
-  }
-  console.log(`Updating Edit ${BUILD} → ${release.tag}…`);
-  try {
-    await install(release, join(home, "updates"), () => {});
-    console.log("Done. Restart `edit serve` if it's running.");
-  } catch (error) {
-    console.error(`edit: ${diag.messageOf(error)}`);
-    process.exit(1);
-  }
 }

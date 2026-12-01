@@ -1,44 +1,159 @@
 // The `edit` command's side of this machine's one Edit server (cli.ts, and every `cli_*.ts` command file).
 //
 // One server per machine (prod: port 7700): the command never serves anything itself. `server()` finds the one
-// running; asked to `start`, it starts one when there's none, headless: through the login service when host mode is
-// on (host.ts), else `edit serve` in the background (its output in `<home>/logs/serve.log`): on a Mac a one-off launchd
-// job (host.ts `startOnce`), so Force Quit of the terminal doesn't take it down. The window attaches to
-// the same server. `api()` calls it with JSON; its errors come back as thrown Errors in the server's words.
-// Output is a plain aligned table by default (`table`), JSON with `--json` (`flags`).
+// running. Running means its process is alive, not that it answers quickly: a server whose one thread is held (an
+// effect's render, a cleaning pass) answers `/api/health` in 2–14 s, and a 2 s look once read as "not running", so
+// every command started a second server that died on the taken port, and `edit stop` left the real one serving
+// (Dec 1, #20). So the port taking connections (the kernel takes them while the thread is held) and the server's own
+// mark (`<home>/logs/running.json`, last_run.ts: its pid and port) say it runs; a call then waits its turn.
+// Only commands that ask Edit to do something start one when none runs (`target.start`, set by cli.ts per command:
+// #21, `edit whoami` started a signed-out server); a start says so on its own line, with the pid and the sign-in.
+// It starts headless: through the login service when host mode is on (host.ts), else owned by the system's service
+// manager (host.ts `startOnce`: a one-off launchd job, a transient systemd unit), else `edit serve` in the background,
+// its output in `<home>/logs/serve.log`. The window attaches to the same server. `stopServer()` stops it even while
+// it's too busy to answer: asked, then signalled after a grace. `api()` calls it with JSON; its errors come back as
+// thrown Errors in the server's words. Output is a plain aligned table by default (`table`), JSON with `--json`.
 
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
+import * as net from "node:net";
 
-import { DEFAULT_PORT, defaultHome, hostOn, startOnce, startService } from "./host.ts";
+import { DEFAULT_PORT, defaultHome, endOnce, hostOn, startOnce, startService, stopService } from "./host.ts";
 import { join } from "./paths.ts";
 import { matchProjects, shortId } from "./short_id.ts";
 import { compiled } from "./update.ts";
 
-/** The server the command talks to: `--port` and `--home` as given (cli.ts sets them), else the default. */
-export const target = { port: DEFAULT_PORT, home: defaultHome() };
+/**
+ * The server the command talks to: `--port` and `--home` as given (cli.ts sets them), else the default. `start`:
+ * whether this command starts one when none runs (null: a call that changes something does, a GET doesn't).
+ */
+export const target: { port: number; home: string; start: boolean | null } = { port: DEFAULT_PORT, home: defaultHome(), start: null };
 
-/** How long a server started here has to answer: a first start may wait for macOS to answer about a folder. */
+/** How long a server started here has to take connections: a first start may wait for macOS to answer about a folder. */
 const START_MS = 90_000;
 
-/** What `/api/health` says, or null when nothing (or not Edit) answers on the port. */
-export async function health(port = target.port, waitMs = 2_000): Promise<{ machine: string; version: string; busy: string[] } | null> {
+/** What `/api/health` says. */
+export interface Health {
+  machine: string;
+  version: string;
+  busy: string[];
+}
+
+/**
+ * What `/api/health` says, or null when nothing (or not Edit) answers on the port within `waitMs`. A refused or
+ * dropped connection is asked again until then; a slow answer is waited for, not asked again (each ask queues).
+ */
+export async function health(port = target.port, waitMs = 5_000): Promise<Health | null> {
+  const until = Date.now() + waitMs;
+  for (;;) {
+    const left = until - Date.now();
+    if (left <= 0) return null;
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(left) });
+      if (!response.ok) return null;
+      const value = (await response.json()) as { name?: unknown; machine?: string; version?: string; busy?: unknown };
+      if (value.name !== "edit") return null;
+      return { machine: value.machine ?? "", version: value.version ?? "", busy: Array.isArray(value.busy) ? (value.busy as string[]) : [] };
+    } catch (error) {
+      if ((error as { name?: string }).name === "TimeoutError") return null;
+      await Bun.sleep(Math.min(300, Math.max(0, until - Date.now())));
+    }
+  }
+}
+
+/** Whether something takes connections on 127.0.0.1:`port`: the kernel does for a server whose thread is held. */
+export function listening(port = target.port, waitMs = 2_000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: "127.0.0.1", port });
+    const done = (yes: boolean) => {
+      socket.destroy();
+      resolve(yes);
+    };
+    socket.setTimeout(waitMs, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
+}
+
+/** Whether process `pid` is alive (one of another user's answers EPERM: alive too). */
+export function alive(pid: number): boolean {
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(waitMs) });
-    if (!response.ok) return null;
-    const value = (await response.json()) as { name?: unknown; machine?: string; version?: string; busy?: unknown };
-    if (value.name !== "edit") return null;
-    return { machine: value.machine ?? "", version: value.version ?? "", busy: Array.isArray(value.busy) ? (value.busy as string[]) : [] };
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code === "EPERM";
+  }
+}
+
+/** When process `pid` started (ms), from `ps`'s elapsed time ("[[dd-]hh:]mm:ss" on a Mac and Linux alike), or null. */
+function startedAt(pid: number): number | null {
+  try {
+    const shown = Bun.spawnSync(["ps", "-o", "etime=", "-p", String(pid)], { stdin: "ignore", stdout: "pipe", stderr: "ignore" }).stdout.toString().trim();
+    const match = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/u.exec(shown);
+    if (match === null) return null;
+    const [, days, hours, minutes, seconds] = match;
+    return Date.now() - (((Number(days ?? 0) * 24 + Number(hours ?? 0)) * 60 + Number(minutes)) * 60 + Number(seconds)) * 1000;
   } catch {
     return null;
   }
+}
+
+/** A running server's mark: last_run.ts writes it as the server starts, and clears it as it quits. */
+export interface Mark {
+  pid: number;
+  started: number;
+  build: string;
+  port: number | null;
+}
+
+/**
+ * The server of `home` on `port`, as its mark says, when that process still runs; null when there's none. A mark
+ * left by a server that crashed names a pid the system may have given to another program since: one that started
+ * after the mark was written isn't Edit's.
+ */
+export function runningMark(home = target.home, port = target.port): Mark | null {
+  let mark: Mark;
+  try {
+    const value = JSON.parse(fs.readFileSync(join(home, "logs", "running.json"), "utf8")) as Partial<Mark>;
+    if (typeof value.pid !== "number" || typeof value.started !== "number") return null;
+    mark = { pid: value.pid, started: value.started, build: String(value.build ?? ""), port: typeof value.port === "number" ? value.port : null };
+  } catch {
+    return null;
+  }
+  if (mark.port !== null && mark.port !== port) return null;
+  if (mark.pid === process.pid || !alive(mark.pid)) return null;
+  const since = startedAt(mark.pid);
+  if (since !== null && since > mark.started + 5_000) return null;
+  return mark;
+}
+
+/** What runs on the target's port, as the command tells it apart. */
+export type Found =
+  /** Edit answered its health within the wait. */
+  | { state: "answering"; pid: number | null; health: Health }
+  /** Edit's own process holds the port, but didn't answer within the wait: its thread is held. */
+  | { state: "busy"; pid: number }
+  /** Edit's process is starting: marked running, not taking connections yet. */
+  | { state: "starting"; pid: number }
+  /** Something takes connections on the port, but isn't (or doesn't answer as) Edit. */
+  | { state: "other" }
+  | { state: "stopped" };
+
+/** What runs on the target's port, waiting up to `waitMs` for an answer from a server that's busy. */
+export async function find(waitMs = 10_000): Promise<Found> {
+  const { port } = target;
+  const mark = runningMark();
+  if (!(await listening(port))) return mark === null ? { state: "stopped" } : { state: "starting", pid: mark.pid };
+  const answer = await health(port, waitMs);
+  if (answer !== null) return { state: "answering", pid: mark?.pid ?? null, health: answer };
+  return mark === null ? { state: "other" } : { state: "busy", pid: mark.pid };
 }
 
 /** Waits up to `ms` for Edit to answer on `port` (true) or for nothing to answer any more (`gone`). */
 export async function waitFor(port: number, gone: boolean, ms: number): Promise<boolean> {
   const until = Date.now() + ms;
   for (;;) {
-    const up = (await health(port, 1_500)) !== null;
+    const up = gone ? await listening(port) : (await health(port, Math.max(1_000, until - Date.now()))) !== null;
     if (up !== gone) return true;
     if (Date.now() > until) return false;
     await Bun.sleep(300);
@@ -50,35 +165,131 @@ export function program(): string[] {
   return [fs.realpathSync(process.execPath), ...(compiled() ? [] : [Bun.main])];
 }
 
-/** Starts the server headless, as host mode has it or in the background, and waits for it to answer. */
-async function startHeadless(): Promise<void> {
+/** Starts the server headless, as host mode has it, else owned by the service manager, else in the background. */
+function startHeadless(): void {
   const { port, home } = target;
-  if (!(hostOn(home) && startService(home))) {
-    fs.mkdirSync(join(home, "logs"), { recursive: true, mode: 0o700 });
-    if (startOnce(home, port, join(home, "logs", "serve.log"))) return started(port);
-    const log = fs.openSync(join(home, "logs", "serve.log"), "a", 0o600);
-    const args = [...program().slice(1), "serve", ...(home === defaultHome() ? [] : ["--home", home]), ...(port === DEFAULT_PORT ? [] : ["--port", String(port)])];
-    // Its own session: it outlives this command and the terminal it ran in.
-    spawn(program()[0]!, args, { detached: true, stdio: ["ignore", log, log] }).unref();
-    fs.closeSync(log);
+  if (hostOn(home) && startService(home)) return;
+  const log = join(home, "logs", "serve.log");
+  fs.mkdirSync(join(home, "logs"), { recursive: true, mode: 0o700 });
+  if (startOnce(home, port, log)) return;
+  const out = fs.openSync(log, "a", 0o600);
+  const args = [...program().slice(1), "serve", ...(home === defaultHome() ? [] : ["--home", home]), ...(port === DEFAULT_PORT ? [] : ["--port", String(port)])];
+  // Its own session: it outlives this command and the terminal it ran in.
+  spawn(program()[0]!, args, { detached: true, stdio: ["ignore", out, out] }).unref();
+  fs.closeSync(out);
+}
+
+/** Waits for a server starting on `port` to take connections, and answers its pid when it marked itself. */
+async function started(port: number, quiet: boolean): Promise<number | null> {
+  if (!quiet) process.stderr.write(`edit: starting Edit on :${port}…\n`);
+  const until = Date.now() + START_MS;
+  while (!(await listening(port))) {
+    if (Date.now() > until) throw new Error(`Edit didn't start on :${port} within ${START_MS / 1000} s (edit logs says why)`);
+    await Bun.sleep(300);
   }
-  await started(port);
+  return runningMark()?.pid ?? null;
 }
 
-/** Waits for a server just asked to start on `port` to answer. */
-async function started(port: number): Promise<void> {
-  process.stderr.write(`edit: starting Edit on :${port}…\n`);
-  if (!(await waitFor(port, false, START_MS))) throw new Error(`Edit didn't answer on :${port} within ${START_MS / 1000} s (edit logs says why)`);
+/** Who the running server is signed in as (null: signed out), asked with the patience of a busy server; undefined: no answer. */
+export async function signedIn(waitMs = 60_000): Promise<{ person: string | null; pid: number } | null | undefined> {
+  try {
+    const response = await fetch(`http://127.0.0.1:${target.port}/api/host/status`, { signal: AbortSignal.timeout(waitMs) });
+    if (!response.ok) return undefined;
+    const now = (await response.json()) as { signed_in?: boolean; person?: string | null; pid?: number };
+    return now.signed_in === true ? { person: now.person ?? null, pid: now.pid ?? 0 } : null;
+  } catch {
+    return undefined;
+  }
 }
 
-/** The running server, started headless first when asked and none runs. */
-export async function server(opts: { start?: boolean } = {}): Promise<{ port: number; base: string }> {
+/** The line that says how a server is signed in: loud when it isn't, as its cloud work waits for a sign-in (#23). */
+export function signInLine(account: { person: string | null } | null | undefined): string {
+  if (account === undefined) return "sign-in not known yet (edit status says)";
+  if (account === null) return "NOT SIGNED IN: its cloud work (footage, cleaning, renders, exports) waits until edit login";
+  return `signed in as ${account.person ?? "?"}`;
+}
+
+/** The server found ready to call, once per command. */
+let ready: { port: number; base: string } | null = null;
+
+/**
+ * The running server, started headless first when `start` and none runs (a start says so on stderr: its pid and
+ * sign-in; `quiet` leaves that to the caller). A server busy or still starting is the one running: never a second.
+ */
+export async function server(opts: { start?: boolean; quiet?: boolean } = {}): Promise<{ port: number; base: string; started: boolean }> {
   const { port } = target;
   const base = `http://127.0.0.1:${port}`;
-  if ((await health(port)) !== null) return { port, base };
-  if (opts.start !== true) throw new Error(`Edit isn't running on :${port} (edit start starts it)`);
-  await startHeadless();
-  return { port, base };
+  if (ready !== null) return { ...ready, started: false };
+  if (await listening(port)) {
+    // Edit's own mark: it runs, however long it takes to answer. Without one, an Edit of another data folder (a
+    // dev server on the same port) answers its health; anything else isn't Edit.
+    if (runningMark() === null && (await health(port, 15_000)) === null) throw new Error(`something on :${port} takes connections but doesn't answer as Edit within 15 s`);
+    ready = { port, base };
+    return { ...ready, started: false };
+  }
+  const starting = runningMark();
+  if (starting === null) {
+    if (opts.start !== true) throw new Error(`Edit isn't running on :${port} (edit start starts it)`);
+    startHeadless();
+  }
+  const pid = await started(port, opts.quiet === true || starting !== null);
+  ready = { port, base };
+  if (starting === null && opts.quiet !== true) process.stderr.write(`edit: started Edit on :${port}${pid === null ? "" : ` (pid ${pid})`}, ${signInLine(await signedIn())}\n`);
+  return { ...ready, started: starting === null };
+}
+
+/**
+ * Stops the server on the target's port, even one too busy to answer: asked first (it quits cleanly, its work picked
+ * up again at the next start), then, after `graceMs`, through host mode's manager (a signal would read as a crash and
+ * start it again), else SIGTERM (Edit quits on it as when asked), and SIGKILL once that's had `graceMs` too.
+ */
+export async function stopServer(graceMs = 20_000): Promise<{ stopped: boolean; pid: number | null; forced: boolean }> {
+  const { port, home } = target;
+  const found = await find(5_000);
+  if (found.state === "stopped") return { stopped: false, pid: null, forced: false };
+  if (found.state === "other") throw new Error(`something on :${port} takes connections but isn't Edit (or doesn't answer as Edit): not stopped`);
+  let pid = found.pid;
+  // Asked even when busy: the ask waits its turn on the server's thread, and it quits cleanly once it gets there.
+  if (found.state !== "starting") {
+    void fetch(`http://127.0.0.1:${port}/api/host/stop`, { method: "POST", signal: AbortSignal.timeout(graceMs) })
+      .then(async (response) => {
+        const said = (await response.json()) as { pid?: unknown };
+        if (typeof said.pid === "number") pid ??= said.pid;
+      })
+      .catch(() => undefined);
+  }
+  const gone = async (ms: number) => {
+    const until = Date.now() + ms;
+    for (;;) {
+      if ((pid === null || !alive(pid)) && !(await listening(port))) return true;
+      if (Date.now() > until) return false;
+      await Bun.sleep(300);
+    }
+  };
+  let forced = false;
+  if (!(await gone(found.state === "starting" ? 0 : graceMs))) {
+    forced = true;
+    if (!(hostOn(home) && stopService(home) && (await gone(graceMs)))) {
+      if (pid === null) throw new Error(`Edit on :${port} is still serving ${graceMs / 1000} s after being asked to stop, and didn't say its pid`);
+      signal(pid, "SIGTERM");
+      if (!(await gone(graceMs))) {
+        signal(pid, "SIGKILL");
+        if (!(await gone(5_000))) throw new Error(`Edit (pid ${pid}) on :${port} is still running after SIGKILL`);
+      }
+    }
+  }
+  // The one-off job it ran as, if it was one: unloaded (a Mac's stays loaded after it ends).
+  endOnce(home);
+  ready = null;
+  return { stopped: true, pid, forced };
+}
+
+function signal(pid: number, name: NodeJS.Signals): void {
+  try {
+    process.kill(pid, name);
+  } catch {
+    // Gone already.
+  }
 }
 
 /** The words of a server's refusal: its `error` (or `message`), else the text it answered. */
@@ -92,14 +303,17 @@ function said(value: unknown, fallback: string): string {
   return fallback;
 }
 
-/** A JSON call to the running server (started headless when none runs). */
-export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const { base } = await server({ start: true });
+/**
+ * A JSON call to the running server, waiting its turn on a busy one (up to `waitMs`). Started headless first when none
+ * runs and the command starts one (`target.start`; unset, a call that changes something does).
+ */
+export async function api<T>(method: string, path: string, body?: unknown, waitMs = 10 * 60_000): Promise<T> {
+  const { base } = await server({ start: target.start ?? method !== "GET" });
   const response = await fetch(`${base}${path}`, {
     method,
     headers: body === undefined ? {} : { "content-type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    signal: AbortSignal.timeout(10 * 60_000),
+    signal: AbortSignal.timeout(waitMs),
   });
   const text = await response.text();
   let value: unknown = text;
@@ -121,7 +335,7 @@ export function table(rows: Record<string, unknown>[], columns: string[]): strin
 }
 
 /** Flags that take a value (`--on mac`); any other takes one only as `--name=value`. */
-const VALUED = new Set(["--port", "--home", "--on", "--project", "-n", "--lines"]);
+const VALUED = new Set(["--port", "--home", "--on", "--project", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel"]);
 
 /**
  * A command's arguments: `--json`, the flags (`--name value` for the valued ones above, `--name=value` for any) and

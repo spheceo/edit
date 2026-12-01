@@ -2,7 +2,9 @@
 // Keychain item. Keychain operations never ask macOS to display a prompt.
 // Unreadable older items can stay in place while Edit keeps a new sign-in
 // under a different account within that same keychain. Unsigned/ad-hoc builds
-// use a private sign-in.json, as on Linux. EDIT_KEYCHAIN_FILE overrides it in tests.
+// use a private sign-in.json, as on Linux. EDIT_KEYCHAIN_FILE puts it in a file of one's own (tests, a headless
+// install); the home remembers that file (`<home>/sign-in.where`), so every later start of the same home, from any
+// shell or launchd, comes up signed in without it (Dec 1: `edit whoami` started prod from a shell without it, signed out).
 
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -21,9 +23,29 @@ function account(home: string): string {
 
 let signed: boolean | undefined;
 
+/** Where this home's sign-in file was put with EDIT_KEYCHAIN_FILE, kept beside it. */
+const WHERE = "sign-in.where";
+
 function file(home: string): string | null {
   const given = process.env.EDIT_KEYCHAIN_FILE;
-  if (given !== undefined && given !== "") return given;
+  const where = join(home, WHERE);
+  if (given !== undefined && given !== "") {
+    try {
+      if (!fs.existsSync(where) || fs.readFileSync(where, "utf8").trim() !== given) {
+        fs.mkdirSync(home, { recursive: true });
+        fs.writeFileSync(where, `${given}\n`, { mode: 0o600 });
+      }
+    } catch {
+      // Only this run has it, as before.
+    }
+    return given;
+  }
+  try {
+    const remembered = fs.readFileSync(where, "utf8").trim();
+    if (remembered !== "" && fs.existsSync(remembered)) return remembered;
+  } catch {
+    // None remembered.
+  }
   signed ??= process.platform === "darwin" && teamOf(process.execPath) === EDIT_TEAM;
   return signed ? null : join(home, "sign-in.json");
 }

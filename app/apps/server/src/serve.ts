@@ -334,7 +334,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   };
   process.on("SIGINT", () => onSignal(130, "SIGINT"));
   process.on("SIGTERM", () => onSignal(143, "SIGTERM"));
-  lastRun.begin(home);
+  lastRun.begin(home, undefined, port);
   const ended = endLeftovers(process.pid, port);
   if (ended.length > 0) diag.info("edit", `ended ${ended.length} process(es) the last run left (${[...new Set(ended)].join(", ")}): their work starts again`);
   // And on the way out: a quit, Edit.app closed or a server stopped leaves its FFmpeg and `claude` running for

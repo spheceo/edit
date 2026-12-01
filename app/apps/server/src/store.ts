@@ -72,13 +72,30 @@ export class UpdateError extends Error {
 }
 
 /**
+ * Edit's own work (an effect's render landing, an upload's cloud key, footage cleaned) refused a cloud project this
+ * machine doesn't hold now: signed out, never taken here since Edit started, or another computer's. Nothing is wrong
+ * with the work: it waits (in the cache) for this machine to be the one editing it (Dec 1, #35: kenobi's leftover
+ * renders took SMART Cops' lock twice while mandalorian exported it, and swapped one graphic for a file on kenobi).
+ */
+export class NotHeldHere extends Error {
+  override readonly name = "NotHeldHere";
+  constructor(id: string, why: string) {
+    super(`${id} isn't being edited on this computer (${why}): Edit's own work waits for it`);
+  }
+}
+
+/**
  * Cloud projects (`cloud_projects`): asked before every write (a cloud project
  * someone else is editing is refused) and told of each. The server's store has
  * it; tests' stores don't.
  */
 export interface CloudHook {
-  /** Resolves when project `id` may be changed here now; rejects with why not (HTTP 423 for the UI). */
-  mayWrite(id: string): Promise<void>;
+  /**
+   * Resolves when project `id` may be changed here now; rejects with why not (HTTP 423 for the UI). `background`: Edit's
+   * own work that nobody here asked for (an effect's render landing, an upload's cloud key): never takes the lock, and
+   * is refused unless this machine holds it (`NotHeldHere`).
+   */
+  mayWrite(id: string, background?: boolean): Promise<void>;
   /** A write landed (the push loop picks it up). */
   wrote(id: string): void;
   /** A project was made on this machine (a new cloud project). */
@@ -241,9 +258,12 @@ export class Store {
     return this.cloudHook;
   }
 
-  /** Resolves when project `id` may be changed here now: a cloud project only while this machine holds its lock. */
-  async mayWrite(id: string): Promise<void> {
-    if (this.cloudHook !== null) await this.cloudHook.mayWrite(id);
+  /**
+   * Resolves when project `id` may be changed here now: a cloud project only while this machine holds its lock.
+   * `background` (Edit's own work nobody here asked for): never takes the lock (`CloudHook.mayWrite`).
+   */
+  async mayWrite(id: string, background = false): Promise<void> {
+    if (this.cloudHook !== null) await this.cloudHook.mayWrite(id, background);
   }
 
   cacheDir(): string {
@@ -679,13 +699,15 @@ export class Store {
    * one into a conflict (edits count and collect as they go, so they aren't
    * run twice).
    */
-  async update<T>(id: string, origin: string, edit: (project: Project) => T, read?: { rev: number; project: Project }, options: { restore?: boolean } = {}): Promise<[Live, T]> {
+  async update<T>(id: string, origin: string, edit: (project: Project) => T, read?: { rev: number; project: Project }, options: { restore?: boolean; background?: boolean } = {}): Promise<[Live, T]> {
     if (this.get(id) === null) throw new Error(`no project ${id}`);
     const cloud = this.cloudHook;
     if (cloud !== null) {
       try {
-        await cloud.mayWrite(id);
+        await cloud.mayWrite(id, options.background === true);
       } catch (error) {
+        // Edit's own work refused a project this machine doesn't hold: said as such, so its caller keeps its work for later.
+        if (error instanceof NotHeldHere) throw error;
         throw new Error(diag.messageOf(error));
       }
     }

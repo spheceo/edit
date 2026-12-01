@@ -21,8 +21,10 @@ test("what's busy here is one answer: the lock, a restart, Ready for changes and
     const lockKept = (id: string) => {
       const entry = new Entry({ rev: 1, dirty: false, token: "t" });
       entry.renewedAt = performance.now();
-      return entry.step(performance.now(), busy.workingOn(app, id)) !== "Release";
+      return entry.step(performance.now(), busy.workingOn(app, id), busy.keepsLock(app, id)) !== "Release";
     };
+    // A project nobody here has taken: whether this machine would take its lock now.
+    const lockTaken = (id: string) => new Entry({ rev: 1, dirty: false }).step(performance.now(), busy.workingOn(app, id), busy.keepsLock(app, id)) === "Acquire";
     // Nothing running: nothing holds a lock, a restart cuts nothing off, the computer isn't busy.
     expect(busy.workingOn(app, "p1")).toBe(false);
     expect(lockKept("p1")).toBe(false);
@@ -46,11 +48,15 @@ test("what's busy here is one answer: the lock, a restart, Ready for changes and
     expect(busy.workingOn(app, "p2")).toBe(false);
     expect(busyWith(app)).toEqual([]);
     // An effect's render or a removal on p3 (Nov 26: two compilations' locks went 15 s after their agents' turns, and
-    // their effects were never drawn): its lock is kept while it runs, p1's isn't.
+    // their effects were never drawn): a lock held here is kept while it runs, p1's isn't. It never takes one nobody
+    // here has (Dec 1, #35: kenobi's leftover renders took SMART Cops while mandalorian exported it).
     const rendering = busy.registerProjectWork((id) => id === "p3");
-    expect(busy.workingOn(app, "p3")).toBe(true);
+    expect(busy.workingOn(app, "p3")).toBe(false);
+    expect(busy.keepsLock(app, "p3")).toBe(true);
     expect(lockKept("p3")).toBe(true);
     expect(lockKept("p1")).toBe(false);
+    expect(lockTaken("p3")).toBe(false);
+    expect(lockTaken("p1")).toBe(false);
     rendering();
     expect(lockKept("p3")).toBe(false);
     // Work only its own module knows (a fix) is in the same list.

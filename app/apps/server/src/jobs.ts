@@ -32,6 +32,7 @@ import * as fs from "node:fs";
 import { Effect } from "effect";
 
 import * as diag from "./diag.ts";
+import * as events from "./events.ts";
 import * as encoder from "./encoder.ts";
 import * as failure from "./failure.ts";
 import { inArea, runPromise } from "./effect/runtime.ts";
@@ -315,6 +316,7 @@ export function settle(home: string | null, key: string, state: "done" | "failed
     settled(job, state, fields);
   });
   if (state === "waiting" && fields.retry_at !== undefined) wakeAt(home, fields.retry_at);
+  if (state === "failed") events.job(key, "failed", fields.error);
 }
 
 function settled(job: Job, state: "done" | "failed" | "waiting", fields: Settled): void {
@@ -355,6 +357,8 @@ export function wait(home: string | null, key: string, error: unknown, step?: st
       const at = postpone(job, error);
       if (step !== undefined && job.state === "waiting") job.step = step;
       if (at !== null) wakeAt(home, at);
+      // Said on the stream (events.ts): a wait on it ends at once, not at its timeout.
+      events.job(key, job.state === "failed" ? "failed" : "waiting", job.why, at);
       return at;
     }) || null
   );
@@ -543,6 +547,47 @@ export function list(home: string | null, kind?: Kind): Job[] {
   if (home === null) return [];
   const all = read(home);
   return kind === undefined ? all : all.filter((job) => job.kind === kind);
+}
+
+/**
+ * Work that keeps its own state rather than a row here (an effect's render, footage being cleaned), shown beside the
+ * table's rows in `edit jobs` (host.ts `/api/host/jobs`): before Dec 1 a restarted kenobi rendered another computer's
+ * graphics with nothing listed, and the only way to see it was the render folders' times (#35, #31).
+ */
+export interface Shown {
+  /** Unique among what's shown: `<kind>:<project>:<what>`. */
+  key: string;
+  kind: string;
+  project: string;
+  state: "running" | "queued" | "waiting";
+  /** Where it is, with its progress ("rendering, 732 of 4512 frames"). */
+  step?: string;
+  /** What it waits on (state waiting): "waiting for a sign-in", another computer editing the project… */
+  why?: string;
+  /** Seconds left, when it can tell. */
+  eta_s?: number;
+  updated_ms: number;
+}
+
+const shownBy = new Set<() => Shown[]>();
+
+/** Adds a module's work to what `edit jobs` lists (undone by the function returned). */
+export function show(list: () => Shown[]): () => void {
+  shownBy.add(list);
+  return () => shownBy.delete(list);
+}
+
+/** Every module's work shown beside the table, as it is now. */
+export function shownNow(): Shown[] {
+  const out: Shown[] = [];
+  for (const list of shownBy) {
+    try {
+      out.push(...list());
+    } catch (error) {
+      diag.warn("jobs", `listing work: ${diag.messageOf(error)}`);
+    }
+  }
+  return out;
 }
 
 /**

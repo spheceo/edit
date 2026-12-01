@@ -23,7 +23,7 @@
 // from the cloud is refused (someone has it open, offline).
 
 import type { App } from "./app.ts";
-import { workingOn } from "./busy.ts";
+import { keepsLock, workingOn } from "./busy.ts";
 import * as changes from "./changes.ts";
 import * as diag from "./diag.ts";
 import * as effectCloud from "./effect_cloud.ts";
@@ -67,7 +67,7 @@ const toCarryOn = (app: App, id: string): boolean => jobs.list(app.store.home).s
 
 /** Whether anything runs on project `id` here, or is to carry on after a restart: an agent turn, an import, an export, any job of it. */
 function busyHere(app: App, id: string): boolean {
-  if (workingOn(app, id)) return true;
+  if (workingOn(app, id) || keepsLock(app, id)) return true;
   try {
     if ((app.exports.runningFor?.(id) ?? null) !== null) return true;
   } catch (error) {

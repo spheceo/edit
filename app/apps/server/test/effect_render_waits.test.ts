@@ -174,6 +174,7 @@ test("a project held on another computer has nothing made ready for its graphics
   let lock = "elsewhere";
   const cloud = Object.assign(Object.create(Cloud.prototype) as InstanceType<typeof Cloud>, {
     status: () => ({ cloud: true, on: true, lock }),
+    holdsHere: () => lock === "held",
     mayWrite: async () => {},
     wrote: () => {},
     created: () => {},
@@ -193,6 +194,62 @@ test("a project held on another computer has nothing made ready for its graphics
     expect(made).toEqual([id]);
   } finally {
     effects.beforeRenders.delete("test");
+    cleanup();
+  }
+}, 30_000);
+
+test("a render for a cloud project this computer doesn't hold is never saved into it, nor counted failed; once held it goes up first and is saved with its cloud key, never a file here alone (Dec 1, #35: kenobi's leftover render swapped SMART Cops' zoom join for a file on kenobi while mandalorian exported it)", async () => {
+  const { Cloud } = await import("../src/cloud_projects.ts");
+  const seams = await import("../src/seams.ts");
+  const tools = await import("../src/tools.ts");
+  const { app, cleanup } = fixtureHome("effect-render-not-held");
+  const id = app.store.create("SMART Cops", { width: 320, height: 180, fps: 30 }).project.id;
+  let held = false;
+  const writes: boolean[] = [];
+  const cloud = Object.assign(Object.create(Cloud.prototype) as InstanceType<typeof Cloud>, {
+    status: () => ({ cloud: true, on: true, lock: held ? "held" : "unknown" }),
+    holdsHere: () => held,
+    mayWrite: async (_id: string, background?: boolean) => void writes.push(background === true),
+    wrote: () => {},
+    created: () => {},
+  });
+  (app.store as unknown as { cloudHook: unknown }).cloudHook = cloud;
+  const cloudCopy = { source: "sha256:ab", original: `edit/exports/${id}/effect-zoomjoin-000000000000.mp4`, proxy: `edit/exports/${id}/effect-zoomjoin-000000000000.mp4`, size: 1 };
+  const up = spyOn(seams.cloudMedia, "renderUp").mockImplementation(async (_app, _id, _path, probe, name) => ({ path: "/cache/cloud/exports/zoomjoin.mp4", name, probe, cloud: cloudCopy }));
+  const placed = spyOn(seams.cloudMedia, "renderPlaced").mockImplementation(async () => {});
+  try {
+    code(app, id, "zoomjoin", "<p>zoom</p>");
+    const still = join(app.store.uploadsDir(id), "zoomjoin.png");
+    fs.mkdirSync(app.store.uploadsDir(id), { recursive: true });
+    fs.writeFileSync(still, "");
+    const before: Media = { id: "m1", name: "zoomjoin", path: still, kind: "image", duration: 0.5, width: 320, height: 180, fps: 30, has_audio: false, effect: "zoomjoin", cloud: { source: "sha256:old", original: `edit/exports/${id}/effect-zoomjoin-111111111111.mp4`, proxy: `edit/exports/${id}/effect-zoomjoin-111111111111.mp4`, size: 1 } };
+    await app.store.update(id, "test", (project) => void project.media.push(before));
+    // Drawn already (its video in the renders' folder): the render goes straight to being placed.
+    const key = effects.list(app.store, id).find((one) => one.name === "zoomjoin")!.key;
+    const out = join(app.store.uploadsDir(id), "effect-renders", `zoomjoin-${key}.mp4`);
+    fs.mkdirSync(join(app.store.uploadsDir(id), "effect-renders"), { recursive: true });
+    await tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=0.5", "-c:v", "libx264", "-pix_fmt", "yuv420p", out]);
+    writes.length = 0;
+
+    // Not held here: nothing saved, nothing uploaded, no failure to say.
+    await expect(effects.renderNow(app, id, "zoomjoin")).rejects.toThrow("goes into the edit once it's open on this computer");
+    expect(app.store.get(id)!.project.media.find((one) => one.id === "m1")).toMatchObject({ path: still, cloud: before.cloud });
+    expect(writes).toEqual([]);
+    expect(up).not.toHaveBeenCalled();
+    expect(effects.renderState(id, "zoomjoin", key)).toBeNull();
+    expect(fs.existsSync(out)).toBe(true);
+
+    // Held: up first, then saved with its cloud key, as Edit's own write (it never takes the lock itself).
+    held = true;
+    await effects.renderNow(app, id, "zoomjoin");
+    const now = app.store.get(id)!.project.media.find((one) => one.id === "m1")!;
+    expect(now).toMatchObject({ path: "/cache/cloud/exports/zoomjoin.mp4", cloud: cloudCopy, effect_key: key, kind: "video" });
+    expect(up).toHaveBeenCalledTimes(1);
+    expect(placed).toHaveBeenCalledTimes(1);
+    expect(writes).toEqual([true]);
+  } finally {
+    up.mockRestore();
+    placed.mockRestore();
     cleanup();
   }
 }, 30_000);

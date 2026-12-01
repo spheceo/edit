@@ -66,7 +66,7 @@ import * as relay from "./relay.ts";
 import { byteLength, serdeParse, takeChars } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
 import * as kinds from "./kinds.ts";
-import { isSubtitled, nowMs, shapeOf, validId, type CloudHook, type Store } from "./store.ts";
+import { isSubtitled, NotHeldHere, nowMs, shapeOf, validId, type CloudHook, type Store } from "./store.ts";
 import * as busy from "./busy.ts";
 import { RELEASE } from "./version.ts";
 import * as os from "node:os";
@@ -249,13 +249,18 @@ export class Entry {
     return this.lock.kind !== "elsewhere";
   }
 
-  /** What to do next, if anything (the state machine's one decision). `working`: an agent turn or a script import runs on it here. */
-  step(now: number, working = false): Step | null {
+  /**
+   * What to do next, if anything (the state machine's one decision). `working`: an agent turn or a script import runs
+   * on it here. `keeping`: Edit's own work on it here (an effect's render, footage being cleaned), which keeps a lock
+   * this machine holds while it lands but never takes one (Dec 1, #35: kenobi's renders left from before a restart took
+   * SMART Cops from mandalorian, which was exporting it, with nobody on kenobi working on it).
+   */
+  step(now: number, working = false, keeping = false): Step | null {
     if (this.busy !== null || (this.retryAt !== null && now < this.retryAt)) return null;
     if (this.wantPull) return "Pull";
     if (this.wantMedia) return "Media";
     const watched = this.watched(now);
-    const presence = { watched, working, lingering: this.lingering(now), closing: this.closing };
+    const presence = { watched, working: working || (keeping && this.lock.kind === "held"), lingering: this.lingering(now), closing: this.closing };
     switch (this.lock.kind) {
       case "held": {
         const settled = this.closing || this.changedAt === null || since(now, this.changedAt) >= DEBOUNCE;
@@ -278,6 +283,20 @@ export class Entry {
         return watched && due ? "Check" : null;
       }
     }
+  }
+
+  /**
+   * Why Edit's own work, which nobody here asked for, may not write it now (`Cloud.mayWrite` with `background`), or
+   * null when it may: only while this machine holds its lock, taken or renewed since Edit started (a token kept from
+   * before a restart may be another computer's by now), or a project made here that hasn't gone up yet. Never signed
+   * out, never one nobody here has taken, and it never takes the lock itself.
+   */
+  backgroundRefusal(on: boolean): string | null {
+    if (this.lock.kind === "provisional" && this.saved.rev === 0) return null;
+    if (!on) return "signed out";
+    if (this.lock.kind === "elsewhere") return `${displayName(this.lock.holder)} is editing it`;
+    if (this.lock.kind === "held" && this.renewedAt !== null) return null;
+    return this.lock.kind === "held" ? "its lock isn't confirmed since Edit started" : "nobody here has it open";
   }
 
   /**
@@ -593,7 +612,12 @@ export class Cloud implements CloudHook {
    * (once: an agent or a background job editing a project the editor hasn't
    * opened). Unreachable, it's allowed and queued.
    */
-  async mayWrite(id: string): Promise<void> {
+  async mayWrite(id: string, background = false): Promise<void> {
+    if (background) {
+      const refused = this.backgroundRefusal(id);
+      if (refused !== null) throw new NotHeldHere(id, refused);
+      return;
+    }
     if (!this.on()) return;
     const started = now();
     for (;;) {
@@ -619,6 +643,17 @@ export class Cloud implements CloudHook {
       this.emit(id);
       this.wake();
     }
+  }
+
+  /** Why Edit's own work may not write project `id` now (`Entry.backgroundRefusal`), or null: always null for one only on this machine. */
+  backgroundRefusal(id: string): string | null {
+    const entry = this.projects.get(id);
+    return entry === undefined ? null : entry.backgroundRefusal(this.on());
+  }
+
+  /** Whether this machine is the one editing project `id` now, for Edit's own work: its own project, or the cloud's with its lock held here. */
+  holdsHere(id: string): boolean {
+    return this.backgroundRefusal(id) === null;
   }
 
   /**
@@ -1096,6 +1131,15 @@ function workingHere(app: App, id: string): boolean {
   }
 }
 
+/** Whether Edit's own work on project `id` runs here (an effect's render, footage being cleaned): it keeps a held lock, never takes one. */
+function keepingHere(app: App, id: string): boolean {
+  try {
+    return busy.keepsLock(app, id);
+  } catch {
+    return false;
+  }
+}
+
 async function loop(app: App, cloudProjects: Cloud): Promise<void> {
   while (!cloudProjects.stopped) {
     if (cloudProjects.on()) {
@@ -1108,7 +1152,7 @@ async function loop(app: App, cloudProjects: Cloud): Promise<void> {
             entry.renewing = false;
           });
         }
-        const step = entry.step(at, workingHere(app, id));
+        const step = entry.step(at, workingHere(app, id), keepingHere(app, id));
         if (step === null) continue;
         entry.busy = step;
         due.push([id, step]);
@@ -1482,10 +1526,14 @@ async function renew(app: App, cloudProjects: Cloud, id: string): Promise<void> 
     return failure(app, cloudProjects, id, error);
   }
   if ("yes" in renewed) {
-    cloudProjects.with(id, (entry) => {
+    const first = cloudProjects.with(id, (entry) => {
+      const first = entry.renewedAt === null;
       entry.renewedAt = now();
       entry.succeeded();
+      return first;
     });
+    // A lock kept from before a restart, confirmed this machine's: what waited for that (Edit's own work) may go now.
+    if (first === true) hooks.held(id, true);
     return;
   }
   if (renewed.lost !== null && renewed.lost !== cloudProjects.holder()) return lost(app, cloudProjects, id, renewed.lost);

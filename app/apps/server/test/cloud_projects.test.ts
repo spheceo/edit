@@ -35,7 +35,7 @@ import { DEFAULT_RELAY } from "../src/relay.ts";
 import { baseRouter, respond } from "../src/http/server.ts";
 import type { Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
-import { nowMs, type Event } from "../src/store.ts";
+import { NotHeldHere, nowMs, type Event } from "../src/store.ts";
 import { fixtureHome, scratch } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
 
@@ -386,6 +386,53 @@ test("a write to a project someone else holds is refused, saying who; one nobody
     await store.update(mine, "agent", (project) => void (project.name = "Mine 2"));
     expect(projects.status(mine)).toMatchObject({ lock: "held", dirty: true, sync: "pending" });
     expect(mock.cloud.convex.locks.get(mine)!.holder).toBe(projects.holder());
+  } finally {
+    cleanup();
+  }
+});
+
+test("Edit's own work never takes a cloud project's lock: written only while this machine holds it, confirmed since it started (Dec 1, #35)", async () => {
+  const { app, store, projects, cleanup } = setup("cloud-background");
+  try {
+    const nobodys = store.create("Nobody's", SETTINGS_1080).project.id;
+    const theirs = store.create("Theirs", SETTINGS_1080).project.id;
+    const kept = store.create("Kept from before a restart", SETTINGS_1080).project.id;
+    const mine = store.create("Mine", SETTINGS_1080).project.id;
+    const fresh = store.create("Made here", SETTINGS_1080).project.id;
+    for (const id of [nobodys, theirs]) projects.projects.set(id, new Entry({ rev: 3, dirty: false }));
+    projects.projects.set(mine, new Entry({ rev: 0, dirty: false }));
+    // A token kept from before a restart: it may be another computer's lock by now.
+    projects.projects.set(kept, new Entry({ rev: 3, dirty: false, token: "old" }));
+    mock.cloud.convex.lockFor(theirs, "mandalorian");
+    const background = (id: string) => store.update(id, "effects", (project) => void (project.name = `${project.name} +`), undefined, { background: true });
+    const asked = mock.calls("/v1/cloud/convex").length;
+    // Nobody here has it, another computer does, or the lock isn't confirmed this run: refused, and the cloud isn't even asked.
+    for (const id of [nobodys, theirs, kept]) await expect(background(id)).rejects.toBeInstanceOf(NotHeldHere);
+    expect(mock.calls("/v1/cloud/convex").length).toBe(asked);
+    expect(mock.cloud.convex.locks.get(nobodys)).toBeUndefined();
+    expect(mock.cloud.convex.locks.get(theirs)!.holder).toBe("mandalorian");
+    for (const id of [nobodys, theirs, kept]) expect(projects.status(id).dirty).toBe(false);
+    // Nor does its work running here take one: only a lock held here is kept while it lands.
+    expect(projects.projects.get(nobodys)!.step(nowMs(), false, true)).toBeNull();
+    // Held here (a person or the agent took it): written.
+    await runStep(app, projects, mine, "Acquire");
+    await background(mine);
+    expect(store.get(mine)!.project.name).toBe("Mine +");
+    expect(projects.holdsHere(mine)).toBe(true);
+    // A project made here, not up yet: its own.
+    await background(fresh);
+    // Signed out: no cloud project is this machine's to change by itself, whatever it held.
+    const out = mock.useEnv({ EDIT_RELAY_TOKEN: undefined });
+    try {
+      expect(projects.holdsHere(mine)).toBe(false);
+      await expect(background(mine)).rejects.toThrow("signed out");
+      expect(projects.holdsHere(fresh)).toBe(true);
+    } finally {
+      out();
+    }
+    // A local project (not the cloud's) is always this machine's.
+    projects.forget(nobodys);
+    await background(nobodys);
   } finally {
     cleanup();
   }

@@ -102,6 +102,7 @@ import * as tools from "./tools.ts";
 import { stableStringify } from "./stable.ts";
 import { serialize, type Transcript } from "./transcribe.ts";
 import { THIS_MACHINE } from "./machine.ts";
+import { NotHeldHere } from "./store.ts";
 
 /**
  * A media's cloud proxy: footage's from the addon (the preview's picture and
@@ -3865,6 +3866,28 @@ export async function uploadRender(cache: string, project: string, path: string,
   return { path: made, name, probe, cloud: { source: `sha256:${hex}`, original: key, proxy: key, size } };
 }
 
+/**
+ * An effect's render about to be placed in project `id` (effects.ts `place`): up in the cloud first when `id` is a
+ * cloud project, so it's saved with its cloud key and the project never names a file on this computer alone (Dec 1,
+ * #35: kenobi placed SMART Cops' zoom join as its own file, dropping its cloud copy, and mandalorian's export of it
+ * had to be repaired by hand). Null for a project only here (or with cloud off): its own file is saved.
+ */
+export async function renderUp(app: App, id: string, path: string, probe: Probe, name: string): Promise<Made | null> {
+  if (!cloudProject(app, id)) return null;
+  return diag.timeOnAsync("cloud", "cloud: render up", path, () => uploadRender(app.store.cacheDir(), id, path, probe, name));
+}
+
+/**
+ * Render `made` of effect `render` (from `path`) is now in project `id`: the render's own file goes once the cache has
+ * it (linked: one copy, the cache's to keep within its budget), never while an export holds it (file_pins.ts), and its
+ * older renders but the one before it go from the cloud (effect_cloud.ts `inUse`).
+ */
+export async function renderPlaced(app: App, id: string, render: string, path: string, made: Made): Promise<void> {
+  if (made.cloud === null) return;
+  if (isFile(effectCloud.cachePath(app.store.cacheDir(), made.cloud.original)) && made.path !== path && !filePins.pinned(path)) fs.rmSync(path, { force: true });
+  await effectCloud.inUse(app, id, render, made.cloud.original).catch((error: unknown) => diag.warn("cloud", `${id}: ${render}'s old renders: ${diag.messageOf(error)}`));
+}
+
 function probeOf(media: Media): Probe {
   return {
     kind: media.kind,
@@ -3942,7 +3965,9 @@ export function backfillSoon(app: App, id: string): void {
       backfills.queued.delete(id);
       await backfillNow(app, id, false);
     } catch (error) {
-      diag.warn("cloud", `backfill ${id}: ${diag.messageOf(error)}`);
+      // Not this machine's to change now: it goes up when this machine edits it again (an open, an agent turn).
+      if (error instanceof NotHeldHere) diag.info("cloud", `backfill ${id} waits: ${error.message}`);
+      else diag.warn("cloud", `backfill ${id}: ${diag.messageOf(error)}`);
     } finally {
       release();
     }
@@ -3998,8 +4023,10 @@ async function backfillNow(app: App, id: string, retryFailed: boolean): Promise<
     todo.push([media.id, media.path, probeOf(media), media.name, render]);
   }
   const missing = stranded(live.project);
-  // Someone else editing it: refused (their machine has their files).
-  if (todo.length > 0) await app.store.mayWrite(id);
+  // Someone else editing it: refused (their machine has their files). By itself (after a push, an open, a render), only
+  // while this machine holds it: never taking its lock from whoever is editing it (Dec 1, #35); a person's backfill asks.
+  const background = !retryFailed;
+  if (todo.length > 0) await app.store.mayWrite(id, background);
   const cache = app.store.cacheDir();
   const uploaded: Record<string, unknown>[] = [];
   const failed: Record<string, unknown>[] = [];
@@ -4018,17 +4045,23 @@ async function backfillNow(app: App, id: string, retryFailed: boolean): Promise<
     let problem: string | null = null;
     for (let tries = 1; saved === null && problem === null; tries++) {
       try {
-        const [, changed] = await app.store.update(id, "cloud", (project) => {
-          // Only while it's still that file with no cloud copy.
-          const media = project.media.find(
-            (item) => item.id === mediaId && item.path === path && (item.cloud === undefined || item.cloud === null),
-          );
-          if (media === undefined) return false;
-          media.path = made.path;
-          if (made.cloud !== null) media.cloud = made.cloud;
-          else delete media.cloud;
-          return true;
-        });
+        const [, changed] = await app.store.update(
+          id,
+          "cloud",
+          (project) => {
+            // Only while it's still that file with no cloud copy.
+            const media = project.media.find(
+              (item) => item.id === mediaId && item.path === path && (item.cloud === undefined || item.cloud === null),
+            );
+            if (media === undefined) return false;
+            media.path = made.path;
+            if (made.cloud !== null) media.cloud = made.cloud;
+            else delete media.cloud;
+            return true;
+          },
+          undefined,
+          { background },
+        );
         saved = changed;
       } catch (error) {
         const message = failure(error);
@@ -4046,10 +4079,7 @@ async function backfillNow(app: App, id: string, retryFailed: boolean): Promise<
       // Never while an export holds it (file_pins.ts): one planned from the edit before this save reads that path
       // (Sphe's M4, Nov 17: cutfx-10's went 5 s into an export, which failed on it 9 minutes later); the renders'
       // sweep takes it once nothing does.
-      if (render !== null && made.cloud !== null) {
-        if (isFile(effectCloud.cachePath(cache, made.cloud.original)) && !filePins.pinned(path)) fs.rmSync(path, { force: true });
-        await effectCloud.inUse(app, id, render, made.cloud.original).catch((error: unknown) => diag.warn("cloud", `${id}: ${render}'s old renders: ${diag.messageOf(error)}`));
-      }
+      if (render !== null) await renderPlaced(app, id, render, path, made);
       uploaded.push({ media: mediaId, name });
     } else {
       skipped.push(`${name} (changed meanwhile)`);

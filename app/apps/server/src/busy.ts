@@ -67,7 +67,7 @@ export function workingNow(app: App): (id: string) => boolean {
 }
 
 /** What shows on an edit's page as running (progress.ts), in a word each. */
-const PROGRESS_WORDS: Record<progress.Work, string> = { smooth: "smoothing", map: "a map shot", watch: "a watch", export: "an export", import: "a footage import", link: "footage coming in" };
+const PROGRESS_WORDS: Record<progress.Work, string> = { smooth: "smoothing", map: "a map shot", watch: "a watch", export: "an export", import: "a footage import", link: "footage coming in", upload: "a review's full-quality upload" };
 
 /**
  * `workingFor` in words: each thing running for edit `id` now, or waiting in the job table for its next try, so a
@@ -97,7 +97,7 @@ interface ScriptJobs {
 
 const RUNNING_IMPORT = new Set(["downloading", "transcribing", "placing", "voicing"]);
 
-/** Whether work here holds `key`'s lock: an agent turn or a script import on that edit, or an import or Claude on that script. */
+/** Whether work here takes and holds `key`'s lock: an agent turn or a script import on that edit, or an import or Claude on that script. */
 export function workingOn(app: App, key: string): boolean {
   if (key.startsWith("script:")) {
     const id = key.slice("script:".length);
@@ -105,15 +105,23 @@ export function workingOn(app: App, key: string): boolean {
   }
   const agents = app.agents as { runningProjects?: () => string[] } | undefined;
   if (agents?.runningProjects?.().includes(key) === true) return true;
-  // An effect's render or their text being taken out, queued or under way here: each writes the project as it lands,
-  // so the lock stays while they do (Nov 26, mandalorian: two compilations' agents ended their turns, their locks went
-  // 15 s later, and their 83 effects were never drawn; after a restart their removal taking up again takes it back).
-  if ([...projectWork].some((runs) => safely(() => runs(key)))) return true;
   const scripts = app.scripts as ScriptJobs | undefined;
   // Working here, not one read back after a restart that its resumer hasn't picked up yet.
   if (scripts?.working !== undefined) return scripts.working(key);
   const job = scripts?.get?.(key) ?? null;
   return job !== null && RUNNING_IMPORT.has(job.state);
+}
+
+/**
+ * Whether Edit's own work on edit `key` runs here (an effect's render or its text being taken out, queued or under
+ * way): each writes the project as it lands, so a lock this machine holds stays while they do (Nov 26, mandalorian: two
+ * compilations' agents ended their turns, their locks went 15 s later, and their 83 effects were never drawn). It never
+ * takes one (cloud_projects.ts `Entry.step`): left from before a restart, kenobi's renders took SMART Cops from
+ * mandalorian while it exported it, with nobody on kenobi working on it (Dec 1, #35).
+ */
+export function keepsLock(_app: App, key: string): boolean {
+  if (key.startsWith("script:")) return false;
+  return [...projectWork].some((runs) => safely(() => runs(key)));
 }
 
 /** When this run began: a running row written before it was cut short by the restart. */

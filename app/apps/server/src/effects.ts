@@ -60,6 +60,7 @@ import * as devtools from "./chrome_devtools.ts";
 import * as webkit from "./webkit_page.ts";
 import * as frameCapture from "./frame_capture.ts";
 import * as diag from "./diag.ts";
+import * as events from "./events.ts";
 import * as memory from "./memory.ts";
 import * as cloudProjects from "./cloud_projects.ts";
 import * as effectCloud from "./effect_cloud.ts";
@@ -88,7 +89,7 @@ import * as seams from "./seams.ts";
 import * as storage from "./storage.ts";
 import { WORK_FLOOR_BYTES } from "./storage.ts";
 import * as playing from "./playing.ts";
-import type { Store } from "./store.ts";
+import { NotHeldHere, type Store } from "./store.ts";
 import * as tools from "./tools.ts";
 import * as agentLibrary from "./agent_library.ts";
 import * as fonts from "./fonts.ts";
@@ -1198,7 +1199,7 @@ async function standIn(app: App, project: string): Promise<void> {
       changed = true;
     }
     return changed;
-  });
+  }, undefined, { background: true });
   writeKept(app.store.home, kept);
   for (const [name, key] of gone) effectCloud.replaced(app.store.home, project, name, key);
 }
@@ -2172,22 +2173,21 @@ export function rendersItsCode(store: Store, project: string, name: string): boo
 }
 
 /**
- * Whether this computer is the one editing `project`: its own project (not
- * the cloud's, or signed out), or the cloud's with its lock here. Another
- * computer's edit is never written from here by what Edit does by itself:
- * a write would take the lock from whoever is editing it.
+ * Whether this computer is the one editing `project`: its own project (only
+ * on this computer), or the cloud's with its lock held here, taken or renewed
+ * since Edit started (cloud_projects.ts `Entry.backgroundRefusal`). Another
+ * computer's edit is never written from here by what Edit does by itself, and
+ * neither is the cloud's signed out: until Dec 1 a cloud project counted as
+ * this computer's whenever it was signed out, so kenobi, restarted signed
+ * out, rendered SMART Cops' graphics, saved them into it, and took its lock
+ * from mandalorian on signing in, while mandalorian exported it (#35).
  */
 function editingHere(app: App, project: string): boolean {
-  let status: Record<string, unknown>;
   try {
-    const cloud = cloudProjects.cloudOf(app);
-    if (cloud === null) return true;
-    status = cloud.status(project);
+    return cloudProjects.cloudOf(app)?.holdsHere(project) ?? true;
   } catch {
     return true;
   }
-  if (status.cloud !== true || status.on !== true) return true;
-  return status.lock === "held" || status.lock === "provisional";
 }
 
 /**
@@ -2199,16 +2199,22 @@ function editingHere(app: App, project: string): boolean {
 async function rekey(app: App, project: string): Promise<void> {
   const moved = new Map(needed(app.store, project).filter((effect) => effect.fresh && effect.current !== null && effect.media.effect_key !== effect.current.key).map((effect) => [effect.name, { from: effect.media.effect_key, to: effect.current!.key }]));
   if (moved.size === 0 || !editingHere(app, project)) return;
-  await app.store.update(project, "effects", (edited) => {
-    let changed = false;
-    for (const media of edited.media) {
-      const move = media.effect === undefined || media.effect === null ? undefined : moved.get(media.effect);
-      if (move === undefined || media.effect_key !== move.from) continue;
-      media.effect_key = move.to;
-      changed = true;
-    }
-    return changed;
-  });
+  await app.store.update(
+    project,
+    "effects",
+    (edited) => {
+      let changed = false;
+      for (const media of edited.media) {
+        const move = media.effect === undefined || media.effect === null ? undefined : moved.get(media.effect);
+        if (move === undefined || media.effect_key !== move.from) continue;
+        media.effect_key = move.to;
+        changed = true;
+      }
+      return changed;
+    },
+    undefined,
+    { background: true },
+  );
 }
 
 /**
@@ -2289,7 +2295,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
   render.done = once()
     .catch((error: unknown) => {
       if (render.cancelled) throw new Cancelled();
-      if (error instanceof Outdated || error instanceof Cancelled || error instanceof RenderLimit) throw error;
+      if (error instanceof Outdated || error instanceof Cancelled || error instanceof RenderLimit || error instanceof NotHeldHere) throw error;
       // WebKit is the faster way, never the only one: whatever stopped it there, the render is drawn in Chrome, which
       // the agent's looks are too, so what it's told about a page is Chrome's (the frames WebKit drew are kept).
       if (render.webkit === true && webkitFailures.has(error as object)) {
@@ -2317,12 +2323,20 @@ export function renderNow(app: App, project: string, name: string): Promise<void
         if (renders.get(id(project, name, key)) === render) renders.delete(id(project, name, key));
         return settled(app, project, name).then(() => renderNow(app, project, name));
       }
+      // Drawn, but the project isn't this computer's to change now (signed out, or another computer took it meanwhile):
+      // nothing failed. Its video waits in its folder and is placed once this computer edits the project again (`hooks.held`).
+      if (error instanceof NotHeldHere) {
+        if (renders.get(id(project, name, key)) === render) renders.delete(id(project, name, key));
+        diag.info("effects", `${project}: ${name} rendered; placed once this computer edits the project (${error.message})`);
+        throw new Error(`The ${name} effect is rendered and goes into the edit once it's open on this computer.`);
+      }
       if (error instanceof RenderLimit) {
         const now = Date.now();
         const mins = Math.max(1, Math.round(waits.renderMostMs / 60_000));
         const told = `The ${name} effect took longer than ${mins} minutes to render and was stopped: press Retry when the computer is quieter.`;
         failed.set(id(project, name, key), { said: diag.messageOf(error), told, at: now, kind: "passing", until: now + 30 * 60_000 });
         diag.warn("effects", `${project}: ${name} stopped at its time limit: ${diag.messageOf(error)}`);
+        events.publish("render", told, { project, severity: "error", data: { effect: name } });
         throw new Error(told);
       }
       let said = diag.messageOf(error);
@@ -2352,6 +2366,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
       // Its code's to fix, and nothing starts it again: the graphic held back for it goes on over what's there.
       else if (drawnOver(app, project, name)) renderSoon(app, project);
       diag.warn("effects", `${project}: ${name} didn't render: ${said}`);
+      events.publish("render", `${name} didn't render: ${said}`, { project, severity: kind === "network" ? "warn" : "error", data: { effect: name } });
       throw new Error(told);
     })
     .then(() => {
@@ -2444,28 +2459,41 @@ async function place(app: App, render: Render): Promise<void> {
   await giveWayToPlay(project, name);
   // Code changed while the video was made: the next render takes over.
   if (keyOf(app.store, project, folder(app.store, project, name), frame) !== key) throw new Outdated();
+  // Saved only into a project this computer is editing (its lock held here): elsewhere the render waits in its folder
+  // and is placed once this computer edits it again (Dec 1, #35).
+  if (!editingHere(app, project)) throw new NotHeldHere(project, "its lock isn't held here");
+  // A cloud project's graphic only ever names the cloud's copy: the render goes up first, then it's saved with its key.
+  const made = await seams.cloudMedia.renderUp(app, project, out, probe, name);
+  if (keyOf(app.store, project, folder(app.store, project, name), frame) !== key) throw new Outdated();
   let placed = false;
   // The render this one replaces, when it went up as the project's own (effect_cloud.ts keeps it, the one before it goes).
   let before = null as string | null;
-  await app.store.update(project, "effects", (edited) => {
-    for (const media of edited.media) {
-      if (media.effect !== name) continue;
-      if (effectCloud.isRender(project, media.cloud?.original)) before = media.cloud!.original;
-      media.path = out;
-      media.kind = probe.kind;
-      media.duration = probe.duration;
-      media.width = stacked ? frame.width : probe.width;
-      media.height = stacked ? frame.height : probe.height;
-      media.fps = probe.fps;
-      media.has_audio = probe.has_audio;
-      media.effect_key = key;
-      if (stacked) media.stacked_alpha = true;
-      else delete media.stacked_alpha;
-      delete media.cloud;
-      placed = true;
-    }
-    return placed;
-  });
+  await app.store.update(
+    project,
+    "effects",
+    (edited) => {
+      for (const media of edited.media) {
+        if (media.effect !== name) continue;
+        if (effectCloud.isRender(project, media.cloud?.original)) before = media.cloud!.original;
+        media.path = made?.path ?? out;
+        media.kind = probe.kind;
+        media.duration = probe.duration;
+        media.width = stacked ? frame.width : probe.width;
+        media.height = stacked ? frame.height : probe.height;
+        media.fps = probe.fps;
+        media.has_audio = probe.has_audio;
+        media.effect_key = key;
+        if (stacked) media.stacked_alpha = true;
+        else delete media.stacked_alpha;
+        if (made?.cloud != null) media.cloud = made.cloud;
+        else delete media.cloud;
+        placed = true;
+      }
+      return placed;
+    },
+    undefined,
+    { background: true },
+  );
   if (!placed) return;
   const kept = readKept(app.store.home);
   const mine = kept[project];
@@ -2478,14 +2506,11 @@ async function place(app: App, render: Render): Promise<void> {
   // A graphic drawn over this one can go now: its picture of what's beneath is made from this render, then it's drawn.
   if (drawnOver(app, project, name)) renderSoon(app, project);
   // Its own preview: no copy of it made to seek in (see the encode above).
-  app.media.ensure(out, probe, true);
-  try {
-    if (relay.cloudEnabled()) seams.cloudMedia.backfillSoon(app, project);
-  } catch (error) {
-    diag.warn("cloud", `backfill ${project}: ${diag.messageOf(error)}`);
-  }
+  app.media.ensure(made?.path ?? out, probe, true);
+  if (made !== null) await seams.cloudMedia.renderPlaced(app, project, name, out, made);
   diag.record("effects", "render", render.spent);
   diag.info("effects", `${project}: ${name} rendered (${render.frames} frames, ${seconds(render.spent)} drawing and joining, ${seconds(render.queued)} in the queue)`);
+  events.publish("render", `${name} rendered (${render.frames} frames)`, { project, data: { effect: name, done: true } });
   void keepVersion(app, project, name, key);
 }
 
@@ -3371,6 +3396,11 @@ export function renderLine(app: App, project: string, name: string): string | nu
   // A failure said here isn't said again with the next message (`untoldFailures`).
   if (effect.current !== null && state?.startsWith("its render failed") === true) untold.delete(id(project, name, effect.current.key));
   return state === null ? "Its render follows a few seconds after the code stops changing; until then the viewer plays the code live, and Edit's frames (render_frame, contact_sheet) show nothing of it: look_at_effect does." : `Its render: ${state}.`;
+}
+
+/** Each effect on the timeline: rendered from its code as it is (`fresh`), else what its render is doing (`edit wait render`, waits.ts). */
+export function renderStates(app: App, project: string): { name: string; fresh: boolean; state: string | null }[] {
+  return needed(app.store, project).map((one) => ({ name: one.name, fresh: one.fresh, state: one.current === null ? null : renderState(project, one.name, one.current.key) }));
 }
 
 /** What an effect's render is doing, for the agent and the person: null when there's nothing to say. */

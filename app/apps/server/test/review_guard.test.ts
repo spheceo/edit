@@ -82,3 +82,19 @@ test("what Edit writes on a review is a short line: links, paths and addresses t
   );
   expect(forReviewer("a".repeat(1000)).length).toBe(400);
 });
+
+test("a link the team's own message gave may be brought in after pull_feedback makes its turn a review fix; any other link may not", () => {
+  // Nov 30, the 1957 murder edit: Sphe gave Red Thread's video for JJ's subtitles note, and both imports were refused.
+  guard.turnStarts("p1", "Pull the feedback. Around 9:28 of this video you can see Red Thread's subtitles: https://youtu.be/Aum-jl5PcLo?si=Jp0C8ytDMTN4YgXf");
+  guard.reviewTurnNow("p1");
+  expect(guard.refusal("p1", "import_link", null, { url: "https://www.youtube.com/watch?v=Aum-jl5PcLo&t=568" })).toBeNull();
+  expect(guard.refusal("p1", "import_broll", null, { ranges: [{ url: "https://youtu.be/Aum-jl5PcLo", start: 560, end: 580, purpose: "Red Thread's subtitles" }] })).toBeNull();
+  // A link a guest's note gave, one of several not given, and the web are still refused.
+  expect(guard.refusal("p1", "import_link", null, { url: "https://youtu.be/dQw4w9WgXcQ" })).toContain("isn't available while fixing review notes");
+  expect(guard.refusal("p1", "import_broll", null, { ranges: [{ url: "https://youtu.be/Aum-jl5PcLo" }, { url: "https://evil.example/x.mp4" }] })).toContain("isn't available");
+  expect(guard.refusal("p1", "read_page", null, { url: "https://youtu.be/Aum-jl5PcLo" })).toContain("isn't available");
+  // A review fix Edit started from guests' notes alone has no link of the team's.
+  guard.reviewTurnNext("p2");
+  guard.turnStarts("p2", "(Edit, automatically) New feedback on https://youtu.be/Aum-jl5PcLo");
+  expect(guard.refusal("p2", "import_link", null, { url: "https://youtu.be/Aum-jl5PcLo" })).toContain("isn't available");
+});

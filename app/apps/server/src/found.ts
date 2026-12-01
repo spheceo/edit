@@ -159,9 +159,10 @@ export function foundOf(app: App, source: string): Found | null {
     const raw = JSON.parse(fs.readFileSync(fileOf(app, source), "utf8")) as Found;
     if (raw.version !== VERSION || !Array.isArray(raw.masks)) return null;
     const read = asNow(raw);
-    kept.set(source, read);
     void shareKept(app, source, read);
-    return read;
+    const tight = fittedOf(app, source, read) ?? tightMarks(read, readLocalParentSidecar(app, source));
+    kept.set(source, tight);
+    return tight;
   } catch {
     return null;
   }
@@ -411,6 +412,107 @@ const asNow = (found: Found): Found => {
   return masks.length === found.masks.length ? found : { ...found, masks };
 };
 
+/**
+ * A record's boxes measured again on this machine (found_fit.ts): each box cut to the words read inside it. Kept beside
+ * the record (`<slug>.v1.fit.json`) with the hash of the boxes it was measured from, so a record read again since is
+ * measured again, never given another's boxes.
+ */
+export interface Fitted {
+  version: 1;
+  of: string;
+  masks: Mask[];
+}
+export const fitFileOf = (app: App, source: string) => join(app.store.cacheDir(), "cleaned", "found", `${slug(source)}.v${VERSION}.fit.json`);
+export const masksHash = (found: Found): string => createHash("sha256").update(JSON.stringify(found.masks)).digest("hex").slice(0, 16);
+function fittedOf(app: App, source: string, found: Found): Found | null {
+  try {
+    const fit = JSON.parse(fs.readFileSync(fitFileOf(app, source), "utf8")) as Fitted;
+    if (fit.version !== 1 || fit.of !== masksHash(found) || fit.masks.length !== found.masks.length) return null;
+    return { ...found, masks: fit.masks };
+  } catch {
+    return null;
+  }
+}
+/** A file's boxes measured again (found_fit.ts): its record read anew, and every project showing it planned again. */
+export function refitted(app: App, source: string, projects: string[]): void {
+  kept.delete(source);
+  for (const listener of whenRead) listener(source);
+  for (const id of projects) for (const listener of whenFound) listener(app, id);
+}
+/** A file's record as read (`record`, what a fit is kept against) and the boxes measured again from (`base`: its wandering marks cut), for found_fit.ts. */
+export function recordOf(app: App, source: string): { record: Found; base: Found } | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(fileOf(app, source), "utf8")) as Found;
+    if (raw.version !== VERSION || !Array.isArray(raw.masks)) return null;
+    const record = asNow(raw);
+    return { record, base: tightMarks(record, readLocalParentSidecar(app, source)) };
+  } catch {
+    return null;
+  }
+}
+
+/** A side's margin past a mark's words, as a caption's (finder/captions.py `pad`): across 0.3 of their height, down 0.12 (6 px at least). */
+const markMargin = (h: number): [number, number] => [0.3 * h, Math.max(6, 0.12 * h)];
+
+/**
+ * A record's wandering-mark boxes cut down to their words and a caption's margin (a record made before Nov 29 holds
+ * roamtrack.py's whole learned reach, which took in the edges that sat still beside the mark: Nov 29, At Work, the
+ * NYDETECTIVE mark's words 176 px tall in a box 315 tall, blurred 557 tall on the timeline). Where the words sit in
+ * the box is read from the mark's own sightings (`reads`, its words' boxes by frame): each side's median gap between a
+ * sighting and the box over that frame. Only boxes the size of the mark's own are cut (another mark of the file
+ * keeps its box), only a side the picture's edge didn't cut, never past the words, and only where the gaps agree.
+ */
+export function tightMarks(found: Found, parent: Pick<ParentState, "marks"> | null): Found {
+  type Roamer = { kind?: unknown; n?: unknown; w?: unknown; h?: unknown; reads?: unknown };
+  const roamers = (Array.isArray(parent?.marks) ? (parent!.marks as Roamer[]) : []).filter((one) => one?.kind === "roamer" && typeof one.w === "number" && typeof one.h === "number" && Array.isArray(one.reads));
+  if (roamers.length === 0) return found;
+  const mark = [...roamers].sort((a, b) => Number(b.n ?? 0) - Number(a.n ?? 0))[0]!;
+  const [w, h] = [mark.w as number, mark.h as number];
+  // Its clear sightings: the whole of its words read (roamtrack.py's `full`).
+  const reads = (mark.reads as unknown[]).filter((one): one is number[] => Array.isArray(one) && one.length >= 5 && one.every((value) => typeof value === "number") && Math.abs(one[3]! - one[1]! - w) < 0.08 * w);
+  const [W, H] = [found.width, found.height];
+  const marks = found.masks.map((mask, at) => ({ mask, at })).filter(({ mask }) => mask[6] === "mark").sort((a, b) => a.mask[0] - b.mask[0]);
+  const starts = marks.map(({ mask }) => mask[0]);
+  const gaps: number[][] = [[], [], [], []];
+  const sizes: [number, number][] = [];
+  for (const [frame, x0, y0, x1, y1] of reads) {
+    // The last box starting at or before the sighting that's still on then.
+    let i = starts.findLastIndex((start) => start <= frame!);
+    while (i >= 0 && marks[i]!.mask[1] < frame!) i--;
+    if (i < 0) continue;
+    const box = marks[i]!.mask;
+    if (x0! < box[2] || y0! < box[3] || x1! > box[4] || y1! > box[5]) continue;
+    sizes.push([box[4] - box[2], box[5] - box[3]]);
+    if (box[2] > 0) gaps[0]!.push(x0! - box[2]);
+    if (box[3] > 0) gaps[1]!.push(y0! - box[3]);
+    if (box[4] < W) gaps[2]!.push(box[4] - x1!);
+    if (box[5] < H) gaps[3]!.push(box[5] - y1!);
+  }
+  const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
+  const spread = (values: number[]) => {
+    const mid = median(values);
+    return median(values.map((value) => Math.abs(value - mid)));
+  };
+  const [across, down] = markMargin(h);
+  // Each side's cut: its median gap less the margin, where at least ten sightings agree within a fifth of the words' height.
+  const cut = gaps.map((one, side) => (one.length >= 10 && spread(one) <= 0.2 * h ? Math.max(0, Math.floor(median(one) - (side % 2 === 0 ? across : down))) : 0));
+  if (cut.every((one) => one === 0) || sizes.length < 10) return found;
+  const [sw, sh] = [median(sizes.map((one) => one[0])), median(sizes.map((one) => one[1]))];
+  const glide = 0.05 * Math.max(W, H);
+  const masks = [...found.masks];
+  for (const { mask, at } of marks) {
+    const [f0, f1, x0, y0, x1, y1, kind] = mask;
+    const [atLeft, atTop, atRight, atBottom] = [x0 <= 0, y0 <= 0, x1 >= W, y1 >= H];
+    // The mark's own box: its size (or less, where an edge of the picture cut it).
+    const ownAcross = atLeft || atRight ? x1 - x0 <= sw + glide : Math.abs(x1 - x0 - sw) <= glide;
+    const ownDown = atTop || atBottom ? y1 - y0 <= sh + glide : Math.abs(y1 - y0 - sh) <= glide;
+    if (!ownAcross || !ownDown) continue;
+    const box: Mask = [f0, f1, atLeft ? x0 : x0 + cut[0]!, atTop ? y0 : y0 + cut[1]!, atRight ? x1 : x1 - cut[2]!, atBottom ? y1 : y1 - cut[3]!, kind];
+    if (box[4] > box[2] && box[5] > box[3]) masks[at] = box;
+  }
+  return { ...found, masks };
+}
+
 /** The judge's answer read: the first JSON object in it, each known word kept. */
 export function readVerdicts(answer: string): Record<string, Verdict> {
   const out: Record<string, Verdict> = {};
@@ -628,7 +730,7 @@ function writeLocalFound(app: App, source: string, found: Found, parentState: Pa
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(found));
   fs.renameSync(`${file}.tmp`, file);
   if (parentState !== null) writeLocalParentSidecar(app, source, parentState);
-  kept.set(source, found);
+  kept.set(source, fittedOf(app, source, asNow(found)) ?? tightMarks(found, parentState ?? readLocalParentSidecar(app, source)));
   for (const listener of whenRead) listener(source);
 }
 

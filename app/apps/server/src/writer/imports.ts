@@ -86,6 +86,8 @@ export const anyImporting = (): boolean => running.size > 0;
 export async function stop(id: string, why = "as its script is deleted"): Promise<boolean> {
   const fiber = fibers.get(id);
   if (fiber === undefined) return false;
+  const ends = endsOf.get(id);
+  if (ends !== undefined) ends.stopped = true;
   await runtime.runPromise(Fiber.interrupt(fiber));
   // Its slot, let go as it ended (run's caller lets it go a step later): gone now, so nothing waits on it.
   running.delete(id);
@@ -197,10 +199,26 @@ function carryOnAlone(app: App, data: string, dir: string, script: Script, done:
 /** `fiber` kept as script `id`'s import until it ends. */
 function held(id: string, fiber: Fiber.Fiber<unknown, unknown>): void {
   fibers.set(id, fiber);
+  const ends: Ends = { controller: new AbortController(), stopped: false };
+  endsOf.set(id, ends);
   fiber.addObserver(() => {
     if (fibers.get(id) === fiber) fibers.delete(id);
+    ends.controller.abort();
+    // A stopped one's stays, aborted, for the steps its abandoned work still starts (`importSignal`).
+    if (!ends.stopped && endsOf.get(id) === ends) endsOf.delete(id);
   });
 }
+
+/** An import's end, as its steps see it (`importSignal`): aborted as it ends; `stopped` when `stop` ended it. */
+interface Ends {
+  controller: AbortController;
+  stopped: boolean;
+}
+/** Each import's end by script id: while it runs, and for good once it's stopped. */
+const endsOf = new Map<string, Ends>();
+
+/** Tests' seam: an import's fiber held as `carryOnAlone` holds it, and what its steps see (`importSignal`). */
+export const lifecycle = { held: (id: string, fiber: Fiber.Fiber<unknown, unknown>): void => held(id, fiber), signalIn: (dir: string): AbortSignal | undefined => importSignal(dir) };
 
 /**
  * Where each running import's time went, by stage, as `say` hears them: the
@@ -1581,6 +1599,8 @@ function pieceMade(dir: string, recording: drive.Recording): boolean {
  * `named`: the footage it's the piece of, when it's read from elsewhere (a cloud original's copy here), so the join finds it.
  */
 async function encodePiece(dir: string, source: string, label: string, named = source): Promise<void> {
+  // Nothing more for a stopped import (`importSignal`).
+  if (importSignal(dir)?.aborted === true) return;
   const found = await media.streams(source).catch(() => null);
   if (found === null) return;
   const held = await media.playableMs(source, found.durationMs);
@@ -1623,14 +1643,16 @@ async function encodePiece(dir: string, source: string, label: string, named = s
  * piece's FFmpegs: an interrupted import's fiber ends at once while its
  * piece's encode ran on, and the next stretch could start after the restart's
  * sweep of FFmpegs (serve.ts `stopChildren`), a second writer beside the new
- * run's. None when no import holds `dir`.
+ * run's. A stopped import's stays aborted: its downloads and pieces run in
+ * lanes of their own, which the fiber's interruption doesn't reach, and each
+ * next one used to find no import and run with no signal at all (Nov 29, the
+ * Air: three compilations deleted mid-import went on downloading and encoding
+ * for two hours beside the three made again in their place, FFmpeg killed by
+ * hand starting the next stretch at once). None when no import holds `dir`
+ * (missing.ts trying a video again by itself).
  */
 function importSignal(dir: string): AbortSignal | undefined {
-  const fiber = fibers.get(dir.slice(dir.lastIndexOf("/") + 1));
-  if (fiber === undefined) return undefined;
-  const controller = new AbortController();
-  fiber.addObserver(() => controller.abort());
-  return controller.signal;
+  return endsOf.get(dir.slice(dir.lastIndexOf("/") + 1))?.controller.signal;
 }
 
 /**
@@ -1867,6 +1889,7 @@ export async function fetchCompilationVideo(app: App, dir: string, script: Scrip
   const link = url.includes("drive.google.com") ? drive.parse(url) : null;
   // Ends with the import, as a folder case's recordings do (`fetchRecording`).
   const signal = importSignal(dir);
+  signal?.throwIfAborted();
   if (streamed.on() && !(await media.readable(dest)) && (link === null || link.kind === "file")) {
     const stop = link === null ? sayWhileParked(script, url) : () => {};
     const fromDrive = async (): Promise<streamed.InCloud> => {

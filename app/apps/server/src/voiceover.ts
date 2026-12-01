@@ -3,7 +3,7 @@
 // that stretch of audio is laid where the cut-in is. The cut-in is lengthened
 // to it and everything after moves with it, so the timeline stays butted.
 
-import { voiceOf } from "./channels.ts";
+import { channelOf, voiceOf } from "./channels.ts";
 import * as fs from "node:fs";
 
 import type { App } from "./app.ts";
@@ -22,6 +22,7 @@ import { debugStrings, f32Saved, isAlphanumeric, isWhitespace, jsonForSerde, rou
 import * as seams from "./seams.ts";
 import { caseNarration } from "./case_insertion.ts";
 import { moveMarks } from "@edit/types/marks";
+import { HOUSE_VOICE } from "./voice.ts";
 import type { Word } from "./transcribe.ts";
 
 /** Lead-in kept before the first word and tail after the last (seconds). */
@@ -392,7 +393,7 @@ export async function send(app: App, voiceId: string, id: string, targets?: stri
 const REVOICE_SPEEDS: [number, number] = [0.85, 1.2];
 
 /**
- * Speaks cut-in `cutIn` (1-based) again with the house voice, with `text`
+ * Speaks cut-in `cutIn` (1-based) again in the project's narrator (its channel's voice, else its style's), with `text`
  * when given (a word fixed: "himself" → "herself"; a house word reworded so
  * the narration needn't be muted), and puts the new take in place of its
  * voice-over, played at the speed that fits the cut-in as it is, so nothing
@@ -421,9 +422,17 @@ export async function revoice(app: App, id: string, cutIn: number, text: string 
     .map((summary) => app.voices.get((summary as { id: string }).id))
     .filter((own) => own.source === id && own.lines.some((line) => line.label === label))
     .sort((a, b) => b.modified_ms - a.modified_ms)[0];
-  voice ??= app.voices.create(`${live.project.name} (voice-over)`, id, lines, await voiceOf(live.project));
+  // Who narrates now: the channel's narrator, which may have changed since the voice-over was made (Nov 30, the
+  // 1957 murder edit: Daily Interrogation moved to Sphe's voice, and its cut-ins were spoken again in the house
+  // voice the voice-over was made in).
+  const narrator = (await voiceOf(live.project)) ?? HOUSE_VOICE;
+  voice ??= app.voices.create(`${live.project.name} (voice-over)`, id, lines, narrator);
   const line = voice.lines.find((own) => own.label === label);
   if (line === undefined) throw new Error(`the voice-over has no line for ${label}`);
+  const before = line.takes.find((take) => take.id === line.chosen)?.settings.voice_id ?? voice.voice.voice_id;
+  if (voice.voice.voice_id !== narrator) voice.voice = { ...voice.voice, voice_id: narrator, voice_name: null };
+  // Another voice speaks at its own pace, so its take fits the cut-in by opening or closing time, never refused.
+  stretch ||= before !== narrator;
   line.text = words;
   app.voices.save(voice);
   const spoken = await diag.timeAsync("voice", "voice: revoice a cut-in", () => app.voices.generate(voice.id, line.id));
@@ -475,7 +484,10 @@ export async function revoice(app: App, id: string, cutIn: number, text: string 
   // Its words, for get_edit_context's cut-in timings and the mutes.
   const media = mediaOf(saved.project, mediaId);
   if (media !== undefined) await transcript(app, media);
-  return { ...report, rev: saved.rev, then: "run mute_house_words over the whole timeline (its mutes were cleared)" };
+  // Which voice spoke it, so the agent can say so (Nov 30: it asked Sphe to listen and confirm it was theirs).
+  const named = channelOf(saved.project);
+  const spokenBy = named?.narration?.kind === "voice" && named.narration.id === narrator ? named.narration.name : narrator === HOUSE_VOICE ? "the house voice" : narrator;
+  return { ...report, voice: spokenBy, rev: saved.rev, then: "run mute_house_words over the whole timeline (its mutes were cleared)" };
 }
 
 /** Whether any cut-in already plays a voice-over. */

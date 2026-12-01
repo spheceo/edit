@@ -29,6 +29,7 @@ import { readyWaits } from "./broll.ts";
 import { ApiError, json } from "./http/errors.ts";
 import type { Router } from "./http/router.ts";
 import * as cloudMedia from "./cloud_media.ts";
+import { GUARDED, heldBy } from "./cloud_projects.ts";
 import * as diag from "./diag.ts";
 import * as found from "./found.ts";
 import { image, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
@@ -92,6 +93,20 @@ export function ensure(app: App, id: string): Promise<void> {
   return run;
 }
 
+/** Projects whose removal was left to the machine editing them (said once each). */
+const leftToHolder = new Set<string>();
+
+/** Who else is editing project `id` (another machine, or a test build kept off the team's projects), or null when this machine may write it. */
+async function heldElsewhere(app: App, id: string): Promise<string | null> {
+  try {
+    await app.store.mayWrite(id);
+    return null;
+  } catch (error) {
+    const message = diag.messageOf(error);
+    return heldBy(message) ?? (message.startsWith(GUARDED) ? GUARDED : null);
+  }
+}
+
 /** Each project's plan under way (`ensure`), the next one after it. */
 const ensuring = new Map<string, Promise<void>>();
 
@@ -105,6 +120,20 @@ async function ensureNow(app: App, id: string): Promise<void> {
   await removal.refresh();
   // The parts that run by themselves, and those asked for here (a part taught to wait for an ask does nothing until then).
   const lesson = asks.inForce(removal.lessonOf(live.project), app.store.home, id);
+  // Another machine editing it treats it there: nothing here could be saved (Dec 1, kenobi: it tracked the blur of
+  // SMART Cops all night, a stretch an hour, while mandalorian edited it, each laying refused as read-only, and the
+  // three edits being made on kenobi waited hours on its render slot and memory). What was queued for it goes too.
+  const holder = lesson === null ? null : await heldElsewhere(app, id);
+  if (holder !== null) {
+    if (!leftToHolder.has(id)) diag.info("removal", `${id}: ${holder} is editing it, so its removal is theirs; none here`);
+    leftToHolder.add(id);
+    watermarkRemoval.stop(id);
+    textRemoval.stopped(id);
+    textBlur.stop(id);
+    found.stop(id);
+    return;
+  }
+  leftToHolder.delete(id);
   if (lesson?.remove.watermarks === true) await watermarkRemoval.ensure(app, id);
   if (removal.kinds(lesson).blur.length > 0) await textRemoval.ensure(app, id);
   noteRun(app, id);

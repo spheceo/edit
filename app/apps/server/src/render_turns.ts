@@ -59,7 +59,7 @@ const STARVED_AGES = 6;
 
 export class Turns {
   private readonly line: Waiter[] = [];
-  private held: { asking: Asking; at: number; first: boolean } | null = null;
+  private held: { asking: Asking; at: number; tier: number } | null = null;
   /** Each project's last turn, by count: the lowest went longest ago. */
   private readonly served = new Map<string, number>();
   private count = 0;
@@ -81,10 +81,6 @@ export class Turns {
   /** How many renders wait for the slot. */
   waiting(): number {
     return this.line.length;
-  }
-
-  private first(waiter: Waiter, now: number): boolean {
-    return this.tier(waiter, now) < 2;
   }
 
   /**
@@ -136,7 +132,8 @@ export class Turns {
     const waiter = this.best(this.line, now);
     if (waiter === null) return;
     this.line.splice(this.line.indexOf(waiter), 1);
-    const held = { asking: waiter.asking, at: now, first: this.first(waiter, now) };
+    // Its standing as it took the slot: one that had waited so long it counted as waited on keeps that while it draws.
+    const held = { asking: waiter.asking, at: now, tier: this.tier(waiter, now) };
     this.held = held;
     this.served.set(waiter.asking.project, ++this.count);
     let released = false;
@@ -152,7 +149,7 @@ export class Turns {
     });
   }
 
-  private shouldYield(held: { asking: Asking; at: number; first: boolean }): boolean {
+  private shouldYield(held: { asking: Asking; at: number; tier: number }): boolean {
     this.dropStale();
     const now = this.hooks.now();
     if (!held.asking.urgent() && this.line.some((waiter) => waiter.asking.project === held.asking.project && waiter.asking.urgent())) return true;
@@ -162,7 +159,11 @@ export class Turns {
     );
     if (rival === null) return false;
     const theirs = this.tier(rival, now);
-    const mine = held.asking.urgent() ? 0 : held.first ? 1 : 2;
+    // A render that took the slot after waiting long enough to count as waited on holds it as one, so others that waited
+    // as long take turns by the slice, not at every chunk (Dec 1, kenobi: three edits' renders had all waited over 30
+    // minutes; each held the slot as only "old", every other one went ahead of it at its next 60 frames, and each turn
+    // spent 15 to 25 s loading its pages for 35 s of drawing).
+    const mine = held.asking.urgent() ? 0 : held.tier;
     if (theirs !== mine) return theirs < mine;
     return now - held.at >= this.hooks.sliceMs;
   }

@@ -154,3 +154,22 @@ test("a render whose code changed while it waited is dropped before it's given t
   expect(later.error).toBeInstanceOf(Dropped);
   expect(turns.waiting()).toBe(0);
 });
+
+test("renders that have all waited long enough to count as waited on take turns by the slice, not at every chunk (Dec 1, kenobi: three edits' renders swapped every 60 frames, each turn spending 15 to 25 s loading its pages)", async () => {
+  const { turns, tick } = setup(30_000, 300_000);
+  const holder = track(turns.take(asking("H")));
+  await settle();
+  const a = track(turns.take(asking("A")));
+  const b = track(turns.take(asking("B")));
+  // Both wait past six ages: each counts as waited on.
+  tick(300_000 * 6);
+  holder.turn!.release();
+  await settle();
+  expect(a.turn).not.toBeNull();
+  expect(b.turn).toBeNull();
+  // B waited as long: A keeps the slot for its slice, then gives way.
+  tick(10_000);
+  expect(a.turn!.shouldYield()).toBe(false);
+  tick(20_000);
+  expect(a.turn!.shouldYield()).toBe(true);
+});

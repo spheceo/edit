@@ -29,6 +29,7 @@ import { EDIT_EVENT } from "../src/edit_event.ts";
 import * as asks from "../src/removal_asks.ts";
 import * as removalSchedule from "../src/removal_schedule.ts";
 import * as cloudMedia from "../src/cloud_media.ts";
+import { readOnly } from "../src/cloud_projects.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import * as wm from "../src/watermark_removal.ts";
 import type { WatermarkRemoved } from "../src/native/index.ts";
@@ -703,6 +704,33 @@ test("a run in the background: the chat row's numbers while it's out, then the a
     expect(removalSchedule.statusOf(app, other).background).toBeNull();
   } finally {
     Object.assign(removalSchedule.timing, before);
+    cleanup();
+  }
+}, 120_000);
+
+test("a project another machine is editing gets no removal here: nothing is read or tracked, and once it's this machine's again its removal runs (Dec 1, kenobi tracked SMART Cops' blur all night while mandalorian edited it, every laying refused)", async () => {
+  const { app, dir, cleanup } = fixtureHome("removal-held-elsewhere");
+  reading({ 1: [LABEL], 3: [LABEL], 5: [LABEL], 7: [LABEL] });
+  teach({ text: true });
+  const reads: number[] = [];
+  blurReads(reads);
+  let holder: string | null = "mandalorian";
+  const mayWrite = app.store.mayWrite.bind(app.store);
+  app.store.mayWrite = async (id: string) => {
+    if (holder !== null) throw new Error(readOnly(holder));
+    await mayWrite(id);
+  };
+  try {
+    const id = await labelledProject(app, await labelledFootage(dir, 8), 8);
+    await removalSchedule.ensure(app, id);
+    await blur.settled();
+    expect(reads).toEqual([]);
+    expect(blurs(id)).toEqual([]);
+    holder = null;
+    await removalSchedule.ensure(app, id);
+    await blur.settled();
+    expect(blurs(id)).toEqual([["m", 0, 8, "done"]]);
+  } finally {
     cleanup();
   }
 }, 120_000);

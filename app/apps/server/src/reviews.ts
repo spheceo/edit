@@ -30,6 +30,7 @@ import * as channels from "./channels.ts";
 import * as cloud from "./cloud.ts";
 import * as accounts from "./accounts.ts";
 import * as diag from "./diag.ts";
+import * as events from "./events.ts";
 import * as encoder from "./encoder.ts";
 import * as failure from "./failure.ts";
 import * as editNotes from "./edit_notes.ts";
@@ -67,6 +68,7 @@ import { deepFreeze } from "./store.ts";
 import * as tools from "./tools.ts";
 import { bounded, whileMoving } from "./import_steps.ts";
 import { putOff } from "./put_off.ts";
+import * as timeLeft from "./progress.ts";
 import { BUILD } from "./version.ts";
 import { ANOTHER_MACHINE } from "./machine.ts";
 
@@ -571,6 +573,7 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
         run ??= { since: Date.now(), from: sent };
         toldAt = Date.now();
         void tell({ fullUpload: { sent, total, at: toldAt, since: run.since, from: run.from } }).catch(() => undefined);
+        events.progress("full", job, projectId, total > 0 ? sent / total : 0, `the full-quality file going up: ${(sent / 1e9).toFixed(1)} of ${(total / 1e9).toFixed(1)} GB`);
       };
       // Said at once, before a part's gone (a run that carries on a restart says how far it is with its first part).
       if (attempt === 1) void tell({ fullUpload: { ...last, at: Date.now(), since: Date.now(), from: last.sent } }).catch(() => undefined);
@@ -619,6 +622,9 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
             // Parts going up this run: the restarts before don't count against it.
             if (!moved) jobs.progressed(home, job);
             moved = true;
+            // Its time left for `edit jobs` and `edit wait full` (progress.ts).
+            timeLeft.begin("upload", projectId, key, total, false);
+            timeLeft.step("upload", projectId, key, sent, total);
             // Each part's bytes note it as moving (Nov 21: noted once, a 4.6 GB file's hours up read as still).
             jobs.beat(home, job);
             if (run === null || Date.now() - toldAt >= fullUpload.tellMs) say(sent, total);
@@ -640,10 +646,12 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
           }
         }
         diag.info("review", `${name}: the full-quality file is up for the review's Download button`);
+        events.publish("full", `the full-quality file is up for the review's Download button${version === undefined ? "" : ` (v${version})`}`, { project: projectId, data: { version: version ?? null, done: true } });
         return;
       } catch (error) {
         if (attempt >= fullUpload.tries) {
           diag.warn("review", `${name}: the full-quality file didn't go up after ${attempt} tries: ${diag.messageOf(error)}`);
+          events.publish("full", `the full-quality file didn't go up after ${attempt} tries: ${diag.messageOf(error)}`, { project: projectId, severity: "error" });
           await tell({ fullUpload: { ...last, at: Date.now(), failed: diag.messageOf(error).slice(0, 300) } }).catch(() => undefined);
           // Put off while there's something to send from, here or its cloud copy to fetch back (Nov 21, audit E6: with
           // the file gone, a fetch-back that failed offline for an hour or two ended the row, and the Download never came).
@@ -655,6 +663,7 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
       }
     }
   }).finally(() => {
+    timeLeft.end("upload", projectId, key, putOff === null);
     if (putOff === null) jobs.end(home, job);
     else jobs.wait(home, job, putOff);
     // Its export's archive, waiting behind it, is crossed off (up as this) or goes now (this ended without the file up).
@@ -1192,6 +1201,7 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
         { kind: "full", project: projectId, args: { name: live.project.name, path: chosen.path, key: fullKey, version }, part: fullKey, step: "uploading" },
         { state: "done", step: "published", args: { published: { version, url, ...(unchanged ? { unchanged: true } : {}) } } },
       );
+      events.publish("review", `v${version} is on the link: ${url}`, { project: projectId, data: { url, version } });
       void fullBehind(home, projectId, live.project.name, chosen.path, fullKey, version);
       // The notes whose fixes this version carries read as fixed on the review now, whoever asked for the share.
       markCarried(app, projectId, version, taken);
@@ -2205,7 +2215,8 @@ export async function poll(app: App): Promise<void> {
     const cursor = read(home).cursor;
     const answer = (await cloud.query("reviews:changes", { cursor })) as { notes?: unknown[]; cursor?: number; more?: boolean };
     update(home, (state) => {
-      heard(state, answer.notes ?? [], projects);
+      // New notes said on the stream (`edit wait notes`, `edit events`).
+      for (const project of heard(state, answer.notes ?? [], projects)) events.publish("notes", "new review notes", { project, data: { url: state.shared[project]?.url ?? null } });
       if (typeof answer.cursor === "number") state.cursor = answer.cursor;
     });
     if (answer.more !== true) break;

@@ -13,7 +13,8 @@ export const timing = {
   sleep: (ms: number) => Bun.sleep(ms),
 };
 
-export type Work = "smooth" | "map" | "watch" | "export" | "import" | "link";
+/** `upload`: a review's full-quality file going up (reviews.ts `fullBehind`), its time said only once measured. */
+export type Work = "smooth" | "map" | "watch" | "export" | "import" | "link" | "upload";
 
 /**
  * How long each takes here before it has measured progress of its own, from
@@ -22,14 +23,14 @@ export type Work = "smooth" | "map" | "watch" | "export" | "import" | "link";
  * 50 s to 2 min 21 s, a few at once. Each finished job moves its kind's
  * figure toward what it took.
  */
-const typical: Record<Work, number> = { smooth: 190_000, map: 300_000, watch: 130_000, export: 600_000, import: 240_000, link: 600_000 };
+const typical: Record<Work, number> = { smooth: 190_000, map: 300_000, watch: 130_000, export: 600_000, import: 240_000, link: 600_000, upload: 0 };
 
 /**
  * A pasted link has no usual length (19 s or three hours): its time is said
  * only once its download measures it, never guessed. A guessed "about 10
  * min" was told to the person for a download that took 46 s (Nov 11).
  */
-const UNGUESSED: readonly Work[] = ["link"];
+const UNGUESSED: readonly Work[] = ["link", "upload"];
 
 interface Entry {
   kind: Work;
@@ -145,6 +146,12 @@ export function remainingMs(project: string, kinds?: readonly Work[]): number | 
   return longest;
 }
 
+/** Milliseconds left of work `fraction` done since `startedMs` (wall clock), at the pace so far; null before it can tell (under 3%). */
+export function leftAtPace(fraction: number, startedMs: number | null, now = Date.now()): number | null {
+  if (startedMs === null || fraction < 0.03 || fraction >= 1) return null;
+  return ((now - startedMs) * (1 - fraction)) / fraction;
+}
+
 /** "about 40 s", "about 3 min". */
 export function about(ms: number): string {
   if (ms < 60_000) return `about ${Math.max(5, Math.round(ms / 5000) * 5)} s`;
@@ -215,7 +222,7 @@ export async function waitFor(project: string, kinds: readonly Work[], limitMs: 
 /** For tests: forget everything running and the measured figures. */
 export function reset(): void {
   running.clear();
-  Object.assign(typical, { smooth: 190_000, map: 300_000, watch: 130_000, export: 600_000, import: 240_000, link: 600_000 });
+  Object.assign(typical, { smooth: 190_000, map: 300_000, watch: 130_000, export: 600_000, import: 240_000, link: 600_000, upload: 0 });
 }
 
 /** Stores whose exports are followed already. */

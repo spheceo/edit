@@ -33,6 +33,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 
 import * as diag from "./diag.ts";
+import * as events from "./events.ts";
 import * as memory from "./memory.ts";
 import * as presence from "./presence.ts";
 
@@ -304,7 +305,10 @@ async function read(): Promise<void> {
     power,
     gpuBusy: gpu,
   };
-  if (before !== null && before.memory.level !== level) diag.info("headroom", `memory ${level} (${gb(memoryNow.availableBytes)} available of ${gb(memoryNow.totalBytes)})`);
+  if (before !== null && before.memory.level !== level) {
+    diag.info("headroom", `memory ${level} (${gb(memoryNow.availableBytes)} available of ${gb(memoryNow.totalBytes)})`);
+    events.publish("machine", `memory ${level}: ${gb(memoryNow.availableBytes)} free of ${gb(memoryNow.totalBytes)} (server ${gb(process.memoryUsage().rss)})`, { severity: level === "ok" ? "info" : "warn", data: { memory: level, available: memoryNow.availableBytes } });
+  }
   for (const listen of [...sampled]) {
     try {
       listen(sample);

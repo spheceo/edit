@@ -13,6 +13,7 @@ import type { ChildProcessSpawner } from "effect/process";
 
 import * as accounts from "./accounts.ts";
 import { messageOf, warn } from "./diag.ts";
+import { relayRefused } from "./events.ts";
 import * as mapTiles from "./map_tiles.ts";
 import * as outages from "./outages.ts";
 import { runPromise } from "./effect/runtime.ts";
@@ -349,6 +350,7 @@ export const ask = Effect.fn("relay.ask")(function* (method: string, route: stri
     }
     // Refused while the sign-in is being renewed: that moment's, never recorded as the person signed out.
     if (answer.status === 401 && used !== envToken() && accounts.renewalUnderWay()) return yield* renewing();
+    if (answer.status === 401 || answer.status >= 500) relayRefused(route, answer.status);
     return answer;
   }
 });

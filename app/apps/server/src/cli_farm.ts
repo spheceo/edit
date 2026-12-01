@@ -1,9 +1,11 @@
 // The farm's `edit` commands (farm/, Convex's editFarm.ts): each task-making
 // one answers at once with the task's id, so many can be sent in a row, and
-// `--wait` follows it to the end.
+// `--wait` follows it to the end (cli_wait.ts: a review's through its
+// full-quality upload unless `--wait=review`); `--notify` tells the desktop
+// how it ended, and without `--wait` leaves the waiting to the server.
 //
-//   edit export <id> [--review] [--on <machine>] [--wait]
-//   edit do <id> "<instruction>" [--on <machine>] [--wait]
+//   edit export <id> [--review] [--on <machine>] [--wait[=review|full]] [--notify]
+//   edit do <id> "<instruction>" [--on <machine>] [--wait] [--notify]
 //   edit tasks [-f] [--all]                the queue (yours; everyone's for an admin with --all), live with -f
 //   edit task <id> [logs [-f]|cancel|retry|move <machine>]
 //   edit machines                          load, idle, power, encoders, footage held, build, what runs, up or down
@@ -13,6 +15,8 @@
 // `--json` prints what the server answered instead of a table.
 
 import { api, flags, resolveProject, table } from "./cli_client.ts";
+import { waitAndSay } from "./cli_wait.ts";
+import { about, leftAtPace } from "./progress.ts";
 
 /** How often `-f` and `--wait` look again. */
 const FOLLOW_MS = 2_000;
@@ -77,6 +81,12 @@ export function where(t: Task): string {
   return t.machine ?? (t.pinned !== null ? `for ${t.pinned}` : "");
 }
 
+/** " · 6 min left", at its pace since it started (progress.ts); "" before it can tell. */
+function left(t: Task): string {
+  const ms = leftAtPace(t.progress, t.startedAt);
+  return ms === null ? "" : ` · ${about(ms).replace(/^about /u, "")} left`;
+}
+
 export function taskRows(tasks: Task[]): Record<string, unknown>[] {
   return tasks.map((t) => ({
     id: t.shortId,
@@ -85,7 +95,7 @@ export function taskRows(tasks: Task[]): Record<string, unknown>[] {
     what: t.what.slice(0, 40),
     state: t.state === "failed" && t.error ? `failed: ${t.error.slice(0, 40)}` : t.state,
     where: where(t).slice(0, 60),
-    progress: t.state === "running" ? `${pct(t.progress)}${t.step ? ` ${t.step.slice(0, 30)}` : ""}` : t.state === "done" ? "100%" : "",
+    progress: t.state === "running" ? `${pct(t.progress)}${t.step ? ` ${t.step.slice(0, 30)}` : ""}${left(t)}` : t.state === "done" ? "100%" : "",
     when: ago(t.endedAt ?? t.startedAt ?? t.createdAt),
   }));
 }
@@ -113,24 +123,6 @@ function print(json: boolean, value: unknown, human: () => string): void {
   console.log(json ? JSON.stringify(value, null, 2) : human());
 }
 
-/** Follows a task to its end (ends when it's done, failed or cancelled); its outcome, and exit 1 unless done. */
-async function follow(ref: string, json: boolean): Promise<void> {
-  let said = "";
-  let task: Task;
-  for (;;) {
-    task = await api<Task>("GET", `/api/farm/tasks/${encodeURIComponent(ref)}`);
-    const line = `${task.shortId} ${task.state} ${where(task)}${task.state === "running" ? ` ${pct(task.progress)}${task.step ? ` ${task.step}` : ""}` : ""}`;
-    if (!json && line !== said) console.error(line);
-    said = line;
-    if (ENDED.has(task.state)) break;
-    await Bun.sleep(FOLLOW_MS);
-  }
-  if (json) console.log(JSON.stringify(task, null, 2));
-  else if (task.state === "done") console.log(resultLine(task.result ?? null));
-  else console.error(`edit: ${task.shortId} ${task.state}${task.error ? `: ${task.error}` : ""}`);
-  if (task.state !== "done") process.exit(1);
-}
-
 function resultLine(result: string | null): string {
   if (result === null) return "done";
   try {
@@ -143,7 +135,20 @@ function resultLine(result: string | null): string {
   }
 }
 
-async function create(kind: "export" | "review" | "agent", project: string, instruction: string | undefined, on: string | undefined, wait: boolean, json: boolean): Promise<void> {
+/**
+ * How far `--wait` follows a task: its end, or a review's on through its full-quality upload (the default for a
+ * review; `--wait=review` stops at the link); false without it.
+ */
+export function waitOf(kind: "export" | "review" | "agent", given: { has(name: string): boolean; get(name: string): string | undefined }): false | "task" | "full" {
+  if (!given.has("wait")) return false;
+  const said = given.get("wait");
+  if (said === undefined) return kind === "review" ? "full" : "task";
+  if (said === "review" && kind === "review") return "task";
+  if (said === "full" && kind === "review") return "full";
+  throw new Error(kind === "review" ? "--wait, --wait=review (the link) or --wait=full (its full-quality file too)" : "--wait follows it to its end");
+}
+
+async function create(kind: "export" | "review" | "agent", project: string, instruction: string | undefined, on: string | undefined, wait: false | "task" | "full", json: boolean, notify = false): Promise<void> {
   // A full id that isn't here is still sent (a prod project from a dev Edit, a cloud one not brought here yet).
   const id = await resolveProject(project).then(
     (found) => found.id,
@@ -154,7 +159,18 @@ async function create(kind: "export" | "review" | "agent", project: string, inst
   );
   const made = await api<{ taskId: string; shortId: string; state: string; machine: string | null; why: string | null }>("POST", "/api/farm/tasks", { kind, project: id, ...(instruction === undefined ? {} : { instruction }), ...(on === undefined ? {} : { on }) });
   if (!wait || json) print(json && !wait, made, () => `${made.shortId}  ${made.state === "placed" ? `on ${made.machine}` : (made.why ?? made.state)}`);
-  if (wait) await follow(made.taskId, json);
+  const full = kind === "review" ? { what: "full", project: id, since: String(Date.now()) } : null;
+  // --notify alone: the server waits (a watch) and tells the desktop, the shell goes on (cli_wait.ts).
+  if (!wait && notify) {
+    const watch = await api<{ id: string }>("POST", "/api/watches", { ...(full ?? { what: "task", task: made.taskId }), since: Date.now(), notify: true });
+    if (!json) console.error(`edit: the desktop is told when it's done or fails (watch ${watch.id}: edit watches)`);
+    return;
+  }
+  if (!wait) return;
+  // The task to its end, its progress said as it goes; a review's then on to its Download button's file.
+  let code = await waitAndSay({ what: "task", task: made.taskId }, { notify: notify && (wait === "full" ? "failure" : true), json });
+  if (code === 0 && wait === "full" && full !== null) code = await waitAndSay(full, { notify, json });
+  if (code !== 0) process.exit(code);
 }
 
 /** Runs one of the farm's `edit` commands (`args[0]` is its name). */
@@ -165,13 +181,14 @@ export async function run(args: string[]): Promise<void> {
   try {
     switch (command) {
       case "export": {
-        if (words[0] === undefined) throw new Error("edit export <project> [--review] [--on <machine>] [--wait]");
-        await create(given.has("review") ? "review" : "export", words[0], undefined, given.get("on"), given.has("wait"), given.json);
+        if (words[0] === undefined) throw new Error("edit export <project> [--review] [--on <machine>] [--wait[=review|full]] [--notify]");
+        const kind = given.has("review") ? "review" : "export";
+        await create(kind, words[0], undefined, given.get("on"), waitOf(kind, given), given.json, given.has("notify"));
         return;
       }
       case "do": {
         if (words[0] === undefined || words.length < 2) throw new Error('edit do <project> "<instruction>" [--on <machine>] [--wait]');
-        await create("agent", words[0], words.slice(1).join(" "), given.get("on"), given.has("wait"), given.json);
+        await create("agent", words[0], words.slice(1).join(" "), given.get("on"), waitOf("agent", given), given.json, given.has("notify"));
         return;
       }
       case "tasks": {

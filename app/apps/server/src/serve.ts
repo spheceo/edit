@@ -18,6 +18,8 @@ import { startBoat } from "./farm/boat.ts";
 import * as cloud from "./cloud.ts";
 import { setSmoothByDefault } from "./cutin.ts";
 import * as diag from "./diag.ts";
+import * as events from "./events.ts";
+import * as waits from "./waits.ts";
 import * as folderAccess from "./folder_access.ts";
 import { savedExportFolder } from "./export_folder.ts";
 import * as modelChoice from "./model_choice.ts";
@@ -383,6 +385,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     services: { exports: new ExportRegistry(home), updater: new update.Updater(home) },
   });
   seams.cloudMedia.configurePlayback(app);
+  // What happens, as one stream for `edit events` and `edit wait` (waits.ts), and the watches held here.
+  waits.attach(app);
   // The places macOS is being asked about (folder_access.ts), for the page's one line while it asks.
   folderAccess.onChange((waiting) => app.store.emit({ type: "access", waiting }));
   // Every save gives footage's sounds their crossfade room from the file's words (sound_room.ts).
@@ -504,6 +508,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     quitting = true;
     // Why it stopped, every time: the restarts the team called random had nothing in the log saying why.
     diag.info("edit", `quitting: ${why}`);
+    events.publish("server", `stopping (pid ${process.pid}): ${why}`, { severity: "warn", data: { pid: process.pid, why } });
     lastRun.quitting();
     // TIMING.QUIT_BUDGET: one cloud call fits (sync_core.ts); a push left over is sent by the next start.
     setTimeout(() => process.exit(code), TIMING.QUIT_BUDGET).unref();
@@ -516,7 +521,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     void (async () => {
       try {
         // Edits' and scripts' locks let go together, inside the quit budget; the log's last lines go up beside them (at most 3 s).
-        await Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), logShip.finish(), farm.shutdown()]);
+        await Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), logShip.finish(), farm.shutdown(), events.drained()]);
       } catch (error) {
         if (!seams.isUnavailable(error)) diag.warn("cloud", `on the way out: ${diag.messageOf(error)}`);
       }
@@ -526,6 +531,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   // Before Edit restarts itself (an update, remote support's restart): what can stop cleanly does, and the rest
   // carries on after it as after a quit (Sphe, Nov 10: updates shouldn't wait for an import to finish).
   update.onPrepare(async () => {
+    events.publish("server", `restarting for an update (pid ${process.pid}): work carries on after it`, { severity: "warn", data: { pid: process.pid, why: "update" } });
     // Paid requests in flight are answered and kept first, so none is paid for twice (paid.ts).
     if (!(await paidWork.settle(PAID_WAIT_MS))) diag.warn("update", `restarting with ${paidWork.count()} paid request(s) still unanswered after ${PAID_WAIT_MS / 1000} s`);
     try {
@@ -539,7 +545,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     if (imports > 0) diag.info("update", `${imports} script import(s) stopped before restarting: they carry on after it`);
     jobs.freeze();
     // Saves pushed and locks let go, within the quit's budget.
-    await Promise.race([Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), farm.shutdown()]).catch(() => undefined), Bun.sleep(TIMING.QUIT_BUDGET)]);
+    await Promise.race([Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), farm.shutdown(), events.drained()]).catch(() => undefined), Bun.sleep(TIMING.QUIT_BUDGET)]);
     // Every program this run started stops before the new run starts its own on the same files.
     const stopped = await stopChildren();
     if (stopped.length > 0) diag.info("update", `stopped ${stopped.length} process(es) before restarting (${[...new Set(stopped)].join(", ")}): their work carries on after it`);

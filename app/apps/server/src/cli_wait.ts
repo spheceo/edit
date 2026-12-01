@@ -1,0 +1,310 @@
+// `edit wait` and `edit watches` (#38): the command waits so nobody writes a polling loop.
+//
+//   edit wait <render|export|review|full|task|agent|notes|idle> [<project|task>] [--effect <name>] [--timeout 2h]
+//             [--notify] [--then '<cmd>'] [--detach] [--json]
+//   edit watches [rm <id>]
+//
+// It follows the server's `/api/wait` (waits.ts): one line on stdout once it's done (exit 0); at once, with the reason,
+// when it fails or stalls (exit 1), when there's nothing to wait on (2), when the server stops and doesn't come back
+// within half a minute (3), or at --timeout (4). A server that stops and comes back is said, and so is whether the
+// work carried on. --notify tells the desktop how it ended, failures too; --then runs a command once it's done, with
+// EDIT_* set; --detach leaves the wait to the server (a watch), which tells the desktop, and the shell returns.
+
+import { api, flags, health, resolveProject, server, table, target } from "./cli_client.ts";
+import * as events from "./events.ts";
+import type { Outcome, What } from "./waits.ts";
+
+const WHATS: readonly What[] = ["render", "export", "review", "full", "task", "agent", "notes", "idle"];
+
+export const USAGE = `edit wait <render|export|review|full|task|agent|notes|idle> [<project|task>] [--effect <name>] [--timeout 2h] [--notify] [--then '<cmd>'] [--detach]`;
+
+/** Exit codes: done, failed or stalled, nothing to wait on, the server gone, timed out. */
+export const EXIT = { done: 0, failed: 1, none: 2, gone: 3, timeout: 4 } as const;
+
+/** What tests change: how long a stopped server has to come back, and how often it's looked for. */
+export const timing = { backMs: 30_000, lookMs: 1_000 };
+
+/** The flags of these commands that take a value, given as `--name value` (cli_client's `flags` knows `--name=value`). */
+const VALUED = new Set(["--effect", "--timeout", "--then", "--since"]);
+
+/** `args` with this file's valued flags joined to their values, for `flags`. */
+export function joined(args: string[]): string[] {
+  const out: string[] = [];
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at]!;
+    if (VALUED.has(arg) && at + 1 < args.length) out.push(`${arg}=${args[++at]!}`);
+    else out.push(arg);
+  }
+  return out;
+}
+
+/** "2h", "90m", "1h30m", "45s", or seconds: milliseconds; null when it isn't one. */
+export function duration(text: string): number | null {
+  if (/^\d+(\.\d+)?$/u.test(text)) return Number(text) * 1000;
+  const parts = [...text.matchAll(/(\d+(?:\.\d+)?)\s*(d|h|m|s)/gu)];
+  if (parts.length === 0 || parts.map((one) => one[0]).join("") !== text.replace(/\s/gu, "")) return null;
+  const unit = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 } as const;
+  return parts.reduce((sum, one) => sum + Number(one[1]) * unit[one[2] as keyof typeof unit], 0);
+}
+
+/** Whether process `pid` is alive. */
+export function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code === "EPERM";
+  }
+}
+
+/**
+ * Reads an NDJSON stream from the server, each line to `onLine` (true from it ends the read). Ends when the stream
+ * does, the server's answer is a refusal (thrown, in its words), or `signal` aborts.
+ */
+export async function ndjson(url: string, onLine: (value: Record<string, unknown>) => boolean | void, signal?: AbortSignal): Promise<"ended" | "stopped"> {
+  const response = await fetch(url, signal === undefined ? {} : { signal });
+  if (!response.ok || response.body === null) {
+    const text = await response.text().catch(() => "");
+    let said = text;
+    try {
+      said = (JSON.parse(text) as { error?: string }).error ?? text;
+    } catch {
+      // Plain words.
+    }
+    throw new Refused(said || `${response.status} from ${url}`);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let left = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return "ended";
+      left += decoder.decode(value, { stream: true });
+      let at: number;
+      while ((at = left.indexOf("\n")) >= 0) {
+        const one = left.slice(0, at).trim();
+        left = left.slice(at + 1);
+        if (one === "") continue;
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(one) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (onLine(parsed) === true) {
+          void reader.cancel().catch(() => undefined);
+          return "stopped";
+        }
+      }
+    }
+  } catch (error) {
+    if (signal?.aborted === true) throw error;
+    // The connection dropped (the server went): as ended.
+    return "ended";
+  }
+}
+
+/** The server refused the request (its words): nothing to retry. */
+export class Refused extends Error {}
+
+/** Waits for Edit to answer again on the target's port, up to `ms`; its pid when it did. */
+export async function cameBack(ms: number): Promise<boolean> {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    if ((await health(target.port, Math.max(1_000, Math.min(5_000, until - Date.now())))) !== null) return true;
+    await Bun.sleep(timing.lookMs);
+  }
+  return false;
+}
+
+export interface Waited {
+  code: number;
+  outcome: Outcome;
+}
+
+/** What `waitOn` says as it goes (stderr by default; tests listen). */
+export const out = { progress: (line: string): void => void process.stderr.write(`${line}\n`) };
+
+/**
+ * Follows one wait to its end, through a server that stops and comes back (said, and whether the work carried on).
+ * The query is waits.ts `specOf`'s.
+ */
+export async function waitOn(query: Record<string, string>, timeoutMs: number | null): Promise<Waited> {
+  const timer = new AbortController();
+  const deadline = timeoutMs === null ? null : setTimeout(() => timer.abort(), timeoutMs);
+  let pid: number | null = null;
+  let reason: string | null = null;
+  let back = false;
+  let said = "";
+  let ended: Outcome | null = null;
+  const since = query.since ?? String(Date.now());
+  try {
+    for (;;) {
+      let base: string;
+      try {
+        base = (await server({ start: false })).base;
+      } catch (error) {
+        return { code: EXIT.gone, outcome: { state: "failed", line: (error as Error).message } };
+      }
+      const url = `${base}/api/wait?${new URLSearchParams({ ...query, since })}`;
+      try {
+        await ndjson(
+          url,
+          (line) => {
+            const hello = line.hello as { pid?: number } | undefined;
+            if (hello !== undefined) {
+              if (pid !== null && hello.pid !== pid) back = true;
+              if (back) out.progress(`${events.clock(Date.now())} edit: Edit is back (pid ${hello.pid ?? "?"}${pid === null ? "" : `, was ${pid}`})`);
+              pid = typeof hello.pid === "number" ? hello.pid : pid;
+              return;
+            }
+            const status = line.status as Outcome | undefined;
+            if (status !== undefined) {
+              const words = back ? `the work carried on: ${status.line}` : status.line;
+              back = false;
+              if (words !== said) out.progress(`${events.clock(Date.now())} ${words}`);
+              said = words;
+              return;
+            }
+            const event = line.event as events.EditEvent | undefined;
+            if (event !== undefined) {
+              if (event.kind === "server") reason = typeof event.data?.why === "string" ? event.data.why : event.text;
+              out.progress(events.line(event));
+              return;
+            }
+            if (line.end !== undefined) {
+              ended = line.end as Outcome;
+              return true;
+            }
+          },
+          timer.signal,
+        );
+      } catch (error) {
+        if (timer.signal.aborted) return { code: EXIT.timeout, outcome: { state: "failed", line: `timed out${said ? `; still ${said}` : ""}` } };
+        if (error instanceof Refused) return { code: EXIT.none, outcome: { state: "none", line: error.message } };
+        // Not reachable at all: as if it ended.
+      }
+      if (ended !== null) {
+        const outcome: Outcome = ended;
+        // Lost to a restart: what was waited on didn't carry on.
+        if (back && outcome.state === "none") return { code: EXIT.failed, outcome: { state: "failed", line: `the work didn't carry on after the restart: ${outcome.line}` } };
+        return { code: outcome.state === "done" ? EXIT.done : outcome.state === "none" ? EXIT.none : EXIT.failed, outcome };
+      }
+      if (timer.signal.aborted) return { code: EXIT.timeout, outcome: { state: "failed", line: `timed out${said ? `; still ${said}` : ""}` } };
+      // The stream ended with no end: the server stopped, or only the connection dropped (its process still there).
+      if (pid !== null && alive(pid)) {
+        await Bun.sleep(timing.lookMs);
+        continue;
+      }
+      out.progress(`${events.clock(Date.now())} edit: Edit stopped${pid === null ? "" : ` (pid ${pid})`}${reason === null ? "" : `: ${reason}`}`);
+      if (!(await cameBack(timing.backMs))) return { code: EXIT.gone, outcome: { state: "failed", line: `Edit stopped${pid === null ? "" : ` (pid ${pid})`}${reason === null ? "" : `: ${reason}`} and didn't come back within ${Math.round(timing.backMs / 1000)} s` } };
+      back = true;
+      reason = null;
+    }
+  } finally {
+    if (deadline !== null) clearTimeout(deadline);
+  }
+}
+
+/** A wait's `EDIT_*` for `--then`. */
+export function thenEnv(query: Record<string, string>, name: string | null, outcome: Outcome): Record<string, string> {
+  const data = outcome.data ?? {};
+  const text = (value: unknown) => (typeof value === "string" ? value : typeof value === "number" ? String(value) : "");
+  return {
+    EDIT_WHAT: query.what ?? "",
+    EDIT_STATE: outcome.state,
+    EDIT_LINE: outcome.line,
+    EDIT_PROJECT: query.project ?? "",
+    EDIT_PROJECT_NAME: name ?? "",
+    EDIT_TASK: text(data.task ?? query.task),
+    EDIT_URL: text(data.url),
+    EDIT_PATH: text(data.path),
+    EDIT_VERSION: text(data.version),
+  };
+}
+
+/** Tells the desktop how a wait ended (`--notify`). */
+function tell(what: string, name: string | null, outcome: Outcome): void {
+  const of = name === null ? what : `${what} of ${name}`;
+  events.notify(outcome.state === "done" ? `Edit: ${of} done` : `Edit: ${of} ${outcome.state === "none" ? "not running" : "failed"}`, outcome.line);
+}
+
+/**
+ * Waits on `query` as a command does: progress on stderr, the outcome's line on stdout (or JSON), the desktop told
+ * with `notify`, `then` run once it's done. Its exit code.
+ */
+export async function waitAndSay(query: Record<string, string>, opts: { name?: string | null; timeoutMs?: number | null; notify?: boolean | "failure"; then?: string; json?: boolean }): Promise<number> {
+  const { code, outcome } = await waitOn(query, opts.timeoutMs ?? null);
+  const name = opts.name ?? null;
+  if (opts.json === true) console.log(JSON.stringify({ ...outcome, code }, null, 2));
+  else if (outcome.state === "done") console.log(outcome.line);
+  else console.error(`edit: ${outcome.line}`);
+  if (opts.notify === true || (opts.notify === "failure" && outcome.state !== "done")) tell(query.what ?? "wait", name, outcome);
+  if (outcome.state === "done" && opts.then !== undefined) {
+    const child = Bun.spawn(["/bin/sh", "-c", opts.then], { stdin: "inherit", stdout: "inherit", stderr: "inherit", env: { ...process.env, ...thenEnv(query, name, outcome) } });
+    const status = await child.exited;
+    if (status !== 0) return status;
+  }
+  return code;
+}
+
+/** The query for `edit wait <what> <ref>`: the project resolved (its name for the words), or the task as given. */
+async function queryOf(what: What, ref: string | undefined, effect: string | undefined): Promise<{ query: Record<string, string>; name: string | null }> {
+  if (what === "idle") return { query: { what }, name: null };
+  if (ref === undefined) throw new Error(`name the ${what === "task" ? "task" : "project"}: ${USAGE}`);
+  if (what === "task") return { query: { what, task: ref }, name: null };
+  const found = await resolveProject(ref);
+  return { query: { what, project: found.id, ...(effect === undefined ? {} : { effect }) }, name: found.name };
+}
+
+type Watch = { id: string; title: string; made: number; line?: string; notify: boolean };
+
+/** Runs `edit wait …` or `edit watches …` (`args[0]` is which); exits with the wait's code. */
+export async function run(args: string[]): Promise<void> {
+  const [command, ...rest] = args;
+  const given = flags(joined(rest));
+  try {
+    // Never starts a server: there's nothing to wait on in one that wasn't running.
+    try {
+      await server({ start: false });
+    } catch (error) {
+      console.error(`edit: ${error instanceof Error ? error.message : String(error)}`);
+      process.exit(EXIT.gone);
+    }
+    if (command === "watches") {
+      const [what, id] = given.rest;
+      if (what === "rm") {
+        if (id === undefined) throw new Error("edit watches rm <id>");
+        const done = await api<{ removed: string }>("DELETE", `/api/watches/${encodeURIComponent(id)}`);
+        console.log(given.json ? JSON.stringify(done) : `Removed watch ${done.removed}`);
+        return;
+      }
+      if (what !== undefined) throw new Error("edit watches [rm <id>]");
+      const { watches } = await api<{ watches: Watch[] }>("GET", "/api/watches");
+      const ago = (ms: number) => `${Math.max(1, Math.round((Date.now() - ms) / 60_000))} min`;
+      console.log(given.json ? JSON.stringify(watches, null, 2) : watches.length === 0 ? "No watches (edit wait … --detach --notify makes one)" : table(watches.map((one) => ({ id: one.id, watching: one.title, for: ago(one.made), now: one.line ?? "" })), ["id", "watching", "for", "now"]));
+      return;
+    }
+    const [what, ref] = given.rest;
+    if (what === undefined || !(WHATS as readonly string[]).includes(what)) throw new Error(USAGE);
+    const effect = given.get("effect");
+    if (effect !== undefined && what !== "render") throw new Error("--effect goes with edit wait render");
+    const timeoutText = given.get("timeout");
+    const timeoutMs = timeoutText === undefined ? null : duration(timeoutText);
+    if (timeoutMs === null && timeoutText !== undefined) throw new Error(`--timeout ${timeoutText}: say it as 2h, 90m, 1h30m or 45s`);
+    const then = given.get("then");
+    const { query, name } = await queryOf(what as What, ref, effect);
+    if (given.has("detach")) {
+      if (then !== undefined) throw new Error("--then runs in this shell, so it can't go with --detach (--notify tells you instead)");
+      const watch = await api<Watch>("POST", "/api/watches", { ...query, since: Date.now(), notify: given.has("notify"), ...(timeoutMs === null ? {} : { until: Date.now() + timeoutMs }) });
+      console.log(given.json ? JSON.stringify(watch, null, 2) : `Watching ${watch.title} (watch ${watch.id})${watch.notify ? ": the desktop is told when it's done or fails" : ""}. edit watches lists it; edit watches rm ${watch.id} ends it`);
+      return;
+    }
+    const code = await waitAndSay(query, { name, timeoutMs, notify: given.has("notify"), ...(then === undefined ? {} : { then }), json: given.json });
+    if (code !== 0) process.exit(code);
+  } catch (error) {
+    console.error(`edit: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(EXIT.none);
+  }
+}

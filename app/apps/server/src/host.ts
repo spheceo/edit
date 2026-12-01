@@ -36,6 +36,7 @@ import { readJson, type Router } from "./http/router.ts";
 import * as jobs from "./jobs.ts";
 import * as memory from "./memory.ts";
 import { join, parent } from "./paths.ts";
+import * as progress from "./progress.ts";
 import { shortId } from "./short_id.ts";
 import { appBundle, compiled } from "./update.ts";
 import { BUILD } from "./version.ts";
@@ -502,6 +503,15 @@ export function status(app: App): Record<string, unknown> {
   };
 }
 
+/** A running row's progress and time left, where they're measured (an export's, a full-quality upload's): `edit jobs`. */
+function timeLeft(job: jobs.Job): jobs.Job & { progress?: number; eta_s?: number } {
+  const work = job.kind === "export" ? "export" : job.kind === "full" ? "upload" : null;
+  if (work === null || job.state !== "running") return job;
+  const moving = progress.pending(job.project, [work])[0];
+  const left = progress.remainingMs(job.project, [work]);
+  return { ...job, ...(moving !== undefined && moving.total > 0 ? { progress: moving.done / moving.total } : {}), ...(left ? { eta_s: Math.round(left / 1000) } : {}) };
+}
+
 export function routes(router: Router<App>): void {
   router
     .get("/api/host/status", ({ app }) => json(status(app)))
@@ -518,7 +528,7 @@ export function routes(router: Router<App>): void {
       return json({ shown: windowFocus.open(path) });
     })
     .get("/api/host/projects", async ({ app, query }) => json({ projects: await projects(app, query.get("machines") === "1") }))
-    .get("/api/host/jobs", ({ app }) => json({ jobs: jobs.list(app.store.home).map((job) => ({ ...job, short: shortId(job.project) })) }))
+    .get("/api/host/jobs", ({ app }) => json({ jobs: jobs.list(app.store.home).map(timeLeft).map((job) => ({ ...job, short: shortId(job.project) })) }))
     .post("/api/host/jobs/cancel", async (context) => {
       const { key } = await readJson<{ key?: unknown }>(context);
       const home = context.app.store.home;

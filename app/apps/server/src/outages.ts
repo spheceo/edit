@@ -23,6 +23,7 @@
 // answers count towards the health like any.
 
 import * as diag from "./diag.ts";
+import * as events from "./events.ts";
 import { isTemporary } from "./effect/service.ts";
 
 export type Destination = "relay" | "r2";
@@ -77,6 +78,7 @@ export function failed(destination: Destination, said: string): void {
   const now = timing.now();
   Object.assign(health, { since: now, wait: timing.firstMs, probeAt: now + jittered(timing.firstMs), probing: false, skipped: 0 });
   diag.warn("cloud", `${NAMES[destination]} unreachable: background checks paused (${diag.scrub(said).slice(0, 300)})`);
+  events.publish("cloud", `${NAMES[destination]} unreachable: ${diag.scrub(said).slice(0, 200)}`, { severity: "warn", data: { destination } });
   lookUntilBack(destination);
 }
 
@@ -129,6 +131,7 @@ export function answered(destination: Destination): void {
   if (health.since === null) return;
   const lasted = diag.human(timing.now() - health.since);
   diag.info("cloud", `${NAMES[destination]} reachable again after ${lasted}: background checks resumed (${health.skipped} skipped meanwhile)`);
+  events.publish("cloud", `${NAMES[destination]} reachable again after ${lasted}`, { data: { destination } });
   Object.assign(health, { since: null, probing: false, skipped: 0 });
   for (const listener of backs) {
     try {

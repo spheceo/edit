@@ -45,9 +45,10 @@ USAGE
   edit projects           id · name · channel · cloud · machines · locked by · last change
   edit project <id>       One project: its footage per machine, exports, review link, jobs
   edit open <id|link>     Open a project in Edit's window
-  edit export <id> [--review] [--on <machine>] [--wait]
+  edit export <id> [--review] [--on <machine>] [--wait[=review|full]] [--notify]
                           Export (or make a review link) on the farm: your own signed-in machines,
-                          wherever it finishes first. Answers its task id at once
+                          wherever it finishes first. Answers its task id at once; --wait follows it
+                          (a review through its full-quality upload, or =review to stop at the link)
   edit do <id> "<instruction>" [--on <machine>] [--wait]
                           An agent turn on the project, on the farm
   edit tasks [-f] [--all] The farm's queue (-f: live)
@@ -61,7 +62,16 @@ USAGE
                           Which machines hold its footage; bring it here (--wait); let this copy go
   edit footage idle       Admins: R2 footage nobody has read in 14 days (a report; nothing is deleted)
   edit jobs [cancel <key>]
-                          This machine's durable work
+                          This machine's durable work, with progress and time left
+  edit events [-f] [--project <id>] [--since 30m]
+                          What's happening: renders, exports, shares, uploads, tasks, the agent, notes,
+                          locks, sign-in, memory, the server (the last 10 minutes; -f: live)
+  edit wait render|export|review|full|agent|notes <id> | task <id> | idle
+                          Blocks until it's done: one line, exit 0. At once if it fails or stalls (1),
+                          nothing to wait on (2), Edit stops (3), --timeout 2h (4). --effect <name>
+                          (render), --notify (the desktop, failures too), --then '<cmd>' (EDIT_URL,
+                          EDIT_PATH… set), --detach (the server waits and notifies; the shell returns)
+  edit watches [rm <id>]  The waits left to the server
   edit cache [clean]      The cache's size, or clean it now
   edit tool <name> ['<json>'] [--project <id>] [-o <file|dir/>]
                           Run one of the agent's MCP tools through the running Edit; a picture it
@@ -300,6 +310,8 @@ export async function main(args: string[]): Promise<void> {
       return;
     // Commands of their own files, one line each: case "<name>": await (await import("./cli_<file>.ts")).run(args.slice(1)); return;
     case "tool": case "frame": case "sheet": await (await import("./cli_tool.ts")).run(args); return;
+    case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
+    case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
     default:
       fail(`unknown command ${command}\n\n${HELP}`);
   }
@@ -562,7 +574,7 @@ async function openProject(given: Flags, query: string): Promise<void> {
 }
 
 async function jobsCommand(given: Flags, what: string | undefined, key: string | undefined): Promise<void> {
-  type Job = { key: string; short: string; kind: string; state: string; step?: string; updated_ms: number; error?: string; why?: string; given_up?: string };
+  type Job = { key: string; short: string; kind: string; state: string; step?: string; updated_ms: number; error?: string; why?: string; given_up?: string; progress?: number; eta_s?: number };
   const { jobs } = await api<{ jobs: Job[] }>("GET", "/api/host/jobs");
   if (what === "cancel") {
     if (key === undefined) throw new Error("usage: edit jobs cancel <key>");
@@ -578,8 +590,16 @@ async function jobsCommand(given: Flags, what: string | undefined, key: string |
     jobs.length === 0
       ? "No jobs"
       : table(
-          jobs.map((job) => ({ key: job.key, project: job.short, state: job.state, step: job.step ?? "", updated: ago(job.updated_ms), why: job.error ?? job.why ?? job.given_up ?? "" })),
-          ["key", "project", "state", "step", "updated", "why"],
+          jobs.map((job) => ({
+            key: job.key,
+            project: job.short,
+            state: job.state,
+            step: `${job.step ?? ""}${job.progress === undefined ? "" : ` ${Math.round(job.progress * 100)}%`}`.trim(),
+            left: job.eta_s === undefined ? "" : job.eta_s < 90 ? `${job.eta_s} s` : job.eta_s < 5400 ? `${Math.round(job.eta_s / 60)} min` : `${(job.eta_s / 3600).toFixed(1)} h`,
+            updated: ago(job.updated_ms),
+            why: job.error ?? job.why ?? job.given_up ?? "",
+          })),
+          ["key", "project", "state", "step", "left", "updated", "why"],
         ),
   );
 }

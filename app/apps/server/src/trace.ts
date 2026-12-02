@@ -39,7 +39,12 @@
 //   written as one span with n, total and worst when its parent ends.
 // - A job inside another (an export a farm task asked for) is a job of its own, with the other's span as its parent:
 //   `edit timeline <its id>` shows it alone, the outer job's timeline shows it nested.
-// - `trace.find(kind, subject)` is the job of that kind on that project open now (a tool call finds its turn by it).
+// - `trace.find(kind, subject)` is the job of that kind on that project open now (a tool call finds its turn by it);
+//   `trace.latest(kind, subject)` the latest, ended too (the end-of-turn check is under the turn it checks).
+// - Work timed somewhere else (a child process, the engine) is told after it ends: `span.record(name, ms, outcome,
+//   reason, attrs)`. The engine's own timings of a project (Rust `log::span`/`time_on` with the project's id) land
+//   under that project's open job of the same kind as their area, or where `trace.engineInto(subject, span)` points.
+// - `quiet`: a job said in the log only when it fails or is slow; `silent`: never (its caller logs it already).
 // - Attrs are small numbers and words (frames, bytes, model, tokens, usd), never text a person wrote.
 
 import { AsyncLocalStorage } from "node:async_hooks";

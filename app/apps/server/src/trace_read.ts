@@ -246,18 +246,77 @@ export function rows(line: Timeline): Row[] {
   return out;
 }
 
-/** Where a job's time went: each stage's own time (less what's under it; a wait all of its time), the most first. */
+/**
+ * Where a job's time went, the shares adding up to its time: each moment of it counted once, for the deepest stage
+ * running then (the latest begun of two as deep), a moment nothing under it ran being the job's own. A stage counts only
+ * within the one it's under (a long job a short task started counts as far as it overlaps the task: `edit timeline
+ * <project>` once read 400%), so a stage is never more than its share of the job.
+ */
 export function where(line: Timeline): { name: string; ms: number; share: number }[] {
-  const under = new Map<string, number>();
-  for (const span of line.spans) if (span !== line.job && span.parent !== null) under.set(span.parent, (under.get(span.parent) ?? 0) + span.ms);
-  const by = new Map<string, number>();
+  const root = line.job;
+  const children = new Map<string, SpanRecord[]>();
   for (const span of line.spans) {
-    if (span === line.job) continue;
-    const name = span.wait === true ? `waiting for ${span.name}` : span.name;
-    const own = span.wait === true ? span.ms : Math.max(0, span.ms - (under.get(span.id) ?? 0));
-    by.set(name, (by.get(name) ?? 0) + own);
+    if (span === root || span.parent === null) continue;
+    const list = children.get(span.parent);
+    if (list === undefined) children.set(span.parent, [span]);
+    else list.push(span);
   }
-  const total = Math.max(line.job.ms, 1);
+  // Each span as far as it lies within what it's under, and how deep.
+  const kept: { name: string; from: number; to: number; depth: number; start: number }[] = [];
+  const nameOf = (span: SpanRecord) => (span.wait === true ? `waiting for ${span.name}` : span.name);
+  const visit = (span: SpanRecord, from: number, to: number, depth: number, seen: Set<string>) => {
+    if (seen.has(span.id)) return;
+    seen.add(span.id);
+    kept.push({ name: nameOf(span), from, to, depth, start: span.start });
+    for (const child of children.get(span.id) ?? []) {
+      const a = Math.max(from, child.start);
+      const b = Math.min(to, child.start + child.ms);
+      if (b > a) visit(child, a, b, depth + 1, seen);
+    }
+  };
+  visit(root, root.start, root.start + root.ms, 0, new Set());
+  // The moments between every start and end; each the deepest span's that covers it.
+  const edges = [...new Set(kept.flatMap((one) => [one.from, one.to]))].sort((a, b) => a - b);
+  const owner: (number | null)[] = Array.from({ length: Math.max(0, edges.length - 1) }, () => null);
+  // A moment taken is skipped over after (`next`), so each is looked at about once however many spans cover it.
+  const next = Array.from({ length: owner.length + 1 }, (_, at) => at);
+  const free = (at: number): number => {
+    let found = at;
+    while (next[found] !== found) found = next[found]!;
+    for (let step = at; next[step] !== found; ) {
+      const after = next[step]!;
+      next[step] = found;
+      step = after;
+    }
+    return found;
+  };
+  const index = (time: number) => {
+    let low = 0;
+    let high = edges.length - 1;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (edges[mid]! < time) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  };
+  const order = kept.map((_, at) => at).sort((a, b) => kept[b]!.depth - kept[a]!.depth || kept[b]!.start - kept[a]!.start);
+  for (const at of order) {
+    const one = kept[at]!;
+    const last = index(one.to);
+    for (let piece = free(index(one.from)); piece < last; piece = free(piece + 1)) {
+      owner[piece] = at;
+      next[piece] = piece + 1;
+    }
+  }
+  const by = new Map<string, number>();
+  for (let piece = 0; piece < owner.length; piece++) {
+    const at = owner[piece];
+    if (at === null || at === undefined) continue;
+    const name = kept[at]!.name;
+    by.set(name, (by.get(name) ?? 0) + (edges[piece + 1]! - edges[piece]!));
+  }
+  const total = Math.max(root.ms, 1);
   return [...by].filter(([, ms]) => ms >= 1).sort((a, b) => b[1] - a[1]).map(([name, ms]) => ({ name, ms, share: ms / total }));
 }
 

@@ -172,7 +172,8 @@ test("a job reads as a waterfall that fits the terminal, and stages as timings",
   // Six chunks: three shown, the rest one row.
   expect(text).toContain("chunk (3 more) ×3, worst 17.0s");
   expect(text).toContain("join  FAILED: joined 33826 frames, not 33786");
-  expect(text).toContain("Where the time went: chunk 1 min 45 s (42%),\n  waiting for the export slot 58.0 s (23%), render 15.0 s (6%)");
+  // Each moment once, for the deepest stage then; the moments nothing under it ran are the export's own.
+  expect(text).toContain("Where the time went: chunk 1 min 45 s (42%), export 1 min 04 s (25%),\n  waiting for the export slot 58.0 s (23%), render 15.0 s (6%), join 9.1 s (4%)");
   const { jobs, stages } = traceRead.stats(spans, { category: "export" });
   expect(jobs).toEqual([expect.objectContaining({ kind: "export", name: "export", count: 1, max_ms: 252_000, waits_on: "the export slot" })]);
   const chunk = stages.find((one) => one.name === "chunk")!;
@@ -184,4 +185,32 @@ test("a job reads as a waterfall that fits the terminal, and stages as timings",
   expect(said).toContain("export: 1 · typical 4 min 12 s · worst 4 min 12 s · 24% waiting (mostly on the export slot)");
   expect(said).toMatch(/6\s+18\.0s\s+20\.0s\s+20\.0s\s+1m45s\s+3%\s+export: chunk/u);
   for (const row of said.split("\n")) expect(row.length).toBeLessThanOrEqual(100);
+});
+
+test("where the time went adds up to the job's time: a long job nested in a short one counts only where they overlap", () => {
+  const at = Date.UTC(2026, 11, 2, 10, 0, 0);
+  const base = { kind: "task", wait_ms: 0, outcome: "ok" as const, subject: "p1" };
+  const spans: trace.SpanRecord[] = [
+    // A 10 s task that started a 100 s render job at 2 s (the task ended long before it), and a wait beside it.
+    { ...base, id: "task-a", job: "task-a", parent: null, name: "export task", start: at, ms: 10_000 },
+    { ...base, id: "w1", job: "task-a", parent: "task-a", name: "the edit lock", wait: true, start: at, ms: 3000, wait_ms: 3000 },
+    { ...base, kind: "render", id: "render-b", job: "render-b", parent: "task-a", name: "effect render", start: at + 2000, ms: 100_000 },
+    { ...base, kind: "render", id: "d1", job: "render-b", parent: "render-b", name: "draw", start: at + 4000, ms: 90_000 },
+    // Two stages of the render at once: each moment is the latest begun's.
+    { ...base, kind: "render", id: "e1", job: "render-b", parent: "d1", name: "encode", start: at + 5000, ms: 2000 },
+    { ...base, kind: "render", id: "f1", job: "render-b", parent: "d1", name: "frames", start: at + 6000, ms: 1000 },
+  ];
+  const line = traceRead.timeline(spans, "task-a")!;
+  expect(line.spans.map((span) => span.id).sort()).toEqual(["d1", "e1", "f1", "render-b", "task-a", "w1"]);
+  const went = traceRead.where(line);
+  // 0–2 s the lock; 2–4 s the render (as deep as the lock and begun later; from 3 s alone); 4–5 s draw; 5–6 s encode;
+  // 6–7 s frames; 7–10 s draw. The render's 90 s past the task's end aren't the task's.
+  expect(Object.fromEntries(went.map((one) => [one.name, one.ms]))).toEqual({ "waiting for the edit lock": 2000, "effect render": 2000, draw: 4000, encode: 1000, frames: 1000 });
+  expect(went.reduce((sum, one) => sum + one.share, 0)).toBeCloseTo(1, 5);
+  for (const one of went) expect(one.share).toBeLessThanOrEqual(1);
+  // The render's own timeline is all of its 100 s.
+  const render = traceRead.where(traceRead.timeline(spans, "render-b")!);
+  expect(render.reduce((sum, one) => sum + one.ms, 0)).toBe(100_000);
+  // Draw's 90 s less encode's and frames' second each (frames, begun later, has 6–7 s).
+  expect(render[0]).toEqual({ name: "draw", ms: 88_000, share: 0.88 });
 });

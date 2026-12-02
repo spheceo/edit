@@ -1890,6 +1890,8 @@ export async function done(app: App, projectId: string, given: string, summary: 
     const own = saved.notes[noteId];
     if (own === undefined) return;
     own.fix = fix;
+    // A reason it was left before (a stopped turn's, #41) no longer holds: it reads as fixed, not left open.
+    delete own.unfixed;
     // Done on the review already (fixed and shared before, then fixed again): it stays done; the next share's
     // version carries the new fix all the same.
     own.pending = { version: null };
@@ -1976,7 +1978,11 @@ export async function unfixed(app: App, projectId: string, given: string, reason
   }
   update(home, (saved) => {
     const own = saved.notes[noteId];
-    if (own !== undefined) own.unfixed = reason;
+    if (own === undefined) return;
+    own.unfixed = reason;
+    // A fix said before no longer holds (#41): nothing of it goes up with the next share.
+    delete own.fix;
+    delete own.pending;
   });
   noteFixes.noteSettled(noteId);
 }

@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as nodePath from "node:path";
 
 import { target } from "../src/cli_client.ts";
-import { clock, noteLine } from "../src/cli_feedback.ts";
+import { clock, isOpen, noteLine } from "../src/cli_feedback.ts";
 import { turnFlags } from "../src/cli_farm.ts";
 import { channelNamed, defaultChannel, run as editNew, START, type Channel } from "../src/cli_new.ts";
 import { stateLines, type State } from "../src/cli_project.ts";
@@ -60,6 +60,14 @@ test("a note is one line that fits the terminal: its time, id, the footage there
   const narrow = noteLine(note, 60);
   expect(narrow.length).toBeLessThanOrEqual(60);
   expect(narrow).toContain("…  [open]");
+  // A long status is shortened, never the words (#41: "Jones JJ:…" and the whole reason after it).
+  const left = { ...note, status: "left open: Edit's agent didn't get to this note (asked 2 times): it's tried again when the team pulls the feedback in Edit." };
+  const line = noteLine(left, 120);
+  expect(line.length).toBeLessThanOrEqual(120);
+  expect(line).toContain("Marc: Cut the pause here, it drags (+1 reply)  [left open: Edit");
+  expect(line.endsWith("…]")).toBe(true);
+  expect(noteLine(left, 70)).toContain("Marc: Cut");
+  expect([note, left, { ...note, status: "done" }, { ...note, status: "fixed here, not shared yet" }].map(isOpen)).toEqual([true, true, false, false]);
 });
 
 test("edit do's --budget is US dollars and --model is passed on as given", () => {

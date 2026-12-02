@@ -163,6 +163,9 @@ test("a review link is its project's, and its notes read with their time now, th
         n1aaaaaa: note({ id: "n1aaaaaa", ms: 14_000, text: "Cut the pause here" }),
         n2bbbbbb: note({ id: "n2bbbbbb", ms: null, text: "Louder music overall", fix: { clips: [], ranges: [], summary: "music up 3 dB", at: 2 } }),
         n3cccccc: note({ id: "n3cccccc", ms: 14_000, text: "agreed", parentId: "n1aaaaaa", author: "JJ" }),
+        // Done on the review, with a stopped turn's reason still on it (#41): done, not left open.
+        n4dddddd: note({ id: "n4dddddd", ms: null, text: "More visuals here", status: "done", fix: { clips: [], ranges: [], summary: "added the map", at: 3 }, unfixed: "Edit's agent didn't get to this note" }),
+        n5eeeeee: note({ id: "n5eeeeee", ms: null, text: "Swap the take", unfixed: "the reviewer must choose" }),
       },
     }),
   );
@@ -173,6 +176,8 @@ test("a review link is its project's, and its notes read with their time now, th
     expect(await feedbackOf(app, id)).toEqual([
       { id: "n1aaaaaa", on: "review", at: 14, clip: "Dave bodycam.mp4", author: "Marc", text: "Cut the pause here", status: "open", replies: [{ author: "JJ", text: "agreed" }], fix: null },
       { id: "n2bbbbbb", on: "review", at: null, clip: null, author: "Marc", text: "Louder music overall", status: "fixed here, not shared yet", replies: [], fix: "music up 3 dB" },
+      { id: "n4dddddd", on: "review", at: null, clip: null, author: "Marc", text: "More visuals here", status: "done", replies: [], fix: "added the map" },
+      { id: "n5eeeeee", on: "review", at: null, clip: null, author: "Marc", text: "Swap the take", status: "left open: the reviewer must choose", replies: [], fix: null },
     ]);
     // A note's project by its id, or a start of it.
     expect(noteProject(app, "[n1aaaaaa]")).toEqual({ id, note: "n1aaaaaa" });

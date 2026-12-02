@@ -333,7 +333,9 @@ export async function feedbackOf(app: App, id: string): Promise<FeedbackNote[]> 
       clip: clipAt(note.frame),
       author: note.author ?? "",
       text: note.text,
-      status: note.fix !== null && note.status === "open" ? "fixed here, not shared yet" : note.unfixed !== null ? `left open: ${note.unfixed}` : note.status,
+      // By how it stands on the review first: a note done there is done, whatever was written on it before (#41:
+      // notes fixed after a stopped turn still carried its "didn't get to this note" and read as left open).
+      status: note.status !== "open" ? note.status : note.fix !== null ? "fixed here, not shared yet" : note.unfixed !== null ? `left open: ${note.unfixed}` : "open",
       replies: notes.filter((reply) => reply.reply_to === note.id).map((reply) => ({ author: reply.author ?? "", text: reply.text })),
       fix: note.fix?.summary ?? null,
     }));

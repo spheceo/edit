@@ -459,6 +459,100 @@ test("a plan begun before the person's Stop queues nothing after it", async () =
   }
 }, 60_000);
 
+test("a cell that makes no headway is called off: its engine told to stop, its piece failed and out of the count, done once more, then left (Dec 2, Gen Alpha's 13 h cells)", async () => {
+  const { app, dir, cleanup } = fixtureHome("watermark-headway");
+  const base = standIn([]);
+  let started = 0;
+  let calledOff = 0;
+  // The engine gets a little way into each cell, then nothing more comes (its FFmpeg blocked for good, as on Dec 1).
+  wm.useEngine({
+    ...base,
+    remove: async (_piece, progress, stopped) => {
+      started += 1;
+      progress(0.2);
+      while (stopped?.() !== true) await Bun.sleep(5);
+      calledOff += 1;
+      throw new Error("stopped");
+    },
+  });
+  wm.useShelf(wm.shelfIn(join(dir, "shelf"), () => false));
+  const was = { ...wm.HEADWAY };
+  Object.assign(wm.HEADWAY, { stallMs: 150, everyMs: 20, graceMs: 200 });
+  try {
+    const file = join(dir, "marked.mp4");
+    fs.writeFileSync(file, "a stand-in tape with a mark");
+    const id = await project(app, [file], 20);
+    await wm.ensure(app, id);
+    while (started < 1) await Bun.sleep(5);
+    expect(wm.outOf(id)).toBe(1);
+    await wm.settled();
+    expect(calledOff).toBe(1);
+    // Failed, said plainly, never counted as work any more.
+    expect(wm.piecesOf(id)).toMatchObject([{ state: "failed", tries: 1 }]);
+    expect(wm.piecesOf(id)[0]!.error).toContain("no headway");
+    expect(wm.outOf(id)).toBe(0);
+    // Done once more at the next plan; called off again, it's left as it was.
+    await wm.ensure(app, id);
+    await wm.settled();
+    expect(calledOff).toBe(2);
+    expect(wm.piecesOf(id)).toMatchObject([{ state: "failed", tries: 2, gaveUp: true }]);
+    await wm.ensure(app, id);
+    await wm.settled();
+    expect(started).toBe(2);
+  } finally {
+    Object.assign(wm.HEADWAY, was);
+    cleanup();
+  }
+}, 60_000);
+
+test("a cell giving way to a play isn't counted as stalled, and one whose engine never ends is let go: its slot freed", async () => {
+  const playing = await import("../src/playing.ts");
+  const { app, dir, cleanup } = fixtureHome("watermark-headway-play");
+  const base = standIn([]);
+  let ended = false;
+  let release = () => {};
+  const never = new Promise<void>((resolve) => (release = resolve));
+  // An engine that hears nothing of a Stop (an addon from before watermarkCancel) and stays quiet while a play is on.
+  wm.useEngine({
+    ...base,
+    remove: async () => {
+      await never;
+      ended = true;
+      return null;
+    },
+  });
+  wm.useShelf(wm.shelfIn(join(dir, "shelf"), () => false));
+  const was = { ...wm.HEADWAY };
+  Object.assign(wm.HEADWAY, { stallMs: 150, everyMs: 20, graceMs: 150 });
+  const stale = playing.hooks.staleMs;
+  playing.hooks.staleMs = 60_000;
+  try {
+    const file = join(dir, "marked.mp4");
+    fs.writeFileSync(file, "a stand-in tape with a mark");
+    const id = await project(app, [file], 20);
+    // Learned first, outside the play (a file's look gives way to a play too).
+    await wm.ensure(app, id);
+    while (wm.outOf(id) === 0) await Bun.sleep(5);
+    playing.note("someone", true);
+    await Bun.sleep(500);
+    // Quiet three times the limit, all of it giving way to the play: still under way.
+    expect(wm.piecesOf(id)).toMatchObject([{ state: "running" }]);
+    expect(wm.outOf(id)).toBe(1);
+    playing.note("someone", false);
+    // Then quiet past the limit: called off; the engine doesn't end, so it's let go after its grace.
+    await wm.settled();
+    expect(ended).toBe(false);
+    expect(wm.piecesOf(id)).toMatchObject([{ state: "failed" }]);
+    expect(wm.outOf(id)).toBe(0);
+  } finally {
+    release();
+    playing.note("someone", false);
+    playing.hooks.staleMs = stale;
+    Object.assign(wm.HEADWAY, was);
+    cleanup();
+  }
+}, 60_000);
+
 test("cells run several at once by the Mac's memory (8 GB: one; 16 GB: three), a file looked at for its mark one at a time beside them", async () => {
   // The M4 (17.2 GB): three.
   expect([8, 11, 12, 16, 17.2, 32].map((gb) => wm.cellsAtOnceFor(gb * 2 ** 30))).toEqual([1, 1, 2, 3, 3, 3]);

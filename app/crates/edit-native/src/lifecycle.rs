@@ -112,6 +112,7 @@ pub fn init(options: InitOptions) -> napi::Result<()> {
 pub fn shutdown() {
     crate::render::stop();
     crate::export::cancel_all();
+    crate::analysis::cancel_cells();
 }
 
 /// Waits up to `within_ms` for every export's thread to end after `shutdown`:

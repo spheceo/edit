@@ -4,6 +4,7 @@
 // computer to be the one editing the project, says so in `edit jobs`, and goes on by itself once that's over.
 
 import { afterEach, expect, test } from "bun:test";
+import * as fs from "node:fs";
 
 import * as agentLibrary from "../src/agent_library.ts";
 import { Cloud, Entry } from "../src/cloud_projects.ts";
@@ -13,6 +14,9 @@ import type { Media, Project } from "../src/model.ts";
 import * as asks from "../src/removal_asks.ts";
 import * as removal from "../src/removal_lesson.ts";
 import * as schedule from "../src/removal_schedule.ts";
+import type { WatermarkPiece } from "../src/native/index.ts";
+import { join } from "../src/paths.ts";
+import * as wm from "../src/watermark_removal.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
 const token = process.env.EDIT_RELAY_TOKEN;
@@ -89,6 +93,70 @@ test("signed out, a removal of footage only the cloud has waits for a sign-in, i
     expect(schedule.heldBack(app, shared.id)).toBeNull();
   } finally {
     stop();
+    cleanup();
+  }
+});
+
+test("the person's Stop holds across a restart: nothing of a stopped project is queued, run or counted as work when its removal resumes; an ask since runs, and says so (Dec 2, Gen Alpha)", async () => {
+  const { app, dir, store, cleanup } = fixtureHome("removal-stop-restart");
+  agentLibrary.useSkillsForTests([{ name: removal.SKILL, key: agentLibrary.ownKey("skill", "ch-marks--edit", removal.SKILL), text: removal.write(removal.changed(null, { watermarks: true }, [])) }]);
+  const calls: WatermarkPiece[] = [];
+  wm.useEngine({
+    learn: async () => JSON.stringify({ version: 1 }),
+    remove: async (piece) => {
+      calls.push(piece);
+      return null;
+    },
+  });
+  wm.useShelf(wm.shelfIn(join(dir, "shelf"), () => false));
+  /** A restart: everything in memory gone, what's kept on disk read again. */
+  const restart = () => {
+    schedule.reset();
+    wm.reset();
+    asks.reset();
+  };
+  try {
+    const tape = join(dir, "tape.mp4");
+    fs.writeFileSync(tape, "a stand-in tape with a mark");
+    const live = store.create("Gen Alpha", { width: 1920, height: 1080, fps: 30 }).project;
+    const project = structuredClone(live) as Project;
+    project.media = [{ id: "m", name: "tape", path: tape, kind: "video", duration: 70, width: 1280, height: 720, fps: 30, has_audio: false }];
+    project.clips = [{ id: "c", track: "v1", start: 0, duration: 70 * 30, color: "blue", fade_in: 0, fade_out: 0, type: "video", media: "m", source_in: 0, speed: 1, transform: { x: 0, y: 0, scale: 1, rotation: 0 }, opacity: 1 }];
+    project.channel = "ch-marks";
+    await store.replace(live.id, null, project, "test");
+    const id = live.id;
+    expect(schedule.runsOf(app, id)).toEqual(["watermarks"]);
+    // The person stops its watermarks (as on Nov 30 at 20:19), and Edit restarts.
+    schedule.stop(app, id, ["watermarks"]);
+    restart();
+    expect(await schedule.resume(app)).toBe(0);
+    await schedule.ensure(app, id);
+    await wm.settled();
+    expect(calls).toEqual([]);
+    expect([wm.outOf(id), wm.lookingAt(id), schedule.progressOf(id).out]).toEqual([0, 0, 0]);
+    expect(schedule.runsOf(app, id)).toEqual([]);
+    // The whole Stop, and another restart: still nothing.
+    schedule.stop(app, id);
+    restart();
+    expect(await schedule.resume(app)).toBe(0);
+    await wm.settled();
+    expect(calls).toEqual([]);
+    expect(asks.isStopped(app.store.home, id)).toBe(true);
+    // Asked for again since (start_removal whole, as at 20:57 that night): its cells run after a restart too, and the
+    // route says so beside the Stop it keeps.
+    await Bun.sleep(2);
+    asks.add(app.store.home, id, { at: Date.now(), kinds: ["watermarks"], media: "all" });
+    restart();
+    expect(await schedule.resume(app)).toBe(1);
+    await wm.settled();
+    expect(calls.map((piece) => piece.from).sort((a, b) => a - b)).toEqual([0, 30, 60]);
+    expect(asks.isStopped(app.store.home, id)).toBe(true);
+    expect(schedule.runsOf(app, id)).toEqual(["watermarks"]);
+  } finally {
+    wm.useEngine(null);
+    wm.useShelf(null);
+    wm.reset();
+    asks.reset();
     cleanup();
   }
 });

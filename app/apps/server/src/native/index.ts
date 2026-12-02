@@ -325,6 +325,8 @@ export interface Native {
   watermarkLearn?(source: string, size: [number, number], duration: number, hint: Box | null, avoid: Box[], onProgress: (progress: number) => void): Promise<string>; // A
   /** A piece of footage's watermark taken out into a stacked strip at `piece.out` (watermark.rs `remove`); null when the mark isn't there. Missing from an addon built before it. */
   watermarkRemove?(piece: WatermarkPiece, onProgress: (progress: number) => void): Promise<WatermarkRemoved | null>; // A
+  /** Calls off the cell writing `out`: its FFmpegs killed, its `watermarkRemove` rejected "stopped" (false when none runs). Missing from an addon built before it. */
+  watermarkCancel?(out: string): boolean; // S
   censorIssues(project: ProjectInput, start: boolean): { issues: unknown[]; pending: string[] }; // S (+BG)
   censorWarm(path: string, read?: string | null): void; // BG
   /** Whether a person is watching a play here (playing.ts): background analysis's FFmpeg stops while one is. Missing from an addon built before it (a dev server's). */

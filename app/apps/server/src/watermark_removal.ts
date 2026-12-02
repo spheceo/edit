@@ -59,7 +59,10 @@ const MODELS = `${PREFIX}/watermarks`;
 /** The engine's two calls (the addon's; a stand-in in tests). */
 export interface Engine {
   learn(source: string, size: [number, number], duration: number, hint: Box | null, avoid: Box[], onProgress: (progress: number) => void): Promise<string>;
-  /** `stopped`: the person stopped it (a rented machine's job is called off; this computer's runs to its end). */
+  /**
+   * `stopped`: the cell is called off (the person's Stop, or no headway: `HEADWAY`); the engine kills its FFmpegs and
+   * rejects. `onProgress`: 0–1 as its frames are done.
+   */
   remove(piece: WatermarkPiece, onProgress: (progress: number) => void, stopped?: () => boolean): Promise<WatermarkRemoved | null>;
 }
 
@@ -73,7 +76,23 @@ function engine(): Engine | null {
   if (engineOverride !== null) return engineOverride;
   const addon = native();
   if (addon.watermarkLearn === undefined || addon.watermarkRemove === undefined) return null;
-  return { learn: addon.watermarkLearn.bind(addon), remove: (piece, onProgress) => addon.watermarkRemove!(piece, onProgress) };
+  return {
+    learn: addon.watermarkLearn.bind(addon),
+    async remove(piece, onProgress, stopped) {
+      const running = addon.watermarkRemove!(piece, onProgress);
+      // Called off: the addon kills the cell's FFmpegs and ends it (`watermarkCancel`; an addon from before it runs on).
+      const watch = setInterval(() => {
+        if (stopped?.() !== true) return;
+        addon.watermarkCancel?.(piece.out);
+        clearInterval(watch);
+      }, 500);
+      try {
+        return await running;
+      } finally {
+        clearInterval(watch);
+      }
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -309,6 +328,79 @@ interface Job {
   model: Model;
   /** The person's Stop came while it was under way (`stop`). */
   stopped?: boolean;
+  /** Edit called it off: it made no headway (`HEADWAY`); why, said in its piece. */
+  calledOff?: string;
+}
+
+/**
+ * How long a cell may go without a frame done before Edit calls it off (its FFmpegs killed, its piece failed and done
+ * again later), and the most it may take in all; neither counts the time it gives way to an export or a play. Without
+ * them nothing ended a cell: on Dec 1 three cells of Gen Alpha's watermark (p1795703164281-65) waited 13 h at the end
+ * of their work on an FFmpeg that could never finish (the engine's run.rs `Decoder::close`), kept Edit busy all night,
+ * and held its restart (normal cells there took 7 to 46 minutes).
+ */
+export const HEADWAY = { stallMs: 15 * 60_000, mostMs: 3 * 3_600_000, everyMs: 30_000, graceMs: 60_000 };
+
+/** Whether the engine's cells give way now: an export running here, or a play watched (the engine's `wait_for_foreground`). */
+function givingWay(app: App): boolean {
+  if (playing.isPlaying()) return true;
+  try {
+    return app.exports.localRunning?.() ?? app.exports.running();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Watches a cell's headway while the engine works on it: called off (`job.calledOff`) once no frame is done for
+ * `HEADWAY.stallMs`, or it has worked `HEADWAY.mostMs` in all. Its `progress` is the engine's; `done` ends the watch.
+ */
+function watchHeadway(app: App, job: Job): { progress(value: number): void; done(): void } {
+  let worked = 0;
+  let quiet = 0;
+  let best = -1;
+  let at = Date.now();
+  const timer = setInterval(() => {
+    const now = Date.now();
+    const step = now - at;
+    at = now;
+    if (job.stopped === true || job.calledOff !== undefined || givingWay(app)) return;
+    worked += step;
+    quiet += step;
+    const minutes = (ms: number) => Math.round(ms / 60_000);
+    if (quiet >= HEADWAY.stallMs) job.calledOff = `nothing done for ${minutes(quiet)} min`;
+    else if (worked >= HEADWAY.mostMs) job.calledOff = `still not done after ${minutes(worked)} min`;
+  }, HEADWAY.everyMs);
+  (timer as { unref?: () => void }).unref?.();
+  return {
+    progress(value) {
+      if (!(value > best)) return;
+      best = value;
+      quiet = 0;
+    },
+    done: () => clearInterval(timer),
+  };
+}
+
+/**
+ * The engine's answer, or null once the cell is called off and the engine still hasn't ended `HEADWAY.graceMs` later
+ * (an addon from before `watermarkCancel` runs on by itself): its slot isn't held for it.
+ */
+async function endedOrLetGo<T>(running: Promise<T>, calledOff: () => boolean): Promise<{ value: T } | null> {
+  let poll: ReturnType<typeof setInterval> | undefined;
+  const letGo = new Promise<null>((resolve) => {
+    let since: number | null = null;
+    poll = setInterval(() => {
+      if (!calledOff()) return;
+      since ??= Date.now();
+      if (Date.now() - since >= HEADWAY.graceMs) resolve(null);
+    }, 250);
+  });
+  try {
+    return await Promise.race([running.then((value) => ({ value })), letGo]);
+  } finally {
+    clearInterval(poll);
+  }
 }
 
 /** A source to look at for its mark first (its project's cells queued once it's known). */
@@ -476,6 +568,18 @@ export async function ensure(app: App, id: string, hints: Hints = hintsFor.proje
   drain(app);
 }
 
+/**
+ * Cells of `id` queued or under way now, from the queue itself (not the pieces' notes, which a Stop or a give-up could
+ * leave behind): what keeps Edit busy and an export waiting (removal_schedule.ts `progressOf`). A cell stopped or
+ * called off no longer counts, even while its engine ends.
+ */
+export function outOf(id: string): number {
+  let count = 0;
+  for (const job of queue) if (job.project === id) count += 1;
+  for (const job of underWay) if (job.project === id && job.stopped !== true && job.calledOff === undefined) count += 1;
+  return count;
+}
+
 /** Files of `id` being looked at for their mark now or queued to be (an export waits for them as for pieces). */
 export function lookingAt(id: string): number {
   let count = 0;
@@ -554,7 +658,7 @@ async function work(app: App, job: Job): Promise<void> {
   const tries = (pieces.get(job.project)?.get(pieceKey(job.media.id, job.from))?.tries ?? 0) + 1;
   const piece: Piece = { media: job.media.id, name: job.media.name, from: job.from, to: job.to, state: "running", tries };
   note(job.project, piece);
-  const stopped = () => job.stopped === true;
+  const stopped = () => job.stopped === true || job.calledOff !== undefined;
   // Its footage only the cloud has, signed out: it waits for the sign-in, never run into the relay's refusal (#23).
   if (needsSignIn(app.store.cacheDir(), job.media)) {
     piece.state = "waiting";
@@ -574,11 +678,24 @@ async function work(app: App, job: Job): Promise<void> {
       if (stopped()) return;
     }
     const started = Date.now();
-    const removed = await run.remove(
-      { source: input, size: [job.media.width || 1280, job.media.height || 720], fps: job.media.fps || 30, from: job.from, to: job.to, model: job.model.json, keep, out },
-      () => {},
-      stopped,
-    );
+    const headway = watchHeadway(app, job);
+    let ended: { value: WatermarkRemoved | null } | null;
+    try {
+      ended = await endedOrLetGo(
+        run.remove(
+          { source: input, size: [job.media.width || 1280, job.media.height || 720], fps: job.media.fps || 30, from: job.from, to: job.to, model: job.model.json, keep, out },
+          (progress) => headway.progress(progress),
+          stopped,
+        ),
+        stopped,
+      );
+    } finally {
+      headway.done();
+    }
+    if (ended === null) throw new Error("called off");
+    const removed = ended.value;
+    // Called off as it ended: what came out isn't kept (the person's Stop goes on below as before).
+    if (job.calledOff !== undefined) throw new Error("called off");
     piece.seconds = Math.round((Date.now() - started) / 100) / 10;
     // Its mark not found in the cell at all: kept as none there.
     const found = removed !== null && removed.left < NOT_FOUND ? removed : null;
@@ -604,6 +721,14 @@ async function work(app: App, job: Job): Promise<void> {
     piece.state = "done";
     diag.info("watermark", `${job.project}: ${label} in ${piece.seconds} s (${Math.round(found.filled * 100)}% rebuilt from its neighbours, ${Math.round(found.left * 100)}% of the mark left)`);
   } catch (error) {
+    // Edit called it off (no headway): failed, done again at the next plan unless it's had its second try.
+    if (job.calledOff !== undefined && job.stopped !== true) {
+      piece.state = "failed";
+      piece.error = `taking their watermark out here made no headway (${job.calledOff}): it stays for now`;
+      if ((piece.tries ?? 1) >= 2) piece.gaveUp = true;
+      diag.warn("watermark", `${job.project}: ${label} called off, its FFmpegs stopped (${job.calledOff}): ${piece.gaveUp === true ? "left as it was" : "done again at the next plan"}`);
+      return;
+    }
     if (stopped()) return;
     // The relay refused the sign-in (Dec 1, #23: "wasn't cleaned (its watermark stays) … (401)", read as final): it waits
     // for one and is done then. Cleaned, but the project isn't this computer's to change now (#35): its cell is on the
@@ -700,9 +825,9 @@ export function piecesOf(id: string): Piece[] {
 }
 
 /**
- * The person's Stop: nothing more of `id` is done; cleaned cells stay. A cell under way is let go at once (Nov 24, the
- * Trooper edit: 22 cells on rented machines stayed "running" after its Stop until Edit restarted, and held its export
- * and every restart behind them): in-flight work may finish into the shared cache.
+ * The person's Stop: nothing more of `id` is done; cleaned cells stay. A cell under way is called off at once, its
+ * FFmpegs killed (Nov 24, the Trooper edit: 22 cells on rented machines stayed "running" after its Stop until Edit
+ * restarted, and held its export and every restart behind them); one that ends clean meanwhile is still kept.
  */
 export function stop(id: string): void {
   stops.set(id, (stops.get(id) ?? 0) + 1);

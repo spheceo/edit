@@ -695,6 +695,12 @@ export interface TrackSample {
 }
 
 /**
+ * Calls off the cell writing `out` (the person's Stop, or Edit giving up on one that makes no headway): its FFmpegs
+ * are killed at once and `watermarkRemove` rejects with "stopped". False when no such cell is under way.
+ */
+export declare function watermarkCancel(out: string): boolean
+
+/**
  * A channel's see-through watermark learned from footage that carries it
  * (the engine's watermark.rs `learn`): in `hint` (shares, x0 y0 x1 y1) when
  * the team showed where, else wherever a see-through mark stays put, never in
@@ -721,6 +727,7 @@ export interface WatermarkPiece {
 /**
  * Takes the watermark out of a piece (the engine's watermark.rs `remove`):
  * what it did, or null when the mark isn't in that stretch (nothing written).
+ * Called off by `watermarkCancel(piece.out)`: it rejects with "stopped".
  */
 export declare function watermarkRemove(piece: WatermarkPiece, onProgress: (progress: number) => void): Promise<WatermarkRemoved | null>
 

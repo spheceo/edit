@@ -233,13 +233,15 @@ watermarkRemoval.hintsFor.project = hintsOf;
 /**
  * Pieces out (queued or being done), done, and waiting (for a sign-in, or this computer to edit the project), of both
  * workers, for the line and the export's step. Only those out are work running here (busy.ts): a wait keeps nothing awake.
+ * Watermark cells out are counted from the queue itself (watermark_removal.ts `outOf`): one stopped or called off is
+ * never out, whatever its note says.
  */
 export function progressOf(id: string): { done: number; out: number; waiting: number } {
   const marks = watermarkRemoval.piecesOf(id);
   // A file still being looked at for its mark counts as out: its pieces aren't known yet.
   const blurs = textBlur.piecesOf(id);
   // A file the finder is still reading counts as out too: its stretches aren't known yet (found.ts).
-  const out = marks.filter((one) => one.state === "queued" || one.state === "running").length + watermarkRemoval.lookingAt(id) + textBlur.outOf(id) + found.outOf(id) + (textRemoval.planningAfterRead(id) ? 1 : 0);
+  const out = watermarkRemoval.outOf(id) + watermarkRemoval.lookingAt(id) + textBlur.outOf(id) + found.outOf(id) + (textRemoval.planningAfterRead(id) ? 1 : 0);
   const done = marks.filter((one) => one.state === "done" || one.state === "none").length + blurs.filter((one) => one.state === "done").length;
   const held = marks.filter((one) => one.state === "waiting").length + textBlur.waitingOf(id);
   return { done, out, waiting: held };
@@ -248,7 +250,7 @@ export function progressOf(id: string): { done: number; out: number; waiting: nu
 /** What `progressOf`'s out is made of, for the removal line's detail: which part an export still waits on. */
 export function outParts(id: string): Record<string, number | string[]> {
   return {
-    marks: watermarkRemoval.piecesOf(id).filter((one) => one.state === "queued" || one.state === "running").length,
+    marks: watermarkRemoval.outOf(id),
     looks: watermarkRemoval.lookingAt(id),
     blur: textBlur.outOf(id),
     finder: found.outOf(id),
@@ -588,11 +590,23 @@ export function statusOf(app: App, id: string): Status {
 
 export function routes(router: Router<App>): void {
   // The chat's waiting row: its Details (every piece, its seconds, how it came out and the check) and its Stop.
+  // `stopped`: the person's Stop is kept; `runs`: the parts that go on all the same (`runsOf`).
   router.get("/api/projects/{id}/removal", ({ app, params }) => {
     const id = params.id ?? "";
     if (app.store.get(id) === null) throw new ApiError(404, "no such project");
-    return json({ pieces: pieceRows(id), background: backgroundOf(id), stopped: asks.isStopped(app.store.home, id), out: outParts(id) });
+    return json({ pieces: pieceRows(id), background: backgroundOf(id), stopped: asks.isStopped(app.store.home, id), runs: runsOf(app, id), out: outParts(id) });
   });
+}
+
+/**
+ * The parts of `id`'s removal that run now: taught and never stopped, or asked for since their Stop. Dec 2: Gen Alpha's
+ * route said "stopped" (its Stop of Nov 29) while its watermarks, stopped on Nov 30 at 20:19 and asked for again at
+ * 20:57, ran all night; this says which parts go on all the same.
+ */
+export function runsOf(app: App, id: string): removal.Kind[] {
+  const project = app.store.get(id)?.project;
+  const lesson = project === undefined ? null : asks.inForce(removal.lessonOf(project), app.store.home, id);
+  return removal.KINDS.filter((kind) => lesson?.remove[kind] === true);
 }
 
 // The chat's waiting row reads every line under way from one place (background.ts, Nov 21): removal's is this one,

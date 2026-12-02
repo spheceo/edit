@@ -8,6 +8,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use super::find::{opacity, placed, Frame, Spot, Template};
@@ -149,7 +150,12 @@ impl Decoder {
         }
     }
 
-    /// Waits for FFmpeg; its last error line when it failed.
+    /// Done with it before its end: its FFmpeg killed, never waited on while it still has frames to write.
+    pub fn close(mut self) {
+        self.child.stop();
+    }
+
+    /// Waits for FFmpeg (read to its end); its last error line when it failed.
     pub fn finish(mut self) -> Result<(), String> {
         let status = self.child.wait().map_err(|error| error.to_string())?;
         let errors = self
@@ -171,9 +177,9 @@ impl Decoder {
     }
 }
 
-/// x264 writing the strip.
+/// x264 writing the strip: watched as the decoders are, so a cell called off (`remove`'s `cancel`) kills it too.
 struct Encoder {
-    child: std::process::Child,
+    child: crate::util::Watched,
     stdin: Option<ChildStdin>,
     errors: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
@@ -250,7 +256,7 @@ impl Encoder {
             })
         });
         Ok(Self {
-            child,
+            child: crate::util::Watched::new(child),
             stdin,
             errors,
         })
@@ -290,8 +296,7 @@ impl Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         if self.stdin.is_some() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            self.child.stop();
         }
     }
 }
@@ -844,9 +849,22 @@ struct Slot {
     weight: Option<Plane>,
 }
 
-fn wait_for_foreground() {
-    while crate::media::exporting() || crate::util::playing() {
+/// Waits while an export runs or a play is watched here; ends early once the cell is called off (`cancel`).
+fn wait_for_foreground(cancel: &AtomicBool) -> Result<(), String> {
+    while (crate::media::exporting() || crate::util::playing()) && !cancel.load(Ordering::Acquire) {
         std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    called_off(cancel)
+}
+
+/// What a cell called off returns, wherever it was.
+pub const STOPPED: &str = "stopped";
+
+fn called_off(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        Err(STOPPED.to_owned())
+    } else {
+        Ok(())
     }
 }
 
@@ -908,6 +926,12 @@ fn flows_bytes(flows: &Flows) -> usize {
 
 /// Takes the mark out of `source`'s seconds [from, to): the strip written to `out` (an mp4: the restored box over its
 /// alpha), never touching `keep` (shares: the camera's stamp). None when the mark isn't in that stretch.
+///
+/// `cancel` calls it off from anywhere (the person's Stop, or Edit giving up on a cell that makes no headway): its
+/// FFmpegs are killed at once, whatever they were doing (a read gone quiet, a pipe nobody drains), its work ends at the
+/// next frame, nothing is left of its strip, and it returns `STOPPED` (Dec 2, prod on mandalorian: three cells of a
+/// mark learned over most of the picture ran 13 h on one thread with nothing able to stop them, their FFmpegs idle
+/// beside them, and kept Edit busy until it was restarted).
 #[allow(clippy::too_many_arguments)]
 pub fn remove(
     source: &Path,
@@ -918,6 +942,44 @@ pub fn remove(
     keep: &[Shares],
     out: &Path,
     progress: &dyn Fn(f64),
+    cancel: &AtomicBool,
+) -> Result<Option<Removed>, String> {
+    crate::util::killed_on_cancel(cancel, || {
+        removing(
+            source, footage, from, to, model, keep, out, progress, cancel,
+        )
+    })
+    .map_err(|error| {
+        if cancel.load(Ordering::Acquire) {
+            STOPPED.to_owned()
+        } else {
+            error
+        }
+    })
+}
+
+/// The strip being written, removed unless it was kept (a cell that failed or was called off leaves nothing behind).
+struct Partial(PathBuf, bool);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if !self.1 {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn removing(
+    source: &Path,
+    footage: Footage,
+    from: f64,
+    to: f64,
+    model: &Model,
+    keep: &[Shares],
+    out: &Path,
+    progress: &dyn Fn(f64),
+    cancel: &AtomicBool,
 ) -> Result<Option<Removed>, String> {
     let started = Instant::now();
     let (fw, fh) = (footage.width as usize & !1, footage.height as usize & !1);
@@ -968,6 +1030,7 @@ pub fn remove(
     let expected = (seconds * fps).max(1.0);
     let mut count = 0usize;
     while decoder.next(&mut grey)? {
+        called_off(cancel)?;
         tracker.add(&grey);
         let now = tracker.current();
         let mark = touched(
@@ -998,9 +1061,11 @@ pub fn remove(
         count += 1;
         if count.is_multiple_of(48) {
             progress(0.15 * (count as f64 / expected).min(1.0));
-            wait_for_foreground();
+            wait_for_foreground(cancel)?;
         }
     }
+    // Called off mid-read: its FFmpeg was killed, which reads as the footage's end.
+    called_off(cancel)?;
     decoder.finish()?;
     let places = tracker.places();
     let n = places.len();
@@ -1110,8 +1175,8 @@ pub fn remove(
         })
         .collect();
     // 2. The restore, block by block.
-    let partial: PathBuf = crate::util::partial(out, "mp4");
-    let mut encoder = Encoder::open(&partial, strip.w(), strip.h() * 2, fps)?;
+    let mut partial = Partial(crate::util::partial(out, "mp4"), false);
+    let mut encoder = Encoder::open(&partial.0, strip.w(), strip.h() * 2, fps)?;
     let filters = format!(
         "crop={}:{}:{}:{},format=yuv420p",
         work.w, work.h, work.x, work.y
@@ -1161,12 +1226,13 @@ pub fn remove(
     };
     let mut ended = false;
     while next2 < k1 {
-        wait_for_foreground();
+        wait_for_foreground(cancel)?;
         // Frames read as far as the next block's neighbours reach.
         let want = (next1 + block + reach).min(n);
         let mut fresh: Vec<(usize, Picture)> = Vec::new();
         while decoded < want && !ended {
             if !decoder.next(&mut buffer)? {
+                called_off(cancel)?;
                 ended = true;
                 break;
             }
@@ -1438,6 +1504,7 @@ pub fn remove(
                     before.push(b);
                     after.push(a);
                 }
+                called_off(cancel)?;
                 encoder.write(&frame)?;
             }
             // Their flows done with: let go now, not when the frame leaves the window.
@@ -1458,9 +1525,15 @@ pub fn remove(
             *slot = None;
         }
     }
-    let _ = decoder.finish();
+    called_off(cancel)?;
+    // Killed, not waited for: the read covers the stretch and the whole reach's context, and a large mark's narrowed
+    // reach (`within_budget`) stops reading short of its end. Waited for, its FFmpeg sat blocked on a full pipe nobody
+    // read, the cell waited on it, and its encoder on the cell, at 0% CPU for good (Dec 2, prod on mandalorian: three
+    // cells of Gen Alpha's 1340×916 mark, 13 h each night until Edit was restarted).
+    decoder.close();
     encoder.finish()?;
-    std::fs::rename(&partial, out).map_err(|error| format!("keeping the strip: {error}"))?;
+    std::fs::rename(&partial.0, out).map_err(|error| format!("keeping the strip: {error}"))?;
+    partial.1 = true;
     let share = |v: usize, n: usize| (v as f64 / n.max(1) as f64).clamp(0.0, 1.0);
     Ok(Some(Removed {
         region: [
@@ -1998,6 +2071,147 @@ mod tests {
     }
 }
 
+/// A cell called off (`remove`'s `cancel`) ends at once, whatever its FFmpeg was doing.
+#[cfg(test)]
+mod called_off {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_cell_called_off_ends_at_once_with_its_ffmpeg_killed_even_on_a_read_that_never_comes() {
+        let dir = std::env::temp_dir().join(format!(
+            "edit-watermark-stop-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Footage that never gives a frame: FFmpeg waits on it for good, as on a read gone quiet.
+        let fifo = dir.join("never.mp4");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let mut matte = Plane::new(40, 20, 0.0);
+        for y in 5..15 {
+            for x in 5..35 {
+                matte.set(x, y, 0.1);
+            }
+        }
+        let model = Model {
+            version: super::super::VERSION,
+            width: 640,
+            height: 360,
+            gamma: 2.2,
+            white: 1.0,
+            at: [100.0, 100.0],
+            matte_width: 0,
+            matte_height: 0,
+            matte: String::new(),
+            strength: 0.1,
+            frames: 100,
+        }
+        .with_matte(&matte);
+        let cancel = AtomicBool::new(false);
+        let out = dir.join("strip.mp4");
+        let started = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                cancel.store(true, Ordering::Release);
+            });
+            remove(
+                &fifo,
+                Footage {
+                    width: 640,
+                    height: 360,
+                    fps: 30.0,
+                },
+                0.0,
+                30.0,
+                &model,
+                &[],
+                &out,
+                &|_| {},
+                &cancel,
+            )
+        });
+        assert_eq!(result, Err(STOPPED.to_owned()));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        // Nothing of its strip is left behind.
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("strip"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_read_stopped_short_of_its_end_is_let_go_at_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "edit-watermark-close-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("tape.mp4");
+        assert!(crate::util::ffmpeg_command()
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30:duration=4"
+            ])
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        // A few frames of the stretch read, far more still to come than a pipe holds (the second pass of a large
+        // mark's narrowed reach): let go at once, never waited on for good.
+        let mut decoder = Decoder::open(
+            &source,
+            0.0,
+            Some(4.0),
+            "format=yuv420p",
+            "yuv420p",
+            640 * 360 * 3 / 2,
+            false,
+        )
+        .unwrap();
+        let mut frame = vec![0u8; 640 * 360 * 3 / 2];
+        for _ in 0..3 {
+            assert!(decoder.next(&mut frame).unwrap());
+        }
+        // Its FFmpeg is blocked writing into the full pipe by now.
+        std::thread::sleep(Duration::from_millis(500));
+        let started = Instant::now();
+        decoder.close();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
 /// Real footage, by hand (`EDIT_WATERMARK_SOURCE`: a file; `EDIT_WATERMARK_MODEL`: the model's JSON, learned from the
 /// source when missing; `EDIT_WATERMARK_RANGE`: "from,to" seconds; `EDIT_WATERMARK_OUT`: the strip). Prints what it did.
 #[cfg(test)]
@@ -2053,7 +2267,18 @@ mod real {
             height: probe.height,
             fps: probe.fps,
         };
-        let removed = remove(&source, footage, from, to, &model, &keep, &out, &|_| {}).unwrap();
+        let removed = remove(
+            &source,
+            footage,
+            from,
+            to,
+            &model,
+            &keep,
+            &out,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         eprintln!(
             "removed: {removed:?} ({:.2} s of work a second of footage)",
             removed.as_ref().map_or(0.0, |r| r.took / (to - from))

@@ -31,7 +31,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 pub use learn::learn;
-pub use run::{remove, Footage, Removed};
+pub use run::{remove, Footage, Removed, STOPPED};
 
 /// A channel's mark as learned: what [`remove`] needs of it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

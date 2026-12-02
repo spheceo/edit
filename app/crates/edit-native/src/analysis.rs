@@ -457,8 +457,30 @@ pub struct WatermarkPiece {
     pub out: String,
 }
 
+/// Each cell under way by its `out`: what `watermark_cancel` sets to call it off.
+static CELLS: parking_lot::Mutex<BTreeMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+    parking_lot::Mutex::new(BTreeMap::new());
+
+/// Calls off the cell writing `out` (the person's Stop, or Edit giving up on one that makes no headway): its FFmpegs
+/// are killed at once and `watermarkRemove` rejects with "stopped". False when no such cell is under way.
+#[napi]
+pub fn watermark_cancel(out: String) -> bool {
+    CELLS.lock().get(&out).is_some_and(|cancel| {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        true
+    })
+}
+
+/// Every cell under way called off (the server quitting).
+pub(crate) fn cancel_cells() {
+    for cancel in CELLS.lock().values() {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Takes the watermark out of a piece (the engine's watermark.rs `remove`):
 /// what it did, or null when the mark isn't in that stretch (nothing written).
+/// Called off by `watermarkCancel(piece.out)`: it rejects with "stopped".
 #[napi(
     ts_args_type = "piece: WatermarkPiece, onProgress: (progress: number) => void",
     ts_return_type = "Promise<WatermarkRemoved | null>"
@@ -467,6 +489,24 @@ pub async fn watermark_remove(
     piece: WatermarkPiece,
     on_progress: crate::Progress,
 ) -> napi::Result<Option<serde_json::Value>> {
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    CELLS
+        .lock()
+        .insert(piece.out.clone(), std::sync::Arc::clone(&cancel));
+    struct Listed(String, std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Listed {
+        fn drop(&mut self) {
+            let mut cells = CELLS.lock();
+            // Only its own entry: a cell asked again with the same `out` lists its own.
+            if cells
+                .get(&self.0)
+                .is_some_and(|one| std::sync::Arc::ptr_eq(one, &self.1))
+            {
+                cells.remove(&self.0);
+            }
+        }
+    }
+    let _listed = Listed(piece.out.clone(), std::sync::Arc::clone(&cancel));
     crate::blocking("taking a watermark out", move || {
         // Not background: an export waits on its cells, and only a few run at once (Nov 27, mandalorian: at nice 10
         // on a full machine no cell finished in two days, each outlasting the server between restarts).
@@ -495,6 +535,7 @@ pub async fn watermark_remove(
             &|progress| {
                 crate::report(&on_progress, progress);
             },
+            &cancel,
         )?;
         removed
             .map(|one| serde_json::to_value(one).map_err(|error| error.to_string()))

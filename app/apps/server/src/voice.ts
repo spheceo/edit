@@ -36,12 +36,12 @@ export interface VoiceSettings {
 export const HOUSE_VOICE = "gUABw7pXQjhjt0kNFBTF";
 
 /**
- * A video project's voice-over speaks in `voiceId` (its channel's narrator or its style's voice, channels.ts
- * `voiceOf`; null: the house voice) from now on, whatever it was made in: a channel whose voice changed had its
- * cut-ins spoken again in the old one (#45). Takes already made keep the voice they were made in. Whether it changed.
+ * A video project's voice-over speaks in `voiceId` (its channel's narrator, known here: voiceover.ts `narrator`) from
+ * now on, whatever it was made in: a channel whose voice changed had its cut-ins spoken again in the old one (#45).
+ * Takes already made keep the voice they were made in. Whether it changed.
  */
-export function speakIn(project: VoiceProject, voiceId: string | null): boolean {
-  const wanted = voiceId ?? HOUSE_VOICE;
+export function speakIn(project: VoiceProject, voiceId: string): boolean {
+  const wanted = voiceId;
   if (project.voice.voice_id === wanted) return false;
   project.voice = { ...project.voice, voice_id: wanted, voice_name: null };
   return true;
@@ -357,7 +357,7 @@ export class Voices {
     return project;
   }
 
-  /** Video project `source`'s voice-over of these lines: the latest one made from the same words, or a new one; given `voiceId`, it speaks in it from now on (`speakIn`). */
+  /** Video project `source`'s voice-over of these lines: the latest one made from the same words (in the voice it has), or a new one in `voiceId`. */
   forProject(name: string, source: string, lines: [string, string | null][], voiceId?: string | null): VoiceProject {
     for (const summary of this.list()) {
       let project: VoiceProject;
@@ -371,7 +371,6 @@ export class Voices {
         project.lines.length === lines.length &&
         project.lines.every((line, index) => line.text === lines[index]![0])
       ) {
-        if (voiceId !== undefined && speakIn(project, voiceId)) this.save(project);
         return project;
       }
     }

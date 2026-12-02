@@ -183,55 +183,73 @@ export function inScript(app: App, project: Project): void {
 
 /** Projects whose takes were looked for among the voice-over projects since the server started. */
 const filled = new Set<string>();
+/** The look under way, by project, which every caller shares. */
+const looking = new Map<string, Promise<void>>();
 
 /**
  * Takes with no record yet, looked for once among this machine's voice-over projects of the project: a take there
- * whose file is the same (its size, then its bytes) gives its record. Never fails what asked.
+ * whose file is the same (its size, then its bytes) gives its record. Once it's done, or there was nothing to find;
+ * one that failed (its save refused while another computer edits it) is tried again at the next read. Never fails
+ * what asked.
  */
-export async function fill(app: App, id: string): Promise<void> {
-  if (filled.has(id)) return;
-  filled.add(id);
-  try {
-    const project = app.store.get(id)?.project;
-    if (project === undefined) return;
-    const unknown = project.media.filter((media) => media.kind === "audio" && media.spoken_by === undefined && EDITS_TAKE.test(media.name));
-    if (unknown.length === 0) return;
-    const takes: { path: string; take: Take }[] = [];
-    for (const summary of app.voices.list()) {
-      let voice;
+export function fill(app: App, id: string): Promise<void> {
+  if (filled.has(id)) return Promise.resolve();
+  let look = looking.get(id);
+  if (look === undefined) {
+    look = (async () => {
       try {
-        voice = app.voices.get((summary as { id: string }).id);
-      } catch {
-        continue;
+        if (await lookFor(app, id)) filled.add(id);
+      } catch (error) {
+        if (isBug(error)) throw error;
+        diag.warn("voice", `${id}: the takes' voices weren't looked for: ${diag.messageOf(error)}`);
+      } finally {
+        looking.delete(id);
       }
-      if (voice.source !== id) continue;
-      for (const line of voice.lines) for (const take of line.takes) takes.push({ path: app.voices.takePath(voice.id, take.id), take });
-    }
-    if (takes.length === 0) return;
-    const sizes = new Map<string, number>();
-    const sizeOf = async (path: string) => {
-      if (!sizes.has(path)) sizes.set(path, await fs.promises.stat(path).then((stat) => stat.size, () => -1));
-      return sizes.get(path)!;
-    };
-    const records = new Map<string, SpokenBy>();
-    for (const media of unknown) {
-      const size = await sizeOf(media.path);
-      if (size <= 0) continue;
-      for (const { path, take } of takes) {
-        if ((await sizeOf(path)) !== size) continue;
-        const [a, b] = await Promise.all([fs.promises.readFile(media.path), fs.promises.readFile(path)]);
-        if (!a.equals(b)) continue;
-        records.set(media.id, recordOf(take, take.settings.voice_id === channelVoice(project)?.id ? channelVoice(project)!.name : null));
-        break;
-      }
-    }
-    if (records.size === 0) return;
-    await keep(app, id, records, "voice", { upkeep: true });
-    diag.info("voice", `${id}: ${records.size} take${records.size === 1 ? "'s" : "s'"} voice found among its voice-overs`);
-  } catch (error) {
-    if (isBug(error)) throw error;
-    diag.warn("voice", `${id}: the takes' voices weren't looked for: ${diag.messageOf(error)}`);
+    })();
+    looking.set(id, look);
   }
+  return look;
+}
+
+/** `fill`'s look; whether it's done (false: the project isn't loaded here). */
+async function lookFor(app: App, id: string): Promise<boolean> {
+  const project = app.store.get(id)?.project;
+  if (project === undefined) return false;
+  const unknown = project.media.filter((media) => media.kind === "audio" && media.spoken_by === undefined && EDITS_TAKE.test(media.name));
+  if (unknown.length === 0) return true;
+  const takes: { path: string; take: Take }[] = [];
+  for (const summary of app.voices.list()) {
+    let voice;
+    try {
+      voice = app.voices.get((summary as { id: string }).id);
+    } catch {
+      continue;
+    }
+    if (voice.source !== id) continue;
+    for (const line of voice.lines) for (const take of line.takes) takes.push({ path: app.voices.takePath(voice.id, take.id), take });
+  }
+  if (takes.length === 0) return true;
+  const sizes = new Map<string, number>();
+  const sizeOf = async (path: string) => {
+    if (!sizes.has(path)) sizes.set(path, await fs.promises.stat(path).then((stat) => stat.size, () => -1));
+    return sizes.get(path)!;
+  };
+  const records = new Map<string, SpokenBy>();
+  for (const media of unknown) {
+    const size = await sizeOf(media.path);
+    if (size <= 0) continue;
+    for (const { path, take } of takes) {
+      if ((await sizeOf(path)) !== size) continue;
+      const [a, b] = await Promise.all([fs.promises.readFile(media.path), fs.promises.readFile(path)]);
+      if (!a.equals(b)) continue;
+      records.set(media.id, recordOf(take, take.settings.voice_id === channelVoice(project)?.id ? channelVoice(project)!.name : null));
+      break;
+    }
+  }
+  if (records.size === 0) return true;
+  await keep(app, id, records, "voice", { upkeep: true });
+  diag.info("voice", `${id}: ${records.size} take${records.size === 1 ? "'s" : "s'"} voice found among its voice-overs`);
+  return true;
 }
 
 export function routes(router: Router<App>): void {

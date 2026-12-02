@@ -295,7 +295,7 @@ export async function generate(app: App, id: string, missingOnly = false): Promi
   const lines = seams.voice.narrationLines(live.project);
   if (lines.length === 0) return { media: [] };
   const name = `${live.project.name} (voice-over)`;
-  const project = app.voices.forProject(name, id, lines, await voiceOf(live.project));
+  const project = await forProject(app, live.project, name, lines);
   // One at a time, in order: each line carries on from the one before.
   for (const line of project.lines) {
     if (line.chosen === null) await app.voices.generate(project.id, line.id);
@@ -345,7 +345,7 @@ async function generateMissing(app: App, id: string): Promise<Json> {
   const expected = new Map(targets.map((clip) => [clip, narrationSnapshot(live.project, clip)]));
   // Keep the full list so an interrupted import finds the same saved takes;
   // only unvoiced lines are spoken/imported/placed.
-  const voice = app.voices.forProject(`${live.project.name} (voice-over)`, id, seams.voice.narrationLines(live.project), await voiceOf(live.project));
+  const voice = await forProject(app, live.project, `${live.project.name} (voice-over)`, seams.voice.narrationLines(live.project));
   const numbers = new Set(state.filter((line) => line.state === "missing").map((line) => line.cut_in));
   const chosen = new Set(app.voices.chosenTakes(voice.id).map(([number]) => number));
   for (const [index, line] of voice.lines.entries()) if (numbers.has(index + 1) && !chosen.has(index + 1)) await app.voices.generate(voice.id, line.id);
@@ -361,7 +361,7 @@ export async function generateCase(app: App, id: string, request: string): Promi
   if (!blocks.length) return { media: [] };
   const targets = blocks.flatMap((block) => block.clip ? [block.clip] : []);
   if (targets.length !== blocks.length) throw new Error("Lay out the new case's cut-ins before voicing them.");
-  const voice = app.voices.forProject(`${live.project.name} (case ${request})`, id, blocks.map((block, index) => [block.text, `Added case line ${index + 1}`]), await voiceOf(live.project));
+  const voice = await forProject(app, live.project, `${live.project.name} (case ${request})`, blocks.map((block, index): [string, string | null] => [block.text, `Added case line ${index + 1}`]));
   for (const line of voice.lines) if (line.chosen === null) await app.voices.generate(voice.id, line.id);
   return send(app, voice.id, id, targets);
 }
@@ -428,6 +428,25 @@ async function keepVoices(app: App, id: string, voice: VoiceProject, takes: [num
   await takeVoice.keep(app, id, records, "agent");
 }
 
+/**
+ * The voice a project's voice-overs are made in (channels.ts `voiceOf`), and whether it's its channel's narrator as
+ * the channel says it here: only that one moves a voice-over made in another voice onto it (#45). A style's or the
+ * house voice, or a channel not known here (offline, its read failed), leaves a voice-over in the voice it was made
+ * in, or the one picked for it.
+ */
+async function narrator(project: Project): Promise<{ voice: string | null; channel: boolean }> {
+  const voice = await voiceOf(project);
+  return { voice, channel: voice !== null && takeVoice.channelVoice(project)?.id === voice };
+}
+
+/** Video project `project`'s voice-over of these lines (voice.ts `forProject`), speaking in its channel's narrator now when that's known here. */
+async function forProject(app: App, project: Project, name: string, lines: [string, string | null][]): Promise<VoiceProject> {
+  const wanted = await narrator(project);
+  const voice = app.voices.forProject(name, project.id, lines, wanted.voice);
+  if (wanted.channel && speakIn(voice, wanted.voice!)) app.voices.save(voice);
+  return voice;
+}
+
 /** How far a new take may be sped or slowed to fit its cut-in (`revoice`). */
 const REVOICE_SPEEDS: [number, number] = [0.85, 1.2];
 
@@ -461,13 +480,13 @@ export async function revoice(app: App, id: string, cutIn: number, text: string 
     .map((summary) => app.voices.get((summary as { id: string }).id))
     .filter((own) => own.source === id && own.lines.some((line) => line.label === label))
     .sort((a, b) => b.modified_ms - a.modified_ms)[0];
-  const wanted = await voiceOf(live.project);
-  voice ??= app.voices.create(`${live.project.name} (voice-over)`, id, lines, wanted);
+  const wanted = await narrator(live.project);
+  voice ??= app.voices.create(`${live.project.name} (voice-over)`, id, lines, wanted.voice);
   const line = voice.lines.find((own) => own.label === label);
   if (line === undefined) throw new Error(`the voice-over has no line for ${label}`);
   line.text = words;
   // Spoken in the project's voice now, whatever its voice-over was made in (#45: revoice_cut_in is voice_mismatch's fix).
-  speakIn(voice, wanted);
+  if (wanted.channel) speakIn(voice, wanted.voice!);
   app.voices.save(voice);
   // Spoken again in another voice (a voice_mismatch's fix), whose pace isn't the old one's: a take too far from the
   // cut-in's length to fit by speed plays as it is and the time at its end opens or closes to it, as for new words.

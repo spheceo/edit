@@ -144,6 +144,12 @@ test.skipIf(ffmpeg === null || Bun.which("ffprobe") === null)("a take with no re
       project.media.push({ id: "m1", name: "Old (voice-over) - Cut-in 1.mp3", path: copy, kind: "audio", duration: 2, width: 0, height: 0, fps: 0, has_audio: true });
     });
     expect(takeVoice.said(app.store.get(id)!.project.media[0])).toBe("unknown voice");
+    // Its save refused once (another computer edits it): looked for again at the next read.
+    const update = app.store.update.bind(app.store);
+    app.store.update = (() => Promise.reject(new Error("held elsewhere"))) as typeof app.store.update;
+    await takeVoice.fill(app, id);
+    expect(app.store.get(id)!.project.media[0]!.spoken_by).toBeUndefined();
+    app.store.update = update;
     await takeVoice.fill(app, id);
     expect(app.store.get(id)!.project.media[0]!.spoken_by).toEqual({ voice_id: "v-made", model: "eleven_v4", made_ms: take.created_ms });
   } finally {
@@ -164,3 +170,38 @@ test("edit project says one voice in a line, and each voice's cut-ins when they 
   ]);
   expect(narrationLines({ channel_voice: null, cut_ins: [] })).toEqual([]);
 });
+
+test.skipIf(ffmpeg === null || Bun.which("ffprobe") === null)(
+  "a voice-over keeps the voice it was made in unless its channel's narrator is known here: offline, or of no channel, its missing cut-ins aren't spoken in a style's voice",
+  async () => {
+    channels.useChannelsForTests([]);
+    const { app, dir, cleanup } = fixtureHome("take-voice-unknown-channel");
+    try {
+      const tone = `${dir}/tone.mp3`;
+      expect(Bun.spawnSync([ffmpeg!, "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=2", "-c:a", "libmp3lame", tone]).exitCode).toBe(0);
+      const spoken: string[] = [];
+      mock.on("POST", "/v1/speech", (request) => {
+        spoken.push((request.json() as { voice_id: string }).voice_id);
+        return new Response(fs.readFileSync(tone), { headers: { "content-type": "audio/mpeg" } });
+      });
+      const lines = ["Police arrived at the house"];
+      mock.on("POST", "/v1/transcribe", () => Response.json(scribeAnswer(lines[0]!.split(" "))));
+      for (const channel of ["felons", undefined]) {
+        const id = app.store.create("Case", { width: 1920, height: 1080, fps: 30 }).project.id;
+        await app.store.update(id, "test", (project) => {
+          project.style = "courtroom";
+          if (channel !== undefined) project.channel = channel;
+          project.script = { blocks: lines.map((text) => ({ kind: "narration" as const, text })) };
+          layOut(project);
+        });
+        // Its voice-over was made in the channel's voice (or the one picked for it) on another day.
+        app.voices.forProject("Case (voice-over)", id, [[lines[0]!, "Cut-in 1"]], "v-picked");
+        await generate(app, id);
+        expect(spoken.at(-1)).toBe("v-picked");
+        expect(app.store.get(id)!.project.media[0]!.spoken_by!.voice_id).toBe("v-picked");
+      }
+    } finally {
+      cleanup();
+    }
+  },
+);

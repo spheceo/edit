@@ -303,7 +303,7 @@ export function gist(text: string, max = 600): string {
 }
 
 /** Who hears the engine's timings of a project's stages (trace.ts sets it: diag can't import trace, which imports diag). */
-export const engineTimings: { heard: ((area: string, name: string, ms: number, failure: string | undefined, subject: string, attrs: string | undefined) => void) | null } = { heard: null };
+export const engineTimings: { heard: ((area: string, name: string, ms: number, failure: string | undefined, subject: string, attrs: string | undefined) => boolean) | null } = { heard: null };
 
 /** Where native log lines go (`native.init({log})`): logged, scrubbed, timings kept. */
 export function nativeLog(
@@ -312,11 +312,17 @@ export function nativeLog(
     | { timing: true; area: string; name: string; ms: number; failure?: string; subject?: string; attrs?: string },
 ): void {
   if ("timing" in line) {
-    // A stage the engine timed on a project: also under that project's open job (trace.ts `fromEngine`).
-    if (line.subject !== undefined && line.subject !== null) engineTimings.heard?.(line.area, line.name, line.ms, line.failure ?? undefined, line.subject, line.attrs ?? undefined);
-    // Its per-chunk spans go to the trace alone: one a chunk is no line for the timings table.
-    if (line.name.endsWith(": chunk")) return;
-    record(line.area, line.name, line.ms, line.failure === undefined || line.failure === null ? null : scrub(line.failure));
+    // A stage the engine timed on a project: also under the job that claims it (trace.ts `fromEngine`).
+    const placed = line.subject !== undefined && line.subject !== null && engineTimings.heard?.(line.area, line.name, line.ms, line.failure ?? undefined, line.subject, line.attrs ?? undefined) === true;
+    const failure = line.failure === undefined || line.failure === null ? null : scrub(line.failure);
+    // Placed under a job: its time is in that job's line as it ends ("export: video took 29 min" said it twice), so
+    // only the table keeps it; a failure is still said. A chunk is never a line of the table.
+    if (placed && failure === null) {
+      if (!line.name.endsWith(": chunk")) keep(line.name, line.ms);
+      return;
+    }
+    if (line.name.endsWith(": chunk") && failure === null) return;
+    record(line.area, line.name, line.ms, failure);
   } else {
     log(line.level, line.area, scrub(line.message));
   }

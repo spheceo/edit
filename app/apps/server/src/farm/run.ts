@@ -121,16 +121,19 @@ export interface RunDeps {
 }
 
 /**
- * A task as a job in the timings (trace.ts): `task-<short id>`, its project, what it waited on (the edit lock, an agent
+ * A task as a job in the timings (trace.ts): `task-<short id>-a<attempt>`, its project, what it waited on (the edit lock, an agent
  * slot) and what it started (the export, share or turn) nested under it, on the farm and here alike.
  */
 export async function timed<T>(task: Claimed, where: string, work: () => Promise<T>): Promise<T> {
+  // Each attempt a job of its own (`task-<short id>-a<n>`), here or on the farm: its short id is the key, so `edit timeline
+  // <short id>` shows the latest attempt and lists the others.
+  const attempt = (task.attempts ?? 0) + 1;
   const span = trace.job("task", `${task.kind} task`, {
-    id: `task-${task.shortId}`,
+    id: `task-${task.shortId}-a${attempt}`,
     key: task.shortId,
     ...(task.projectId === undefined || task.projectId === null ? {} : { subject: task.projectId }),
     ...(task.projectName === undefined ? {} : { title: task.projectName }),
-    attrs: { task: task.taskId, short: task.shortId, where, ...((task.attempts ?? 0) > 0 ? { attempt: (task.attempts ?? 0) + 1 } : {}) },
+    attrs: { task: task.taskId, short: task.shortId, where, attempt },
     parent: null,
   });
   try {

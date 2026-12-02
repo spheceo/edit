@@ -111,25 +111,41 @@ test("a failed stage and a cancelled job are said as such; a job inside another 
   }
 });
 
-test("with no span open, step and wait just run; the engine's timings go under the project's open job", async () => {
+test("with no span open, step and wait just run; the engine's timings go only where one span claims them", async () => {
   const { dir, cleanup } = scratch("trace");
+  const grace = trace.ENGINE_GRACE_MS.value;
   try {
+    trace.ENGINE_GRACE_MS.value = 0;
     trace.openFile(dir);
     expect(trace.step("alone", () => 7)).toBe(7);
     expect(await trace.wait("nothing", async () => 8)).toBe(8);
-    trace.fromEngine("export", "export: join", 120, undefined, "nobody's");
+    expect(trace.fromEngine("export", "export: join", 120, undefined, "nobody's")).toBe(false);
     const job = trace.job("export", "export", { subject: "p3" });
-    trace.fromEngine("export", "export: join", 120, undefined, "p3", { frames: 300 });
-    trace.fromEngine("export", "export: video", 50, "p3: cancelled", "p3");
+    // An export open on the project (a queued one) claims nothing: smooth playback's or a beneath render's chunks aren't its.
+    expect(trace.fromEngine("export", "export: chunk", 30, undefined, "p3")).toBe(false);
+    const render = job.child("render");
+    const release = trace.engineInto("p3", render);
+    expect(trace.fromEngine("export", "export: join", 120, undefined, "p3", { frames: 300 })).toBe(true);
+    expect(trace.fromEngine("export", "export: video", 50, "p3: cancelled", "p3")).toBe(true);
+    // A beneath render of the same project at once: the engine's timings can't be told apart, so they go to neither.
+    const beneath = trace.job("render", "beneath", { subject: "p3", parent: null });
+    const other = trace.engineInto("p3", beneath);
+    expect(trace.fromEngine("export", "export: chunk", 40, undefined, "p3")).toBe(false);
+    other();
+    beneath.end();
+    expect(trace.fromEngine("export", "export: chunk", 40, undefined, "p3")).toBe(true);
+    release();
+    render.end();
     expect(trace.find("export", "p3")).toBe(job);
-    expect(trace.openRecords().map((span) => span.outcome)).toEqual(["running"]);
     job.end();
     expect(trace.find("export", "p3")).toBeNull();
     const spans = await written(dir);
-    expect(spans.map((span) => span.name).sort()).toEqual(["export", "join", "video"]);
-    expect(spans.find((span) => span.name === "join")).toMatchObject({ ms: 120, parent: job.id, attrs: { frames: 300 } });
+    expect(spans.map((span) => span.name).sort()).toEqual(["beneath", "chunk", "export", "join", "render", "video"]);
+    expect(spans.find((span) => span.name === "join")).toMatchObject({ ms: 120, parent: render.id, attrs: { frames: 300 } });
     expect(spans.find((span) => span.name === "video")!.outcome).toBe("cancelled");
+    expect(spans.find((span) => span.name === "chunk")!.parent).toBe(render.id);
   } finally {
+    trace.ENGINE_GRACE_MS.value = grace;
     cleanup();
   }
 });
@@ -213,4 +229,41 @@ test("where the time went adds up to the job's time: a long job nested in a shor
   expect(render.reduce((sum, one) => sum + one.ms, 0)).toBe(100_000);
   // Draw's 90 s less encode's and frames' second each (frames, begun later, has 6–7 s).
   expect(render[0]).toEqual({ name: "draw", ms: 88_000, share: 0.88 });
+});
+
+test("an engine timing placed under a job is kept for the table, not said again in the log; a failure still is", () => {
+  const job = trace.job("export", "export", { subject: "p6" });
+  const release = trace.engineInto("p6", job);
+  try {
+    diag.nativeLog({ timing: true, area: "export", name: "export: video placed", ms: 3000, subject: "p6" });
+    diag.nativeLog({ timing: true, area: "export", name: "export: join placed", ms: 10, subject: "p6", failure: "p6: joined 3 frames, not 4" });
+    diag.nativeLog({ timing: true, area: "export", name: "export: video alone", ms: 3000, subject: "p7" });
+    const said = diag.lines(20).map((one) => one.message);
+    expect(said.some((one) => one.startsWith("export: video placed took"))).toBe(false);
+    expect(diag.timings().find((one) => one.name === "export: video placed")?.count).toBe(1);
+    expect(said.some((one) => one.startsWith("export: join placed failed after"))).toBe(true);
+    expect(said.some((one) => one.startsWith("export: video alone took 3.0 s"))).toBe(true);
+  } finally {
+    release();
+    job.end();
+  }
+});
+
+test("the server's readers give their thread a turn as they go and say the same as the CLI's", async () => {
+  const spans = fixture();
+  // Many more spans than a step, so each reader breathes.
+  for (let n = 0; n < 9000; n++) spans.push({ id: `x${n}`, job: `render-${n}`, parent: null, kind: "render", name: "render", start: Date.UTC(2026, 11, 1) + n, ms: 5 + (n % 50), wait_ms: 0, outcome: "ok" });
+  let breaths = 0;
+  const breathe = async () => void breaths++;
+  expect(await traceRead.statsAsync(spans, {}, breathe)).toEqual(traceRead.stats(spans));
+  const line = (await traceRead.timelineAsync(spans, "k2m9qa", breathe))!;
+  expect(line).toEqual(traceRead.timeline(spans, "k2m9qa")!);
+  expect(await traceRead.whereAsync(line, breathe)).toEqual(traceRead.where(line));
+  expect(breaths).toBeGreaterThanOrEqual(4);
+  // A tally weighs its steps without an array of each: its median among single spans.
+  const tallied = traceRead.stats([
+    { id: "t", job: "j", parent: "j", kind: "export", name: "frame", start: 0, ms: 1000, wait_ms: 0, outcome: "ok", n: 100, max_ms: 30 },
+    { id: "u", job: "j", parent: "j", kind: "export", name: "frame", start: 0, ms: 500, wait_ms: 0, outcome: "ok" },
+  ]).stages[0]!;
+  expect(tallied).toMatchObject({ count: 101, median_ms: 10, p90_ms: 10, max_ms: 500 });
 });

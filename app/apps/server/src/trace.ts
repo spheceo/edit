@@ -574,35 +574,53 @@ export function openRecords(): SpanRecord[] {
   return [...live.values()].map((span) => span.snapshot());
 }
 
-/** Where the engine's timings of a subject go now, ahead of its job (an export's render: `engineInto`). */
-const engineTargets = new Map<string, Span>();
+/** The spans that claim the engine's timings of a subject now (`engineInto`): an export's render, a beneath render. */
+const engineTargets = new Map<string, Span[]>();
+/** A claim is kept this long after its render ends: the engine's last timings (the join) may come after its wait does. */
+export const ENGINE_GRACE_MS = { value: 1000 };
 
-/** The engine's timings of `subject` go under `span` until the returned call (an export's render span). */
+/**
+ * The engine's timings of `subject` (a project's id) go under `span` until the returned call (and `ENGINE_GRACE_MS`
+ * after). Two renders of the same project at once (an export and a beneath render) can't be told apart by the engine's
+ * timings, so while both claim it, its timings go to neither; one nothing claims (smooth playback's) goes nowhere.
+ */
 export function engineInto(subject: string, span: Span): () => void {
-  engineTargets.set(subject, span);
+  const claims = engineTargets.get(subject) ?? [];
+  claims.push(span);
+  engineTargets.set(subject, claims);
+  let released = false;
   return () => {
-    if (engineTargets.get(subject) === span) engineTargets.delete(subject);
+    if (released) return;
+    released = true;
+    const drop = () => {
+      const now = (engineTargets.get(subject) ?? []).filter((one) => one !== span);
+      if (now.length === 0) engineTargets.delete(subject);
+      else engineTargets.set(subject, now);
+    };
+    if (ENGINE_GRACE_MS.value <= 0) return drop();
+    setTimeout(drop, ENGINE_GRACE_MS.value).unref?.();
   };
 }
 
 /**
- * A stage the engine timed (native log's timings, `subject` its project): put under where `engineInto` sends that
- * project's (an export's render), else its open job of the same kind as the area ("export"), as one that ended now.
- * Nothing when there's neither.
+ * A stage the engine timed (native log's timings, `subject` its project): put under the one span that claims that
+ * project's now (`engineInto`), as one that ended now; whether it was. Nothing when none or two claim it.
  */
-export function fromEngine(area: string, name: string, ms: number, failure: string | undefined, subject: string | undefined, attrs?: Attrs): void {
-  fromEngineWaiting(area, name, ms, failure, subject, attrs, 0);
+export function fromEngine(area: string, name: string, ms: number, failure: string | undefined, subject: string | undefined, attrs?: Attrs): boolean {
+  return fromEngineWaiting(area, name, ms, failure, subject, attrs, 0);
 }
 
-function fromEngineWaiting(area: string, name: string, ms: number, failure: string | undefined, subject: string | undefined, attrs: Attrs | undefined, waitMs: number): void {
-  if (subject === undefined || subject === "") return;
-  // Only a job of its own kind: smooth playback's renders of a project are the engine's exports too, and aren't its turn's.
-  const under = engineTargets.get(subject) ?? find(area, subject);
-  if (under === null) return;
+function fromEngineWaiting(area: string, name: string, ms: number, failure: string | undefined, subject: string | undefined, attrs: Attrs | undefined, waitMs: number): boolean {
+  if (subject === undefined || subject === "") return false;
+  // Only what claimed it: an open export job of the project (even a queued one) isn't every render of it.
+  const claims = engineTargets.get(subject) ?? [];
+  if (claims.length !== 1) return false;
+  const under = claims[0]!;
   const stage = name.startsWith(`${area}: `) ? name.slice(area.length + 2) : name;
   // The engine says a failure as "<subject>: <why>" (log.rs `time_on`).
   const why = failure?.startsWith(`${subject}: `) === true ? failure.slice(subject.length + 2) : failure;
   under.record(stage, ms, why === undefined ? "ok" : cancelled(why) ? "cancelled" : "failed", why, attrs, waitMs);
+  return true;
 }
 
 // The engine's timings of a project's stages come through diag.ts's native log (it can't import this module).
@@ -616,7 +634,7 @@ diag.engineTimings.heard = (area, name, ms, failure, subject, attrs) => {
   // Its wait (a chunk's on decoding and on the encoder) is said as `wait_ms` among its attrs.
   const waitMs = typeof given?.wait_ms === "number" ? given.wait_ms : 0;
   if (given !== undefined) delete given.wait_ms;
-  fromEngineWaiting(area, name, ms, failure, subject, given, waitMs);
+  return fromEngineWaiting(area, name, ms, failure, subject, given, waitMs);
 };
 
 // ---------------------------------------------------------------- the file

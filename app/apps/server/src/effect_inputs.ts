@@ -457,9 +457,10 @@ async function beneathNow(app: App, projectId: string, name: string, forRender: 
     await trace.step(
       "render",
       async () => {
-        // The engine's own stages of it (its chunks) under this one, unless an export of the project is open to take them.
+        // The engine's own stages of it (its chunks) under this one, claimed as its own: an export of the project
+        // rendering at the same time claims them too, and then they go to neither (trace.ts `engineInto`).
         const here = trace.current();
-        const into = here === null || trace.find("export", projectId) !== null ? () => {} : trace.engineInto(projectId, here);
+        const into = here === null ? () => {} : trace.engineInto(projectId, here);
         const job = native().ExportJob.start({ project: input, options, plan, output: exported, cacheDir: app.store.cacheDir() }, () => {});
         const timer = setTimeout(() => job.cancel(), 10 * 60_000);
         try {

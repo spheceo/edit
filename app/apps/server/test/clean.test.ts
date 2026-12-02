@@ -160,3 +160,79 @@ test("chunked clean_video reuses untouched chunks when only one time range chang
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }, 30_000);
+
+// Dec 2, the M1: with no AV1 decoder on the chip, `-hwaccel videotoolbox` gave no frame, so detect
+// failed outright and removal hung on the decoder's unread stderr.
+test("an AV1 file is detected and cleaned where the hardware can't decode it", async () => {
+  const prevNative = useNative(null);
+  const tmp = fs.mkdtempSync(nodePath.join(os.tmpdir(), "edit-clean-av1-"));
+  try {
+    native();
+    if (!isReal()) return;
+    const input = nodePath.join(tmp, "av1.mp4");
+    const encoders = await tools.run([tools.ffmpeg(), "-hide_banner", "-encoders"]);
+    if (!new TextDecoder().decode(encoders).includes("libsvtav1")) return;
+    await tools.run([
+      tools.ffmpeg(),
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=#384050:s=320x180:r=30:d=20",
+      "-vf",
+      "drawbox=x=60:y=120:w=200:h=26:color=white@1.0:t=fill",
+      "-c:v",
+      "libsvtav1",
+      "-preset",
+      "12",
+      "-pix_fmt",
+      "yuv420p",
+      input,
+    ]);
+
+    native().init({
+      home: tmp,
+      cacheDir: nodePath.join(tmp, "cache"),
+      ffmpeg: tools.ffmpeg(),
+      ffprobe: tools.ffprobe(),
+      log: () => {},
+    });
+
+    // Detection reads text with Apple Vision on a Mac; Linux's text model isn't in every test run.
+    if (process.platform === "darwin") {
+      const found = await native().cleanDetect(input, null, null);
+      expect(found.width).toBe(320);
+    }
+
+    const box: [number, number, number, number] = [60, 120, 260, 146];
+    const out = await cleanFile(
+      input,
+      nodePath.join(tmp, "clean.mp4"),
+      { method: "smooth" },
+      {
+        workDir: nodePath.join(tmp, "work"),
+        chunkSeconds: 10,
+        detections: [
+          {
+            kind: "subs",
+            id: "subs1",
+            hash: "a1b2",
+            text: "TEST",
+            bbox: box,
+            frame: [320, 180],
+            pixels: [],
+            spans: [{ start: 0.5, end: 8, bbox: box }],
+          },
+        ],
+      },
+    );
+    expect(out.chunks_cleaned).toBe(1);
+    expect(out.chunks_copied).toBe(1);
+  } finally {
+    useNative(prevNative);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}, 60_000);

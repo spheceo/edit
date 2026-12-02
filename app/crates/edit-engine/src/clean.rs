@@ -433,8 +433,7 @@ pub fn clean_video(
     let chunks_total = chunks.len();
     let source_key = crate::media::media_key(&req.input);
     let enc_profile = pick_encoder(req.encoder, req.options.device)?;
-    let use_hw_decode = req.options.device != ComputeDevice::Cpu
-        && (cfg!(target_os = "macos") || crate::export::encoders().nvenc);
+    let use_hw_decode = req.options.device != ComputeDevice::Cpu && hw_decodes(&req.input);
 
     // Precompute cache paths up front so we skip GPU init and sample decoding whenever
     // all chunks are already cached (or when uncached tweaks don't use math/inpaint).
@@ -715,6 +714,45 @@ fn hw_decode_args(use_hw: bool) -> &'static [&'static str] {
     }
 }
 
+/// Whether this machine's hardware decoder reads `input`, asked of its first second before any
+/// frame of it is decoded there. Where the chip can't decode the codec (AV1 on an M1 or M2),
+/// `-hwaccel` has FFmpeg pick its hardware-only decoder, which gives no frame at all and reads on
+/// to the end of the file (Dec 2, the M1: `clean detect` on an AV1 file said it could not decode
+/// any frames).
+fn hw_decodes(input: &Path) -> bool {
+    let args = hw_decode_args(true);
+    if args.is_empty() {
+        return false;
+    }
+    crate::util::ffmpeg_command()
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(args)
+        .args(["-t", "1", "-i"])
+        .arg(input)
+        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=16:16"])
+        .args(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout.len() >= 16 * 16)
+}
+
+/// Read a child's stderr as it writes it, keeping the end for the error message. Left unread until
+/// the child exits, a full pipe stops it mid-write while we wait for its frames, for good (Dec 2,
+/// the M1: removal on a 60 s AV1 file hung with three decoders at 0% CPU).
+fn stderr_tail(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut tail: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        if let Some(mut pipe) = pipe {
+            while let Ok(n @ 1..) = pipe.read(&mut buf) {
+                tail.extend(buf.iter().take(n));
+                tail.drain(..tail.len().saturating_sub(1024));
+            }
+        }
+        String::from_utf8_lossy(&tail).trim().to_owned()
+    })
+}
+
 /// Clean a single `[f_start, f_end)` frame chunk via NV12 FFmpeg decode → `FramePipeline` → FFmpeg encode,
 /// with a small temporal pre-roll / post-roll so chunk seams are invisible and frame counts stay exact.
 #[allow(clippy::too_many_arguments)]
@@ -868,6 +906,7 @@ fn clean_chunk_once(
     let Some(mut dec_out) = dec_child.stdout.take() else {
         return Err("ffmpeg decoder had no stdout".into());
     };
+    let dec_errors = stderr_tail(dec_child.stderr.take());
 
     let tmp_path = chunk_path.with_extension("mp4.tmp");
     let mut enc = build_chunk_encoder_cmd(&tmp_path, w as u32, h as u32, fps, enc_profile);
@@ -879,6 +918,7 @@ fn clean_chunk_once(
         let _ = dec_child.wait();
         return Err("ffmpeg encoder had no stdin".into());
     };
+    let enc_errors = stderr_tail(enc_child.stderr.take());
 
     let y_len = w * h;
     let uv_len = w * h / 2;
@@ -934,21 +974,19 @@ fn clean_chunk_once(
     drop(enc_in);
 
     let dec_status = dec_child.wait().map_err(|e| format!("decoder wait: {e}"))?;
-    let enc_out = enc_child
-        .wait_with_output()
-        .map_err(|e| format!("encoder wait: {e}"))?;
+    let enc_status = enc_child.wait().map_err(|e| format!("encoder wait: {e}"))?;
     if !dec_status.success() || written == 0 {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!(
-            "ffmpeg decode failed for chunk frames {f_start}..{f_end} (written {written})"
+            "ffmpeg decode failed for chunk frames {f_start}..{f_end} (written {written}): {}",
+            dec_errors.join().unwrap_or_default()
         ));
     }
-    if !enc_out.status.success() {
+    if !enc_status.success() {
         let _ = std::fs::remove_file(&tmp_path);
-        let msg = String::from_utf8_lossy(&enc_out.stderr);
         return Err(format!(
             "ffmpeg encode failed for chunk frames {f_start}..{f_end}: {}",
-            msg.trim()
+            enc_errors.join().unwrap_or_default()
         ));
     }
     std::fs::rename(&tmp_path, chunk_path)
@@ -1252,7 +1290,7 @@ fn stream_nv12_sampled(
     let mut cmd = crate::util::ffmpeg_command();
     cmd.args(["-hide_banner", "-loglevel", "error"]);
     if cfg!(target_os = "macos") {
-        cmd.args(["-hwaccel", "videotoolbox"]);
+        cmd.args(hw_decode_args(hw_decodes(path)));
     }
     cmd.arg("-i")
         .arg(path)

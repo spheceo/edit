@@ -87,6 +87,8 @@ USAGE
                           (render), --notify (the desktop, failures too), --then '<cmd>' (EDIT_URL,
                           EDIT_PATH… set), --detach (the server waits and notifies; the shell returns)
   edit watches [rm <id>]  The waits left to the server
+  edit hold               The cloud projects this machine holds the lock of, and what keeps each here
+  edit release <id>       Push its changes and let go of its lock here
   edit cache              What the cache holds, by area and by project, and why each project's copies are here
   edit cache clean [--project <id>] [--older-than 7d]
                           Free what's safe now (and say why the rest stays); one project's copies; or
@@ -335,6 +337,7 @@ export async function main(args: string[]): Promise<void> {
     case "agents": try { await (await import("./cli_agents.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
     case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
+    case "hold": case "release": try { await (await import("./cli_hold.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     default:
       fail(`unknown command ${command}\n\n${HELP}`);
   }
@@ -346,7 +349,7 @@ export async function main(args: string[]): Promise<void> {
  * A command not listed here starts one for a call that changes something, not for a read (cli_client.ts `api`).
  */
 export function startsServer(command: string | undefined, rest: string[]): boolean | null {
-  const reads = ["status", "stop", "logs", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine"];
+  const reads = ["status", "stop", "logs", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine", "hold", "release"];
   if (command === undefined || command.startsWith("-") || reads.includes(command)) return false;
   if (command === "tool") return !rest.includes("--list") && !rest.includes("--help") && !rest.includes("-h");
   if (command === "footage") return rest[0] === "pull";

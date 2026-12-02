@@ -58,14 +58,15 @@ USAGE
                           Mark a note fixed (what changed), left open (why), or a question answered
   edit stills <id> <time> [<time> …] [--out <dir>]
                           Frames as they export, at full size, for approval: 14, 0:14, 1:02.5, 300f
+  edit agents             Agent turns running and waiting, here and on the farm
   edit open <id|link>     Open a project in Edit's window
-  edit export <id> [--review] [--on <machine>] [--wait[=review|full]] [--notify]
+  edit export <id> [<id2> …] [--review] [--on <machine>] [--wait[=review|full]] [--notify]
                           Export (or make a review link) on the farm: your own signed-in machines,
                           wherever it finishes first. Answers its task id at once; --wait follows it
                           (a review through its full-quality upload, or =review to stop at the link)
-  edit do <id> "<instruction>" [--on <machine>] [--wait]
+  edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine>] [--wait]
                           An agent turn on the project, on the farm
-  edit tasks [-f] [--all] The farm's queue (-f: live)
+  edit tasks [-f] [--all] The farm's queue, each task's place in its machine's line (-f: live)
   edit task <id> [logs [-f]|cancel|retry|move <machine>]
   edit machines           Your machines: load, idle, power, encoders, disk, footage, task, up/down
   edit machine <name> kick|unkick|drain|undrain|rename <new>
@@ -331,6 +332,7 @@ export async function main(args: string[]): Promise<void> {
     case "answer": try { await (await import("./cli_project.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "feedback": try { await (await import("./cli_feedback.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "stills": try { await (await import("./cli_stills.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "agents": try { await (await import("./cli_agents.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
     case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
     default:
@@ -350,6 +352,7 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   if (command === "footage") return rest[0] === "pull";
   // `edit cache` only reads; `edit cache clean` asks Edit to free room.
   if (command === "cache") return rest[0] === "clean";
+  if (command === "agents") return false;
   if (command === "feedback") return ["done", "unfixed", "answer"].includes(rest[0] ?? "");
   if (["start", "login", "open", "export", "do", "on", "frame", "sheet", "new", "stills"].includes(command)) return true;
   return null;
@@ -463,7 +466,10 @@ async function status(given: Flags): Promise<void> {
     ...(now.jobs > 0 ? [`${now.jobs} job${now.jobs === 1 ? "" : "s"} to do (edit jobs)`] : []),
     `Memory: the server holds ${size(now.rss)}${now.memory === null ? "" : ` · ${typeof now.memory === "string" ? now.memory : JSON.stringify(now.memory)}`}`,
   ];
-  say(given, { serving: true, answering: true, port, ...now }, lines.join("\n"));
+  // Each project in flight: its import, agent, renders, export or share, lock, what it waits on and asks (cli_project.ts).
+  const { inFlightLines } = await import("./cli_project.ts");
+  const flight = await inFlightLines().catch(() => ({ projects: [], lines: [] as string[] }));
+  say(given, { serving: true, answering: true, port, ...now, projects: flight.projects }, [...lines, ...flight.lines].join("\n"));
 }
 
 /** `<log>`'s last `count` lines, and with `follow` what's written after, as it's written (a new file once it rotates). */

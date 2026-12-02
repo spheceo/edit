@@ -20,6 +20,7 @@
 // Every wait here names what ends it.
 
 import type { App } from "../app.ts";
+import { mayStartTurn } from "../agent_slots.ts";
 import * as channels from "../channels.ts";
 import { FROM_AFAR } from "../dev_projects.ts";
 import * as exportFarm from "../export_farm.ts";
@@ -30,6 +31,7 @@ import { shortId } from "../short_id.ts";
 import { BUILD } from "../version.ts";
 import { clusterHere } from "./boat.ts";
 import type { Backend } from "./convex.ts";
+import { roomForTask } from "./disk.ts";
 import { CHUNK_MEMORY, clock, type PoolMachine, shouldSplit } from "./plan.ts";
 import { type Claimed, Final, type TaskIo, Yield } from "./worker.ts";
 
@@ -41,6 +43,8 @@ const START_MS = 120_000;
 const LOCK_WAIT_MS = 30 * 60_000;
 /** How often the project's lock is asked for again while waiting. */
 const LOCK_POLL_MS = 30_000;
+/** How often an agent task waiting for a slot looks again. */
+const SLOT_POLL_MS = 10_000;
 /** A turn that hasn't ended in this long is stopped. */
 const TURN_MAX_MS = 3 * 3600_000;
 /** An export's whole time per second of video before anything's measured here (an M4's). */
@@ -143,6 +147,7 @@ async function exportTask(app: App, deps: RunDeps, task: Claimed, io: TaskIo): P
   const args = parse(task.args);
   await bringHere(app, id);
   const options = typeof args.options === "object" && args.options !== null ? (args.options as Record<string, unknown>) : {};
+  await needRoom(app, id, false, options);
   const mark = await markOf(app, id, args);
   const split = await splitPlan(app, deps, task, io);
   if (split !== null) {
@@ -156,6 +161,12 @@ async function exportTask(app: App, deps: RunDeps, task: Claimed, io: TaskIo): P
     if (planned !== null) return splitExport(app, deps, task, io, planned);
   }
   return wholeExport(app, id, io, { ...args, watermark: mark ?? "" });
+}
+
+/** Room on the disk for the export (and a review copy) before it starts (disk.ts); short, it goes back to the queue, saying why. */
+async function needRoom(app: App, id: string, review: boolean, options: Record<string, unknown> = {}): Promise<void> {
+  const why = await roomForTask(app, app.store.get(id)!.project, review, options);
+  if (why !== null) throw new Yield(`Waiting for ${why}`);
 }
 
 /**
@@ -327,6 +338,7 @@ export function shareProgress(exporting: { state: string; progress: number } | n
 async function reviewTask(app: App, task: Claimed, io: TaskIo): Promise<unknown> {
   const id = task.projectId!;
   await bringHere(app, id);
+  await needRoom(app, id, true);
   const began = Date.now() - 1_000;
   await local(app, "POST", `/api/projects/${encodeURIComponent(id)}/share`, {});
   const cancel = () => void local(app, "POST", `/api/projects/${encodeURIComponent(id)}/share/cancel`, {}).catch(() => {});
@@ -353,6 +365,13 @@ async function reviewTask(app: App, task: Claimed, io: TaskIo): Promise<unknown>
 
 type CloudStatus = { cloud: boolean; writable?: boolean; holder?: string | null };
 type Chat = { running: boolean; entries: { kind: string; text?: string; send_id?: string }[]; queue?: { send_id?: string }[] };
+
+/** An agent task's model and budget (`edit do --model --budget`), as its arguments carry them. */
+export function turnArgs(args: Record<string, unknown>): { model?: string; budget?: number } {
+  const model = typeof args.model === "string" && /^[\w.:[\]-]{1,80}$/u.test(args.model) ? args.model : undefined;
+  const budget = typeof args.budget === "number" && Number.isFinite(args.budget) && args.budget > 0 ? args.budget : undefined;
+  return { ...(model === undefined ? {} : { model }), ...(budget === undefined ? {} : { budget }) };
+}
 
 /** A turn of the project's agent with the instruction, under its edit lock; ends when the turn does (or the task is stopped: the turn too). */
 async function agentTask(app: App, task: Claimed, io: TaskIo): Promise<unknown> {
@@ -384,9 +403,15 @@ async function agentTask(app: App, task: Claimed, io: TaskIo): Promise<unknown> 
   io.signal.addEventListener("abort", stopTurn, { once: true });
   // One message an attempt: a retry (here or on another machine, whose chat came from the cloud) is a new message.
   const sendId = `${task.taskId}-${task.attempts ?? 0}`;
+  const { model, budget } = turnArgs(parse(task.args));
   try {
+    // This machine's agent turns at their most (agent_slots.ts): it waits for one to end, saying so.
+    for (let full = mayStartTurn(app, id); full !== null; full = mayStartTurn(app, id)) {
+      io.progress(0, `waiting for an agent slot: ${full}`);
+      await sleep(SLOT_POLL_MS, io.signal);
+    }
     const by = task.ownerName ?? "Someone";
-    await local(app, "POST", `/api/projects/${project}/agent`, { text: `${by} (from the farm): ${instruction}`, send_id: sendId });
+    await local(app, "POST", `/api/projects/${project}/agent`, { text: `${by} (from the farm): ${instruction}`, send_id: sendId, ...(model === undefined ? {} : { model }), ...(budget === undefined ? {} : { budget_usd: String(budget) }) });
     io.progress(0.1, "the agent is working");
     const began = Date.now();
     let started = false;

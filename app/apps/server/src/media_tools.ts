@@ -9,6 +9,7 @@ import * as broll from "./broll.ts";
 import { readAttached, type Attached } from "./chat_attachments.ts";
 import { CHAT_PICTURES, fetchPicture, keptPicture } from "./chat_pictures.ts";
 import { subKey } from "./agent.ts";
+import * as agentSlots from "./agent_slots.ts";
 import * as archive from "./archive.ts";
 import * as missingMedia from "./missing_media.ts";
 import * as diag from "./diag.ts";
@@ -572,9 +573,15 @@ function sentBefore(app: App, id: string, sendId: string): Taken | null {
 async function agentSendRoute(context: RouteContext<App>): Promise<Response> {
   const { app } = context;
   const id = context.params.id ?? "";
-  const given = await body(context, "AgentMessage", ["text"], ["attachments", "effort", "model", "playhead", "send_id"]);
+  const given = await body(context, "AgentMessage", ["text"], ["attachments", "budget_usd", "effort", "model", "playhead", "send_id"]);
   const said = given.text!.trim();
   if (said === "") throw bad("say something");
+  // `edit do --budget`: this message's turn stops once it has spent that many US dollars (agent_slots.ts).
+  if (given.budget_usd !== null) {
+    const usd = Number(given.budget_usd);
+    if (!Number.isFinite(usd) || usd <= 0 || usd > 1000) throw bad("budget_usd is a number of US dollars, more than 0 and at most 1000");
+    agentSlots.setBudget(id, usd);
+  }
   const sendId = given.send_id ?? null;
   if (sendId === null) return sortedJson(await takeMessage(context, said, given, null));
   if (!/^[\w-]{1,100}$/u.test(sendId)) throw bad("send_id is up to 100 letters, digits, dashes and underscores");

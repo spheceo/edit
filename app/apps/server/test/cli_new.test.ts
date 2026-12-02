@@ -6,6 +6,7 @@ import * as nodePath from "node:path";
 
 import { target } from "../src/cli_client.ts";
 import { clock, noteLine } from "../src/cli_feedback.ts";
+import { turnFlags } from "../src/cli_farm.ts";
 import { channelNamed, defaultChannel, run as editNew, START, type Channel } from "../src/cli_new.ts";
 import { stateLines, type State } from "../src/cli_project.ts";
 import { parseTime, run as stills, timeName } from "../src/cli_stills.ts";
@@ -61,6 +62,13 @@ test("a note is one line that fits the terminal: its time, id, the footage there
   expect(narrow).toContain("…  [open]");
 });
 
+test("edit do's --budget is US dollars and --model is passed on as given", () => {
+  const given = (values: Record<string, string>) => ({ get: (name: string) => values[name] });
+  expect(turnFlags(given({ budget: "$12.50", model: "opus" }))).toEqual({ budget: 12.5, model: "opus" });
+  expect(turnFlags(given({}))).toEqual({});
+  expect(() => turnFlags(given({ budget: "lots" }))).toThrow("--budget is US dollars");
+});
+
 test("a project's state reads as lines: its import, agent, lock, renders, export, farm tasks, waits and questions", () => {
   const state: State = {
     id: "p1-1",
@@ -88,9 +96,10 @@ test("a project's state reads as lines: its import, agent, lock, renders, export
 });
 
 test("the new commands are in the help, and only the ones that ask Edit to do something start it", () => {
-  for (const words of ["edit new <script-url>", "edit answer <id> <question> <value>", "edit feedback <id|review link>", "edit feedback done|unfixed|answer", "edit stills <id> <time>"]) expect(HELP).toContain(words);
+  for (const words of ["edit new <script-url>", "edit answer <id> <question> <value>", "edit feedback <id|review link>", "edit feedback done|unfixed|answer", "edit stills <id> <time>", "edit agents", "--budget <usd>"]) expect(HELP).toContain(words);
   expect(startsServer("new", ["https://docs.google.com/document/d/x"])).toBe(true);
   expect(startsServer("stills", ["k3x", "0:14"])).toBe(true);
+  expect(startsServer("agents", [])).toBe(false);
   expect(startsServer("feedback", ["k3x"])).toBe(false);
   expect(startsServer("feedback", ["done", "n1", "trimmed"])).toBe(true);
 });

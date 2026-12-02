@@ -28,6 +28,7 @@ import * as reviewGuard from "./review_guard.ts";
 import { nowMs, writeAtomic } from "./files.ts";
 import { crashed, isBug } from "./guard.ts";
 import * as agentLibrary from "./agent_library.ts";
+import * as agentSlots from "./agent_slots.ts";
 import * as channels from "./channels.ts";
 import * as addons from "./addons.ts";
 import * as addonTools from "./addon_tools.ts";
@@ -1146,6 +1147,8 @@ export class Agents implements seams.AgentPanel {
     const code = effects.workshop(this.store, projectOf(project));
     // What a teacher has saved since, read before the turn's instructions are made.
     await Promise.all([agentLibrary.refreshSkills(), channels.refresh()]);
+    // A budget the caller set for this turn (`edit do --budget`, agent_slots.ts).
+    const budget = agentSlots.takeBudget(project);
     const options: claude.Options = {
       ...claude.baseOptions(binary, code),
       model: chat.model ?? this.turnModel(project),
@@ -1159,7 +1162,7 @@ export class Agents implements seams.AgentPanel {
       includePartialMessages: true,
       // A stop for a runaway turn (a whole edit is a few hundred tool calls); a turn
       // driven by review notes, which nobody's watching, gets a tighter one (the audit, Oct 23).
-      ...(reviewGuard.inReviewTurn(project) ? { maxTurns: REVIEW_MAX_TURNS, maxBudgetUsd: REVIEW_MAX_USD } : { maxTurns: MAX_TURNS }),
+      ...(reviewGuard.inReviewTurn(project) ? { maxTurns: REVIEW_MAX_TURNS, maxBudgetUsd: Math.min(REVIEW_MAX_USD, budget ?? REVIEW_MAX_USD) } : { maxTurns: MAX_TURNS, ...(budget === undefined ? {} : { maxBudgetUsd: budget }) }),
     };
     // The edit agent compacts near the model's whole window (1M), not near 180k (Sphe, Nov 12: picture-heavy work, "it compares a
     // bunch of things at the same time", and compaction drops what it just studied; on trial: the turn log says its time and tokens).

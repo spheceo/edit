@@ -5,7 +5,7 @@
 // how it ended, and without `--wait` leaves the waiting to the server.
 //
 //   edit export <id> [--review] [--on <machine>] [--wait[=review|full]] [--notify]
-//   edit do <id> "<instruction>" [--on <machine>] [--wait] [--notify]
+//   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine>] [--wait] [--notify]
 //   edit tasks [-f] [--all]                the queue (yours; everyone's for an admin with --all), live with -f
 //   edit task <id> [logs [-f]|cancel|retry|move <machine>]
 //   edit machines                          load, idle, power, encoders, footage held, build, what runs, up or down
@@ -43,6 +43,8 @@ type Task = {
   chunks: { total: number; done: number; running: number; machines: number } | null;
   result?: string | null;
   children?: Task[];
+  /** Its place in its machine's line, in words ("2nd on kenobi, after l6ihm · starts ~12 min"; farm/queue.ts). */
+  place?: string;
 };
 type Machine = {
   name: string;
@@ -77,6 +79,7 @@ const pct = (fraction: number) => `${Math.round(fraction * 100)}%`;
 export function where(t: Task): string {
   if (t.chunks !== null && t.state === "running") return `${t.chunks.done}/${t.chunks.total} chunks on ${t.chunks.machines} machine${t.chunks.machines === 1 ? "" : "s"}`;
   if (t.state === "queued") return t.why ?? "waiting for a machine";
+  if (t.place !== undefined) return t.place;
   if (t.state === "placed") return `next on ${t.machine ?? "?"}`;
   return t.machine ?? (t.pinned !== null ? `for ${t.pinned}` : "");
 }
@@ -94,7 +97,7 @@ export function taskRows(tasks: Task[]): Record<string, unknown>[] {
     project: (t.projectName ?? t.projectId ?? "").slice(0, 32),
     what: t.what.slice(0, 40),
     state: t.state === "failed" && t.error ? `failed: ${t.error.slice(0, 40)}` : t.state,
-    where: where(t).slice(0, 60),
+    where: where(t).slice(0, 90),
     progress: t.state === "running" ? `${pct(t.progress)}${t.step ? ` ${t.step.slice(0, 30)}` : ""}${left(t)}` : t.state === "done" ? "100%" : "",
     when: ago(t.endedAt ?? t.startedAt ?? t.createdAt),
   }));
@@ -148,7 +151,7 @@ export function waitOf(kind: "export" | "review" | "agent", given: { has(name: s
   throw new Error(kind === "review" ? "--wait, --wait=review (the link) or --wait=full (its full-quality file too)" : "--wait follows it to its end");
 }
 
-async function create(kind: "export" | "review" | "agent", project: string, instruction: string | undefined, on: string | undefined, wait: false | "task" | "full", json: boolean, notify = false): Promise<void> {
+async function create(kind: "export" | "review" | "agent", project: string, instruction: string | undefined, on: string | undefined, wait: false | "task" | "full", json: boolean, turn: { model?: string; budget?: number } = {}, notify = false): Promise<void> {
   // A full id that isn't here is still sent (a prod project from a dev Edit, a cloud one not brought here yet).
   const id = await resolveProject(project).then(
     (found) => found.id,
@@ -157,7 +160,7 @@ async function create(kind: "export" | "review" | "agent", project: string, inst
       throw error;
     },
   );
-  const made = await api<{ taskId: string; shortId: string; state: string; machine: string | null; why: string | null }>("POST", "/api/farm/tasks", { kind, project: id, ...(instruction === undefined ? {} : { instruction }), ...(on === undefined ? {} : { on }) });
+  const made = await api<{ taskId: string; shortId: string; state: string; machine: string | null; why: string | null }>("POST", "/api/farm/tasks", { kind, project: id, ...(instruction === undefined ? {} : { instruction }), ...(on === undefined ? {} : { on }), ...turn });
   if (!wait || json) print(json && !wait, made, () => `${made.shortId}  ${made.state === "placed" ? `on ${made.machine}` : (made.why ?? made.state)}`);
   const full = kind === "review" ? { what: "full", project: id, since: String(Date.now()) } : null;
   // --notify alone: the server waits (a watch) and tells the desktop, the shell goes on (cli_wait.ts).
@@ -173,6 +176,15 @@ async function create(kind: "export" | "review" | "agent", project: string, inst
   if (code !== 0) process.exit(code);
 }
 
+/** `edit do`'s --budget (US dollars) and --model, checked. */
+export function turnFlags(given: { get(name: string): string | undefined }): { model?: string; budget?: number } {
+  const model = given.get("model");
+  const usd = given.get("budget");
+  const budget = usd === undefined ? undefined : Number(usd.replace(/^\$/u, ""));
+  if (budget !== undefined && (!Number.isFinite(budget) || budget <= 0)) throw new Error(`--budget is US dollars (5, 12.50), not ${usd}`);
+  return { ...(model === undefined ? {} : { model }), ...(budget === undefined ? {} : { budget }) };
+}
+
 /** Runs one of the farm's `edit` commands (`args[0]` is its name). */
 export async function run(args: string[]): Promise<void> {
   const [command, ...rest] = args;
@@ -181,14 +193,15 @@ export async function run(args: string[]): Promise<void> {
   try {
     switch (command) {
       case "export": {
-        if (words[0] === undefined) throw new Error("edit export <project> [--review] [--on <machine>] [--wait[=review|full]] [--notify]");
+        if (words[0] === undefined) throw new Error("edit export <project> [<project2> …] [--review] [--on <machine>] [--wait[=review|full]] [--notify]");
         const kind = given.has("review") ? "review" : "export";
-        await create(kind, words[0], undefined, given.get("on"), waitOf(kind, given), given.json, given.has("notify"));
+        // Several projects: a task each, sent together, each followed on its own (#40: "queue up both exports").
+        await Promise.all(words.map((project) => create(kind, project, undefined, given.get("on"), waitOf(kind, given), given.json, {}, given.has("notify"))));
         return;
       }
       case "do": {
-        if (words[0] === undefined || words.length < 2) throw new Error('edit do <project> "<instruction>" [--on <machine>] [--wait]');
-        await create("agent", words[0], words.slice(1).join(" "), given.get("on"), waitOf("agent", given), given.json, given.has("notify"));
+        if (words[0] === undefined || words.length < 2) throw new Error('edit do <project> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine>] [--wait]');
+        await create("agent", words[0], words.slice(1).join(" "), given.get("on"), waitOf("agent", given), given.json, turnFlags(given), given.has("notify"));
         return;
       }
       case "tasks": {

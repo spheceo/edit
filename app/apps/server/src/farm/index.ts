@@ -25,6 +25,7 @@ import { BUILD } from "../version.ts";
 import { boatHere, clusterHere } from "./boat.ts";
 import { convex } from "./convex.ts";
 import { demandWanted, noteDemand, type Demand } from "./demand.ts";
+import { diskWhy } from "./disk.ts";
 import { execute } from "./run.ts";
 import { Worker } from "./worker.ts";
 
@@ -78,13 +79,20 @@ async function claudeReady(kind: "own" | "boat"): Promise<boolean> {
   return claude.ready;
 }
 
+/** Heavy work's yes or no with the disk counted: no while an export found it short here (disk.ts `diskWhy`). */
+function mayHeavy(may: { ok: true } | { ok: false; why: string }): { ok: true } | { ok: false; why: string } {
+  if (!may.ok) return may;
+  const disk = diskWhy();
+  return disk === null ? may : { ok: false, why: `waiting for ${disk}` };
+}
+
 /** What this machine says of itself each heartbeat (editFarm:heartbeat's arguments). */
 export async function beatArgs(app: App): Promise<Record<string, unknown>> {
   const home = app.store.home;
   // A minute-old reading is fine for the queue's placing (headroom.ts `quietly`).
   const room = quietly(headroom);
   const small = quietly(() => mayRun("small"));
-  const heavy = quietly(() => mayRun("heavy"));
+  const heavy = mayHeavy(quietly(() => mayRun("heavy")));
   const held = await footageHeld(app);
   const measured = speeds.read(home);
   const kind = kindHere(home);
@@ -146,7 +154,11 @@ export function start(app: App): void {
     // Signed out: nothing to say as nobody, and nothing taken.
     signedIn: () => accounts.hasSession(),
     // Fresh readings (every 5 s) only while it runs farm work: then the person coming back must be seen at once.
-    mayRun: (size, memoryBytes) => (made.busy() !== null ? mayRun(size, memoryBytes) : quietly(() => mayRun(size, memoryBytes))),
+    // Heavy work waits, too, for the disk an export found short here (disk.ts).
+    mayRun: (size, memoryBytes) => {
+      const may = made.busy() !== null ? mayRun(size, memoryBytes) : quietly(() => mayRun(size, memoryBytes));
+      return size === "heavy" ? mayHeavy(may) : may;
+    },
     onHeadroomChange,
     execute: (task, io) => execute(app, { backend, machineId }, task, io),
     // Kicked: a boat cluster ends at once (its workers deleted, its head stopped).

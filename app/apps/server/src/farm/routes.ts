@@ -24,6 +24,7 @@ import { BUILD } from "../version.ts";
 import { type Backend, convex, support } from "./convex.ts";
 import { devEdit } from "./index.ts";
 import { exportEstimates } from "./plan.ts";
+import { places, placeLine, type QueueMachine, type QueueTask } from "./queue.ts";
 
 /** How long `edit on` waits for the other machine's answer by default, and at most. */
 const ON_WAIT_S = 180;
@@ -49,7 +50,7 @@ async function call<T>(work: () => Promise<T>): Promise<Response> {
 type Created = { taskId: string; shortId: string; state: string; machine: string | null; why: string | null };
 
 /** A new task: an export, a review link or an agent turn, placed by Convex (or onto `on`). */
-export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; options?: unknown; watermark?: unknown }): Promise<Created> {
+export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; options?: unknown; watermark?: unknown; model?: unknown; budget?: unknown }): Promise<Created> {
   const kind = given.kind;
   if (kind !== "export" && kind !== "review" && kind !== "agent") throw bad("kind: export, review or agent");
   if (typeof given.project !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/u.test(given.project)) throw bad("Name the project.");
@@ -69,7 +70,10 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
     const instruction = typeof given.instruction === "string" ? given.instruction.trim() : "";
     if (instruction === "") throw bad("Say what the agent should do.");
     if (instruction.length > 20_000) throw bad("An instruction is at most 20,000 characters.");
-    args = { instruction };
+    // `edit do --model --budget`: the turn's model, and the US dollars it may spend (run.ts `turnArgs`).
+    if (given.model !== undefined && (typeof given.model !== "string" || !/^[\w.:[\]-]{1,80}$/u.test(given.model))) throw bad("model: a model's name, as Claude Code takes it (opus, sonnet, claude-opus-5-5…)");
+    if (given.budget !== undefined && (typeof given.budget !== "number" || !Number.isFinite(given.budget) || given.budget <= 0 || given.budget > 1000)) throw bad("budget: US dollars, more than 0 and at most 1000");
+    args = { instruction, ...(given.model === undefined ? {} : { model: given.model }), ...(given.budget === undefined ? {} : { budget: given.budget }) };
     what = instruction.replace(/\s+/g, " ").slice(0, 300);
     estimates = { seconds: TURN_S, memoryBytes: 1e9, footageBytes: 0 };
   } else if (given.options !== undefined) {
@@ -174,6 +178,19 @@ async function answerOf(detail: string): Promise<string> {
   }
 }
 
+/**
+ * The queue with each waiting or running task's place in its machine's line (queue.ts): `place` ("2nd on kenobi,
+ * after l6ihm · starts ~12 min") and its numbers (`placed`). The machines are read beside it; unread, it's the queue alone.
+ */
+export async function withPlaces(backend: Backend, args: Record<string, unknown>): Promise<unknown[]> {
+  const [tasks, machines] = await Promise.all([backend.query<(QueueTask & Record<string, unknown>)[]>("tasks", args), backend.query<QueueMachine[]>("machines", {}).catch(() => [] as QueueMachine[])]);
+  const placed = places(tasks, machines);
+  return tasks.map((t) => {
+    const at = placed.get(t.shortId);
+    return at === undefined ? t : { ...t, place: placeLine(t, at), placed: at };
+  });
+}
+
 const id = (context: RouteContext<App>) => {
   const given = context.params.id ?? "";
   if (!/^[a-zA-Z0-9_-]{3,120}$/u.test(given)) throw bad("Give a task's id or short id.");
@@ -182,7 +199,7 @@ const id = (context: RouteContext<App>) => {
 
 export function routes(router: Router<App>): void {
   const b = (context: RouteContext<App>) => backendFor.make(context.app);
-  router.get("/api/farm/tasks", (context) => call(() => b(context).query("tasks", { all: context.query.get("all") === "1", ...(context.query.has("limit") ? { limit: Number(context.query.get("limit")) } : {}) })));
+  router.get("/api/farm/tasks", (context) => call(() => withPlaces(b(context), { all: context.query.get("all") === "1", ...(context.query.has("limit") ? { limit: Number(context.query.get("limit")) } : {}) })));
   router.post("/api/farm/tasks", async (context) => {
     const given = await readJson<Record<string, unknown>>(context);
     return call(() => createTask(context.app, b(context), given ?? {}));

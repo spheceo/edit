@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as nodePath from "node:path";
 
 import { target } from "../src/cli_client.ts";
-import { clock, isOpen, noteLine } from "../src/cli_feedback.ts";
+import { clock, isOpen, noteLine, saidLine } from "../src/cli_feedback.ts";
 import { turnFlags } from "../src/cli_farm.ts";
 import { channelNamed, defaultChannel, run as editNew, START, type Channel } from "../src/cli_new.ts";
 import { stateLines, type State } from "../src/cli_project.ts";
@@ -65,9 +65,20 @@ test("a note is one line that fits the terminal: its time, id, the footage there
   const line = noteLine(left, 120);
   expect(line.length).toBeLessThanOrEqual(120);
   expect(line).toContain("Marc: Cut the pause here, it drags (+1 reply)  [left open: Edit");
+  // A short status shows whole.
+  expect(noteLine({ ...note, status: "fixed here, not shared yet" }, 120)).toEndWith("Marc: Cut the pause here, it drags (+1 reply)  [fixed here, not shared yet]");
   expect(line.endsWith("…]")).toBe(true);
   expect(noteLine(left, 70)).toContain("Marc: Cut");
+  // A review note's long id is shown by its start, which edit feedback done takes.
+  expect(noteLine({ ...note, id: "s575ybdtq0r1m2n3b4v5c6x7z8a9s0d1" }, 120)).toStartWith(" 1:14  s575ybdtq0  Dave's");
   expect([note, left, { ...note, status: "done" }, { ...note, status: "fixed here, not shared yet" }].map(isOpen)).toEqual([true, true, false, false]);
+});
+
+test("edit feedback done says how the note stands in words, not the tool's JSON", () => {
+  const said = JSON.stringify({ changed: ["0.00–3.00s"], clips: 1, note: "s57abc", status: "fixed in the edit; not on the review yet" });
+  expect(saidLine(said)).toBe("s57abc: fixed in the edit; not on the review yet (changed: 0.00–3.00s)");
+  expect(saidLine(JSON.stringify({ changed: [], note: "s57abc", status: "fixed", warning: "nothing you changed" }))).toBe("s57abc: fixed\nnothing you changed");
+  expect(saidLine("left s57abc open, saying why on the review")).toBe("left s57abc open, saying why on the review");
 });
 
 test("edit do's --budget is US dollars and --model is passed on as given", () => {

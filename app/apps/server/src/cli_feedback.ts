@@ -7,7 +7,7 @@
 //   edit feedback unfixed <note> "<reason>"      left open, saying why (feedback_unfixed)
 //   edit feedback answer <note> "<answer>"       a question answered (feedback_answer)
 //
-// A note is its id as listed (a review note's, or app:<id> for the team's own notes in Edit); the project is found
+// A note is its id as listed (the start of a review note's, or app:<id> for the team's own notes in Edit); the project is found
 // from it when this machine has heard the review, else given with --project.
 
 import { api, flags, resolveProject } from "./cli_client.ts";
@@ -35,16 +35,34 @@ export function isOpen(note: Pick<Note, "status">): boolean {
  * width and the note's words were cut to nothing).
  */
 export function noteLine(note: Note, width: number): string {
-  const head = `${note.at === null ? "    " : clock(note.at).padStart(5)}  ${note.id}  ${note.clip === null ? "" : `${note.clip.slice(0, 28)}  `}`;
+  // A review note by the start of its id, which `edit feedback done` takes as well (a unique start of six or more).
+  const id = note.on === "review" && note.id.length > 12 ? note.id.slice(0, 10) : note.id;
+  const head = `${note.at === null ? "    " : clock(note.at).padStart(5)}  ${id}  ${note.clip === null ? "" : `${note.clip.slice(0, 28)}  `}`;
   const said = `${note.author === "" ? "" : `${note.author}: `}${note.text.replace(/\s+/gu, " ")}${note.replies.length > 0 ? ` (+${note.replies.length} repl${note.replies.length === 1 ? "y" : "ies"})` : ""}`;
   const room = Math.max(16, width - head.length);
   const status = note.status.replace(/\s+/gu, " ");
-  // The words take up to two thirds of what's left; the status what remains of it, and never less than "[left open: …]".
-  const words = Math.min(said.length, Math.ceil(room * (2 / 3)));
-  const statusRoom = Math.max(16, room - words);
+  // The words come first; the status takes the rest, as much as it needs up to 30 columns ("[fixed here, not shared
+  // yet]" whole) and more when the words leave it room: a reason is cut, never the words, unless the line is narrow.
+  const need = status.length + 4;
+  const words = Math.min(said.length, Math.max(10, room - Math.min(need, 30)));
+  const statusRoom = Math.min(need, Math.max(16, room - words));
   const tail = status.length + 4 <= statusRoom ? `  [${status}]` : `  [${status.slice(0, statusRoom - 5).trimEnd()}…]`;
   const left = Math.max(10, room - tail.length);
   return `${head}${said.length > left ? `${said.slice(0, left - 1)}…` : said}${tail}`;
+}
+
+/** What marking a note said, in words: feedback_done answers JSON (how it stands, what changed, a warning), the others a line. */
+export function saidLine(said: string): string {
+  let value: unknown;
+  try {
+    value = JSON.parse(said);
+  } catch {
+    return said;
+  }
+  if (typeof value !== "object" || value === null) return said;
+  const one = value as { note?: unknown; status?: unknown; changed?: unknown; warning?: unknown; check?: unknown };
+  const changed = Array.isArray(one.changed) && one.changed.length > 0 ? ` (changed: ${one.changed.join(", ")})` : "";
+  return [`${typeof one.note === "string" ? one.note : "the note"}: ${typeof one.status === "string" ? one.status : "done"}${changed}`, ...[one.warning, one.check].filter((line): line is string => typeof line === "string")].join("\n");
 }
 
 const ACTIONS = { done: ["feedback_done", "summary"], unfixed: ["feedback_unfixed", "reason"], answer: ["feedback_answer", "answer"] } as const;
@@ -66,7 +84,7 @@ export async function run(args: string[]): Promise<void> {
     else ({ id: project, note: id } = await api<{ id: string; note: string }>("GET", `/api/host/note-project?note=${encodeURIComponent(note)}`));
     const parts = await callTool(tool, { project_id: project, note: id, [key]: words.join(" ") }, project);
     const said = parts.map((part) => part.text ?? "").join("\n").trim();
-    console.log(given.json ? JSON.stringify({ note: id, project, said }, null, 2) : said || "done");
+    console.log(given.json ? JSON.stringify({ note: id, project, said }, null, 2) : saidLine(said) || "done");
     return;
   }
   const found = await resolveProject(first);

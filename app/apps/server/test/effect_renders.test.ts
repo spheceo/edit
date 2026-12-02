@@ -557,7 +557,8 @@ test.skipIf(chrome === null)("renders take turns at a chunk's end: another proje
     expect(draws.length).toBe(2);
     expect(draws.reduce((sum, span) => sum + Number(span.attrs?.frames ?? 0), 0)).toBe(180);
     expect(draws[0]!.attrs?.seek_avg_ms).toBeGreaterThan(0);
-    expect(String(draws[0]!.attrs?.pages)).toMatch(/^\d+ at [\d.]+ fps, \d+ at [\d.]+ fps$/u);
+    // One "N at X fps" per page: as many pages as the machine draws in (2 here, 4 on CI's Macs).
+    expect(String(draws[0]!.attrs?.pages)).toMatch(/^\d+ at [\d.]+ fps(, \d+ at [\d.]+ fps)+$/u);
     expect(longLine.spans.some((span) => span.name === "chunk drawn" && (span.n ?? 0) >= 1)).toBe(true);
     for (const name of ["open pages", "load pages", "join", "put in", "save into the project"]) expect(longLine.spans.some((span) => span.name === name)).toBe(true);
     // The card's render is under the export that waited on it, and that wait names it.

@@ -2889,7 +2889,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       // draws, beside every other write under way (storage.ts claims), the disk's floor kept; the cleaner asked once.
       need = renderBytes(frame, toDraw, duration);
       let left = storage.spare(dir, need, WORK_FLOOR_BYTES);
-      if (left < 0 && storage.askForRoom(storage.freeBytes(dir) - left) > 0) left = storage.spare(dir, need, WORK_FLOOR_BYTES);
+      if (left < 0 && (await storage.askForRoomAsync(storage.freeBytes(dir) - left)) > 0) left = storage.spare(dir, need, WORK_FLOOR_BYTES);
       if (left < 0) throw new DiskShort(-left);
       claim.bytes = need;
       const pixels = frame.width * frame.height;
@@ -3051,7 +3051,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
     held = 0;
     claim.bytes = 0;
     let room = storage.spare(dir, chunkBytes, WORK_FLOOR_BYTES, claim);
-    if (room < 0 && storage.askForRoom(storage.freeBytes(dir) - room) > 0) room = storage.spare(dir, chunkBytes, WORK_FLOOR_BYTES, claim);
+    if (room < 0 && (await storage.askForRoomAsync(storage.freeBytes(dir) - room)) > 0) room = storage.spare(dir, chunkBytes, WORK_FLOOR_BYTES, claim);
     if (room < 0) throw new DiskShort(-room);
     claim.bytes = chunkBytes;
     try {

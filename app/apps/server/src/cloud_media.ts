@@ -1970,7 +1970,7 @@ export function cutsBetterHere(error: unknown): boolean {
 async function wholeHere(cache: string, original: Original): Promise<string> {
   const dir = scratchDir(cache);
   const short = () => -storage.spare(dir, original.size, storage.KEEP_FREE_LEAST_BYTES);
-  if (short() > 0) storage.askForRoom(storage.freeBytes(dir) + short());
+  if (short() > 0) await storage.askForRoomAsync(storage.freeBytes(dir) + short());
   if (short() > 0) {
     throw new Error(`There isn't room on ${THIS_MACHINE} for ${original.name} (${(original.size / 1e9).toFixed(1)} GB) to cut its excerpts here.`);
   }

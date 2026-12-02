@@ -333,16 +333,12 @@ export async function readiness(app: App, id: string, waiting: boolean): Promise
   const left = files.filter((file) => !file.here).reduce((sum, file) => sum + (file.size - file.done), 0);
   // The open project's footage keeps to the work's floor and a gigabyte (storage.ts `footageFloor`); this is asked by its editor.
   const floor = storage.CACHE_FLOOR_BYTES;
-  let spare = storage.spare(cache, 0, floor) + storage.claimedBytes();
-  // Short of room for it: projects not in work make room first (oldest first, whole: cache_cleanup.ts `makeRoom`), at
-  // most every few minutes however often this is asked; what still doesn't fit plays from the cloud, said below.
-  if (keeping && left > spare) {
-    // The cleaner's pass runs here, on the thread, when it's asked (cache_cleanup.ts `makeRoom`): said, so a hold names it.
-    // Only while it's asked: it's asked at most every few minutes, however often this is (storage.ts `askForRoom`).
-    thread.note(`GET /api/projects/{id}/footage/ready: asking the cache cleaner for room (cache_cleanup.ts makeRoom)`);
-    if (storage.askForRoom(storage.freeBytes(cache) + left - spare) > 0) spare = storage.spare(cache, 0, floor) + storage.claimedBytes();
-    thread.note("GET /api/projects/{id}/footage/ready");
-  }
+  const spare = storage.spare(cache, 0, floor) + storage.claimedBytes();
+  // Short of room for it: projects not in work make room first (oldest first, whole: cache_cleanup.ts `makeRoomAsync`),
+  // at most every few minutes however often this is asked; what still doesn't fit plays from the cloud, said below.
+  // The pass gives the thread back as it goes and isn't waited for here (#26: run on the thread it held it for
+  // seconds): what it frees is counted at the editor's next look, a few seconds on.
+  if (keeping && left > spare) void storage.askForRoomAsync(storage.freeBytes(cache) + left - spare);
   if (!keeping) room = "This Mac's disk is too full to keep the footage, so it plays from the cloud.";
   // Only while bytes are still to come (every byte down, a file not yet whole here needs no more room: it said "Only
   // 2.0 of the 2.0 GB fits"), what fits rounded down so it never reads as all of it.

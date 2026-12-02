@@ -12,18 +12,29 @@ function onDisk<T>(disk: { free: () => number; total: number; makeRoom?: (wanted
   const realFree = storage.diskHooks.free;
   const realTotal = storage.diskHooks.total;
   const realRoom = storage.diskHooks.makeRoom;
+  const realRoomAsync = storage.diskHooks.makeRoomAsync;
   storage.resetRoom();
   storage.diskHooks.free = disk.free;
   storage.diskHooks.total = () => disk.total;
   storage.diskHooks.makeRoom = disk.makeRoom ?? (() => 0);
-  try {
-    return body();
-  } finally {
+  storage.diskHooks.makeRoomAsync = async (wanted) => (disk.makeRoom ?? (() => 0))(wanted);
+  const restore = () => {
     storage.diskHooks.free = realFree;
     storage.diskHooks.total = realTotal;
     storage.diskHooks.makeRoom = realRoom;
+    storage.diskHooks.makeRoomAsync = realRoomAsync;
     storage.resetRoom();
+  };
+  let result: T;
+  try {
+    result = body();
+  } catch (error) {
+    restore();
+    throw error;
   }
+  if (result instanceof Promise) return result.finally(restore) as T;
+  restore();
+  return result;
 }
 
 test("Edit keeps 15 GB free on any disk; copies kept to play sooner stop there, never under the cache's hard floor", () => {
@@ -42,7 +53,7 @@ test("Edit keeps 15 GB free on any disk; copies kept to play sooner stop there, 
   expect(storage.cacheFloor("/x")).toBeGreaterThanOrEqual(storage.CACHE_FLOOR_BYTES);
 });
 
-test("the disk's room: what's free less every write's claim and a new one's need, over its floor; the cleaner asked at most every few minutes", () => {
+test("the disk's room: what's free less every write's claim and a new one's need, over its floor; the cleaner asked at most every few minutes", async () => {
   onDisk({ free: () => 3 * GB, total: 100 * GB }, () => {
     expect(storage.spare("/x", 1 * GB)).toBe(1 * GB);
     const one = storage.claim(0.5 * GB);
@@ -60,10 +71,10 @@ test("the disk's room: what's free less every write's claim and a new one's need
     expect(storage.spare("/x", 1 * GB, storage.CACHE_FLOOR_BYTES)).toBe(3 * GB - 1 * GB - storage.CACHE_FLOOR_BYTES);
   });
   const asked: number[] = [];
-  onDisk({ free: () => 3 * GB, total: 100 * GB, makeRoom: (wanted) => (asked.push(wanted), 7) }, () => {
-    expect(storage.askForRoom(4 * GB, 1_000_000)).toBe(7);
-    expect(storage.askForRoom(4 * GB, 1_060_000)).toBe(0);
-    expect(storage.askForRoom(4 * GB, 1_000_000 + 5 * 60_000)).toBe(7);
+  await onDisk({ free: () => 3 * GB, total: 100 * GB, makeRoom: (wanted) => (asked.push(wanted), 7) }, async () => {
+    expect(await storage.askForRoomAsync(4 * GB, 1_000_000)).toBe(7);
+    expect(await storage.askForRoomAsync(4 * GB, 1_060_000)).toBe(0);
+    expect(await storage.askForRoomAsync(4 * GB, 1_000_000 + 5 * 60_000)).toBe(7);
   });
   expect(asked).toEqual([4 * GB, 4 * GB]);
 });

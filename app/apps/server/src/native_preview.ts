@@ -323,7 +323,7 @@ function cutNext(): void {
   // The cleaner asked for the room (a few minutes apart at most, never what an open project plays).
   if (wanted > 0) {
     setTimeout(() => {
-      storage.askForRoom(storage.freeBytes(dir) + wanted);
+      void storage.askForRoomAsync(storage.freeBytes(dir) + wanted);
     }, 0).unref?.();
   }
 }

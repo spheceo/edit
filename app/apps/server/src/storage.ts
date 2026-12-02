@@ -119,7 +119,7 @@ export function cacheFloor(dir: string): number {
 // cold stretch waiting on R2. The footage of a project open here and being watched is the work at hand, as an import or
 // an export is: it is kept down to the floor work keeps (`CACHE_FLOOR_BYTES`: macOS's last gigabyte, its swap's room,
 // and a gigabyte for the work that can't stream, an effect's render or an export), and the cleaner lets go of the
-// projects that aren't open first (cache_cleanup.ts `makeRoom`, asked through `askForRoom` where it's short). Every
+// projects that aren't open first (cache_cleanup.ts `makeRoomAsync`, asked through `askForRoomAsync` where it's short). Every
 // other copy keeps the cache's floor as before.
 
 /** A project is open here while its page warms its footage, or the editor said it's open, within this long (cache_cleanup.ts keeps it as long). */
@@ -199,15 +199,18 @@ const ROOM_EVERY_MS = 5 * 60_000;
 let roomAsked = 0;
 
 /**
- * The cleaner asked to free the disk until `wanted` bytes are free (cache_cleanup.ts `makeRoom`: the least recently
- * used copies, never a project open in the last ten minutes nor any copy touched in the last hours), at most once
- * every few minutes; what it freed.
+ * The cleaner asked to free the disk until `wanted` bytes are free (cache_cleanup.ts `makeRoomAsync`: the least
+ * recently used copies, never a project open in the last ten minutes nor any copy touched in the last hours), at most
+ * once every few minutes; what it freed. For work in the background: a whole copy, a piece for the window, an effect's
+ * render, work waiting for room. Its pass gives the server's thread back as it goes: run on the thread (`makeRoom`),
+ * it held kenobi's server 2.3 to 8.8 s each time, every five minutes while its disk was short (Dec 2, #26: "rmSync ←
+ * answerNow ← atOnce", "readdirSync ← answerNow").
  */
-export function askForRoom(wanted: number, now = Date.now()): number {
+export async function askForRoomAsync(wanted: number, now = Date.now()): Promise<number> {
   if (now - roomAsked < ROOM_EVERY_MS) return 0;
   roomAsked = now;
   try {
-    return diskHooks.makeRoom(wanted);
+    return await diskHooks.makeRoomAsync(wanted);
   } catch {
     return 0;
   }
@@ -229,7 +232,7 @@ export function roomLine(what: string, need: number, has: number, then = "try ag
   return `${what} needs about ${gb(need)} GB free and ${THIS_MACHINE} has ${gb(Math.max(has, 0))} GB. Free some space, then ${then}.`;
 }
 
-/** Room asked for straight from the cleaner (a person's action: not held to `askForRoom`'s every few minutes). */
+/** Room asked for straight from the cleaner (a person's action: not held to `askForRoomAsync`'s every few minutes). */
 function makeRoomNow(wanted: number): number {
   try {
     return diskHooks.makeRoom(wanted);
@@ -289,6 +292,7 @@ export function roomFor(dir: string, bytes: number): boolean {
  * for starting but gentler on what's kept. With the room there, nothing is given up (the work's own start asks as it
  * needs); short, the cleaner is asked for only what's missing, every few minutes, and not at all when even everything
  * it could take wouldn't do (JJ, Nov 22: `admit` on each look cleared about 4 GB of his copies for room he'd never reach).
+ * It's asked gently (`askForRoomAsync`), so the room it makes lets the work go at the look after.
  */
 export function roomToGoOn(dir: string, bytes: number, now = Date.now()): boolean {
   if (!(bytes > 0) || !Number.isFinite(freeBytes(dir))) return true;
@@ -296,7 +300,8 @@ export function roomToGoOn(dir: string, bytes: number, now = Date.now()): boolea
   if (left() >= 0) return true;
   const most = mayGoOn(dir);
   if (most !== null && left() + most < 0) return false;
-  askForRoom(freeBytes(dir) - left(), now);
+  // Asked gently: what it frees is there for the next look (#26).
+  void askForRoomAsync(freeBytes(dir) - left(), now);
   return left() >= 0;
 }
 

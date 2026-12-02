@@ -190,12 +190,12 @@ function fetchNext(most = AT_ONCE, only?: Waiting): void {
   // The cleaner asked for the room the next one needs (a few minutes apart, never what an open project plays): what it frees may take it.
   if (wanted > 0) {
     setTimeout(() => {
-      // The cleaner's pass runs here, on the thread, when it's asked (cache_cleanup.ts `makeRoom`): said, so a hold
-      // names it rather than whatever page ask came last (Nov 21).
-      thread.note("whole copies: asking the cache cleaner for room (cache_cleanup.ts makeRoom)");
-      const freed = storage.askForRoom(storage.freeBytes(dir) + wanted);
-      thread.note("whole copies: starting what's waiting (local_previews.ts fetchNext)");
-      if (freed > 0) fetchNext();
+      // The cleaner's pass gives the thread back as it goes (cache_cleanup.ts `makeRoomAsync`; asked on the thread, it
+      // held kenobi's server 2.3 to 8.8 s every few minutes, #26).
+      void storage.askForRoomAsync(storage.freeBytes(dir) + wanted).then((freed) => {
+        thread.note("whole copies: starting what's waiting (local_previews.ts fetchNext)");
+        if (freed > 0) fetchNext();
+      });
     }, 0).unref?.();
   }
 }

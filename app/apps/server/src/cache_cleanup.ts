@@ -1631,7 +1631,7 @@ function saidFreed(freed: number, wanted: number): void {
 /**
  * Room for work that needs `wanted` bytes free on the cache's disk and hasn't
  * them (an import or an export about to be refused: storage.ts `admit`; a
- * whole copy or an effect's render with no room: `askForRoom`): what the
+ * whole copy or an effect's render with no room: `askForRoomAsync`): what the
  * pass would take for it (see the top), from the ledger, with no walk of the
  * disk: nobody's copies, then projects not in work, whole and oldest first,
  * and only with the disk under its hard floor a project in work that isn't
@@ -1972,7 +1972,7 @@ export function heapSummary(): string {
 
 /** Cleans now and then: a few minutes after the start, then hourly (a day of imports and exports filled the disk). */
 export function startCleaning(app: App): () => void {
-  // Work with no room asks the cleaner for it (storage.ts `askForRoom`, `admit`).
+  // Work with no room asks the cleaner for it (storage.ts `askForRoomAsync`, `admit`).
   diskHooks.makeRoom = (wanted) => makeRoom(app, wanted);
   diskHooks.makeRoomAsync = (wanted) => makeRoomAsync(app, wanted);
   ledger.useRoots(ledgerOf.rootsOf(app.store.home, app.store.cacheDir()));

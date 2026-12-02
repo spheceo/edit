@@ -173,6 +173,44 @@ export function bringBack(cache: string, project: string, file: string, out: str
   }
 }
 
+/**
+ * A render of `name`'s code `key` another computer made (or this one, before its cache let it go), brought down from
+ * the cloud to `out` rather than drawn again (#48, Dec 2: opening a finished edit on kenobi rendered all its effects
+ * again, though another computer had made every one). A render is named by its code's version (effects.ts `codeKey`:
+ * the files' content, Edit's runtime, the fonts and the frame's size, nothing of the computer), so the one up under
+ * the same name is the same picture. Looked for as the project's own (`keyOf`), then as another of its effects whose
+ * code is the same files (12 hearing screens of one page: copied in the cloud, not drawn or sent again). False when
+ * there's none; a failure to reach the cloud is none too (it's drawn here, as before).
+ */
+export async function fetchRender(app: App, project: string, name: string, key: string, alike: readonly string[], out: string): Promise<boolean> {
+  if (!cloud.enabled()) return false;
+  const own = keyOf(project, `${name}-${key}.mp4`);
+  try {
+    let found = await cloud.has(own);
+    for (const other of alike) {
+      if (found) break;
+      const theirs = keyOf(project, `${other}-${key}.mp4`);
+      // Copied, not fetched and sent up again: the cloud's own copy of it, under this effect's name.
+      if (await cloud.has(theirs)) found = (await cloud.copy(theirs, own)) !== null;
+    }
+    if (!found) return false;
+    const began = Date.now();
+    const here = cachePath(app.store.cacheDir(), own);
+    if (!fs.existsSync(here)) await cloud.download(own, here);
+    fs.mkdirSync(parent(out)!, { recursive: true });
+    if (!fs.existsSync(out)) fs.linkSync(here, out);
+    // On the list of this computer's, so it goes from the cloud once two newer ones are in use (`inUse`).
+    const known = read(app.store.home);
+    remember(known, project, name, own);
+    write(app.store.home, known);
+    diag.info("effects", `${project}: ${name}'s render of this code brought from the cloud in ${((Date.now() - began) / 1000).toFixed(1)} s, not drawn again`);
+    return true;
+  } catch (error) {
+    diag.warn("effects", `${project}: ${name}'s render looked for in the cloud: ${diag.messageOf(error)}; drawn here`);
+    return false;
+  }
+}
+
 /** A deleted project's renders: every one it used and every one this computer knows of, gone from the cloud. */
 export async function forgetProject(app: App, project: string, used: (string | null | undefined)[]): Promise<void> {
   const known = read(app.store.home);

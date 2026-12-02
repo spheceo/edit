@@ -2610,8 +2610,22 @@ async function drawIn(app: App, render: Render, turn: Turn): Promise<boolean> {
   const frames = join(dir, `${name}-${key}.frames`);
   // Drawn before and kept in the cache since it went up (effect_cloud.ts): that file again, not drawn again.
   if (!fs.existsSync(out) && effectCloud.bringBack(app.store.cacheDir(), project, `${name}-${key}.mp4`, out)) diag.info("effects", `${project}: ${name}'s render of this code was here already`);
+  // Made on another computer (or an effect here of the same files): brought down from the cloud, not drawn again (#48).
+  if (!fs.existsSync(out) && isCloudProject(app, project)) {
+    const alike = needed(app.store, project).filter((one) => one.name !== name && one.current?.key === key).map((one) => one.name);
+    await effectCloud.fetchRender(app, project, name, key, alike, out);
+  }
   if (fs.existsSync(out)) return false;
   return drawAndJoin(app, render, live.project, dir, frames, out, turn);
+}
+
+/** Whether `project` is one of the cloud's here (its renders go up and can come down). */
+function isCloudProject(app: App, project: string): boolean {
+  try {
+    return cloudProjects.cloudOf(app)?.isCloud(project) === true;
+  } catch {
+    return false;
+  }
 }
 
 /** A render's video, drawn and joined, put in place of the effect's still: outside the slot, so the next render draws meanwhile. */
@@ -2632,8 +2646,19 @@ async function place(app: App, render: Render): Promise<void> {
   // Code changed while the video was made: the next render takes over.
   if (keyOf(app.store, project, folder(app.store, project, name), frame) !== key) throw new Outdated();
   // Saved only into a project this computer is editing (its lock held here): elsewhere the render waits in its folder
-  // and is placed once this computer edits it again (Dec 1, #35).
-  if (!editingHere(app, project)) throw new NotHeldHere(project, "its lock isn't held here");
+  // and is placed once this computer edits it again (Dec 1, #35). It goes up all the same, under its code's version, so
+  // the computer that does edit it brings it down rather than drawing it again (`fetchRender`, #48).
+  if (!editingHere(app, project)) {
+    if (isCloudProject(app, project)) {
+      const up = await seams.cloudMedia.renderUp(app, project, out, probe, name).catch((error: unknown) => {
+        diag.warn("effects", `${project}: ${name}'s render didn't go up: ${diag.messageOf(error)}`);
+        return null;
+      });
+      // Known here, so it goes from the cloud with this effect's older renders (effect_cloud.ts `inUse`).
+      if (up?.cloud != null) effectCloud.replaced(app.store.home, project, name, up.cloud.original);
+    }
+    throw new NotHeldHere(project, "its lock isn't held here");
+  }
   // A cloud project's graphic only ever names the cloud's copy: the render goes up first, then it's saved with its key.
   const made = await seams.cloudMedia.renderUp(app, project, out, probe, name);
   if (keyOf(app.store, project, folder(app.store, project, name), frame) !== key) throw new Outdated();

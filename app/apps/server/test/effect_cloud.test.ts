@@ -1,11 +1,12 @@
 // Edit V2's effect renders kept to what an edit can use (effect_cloud.ts):
 // two in the cloud an effect, one copy on the disk, none for what's gone.
 
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 
+import * as cloud from "../src/cloud.ts";
 import { previewable } from "../src/cloud_playback.ts";
 import * as effectCloud from "../src/effect_cloud.ts";
 
@@ -165,6 +166,46 @@ test("what a render that stopped left (its PNG frames, a join cut short) goes an
     for (const path of [resuming, lately]) expect(fs.existsSync(path)).toBe(true);
   } finally {
     effectCloud.renderingNow.is = before;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a render of the same code another computer made is brought down from the cloud, or copied from an effect of the same files", async () => {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), "edit-fetch-render-"));
+  const app = { store: { home: dir, cacheDir: () => join(dir, "cache") } } as never;
+  const there = new Set<string>([effectCloud.keyOf("p1", "court-b-0123456789ab.mp4")]);
+  const copied: [string, string][] = [];
+  const spies = [
+    spyOn(cloud, "enabled").mockReturnValue(true),
+    spyOn(cloud, "has").mockImplementation(async (key) => there.has(key)),
+    spyOn(cloud, "copy").mockImplementation(async (from, to) => {
+      copied.push([from, to]);
+      there.add(to);
+      return 5;
+    }),
+    spyOn(cloud, "download").mockImplementation(async (key, dest) => {
+      fs.mkdirSync(join(dest, ".."), { recursive: true });
+      fs.writeFileSync(dest, key);
+    }),
+  ];
+  try {
+    const out = join(dir, "renders", "court-a-0123456789ab.mp4");
+    // Its own isn't there; court-b's of the same code is: copied in the cloud, then brought down as its own.
+    expect(await effectCloud.fetchRender(app, "p1", "court-a", "0123456789ab", ["court-b"], out)).toBe(true);
+    const own = effectCloud.keyOf("p1", "court-a-0123456789ab.mp4");
+    expect(copied).toEqual([[effectCloud.keyOf("p1", "court-b-0123456789ab.mp4"), own]]);
+    expect(fs.readFileSync(out, "utf8")).toBe(own);
+    // One file: the cache's copy is the render's.
+    expect(fs.statSync(out).ino).toBe(fs.statSync(effectCloud.cachePath(join(dir, "cache"), own)).ino);
+    // Known here, so it goes with the effect's older renders.
+    expect(JSON.parse(fs.readFileSync(join(dir, "cloud", "effect-renders.json"), "utf8"))).toEqual({ p1: { "court-a": [own] } });
+    // None of this code anywhere: drawn here.
+    expect(await effectCloud.fetchRender(app, "p1", "court-c", "ffffffffffff", ["court-b"], join(dir, "renders", "court-c-ffffffffffff.mp4"))).toBe(false);
+    // The cloud not reached: drawn here too, never an error.
+    spyOn(cloud, "has").mockRejectedValue(new Error("could not reach the relay"));
+    expect(await effectCloud.fetchRender(app, "p1", "court-d", "0123456789ab", [], join(dir, "renders", "court-d-0123456789ab.mp4"))).toBe(false);
+  } finally {
+    for (const spy of spies) spy.mockRestore();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -120,6 +120,11 @@ export interface Options {
   quiet?: boolean;
   /** Never said in the human log (its caller logs it already: a tool call's own timing). */
   silent?: boolean;
+  /**
+   * A job's start (ms since the epoch) when it was known to be one only after it began: a removal run is one once its
+   * plan queues a piece, and begins with that plan (removal_schedule.ts). Never later than now.
+   */
+  startedAt?: number;
 }
 
 const context = new AsyncLocalStorage<Span | null>();
@@ -163,12 +168,12 @@ export class Span {
   readonly subject: string | undefined;
   readonly key: string | undefined;
   readonly title: string | undefined;
-  readonly start = Date.now();
+  readonly start: number;
   readonly isWait: boolean;
   readonly area: string;
   readonly quiet: boolean;
   readonly silent: boolean;
-  private readonly began = performance.now();
+  private readonly began: number;
   private readonly root: Span;
   private readonly up: Span | null;
   private attrsHeld: Attrs | undefined;
@@ -199,6 +204,9 @@ export class Span {
     this.title = ownJob ? options.title : undefined;
     this.attrsHeld = options.attrs === undefined ? undefined : { ...options.attrs };
     this.isWait = isWait;
+    const now = Date.now();
+    this.start = up === null && options.startedAt !== undefined ? Math.min(now, options.startedAt) : now;
+    this.began = performance.now() - (now - this.start);
     this.area = options.area ?? up?.area ?? kind;
     this.quiet = options.quiet === true;
     this.silent = options.silent === true;

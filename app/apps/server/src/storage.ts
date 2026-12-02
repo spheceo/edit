@@ -15,6 +15,7 @@ import * as os from "node:os";
 
 import { ledger } from "./ledger.ts";
 import { THIS_MACHINE } from "./machine.ts";
+import * as trace from "./trace.ts";
 
 export { ledger };
 
@@ -210,7 +211,8 @@ export async function askForRoomAsync(wanted: number, now = Date.now()): Promise
   if (now - roomAsked < ROOM_EVERY_MS) return 0;
   roomAsked = now;
   try {
-    return await diskHooks.makeRoomAsync(wanted);
+    // A wait of whatever asked (trace.ts), the cleaner's pass for it a job under it.
+    return await trace.wait("room on the disk", () => diskHooks.makeRoomAsync(wanted), { attrs: { wanted_bytes: wanted } });
   } catch {
     return 0;
   }
@@ -235,7 +237,7 @@ export function roomLine(what: string, need: number, has: number, then = "try ag
 /** Room asked for straight from the cleaner (a person's action: not held to `askForRoomAsync`'s every few minutes). */
 function makeRoomNow(wanted: number): number {
   try {
-    return diskHooks.makeRoom(wanted);
+    return trace.wait("room on the disk", () => diskHooks.makeRoom(wanted), { attrs: { wanted_bytes: wanted } });
   } catch {
     return 0;
   }

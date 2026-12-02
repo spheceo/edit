@@ -35,8 +35,10 @@ import { clipEnd, fps as fpsOf, reusedMedia, trackOf } from "./project.ts";
 import * as asks from "./removal_asks.ts";
 import * as removal from "./removal_lesson.ts";
 import * as sections from "./removal_sections.ts";
+import { SILENT } from "./removal_priority.ts";
 import * as blur from "./text_blur.ts";
 import * as tools from "./tools.ts";
+import * as trace from "./trace.ts";
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
@@ -722,8 +724,9 @@ export async function ensure(app: App, id: string): Promise<void> {
   // Pull any synced cloud removal state & tracks for `id` once before planning on a new computer.
   if (cloud.enabled() && !pulledState.has(id)) {
     pulledState.add(id);
-    const pulled = await asks.pullCloudState(app.store.home, id);
-    if (pulled?.tracks !== undefined && pulled.tracks.length > 0) await blur.pullTracks(app, pulled.tracks);
+    // Each a stage of the plan under way (removal_schedule.ts: a run's), nothing with none.
+    const pulled = await trace.step("its removal from the cloud", () => asks.pullCloudState(app.store.home, id), SILENT);
+    if (pulled?.tracks !== undefined && pulled.tracks.length > 0) await trace.step("its tracks from the cloud", () => blur.pullTracks(app, pulled.tracks!), SILENT);
     if (!current()) return;
     live = app.store.get(id);
     if (live === null) return;
@@ -732,16 +735,16 @@ export async function ensure(app: App, id: string): Promise<void> {
   }
   // The files not read by the finder yet are read in the background (`whenFound` plans again as each is done).
   if (taken && (found.available() || cloud.enabled())) {
-    const wants = await findWants(live.project, app);
+    const wants = await trace.step("what the finder reads", () => findWants(live!.project, app), SILENT);
     // Stopped while it worked out what to read: no finder work for it.
     if (!current()) return;
     // Hydrate any shared R2 finder records before planning so a moved project reuses them immediately.
-    await found.hydrate(app, wants);
+    await trace.step("the finder's boxes from the cloud", () => found.hydrate(app, wants), SILENT);
     if (!current()) return;
     found.ensure(app, id, wants);
   }
-  const plans = taken ? await blurPlan(app, live.project) : [];
-  if (plans.length > 0) await blur.hydrate(app, plans);
+  const plans = taken ? await trace.step("plan the blur", () => blurPlan(app, live!.project), SILENT) : [];
+  if (plans.length > 0) await trace.step("its tracks from the cloud", () => blur.hydrate(app, plans), SILENT);
   if (!current()) return;
   const stoppedNow = isStoppedNow();
   const knownMedia = await knownMediaOf(app, live.project, plans);

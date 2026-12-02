@@ -46,6 +46,7 @@ import * as playing from "./playing.ts";
 import { freshId } from "./project.ts";
 import * as seams from "./seams.ts";
 import { NotHeldHere } from "./store.ts";
+import * as trace from "./trace.ts";
 import { needsSignIn, signInRefused, WAITING_FOR_PROJECT, WAITING_FOR_SIGN_IN, waits } from "./text_blur.ts";
 import { folderOf, PREFIX, shownSeconds, sourceOf, stampOf } from "./text_removal.ts";
 
@@ -160,7 +161,7 @@ async function keepMark(app: App, source: string, text: string): Promise<Mark> {
   const file = modelFile(app, source);
   fs.mkdirSync(join(app.store.cacheDir(), "watermarks"), { recursive: true });
   writeAtomic(file, text);
-  if (cloud.enabled()) await cloud.uploadFile(file, modelKey(source));
+  if (cloud.enabled()) await trace.step("upload its mark", () => cloud.uploadFile(file, modelKey(source)), priority.SILENT);
   const mark = markOfText(text);
   marks.set(source, { at: Date.now(), mark });
   return mark;
@@ -176,17 +177,24 @@ export async function learn(app: App, media: Media, hint: Box | null = null, kee
   const run = engine();
   if (run === null) throw new ApiError(409, "This Edit can't take watermarks out yet: update it.");
   const source = await sourceOf(media);
-  const input = await cloudMedia.originalInput(app.store.cacheDir(), media);
-  const avoid = [...(await stampOf(app, media, input).catch(() => [])), ...keep];
-  await playing.whenIdle(() => false, playing.YIELD_MOST_MS);
-  let text: string;
-  try {
-    text = await run.learn(input, [media.width || 1280, media.height || 720], media.duration ?? 0, hint, avoid, () => {});
-  } catch (error) {
-    if (!NO_MARK.test(diag.messageOf(error))) throw error;
-    diag.info("watermark", `${media.name}: no see-through mark (${diag.messageOf(error)})`);
+  const input = await trace.step("the footage", () => cloudMedia.originalInput(app.store.cacheDir(), media), priority.SILENT);
+  const avoid = [...(await trace.step("the camera's stamp", () => stampOf(app, media, input), priority.SILENT).catch(() => [])), ...keep];
+  await givingWayToAPlay(() => playing.whenIdle(() => false, playing.YIELD_MOST_MS));
+  // No mark there is an answer, not a failure of the stage.
+  const learned = await trace.step("learn its mark", () => run.learn(input, [media.width || 1280, media.height || 720], media.duration ?? 0, hint, avoid, () => {}).then(
+    (text) => ({ text }),
+    (error: unknown) => {
+      if (!NO_MARK.test(diag.messageOf(error))) throw error;
+      return { none: diag.messageOf(error) };
+    },
+  ), priority.SILENT);
+  if ("none" in learned) {
+    diag.info("watermark", `${media.name}: no see-through mark (${learned.none})`);
+    trace.attrs({ mark: "none" });
     return keepMark(app, source, noneOf(hint));
   }
+  const text = learned.text;
+  trace.attrs({ mark: "found" });
   diag.info("watermark", `${media.name}: its mark learned`);
   return keepMark(app, source, text);
 }
@@ -256,7 +264,7 @@ export function shelfIn(dir: string, useCloud: () => boolean = () => cloud.enabl
       const file = here(source, done.key!.slice(done.key!.lastIndexOf("/") + 1));
       if (!fs.existsSync(file)) {
         fs.mkdirSync(join(dir, folderOf(source)), { recursive: true });
-        await cloud.download(done.key!, file);
+        await trace.step("download its strip", () => cloud.download(done.key!, file), priority.SILENT);
       }
       return file;
     },
@@ -267,7 +275,10 @@ export function shelfIn(dir: string, useCloud: () => boolean = () => cloud.enabl
       fs.mkdirSync(join(dir, folderOf(source)), { recursive: true });
       if (file === null) writeAtomic(local, "{}");
       else if (file !== local) fs.renameSync(file, local);
-      if (useCloud()) await cloud.uploadFile(local, key).catch((error: unknown) => diag.warn("watermark", `keeping ${name} in the cloud: ${diag.messageOf(error)}`));
+      if (useCloud()) {
+        const bytes = fs.statSync(local, { throwIfNoEntry: false })?.size ?? 0;
+        await trace.step("upload its strip", () => cloud.uploadFile(local, key), { ...priority.SILENT, attrs: { bytes } }).catch((error: unknown) => diag.warn("watermark", `keeping ${name} in the cloud: ${diag.messageOf(error)}`));
+      }
       return { ...done, key: done.box === null ? null : key };
     },
     async forget(source, done, hash) {
@@ -326,6 +337,8 @@ interface Job {
   from: number;
   to: number;
   model: Model;
+  /** When it was queued (its wait in the line, in its stage's facts). */
+  queuedAt: number;
   /** The person's Stop came while it was under way (`stop`). */
   stopped?: boolean;
   /** Edit called it off: it made no headway (`HEADWAY`); why, said in its piece. */
@@ -349,11 +362,17 @@ export const givesWayTo = { render: (): boolean => false };
 
 /** Whether the engine's cells give way now: an export running here, a play watched, or a render someone waits on (the engine's `wait_for_foreground`). */
 function givingWay(app: App): boolean {
-  if (playing.isPlaying() || givesWayTo.render()) return true;
+  return givingWayTo(app) !== null;
+}
+
+/** What the cells give way to now, in words (their stage's wait while it lasts), or null. */
+function givingWayTo(app: App): string | null {
+  if (playing.isPlaying()) return "a play here";
+  if (givesWayTo.render()) return "a render someone waits on";
   try {
-    return app.exports.localRunning?.() ?? app.exports.running();
+    return (app.exports.localRunning?.() ?? app.exports.running()) ? "an export here" : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -416,6 +435,7 @@ interface Look {
   source: string;
   hint: Box | null;
   keep: Box[];
+  queuedAt: number;
 }
 
 const pieces = new Map<string, Map<string, Piece>>();
@@ -532,7 +552,7 @@ export async function ensure(app: App, id: string, hints: Hints = hintsFor.proje
   const live = app.store.get(id);
   if (live === null || engine() === null) return;
   const stopsBefore = stops.get(id) ?? 0;
-  const { cells, unknown } = await plan(app, live.project, hints);
+  const { cells, unknown } = await trace.step("plan watermarks", () => plan(app, live.project, hints), priority.SILENT);
   // Stopped while it planned: nothing queued from it.
   if ((stops.get(id) ?? 0) !== stopsBefore) return;
   for (const { media, source } of unknown) {
@@ -543,7 +563,7 @@ export async function ensure(app: App, id: string, hints: Hints = hintsFor.proje
     }
     if (Date.now() - (lookFailed.get(source) ?? 0) < LOOK_AGAIN_AFTER_MS) continue;
     looking.set(source, new Set([id]));
-    looks.push({ project: id, media, source, hint: hints.hint(source), keep: hints.keep });
+    looks.push({ project: id, media, source, hint: hints.hint(source), keep: hints.keep, queuedAt: Date.now() });
   }
   for (const cell of cells) {
     const key = pieceKey(cell.media.id, cell.from);
@@ -557,8 +577,11 @@ export async function ensure(app: App, id: string, hints: Hints = hintsFor.proje
       note(id, { media: cell.media.id, name: cell.media.name, from: cell.from, to: cell.to, state: cell.done.box === null ? "none" : "done" });
       if (cell.done.box !== null) {
         try {
-          const file = await shelfOf(app).bring(cell.source, cell.done);
-          await place(app, id, cell.media, cell.from, cell.done.box, file);
+          // Laid from the shelf: a stage of the project's run (its lay, and the strip brought down first when it isn't here).
+          await trace.within(priority.spanOf(id), async () => {
+            const file = await shelfOf(app).bring(cell.source, cell.done!);
+            await place(app, id, cell.media, cell.from, cell.done!.box!, file);
+          });
         } catch (error) {
           // Kept on the shelf: brought down once signed in, laid once this computer edits the project (#23, #35).
           const why = signInRefused(error) ? "signin" : error instanceof NotHeldHere ? "project" : null;
@@ -572,7 +595,7 @@ export async function ensure(app: App, id: string, hints: Hints = hintsFor.proje
     // Stopped while a cached cell above was brought in: the rest stay unqueued (a Stop can't take out what isn't queued yet).
     if ((stops.get(id) ?? 0) !== stopsBefore) return;
     note(id, { media: cell.media.id, name: cell.media.name, from: cell.from, to: cell.to, state: "queued", tries: known?.tries ?? 0 });
-    queue.push({ project: id, media: cell.media, source: cell.source, from: cell.from, to: cell.to, model: cell.model });
+    queue.push({ project: id, media: cell.media, source: cell.source, from: cell.from, to: cell.to, model: cell.model, queuedAt: Date.now() });
   }
   drain(app);
 }
@@ -637,20 +660,30 @@ function drain(app: App): void {
   }
 }
 
-/** Looks at one file for its mark; then every project waiting on it brought up to date (its cells queued, or nothing). */
+/**
+ * Looks at one file for its mark; then every project waiting on it brought up to date (its cells queued, or nothing).
+ * A stage of the run of the project that queued it ("look for its mark": the mark kept in the cloud, else learned here).
+ */
 async function lookAt(app: App, look: Look): Promise<void> {
   const waiting = looking.get(look.source) ?? new Set([look.project]);
+  const span = priority.runs.of(look.project)?.child("look for its mark", { ...priority.SILENT, attrs: { media: look.media.id, queued_ms: Date.now() - look.queuedAt } }) ?? null;
   try {
-    const mark = await markOf(app, look.source);
-    if (mark === null || (isNone(mark) && look.hint !== null)) await learn(app, look.media, look.hint, look.keep);
+    await trace.within(span, async () => {
+      const mark = await trace.step("its mark from the cloud", () => markOf(app, look.source), priority.SILENT);
+      if (mark === null || (isNone(mark) && look.hint !== null)) await learn(app, look.media, look.hint, look.keep);
+      else trace.attrs({ mark: isNone(mark) ? "none" : "found", kept: true });
+    });
+    span?.end();
   } catch (error) {
     // Refused the sign-in: looked at again once signed in, not in twelve hours (#23).
     if (signInRefused(error)) {
+      span?.end("cancelled", WAITING_FOR_SIGN_IN);
       diag.info("watermark", `${look.media.name}: looking for its mark waits for a sign-in`);
       for (const project of waiting) waits.onWait(project, "signin");
       looking.delete(look.source);
       return;
     }
+    span?.fail(error);
     lookFailed.set(look.source, Date.now());
     diag.warn("watermark", `${look.media.name}: looking for its mark: ${diag.messageOf(error)}`);
   } finally {
@@ -661,11 +694,57 @@ async function lookAt(app: App, look: Look): Promise<void> {
   }
 }
 
+/**
+ * How a cell's stage ends (its run's "watermark cell"): cleaned or no mark there is done; stopped by the person or
+ * waiting (a sign-in, the project) is cancelled; called off (no headway), not clean or failed is failed, with why.
+ */
+function endCell(span: trace.Span | null, job: Job, piece: Piece, notClean: string | null): void {
+  if (span === null) return;
+  span.set({ ...(piece.left === undefined ? {} : { left: piece.left }), ...(piece.filled === undefined ? {} : { filled: piece.filled }) });
+  if (job.stopped === true) span.end("cancelled", "stopped by the person");
+  else if (notClean !== null) span.end("failed", notClean);
+  else if (piece.state === "done" || piece.state === "none") span.set({ result: piece.state === "none" ? "no mark there" : "cleaned" }).end();
+  else if (piece.state === "waiting") span.end("cancelled", piece.error);
+  else if (piece.state === "failed") span.end("failed", job.calledOff === undefined ? piece.error : `called off: ${job.calledOff}`);
+  else span.end("cancelled", job.calledOff === undefined ? "stopped" : `called off: ${job.calledOff}`);
+}
+
+/** `wait` (a play's), a wait of the stage it's in only when there's a play to give way to (each cell's look isn't a stage). */
+function givingWayToAPlay(wait: () => Promise<boolean>): Promise<boolean> {
+  return playing.isIdle() ? wait() : trace.wait("a play here", wait, priority.SILENT);
+}
+
+/** While the engine cleans, its stage says what it gives way to (an export, a play, a render someone waits on) as a wait. */
+function watchGivingWay(app: App, span: trace.Span | null): () => void {
+  if (span === null) return () => {};
+  const look = () => {
+    const to = givingWayTo(app);
+    if (to === null) span.working();
+    else span.waiting(to);
+  };
+  look();
+  const timer = setInterval(look, 1000);
+  (timer as { unref?: () => void }).unref?.();
+  return () => clearInterval(timer);
+}
+
 async function work(app: App, job: Job): Promise<void> {
-  const run = engine();
-  const label = `${job.media.name} ${job.from}–${job.to} s`;
   const tries = (pieces.get(job.project)?.get(pieceKey(job.media.id, job.from))?.tries ?? 0) + 1;
   const piece: Piece = { media: job.media.id, name: job.media.name, from: job.from, to: job.to, state: "running", tries };
+  // A stage of its project's run, from when it left the line: its footage, the engine's clean (waiting while it gives
+  // way), its strip kept, brought and laid.
+  const span = priority.runs.of(job.project)?.child("watermark cell", { ...priority.SILENT, attrs: { media: job.media.id, from: job.from, seconds: job.to - job.from, try: tries, queued_ms: Date.now() - job.queuedAt } }) ?? null;
+  const notClean = { why: null as string | null };
+  try {
+    await trace.within(span, () => clean(app, job, piece, notClean));
+  } finally {
+    endCell(span, job, piece, notClean.why);
+  }
+}
+
+async function clean(app: App, job: Job, piece: Piece, notClean: { why: string | null }): Promise<void> {
+  const run = engine();
+  const label = `${job.media.name} ${job.from}–${job.to} s`;
   note(job.project, piece);
   const stopped = () => job.stopped === true || job.calledOff !== undefined;
   // Its footage only the cloud has, signed out: it waits for the sign-in, never run into the relay's refusal (#23).
@@ -680,15 +759,18 @@ async function work(app: App, job: Job): Promise<void> {
   const out = join(dir, `${job.project}-${job.media.id}-${Math.round(job.from * 1000)}-${++workFiles}.watermark.mp4`);
   try {
     if (run === null) throw new Error("this Edit's engine can't take watermarks out");
-    const input = await cloudMedia.originalInput(app.store.cacheDir(), job.media);
-    const keep = await stampOf(app, job.media, input).catch(() => []);
+    const input = await trace.step("the footage", () => cloudMedia.originalInput(app.store.cacheDir(), job.media), priority.SILENT);
+    const keep = await trace.step("the camera's stamp", () => stampOf(app, job.media, input), priority.SILENT).catch(() => []);
     // Below a play, unless an export waits on this project (removal_priority.ts): then it goes on through it.
-    if (!priority.isWaitedOn(job.project) && !(await playing.whenIdle(() => stopped() || priority.isWaitedOn(job.project), playing.YIELD_MOST_MS))) {
+    if (!priority.isWaitedOn(job.project) && !(await givingWayToAPlay(() => playing.whenIdle(() => stopped() || priority.isWaitedOn(job.project), playing.YIELD_MOST_MS)))) {
       if (stopped()) return;
     }
     const started = Date.now();
     const headway = watchHeadway(app, job);
     let ended: { value: WatermarkRemoved | null } | null;
+    // The engine's clean, its time given way to an export, a play or a render someone waits on said as a wait.
+    const cleaning = trace.current()?.child("clean", priority.SILENT) ?? null;
+    const unwatch = watchGivingWay(app, cleaning);
     try {
       ended = await endedOrLetGo(
         run.remove(
@@ -698,7 +780,13 @@ async function work(app: App, job: Job): Promise<void> {
         ),
         stopped,
       );
+      if (ended === null) cleaning?.end("cancelled", `let go: ${job.calledOff ?? "stopped"}`);
+      else cleaning?.end();
+    } catch (error) {
+      cleaning?.end(job.calledOff !== undefined ? "failed" : stopped() ? "cancelled" : "failed", job.calledOff === undefined ? diag.messageOf(error) : `called off: ${job.calledOff}`);
+      throw error;
     } finally {
+      unwatch();
       headway.done();
     }
     if (ended === null) throw new Error("called off");
@@ -715,10 +803,11 @@ async function work(app: App, job: Job): Promise<void> {
       if (stopped()) return;
       piece.left = Math.round(found.left * 1000) / 1000;
       piece.filled = Math.round(found.filled * 1000) / 1000;
-      await reject(app, job.project, `watermark:${job.media.id}@${Math.round(job.from * 1000)}`, `${Math.round(found.left * 100)}% of the mark still found`, false);
+      notClean.why = `${Math.round(found.left * 100)}% of the mark still found`;
+      await reject(app, job.project, `watermark:${job.media.id}@${Math.round(job.from * 1000)}`, notClean.why, false);
       return;
     }
-    const done = await shelfOf(app).keep(job.source, found === null ? null : out, { from: job.from, to: job.to, box: found?.region ?? null }, job.model.hash);
+    const done = await trace.step("keep its strip", () => shelfOf(app).keep(job.source, found === null ? null : out, { from: job.from, to: job.to, box: found?.region ?? null }, job.model.hash), priority.SILENT);
     if (found === null || done.box === null) {
       piece.state = "none";
       return;
@@ -760,8 +849,12 @@ async function work(app: App, job: Job): Promise<void> {
 
 /** Puts a cell's strip in the project (clean_strips.ts lays it over the clips, under a text strip of the same frames). */
 async function place(app: App, id: string, footage: Media, from: number, box: Box, file: string): Promise<void> {
+  return trace.step("lay its strip", () => placeNow(app, id, footage, from, box, file), priority.SILENT);
+}
+
+async function placeNow(app: App, id: string, footage: Media, from: number, box: Box, file: string): Promise<void> {
   const probed: Probe = await probe(file);
-  await playing.whenProjectIdle(id);
+  await (playing.busyWith(id) ? trace.wait("a play of the project", () => playing.whenProjectIdle(id), priority.SILENT) : playing.whenProjectIdle(id));
   const to = from + probed.duration;
   // Edit's own write: never taking the lock of a project this computer doesn't hold (Dec 1, #35); `NotHeldHere` then.
   await app.store.update(id, "watermark removal", (project) => {
@@ -824,7 +917,8 @@ export async function reject(app: App, id: string, key: string, why: string, lai
   const again = (piece.tries ?? 1) < 2;
   note(id, { ...piece, state: "failed", error: why, ...(again ? {} : { gaveUp: true }) });
   diag.warn("watermark", `${id}: ${piece.name} ${piece.from}–${piece.to} s not clean (${why}): ${again ? "done again" : "left as it was"}`);
-  if (again) void ensure(app, id);
+  // Planned again as a stage of the project's run (a new run when it has ended: the agent's reject after it).
+  if (again) void trace.within(priority.runs.of(id), () => ensure(app, id));
   return again ? "done once more" : "given up on: their watermark stays there";
 }
 

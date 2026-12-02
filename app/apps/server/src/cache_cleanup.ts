@@ -76,6 +76,15 @@
 // `gently` off it, with a breath every few milliseconds (thread.ts). What a pass
 // reads again each hour (scripts' originals, projects' media, media keys) is
 // kept by each file's stamp and read again only once the file has changed.
+//
+// Each pass is a job in the timings (trace.ts, Sphe, Dec 2: know exactly how
+// long each stage takes): `edit timeline cache` the latest, its stages (the
+// chunk cache, cloud previews, the count, originals asked of R2, the cache,
+// old exports) and what it freed by kind; `edit timings --category cache`
+// every pass. Room asked for is a wait of whatever asked ("room on the disk",
+// storage.ts) with the cleaner's own pass for it a job under that wait. The
+// log keeps its one line a pass: what this computer holds, and what the pass
+// freed in how long.
 
 import * as fs from "node:fs";
 
@@ -107,6 +116,7 @@ import * as writerStore from "./writer/store.ts";
 import * as localRoom from "./local_first_room.ts";
 import type { Project } from "./model.ts";
 import { CACHE_FLOOR_BYTES, FREE_FLOOR_BYTES, diskHooks, keepFreeBytes, ledger } from "./storage.ts";
+import * as trace from "./trace.ts";
 
 /** A step of a pass that touches the disk, or gives the thread back (`breath`); what each answers is in `answerNow`. */
 type Op =
@@ -383,6 +393,22 @@ export interface CleanReport {
   files: number;
   bytes: number;
   removed: string[];
+  /** Bytes freed by kind (the ledger's: original, proxy, pieces…; previews, script copies, exports), for the pass's timings. */
+  kinds?: Record<string, number>;
+}
+
+/** `bytes` freed of `kind`, counted in `report.kinds`. */
+function freedOf(report: CleanReport, kind: string, bytes: number): void {
+  if (bytes <= 0) return;
+  report.kinds ??= {};
+  report.kinds[kind] = (report.kinds[kind] ?? 0) + bytes;
+}
+
+/** A pass's facts for its job: what it freed (all, and by kind), in how many files, and what this computer holds now. */
+function passFacts(report: CleanReport): trace.Attrs {
+  let held = 0;
+  for (const totals of ledger.disks().values()) held += totals.bytes;
+  return { freed_bytes: report.bytes, files: report.files, held_bytes: held, ...Object.fromEntries(Object.entries(report.kinds ?? {}).map(([kind, bytes]) => [`freed_${kind.replace(/[^a-z0-9]+/giu, "_")}_bytes`, bytes])) };
 }
 
 /**
@@ -436,6 +462,7 @@ export async function cleanCloudPreviews(
         removed.add(path);
         report.files += 1;
         report.bytes += stat.size;
+        freedOf(report, "previews", stat.size);
         if (report.removed.length < 50) report.removed.push(path);
       }
     }
@@ -1058,6 +1085,7 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
       return;
     }
     const bytes = yield* sizeOf(path, seen, stat);
+    const kind = ledger.get(path)?.kind ?? "other";
     if (!dryRun) {
       // Asked once more right before it goes (the size of a big folder is a walk of it, breaths and all).
       if (pinned(path)) return;
@@ -1073,6 +1101,7 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
     gone.add(path);
     report.files += 1;
     report.bytes += bytes;
+    freedOf(report, kind, bytes);
     if (report.removed.length < 50) report.removed.push(path);
   };
   const names = yield* listOf(cache);
@@ -1206,6 +1235,7 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
   if (pooled > 0) {
     report.bytes += pooled;
     report.files += 1;
+    freedOf(report, "research", pooled);
     if (report.removed.length < 50) report.removed.push(research.poolDir(app.store.home));
   }
   const free = () => (limits.free !== undefined ? limits.free + report.bytes : diskHooks.free(cache) + (dryRun ? report.bytes : 0));
@@ -1228,6 +1258,7 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
         if (!dryRun) ledger.forget(path);
         report.files += 1;
         report.bytes += bytes;
+        freedOf(report, "script copies", bytes);
         if (report.removed.length < 50) report.removed.push(path);
       },
       dryRun,
@@ -1678,19 +1709,33 @@ export async function makeRoomAsync(app: App, wanted: number): Promise<number> {
     return quick.bytes + (await waiting.freed);
   }
   const ask = { wanted, freed: Promise.resolve(0) };
-  ask.freed = inLane(async () => {
+  // The pass a job of its own (quiet: said when it fails or is slow), under the wait of whoever asked first.
+  const job = trace.job("cache", "room for work", { key: "cache:room", quiet: true, attrs: { wanted_bytes: wanted } });
+  job.waiting("the cache pass under way");
+  ask.freed = inLane(() => trace.within(job, async () => {
+    job.working();
     if (waiting === ask) waiting = null;
     thread.note("room asked of the cache for work");
     const cache = app.store.cacheDir();
-    const exported = archivedExports(app, ask.wanted) + (await trimChunkCache(cache));
+    const exported = archivedExports(app, ask.wanted) + (await trace.step("the chunk cache", () => trimChunkCache(cache)));
     if (diskHooks.free(cache) >= ask.wanted) return exported;
     // Local-first originals the last pass found in R2 have their used stretches cut first, so they can go (local_first_room.ts).
-    if (heldInR2.size > 0) await localRoom.keep(app, (path, bytes) => heldInR2.get(path) === bytes, doneLately, undefined, localProjects);
+    if (heldInR2.size > 0) await trace.step("local-first stretches kept", () => localRoom.keep(app, (path, bytes) => heldInR2.get(path) === bytes, doneLately, undefined, localProjects));
     const entries = ledger.covers(cache) ? ledger.all() : undefined;
-    const report = await cleanCacheGently(app, false, Date.now(), { freeBytes: ask.wanted, ...(entries === undefined ? {} : { entries }) }, doneLately);
+    const report = await trace.step("the cache", () => cleanCacheGently(app, false, Date.now(), { freeBytes: ask.wanted, ...(entries === undefined ? {} : { entries }) }, doneLately));
+    job.set({ ...passFacts(report), exports_bytes: exported });
     saidFreed(report.bytes, ask.wanted);
     return report.bytes + exported;
-  });
+  })).then(
+    (freed) => {
+      job.set({ wanted_bytes: ask.wanted }).end();
+      return freed;
+    },
+    (error: unknown) => {
+      job.fail(error);
+      throw error;
+    },
+  );
   waiting = ask;
   return quick.bytes + (await ask.freed);
 }
@@ -1739,30 +1784,34 @@ export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Pr
   return inLane(async () => {
     const cache = app.store.cacheDir();
     // The farm's chunk cache to its budget (export_farm.ts: nothing over what Edit keeps free), before the ledger is counted.
+    // Each a stage of the pass's job, when it has one (startCleaning's).
     thread.note("the hourly cache clean (the chunk cache)");
-    const trimmed = await trimChunkCache(cache);
+    const trimmed = await trace.step("the chunk cache", () => trimChunkCache(cache));
     thread.note("the hourly cache clean (cloud previews)");
-    const previews = await cleanCloudPreviews(app, false, head);
-    const done = await doneOnHome();
+    const previews = await trace.step("cloud previews", () => cleanCloudPreviews(app, false, head));
+    const done = await trace.step("done on Home", () => doneOnHome());
     doneLately = done;
     ledger.useRoots(ledgerOf.rootsOf(app.store.home, cache));
-    const entries = await ledger.rebuild();
+    const entries = await trace.step("count what's here", () => ledger.rebuild());
     thread.note("the hourly cache clean (originals asked of R2)");
-    const confirmed = await confirmOriginals(app, entries, done, now, head, new Set(), letGoMs);
+    const confirmed = await trace.step("originals asked of R2", () => confirmOriginals(app, entries, done, now, head, new Set(), letGoMs));
     // Room getting short: local-first originals R2 holds have their used stretches cut here, so they can go (local_first_room.ts).
     if (diskHooks.free(cache) < keepFreeBytes(cache) + LOCAL_SOON_BYTES) {
       thread.note("the hourly cache clean (local-first stretches kept)");
-      await localRoom.keep(app, (path) => confirmed.has(path), done, undefined, localProjects);
+      await trace.step("local-first stretches kept", () => localRoom.keep(app, (path) => confirmed.has(path), done, undefined, localProjects));
     }
     // Each said as it starts (thread.ts): until Nov 21 the next two kept the server's thread 3 to 4.4 s each hour on a
     // home of 14,000 cached files; now each gives it back every few milliseconds.
     thread.note("the hourly cache clean (the cache)");
-    const report = await cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed, ...(letGoMs === undefined ? {} : { letGoMs }) }, done);
+    const report = await trace.step("the cache", () => cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed, ...(letGoMs === undefined ? {} : { letGoMs }) }, done));
     thread.note("the hourly cache clean (old exports)");
-    const old = await cleanExports(app, false, now);
+    const old = await trace.step("old exports", () => cleanExports(app, false, now));
     pruneKeys();
     report.bytes += old.bytes + previews.bytes + trimmed;
     report.files += old.files + previews.files;
+    freedOf(report, "exports", old.bytes);
+    freedOf(report, "chunks", trimmed);
+    for (const [kind, bytes] of Object.entries(previews.kinds ?? {})) freedOf(report, kind, bytes);
     return report;
   });
 }
@@ -1986,24 +2035,29 @@ export function startCleaning(app: App): () => void {
       return;
     }
     running = true;
+    // Each pass a job (`edit timeline cache`): said in the log by its own line below (silent), its failure too.
+    const job = trace.job("cache", clean ? "cache clean" : "cache count", { key: "cache", silent: true, parent: null });
     try {
       if (!clean) {
         // The first count, soon after the start: room-making has it before the first pass, and what it reads of the
         // projects and scripts (`makeRoom` reads only what has changed since).
-        await inLane(async () => {
-          await ledger.rebuild();
-          await gently((function* (): Steps<void> {
+        await inLane(() => trace.within(job, async () => {
+          await trace.step("count what's here", () => ledger.rebuild());
+          await trace.step("projects and scripts read", () => gently((function* (): Steps<void> {
             yield* used(app, pendingUploads(app.store.home));
             yield* scriptOriginals(app.store.home);
-          })());
-        });
-        diag.info("cache", `this computer holds ${ledger.summary()} of Edit's (${heapSummary()})`);
+          })()));
+        }));
+        job.set(passFacts({ folders: 0, files: 0, bytes: 0, removed: [] })).end();
+        diag.info("cache", `this computer holds ${ledger.summary()} of Edit's (${heapSummary()}); counted in ${diag.human(job.elapsed())}`);
         return;
       }
-      const report = await cleanPass(app);
-      if (report.files > 0) diag.info("cache", `freed ${(report.bytes / 1e9).toFixed(2)} GB: ${report.files} files (no project uses them, half-written, of projects let go, or of projects not in work to keep ${(keepFreeBytes(app.store.cacheDir()) / 1e9).toFixed(0)} GB free)`);
-      diag.info("cache", `this computer holds ${ledger.summary()} of Edit's (${heapSummary()})`);
+      const report = await trace.within(job, () => cleanPass(app));
+      job.set(passFacts(report)).end();
+      const freed = report.files > 0 ? `; freed ${(report.bytes / 1e9).toFixed(2)} GB in ${report.files} files (no project uses them, half-written, of projects let go, or of projects not in work to keep ${(keepFreeBytes(app.store.cacheDir()) / 1e9).toFixed(0)} GB free)` : "";
+      diag.info("cache", `this computer holds ${ledger.summary()} of Edit's (${heapSummary()})${freed}; the pass took ${diag.human(job.elapsed())}`);
     } catch (error) {
+      job.fail(error);
       diag.warn("cache", `cleaning the cache: ${diag.messageOf(error)}`);
     } finally { running = false; }
   };

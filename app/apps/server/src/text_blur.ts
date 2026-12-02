@@ -46,9 +46,11 @@ import { native, type Box, type ScreenText } from "./native/index.ts";
 import { join } from "./paths.ts";
 import * as playing from "./playing.ts";
 import { addTrack, clipEnd, fps as fpsOf, freshId, sample } from "./project.ts";
+import * as priority from "./removal_priority.ts";
 import { round } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
 import { NotHeldHere } from "./store.ts";
+import * as trace from "./trace.ts";
 import { grow, same, slotsOf, track as trackRead, union, type Sample, type TrackPlan } from "./text_track.ts";
 
 export { TRACKED };
@@ -193,7 +195,9 @@ export function regionOf(plan: Pick<BlurPlan, "band" | "labels" | "subtitles" | 
 
 /** Their text's reads over source seconds [from, to) (text_track.ts `track`), giving way to a play between chunks. */
 export const track = (plan: TrackPlan, from: number, to: number, read: (times: number[], keep: number[]) => Promise<ScreenText[][]>): Promise<Sample[]> => trackRead(plan, from, to, read, async () => {
-  await playing.whenIdle(() => false, playing.YIELD_MOST_MS);
+  const wait = () => playing.whenIdle(() => false, playing.YIELD_MOST_MS);
+  // A wait of its read only when there's a play to give way to (not a stage between every chunk).
+  await (playing.isIdle() ? wait() : trace.wait("a play here", wait, priority.SILENT));
 });
 
 /** Their text's box at source second `t` of a track (see the top), null where there's none. */
@@ -532,6 +536,15 @@ const readingTracks = new Map<string, { result: Promise<Sample[] | null>; wanted
 const sharedTracks = new Set<string>();
 /** Tracks to read, each with its project (a media id like "m6" is only unique within one). */
 const queue: { key: string; project: string; run: () => Promise<void> }[] = [];
+/** Each stretch's stage of its project's run ("blur track"): how it ended, from its piece. */
+function endTrack(span: trace.Span | null, piece: BlurPiece, wanted: boolean): void {
+  if (span === null) return;
+  if (!wanted) span.end("cancelled", "stopped by the person");
+  else if (piece.state === "done") span.end();
+  else if (piece.state === "failed") span.end("failed", piece.why);
+  else if (piece.state === "waiting") span.end("cancelled", piece.why);
+  else span.end("cancelled", "not wanted any more");
+}
 let busy: Promise<void> | null = null;
 
 const trackKey = (source: string, from: number, to: number) => `${source}|${Math.round(from * 1000)}|${Math.round(to * 1000)}`;
@@ -624,21 +637,28 @@ function acquireTrack(app: App, id: string, plan: BlurPlan, from: number, to: nu
   const pending = readingTracks.get(key);
   if (pending !== undefined) {
     pending.wanted.push(wanted);
-    return pending.result;
+    return trace.wait("the same stretch read for another project", () => pending.result, priority.SILENT);
   }
   const requests = [wanted];
   const run = (async () => {
-    const cloudTrack = await fetchCloudTrack(app, source, from, to);
-    if (cloudTrack !== null) return cloudTrack;
+    const cloudTrack = await trace.step("its track from the cloud", () => fetchCloudTrack(app, source, from, to), priority.SILENT);
+    if (cloudTrack !== null) {
+      trace.attrs({ kept: true });
+      return cloudTrack;
+    }
     const started = Date.now();
     const size: [number, number] = [media.width || 1920, media.height || 1080];
     if (!requests.some((current) => current())) return null;
-    const input = await cloudMedia.originalInput(app.store.cacheDir(), media);
+    const input = await trace.step("the footage", () => cloudMedia.originalInput(app.store.cacheDir(), media), priority.SILENT);
     if (!requests.some((current) => current())) return null;
-    const reading = reader.open(input, size, media.fps || 30, regionOf(plan));
-    const samples = await track(plan, from, to, (times, keep) => reading.read(times, keep)).finally(() => reading.close());
+    const samples = await trace.step("read their words", async () => {
+      const reading = reader.open(input, size, media.fps || 30, regionOf(plan));
+      const read = await track(plan, from, to, (times, keep) => reading.read(times, keep)).finally(() => reading.close());
+      trace.attrs({ reads: read.length, words: read.filter((one) => one.box !== null).length });
+      return read;
+    }, priority.SILENT);
     writeLocalTrack(app, source, from, to, samples);
-    void saveCloudTrack(source, from, to, samples);
+    void trace.step("upload its track", () => saveCloudTrack(source, from, to, samples), priority.SILENT);
     diag.info("removal", `${id}: ${media.name} ${Math.round(from)}–${Math.round(to)} s tracked for the blur in ${Math.round((Date.now() - started) / 1000)} s (${samples.length} reads, words in ${samples.filter((one) => one.box !== null).length})`);
     return samples;
   })().finally(() => readingTracks.delete(key));
@@ -776,8 +796,13 @@ async function layNow(app: App, id: string, gen?: number): Promise<void> {
   const keep = keepFor(app, live.project, id);
   // Nothing to change: no save (an unchanged save would still wake every watcher).
   if (lay(structuredClone(live.project), want, keep) === false) return;
+  // A stage of the project's run (under the stretch read for it, when it's that): its wait for a play of it, and the write.
+  await trace.within(priority.spanOf(id), () => trace.step("lay its blurs", () => layWanted(app, id, gen), priority.SILENT));
+}
+
+async function layWanted(app: App, id: string, gen?: number): Promise<void> {
   // A quick write to this project: only its own play holds it (playing.ts `whenProjectIdle`).
-  await playing.whenProjectIdle(id);
+  await (playing.busyWith(id) ? trace.wait("a play of the project", () => playing.whenProjectIdle(id), priority.SILENT) : playing.whenProjectIdle(id));
   if (gen !== undefined && (stopGen.get(id) ?? 0) !== gen) return;
   try {
     // Edit's own write: never taking the lock of a project this computer doesn't hold (Dec 1, #35). Its tracks stay
@@ -827,42 +852,53 @@ export async function ensure(app: App, id: string, given: BlurPlan[], options: E
       }
       const piece: BlurPiece = { key, media: plan.media.id, name: plan.media.name, from, to, state: "queued" };
       mine.set(key, piece);
+      // Tracked: its words read (or its track brought down), then laid.
+      const readOne = async () => {
+        // Its footage only the cloud has, signed out: it waits for the sign-in, never read into the relay's refusal.
+        if (known(app, plan.source, from, to) === null && needsSignIn(app.store.cacheDir(), plan.media)) {
+          piece.state = "waiting";
+          piece.why = WAITING_FOR_SIGN_IN;
+          waits.onWait(id, "signin");
+          return;
+        }
+        piece.state = "running";
+        delete piece.why;
+        try {
+          const samples = await acquireTrack(app, id, plan, from, to, () => (stopGen.get(id) ?? 0) === gen);
+          if (samples === null) return;
+          piece.state = "done";
+          if ((stopGen.get(id) ?? 0) !== gen) return;
+          if (!found.isFound(samples)) for (const listener of onTrackSaved) listener(app, id, { source: plan.source, from, to });
+        } catch (error) {
+          // The relay refused the sign-in: it waits for one and is tracked then (#23), never kept failed.
+          if (signInRefused(error)) {
+            piece.state = "waiting";
+            piece.why = WAITING_FOR_SIGN_IN;
+            diag.info("removal", `${id}: ${plan.media.name} ${Math.round(from)}–${Math.round(to)} s waits for a sign-in to be tracked for the blur`);
+            waits.onWait(id, "signin");
+            return;
+          }
+          piece.state = "failed";
+          piece.why = diag.messageOf(error);
+          if ((stopGen.get(id) ?? 0) !== gen) return;
+          diag.warn("removal", `${id}: ${plan.media.name} ${Math.round(from)}–${Math.round(to)} s couldn't be tracked for the blur: ${piece.why}`);
+        }
+        if ((stopGen.get(id) ?? 0) !== gen) return;
+        await layNow(app, id, gen).catch((error: unknown) => diag.warn("removal", `${id}: laying the tracked blur: ${diag.messageOf(error)}`));
+      };
+      const queuedAt = Date.now();
       queue.push({
         key,
         project: id,
         run: async () => {
           if ((stopGen.get(id) ?? 0) !== gen) return;
-          // Its footage only the cloud has, signed out: it waits for the sign-in, never read into the relay's refusal.
-          if (known(app, plan.source, from, to) === null && needsSignIn(app.store.cacheDir(), plan.media)) {
-            piece.state = "waiting";
-            piece.why = WAITING_FOR_SIGN_IN;
-            waits.onWait(id, "signin");
-            return;
-          }
-          piece.state = "running";
-          delete piece.why;
+          // A stage of its project's run, from when it left the line: the track kept in the cloud, else its words read here; then laid.
+          const span = priority.runs.of(id)?.child("blur track", { ...priority.SILENT, attrs: { media: plan.media.id, from, seconds: to - from, queued_ms: Date.now() - queuedAt } }) ?? null;
           try {
-            const samples = await acquireTrack(app, id, plan, from, to, () => (stopGen.get(id) ?? 0) === gen);
-            if (samples === null) return;
-            piece.state = "done";
-            if ((stopGen.get(id) ?? 0) !== gen) return;
-            if (!found.isFound(samples)) for (const listener of onTrackSaved) listener(app, id, { source: plan.source, from, to });
-          } catch (error) {
-            // The relay refused the sign-in: it waits for one and is tracked then (#23), never kept failed.
-            if (signInRefused(error)) {
-              piece.state = "waiting";
-              piece.why = WAITING_FOR_SIGN_IN;
-              diag.info("removal", `${id}: ${plan.media.name} ${Math.round(from)}–${Math.round(to)} s waits for a sign-in to be tracked for the blur`);
-              waits.onWait(id, "signin");
-              return;
-            }
-            piece.state = "failed";
-            piece.why = diag.messageOf(error);
-            if ((stopGen.get(id) ?? 0) !== gen) return;
-            diag.warn("removal", `${id}: ${plan.media.name} ${Math.round(from)}–${Math.round(to)} s couldn't be tracked for the blur: ${piece.why}`);
+            await trace.within(span, () => readOne());
+          } finally {
+            endTrack(span, piece, (stopGen.get(id) ?? 0) === gen);
           }
-          if ((stopGen.get(id) ?? 0) !== gen) return;
-          await layNow(app, id, gen).catch((error: unknown) => diag.warn("removal", `${id}: laying the tracked blur: ${diag.messageOf(error)}`));
         },
       });
     }
@@ -881,8 +917,9 @@ export async function ensure(app: App, id: string, given: BlurPlan[], options: E
 export const AT_ONCE = process.platform === "linux" ? Math.min(3, Math.max(1, Math.floor(os.cpus().length / 8))) : 1;
 function drain(): void {
   if (busy !== null) return;
+  // Each stretch runs under its own stage (`ensure`), never under whatever started the line.
   const worker = async () => {
-    for (let next = queue.shift(); next !== undefined; next = queue.shift()) await next.run();
+    for (let next = queue.shift(); next !== undefined; next = queue.shift()) await trace.within(null, next.run);
   };
   busy = Promise.all(Array.from({ length: AT_ONCE }, worker)).then(() => {}).finally(() => {
     busy = null;

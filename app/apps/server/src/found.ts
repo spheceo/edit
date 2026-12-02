@@ -44,6 +44,7 @@ import { merged } from "./removal_sections.ts";
 import * as removalPriority from "./removal_priority.ts";
 import { Semaphore } from "./semaphore.ts";
 import type { Sample } from "./text_track.ts";
+import * as trace from "./trace.ts";
 import * as claude from "./writer/claude.ts";
 
 import assembleSource from "./finder/assemble.py" with { type: "text" };
@@ -456,10 +457,15 @@ const inFlight = new Set<Promise<void>>();
 const queue: { parentSource: string | null; watchers: () => Set<string>; cancelled: () => boolean; run: () => Promise<void> }[] = [];
 let running = 0;
 
-/** `find.py` on this computer's card, LOCAL_AT_ONCE at a time, . */
+/** `find.py` on this computer's card, LOCAL_AT_ONCE at a time; the wait for it a wait of the read that asked. */
 const localGpu = new Semaphore(LOCAL_AT_ONCE);
-function withLocalGpu<T>(fn: () => Promise<T>): Promise<T> {
-  return localGpu.with(fn);
+async function withLocalGpu<T>(fn: () => Promise<T>): Promise<T> {
+  const release = await trace.wait("the card", () => localGpu.acquire(), removalPriority.SILENT);
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
 }
 
 /** Called with a file's source when its boxes are written (text_blur.ts lets go of the tracks it made from the old ones). */
@@ -821,7 +827,7 @@ async function find(app: App, want: Want, stopped: () => boolean, onCancel?: (ca
     found = await standIn.finish({ mid, parent, verdicts: await judgeHooks.judge(join(root, "judge"), asked.ask, asked.sheets) });
   } else {
     // Check shared R2 cache first: if another machine already scanned all of these spans, reuse it immediately.
-    const there = await fetchCloudEntry(want.source);
+    const there = await trace.step("its boxes from the cloud", () => fetchCloudEntry(want.source), removalPriority.SILENT);
     seen = there;
     const remote = there?.record ?? null;
     if (remote !== null && covers(remote.found, want.shown)) {
@@ -833,24 +839,26 @@ async function find(app: App, want: Want, stopped: () => boolean, onCancel?: (ca
       if (!localAvailable()) throw new Error("The local finder needs Linux with an NVIDIA GPU.");
       // Download the footage before taking a GPU slot.
       if (stopped()) throw new Error("stopped");
-      const { file, fetched } = await localFile(app, want.media);
+      const { file, fetched } = await trace.step("the footage", () => localFile(app, want.media), removalPriority.SILENT);
+      trace.attrs({ fetched });
       const localResult = await withLocalGpu(async () => {
         if (stopped()) throw new Error("stopped");
         if (want.parent !== null) await syncLocalParentScanFiles(app, want.parent.source);
         fs.mkdirSync(root, { recursive: true });
         const spans = join(root, `${mid}.spans.json`);
         fs.writeFileSync(spans, JSON.stringify(spansToScan));
-        const asked = (await python(app, ["survey", root, mid, file, spans, ...(parent === null ? [] : ["--parent", parent])], onCancel)) as { ask: Asked[]; sheets: string[] };
+        const asked = (await trace.step("survey", () => python(app, ["survey", root, mid, file, spans, ...(parent === null ? [] : ["--parent", parent])], onCancel), removalPriority.SILENT)) as { ask: Asked[]; sheets: string[] };
         if (stopped()) throw new Error("stopped");
         // A judge that can't be reached leaves every answer "unclear": a label stays theirs, a one-off stays in.
-        const verdicts = await judgeHooks.judge(join(root, "judge"), asked.ask, asked.sheets).catch((error: unknown) => {
+        // The Claude look: what the reads can't tell (overlay, camera, scene) asked of Opus, 64 tiles a question.
+        const verdicts = await trace.step("Claude's look", () => judgeHooks.judge(join(root, "judge"), asked.ask, asked.sheets), { ...removalPriority.SILENT, attrs: { tiles: asked.ask.length } }).catch((error: unknown) => {
           diag.warn("removal", `${want.media.name}: the judge couldn't be asked (${diag.messageOf(error)}); what it would have settled is left as found`);
           return {} as Record<string, Verdict>;
         });
         if (stopped()) throw new Error("stopped");
         const answers = join(root, `${mid}.verdicts.json`);
         fs.writeFileSync(answers, JSON.stringify(verdicts));
-        const done = (await python(app, ["finish", root, mid, answers, ...(parent === null ? [] : ["--parent", parent])], onCancel)) as { found: string };
+        const done = (await trace.step("finish", () => python(app, ["finish", root, mid, answers, ...(parent === null ? [] : ["--parent", parent])], onCancel), removalPriority.SILENT)) as { found: string };
         const parsed = JSON.parse(fs.readFileSync(done.found, "utf8")) as Found;
         const pstate = parent === null ? readLocalScanParentState(app, want.source) : null;
         fs.rmSync(spans, { force: true });
@@ -864,9 +872,10 @@ async function find(app: App, want: Want, stopped: () => boolean, onCancel?: (ca
   }
   if (stopped()) throw new Error("stopped");
   writeLocalFound(app, want.source, found, parentState);
-  if (!fromCloudCache && standIn === null) await saveCloudFound(want.source, found, parentState, seen);
+  if (!fromCloudCache && standIn === null) await trace.step("upload its boxes", () => saveCloudFound(want.source, found, parentState, seen), removalPriority.SILENT);
   const kinds = new Map<string, number>();
   for (const mask of found.masks) kinds.set(mask[6], (kinds.get(mask[6]) ?? 0) + 1);
+  trace.attrs({ kept: fromCloudCache, ...Object.fromEntries([...kinds].map(([kind, n]) => [kind, n])) });
   const where = fromCloudCache ? "from the cloud cache" : "here";
   diag.info("removal", `${want.media.name}: read for what's laid over it ${where} in ${Math.round((Date.now() - started) / 1000)} s (${[...kinds].map(([kind, n]) => `${n} ${kind}`).join(", ") || "nothing of theirs"})`);
 }
@@ -939,34 +948,49 @@ export function ensure(app: App, id: string, wants: Want[]): void {
       reading.set(want.source, run);
       inFlight.add(promise);
       let failWhy: string | undefined;
+      const readIt = async (isStopped: () => boolean) => {
+        try {
+          if (isStopped()) return;
+          for (const projPieces of pieces.values()) {
+            for (const p of projPieces.values()) if (p.media === want.media.id && p.state === "queued") p.state = "running";
+          }
+          if (want.parent !== null && foundOf(app, want.parent.source) === null) throw new Error("the file it was slowed from couldn't be read");
+          await find(app, { ...want, shown }, isStopped, (kill) => {
+            run.cancel = kill;
+            if (run.cancelled) kill();
+          });
+        } catch (error) {
+          failWhy = diag.messageOf(error);
+          if (!isStopped()) diag.warn("removal", `${want.media.name}: finder failed: ${failWhy}`);
+        } finally {
+          run.cancel = undefined;
+          if (reading.get(want.source) === run) reading.delete(want.source);
+          inFlight.delete(promise);
+          if (!isStopped()) {
+            if (failWhy !== undefined) lastError.set(want.source, failWhy);
+            else lastError.delete(want.source);
+          }
+          settle();
+        }
+      };
+      const queuedAt = Date.now();
       queue.push({
         parentSource: want.parent?.source ?? null,
         watchers: () => run.watchers,
         cancelled: () => run.cancelled,
         run: async () => {
           const isStopped = () => run.cancelled;
+          // A stage of the run of the project that asked first ("finder read"), from when it left the line: its boxes
+          // from the cloud, else the footage, the card, the survey, Claude's look and the finish; never under whatever
+          // drained the line.
+          const asker = [...run.watchers][0];
+          const span = isStopped() || asker === undefined ? null : (removalPriority.runs.of(asker)?.child("finder read", { ...removalPriority.SILENT, attrs: { media: want.media.id, queued_ms: Date.now() - queuedAt } }) ?? null);
           try {
-            if (isStopped()) return;
-            for (const projPieces of pieces.values()) {
-              for (const p of projPieces.values()) if (p.media === want.media.id && p.state === "queued") p.state = "running";
-            }
-            if (want.parent !== null && foundOf(app, want.parent.source) === null) throw new Error("the file it was slowed from couldn't be read");
-            await find(app, { ...want, shown }, isStopped, (kill) => {
-              run.cancel = kill;
-              if (run.cancelled) kill();
-            });
+            await trace.within(span, () => readIt(isStopped));
+            span?.end(isStopped() ? "cancelled" : failWhy === undefined ? "ok" : "failed", isStopped() ? "stopped" : failWhy);
           } catch (error) {
-            failWhy = diag.messageOf(error);
-            if (!isStopped()) diag.warn("removal", `${want.media.name}: finder failed: ${failWhy}`);
-          } finally {
-            run.cancel = undefined;
-            if (reading.get(want.source) === run) reading.delete(want.source);
-            inFlight.delete(promise);
-            if (!isStopped()) {
-              if (failWhy !== undefined) lastError.set(want.source, failWhy);
-              else lastError.delete(want.source);
-            }
-            settle();
+            span?.fail(error);
+            throw error;
           }
         },
       });

@@ -20,7 +20,17 @@
 //     that isn't is done once more, then left as it was, and said;
 //   - an export waits for pieces still out ("Removing their text · 3 of 19
 //     pieces" among its steps): footage of a channel taught to take theirs out
-//     never goes out uncleaned while a piece is coming.
+//     never goes out uncleaned while a piece is coming;
+//   - each project's run is one job in the timings (trace.ts, Sphe, Dec 2:
+//     "know EXACTLY how long each stage takes"): `edit timeline
+//     removal:<project>` shows its plan, each file looked at for its mark,
+//     each watermark cell (its wait in the line, what it gave way to, called
+//     off), each stretch tracked for the blur, each finder read with Claude's
+//     look, every strip, track and box uploaded and every clip laid; `edit
+//     timings --category removal` the same over every run. A run begins with
+//     the plan that queued its first piece (a plan that queues nothing is no
+//     run) and ends once nothing has been out for a moment, with its pieces
+//     cleaned, failed and waiting counted.
 
 import * as accounts from "./accounts.ts";
 import type { App } from "./app.ts";
@@ -51,6 +61,7 @@ import * as seams from "./seams.ts";
 import * as textBlur from "./text_blur.ts";
 import * as textRemoval from "./text_removal.ts";
 import * as tools from "./tools.ts";
+import * as trace from "./trace.ts";
 import * as watermarkRemoval from "./watermark_removal.ts";
 
 /** How long an export waits for pieces still out; how soon after the server starts its work resumes. */
@@ -127,10 +138,29 @@ async function ensureNow(app: App, id: string): Promise<void> {
     return;
   }
   waiting.delete(id);
-  if (marks) await watermarkRemoval.ensure(app, id);
-  if (blurs) await textRemoval.ensure(app, id);
-  noteRun(app, id);
+  // The plan: a stage of the run under way, or, with none, the start of the one it opens by queuing a piece (`runOf`);
+  // nothing in the timings when it queues nothing (every edit of a taught project plans).
+  const run = active.get(id);
+  const began = performance.now();
+  if (run === undefined) planningSince.set(id, Date.now());
+  try {
+    const plan = async () => {
+      if (marks) await watermarkRemoval.ensure(app, id);
+      if (blurs) await textRemoval.ensure(app, id);
+    };
+    if (run !== undefined) await trace.within(run.job, () => trace.step("plan", plan, priority.SILENT));
+    else await trace.within(null, plan);
+    noteRun(app, id);
+  } finally {
+    if (run === undefined) planningSince.delete(id);
+  }
+  // A run it opened: the plan, its first stage, told now it's known to be one.
+  const opened = run === undefined ? active.get(id) : undefined;
+  if (opened !== undefined) opened.job.record("plan", performance.now() - began);
 }
+
+/** Each project's plan under way with no run open, since when (`runOf`: a run it opens begins with it). */
+const planningSince = new Map<string, number>();
 
 // ---------------------------------------------------------------------------
 // Waiting for a sign-in, or for this computer to edit the project (Dec 1, #23 and #35)
@@ -272,7 +302,9 @@ export async function waitForPieces(app: App, id: string, limitMs = timing.expor
   // While it waits, its pieces are taken ahead of projects nobody waits on (removal_priority.ts).
   const release = priority.waitedOn(id);
   try {
-    await waitForOut(id, limitMs, signal);
+    // A wait of whatever waits (an export's): for this project's removal pieces still out.
+    if (progressOf(id).out > 0) await trace.wait("their text and marks taken out", () => waitForOut(id, limitMs, signal), { attrs: { pieces: progressOf(id).out } });
+    else await waitForOut(id, limitMs, signal);
   } finally {
     release();
   }
@@ -660,6 +692,8 @@ interface Run {
   before: Map<string, string>;
   /** When nothing was out since (a run ends only once it stays so: one worker hands over to the other). */
   quietSince: number | null;
+  /** Its job in the timings (`edit timeline removal:<project>`): every piece's stage is under it. */
+  job: trace.Span;
 }
 
 const active = new Map<string, Run>();
@@ -668,11 +702,34 @@ let watcher: ReturnType<typeof setInterval> | null = null;
 /** Notes a project's run when pieces are out and none was noted; watched until nothing is. */
 function noteRun(app: App, id: string): void {
   if (active.has(id) || progressOf(id).out === 0) return;
-  active.set(id, { app, startedAt: Date.now(), before: new Map(pieceRows(id).map((row) => [row.key, row.state])), quietSince: null });
+  runOf(app, id);
+}
+
+/**
+ * `id`'s run, opened when there's none (a worker starting a piece, `priority.runs.of`, or pieces out after a plan):
+ * begun with the plan under way, if one is, and watched until nothing is out.
+ */
+function runOf(app: App, id: string): Run {
+  const had = active.get(id);
+  if (had !== undefined) return had;
+  const startedAt = planningSince.get(id) ?? Date.now();
+  // Quiet: said in the log when it fails or takes 2 s or more (a strip laid from the shelf after a re-cut is a run too).
+  const job = trace.job("removal", "removal", { key: `removal:${id}`, subject: id, title: app.store.get(id)?.project.name ?? id, startedAt, parent: null, quiet: true });
+  const run: Run = { app, startedAt, before: new Map(pieceRows(id).map((row) => [row.key, row.state])), quietSince: null, job };
+  active.set(id, run);
   if (watcher === null) {
     watcher = setInterval(() => void tick(), timing.watchMs);
     watcher.unref?.();
   }
+  return run;
+}
+
+/** What a run's pieces came to (its job's facts): those that changed since it began, by how they ended. */
+function counted(id: string, run: Run): trace.Attrs {
+  const rows = pieceRows(id).filter((row) => run.before.get(row.key) !== row.state);
+  const of = (state: string) => rows.filter((row) => row.state === state).length;
+  const marks = rows.filter((row) => row.what === "watermark").length;
+  return { cleaned: of("done"), failed: of("failed"), no_mark: of("none"), waiting: of("waiting"), left: of("queued") + of("running"), watermark_pieces: marks, blur_pieces: rows.length - marks };
 }
 
 /** The row's label, using each kind's actual treatment. */
@@ -712,7 +769,11 @@ export function stop(app: App, id: string, kinds: readonly removal.Kind[] = remo
     textBlur.stop(id);
     found.stop(id);
   }
-  if (all) active.delete(id);
+  if (all) {
+    const run = active.get(id);
+    active.delete(id);
+    run?.job.set(counted(id, run)).end("cancelled", "stopped by the person");
+  }
   diag.info("removal", `${id}: ${all ? "stopped" : `${kinds.join(" and ")} stopped`} by the person`);
   // What goes on is planned again (a text part stopped alone takes the other's queued pieces with it).
   if (!all) void ensure(app, id).catch((error: unknown) => diag.warn("removal", `${id}: after a part's Stop: ${diag.messageOf(error)}`));
@@ -741,11 +802,15 @@ async function tick(): Promise<void> {
     const app = run.app;
     if (progressOf(id).out > 0) {
       run.quietSince = null;
+      run.job.working();
       continue;
     }
+    // Its last moments said as a wait in its timings: nothing out, looked at again to see it stays so.
+    run.job.waiting("nothing out, to see it stays so");
     run.quietSince ??= Date.now();
     if (Date.now() - run.quietSince < timing.watchMs) continue;
     active.delete(id);
+    run.job.set(counted(id, run)).end();
     // A run the person stopped was let go then (`stop`): one after an ask is told as any.
     finished(app, id, run);
   }
@@ -784,7 +849,7 @@ export function wakeText(rows: PieceRow[]): string {
 function finished(app: App, id: string, run: Run): void {
   const rows = pieceRows(id).filter((row) => run.before.get(row.key) !== row.state && row.state !== "none" && row.state !== "queued");
   if (!rows.some((row) => row.state === "done" || row.state === "failed")) return;
-  diag.info("removal", `${id}: done in ${Math.round((Date.now() - run.startedAt) / 1000)} s; the agent is told`);
+  // How long it took and where: its job's line (`runOf`), just before this.
   // One wake-up a project: a run done while an earlier one's still waits for a turn to end joins it (one turn, not two).
   const waiting = wakes.get(id);
   if (waiting !== undefined) {
@@ -835,6 +900,9 @@ async function wake(app: App, id: string): Promise<void> {
 /** Bumped by `reset`: wake-ups waiting from before give up. */
 let wakeGeneration = 0;
 
+/** What the start began and ends later, for its timings (serve.ts): the resume's start (`timing.resumeMs` in) and the projects it resumed. */
+export const atStart = { resuming: Promise.resolve(), resumed: Promise.resolve(0) };
+
 /** Update removal when footage changes here and resume interrupted work after startup. */
 export function start(app: App): () => void {
   const previous = burned.theirs.takenOut;
@@ -842,8 +910,24 @@ export function start(app: App): () => void {
   burned.theirs.takenOut = takenOut;
   const wait: (typeof readyWaits)[number] = (ready, id, limitMs, signal) => waitForPieces(ready, id, limitMs, signal);
   readyWaits.push(wait);
-  const later = setTimeout(() => void resume(app).catch((error: unknown) => diag.warn("removal", `resuming: ${diag.messageOf(error)}`)), timing.resumeMs);
-  later.unref?.();
+  let later: ReturnType<typeof setTimeout> | undefined;
+  let begun = () => {};
+  atStart.resuming = new Promise<void>((resolve) => (begun = resolve));
+  atStart.resumed = new Promise<number>((resolve) => {
+    later = setTimeout(() => {
+      begun();
+      void resume(app).then(resolve, (error: unknown) => {
+        diag.warn("removal", `resuming: ${diag.messageOf(error)}`);
+        resolve(0);
+      });
+    }, timing.resumeMs);
+    later.unref?.();
+  });
+  // Every piece's stage goes under its project's run, opened as the first starts (removal_priority.ts).
+  const runsBefore = priority.runs.of;
+  // Only this server's projects (a test's schedule left started never times another's).
+  const runs = (id: string) => (app.store.get(id) === null ? null : runOf(app, id).job);
+  priority.runs.of = runs;
   // A piece that waits (either worker) waits with its project; a sign-in lets every one waiting on it go at once.
   waitApp = app;
   textBlur.waits.onWait = (id, why) => holdBack(app, id, { why, said: why === "signin" ? textBlur.WAITING_FOR_SIGN_IN : textBlur.WAITING_FOR_PROJECT }, true);
@@ -875,6 +959,7 @@ export function start(app: App): () => void {
     const index = readyWaits.indexOf(wait);
     if (index !== -1) readyWaits.splice(index, 1);
     if (burned.theirs.takenOut === takenOut) burned.theirs.takenOut = previous;
+    if (priority.runs.of === runs) priority.runs.of = runsBefore;
   };
 }
 
@@ -883,7 +968,9 @@ export function reset(): void {
   for (const timer of resting.values()) clearTimeout(timer);
   resting.clear();
   looked.clear();
+  for (const run of active.values()) run.job.end("cancelled", "reset");
   active.clear();
+  planningSince.clear();
   wakes.clear();
   ensuring.clear();
   textRemoval.resetState();

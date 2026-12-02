@@ -50,6 +50,7 @@ import * as kinds from "./kinds.ts";
 import * as reset from "./reset.ts";
 import * as firstPrompt from "./first_prompt.ts";
 import * as projectState from "./project_state.ts";
+import * as teachingRead from "./teaching_read.ts";
 import * as uploads from "./uploads.ts";
 import * as timelineMedia from "./timeline_media.ts";
 import * as playbackRender from "./playback_render.ts";
@@ -125,6 +126,7 @@ export function buildRouter(): Router<App> {
   storyboard.routes(router);
   firstPrompt.routes(router);
   projectState.routes(router);
+  teachingRead.routes(router);
   reset.routes(router);
   accounts.routes(router);
   remoteSupport.routes(router);

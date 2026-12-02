@@ -1,0 +1,428 @@
+// `edit chat`, `edit lessons` and `edit channel`: what a project's agent was told and what its channel is taught, read
+// from a shell without opening anything (#42, Dec 2: checking that "everything I told the agents on the 1986 project
+// has been taught" took a headless agent ~25 tool calls, curl and Python, and opening the project to read its chat
+// started its renders and kept its lock, #43). The server's side is teaching_read.ts; these only read, so none starts
+// an Edit (cli.ts `startsServer`):
+//
+//   chat <id|link> [--user] [--teaching] [--since 7d]
+//                         its agent's conversation, from the cloud's copy when the project isn't here (never opened,
+//                         never locked): the person's and the agent's words, the tool calls between counted; --user the
+//                         person's alone; --teaching every remember, save_to_library, draft_teaching, teach_drafted and
+//                         put-away call (those inside a batch too), with what it answered and the person's words kept
+//   lessons <channel|project> [<name>]
+//                         the channel's lessons (lane, version, last change and who, the channel's own or its group's),
+//                         effects and sounds (put-away ones too) and, for a project, its pending teaching draft with
+//                         what the agent asked of each and what the person said next; a name prints that lesson whole
+//   lessons check <project> [--since 7d]
+//                         the person's instructions in its chat against what its channel's edit style is taught:
+//                         missing, clashing, awaiting a decision, taught (one model call, the server's)
+//   channel <name|key>    its settings as its page has them: narration, style, group, watermark, board, lanes, add-ons
+//
+// On a terminal each row is a line cut to its width; piped, lines are whole. `--json` gives the server's answer.
+
+import { ago, api, clip, flags, resolveProject, table, width } from "./cli_client.ts";
+import { duration } from "./cli_wait.ts";
+
+type Flags = ReturnType<typeof flags>;
+
+/** `edit chat|lessons|channel …` (`args` with the command's name first). */
+export async function run(args: string[]): Promise<void> {
+  const [command, ...rest] = args;
+  const given = flags(rest);
+  if (command === "chat") return chat(given);
+  if (command === "lessons") return given.rest[0] === "check" ? check(given) : lessons(given);
+  return channel(given);
+}
+
+/** `--since 7d` as the time it means (ms), 0 when not given. */
+function sinceOf(given: Flags): number {
+  const text = given.get("since");
+  if (text === undefined) return 0;
+  const back = duration(text);
+  if (back === null) throw new Error(`--since ${text}: say it as 7d, 36h or 90m`);
+  return Date.now() - back;
+}
+
+/** "11-26 14:03", in this machine's time. */
+export function when(ms: number): string {
+  const at = new Date(ms);
+  const two = (value: number) => String(value).padStart(2, "0");
+  return `${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}`;
+}
+
+const print = (given: Flags, value: unknown, words: () => string) => console.log(given.json ? JSON.stringify(value, null, 2) : words());
+
+// ---------------------------------------------------------------- edit chat
+
+interface Said {
+  at: number;
+  who: "person" | "agent" | "edit";
+  text: string;
+  tools?: number;
+}
+
+export interface Call {
+  at: number;
+  tool: string;
+  status: string;
+  name: string;
+  what: string;
+  quote: string | null;
+  result: string | null;
+  in_batch: boolean;
+}
+
+interface ChatAnswer {
+  project: { id: string; short: string; name: string; channel: string | null };
+  from: "here" | "cloud";
+  saved_ms: number | null;
+  messages?: Said[];
+  calls?: Call[];
+}
+
+const WHO = { person: "Person", agent: "Agent", edit: "Edit" } as const;
+
+/** The conversation, a message a paragraph: on a terminal the agent's answers cut to a line, the person's whole. */
+export function talkText(messages: readonly Said[], room = width()): string {
+  return messages
+    .map((one) => {
+      const tools = one.tools !== undefined && one.tools > 0 ? `  (${one.tools} tool call${one.tools === 1 ? "" : "s"})\n` : "";
+      const head = `${when(one.at)}  ${WHO[one.who]}: `;
+      const text = one.who === "agent" && room !== Number.POSITIVE_INFINITY ? clip(one.text.replace(/\s*\n\s*/gu, " "), Math.max(20, room - head.length)) : one.text;
+      return `${tools}${head}${text}`;
+    })
+    .join("\n");
+}
+
+/** What a teaching call answered, in a few words: its status, and the first line of its answer. */
+const answered = (call: Call): string => {
+  const first = (call.result ?? "").split("\n").find((line) => line.trim() !== "") ?? "";
+  return `${call.status}${call.in_batch ? " (batch)" : ""}${first === "" ? "" : `: ${first.trim()}`}`;
+};
+
+/** The teaching calls, one a line: when, the tool, what of, what it answered, what it did, the person's words. */
+export function callsText(calls: readonly Call[], room = width()): string {
+  if (calls.length === 0) return "No teaching calls";
+  const rows = calls.map((call) => ({ when: when(call.at), tool: call.tool, of: call.name, answer: answered(call), what: call.what, quote: call.quote === null ? "" : `"${call.quote}"` }));
+  return table(rows, ["when", "tool", "of", "answer", "what", "quote"], ["quote", "what", "answer", "of"], room);
+}
+
+async function chat(given: Flags): Promise<void> {
+  const [query] = given.rest;
+  if (query === undefined) throw new Error("usage: edit chat <id|link> [--user] [--teaching] [--since 7d]");
+  const found = await resolveProject(query);
+  const since = sinceOf(given);
+  const views = [...(given.has("user") ? ["user"] : []), ...(given.has("teaching") ? ["teaching"] : [])];
+  const view = views.length === 0 ? "talk" : views.join(",");
+  const answer = await api<ChatAnswer>("GET", `/api/host/projects/${encodeURIComponent(found.id)}/chat?view=${view}${since > 0 ? `&since=${since}` : ""}`);
+  print(given, answer, () => {
+    const from = answer.from === "cloud" ? "the cloud's copy (not on this machine)" : "this machine";
+    const lines = [`${answer.project.name} · ${answer.project.short} · its agent's chat from ${from}${answer.saved_ms === null ? "" : `, saved ${ago(answer.saved_ms)} ago`}`];
+    if (answer.messages !== undefined) {
+      const person = answer.messages.filter((one) => one.who === "person").length;
+      lines.push(answer.messages.length === 0 ? "No messages" : `${person} from the person${view === "talk" ? `, ${answer.messages.length - person} others` : ""}`, "", talkText(answer.messages));
+    }
+    if (answer.calls !== undefined) {
+      if (answer.messages !== undefined) lines.push("");
+      lines.push(`Teaching calls (${answer.calls.length}):`, callsText(answer.calls));
+    }
+    return lines.join("\n");
+  });
+}
+
+// ---------------------------------------------------------------- edit lessons
+
+export interface Lesson {
+  lane: string;
+  name: string;
+  scope: "channel" | "group";
+  kind: "memory" | "part";
+  note: string | null;
+  version: number;
+  latest: number;
+  archived: boolean;
+  shadowed: boolean;
+  changed_ms: number;
+  changed_by: string | null;
+  reason: string | null;
+  text: string | null;
+}
+
+export interface Piece {
+  lane: string;
+  kind: "effect" | "sound";
+  name: string;
+  scope: "channel" | "group";
+  category: string | null;
+  note: string | null;
+  brief: string | null;
+  version: number;
+  latest: number;
+  archived: boolean;
+  shadowed: boolean;
+  changed_ms: number;
+  changed_by: string | null;
+}
+
+export interface DraftItem {
+  type: "lesson" | "effect";
+  name: string;
+  lane?: string;
+  kind?: string;
+  text?: string;
+  note?: string;
+  said: string;
+  at: number;
+  asked?: boolean;
+  question: { at: number; text: string; answer: string | null } | null;
+}
+
+export interface Taught {
+  channel: { key: string; title: string; handle: string | null };
+  group: { key: string; channels: { key: string; title: string }[] } | null;
+  lessons: Lesson[];
+  effects: Piece[];
+  draft: { saved_ms: number; items: DraftItem[] } | null;
+}
+
+interface ChannelRow {
+  key: string;
+  title: string;
+  handle: string | null;
+  label?: string;
+  archived: boolean;
+  group?: string | null;
+}
+
+/** The channel `query` names: its key, title, handle or label, exactly; else one whose name starts with it or has it (3+ letters). */
+export function matchChannel(query: string, list: readonly ChannelRow[]): ChannelRow[] {
+  const want = query.trim().toLowerCase().replace(/^@/u, "");
+  const names = (one: ChannelRow) => [one.key, one.title, one.handle ?? "", one.label ?? ""].map((name) => name.toLowerCase().replace(/^@/u, "")).filter((name) => name !== "");
+  const exact = list.filter((one) => names(one).includes(want));
+  if (exact.length > 0 || want.length < 3) return exact;
+  const starts = list.filter((one) => names(one).some((name) => name.startsWith(want)));
+  return starts.length > 0 ? starts : list.filter((one) => names(one).some((name) => name.includes(want)));
+}
+
+async function channels(): Promise<ChannelRow[]> {
+  return (await api<{ channels: ChannelRow[] }>("GET", "/api/channels")).channels;
+}
+
+/** The one channel `query` names, or an Error listing the ones it could be. */
+async function oneChannel(query: string, list?: ChannelRow[]): Promise<ChannelRow | null> {
+  const found = matchChannel(query, list ?? (await channels()));
+  if (found.length <= 1) return found[0] ?? null;
+  throw new Error(`"${query}" could be ${found.length} channels:\n${table(found.map((one) => ({ key: one.key, name: one.title })), ["key", "name"])}`);
+}
+
+/** A channel named, else a project's channel (its pending draft asked with it). */
+async function channelOrProject(query: string): Promise<{ channel: string; project: { id: string; shortId: string; name: string } | null }> {
+  const list = await channels();
+  const exact = matchChannel(query, list).filter((one) => [one.key, one.title, one.handle ?? "", one.label ?? ""].some((name) => name.toLowerCase().replace(/^@/u, "") === query.trim().toLowerCase().replace(/^@/u, "")));
+  if (exact.length === 1) return { channel: exact[0]!.key, project: null };
+  const project = await resolveProject(query).catch(() => null);
+  if (project !== null) {
+    const { projects } = await api<{ projects: { id: string; channel: string | null }[] }>("GET", "/api/host/projects");
+    const channel = projects.find((one) => one.id === project.id)?.channel ?? null;
+    if (channel === null) throw new Error(`${project.name} (${project.shortId}) isn't a channel's project: nothing is taught to it but Edit's own workings`);
+    return { channel, project };
+  }
+  const found = await oneChannel(query, list);
+  if (found === null) throw new Error(`no channel or project matches "${query}" (edit projects lists projects)`);
+  return { channel: found.key, project: null };
+}
+
+const version = (one: { version: number; latest: number }) => `v${one.version}${one.latest !== one.version ? ` of ${one.latest}` : ""}`;
+const state = (one: { archived: boolean; shadowed: boolean }) => (one.archived ? "put away" : one.shadowed ? "overridden" : "");
+const changed = (one: { changed_ms: number; changed_by: string | null }) => `${ago(one.changed_ms)}${one.changed_by === null ? "" : ` ${one.changed_by}`}`;
+
+/** What a channel is taught, as tables: lessons, effects and sounds, then the draft. */
+export function taughtText(taught: Taught, project: { shortId: string; name: string } | null, room = width()): string {
+  const { channel, group } = taught;
+  const others = group?.channels.filter((one) => one.key !== channel.key).map((one) => one.title) ?? [];
+  const lines = [clip(`${channel.title}${channel.handle ? ` (@${channel.handle})` : ""} · ${channel.key}`, room), clip(group === null ? "In no group: everything here is its own" : `In a group with ${others.join(", ") || "no other channel"} (${group.key}): "group" is taught to all of them, "channel" to this one alone, and wins by name`, room)];
+  const active = (items: readonly { archived: boolean }[]) => `${items.filter((one) => !one.archived).length}${items.some((one) => one.archived) ? `, ${items.filter((one) => one.archived).length} put away` : ""}`;
+  const lessons = taught.lessons.map((one) => ({ name: one.name, lane: one.lane, from: one.scope, v: version(one), changed: changed(one), state: state(one), says: one.note === null ? (one.text ?? "").replace(/\s+/gu, " ") : `(a part, read when: ${one.note})` }));
+  lines.push("", `Lessons (${active(taught.lessons)})`);
+  lines.push(lessons.length === 0 ? "None" : table(lessons, ["name", "lane", "from", "v", "changed", "state", "says"], ["says", "changed", "name"], room));
+  const pieces = taught.effects.map((one) => ({ name: one.name, kind: one.kind, lane: one.lane, from: one.scope, v: version(one), changed: changed(one), state: state(one), "use when": one.note ?? "" }));
+  lines.push("", `Effects and sounds (${active(taught.effects)})`);
+  lines.push(pieces.length === 0 ? "None" : table(pieces, ["name", "kind", "lane", "from", "v", "changed", "state", "use when"], ["use when", "changed", "name"], room));
+  if (taught.draft !== null && project !== null) {
+    const items = taught.draft.items;
+    lines.push("", clip(`${project.name}'s teaching draft (${project.shortId})${items.length === 0 ? ": empty" : `, saved ${ago(taught.draft.saved_ms)} ago`}`, room));
+    if (items.length > 0) {
+      const rows = items.map((one) => ({
+        name: one.name,
+        what: one.type === "lesson" ? `lesson [${one.lane ?? "edit"}]` : (one.kind ?? "effect"),
+        asked: one.question !== null ? `${when(one.question.at)}: ${one.question.text}` : one.asked === true ? "asked" : "not asked",
+        answer: one.question === null ? "" : one.question.answer === null ? "none yet" : one.question.answer,
+        says: one.type === "lesson" ? (one.text ?? "") : (one.note ?? ""),
+      }));
+      lines.push(table(rows, ["name", "what", "asked", "answer", "says"], ["says", "asked", "answer", "name"], room));
+    }
+  }
+  return lines.join("\n");
+}
+
+/** One lesson (or effect) whole: where it's kept, its version and last change, the words it was kept with, its text. */
+export function lessonText(lesson: Lesson): string {
+  return [
+    `${lesson.name} · ${lesson.lane} lane · the ${lesson.scope}'s ${lesson.kind} · ${version(lesson)}${state(lesson) === "" ? "" : ` · ${state(lesson)}`}`,
+    `Last changed ${ago(lesson.changed_ms)} ago (${when(lesson.changed_ms)})${lesson.changed_by === null ? "" : ` by ${lesson.changed_by}`}`,
+    ...(lesson.note !== null ? [`Read when: ${lesson.note}`] : []),
+    ...(lesson.reason !== null ? [`Kept with: ${lesson.reason}`] : []),
+    "",
+    lesson.text ?? "(its words couldn't be read)",
+  ].join("\n");
+}
+
+function pieceText(piece: Piece): string {
+  return [
+    `${piece.name} · ${piece.lane} lane · the ${piece.scope}'s ${piece.kind} · ${version(piece)}${state(piece) === "" ? "" : ` · ${state(piece)}`}`,
+    `Last changed ${ago(piece.changed_ms)} ago (${when(piece.changed_ms)})${piece.changed_by === null ? "" : ` by ${piece.changed_by}`}`,
+    ...(piece.category !== null ? [`Category: ${piece.category}`] : []),
+    ...(piece.note !== null ? [`Use when: ${piece.note}`] : []),
+    ...(piece.brief !== null ? [`To change it: ${piece.brief}`] : []),
+  ].join("\n");
+}
+
+async function lessons(given: Flags): Promise<void> {
+  const [query, name] = given.rest;
+  if (query === undefined) throw new Error("usage: edit lessons <channel|project> [<name>], or edit lessons check <project>");
+  const { channel, project } = await channelOrProject(query);
+  const taught = await api<Taught>("GET", `/api/host/lessons/${encodeURIComponent(channel)}${project === null ? "" : `?project=${encodeURIComponent(project.id)}`}`);
+  if (name === undefined) return print(given, taught, () => taughtText(taught, project));
+  const want = name.toLowerCase();
+  const exact = (one: { name: string }) => one.name.toLowerCase() === want;
+  let found = { lessons: taught.lessons.filter(exact), effects: taught.effects.filter(exact) };
+  if (found.lessons.length + found.effects.length === 0) found = { lessons: taught.lessons.filter((one) => one.name.toLowerCase().startsWith(want)), effects: taught.effects.filter((one) => one.name.toLowerCase().startsWith(want)) };
+  const count = found.lessons.length + found.effects.length;
+  if (count === 0) throw new Error(`${taught.channel.title} has no lesson, effect or sound "${name}" (edit lessons ${query} lists them)`);
+  print(given, found, () => [...found.lessons.map(lessonText), ...found.effects.map(pieceText)].join("\n\n---\n\n"));
+}
+
+interface Finding {
+  status: "taught" | "missing" | "clashes" | "awaiting";
+  instruction: string;
+  said: string;
+  lesson: string;
+  line: string;
+  why: string;
+}
+
+interface CheckAnswer {
+  project: { id: string; short: string; name: string };
+  channel: { key: string; title: string };
+  from: "here" | "cloud";
+  findings: Finding[];
+}
+
+const HEADS: Record<Finding["status"], string> = { missing: "Missing", clashes: "Clashing with what's taught", awaiting: "Awaiting a decision", taught: "Taught" };
+
+/** The check's findings, grouped: missing, clashing, awaiting, then taught; each a line. */
+export function checkText(answer: CheckAnswer, room = width()): string {
+  const lines = [clip(`${answer.project.name} (${answer.project.short}) against ${answer.channel.title}'s edit style, its chat read from ${answer.from === "cloud" ? "the cloud" : "this machine"}`, room)];
+  if (answer.findings.length === 0) lines.push("", "Nothing the person said there holds beyond that video.");
+  for (const status of ["missing", "clashes", "awaiting", "taught"] as const) {
+    const found = answer.findings.filter((one) => one.status === status);
+    if (found.length === 0) continue;
+    lines.push("", `${HEADS[status]} (${found.length})`);
+    const rows = found.map((one) => ({ said: one.said, instruction: `"${one.instruction}"`, lesson: one.lesson, ...(status === "clashes" ? { "its line": one.line === "" ? "" : `"${one.line}"` } : {}), why: one.why }));
+    const columns = status === "clashes" ? ["said", "instruction", "lesson", "its line", "why"] : ["said", "instruction", "lesson", "why"];
+    lines.push(table(rows, columns, ["why", "its line", "instruction"], room));
+  }
+  return lines.join("\n");
+}
+
+async function check(given: Flags): Promise<void> {
+  const [, query] = given.rest;
+  if (query === undefined) throw new Error("usage: edit lessons check <project> [--since 7d]");
+  const found = await resolveProject(query);
+  const since = sinceOf(given);
+  if (process.stderr.isTTY === true) process.stderr.write(`edit: asking Claude to check ${found.name}'s chat against its channel's teaching (a minute or two)…\n`);
+  const answer = await api<CheckAnswer>("POST", `/api/host/projects/${encodeURIComponent(found.id)}/lessons/check`, since > 0 ? { since } : {});
+  print(given, answer, () => checkText(answer));
+}
+
+// ---------------------------------------------------------------- edit channel
+
+interface ChannelPage {
+  channel: ChannelRow & {
+    youtubeId: string | null;
+    subscribers: number | null;
+    videos: number | null;
+    masked?: boolean;
+    narration: { kind: "voice"; id: string; name: string } | { kind: "recorded" } | null;
+    style?: string | null;
+    compilation: boolean;
+    watermark?: string | null;
+    watermarkUpload?: { sha256: string; ext: string } | null;
+    watermarkLook?: { opacity: number; size: number; speed: number; motion: boolean } | null;
+    trello?: { name: string; url: string; lanes: { name: string }[] } | null;
+    competitors?: string | null;
+    lanes: Record<string, string>;
+    forms?: string[];
+    scripts?: string[];
+    addedBy: { name: string } | null;
+  };
+  taught: Record<string, { kind: string }[]>;
+  group: { key: string; channels: string[]; taught: Record<string, { kind: string }[]> | null } | null;
+  addons: string[];
+}
+
+/** A lane's teaching counted: "4 lessons, 2 effects", "nothing". */
+const counted = (items: readonly { kind: string }[] | undefined): string => {
+  const of = (kind: string) => (items ?? []).filter((one) => one.kind === kind).length;
+  const parts = [[of("skill"), "lesson"], [of("template"), "effect"], [of("sound"), "sound"]].filter(([n]) => (n as number) > 0).map(([n, word]) => `${n as number} ${word as string}${n === 1 ? "" : "s"}`);
+  return parts.join(", ") || "nothing";
+};
+
+/** A channel's settings as its page has them, a setting a line. */
+export function channelText(page: ChannelPage, names: ReadonlyMap<string, string>, room = width()): string {
+  const { channel } = page;
+  const narration = channel.narration === null ? "not set up yet" : channel.narration.kind === "voice" ? `${channel.narration.name} (a voice)` : "the editor's own recording";
+  const style = channel.style ?? (channel.narration?.kind === "recorded" ? "interrogation" : "bodycam");
+  const look = channel.watermarkLook;
+  const watermark =
+    channel.watermarkUpload != null
+      ? `uploaded on its page (${channel.watermarkUpload.ext})`
+      : typeof channel.watermark === "string" && channel.watermark !== ""
+        ? `from the Watermarks folder in Drive (${channel.watermark})`
+        : "none";
+  const rows: [string, string][] = [
+    ["name", `${channel.title}${channel.handle ? ` (@${channel.handle})` : ""}${channel.archived ? " · put away" : ""}`],
+    ["key", channel.key],
+    ["youtube", channel.youtubeId === null ? (channel.masked === true ? "seen by its label alone" : "not on YouTube yet") : `https://www.youtube.com/channel/${channel.youtubeId}${channel.subscribers === null ? "" : ` · ${channel.subscribers.toLocaleString("en-US")} subscribers`}${channel.videos === null ? "" : ` · ${channel.videos} videos`}`],
+    ["narration", narration],
+    ["style", `${style}${channel.style == null ? " (its narration's)" : ""}`],
+    ["compilations", channel.compilation ? "yes" : "no"],
+    ["group", page.group === null ? "none" : `${page.group.channels.filter((key) => key !== channel.key).map((key) => names.get(key) ?? key).join(", ") || "no other channel"} (${page.group.key})`],
+    ["watermark", `${watermark}${watermark === "none" ? "" : look == null ? " · the house look" : ` · opacity ${look.opacity}, size ${look.size}, speed ${look.speed}, ${look.motion ? "moving" : "still"}`}`],
+    ["ideas board", channel.trello == null ? "none" : `${channel.trello.name} ${channel.trello.url}${channel.trello.lanes.length > 0 ? ` (to ${channel.trello.lanes.map((one) => one.name).join(", ")})` : ""}`],
+    ["competitors", channel.competitors == null || channel.competitors.trim() === "" ? "none" : channel.competitors.trim()],
+    ["makes", [...(channel.forms ?? ["long"]).map((one) => (one === "short" ? "Shorts" : "long form")), ...(channel.scripts ?? []).map((one) => `${one} scripts`)].join(", ")],
+    ["add-ons", page.addons.length === 0 ? "none" : page.addons.join(", ")],
+    ...Object.keys(channel.lanes).map((lane): [string, string] => [`${lane} lane`, `${counted(page.taught[lane])}${page.group?.taught == null ? "" : `, the group's ${counted(page.group.taught[lane])}`}${channel.lanes[lane]!.trim() === "" ? "" : ` · ${channel.lanes[lane]!.trim()}`}`]),
+    ["added by", channel.addedBy?.name ?? "?"],
+  ];
+  return table(
+    rows.map(([setting, value]) => ({ setting, value })),
+    ["setting", "value"],
+    ["value"],
+    room,
+  )
+    .split("\n")
+    .slice(1)
+    .join("\n");
+}
+
+async function channel(given: Flags): Promise<void> {
+  const [query] = given.rest;
+  if (query === undefined) throw new Error("usage: edit channel <name|key>");
+  const list = await channels();
+  const found = await oneChannel(query, list);
+  if (found === null) throw new Error(`no channel matches "${query}"`);
+  const page = await api<ChannelPage>("GET", `/api/channels/${encodeURIComponent(found.key)}`);
+  print(given, page, () => channelText(page, new Map(list.map((one) => [one.key, one.title]))));
+}

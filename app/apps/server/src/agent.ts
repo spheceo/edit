@@ -47,7 +47,7 @@ import { stableStringify } from "./stable.ts";
 import type { Project } from "./model.ts";
 import type { Store } from "./store.ts";
 import * as toolChanges from "./tool_changes.ts";
-import { DRAFT_RULE, keepRule } from "./teaching.ts";
+import { DRAFT_RULE, keepRule, keepsAnswer } from "./teaching.ts";
 
 type Json = unknown;
 
@@ -75,6 +75,8 @@ export interface Entry {
   sendId?: string;
   /** "edit": a turn Edit started on a background event (edit_event.ts), shown as Edit's own, not the person's. */
   by?: "edit";
+  /** A teaching call's answer (teaching.ts `keepsAnswer`), as the tool gave it: what `edit chat --teaching` says it did. */
+  result?: string;
 }
 
 /**
@@ -215,6 +217,7 @@ function entryJson(item: Entry): Record<string, unknown> {
   if (item.attachments !== undefined) out.attachments = item.attachments;
   if (item.sendId !== undefined) out.send_id = item.sendId;
   if (item.by !== undefined) out.by = item.by;
+  if (item.result !== undefined) out.result = item.result;
   out.at = item.at;
   out.updated = item.updated;
   return out;
@@ -1458,6 +1461,8 @@ export class Agents implements seams.AgentPanel {
           if (known === undefined) continue;
           const failed = block.is_error === true;
           if (!failed) turn.succeeded += 1;
+          // A teaching call's whole answer is kept with it (a batch's answers each of its calls).
+          const answer = keepsAnswer(known.tool, known.args) ? takeChars(claude.resultText(block.content), 4000) : "";
           this.upsert(
             project,
             entry({
@@ -1467,6 +1472,7 @@ export class Agents implements seams.AgentPanel {
               tool: known.tool,
               status: failed ? "failed" : "done",
               detail: stableStringify(known.args ?? null, 2),
+              ...(answer !== "" ? { result: answer } : {}),
             }),
           );
         }
@@ -2109,6 +2115,7 @@ export function readChat(text: string): Chat {
       if (attachments !== undefined) read.attachments = attachments;
       if (typeof fields.send_id === "string") read.sendId = fields.send_id;
       if (fields.by === "edit") read.by = "edit";
+      if (typeof fields.result === "string") read.result = fields.result;
       chat.entries.push(read);
     }
   }

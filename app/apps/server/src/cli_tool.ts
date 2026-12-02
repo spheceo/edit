@@ -1,7 +1,8 @@
 // `edit tool`, `edit frame` and `edit sheet`: the agent's MCP tools from a shell, through this machine's running
 // Edit (its `/mcp`), for a person or an agent with no window (#27):
 //
-//   tool --list              every tool and what it does (from this build's own list: no server needed)
+//   tool --list              every tool and what it does (from this build's own list: no server needed), and the
+//                            commands that read what the teaching tools keep (edit chat, edit lessons, edit channel)
 //   tool <name> --help       its arguments, and an example call
 //   tool <name> ['<json>']   a call; `--project <id>` pins it to a project. A picture it answers is a file: the one
 //                            the server keeps for the agent (`<home>/cache/tool-pictures/…`), or `-o`'s (a file, or
@@ -87,6 +88,23 @@ export function exampleOf(one: Declared): string {
   return `edit tool ${one.name}${json}${one.inputSchema.properties?.project_id !== undefined ? " --project <id>" : ""}`;
 }
 
+/**
+ * What reads, from a shell, what a teaching tool keeps or changes (#42): its tool's help names the command, and the
+ * list ends with them, so an agent checking what a channel is taught never calls a tool once per lesson.
+ */
+const READ_WITH: Record<string, string> = {
+  remember: "edit lessons <channel> lists what's remembered; edit lessons <channel> <name> prints one",
+  read_skill: "edit lessons <channel> lists the skills by name; edit lessons <channel> <name> prints one",
+  library: "edit lessons <channel> lists its effects and sounds, put-away ones too",
+  save_to_library: "edit lessons <channel> lists its effects and sounds, put-away ones too",
+  archive_in_library: "edit lessons <channel> lists what's put away",
+  draft_teaching: "edit lessons <project> shows its pending draft and what was asked of it",
+  teach_drafted: "edit lessons <project> shows its pending draft; edit lessons check <project> what's still untaught",
+};
+
+/** The list's last lines: reading what's taught without a tool. */
+export const LIST_FOOTER = "\nTo read, not change: edit chat <project> --teaching (what its agent kept), edit lessons <channel|project> (what's taught), edit lessons check <project>, edit channel <name>";
+
 /** `edit tool <name> --help`: what it does, its arguments, an example. */
 export function helpOf(one: Declared): string {
   const properties = Object.entries(one.inputSchema.properties ?? {});
@@ -97,14 +115,14 @@ export function helpOf(one: Declared): string {
     type: typeOf(schema),
     what: name === "project_id" ? "The project (or --project <id>)." : (schema.description ?? ""),
   }));
-  return [`${one.name}: ${one.description}`, "", rows.length === 0 ? "No arguments." : table(rows, ["argument", "type", "what"]), "", `Example: ${exampleOf(one)}`].join("\n");
+  return [`${one.name}: ${one.description}`, "", rows.length === 0 ? "No arguments." : table(rows, ["argument", "type", "what"]), "", `Example: ${exampleOf(one)}`, ...(READ_WITH[one.name] === undefined ? [] : [`To read it: ${READ_WITH[one.name]}`])].join("\n");
 }
 
 async function tool(given: Flags): Promise<void> {
   const [name, json] = given.rest;
   if (given.has("list") || name === "help" || name === "list") {
     const rows = TOOLS.map((one) => ({ name: one.name, what: firstLine(one.description) }));
-    console.log(given.json ? JSON.stringify(TOOLS.map((one) => ({ name: one.name, description: one.description })), null, 2) : table(rows, ["name", "what"]));
+    console.log(given.json ? JSON.stringify(TOOLS.map((one) => ({ name: one.name, description: one.description })), null, 2) : `${table(rows, ["name", "what"])}\n${LIST_FOOTER}`);
     return;
   }
   if (name === undefined) throw new Error("usage: edit tool <name> ['<json>'] [--project <id>] [-o <file>], edit tool <name> --help, or edit tool --list");

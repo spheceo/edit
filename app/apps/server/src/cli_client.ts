@@ -326,16 +326,36 @@ export async function api<T>(method: string, path: string, body?: unknown, waitM
   return value as T;
 }
 
-/** `rows` as an aligned plain table of `columns` (each row's value under that key), headed by the columns' names. */
-export function table(rows: Record<string, unknown>[], columns: string[]): string {
+/** The terminal's width when the output goes to one; none for a pipe or a file (a script reads whole lines). */
+export function width(): number {
+  return process.stdout.isTTY === true && (process.stdout.columns ?? 0) > 0 ? process.stdout.columns : Number.POSITIVE_INFINITY;
+}
+
+/** `text` in at most `most` characters, cut with "…". */
+export const clip = (text: string, most: number): string => (text.length <= most ? text : most <= 1 ? text.slice(0, Math.max(0, most)) : `${text.slice(0, most - 1)}…`);
+
+/**
+ * `rows` as an aligned plain table of `columns` (each row's value under that key), headed by the columns' names.
+ * `fit`: the columns that may be cut so each row is one line of the terminal (`width`), the widest first; each keeps
+ * at least its name's width or 8 characters, and a cell's line breaks become spaces.
+ */
+export function table(rows: Record<string, unknown>[], columns: string[], fit: string[] = [], room = width()): string {
   const cell = (value: unknown) => (value === null || value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value));
-  const lines = [columns, ...rows.map((row) => columns.map((column) => cell(row[column])))];
+  const flat = (value: unknown) => (fit.length === 0 ? cell(value) : cell(value).replace(/\s*\n\s*/gu, " "));
+  const lines = [columns, ...rows.map((row) => columns.map((column) => flat(row[column])))];
   const widths = columns.map((_, at) => Math.max(...lines.map((line) => line[at]!.length)));
-  return lines.map((line) => line.map((value, at) => value.padEnd(widths[at]!)).join("  ").trimEnd()).join("\n");
+  // The widest of the columns to cut is narrowed first, a character at a time, so they end up alike (ties: `fit`'s order).
+  const cut = fit.map((name) => columns.indexOf(name)).filter((at) => at >= 0);
+  for (let over = widths.reduce((sum, one) => sum + one, 0) + 2 * (columns.length - 1) - room; over > 0; over--) {
+    const widest = cut.filter((at) => widths[at]! > Math.max(8, columns[at]!.length)).sort((a, b) => widths[b]! - widths[a]!)[0];
+    if (widest === undefined) break;
+    widths[widest]! -= 1;
+  }
+  return lines.map((line) => line.map((value, at) => clip(value, widths[at]!).padEnd(widths[at]!)).join("  ").trimEnd()).join("\n");
 }
 
 /** Flags that take a value (`--on mac`); any other takes one only as `--name=value`. */
-const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--budget", "--model"]);
+const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--budget", "--model", "--since"]);
 
 /**
  * A command's arguments: `--json`, the flags (`--name value` for the valued ones above, `--name=value` for any) and

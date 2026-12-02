@@ -58,6 +58,18 @@ USAGE
                           Mark a note fixed (what changed), left open (why), or a question answered
   edit stills <id> <time> [<time> …] [--out <dir>]
                           Frames as they export, at full size, for approval: 14, 0:14, 1:02.5, 300f
+  edit chat <id|link> [--user] [--teaching] [--since 7d]
+                          Its agent's conversation, read only: from the cloud when it isn't here, never
+                          opened or locked. --user: the person's words; --teaching: every remember, save,
+                          draft, teach and put-away call (in batches too), its answer and the words kept
+  edit lessons <channel|project> [<name>]
+                          What a channel is taught: lessons (version, last change, channel or group),
+                          effects and sounds (put away too), and a project's pending draft with what was
+                          asked of it; a name prints that lesson whole
+  edit lessons check <project> [--since 7d]
+                          What the person told its agent against what its channel is taught: missing,
+                          clashing, awaiting a decision (one model call)
+  edit channel <name|key> Its settings as its page has them: narration, style, group, watermark, board
   edit agents             Agent turns running and waiting, here and on the farm
   edit open <id|link>     Open a project in Edit's window
   edit export <id> [<id2> …] [--review] [--on <machine>] [--wait[=review|full]] [--notify]
@@ -335,6 +347,7 @@ export async function main(args: string[]): Promise<void> {
     case "feedback": try { await (await import("./cli_feedback.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "stills": try { await (await import("./cli_stills.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "agents": try { await (await import("./cli_agents.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "chat": case "lessons": case "channel": try { await (await import("./cli_teaching.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
     case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
     case "hold": case "release": try { await (await import("./cli_hold.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
@@ -356,6 +369,8 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   // `edit cache` only reads; `edit cache clean` asks Edit to free room.
   if (command === "cache") return rest[0] === "clean";
   if (command === "agents") return false;
+  // What a project's agent was told and its channel is taught: read only, the check too (#42).
+  if (command === "chat" || command === "lessons" || command === "channel") return false;
   if (command === "feedback") return ["done", "unfixed", "answer"].includes(rest[0] ?? "");
   if (["start", "login", "open", "export", "do", "on", "frame", "sheet", "new", "stills"].includes(command)) return true;
   return null;

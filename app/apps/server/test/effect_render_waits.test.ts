@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 
 import * as devtools from "../src/chrome_devtools.ts";
-import { beneathKey } from "../src/effect_inputs.ts";
+import { beneathInput, beneathKey } from "../src/effect_inputs.ts";
 import * as effects from "../src/effects.ts";
 import type { Media, Project } from "../src/model.ts";
 import { fixtureHome } from "./helpers/home.ts";
@@ -104,6 +104,23 @@ test("what's beneath a graphic keeps its key when the one below it gets a new me
   const recut = structuredClone(before);
   recut.clips.find((one) => one.id === "c0")!.start = 5;
   expect(beneathKey(recut, "top", codes("v1"))).not.toBe(key);
+});
+
+test("what's beneath a graphic is rendered from its span's clips, the tracks below and the media they play, not the whole project (Dec 1, #26: serialised whole for each render, a compilation held kenobi's server thread 3 to 5 s a graphic)", () => {
+  const project = stack();
+  const many = Array.from({ length: 400 }, (_, at) => ({ ...project.media[0]!, id: `other-${at}`, name: `other ${at}`, path: `/here/other-${at}.mp4` }));
+  // A strip cleaning the footage below (laid by Edit over its clips), and one cleaning footage elsewhere.
+  const strip = { ...project.media[0]!, id: "strip", cleans: { media: "footage", from: 0, to: 10, box: [0, 0, 1, 1], what: "watermark" } } as Media;
+  const elsewhere = { ...project.media[0]!, id: "strip-elsewhere", cleans: { media: "other-1", from: 0, to: 10, box: [0, 0, 1, 1], what: "watermark" } } as Media;
+  const whole = { ...project, media: [...project.media, ...many, strip, elsewhere], script: { blocks: Array.from({ length: 2000 }, (_, at) => ({ type: "text", text: `line ${at}` })) } } as unknown as Project;
+  const sent = beneathInput(whole, "top")!;
+  expect(sent.media.map((one) => one.id).sort()).toEqual(["footage", "m-low", "strip"]);
+  expect(sent.tracks.map((one) => one.id)).toEqual(["t1", "t2"]);
+  expect(sent.clips.map((one) => one.id).sort()).toEqual(["c0", "c1"]);
+  expect(sent.script).toBeUndefined();
+  expect(JSON.stringify(sent).length).toBeLessThan(JSON.stringify(whole).length / 20);
+  // What it's keyed by is as before: nothing renders again for this.
+  expect(beneathKey(whole, "top", codes("v1"))).toBe(beneathKey({ ...project, media: [...project.media, strip] } as Project, "top", codes("v1")));
 });
 
 test("two graphics over each other's clips count each other without what's beneath them, so neither changes the other's key for ever", () => {
@@ -250,6 +267,37 @@ test("a render for a cloud project this computer doesn't hold is never saved int
   } finally {
     up.mockRestore();
     placed.mockRestore();
+    cleanup();
+  }
+}, 30_000);
+
+test("a frame showing an effect whose render isn't of its code says so with the picture, with how far its render is; one elsewhere on the timeline isn't named (Dec 1, #31: frames silently showed case-papers' cut-ins without it for 25 minutes)", async () => {
+  const { app, cleanup } = fixtureHome("effect-pending-at");
+  const id = app.store.create("Woman Swears", { width: 1920, height: 1080, fps: 30 }).project.id;
+  let letGo = (_error: Error) => {};
+  opening.mockImplementation((() => new Promise((_resolve, reject) => (letGo = reject))) as unknown as typeof devtools.open);
+  try {
+    code(app, id, "case-papers", "<p>papers</p>");
+    await app.store.update(id, "test", (project) => {
+      project.tracks.push({ id: "v9", kind: "video", name: "V9", hidden: false, muted: false, locked: false } as Project["tracks"][number]);
+      project.media.push({ id: "m1", name: "case-papers", path: "/nowhere/case-papers.png", kind: "image", duration: 10, width: 1920, height: 1080, fps: 30, has_audio: false, effect: "case-papers" } as Media);
+      project.clips.push({ id: "c1", type: "video", track: "v9", start: 300, duration: 300, media: "m1", source_in: 0, speed: 1 } as Project["clips"][number]);
+    });
+    expect(effects.pendingAt(app, id, [10])).toEqual([]);
+    expect(effects.pendingLine([])).toBeNull();
+    const waiting = effects.pendingAt(app, id, [10, 400]);
+    expect(waiting.map((one) => one.effect)).toEqual(["case-papers"]);
+    expect(effects.pendingLine(waiting)).toContain("NOT DRAWN YET: case-papers");
+    expect(effects.pendingLine(waiting)).toContain("wait_for_effects: true");
+    // Its render under way: said as rendering.
+    const render = effects.renderNow(app, id, "case-papers");
+    render.catch(() => {});
+    for (let wait = 0; wait < 100 && effects.pendingAt(app, id, [400])[0]?.state !== "rendering"; wait++) await Bun.sleep(20);
+    expect(effects.pendingAt(app, id, [400])[0]).toMatchObject({ effect: "case-papers", state: "rendering" });
+    letGo(new Error("its page is broken"));
+    await render.catch(() => {});
+  } finally {
+    opening.mockReset();
     cleanup();
   }
 }, 30_000);

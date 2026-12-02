@@ -11,9 +11,9 @@ function setup(slice = 30_000, age = 300_000) {
   return { turns, tick: (ms: number) => (now += ms) };
 }
 
-function asking(project: string, over: Partial<{ urgent: boolean; stale: boolean }> = {}): Asking & { set: (what: { urgent?: boolean; stale?: boolean }) => void } {
-  const state = { urgent: false, stale: false, ...over };
-  return { project, urgent: () => state.urgent, stale: () => state.stale, set: (what) => Object.assign(state, what) };
+function asking(project: string, over: Partial<{ urgent: boolean; stale: boolean; active: boolean }> = {}): Asking & { set: (what: { urgent?: boolean; stale?: boolean; active?: boolean }) => void } {
+  const state = { urgent: false, stale: false, active: false, ...over };
+  return { project, urgent: () => state.urgent, stale: () => state.stale, active: () => state.active, set: (what) => Object.assign(state, what) };
 }
 
 /** The turn a take answers, once it does (null while it waits). */
@@ -153,4 +153,31 @@ test("a render whose code changed while it waited is dropped before it's given t
   await settle();
   expect(later.error).toBeInstanceOf(Dropped);
   expect(turns.waiting()).toBe(0);
+});
+
+test("a render of the project someone is working on goes ahead of idle projects' renders, an idle one drawing giving way at its next chunk; one waited on still goes first (Dec 1, #31: case-papers waited 25 minutes behind another project's render)", async () => {
+  const { turns, tick } = setup(30_000, 300_000);
+  const idle = track(turns.take(asking("IDLE")));
+  await settle();
+  const worked = asking("WORKED");
+  const mine = track(turns.take(worked));
+  tick(1_000);
+  expect(idle.turn!.shouldYield()).toBe(false);
+  // Its edit open, or the agent on it: the idle one gives way at once, without waiting out its slice.
+  worked.set({ active: true });
+  expect(idle.turn!.shouldYield()).toBe(true);
+  // And it goes before one that's only old.
+  const older = track(turns.take(asking("OLDER")));
+  tick(400_000);
+  idle.turn!.release();
+  await settle();
+  expect(mine.turn).not.toBeNull();
+  expect(older.turn).toBeNull();
+  expect(mine.turn!.shouldYield()).toBe(false);
+  // An export waiting on an idle project's graphic still goes first.
+  const wanted = asking("EXPORT");
+  track(turns.take(wanted));
+  expect(mine.turn!.shouldYield()).toBe(false);
+  wanted.set({ urgent: true });
+  expect(mine.turn!.shouldYield()).toBe(true);
 });

@@ -528,10 +528,20 @@ export function routes(router: Router<App>): void {
       return json({ shown: windowFocus.open(path) });
     })
     .get("/api/host/projects", async ({ app, query }) => json({ projects: await projects(app, query.get("machines") === "1") }))
-    .get("/api/host/jobs", ({ app }) => json({ jobs: jobs.list(app.store.home).map(timeLeft).map((job) => ({ ...job, short: shortId(job.project) })) }))
+    // The table's rows, then the work that keeps its own state (an effect's render with its progress, footage being
+    // cleaned, work waiting for a sign-in): jobs.ts `show`.
+    .get("/api/host/jobs", ({ app }) => json({ jobs: [...jobs.list(app.store.home).map(timeLeft), ...jobs.shownNow()].map((job) => ({ ...job, short: shortId(job.project) })) }))
     .post("/api/host/jobs/cancel", async (context) => {
       const { key } = await readJson<{ key?: unknown }>(context);
       const home = context.app.store.home;
+      // An effect's render listed beside the table (`effect:<project>:<name>`): stopped where it is.
+      const render = typeof key === "string" ? /^effect:([^:]+):(.+)$/u.exec(key) : null;
+      if (render !== null) {
+        const stopped = (await import("./effects.ts")).cancelRender(render[1]!, render[2]!);
+        if (stopped === 0) throw bad(`no render ${key} (edit jobs lists them)`);
+        diag.info("jobs", `${key} cancelled from the edit command`);
+        return json({ cancelled: key });
+      }
       const job = typeof key === "string" ? jobs.get(home, key) : undefined;
       if (job === undefined) throw bad(`no job ${String(key)} (edit jobs lists them)`);
       // An export running stops now; any other job is crossed off, so nothing starts it again.

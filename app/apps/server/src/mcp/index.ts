@@ -11,6 +11,7 @@ import type { App } from "../app.ts";
 import * as diag from "../diag.ts";
 import { extensionOf, keepPicture, pruneToolPictures, TOOL_PICTURES } from "../chat_pictures.ts";
 import * as otherProjects from "../other_projects.ts";
+import { workedOn } from "../opened.ts";
 import { join } from "../paths.ts";
 import { isBug, crashed } from "../guard.ts";
 import { empty, json, text as plain } from "../http/errors.ts";
@@ -231,6 +232,8 @@ export async function call(
     throw new Error(`unknown tool ${name}`);
   }
   const live = app.store.get(projectId);
+  // Worked on here now: its effects' renders go ahead of idle projects' (opened.ts `workedOnLately`).
+  if (live !== null) workedOn(projectId);
   // A tool only an add-on gives, on a channel's project without it (registry.ts withheld; Nov 21).
   const notGiven = live === null ? null : withheld(live.project, name);
   if (notGiven !== null) throw new Error(notGiven);

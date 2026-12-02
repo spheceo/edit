@@ -1570,6 +1570,75 @@ async function release(cloudProjects: Cloud, id: string): Promise<void> {
   }
 }
 
+/** A cloud project this machine holds the lock of, and what keeps it here (`edit hold`). */
+export interface HeldHere {
+  id: string;
+  name: string | null;
+  rev: number;
+  /** Renewed or taken since Edit started (one kept from before a restart isn't, until its renewal). */
+  confirmed: boolean;
+  /** What keeps the lock here: the editor open, an agent turn or import, Edit's own work, changes not pushed yet. */
+  keeping: string[];
+}
+
+/**
+ * The cloud projects this machine holds, each with what keeps it (`GET /api/cloud/held`, `edit hold`): before Dec 1
+ * nothing said which projects kenobi held, and it held SMART Cops while mandalorian exported it (#35).
+ */
+export function heldHere(app: App): HeldHere[] {
+  const cloudProjects = cloudOf(app);
+  if (cloudProjects === null) return [];
+  const at = now();
+  const out: HeldHere[] = [];
+  for (const [id, entry] of cloudProjects.projects) {
+    if (entry.lock.kind !== "held") continue;
+    const keeping: string[] = [];
+    if (entry.watched(at)) keeping.push("open in the editor here");
+    if (workingHere(app, id)) keeping.push("an agent turn or an import here");
+    if (keepingHere(app, id)) keeping.push("Edit's own work here (an effect's render, footage being cleaned)");
+    if (entry.saved.dirty) keeping.push("changes not pushed yet");
+    else if (entry.lingering(at)) keeping.push("a change just made here");
+    out.push({ id, name: app.store.get(id)?.project.name ?? null, rev: entry.saved.rev, confirmed: entry.renewedAt !== null, keeping });
+  }
+  return out;
+}
+
+/**
+ * Lets go of project `id`'s lock here (`POST /api/projects/{id}/cloud/release`, `edit release`): its changes pushed
+ * first (a lock let go with changes waiting would be taken again to push them), the editors here told it's closed, and
+ * Edit's own work on it left to wait (it never takes a lock). Refused while an agent turn or an import runs on it here.
+ */
+export async function releaseHere(app: App, id: string): Promise<Record<string, unknown>> {
+  const cloudProjects = cloudOf(app);
+  const entry = cloudProjects?.projects.get(id);
+  if (cloudProjects === null || entry === undefined) throw new Error("this isn't a cloud project");
+  if (entry.lock.kind !== "held" && entry.lock.kind !== "provisional") return { released: false, held: false, lock: entry.lock.kind };
+  if (workingHere(app, id)) throw new Error("an agent turn or an import runs on it here: stop it first (edit agents, edit jobs)");
+  for (const began = now(); entry.busy !== null; ) {
+    if (now() - began > (QUICK + 5) * 1000) throw new Error("its cloud sync is busy; try again in a moment");
+    await Bun.sleep(100);
+  }
+  const watched = entry.watched(now());
+  entry.viewers.clear();
+  entry.closing = true;
+  try {
+    if (entry.saved.dirty) {
+      entry.busy = "Push";
+      await runStep(app, cloudProjects, id, "Push");
+      if (entry.saved.dirty || entry.lock.kind !== "held") throw new Error(`its changes didn't go up, so it's kept here: ${entry.note?.message ?? "try again"}`);
+    }
+    entry.busy = "Release";
+    await release(cloudProjects, id);
+  } finally {
+    entry.busy = null;
+    cloudProjects.persist();
+    cloudProjects.emit(id);
+    cloudProjects.wake();
+  }
+  diag.info("cloud", `${id}: its lock let go from the edit command`);
+  return { released: true, held: false, ...(watched ? { note: "it was open in the editor here, which takes it back on its next look unless it's closed" } : {}) };
+}
+
 /** Someone else holds it and it's open here: when they let go, take it (with their latest version). */
 async function check(app: App, cloudProjects: Cloud, id: string): Promise<void> {
   cloudProjects.with(id, (entry) => {
@@ -1969,6 +2038,8 @@ export function routes(router: Router<App>): void {
     return sorted(await refusing(400, () => moveToCloud(context.app, context.params.id ?? "", given.footage !== false)));
   });
   router.post("/api/projects/{id}/cloud/backfill", async ({ app, params }) => sorted(await refusing(400, () => cloudMedia.backfill(app, params.id ?? ""))));
+  router.get("/api/cloud/held", ({ app }) => sorted({ held: heldHere(app) }));
+  router.post("/api/projects/{id}/cloud/release", async ({ app, params }) => sorted(await refusing(409, () => releaseHere(app, params.id ?? ""))));
 }
 
 /** `work`'s answer, or its failure as `{error}` with `status` (a bug stays a 500). */

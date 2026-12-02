@@ -137,7 +137,7 @@ test("edit tool lists the tools, shows one's arguments with an example, and answ
   expect(edit(["tool", "nope", "--help"])).toMatchObject({ code: 2, stderr: "edit: no tool nope (edit tool --list lists them)\n" });
   const renderFrame = (TOOLS as { name: string }[]).find((one) => one.name === "render_frame")!;
   expect(exampleOf(renderFrame as Parameters<typeof exampleOf>[0])).toBe(`edit tool render_frame '{"frame":1,"max_size":1}' --project <id>`);
-  expect(helpOf(renderFrame as Parameters<typeof helpOf>[0])).toContain("project_id?  string   The project (or --project <id>).");
+  expect(helpOf(renderFrame as Parameters<typeof helpOf>[0])).toMatch(/^project_id\? +string +The project \(or --project <id>\)\.$/mu);
   expect([seconds("12.5"), seconds("1:02.5"), seconds("1:02:03"), seconds("4s")]).toEqual([12.5, 62.5, 3723, 4]);
   expect(() => seconds("soon")).toThrow("isn't a time");
 

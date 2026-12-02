@@ -2142,10 +2142,6 @@
     "description": "Render one frame exactly as it will export and return it as an image. Give time (seconds) or frame.",
     "inputSchema": {
       "properties": {
-        "wait_for_effects": {
-          "description": "Wait (up to 10 min) for the coded effects in the frame to finish rendering first. Without it, effects not rendered yet are named under the picture with their progress.",
-          "type": "boolean"
-        },
         "frame": {
           "type": "integer"
         },
@@ -2159,6 +2155,10 @@
         },
         "time": {
           "type": "number"
+        },
+        "wait_for_effects": {
+          "description": "Wait (up to 10 min) for the coded effects in the frame to finish rendering first. Without it, effects not rendered yet are named under the picture with their progress.",
+          "type": "boolean"
         }
       },
       "required": [],
@@ -2170,10 +2170,6 @@
     "description": "Render evenly spaced frames between start and end (seconds) into one grid image, to review motion or many moments at once. Each frame is labelled with its number and time, a ruler over each row; the sheet is sized for the model's eyes: 160 tokens and 140 a frame, at most 1,300 (detail \"fine\": twice that). Or times: any moments side by side.",
     "inputSchema": {
       "properties": {
-        "wait_for_effects": {
-          "description": "Wait (up to 10 min) for the coded effects in the frame to finish rendering first. Without it, effects not rendered yet are named under the picture with their progress.",
-          "type": "boolean"
-        },
         "columns": {
           "description": "Default: the grid that draws the frames largest.",
           "type": "integer"
@@ -2206,6 +2202,10 @@
             "type": "number"
           },
           "description": "Instead of start/end: the moments (timeline seconds) to set side by side, in this order: before and after a change, a comment's moment and another like it, two places a look repeats. At most 24."
+        },
+        "wait_for_effects": {
+          "description": "Wait (up to 10 min) for the coded effects in the frame to finish rendering first. Without it, effects not rendered yet are named under the picture with their progress.",
+          "type": "boolean"
         }
       },
       "required": [],

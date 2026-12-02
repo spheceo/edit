@@ -248,12 +248,35 @@ function under(project: Project, name: string, codeOf?: CodeOf): { start: number
     hashed({ version: 2, settings: project.settings, start, end, clips, media: sources }),
     hashed({ version: 1, settings: project.settings, start, end, clips, media: media_.map((one: Media) => ({ id: one.id, path: one.path, effect_key: one.effect_key ?? null })) }),
   ];
-  return { start, end, project: { ...project, clips, tracks: project.tracks.filter((one) => below.has(one.id)) }, key, older };
+  return { start, end, project: beneathProject(project, clips, below, used), key, older };
+}
+
+/**
+ * The project as its render of what's beneath needs it: the clips in the span on the tracks below, the media they play
+ * (and the strips cleaning them, or the footage a strip cleans), and nothing of the script or its Drive file. Sent
+ * whole (every media of a compilation, its script), it was serialised on the server's thread for each graphic's
+ * render: holds of 3 to 5 s on kenobi, an 8 GB Mac, with /api/health taking up to 14 s beside them (Dec 1, #26).
+ */
+function beneathProject(project: Project, clips: Project["clips"], below: ReadonlySet<string>, used: ReadonlySet<string>): Project {
+  const kept = new Set(used);
+  for (const one of project.media) {
+    const cleans = one.cleans?.media;
+    if (typeof cleans !== "string") continue;
+    if (used.has(one.id)) kept.add(cleans);
+    else if (used.has(cleans)) kept.add(one.id);
+  }
+  const { script: _script, drive: _drive, ...rest } = project;
+  return { ...rest, clips, tracks: project.tracks.filter((one) => below.has(one.id)), media: project.media.filter((one) => kept.has(one.id)) };
 }
 
 /** What's beneath effect `name` now, as its mark says it (null when it isn't placed): a change there is a new render. */
 export function beneathKey(project: Project, name: string, codeOf?: CodeOf): string | null {
   return under(project, name, codeOf)?.key ?? null;
+}
+
+/** The project as the render of what's beneath effect `name` is sent it (null when it isn't placed). */
+export function beneathInput(project: Project, name: string): Project | null {
+  return under(project, name)?.project ?? null;
 }
 
 /** The code of a project's graphics as they are on this computer, for what's beneath the ones above them. */

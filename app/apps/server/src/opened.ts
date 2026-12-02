@@ -29,8 +29,26 @@ export function openedTimes(home: string): Record<string, number> {
   return times;
 }
 
+/** When someone last worked on each project here this run: the editor open on it, or the agent's tool called on it. */
+const worked = new Map<string, number>();
+
+/** Someone is working on project `id` here now (its editor's heartbeat, a tool call on it). */
+export function workedOn(id: string, now = Date.now()): void {
+  if (id !== "") worked.set(id, now);
+}
+
+/**
+ * Whether someone worked on project `id` here within `ms`: its renders go ahead of idle projects' (effects.ts, Dec 1,
+ * #31: case-papers' render, for the edit being worked on, waited behind another project's for 25 minutes).
+ */
+export function workedOnLately(id: string, ms: number, now = Date.now()): boolean {
+  const at = worked.get(id);
+  return at !== undefined && now - at < ms;
+}
+
 /** `id` is open in the editor now. */
 export function markOpened(home: string, id: string, now = Date.now()): void {
+  workedOn(id, now);
   if (id === "" || home.trim() === "") return;
   const times = openedTimes(home);
   if (now - (times[id] ?? 0) < EVERY_MS) return;

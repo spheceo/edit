@@ -19,6 +19,7 @@ import { unusedNoteLinks } from "./note_links.ts";
 import { FRAME_SCALE, frameKey as screenFrameKey } from "./desktop_screen.ts";
 import * as diag from "./diag.ts";
 import * as houseEffects from "./house_effects.ts";
+import * as effectRenders from "./effects.ts";
 import * as uploads from "./uploads.ts";
 import { footageLabel, unansweredFiles } from "./script.ts";
 import * as editPlan from "./edit_plan.ts";
@@ -1137,19 +1138,38 @@ export function sheetSpec(args: Args, times: number[], count = times.length): Sh
   };
 }
 
+/** The longest render_frame or contact_sheet waits for the effects it shows (`wait_for_effects`) before drawing anyway. */
+export const EFFECTS_WAIT = { ms: 10 * 60_000 };
+
+/**
+ * The effects shown at `frames` whose render isn't of their code yet: waited for first when asked (`wait_for_effects`:
+ * those renders go ahead of every other, effects.ts `waitForRenders`), and said with the picture whatever is still not
+ * drawn, with its progress and time left (Dec 1, #31: for 25 minutes the frames silently showed case-papers' cut-ins
+ * without it).
+ */
+async function effectsShown(app: App, projectId: string, frames: readonly number[], wait: boolean): Promise<string | null> {
+  if (frames.length === 0) return null;
+  if (wait && effectRenders.pendingAt(app, projectId, frames).length > 0) {
+    const range: [number, number] = [Math.min(...frames), Math.max(...frames) + 1];
+    // One that fails or runs past the wait is said below, with the picture as it is.
+    await effectRenders.waitForRenders(app, projectId, EFFECTS_WAIT.ms, undefined, range).catch(() => {});
+  }
+  return effectRenders.pendingLine(effectRenders.pendingAt(app, projectId, frames));
+}
+
 async function renderFrame({ app, args, projectId }: ToolCall): Promise<Content[]> {
-  const found = live(app, projectId);
-  const fps = fpsOf(found.project);
+  const fps = fpsOf(live(app, projectId).project);
   const given = int(args.frame);
   const time = num(args.time);
   const frame = given ?? (time !== null ? asInt(Math.floor(time * fps)) : 0);
   const max = uint(args.max_size) ?? 960;
-  const images = await onLiveAsync(app, found, (project) =>
+  const pending = await effectsShown(app, projectId, [frame], args.wait_for_effects === true);
+  const images = await onLiveAsync(app, live(app, projectId), (project) =>
     native().renderFrames({ project, frames: [frame], maxSide: max, priority: "agent", encode: "agent" }),
   );
   const rendered = images[0];
   if (rendered === undefined) throw new Error("nothing was rendered");
-  return imageContent(rendered, `frame ${frame} (${fixed(frame / fps, 2)}s)`);
+  return imageContent(rendered, `frame ${frame} (${fixed(frame / fps, 2)}s)${pending === null ? "" : `\n${pending}`}`);
 }
 
 async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content[]> {
@@ -1174,7 +1194,8 @@ async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content
     });
   }
   const count = frames.length;
-  const sheet = await onLiveAsync(app, found, (project) =>
+  const pending = await effectsShown(app, projectId, frames, args.wait_for_effects === true);
+  const sheet = await onLiveAsync(app, live(app, projectId), (project) =>
     native().renderFrames({
       project,
       frames,
@@ -1187,7 +1208,7 @@ async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content
   const rendered = sheet[0];
   if (rendered === undefined) throw new Error("nothing was rendered");
   const times = frames.map((frame) => `${fixed(frame / fps, 2)}s`);
-  return imageContent(rendered, `${count} frames, left-to-right then down: ${times.join(", ")}`);
+  return imageContent(rendered, `${count} frames, left-to-right then down: ${times.join(", ")}${pending === null ? "" : `\n${pending}`}`);
 }
 
 /**

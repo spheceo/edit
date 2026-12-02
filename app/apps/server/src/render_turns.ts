@@ -7,8 +7,12 @@
  * an hour, and a title-card export gave up after 10 minutes behind it).
  *
  * Who goes next: a render someone waits on now (an export, a tool) ahead of
- * the rest, and one waiting longer than `ageMs` counts as waited on, so a long
- * render still finishes; among equals, the project served longest ago (round
+ * the rest; then one of a project someone is working on here (its editor
+ * open, the agent's tools or turn on it), ahead of idle projects' renders
+ * (Dec 1, #31: case-papers, for the edit being worked on, waited 25 minutes
+ * behind another project's render); then one waiting longer than `ageMs`.
+ * One waiting `STARVED_AGES` of those counts as waited on, so a long render
+ * still finishes; among equals, the project served longest ago (round
  * robin across projects), then the one asking first. A render whose code
  * changed since it asked is dropped before it's given the slot. The render
  * drawing gives way at a chunk's end to another project's that goes ahead of
@@ -27,6 +31,8 @@ export interface Asking {
   urgent: () => boolean;
   /** Its code changed since it asked: dropped, never drawn. */
   stale: () => boolean;
+  /** Someone is working on its project here now (its editor open, the agent on it): ahead of idle projects' renders. */
+  active?: () => boolean;
 }
 
 /** A render's turn with the slot. */
@@ -54,12 +60,19 @@ export interface TurnHooks {
   now: () => number;
 }
 
+/** The render holding the slot: since when, and its standing then but for being waited on (`Turns.standing`). */
+interface Held {
+  asking: Asking;
+  at: number;
+  base: number;
+}
+
 /** After this many `ageMs`, a render nobody waits on counts as waited on (30 minutes at five). */
 const STARVED_AGES = 6;
 
 export class Turns {
   private readonly line: Waiter[] = [];
-  private held: { asking: Asking; at: number; first: boolean } | null = null;
+  private held: Held | null = null;
   /** Each project's last turn, by count: the lowest went longest ago. */
   private readonly served = new Map<string, number>();
   private count = 0;
@@ -83,21 +96,23 @@ export class Turns {
     return this.line.length;
   }
 
-  private first(waiter: Waiter, now: number): boolean {
-    return this.tier(waiter, now) < 2;
-  }
-
   /**
-   * 0: someone waits on it now (an export, a tool); 1: waiting longer than `ageMs`; 2: the rest. One that's waited on
-   * goes before ones that are only old (Nov 27, mandalorian: with five projects' renders queued for hours every one
-   * counted as old, and Gen Alpha's export waited on its new key lines while the slot went round the other four).
+   * 0: someone waits on it now (an export, a tool); 1: its project is being worked on here; 2: waiting longer than
+   * `ageMs`; 3: the rest. One that's waited on goes before ones that are only old (Nov 27, mandalorian: with five
+   * projects' renders queued for hours every one counted as old, and Gen Alpha's export waited on its new key lines
+   * while the slot went round the other four).
    */
   private tier(waiter: Waiter, now: number): number {
     if (waiter.asking.urgent()) return 0;
-    const waited = now - waiter.since;
+    return this.standing(waiter.asking, now - waiter.since);
+  }
+
+  /** A render's tier but for being waited on now: starved (as good as waited on), worked on here, old, or the rest. */
+  private standing(asking: Asking, waited: number): number {
     // Long enough and it counts as waited on all the same: nobody's render waits for ever behind another's export.
     if (waited >= this.hooks.ageMs * STARVED_AGES) return 0;
-    return waited >= this.hooks.ageMs ? 1 : 2;
+    if (asking.active?.() === true) return 1;
+    return waited >= this.hooks.ageMs ? 2 : 3;
   }
 
   private dropStale(): void {
@@ -136,7 +151,10 @@ export class Turns {
     const waiter = this.best(this.line, now);
     if (waiter === null) return;
     this.line.splice(this.line.indexOf(waiter), 1);
-    const held = { asking: waiter.asking, at: now, first: this.first(waiter, now) };
+    const waited = now - waiter.since;
+    // What it holds the slot as besides being waited on now: one given the slot while waited on keeps an old one's standing.
+    const base = Math.min(this.standing(waiter.asking, waited), waiter.asking.urgent() ? 2 : 3);
+    const held: Held = { asking: waiter.asking, at: now, base };
     this.held = held;
     this.served.set(waiter.asking.project, ++this.count);
     let released = false;
@@ -152,7 +170,7 @@ export class Turns {
     });
   }
 
-  private shouldYield(held: { asking: Asking; at: number; first: boolean }): boolean {
+  private shouldYield(held: Held): boolean {
     this.dropStale();
     const now = this.hooks.now();
     if (!held.asking.urgent() && this.line.some((waiter) => waiter.asking.project === held.asking.project && waiter.asking.urgent())) return true;
@@ -162,7 +180,7 @@ export class Turns {
     );
     if (rival === null) return false;
     const theirs = this.tier(rival, now);
-    const mine = held.asking.urgent() ? 0 : held.first ? 1 : 2;
+    const mine = held.asking.urgent() ? 0 : Math.min(held.base, held.asking.active?.() === true ? 1 : 3);
     if (theirs !== mine) return theirs < mine;
     return now - held.at >= this.hooks.sliceMs;
   }

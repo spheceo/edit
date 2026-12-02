@@ -29,7 +29,9 @@ import {
   hooks as cloudHooks,
   guardsTeamProjects,
   GUARDED,
+  heldHere,
   readOnly,
+  releaseHere,
 } from "../src/cloud_projects.ts";
 import { DEFAULT_RELAY } from "../src/relay.ts";
 import { baseRouter, respond } from "../src/http/server.ts";
@@ -433,6 +435,30 @@ test("Edit's own work never takes a cloud project's lock: written only while thi
     // A local project (not the cloud's) is always this machine's.
     projects.forget(nobodys);
     await background(nobodys);
+  } finally {
+    cleanup();
+  }
+});
+
+test("edit hold lists what this machine holds and why; edit release pushes its changes then lets go, and Edit's own work doesn't take it back (Dec 1, #35)", async () => {
+  const { app, store, projects, cleanup } = setup("cloud-hold-release");
+  try {
+    const id = store.create("SMART Cops", SETTINGS_1080).project.id;
+    const other = store.create("Not held", SETTINGS_1080).project.id;
+    projects.projects.set(other, new Entry({ rev: 3, dirty: false }));
+    await runStep(app, projects, id, "Acquire");
+    await store.update(id, "agent", (project) => void (project.name = "SMART Cops 2"));
+    projects.viewing(id, "page");
+    expect(heldHere(app)).toEqual([{ id, name: "SMART Cops 2", rev: 0, confirmed: true, keeping: ["open in the editor here", "changes not pushed yet"] }]);
+    expect(await releaseHere(app, other)).toMatchObject({ released: false });
+    const done = await releaseHere(app, id);
+    expect(done).toMatchObject({ released: true, note: expect.stringContaining("open in the editor") });
+    expect(mock.cloud.convex.body(id)!.name).toBe("SMART Cops 2");
+    expect(mock.cloud.convex.locks.has(id)).toBe(false);
+    expect(projects.status(id)).toMatchObject({ lock: "unknown", dirty: false });
+    expect(heldHere(app)).toEqual([]);
+    // Edit's own work on it running here keeps nothing it doesn't hold.
+    expect(projects.projects.get(id)!.step(nowMs(), false, true)).toBeNull();
   } finally {
     cleanup();
   }

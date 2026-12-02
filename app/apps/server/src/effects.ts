@@ -63,6 +63,8 @@ import * as diag from "./diag.ts";
 import * as events from "./events.ts";
 import * as memory from "./memory.ts";
 import * as cloudProjects from "./cloud_projects.ts";
+import * as jobs from "./jobs.ts";
+import * as opened from "./opened.ts";
 import * as effectCloud from "./effect_cloud.ts";
 import * as effectKept from "./effect_kept.ts";
 import * as filePins from "./file_pins.ts";
@@ -2251,12 +2253,13 @@ export function renderNow(app: App, project: string, name: string): Promise<void
     return now !== null && keyOf(app.store, project, dir, frameOf(now.project)) !== key;
   };
   const urgent = () => waitedFor.has(`${project}/${name}`);
+  const active = () => workedOnHere(app, project);
   const once = async () => {
     // Turns with the slot until its frames are drawn and joined: it gives way at a chunk's end to another project's render
     // that goes first, and goes on from its chunks when its turn comes again.
     for (let turn = 1; ; turn++) {
       if (render.cancelled) throw new Cancelled();
-      const mine = await turns.take({ project, urgent, stale });
+      const mine = await turns.take({ project, urgent, stale, active });
       if (render.cancelled) {
         mine.release();
         throw new Cancelled();
@@ -3423,6 +3426,106 @@ export function renderState(project: string, name: string, key: string): string 
   return noWebgl(failure.said) ? `its render failed: ${failure.said.replace(/[.\s]+$/u, "")}. ${NO_WEBGL_LINE.replace(/\.$/u, "")}` : `its render failed: ${failure.said}`;
 }
 
+/** How long after its editor's last heartbeat or the agent's last tool call a project still counts as worked on here. */
+const WORKED_ON_MS = 2 * 60_000;
+
+/** Whether someone is working on `project` here now: its editor open, an agent turn, or a tool called on it lately. */
+function workedOnHere(app: App, project: string): boolean {
+  if (opened.workedOnLately(project, WORKED_ON_MS)) return true;
+  const agents = app.agents as { runningProjects?: () => string[] } | undefined;
+  try {
+    return agents?.runningProjects?.().includes(project) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** A render's frames drawn a second: its own so far this run, else this computer's last (export_speeds.ts), else unknown. */
+function drawRate(home: string, render: Render, now = Date.now()): number | null {
+  let made = render.made;
+  let spent = render.spent;
+  if (render === holding && render.began !== undefined && render.from !== undefined) {
+    made += Math.max(0, render.drawn - render.from);
+    spent += now - render.began;
+  }
+  if (made >= 10 && spent >= 2_000) return made / (spent / 1000);
+  const known = speeds.read(home);
+  return (render.map === true ? known.map_fps : known.graphic_fps) ?? null;
+}
+
+/** Where an effect's render is: what it's doing, its frames, and its seconds left when it can tell (#31). */
+export interface Progress {
+  effect: string;
+  /** "rendering", "waiting behind …'s render", "queued", "failed: …", "never rendered here". */
+  state: string;
+  drawn?: number;
+  frames?: number;
+  eta_s?: number;
+}
+
+function progressOf(home: string, render: Render): Progress {
+  const ahead = holding;
+  const state = underWay(render) ? "rendering" : ahead !== null ? (ahead.project === render.project ? `waiting behind the ${ahead.name} effect's render` : `waiting behind ${ahead.title}'s render`) : "queued";
+  const out: Progress = { effect: render.name, state };
+  if (render.frames > 0) {
+    out.drawn = render.drawn;
+    out.frames = render.frames;
+    const rate = drawRate(home, render);
+    if (rate !== null && rate > 0) out.eta_s = Math.round((render.frames - render.drawn) / rate);
+  }
+  return out;
+}
+
+/**
+ * The effects shown at timeline `frames` of `project` whose render isn't of their code here yet: Edit's frames
+ * (render_frame, contact_sheet, an export) draw what's under them, or their last render, in their place. Said with
+ * the picture, never left for the agent to find out (Dec 1, #31: for 25 minutes every frame and contact sheet showed
+ * case-papers' cut-ins without the graphic, and the first sheet looked as if the effect had been deleted).
+ */
+export function pendingAt(app: App, project: string, frames: readonly number[]): Progress[] {
+  const live = app.store.get(project);
+  if (live === null || frames.length === 0) return [];
+  const shown = new Set<string>();
+  for (const frame of frames) for (const name of graphicsIn(app.store, live.project, [frame, frame + 1])) shown.add(name);
+  const out: Progress[] = [];
+  for (const effect of needed(app.store, project)) {
+    if (effect.fresh || !shown.has(effect.name)) continue;
+    if (effect.current === null) {
+      out.push({ effect: effect.name, state: "made on another computer and never rendered there" });
+      continue;
+    }
+    const running = renders.get(id(project, effect.name, effect.current.key));
+    out.push(running !== undefined ? progressOf(app.store.home, running) : { effect: effect.name, state: renderState(project, effect.name, effect.current.key) ?? "starts a few seconds after its code stops changing" });
+  }
+  return out;
+}
+
+/** `pendingAt` in a sentence for the agent, or null when every effect shown is drawn from its code. */
+export function pendingLine(pending: readonly Progress[]): string | null {
+  if (pending.length === 0) return null;
+  const each = pending.map((one) => {
+    const frames = one.frames !== undefined ? ` (${one.drawn ?? 0} of ${one.frames} frames${one.eta_s !== undefined ? `, about ${minutesOf(one.eta_s)} left` : ""})` : "";
+    return `${one.effect}: ${one.state}${frames}`;
+  });
+  return `NOT DRAWN YET: ${each.join("; ")}. This picture shows what's under ${pending.length === 1 ? "that effect" : "those effects"} (or an older render) in ${pending.length === 1 ? "its" : "their"} place. Call again with wait_for_effects: true to wait for ${pending.length === 1 ? "it" : "them"}, or see ${pending.length === 1 ? "it" : "them"} now with look_at_effect.`;
+}
+
+const minutesOf = (seconds: number) => (seconds < 90 ? `${Math.max(1, Math.round(seconds))} s` : `${Math.round(seconds / 60)} min`);
+
+/** Every effect render here, for `edit jobs` (jobs.ts `show`): the one drawing, then those waiting, with progress and time left. */
+function shownRenders(home: string): jobs.Shown[] {
+  const now = Date.now();
+  return [...renders.values()]
+    .sort((a, b) => Number(underWay(b)) - Number(underWay(a)))
+    .map((render) => {
+      const progress = progressOf(home, render);
+      const frames = progress.frames !== undefined ? `, ${progress.drawn} of ${progress.frames} frames` : "";
+      const left = progress.eta_s !== undefined ? `, about ${minutesOf(progress.eta_s)} left` : "";
+      const step = `${render.name}: ${progress.state}${frames}${left}`;
+      return { key: `effect:${render.project}:${render.name}`, kind: "effect", project: render.project, state: underWay(render) ? "running" : "queued", step, ...(progress.eta_s === undefined ? {} : { eta_s: progress.eta_s }), updated_ms: now };
+    });
+}
+
 /**
  * What the agent is told with the person's next message of a V2 project's
  * effects whose render of their code as it is failed for the code's sake (a
@@ -3616,6 +3719,7 @@ effectCloud.renderingNow.is = rendering;
  */
 export function start(app: App): void {
   appHere = app;
+  jobs.show(() => shownRenders(app.store.home));
   changed = (project) => renderSoon(app, project);
   // A project opened again here, nothing changed in it: what wasn't drawn while another computer (or nobody) held it is
   // drawn now (Nov 16, the M4: an effect brought down after its project was closed again never rendered on reopening).

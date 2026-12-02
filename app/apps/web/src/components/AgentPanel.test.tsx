@@ -235,6 +235,7 @@ describe("a picture in a reply", () => {
     const { useEditor } = await import("../lib/store");
     const { AgentPanel } = await import("./AgentPanel");
     const { ContextMenuHost } = await import("./ContextMenu");
+    const { ImageViewer } = await import("./ImageViewer");
     useEditor.setState({ project: { id: "p1", clips: [], media: [], tracks: [], settings: { fps: 30 } } as never });
     useAgent.setState({ project: "p1", loaded: true, running: false, entries: reply as never, status: { ready: true } });
     const container = document.createElement("div");
@@ -244,6 +245,7 @@ describe("a picture in a reply", () => {
       root.render(
         <>
           <AgentPanel />
+          <ImageViewer />
           <ContextMenuHost />
         </>,
       ),

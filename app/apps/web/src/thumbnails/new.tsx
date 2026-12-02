@@ -168,11 +168,12 @@ export function NewThumbnail({ open, onClose }: { open: boolean; onClose: () => 
                   event.preventDefault();
                   add(event.dataTransfer.files);
                 }}
+                data-image-group
                 className="flex min-h-[64px] flex-wrap items-center gap-2 rounded-lg border border-dashed border-line-strong bg-black/40 p-2"
               >
                 {pictures.map((one, index) => (
                   <span key={one.url} className="group relative h-12 w-[86px] overflow-hidden rounded-md bg-active">
-                    <img src={one.url} alt="" className="size-full object-cover" />
+                    <img src={one.url} alt="" data-view-image="" className="size-full cursor-zoom-in object-cover" />
                     <button
                       type="button"
                       aria-label="Take it out"

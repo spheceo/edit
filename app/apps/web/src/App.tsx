@@ -11,6 +11,7 @@ import { IdeaScreen } from "./ideas/page";
 import { ThumbnailScreen } from "./thumbnails/page";
 import { SignInGate } from "./components/SignInScreen";
 import { Toasts } from "./components/Toasts";
+import { ImageViewer } from "./components/ImageViewer";
 import { RemoteHelp } from "./components/RemoteHelp";
 import { useConnection } from "./lib/api";
 import { watchPresence } from "./lib/presence";
@@ -70,6 +71,7 @@ export function App() {
       <Toasts />
       <RemoteHelp />
       <AppDialogs />
+      <ImageViewer />
       <ContextMenuHost />
     </MotionConfig>
   );

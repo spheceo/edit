@@ -1,5 +1,5 @@
 import { explain } from "@edit/types/problems";
-import { ArrowLeft, AudioLines, Check, ChevronRight, CircleSlash, Eye, FileInput, Image, ImageDown, FileText, FolderOpen, LayoutGrid, ListChecks, MousePointerClick, Music, RotateCcw, ScrollText, Scissors, Share, SlidersHorizontal, Spline, Square, SquarePlus, Star, Trash2, Type, Wrench, ScanEye, Pencil, type LucideIcon, Copy, Quote, SquareTerminal, FilePen, Search, Globe, BookOpen, ImagePlus, Hourglass, Minimize2, ArrowRight, Clapperboard } from "lucide-react";
+import { ArrowLeft, AudioLines, Check, ChevronRight, CircleSlash, Eye, FileInput, Image, FileText, FolderOpen, LayoutGrid, ListChecks, MousePointerClick, Music, RotateCcw, ScrollText, Scissors, Share, SlidersHorizontal, Spline, Square, SquarePlus, Star, Trash2, Type, Wrench, ScanEye, Pencil, type LucideIcon, Copy, Quote, SquareTerminal, FilePen, Search, Globe, BookOpen, ImagePlus, Hourglass, Minimize2, ArrowRight, Clapperboard } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
@@ -27,7 +27,6 @@ import { argsOf, groupKind, shortTokens, stepKind, type StepKind } from "../lib/
 import { cancelSent, editSent, retrySent, useSentNow } from "../lib/sentNow";
 import { useNow } from "../lib/now";
 import { api, mediaUrl } from "../lib/api";
-import { copyImage, pngOf, saveFile } from "../lib/files";
 import { playhead, preview } from "../lib/playback";
 import { projectUploader } from "../lib/upload";
 import { useEditor } from "../lib/store";
@@ -43,7 +42,8 @@ import type { ChatQuote } from "../lib/chatQuotes";
 import { PinChat, usePinChat, useStickToBottom } from "../lib/chatScroll";
 import { UserWords } from "./Quotes";
 import { ProblemView } from "./ProblemView";
-import { Button, cx, Modal } from "./ui";
+import { Button, cx } from "./ui";
+import { pictureItems, viewImageFrom } from "./ImageViewer";
 import { RemovalRow } from "./RemovalRow";
 import { ClaudeSetupCard } from "./ClaudeSetupCard";
 import { ClaudeMark } from "./ClaudeMark";
@@ -100,7 +100,8 @@ export function ChatShell({
         {header}
         <div ref={scroller} onScroll={onScroll} onWheel={onWheel} className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
           {/* The scroller stays a plain block. A flex item that is also a flex column can refuse to shrink and clip the composer. This inner column is at least as tall as the scroller, so an empty chat centers, and a long transcript still grows and scrolls. */}
-          <div ref={content} className="flex min-h-full flex-col gap-4">
+          {/* data-image-group: a picture opened from the chat steps through the chat's others (ImageViewer.tsx). */}
+          <div ref={content} data-image-group className="flex min-h-full flex-col gap-4">
             {loading ? <ChatLoading /> : children}
           </div>
         </div>
@@ -1088,28 +1089,6 @@ function quoteMenu(event: React.MouseEvent<HTMLElement>, chat: string | null, fr
 /** A right click on a picture in a reply, handed to its message's menu with the picture's actions (none outside a reply: the picture's own menu then). */
 const MessageMenu = createContext<((event: React.MouseEvent<HTMLElement>, picture: MenuItem[]) => void) | null>(null);
 
-/** A chat picture's file name: its words, else "Picture", and its kind. */
-const pictureName = (src: string, words: string) => `${words.replace(/[^\w -]+/g, "").trim().slice(0, 80).trim() || "Picture"}.${/\.(png|jpg|webp|gif)$/.exec(src)?.[1] ?? "png"}`;
-
-async function pictureBlob(src: string): Promise<Blob> {
-  const answer = await fetch(src);
-  if (!answer.ok) throw new Error(`the picture didn't load (${answer.status})`);
-  return answer.blob();
-}
-
-/** What a right click on a chat picture offers (Sphe, Nov 17: the window's menu had only the message's). */
-const pictureItems = (src: string, words: string): MenuItem[] => [
-  { label: "Copy image", icon: <Copy size={14} />, onSelect: () => copyImage(pictureBlob(src).then(pngOf)) },
-  {
-    label: "Save image",
-    icon: <ImageDown size={14} />,
-    onSelect: () =>
-      void pictureBlob(src)
-        .then((blob) => saveFile(pictureName(src, words), blob))
-        .catch((error: unknown) => useEditor.getState().toastError(error, "save the image")),
-  },
-];
-
 function EntryView({ entry, muted, fresh }: { entry: AgentEntry; muted?: boolean; fresh?: boolean }) {
   if (entry.kind === "subagent") return <SubAgentCard entry={entry} />;
   if (entry.kind === "compact") return <CompactLine entry={entry} />;
@@ -1170,7 +1149,6 @@ function AnswerView({ entry, muted, fresh }: { entry: AgentEntry; muted?: boolea
  * One it couldn't place (or one from anywhere else) is named, never fetched.
  */
 function ChatPicture({ src, alt }: { src?: string; alt?: string }) {
-  const [open, setOpen] = useState(false);
   const [failed, setFailed] = useState(false);
   const messageMenu = useContext(MessageMenu);
   const words = alt?.trim() || "Picture";
@@ -1182,36 +1160,25 @@ function ChatPicture({ src, alt }: { src?: string; alt?: string }) {
     );
   }
   return (
-    <>
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        onContextMenu={(event) => {
-          event.stopPropagation();
-          if (messageMenu !== null) messageMenu(event, pictureItems(src, words));
-          else openMenu(event, pictureItems(src, words));
-        }}
-        title={words}
-        className="my-2 block w-full overflow-hidden rounded-lg bg-black ring-1 ring-line transition-shadow hover:ring-line-strong"
-      >
-        <img src={src} alt={words} loading="lazy" onError={() => setFailed(true)} className="block max-h-72 w-full object-contain" />
-      </button>
-      <Modal open={open} onClose={() => setOpen(false)} width={Math.min(1400, window.innerWidth - 64)}>
-        {/* The big view's menu is the picture's alone (it's written inside the message, so its clicks would reach the message's). */}
-        <button
-          type="button"
-          onClick={() => setOpen(false)}
-          onContextMenu={(event) => {
-            event.stopPropagation();
-            openMenu(event, pictureItems(src, words));
-          }}
-          className="block w-full bg-black"
-          aria-label="Close"
-        >
-          <img src={src} alt={words} className="block max-h-[calc(100vh-96px)] w-full object-contain" />
-        </button>
-      </Modal>
-    </>
+    // Big in the app's image viewer (ImageViewer.tsx), with the chat's other pictures a step away.
+    <button
+      type="button"
+      data-view-image={src}
+      data-image-name={alt?.trim() ?? ""}
+      onClick={(event) => {
+        event.preventDefault();
+        viewImageFrom(event.currentTarget);
+      }}
+      onContextMenu={(event) => {
+        event.stopPropagation();
+        if (messageMenu !== null) messageMenu(event, pictureItems(src, words));
+        else openMenu(event, pictureItems(src, words));
+      }}
+      title={words}
+      className="my-2 block w-full cursor-zoom-in overflow-hidden rounded-lg bg-black ring-1 ring-line transition-shadow hover:ring-line-strong"
+    >
+      <img src={src} alt={words} loading="lazy" onError={() => setFailed(true)} className="block max-h-72 w-full object-contain" />
+    </button>
   );
 }
 

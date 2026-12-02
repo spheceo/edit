@@ -827,14 +827,15 @@ function Guide({
       )}
       {idea.guideBy !== "claude" && idea.thumbnailGuide !== "" && <p className="mt-1 text-[11.5px] text-white/30">Written by {idea.guideBy}: a fresh run keeps it.</p>}
 
-      <div className="mt-3 flex flex-col gap-3">
+      {/* A click shows a picture big, the idea's others a step away (ImageViewer.tsx). */}
+      <div data-image-group className="mt-3 flex flex-col gap-3">
         {idea.images.map((image, index) => {
           const label = caption(image);
           const link = linkOf(image);
           return (
             <div key={image.id} className="group/image relative">
-              <img src={imageUrl(idea.id, image.id)} alt={image.name} loading="lazy" className="max-h-[70vh] w-full rounded-xl border border-white/[0.06] object-contain" />
-              {label !== null && <span className="absolute bottom-2 left-2 rounded-md bg-black/60 px-1.5 py-0.5 text-[11px] text-white/75 backdrop-blur">{label}</span>}
+              <img src={imageUrl(idea.id, image.id)} alt={image.name} data-view-image="" loading="lazy" className="max-h-[70vh] w-full cursor-zoom-in rounded-xl border border-white/[0.06] object-contain" />
+              {label !== null && <span className="pointer-events-none absolute bottom-2 left-2 rounded-md bg-black/60 px-1.5 py-0.5 text-[11px] text-white/75 backdrop-blur">{label}</span>}
               <button
                 type="button"
                 aria-label="Picture options"

@@ -38,7 +38,8 @@ export function FoundClips({
   const covered = new Set(finds?.clips.map((clip) => clip.need));
   const read = finds?.videos.filter((video) => !video.problem).length ?? 0;
   return (
-    <div className="sources found-clips">
+    // data-image-group: a clip's frames open in the app's image viewer, the other clips' a step away (ImageViewer.tsx).
+    <div className="sources found-clips" data-image-group>
       <div className="found-head">
         {finds ? (
           <p className="faint">
@@ -125,7 +126,7 @@ function Clip({ id, clip, video }: { id: string; clip: Found; video?: FoundVideo
       <p className="found-why">{clip.why}</p>
       {clip.look && (
         <div className="found-look" data-shows={clip.look.shows}>
-          <a href={framesUrl(id, clip.look.frames)} target="_blank" rel="noreferrer" title="Open the frames">
+          <a href={framesUrl(id, clip.look.frames)} target="_blank" rel="noreferrer" title="Open the frames" data-image-name={video?.title ?? ""}>
             <img src={framesUrl(id, clip.look.frames)} alt={`Frames from ${video?.title ?? "the clip"}`} />
           </a>
           <p>

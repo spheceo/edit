@@ -688,7 +688,7 @@ function status(item: ChatFile): string {
 /** The files attached to the message, inside the card above the words. */
 function FileRow({ chat, files }: { chat: string; files: ChatFile[] }) {
   return (
-    <div role="list" aria-label="Attached files" className="mb-2 flex gap-1.5 overflow-x-auto [scrollbar-width:none]">
+    <div role="list" aria-label="Attached files" data-image-group className="mb-2 flex gap-1.5 overflow-x-auto [scrollbar-width:none]">
       {files.map((item) => (item.preview !== null ? <Picture key={item.id} chat={chat} item={item} /> : <FileChip key={item.id} chat={chat} item={item} />))}
     </div>
   );
@@ -706,7 +706,7 @@ function Picture({ chat, item }: { chat: string; item: ChatFile }) {
   const busy = item.state !== "done" && item.state !== "failed";
   return (
     <div role="listitem" title={`${item.name}${status(item) ? ` · ${status(item)}` : ""}`} className="group relative size-12 shrink-0 overflow-hidden rounded-lg border border-line-strong bg-raised">
-      <img src={item.preview ?? undefined} alt={item.name} className={cx("size-full object-cover transition-opacity", busy && "opacity-50")} />
+      <img src={item.preview ?? undefined} alt={item.name} data-view-image={item.preview ?? ""} className={cx("size-full cursor-zoom-in object-cover transition-opacity", busy && "opacity-50")} />
       {busy && (
         <span className="absolute inset-0 flex items-center justify-center">
           <ProgressRing value={progress(item)} size={20} />
@@ -747,7 +747,8 @@ export function SentFiles({ files }: { files: { name: string; kind: FileKind; ur
       {files.map((one, index) => {
         if (one.url !== null) {
           return (
-            <a key={index} href={one.url} target="_blank" rel="noreferrer" title={one.name} className="block overflow-hidden rounded-xl ring-1 ring-line">
+            // Opens in the app's image viewer (ImageViewer.tsx); the address is only what ⌘-click takes to a tab.
+            <a key={index} href={one.url} target="_blank" rel="noreferrer" title={one.name} data-view-image={one.url} data-image-name={one.name} className="block cursor-zoom-in overflow-hidden rounded-xl ring-1 ring-line">
               <img src={one.url} alt={one.name} className="h-24 max-w-[200px] object-cover" />
             </a>
           );

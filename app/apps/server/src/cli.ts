@@ -52,6 +52,12 @@ USAGE
                           desktop is told then
   edit answer <id> <question> <value>
                           Answer what an import asks (edit project lists it): a link, skip, retry
+  edit feedback <id|review link>
+                          Its review's notes, read only: time, the footage there, who said what
+  edit feedback done|unfixed|answer <note> "<words>" [--project <id>]
+                          Mark a note fixed (what changed), left open (why), or a question answered
+  edit stills <id> <time> [<time> …] [--out <dir>]
+                          Frames as they export, at full size, for approval: 14, 0:14, 1:02.5, 300f
   edit open <id|link>     Open a project in Edit's window
   edit export <id> [--review] [--on <machine>] [--wait[=review|full]] [--notify]
                           Export (or make a review link) on the farm: your own signed-in machines,
@@ -323,6 +329,8 @@ export async function main(args: string[]): Promise<void> {
     case "tool": case "frame": case "sheet": await (await import("./cli_tool.ts")).run(args); return;
     case "new": try { await (await import("./cli_new.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "answer": try { await (await import("./cli_project.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "feedback": try { await (await import("./cli_feedback.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "stills": try { await (await import("./cli_stills.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
     case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
     default:
@@ -342,7 +350,8 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   if (command === "footage") return rest[0] === "pull";
   // `edit cache` only reads; `edit cache clean` asks Edit to free room.
   if (command === "cache") return rest[0] === "clean";
-  if (["start", "login", "open", "export", "do", "on", "frame", "sheet", "new"].includes(command)) return true;
+  if (command === "feedback") return ["done", "unfixed", "answer"].includes(rest[0] ?? "");
+  if (["start", "login", "open", "export", "do", "on", "frame", "sheet", "new", "stills"].includes(command)) return true;
   return null;
 }
 

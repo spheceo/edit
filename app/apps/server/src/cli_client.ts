@@ -367,8 +367,13 @@ export function flags(args: string[]): { json: boolean; rest: string[]; get(name
   };
 }
 
-/** A project by its full id, short id, a unique prefix (3+) or a link: one, or an Error naming the matches. */
+/** A project by its full id, short id, a unique prefix (3+), a link to it or its review link: one, or an Error naming the matches. */
 export async function resolveProject(idOrLink: string): Promise<{ id: string; shortId: string; name: string }> {
+  // A review link (feedback…/r/…): the project it's of, by the server (project_state.ts `reviewProject`).
+  if (/^https?:\/\/feedback\.[^/]+\/r\//iu.test(idOrLink.trim())) {
+    const found = await api<{ id: string; name: string }>("GET", `/api/host/review-project?link=${encodeURIComponent(idOrLink.trim())}`);
+    return { id: found.id, shortId: shortId(found.id), name: found.name };
+  }
   const { projects } = await api<{ projects: { id: string; name: string }[] }>("GET", "/api/host/projects");
   const found = matchProjects(idOrLink, projects);
   if (found.length === 1) return { id: found[0]!.id, shortId: shortId(found[0]!.id), name: found[0]!.name };

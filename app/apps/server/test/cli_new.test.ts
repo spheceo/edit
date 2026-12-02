@@ -5,8 +5,10 @@ import * as os from "node:os";
 import * as nodePath from "node:path";
 
 import { target } from "../src/cli_client.ts";
+import { clock, noteLine } from "../src/cli_feedback.ts";
 import { channelNamed, defaultChannel, run as editNew, START, type Channel } from "../src/cli_new.ts";
 import { stateLines, type State } from "../src/cli_project.ts";
+import { parseTime, run as stills, timeName } from "../src/cli_stills.ts";
 import { HELP, startsServer } from "../src/cli.ts";
 
 const CHANNELS: Channel[] = [
@@ -37,6 +39,28 @@ test("with no --channel a new project goes on the channel used last here, else t
   expect(defaultChannel(CHANNELS, [])).toBeNull();
 });
 
+test("stills' times read as seconds, m:ss, h:mm:ss or a frame, and name their files", () => {
+  expect(parseTime("14")).toEqual({ time: 14 });
+  expect(parseTime("0:14")).toEqual({ time: 14 });
+  expect(parseTime("1:02.5")).toEqual({ time: 62.5 });
+  expect(parseTime("1:00:03")).toEqual({ time: 3603 });
+  expect(parseTime("300f")).toEqual({ frame: 300 });
+  expect(() => parseTime("soon")).toThrow("isn't a time");
+  expect(timeName({ time: 14 })).toBe("0m14s");
+  expect(timeName({ time: 62.5 })).toBe("1m02.5s");
+  expect(timeName({ frame: 300 })).toBe("f300");
+});
+
+test("a note is one line that fits the terminal: its time, id, the footage there, who said what, how it stands", () => {
+  const note = { id: "n7abc123", on: "review" as const, at: 74.2, clip: "Dave's bodycam.mp4", author: "Marc", text: "Cut the pause\nhere, it drags", status: "open", replies: [{ author: "JJ", text: "agreed" }], fix: null };
+  expect(clock(74.2)).toBe("1:14");
+  expect(clock(3725)).toBe("1:02:05");
+  expect(noteLine(note, 200)).toBe(" 1:14  n7abc123  Dave's bodycam.mp4  Marc: Cut the pause here, it drags (+1 reply)  [open]");
+  const narrow = noteLine(note, 60);
+  expect(narrow.length).toBeLessThanOrEqual(60);
+  expect(narrow).toContain("…  [open]");
+});
+
 test("a project's state reads as lines: its import, agent, lock, renders, export, farm tasks, waits and questions", () => {
   const state: State = {
     id: "p1-1",
@@ -64,8 +88,11 @@ test("a project's state reads as lines: its import, agent, lock, renders, export
 });
 
 test("the new commands are in the help, and only the ones that ask Edit to do something start it", () => {
-  for (const words of ["edit new <script-url>", "edit answer <id> <question> <value>"]) expect(HELP).toContain(words);
+  for (const words of ["edit new <script-url>", "edit answer <id> <question> <value>", "edit feedback <id|review link>", "edit feedback done|unfixed|answer", "edit stills <id> <time>"]) expect(HELP).toContain(words);
   expect(startsServer("new", ["https://docs.google.com/document/d/x"])).toBe(true);
+  expect(startsServer("stills", ["k3x", "0:14"])).toBe(true);
+  expect(startsServer("feedback", ["k3x"])).toBe(false);
+  expect(startsServer("feedback", ["done", "n1", "trimmed"])).toBe(true);
 });
 
 // ── edit new and edit stills against a stand-in Edit ──
@@ -171,4 +198,23 @@ test("edit new takes --channel and --name, and refuses a script it can't read wi
   expect(broken.err.at(-1)).toContain("That Doc has no linked footage ranges.");
   expect(calls.some((call) => call.path === "/api/projects")).toBe(false);
   await expect(editNew(["https://a", "https://b", "--name", "x"])).rejects.toThrow("--name names one project");
+});
+
+test("edit stills draws each time at the edit's own size and writes it as a file, printing its path", async () => {
+  calls.length = 0;
+  const out = fs.mkdtempSync(nodePath.join(os.tmpdir(), "edit-stills-"));
+  try {
+    const said = await printed(() => stills(["p1764000000000-9", "0:03", "300f", "--out", out]));
+    expect(said.out).toHaveLength(2);
+    expect(said.out[0]).toMatch(/-0m03s\.png$/u);
+    expect(said.out[1]).toMatch(/-f300\.png$/u);
+    for (const file of said.out) expect(fs.readFileSync(file)).toEqual(PNG);
+    const asked = calls.filter((call) => call.path.startsWith("/mcp")).map((call) => (call.body as { params: { arguments: unknown } }).params.arguments);
+    expect(asked).toEqual([
+      { project_id: "p1764000000000-9", time: 3, max_size: 1920 },
+      { project_id: "p1764000000000-9", frame: 300, max_size: 1920 },
+    ]);
+  } finally {
+    fs.rmSync(out, { recursive: true, force: true });
+  }
 });

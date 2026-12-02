@@ -81,6 +81,51 @@ impl FromStr for Method {
     }
 }
 
+/// Execution backend for neural inpainting (`a1-lumen`) and chunk decode/encode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeDevice {
+    /// Use hardware GPU (`wgpu` compute + hardware decode/encode) when available,
+    /// falling back automatically to pure-Rust CPU when only a software adapter exists.
+    #[default]
+    Auto,
+    /// Require hardware GPU (`wgpu` compute).
+    Gpu,
+    /// Pure-Rust CPU (`gemm`), no GPU device opened. Ideal for headless CPU farm workers.
+    Cpu,
+}
+
+impl ComputeDevice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ComputeDevice::Auto => "auto",
+            ComputeDevice::Gpu => "gpu",
+            ComputeDevice::Cpu => "cpu",
+        }
+    }
+}
+
+impl fmt::Display for ComputeDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ComputeDevice {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(ComputeDevice::Auto),
+            "gpu" => Ok(ComputeDevice::Gpu),
+            "cpu" => Ok(ComputeDevice::Cpu),
+            other => Err(format!(
+                "unknown device '{other}' (expected auto, gpu, or cpu)"
+            )),
+        }
+    }
+}
+
 /// Tuning knobs for [`Method::Smooth`] and [`Method::Texture`].
 ///
 /// Pixel distances (`expand`, `feather`, `border_blur`, `texture_radius`) are specified at a

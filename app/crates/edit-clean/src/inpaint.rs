@@ -60,19 +60,19 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(out)
 }
 
-struct Conv {
-    w: Vec<f32>, // (cout, cin * k * k) row-major
-    b: Vec<f32>,
-    cin: usize,
-    cout: usize,
-    k: usize,
-    stride: usize,
+pub(crate) struct Conv {
+    pub(crate) w: Vec<f32>, // (cout, cin * k * k) row-major
+    pub(crate) b: Vec<f32>,
+    pub(crate) cin: usize,
+    pub(crate) cout: usize,
+    pub(crate) k: usize,
+    pub(crate) stride: usize,
 }
 
-struct ResBlock {
-    conv1: Conv,
-    conv2: Conv,
-    skip: Option<Conv>,
+pub(crate) struct ResBlock {
+    pub(crate) conv1: Conv,
+    pub(crate) conv2: Conv,
+    pub(crate) skip: Option<Conv>,
 }
 
 /// Reusable per-thread buffers so steady-state inference does no large allocations for im2col.
@@ -99,21 +99,21 @@ pub struct Inpainter {
     /// Decoder 2x upsampling: bilinear (half-pixel centers, PyTorch align_corners=False) or nearest.
     pub bilinear: bool,
     pub in_channels: usize,
-    stem: Conv,
-    enc0: ResBlock,
-    down1: Conv,
-    enc1: ResBlock,
-    down2: Conv,
-    enc2: ResBlock,
-    down3: Conv,
-    mid1: ResBlock,
-    mid2: ResBlock,
-    dec2: ResBlock,
-    dec1: ResBlock,
-    dec0: ResBlock,
-    head: Conv,
+    pub(crate) stem: Conv,
+    pub(crate) enc0: ResBlock,
+    pub(crate) down1: Conv,
+    pub(crate) enc1: ResBlock,
+    pub(crate) down2: Conv,
+    pub(crate) enc2: ResBlock,
+    pub(crate) down3: Conv,
+    pub(crate) mid1: ResBlock,
+    pub(crate) mid2: ResBlock,
+    pub(crate) dec2: ResBlock,
+    pub(crate) dec1: ResBlock,
+    pub(crate) dec0: ResBlock,
+    pub(crate) head: Conv,
     /// Optional full-res refinement convs on [draft (3), center (3), mask (1)].
-    refine: Option<(Conv, Conv)>,
+    pub(crate) refine: Option<(Conv, Conv)>,
 }
 
 /// Models compiled into this build (see [`Inpainter::builtin`]).
@@ -677,47 +677,25 @@ fn pixel_shuffle(x: &[f32], c4: usize, h: usize, w: usize) -> Vec<f32> {
     out
 }
 
-/// Area-resample one axis of a planar (c, h, w) image (OpenCV INTER_AREA semantics for downscaling).
-fn area_axis(x: &[f32], c: usize, h: usize, w: usize, nh: usize, nw: usize) -> Vec<f32> {
-    // weights[i] = list of (src index, weight) for output i, for a length-n -> length-m reduction
-    let weights = |n: usize, m: usize| -> Vec<Vec<(usize, f32)>> {
-        let scale = n as f64 / m as f64;
-        (0..m)
-            .map(|i| {
-                let (a, b) = (i as f64 * scale, (i + 1) as f64 * scale);
-                let mut v = Vec::new();
-                let mut j = a.floor() as usize;
-                while (j as f64) < b && j < n {
-                    let lo = a.max(j as f64);
-                    let hi = b.min((j + 1) as f64);
-                    if hi > lo {
-                        v.push((j, ((hi - lo) / scale) as f32));
-                    }
-                    j += 1;
-                }
-                v
-            })
-            .collect()
-    };
-    let wy = weights(h, nh);
-    let wx = weights(w, nw);
-    let mut tmp = vec![0f32; c * h * nw];
+/// Fast 2× area downsample for `(c, h, w)` -> `(c, h.div_ceil(2), w.div_ceil(2))` with zero
+/// per-row weight allocations (exact 2×2 box average on even dims, clamped border on odd dims).
+fn downsample2x_box(x: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
+    let nh = h.div_ceil(2).max(1);
+    let nw = w.div_ceil(2).max(1);
+    let mut out = vec![0.0f32; c * nh * nw];
     for ch in 0..c {
-        for y in 0..h {
-            let row = &x[(ch * h + y) * w..][..w];
-            for (ox, ws) in wx.iter().enumerate() {
-                tmp[(ch * h + y) * nw + ox] = ws.iter().map(|&(j, wt)| row[j] * wt).sum();
-            }
-        }
-    }
-    let mut out = vec![0f32; c * nh * nw];
-    for ch in 0..c {
-        for (oy, ws) in wy.iter().enumerate() {
-            for ox in 0..nw {
-                out[(ch * nh + oy) * nw + ox] = ws
-                    .iter()
-                    .map(|&(j, wt)| tmp[(ch * h + j) * nw + ox] * wt)
-                    .sum();
+        let src = &x[ch * h * w..(ch + 1) * h * w];
+        let dst = &mut out[ch * nh * nw..(ch + 1) * nh * nw];
+        for oy in 0..nh {
+            let y0 = oy * 2;
+            let y1 = (y0 + 1).min(h - 1);
+            let r0 = &src[y0 * w..(y0 + 1) * w];
+            let r1 = &src[y1 * w..(y1 + 1) * w];
+            let drow = &mut dst[oy * nw..(oy + 1) * nw];
+            for (ox, slot) in drow.iter_mut().enumerate() {
+                let x0 = ox * 2;
+                let x1 = (x0 + 1).min(w - 1);
+                *slot = 0.25 * (r0[x0] + r0[x1] + r1[x0] + r1[x1]);
             }
         }
     }
@@ -774,8 +752,8 @@ pub fn pushpull_fill(img: &mut [f32], hole: &[bool], h: usize, w: usize) {
             break;
         }
         let (nh, nw) = (lh.div_ceil(2).max(1), lw.div_ceil(2).max(1));
-        let niv = area_axis(iv, 3, *lh, *lw, nh, nw);
-        let nvv = area_axis(vv, 1, *lh, *lw, nh, nw);
+        let niv = downsample2x_box(iv, 3, *lh, *lw);
+        let nvv = downsample2x_box(vv, 1, *lh, *lw);
         levels.push((niv, nvv, nh, nw));
     }
     // fallback: mean of the visible pixels

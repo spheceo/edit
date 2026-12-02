@@ -86,7 +86,7 @@ impl ChunkWriter {
 /// one renderer's device was destroyed while another's submitted work (Nov 7,
 /// the renderer's tests side by side; exports, previews and frames for the
 /// agent do the same in the server).
-fn gpu() -> Result<(wgpu::Device, wgpu::Queue), String> {
+pub(crate) fn gpu() -> Result<(wgpu::Device, wgpu::Queue), String> {
     #[cfg(not(target_os = "macos"))]
     {
         static SHARED: parking_lot::Mutex<Option<(wgpu::Device, wgpu::Queue)>> =
@@ -3997,6 +3997,9 @@ fn native_options(
 pub fn chunk_profile(options: &ExportOptions) -> EncoderProfile {
     if let Some(profile) = options.encoder {
         return profile;
+    }
+    if !options.hardware {
+        return EncoderProfile::SwX264;
     }
     if cfg!(target_os = "macos") {
         EncoderProfile::HwVideotoolbox

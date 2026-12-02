@@ -85,6 +85,10 @@ export interface RawImage {
 
 /** Removal method for `cleanVideo` (`edit-clean`). */
 export type CleanMethod = "auto" | "math" | "texture" | "smooth" | "inpaint" | "keep";
+/** Compute backend for `cleanVideo` (`auto` = GPU by default with CPU fallback). */
+export type CleanDevice = "auto" | "gpu" | "cpu";
+/** Chunk encoder profile for `cleanVideo` (`sw-x264` for cross-machine farm chunks). */
+export type CleanEncoder = "hw-videotoolbox" | "hw-nvenc" | "sw-x264";
 
 export interface CleanSpan {
   start: number;
@@ -145,6 +149,7 @@ export interface CleanRemoveOptions {
   smooth?: CleanSmoothOptions;
   model?: string | null;
   threads?: number;
+  device?: CleanDevice;
 }
 
 export interface CleanRequest {
@@ -154,6 +159,7 @@ export interface CleanRequest {
   detections?: CleanDetection[] | null;
   options: CleanRemoveOptions;
   chunk_seconds?: number | null;
+  encoder?: CleanEncoder | null;
 }
 
 export interface CleanStats {
@@ -176,6 +182,8 @@ export interface CleanOutput {
   chunks_reused: number;
   chunks_cleaned: number;
   chunks_copied: number;
+  backend?: string;
+  encoder?: string;
 }
 
 /** A face as shares of the picture: [x0, y0, x1, y1], its corners from the picture's top left (the engine's faces.rs). */

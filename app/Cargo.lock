@@ -977,9 +977,13 @@ dependencies = [
 name = "edit-clean"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
  "gemm",
+ "parking_lot",
+ "pollster",
  "serde",
  "serde_json",
+ "wgpu",
 ]
 
 [[package]]

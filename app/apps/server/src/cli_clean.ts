@@ -8,6 +8,8 @@ import * as nodePath from "node:path";
 import {
   cleanFile,
   detectFile,
+  parseCleanDevice,
+  parseCleanEncoder,
   parseCleanMethod,
   parseCustomRegionSpec,
   parseOverrideSpec,
@@ -17,7 +19,14 @@ import {
   type ProjectDetectSummary,
 } from "./clean.ts";
 import { api, resolveProject, table } from "./cli_client.ts";
-import { native, type CleanDetection, type CleanRemoveOptions, type CleanSmoothOptions } from "./native/index.ts";
+import {
+  native,
+  type CleanDetection,
+  type CleanDevice,
+  type CleanEncoder,
+  type CleanRemoveOptions,
+  type CleanSmoothOptions,
+} from "./native/index.ts";
 import * as tools from "./tools.ts";
 
 export const USAGE = `edit clean — detect and remove burned-in subtitles, logos, and watermarks
@@ -43,6 +52,8 @@ REMOVE FLAGS
   --texture-strength <0..100>  Texture-transfer strength percentage (default: 90)
   --chunk-seconds <secs>       Chunk length for cached re-cleaning (default: 15)
   --threads <n>                Worker threads, 0 = auto (default: 0)
+  --device <mode>              Compute backend: auto (GPU default), gpu, or cpu (default: auto)
+  --encoder <profile>          Chunk encoder: hw-nvenc, hw-videotoolbox, or sw-x264
   --reset                      (project) Replace previously saved overrides instead of merging
   -o, --output <file>          (standalone file) Output path (default: <video>.clean.mp4)
   -y, --yes                    (standalone file) Overwrite existing output
@@ -110,6 +121,8 @@ export async function run(args: string[]): Promise<void> {
   let asJson = false;
   let chunkSeconds: number | undefined;
   let threads: number | undefined;
+  let device: CleanDevice | undefined;
+  let encoder: CleanEncoder | undefined;
   let method: CleanRemoveOptions["method"];
   const only: string[] = [];
   const keep: string[] = [];
@@ -168,6 +181,10 @@ export async function run(args: string[]): Promise<void> {
       chunkSeconds = Number(need(i++, a));
     } else if (a === "--threads") {
       threads = Number(need(i++, a));
+    } else if (a === "--device") {
+      device = parseCleanDevice(need(i++, a));
+    } else if (a === "--encoder") {
+      encoder = parseCleanEncoder(need(i++, a));
     } else if (a.startsWith("-")) {
       throw new Error(`unknown flag '${a}' (see 'edit clean --help')`);
     } else if (targetArg === undefined) {
@@ -235,9 +252,11 @@ export async function run(args: string[]): Promise<void> {
       ...(hasSmooth ? { smooth } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(threads !== undefined ? { threads } : {}),
+      ...(device !== undefined ? { device } : {}),
     };
     const out = await cleanFile(abs, outPath, opts, {
       chunkSeconds,
+      encoder,
       onProgress: asJson
         ? undefined
         : (p) => process.stderr.write(`\rcleaning… ${Math.round(p * 100)}%`),
@@ -247,8 +266,9 @@ export async function run(args: string[]): Promise<void> {
       console.log(JSON.stringify(out, null, 2));
     } else {
       const s = out.stats;
+      const hw = [out.backend, out.encoder].filter(Boolean).join(" · ");
       console.log(
-        `✓ saved ${out.output} (${out.chunks_total} chunks: ${out.chunks_cleaned} cleaned, ${out.chunks_reused} cached, ${out.chunks_copied} untouched | inpaint=${s.inpaint} texture=${s.texture} smooth=${s.smooth} math=${s.math} kept=${s.kept})`,
+        `✓ saved ${out.output} (${hw ? `${hw} | ` : ""}${out.chunks_total} chunks: ${out.chunks_cleaned} cleaned, ${out.chunks_reused} cached, ${out.chunks_copied} untouched | inpaint=${s.inpaint} texture=${s.texture} smooth=${s.smooth} math=${s.math} kept=${s.kept})`,
       );
     }
     return;
@@ -266,6 +286,8 @@ export async function run(args: string[]): Promise<void> {
     ...(hasSmooth ? { smooth } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(threads !== undefined ? { threads } : {}),
+    ...(device !== undefined ? { device } : {}),
+    ...(encoder !== undefined ? { encoder } : {}),
     ...(chunkSeconds !== undefined ? { chunkSeconds } : {}),
     reset,
   };

@@ -1,16 +1,19 @@
 //! Video overlay, subtitle, and watermark detection and chunked removal driven
-//! by `edit-clean` and Edit's bundled FFmpeg, Vision/PaddleOCR, and hardware encoders.
+//! by `edit-clean` and Edit's bundled FFmpeg, Vision/PaddleOCR, `wgpu` compute,
+//! and hardware decoders/encoders.
 //!
 //! Works identically for standalone CLI files (`edit clean detect|remove`) and
 //! Edit project footage (server + in-app agent MCP tools):
-//! - Detection samples frames across the video, runs Apple Vision (macOS) or
-//!   bundled PaddleOCR (Linux), and finds static watermarks/logos plus timed
-//!   subtitles/banners.
+//! - Detection streams sampled frames with O(1) RAM (2 fps up to 10 min, 1 fps on
+//!   long 1–4 hour episodes so short 1–3 s subtitles are never missed), running
+//!   Apple Vision (macOS) or bundled PaddleOCR (Linux) in parallel alongside decode.
 //! - Removal splits the video into short cached chunks (default 15 s), hashing
 //!   each chunk by ONLY the detections and plan overrides overlapping that chunk.
-//!   Tweaking `0:48-0:55` (e.g. `--range subs1@0:48-0:55=smooth`, `=keep`, or a
-//!   custom box) re-renders only that single chunk (~1–2 s) and stream-copy joins
-//!   every other cached chunk without re-encoding.
+//!   By default locally, `a1-lumen` neural inpainting runs batched on the GPU via
+//!   `wgpu` compute shaders (sharing Edit's `render::gpu()` device on Linux NVIDIA
+//!   and Metal on macOS) alongside hardware decode/encode (`NVDEC`/`NVENC`,
+//!   `VideoToolbox`). Opting into `--device cpu` (or running on a headless CPU farm
+//!   node without a hardware GPU) uses pure-Rust CPU (`gemm`) + `sw-x264` chunks.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -18,14 +21,16 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use edit_clean::{
-    detect_text_with_options, detect_with_ignored, load_model_for_plan, Detection, Frame,
-    FramePipeline, Gray, Inpainter, PipelineStats, RemoveOptions, RemovePlan, Remover, TextBox,
-    Time,
+    detect_text_with_options, detect_with_ignored, load_model_for_plan, ComputeDevice, Detection,
+    Frame, FramePipeline, GpuInpainter, Gray, Inpainter, PipelineStats, RemoveOptions, RemovePlan,
+    Remover, TextBox, Time,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::export::EncoderProfile;
 
 /// Default chunk length in seconds for cached incremental cleaning on long videos.
 pub const DEFAULT_CHUNK_SECONDS: f64 = 15.0;
@@ -33,12 +38,20 @@ pub const DEFAULT_CHUNK_SECONDS: f64 = 15.0;
 const DETECT_MAX_WIDTH: u32 = 960;
 /// Maximum width used for fast per-frame timed subtitle box detection (`text_model::boxes`).
 const SCAN_BOX_MAX_WIDTH: usize = 768;
+/// Slightly tighter scan width on long (> 15 min) videos (~30% faster box scans, subtitles stay crisp).
+const SCAN_BOX_LONG_WIDTH: usize = 640;
 /// Target sample frames for static watermark/logo detection.
 const STATIC_SAMPLES: usize = 48;
-/// Target scan rate (frames per second) for timed subtitle detection (capped at `MAX_TEXT_SCANS`).
-/// 2 fps locks subtitle start/end within ±0.25 s and catches brisk 1 s lines without bridging pauses.
-const TEXT_SCAN_FPS: f64 = 2.0;
-const MAX_TEXT_SCANS: usize = 720;
+/// Target scan rate (fps) for short/medium clips (<= 10 min): catches 0.5–1 s subtitles cleanly.
+const TEXT_SCAN_FPS_SHORT: f64 = 2.0;
+/// Target scan rate (fps) for long episodes (> 10 min, e.g. 2-hour bodycam): catches 1–3 s subtitles.
+const TEXT_SCAN_FPS_LONG: f64 = 1.0;
+/// Duration threshold (seconds) where scan cadence switches from 2 fps to 1 fps.
+const LONG_VIDEO_SECONDS: f64 = 600.0;
+/// Soft cap on total scanned frames (~4 hours at 1 fps) to guard against malformed headers.
+const MAX_TEXT_SCANS: usize = 14_400;
+/// Mean strided luma difference below which a consecutive scanned frame is treated as still.
+const STILL_FRAME_MAD: f32 = 1.2;
 /// Temporal pre-roll / post-roll frames decoded around each chunk so 7-frame inpainting and
 /// 5-frame temporal smooth fills are seamless across chunk joins.
 const CHUNK_PAD_FRAMES: usize = 6;
@@ -62,10 +75,13 @@ pub struct CleanRequest {
     pub work_dir: PathBuf,
     /// Pre-computed detections (if `None`, [`detect_video`] runs automatically).
     pub detections: Option<Vec<Detection>>,
-    /// Removal options (`method`, `only`, `keep`, `overrides`, `range_overrides`, `custom_regions`, `smooth`, `model`, `threads`).
+    /// Removal options (`method`, `only`, `keep`, `overrides`, `range_overrides`, `custom_regions`, `smooth`, `model`, `threads`, `device`).
     pub options: RemoveOptions,
     /// Optional chunk length in seconds (defaults to [`DEFAULT_CHUNK_SECONDS`]).
     pub chunk_seconds: Option<f64>,
+    /// Optional chunk encoder profile override (e.g. `sw-x264` for farm nodes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<EncoderProfile>,
 }
 
 /// Summary returned after cleaning a video file.
@@ -82,9 +98,31 @@ pub struct CleanOutput {
     pub chunks_reused: usize,
     pub chunks_cleaned: usize,
     pub chunks_copied: usize,
+    /// Active compute backend used for neural inpainting (`"gpu (<adapter>)"` or `"cpu"`).
+    #[serde(default)]
+    pub backend: String,
+    /// Chunk encoder profile used (`"hw-nvenc"`, `"hw-videotoolbox"`, or `"sw-x264"`).
+    #[serde(default)]
+    pub encoder: String,
+}
+
+/// Choose the timed subtitle scan rate and expected frame count for `duration` seconds.
+fn scan_cadence(duration: f64, fps: f64) -> (f64, usize) {
+    let base_fps = if duration > LONG_VIDEO_SECONDS {
+        TEXT_SCAN_FPS_LONG
+    } else {
+        TEXT_SCAN_FPS_SHORT
+    };
+    let target = ((duration * base_fps).ceil() as usize).clamp(8, MAX_TEXT_SCANS);
+    let scan_fps = (target as f64 / duration).min(fps).max(0.05);
+    let expected = ((duration * scan_fps).ceil() as usize).clamp(1, MAX_TEXT_SCANS);
+    (scan_fps, expected)
 }
 
 /// Detect static logos/watermarks and timed subtitles/text in `path`.
+///
+/// Streams sampled NV12 frames through a bounded channel so RAM stays O(1) (~50 MB)
+/// even on 2–4 hour episodes while overlapping decode and parallel text-box scans.
 pub fn detect_video(
     path: &Path,
     cancel: Option<&AtomicBool>,
@@ -102,55 +140,37 @@ pub fn detect_video(
     let det_h =
         ((f64::from(det_w) * f64::from(src_h) / f64::from(src_w)).round() as u32 & !1).max(2);
 
-    // 1. Sample evenly-spaced NV12 frames across the video for static overlay + text detection.
-    let target_scans = ((duration * TEXT_SCAN_FPS).ceil() as usize).clamp(8, MAX_TEXT_SCANS);
-    let scan_fps = (target_scans as f64 / duration).min(fps).max(0.05);
+    let (scan_fps, expected_scans) = scan_cadence(duration, fps);
+    let max_scan_w = if duration > 900.0 {
+        SCAN_BOX_LONG_WIDTH
+    } else {
+        SCAN_BOX_MAX_WIDTH
+    };
+    let (scan_w, scan_h) = scan_box_dims(det_w as usize, det_h as usize, max_scan_w);
     progress(0.05);
 
-    let frames = decode_nv12_sampled(path, det_w as usize, det_h as usize, scan_fps, cancel)?;
-    if frames.is_empty() {
-        return Err(format!(
-            "could not decode any frames from {}",
-            path.display()
-        ));
-    }
-    progress(0.25);
-
-    // Subset of frames for static watermark/logo analysis (median + persistent edges).
-    let static_step = (frames.len() / STATIC_SAMPLES).max(1);
-    let static_frames: Vec<Frame> = frames
-        .iter()
-        .step_by(static_step)
-        .take(STATIC_SAMPLES)
-        .cloned()
-        .collect();
-
-    let (mut found, ignored) = detect_with_ignored(&static_frames, |gray| {
-        ocr_gray(gray).map_err(|e| -> edit_clean::Error { e.into() })
-    })
-    .map_err(|e| e.to_string())?;
-    progress(0.40);
-
-    // 2. Run fast box-only text detection in parallel across scanned frames for timed subtitles.
-    //    `detect_text_with_options` only needs boxes, so skipping character recognition + running
-    //    parallel workers cuts detection from >2 min down to a few seconds.
-    let (scan_w, scan_h) = scan_box_dims(det_w as usize, det_h as usize);
     #[cfg(not(target_os = "macos"))]
     crate::text_model::warm_finder(scan_w as u32, scan_h as u32)?;
 
-    let total = frames.len().max(1);
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let scan_workers = (cores / 2).clamp(2, 8).min(total);
-    let next_scan = AtomicUsize::new(0);
+    let scan_workers = (cores * 3 / 4).clamp(2, 12).min(expected_scans.max(1));
+    let static_stride = (expected_scans / STATIC_SAMPLES).max(1);
+
+    let (tx, rx) = mpsc::sync_channel::<(usize, Frame)>(scan_workers * 2);
+    let rx = parking_lot::Mutex::new(rx);
     let done_scan = AtomicUsize::new(0);
-    let scan_results: parking_lot::Mutex<Vec<(usize, f64, Vec<TextBox>)>> =
-        parking_lot::Mutex::new(Vec::with_capacity(frames.len()));
+    let decoded_count = AtomicUsize::new(0);
+    type ScanItem = (usize, f64, Option<Vec<TextBox>>);
+    let scan_results: parking_lot::Mutex<Vec<ScanItem>> =
+        parking_lot::Mutex::new(Vec::with_capacity(expected_scans));
+    let static_frames: parking_lot::Mutex<Vec<Frame>> =
+        parking_lot::Mutex::new(Vec::with_capacity(STATIC_SAMPLES));
     let scan_err: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
+    // Stream sampled NV12 frames from FFmpeg while worker threads scan text boxes in parallel.
     std::thread::scope(|scope| {
         for _ in 0..scan_workers {
-            let frames = &frames;
-            let next_scan = &next_scan;
+            let rx = &rx;
             let done_scan = &done_scan;
             let scan_results = &scan_results;
             let scan_err = &scan_err;
@@ -159,15 +179,17 @@ pub fn detect_video(
                 if is_cancelled(cancel) || scan_err.lock().is_some() {
                     break;
                 }
-                let i = next_scan.fetch_add(1, Ordering::Relaxed);
-                let Some(frame) = frames.get(i) else {
+                let item = rx.lock().recv();
+                let Ok((i, frame)) = item else {
                     break;
                 };
-                match ocr_nv12_boxes(frame, scan_w, scan_h) {
+                match ocr_nv12_boxes(&frame, scan_w, scan_h) {
                     Ok(boxes) => {
-                        scan_results.lock().push((i, frame.pts.seconds(), boxes));
+                        scan_results
+                            .lock()
+                            .push((i, frame.pts.seconds(), Some(boxes)));
                         let d = done_scan.fetch_add(1, Ordering::Relaxed) + 1;
-                        progress(0.40 + 0.55 * (d as f64 / total as f64));
+                        progress(0.05 + 0.75 * (d as f64 / expected_scans as f64).min(1.0));
                     }
                     Err(err) => {
                         let mut guard = scan_err.lock();
@@ -179,6 +201,48 @@ pub fn detect_video(
                 }
             });
         }
+
+        // Producer: decode sampled frames on this thread so peak RAM stays O(scan_workers).
+        let stream_res = stream_nv12_sampled(
+            path,
+            det_w as usize,
+            det_h as usize,
+            scan_fps,
+            cancel,
+            |idx, frame, prev_probe| {
+                if scan_err.lock().is_some() {
+                    return false;
+                }
+                decoded_count.fetch_add(1, Ordering::Relaxed);
+                // Keep evenly spaced frames for static watermark analysis.
+                if idx.is_multiple_of(static_stride) {
+                    let mut sf = static_frames.lock();
+                    if sf.len() < STATIC_SAMPLES {
+                        sf.push(frame.clone());
+                    }
+                }
+                // On near-frozen consecutive frames, skip duplicate OCR and inherit prior boxes.
+                let probe = luma_probe(&frame);
+                let is_still = prev_probe
+                    .as_ref()
+                    .is_some_and(|p| probe_mad(p, &probe) < STILL_FRAME_MAD);
+                *prev_probe = Some(probe);
+                if is_still && idx > 0 {
+                    scan_results.lock().push((idx, frame.pts.seconds(), None));
+                    let d = done_scan.fetch_add(1, Ordering::Relaxed) + 1;
+                    progress(0.05 + 0.75 * (d as f64 / expected_scans as f64).min(1.0));
+                    return true;
+                }
+                tx.send((idx, frame)).is_ok()
+            },
+        );
+        drop(tx);
+        if let Err(err) = stream_res {
+            let mut guard = scan_err.lock();
+            if guard.is_none() {
+                *guard = Some(err);
+            }
+        }
     });
 
     if let Some(err) = scan_err.into_inner() {
@@ -188,12 +252,34 @@ pub fn detect_video(
         return Err("cancelled".into());
     }
 
+    let static_frames = static_frames.into_inner();
+    if static_frames.is_empty() || decoded_count.load(Ordering::Relaxed) == 0 {
+        return Err(format!(
+            "could not decode any frames from {}",
+            path.display()
+        ));
+    }
+
+    let (mut found, ignored) = detect_with_ignored(&static_frames, |gray| {
+        ocr_gray(gray).map_err(|e| -> edit_clean::Error { e.into() })
+    })
+    .map_err(|e| e.to_string())?;
+    progress(0.92);
+
     let mut ordered_scans = scan_results.into_inner();
     ordered_scans.sort_by_key(|(i, _, _)| *i);
-    let scans: Vec<(f64, Vec<TextBox>)> = ordered_scans
-        .into_iter()
-        .map(|(_, t, boxes)| (t, boxes))
-        .collect();
+    let mut scans: Vec<(f64, Vec<TextBox>)> = Vec::with_capacity(ordered_scans.len());
+    let mut last_boxes: Vec<TextBox> = Vec::new();
+    for (_, t, maybe_boxes) in ordered_scans {
+        let boxes = match maybe_boxes {
+            Some(b) => {
+                last_boxes = b.clone();
+                b
+            }
+            None => last_boxes.clone(),
+        };
+        scans.push((t, boxes));
+    }
 
     let step = 1.0 / scan_fps;
     let timed = detect_text_with_options(
@@ -216,6 +302,73 @@ pub fn detect_video(
     })
 }
 
+/// Initialize the GPU neural inpainter according to `device_pref`:
+/// - `Cpu`: never touches `wgpu`, returns `Ok((None, "cpu"))`.
+/// - `Auto`: uses Edit's shared hardware GPU (`render::gpu()`), falling back to CPU when only a
+///   software adapter (`DeviceType::Cpu`, e.g. headless farm VMs) or no GPU is available.
+/// - `Gpu`: requires a hardware GPU and fails clearly if none is present.
+fn init_gpu_inpainter(
+    inpainter: Option<&Inpainter>,
+    device_pref: ComputeDevice,
+) -> Result<(Option<Arc<GpuInpainter>>, String), String> {
+    if device_pref == ComputeDevice::Cpu {
+        return Ok((None, "cpu".into()));
+    }
+    let Some(model) = inpainter else {
+        return Ok((None, "cpu".into()));
+    };
+    match crate::render::gpu() {
+        Ok((device, queue)) => {
+            let info = device.adapter_info();
+            if info.device_type == edit_render::wgpu::DeviceType::Cpu {
+                if device_pref == ComputeDevice::Gpu {
+                    return Err(format!(
+                        "GPU requested (--device gpu), but only software adapter '{}' is available",
+                        info.name
+                    ));
+                }
+                crate::log::info(
+                    "clean",
+                    format!(
+                        "software GPU adapter '{}' detected; running a1-lumen on CPU",
+                        info.name
+                    ),
+                );
+                return Ok((None, "cpu".into()));
+            }
+            match GpuInpainter::new(model, device, queue) {
+                Ok(gpu) => {
+                    let label = format!("gpu ({})", gpu.adapter_name());
+                    crate::log::info("clean", format!("a1-lumen running on {label}"));
+                    Ok((Some(Arc::new(gpu)), label))
+                }
+                Err(err) => {
+                    if device_pref == ComputeDevice::Gpu {
+                        Err(format!("failed to initialize GPU inpainter: {err}"))
+                    } else {
+                        crate::log::warn(
+                            "clean",
+                            format!("GPU inpainter init failed ({err}); falling back to CPU"),
+                        );
+                        Ok((None, "cpu".into()))
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            if device_pref == ComputeDevice::Gpu {
+                Err(format!("GPU requested (--device gpu): {err}"))
+            } else {
+                crate::log::info(
+                    "clean",
+                    format!("no hardware GPU ({err}); running a1-lumen on CPU"),
+                );
+                Ok((None, "cpu".into()))
+            }
+        }
+    }
+}
+
 /// Clean overlays/subtitles from `req.input` into `req.output` using per-chunk caching.
 pub fn clean_video(
     req: &CleanRequest,
@@ -224,6 +377,7 @@ pub fn clean_video(
 ) -> Result<CleanOutput, String> {
     let info = crate::media::probe(&req.input)?;
     let (src_w, src_h) = ((info.width & !1).max(2), (info.height & !1).max(2));
+    let exact_src_size = src_w == info.width && src_h == info.height;
     let fps = if info.fps > 0.1 { info.fps } else { 30.0 };
     let duration = info.duration.max(0.0);
     if duration <= 0.0 {
@@ -250,28 +404,7 @@ pub fn clean_video(
     std::fs::create_dir_all(&req.work_dir)
         .map_err(|e| format!("create work dir {}: {e}", req.work_dir.display()))?;
 
-    // Sample frames only if pure-math static/subtitle removal may run.
-    let need_samples = plan.may_use(edit_clean::Method::Math)
-        && selected
-            .iter()
-            .any(|d| !d.pixels.is_empty() || !d.spans.is_empty());
-    let sample_frames = if need_samples {
-        let s_fps = (STATIC_SAMPLES as f64 / duration).min(fps).max(0.05);
-        decode_nv12_sampled(&req.input, src_w as usize, src_h as usize, s_fps, cancel)?
-    } else {
-        Vec::new()
-    };
-    let sample_frames = Arc::new(sample_frames);
-
-    // Pre-fit static math removers ONCE for the entire video instead of refitting per chunk.
-    let sel_refs_top: Vec<&Detection> = selected.iter().collect();
-    let math_statics = FramePipeline::fit_static_removers(
-        (src_w as usize, src_h as usize),
-        &sample_frames,
-        &sel_refs_top,
-    );
-
-    // Deterministic chunk length: shorter on short clips so multi-core workers stay busy,
+    // Deterministic chunk length: shorter on short clips so workers stay busy,
     // longer on full episodes so chunk counts stay modest.
     let default_chunk = if duration <= 60.0 {
         5.0
@@ -299,18 +432,126 @@ pub fn clean_video(
     }
     let chunks_total = chunks.len();
     let source_key = crate::media::media_key(&req.input);
-    let enc_profile = pick_encoder();
+    let enc_profile = pick_encoder(req.encoder, req.options.device)?;
+    let use_hw_decode = req.options.device != ComputeDevice::Cpu
+        && (cfg!(target_os = "macos") || crate::export::encoders().nvenc);
 
-    // Respect GPU concurrent encoder limits (consumer NVENC supports 8 sessions).
-    let max_auto_workers = match enc_profile {
-        ChunkEncoder::Nvenc => 8,
-        ChunkEncoder::VideoToolbox | ChunkEncoder::Libx264 => 10,
+    // Precompute cache paths up front so we skip GPU init and sample decoding whenever
+    // all chunks are already cached (or when uncached tweaks don't use math/inpaint).
+    struct PlannedChunk {
+        ci: usize,
+        f_start: usize,
+        f_end: usize,
+        has_work: bool,
+        chunk_path: PathBuf,
+        cached: bool,
+    }
+    let planned_chunks: Vec<PlannedChunk> = chunks
+        .into_iter()
+        .map(|(ci, f_start, f_end)| {
+            let c_start = f_start as f64 / fps;
+            let c_end = f_end as f64 / fps;
+            let chunk_fp = plan.chunk_fingerprint(&selected, req.options.smooth, c_start, c_end);
+            let has_work = plan.chunk_has_work(&selected, c_start, c_end);
+            let key = hash_hex(&(
+                "clean-v3",
+                &source_key,
+                ci,
+                f_start,
+                f_end,
+                src_w,
+                src_h,
+                enc_profile.tag(),
+                has_work,
+                if has_work { &chunk_fp } else { "" },
+                if has_work { &model_key } else { "" },
+            ));
+            let chunk_path = req.work_dir.join(format!("chunk-{ci:04}-{key}.mp4"));
+            let cached = chunk_path.is_file();
+            PlannedChunk {
+                ci,
+                f_start,
+                f_end,
+                has_work,
+                chunk_path,
+                cached,
+            }
+        })
+        .collect();
+
+    let any_uncached_work = planned_chunks.iter().any(|c| c.has_work && !c.cached);
+    let (gpu_inpainter, backend_label) = if any_uncached_work {
+        init_gpu_inpainter(inpainter.as_deref(), req.options.device)?
+    } else {
+        (None, "cached".into())
     };
+
+    // Sample frames ONLY when an uncached chunk actually needs static math un-blending
+    // or explicit `Method::Math` subtitles (using fast keyframe seeks on > 60 s videos so
+    // a 2-hour video never decodes all 216,000 frames just to pull 48 samples).
+    let need_samples = planned_chunks.iter().any(|c| {
+        if !c.has_work || c.cached {
+            return false;
+        }
+        let c_start = c.f_start as f64 / fps;
+        let c_end = c.f_end as f64 / fps;
+        let probes = [
+            c_start + 0.01,
+            (c_start + c_end) * 0.5,
+            (c_end - 0.01).max(c_start),
+        ];
+        selected.iter().enumerate().any(|(i, d)| {
+            probes.iter().any(|&t| {
+                let m = plan.method_at(i, d, t);
+                let static_math = d.spans.is_empty()
+                    && !d.pixels.is_empty()
+                    && matches!(m, edit_clean::Method::Auto | edit_clean::Method::Math);
+                let sub_math = !d.spans.is_empty() && m == edit_clean::Method::Math;
+                static_math || sub_math
+            })
+        })
+    });
+    let sample_frames = if need_samples {
+        if duration > 60.0 {
+            decode_nv12_seek_samples(
+                &req.input,
+                src_w as usize,
+                src_h as usize,
+                duration,
+                STATIC_SAMPLES,
+                cancel,
+            )?
+        } else {
+            let s_fps = (STATIC_SAMPLES as f64 / duration).min(fps).max(0.05);
+            decode_nv12_sampled(&req.input, src_w as usize, src_h as usize, s_fps, cancel)?
+        }
+    } else {
+        Vec::new()
+    };
+    let sample_frames = Arc::new(sample_frames);
+
+    // Pre-fit static math removers ONCE for the entire video instead of refitting per chunk.
+    let sel_refs_top: Vec<&Detection> = selected.iter().collect();
+    let math_statics = FramePipeline::fit_static_removers(
+        (src_w as usize, src_h as usize),
+        &sample_frames,
+        &sel_refs_top,
+    );
+
+    // Concurrency: in GPU mode 4 workers overlap hw decode + CPU prep + batched GPU inpaint +
+    // hw encode cleanly without blowing VRAM or hitting consumer NVDEC/NVENC session limits;
+    // in CPU mode fan out across cores to saturate `gemm`.
     let workers = if req.options.threads > 0 {
         req.options.threads
+    } else if gpu_inpainter.is_some() {
+        4
     } else {
+        let max_auto = match enc_profile {
+            ChunkEncoder::Nvenc => 8,
+            ChunkEncoder::VideoToolbox | ChunkEncoder::Libx264 => 10,
+        };
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        (cores * 3 / 4).clamp(2, max_auto_workers)
+        (cores * 3 / 4).clamp(2, max_auto)
     }
     .min(chunks_total.max(1));
 
@@ -326,14 +567,13 @@ pub fn clean_video(
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            let chunks = &chunks;
+            let planned_chunks = &planned_chunks;
             let selected = &selected;
             let plan = &plan;
             let sample_frames = Arc::clone(&sample_frames);
             let math_statics = &math_statics;
             let inpainter = inpainter.clone();
-            let source_key = &source_key;
-            let model_key = &model_key;
+            let gpu_inpainter = gpu_inpainter.clone();
             let next_idx = &next_idx;
             let results = &results;
             let first_err = &first_err;
@@ -348,32 +588,16 @@ pub fn clean_video(
                     break;
                 }
                 let pos = next_idx.fetch_add(1, Ordering::Relaxed);
-                let Some(&(ci, f_start, f_end)) = chunks.get(pos) else {
+                let Some(pc) = planned_chunks.get(pos) else {
                     break;
                 };
-                let c_start = f_start as f64 / fps;
-                let c_end = f_end as f64 / fps;
-                let chunk_fp = plan.chunk_fingerprint(selected, req.options.smooth, c_start, c_end);
-                let has_work = plan.chunk_has_work(selected, c_start, c_end);
-                let key = hash_hex(&(
-                    "clean-v3",
-                    source_key,
-                    ci,
-                    f_start,
-                    f_end,
-                    src_w,
-                    src_h,
-                    enc_profile.tag(),
-                    has_work,
-                    if has_work { &chunk_fp } else { "" },
-                    if has_work { model_key } else { "" },
-                ));
-                let chunk_path = req.work_dir.join(format!("chunk-{ci:04}-{key}.mp4"));
+                let (ci, f_start, f_end) = (pc.ci, pc.f_start, pc.f_end);
+                let chunk_path = pc.chunk_path.clone();
 
-                let res = if chunk_path.is_file() {
+                let res = if pc.cached {
                     reused_count.fetch_add(1, Ordering::Relaxed);
                     Ok(PipelineStats::default())
-                } else if !has_work {
+                } else if !pc.has_work {
                     let r = encode_untouched_chunk(
                         &req.input,
                         &chunk_path,
@@ -381,8 +605,10 @@ pub fn clean_video(
                         f_end - f_start,
                         src_w,
                         src_h,
+                        exact_src_size,
                         fps,
                         enc_profile,
+                        use_hw_decode,
                     );
                     if r.is_ok() {
                         copied_count.fetch_add(1, Ordering::Relaxed);
@@ -396,6 +622,7 @@ pub fn clean_video(
                         f_end,
                         total_frames,
                         (src_w as usize, src_h as usize),
+                        exact_src_size,
                         fps,
                         &sample_frames,
                         math_statics,
@@ -403,7 +630,9 @@ pub fn clean_video(
                         plan,
                         req.options.smooth,
                         inpainter.clone(),
+                        gpu_inpainter.clone(),
                         enc_profile,
+                        use_hw_decode,
                         cancel,
                     );
                     if r.is_ok() {
@@ -467,7 +696,23 @@ pub fn clean_video(
         chunks_reused: reused_count.load(Ordering::Relaxed),
         chunks_cleaned: cleaned_count.load(Ordering::Relaxed),
         chunks_copied: copied_count.load(Ordering::Relaxed),
+        backend: backend_label,
+        encoder: enc_profile.profile_name().to_owned(),
     })
+}
+
+/// Hardware decode args for `clean_chunk` when enabled (empty on software-only or CPU mode).
+fn hw_decode_args(use_hw: bool) -> &'static [&'static str] {
+    if !use_hw {
+        return &[];
+    }
+    if cfg!(target_os = "macos") {
+        &["-hwaccel", "videotoolbox"]
+    } else if crate::export::encoders().nvenc {
+        &["-hwaccel", "cuda"]
+    } else {
+        &[]
+    }
 }
 
 /// Clean a single `[f_start, f_end)` frame chunk via NV12 FFmpeg decode → `FramePipeline` → FFmpeg encode,
@@ -480,6 +725,7 @@ fn clean_chunk(
     f_end: usize,
     total_frames: usize,
     (w, h): (usize, usize),
+    exact_src_size: bool,
     fps: f64,
     sample_frames: &[Frame],
     math_statics: &[Option<Arc<Remover>>],
@@ -487,7 +733,85 @@ fn clean_chunk(
     plan: &RemovePlan,
     smooth_opts: edit_clean::SmoothOptions,
     inpainter: Option<Arc<Inpainter>>,
+    gpu_inpainter: Option<Arc<GpuInpainter>>,
     enc_profile: ChunkEncoder,
+    use_hw_decode: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<PipelineStats, String> {
+    // Try hardware decode first when enabled; if the codec isn't supported by hardware decode
+    // and fails before producing any frames, fall back cleanly to software decode.
+    if use_hw_decode {
+        match clean_chunk_once(
+            input,
+            chunk_path,
+            f_start,
+            f_end,
+            total_frames,
+            (w, h),
+            exact_src_size,
+            fps,
+            sample_frames,
+            math_statics,
+            selected,
+            plan,
+            smooth_opts,
+            inpainter.clone(),
+            gpu_inpainter.clone(),
+            enc_profile,
+            true,
+            cancel,
+        ) {
+            Ok(stats) => return Ok(stats),
+            Err(err) if err == "cancelled" => return Err(err),
+            Err(err) => {
+                crate::log::warn(
+                    "clean",
+                    format!("hw decode chunk {f_start}..{f_end} failed ({err}); retrying software decode"),
+                );
+            }
+        }
+    }
+    clean_chunk_once(
+        input,
+        chunk_path,
+        f_start,
+        f_end,
+        total_frames,
+        (w, h),
+        exact_src_size,
+        fps,
+        sample_frames,
+        math_statics,
+        selected,
+        plan,
+        smooth_opts,
+        inpainter,
+        gpu_inpainter,
+        enc_profile,
+        false,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_chunk_once(
+    input: &Path,
+    chunk_path: &Path,
+    f_start: usize,
+    f_end: usize,
+    total_frames: usize,
+    (w, h): (usize, usize),
+    exact_src_size: bool,
+    fps: f64,
+    sample_frames: &[Frame],
+    math_statics: &[Option<Arc<Remover>>],
+    selected: &[Detection],
+    plan: &RemovePlan,
+    smooth_opts: edit_clean::SmoothOptions,
+    inpainter: Option<Arc<Inpainter>>,
+    gpu_inpainter: Option<Arc<GpuInpainter>>,
+    enc_profile: ChunkEncoder,
+    use_hw_decode: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<PipelineStats, String> {
     let sel_refs: Vec<&Detection> = selected.iter().collect();
@@ -500,7 +824,8 @@ fn clean_chunk(
         inpainter,
         math_statics.to_vec(),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?
+    .with_gpu_inpainter(gpu_inpainter);
 
     let target_frames = f_end.saturating_sub(f_start).max(1);
     let pre_frames = f_start.min(CHUNK_PAD_FRAMES);
@@ -509,32 +834,33 @@ fn clean_chunk(
     let dec_frames = target_frames + pre_frames + post_frames;
     let dec_start_s = dec_start_frame as f64 / fps;
 
+    let vf = if exact_src_size {
+        format!("fps={fps:.6}")
+    } else {
+        format!("fps={fps:.6},scale={w}:{h}")
+    };
+
     let mut dec = crate::util::ffmpeg_command();
-    dec.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-ss",
-        &format!("{dec_start_s:.6}"),
-        "-i",
-    ])
-    .arg(input)
-    .args([
-        "-map",
-        "0:v:0",
-        "-vf",
-        &format!("fps={fps:.6},scale={w}:{h}"),
-        "-frames:v",
-        &dec_frames.to_string(),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "nv12",
-        "pipe:1",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    dec.args(["-hide_banner", "-loglevel", "error"])
+        .args(hw_decode_args(use_hw_decode))
+        .args(["-ss", &format!("{dec_start_s:.6}"), "-i"])
+        .arg(input)
+        .args([
+            "-map",
+            "0:v:0",
+            "-vf",
+            &vf,
+            "-frames:v",
+            &dec_frames.to_string(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "nv12",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut dec_child = dec
         .spawn()
@@ -562,6 +888,7 @@ fn clean_chunk(
     let mut dec_idx = 0usize;
     let mut emitted_idx = 0usize;
     let mut written = 0usize;
+    let mut ready_batch: Vec<Frame> = Vec::with_capacity(24);
 
     while dec_out.read_exact(&mut y_buf).is_ok() && dec_out.read_exact(&mut uv_buf).is_ok() {
         if is_cancelled(cancel) {
@@ -583,7 +910,9 @@ fn clean_chunk(
             y: y_buf.clone(),
             uv: uv_buf.clone(),
         };
-        if let Some(clean) = pipeline.push(frame) {
+        ready_batch.clear();
+        pipeline.push_batched(frame, &mut ready_batch);
+        for clean in ready_batch.drain(..) {
             if emitted_idx >= pre_frames && written < target_frames {
                 write_nv12(&mut enc_in, &clean)?;
                 written += 1;
@@ -593,7 +922,9 @@ fn clean_chunk(
         dec_idx += 1;
     }
 
-    for clean in pipeline.flush() {
+    ready_batch.clear();
+    pipeline.flush_batched(&mut ready_batch);
+    for clean in ready_batch.drain(..) {
         if emitted_idx >= pre_frames && written < target_frames {
             write_nv12(&mut enc_in, &clean)?;
             written += 1;
@@ -606,10 +937,10 @@ fn clean_chunk(
     let enc_out = enc_child
         .wait_with_output()
         .map_err(|e| format!("encoder wait: {e}"))?;
-    if !dec_status.success() {
+    if !dec_status.success() || written == 0 {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!(
-            "ffmpeg decode failed for chunk frames {f_start}..{f_end}"
+            "ffmpeg decode failed for chunk frames {f_start}..{f_end} (written {written})"
         ));
     }
     if !enc_out.status.success() {
@@ -634,56 +965,65 @@ fn encode_untouched_chunk(
     target_frames: usize,
     w: u32,
     h: u32,
+    exact_src_size: bool,
     fps: f64,
     enc_profile: ChunkEncoder,
+    use_hw_decode: bool,
 ) -> Result<(), String> {
-    let tmp_path = chunk_path.with_extension("mp4.tmp");
-    let c_start = f_start as f64 / fps;
-    let mut cmd = crate::util::ffmpeg_command();
-    cmd.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-ss",
-        &format!("{c_start:.6}"),
-        "-i",
-    ])
-    .arg(input)
-    .args([
-        "-map",
-        "0:v:0",
-        "-an",
-        "-vf",
-        &format!("fps={fps:.6},scale={w}:{h}"),
-        "-frames:v",
-        &target_frames.max(1).to_string(),
-    ]);
-    enc_profile.push_codec_args(&mut cmd);
-    cmd.args([
-        "-pix_fmt",
-        "yuv420p",
-        "-video_track_timescale",
-        "90000",
-        "-f",
-        "mp4",
-    ])
-    .arg(&tmp_path)
-    .stdin(Stdio::null());
+    let run = |hw_dec: bool| -> Result<(), String> {
+        let tmp_path = chunk_path.with_extension("mp4.tmp");
+        let c_start = f_start as f64 / fps;
+        let vf = if exact_src_size {
+            format!("fps={fps:.6}")
+        } else {
+            format!("fps={fps:.6},scale={w}:{h}")
+        };
+        let mut cmd = crate::util::ffmpeg_command();
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error"])
+            .args(hw_decode_args(hw_dec))
+            .args(["-ss", &format!("{c_start:.6}"), "-i"])
+            .arg(input)
+            .args([
+                "-map",
+                "0:v:0",
+                "-an",
+                "-vf",
+                &vf,
+                "-frames:v",
+                &target_frames.max(1).to_string(),
+            ]);
+        enc_profile.push_codec_args(&mut cmd);
+        cmd.args([
+            "-pix_fmt",
+            "yuv420p",
+            "-video_track_timescale",
+            "90000",
+            "-f",
+            "mp4",
+        ])
+        .arg(&tmp_path)
+        .stdin(Stdio::null());
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("untouched chunk encode failed: {e}"))?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "untouched chunk encode failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        let out = cmd
+            .output()
+            .map_err(|e| format!("untouched chunk encode failed: {e}"))?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "untouched chunk encode failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        std::fs::rename(&tmp_path, chunk_path)
+            .map_err(|e| format!("rename chunk {}: {e}", chunk_path.display()))?;
+        Ok(())
+    };
+    if use_hw_decode {
+        if let Ok(()) = run(true) {
+            return Ok(());
+        }
     }
-    std::fs::rename(&tmp_path, chunk_path)
-        .map_err(|e| format!("rename chunk {}: {e}", chunk_path.display()))?;
-    Ok(())
+    run(false)
 }
 
 /// Remove superseded `chunk-*.mp4` files from `work_dir` while preserving the active run's chunks
@@ -779,7 +1119,7 @@ fn write_nv12(w: &mut impl Write, f: &Frame) -> Result<(), String> {
         .map_err(|e| format!("write nv12 frame to encoder: {e}"))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ChunkEncoder {
     VideoToolbox,
     Nvenc,
@@ -792,6 +1132,14 @@ impl ChunkEncoder {
             ChunkEncoder::VideoToolbox => "vt",
             ChunkEncoder::Nvenc => "nvenc",
             ChunkEncoder::Libx264 => "x264",
+        }
+    }
+
+    fn profile_name(self) -> &'static str {
+        match self {
+            ChunkEncoder::VideoToolbox => "hw-videotoolbox",
+            ChunkEncoder::Nvenc => "hw-nvenc",
+            ChunkEncoder::Libx264 => "sw-x264",
         }
     }
 
@@ -824,14 +1172,28 @@ impl ChunkEncoder {
     }
 }
 
-fn pick_encoder() -> ChunkEncoder {
+fn pick_encoder(
+    requested: Option<EncoderProfile>,
+    device: ComputeDevice,
+) -> Result<ChunkEncoder, String> {
     let found = crate::export::encoders();
+    if let Some(profile) = requested {
+        return match profile {
+            EncoderProfile::HwVideotoolbox if found.videotoolbox => Ok(ChunkEncoder::VideoToolbox),
+            EncoderProfile::HwNvenc if found.nvenc => Ok(ChunkEncoder::Nvenc),
+            EncoderProfile::SwX264 if found.x264 => Ok(ChunkEncoder::Libx264),
+            other => Err(format!("this machine can't encode {}", other.name())),
+        };
+    }
+    if device == ComputeDevice::Cpu {
+        return Ok(ChunkEncoder::Libx264);
+    }
     if found.videotoolbox {
-        ChunkEncoder::VideoToolbox
+        Ok(ChunkEncoder::VideoToolbox)
     } else if found.nvenc {
-        ChunkEncoder::Nvenc
+        Ok(ChunkEncoder::Nvenc)
     } else {
-        ChunkEncoder::Libx264
+        Ok(ChunkEncoder::Libx264)
     }
 }
 
@@ -876,16 +1238,23 @@ fn build_chunk_encoder_cmd(
     cmd
 }
 
-/// Decode NV12 frames sampled at `sample_fps` across `path`.
-fn decode_nv12_sampled(
+/// Stream sampled NV12 frames across `path` without buffering the whole video in memory.
+/// On macOS (unified memory) uses VideoToolbox hardware decode; on Linux keeps CPU decode
+/// to avoid PCIe download overhead on frames dropped by `fps=`.
+fn stream_nv12_sampled(
     path: &Path,
     w: usize,
     h: usize,
     sample_fps: f64,
     cancel: Option<&AtomicBool>,
-) -> Result<Vec<Frame>, String> {
-    let mut child = crate::util::ffmpeg_command()
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
+    mut on_frame: impl FnMut(usize, Frame, &mut Option<Vec<u8>>) -> bool,
+) -> Result<(), String> {
+    let mut cmd = crate::util::ffmpeg_command();
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if cfg!(target_os = "macos") {
+        cmd.args(["-hwaccel", "videotoolbox"]);
+    }
+    cmd.arg("-i")
         .arg(path)
         .args([
             "-map",
@@ -900,7 +1269,8 @@ fn decode_nv12_sampled(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn sample decoder: {e}"))?;
     let Some(mut stdout) = child.stdout.take() else {
@@ -910,8 +1280,8 @@ fn decode_nv12_sampled(
     let uv_len = w * h / 2;
     let mut y_buf = vec![0u8; y_len];
     let mut uv_buf = vec![0u8; uv_len];
-    let mut frames = Vec::new();
     let mut idx = 0usize;
+    let mut prev_probe: Option<Vec<u8>> = None;
     while stdout.read_exact(&mut y_buf).is_ok() && stdout.read_exact(&mut uv_buf).is_ok() {
         if is_cancelled(cancel) {
             let _ = child.kill();
@@ -919,7 +1289,7 @@ fn decode_nv12_sampled(
             return Err("cancelled".into());
         }
         let t_s = idx as f64 / sample_fps;
-        frames.push(Frame {
+        let frame = Frame {
             pts: Time {
                 value: (t_s * 1000.0).round() as i64,
                 scale: 1000,
@@ -928,18 +1298,171 @@ fn decode_nv12_sampled(
             h,
             y: y_buf.clone(),
             uv: uv_buf.clone(),
-        });
+        };
+        if !on_frame(idx, frame, &mut prev_probe) {
+            let _ = child.kill();
+            break;
+        }
         idx += 1;
     }
     let _ = child.wait();
+    Ok(())
+}
+
+/// Decode `count` evenly spaced full-res NV12 frames via fast keyframe seeks (`-ss` before `-i`)
+/// in parallel, so a 2-hour video pulls 48 samples in ~1 s instead of decoding all 216,000 frames.
+fn decode_nv12_seek_samples(
+    path: &Path,
+    w: usize,
+    h: usize,
+    duration: f64,
+    count: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Frame>, String> {
+    let n = count.max(2);
+    let step = duration / n as f64;
+    let times: Vec<(usize, f64)> = (0..n)
+        .map(|i| {
+            (
+                i,
+                ((i as f64 + 0.5) * step).clamp(0.0, (duration - 0.1).max(0.0)),
+            )
+        })
+        .collect();
+    let y_len = w * h;
+    let uv_len = w * h / 2;
+    let next = AtomicUsize::new(0);
+    let out: parking_lot::Mutex<Vec<(usize, Frame)>> =
+        parking_lot::Mutex::new(Vec::with_capacity(n));
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |c| c.get())
+        .clamp(2, 8)
+        .min(n);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let times = &times;
+            let next = &next;
+            let out = &out;
+            scope.spawn(move || loop {
+                if is_cancelled(cancel) {
+                    break;
+                }
+                let pos = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&(idx, t_s)) = times.get(pos) else {
+                    break;
+                };
+                let Ok(mut child) = crate::util::ffmpeg_command()
+                    .args([
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-ss",
+                        &format!("{t_s:.3}"),
+                        "-i",
+                    ])
+                    .arg(path)
+                    .args([
+                        "-map",
+                        "0:v:0",
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        &format!("scale={w}:{h}"),
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        "nv12",
+                        "pipe:1",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                else {
+                    continue;
+                };
+                if let Some(mut stdout) = child.stdout.take() {
+                    let mut y = vec![0u8; y_len];
+                    let mut uv = vec![0u8; uv_len];
+                    if stdout.read_exact(&mut y).is_ok() && stdout.read_exact(&mut uv).is_ok() {
+                        out.lock().push((
+                            idx,
+                            Frame {
+                                pts: Time {
+                                    value: (t_s * 1000.0).round() as i64,
+                                    scale: 1000,
+                                },
+                                w,
+                                h,
+                                y,
+                                uv,
+                            },
+                        ));
+                    }
+                }
+                let _ = child.wait();
+            });
+        }
+    });
+
+    if is_cancelled(cancel) {
+        return Err("cancelled".into());
+    }
+    let mut frames = out.into_inner();
+    frames.sort_by_key(|(idx, _)| *idx);
+    Ok(frames.into_iter().map(|(_, f)| f).collect())
+}
+
+/// Decode a small batch of sampled NV12 frames into memory (used only for <= 48 static math samples).
+fn decode_nv12_sampled(
+    path: &Path,
+    w: usize,
+    h: usize,
+    sample_fps: f64,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Frame>, String> {
+    let mut frames = Vec::new();
+    stream_nv12_sampled(path, w, h, sample_fps, cancel, |_, f, _| {
+        frames.push(f);
+        true
+    })?;
     Ok(frames)
 }
 
-fn scan_box_dims(det_w: usize, det_h: usize) -> (usize, usize) {
-    if det_w <= SCAN_BOX_MAX_WIDTH {
+/// Tiny 32×18 strided luma probe used to skip duplicate OCR on still/frozen consecutive frames.
+fn luma_probe(frame: &Frame) -> Vec<u8> {
+    const PW: usize = 32;
+    const PH: usize = 18;
+    let mut out = Vec::with_capacity(PW * PH);
+    for py in 0..PH {
+        let y = (py * frame.h / PH).min(frame.h.saturating_sub(1));
+        let row = y * frame.w;
+        for px in 0..PW {
+            let x = (px * frame.w / PW).min(frame.w.saturating_sub(1));
+            out.push(frame.y.get(row + x).copied().unwrap_or(0));
+        }
+    }
+    out
+}
+
+fn probe_mad(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return f32::INFINITY;
+    }
+    let sum: u32 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| u32::from(x.abs_diff(y)))
+        .sum();
+    sum as f32 / a.len() as f32
+}
+
+fn scan_box_dims(det_w: usize, det_h: usize, max_w: usize) -> (usize, usize) {
+    if det_w <= max_w {
         return (det_w, det_h);
     }
-    let sw = SCAN_BOX_MAX_WIDTH & !1;
+    let sw = max_w & !1;
     let sh = ((det_h as f64 * sw as f64 / det_w as f64).round() as usize & !1).max(2);
     (sw, sh)
 }
@@ -1058,4 +1581,28 @@ fn hash_hex<T: Hash>(val: &T) -> String {
     let mut h = DefaultHasher::new();
     val.hash(&mut h);
     format!("{:016x}", h.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_video_scan_cadence_keeps_one_fps_on_two_hour_episodes() {
+        // Short 30 s clip -> 2 fps (60 scans).
+        let (fps30, n30) = scan_cadence(30.0, 30.0);
+        assert!((fps30 - 2.0).abs() < 0.05 && n30 == 60);
+        // 4 min clip -> 2 fps (~480 scans).
+        let (fps240, n240) = scan_cadence(240.0, 30.0);
+        assert!((fps240 - 2.0).abs() < 0.05 && n240 == 480);
+        // 2-hour (7200 s) episode -> 1 fps (7200 scans, never starved to 1 frame / 10 s).
+        let (fps2h, n2h) = scan_cadence(7200.0, 30.0);
+        assert!((fps2h - 1.0).abs() < 0.05 && n2h == 7200);
+    }
+
+    #[test]
+    fn cpu_device_picks_sw_x264_by_default() {
+        let enc = pick_encoder(None, ComputeDevice::Cpu).unwrap();
+        assert_eq!(enc.profile_name(), "sw-x264");
+    }
 }

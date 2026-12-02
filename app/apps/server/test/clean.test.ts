@@ -5,6 +5,8 @@ import * as nodePath from "node:path";
 
 import {
   cleanFile,
+  parseCleanDevice,
+  parseCleanEncoder,
   parseCleanMethod,
   parseCustomRegionSpec,
   parseOverrideSpec,
@@ -21,6 +23,13 @@ test("clean option parsers match edit-clean CLI and MCP specs", () => {
   expect(parseCleanMethod("blur")).toBe("smooth");
   expect(parseCleanMethod("off")).toBe("keep");
   expect(parseCleanMethod("tex")).toBe("texture");
+  expect(parseCleanDevice("auto")).toBe("auto");
+  expect(parseCleanDevice("gpu")).toBe("gpu");
+  expect(parseCleanDevice("cpu")).toBe("cpu");
+  expect(parseCleanEncoder("sw-x264")).toBe("sw-x264");
+  expect(parseCleanEncoder("x264")).toBe("sw-x264");
+  expect(parseCleanEncoder("nvenc")).toBe("hw-nvenc");
+  expect(parseCleanEncoder("vt")).toBe("hw-videotoolbox");
   expect(parseTimeSpec("1:30.5")).toBe(90.5);
   expect(parseTimeSpec("end")).toBe(Number.POSITIVE_INFINITY);
   expect(parseOverrideSpec("logo1:math")).toEqual(["logo1", "math"]);
@@ -133,8 +142,21 @@ test("chunked clean_video reuses untouched chunks when only one time range chang
     expect(r2.chunks_reused).toBe(1);
     expect(r2.chunks_cleaned).toBe(1);
     expect(r2.stats.smooth).toBeGreaterThan(0);
+
+    // Pass 3: explicit CPU opt-in (`device: "cpu"`) runs pure-Rust CPU + `sw-x264` chunks cleanly.
+    const out3 = nodePath.join(tmp, "clean3.mp4");
+    const r3 = await cleanFile(
+      input,
+      out3,
+      { method: "inpaint", device: "cpu" },
+      { detections, workDir, chunkSeconds: 5 },
+    );
+    expect(fs.existsSync(out3)).toBe(true);
+    expect(r3.backend).toBe("cpu");
+    expect(r3.encoder).toBe("sw-x264");
+    expect(r3.stats.inpaint).toBeGreaterThan(0);
   } finally {
     useNative(prevNative);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
-});
+}, 30_000);

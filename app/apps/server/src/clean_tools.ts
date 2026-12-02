@@ -10,6 +10,8 @@
 import {
   cleanProjectMedia,
   detectProjectMedia,
+  parseCleanDevice,
+  parseCleanEncoder,
   parseCleanMethod,
   parseCustomRegionSpec,
   parseOverrideSpec,
@@ -122,6 +124,8 @@ registerTool("clean_footage", async ({ app, args, projectId }) => {
     smooth: parseSmooth(args.smooth),
     model: typeof args.model === "string" ? args.model : undefined,
     threads: typeof args.threads === "number" ? args.threads : undefined,
+    device: typeof args.device === "string" ? parseCleanDevice(args.device) : undefined,
+    encoder: typeof args.encoder === "string" ? parseCleanEncoder(args.encoder) : undefined,
     reset: args.reset === true,
     chunkSeconds: typeof args.chunk_seconds === "number" ? args.chunk_seconds : undefined,
   };

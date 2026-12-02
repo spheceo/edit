@@ -25,6 +25,8 @@
 pub mod detect;
 pub mod frame;
 pub mod inpaint;
+#[cfg(feature = "gpu")]
+pub mod inpaint_gpu;
 mod mask;
 pub mod pipeline;
 pub mod remove;
@@ -35,14 +37,17 @@ pub use detect::{
 };
 pub use frame::{Frame, Gray, Time};
 pub use inpaint::{Inpainter, Scratch, BUILTIN_MODELS};
+#[cfg(feature = "gpu")]
+pub use inpaint_gpu::GpuInpainter;
 pub use pipeline::{
     load_model_for_plan, measure_scene_metrics, prefer_texture_in_auto, FramePipeline,
     PipelineStats, SceneMetrics, DEFAULT_MODEL_NAME,
 };
 pub use remove::{
     parse_custom_region, parse_override, parse_range_override, parse_time, smooth_fill_region,
-    smooth_fill_temporal, texture_fill_region, texture_fill_temporal, CustomRegion, Method,
-    RemovePlan, Remover, SmoothOptions, SmoothQueue, SmoothRemover, Subtitles, TimeRangeOverride,
+    smooth_fill_temporal, texture_fill_region, texture_fill_temporal, ComputeDevice, CustomRegion,
+    Method, RemovePlan, Remover, SmoothOptions, SmoothQueue, SmoothRemover, Subtitles,
+    TimeRangeOverride,
 };
 
 use std::path::PathBuf;
@@ -81,6 +86,9 @@ pub struct RemoveOptions {
     /// Worker threads (`0` = auto).
     #[serde(default)]
     pub threads: usize,
+    /// Compute device (`auto` = GPU by default with CPU fallback, `gpu` = require GPU, `cpu` = pure CPU).
+    #[serde(default)]
+    pub device: ComputeDevice,
 }
 
 impl RemoveOptions {

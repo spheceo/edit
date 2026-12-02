@@ -20,8 +20,8 @@ mod subtitles;
 
 pub use overlay::Remover;
 pub use plan::{
-    parse_custom_region, parse_override, parse_range_override, parse_time, CustomRegion, Method,
-    RemovePlan, SmoothOptions, TimeRangeOverride,
+    parse_custom_region, parse_override, parse_range_override, parse_time, ComputeDevice,
+    CustomRegion, Method, RemovePlan, SmoothOptions, TimeRangeOverride,
 };
 pub use smooth::{
     smooth_fill_region, smooth_fill_temporal, texture_fill_region, texture_fill_temporal,

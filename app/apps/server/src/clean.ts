@@ -32,6 +32,8 @@ import {
   type CleanCustomRegion,
   type CleanDetection,
   type CleanDetectOutput,
+  type CleanDevice,
+  type CleanEncoder,
   type CleanMethod,
   type CleanOutput,
   type CleanRangeOverride,
@@ -69,6 +71,21 @@ export function parseCleanMethod(raw: string): CleanMethod {
   if (s === "inpaint" || s === "neural") return "inpaint";
   if (s === "keep" || s === "off" || s === "none" || s === "skip") return "keep";
   throw new Error(`unknown method '${raw}' (expected auto, math, texture, smooth, inpaint, or keep)`);
+}
+
+export function parseCleanDevice(raw: string): CleanDevice {
+  const s = raw.trim().toLowerCase();
+  if (s === "auto" || s === "gpu" || s === "cpu") return s;
+  throw new Error(`unknown device '${raw}' (expected auto, gpu, or cpu)`);
+}
+
+export function parseCleanEncoder(raw: string): CleanEncoder {
+  const s = raw.trim().toLowerCase();
+  if (s === "hw-videotoolbox" || s === "hw-nvenc" || s === "sw-x264") return s;
+  if (s === "x264" || s === "cpu" || s === "sw") return "sw-x264";
+  if (s === "nvenc") return "hw-nvenc";
+  if (s === "vt" || s === "videotoolbox") return "hw-videotoolbox";
+  throw new Error(`unknown encoder '${raw}' (expected hw-videotoolbox, hw-nvenc, or sw-x264)`);
 }
 
 export function parseTimeSpec(raw: string): number {
@@ -232,6 +249,7 @@ export async function cleanFile(
     detections?: CleanDetection[] | null;
     workDir?: string;
     chunkSeconds?: number;
+    encoder?: CleanEncoder | null;
     jobKey?: string;
     onProgress?: (p: number) => void;
   } = {},
@@ -246,6 +264,7 @@ export async function cleanFile(
       detections: cached,
       options,
       chunk_seconds: extra.chunkSeconds ?? null,
+      ...(extra.encoder ? { encoder: extra.encoder } : {}),
     },
     extra.jobKey ?? null,
     extra.onProgress ?? null,
@@ -366,6 +385,8 @@ export interface CleanProjectArgs {
   smooth?: CleanSmoothOptions;
   model?: string | null;
   threads?: number;
+  device?: CleanDevice;
+  encoder?: CleanEncoder;
   /** If true, replace any previously saved overrides/ranges/add regions instead of merging. */
   reset?: boolean;
   chunkSeconds?: number;
@@ -382,6 +403,8 @@ export interface CleanProjectItemResult {
   chunksReused: number;
   chunksCleaned: number;
   chunksCopied: number;
+  backend?: string;
+  encoder?: string;
 }
 
 function mergeOptions(prev: CleanRemoveOptions | undefined, next: CleanProjectArgs): CleanRemoveOptions {
@@ -396,6 +419,7 @@ function mergeOptions(prev: CleanRemoveOptions | undefined, next: CleanProjectAr
       ...(next.smooth ? { smooth: next.smooth } : {}),
       ...(next.model !== undefined ? { model: next.model } : {}),
       ...(next.threads !== undefined ? { threads: next.threads } : {}),
+      ...(next.device !== undefined ? { device: next.device } : {}),
     };
   }
   return {
@@ -408,6 +432,7 @@ function mergeOptions(prev: CleanRemoveOptions | undefined, next: CleanProjectAr
     smooth: { ...(prev.smooth ?? {}), ...(next.smooth ?? {}) },
     model: next.model !== undefined ? next.model : prev.model ?? null,
     threads: next.threads !== undefined ? next.threads : prev.threads ?? 0,
+    ...(next.device !== undefined ? { device: next.device } : prev.device !== undefined ? { device: prev.device } : {}),
   };
 }
 
@@ -469,6 +494,7 @@ export async function cleanProjectMedia(
           detections: det.detections,
           workDir,
           chunkSeconds: args.chunkSeconds,
+          encoder: args.encoder,
           jobKey,
           onProgress: () => {
             jobs.progressed(app.store.home, jobKey);
@@ -550,6 +576,8 @@ export async function cleanProjectMedia(
         chunksReused: cleaned.chunks_reused,
         chunksCleaned: cleaned.chunks_cleaned,
         chunksCopied: cleaned.chunks_copied,
+        ...(cleaned.backend ? { backend: cleaned.backend } : {}),
+        ...(cleaned.encoder ? { encoder: cleaned.encoder } : {}),
       });
     }
     jobs.end(app.store.home, jobKey);

@@ -3,19 +3,25 @@
 //!
 //! Works identically on Linux and macOS on native NV12 [`Frame`]s.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::env;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::inpaint::{pushpull_fill, Inpainter, Scratch};
+#[cfg(feature = "gpu")]
+use crate::inpaint_gpu::GpuInpainter;
 use crate::{
     smooth_fill_region, smooth_fill_temporal, texture_fill_region, texture_fill_temporal,
     Detection, Frame, Gray, Method, RemovePlan, Remover, Result, SmoothOptions, SmoothRemover,
     Subtitles,
 };
+
+/// Number of ready frames accumulated per batched GPU inpaint submission (`push_batched`).
+const GPU_BATCH_FRAMES: usize = 16;
 
 /// Default built-in model name when neural inpainting is requested without an explicit path.
 pub const DEFAULT_MODEL_NAME: &str = "a1-lumen";
@@ -200,6 +206,11 @@ pub struct FramePipeline {
     texture_removers: Vec<Option<SmoothRemover>>,
     /// Loaded neural inpainter (e.g. `a1-lumen`), shared across threads.
     inpainter: Option<Arc<Inpainter>>,
+    /// Cached crop geometry + dilated hole masks for static detections (computed once per pipeline).
+    static_inpaint_geom: Vec<Option<Arc<InpaintGeom>>>,
+    /// Optional GPU compute runner for `inpainter` (shared across chunk workers).
+    #[cfg(feature = "gpu")]
+    gpu_inpainter: Option<Arc<GpuInpainter>>,
     scratch: Scratch,
     /// Rolling buffer of decoded frames for centered temporal windows (`push`/`flush`).
     window: VecDeque<Frame>,
@@ -323,6 +334,21 @@ impl FramePipeline {
             });
         let reach = smooth_r.max(inpaint_r);
 
+        let static_inpaint_geom: Vec<Option<Arc<InpaintGeom>>> = match inpainter.as_deref() {
+            Some(model) if plan.may_use(Method::Inpaint) => detections
+                .iter()
+                .map(|d| {
+                    if d.spans.is_empty() {
+                        compute_inpaint_geom(model, d, frame_size.0, frame_size.1, 0.0, None)
+                            .map(Arc::new)
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+            _ => vec![None; detections.len()],
+        };
+
         let det_count = detections.len();
         Ok(Self {
             frame_size,
@@ -334,6 +360,9 @@ impl FramePipeline {
             smooth_removers,
             texture_removers,
             inpainter,
+            static_inpaint_geom,
+            #[cfg(feature = "gpu")]
+            gpu_inpainter: None,
             scratch: Scratch::default(),
             window: VecDeque::with_capacity(reach * 2 + 2),
             window_masks: VecDeque::with_capacity(reach * 2 + 2),
@@ -349,6 +378,14 @@ impl FramePipeline {
     /// Running per-method operation counts (useful for inspecting how [`Method::Auto`] routed frames).
     pub fn stats(&self) -> PipelineStats {
         self.stats
+    }
+
+    /// Attach a GPU compute runner for neural inpainting (when `Some`, [`push_batched`]
+    /// batches frames together into single GPU submissions).
+    #[cfg(feature = "gpu")]
+    pub fn with_gpu_inpainter(mut self, gpu: Option<Arc<GpuInpainter>>) -> Self {
+        self.gpu_inpainter = gpu;
+        self
     }
 
     /// Number of lookahead frames buffered by [`push`](Self::push) before the first frame emits.
@@ -437,6 +474,53 @@ impl FramePipeline {
         out
     }
 
+    /// Streaming batched version of [`push`](Self::push): when a GPU inpainter is attached,
+    /// accumulates up to 16 ready frames and executes neural inpainting across the batch in
+    /// one GPU submission per detection; in CPU mode behaves identically to [`push`].
+    pub fn push_batched(&mut self, frame: Frame, out: &mut Vec<Frame>) {
+        if !self.has_gpu_inpainter() {
+            if let Some(clean) = self.push(frame) {
+                out.push(clean);
+            }
+            return;
+        }
+        self.window.push_back(frame);
+        self.window_masks.push_back(None);
+        let ready = self
+            .window
+            .len()
+            .saturating_sub(self.next_emit + self.lookahead);
+        if ready >= GPU_BATCH_FRAMES {
+            self.process_buffered_batch(ready, out);
+        }
+    }
+
+    /// Drain all remaining frames buffered by [`push_batched`](Self::push_batched) at EOF.
+    pub fn flush_batched(&mut self, out: &mut Vec<Frame>) {
+        if !self.has_gpu_inpainter() {
+            out.extend(self.flush());
+            return;
+        }
+        let remaining = self.window.len().saturating_sub(self.next_emit);
+        if remaining > 0 {
+            self.process_buffered_batch(remaining, out);
+        }
+        self.window.clear();
+        self.window_masks.clear();
+        self.next_emit = 0;
+    }
+
+    fn has_gpu_inpainter(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_inpainter.is_some()
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    }
+
     /// Clean `frame` in place with zero lookahead (for callbacks like `export_chunk` that pass
     /// `&mut Frame`). Uses causal smoothing for `Smooth` and causal/edge-clamped history for
     /// `Inpaint`.
@@ -506,11 +590,15 @@ impl FramePipeline {
                     let center_idx = self.in_place_history.len().saturating_sub(1);
                     let hist_len = self.in_place_history.len();
                     if hist_len > 0 {
-                        if let Some(model) = self.inpainter.as_ref() {
+                        if let Some(model) = self.inpainter.clone() {
+                            #[cfg(feature = "gpu")]
+                            let gpu = self.gpu_inpainter.clone();
                             let d = &self.detections[idx];
                             let hist = &self.in_place_history;
                             apply_inpaint_with_lookup(
-                                model,
+                                &model,
+                                #[cfg(feature = "gpu")]
+                                gpu.as_deref(),
                                 &mut self.scratch,
                                 d,
                                 self.frame_size,
@@ -566,9 +654,13 @@ impl FramePipeline {
                     let win = &self.window;
                     let masks = &self.window_masks;
                     let inpainter = self.inpainter.clone();
+                    #[cfg(feature = "gpu")]
+                    let gpu = self.gpu_inpainter.clone();
                     if let Some(model) = inpainter {
                         apply_inpaint_with_lookup(
                             &model,
+                            #[cfg(feature = "gpu")]
+                            gpu.as_deref(),
                             &mut self.scratch,
                             &d,
                             self.frame_size,
@@ -584,6 +676,143 @@ impl FramePipeline {
             }
         }
         out
+    }
+
+    /// Clean `count` consecutive buffered frames starting at `self.next_emit`, batching GPU
+    /// `a1-lumen` inference per detection and sharing downsampled+pushpull temporal planes
+    /// across overlapping frame windows.
+    fn process_buffered_batch(&mut self, count: usize, out: &mut Vec<Frame>) {
+        if count == 0 {
+            return;
+        }
+        let start_center = self.next_emit;
+        let win_len = self.window.len();
+        let mut batch_out: Vec<Frame> = (0..count)
+            .map(|b| self.window[start_center + b].clone())
+            .collect();
+        let n = self.detections.len();
+
+        for idx in 0..n {
+            let mut inpaint_indices: Vec<usize> = Vec::new();
+            for (b, frame) in batch_out.iter_mut().enumerate() {
+                let center = start_center + b;
+                let t = frame.pts.seconds();
+                let active = is_detection_active(&self.detections[idx], t);
+                let resolved = self.resolve_effective_for_frame(idx, t, frame);
+                if active {
+                    self.record_stat(resolved);
+                }
+                match resolved {
+                    Effective::Keep => {}
+                    Effective::MathStatic => {
+                        if let Some(r) = &self.math_statics[idx] {
+                            r.apply(frame);
+                        }
+                    }
+                    Effective::MathSubs => {
+                        if let Some(s) = self.math_subtitles[idx].as_mut() {
+                            s.apply(frame);
+                        }
+                    }
+                    Effective::Texture => {
+                        let d = self.detections[idx].clone();
+                        self.apply_centered_fill(center, win_len, &d, frame, true);
+                    }
+                    Effective::Smooth => {
+                        let d = self.detections[idx].clone();
+                        self.apply_centered_fill(center, win_len, &d, frame, false);
+                    }
+                    Effective::Inpaint => {
+                        inpaint_indices.push(b);
+                    }
+                }
+            }
+
+            if !inpaint_indices.is_empty() {
+                if let Some(model) = self.inpainter.clone() {
+                    let d = self.detections[idx].clone();
+                    // Cache downsampled+pushpull `(3, sw, sh)` planes by `(window_idx, crop_rect, sw, sh, hole_hash)`
+                    // so consecutive frames whose 7-frame windows overlap don't redo pushpull 7× redundantly.
+                    let mut plane_cache: FramePlaneCache = HashMap::new();
+                    let mut prepared: Vec<(usize, PreparedInpaint)> =
+                        Vec::with_capacity(inpaint_indices.len());
+                    for b in inpaint_indices {
+                        let center = start_center + b;
+                        let win = &self.window;
+                        let masks = &self.window_masks;
+                        if let Some(prep) = prepare_inpaint_crop(
+                            &model,
+                            &d,
+                            &batch_out[b],
+                            self.static_inpaint_geom[idx].clone(),
+                            |off| {
+                                let j = (center as isize + off).clamp(0, (win_len - 1) as isize)
+                                    as usize;
+                                (j, &win[j], masks[j].as_deref())
+                            },
+                            Some(&mut plane_cache),
+                        ) {
+                            prepared.push((b, prep));
+                        }
+                    }
+
+                    // Group prepared crops by `(sw, sh)` so each distinct size runs in one GPU batch.
+                    let mut groups: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+                    for (pi, (_, prep)) in prepared.iter().enumerate() {
+                        groups
+                            .entry((prep.geom.sw, prep.geom.sh))
+                            .or_default()
+                            .push(pi);
+                    }
+
+                    for ((sw, sh), idxs) in groups {
+                        let per_in = model.in_channels * sw * sh;
+                        let per_out = 3 * sw * sh;
+                        let gpu_preds: Option<Vec<f32>> = {
+                            #[cfg(feature = "gpu")]
+                            {
+                                if let Some(gpu) = &self.gpu_inpainter {
+                                    let mut packed = Vec::with_capacity(idxs.len() * per_in);
+                                    for &pi in &idxs {
+                                        packed.extend_from_slice(&prepared[pi].1.x);
+                                    }
+                                    gpu.forward_batch(&packed, idxs.len(), sh, sw).ok()
+                                } else {
+                                    None
+                                }
+                            }
+                            #[cfg(not(feature = "gpu"))]
+                            {
+                                let _ = per_in;
+                                None
+                            }
+                        };
+
+                        if let Some(preds) = gpu_preds {
+                            for (gi, &pi) in idxs.iter().enumerate() {
+                                let (b, ref prep) = prepared[pi];
+                                let slice = &preds[gi * per_out..(gi + 1) * per_out];
+                                write_inpaint_crop(prep, slice, &mut batch_out[b]);
+                            }
+                        } else {
+                            for &pi in &idxs {
+                                let (b, ref prep) = prepared[pi];
+                                let pred = model.forward(&prep.x, sh, sw, &mut self.scratch);
+                                write_inpaint_crop(prep, &pred, &mut batch_out[b]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.next_emit += count;
+        while self.next_emit > self.lookbehind {
+            self.window.pop_front();
+            self.window_masks.pop_front();
+            self.next_emit -= 1;
+        }
+        out.extend(batch_out);
     }
 
     fn apply_centered_fill(
@@ -939,29 +1168,117 @@ fn restrict_mask(
     mask.iter().any(|&b| b).then_some(mask)
 }
 
-/// Run the neural [`Inpainter`] (e.g. `a1-lumen`) on one active detection on `out`, pulling each
-/// temporal context frame (and its optional per-frame removal mask) from `lookup(offset)`.
-///
-/// The hole in each window frame is the detection's box mask, narrowed to that frame's own mask
-/// when one was given (the model was trained with one mask per frame), so letters that differ from
-/// frame to frame are all blanked and the model rebuilds the scene between them. Only the center
-/// frame's hole is written back; every other pixel stays untouched.
-fn apply_inpaint_with_lookup<'a>(
+/// Cache of already-downsampled (and push-pull filled) `(3, sw, sh)` planar YUV crops
+/// keyed by `(window_frame_idx, cx0, cy0, cw, ch, sw, sh, blank_frame, hole_hash)`.
+type FramePlaneKey = (usize, usize, usize, usize, usize, usize, usize, bool, u64);
+type FramePlaneCache = HashMap<FramePlaneKey, Vec<f32>>;
+
+struct InpaintGeom {
+    rx0: usize,
+    ry0: usize,
+    rw: usize,
+    rh: usize,
+    cx0: usize,
+    cy0: usize,
+    cw: usize,
+    ch: usize,
+    sw: usize,
+    sh: usize,
+    extra_pad: usize,
+    box_mask: Vec<bool>,
+    center_hole: Vec<bool>,
+    small_center_hole: Vec<bool>,
+    center_hole_hash: u64,
+}
+
+struct PreparedInpaint {
+    geom: Arc<InpaintGeom>,
+    x: Vec<f32>,
+}
+
+fn hash_bool_slice(bits: &[bool]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bits.hash(&mut h);
+    h.finish()
+}
+
+fn downsample_hole_mask(
+    full_hole: &[bool],
+    cw: usize,
+    ch: usize,
+    sw: usize,
+    sh: usize,
+) -> Vec<bool> {
+    if (sw, sh) == (cw, ch) {
+        return full_hole.to_vec();
+    }
+    let mut sm = vec![false; sw * sh];
+    for sy in 0..sh {
+        let fy0 = sy * ch / sh;
+        let fy1 = ((sy + 1) * ch / sh).max(fy0 + 1).min(ch);
+        for sx in 0..sw {
+            let fx0 = sx * cw / sw;
+            let fx1 = ((sx + 1) * cw / sw).max(fx0 + 1).min(cw);
+            'hit: for fy in fy0..fy1 {
+                let row = fy * cw;
+                for fx in fx0..fx1 {
+                    if full_hole[row + fx] {
+                        sm[sy * sw + sx] = true;
+                        break 'hit;
+                    }
+                }
+            }
+        }
+    }
+    sm
+}
+
+fn build_crop_hole(
+    box_mask: &[bool],
+    (rx0, ry0, rw, rh): (usize, usize, usize, usize),
+    (cx0, cy0, cw, ch): (usize, usize, usize, usize),
+    (fw, fh): (usize, usize),
+    extra_pad: usize,
+    ext: Option<&Gray>,
+) -> Vec<bool> {
+    let ox = rx0.saturating_sub(cx0);
+    let oy = ry0.saturating_sub(cy0);
+    let mut m = vec![false; cw * ch];
+    for y in 0..rh {
+        let dy = oy + y;
+        if dy >= ch {
+            continue;
+        }
+        for x in 0..rw {
+            let dx = ox + x;
+            if dx < cw
+                && box_mask[y * rw + x]
+                && ext.is_none_or(|g| gray_at(g, rx0 + x, ry0 + y, fw, fh))
+            {
+                m[dy * cw + dx] = true;
+            }
+        }
+    }
+    if extra_pad > 0 {
+        crate::mask::grow(&m, cw, ch, extra_pad)
+    } else {
+        m
+    }
+}
+
+fn compute_inpaint_geom(
     model: &Inpainter,
-    scratch: &mut Scratch,
     d: &Detection,
-    _frame_size: (usize, usize),
-    out: &mut Frame,
-    lookup: impl Fn(isize) -> (&'a Frame, Option<&'a Gray>),
-) {
-    let (fw, fh) = (out.w, out.h);
-    let Some((rect, box_mask)) = detection_mask_at(d, fw, fh, out.pts.seconds()) else {
-        return;
-    };
+    fw: usize,
+    fh: usize,
+    t: f64,
+    center_ext: Option<&Gray>,
+) -> Option<InpaintGeom> {
+    let (rect, box_mask) = detection_mask_at(d, fw, fh, t)?;
     let (rx0, ry0, rx1, ry1) = rect;
     let (rw, rh) = (rx1 - rx0, ry1 - ry0);
     if rw == 0 || rh == 0 {
-        return;
+        return None;
     }
 
     // Scale context padding and inference crop down toward `a1-lumen`'s native ~540p training
@@ -988,7 +1305,7 @@ fn apply_inpaint_with_lookup<'a>(
         let max_sw = (((fw as f64 / downscale).floor() as usize) / mult) * mult;
         let max_sh = (((fh as f64 / downscale).floor() as usize) / mult) * mult;
         if max_sw < mult || max_sh < mult {
-            return;
+            return None;
         }
         let sw = ((((want_x1 - want_x0) as f64 / downscale).ceil() as usize).div_ceil(mult) * mult)
             .max(32.min(max_sw))
@@ -1018,47 +1335,113 @@ fn apply_inpaint_with_lookup<'a>(
         );
         let (cw, ch) = (cx1 - cx0, cy1 - cy0);
         if cw < mult || ch < mult {
-            return;
+            return None;
         }
         (cx0, cx1, cy0, cy1, cw, ch)
     };
 
     let (cw, ch) = (cx1 - cx0, cy1 - cy0);
     if cw < 2 || ch < 2 || sw < mult || sh < mult {
-        return;
+        return None;
     }
-    let ox = rx0.saturating_sub(cx0);
-    let oy = ry0.saturating_sub(cy0);
 
-    // Crop-local hole at source resolution, slightly dilated for static pixel masks so anti-aliased
-    // watermark fringes don't leave ghost halos.
-    let hole_for = |ext: Option<&Gray>| -> Vec<bool> {
-        let mut m = vec![false; cw * ch];
-        for y in 0..rh {
-            let dy = oy + y;
-            if dy >= ch {
-                continue;
-            }
-            for x in 0..rw {
-                let dx = ox + x;
-                if dx < cw
-                    && box_mask[y * rw + x]
-                    && ext.is_none_or(|g| gray_at(g, rx0 + x, ry0 + y, fw, fh))
-                {
-                    m[dy * cw + dx] = true;
-                }
+    let center_hole = build_crop_hole(
+        &box_mask,
+        (rx0, ry0, rw, rh),
+        (cx0, cy0, cw, ch),
+        (fw, fh),
+        extra_pad,
+        center_ext,
+    );
+    if !center_hole.iter().any(|&b| b) {
+        return None;
+    }
+    let small_center_hole = downsample_hole_mask(&center_hole, cw, ch, sw, sh);
+    let center_hole_hash = hash_bool_slice(&small_center_hole);
+    Some(InpaintGeom {
+        rx0,
+        ry0,
+        rw,
+        rh,
+        cx0,
+        cy0,
+        cw,
+        ch,
+        sw,
+        sh,
+        extra_pad,
+        box_mask,
+        center_hole,
+        small_center_hole,
+        center_hole_hash,
+    })
+}
+
+/// Run the neural [`Inpainter`] (e.g. `a1-lumen`) on one active detection on `out`, pulling each
+/// temporal context frame (and its optional per-frame removal mask) from `lookup(offset)`.
+fn apply_inpaint_with_lookup<'a>(
+    model: &Inpainter,
+    #[cfg(feature = "gpu")] gpu: Option<&GpuInpainter>,
+    scratch: &mut Scratch,
+    d: &Detection,
+    _frame_size: (usize, usize),
+    out: &mut Frame,
+    lookup: impl Fn(isize) -> (&'a Frame, Option<&'a Gray>),
+) {
+    let Some(prep) = prepare_inpaint_crop(
+        model,
+        d,
+        out,
+        None,
+        |off| {
+            let (f, m) = lookup(off);
+            (0usize, f, m)
+        },
+        None,
+    ) else {
+        return;
+    };
+    let (sw, sh) = (prep.geom.sw, prep.geom.sh);
+    let y = {
+        #[cfg(feature = "gpu")]
+        {
+            if let Some(g) = gpu {
+                g.forward(&prep.x, sh, sw)
+                    .unwrap_or_else(|_| model.forward(&prep.x, sh, sw, scratch))
+            } else {
+                model.forward(&prep.x, sh, sw, scratch)
             }
         }
-        if extra_pad > 0 {
-            crate::mask::grow(&m, cw, ch, extra_pad)
-        } else {
-            m
+        #[cfg(not(feature = "gpu"))]
+        {
+            model.forward(&prep.x, sh, sw, scratch)
         }
     };
-    let center_hole = hole_for(lookup(0).1);
-    if !center_hole.iter().any(|&b| b) {
-        return;
-    }
+    write_inpaint_crop(&prep, &y, out);
+}
+
+fn prepare_inpaint_crop<'a>(
+    model: &Inpainter,
+    d: &Detection,
+    out: &Frame,
+    cached_static_geom: Option<Arc<InpaintGeom>>,
+    lookup: impl Fn(isize) -> (usize, &'a Frame, Option<&'a Gray>),
+    mut plane_cache: Option<&mut FramePlaneCache>,
+) -> Option<PreparedInpaint> {
+    let (fw, fh) = (out.w, out.h);
+    let center_ext = lookup(0).2;
+    let geom = match cached_static_geom {
+        Some(g) if center_ext.is_none() => g,
+        _ => Arc::new(compute_inpaint_geom(
+            model,
+            d,
+            fw,
+            fh,
+            out.pts.seconds(),
+            center_ext,
+        )?),
+    };
+    let (cx0, cy0, cw, ch, sw, sh) = (geom.cx0, geom.cy0, geom.cw, geom.ch, geom.sw, geom.sh);
 
     let t_win = model.temporal_frames;
     let half = t_win / 2;
@@ -1066,42 +1449,63 @@ fn apply_inpaint_with_lookup<'a>(
     let s_plane = sw * sh;
     let mut x = vec![0.0f32; model.in_channels * s_plane];
 
-    let downsample_hole = |full_hole: &[bool]| -> Vec<bool> {
-        if (sw, sh) == (cw, ch) {
-            return full_hole.to_vec();
-        }
-        let mut sm = vec![false; s_plane];
-        for sy in 0..sh {
-            let fy0 = sy * ch / sh;
-            let fy1 = ((sy + 1) * ch / sh).max(fy0 + 1).min(ch);
-            for sx in 0..sw {
-                let fx0 = sx * cw / sw;
-                let fx1 = ((sx + 1) * cw / sw).max(fx0 + 1).min(cw);
-                'hit: for fy in fy0..fy1 {
-                    let row = fy * cw;
-                    for fx in fx0..fx1 {
-                        if full_hole[row + fx] {
-                            sm[sy * sw + sx] = true;
-                            break 'hit;
-                        }
-                    }
-                }
-            }
-        }
-        sm
-    };
-    let small_center_hole = downsample_hole(&center_hole);
-
     for (k, &off) in model.temporal_offsets.iter().enumerate() {
-        let (src, ext) = lookup(off);
+        let (win_idx, src, ext) = lookup(off);
         let own_small;
         let hole: &[bool] = if off != 0 && ext.is_some() {
-            own_small = downsample_hole(&hole_for(ext));
+            let full = build_crop_hole(
+                &geom.box_mask,
+                (geom.rx0, geom.ry0, geom.rw, geom.rh),
+                (cx0, cy0, cw, ch),
+                (fw, fh),
+                geom.extra_pad,
+                ext,
+            );
+            own_small = downsample_hole_mask(&full, cw, ch, sw, sh);
             &own_small
         } else {
-            &small_center_hole
+            &geom.small_center_hole
         };
         let blank_frame = opaque && (model.mask_all || k == half);
+
+        // Fill mask & opaque-task planes first.
+        for (pi, &is_hole) in hole.iter().enumerate() {
+            let mv = if is_hole { 1.0f32 } else { 0.0f32 };
+            if model.mask_all {
+                x[(t_win * 3 + k) * s_plane + pi] = mv;
+            } else if k == half {
+                x[(t_win * 3) * s_plane + pi] = mv;
+            }
+            if k == half && opaque {
+                x[(model.in_channels - 1) * s_plane + pi] = mv;
+            }
+        }
+
+        // Reuse the downsampled + pushpull-filled 3-channel YUV crop across overlapping
+        // temporal windows in the same batch when no per-frame external mask is attached.
+        let cache_key = if plane_cache.is_some() && ext.is_none() {
+            Some((
+                win_idx,
+                cx0,
+                cy0,
+                cw,
+                ch,
+                sw,
+                sh,
+                blank_frame,
+                geom.center_hole_hash,
+            ))
+        } else {
+            None
+        };
+        if let (Some(cache), Some(key)) = (plane_cache.as_deref(), cache_key) {
+            if let Some(cached_yuv) = cache.get(&key) {
+                x[(k * 3) * s_plane..][..3 * s_plane].copy_from_slice(cached_yuv);
+                continue;
+            }
+        }
+
+        let dst_yuv = &mut x[(k * 3) * s_plane..][..3 * s_plane];
         if (sw, sh) == (cw, ch) {
             for yy in 0..ch {
                 let gy = cy0 + yy;
@@ -1110,20 +1514,11 @@ fn apply_inpaint_with_lookup<'a>(
                 let crow = yy * cw;
                 for xx in 0..cw {
                     let pi = crow + xx;
-                    let mv = if hole[pi] { 1.0f32 } else { 0.0f32 };
                     if !(blank_frame && hole[pi]) {
-                        x[(k * 3) * s_plane + pi] = luma_in(src.y[yrow + xx]);
+                        dst_yuv[pi] = luma_in(src.y[yrow + xx]);
                         let ci = uvrow + (xx & !1);
-                        x[(k * 3 + 1) * s_plane + pi] = chroma_in(src.uv[ci]);
-                        x[(k * 3 + 2) * s_plane + pi] = chroma_in(src.uv[ci + 1]);
-                    }
-                    if model.mask_all {
-                        x[(t_win * 3 + k) * s_plane + pi] = mv;
-                    } else if k == half {
-                        x[(t_win * 3) * s_plane + pi] = mv;
-                    }
-                    if k == half && opaque {
-                        x[(model.in_channels - 1) * s_plane + pi] = mv;
+                        dst_yuv[s_plane + pi] = chroma_in(src.uv[ci]);
+                        dst_yuv[2 * s_plane + pi] = chroma_in(src.uv[ci + 1]);
                     }
                 }
             }
@@ -1135,7 +1530,6 @@ fn apply_inpaint_with_lookup<'a>(
                 let srow = sy * sw;
                 for sx in 0..sw {
                     let pi = srow + sx;
-                    let mv = if hole[pi] { 1.0f32 } else { 0.0f32 };
                     if !(blank_frame && hole[pi]) {
                         let fx0 = sx * cw / sw;
                         let fx1 = ((sx + 1) * cw / sw).max(fx0 + 1).min(cw);
@@ -1153,78 +1547,131 @@ fn apply_inpaint_with_lookup<'a>(
                             }
                         }
                         let inv = 1.0 / cnt.max(1.0);
-                        x[(k * 3) * s_plane + pi] = ys * inv;
-                        x[(k * 3 + 1) * s_plane + pi] = us * inv;
-                        x[(k * 3 + 2) * s_plane + pi] = vs * inv;
-                    }
-                    if model.mask_all {
-                        x[(t_win * 3 + k) * s_plane + pi] = mv;
-                    } else if k == half {
-                        x[(t_win * 3) * s_plane + pi] = mv;
-                    }
-                    if k == half && opaque {
-                        x[(model.in_channels - 1) * s_plane + pi] = mv;
+                        dst_yuv[pi] = ys * inv;
+                        dst_yuv[s_plane + pi] = us * inv;
+                        dst_yuv[2 * s_plane + pi] = vs * inv;
                     }
                 }
             }
         }
         if model.pushpull && blank_frame {
-            pushpull_fill(&mut x[(k * 3) * s_plane..][..3 * s_plane], hole, sh, sw);
+            pushpull_fill(dst_yuv, hole, sh, sw);
+        }
+        if let (Some(cache), Some(key)) = (plane_cache.as_deref_mut(), cache_key) {
+            cache.insert(key, dst_yuv.to_vec());
         }
     }
 
-    let y = model.forward(&x, sh, sw, scratch);
+    Some(PreparedInpaint { geom, x })
+}
 
-    // Bilinear sample helper from `(sw, sh)` prediction plane `ch_idx` at full-crop `(xx, yy)`.
-    let sample_pred = |ch_idx: usize, xx: usize, yy: usize| -> f32 {
-        let base = ch_idx * s_plane;
-        if (sw, sh) == (cw, ch) {
-            return y[base + yy * sw + xx];
+fn write_inpaint_crop(prep: &PreparedInpaint, y: &[f32], out: &mut Frame) {
+    let g = &prep.geom;
+    let (fw, cx0, cy0, cw, ch, sw, sh) = (out.w, g.cx0, g.cy0, g.cw, g.ch, g.sw, g.sh);
+    let s_plane = sw * sh;
+    let center_hole = &g.center_hole;
+
+    if (sw, sh) == (cw, ch) {
+        for yy in 0..ch {
+            let yrow = (cy0 + yy) * fw + cx0;
+            let crow = yy * cw;
+            for xx in 0..cw {
+                if center_hole[crow + xx] {
+                    out.y[yrow + xx] = luma_out(y[crow + xx]);
+                }
+            }
         }
-        let fx = ((xx as f32 + 0.5) * (sw as f32 / cw as f32) - 0.5).clamp(0.0, (sw - 1) as f32);
-        let fy = ((yy as f32 + 0.5) * (sh as f32 / ch as f32) - 0.5).clamp(0.0, (sh - 1) as f32);
-        let x0 = fx.floor() as usize;
-        let y0 = fy.floor() as usize;
-        let x1 = (x0 + 1).min(sw - 1);
-        let y1 = (y0 + 1).min(sh - 1);
-        let tx = fx - x0 as f32;
-        let ty = fy - y0 as f32;
-        let v00 = y[base + y0 * sw + x0];
-        let v10 = y[base + y0 * sw + x1];
-        let v01 = y[base + y1 * sw + x0];
-        let v11 = y[base + y1 * sw + x1];
-        (v00 * (1.0 - tx) + v10 * tx) * (1.0 - ty) + (v01 * (1.0 - tx) + v11 * tx) * ty
+        let u_base = s_plane;
+        let v_base = 2 * s_plane;
+        for cy in 0..(ch / 2) {
+            let uvrow = (cy0 / 2 + cy) * fw + cx0;
+            let (y0, y1) = (cy * 2, cy * 2 + 1);
+            for cx in 0..(cw / 2) {
+                let (x0, x1) = (cx * 2, cx * 2 + 1);
+                let idx = [y0 * cw + x0, y0 * cw + x1, y1 * cw + x0, y1 * cw + x1];
+                if !idx.iter().any(|&i| center_hole[i]) {
+                    continue;
+                }
+                let u = 0.25
+                    * (y[u_base + idx[0]]
+                        + y[u_base + idx[1]]
+                        + y[u_base + idx[2]]
+                        + y[u_base + idx[3]]);
+                let v = 0.25
+                    * (y[v_base + idx[0]]
+                        + y[v_base + idx[1]]
+                        + y[v_base + idx[2]]
+                        + y[v_base + idx[3]]);
+                let ci = uvrow + cx * 2;
+                out.uv[ci] = chroma_out(u);
+                out.uv[ci + 1] = chroma_out(v);
+            }
+        }
+        return;
+    }
+
+    // Precompute bilinear axis taps once per crop instead of doing floor/clamp per pixel.
+    let taps = |full: usize, small: usize| -> Vec<(usize, usize, f32)> {
+        let scale = small as f32 / full as f32;
+        let max_s = (small - 1) as f32;
+        (0..full)
+            .map(|i| {
+                let f = ((i as f32 + 0.5) * scale - 0.5).clamp(0.0, max_s);
+                let i0 = f.floor() as usize;
+                let i1 = (i0 + 1).min(small - 1);
+                (i0, i1, f - i0 as f32)
+            })
+            .collect()
+    };
+    let tx_lut = taps(cw, sw);
+    let ty_lut = taps(ch, sh);
+
+    let sample_at = |base: usize,
+                     (x0, x1, tx): (usize, usize, f32),
+                     (y0, y1, ty): (usize, usize, f32)|
+     -> f32 {
+        let r0 = base + y0 * sw;
+        let r1 = base + y1 * sw;
+        let a = y[r0 + x0] * (1.0 - tx) + y[r0 + x1] * tx;
+        let b = y[r1 + x0] * (1.0 - tx) + y[r1 + x1] * tx;
+        a * (1.0 - ty) + b * ty
     };
 
-    // Write back ONLY inside the center frame's hole so pixels outside stay 100% untouched.
-    for yy in 0..ch {
+    for (yy, &yt) in ty_lut.iter().enumerate() {
         let yrow = (cy0 + yy) * fw + cx0;
         let crow = yy * cw;
-        for xx in 0..cw {
+        for (xx, &xt) in tx_lut.iter().enumerate() {
             if center_hole[crow + xx] {
-                out.y[yrow + xx] = luma_out(sample_pred(0, xx, yy));
+                out.y[yrow + xx] = luma_out(sample_at(0, xt, yt));
             }
         }
     }
+    let u_base = s_plane;
+    let v_base = 2 * s_plane;
     for cy in 0..(ch / 2) {
         let uvrow = (cy0 / 2 + cy) * fw + cx0;
         let (y0, y1) = (cy * 2, cy * 2 + 1);
+        let (yt0, yt1) = (ty_lut[y0], ty_lut[y1]);
         for cx in 0..(cw / 2) {
             let (x0, x1) = (cx * 2, cx * 2 + 1);
-            let idx = [y0 * cw + x0, y0 * cw + x1, y1 * cw + x0, y1 * cw + x1];
-            if !idx.iter().any(|&i| center_hole[i]) {
+            if !(center_hole[y0 * cw + x0]
+                || center_hole[y0 * cw + x1]
+                || center_hole[y1 * cw + x0]
+                || center_hole[y1 * cw + x1])
+            {
                 continue;
             }
+            let (xt0, xt1) = (tx_lut[x0], tx_lut[x1]);
             let u = 0.25
-                * (sample_pred(1, x0, y0)
-                    + sample_pred(1, x1, y0)
-                    + sample_pred(1, x0, y1)
-                    + sample_pred(1, x1, y1));
+                * (sample_at(u_base, xt0, yt0)
+                    + sample_at(u_base, xt1, yt0)
+                    + sample_at(u_base, xt0, yt1)
+                    + sample_at(u_base, xt1, yt1));
             let v = 0.25
-                * (sample_pred(2, x0, y0)
-                    + sample_pred(2, x1, y0)
-                    + sample_pred(2, x0, y1)
-                    + sample_pred(2, x1, y1));
+                * (sample_at(v_base, xt0, yt0)
+                    + sample_at(v_base, xt1, yt0)
+                    + sample_at(v_base, xt0, yt1)
+                    + sample_at(v_base, xt1, yt1));
             let ci = uvrow + cx * 2;
             out.uv[ci] = chroma_out(u);
             out.uv[ci + 1] = chroma_out(v);
@@ -1471,5 +1918,93 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(all(feature = "gpu", feature = "a1-lumen"))]
+    #[test]
+    fn batched_gpu_pipeline_matches_cpu_pipeline() {
+        let model = Arc::new(Inpainter::builtin("a1-lumen").unwrap().unwrap());
+        let Some(gpu) = GpuInpainter::try_standalone(&model).map(Arc::new) else {
+            return;
+        };
+        let (w, h) = (256, 128);
+        let bbox = (48, 84, 208, 112);
+        let d = Detection {
+            kind: Kind::Subs,
+            id: "subs1".into(),
+            hash: "0002".into(),
+            text: String::new(),
+            bbox,
+            frame: (w, h),
+            pixels: vec![],
+            spans: vec![Span {
+                start: 0.0,
+                end: 10.0,
+                bbox,
+            }],
+        };
+        let sel = [&d];
+        let plan = RemoveOptions::default()
+            .method(Method::Inpaint)
+            .build_plan(&sel)
+            .unwrap();
+
+        let mut cpu_pipe = FramePipeline::new(
+            (w, h),
+            &[],
+            &sel,
+            plan.clone(),
+            SmoothOptions::default(),
+            Some(Arc::clone(&model)),
+        )
+        .unwrap();
+        let mut gpu_pipe = FramePipeline::new(
+            (w, h),
+            &[],
+            &sel,
+            plan,
+            SmoothOptions::default(),
+            Some(model),
+        )
+        .unwrap()
+        .with_gpu_inpainter(Some(gpu));
+
+        let mut cpu_frames = Vec::new();
+        let mut gpu_frames = Vec::new();
+        for i in 0..24 {
+            let mut f = frame(w, h, i);
+            for y in 0..h {
+                for x in 0..w {
+                    let base = (90 + ((x + y + i as usize * 3) % 40)) as u8;
+                    f.y[y * w + x] = if (56..200).contains(&x) && (90..106).contains(&y) {
+                        230
+                    } else {
+                        base
+                    };
+                }
+            }
+            if let Some(c) = cpu_pipe.push(f.clone()) {
+                cpu_frames.push(c);
+            }
+            gpu_pipe.push_batched(f, &mut gpu_frames);
+        }
+        cpu_frames.extend(cpu_pipe.flush());
+        gpu_pipe.flush_batched(&mut gpu_frames);
+
+        assert_eq!(cpu_frames.len(), 24);
+        assert_eq!(gpu_frames.len(), 24);
+        let mut max_y_diff = 0i32;
+        let mut max_uv_diff = 0i32;
+        for (c, g) in cpu_frames.iter().zip(&gpu_frames) {
+            assert_eq!(c.pts.value, g.pts.value);
+            for (&cy, &gy) in c.y.iter().zip(&g.y) {
+                max_y_diff = max_y_diff.max((cy as i32 - gy as i32).abs());
+            }
+            for (&cuv, &guv) in c.uv.iter().zip(&g.uv) {
+                max_uv_diff = max_uv_diff.max((cuv as i32 - guv as i32).abs());
+            }
+        }
+        assert!(max_y_diff <= 1, "GPU vs CPU Y drift: {max_y_diff}");
+        assert!(max_uv_diff <= 1, "GPU vs CPU UV drift: {max_uv_diff}");
     }
 }

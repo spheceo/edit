@@ -288,7 +288,7 @@ fn has_date_or_time(s: &str) -> bool {
     }
     // Timezone offset like -0500 / +0000 alongside digits.
     let digit_count = s.chars().filter(|c| c.is_ascii_digit()).count();
-    if digit_count >= 6
+    digit_count >= 6
         && (s.contains("UTC")
             || s.contains("GMT")
             || s.contains("EST")
@@ -297,10 +297,6 @@ fn has_date_or_time(s: &str) -> bool {
             || s.contains("PST")
             || s.contains("EDT")
             || s.contains("CDT"))
-    {
-        return true;
-    }
-    false
 }
 
 fn has_gps_coords(s: &str) -> bool {
@@ -518,10 +514,7 @@ fn should_merge_static(a: Rect, b: Rect) -> bool {
     }
     // Same-line adjacent words of one logo/label.
     let vert_overlap = a.3.min(b.3).saturating_sub(a.1.max(b.1));
-    if vert_overlap >= min_h / 2 && dx <= min_h * 2 {
-        return true;
-    }
-    false
+    vert_overlap >= min_h / 2 && dx <= min_h * 2
 }
 
 fn box_edge_stability(

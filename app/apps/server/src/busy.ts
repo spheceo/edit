@@ -24,7 +24,7 @@ export function register(what: () => string | null): () => void {
   return () => others.delete(what);
 }
 
-/** Work on a project only its own module knows about (an effect's render, a removal's pieces), each saying whether it runs for an edit. */
+/** Work on a project only its own module knows about (an effect's render), each saying whether it runs for an edit. */
 const projectWork = new Set<(id: string) => boolean>();
 
 /** Adds such work (wired where the server starts, serve.ts); undone by the function returned. */
@@ -36,7 +36,7 @@ export function registerProjectWork(runs: (id: string) => boolean): () => void {
 /**
  * Whether anything runs for edit `id` on this computer now: an agent turn, an export, a job the table holds for it
  * (an export, a share, smoothing, a watch, footage coming in, a turn a restart cut short), work under way that shows
- * on its page (progress.ts), an effect's render or a removal's pieces. The cache's cleaner keeps such a project's
+ * on its page (progress.ts) or an effect's render. The cache's cleaner keeps such a project's
  * files whatever its state (cache_cleanup.ts).
  */
 export function workingFor(app: App, id: string): boolean {
@@ -85,7 +85,7 @@ export function workFor(app: App, id: string): string[] {
     // No exports here (tests).
   }
   if ((app.scripts as ScriptJobs | undefined)?.working?.(id) === true) said.push("a script's import");
-  if ([...projectWork].some((runs) => safely(() => runs(id)))) said.push("an effect's render or footage being cleaned");
+  if ([...projectWork].some((runs) => safely(() => runs(id)))) said.push("an effect's render");
   return [...new Set(said)];
 }
 
@@ -157,7 +157,7 @@ const WORDS: Record<jobs.Kind, string> = {
  * hand-kept lists had grown apart; keeping the Mac awake missed Script mode's imports, Claude's runs and shares, and
  * a restart's list missed effects' renders and removal, so Sphe's M4 slept 20 minutes mid-removal on Nov 18). An
  * export, its cloud copy, a share running, an upload to Drive, an import of either kind, Claude on a script, an
- * agent turn, Claude on a thumbnail or an idea, a fix, an effect's render, footage being cleaned. Work waiting in the
+ * agent turn, Claude on a thumbnail or an idea, a fix, an effect's render. Work waiting in the
  * job table for its next try isn't running: nothing is cut off by a restart, and the Mac may sleep.
  */
 export function runningNow(app: App, agentTurns = true): string[] {
@@ -200,7 +200,7 @@ export function runningNow(app: App, agentTurns = true): string[] {
     if (!agentTurns && (job.kind === "turn" || job.kind === "idea" || job.kind === "thumbnail")) continue;
     said.push(WORDS[job.kind]);
   }
-  // An effect's render or footage being cleaned, on any edit.
+  // An effect's render, on any edit.
   if (projectWork.size > 0) {
     let projects: string[] = [];
     try {
@@ -210,7 +210,7 @@ export function runningNow(app: App, agentTurns = true): string[] {
     }
     for (const id of projects) {
       if ([...projectWork].some((runs) => safely(() => runs(id)))) {
-        said.push("an effect's render or footage being cleaned");
+        said.push("an effect's render");
         break;
       }
     }

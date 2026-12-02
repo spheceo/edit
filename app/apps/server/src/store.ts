@@ -30,7 +30,6 @@ import type { Clip, DriveFile, Media, Project, ProjectSummary, Settings, Style }
 import { native, type Prepared } from "./native/index.ts";
 import { canonical, extension, fileStem, join } from "./paths.ts";
 import { duration, footageMedia, newProject } from "./project.ts";
-import * as removalHeld from "./removal_held.ts";
 import { asSerdeRead, jsonForSerde } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
 import * as patches from "./patch.ts";
@@ -121,7 +120,7 @@ export const agentCalls = new AsyncLocalStorage<{ active: boolean; tool?: string
 /** The origin of the agent's saves (mcp/index.ts `ORIGIN`): kept here so the store needn't load the tools. */
 const AGENT_ORIGIN = "agent";
 
-/** Whether a save of `origin` is one the agent makes itself (not a restore: `restore`): its clips may not take removal's names. */
+/** Whether a save of `origin` is one the agent makes itself (not a restore: `restore`): its clips may not take the cleaned strips' names. */
 const agentMakes = (origin: string, restore = false): boolean => origin === AGENT_ORIGIN && !restore;
 
 /** Rules for the agent's saves that live elsewhere: set as their modules load (burned_subtitles.ts). */
@@ -230,8 +229,6 @@ export class Store {
 
   private constructor(home: string) {
     this.home = home;
-    // An edit moved onto a channel holds its removal in the project itself (removal_held.ts).
-    removalHeld.tell(home, (id) => this.get(id)?.project.removal_held === true);
   }
 
   static open(home: string): Store {
@@ -727,7 +724,7 @@ export class Store {
       throw new TypeError("store.update's edit must be synchronous (it runs atomically)");
     }
     project.id = id;
-    // The agent's clips never take a name Edit's removal owns (it would take them away): before Edit lays its own.
+    // The agent's clips never take a name kept for the cleaned strips (they'd be taken away): before Edit lays its own.
     const reserved = agentMakes(origin, options.restore) ? reservedNameRefusal(current.project, project) : null;
     if (reserved !== null) throw new Error(reserved);
     // The house rules: no subtitle takes two lines (one_line.ts), and what points at someone ends with their shot (pointers.ts).
@@ -838,7 +835,7 @@ export class Store {
     const before = this.projects.get(id);
     // The house rules: no subtitle takes two lines (one_line.ts), and what points at someone ends with their shot (pointers.ts).
     const project = Object.isFrozen(given) ? (structuredClone(given) as Project) : given;
-    // The agent's clips never take a name Edit's removal owns (it would take them away): read before Edit lays its own.
+    // The agent's clips never take a name kept for the cleaned strips (they'd be taken away): read before Edit lays its own.
     const reserved = agentMakes(origin) ? reservedNameRefusal(before?.project ?? null, project) : null;
     enforceOneLine(before?.project ?? null, project);
     enforcePointers(before?.project ?? null, project);

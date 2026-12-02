@@ -36,8 +36,7 @@ const GB = 1024 ** 3;
 
 /**
  * What a kind of work takes before a run here says: an export's render in the server grew it by 0.4–0.6 GB for a
- * 2-minute 1080p edit (Nov 30, on an M4), longer and bigger edits more; a cell of watermark removal 1.7 GB
- * (watermark_removal.ts); a headless Chrome 0.2–0.3 GB in its four processes, a map's more; an agent's turn is
+ * 2-minute 1080p edit (Nov 30, on an M4), longer and bigger edits more; a headless Chrome 0.2–0.3 GB in its four processes, a map's more; an agent's turn is
  * Claude Code's 150–330 MB and the tools it calls.
  */
 export const DEFAULT_ESTIMATES: Record<string, number> = {
@@ -47,9 +46,7 @@ export const DEFAULT_ESTIMATES: Record<string, number> = {
   agent: 1024 * MB,
   command: 300 * MB,
   playback: 1536 * MB,
-  finder: 2048 * MB,
   chrome: 800 * MB,
-  "watermark-cell": 1740 * MB,
 };
 /** Any other kind, until a run says. */
 const DEFAULT_ESTIMATE = 1024 * MB;

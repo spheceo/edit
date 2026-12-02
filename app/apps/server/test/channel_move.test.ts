@@ -7,7 +7,7 @@
 // project is equal to the one before in every field but `hq`, `channel` and `removal_held`,
 // its export plans are the same, and with the real engine built its frames
 // are the same bytes. Then what's refused, and what must be right after: a
-// new conversation, removal not started by itself, the move never undone.
+// new conversation, the move never undone.
 
 import { afterAll, afterEach, beforeAll, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
@@ -27,8 +27,6 @@ import { dispatch } from "../src/mcp/index.ts";
 import type { Clip, ExportOptions, Project } from "../src/model.ts";
 import type { Script } from "@edit/types/writer";
 import { findAddon, native, useNative, wrap, type Native } from "../src/native/index.ts";
-import * as removalAsks from "../src/removal_asks.ts";
-import * as removal from "../src/removal_lesson.ts";
 import { buildRouter } from "../src/routes.ts";
 import { jsonForSerde } from "../src/rust.ts";
 import { editSide } from "../src/script_sync.ts";
@@ -331,8 +329,6 @@ test("the move is refused for a channel put away, not given or not there, while 
     expect(String(held.body.error)).toContain("is editing this project, so it's read-only here");
     expect(made.store.get(id)!.rev).toBe(was);
     expect(made.store.get(id)!.project.channel).toBeUndefined();
-    // Removal wasn't left held for it either.
-    expect(removalAsks.isStopped(made.home, id)).toBe(false);
   } finally {
     made.cleanup();
   }
@@ -391,30 +387,6 @@ test("after the move its agent starts a new conversation with the new channel, a
     expect(next.cwd).toBe(fs.realpathSync(join(made.home, "media", id, "effects")));
     // Its old messages still there to read, the new one after them.
     expect(agents.turn(id).entries.filter((one) => one.kind === "user").map((one) => one.text)).toEqual(["Tighten the intro", "And the outro", "Make the evidence board"]);
-  } finally {
-    made.cleanup();
-  }
-});
-
-test("a channel taught to take another channel's text out doesn't start on a moved edit by itself; one made on the channel does", async () => {
-  const made = home("move-removal");
-  try {
-    agentLibrary.useSkillsForTests([{ name: removal.SKILL, key: agentLibrary.ownKey("skill", "ch-cuffed--edit", removal.SKILL), text: removal.write(removal.changed(null, { watermarks: true, subtitles: true }, [], false, {})) }]);
-    const id = made.store.createAs("V1", "courtroom", { width: 640, height: 360, fps: 30 }).project.id;
-    const lesson = removal.lessonOf({ channel: "ch-cuffed" });
-    expect(removal.takesOut(lesson)).toBe(true);
-    expect((await made.ask("POST", `/api/channels/ch-cuffed/projects/${id}`)).status).toBe(200);
-    // What resume, an edit's rest and an export's wait each ask first: nothing runs by itself here.
-    expect(removalAsks.inForce(removal.lessonOf(made.store.get(id)!.project), made.home, id)).toBeNull();
-    // Held in the project, not in a file on the computer that moved it: another computer opening it reads the same.
-    expect(made.store.get(id)!.project.removal_held).toBe(true);
-    expect(fs.existsSync(join(made.home, "removal-stopped.json"))).toBe(false);
-    // A project made on the channel the usual way: in force.
-    const fresh = made.store.createAs("Fresh", "bodycam", { width: 640, height: 360, fps: 30 }).project.id;
-    expect(removal.takesOut(removalAsks.inForce(lesson, made.home, fresh))).toBe(true);
-    // Asked for in the chat (start_removal), it runs on the moved edit as on any.
-    removalAsks.add(made.home, id, { at: Date.now(), kinds: ["watermarks"], media: "all" });
-    expect(removalAsks.inForce(lesson, made.home, id)?.remove.watermarks).toBe(true);
   } finally {
     made.cleanup();
   }

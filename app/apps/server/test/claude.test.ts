@@ -825,7 +825,7 @@ test("a resumed session is told once what changed in the tools; a fresh one isn'
   }
 });
 
-test("a turn Edit starts on a background event (a removal finished) is marked as Edit's own, kept so across a restart; the person's aren't", async () => {
+test("a turn Edit starts on a background event (the end-of-turn check found something) is marked as Edit's own, kept so across a restart; the person's aren't", async () => {
   const home = fixtureHome("claude-edit-event");
   try {
     const project = home.store.create("Event test", { width: 1920, height: 1080, fps: 30 }).project.id;
@@ -1140,8 +1140,8 @@ test("a message sent during a sign-in in progress doesn't hold the chat: its tur
   }
 });
 
-test("a turn Edit starts itself after the person's (the end-of-turn check's fix, removal's wake) carries on their message: they're told it's done once, not again after it", async () => {
-  // Nov 21: the person got a second "Changes are done" after the end check's fix turn, and after removal's.
+test("a turn Edit starts itself after the person's (the end-of-turn check's fix) carries on their message: they're told it's done once, not again after it", async () => {
+  // Nov 21: the person got a second "Changes are done" after the end check's fix turn.
   const home = fixtureHome("claude-one-notice");
   const later = timing.later;
   timing.later = (_ms, work) => void Promise.resolve().then(work);

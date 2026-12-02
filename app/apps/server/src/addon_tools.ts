@@ -12,7 +12,7 @@
 // evening they were refused here and nothing in the app could set one).
 //
 // Settings merge (Nov 21): each one given is set, the others stay as they
-// were (as teach_removal's parts do), and one given as null goes back to its
+// were, and one given as null goes back to its
 // default. Replacing would have lost the words a channel was given each time
 // the agent changed its list, and the agent can't see what it would be losing.
 //

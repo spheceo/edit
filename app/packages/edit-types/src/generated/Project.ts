@@ -110,11 +110,11 @@ compilation?: boolean,
  */
 subtitle_look?: string, 
 /**
- * Its channel's removal doesn't start by itself here: only what's asked
- * for in the chat is taken out. Set when an edit made the old way is
- * moved onto a channel (Sphe, Nov 21: the move changes nothing in the
- * video, and blurring it unasked would), and kept in the project so it
- * holds on every computer that opens it, not only the one that moved it.
+ * Its channel's removal doesn't start by itself here. Set when an edit
+ * made the old way is moved onto a channel (Sphe, Nov 21: the move
+ * changes nothing in the video, and blurring it unasked would), and kept
+ * in the project so it holds on every computer that opens it. Nothing
+ * reads it since the removal Edit had went (Dec 2).
  */
 removal_held?: boolean, 
 /**

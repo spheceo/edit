@@ -185,8 +185,6 @@ export function described(tool: string, args: Record<string, unknown>): { name: 
     }
     case "teach_drafted":
       return { name: names(args.names).join(", ") || "the whole draft", what: names(args.names).length > 0 ? `taught ${names(args.names).join(", ")} from the draft` : "taught the whole draft", quote: null };
-    case "teach_removal":
-      return { name: "removal", what: Object.entries(args).filter(([key]) => !["project_id", "reason", "examples"].includes(key)).map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`).join(" · "), quote: quote(args.reason) };
     default:
       return { name: "", what: "", quote: null };
   }

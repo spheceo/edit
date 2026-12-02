@@ -69,7 +69,6 @@ import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
 import { inArea, runtime } from "./effect/runtime.ts";
 import * as chatSync from "./chat_sync.ts";
-import * as removalAsks from "./removal_asks.ts";
 import * as researchCloud from "./research_cloud.ts";
 import * as teachingDraft from "./teaching_draft.ts";
 import { readState as readStateFile } from "./files.ts";
@@ -288,7 +287,7 @@ export class Entry {
 
   /**
    * What to do next, if anything (the state machine's one decision). `working`: an agent turn or a script import runs
-   * on it here. `keeping`: Edit's own work on it here (an effect's render, footage being cleaned), which keeps a lock
+   * on it here. `keeping`: Edit's own work on it here (an effect's render), which keeps a lock
    * this machine holds while it lands but never takes one (Dec 1, #35: kenobi's renders left from before a restart took
    * SMART Cops from mandalorian, which was exporting it, with nobody on kenobi working on it).
    */
@@ -1211,7 +1210,7 @@ function workingHere(app: App, id: string): boolean {
   }
 }
 
-/** Whether Edit's own work on project `id` runs here (an effect's render, footage being cleaned): it keeps a held lock, never takes one. */
+/** Whether Edit's own work on project `id` runs here (an effect's render): it keeps a held lock, never takes one. */
 function keepingHere(app: App, id: string): boolean {
   try {
     return busy.keepsLock(app, id);
@@ -1440,27 +1439,11 @@ async function pullTimed(app: App, cloudProjects: Cloud, id: string, job: trace.
   // Changes made here since are kept, never overwritten.
   if (cloudProjects.dirty(id)) keepOurs(app, cloudProjects, id, null);
   cloudProjects.take(id, project, rev);
-  pullRemovalState(app, id, project);
   // Its footage is a step of its own, so renewing the lock never waits on a
   // long download.
   cloudProjects.with(id, (entry) => {
     entry.wantMedia = true;
   });
-}
-
-function pullRemovalState(app: App, id: string, project: Project): void {
-  if (removalAsks.hasExistingRemoval(project)) removalAsks.markFromCloud(app.store.home, id, project);
-  void removalAsks
-    .pullCloudState(app.store.home, id)
-    .then(async (state) => {
-      if (state?.tracks && state.tracks.length > 0) {
-        const textBlur = await import("./text_blur.ts");
-        await textBlur.pullTracks(app, state.tracks);
-      }
-    })
-    .catch((error: unknown) => {
-      diag.warn("cloud", `fetching ${id}'s removal state: ${diag.messageOf(error)}`);
-    });
 }
 
 /**
@@ -1700,7 +1683,7 @@ export function heldHere(app: App): HeldHere[] {
     const keeping: string[] = [];
     if (entry.watched(at)) keeping.push("open in the editor here");
     if (workingHere(app, id)) keeping.push("an agent turn or an import here");
-    if (keepingHere(app, id)) keeping.push("Edit's own work here (an effect's render, footage being cleaned)");
+    if (keepingHere(app, id)) keeping.push("Edit's own work here (an effect's render)");
     if (entry.saved.dirty) keeping.push("changes not pushed yet");
     else if (entry.lingering(at)) keeping.push("a change just made here");
     out.push({ id, name: app.store.get(id)?.project.name ?? null, rev: entry.saved.rev, confirmed: entry.renewedAt !== null, keeping });
@@ -1882,7 +1865,6 @@ async function download(app: App, cloudProjects: Cloud, id: string): Promise<voi
   const [project, rev] = fetched;
   madeOnKnown.set(id, madeOnName(meta?.updatedBy ?? null));
   cloudProjects.take(id, project, rev);
-  pullRemovalState(app, id, project);
   diag.info("cloud", `${id} downloaded from the cloud (rev ${rev})`);
   // The editor opens now; the footage follows in the background, and the research another Mac did.
   void cloudMedia.ensureLocal(app, id).catch((error: unknown) => {

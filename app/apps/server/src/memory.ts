@@ -277,7 +277,6 @@ export function processKind(command: string): string {
   if (/^ff(mpeg|probe)$/u.test(name)) return "FFmpeg";
   if (/claude/iu.test(name) || /claude-code|claude-agent-sdk/iu.test(command)) return "Claude Code";
   if (/chrom|Google Chrome|msedge/iu.test(command)) return "Chrome";
-  if (/find\.py|\/finder\//u.test(command)) return "finder";
   if (/webkit/iu.test(name)) return "WebKit";
   if (/^(Edit|edit-window)$/u.test(name)) return "window";
   if (/^python/iu.test(name)) return "Python";

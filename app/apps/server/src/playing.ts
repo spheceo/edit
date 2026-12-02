@@ -158,28 +158,10 @@ export async function whenIdle(stop: () => boolean = () => false, mostMs = Numbe
 }
 
 /**
- * How long removal's heavy steps (a file's look for its mark, a watermark cell) give way to a play before they go on
- * through it: a page left playing for an hour held every look, and with them every stretch waiting on its file's look,
- * of four compilations (Nov 27, mandalorian: nothing cleaned or looked at for over an hour).
+ * How long background reads of footage (burned_subtitles.ts) give way to a play before they go on through it: a page
+ * left playing for an hour held every read of four compilations (Nov 27, mandalorian: nothing read for over an hour).
  */
 export const YIELD_MOST_MS = 2 * 60_000;
-
-/** Whether project `id` plays now (its page said so in the last few seconds), or someone waits on its footage. */
-export function busyWith(id: string): boolean {
-  isPlaying();
-  linkHeld();
-  return plays.has(id) || holds.has(id);
-}
-
-/**
- * Resolves once project `id` itself isn't playing nor waited on (false when `stop()` gave up first). For a quick write
- * to that project (a removal strip laid): another project's play isn't touched by it, and waiting on every play held
- * all four projects' finished pieces while one page played (Nov 27, mandalorian: nothing laid for 40 minutes).
- */
-export async function whenProjectIdle(id: string, stop: () => boolean = () => false): Promise<boolean> {
-  while (busyWith(id) && !stop()) await new Promise((resolve) => setTimeout(resolve, hooks.pollMs));
-  return !stop();
-}
 
 /** Resolves once nothing plays, held or not. */
 export async function whenNotPlaying(stop: () => boolean = () => false): Promise<boolean> {

@@ -36,7 +36,7 @@ import * as fs from "node:fs";
 import * as diag from "./diag.ts";
 
 /** What a heavy child is: its scope's name says it (`edit-chrome-<server pid>-<n>`). */
-export type HeavyKind = "chrome" | "finder" | "render";
+export type HeavyKind = "chrome" | "render";
 
 /** A heavy child's `oom_score_adj` (-1000..1000): the kernel's OOM killer takes it well before the server. */
 export const CHILD_OOM_SCORE = 800;

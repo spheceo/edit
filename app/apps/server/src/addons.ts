@@ -18,11 +18,10 @@
 // set on the channel or its group; then only those that fit its frame
 // (`form`).
 //
-// What's set on a channel is kept in V2's library beside its lessons, as
-// removal is (removal_lesson.ts): a skill item named `addon-<name>` at the
-// channel's lane's place, or its group's (`<channel>--edit`, `<group>--edit`;
-// `--script` for the script lane's), its text a line the person can read and
-// then its data:
+// What's set on a channel is kept in V2's library beside its lessons: a skill
+// item named `addon-<name>` at the channel's lane's place, or its group's
+// (`<channel>--edit`, `<group>--edit`; `--script` for the script lane's), its
+// text a line the person can read and then its data:
 //
 //     Analog horror is on here: Tall videos shown whole over a blurred copy …
 //     <addon>{"v":1,"on":true,"settings":{}}</addon>

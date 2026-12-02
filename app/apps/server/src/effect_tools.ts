@@ -20,9 +20,6 @@ import * as houseWords from "./house_words_pass.ts";
 import { handlerFor, image, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
 import { fixed } from "./rust.ts";
 import * as tools from "./tools.ts";
-import * as removal from "./removal_lesson.ts";
-import * as removalSchedule from "./removal_schedule.ts";
-import * as textRemoval from "./text_removal.ts";
 import { changeLesson, changedMost, lessonRefusal, MEMORY_MOST, PART_MOST } from "./teaching.ts";
 import * as teachingConflicts from "./teaching_conflicts.ts";
 import * as draft from "./teaching_draft.ts";
@@ -544,8 +541,8 @@ async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> 
   teacherOnly("Remembering it for this channel's agents");
   const skill = libraryName(args.skill, "skill");
   if (skill === agentLibrary.GLOBAL) throw new Error("the global skill is Edit's own: give your own a name");
-  // A channel's add-ons and its removal are kept by their own tools, never written over by hand.
-  const reserved = agentLibrary.reservedName(skill, "edit");
+  // A channel's add-ons are kept by their own tool, never written over by hand.
+  const reserved = agentLibrary.reservedName(skill);
   if (reserved !== null) throw new Error(reserved);
   if (args.change === undefined && (typeof args.text !== "string" || args.text.trim() === "")) throw new Error("text is required (or change, for part of a skill that's there)");
   if (typeof args.reason !== "string" || args.reason.trim() === "") throw new Error("reason is required: what the person said");
@@ -614,7 +611,7 @@ async function draftTeaching({ app, args, projectId }: ToolCall): Promise<Conten
   for (const given of list(args.lessons, "lessons")) {
     const name = libraryName(given.name, "a lesson's name");
     const lane = given.lane === undefined ? "edit" : typeof given.lane === "string" && (draft.LANES as readonly string[]).includes(given.lane) ? (given.lane as draft.Lane) : (() => { throw new Error(`${name}: lane is ${draft.LANES.join(", ")}`); })();
-    const reserved = agentLibrary.reservedName(name, lane);
+    const reserved = agentLibrary.reservedName(name);
     if (reserved !== null) throw new Error(reserved);
     const text = said(given.text, `${name}: text`, PART_MOST[lane]);
     const note = given.note === undefined || given.note === "" ? undefined : said(given.note, `${name}: note`, 160);
@@ -712,84 +709,6 @@ async function teachDrafted({ app, args, projectId, scope }: ToolCall): Promise<
 
 const textOf = (content: Content[]): string => content.map((one) => (one.type === "text" ? one.text : "")).join(" ").trim();
 
-/**
- * `teach_removal`: what this channel takes out of its footage's picture
- * (removal_lesson.ts), kept as its `removal` lesson (its group's by default),
- * with examples that only help. Each part
- * given is set, the others stay as they were; examples are added (the same
- * frame's replaced). A teacher's to do.
- */
-async function teachRemoval({ app, args, projectId }: ToolCall): Promise<Content[]> {
-  named(app, projectId, { name: "-" });
-  cloudOn();
-  teacherOnly("Teaching what this channel takes out of its footage");
-  if (typeof args.reason !== "string" || args.reason.trim() === "") throw new Error("reason is required: what the person said");
-  const places = await placeHere(app, projectId);
-  const where = keptIn(app, projectId, args.for);
-  const project = app.store.get(projectId)!.project;
-  const parts: Partial<Record<removal.Kind, boolean>> = {};
-  for (const kind of removal.KINDS) {
-    if (args[kind] === undefined) continue;
-    if (typeof args[kind] !== "boolean") throw new Error(`${kind} is true (take theirs out) or false (leave them)`);
-    parts[kind] = args[kind] as boolean;
-  }
-  // When each part runs: by itself as footage is cut, or only once someone asks (start_removal).
-  const when: Partial<Record<removal.Kind, removal.When>> = {};
-  const timing = args.when === undefined || args.when === null ? {} : (args.when as Record<string, unknown>);
-  if (typeof timing !== "object" || Array.isArray(timing)) throw new Error('when is {subtitles?, watermarks?, text?}, each "automatic" or "asked"');
-  for (const [kind, value] of Object.entries(timing)) {
-    if (!removal.KINDS.includes(kind as removal.Kind) || (value !== "automatic" && value !== "asked")) throw new Error(`when.${kind} is "automatic" (by itself after import) or "asked" (only when someone asks)`);
-    when[kind as removal.Kind] = value;
-  }
-  const given = Array.isArray(args.examples) ? (args.examples as Record<string, unknown>[]) : [];
-  if (given.length > 6) throw new Error("at most 6 examples at a time");
-  const examples: removal.Example[] = [];
-  for (const one of given) {
-    const kind = one.kind;
-    if (kind !== "stamp" && !removal.KINDS.includes(kind as removal.Kind)) throw new Error('an example\'s kind is "subtitles", "watermarks", "text" or "stamp"');
-    if (one.action !== "remove" && one.action !== "keep") throw new Error('an example\'s action is "remove" or "keep"');
-    const box = Array.isArray(one.box) && one.box.length === 4 && one.box.every((value) => typeof value === "number") ? (one.box as [number, number, number, number]) : undefined;
-    examples.push(
-      await textRemoval.takeExample(
-        app,
-        project,
-        project.channel!,
-        {
-          kind: kind as removal.Example["kind"],
-          action: one.action,
-          ...(typeof one.media === "string" ? { media: one.media } : {}),
-          ...(typeof one.at === "number" ? { at: one.at } : {}),
-          ...(typeof one.picture === "string" ? { picture: one.picture } : {}),
-          ...(box !== undefined ? { box } : {}),
-          ...(typeof one.text === "string" ? { text: one.text } : {}),
-          ...(typeof one.note === "string" ? { note: one.note } : {}),
-        },
-        [app.store.uploadsDir(projectId), app.store.cacheDir()],
-      ),
-    );
-  }
-  const before = agentLibrary.skill(removal.SKILL, places);
-  const lesson = removal.changed(before === undefined ? null : removal.parse(before.text), parts, examples, args.clear_examples === true, when);
-  const key = agentLibrary.ownKey("skill", where.place, removal.SKILL);
-  const saved = await agentLibrary.saveSkill(removal.SKILL, removal.write(lesson), args.reason.trim(), removal.NOTE, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}) });
-  // Kept for the group while this channel has its own: the channel's still wins here.
-  const shadowed = places !== null && where.place !== places[0] && agentLibrary.ownPlaceOf(before?.key ?? "") === places[0];
-  agentLibrary.forgetSkills();
-  // Started at once on this project's footage (its mark learned first when watermarks are taught).
-  void removalSchedule.ensure(app, projectId).catch(() => {});
-  const read = examples.map((one) => `${one.action} ${one.kind}${one.text ? ` "${one.text}"` : ""}${one.box ? ` at ${one.box.join(" ")}` : " (no box: say where on the picture, box, to place it)"}`);
-  return text(
-    `${removal.summary(lesson)} Kept as ${removal.SKILL} (version ${saved.n}) in this channel's edit style${where.words === "" ? "" : ` ${where.words}`}.` +
-      (read.length > 0 ? ` Examples: ${read.join("; ")}.` : "") +
-      (removal.KINDS.some((kind) => lesson.remove[kind] && lesson.when[kind] === "automatic")
-        ? " Edit looks at every footage file itself as it's cut, in the background, and takes out what each one actually has (nothing where a file has none); look at pieces as they come back with check_removal."
-        : "") +
-      (removal.kinds(lesson).blur.length > 0 ? " Their subtitles and text get a blur tracked tight over their words, in every section, only where you mark them (start_removal marks, from what get_edit_context's removal proposes); their watermarks come out of the whole video, free." : "") +
-      (removal.KINDS.some((kind) => lesson.remove[kind] && lesson.when[kind] === "asked") ? " What runs only when asked waits until someone asks: then start_removal on what they point to." : "") +
-      (shadowed ? ` This channel's own ${removal.SKILL} still wins here: change that one (for: "channel") to change it for this channel.` : ""),
-  );
-}
-
 async function readSkill({ app, args, projectId }: ToolCall): Promise<Content[]> {
   named(app, projectId, { name: "-" });
   const name = libraryName(args.name, "name");
@@ -852,7 +771,6 @@ const TOOLS: [string, (call: ToolCall) => Promise<Content[]>][] = [
   ["remember", remember],
   ["draft_teaching", draftTeaching],
   ["teach_drafted", teachDrafted],
-  ["teach_removal", teachRemoval],
   ["read_skill", readSkill],
   ["make_sound", makeSound],
   ["effect_footage", effectFootage],

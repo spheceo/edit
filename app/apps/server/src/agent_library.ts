@@ -444,21 +444,22 @@ let addonSkills: Skill[] = [];
 export { ADDON_PREFIX };
 export const isAddon = (name: string) => name.startsWith(ADDON_PREFIX);
 
+/**
+ * A channel's `removal` lesson, kept by the removal Edit had until Dec 2 (Sphe: "completely remove the old ... watermark
+ * removal blurring system ... start from the ground up"): its data (`<removal>{…}</removal>`) stays in the cloud as it
+ * is, and it's never one of the agent's lessons.
+ */
+const oldRemoval = (one: Skill): boolean => one.name === "removal" && one.text.includes("<removal>");
+
 /** The skills as read: the lessons, and the add-ons apart. */
 function asRead(given: Skill[]): void {
-  skills = given.filter((one) => !isAddon(one.name));
+  skills = given.filter((one) => !isAddon(one.name) && !oldRemoval(one));
   addonSkills = given.filter((one) => isAddon(one.name));
 }
 
-/**
- * Why a lesson can't be kept under `name`, or null when it can: an add-on's
- * name (set only by its own tool), and in the edit lane `removal`
- * (removal_lesson.ts SKILL: what a channel takes out of its footage, kept only
- * by teach_removal, which a lesson by hand would replace with nothing read).
- */
-export function reservedName(name: string, lane: Lane): string | null {
+/** Why a lesson can't be kept under `name`, or null when it can: an add-on's name (set only by its own tool). */
+export function reservedName(name: string): string | null {
   if (isAddon(name)) return `${name}: names starting ${ADDON_PREFIX} are the channel's add-ons (Edit's own code it switches on), set only by their own tool, never kept as a lesson. Give the lesson another name.`;
-  if (name === "removal" && lane === "edit") return "removal is what this channel takes out of its footage's picture, kept only with teach_removal, never as a lesson: use teach_removal, or give the lesson another name.";
   return null;
 }
 /** The effects and sounds in the library, by key and name alone, as last read with the skills. */

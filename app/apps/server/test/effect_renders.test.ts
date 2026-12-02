@@ -910,14 +910,12 @@ test.skipIf(chrome === null)("a render an export waits on goes on while footage 
 }, 180_000);
 
 // #48, Dec 2: a render's frames split across more pages (a Mac's WebKit: half its cores) is the same video, frame for
-// frame, as one page drawing them all; and while a render someone waits on draws, a watermark's cells are told to wait.
-test.skipIf(chrome === null)("a render drawn in one page and in two is the same video frame for frame, and one waited on says so while it draws", async () => {
+// frame, as one page drawing them all.
+test.skipIf(chrome === null)("a render drawn in one page and in two is the same video frame for frame", async () => {
   const count = effects.renderPages.count;
   const hardware = effects.encoderHooks.hardware;
   // libx264, which makes the same video of the same frames.
   effects.encoderHooks.hardware = () => null;
-  const heard: boolean[] = [];
-  const stop = effects.onDrawingForSomeone((on) => heard.push(on));
   const videos: string[] = [];
   try {
     for (const pages of [1, 2]) {
@@ -933,7 +931,7 @@ test.skipIf(chrome === null)("a render drawn in one page and in two is the same 
           project.tracks.push({ id: "t1", kind: "video", name: "V1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
           project.clips.push({ id: "c1", type: "video", track: "t1", start: 0, duration: 60, media: added.media, source_in: 0 } as unknown as (typeof project.clips)[number]);
         });
-        // An export waits on it: drawn for someone.
+        // An export waits on it.
         await seams.broll.waitForMaps(app, id, 120_000);
         const media = app.store.get(id)!.project.media.find((one) => one.id === added.media)!;
         const copy = join(os.tmpdir(), `edit-pages-${process.pid}-${pages}.mp4`);
@@ -948,11 +946,7 @@ test.skipIf(chrome === null)("a render drawn in one page and in two is the same 
     const one = frames(videos[0]!);
     expect(one.length).toBe(60);
     expect(frames(videos[1]!)).toEqual(one);
-    // Said as each render took the slot and as it gave it up.
-    expect(heard.slice(0, 2)).toEqual([true, false]);
-    expect(effects.drawingForSomeone()).toBe(false);
   } finally {
-    stop();
     effects.renderPages.count = count;
     effects.encoderHooks.hardware = hardware;
     for (const video of videos) fs.rmSync(video, { force: true });

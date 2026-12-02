@@ -347,7 +347,7 @@ async function remember(args: Record<string, unknown>, place: Place): Promise<st
   await channels.refresh();
   const skill = nameArg(args.skill, "skill");
   // A channel's add-ons are kept by their own tool, never written over by hand.
-  const reserved = agentLibrary.reservedName(skill, place.lane);
+  const reserved = agentLibrary.reservedName(skill);
   if (reserved !== null) throw new Error(reserved);
   if (args.change === undefined && (typeof args.text !== "string" || args.text.trim() === "")) throw new Error("text is required (or change, for part of a lesson that's there)");
   // A script style is learned whole from its references (writer/style_learn.ts) and its default chosen with use_style: remember only changes a style's lines.
@@ -391,7 +391,7 @@ async function forget(args: Record<string, unknown>, place: Place): Promise<stri
   teacherOnly(`Putting away a lesson of this channel's ${MANY[place.lane]}`);
   const skill = nameArg(args.skill, "skill");
   if (typeof args.reason !== "string" || args.reason.trim() === "") throw new Error("reason is required: what the person said");
-  const reserved = agentLibrary.reservedName(skill, place.lane);
+  const reserved = agentLibrary.reservedName(skill);
   if (reserved !== null) throw new Error(reserved);
   if (skill === styles.DEFAULT || styles.isStyle(skill)) throw new Error(`${skill} is a script style: use_style chooses which one a script is written in, and its lines change with remember's change.`);
   const found = lessonsOf(place).find((one) => one.name === skill);

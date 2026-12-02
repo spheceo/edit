@@ -17,7 +17,6 @@ import type { ExportStep, ExportSteps } from "@edit/types/export_steps";
 
 import type { App } from "./app.ts";
 import * as effects from "./effects.ts";
-import * as removalSchedule from "./removal_schedule.ts";
 import * as speeds from "./export_speeds.ts";
 import { JOINING, MIXING, reviewBytes, stall as exportsStall, type ExportActivity } from "./exports.ts";
 import * as jobs from "./jobs.ts";
@@ -173,7 +172,7 @@ const LOOK_MS = 5_000;
 const FINISHED_MS = 10 * 60_000;
 /** Runs that ended, their steps all done and each one's time where it was seen. */
 const finished = new Map<string, { steps: ExportSteps; at: number }>();
-/** The stage each step is part of (graphics and removal are the run's first, taken together: no one graphic's time). */
+/** The stage each step is part of (graphics are the run's first, taken together: no one graphic's time). */
 const STAGE_OF: Partial<Record<ExportStep["kind"], string>> = { video: "2", copy: "3", upload: "4" };
 
 /**
@@ -357,13 +356,6 @@ export function stepsOf(app: App, id: string, job: ExportActivity | undefined, n
     steps.push(step);
   }
 
-  // Their text and watermark still being taken out of the footage (removal_schedule.ts): waited for before the video.
-  const removing = stage === 1 ? removalSchedule.progressOf(id) : { done: 0, out: 0 };
-  if (removing.out > 0) {
-    const total = removing.done + removing.out;
-    steps.push({ kind: "removal", state: graphics.some((one) => one.state === "current") ? "waiting" : "current", label: `${removing.done} of ${total} pieces`, progress: removing.done / total, left_s: null });
-  }
-
   // The video.
   const p = exporting && job.state === "running" ? Math.min(1, Math.max(0, job.progress)) : 0;
   if (stage === 2 && p > 0 && run.video === null) run.video = [now, p];
@@ -397,7 +389,7 @@ export function stepsOf(app: App, id: string, job: ExportActivity | undefined, n
   const after = stage === 2 && (job?.phase === JOINING || job?.phase === MIXING) ? job.phase : undefined;
   if (before !== undefined && (video.state === "current" || queued)) video.note = before;
   else if (after !== undefined && video.state === "current") video.note = after;
-  else if (stage === 1 && graphics.length === 0 && removing.out === 0) {
+  else if (stage === 1 && graphics.length === 0) {
     // Nothing to render but map shots: the video is what it's on.
     video.state = "current";
     video.progress = 0;
@@ -459,7 +451,7 @@ export function stepsOf(app: App, id: string, job: ExportActivity | undefined, n
   // where Edit hears real progress: the graphics' frames, the video (the engine, or its prep's line), the upload's bytes.
   const current = steps.find((step) => step.state === "current");
   const heard = !queued && current !== undefined && (current.kind === "graphic" || current.kind === "video" || (current.kind === "upload" && line !== null && line.startsWith("uploading")) || (current.kind === "copy" && current.progress !== null));
-  const real = JSON.stringify([stage, job?.progress ?? 0, job?.phase ?? "", graphics.map((one) => one.drawn), removing.done, speeds.uploadOf(id)?.done ?? 0, line]);
+  const real = JSON.stringify([stage, job?.progress ?? 0, job?.phase ?? "", graphics.map((one) => one.drawn), speeds.uploadOf(id)?.done ?? 0, line]);
   if (run.real !== real) {
     run.real = real;
     run.realAt = now;
@@ -664,7 +656,7 @@ export function exportNow(app: App, id: string): { state: ExportActivity["state"
     ...(row.phase === undefined ? {} : { phase: row.phase }),
   });
   const wait = waits.get(id);
-  if (wait !== undefined) return { state: "queued", progress: 0, path: wait.output, waiting: effects.waitLine(id) ?? removalSchedule.exportLine(id) ?? "waiting for its effects to render" };
+  if (wait !== undefined) return { state: "queued", progress: 0, path: wait.output, waiting: effects.waitLine(id) ?? "waiting for its effects to render" };
   let registry: ExportActivity | undefined;
   try {
     registry = (app.exports.activity?.() ?? []).find((one) => one.id === id);

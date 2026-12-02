@@ -735,7 +735,7 @@ export async function find(reader: Reader, media: Footage[], times: string[]): P
 /**
  * Where `media`'s clock shows (shares of the picture, the date and a wider
  * time taken in: `regionOf`), found once and kept with it; null when it shows
- * none (subtitle_removal.ts keeps the camera's own stamp as it was).
+ * none.
  */
 export async function clockRegion(reader: Reader, media: Footage): Promise<Box | null> {
   return withFile(media.path, async () => {

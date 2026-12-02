@@ -10,7 +10,6 @@ import * as fs from "node:fs";
 
 import type { App } from "../src/app.ts";
 import * as burned from "../src/burned_subtitles.ts";
-import * as removal from "../src/removal_lesson.ts";
 import * as agentLibrary from "../src/agent_library.ts";
 import { registerEditingTools } from "../src/edit_tools.ts";
 import "../src/subtitles_tools.ts";
@@ -212,14 +211,6 @@ test("the agent is told which footage has subtitles burned in; ours are left off
     rippled.clips.find((clip) => clip.id === "old")!.start = 30;
     expect(burned.refusal(legacy, rippled)).toBeNull();
     expect(burned.refusal(store.get(id)!.project, rippled)).toContain("so ours stay off it");
-    // A channel taught to take theirs out: ours go over them, removal takes theirs out of the picture (Nov 24, extend_clip on the Hitman edit).
-    const taught = burned.theirs.takenOut;
-    burned.theirs.takenOut = () => true;
-    try {
-      expect(burned.refusal(store.get(id)!.project, rippled)).toBeNull();
-    } finally {
-      burned.theirs.takenOut = taught;
-    }
     // A channel taught to cover theirs: a blur on their band, stuck to the clip, and ours on it.
     const covered = await call(app, "add_subtitles", { project_id: id, start: 0, burned_in: "cover" });
     expect(covered.isError).toBe(false);
@@ -254,17 +245,16 @@ test("the agent is told which footage has subtitles burned in; ours are left off
     expect(store.get(id)!.project.clips.filter((clip): clip is TextClip => clip.type === "text" && (clip.name ?? "").startsWith("Subtitle")).every((clip) => clip.style.label !== undefined && clip.style.label !== null)).toBe(true);
     // A wrong choice says the right ones.
     expect((await call(app, "add_subtitles", { project_id: id, burned_in: "hide" })).text).toBe('burned_in is "leave_off" (the default: none of ours over theirs) or "cover" (theirs blurred, ours on it)');
-    // A channel taught to take theirs out (its removal lesson): no still blur over theirs (Nov 19: they stood over cleaned
-    // frames and frames with none of theirs); ours laid, and removal takes theirs out where they're marked.
+    // A channel whose old removal lesson is still in the cloud (removal gone Dec 2): as any channel, ours left off theirs.
     await store.update(id, "test", (p) => {
       p.clips = p.clips.filter((clip) => !(clip.name ?? "").startsWith(burned.COVER));
       p.channel = "ch-taught";
     });
-    agentLibrary.useSkillsForTests([{ name: removal.SKILL, key: agentLibrary.ownKey("skill", "ch-taught--edit", removal.SKILL), text: removal.write({ remove: { subtitles: true, watermarks: false, text: false }, when: { subtitles: "automatic", watermarks: "automatic", text: "automatic" }, examples: [] }) }]);
+    agentLibrary.useSkillsForTests([{ name: "removal", key: agentLibrary.ownKey("skill", "ch-taught--edit", "removal"), text: 'Their subtitles get a tight blur.\n<removal>{"remove":{"subtitles":true}}</removal>' }]);
     try {
       const laid = (await call(app, "add_subtitles", { project_id: id, start: 0 })).text;
       expect(laid).not.toContain("burned_in_subtitles_covered");
-      expect(laid).not.toContain("left_to_the_burned_in_subtitles");
+      expect(laid).toContain("left_to_the_burned_in_subtitles");
       expect(store.get(id)!.project.clips.filter((clip) => (clip.name ?? "").startsWith(burned.COVER))).toEqual([]);
     } finally {
       agentLibrary.useSkillsForTests([]);

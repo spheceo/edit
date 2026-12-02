@@ -360,7 +360,7 @@ export function reusedMedia(project: Project): Set<string> {
   return out;
 }
 
-/** Frames [a, b) less those under removal's strips or tracked blurs (clean_strips.ts `NAME`, `TRACKED`: their text gone there). */
+/** Frames [a, b) less those under the old removal's strips or tracked blurs (clean_strips.ts `NAME`, `TRACKED`: their text gone there). */
 function withoutCleaned(project: Project, [a, b]: [number, number]): [number, number][] {
   let out: [number, number][] = [[a, b]];
   for (const clip of project.clips) {

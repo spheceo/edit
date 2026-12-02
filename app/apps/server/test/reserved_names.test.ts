@@ -1,6 +1,7 @@
-// The agent's clips never take a name Edit's removal owns ("Text blur · …", "Subtitles removed · …", "Watermark
-// removed · …"): removal takes away what it didn't lay under them (Nov 25, Boyfriends: the agent's logo blurs went at
-// once). Its own clips under those names (a cut's second half) stay the agent's to move, and Edit's saves are as before.
+// The agent's clips never take a name kept for the cleaned strips Edit lays ("Subtitles removed · …", "Watermark
+// removed · …", and the stand-in "Burned-in cover · until removed"): Edit takes away what it didn't lay under them
+// (Nov 25, Boyfriends: the agent's logo blurs went at once). Its own clips under those names (a cut's second half) stay
+// the agent's to move, and Edit's saves are as before. The old removal's "Text blur · …" (gone Dec 2) is free again.
 
 import { expect, test } from "bun:test";
 
@@ -17,22 +18,26 @@ const withClips = (project: Project, clips: Clip[]): Project => ({
   clips,
 });
 
-test("a new clip under a name removal owns is refused; one already there under that name, or any other name, isn't", () => {
+const STAND_IN = "Burned-in cover · until removed · c12";
+
+test("a new clip under a name kept for the strips is refused; one already there under that name, or any other name, isn't", () => {
   const { store, cleanup } = fixtureHome("reserved-names");
   try {
-    const before = withClips(store.create("p", { width: 1920, height: 1080, fps: 30 }).project, [blur("c1", "Text blur · c9")]);
+    const strip = (id: string, name: string, start = 0) => ({ ...blur(id, name, start), type: "video" }) as unknown as Clip;
+    const before = withClips(store.create("p", { width: 1920, height: 1080, fps: 30 }).project, [strip("c1", "Subtitles removed · c9")]);
     // Edit's own, moved or cut in two: the same name as one before.
-    expect(reservedNameRefusal(before, withClips(before, [blur("c1", "Text blur · c9", 10), blur("c2", "Text blur · c9", 40)]))).toBeNull();
-    // Anything named otherwise.
+    expect(reservedNameRefusal(before, withClips(before, [strip("c1", "Subtitles removed · c9", 10), strip("c2", "Subtitles removed · c9", 40)]))).toBeNull();
+    // Anything named otherwise, the old removal's tracked blur's name among them.
     expect(reservedNameRefusal(before, withClips(before, [...before.clips, blur("c3", "Logo blur · c12")]))).toBeNull();
-    // A new one under removal's names, or one renamed into them.
-    for (const [name, type] of [["Text blur · c12", "adjustment"], ["Subtitles removed · c12", "video"], ["Watermark removed · c12", "video"]]) {
+    expect(reservedNameRefusal(before, withClips(before, [...before.clips, blur("c3", "Text blur · c12")]))).toBeNull();
+    // A new one under the strips' names, or one renamed into them.
+    for (const [name, type] of [["Subtitles removed · c12", "video"], ["Watermark removed · c12", "video"], [STAND_IN, "adjustment"]]) {
       const clip = { ...blur("c3", name!), type } as unknown as Clip;
-      expect(reservedNameRefusal(before, withClips(before, [...before.clips, clip]))).toContain(`"${name}" is a name Edit's removal keeps`);
+      expect(reservedNameRefusal(before, withClips(before, [...before.clips, clip]))).toContain(`"${name}" is a name Edit keeps`);
     }
-    expect(reservedNameRefusal(before, withClips(before, [blur("c1", "Text blur · c12")]))).toContain("Logo blur");
-    // Only on the clips removal lays them on: a text clip so named is the agent's own, never taken away.
-    const callout = { ...blur("c4", "Text blur · demo"), type: "text", text: "demo" } as unknown as Clip;
+    expect(reservedNameRefusal(before, withClips(before, [strip("c1", "Watermark removed · c12")]))).toContain("Logo blur");
+    // Only on the clips they're laid as: a text clip so named is the agent's own, never taken away.
+    const callout = { ...blur("c4", "Watermark removed · demo"), type: "text", text: "demo" } as unknown as Clip;
     expect(reservedNameRefusal(before, withClips(before, [...before.clips, callout]))).toBeNull();
   } finally {
     cleanup();
@@ -44,18 +49,15 @@ test("the store refuses the agent's save of such a clip, and only the agent's", 
   try {
     const live = store.create("p", { width: 1920, height: 1080, fps: 30 });
     const id = live.project.id;
-    const added = withClips(live.project, [blur("c50", "Text blur · c12")]);
+    const added = withClips(live.project, [blur("c50", STAND_IN)]);
     // The agent's whole-project save (apply_edit_plan) and its read-modify-write (its tools).
-    expect(await store.replace(id, live.rev, added, "agent").then(() => "saved", (error: unknown) => String(error))).toContain("is a name Edit's removal keeps");
-    expect(await store.update(id, "agent", (project) => Object.assign(project, withClips(project, [blur("c50", "Text blur · c12")]))).then(() => "saved", (error: unknown) => String(error))).toContain("is a name Edit's removal keeps");
+    expect(await store.replace(id, live.rev, added, "agent").then(() => "saved", (error: unknown) => String(error))).toContain("is a name Edit keeps");
+    expect(await store.update(id, "agent", (project) => Object.assign(project, withClips(project, [blur("c50", STAND_IN)]))).then(() => "saved", (error: unknown) => String(error))).toContain("is a name Edit keeps");
     expect(store.get(id)!.rev).toBe(live.rev);
-    // Removal's own saves lay its blurs as before.
-    await store.update(id, "text removal", (project) => Object.assign(project, withClips(project, [blur("c50", "Text blur · c12")])));
-    expect(store.get(id)!.project.clips.map((clip) => clip.name)).toEqual(["Text blur · c12"]);
-    // The agent's undo or a kept version brought back (changes.ts) is the edit as it was, removal's own clips with it.
-    await store.update(id, "agent", (project) => Object.assign(project, withClips(project, [])));
-    await store.update(id, "agent", (project) => Object.assign(project, withClips(project, [blur("c50", "Text blur · c12")])), undefined, { restore: true });
-    expect(store.get(id)!.project.clips.map((clip) => clip.name)).toEqual(["Text blur · c12"]);
+    // The agent's undo or a kept version brought back (changes.ts) is the edit as it was: never refused.
+    expect(await store.update(id, "agent", (project) => Object.assign(project, withClips(project, [blur("c50", STAND_IN)])), undefined, { restore: true }).then(() => "saved", (error: unknown) => String(error))).toBe("saved");
+    // Any other save is Edit's own: never refused either.
+    expect(await store.update(id, "test", (project) => Object.assign(project, withClips(project, [blur("c51", STAND_IN)]))).then(() => "saved", (error: unknown) => String(error))).toBe("saved");
   } finally {
     cleanup();
   }

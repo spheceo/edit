@@ -2248,7 +2248,7 @@
     "inputSchema": {
       "properties": {
         "burned_in": {
-          "description": "Where the footage already has subtitles burned into its picture (get_edit_context's media and burned_subtitles say where), ours are left off there (\"leave_off\", the default). \"cover\" blurs their band (stuck to each clip) and lays ours: only for a channel whose taught style says so. A channel taught to take theirs out (its removal lesson, teach_removal) has them blurred and ours laid by itself, until Edit takes theirs out.",
+          "description": "Where the footage already has subtitles burned into its picture (get_edit_context's media and burned_subtitles say where), ours are left off there (\"leave_off\", the default). \"cover\" blurs their band (stuck to each clip) and lays ours: only for a channel whose taught style says so.",
           "enum": [
             "leave_off",
             "cover"
@@ -2500,7 +2500,7 @@
     "inputSchema": {
       "properties": {
         "burned_in": {
-          "description": "Where the footage already has subtitles burned into its picture (get_edit_context's media and burned_subtitles say where), ours are left off there (\"leave_off\", the default). \"cover\" blurs their band (stuck to each clip) and lays ours: only for a channel whose taught style says so. A channel taught to take theirs out (its removal lesson, teach_removal) has them blurred and ours laid by itself, until Edit takes theirs out.",
+          "description": "Where the footage already has subtitles burned into its picture (get_edit_context's media and burned_subtitles say where), ours are left off there (\"leave_off\", the default). \"cover\" blurs their band (stuck to each clip) and lays ours: only for a channel whose taught style says so.",
           "enum": [
             "leave_off",
             "cover"
@@ -4086,132 +4086,6 @@
     "name": "teach_drafted"
   },
   {
-    "description": "Teach what this channel takes out of its footage's picture, and when, as the person says. Examples: \"we only want their subtitles removed\", \"only the watermarks\", \"subtitles and the 'Actual case footage' labels, keep the camera stamp\", \"remove watermarks only when we ask\", \"remove watermarks automatically after import\". One lesson of the channel's edit style, kept for its group (every channel in it) unless for says this channel alone. A part on means theirs out wherever a footage file actually has it: Edit looks at every file on the timeline itself (their subtitles and text read off it, each file's own see-through mark found without an example; a compilation's files come from many re-uploaders, most with none) and does nothing to a file without. Each part given is set (and when it runs: automatically after import, or only when someone asks), the others stay; the camera's own stamp is never taken out. Examples are optional and only help: give one when the person shows one, a second of a footage file (media and at) or a picture from the chat (picture: its file), with what to take out or keep there and where (box, shares of the picture); its words are read there, a watermark's box is a hint for that file. Untaught, nothing is taken out (theirs are left, ours stay off them). Edit does the rest itself as footage is cut. A teacher's to do.",
-    "inputSchema": {
-      "properties": {
-        "clear_examples": {
-          "description": "Forget the examples kept before (the person said they no longer hold)",
-          "type": "boolean"
-        },
-        "examples": {
-          "description": "At most 6: what the person showed",
-          "items": {
-            "properties": {
-              "action": {
-                "enum": [
-                  "remove",
-                  "keep"
-                ],
-                "type": "string"
-              },
-              "at": {
-                "description": "Seconds into that file",
-                "type": "number"
-              },
-              "box": {
-                "description": "Where: x0, y0, x1, y1 as shares of the picture from its top left",
-                "items": {
-                  "type": "number"
-                },
-                "type": "array"
-              },
-              "kind": {
-                "enum": [
-                  "subtitles",
-                  "watermarks",
-                  "text",
-                  "stamp"
-                ],
-                "type": "string"
-              },
-              "media": {
-                "description": "A footage file of this project (its media id)",
-                "type": "string"
-              },
-              "note": {
-                "type": "string"
-              },
-              "picture": {
-                "description": "Or a picture from the chat: its file",
-                "type": "string"
-              },
-              "text": {
-                "description": "Its words, when they're words",
-                "type": "string"
-              }
-            },
-            "required": [
-              "action",
-              "kind"
-            ],
-            "type": "object"
-          },
-          "type": "array"
-        },
-        "for": {
-          "description": "In a grouped channel: \"group\" (the default) keeps it for every channel in the group; \"channel\" for this channel alone, when the person says it's for this one.",
-          "enum": [
-            "group",
-            "channel"
-          ],
-          "type": "string"
-        },
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        },
-        "reason": {
-          "description": "What the person said, quoted",
-          "type": "string"
-        },
-        "subtitles": {
-          "description": "Their subtitles burned into the footage: taken out (true) or left (false)",
-          "type": "boolean"
-        },
-        "text": {
-          "description": "Their labels and other text laid over the picture (\"Actual case footage\", \"OFFICER 11\"), never the camera's own stamp",
-          "type": "boolean"
-        },
-        "watermarks": {
-          "description": "Their see-through marks (a channel's name or logo laid faintly over the picture), each file's own, wherever one has one",
-          "type": "boolean"
-        },
-        "when": {
-          "description": "When each part runs, as the person says: \"automatic\" (by itself on every footage file as it's cut: \"remove watermarks automatically after import\") or \"asked\" (only once someone asks in the chat, then start_removal: \"remove watermarks only when we ask\"). Parts turned on run automatically unless said.",
-          "properties": {
-            "subtitles": {
-              "enum": [
-                "automatic",
-                "asked"
-              ],
-              "type": "string"
-            },
-            "watermarks": {
-              "enum": [
-                "automatic",
-                "asked"
-              ],
-              "type": "string"
-            },
-            "text": {
-              "enum": [
-                "automatic",
-                "asked"
-              ],
-              "type": "string"
-            }
-          },
-          "type": "object"
-        }
-      },
-      "required": [
-        "reason"
-      ],
-      "type": "object"
-    },
-    "name": "teach_removal"
-  },
-  {
     "description": "This channel's add-ons, on and off: Edit's own code a channel switches on. Each with what it does (checks after each change, fixes, research after an import, more muted words, the shape of new projects and of new scripts), when it runs, whether it's on here and where that comes from (Edit's default, the group, this channel), and the settings it takes. Read it before set_addon, and when the person asks what runs on this channel.",
     "inputSchema": {
       "properties": {
@@ -4270,143 +4144,6 @@
       "type": "object"
     },
     "name": "set_addon"
-  },
-  {
-    "description": "The pieces done taking a channel's taught overlays out of its footage (their watermark's, the blur's over their text: see get_edit_context's removal), each listed, and the newest watermark pieces you haven't seen shown before (left) and after (right). Look at each: their mark gone, the camera's stamp the same, no ghost or smear. Reject a watermark piece that isn't clean (reject: [{piece, why}]): it's done once more, then left as it was and said to the person; look at a blur's stretch with render_frame, and mark it again tighter where it misses their words. Nothing to do for clean ones.",
-    "inputSchema": {
-      "properties": {
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        },
-        "reject": {
-          "description": "Watermark pieces that aren't clean, by the names listed",
-          "items": {
-            "properties": {
-              "piece": {
-                "type": "string"
-              },
-              "why": {
-                "type": "string",
-                "description": "What's wrong, in a few words"
-              }
-            },
-            "required": [
-              "piece",
-              "why"
-            ],
-            "type": "object"
-          },
-          "type": "array"
-        }
-      },
-      "type": "object"
-    },
-    "name": "check_removal"
-  },
-  {
-    "description": "Take theirs out of the footage now, when the person asks. For a part the channel's lesson says runs only when asked (get_edit_context's removal says which), or one not taught at all (\"take the watermark out of this footage\", \"remove their subtitles from the Tulsa case\", \"do it for the whole video\"). Their subtitles and text get a blur tracked tight over their words, in every section; their watermarks come out. For a channel taught to take their text out, it's also how you mark it: only stretches you mark are blurred, never whole clips; look at what get_edit_context's removal proposes (render_frame, contact_sheet), then {marks: [{from: 12.4, to: 15.0}, {from: 31.2, to: 33.8}]} (timeline seconds, tight to their words), {unmark: [...]} to take one back. Say where: whole (the whole project, and footage cut in later), case (its number), intro, media (footage files: what the timeline shows of them), or from/to (a stretch of the timeline, in seconds; with media, only those files there). kinds defaults to the parts waiting for an ask. When the person wants a part stopped (\"stop the watermark removal\"), {stop: true, kinds: [\"watermarks\"]} stops just that, the rest going on (no kinds: all of it); what's done stays, and it starts again only on a new ask. It runs in the background on what's there, nothing where a file has none, the camera's stamp kept; look at pieces with check_removal (the blur's with render_frame) as they're done; exports wait for them.",
-    "inputSchema": {
-      "properties": {
-        "project_id": {
-          "description": "Defaults to the project open in the UI.",
-          "type": "string"
-        },
-        "kinds": {
-          "description": "What to take out (default: the parts the lesson keeps for an ask)",
-          "items": {
-            "enum": [
-              "subtitles",
-              "watermarks",
-              "text"
-            ],
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "whole": {
-          "description": "The whole project (as it grows)",
-          "type": "boolean"
-        },
-        "media": {
-          "description": "Footage files of this project (media ids)",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "from": {
-          "description": "Timeline seconds: from",
-          "type": "number"
-        },
-        "to": {
-          "description": "Timeline seconds: to",
-          "type": "number"
-        },
-        "case": {
-          "description": "A case of the edit, by its number from 1 (get_edit_context's removal lists them): its stretch of the timeline",
-          "type": "integer"
-        },
-        "intro": {
-          "description": "The intro: the opening before the first case",
-          "type": "boolean"
-        },
-        "marks": {
-          "description": "Your in and out points (a channel taught to take their text out): the timeline stretches where you saw their subtitles or text, tight to them, several short ones; or \"proposed\" once you've looked and every stretch get_edit_context's removal proposes is theirs. Only marked stretches get the tracked blur (a mark covers the shot it's in). Their watermark still showing (a logo or name laid over the footage, never the camera's stamp): its stretch with box round the whole mark",
-          "items": {
-            "properties": {
-              "from": {
-                "type": "number"
-              },
-              "to": {
-                "type": "number"
-              },
-              "box": {
-                "description": "Their watermark there: [x0, y0, x1, y1], shares of the frame as render_frame shows it, from its top left",
-                "items": {
-                  "type": "number"
-                },
-                "type": "array"
-              }
-            },
-            "required": [
-              "from",
-              "to"
-            ],
-            "type": "object"
-          },
-          "type": [
-            "array",
-            "string"
-          ]
-        },
-        "unmark": {
-          "description": "Stretches of the timeline to take back out of your marks",
-          "items": {
-            "properties": {
-              "from": {
-                "type": "number"
-              },
-              "to": {
-                "type": "number"
-              }
-            },
-            "required": [
-              "from",
-              "to"
-            ],
-            "type": "object"
-          },
-          "type": "array"
-        },
-        "stop": {
-          "description": "Stop the parts named in kinds (all of them when none), the rest going on",
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
-    "name": "start_removal"
   },
   {
     "description": "Read one of your skills in Edit's library: the part of the edit it covers, as the team does it. Read it before working on that part, once per conversation; your instructions list them with when each fits.",

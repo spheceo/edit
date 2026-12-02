@@ -1776,6 +1776,31 @@ async function doneOnHome(): Promise<Set<string>> {
 }
 
 /**
+ * What the removal Edit had until Dec 2 kept for itself and nothing reads now (Sphe: removed completely, to start again
+ * from the ground up): the finder's reads and its scratch, the tracked blur's tracks and the lesson's example frames
+ * (`<cache>/cleaned/{found,finder,tracks,examples}`), each file's watermark model (`<cache>/watermarks/<32 hex>.json`;
+ * the channels' logos beside them stay), and its asks and stops in the home. Gone at each pass: a few hundred MB on a
+ * home that ran it (Sphe's prod Linux Edit, Dec 2: 344 MB). The cleaned strips (`<cache>/cleaned/<32 hex>/`) are media
+ * projects play and stay.
+ */
+function* oldRemoval(cache: string, home: string): Steps<{ bytes: number; files: number }> {
+  let bytes = 0;
+  let files = 0;
+  const gone = function* (path: string, recursive: boolean): Steps<void> {
+    const size = yield* sizeOf(path);
+    if (size === 0 && (yield* lstatOf(path)) === null) return;
+    if ((yield* rmOf(path, recursive)) === null) {
+      bytes += size;
+      files += 1;
+    }
+  };
+  for (const name of ["found", "finder", "tracks", "examples"]) yield* gone(join(cache, "cleaned", name), true);
+  for (const name of yield* namesIn(join(cache, "watermarks"))) if (/^[0-9a-f]{32}\.json$/u.test(name)) yield* gone(join(cache, "watermarks", name), false);
+  for (const name of ["removal-asks.json", "removal-parts-stopped.json", "removal-stopped.json", "text-removal.json"]) yield* gone(join(home, name), false);
+  return { bytes, files };
+}
+
+/**
  * One pass, as the server runs it: the ledger built again off the thread, the originals of projects let go asked of
  * R2, then the cache cleaned to keep what Edit keeps free (`head`: tests stand in for R2). All of it gently (see the
  * top), after any pass for room already running.
@@ -1806,10 +1831,12 @@ export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Pr
     const report = await trace.step("the cache", () => cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed, ...(letGoMs === undefined ? {} : { letGoMs }) }, done));
     thread.note("the hourly cache clean (old exports)");
     const old = await trace.step("old exports", () => cleanExports(app, false, now));
+    const removal = await trace.step("the old removal's leftovers", () => gently(oldRemoval(cache, app.store.home)));
     pruneKeys();
-    report.bytes += old.bytes + previews.bytes + trimmed;
-    report.files += old.files + previews.files;
+    report.bytes += old.bytes + previews.bytes + trimmed + removal.bytes;
+    report.files += old.files + previews.files + removal.files;
     freedOf(report, "exports", old.bytes);
+    freedOf(report, "old removal", removal.bytes);
     freedOf(report, "chunks", trimmed);
     for (const [kind, bytes] of Object.entries(previews.kinds ?? {})) freedOf(report, kind, bytes);
     return report;

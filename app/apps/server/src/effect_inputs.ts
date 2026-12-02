@@ -221,8 +221,8 @@ function under(project: Project, name: string, codeOf?: CodeOf): { start: number
   // Each footage by what it is (its content's id in the cloud), not where this computer keeps it: every computer, port
   // and data folder gives a media a path of its own (cloud_media's resolver), so a key of paths was made again on each.
   const sources = media_.map((one: Media) => ({ id: one.id, source: one.cloud?.source ?? one.path, effect_key: one.effect_key ?? null }));
-  // A cleaned strip by its media alone: each piece cleaned again comes back as a new media (text_removal.ts,
-  // watermark_removal.ts), and its upload filling in its cloud source afterwards is the same picture, not a new render.
+  // A cleaned strip (clean_strips.ts) by its media alone: a piece cleaned again came back as a new media, and its upload
+  // filling in its cloud source afterwards is the same picture, not a new render.
   const before = media_.map((one: Media) => (one.cleans != null ? { id: one.id, strip: true, effect_key: one.effect_key ?? null } : { id: one.id, source: one.cloud?.source ?? one.path, effect_key: one.effect_key ?? null }));
   // A graphic below by what it is, its code: its media's id, its file, its upload and whether it's on its clear still
   // this moment are none of it. Keyed by those, each graphic landing changed the key of those above it, the upload after

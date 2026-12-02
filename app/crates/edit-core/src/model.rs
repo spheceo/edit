@@ -104,11 +104,11 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub subtitle_look: Option<String>,
-    /// Its channel's removal doesn't start by itself here: only what's asked
-    /// for in the chat is taken out. Set when an edit made the old way is
-    /// moved onto a channel (Sphe, Nov 21: the move changes nothing in the
-    /// video, and blurring it unasked would), and kept in the project so it
-    /// holds on every computer that opens it, not only the one that moved it.
+    /// Its channel's removal doesn't start by itself here. Set when an edit
+    /// made the old way is moved onto a channel (Sphe, Nov 21: the move
+    /// changes nothing in the video, and blurring it unasked would), and kept
+    /// in the project so it holds on every computer that opens it. Nothing
+    /// reads it since the removal Edit had went (Dec 2).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removal_held: bool,
     /// Its footage is local while it's in work (Nov 22): each source one
@@ -502,10 +502,11 @@ pub struct Media {
     /// as any H.264 does. `width`×`height` stay the picture's own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stacked_alpha: bool,
-    /// A strip of another media's picture with the subtitles burned into it
-    /// taken out (the server's `subtitle_removal.ts`): what it covers there.
-    /// Stacked (see-through outside a feathered box), laid by Edit over every
-    /// clip of that media it covers, stuck to the clip.
+    /// A strip of another media's picture with what was burned into it
+    /// taken out (by the removal Edit had until Dec 2; nothing makes one
+    /// now): what it covers there. Stacked (see-through outside a feathered
+    /// box), laid by Edit over every clip of that media it covers, stuck to
+    /// the clip (the server's `clean_strips.ts`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub cleans: Option<Cleans>,
@@ -550,9 +551,8 @@ pub struct Cleans {
     #[serde(rename = "box")]
     pub region: [f32; 4],
     /// What it took out: a re-uploader's text (the default; only strips made
-    /// before Nov 19 are text, none is made any more) or
-    /// their see-through watermark (Edit's own arithmetic, the server's
-    /// `watermark_removal.ts`). A watermark's strip lies under a text strip
+    /// before Nov 19 are text) or their see-through watermark (Edit's own
+    /// arithmetic, until Dec 2). A watermark's strip lies under a text strip
     /// of the same seconds, and only a text strip ends the blur over their
     /// subtitles.
     #[serde(default, skip_serializing_if = "CleanKind::is_text")]

@@ -58,8 +58,8 @@ export async function convert(app: App, id: string, channel: { key: string; titl
   }
   const running = busy.workFor(app, id);
   if (running.length > 0) throw new ApiError(409, `${capital(listed(running))} ${running.length === 1 ? "is" : "are"} under way on this edit: move it once ${running.length === 1 ? "it's" : "they're"} done.`);
-  // Its removal is held in the same save that makes it the channel's: that save's event starts the removal's look
-  // 2 s later (removal_schedule.ts `start`), which reads the project.
+  // Held from any removal of the channel's in the same save that makes it the channel's (`removal_held`: kept in the
+  // project as a fact about it; nothing reads it since removal went, Dec 2).
   let moved;
   try {
     moved = await app.store.relabel(id, ORIGIN, { channel: channel.key, removal_held: true });

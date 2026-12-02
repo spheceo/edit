@@ -1,7 +1,7 @@
 // The add-on end-check, "Check when a turn ends" (end_check.ts; Sphe, Nov 21):
 // on a channel that sets it, a turn of the person's that changed the edit is
-// checked in the background with the chat's waiting line (background.ts, the
-// same as removal's); nothing found, nothing is shown or said; something
+// checked in the background with the chat's waiting line (background.ts);
+// nothing found, nothing is shown or said; something
 // found, the agent is started once more with it, the prompt never in the chat
 // (as the page is served it, and as it's kept and synced). Off everywhere else.
 
@@ -174,7 +174,7 @@ describe("on a channel that sets it", () => {
       await turn(id, "Add a short B-roll shot", () => broll(app, id, "b", 3));
       const before = entries();
       expect(await until(() => linesOf(app, id).length > 0)).toBe(true);
-      // As the page is served it (GET /background), removal's line beside it when there's one.
+      // As the page is served it (GET /background).
       const served = await call("GET", `/api/projects/${id}/background`);
       expect(served.lines.map((one) => [one.key, one.label])).toEqual([["end-check", "Checking the edit"]]);
       expect(await until(() => (linesOf(app, id)[0]?.total ?? 0) > 0)).toBe(true);

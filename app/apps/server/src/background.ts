@@ -1,10 +1,10 @@
 // Work under way on a project in the background, for the line at the foot of
-// its chat (web RemovalRow.tsx): a dashed ring, "Waiting · <what> · 12 of 25
-// pieces · 18m 04s", Stop, a thin line of how far. It was removal's alone
-// (removal_schedule.ts); since Nov 21 anything that runs on after the agent's
-// turn registers here instead of drawing a row of its own (Sphe, of the
-// end-of-turn check: "similar again to the UI of the subtitles removal thing
-// … I like this UI and only this UI").
+// its chat (web BackgroundRow.tsx): a dashed ring, "Waiting · <what> · 12 of 25
+// pieces · 18m 04s", Stop, a thin line of how far. It was the old removal's
+// first; since Nov 21 anything that runs on after the agent's turn registers
+// here instead of drawing a row of its own (Sphe, of the end-of-turn check:
+// "similar again to the UI of the subtitles removal thing … I like this UI and
+// only this UI").
 //
 // Each kind registers once, as its module loads: how to read its line for a
 // project (null when nothing of it is under way) and how the person's Stop
@@ -12,7 +12,7 @@
 // work with its own Stop, and a line that hid another would hide what Stop
 // stops.
 //
-// A kind's Stop is also `edit jobs cancel <kind>:<project>` and `edit removal stop` (Dec 2, #46): one server path
+// A kind's Stop is also `edit jobs cancel <kind>:<project>` (Dec 2, #46): one server path
 // for the app's Stop and the edit command's, each saying what it kept and what it didn't.
 
 import type { App } from "./app.ts";
@@ -66,7 +66,7 @@ export function linesOf(app: App, id: string): (Line & { key: string })[] {
   return out.sort((a, b) => a.started_at - b.started_at);
 }
 
-/** The person's Stop of `key`'s work on project `id` (the app's, `edit jobs cancel`, `edit removal stop`): what it kept and didn't. */
+/** The person's Stop of `key`'s work on project `id` (the app's, `edit jobs cancel`): what it kept and didn't. */
 export function stop(app: App, key: string, id: string): Said {
   const kind = kinds.get(key);
   if (kind === undefined) throw new ApiError(404, "nothing of that kind runs in the background");

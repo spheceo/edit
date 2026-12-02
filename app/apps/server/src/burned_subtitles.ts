@@ -75,14 +75,8 @@ const HEARD_FROM = 3;
 const NEAR = 5;
 /** Share of a line's words the transcript says for the line to count as heard. */
 const SAID = 0.5;
-/**
- * What to do with ours where footage has its own: none over theirs (the
- * default), theirs blurred and ours on it, or theirs taken out of the picture
- * and ours on it ("remove": removal_schedule.ts takes them out, or blurs them
- * tight, where they're marked; no still blur stands in meanwhile). Either of
- * the last two only when taught.
- */
-export type BurnedIn = "leave_off" | "cover" | "remove";
+/** What to do with ours where footage has its own: none over theirs (the default), or theirs blurred and ours on it. */
+export type BurnedIn = "leave_off" | "cover";
 /** How long a subtitling tool waits for the footage it subtitles to be read (ms). */
 export const WAIT_MS = 60_000;
 /** How long the agent's first get_edit_context of a project waits for the footage on its timeline to be read (ms). */
@@ -436,13 +430,6 @@ function rejudge(reader: Reader, media: Footage, state: State): void {
   save(media.path, { ...state, v: JUDGE_VERSION, transcript: words !== null, found: judge(texts, state.read, media.duration ?? 0, words) });
 }
 
-/** The words read off a file's frames to find its subtitles (second → lines), once it's read: what subtitle_removal.ts looks for other burned-in text in. */
-export function readsOf(media: Pick<Media, "path">): { seconds: number[]; texts: Record<number, ScreenText[]> } | null {
-  const state = load(media.path);
-  if (state === null || !isReal()) return null;
-  return { seconds: state.read, texts: native().screenTextCached(state.input) ?? {} };
-}
-
 /** A file's burned-in subtitles: what was found (null: none), or undefined while it isn't read yet. */
 export function of(media: Pick<Media, "path">): Burned | null | undefined {
   const state = load(media.path);
@@ -552,7 +539,7 @@ function offFrame(project: Project, clip: VideoClip, media: Media, band: Band, f
  * less where a picture filling the frame above hides it and where they're
  * blurred, cleaned (clean_strips.ts) or framed off. `reading`: files used
  * there not read yet. `evenCovered`: blurred and cleaned stretches count as
- * shown (what subtitle_removal.ts cleans).
+ * shown.
  */
 export function onTimeline(project: Project, from = 0, to = Number.MAX_SAFE_INTEGER, evenCovered = false): { shown: Shown[]; reading: Media[] } {
   const fps = fpsOf(project);
@@ -607,9 +594,6 @@ export function conflict(project: Project, shown: Shown[]): string {
   return `The footage already has subtitles burned in there (${where} on the timeline), so ours stay off it.`;
 }
 
-/** Whether removal takes their subtitles out of `one`'s frames of `project` (removal_schedule.ts says). */
-export const theirs = { takenOut: (_project: Project, _one: Shown): boolean => false };
-
 /**
  * An agent's save that lays a subtitle of ours (new, moved or longer) over
  * subtitles burned into the footage: the line it's refused with, else null.
@@ -625,10 +609,8 @@ export function refusal(before: Project, after: Project): string | null {
     return old === undefined || old.start !== clip.start || old.duration !== clip.duration || old.track !== clip.track;
   });
   if (placed.length === 0) return null;
-  // Each stretch whole: cut to the subtitles' span, an edge's sliver read as all of it. Where removal takes theirs out
-  // (taught to by itself, or asked for those seconds), ours go over them (Nov 24, the Hitman edit: extend_clip was
-  // refused on every clipped word whose last frames removal hadn't cleaned yet).
-  const shown = onTimeline(after).shown.filter((one) => !theirs.takenOut(after, one));
+  // Each stretch whole: cut to the subtitles' span, an edge's sliver read as all of it.
+  const shown = onTimeline(after).shown;
   if (shown.length === 0) return null;
   // One already over theirs before this save (laid before they were found) and carried along by it (a ripple) is the audit's.
   const already = onTimeline(before).shown;

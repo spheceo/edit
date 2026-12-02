@@ -540,7 +540,7 @@ export function routes(router: Router<App>): void {
       const home = context.app.store.home;
       if (typeof key !== "string" || key === "") throw bad("key: one of those edit jobs lists");
       const job = jobs.get(home, key);
-      // Work listed beside the table (an effect's render, a project's removal, the end-of-turn check): stopped by the
+      // Work listed beside the table (an effect's render, the end-of-turn check): stopped by the
       // module that lists it, the app's Stop where it has one, saying what it kept (#46).
       if (job === undefined) {
         if (!jobs.shownNow().some((one) => one.key === key)) throw bad(`no job ${key} (edit jobs lists them)`);

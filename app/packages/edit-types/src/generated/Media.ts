@@ -56,10 +56,11 @@ effect_from?: string,
  */
 stacked_alpha?: boolean, 
 /**
- * A strip of another media's picture with the subtitles burned into it
- * taken out (the server's `subtitle_removal.ts`): what it covers there.
- * Stacked (see-through outside a feathered box), laid by Edit over every
- * clip of that media it covers, stuck to the clip.
+ * A strip of another media's picture with what was burned into it
+ * taken out (by the removal Edit had until Dec 2; nothing makes one
+ * now): what it covers there. Stacked (see-through outside a feathered
+ * box), laid by Edit over every clip of that media it covers, stuck to
+ * the clip (the server's `clean_strips.ts`).
  */
 cleans?: Cleans, 
 /**

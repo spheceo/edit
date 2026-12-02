@@ -10,7 +10,7 @@
 // put on the timeline, and keeps what's wrong where the turn changed it (`scopedAudit`, as each plan's own answer
 // is scoped to that plan): the fixable kinds only (`FIXABLE`, what the team
 // would catch and an agent can fix). Meanwhile its line is the chat's waiting
-// row (background.ts), the same as removal's.
+// row (background.ts).
 //
 //   - Nothing found: the line goes, and nothing is said to anyone ("very
 //     smart", of showing nothing on a clean result).
@@ -24,8 +24,8 @@
 //     the chat never keeps (agent.ts `send`'s `context`). Its answer says
 //     what it fixed: no other UI for that ("only this UI").
 //
-// One check per turn the person started: the woken turn, removal's and any
-// other Edit starts are never checked, so a fix never loops. A turn that
+// One check per turn the person started: the woken turn and any other Edit
+// starts are never checked, so a fix never loops. A turn that
 // starts while a check runs (a message of the person's, a queued one) drops
 // it: theirs goes first, and its end checks again from the earliest turn not
 // yet checked. Stop ends it and wakes nobody. A restart forgets it: nothing
@@ -194,7 +194,7 @@ function turnEnds(app: App, id: string): void {
   const turn = panel.turn?.(id);
   if (turn?.running === true) return;
   const entries = (turn?.entries ?? []) as readonly { kind?: string; by?: string; status?: string }[];
-  // Edit's own turn (this check's wake, removal's): only a turn the person started is checked, so a fix never loops.
+  // Edit's own turn (this check's wake): only a turn the person started is checked, so a fix never loops.
   if (entries.findLast((one) => one.kind === "user")?.by === "edit") return;
   // Stopped or failed: nothing more is asked of it now; the next turn's end checks what this one did too.
   const last = entries.at(-1);

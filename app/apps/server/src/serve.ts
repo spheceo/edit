@@ -8,7 +8,7 @@
 // `edit timeline startup` shows each step above as a stage, each package's
 // start under the background work's, then what they began and end later (the
 // sign-in back, the jobs a restart cut short resumed, every project's effects
-// brought down, Script mode's scripts read, removal resumed) and each hold of
+// brought down, Script mode's scripts read) and each hold of
 // the server's thread meanwhile with what it was in. Its line in the log as it
 // ends says where the time went.
 
@@ -76,8 +76,6 @@ import * as effectCloud from "./effect_cloud.ts";
 import * as exportAhead from "./export_ahead.ts";
 import * as exportFarm from "./export_farm.ts";
 import * as farm from "./farm/index.ts";
-import * as removalSchedule from "./removal_schedule.ts";
-import * as watermarkRemoval from "./watermark_removal.ts";
 import * as remoteAsk from "./remote_ask.ts";
 import * as reviews from "./reviews.ts";
 import * as retryAfterUpdate from "./retry_after_update.ts";
@@ -243,7 +241,7 @@ function phase<T>(name: string, work: () => T): T {
 
 /**
  * What the start began and ends later (`what`), a stage of its job until it settles; `wait`: a wait of the start's.
- * `after`: it begins only then (removal's resume, 15 s in), the time before it a wait named `before`.
+ * `after`: it begins only then, the time before it a wait named `before`.
  */
 function later(name: string, what: Promise<unknown>, options: { wait?: boolean; after?: Promise<unknown>; before?: string } = {}): void {
   const held = starting;
@@ -506,9 +504,6 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   const background = () => phase("the background work started", () => {
     // Smoothing waits while an export runs (previews and proxies do in the addon).
     pauseForExports(() => app.exports.localRunning?.() ?? app.exports.running());
-    // A watermark's cells wait while a render someone waits on draws (#48), in the engine and in their headway's count.
-    effects.onDrawingForSomeone((on) => native().setWaitedOn?.(on));
-    watermarkRemoval.givesWayTo.render = effects.drawingForSomeone;
     // Slowed cut-in shots are smoothed unless asked not to, where it takes seconds.
     setSmoothByDefault(app.native.smoothSupported());
     // The encoders are listed once now, off the thread (Nov 21): the first export plan of a process listed them by
@@ -522,8 +517,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
         (error: unknown) => diag.warn("broll", `looking for RIFE: ${diag.messageOf(error)}`),
       );
     }
-    // The cache kept by each project's state; a project with an effect rendering or removal pieces out is in work.
-    busy.registerProjectWork((id) => effects.renderingLine(id) !== null || removalSchedule.progressOf(id).out > 0);
+    // The cache kept by each project's state; a project with an effect rendering is in work.
+    busy.registerProjectWork((id) => effects.renderingLine(id) !== null);
     phase("cache cleaning", () => startCleaning(app));
     // The farm's boat.dev machines, on the one machine set up to drive them (farm/boat.ts).
     startBoat(app);
@@ -582,13 +577,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     // Exports made ahead: once a project's edits rest, its next share's export is made in the background, so the share reuses it.
     if (!trials) optional("export ahead", () => exportAhead.start(app));
     if (!trials) optional("the chunk cache and the idle pre-render", () => exportFarm.start(app));
-    // Their see-through watermark out of the footage on the timeline, free, as soon as edits rest (a channel taught its mark).
-    // What a channel is taught to take out of its footage (their subtitles, text, watermark), as soon as edits rest.
-    optional("removal", () => {
-      // Track pending uploads before local storage cleanup runs.
-      seams.cloudMedia.noteOriginalsGoingUp(app.store.home);
-      removalSchedule.start(app);
-    });
+    // Originals still going up from here, noted before the cache's cleaner runs, so their local copies are kept.
+    optional("uploads going up", () => seams.cloudMedia.noteOriginalsGoingUp(app.store.home));
     // Projects archived on Repack: their big files freed here, and restores asked for done.
     if (!trials) optional("archive", () => archive.start(app));
     // The farm (farm/): this machine takes tasks from the person's queue, on a prod Edit only.
@@ -608,7 +598,6 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     // What they began that ends later, stages of the start until it does.
     later("effects brought down", effects.atStart.broughtDown);
     later("Script mode's scripts read", writer.atStart.primed);
-    later("removal resumed", removalSchedule.atStart.resumed, { after: removalSchedule.atStart.resuming, before: `removal's resume, ${removalSchedule.timing.resumeMs / 1000} s in` });
   });
   if (asked.length === 0) background();
   let quitting = false;

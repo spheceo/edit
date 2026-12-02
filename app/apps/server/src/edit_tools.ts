@@ -28,13 +28,6 @@ import * as framing from "./framing.ts";
 import * as tools from "./tools.ts";
 import * as onscreen from "./onscreen.ts";
 import * as burned from "./burned_subtitles.ts";
-import * as removalAsks from "./removal_asks.ts";
-import * as removalLesson from "./removal_lesson.ts";
-import * as removalSections from "./removal_sections.ts";
-import * as removalSchedule from "./removal_schedule.ts";
-import * as textBlur from "./text_blur.ts";
-import * as textRemoval from "./text_removal.ts";
-import * as watermarkRemoval from "./watermark_removal.ts";
 import * as markBlurs from "./mark_blurs.ts";
 import { twoLineSubtitles } from "./one_line.ts";
 import { firstCut, pointerIssues } from "./pointers.ts";
@@ -459,7 +452,7 @@ async function applyEditPlan({ app, args, projectId }: ToolCall): Promise<Conten
     if (current.rev !== base) diag.info("agent", `${projectId}: the plan on rev ${base} goes on rev ${current.rev} (${background ? "only media files or sounds" : "nothing it changes"} changed between)`);
   }
   const dryRun = bool(args.dry_run) ?? false;
-  // Refused in a dry run as the save would refuse it (store.ts: the agent's clips never take a name removal owns).
+  // Refused in a dry run as the save would refuse it (store.ts: the agent's clips never take a cleaned strip's name).
   const reserved = reservedNameRefusal(before, project);
   if (reserved !== null) throw new Error(`${reserved} Nothing saved.`);
   const audit = scopedAudit(await auditedGently(app, project, null), changedSpan(spans, clipSpans(project)), fpsOf(project));
@@ -2504,7 +2497,6 @@ export function editContext(app: App, found: Live, args: Args, preAudited?: Args
     })(),
     ...(addons.has(p, "essay-checks") ? { chapters: commentaryAudit.outline(p) } : {}),
     ...burnedContext(p, from ?? 0, to ?? Number.MAX_SAFE_INTEGER),
-    ...removalContext(app, p),
     speaker_line_counts: speakers,
     subtitles_in_span: subtitles,
     ...(comments.length > 0 ? { script_comments: comments.sort((a, b) => Number((a as Args).at ?? 0) - Number((b as Args).at ?? 0)) } : {}),
@@ -2615,43 +2607,7 @@ function burnedContext(p: Project, from: number, to: number): Args {
         seconds: [fixed(one.start / fps, 1), fixed(one.end / fps, 1)].join("–"),
         ...(ours.some((clip) => clip.start < one.end && one.start < clipEnd(clip)) ? { ours_over_them: true } : {}),
       })),
-      note: "This footage already has subtitles burned into its picture there: they are the subtitles, and ours stay off them (add_subtitles and repack_subtitles leave ours off there by themselves; a subtitle of ours laid over them is refused). Only a channel taught to cover theirs and place ours passes burned_in \"cover\" (a blur over their band, stuck to each clip); one taught to take theirs out (its removal lesson) has them blurred and ours laid by itself, until Edit takes theirs out. Never ask about it.",
-    },
-  };
-}
-
-/**
- * What the channel's lesson takes out of the footage, and how its pieces stand
- * (removal_schedule.ts): pieces back for the agent to look at with
- * check_removal. Nothing for a channel taught nothing.
- */
-function removalContext(app: App, p: Project): Args {
-  const lesson = removalLesson.lessonOf(p);
-  const asked = removalLesson.KINDS.filter((kind) => lesson?.remove[kind] === true && lesson.when[kind] === "asked");
-  if (!removalLesson.takesOut(lesson) && watermarkRemoval.piecesOf(p.id).length === 0 && textBlur.piecesOf(p.id).length === 0) return {};
-  const pieces = [...watermarkRemoval.piecesOf(p.id), ...textBlur.piecesOf(p.id)];
-  const back = watermarkRemoval.piecesOf(p.id).filter((one) => one.state === "done").length;
-  const { done, out } = removalSchedule.progressOf(p.id);
-  const failed = pieces.filter((one) => one.state === "failed").length;
-  return {
-    removal: {
-      taught: lesson === null ? "Nothing is taught; what was asked for here is being taken out." : removalLesson.summary(lesson),
-      ...(asked.length > 0 ? { when_asked: `${asked.join(", ")}: only when someone asks in the chat; then start_removal on what they point to (media, case, intro, from/to, or whole: true)` } : {}),
-      // How their text comes out (a tight tracked blur, every section), the edit's sections, and what detection proposes for the agent to mark.
-      ...(removalLesson.kinds(lesson).blur.length > 0 ? removalSections.outline(p, textRemoval.proposed(app, p)) : {}),
-      pieces: `${done} done, ${out} still being done${failed > 0 ? `, ${failed} not clean` : ""}`,
-      ...(!removalAsks.isStopped(app.store.home, p.id) && removalLesson.KINDS.some((kind) => removalAsks.isPartStopped(app.store.home, p.id, kind))
-        ? { stopped: `${removalLesson.KINDS.filter((kind) => removalAsks.isPartStopped(app.store.home, p.id, kind)).join(" and ")}: the person stopped it here, the rest goes on; only what's asked of it since with start_removal is taken out.` }
-        : {}),
-      ...(removalAsks.isStopped(app.store.home, p.id) ? { stopped: "It doesn't run by itself here: the person stopped it (the chat's Stop), or moved this edit onto its channel from today's kind of edit (its picture stays as it was until they ask). Only what's asked or marked since with start_removal (marks, from/to, media, or whole) is taken out." } : {}),
-      note:
-        (textRemoval.marksOnly(p)
-          ? "Their subtitles and text get a tight tracked blur only where you mark them (marks above), in the background; their watermarks come out by themselves as footage is cut. A mark covers the shot it's in. Their watermark still there (a logo or name laid over the footage, never the camera's stamp or labels): mark its stretch with its box (marks: [{from, to, box}]), and it goes with their words. "
-          : removalLesson.KINDS.some((kind) => lesson?.remove[kind] === true && lesson.when[kind] === "automatic")
-          ? "Edit takes the parts that run by themselves out of the footage as it's cut, in the background (only the seconds the timeline shows; a re-cut does only what's new). "
-          : "What's asked for with start_removal runs in the background on what was pointed to. ") +
-        (back > 0 ? `${back} piece${back === 1 ? " is" : "s are"} back: look at them with check_removal and reject any that isn't clean. ` : "Look at pieces with check_removal as they come back. ") +
-        "Lay our subtitles as usual. Exports wait for pieces still being done.",
+      note: "This footage already has subtitles burned into its picture there: they are the subtitles, and ours stay off them (add_subtitles and repack_subtitles leave ours off there by themselves; a subtitle of ours laid over them is refused). Only a channel taught to cover theirs and place ours passes burned_in \"cover\" (a blur over their band, stuck to each clip). Never ask about it.",
     },
   };
 }

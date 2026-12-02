@@ -1,4 +1,4 @@
-// Every key `edit jobs` lists cancels by that key (#46: a removal listed as running answered "no job"), through the
+// Every key `edit jobs` lists cancels by that key (#46: work listed as running answered "no job"), through the
 // same Stop the app's waiting row uses, saying what it kept and what it didn't.
 
 import { expect, test } from "bun:test";
@@ -6,17 +6,8 @@ import { expect, test } from "bun:test";
 import * as background from "../src/background.ts";
 import { respond } from "../src/http/server.ts";
 import * as jobs from "../src/jobs.ts";
-import { stopSaid, type PieceRow } from "../src/removal_schedule.ts";
 import { buildRouter } from "../src/routes.ts";
 import { fixtureHome } from "./helpers/home.ts";
-
-test("a removal's Stop says the cleaned pieces it kept and the ones it left as they were", () => {
-  const row = (state: string): PieceRow => ({ key: `k${Math.random()}`, what: "watermark", media: "m", name: "tape", from: 0, to: 8, state });
-  const rows = [...Array.from({ length: 92 }, () => row("done")), ...Array.from({ length: 14 }, () => row("queued")), row("running"), row("failed"), row("none")];
-  expect(stopSaid(rows)).toEqual({ kept: "92 cleaned pieces kept", dropped: "15 pieces not done and 1 piece that failed left as they were" });
-  expect(stopSaid([row("done"), row("queued")])).toEqual({ kept: "1 cleaned piece kept", dropped: "1 piece not done left as it was" });
-  expect(stopSaid([])).toEqual({});
-});
 
 test("edit jobs cancel stops work listed beside the table by its key, through the app's Stop, and says what it kept; a key not listed is no job", async () => {
   const fixture = fixtureHome("jobs-cancel");

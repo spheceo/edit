@@ -12,7 +12,7 @@
  * chat (agent.ts), a batch's with them when it holds one, so `edit chat --teaching` says what each did (#42: a batch
  * answers even when a call in it was refused, and a chat kept only a refusal's words).
  */
-export const TEACHING_TOOLS: ReadonlySet<string> = new Set(["remember", "save_to_library", "archive_in_library", "draft_teaching", "teach_drafted", "teach_removal", "forget"]);
+export const TEACHING_TOOLS: ReadonlySet<string> = new Set(["remember", "save_to_library", "archive_in_library", "draft_teaching", "teach_drafted", "forget"]);
 
 /** Whether a call's answer is kept in the chat: one of TEACHING_TOOLS (whatever server prefix Claude gave it), or a batch holding one. */
 export function keepsAnswer(tool: string, args: unknown): boolean {

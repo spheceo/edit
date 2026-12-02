@@ -169,20 +169,6 @@ export function decide(room: Headroom, size: "small" | "heavy", memoryBytes?: nu
   return { ok: true };
 }
 
-/**
- * Whether another of something heavy may start beside `running` of it now, needing `bytes` (watermark cells, a
- * finder's read): the first unless memory is nearly out, another only while memory is ok and has room for it.
- * Null when it may; else what it waits for.
- */
-export function roomForAnother(running: number, bytes: number, room: Headroom | null = sample): string | null {
-  if (room === null) return null;
-  const { level, availableBytes } = room.memory;
-  if (level === "tight") return `waiting for memory (${gb(availableBytes)} available)`;
-  if (running === 0) return null;
-  if (level === "low" || bytes + RESERVE_BYTES > availableBytes) return `waiting for memory (${gb(availableBytes)} available, about ${gb(bytes)} needed)`;
-  return null;
-}
-
 // ── The readers (tests stand in for them) ──
 
 export const hooks = {

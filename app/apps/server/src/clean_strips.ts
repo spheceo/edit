@@ -1,6 +1,8 @@
-// Footage with another channel's subtitles taken out of its picture, or
-// their see-through watermark (watermark_removal.ts, laid under a text strip
-// of the same frames): the cleaned strip of each stretch is a media of its
+// The cleaned strips projects already have: footage with another channel's
+// subtitles taken out of its picture, or their see-through watermark (laid
+// under a text strip of the same frames), made by the removal Edit had until
+// Dec 2 (Sphe: removed completely, to start again from the ground up; nothing
+// makes a strip now). The cleaned strip of each stretch is a media of its
 // own (`Media::cleans`: which footage, which of its seconds, which box of its
 // picture), stacked (see-through outside a feathered box round the
 // subtitles' band), and laid here, on every save, as a clip over each clip of
@@ -14,8 +16,8 @@
 // Where a strip covers a clip, a blur over the band (burned_subtitles.ts
 // `cover`) gives way: blurring the clean picture would undo it.
 //
-// Saved subtitle strips still play in existing projects. New subtitle work
-// uses tracked blurs. Watermark strips come from watermark_removal.ts.
+// The old removal's tracked blurs over their words ("Text blur · <clip>"
+// adjustments) stay as the clips they are; their frames count as covered.
 
 import type { Clip, Keyframe, Media, Project, Track, VideoClip } from "./model.ts";
 import { clipEnd, fps as fpsOf, freshId, sample, trackOf } from "./project.ts";
@@ -23,7 +25,7 @@ import { clipEnd, fps as fpsOf, freshId, sample, trackOf } from "./project.ts";
 /** Every overlay laid here is named so, its footage clip's id after it (a watermark's strips: `WATERMARK_NAME`). */
 export const NAME = "Subtitles removed";
 export const WATERMARK_NAME = "Watermark removed";
-/** text_blur.ts's tracked blurs over their text, its footage clip's id after it: their text counts as gone there. */
+/** The old removal's tracked blurs over their text, its footage clip's id after it: their text counts as gone there. */
 export const TRACKED = "Text blur";
 /** burned_subtitles.ts's covers (`COVER`): kept here so the store needn't load it. */
 const COVER = "Burned-in cover";
@@ -37,7 +39,7 @@ export interface Cleans {
   from: number;
   to: number;
   box: [number, number, number, number];
-  /** What it took out: their text (the default) or their see-through watermark (watermark_removal.ts). */
+  /** What it took out: their text (the default) or their see-through watermark. */
   what?: "text" | "watermark";
 }
 
@@ -269,7 +271,7 @@ export function strippedFrames(project: Project): Map<string, [number, number][]
   return out;
 }
 
-/** The frames each footage clip's tracked blurs (text_blur.ts) cover, by clip id. */
+/** The frames each footage clip's tracked blurs (`TRACKED`) cover, by clip id. */
 function trackedFrames(project: Project): Map<string, [number, number][]> {
   const out = new Map<string, [number, number][]>();
   for (const clip of project.clips) {
@@ -312,14 +314,14 @@ function trimCovers(project: Project, stripped: Map<string, [number, number][]>)
   project.clips = next;
 }
 
-/** The names Edit's removal lays and owns, on the clips it lays them on: such a clip is taken out and laid again as removal sees fit. */
-const RESERVED: [string, Clip["type"]][] = [[`${NAME} · `, "video"], [`${WATERMARK_NAME} · `, "video"], [`${TRACKED} · `, "adjustment"], [STAND_IN, "adjustment"]];
+/** The names of the clips laid here, on the clips they're laid as: such a clip is taken out and laid again from its strip, or (a stand-in) taken out. */
+const RESERVED: [string, Clip["type"]][] = [[`${NAME} · `, "video"], [`${WATERMARK_NAME} · `, "video"], [STAND_IN, "adjustment"]];
 
 /**
- * Why the agent's save may not stand, when it brings a clip under a name removal owns that wasn't in the project
- * before (null: none). Removal takes out what it didn't lay under its names, so such a clip would be gone at the next
- * save (Nov 25, Boyfriends: the agent's logo blurs, named "Text blur · …", went at once and its tracking found no
- * clip). One already there under that very name (a cut's second half, a moved one) is removal's and stays allowed.
+ * Why the agent's save may not stand, when it brings a clip under a name kept for the strips laid here that wasn't in
+ * the project before (null: none): such a clip would be gone at the next save (Nov 25, Boyfriends: the agent's logo
+ * blurs, under the old removal's names, went at once). One already there under that very name (a cut's second half, a
+ * moved one) is allowed.
  */
 export function reservedNameRefusal(before: Project | null, after: Project): string | null {
   const had = new Set((before?.clips ?? []).map((clip) => clip.name ?? ""));
@@ -328,7 +330,7 @@ export function reservedNameRefusal(before: Project | null, after: Project): str
     return RESERVED.some(([prefix, type]) => clip.type === type && name.startsWith(prefix)) && !had.has(name);
   });
   if (taken === undefined) return null;
-  return `"${taken.name}" is a name Edit's removal keeps for its own strips and blurs, and it takes away any clip under it that it didn't lay: name it something else (e.g. "Logo blur · …"; names starting ${RESERVED.map(([prefix]) => `"${prefix.trim()}"`).join(", ")} are Edit's).`;
+  return `"${taken.name}" is a name Edit keeps for the cleaned strips it lays, and it takes away any clip under it that it didn't lay: name it something else (e.g. "Logo blur · …"; names starting ${RESERVED.map(([prefix]) => `"${prefix.trim()}"`).join(", ")} are Edit's).`;
 }
 
 /**

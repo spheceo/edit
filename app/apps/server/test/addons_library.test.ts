@@ -59,7 +59,7 @@ function item(place: string, name: addons.Name, on: boolean, settings: Record<st
   return { name: addons.skillOf(name), text, note: addons.noteOf(name), key: agentLibrary.ownKey("skill", place, addons.skillOf(name)), latest: 1 };
 }
 
-/** What every channel is taught today: the global skill, lessons, and removal; no add-on. */
+/** What every channel is taught today: the global skill and lessons, and a removal lesson the old removal kept; no add-on. */
 const LESSONS: agentLibrary.Skill[] = [
   { name: agentLibrary.GLOBAL, text: "Edit's own workings.", key: agentLibrary.skillKey(agentLibrary.GLOBAL) },
   { name: "pins", text: "Pins are red.", key: agentLibrary.ownKey("skill", edit("grp"), "pins") },
@@ -130,7 +130,9 @@ describe("nothing set: every answer is what it was", () => {
 
   test("the lessons a place knows, and whether it's taught, are as they were", () => {
     expect(agentLibrary.memories(channels.placesOf("alpha", "edit")).map((one) => one.name)).toEqual(["global", "pins"]);
-    expect(agentLibrary.memories(channels.placesOf("solo", "edit")).map((one) => one.name)).toEqual(["global", "removal"]);
+    // The old removal's lesson (gone Dec 2) is left in the cloud and never read as one.
+    expect(agentLibrary.memories(channels.placesOf("solo", "edit")).map((one) => one.name)).toEqual(["global"]);
+    expect(agentLibrary.taughtAnything(channels.placesOf("solo", "edit"))).toBe(false);
     expect(agentLibrary.taughtAnything(channels.placesOf("alpha", "edit"))).toBe(true);
     expect(agentLibrary.taughtAnything(channels.placesOf("taped", "edit"))).toBe(false);
   });
@@ -260,7 +262,7 @@ describe("an add-on is never a lesson", () => {
     }
   });
 
-  test("remember refuses an add-on's name in every lane, and removal in the edit's", async () => {
+  test("remember refuses an add-on's name in every lane", async () => {
     accounts.signedInForTests(["edit.bodycam", "agent.teach", "channel.alpha"]);
     const { app, cleanup } = fixtureHome("addons-library-remember");
     try {
@@ -271,7 +273,6 @@ describe("an add-on is never a lesson", () => {
       const saves = () => mock.cloud.convex.library.size;
       const before = saves();
       expect(await call(app, id, "remember", { skill: "addon-horror-look", text: "On.", reason: "Sphe" })).toContain("set only by their own tool");
-      expect(await call(app, id, "remember", { skill: "removal", text: "Take out subtitles.", reason: "Sphe" })).toContain("teach_removal");
       await expect(lanes.call("remember", { skill: "addon-court-script", text: "On.", reason: "Sphe" }, { channel: "alpha", lane: "script" })).rejects.toThrow("set only by their own tool");
       expect(saves()).toBe(before);
       // Any other name is kept as before.

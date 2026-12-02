@@ -18,7 +18,7 @@ import { join } from "./paths.ts";
 /**
  * What a file is to a project: its `original` (a copy of the full-quality file), its `proxy` (what plays: a whole
  * proxy, its blocks, a legacy preview), its `pieces` (a long video's pieced proxy, the window's cuts and joins), its
- * `excerpts` (an export's stretches of originals), its cleaned `strips` (paid removal), its `effects` (renders), its
+ * `excerpts` (an export's stretches of originals), its cleaned `strips` (the old removal's), its `effects` (renders), its
  * export `chunks` (and a share's review pieces), `derived` (sound copies, scrub copies, smooth
  * playback renders, review copies), or `other` (Edit's own state, paid analysis, fonts, tiles).
  */

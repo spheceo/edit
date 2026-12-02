@@ -47,7 +47,7 @@ test("what's busy here is one answer: the lock, a restart, Ready for changes and
     Object.assign(app.scripts, { get: () => ({ state: "waiting" }), running: () => false });
     expect(busy.workingOn(app, "p2")).toBe(false);
     expect(busyWith(app)).toEqual([]);
-    // An effect's render or a removal on p3 (Nov 26: two compilations' locks went 15 s after their agents' turns, and
+    // An effect's render on p3 (Nov 26: two compilations' locks went 15 s after their agents' turns, and
     // their effects were never drawn): a lock held here is kept while it runs, p1's isn't. It never takes one nobody
     // here has (Dec 1, #35: kenobi's leftover renders took SMART Cops while mandalorian exported it).
     const rendering = busy.registerProjectWork((id) => id === "p3");
@@ -70,13 +70,13 @@ test("what's busy here is one answer: the lock, a restart, Ready for changes and
   }
 });
 
-test("what runs now is one list: an effect's render or a removal on any edit keeps the Mac awake and holds a restart; a share waiting for its next try does neither (honest council 7i)", () => {
+test("what runs now is one list: an effect's render on any edit keeps the Mac awake and holds a restart; a share waiting for its next try does neither (honest council 7i)", () => {
   const root = fs.mkdtempSync(join(os.tmpdir(), "edit-running-"));
   const app = { store: { home: root, get: () => null, list: () => [{ id: "p1" }, { id: "p2" }], cloud: () => null }, scripts: { get: () => null, running: () => false }, agents: { runningProjects: () => [] }, exports: { running: () => false } } as unknown as App;
   try {
     expect(busy.runningNow(app)).toEqual([]);
     const undo = busy.registerProjectWork((id) => id === "p2");
-    expect(busy.runningNow(app)).toEqual(["an effect's render or footage being cleaned"]);
+    expect(busy.runningNow(app)).toEqual(["an effect's render"]);
     expect(busyWith(app)).toEqual(busy.runningNow(app));
     undo();
     // A share waiting in the job table isn't running.

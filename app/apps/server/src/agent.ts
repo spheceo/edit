@@ -359,7 +359,7 @@ export function subKey(project: string, name: string): string {
 function lastAsked(entries: readonly Entry[]): number {
   for (let index = entries.length - 1; index >= 0; index--) {
     const item = entries[index]!;
-    // A turn Edit started itself (the end-of-turn check's fix, removal's wake: `by` edit) carries on the person's message, never one of its own.
+    // A turn Edit started itself (the end-of-turn check's fix: `by` edit) carries on the person's message, never one of its own.
     if (item.kind === "user" && item.by !== "edit" && !item.text.startsWith("(Edit, automatically)")) return index;
   }
   return -1;
@@ -1896,7 +1896,7 @@ export class Agents implements seams.AgentPanel {
    */
   private settled(root: string): void {
     if (this.quitting || this.busy(root)) return;
-    // Work that runs on after the turn (the end-of-turn check, removal) and may start the agent again: told once it's
+    // Work that runs on after the turn (the end-of-turn check) and may start the agent again: told once it's
     // all over, the turn it starts included (the M1 trial, Nov 22: told before the check, and nothing after its fix).
     if (background.underWay(root)) {
       this.settleLater(root);

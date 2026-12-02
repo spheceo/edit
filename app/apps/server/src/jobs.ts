@@ -551,7 +551,7 @@ export function list(home: string | null, kind?: Kind): Job[] {
 }
 
 /**
- * Work that keeps its own state rather than a row here (an effect's render, footage being cleaned), shown beside the
+ * Work that keeps its own state rather than a row here (an effect's render), shown beside the
  * table's rows in `edit jobs` (host.ts `/api/host/jobs`): before Dec 1 a restarted kenobi rendered another computer's
  * graphics with nothing listed, and the only way to see it was the render folders' times (#35, #31).
  */

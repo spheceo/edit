@@ -85,9 +85,7 @@ import * as channelMarks from "./channel_marks.ts";
 import * as effects from "./effects.ts";
 import * as exportSteps from "./export_steps.ts";
 import * as jobs from "./jobs.ts";
-import * as removalSchedule from "./removal_schedule.ts";
 import * as background from "./background.ts";
-import * as watermarkRemoval from "./watermark_removal.ts";
 import * as effectCloud from "./effect_cloud.ts";
 import { BUILD, VERSION } from "./version.ts";
 import { jsonForSerde } from "./rust.ts";
@@ -156,9 +154,7 @@ export function buildRouter(): Router<App> {
   channels.routes(router);
   channelMarks.routes(router);
   effects.routes(router);
-  removalSchedule.routes(router);
   background.routes(router);
-  watermarkRemoval.routes(router);
   archive.routes(router);
   avatars.routes(router);
   router
@@ -1169,7 +1165,7 @@ async function whenReady(app: App, id: string, expected: string, asked: exportSt
   // How far its effects' renders are, said as they go (Sphe, Nov 16: "I don't know how long that's going to take").
   let said = "";
   const tell = () => {
-    const line = effects.waitLine(id) ?? removalSchedule.exportLine(id) ?? "waiting for its effects to render";
+    const line = effects.waitLine(id) ?? "waiting for its effects to render";
     if (line === said) return;
     row("queued", { waiting: (said = line) });
     // Its renders moving is its row moving.

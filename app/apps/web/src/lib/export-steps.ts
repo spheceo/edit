@@ -71,7 +71,6 @@ function rightOf(state: StepState, steps: ExportStep[]): string | null {
 }
 
 function otherText(step: ExportStep): string {
-  if (step.kind === "removal") return step.label ? `Removing their text · ${step.label}` : "Removing their text";
   if (step.kind === "video") return step.label ? `Video · ${step.label}` : "Video";
   if (step.kind === "copy") return "Review copy";
   if (step.kind === "upload") return "Upload to the review link";

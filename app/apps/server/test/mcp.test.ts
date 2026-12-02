@@ -35,7 +35,7 @@ test("tool_reference_is_one_short_line_per_tool", () => {
 });
 
 test("every tool takes project_id; the instructions include the general operating rules", () => {
-  // other_channels (Nov 14): a channel's agent reaching into another channel; find_camera_time (Nov 17); teach_removal and check_removal (Nov 17); start_removal (Nov 17);
+  // other_channels (Nov 14): a channel's agent reaching into another channel; find_camera_time (Nov 17); teach_removal, check_removal and start_removal (Nov 17, gone Dec 2: removal to be built again);
   // addons and set_addon (Nov 21); note_lesson gone (Nov 21: Sphe, "completely remove the lessons inbox system"); remove_effect_files, draft_teaching and teach_drafted (Nov 22); remove_music and bring_back_sound (Nov 23);
   // other_projects (Nov 24: JJ, "do it in the same way as we just did with XYZ edit").
   for (const tool of TOOLS) {

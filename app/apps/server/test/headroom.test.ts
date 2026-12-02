@@ -85,12 +85,6 @@ test("heavy work waits for 15 minutes of nobody, small work for a flat load; nei
   // What it needs and a gigabyte beside.
   expect(headroom.decide(room(), "heavy", 19.5 * GB)).toMatchObject({ ok: false, why: expect.stringContaining("needs about 19.5 GB") });
   expect(headroom.decide(room(), "heavy", 18 * GB)).toEqual({ ok: true });
-  // Another of something heavy: the first unless nearly out, more only while ok with room.
-  expect(headroom.roomForAnother(0, 2 * GB, room({ memory: { availableBytes: 3 * GB, totalBytes: 32 * GB, level: "low" } }))).toBeNull();
-  expect(headroom.roomForAnother(1, 2 * GB, room({ memory: { availableBytes: 3 * GB, totalBytes: 32 * GB, level: "low" } }))).toContain("waiting for memory");
-  expect(headroom.roomForAnother(0, 2 * GB, room({ memory: { availableBytes: 0.5 * GB, totalBytes: 32 * GB, level: "tight" } }))).toContain("waiting for memory");
-  expect(headroom.roomForAnother(2, 2 * GB, room())).toBeNull();
-  expect(headroom.roomForAnother(2, 2 * GB, null)).toBeNull();
 });
 
 test("memory: a Mac's and Linux's readings, and the level from them", () => {
@@ -108,7 +102,7 @@ test("memory: a Mac's and Linux's readings, and the level from them", () => {
   expect(memory.levelOf({ ...memory.calm, low: true }, reading(8 * GB))).toBe("low");
   expect(memory.levelOf({ ...memory.calm, low: true, critical: true }, reading(8 * GB))).toBe("tight");
   expect(memory.processKind("/home/sphe/.edit/bin/chrome-headless-shell --type=renderer")).toBe("Chrome");
-  expect(memory.processKind("/opt/edit/venv/bin/python /home/sphe/.edit/finder/find.py survey")).toBe("finder");
+  expect(memory.processKind("/opt/edit/venv/bin/python script.py")).toBe("Python");
   expect(memory.processKind("/usr/bin/ffmpeg -i x")).toBe("FFmpeg");
   expect(memory.processKind("claude --output-format stream-json")).toBe("Claude Code");
   expect(memory.processKind("/usr/bin/caffeinate -i")).toBe("other");
@@ -258,7 +252,7 @@ test("on Linux heavy children get a scope of their own and a high out-of-memory 
   isolate.resetForTests();
   isolate.hooks.run = async () => 1;
   await isolate.prepare();
-  expect(isolate.heavyCommand(chrome, "finder")[0]).toBe("/bin/sh");
+  expect(isolate.heavyCommand(chrome, "render")[0]).toBe("/bin/sh");
   // A program that isn't there is started as it is, so its absence says so.
   isolate.hooks.exists = () => false;
   expect(isolate.heavyCommand(chrome, "chrome")).toEqual(chrome);

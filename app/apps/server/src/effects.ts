@@ -1999,8 +1999,6 @@ interface Render {
   chrome?: boolean;
   /** Immediately stops active capture processes and Chromes for this render. */
   abort?: () => void;
-  /** Someone waits on it (an export, a tool) or works on its project here (its editor, the agent): `drawingForSomeone`. */
-  forSomeone?: () => boolean;
   /** Its job in the timings (trace.ts): `edit timeline effect:<project>:<name>`. */
   span?: trace.Span;
 }
@@ -2045,49 +2043,6 @@ export function cancelRender(project: string, name?: string): number {
     }
   }
   return count;
-}
-
-/**
- * Whether the render drawing now is one someone waits on (an export, a tool) or of a project someone works on here (its
- * editor open, the agent on it): what a watermark's cells give way to, as to an export or a play (#48, Dec 2: on kenobi
- * 107 pieces of removal took the load to 24 on 8 cores while the agent waited on its renders). A render of a project
- * nobody is at is background work as removal is, and shares the machine with it.
- */
-export function drawingForSomeone(): boolean {
-  try {
-    return holding?.forSomeone?.() === true;
-  } catch {
-    return false;
-  }
-}
-
-const forSomeoneListeners = new Set<(on: boolean) => void>();
-let forSomeoneSaid = false;
-let forSomeoneTimer: ReturnType<typeof setInterval> | null = null;
-
-/** `listener` told each time `drawingForSomeone` changes (the engine's cells wait on it: serve.ts). */
-export function onDrawingForSomeone(listener: (on: boolean) => void): () => void {
-  forSomeoneListeners.add(listener);
-  return () => forSomeoneListeners.delete(listener);
-}
-
-/**
- * Says `drawingForSomeone` to its listeners when it changes: as a render takes the slot and gives it up, and every two
- * seconds while one holds it (someone starts or stops waiting on it, or working on its project). The look ends when
- * nothing holds the slot.
- */
-function sayForSomeone(): void {
-  if (holding !== null && forSomeoneTimer === null) {
-    forSomeoneTimer = setInterval(sayForSomeone, 2_000);
-    forSomeoneTimer.unref?.();
-  } else if (holding === null && forSomeoneTimer !== null) {
-    clearInterval(forSomeoneTimer);
-    forSomeoneTimer = null;
-  }
-  const on = drawingForSomeone();
-  if (on === forSomeoneSaid) return;
-  forSomeoneSaid = on;
-  for (const listener of forSomeoneListeners) listener(on);
 }
 
 /** A render under way: drawing now, or its video being put in place. */
@@ -2579,7 +2534,6 @@ export function renderNow(app: App, project: string, name: string): Promise<void
   };
   const urgent = () => waitedFor.has(`${project}/${name}`);
   const active = () => workedOnHere(app, project);
-  render.forSomeone = () => urgent() || active();
   const once = () => trace.within(job, async () => {
     tries += 1;
     // Made already, here or on another computer: brought in before it waits for the slot, so a download never holds up
@@ -2613,7 +2567,6 @@ export function renderNow(app: App, project: string, name: string): Promise<void
       }
       holding = render;
       for (const waiting of slotWaits) waiting.add(job.id);
-      sayForSomeone();
       render.queued += mine.waited;
       const began = Date.now();
       let gaveWay: boolean;
@@ -2625,7 +2578,6 @@ export function renderNow(app: App, project: string, name: string): Promise<void
         render.spent += Date.now() - began;
         if (render.began !== undefined && render.from !== undefined) render.made += Math.max(0, render.drawn - render.from);
         holding = null;
-        sayForSomeone();
         notifyHoldingFree();
         mine.release();
       }

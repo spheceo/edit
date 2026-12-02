@@ -887,3 +887,39 @@ test("edit cache says what the cache holds by area and by project, each project'
     cleanup();
   }
 });
+
+test("a pass clears what the old removal kept for itself (gone Dec 2); its cleaned strips and the channels' logos stay", async () => {
+  const { store, app, cleanup } = fixtureHome("cache-old-removal");
+  try {
+    const cache = store.cacheDir();
+    const put = (path: string, bytes = 100) => {
+      fs.mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+      fs.writeFileSync(path, Buffer.alloc(bytes));
+    };
+    const leftovers = [
+      `${cache}/cleaned/found/tape.v3.json`,
+      `${cache}/cleaned/finder/f/scan/m1.npz`,
+      `${cache}/cleaned/tracks/tape/0-30000.v2.json`,
+      `${cache}/cleaned/examples/frame.jpg`,
+      `${cache}/watermarks/0123456789abcdef0123456789abcdef.json`,
+      `${store.home}/removal-asks.json`,
+      `${store.home}/removal-stopped.json`,
+      `${store.home}/text-removal.json`,
+    ];
+    const kept = [
+      `${cache}/cleaned/0123456789abcdef0123456789abcdef/0-30000.watermark-ab12-100-200-300-400.mp4`,
+      `${cache}/watermarks/${"a".repeat(64)}.png`,
+      `${cache}/watermarks/1nQBAJHnA-mv8uYsQV2RZYkr_vbYWHxYQ-17887f4f3f6b3ad72f13abb02c16c560.png`,
+    ];
+    for (const path of [...leftovers, ...kept]) put(path);
+    const report = await cleanPass(app, Date.now(), async () => null);
+    expect(leftovers.filter((path) => fs.existsSync(path))).toEqual([]);
+    expect(kept.filter((path) => !fs.existsSync(path))).toEqual([]);
+    expect(report.kinds?.["old removal"]).toBe(leftovers.length * 100);
+    // Nothing left to clear: the next pass frees none of it.
+    expect((await cleanPass(app, Date.now(), async () => null)).kinds?.["old removal"]).toBeUndefined();
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});

@@ -497,7 +497,7 @@ test("the stretches add up to the source's own frames, whatever its rate and len
   }
 });
 
-test("every reader reads a plain file here: the agent's looks, the page's player, removal and analysis, before the working copy is made and after", async () => {
+test("every reader reads a plain file here: the agent's looks, the page's player and analysis, before the working copy is made and after", async () => {
   const fixture = home("local-first-readers");
   const run = localFirst.hooks.run;
   let letMake!: () => void;
@@ -517,7 +517,7 @@ test("every reader reads a plain file here: the agent's looks, the page's player
       // The page's player, through this server.
       const served = await cloudMedia.streamFromCloud(new Request(media.path), media.cloud, "proxy");
       expect(Buffer.from(await served!.arrayBuffer())).toEqual(fs.readFileSync(expected));
-      // Removal and analysis read the original itself.
+      // Analysis reads the original itself.
       expect(await cloudMedia.originalInput(cache, media)).toBe(original);
     };
     await check(original);

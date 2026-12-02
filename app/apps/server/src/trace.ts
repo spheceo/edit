@@ -7,7 +7,7 @@
 // The human log keeps one line per job as it ends (its id, outcome, time, what it waited on, where the time went),
 // and a line for a stage that failed or took 2 s or more, as before.
 //
-// Adopting it (the second wave: renders, imports, removal, uploads, cloud):
+// Adopting it (the second wave: renders, imports, uploads, cloud):
 //
 //   import * as trace from "./trace.ts";
 //
@@ -121,8 +121,8 @@ export interface Options {
   /** Never said in the human log (its caller logs it already: a tool call's own timing). */
   silent?: boolean;
   /**
-   * A job's start (ms since the epoch) when it was known to be one only after it began: a removal run is one once its
-   * plan queues a piece, and begins with that plan (removal_schedule.ts). Never later than now.
+   * A job's start (ms since the epoch) when it was known to be one only after it began (a run that's one only once
+   * its plan queues something begins with that plan). Never later than now.
    */
   startedAt?: number;
 }

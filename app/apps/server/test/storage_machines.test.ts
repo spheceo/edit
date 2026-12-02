@@ -278,3 +278,13 @@ test("on the team's Macs: the room a 47-minute share asks for, the same at its s
   }
   console.log(lines.join("\n"));
 });
+
+// Dec 2, #26: what Edit asks of V2's cloud by itself at a time for its effects (effects.ts `bringTurn`): two projects,
+// four effects each. Until then every project's every effect was asked at once as Edit started (kenobi, 8 GB: 441
+// Convex queries and 472 downloads in ten seconds, 390 of them answered that the sign-in couldn't be checked).
+test("on the team's machines: effects asked of V2's cloud by Edit itself a few at a time, a project worked on here at once", async () => {
+  const effects = await import("../src/effects.ts");
+  expect(effects.PROJECTS_AT_ONCE * effects.EFFECTS_AT_ONCE).toBeLessThanOrEqual(8);
+  const lines = MEMORY.map((machine) => `${machine.who} (${machine.total / GiB} GB): ${effects.PROJECTS_AT_ONCE} projects' effects at a time, ${effects.EFFECTS_AT_ONCE} of each at once (at most ${effects.PROJECTS_AT_ONCE * effects.EFFECTS_AT_ONCE} asks); a project open or the agent's on it: all of its at once, no wait`);
+  console.log(lines.join("\n"));
+});

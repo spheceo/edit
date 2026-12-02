@@ -88,6 +88,7 @@ import { native } from "./native/index.ts";
 import { fps as rateOf } from "./project.ts";
 import * as relay from "./relay.ts";
 import * as seams from "./seams.ts";
+import { Semaphore } from "./semaphore.ts";
 import * as storage from "./storage.ts";
 import { WORK_FLOOR_BYTES } from "./storage.ts";
 import * as playing from "./playing.ts";
@@ -2578,6 +2579,43 @@ const keeping = new Map<string, Promise<void>>();
 
 /** Each project's bringDown under way: one at a time, every caller waiting on the same. */
 const bringing = new Map<string, Promise<string[]>>();
+
+/**
+ * Projects whose effects are asked of V2's cloud at once by Edit itself (`bringDown`), and each one's effects at once.
+ * A project someone is working on here (its editor open, the agent on it) never waits for a turn, and its effects are
+ * all asked at once. Until Dec 2 every project's were asked at once as Edit started (`renderSoon` for each, every
+ * effect side by side): kenobi on nightly-108, an 8 GB Mac, sent 441 Convex queries and 472 downloads in its first ten
+ * seconds, and the relay answered 390 of them that it couldn't check the sign-in (#26).
+ */
+export const PROJECTS_AT_ONCE = 2;
+export const EFFECTS_AT_ONCE = 4;
+let bringingNow = 0;
+/** Passes waiting for a turn: each looks again when one ends, and every second (its project may be opened meanwhile). */
+const bringWaiting = new Set<() => void>();
+
+/** A turn to bring a project's effects down: at once when it's worked on here, else when fewer than `PROJECTS_AT_ONCE` go. Its end, to call once done. */
+export async function bringTurn(app: App, project: string): Promise<() => void> {
+  // Ends when another pass ends, or after a second, to look again.
+  const look = () =>
+    new Promise<void>((resolve) => {
+      bringWaiting.add(resolve);
+      setTimeout(resolve, 1_000).unref?.();
+    });
+  for (;;) {
+    if (workedOnHere(app, project)) return () => {};
+    if (bringingNow < PROJECTS_AT_ONCE) break;
+    await look();
+  }
+  bringingNow += 1;
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    bringingNow -= 1;
+    for (const wake of bringWaiting) wake();
+    bringWaiting.clear();
+  };
+}
 /** Effects already looked for in V2's cloud (`project/name/render key/key here`), and when: nothing there to bring. */
 const lookedFor = new Map<string, number>();
 /** Whether each project was edited here when its effects were last looked for: a change of hands forgets what was. */
@@ -2633,14 +2671,18 @@ function lookedForLately(asked: string, editing: boolean): boolean {
 export function bringDown(app: App, project: string): Promise<string[]> {
   const going = bringing.get(project);
   if (going !== undefined) return going;
-  // Its own fonts and its effects' code side by side (one after the other, a first open waited 14 s more on kenobi).
-  const work = Promise.all([
-    fonts.bringDownProject(app.store, project).catch((error: unknown) => {
-      diag.warn("effects", `${project}: its fonts couldn't come down from the cloud: ${diag.messageOf(error)}`);
-      return [] as string[];
-    }),
-    bringDownNow(app, project),
-  ])
+  // Its own fonts and its effects' code side by side (one after the other, a first open waited 14 s more on kenobi), in
+  // its turn (`bringTurn`).
+  const work = bringTurn(app, project)
+    .then((ended) =>
+      Promise.all([
+        fonts.bringDownProject(app.store, project).catch((error: unknown) => {
+          diag.warn("effects", `${project}: its fonts couldn't come down from the cloud: ${diag.messageOf(error)}`);
+          return [] as string[];
+        }),
+        bringDownNow(app, project),
+      ]).finally(ended),
+    )
     .then(([fontsCame, code]) => [...fontsCame.map((slug) => `font ${slug}`), ...code])
     .then((brought) => {
       // Said here, not left to the folder's watch (which may not hear a folder swapped in whole): the viewer plays it
@@ -2668,15 +2710,17 @@ async function bringDownNow(app: App, project: string): Promise<string[]> {
   }
   // Each effect asked of the cloud side by side: an edit of 19 effects asked one after another kept its renders waiting.
   // Each effect once, however many of the timeline's media are of it: two fetches into one folder side by side
-  // cleared each other's (PR #14's CodeRabbit review).
+  // cleared each other's (PR #14's CodeRabbit review). A few at a time for a project nobody works on here (#26).
   const seen = new Set<string>();
+  const asking = workedOnHere(app, project) ? null : new Semaphore(EFFECTS_AT_ONCE);
   const came = await Promise.all(
     live.project.media.map(async (media): Promise<string | null> => {
       const name = media.effect;
       if (name === undefined || name === null || !NAME.test(name) || seen.has(name)) return null;
       seen.add(name);
       try {
-        return (await bringOne(app, project, name, typeof media.effect_key === "string" ? media.effect_key : null, frame, editing)) ? name : null;
+        const one = () => bringOne(app, project, name, typeof media.effect_key === "string" ? media.effect_key : null, frame, editing);
+        return (await (asking === null ? one() : asking.with(one))) ? name : null;
       } catch (error) {
         diag.warn("effects", `${project}: ${name} couldn't come down from the library: ${diag.messageOf(error)}`);
         return null;

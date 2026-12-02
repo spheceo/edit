@@ -24,6 +24,16 @@
 //   let go at every beat (wake.ts), and a hold names the functions its own
 //   samples were in, and how much of it was JavaScript at all (the rest is
 //   garbage collection, a native call, or the disk).
+//
+// `GET /api/health` answers on this thread too, and so waits out a hold like
+// everything else. Answering it during one would take a second listener (a
+// Worker on a port of its own, or a file the CLI reads): not done (Dec 2,
+// #26), as the CLI already reads a held port with its running.json as
+// running (69ad33f8) and nothing else needs it more than the rest of Edit
+// does. The fix is the holds: nightly-108's named them (Script mode's
+// storage round parsing every script, the cleaner's pass for room run on the
+// thread, the house words read from an effect's sound data), and none of
+// those holds the thread now.
 
 import * as jsc from "bun:jsc";
 

@@ -1023,6 +1023,12 @@ test("an export's room is one sum at its start, as it begins and when the disk r
   expect(expectedBytes(high, plan, 30, { ...last, size: 9e9 })).toBe(bytes);
   expect(expectedBytes(high, plan, 30, null)).toBe(bytes);
   expect(expectedBytes(high, { ...plan, end: 85_725 / 2 }, 30, last)).toBe(Math.ceil(0.75e9 * 1.25));
+  // Only for an export like the last: a size asked for is that size, and a ProRes .mov after an MP4 is reckoned anew.
+  const sized = { format: "h264", quality: "high", target_mb: 10_000_000 } as never;
+  expect(expectedBytes(sized, plan, 30, last)).toBe(exportBytes(sized, plan, 30));
+  const prores = { format: "prores", quality: "high", target_mb: null } as never;
+  expect(expectedBytes(prores, plan, 30, { ...last, output: "/x/last.mp4" })).toBe(exportBytes(prores, plan, 30));
+  expect(expectedBytes(high, plan, 30, { ...last, output: "/x/last.mp4" })).toBe(Math.ceil(1.5e9 * 1.25));
 });
 
 test("signed out, an export of footage on this computer keeps its own failure: an engine given up on goes again by itself, never waiting for a sign-in it doesn't need (the Dec 1 review of #23)", async () => {

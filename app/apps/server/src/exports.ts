@@ -28,7 +28,7 @@ import { subtitleVideo } from "./drive.ts";
 import { catchBugsAsync } from "./guard.ts";
 import type { ExportOptions, Media, Plan, Project } from "./model.ts";
 import { native, withProject } from "./native/index.ts";
-import { canonical, fileName, homePath, isFile, join, parent } from "./paths.ts";
+import { canonical, extension, fileName, homePath, isFile, join, parent } from "./paths.ts";
 import { duration } from "./project.ts";
 import { fixed, jsonForSerde } from "./rust.ts";
 import * as seams from "./seams.ts";
@@ -2517,11 +2517,13 @@ export function reviewBytes(seconds: number): number {
  * About how big an export's file is: the last export of the same project here as it came out (`last`, its manifest:
  * its file's size over its frames), for this one's length and a quarter more, when that's less than `exportBytes`'
  * reckoning by its pixels (#37: a 47-minute edit at high quality was reckoned 3.2 GB whatever its last export came to);
- * else that.
+ * else that. Only for an export like the last: a size asked for (`target_mb`) is the size, and a file of another kind
+ * (a ProRes .mov after an MP4) says nothing of this one's.
  */
-export function expectedBytes(options: ExportOptions, plan: Plan, fps: number, last: { size: number; fps: number; chunks: { frames: number }[] } | null): number {
+export function expectedBytes(options: ExportOptions, plan: Plan, fps: number, last: { output?: string; size: number; fps: number; chunks: { frames: number }[] } | null): number {
   const estimate = exportBytes(options, plan, fps);
-  if (estimate <= 0 || last === null || !(last.size > 0) || !(last.fps > 0)) return estimate;
+  if (estimate <= 0 || last === null || !(last.size > 0) || !(last.fps > 0) || options.target_mb != null) return estimate;
+  if (last.output !== undefined && extension(last.output)?.toLowerCase() !== (options.format === "prores" ? "mov" : "mp4")) return estimate;
   const frames = last.chunks.reduce((sum, one) => sum + Math.max(0, one.frames), 0);
   if (frames <= 0) return estimate;
   const perSecond = last.size / (frames / last.fps);

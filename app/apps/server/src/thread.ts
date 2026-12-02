@@ -157,6 +157,8 @@ function ranLine(ran: Ran, ms: number): string {
 export const HELD_MS = 2_000;
 const KEPT = 50;
 const holds: Hold[] = [];
+/** Told of each hold as it's found (serve.ts: one during the start is a stage of its timings). */
+export const heard = new Set<(hold: Hold) => void>();
 
 /**
  * The thread was kept for `ms` (wake.ts's beat found the gap and that it wasn't a sleep): logged with what last said
@@ -169,6 +171,7 @@ export function held(ms: number, busyMs: number, traces: Trace[] = []): Hold {
   const hold: Hold = { at: Date.now(), ms, busyMs, during, ...(ran === undefined ? {} : { ran }) };
   holds.push(hold);
   if (holds.length > KEPT) holds.shift();
+  for (const listener of heard) listener(hold);
   diag.warn("thread", `the server's thread was held for ${diag.human(ms)} (${Math.round(busyMs)} ms of processor time): nothing else in Edit ran meanwhile${during === null ? "" : `; last started: ${during}`}${ran === undefined ? "" : ranLine(ran, ms)}`);
   return hold;
 }

@@ -40,6 +40,9 @@ import * as streamed from "./streamed.ts";
 /** Background work Script mode's parts start with the server (the cloud, review polling…). */
 export const starters: ((app: App) => void)[] = [];
 
+/** What the start began and ends later, for its timings (serve.ts): every script here read. */
+export const atStart = { primed: Promise.resolve() };
+
 export function start(app: App, options: { trials?: boolean } = {}): void {
   const data = store.dataDir(app.store.home);
   drive.hooks.accessToken = () => app.library.accessToken();
@@ -49,7 +52,7 @@ export function start(app: App, options: { trials?: boolean } = {}): void {
   store.hooks.withSharedKeys = handoff.withSharedKeys;
   // Read in the background, a script at a time (store.prime: a start parsed every script in one go), which also
   // readies Home's list of them.
-  void store.prime(data, handoff.stampOld).catch((error: unknown) => diag.warn("writer", `reading the scripts here: ${diag.messageOf(error)}`));
+  atStart.primed = store.prime(data, handoff.stampOld).catch((error: unknown) => diag.warn("writer", `reading the scripts here: ${diag.messageOf(error)}`));
   // And a master named while it went up whose upload a restart or a failed try came between: named once it's up.
   void handoff.settlePending(data);
   // Claude's jobs are written down in Edit's job table, so a restart carries them on (work.ts), and stopped where they are before Edit restarts itself.

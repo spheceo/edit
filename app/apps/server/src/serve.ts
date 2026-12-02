@@ -2,6 +2,15 @@
 // addon, the data folder's lock, the hosts it answers to, the App with every
 // package's services, the speaker watcher, cloud projects, Ctrl-C, and one
 // listener per address `bindAddresses` gives.
+//
+// The start is a job in the timings (trace.ts, Sphe, Dec 2: know exactly how
+// long each stage takes; #26: a Mac's first minutes held by its start):
+// `edit timeline startup` shows each step above as a stage, each package's
+// start under the background work's, then what they began and end later (the
+// sign-in back, the jobs a restart cut short resumed, every project's effects
+// brought down, Script mode's scripts read, removal resumed) and each hold of
+// the server's thread meanwhile with what it was in. Its line in the log as it
+// ends says where the time went.
 
 import { TIMING } from "./sync_core.ts";
 import * as writerLocks from "./writer/locks.ts";
@@ -211,6 +220,76 @@ export function fail(message: string): never {
   process.exit(2);
 }
 
+/** The start's job while it runs, and the stage its steps go under now (`phase`). */
+let starting: { job: trace.Span; under: trace.Span; later: Promise<unknown>[] } | null = null;
+
+/**
+ * A step of the start, timed as a stage of its job: run outside any span, so the timers and listeners it leaves (an
+ * hourly pass, a watcher) never run as the start's.
+ */
+function phase<T>(name: string, work: () => T): T {
+  const held = starting;
+  if (held === null || held.job.ended) return work();
+  return held.under.step(name, () => {
+    const was = held.under;
+    held.under = trace.current() ?? was;
+    try {
+      return trace.within(null, work);
+    } finally {
+      held.under = was;
+    }
+  }, { quiet: true });
+}
+
+/**
+ * What the start began and ends later (`what`), a stage of its job until it settles; `wait`: a wait of the start's.
+ * `after`: it begins only then (removal's resume, 15 s in), the time before it a wait named `before`.
+ */
+function later(name: string, what: Promise<unknown>, options: { wait?: boolean; after?: Promise<unknown>; before?: string } = {}): void {
+  const held = starting;
+  if (held === null || held.job.ended) return;
+  const delay = options.after === undefined ? null : held.job.waitSpan(options.before ?? `${name} to begin`, { quiet: true });
+  held.later.push((options.after ?? Promise.resolve()).then(() => {
+    delay?.end();
+    const span = options.wait === true ? held.job.waitSpan(name, { quiet: true }) : held.job.child(name, { quiet: true });
+    return what.then(
+      () => span.end(),
+      (error: unknown) => span.fail(error),
+    );
+  }));
+}
+
+/** The start's job ends once what it began has (`later`), or after this at most. */
+const STARTUP_MOST_MS = 10 * 60_000;
+
+/** Ends the start's job once what it began has settled; each hold of the server's thread meanwhile a stage of it. */
+function startupEnds(): void {
+  const held = starting;
+  if (held === null) return;
+  const job = held.job;
+  const hold = (one: thread.Hold) => {
+    if (job.ended) return;
+    const top = one.ran?.top[0]?.where;
+    job.record("the thread held", one.ms, "ok", undefined, { ...(one.during === null ? {} : { during: one.during.slice(0, 80) }), ...(top === undefined ? {} : { in: top.slice(0, 160) }) });
+  };
+  thread.heard.add(hold);
+  const end = (cut: boolean) => {
+    thread.heard.delete(hold);
+    if (starting === held) starting = null;
+    job.set({ holds: thread.recentHolds(job.elapsed() + 1000).length, ...(cut ? { cut_short: true } : {}) }).end();
+  };
+  const most = setTimeout(() => end(true), STARTUP_MOST_MS);
+  most.unref?.();
+  // Each one's own stage ends as it settles: the job, once they all have (more may join while they run: a resume's).
+  const settle = async () => {
+    for (let seen = 0; seen < held.later.length; seen = held.later.length) await Promise.allSettled(held.later.slice(seen));
+  };
+  void settle().then(() => {
+    clearTimeout(most);
+    end(false);
+  });
+}
+
 /** Opens the store and starts listening. */
 /**
  * Ends the work a restart left running under this process: a reload (bun
@@ -336,6 +415,9 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   diag.open(home);
   // Every stage's time, beside the log (trace.ts).
   trace.openFile(home);
+  // The start itself a job, its steps stages (see the top).
+  const startup = trace.job("startup", "startup", { key: "startup", title: BUILD, parent: null });
+  starting = { job: startup, under: startup, later: [] };
   // A stop asked for while starting is a quit too, said in the log (Nov 29: a run stopped 0.1 s after it started,
   // before its handlers were there, and the next start would have called it a crash); the full quit takes over below.
   let onSignal: (code: number, why: string) => void = (code, why) => {
@@ -346,7 +428,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   process.on("SIGINT", () => onSignal(130, "SIGINT"));
   process.on("SIGTERM", () => onSignal(143, "SIGTERM"));
   lastRun.begin(home, undefined, port);
-  const ended = endLeftovers(process.pid, port);
+  const ended = phase("end what the last run left", () => endLeftovers(process.pid, port));
   if (ended.length > 0) diag.info("edit", `ended ${ended.length} process(es) the last run left (${[...new Set(ended)].join(", ")}): their work starts again`);
   // And on the way out: a quit, Edit.app closed or a server stopped leaves its FFmpeg and `claude` running for
   // nobody, with a new process id the next start can't tell apart (the 10-hour trial, Nov 4: a sound copy and a
@@ -357,45 +439,51 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   process.on("exit", () => {
     quitNative(() => endLeftovers(), QUIT_EXPORTS_MS);
   });
-  for (const [tool, path] of [
-    ["ffmpeg", tools.ffmpeg()],
-    ["ffprobe", tools.ffprobe()],
-  ] as const) {
-    let found = false;
-    try {
-      Bun.spawnSync([path, "-version"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-      found = true;
-    } catch {
-      found = false;
+  phase("FFmpeg looked for", () => {
+    for (const [tool, path] of [
+      ["ffmpeg", tools.ffmpeg()],
+      ["ffprobe", tools.ffprobe()],
+    ] as const) {
+      let found = false;
+      try {
+        Bun.spawnSync([path, "-version"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+        found = true;
+      } catch {
+        found = false;
+      }
+      if (!found) diag.warn("edit", `${tool} not found; importing and export need FFmpeg`);
     }
-    if (!found) diag.warn("edit", `${tool} not found; importing and export need FFmpeg`);
-  }
+  });
   diag.info("edit", `FFmpeg: ${tools.ffmpeg()} (${tools.bundled() ? "shipped with Edit" : "from PATH"})`);
   let store: Store;
   try {
-    store = Store.open(home);
+    store = phase("the projects opened", () => Store.open(home));
   } catch (error) {
     fail(`${home}: ${diag.messageOf(error)}`);
   }
-  initNative({
-    home: store.home,
-    cacheDir: store.cacheDir(),
-    ffmpeg: tools.ffmpeg(),
-    ffprobe: tools.ffprobe(),
+  phase("the engine", () => {
+    initNative({
+      home: store.home,
+      cacheDir: store.cacheDir(),
+      ffmpeg: tools.ffmpeg(),
+      ffprobe: tools.ffprobe(),
+    });
+    holdDataLock(store.home);
   });
-  holdDataLock(store.home);
   cloud.keepUploadJournalsIn(join(store.home, "uploads"));
   modelChoice.use(store.home);
-  const ip = tailscaleIp();
+  const tailscale = phase("Tailscale asked", () => [tailscaleIp(), tailscaleName()]);
   // Read again when a request names it and it wasn't there at start (Tailscale not up yet at a boot).
   readTailscaleWith(tailscaleLater);
-  const app = createApp({
-    store,
-    port,
-    allowedHosts: allowedHosts({ host, tailscale: [ip, tailscaleName()] }),
-    machine: hostname() ?? "this machine",
-    services: { exports: new ExportRegistry(home), updater: new update.Updater(home) },
-  });
+  const app = phase("the app", () =>
+    createApp({
+      store,
+      port,
+      allowedHosts: allowedHosts({ host, tailscale }),
+      machine: hostname() ?? "this machine",
+      services: { exports: new ExportRegistry(home), updater: new update.Updater(home) },
+    }),
+  );
   seams.cloudMedia.configurePlayback(app);
   // What happens, as one stream for `edit events` and `edit wait` (waits.ts), and the watches held here.
   waits.attach(app);
@@ -415,7 +503,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   const exportFolder = savedExportFolder(store.home);
   if (exportFolder !== null) void folderAccess.reach([exportFolder]);
   let signedIn: Promise<unknown> = Promise.resolve();
-  const background = () => {
+  const background = () => phase("the background work started", () => {
     // Smoothing waits while an export runs (previews and proxies do in the addon).
     pauseForExports(() => app.exports.localRunning?.() ?? app.exports.running());
     // A watermark's cells wait while a render someone waits on draws (#48), in the engine and in their headway's count.
@@ -436,7 +524,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     }
     // The cache kept by each project's state; a project with an effect rendering or removal pieces out is in work.
     busy.registerProjectWork((id) => effects.renderingLine(id) !== null || removalSchedule.progressOf(id).out > 0);
-    startCleaning(app);
+    phase("cache cleaning", () => startCleaning(app));
     // The farm's boat.dev machines, on the one machine set up to drive them (farm/boat.ts).
     startBoat(app);
     exportRoom.make = (wanted) => makeRoomAsync(app, wanted).then(() => {});
@@ -448,12 +536,12 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     registerChannelTools();
     // The Chrome effects, thumbnails and pages are drawn in, out of the Dock: on a Mac, Edit's own headless shell, fetched
     // in the background the first time and brought up to Chrome's stable release daily (chrome_devtools.ts).
-    prepareShell(store.home);
+    phase("the headless shell", () => prepareShell(store.home));
     // Coded effects (Edit V2): rendered as their code settles, and those left undone when Edit last closed.
-    effects.start(app);
+    phase("effects", () => effects.start(app));
     // The frame renderer started now, not by the first frame someone asks for (effect_frames.ts, #48).
-    effectFrames.warmRenderer();
-    changes.start(app);
+    phase("the frame renderer", () => effectFrames.warmRenderer());
+    phase("changes", () => changes.start(app));
     // A whole edit that ends with fixable flags gets one follow-up from Edit.
     // The script's comments, written on any Mac, reach the edit before each agent turn.
     agentHooks.beforeTurn = (project) => scriptSync.catchUpComments(app, project);
@@ -517,7 +605,11 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     optional("first prompt", () => firstPrompt.start(app));
     // Research goes to the cloud, so the project opened on another Mac has it.
     optional("research cloud", () => researchCloud.start(app));
-  };
+    // What they began that ends later, stages of the start until it does.
+    later("effects brought down", effects.atStart.broughtDown);
+    later("Script mode's scripts read", writer.atStart.primed);
+    later("removal resumed", removalSchedule.atStart.resumed, { after: removalSchedule.atStart.resuming, before: `removal's resume, ${removalSchedule.timing.resumeMs / 1000} s in` });
+  });
   if (asked.length === 0) background();
   let quitting = false;
   const quit = (code: number, why: string) => {
@@ -578,20 +670,22 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   // A throw nobody caught (a timer's, a stream's): said in the log, and Edit carries on, as for a
   // promise. It stopped the server, and Edit.app's window keeps no stderr, so nothing said why.
   process.on("uncaughtException", (error) => diag.error("server", `uncaught failure: ${diag.messageOf(error)}${error.stack ? `\n${error.stack}` : ""}`));
-  const router = buildRouter();
+  const router = phase("the routes", () => buildRouter());
   remoteAsk.useRouter(router);
   const servers: Server<unknown>[] = [];
-  for (const address of bindAddresses(host, port)) {
-    const shown = showAddress(address);
-    try {
-      servers.push(listen(app, router, address.ip, address.port) as Server<unknown>);
-      console.log(`edit: http://${shown}`);
-      // The first address is where map pages reach this server .
-      if (servers.length === 1) setListening(address.ip, address.port);
-    } catch (error) {
-      console.error(`edit: could not bind ${shown}: ${diag.messageOf(error)}`);
+  phase("listening", () => {
+    for (const address of bindAddresses(host, port)) {
+      const shown = showAddress(address);
+      try {
+        servers.push(listen(app, router, address.ip, address.port) as Server<unknown>);
+        console.log(`edit: http://${shown}`);
+        // The first address is where map pages reach this server .
+        if (servers.length === 1) setListening(address.ip, address.port);
+      } catch (error) {
+        console.error(`edit: could not bind ${shown}: ${diag.messageOf(error)}`);
+      }
     }
-  }
+  });
   if (servers.length === 0) fail(`nothing to listen on (is port ${port} taken?)`);
   console.log(`edit: data in ${home}`);
   // `edit` a command in this user's shells: a release, on its own data (not a trial server's).
@@ -620,13 +714,18 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     // First start of each installed nightly only (also works when an older
     // updater installed this build). Ordinary launches do no maintenance.
     if (RELEASE && NIGHTLY !== null && !process.env.CI && process.env.EDIT_CLAUDE_MAINTENANCE !== "0") seams.agentPanel(app).claudeSupport?.afterNightly(BUILD);
-    void Promise.race([signedIn.catch(() => undefined), Bun.sleep(20_000)]).then(() => resumeJobs(app));
+    const back = Promise.race([signedIn.catch(() => undefined), Bun.sleep(20_000)]);
+    later("the sign-in", back, { wait: true });
+    const resumed = back.then(() => resumeJobs(app));
+    later("the jobs a restart cut short resumed", resumed);
     wakeAfterTrouble(app);
     // A hold names what its JavaScript was in (#26), now the beat that lets the samples go runs (wakeAfterTrouble).
     thread.sampleHolds();
   };
-  if (asked.length === 0) afterListen();
-  else {
+  if (asked.length === 0) {
+    afterListen();
+    startupEnds();
+  } else {
     diag.info("edit", `waiting for ${asked.join(", ")} to answer (macOS may be asking) before reading Edit's cache and media there`);
     folderAccess.hold(
       folderAccess.reachRoots(asked).then(async () => {
@@ -638,6 +737,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
         try {
           background();
           afterListen();
+          startupEnds();
         } catch (error) {
           diag.error("edit", `starting once ${asked.join(", ")} answered: ${diag.messageOf(error)}`);
         }
@@ -659,13 +759,15 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   return { app, servers };
 }
 
-/** Runs a package's start-up step, whose service may not be available (then it's skipped, quietly). */
+/** Runs a package's start-up step, whose service may not be available (then it's skipped, quietly); a stage of the start. */
 function optional(area: string, work: () => void): void {
-  try {
-    work();
-  } catch (error) {
-    if (!seams.isUnavailable(error)) diag.warn(area, diag.messageOf(error));
-  }
+  phase(area, () => {
+    try {
+      work();
+    } catch (error) {
+      if (!seams.isUnavailable(error)) diag.warn(area, diag.messageOf(error));
+    }
+  });
 }
 
 /**
@@ -779,7 +881,8 @@ async function resumeJobs(app: App): Promise<void> {
   } catch (error) {
     diag.warn("jobs", `looking at imports waiting for the person: ${diag.messageOf(error)}`);
   }
-  void jobs.resume(app.store.home, {
+  // Awaited for the start's timings (each resumer has a minute at most to start: jobs.ts `started`).
+  await jobs.resume(app.store.home, {
     case: (job) => {
       project(job.project);
       // Carried on from what the job kept (script.carryOn: the same way Retry, a remote resume and unstick do). Nothing left to do: crossed off.

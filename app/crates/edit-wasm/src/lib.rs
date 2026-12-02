@@ -80,6 +80,24 @@ impl Rules {
 }
 
 /// Creates the engine on `canvas`. Fails when the browser has no WebGPU.
+/// A voice's polish (an audio clip's `voice`, `edit_core::Polisher`) run
+/// over a stretch of its sound in place, as the export's mix runs it: the
+/// page's player calls it with up to `POLISH_PREROLL` seconds of the clip's
+/// sound before the stretch it plays, mutes already in, one side already
+/// picked (mix.rs's order), and plays what comes after.
+#[wasm_bindgen(js_name = polishVoice)]
+pub fn polish_voice(
+    preset: &str,
+    rate: f64,
+    left: &mut [f32],
+    right: &mut [f32],
+) -> Result<(), JsValue> {
+    let preset: edit_core::VoicePolish =
+        serde_json::from_value(serde_json::Value::String(preset.to_owned())).map_err(js_error)?;
+    edit_core::Polisher::new(preset, rate).process_planar(left, Some(right));
+    Ok(())
+}
+
 #[wasm_bindgen(js_name = createEngine)]
 pub async fn create_engine(canvas: HtmlCanvasElement) -> Result<Engine, JsValue> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {

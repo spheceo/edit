@@ -867,6 +867,8 @@ pub struct AudioSegment {
     pub mutes: Vec<Mute>,
     /// Only this side of the source, in both ears (the clip's `channel`).
     pub channel: Option<SoundChannel>,
+    /// The clip's voice polish (`voice.rs`), run on its sound before volume and fades.
+    pub voice: Option<crate::VoicePolish>,
 }
 
 impl AudioSegment {
@@ -985,6 +987,7 @@ pub fn audio_segments(project: &Project) -> Vec<AudioSegment> {
                 volume_db,
                 mutes,
                 channel,
+                voice,
                 ..
             } => Some((
                 clip,
@@ -1005,6 +1008,7 @@ pub fn audio_segments(project: &Project) -> Vec<AudioSegment> {
                     cross_out: 0.0,
                     mutes: mutes.clone(),
                     channel: *channel,
+                    voice: *voice,
                 },
             )),
             _ => None,
@@ -1593,6 +1597,7 @@ mod tests {
                 channel: None,
                 crossfade: 0,
                 room: None,
+                voice: None,
             },
         });
         let segments = audio_segments(&project);
@@ -1709,6 +1714,7 @@ mod tests {
                     words_from: source_in + inside,
                     words_to: source_in + 3.0 - inside,
                 }),
+                voice: None,
             },
         };
         project.clips.push(sound("s1", 0, 10.0));

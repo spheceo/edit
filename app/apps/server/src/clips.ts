@@ -239,6 +239,7 @@ const VARIANTS: Record<(typeof CLIP_TYPES)[number], Struct> = {
     optional("channel", enumOf("SoundChannel", ["left", "right", "both", "stereo"])),
     field("crossfade", "i64", 0, (v) => v === 0),
     optional("room", { struct: SOUND_ROOM }),
+    optional("voice", enumOf("VoicePolish", ["crisp"])),
   ]),
   text: struct("Text", [
     required("text", "string"),

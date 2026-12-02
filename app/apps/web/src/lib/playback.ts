@@ -9,6 +9,8 @@ import { crossfadeGain, crossfades, type SoundEdges } from "@edit/types/crossfad
 import { clipEnd, projectDuration, validateClips, validateProject, volumeAt } from "./edit";
 import { peopleProblem } from "./people";
 import { mutePoints } from "./mutes";
+import { polishedChunk, polishFrom } from "./voicePolish";
+import type { PcmChunk } from "./decoder.protocol";
 import { bounded, heardRun, nativeAvailable, nativePreview, NativeTimeout, playLine, sourcesRetryMs, type NativeDrawn, type NativeExcerpt, type NativeRun, type NativeWhere } from "./nativePreview";
 import * as patches from "./patch";
 import { SmoothStream } from "./smoothStream";
@@ -2545,6 +2547,14 @@ class Preview {
     const lane = `a:${clip.id}`;
     lanes.add(lane);
     this.decoder.requestAudio(url, url, lane, time, media.duration, this.stretch(clip));
+    // A polished voice's sound before the playhead too: its polish runs from there (voicePolish.ts).
+    if (clip.voice !== undefined) {
+      const from = polishFrom(clip, time);
+      if (from < time - AUDIO_CHUNK_SECONDS) {
+        lanes.add(`${lane}:pre`);
+        this.decoder.requestAudio(url, url, `${lane}:pre`, from, media.duration, this.stretch(clip));
+      }
+    }
   }
 
   /** How much faster than its recording a clip's sound plays: its own speed, and the player's (at rest too, so the sound it warms is what the next play needs). */
@@ -2600,14 +2610,19 @@ class Preview {
         if (length <= 0) continue;
         const buffer = audio.createBuffer(pcm.channels.length, pcm.channels[0].length, pcm.sampleRate);
         // One side, or both mixed, in both ears when the clip says so, as the export's mix (mix.rs OneSide; equal power).
-        const both = (): Float32Array<ArrayBuffer> => {
-          const [left, right = left] = pcm.channels as [Float32Array, Float32Array?];
-          const mixed = new Float32Array(left.length);
-          for (let index = 0; index < left.length; index++) mixed[index] = (left[index]! + right[index]!) * Math.SQRT1_2;
-          return mixed;
+        const sided = (decoded: PcmChunk): Float32Array<ArrayBuffer>[] => {
+          const both = (): Float32Array<ArrayBuffer> => {
+            const [left, right = left] = decoded.channels as [Float32Array, Float32Array?];
+            const mixed = new Float32Array(left.length);
+            for (let index = 0; index < left.length; index++) mixed[index] = (left[index]! + right[index]!) * Math.SQRT1_2;
+            return mixed;
+          };
+          const side = clip.channel === "left" ? decoded.channels[0] : clip.channel === "right" ? (decoded.channels[1] ?? decoded.channels[0]) : clip.channel === "both" ? both() : null;
+          return decoded.channels.map((channel) => side ?? channel);
         };
-        const side = clip.channel === "left" ? pcm.channels[0] : clip.channel === "right" ? (pcm.channels[1] ?? pcm.channels[0]) : clip.channel === "both" ? both() : null;
-        pcm.channels.forEach((channel, index) => buffer.copyToChannel(side ?? channel, index));
+        // A polished voice (#32): its mutes go in before the polish, as the export's.
+        const voiced = clip.voice === undefined ? null : polishedChunk({ voice: clip.voice, source_in: clip.source_in, speed: clip.speed, mutes: clip.mutes }, chunk, stretch, (one) => this.decoder.pcm(url, one, stretch), sided);
+        (voiced ?? sided(pcm)).forEach((channel, index) => buffer.copyToChannel(channel, index));
         const source = audio.createBufferSource();
         source.buffer = buffer;
         source.playbackRate.value = 1; // Worker PCM is already stretched, with pitch preserved.
@@ -2636,7 +2651,7 @@ class Preview {
         }
         // Mutes (source seconds) on a gain of their own, at their exact times with the export's cosine ramps.
         let mute: GainNode | undefined;
-        if (clip.mutes?.length) {
+        if (clip.mutes?.length && voiced === null) {
           mute = audio.createGain();
           const playedFrom = start + late * pace;
           const sourceAt = (frameAt: number) => clip.source_in + (frameAt - clip.start) / fps * clip.speed;

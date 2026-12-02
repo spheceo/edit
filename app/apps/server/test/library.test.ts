@@ -272,6 +272,36 @@ test("measure_audio and set_loudness read the files' analysis as heard", async (
   }
 });
 
+test("voice_polish sets a clip's voice, by clip, track or every voice-over, and takes it off", async () => {
+  const { app, cleanup, dir } = fixtureHome("library-polish");
+  try {
+    const id = await withSound(app, dir);
+    const call = async (name: string, args: Record<string, unknown>) =>
+      ((await dispatch(app, { id: 1, method: "tools/call", params: { name, arguments: args } }, null)) as {
+        result: { content: { text: string }[]; isError: boolean };
+      }).result;
+    const voiceOf = (clip: string) => (app.store.get(id)!.project.clips.find((item) => item.id === clip) as AudioClip).voice;
+    expect((await call("voice_polish", { clips: ["c2"] })).content[0]!.text).toContain("1 clip(s) polished crisp");
+    expect([voiceOf("c1"), voiceOf("c2")]).toEqual([undefined, "crisp"]);
+    expect((await call("voice_polish", { track: "A1", preset: "crisp" })).isError).toBe(false);
+    expect(voiceOf("c1")).toBe("crisp");
+    expect((await call("voice_polish", { clips: ["c1", "c2"], preset: "none" })).content[0]!.text).toBe("2 clip(s) as recorded again: c1, c2");
+    expect([voiceOf("c1"), voiceOf("c2")]).toEqual([undefined, undefined]);
+    // Neither is a voice-over; a preset it doesn't know; nothing named.
+    expect((await call("voice_polish", { all_voiceovers: true })).content[0]!.text).toBe("no voice-over in this edit");
+    expect((await call("voice_polish", { clips: ["c1"], preset: "warm" })).content[0]!.text).toBe('preset is "crisp" or "none" ("none" takes it off)');
+    expect((await call("voice_polish", {})).content[0]!.text).toBe("give clips, a track or all_voiceovers: true");
+    // A voice-over by name: all_voiceovers finds it.
+    await app.store.update(id, "test", (project) => {
+      project.clips.find((item) => item.id === "c2")!.name = "Voice-over";
+    });
+    expect((await call("voice_polish", { all_voiceovers: true })).content[0]!.text).toContain(": c2");
+    expect(voiceOf("c2")).toBe("crisp");
+  } finally {
+    cleanup();
+  }
+});
+
 test("a sound with no speech to match under says how to ask instead", async () => {
   driveFolders();
   const { app, cleanup, native } = fixtureHome("library-under");

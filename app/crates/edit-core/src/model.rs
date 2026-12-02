@@ -898,6 +898,12 @@ pub enum ClipContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
         room: Option<SoundRoom>,
+        /// A voice's polish run on its sound as it's mixed (`voice.rs`): the
+        /// file and its words stay as they are (#32: "any way to make it
+        /// sound more crisp?"). None: as recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        voice: Option<crate::VoicePolish>,
     },
     Text {
         text: String,
@@ -3118,9 +3124,20 @@ mod validation_tests {
             channel: None,
             crossfade: 0,
             room: None,
+            voice: None,
         })
         .unwrap();
         assert!(!silent.contains("room"));
+        assert!(!silent.contains("voice"));
+        let crisp: ClipContent =
+            serde_json::from_str(r#"{"type":"audio","media":"m","voice":"crisp"}"#).unwrap();
+        assert!(matches!(
+            crisp,
+            ClipContent::Audio {
+                voice: Some(crate::VoicePolish::Crisp),
+                ..
+            }
+        ));
         assert!(!silent.contains("mutes"));
         assert!(!silent.contains("channel"));
         let left: ClipContent =

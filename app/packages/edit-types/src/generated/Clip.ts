@@ -16,6 +16,7 @@ import type { SoundRoom } from "./SoundRoom";
 import type { TextAnimation } from "./TextAnimation";
 import type { TextStyle } from "./TextStyle";
 import type { Transform } from "./Transform";
+import type { VoicePolish } from "./VoicePolish";
 import type { WaveformStyle } from "./WaveformStyle";
 
 export type Clip = { id: string, track: string, 
@@ -97,7 +98,13 @@ crossfade?: number,
  * file's words on every save (the server's `sound_room.ts`); None
  * (no words known): a crossfade goes as far as the file does.
  */
-room?: SoundRoom, } | { "type": "text", text: string, style: TextStyle, transform: Transform, animation: TextAnimation, opacity: number, 
+room?: SoundRoom, 
+/**
+ * A voice's polish run on its sound as it's mixed (`voice.rs`): the
+ * file and its words stay as they are (#32: "any way to make it
+ * sound more crisp?"). None: as recorded.
+ */
+voice?: VoicePolish, } | { "type": "text", text: string, style: TextStyle, transform: Transform, animation: TextAnimation, opacity: number, 
 /**
  * Frames from the clip start at which each word appears (the `words` preset).
  */

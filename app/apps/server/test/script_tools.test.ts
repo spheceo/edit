@@ -301,11 +301,16 @@ test("place_voiceovers with some recordings keeps the cut-ins they don't read", 
     const placed = app.store.get(id)!.project.clips.find((clip) => clip.type === "audio" && clip.media === "a1");
     expect(placed?.duration).toBe(447);
     expect(placed?.type === "audio" && placed.source_in + placed.duration / 30 <= 14.92).toBe(true);
-    // A new take of the first cut-in only: the second keeps its voice-over.
+    // The voice polished (voice_polish, #32), then a new take of the first cut-in only: the second keeps its voice-over, the new take is polished too.
+    await app.store.update(id, "test", (project) => {
+      for (const clip of project.clips) if (clip.type === "audio" && clip.name === "Voice-over") clip.voice = "crisp";
+    });
     const answer = await call({ media_ids: ["a1"] });
     expect(answer).toContain("its voice-over stays");
     expect(voiced()).toEqual(["a1", "a2"]);
-    expect(app.store.get(id)!.project.clips.filter((clip) => clip.name === "Voice-over").length).toBe(2);
+    const takes = app.store.get(id)!.project.clips.filter((clip) => clip.name === "Voice-over");
+    expect(takes.length).toBe(2);
+    expect(takes.map((clip) => clip.type === "audio" && clip.voice)).toEqual(["crisp", "crisp"]);
   } finally {
     cleanup();
   }

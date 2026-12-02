@@ -1719,6 +1719,43 @@
     "name": "set_loudness"
   },
   {
+    "description": "Makes a voice sound clearer (a review note asking for a crisper voice-over): a fixed polish run on the clips' sound wherever it plays (playback, previews, the export), never on a copy of the file, so word times, mutes and re-voicing still point at the recording. \"crisp\": a high-pass at 90 Hz, a gentle cut at 280 Hz, presence at 4.2 kHz, air above 9.5 kHz, a de-esser and light compression, its loudness kept where it was. Voice-overs made after this in the edit take it too. \"none\" takes it off. Give clips, a track or all_voiceovers.",
+    "inputSchema": {
+      "properties": {
+        "all_voiceovers": {
+          "description": "Every voice-over clip in the edit.",
+          "type": "boolean"
+        },
+        "clips": {
+          "description": "Audio clip ids (a picture clip stands for its linked sound).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "preset": {
+          "description": "\"crisp\" (default) or \"none\".",
+          "enum": [
+            "crisp",
+            "none"
+          ],
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        },
+        "track": {
+          "description": "Every clip on this audio track (its id or its label, e.g. A2).",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "voice_polish"
+  },
+  {
     "description": "Bring the footage's own speech to the voice-overs' level: each footage sound clip's volume_db is set from what's said in it (first word to last, by its transcript); a clip with nothing said takes its file's nearest clip's gain. Quiet interrogation rooms played 15 LU under the narration; the export's limiter takes the peaks.",
     "inputSchema": {
       "properties": {
@@ -2105,6 +2142,10 @@
     "description": "Render one frame exactly as it will export and return it as an image. Give time (seconds) or frame.",
     "inputSchema": {
       "properties": {
+        "wait_for_effects": {
+          "description": "Wait (up to 10 min) for the coded effects in the frame to finish rendering first. Without it, effects not rendered yet are named under the picture with their progress.",
+          "type": "boolean"
+        },
         "frame": {
           "type": "integer"
         },
@@ -2129,6 +2170,10 @@
     "description": "Render evenly spaced frames between start and end (seconds) into one grid image, to review motion or many moments at once. Each frame is labelled with its number and time, a ruler over each row; the sheet is sized for the model's eyes: 160 tokens and 140 a frame, at most 1,300 (detail \"fine\": twice that). Or times: any moments side by side.",
     "inputSchema": {
       "properties": {
+        "wait_for_effects": {
+          "description": "Wait (up to 10 min) for the coded effects in the frame to finish rendering first. Without it, effects not rendered yet are named under the picture with their progress.",
+          "type": "boolean"
+        },
         "columns": {
           "description": "Default: the grid that draws the frames largest.",
           "type": "integer"

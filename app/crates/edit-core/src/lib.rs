@@ -8,8 +8,10 @@ mod model;
 pub mod patch;
 mod sections;
 mod timeline;
+mod voice;
 
 pub use eval::*;
 pub use model::*;
 pub use sections::*;
 pub use timeline::*;
+pub use voice::*;

@@ -19,7 +19,10 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use edit_core::{crossfade_gain, mute_gain, AudioSegment, Mute, SoundChannel, MUTE_FADE_SECONDS};
+use edit_core::{
+    crossfade_gain, mute_gain, AudioSegment, Mute, Polisher, SoundChannel, MUTE_FADE_SECONDS,
+    POLISH_PREROLL,
+};
 
 pub const RATE: usize = 48_000;
 /// Frames mixed at a time (4 s: 1.5 MB of stereo float).
@@ -392,6 +395,40 @@ impl Source for OneSide {
     }
 }
 
+/// A source with a voice's polish run over it (an audio clip's `voice`,
+/// `edit_core::Polisher`), opened `skip` frames early on its own clip's
+/// sound so the chain has settled where the part starts: a play from the
+/// middle of a voice-over, or a kept block of it, sounds as the whole export does.
+struct Polished {
+    inner: Box<dyn Source>,
+    polisher: Polisher,
+    skip: usize,
+}
+
+impl Source for Polished {
+    fn read(&mut self, out: &mut [f32]) -> Result<usize, String> {
+        while self.skip > 0 {
+            let wanted = self.skip.min(out.len() / 2);
+            if wanted == 0 {
+                break;
+            }
+            let buffer = out.get_mut(..wanted * 2).unwrap_or_default();
+            let got = self.inner.read(buffer)?;
+            if got == 0 {
+                self.skip = 0;
+                return Ok(0);
+            }
+            self.polisher
+                .process(buffer.get_mut(..got * 2).unwrap_or_default());
+            self.skip -= got;
+        }
+        let frames = self.inner.read(out)?;
+        self.polisher
+            .process(out.get_mut(..frames * 2).unwrap_or_default());
+        Ok(frames)
+    }
+}
+
 /// Opens the decoder for a part: native at speed 1 where AVFoundation reads
 /// the file, FFmpeg otherwise, with only one side heard when the clip says so.
 struct Sources {
@@ -413,6 +450,31 @@ impl Sources {
     }
 
     fn open(&mut self, part: &Part) -> Result<Box<dyn Source>, String> {
+        let Some(preset) = part.segment.voice else {
+            return self.sided(part);
+        };
+        // Up to POLISH_PREROLL seconds of the clip's own sound before the part, run and let go.
+        let segment = &part.segment;
+        let speed = segment.speed.max(1e-6);
+        let pre = POLISH_PREROLL
+            .min(part.elapsed)
+            .min(segment.source_in / speed)
+            .max(0.0);
+        let skip = (pre * RATE as f64).floor() as usize;
+        let pre = skip as f64 / RATE as f64;
+        let mut earlier = part.clone();
+        earlier.segment.source_in -= pre * speed;
+        earlier.segment.start -= pre;
+        earlier.segment.duration += pre;
+        earlier.elapsed -= pre;
+        Ok(Box::new(Polished {
+            inner: self.sided(&earlier)?,
+            polisher: Polisher::new(preset, RATE as f64),
+            skip,
+        }))
+    }
+
+    fn sided(&mut self, part: &Part) -> Result<Box<dyn Source>, String> {
         let inner = self.decoder(part)?;
         Ok(match part.segment.channel {
             None | Some(SoundChannel::Stereo) => inner,
@@ -1079,10 +1141,13 @@ fn block_key(parts: &[Part], frames: usize) -> String {
             segment.fade_out = 0.0;
             segment.cross_out = 0.0;
         }
-        // Where in its clip it plays matters only to a fade or a volume curve heard here.
-        let clock = hears_in || hears_out || !segment.volume_keys.is_empty();
+        // Where in its clip it plays matters only to a fade, a volume curve or a voice's polish (its preroll) heard here.
+        let clock =
+            hears_in || hears_out || !segment.volume_keys.is_empty() || segment.voice.is_some();
+        // A sound with no polish is named as before there was one, so no block made then is made again.
+        let said = format!("{segment:?}").replace(", voice: None }", " }");
         format!(
-            "{segment:?}|{}|{}",
+            "{said}|{}|{}",
             if clock { part.elapsed } else { 0.0 }.to_bits(),
             if hears_out { part.original } else { 0.0 }.to_bits()
         )
@@ -1977,6 +2042,7 @@ mod tests {
             cross_out: 0.0,
             mutes: vec![],
             channel: None,
+            voice: None,
         }
     }
 
@@ -2422,6 +2488,54 @@ mod tests {
             );
         }
         assert!(left(&out, 1.2).abs() < 1e-6, "ends with the clip");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A polished voice (#32) changes the sound, and a span starting partway
+    /// into it (a play from the playhead, a kept block) sounds as the whole does there.
+    #[test]
+    fn a_polished_voice_sounds_the_same_from_anywhere_in_it() {
+        let dir = temp_dir("polish");
+        let path = dir.join("voice.wav");
+        // A buzz with harmonics, in syllables.
+        let made = crate::util::ffmpeg_command()
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(
+                "aevalsrc='(0.2*sin(2*PI*140*t)+0.1*sin(2*PI*280*t)+0.05*sin(2*PI*4200*t)+0.04*sin(2*PI*9800*t))*lt(mod(t,0.25),0.18)':s=48000:d=10",
+            )
+            .args(["-c:a", "pcm_f32le"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut plain = segment(0.0, 9.0, 0.5);
+        let plain_out = mixed_with(false, &[part(&path, plain.clone())], RATE * 9);
+        plain.voice = Some(edit_core::VoicePolish::Crisp);
+        let whole = mixed_with(false, &[part(&path, plain.clone())], RATE * 9);
+        let differs = whole
+            .iter()
+            .zip(&plain_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(differs > 0.01, "the polish changed nothing: {differs}");
+        // 5–7 s of the timeline on its own.
+        let cut = parts(&[plain], |_| Some(path.clone()), 5.0, 2.0);
+        let span = mixed_with(false, &cut, RATE * 2);
+        let from = RATE * 5 * 2;
+        let worst = span
+            .iter()
+            .zip(&whole[from..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let at = span
+            .iter()
+            .zip(&whole[from..])
+            .position(|(a, b)| (a - b).abs() >= worst)
+            .unwrap();
+        assert!(
+            worst < 0.002,
+            "from the middle: worst difference {worst} at {at}"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

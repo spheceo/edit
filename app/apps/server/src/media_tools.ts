@@ -1,5 +1,5 @@
 // The media package's MCP tools (list_library, add_from_library, set_loudness,
-// level_footage, measure_audio, smooth_slow_motion, map_view) and routes (the
+// voice_polish, level_footage, measure_audio, smooth_slow_motion, map_view) and routes (the
 // library, the map pages Chrome renders, the Drive link and the agent panel).
 // `registerMediaTools()` registers the tools (the server's entry point calls
 // it, as it calls registerEditingTools); `routes(router)` adds the routes.
@@ -191,6 +191,55 @@ async function setLoudness({ app, args, projectId }: ToolCall): Promise<Content[
   );
 }
 
+/** The voice polishes a clip can take (edit-core's VoicePolish), and "none" to take one off. */
+const VOICE_PRESETS = ["crisp", "none"] as const;
+
+/**
+ * A voice's polish on audio clips (#32, a review note: "for your VO, do you
+ * think there's any way to make it sound more crisp?"): the clip's `voice`,
+ * which the mix runs on its sound in playback, previews and the export
+ * (edit-core voice.rs), so its file, words, mutes and re-voicing stay as
+ * they are. Picture clips given stand for their linked sound.
+ */
+async function voicePolish({ app, args, projectId }: ToolCall): Promise<Content[]> {
+  const preset = typeof args.preset === "string" ? args.preset : "crisp";
+  if (!(VOICE_PRESETS as readonly string[]).includes(preset)) throw new Error(`preset is ${VOICE_PRESETS.map((one) => `"${one}"`).join(" or ")} ("none" takes it off)`);
+  const project = live(app, projectId).project;
+  const sounds = new Set<string>();
+  const soundOf = (id: string) => {
+    const clip = clipOf(project, id);
+    if (clip === undefined) throw new Error(`no clip ${id}`);
+    const found = clip.type === "audio" ? [clip] : project.clips.filter((other) => other.type === "audio" && clip.link != null && other.link === clip.link);
+    if (found.length === 0) throw new Error(`${id} has no sound`);
+    for (const one of found) sounds.add(one.id);
+  };
+  if (bool(args.all_voiceovers) === true) {
+    for (const clip of project.clips) if (seams.voiceover.isVoiceover(project, clip)) sounds.add(clip.id);
+    if (sounds.size === 0) throw new Error("no voice-over in this edit");
+  }
+  if (typeof args.track === "string") {
+    const track = project.tracks.find((one) => one.id === args.track || trackLabel(project, one.id) === args.track);
+    if (track === undefined || track.kind !== "audio") throw new Error(`no audio track ${args.track}`);
+    for (const clip of project.clips) if (clip.track === track.id) sounds.add(clip.id);
+  }
+  if (args.clips !== undefined && args.clips !== null) for (const id of strings(args.clips, "clips: ")) soundOf(id);
+  if (sounds.size === 0) throw new Error("give clips, a track or all_voiceovers: true");
+  const ids = [...sounds].sort(compareStrings);
+  await app.store.update(projectId, ORIGIN, (edited) => {
+    for (const id of ids) {
+      const clip = edited.clips.find((item) => item.id === id);
+      if (clip?.type !== "audio") continue;
+      if (preset === "none") delete clip.voice;
+      else clip.voice = preset as NonNullable<AudioClip["voice"]>;
+    }
+  });
+  return text(
+    preset === "none"
+      ? `${ids.length} clip(s) as recorded again: ${ids.join(", ")}`
+      : `${ids.length} clip(s) polished ${preset} (heard in playback and the export; the files, words and mutes are as they were, loudness kept): ${ids.join(", ")}`,
+  );
+}
+
 async function levelFootage({ app, args, projectId }: ToolCall): Promise<Content[]> {
   const project = live(app, projectId).project;
   const { target, levels } = await footageLevels.levelFootage(app, project, num(args.loudness) ?? undefined, bool(args.only_untouched) ?? false);
@@ -317,6 +366,7 @@ const TOOLS: [string, (call: ToolCall) => Promise<Content[]>][] = [
   ["list_library", listLibrary],
   ["add_from_library", addFromLibrary],
   ["set_loudness", setLoudness],
+  ["voice_polish", voicePolish],
   ["level_footage", levelFootage],
   ["measure_audio", measureAudio],
   ["smooth_slow_motion", smoothSlowMotion],

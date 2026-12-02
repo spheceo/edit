@@ -71,5 +71,6 @@ export type * from "./TimelineMarker";
 export type * from "./Track";
 export type * from "./TrackKind";
 export type * from "./Transform";
+export type * from "./VoicePolish";
 export type * from "./WaveformKind";
 export type * from "./WaveformStyle";

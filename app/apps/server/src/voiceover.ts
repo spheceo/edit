@@ -102,6 +102,9 @@ export async function place(app: App, id: string, given: string[] | null, only?:
       if (block.kind === "narration" && block.voiceover !== undefined && block.voiceover !== null) previous.set(index, block.voiceover);
     });
     const before = project.clips.find((clip) => [...previous.values()].includes(clip.id))?.track;
+    // A voice polished in this edit (voice_polish) stays polished in the takes placed after it.
+    const polish = project.clips.find((clip) => clip.type === "audio" && clip.voice !== undefined && isVoiceover(project, clip));
+    const voice = polish?.type === "audio" ? polish.voice : undefined;
     const track = before !== undefined && trackOf(project, before) !== undefined ? before : addTrack(project, "audio");
     const drop = (index: number) => {
       const old = previous.get(index);
@@ -204,6 +207,7 @@ export async function place(app: App, id: string, given: string[] | null, only?:
           source_in: from,
           speed: 1,
           volume_db: 0,
+          ...(voice !== undefined ? { voice } : {}),
         }),
       );
       voiceovers.set(index, clipId);

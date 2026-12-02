@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 
-import { archiveExportFile, archiveFinished, beingRead, chunkFolder, deleteExport, dropArchived, dropKept, exportCloud, ExportRegistry, holdExport, listExports, restorePrevious, resumeSnapshot, room, roomWanted, stall, withExport } from "../src/exports.ts";
+import { archiveExportFile, archiveFinished, beingRead, chunkFolder, deleteExport, dropArchived, dropKept, EngineAbandoned, exportCloud, ExportRegistry, holdExport, listExports, restorePrevious, resumeSnapshot, room, roomWanted, stall, withExport } from "../src/exports.ts";
 import type { Project } from "../src/model.ts";
 import * as jobs from "../src/jobs.ts";
 import * as capacity from "../src/export_capacity.ts";
@@ -1023,4 +1023,40 @@ test("an export's room is one sum at its start, as it begins and when the disk r
   expect(expectedBytes(high, plan, 30, { ...last, size: 9e9 })).toBe(bytes);
   expect(expectedBytes(high, plan, 30, null)).toBe(bytes);
   expect(expectedBytes(high, { ...plan, end: 85_725 / 2 }, 30, last)).toBe(Math.ceil(0.75e9 * 1.25));
+});
+
+test("signed out, an export of footage on this computer keeps its own failure: an engine given up on goes again by itself, never waiting for a sign-in it doesn't need (the Dec 1 review of #23)", async () => {
+  const token = process.env.EDIT_RELAY_TOKEN;
+  delete process.env.EDIT_RELAY_TOKEN;
+  const { dir, home, store, app, native, cleanup } = fixtureHome("export-signed-out-local");
+  const registry = new ExportRegistry(home);
+  app.exports = registry;
+  const plan = spyOn(native, "exportPlan").mockReturnValue({ plan: { start: 0, end: 30, width: 64, height: 36, audio: false }, fps: 30 });
+  const archive = spyOn(exportCloud, "enabled").mockReturnValue(false);
+  const render = spyOn(native.ExportJob, "start").mockImplementation(() => ({ cancel: () => {}, wait: async () => { throw new EngineAbandoned("the video's render", 60_000); } }));
+  const free = room.free;
+  room.free = () => 1e15;
+  try {
+    const tape = `${dir}/tape.mp4`;
+    fs.writeFileSync(tape, "");
+    const id = store.create("Local tape", { width: 64, height: 36, fps: 30 }).project.id;
+    await store.update(id, "test", (p) => {
+      p.media.push({ id: "m", name: "tape", path: tape, kind: "video", duration: 60, width: 64, height: 36, fps: 30, has_audio: false });
+      p.clips.push(clip({ id: "c", track: p.tracks[0]!.id, start: 0, duration: 30, type: "video", media: "m" }));
+    });
+    await registry.start(store, app.library, store.get(id)!.project, native.exportDefaults(), `${dir}/out.mp4`, { drive: false, keepLocal: true });
+    for (let tries = 0; registry.runningFor(id) !== null && tries < 200; tries++) await Bun.sleep(5);
+    expect(render).toHaveBeenCalled();
+    const job = jobs.get(home, jobs.keyOf("export", id));
+    expect(job).toMatchObject({ state: "waiting" });
+    expect(job!.why).not.toMatch(/Sign in/);
+    expect(job!.why).toMatch(/made no progress/);
+  } finally {
+    if (token !== undefined) process.env.EDIT_RELAY_TOKEN = token;
+    room.free = free;
+    render.mockRestore();
+    archive.mockRestore();
+    plan.mockRestore();
+    cleanup();
+  }
 });

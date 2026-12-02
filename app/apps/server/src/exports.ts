@@ -429,6 +429,9 @@ export function signedOutFor(project: Project, start: number, end: number): stri
   return remote ? SIGN_IN_TO_EXPORT : null;
 }
 
+/** The relay's or this Edit's previews' refusal of a read signed out (401, or 503 from the previews), in an export's error. */
+const REFUSED_SIGNED_OUT = /(?:Server returned |HTTP error |\()(?:401|503)\b|401 Unauthori[sz]ed|503 Service Unavailable/i;
+
 /** An engine job told to stop that never ended (`abandon`): passing trouble, tried again by itself on a fresh job. */
 export class EngineAbandoned extends failure.StoodStill {}
 
@@ -2381,7 +2384,10 @@ export class ExportRegistry implements seams.Exports {
       // and goes again by itself, a fresh job (jobs.ts `wait`, the export resumer), as trouble that passes.
       // Signed out meanwhile (or refused the sign-in) under a read from the cloud: it waits for a sign-in, not the passing
       // schedule's next try into the same refusal (#23).
-      if (!cloud.enabled() && failure.surely(failedWith ?? result.error) === "passing") failedWith = new failure.SignedOut(SIGN_IN_TO_EXPORT);
+      // Only where the sign-out is what it ran into: footage only the cloud has, or the relay's or previews' own refusal.
+      // Footage on this computer keeps its own failure (an engine given up on or a render's remake timing out still goes
+      // again by itself, below), never waiting for a sign-in it doesn't need (the Dec 1 review of #23).
+      if (!cloud.enabled() && failure.surely(failedWith ?? result.error) === "passing" && (signedOutFor(project, plan.start, plan.end) !== null || REFUSED_SIGNED_OUT.test(result.error))) failedWith = new failure.SignedOut(SIGN_IN_TO_EXPORT);
       if (failedWith instanceof EngineAbandoned || failedWith instanceof RemakeTimedOut) jobs.wait(this.home, running.key, failedWith);
       // The line dropped while it read its footage from the cloud (failure.ts knows the words: nothing it doesn't
       // recognise waits here, an export's own refusals are plain errors): it waits and goes again by itself, at once

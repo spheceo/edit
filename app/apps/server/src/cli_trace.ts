@@ -65,13 +65,23 @@ function query(pairs: Record<string, string | undefined>): string {
   return out.toString();
 }
 
+/**
+ * This machine's spans since `from`: with Edit running, it's asked first for what's open (which writes what it holds:
+ * a span that ended in the last second is in the file once that answers), then the file is read.
+ */
+async function localSpans(from: number): Promise<SpanRecord[]> {
+  const open = (await running()) ? (await api<{ spans: SpanRecord[] }>("GET", "/api/trace/open")).spans : [];
+  return traceRead.withOpen(await traceRead.read(join(target.home, "logs"), from), open);
+}
+
 // ---------------------------------------------------------------- edit timeline
 
 async function timelineCommand(given: Flags): Promise<void> {
   const id = given.rest[0];
   if (id === undefined) throw new Error("usage: edit timeline <export|turn|task id, job key or project> [--since 7d] [--mac <name>] [--json]");
   const mac = given.get("mac");
-  const from = sinceOf(given, null);
+  // Another Mac's: a week back unless said (each day is a cloud list).
+  const from = sinceOf(given, mac === undefined ? null : logRead.MAC_BACK_MS);
   let line: traceRead.Timeline | null;
   if (mac !== undefined && (await running())) {
     const answer = await api<{ job: SpanRecord | null; spans?: SpanRecord[]; others?: SpanRecord[] }>("GET", `/api/trace/timeline?${query({ id, mac, since: given.get("since") })}`);
@@ -81,14 +91,11 @@ async function timelineCommand(given: Flags): Promise<void> {
     if (mac !== undefined) {
       await adminHere();
       spans = await logRead.remoteSpans(await logRead.macNamed(mac), from);
-    } else {
-      spans = await traceRead.read(join(target.home, "logs"), from);
-      if (await running()) spans = traceRead.withOpen(spans, (await api<{ spans: SpanRecord[] }>("GET", "/api/trace/open")).spans);
-    }
+    } else spans = await localSpans(from);
     line = traceRead.timeline(spans, id);
   }
   if (line === null) throw new Error(`no job ${id} in the timings${mac === undefined ? " here" : ` ${mac} sent`}: an export's or turn's id, a task id (edit tasks), a job key (edit jobs) or a project; edit timings lists what was timed`);
-  if (given.json) console.log(JSON.stringify(logRead.timelineAnswer(line, columns()), null, 2));
+  if (given.json) console.log(JSON.stringify(await logRead.timelineAnswer(line, columns()), null, 2));
   else console.log(traceRead.timelineText(line, columns()));
 }
 
@@ -106,7 +113,7 @@ async function timingsCommand(given: Flags): Promise<void> {
     if (mac !== undefined) {
       await adminHere();
       spans = await logRead.remoteSpans(await logRead.macNamed(mac), from);
-    } else spans = await traceRead.read(join(target.home, "logs"), from);
+    } else spans = await localSpans(from);
     found = traceRead.stats(spans, filter);
   }
   if (given.json) console.log(JSON.stringify(found, null, 2));
@@ -126,9 +133,11 @@ async function logsCommand(given: Flags): Promise<void> {
   // As it always was: the last lines, then (-f) what's written after.
   if (!filtered) return tail(path, count, follow, null);
   if (follow && (mac !== undefined || picks.job !== undefined)) throw new Error("-f follows this machine's log as it's written: not with --mac or --job");
-  const from = sinceOf(given, picks.job !== undefined ? null : 2 * 3_600_000);
+  // A job's lines from its start (another Mac's: its timings a week back unless said); else the last two hours.
+  const from = sinceOf(given, picks.job === undefined ? 2 * 3_600_000 : mac === undefined ? null : logRead.MAC_BACK_MS);
   let picked: logRead.Picked;
-  if (mac !== undefined && (await running())) {
+  // Another Mac's through the running Edit's sign-in; a job here through the running Edit, which has it if it's running.
+  if ((mac !== undefined || picks.job !== undefined) && (await running())) {
     picked = await api("GET", `/api/host/logs?${query({ mac, since: given.get("since"), lines: String(count), ...picks })}`);
   } else {
     if (mac !== undefined) await adminHere();

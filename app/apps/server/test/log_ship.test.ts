@@ -2,7 +2,7 @@
 // without quitting, sent to the team's cloud as they happen, so an admin reads
 // them with that Mac off (Sphe, Nov 15).
 
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { join } from "node:path";
 
@@ -229,4 +229,25 @@ test("lines are picked in the Mac's time zone, by level, area and pattern, each 
   expect(logShip.pick([chunk], { from, area: "media", limit: 500 }).lines).toEqual(chunk.lines.slice(4));
   const last = logShip.pick([chunk], { from, limit: 1 });
   expect(last).toEqual({ matched: 3, lines: chunk.lines.slice(4) });
+});
+
+test("picked off the thread a step at a time, the same lines; and a pull asks for no day R2 no longer keeps", async () => {
+  const chunk = { tz: 0, lines: Array.from({ length: 9000 }, (_, n) => `2026-11-15 10:00:${String(n % 60).padStart(2, "0")}.000 ${n % 7 === 0 ? "WARN" : "INFO"} [http] line ${n}`) };
+  let breaths = 0;
+  const options = { from: 0, level: "warn", grep: "line \\d*3$", limit: 50 };
+  const picked = await logShip.pickAsync([chunk], options, async () => void breaths++);
+  expect(picked).toEqual(logShip.pick([chunk], options));
+  expect(picked.matched).toBeGreaterThan(50);
+  expect(breaths).toBeGreaterThanOrEqual(2);
+  // From 0 (no `since`): one list a day for the days R2 keeps, never one for every day since 1970.
+  const box = scratch("log-ship-pull");
+  const lists = spyOn(cloud, "list").mockResolvedValue([]);
+  try {
+    expect(await logShip.pullLogs("kenobi", 0, box.dir)).toEqual([]);
+    expect(lists.mock.calls.length).toBeLessThanOrEqual(logShip.KEPT_DAYS + 1);
+    expect(lists.mock.calls.length).toBeGreaterThanOrEqual(logShip.KEPT_DAYS);
+  } finally {
+    lists.mockRestore();
+    box.cleanup();
+  }
 });

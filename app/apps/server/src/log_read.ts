@@ -19,6 +19,12 @@ import { breather } from "./thread.ts";
 import * as trace from "./trace.ts";
 import * as traceRead from "./trace_read.ts";
 
+/** How far back another Mac's timings are looked for when no `since` says (each day is a cloud list; R2 keeps 30). */
+export const MAC_BACK_MS = 7 * 86_400_000;
+
+/** A breath that never waits (the CLI's: no one else waits on its thread). */
+const straight = async (): Promise<void> => {};
+
 /** Where another Mac's chunks are kept once fetched (a chunk never changes, so each is fetched once). */
 export const PULLED = join(os.tmpdir(), "edit-remote");
 
@@ -76,16 +82,22 @@ export async function localLog(dir: string, from: number, kept = diag.rotation.k
 }
 
 /** `mac`'s log chunks sent since `from` (fetched once each), oldest first, and the time the latest was sent. */
-export async function remoteLog(mac: string, from: number): Promise<{ chunks: Chunk[]; latest: number | null }> {
+export async function remoteLog(mac: string, from: number, breathe: () => Promise<void> = straight): Promise<{ chunks: Chunk[]; latest: number | null }> {
   const paths = await logShip.pullLogs(mac, from, join(PULLED, "logs", mac));
-  return { chunks: paths.map((path) => logShip.readSent(path)), latest: paths.length === 0 ? null : logShip.keyTime(paths.at(-1)!) };
+  const chunks: Chunk[] = [];
+  // Read and unzipped off the thread, a chunk at a time.
+  for (const path of paths) {
+    chunks.push(await logShip.readSentAsync(path));
+    await breathe();
+  }
+  return { chunks, latest: paths.length === 0 ? null : logShip.keyTime(paths.at(-1)!) };
 }
 
 /** `mac`'s timings sent since `from`. */
-export async function remoteSpans(mac: string, from: number): Promise<trace.SpanRecord[]> {
+export async function remoteSpans(mac: string, from: number, breathe: () => Promise<void> = straight): Promise<trace.SpanRecord[]> {
   const paths = await logShip.pullTimings(mac, from, join(PULLED, "logs", mac));
   const out: trace.SpanRecord[] = [];
-  for (const path of paths) out.push(...traceRead.parse(Buffer.from(Bun.gunzipSync(fs.readFileSync(path))).toString("utf8")));
+  for (const path of paths) out.push(...(await traceRead.parseAsync((await logShip.readSentAsync(path)).lines.join("\n"), breathe)));
   return out;
 }
 
@@ -135,15 +147,16 @@ export function jobLines(line: traceRead.Timeline): { from: number; to: number; 
 }
 
 /** The log lines `query` picks, here or on another Mac. */
-export async function logs(home: string, query: LogQuery, breathe?: () => Promise<void>): Promise<Picked> {
+export async function logs(home: string, query: LogQuery, breathe: () => Promise<void> = straight): Promise<Picked> {
   const notes: string[] = [];
   let from = query.from;
   let test: ((entry: string[], at: number) => boolean) | undefined;
   let to: number | undefined;
   let job: trace.SpanRecord | null = null;
   if (query.job !== undefined) {
-    const spans = query.mac === undefined ? traceRead.withOpen(await traceRead.read(join(home, "logs"), 0, breathe), trace.openRecords()) : await remoteSpans(query.mac, query.from);
-    const line = traceRead.timeline(spans, query.job);
+    // Here: what's held written first, and what's running now (in the server; the CLI asks it, cli_trace.ts).
+    const all = await spans(home, query.mac === undefined ? 0 : query.from, query.mac, breathe);
+    const line = await traceRead.timelineAsync(all, query.job, breathe);
     if (line === null) throw new Error(`no job ${query.job} in the timings${query.mac === undefined ? "" : ` ${query.mac} sent`} (edit timings lists the kinds; edit timeline <project> finds a project's)`);
     job = line.job;
     const picked = jobLines(line);
@@ -154,13 +167,13 @@ export async function logs(home: string, query: LogQuery, breathe?: () => Promis
   let chunks: Chunk[];
   if (query.mac === undefined) chunks = await localLog(join(home, "logs"), from);
   else {
-    const got = await remoteLog(query.mac, from);
+    const got = await remoteLog(query.mac, from, breathe);
     if (got.chunks.length === 0) throw new Error(`${query.mac} sent no log since ${new Date(from).toISOString()}: Edit wasn't open there`);
     for (const note of got.chunks.flatMap((chunk) => (chunk.notes ?? []).slice(1))) notes.push(note);
     if (got.latest !== null) notes.push(`the latest of ${got.chunks.length} chunk(s) was sent ${diag.human(Date.now() - got.latest)} ago`);
     chunks = got.chunks;
   }
-  const picked = logShip.pick(chunks, {
+  const picked = await logShip.pickAsync(chunks, {
     from,
     ...(to === undefined ? {} : { to }),
     ...(query.level === undefined ? {} : { level: query.level.toLowerCase() }),
@@ -168,7 +181,7 @@ export async function logs(home: string, query: LogQuery, breathe?: () => Promis
     ...(query.grep === undefined ? {} : { grep: query.grep }),
     ...(test === undefined ? {} : { test }),
     limit: Math.max(1, query.limit),
-  });
+  }, breathe);
   return { matched: picked.matched, lines: picked.lines, job, notes };
 }
 
@@ -186,15 +199,16 @@ export function entries(lines: string[]): Entry[] {
 // ---------------------------------------------------------------- the timings
 
 /** The spans since `from`, here (the files and what's open now) or another Mac's. */
-export async function spans(home: string, from: number, mac?: string, breathe?: () => Promise<void>): Promise<trace.SpanRecord[]> {
-  if (mac !== undefined) return remoteSpans(mac, from);
+export async function spans(home: string, from: number, mac?: string, breathe: () => Promise<void> = straight): Promise<trace.SpanRecord[]> {
+  if (mac !== undefined) return remoteSpans(mac, from, breathe);
   await trace.flush();
   return traceRead.withOpen(await traceRead.read(join(home, "logs"), from, breathe), trace.openRecords());
 }
 
 /** A timeline's answer: the job, its rows, where the time went, and its text at `width`. */
-export function timelineAnswer(line: traceRead.Timeline, width = 100): Record<string, unknown> {
-  return { job: line.job, rows: traceRead.rows(line), where: traceRead.where(line), others: line.others.map((one) => ({ id: one.id, start: one.start, outcome: one.outcome, ms: one.ms })), spans: line.spans, text: traceRead.timelineText(line, width) };
+export async function timelineAnswer(line: traceRead.Timeline, width = 100, breathe: () => Promise<void> = straight): Promise<Record<string, unknown>> {
+  const where = await traceRead.whereAsync(line, breathe);
+  return { job: line.job, rows: traceRead.rows(line), where, others: line.others.map((one) => ({ id: one.id, start: one.start, outcome: one.outcome, ms: one.ms })), spans: line.spans, text: traceRead.timelineText(line, width) };
 }
 
 /**
@@ -202,13 +216,14 @@ export function timelineAnswer(line: traceRead.Timeline, width = 100): Record<st
  * failed ones (`most`), so whoever reads the report sees which stage went wrong and how long each took.
  */
 export async function reportLines(home: string, days = 2, most = 3): Promise<string[]> {
-  const all = await spans(home, Date.now() - days * 86_400_000, undefined, breather());
-  const found = traceRead.stats(all);
+  const breathe = breather();
+  const all = await spans(home, Date.now() - days * 86_400_000, undefined, breathe);
+  const found = await traceRead.statsAsync(all, {}, breathe);
   if (found.jobs.length === 0) return ["none timed"];
   const failed = all.filter((span) => span.id === span.job && span.outcome === "failed").sort((a, b) => b.start - a.start).slice(0, most);
   const lines = [traceRead.statsText({ jobs: found.jobs, stages: found.stages.slice(0, 25) }, 140, 25)];
   for (const one of failed) {
-    const line = traceRead.timeline(all, one.id);
+    const line = await traceRead.timelineAsync(all, one.id, breathe);
     if (line !== null) lines.push("", `Failed: ${traceRead.timelineText({ ...line, others: [] }, 140)}`);
   }
   return lines;
@@ -249,23 +264,27 @@ export function routes(router: Router<App>): void {
       const id = query.get("id");
       if (id === null || id.trim() === "") throw bad("id= names the job: an export's or turn's id, a task id, a job key or a project");
       const mac = await macOf(query);
-      const all = await spans(app.store.home, since(query, null), mac, breather());
-      const line = traceRead.timeline(all, id);
+      const breathe = breather();
+      // Another Mac's: a week back unless said (each day is a cloud list).
+      const all = await spans(app.store.home, since(query, mac === undefined ? null : MAC_BACK_MS), mac, breathe);
+      const line = await traceRead.timelineAsync(all, id, breathe);
       const width = Number(query.get("width") ?? 100);
-      return json(line === null ? { job: null } : timelineAnswer(line, Number.isFinite(width) && width >= 40 ? width : 100));
+      return json(line === null ? { job: null } : await timelineAnswer(line, Number.isFinite(width) && width >= 40 ? width : 100, breathe));
     })
     .get("/api/trace/timings", async ({ app, query }) => {
       const mac = await macOf(query);
       const from = since(query, 86_400_000);
-      const all = await spans(app.store.home, from, mac, breather());
-      return json(traceRead.stats(all, { since: from, ...(query.get("category") === null ? {} : { category: query.get("category")! }), ...(query.get("name") === null ? {} : { name: query.get("name")! }) }));
+      const breathe = breather();
+      const all = await spans(app.store.home, from, mac, breathe);
+      return json(await traceRead.statsAsync(all, { since: from, ...(query.get("category") === null ? {} : { category: query.get("category")! }), ...(query.get("name") === null ? {} : { name: query.get("name")! }) }, breathe));
     })
     .get("/api/host/logs", async ({ app, query }) => {
       const mac = await macOf(query);
       const picked = await logs(
         app.store.home,
         {
-          from: since(query, query.get("job") === null ? 2 * 3_600_000 : null),
+          // A job's lines: from its start (another Mac's: its timings a week back unless said).
+          from: since(query, query.get("job") === null ? 2 * 3_600_000 : mac === undefined ? null : MAC_BACK_MS),
           limit: Math.max(1, Number(query.get("lines") ?? 500) || 500),
           ...(mac === undefined ? {} : { mac }),
           ...Object.fromEntries((["level", "area", "grep", "job"] as const).flatMap((name) => (query.get(name) === null ? [] : [[name, query.get(name)!]]))),

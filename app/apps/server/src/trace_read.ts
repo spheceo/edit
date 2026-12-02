@@ -44,18 +44,49 @@ export async function read(dir: string, since = 0, breathe: () => Promise<void> 
     const stat = await fs.promises.stat(path).catch(() => null);
     if (stat === null || stat.mtimeMs < since) continue;
     const text = await fs.promises.readFile(path, "utf8").catch(() => "");
-    // A few thousand lines at a time, the thread given its turn between (a full file is 16 MB).
-    let from = 0;
-    while (from < text.length) {
-      let to = from;
-      for (let lines = 0; lines < 4000 && to >= 0 && to < text.length; lines++) to = text.indexOf("\n", to + 1);
-      if (to < 0) to = text.length;
-      for (const span of parse(text.slice(from, to))) if (span.start + span.ms >= since) out.push(span);
-      from = to + 1;
-      await breathe();
-    }
+    for (const span of await parseAsync(text, breathe)) if (span.start + span.ms >= since) out.push(span);
   }
   return out;
+}
+
+/** `parse`, a few thousand lines at a time with the thread given its turn between (a full file is 16 MB). */
+export async function parseAsync(text: string, breathe: () => Promise<void>): Promise<SpanRecord[]> {
+  const out: SpanRecord[] = [];
+  let from = 0;
+  while (from < text.length) {
+    let to = from;
+    for (let lines = 0; lines < STEP && to >= 0 && to < text.length; lines++) to = text.indexOf("\n", to + 1);
+    if (to < 0) to = text.length;
+    out.push(...parse(text.slice(from, to)));
+    from = to + 1;
+    await breathe();
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- run on the server's thread, a step at a time
+
+/**
+ * Work over many spans is written as steps (a generator that yields every `STEP` spans or so): the CLI runs it straight
+ * through (`done`), the server's routes and report with the thread given its turn at each yield (`doneAsync`), so up
+ * to 96 MB of timings never holds the server (AGENTS.md).
+ */
+const STEP = 4000;
+type Steps<T> = Generator<void, T, void>;
+
+function done<T>(steps: Steps<T>): T {
+  for (;;) {
+    const next = steps.next();
+    if (next.done === true) return next.value;
+  }
+}
+
+async function doneAsync<T>(steps: Steps<T>, breathe: () => Promise<void>): Promise<T> {
+  for (;;) {
+    const next = steps.next();
+    if (next.done === true) return next.value;
+    await breathe();
+  }
 }
 
 /** `spans` with the open ones added (running), the finished record of one kept over its open one. */
@@ -107,14 +138,27 @@ export interface Timeline {
 
 /** The job `query` names (the newest of several), with every span under it, or null. */
 export function timeline(spans: SpanRecord[], query: string): Timeline | null {
+  return done(timelineSteps(spans, query));
+}
+
+/** `timeline` with the thread given its turn as it goes (the server's routes). */
+export function timelineAsync(spans: SpanRecord[], query: string, breathe: () => Promise<void>): Promise<Timeline | null> {
+  return doneAsync(timelineSteps(spans, query), breathe);
+}
+
+function* timelineSteps(spans: SpanRecord[], query: string): Steps<Timeline | null> {
   const named = jobsNamed(spans, query);
+  yield;
   const job = named[0];
   if (job === undefined) return null;
   const byJob = new Map<string, SpanRecord[]>();
-  for (const span of spans) {
+  const jobs: SpanRecord[] = [];
+  for (const [at, span] of spans.entries()) {
+    if (at % STEP === STEP - 1) yield;
     const list = byJob.get(span.job);
     if (list === undefined) byJob.set(span.job, [span]);
     else list.push(span);
+    if (isJob(span) && span.parent !== null) jobs.push(span);
   }
   const taken = new Set<string>([job.job]);
   const out = [...(byJob.get(job.job) ?? [])];
@@ -122,8 +166,9 @@ export function timeline(spans: SpanRecord[], query: string): Timeline | null {
   // Jobs it started: their own span's parent is one of its spans.
   for (let grew = true; grew; ) {
     grew = false;
-    for (const other of spans) {
-      if (!isJob(other) || taken.has(other.job) || other.parent === null || !ids.has(other.parent)) continue;
+    for (const [at, other] of jobs.entries()) {
+      if (at % STEP === STEP - 1) yield;
+      if (taken.has(other.job) || other.parent === null || !ids.has(other.parent)) continue;
       taken.add(other.job);
       for (const span of byJob.get(other.job) ?? []) {
         out.push(span);
@@ -132,6 +177,7 @@ export function timeline(spans: SpanRecord[], query: string): Timeline | null {
       grew = true;
     }
   }
+  yield;
   return { job, spans: nestTold([job, ...out.filter((span) => span !== job).sort((a, b) => a.start - b.start)]), others: named.slice(1) };
 }
 
@@ -253,6 +299,15 @@ export function rows(line: Timeline): Row[] {
  * <project>` once read 400%), so a stage is never more than its share of the job.
  */
 export function where(line: Timeline): { name: string; ms: number; share: number }[] {
+  return done(whereSteps(line));
+}
+
+/** `where` with the thread given its turn as it goes. */
+export function whereAsync(line: Timeline, breathe: () => Promise<void>): Promise<{ name: string; ms: number; share: number }[]> {
+  return doneAsync(whereSteps(line), breathe);
+}
+
+function* whereSteps(line: Timeline): Steps<{ name: string; ms: number; share: number }[]> {
   const root = line.job;
   const children = new Map<string, SpanRecord[]>();
   for (const span of line.spans) {
@@ -301,7 +356,9 @@ export function where(line: Timeline): { name: string; ms: number; share: number
     return low;
   };
   const order = kept.map((_, at) => at).sort((a, b) => kept[b]!.depth - kept[a]!.depth || kept[b]!.start - kept[a]!.start);
-  for (const at of order) {
+  yield;
+  for (const [step, at] of order.entries()) {
+    if (step % STEP === STEP - 1) yield;
     const one = kept[at]!;
     const last = index(one.to);
     for (let piece = free(index(one.from)); piece < last; piece = free(piece + 1)) {
@@ -361,10 +418,20 @@ function matcher(pattern: string | undefined): (text: string) => boolean {
 
 /** Jobs by kind and name, and stages by kind and name: count, failed, median, p90, worst, total, waiting's share. */
 export function stats(spans: SpanRecord[], filter: Filter = {}): { jobs: Stat[]; stages: Stat[] } {
+  return done(statsSteps(spans, filter));
+}
+
+/** `stats` with the thread given its turn as it goes (the server's routes and report). */
+export function statsAsync(spans: SpanRecord[], filter: Filter, breathe: () => Promise<void>): Promise<{ jobs: Stat[]; stages: Stat[] }> {
+  return doneAsync(statsSteps(spans, filter), breathe);
+}
+
+function* statsSteps(spans: SpanRecord[], filter: Filter): Steps<{ jobs: Stat[]; stages: Stat[] }> {
   const named = matcher(filter.name);
   const kinds = (filter.category ?? "").split(",").map((one) => one.trim().toLowerCase()).filter(Boolean);
   const groups = { jobs: new Map<string, SpanRecord[]>(), stages: new Map<string, SpanRecord[]>() };
-  for (const span of spans) {
+  for (const [at, span] of spans.entries()) {
+    if (at % STEP === STEP - 1) yield;
     if (span.outcome === "running") continue;
     if (filter.since !== undefined && span.start + span.ms < filter.since) continue;
     if (kinds.length > 0 && !kinds.includes(span.kind.toLowerCase())) continue;
@@ -378,18 +445,17 @@ export function stats(spans: SpanRecord[], filter: Filter = {}): { jobs: Stat[];
   }
   const stat = (key: string, list: SpanRecord[]): Stat => {
     const [kind, name] = key.split("\u0000") as [string, string];
-    // A tally stands for its n steps, each its average.
-    const each: number[] = [];
+    // A tally stands for its n steps, each its average: one value weighed n times.
+    const each: [number, number][] = [];
     let count = 0;
     let max = 0;
     for (const span of list) {
       const n = span.n ?? 1;
       count += n;
       max = Math.max(max, span.max_ms ?? span.ms);
-      const one = span.ms / n;
-      for (let at = 0; at < Math.min(n, 1000); at++) each.push(one);
+      each.push([span.ms / n, n]);
     }
-    each.sort((a, b) => a - b);
+    each.sort((a, b) => a[0] - b[0]);
     const total = list.reduce((sum, span) => sum + span.ms, 0);
     const wait = list.reduce((sum, span) => sum + span.wait_ms, 0);
     const on = new Map<string, number>();
@@ -401,8 +467,8 @@ export function stats(spans: SpanRecord[], filter: Filter = {}): { jobs: Stat[];
       count,
       failed: list.filter((span) => span.outcome === "failed").length,
       cancelled: list.filter((span) => span.outcome === "cancelled").length,
-      median_ms: quantile(each, 0.5),
-      p90_ms: quantile(each, 0.9),
+      median_ms: quantile(each, count, 0.5),
+      p90_ms: quantile(each, count, 0.9),
       max_ms: max,
       total_ms: total,
       wait_ms: wait,
@@ -410,13 +476,32 @@ export function stats(spans: SpanRecord[], filter: Filter = {}): { jobs: Stat[];
       ...(main === undefined || wait < 1 ? {} : { waits_on: main }),
     };
   };
-  const out = (map: Map<string, SpanRecord[]>) => [...map].map(([key, list]) => stat(key, list)).sort((a, b) => b.total_ms - a.total_ms);
-  return { jobs: out(groups.jobs), stages: out(groups.stages) };
+  const out: { jobs: Stat[]; stages: Stat[] } = { jobs: [], stages: [] };
+  for (const which of ["jobs", "stages"] as const) {
+    let weight = 0;
+    for (const [key, list] of groups[which]) {
+      out[which].push(stat(key, list));
+      weight += list.length;
+      if (weight >= STEP) {
+        weight = 0;
+        yield;
+      }
+    }
+    out[which].sort((a, b) => b.total_ms - a.total_ms);
+  }
+  return out;
 }
 
-function quantile(sorted: number[], q: number): number {
+/** The `q` quantile of `sorted` values each weighed (their count): the value at the `floor(q × count)`th of them. */
+function quantile(sorted: [number, number][], count: number, q: number): number {
   if (sorted.length === 0) return 0;
-  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]!;
+  const wanted = Math.min(count - 1, Math.floor(q * count));
+  let seen = 0;
+  for (const [value, weight] of sorted) {
+    seen += weight;
+    if (seen > wanted) return value;
+  }
+  return sorted.at(-1)![0];
 }
 
 // ---------------------------------------------------------------- as text

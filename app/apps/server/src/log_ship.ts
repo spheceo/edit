@@ -12,6 +12,8 @@
 
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { promisify } from "node:util";
+import * as zlib from "node:zlib";
 
 import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
@@ -33,6 +35,7 @@ const MAX_CRASH = 2 << 20;
 /** On the first look, crash reports this recent are sent. */
 const CRASH_DAYS = 7;
 const DAY = 86_400_000;
+const gunzip = promisify(zlib.gunzip);
 
 /** What tests change. */
 export const timing = { quitMs: 3_000, putMs: 60_000, warnEveryMs: 60 * 60_000 };
@@ -426,8 +429,13 @@ export async function pullCrashes(mac: string, days: number, dir: string, now = 
   return pull(CRASHES, mac, now - days * DAY, dir, now);
 }
 
-async function pull(prefix: string, mac: string, from: number, dir: string, now: number, ending = ""): Promise<string[]> {
-  fs.mkdirSync(dir, { recursive: true });
+/** R2 keeps what's sent this many days (its lifecycle rule; a day over for the edges): nothing older is asked for. */
+export const KEPT_DAYS = 31;
+
+async function pull(prefix: string, mac: string, asked: number, dir: string, now: number, ending = ""): Promise<string[]> {
+  // A list a day: from no earlier than R2 keeps anything (`from` 0 once listed every day since 1970).
+  const from = Math.max(asked, now - KEPT_DAYS * DAY);
+  await fs.promises.mkdir(dir, { recursive: true });
   const keys: string[] = [];
   for (let at = Date.parse(new Date(from).toISOString().slice(0, 10)); at <= now; at += DAY) {
     for (const object of await cloud.list(`${prefix}${mac}/${new Date(at).toISOString().slice(0, 10)}/`)) {
@@ -438,7 +446,7 @@ async function pull(prefix: string, mac: string, from: number, dir: string, now:
   const out: string[] = [];
   for (const key of keys.sort()) {
     const path = join(dir, key.slice(key.lastIndexOf("/") + 1));
-    if (!fs.existsSync(path)) await cloud.download(key, path);
+    if ((await fs.promises.stat(path).catch(() => null)) === null) await cloud.download(key, path);
     out.push(path);
   }
   return out;
@@ -446,7 +454,16 @@ async function pull(prefix: string, mac: string, from: number, dir: string, now:
 
 /** A sent chunk or crash file, read back: its `# ` lines, its time zone (minutes east of UTC, null when unsaid) and the rest. */
 export function readSent(path: string): { notes: string[]; tz: number | null; lines: string[] } {
-  const all = Buffer.from(Bun.gunzipSync(fs.readFileSync(path))).toString("utf8").split("\n");
+  return sentText(Buffer.from(Bun.gunzipSync(fs.readFileSync(path))).toString("utf8"));
+}
+
+/** `readSent` off the server's thread: read and unzipped in the background (the server's routes). */
+export async function readSentAsync(path: string): Promise<{ notes: string[]; tz: number | null; lines: string[] }> {
+  return sentText((await gunzip(await fs.promises.readFile(path))).toString("utf8"));
+}
+
+function sentText(text: string): { notes: string[]; tz: number | null; lines: string[] } {
+  const all = text.split("\n");
   const notes: string[] = [];
   while (all.length > 0 && all[0]!.startsWith("# ")) notes.push(all.shift()!.slice(2));
   const zone = /times UTC([+-])(\d\d):(\d\d)/.exec(notes[0] ?? "");
@@ -469,10 +486,35 @@ export function lineTime(line: string, tz: number): number | null {
  * entry with its continuation lines; the last `limit` entries, and how many
  * matched.
  */
-export function pick(
-  chunks: { tz: number | null; lines: string[] }[],
-  options: { from: number; to?: number; level?: string; area?: string; grep?: string; limit: number; test?: (entry: string[], at: number) => boolean },
-): { matched: number; lines: string[] } {
+export function pick(chunks: { tz: number | null; lines: string[] }[], options: PickOptions): { matched: number; lines: string[] } {
+  const steps = pickSteps(chunks, options);
+  for (;;) {
+    const next = steps.next();
+    if (next.done === true) return next.value;
+  }
+}
+
+/** `pick` with the server's thread given its turn every few thousand lines (6 × 8 MB of log, a pattern a line). */
+export async function pickAsync(chunks: { tz: number | null; lines: string[] }[], options: PickOptions, breathe: () => Promise<void>): Promise<{ matched: number; lines: string[] }> {
+  const steps = pickSteps(chunks, options);
+  for (;;) {
+    const next = steps.next();
+    if (next.done === true) return next.value;
+    await breathe();
+  }
+}
+
+export interface PickOptions {
+  from: number;
+  to?: number;
+  level?: string;
+  area?: string;
+  grep?: string;
+  limit: number;
+  test?: (entry: string[], at: number) => boolean;
+}
+
+function* pickSteps(chunks: { tz: number | null; lines: string[] }[], options: PickOptions): Generator<void, { matched: number; lines: string[] }, void> {
   const grep = options.grep === undefined ? null : new RegExp(options.grep, "i");
   // Several areas at once: `export,agent`.
   const areas = options.area === undefined ? null : options.area.split(",").map((one) => one.trim()).filter(Boolean);
@@ -500,7 +542,8 @@ export function pick(
       }
       entry = null;
     };
-    for (const line of chunk.lines) {
+    for (const [index, line] of chunk.lines.entries()) {
+      if (index % 4000 === 3999) yield;
       const time = lineTime(line, chunk.tz ?? 0);
       if (time !== null) {
         close();

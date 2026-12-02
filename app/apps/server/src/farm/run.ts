@@ -34,6 +34,7 @@ import { BUILD } from "../version.ts";
 import { clusterHere } from "./boat.ts";
 import type { Backend } from "./convex.ts";
 import { roomForTask } from "./disk.ts";
+import * as trace from "../trace.ts";
 import { CHUNK_MEMORY, clock, type PoolMachine, shouldSplit } from "./plan.ts";
 import { type Claimed, Final, type TaskIo, Yield } from "./worker.ts";
 
@@ -74,7 +75,8 @@ export function sleep(ms: number, signal: AbortSignal): Promise<void> {
 export async function local<T>(app: App, method: string, path: string, body?: unknown): Promise<T> {
   const answer = await fetch(`http://127.0.0.1:${app.port}${path}`, {
     method,
-    headers: { [FROM_AFAR]: "1", ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    // The task's span rides along: what the route starts (an export, a turn) is under it in the timings (trace.ts).
+    headers: { [FROM_AFAR]: "1", ...trace.headers(), ...(body === undefined ? {} : { "content-type": "application/json" }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal: AbortSignal.timeout(120_000),
   });
@@ -118,7 +120,34 @@ export interface RunDeps {
   machineId: string;
 }
 
+/**
+ * A task as a job in the timings (trace.ts): `task-<short id>`, its project, what it waited on (the edit lock, an agent
+ * slot) and what it started (the export, share or turn) nested under it, on the farm and here alike.
+ */
+export async function timed<T>(task: Claimed, where: string, work: () => Promise<T>): Promise<T> {
+  const span = trace.job("task", `${task.kind} task`, {
+    id: `task-${task.shortId}`,
+    key: task.shortId,
+    ...(task.projectId === undefined || task.projectId === null ? {} : { subject: task.projectId }),
+    ...(task.projectName === undefined ? {} : { title: task.projectName }),
+    attrs: { task: task.taskId, short: task.shortId, where, ...((task.attempts ?? 0) > 0 ? { attempt: (task.attempts ?? 0) + 1 } : {}) },
+    parent: null,
+  });
+  try {
+    const result = await trace.within(span, work);
+    span.end();
+    return result;
+  } catch (error) {
+    span.fail(error);
+    throw error;
+  }
+}
+
 export async function execute(app: App, deps: RunDeps, task: Claimed, io: TaskIo): Promise<unknown> {
+  return timed(task, "the farm", () => executeOne(app, deps, task, io));
+}
+
+async function executeOne(app: App, deps: RunDeps, task: Claimed, io: TaskIo): Promise<unknown> {
   switch (task.kind) {
     case "export":
       return exportTask(app, deps, task, io);
@@ -142,6 +171,10 @@ export async function execute(app: App, deps: RunDeps, task: Claimed, io: TaskIo
  * the instruction as the person typed it, as the app's chat sends it.
  */
 export async function executeHere(app: App, task: Claimed, io: TaskIo): Promise<unknown> {
+  return timed(task, "here", () => executeHereOne(app, task, io));
+}
+
+async function executeHereOne(app: App, task: Claimed, io: TaskIo): Promise<unknown> {
   switch (task.kind) {
     case "export": {
       const id = task.projectId!;
@@ -422,12 +455,15 @@ async function agentTask(app: App, task: Claimed, io: TaskIo, farmed = true): Pr
   });
   const waitedFrom = Date.now();
   // Ends when the lock is ours (or the project isn't a cloud one), after LOCK_WAIT_MS (given back), or the task stops.
+  const span = trace.current();
   while (status.cloud && status.writable === false) {
     if (Date.now() - waitedFrom > LOCK_WAIT_MS) throw new Yield(`${status.holder ?? "Someone"} kept editing it for ${LOCK_WAIT_MS / 60_000} minutes.`);
     io.progress(0, `waiting for ${status.holder ?? "someone"} to stop editing it`);
+    span?.waiting("the edit lock");
     await sleep(LOCK_POLL_MS, io.signal);
     status = await open(false);
   }
+  span?.working();
   const keep = setInterval(() => void open(true).catch(() => {}), 20_000);
   keep.unref?.();
   const stopTurn = () => void local(app, "POST", `/api/projects/${project}/agent/stop`, {}).catch(() => {});
@@ -441,9 +477,11 @@ async function agentTask(app: App, task: Claimed, io: TaskIo, farmed = true): Pr
     let slot = takeSlot(app, id);
     while ("why" in slot) {
       io.progress(0, `waiting for an agent slot: ${slot.why}`);
+      span?.waiting("an agent slot");
       await sleep(SLOT_POLL_MS, io.signal);
       slot = takeSlot(app, id);
     }
+    span?.working();
     const by = task.ownerName ?? "Someone";
     try {
       await local(app, "POST", `/api/projects/${project}/agent`, { text: farmed ? `${by} (from the farm): ${instruction}` : instruction, send_id: sendId, ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), ...(budget === undefined ? {} : { budget_usd: String(budget) }) });

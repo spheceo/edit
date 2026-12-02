@@ -27,6 +27,10 @@ pub struct NativeLog {
     pub ms: Option<f64>,
     /// Why it failed, when it did.
     pub failure: Option<String>,
+    /// What a timing was of (a project's id), when the engine said: its job's stage in the server's timings.
+    pub subject: Option<String>,
+    /// A timing's small facts, as a JSON object (frames, ms waited on decoding…).
+    pub attrs: Option<String>,
 }
 
 type LogFn = ThreadsafeFunction<NativeLog, (), NativeLog, napi::Status, false, true>;
@@ -44,6 +48,8 @@ impl Sink for ToJs {
                 name: None,
                 ms: None,
                 failure: None,
+                subject: None,
+                attrs: None,
             },
             ThreadsafeFunctionCallMode::NonBlocking,
         );
@@ -59,6 +65,33 @@ impl Sink for ToJs {
                 name: Some(name.to_owned()),
                 ms: Some(took.as_secs_f64() * 1000.0),
                 failure: failure.map(str::to_owned),
+                subject: None,
+                attrs: None,
+            },
+            ThreadsafeFunctionCallMode::NonBlocking,
+        );
+    }
+
+    fn span(
+        &self,
+        area: &str,
+        name: &str,
+        subject: &str,
+        took: Duration,
+        failure: Option<&str>,
+        attrs: Option<String>,
+    ) {
+        self.0.call(
+            NativeLog {
+                level: None,
+                area: area.to_owned(),
+                message: None,
+                timing: Some(true),
+                name: Some(name.to_owned()),
+                ms: Some(took.as_secs_f64() * 1000.0),
+                failure: failure.map(str::to_owned),
+                subject: Some(subject.to_owned()),
+                attrs,
             },
             ThreadsafeFunctionCallMode::NonBlocking,
         );

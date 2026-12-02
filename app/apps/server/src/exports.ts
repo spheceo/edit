@@ -2,6 +2,11 @@
 // `export` events, the files it may hand out, and the Drive upload after a
 // subtitled video (or whenever asked). The local rendering, mixing, the partial
 // file beside the destination and its rename are the addon's (`ExportJob`).
+//
+// Each export is a job of trace.ts's (`edit timeline <its id>`, Dec 2): its planning, the room made for it, its wait
+// for a place here (by what it waits on), the footage prepared, each effect render it waits for, the last export
+// fetched back, the engine's render (its chunks, sound and join under it, as the engine times them), and its cloud
+// copy as a job of its own under it. Under the share or task that asked for it, when one did.
 
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -34,6 +39,7 @@ import { fixed, jsonForSerde } from "./rust.ts";
 import * as seams from "./seams.ts";
 import * as storage from "./storage.ts";
 import type { Store } from "./store.ts";
+import * as trace from "./trace.ts";
 import { BUILD } from "./version.ts";
 import * as wake from "./wake.ts";
 
@@ -144,6 +150,21 @@ interface Running {
   unpin?: () => void;
   /** Lets go of only the export it copies unchanged chunks from: the room it needs comes first. */
   letReuseGo?: () => void;
+  /** Its job in the timings (trace.ts), and its wait for a place here now, named as `drain` says what it waits on. */
+  span?: trace.Span;
+  queueWait?: trace.Span | null;
+}
+
+/** `running` waits for `what` now (a wait in its timings; null: it waits no more). */
+function waitsFor(running: Running, what: string | null): void {
+  if ((running.queueWait?.name ?? null) === (what === null ? null : waitName(what))) return;
+  running.queueWait?.end();
+  running.queueWait = what === null ? null : (running.span?.waitSpan(waitName(what)) ?? null);
+}
+
+/** What a queued export's `waiting` line waits on, as its wait is named in the timings. */
+function waitName(why: string): string {
+  return why.replace(/^waiting (?:for|on) /u, "").slice(0, 80);
 }
 
 /** Export jobs across projects, including the recent outcomes. Local jobs
@@ -1721,6 +1742,7 @@ export class ExportRegistry implements seams.Exports {
         for (const one of this.localQueue) {
           if (one.running.waiting === why) continue;
           one.running.waiting = why;
+          waitsFor(one.running, why);
           one.notify();
         }
         for (const place of this.lentTo) {
@@ -1741,6 +1763,7 @@ export class ExportRegistry implements seams.Exports {
         for (const one of this.localQueue) {
           if (one.running.waiting === why) continue;
           one.running.waiting = why;
+          waitsFor(one.running, why);
           one.notify();
         }
         // Waiting on room rather than on an export to end: looked at again in a while.
@@ -1770,6 +1793,7 @@ export class ExportRegistry implements seams.Exports {
         for (const one of this.localQueue) {
           if (one.running.waiting === why) continue;
           one.running.waiting = why;
+          waitsFor(one.running, why);
           one.notify();
         }
         // The play's own smooth render isn't held back with them.
@@ -1827,10 +1851,29 @@ export class ExportRegistry implements seams.Exports {
     output: string,
     extra: StartExtra = {},
   ): Promise<string> {
+    // Its job in the timings, from the first step: under the share or task that asked for it (trace.ts).
+    const span = trace.job("export", extra.share === true ? "share's export" : extra.stretch === true ? "stretch's export" : "export", {
+      key: jobs.keyOf("export", project.id),
+      subject: project.id,
+      title: project.name,
+      attrs: { format: options.format },
+      parent: trace.current() ?? trace.find("share", project.id) ?? trace.find("task", project.id),
+    });
+    try {
+      return await trace.within(span, () => this.startTimed(store, library, project, options, output, extra, span));
+    } catch (error) {
+      span.fail(error);
+      throw error;
+    }
+  }
+
+  /** `start`, its steps timed under `span`. */
+  private async startTimed(store: Store, library: seams.Library, project: Project, options: ExportOptions, output: string, extra: StartExtra, span: trace.Span): Promise<string> {
     // Nothing final while footage is missing (missing_media.ts): the button's, a share's, the agent's and a retry's export wait alike.
-    const missing = await missingMedia.held(store.home, project);
+    const missing = await trace.step("footage check", () => missingMedia.held(store.home, project));
     if (missing !== null) throw new Error(missing);
-    const { plan, fps, chunks } = planExport(project, options, revOf(store, project));
+    const { plan, fps, chunks } = trace.step("plan", () => planExport(project, options, revOf(store, project)));
+    span.set({ frames: Math.max(plan.end - plan.start, 0) });
     // The edit it's handed, whoever asked: a coded effect not rendered from its code, or a map shot still its first
     // frame, would go out as its stand-in (a Retry, a retry after an update and a stretch never waited for them).
     let notReady: string | null = null;
@@ -1847,7 +1890,7 @@ export class ExportRegistry implements seams.Exports {
       held.reuse();
     };
     try {
-      return await this.begin(store, library, project, options, output, extra, plan, fps, chunks ?? null, unpin, held.reusable ? held.reuse : null);
+      return await this.begin(store, library, project, options, output, extra, plan, fps, chunks ?? null, unpin, held.reusable ? held.reuse : null, span);
     } catch (error) {
       unpin();
       throw error;
@@ -1867,16 +1910,20 @@ export class ExportRegistry implements seams.Exports {
     chunks: string | null,
     unpin: () => void,
     letReuseGo: (() => void) | null,
+    span: trace.Span,
   ): Promise<string> {
     const addon = native();
     // The edit as it is, before a watermark goes over it: what this export is of (its hash and clip map).
     const edit = project;
-    if (extra.watermark !== undefined) project = await seams.channelMarks.addWatermark({ library }, store.cacheDir(), project, plan, extra.watermark);
+    if (extra.watermark !== undefined) {
+      const watermark = extra.watermark;
+      project = await trace.step("watermark", () => seams.channelMarks.addWatermark({ library }, store.cacheDir(), project, plan, watermark));
+    }
     let path = addon.withExtension(output, options.format);
     const above = parent(path);
     const folder = above === null || above === "" ? "." : above;
     // A folder on a drive or in Desktop: macOS may ask first, which the sync calls below would wait on, holding the server.
-    await folderAccess.reach([folder]);
+    await trace.wait("the export folder's access", () => folderAccess.reach([folder]));
     try {
       fs.mkdirSync(folder, { recursive: true });
     } catch (error) {
@@ -1919,7 +1966,8 @@ export class ExportRegistry implements seams.Exports {
       if (room.make === null) return;
       try {
         // As far as what Edit keeps free on the disk, from projects not in work (cache_cleanup.ts `makeRoomAsync`).
-        await room.make(roomWanted(sizes, store.cacheDir(), folder) + storage.keepFreeBytes(store.cacheDir()));
+        const make = room.make;
+        await trace.step("make room", () => make(roomWanted(sizes, store.cacheDir(), folder) + storage.keepFreeBytes(store.cacheDir())));
       } catch (error) {
         diag.warn("export", `making room for ${project.name}'s export: ${diag.messageOf(error)}`);
       }
@@ -1944,7 +1992,7 @@ export class ExportRegistry implements seams.Exports {
     const going = archiving.get(path);
     if (going !== undefined) {
       going.stop.abort();
-      await going.done;
+      await trace.wait("the last upload of this file to stop", () => going.done);
       refuse();
     }
     let snapshot: string | null = null;
@@ -1979,7 +2027,8 @@ export class ExportRegistry implements seams.Exports {
     const review = sizes.review;
     const beats = extra.stretch === true ? extra.beats : key;
     const note = extra.note || undefined;
-    const running: Running = { output: path, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), ...(extra.stitch === true ? { stitch: true } : {}), bytes: size, review, restore: sizes.restore, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
+    span.set({ bytes_expected: size });
+    const running: Running = { span, output: path, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), ...(extra.stitch === true ? { stitch: true } : {}), bytes: size, review, restore: sizes.restore, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
     this.jobs.set(project.id, running);
     let upload = false;
     try {
@@ -1993,6 +2042,8 @@ export class ExportRegistry implements seams.Exports {
       }
     }
     running.cancelQueued = () => {
+      waitsFor(running, null);
+      span.end("cancelled", "cancelled while it waited its turn");
       unpin();
       this.localQueue = this.localQueue.filter(one => one.running !== running);
       this.publish(store, project, running, "cancelled", 0);
@@ -2014,10 +2065,15 @@ export class ExportRegistry implements seams.Exports {
         ...(extra.beats === undefined ? {} : { beats: extra.beats }),
       },
     });
+    // Waiting its turn here until the line starts it (what it waits on said as `drain` says it).
+    waitsFor(running, "its turn");
     this.localQueue.push({ running, start: () => {
-      void this.run(store, library, project, options, plan, path, running, upload, () => this.releaseOne()).catch((error: unknown) => {
+      waitsFor(running, null);
+      // Started from whichever caller freed the place: its own job, not that one's (trace.ts).
+      void trace.within(span, () => this.run(store, library, project, options, plan, path, running, upload, () => this.releaseOne())).catch((error: unknown) => {
         // Whatever went wrong after the render, the project is free to export again.
         diag.error("export", `${project.name}: ${diag.messageOf(error)}`);
+        span.fail(error);
         if (this.jobs.get(project.id) === running) this.jobs.delete(project.id);
         jobs.end(this.home, running.key);
       }).finally(unpin);
@@ -2085,7 +2141,7 @@ export class ExportRegistry implements seams.Exports {
     const started = performance.now();
     const folder = parent(output) ?? ".";
     /** Room for it now, as it starts (it may have waited in line a long while since it was asked for), and once the excerpts it reads are cut. */
-    const roomNow = async () => {
+    const roomNow = () => trace.step("room", async () => {
       if (running.bytes === undefined) return;
       // The chunks a run cut short left (by the disk, a restart) are written already: only the rest is asked for.
       const sizes: ExportSizes = { bytes: running.bytes, review: running.review ?? 0, restore: running.restore ?? 0, made: running.made ?? 0 };
@@ -2108,7 +2164,7 @@ export class ExportRegistry implements seams.Exports {
       // Room it needs, known as room (failure.ts `NoRoom`): it waits for it and goes by itself (Nov 22: Retry to press),
       // said in the same words, with the same numbers, as at its start (`roomFor`).
       if (short > 0) throw new failure.NoRoom(short, roomFor(sizes, store.cacheDir(), folder) ?? diskFull(short));
-    };
+    });
     // A speed sample (`fresh_fps`): rendered here from the start, every frame new, never restarted.
     let fresh = options.format === "h264" && nothingToReuse(store.cacheDir(), running.chunks ?? id);
     let result: { ok: true } | { ok: false; error: string };
@@ -2132,7 +2188,7 @@ export class ExportRegistry implements seams.Exports {
             // as long as the render took, its Cancel too). The render goes on by itself either way: the edit plays it.
             const making = seams.broll.remakeEffect(id, effect.name, effect.key, effect.unreadable);
             making.catch(() => {});
-            await untilDone(making, running.stop.signal, REMAKE_MS.value, () => new RemakeTimedOut(`making the ${effect.name} effect's render again`, REMAKE_MS.value, false));
+            await trace.wait(`the ${effect.name} effect's render`, () => untilDone(making, running.stop.signal, REMAKE_MS.value, () => new RemakeTimedOut(`making the ${effect.name} effect's render again`, REMAKE_MS.value, false)), { attrs: { key: effect.key } });
             remade.add(effect.name);
           };
           // Its first start of the engine: room asked for again and the last export fetched back, once.
@@ -2153,15 +2209,22 @@ export class ExportRegistry implements seams.Exports {
             // waits for a sign-in and goes by itself then, never failing through its chunks, the chunks again and the
             // whole export first (Dec 1, #23: kenobi restarted signed out and ran its resumed export into all three).
             const needsSignIn = signedOutFor(reading, plan.start, plan.end);
-            if (needsSignIn !== null) throw new failure.SignedOut(needsSignIn);
+            if (needsSignIn !== null) {
+              running.span?.set({ waits_for: "a sign-in" });
+              throw new failure.SignedOut(needsSignIn);
+            }
             // Cloud footage: the originals, not the proxies (read from R2 for the export), signed afresh each try.
             let exported = reading;
             let originals: seams.Originals | null = null;
-            try {
-              [exported, originals] = await seams.cloudMedia.forExport(reading, plan.start, plan.end, store.cacheDir(), () => running.cancelled, onPrep, running.stop.signal, running.stitch === true ? { picture: false } : {});
-            } catch (error) {
-              if (!seams.isUnavailable(error)) throw error;
-            }
+            const footage = await trace.step("prepare footage", async () => {
+              try {
+                return await seams.cloudMedia.forExport(reading, plan.start, plan.end, store.cacheDir(), () => running.cancelled, onPrep, running.stop.signal, running.stitch === true ? { picture: false } : {});
+              } catch (error) {
+                if (!seams.isUnavailable(error)) throw error;
+                return null;
+              }
+            });
+            if (footage !== null) [exported, originals] = footage;
             // A render it shows that isn't here any more: made again (or brought back) before the engine starts, never found
             // missing minutes in.
             const shown = new Set(exported.clips.map((clip) => (clip as { media?: unknown }).media).filter((media): media is string => typeof media === "string"));
@@ -2191,13 +2254,14 @@ export class ExportRegistry implements seams.Exports {
               if (!begun) {
                 begun = true;
                 let fetched = -1;
-                restored = this.home === null ? null : await restorePrevious(store.cacheDir(), this.home, running.chunks ?? project.id, (key, dest) => cloud.download(key, dest, (got, size) => {
+                const home = this.home;
+                restored = home === null ? null : await trace.step("fetch the last export", () => restorePrevious(store.cacheDir(), home, running.chunks ?? project.id, (key, dest) => cloud.download(key, dest, (got, size) => {
                   const ratio = size > 0 ? Math.min(1, Math.max(0, got / size)) : 0;
                   const pct = Math.round(ratio * 100);
                   if (pct === fetched) return;
                   fetched = pct;
                   tell(`fetching the last export, ${pct}%`, 0.85 + 0.15 * ratio);
-                }, running.stop.signal), running.stop.signal);
+                }, running.stop.signal), running.stop.signal));
                 if (running.cancelled) throw new Error("cancelled");
               }
               // Prep is over. The encode fills from there to 1; leaving the ratio at the footage's 0.85 would end the bar at 97%.
@@ -2228,6 +2292,9 @@ export class ExportRegistry implements seams.Exports {
                 void bar.look().then(say, (error: unknown) => diag.warn("export", `looking at the export's progress: ${diag.messageOf(error)}`));
               };
               bar.engineBegins(Date.now(), partialOf(output, exported.id, options.format));
+              // The engine's render, its own stages (chunks made, sound, join) under it as the engine times them (trace.ts).
+              const rendering = running.span?.child("render", { attrs: { attempt: attempt + 1 } }) ?? null;
+              const intoRender = rendering === null ? () => {} : trace.engineInto(exported.id, rendering);
               const job = native().ExportJob.start(
                 { project: { json: jsonForSerde(exported) }, options, plan, output, cacheDir: store.cacheDir(), sounds: originals?.sounds ?? {}, excerpts: originals?.excerpts ?? [], ...(originals === null ? {} : { contents: contentsOf(exported) }) },
                 (progress) => {
@@ -2253,9 +2320,11 @@ export class ExportRegistry implements seams.Exports {
               // What it took, for the next export's estimate here (memory_record.ts): the engine renders in the server.
               const measured = trackMemory("export");
               let how: "ended" | "abandoned" = "ended";
+              let failedHow: unknown = null;
               try {
                 how = await watch.wait(job);
               } catch (error) {
+                failedHow = error;
                 if (running.cancelled) throw error;
                 if (!watch.stalled) {
                   // An effect's render it couldn't read is Edit's own file: made again, and the export carries on.
@@ -2267,6 +2336,11 @@ export class ExportRegistry implements seams.Exports {
                 engineOn = false;
                 clearInterval(looks);
                 measured();
+                intoRender();
+                if (failedHow !== null) rendering?.fail(failedHow);
+                else if (watch.stalled) rendering?.end("failed", `nothing new for ${Math.round(stall.ms / 60_000)} minutes`);
+                else if (how === "abandoned") rendering?.end("failed", "the engine never ended a job it was told to stop");
+                else rendering?.end();
               }
               if (running.cancelled) throw new Error("cancelled");
               // Stopped and never ended (Nov 20): the export ends here, from the server's side, its place given back and
@@ -2283,6 +2357,7 @@ export class ExportRegistry implements seams.Exports {
             }
             fresh = false;
             attempt += 1;
+            running.span?.add("restarts", 1);
             if (attempt >= stall.tries) throw new Error(`the export stopped moving ${stall.tries} times (nothing new for ${Math.round(stall.ms / 60_000)} minutes each)`);
             diag.warn("export", `${project.name}: nothing new for ${Math.round(stall.ms / 60_000)} minutes; starting it again (the chunks made are kept)`);
             // Said, so the bar's line isn't the percent it stood still at (Nov 20).
@@ -2316,9 +2391,8 @@ export class ExportRegistry implements seams.Exports {
     if (result.ok) {
       diag.info(
         "export",
-        `${project.name} exported ${frames} frames in ${diag.human(took)} (${fixed(frames / Math.max(took / 1000, 1e-3), 1)} frames/s) to ${output}`,
+        `${project.name} exported ${frames} frames in ${diag.human(took)} (${fixed(frames / Math.max(took / 1000, 1e-3), 1)} frames/s) to ${output}${running.span === undefined ? "" : ` (${running.span.id})`}`,
       );
-      diag.record("export", "export", took, null);
       // This computer's pace, for the next export's time (export_speeds.ts): from the frames this run rendered alone.
       // Counted whole, an export that reused its chunks (2,400 frames "in 1.6 s") taught it a pace three times too
       // fast, and the next export's time and percent were wrong from its first second (Nov 22, a MacBook Air). One
@@ -2332,6 +2406,7 @@ export class ExportRegistry implements seams.Exports {
         // Gone already.
       }
       emit("done", 1, { seconds: (performance.now() - started) / 1000, bytes, drive: upload });
+      running.span?.set({ ...(bytes === null ? {} : { bytes }), fps: Math.round((frames / Math.max(took / 1000, 1e-3)) * 10) / 10, ...(running.made === undefined ? {} : { reused: Math.round(running.made * 100) / 100 }) });
       this.held.delete(id);
       try {
         remember(this.home ?? store.home, id, {
@@ -2373,13 +2448,23 @@ export class ExportRegistry implements seams.Exports {
         // "exporting" for the whole upload, so a share of it waited (or, before nightly-69, was refused: JJ's Mac,
         // Nov 9, "this project already has an export running" 15 times in the 17 minutes one took), other work
         // took the encoder for busy, and background work stayed paused.
-        upFromHere = () => this.archive(store.home, id, output, key, record, archive);
+        // Its cloud copy a job of its own, under this export (trace.ts): it may wait an hour or a day to go up.
+        const exported = running.span ?? null;
+        upFromHere = async () => {
+          const copy = trace.job("upload", "export's cloud copy", { key: archive, subject: id, title: project.name, parent: exported, ...(bytes === null ? {} : { attrs: { bytes } }) });
+          let went: Archived | null = null;
+          await trace.within(copy, () => this.archive(store.home, id, output, key, record, archive, (one) => (went = one)));
+          const how = went as Archived | null;
+          if (how === "up" || how === "behind") copy.end("ok", how === "behind" ? "goes up with its share" : undefined);
+          else if (how === "stopped") copy.end("cancelled", "a newer export of it is being made");
+          else copy.end("failed", "it didn't go up: tried again by itself");
+        };
       }
     } else if (running.cancelled) {
       diag.info("export", `${project.name} export cancelled`);
       emit("cancelled", 0, { error: result.error });
     } else {
-      diag.record("export", "export", took, `${project.name}: ${result.error}`);
+      // Said by its job's line as it ends (trace.ts), below.
       // The engine never ended a job it was told to stop, or an effect's render took too long to make again: it waits
       // and goes again by itself, a fresh job (jobs.ts `wait`, the export resumer), as trouble that passes.
       // Signed out meanwhile (or refused the sign-in) under a read from the cloud: it waits for a sign-in, not the passing
@@ -2418,6 +2503,10 @@ export class ExportRegistry implements seams.Exports {
         emit("queued", 0);
       } else emit("failed", 0, { error: result.error });
     }
+    // Its job ends as it went (trace.ts): one that waits to go again by itself says so; its cloud copy is a job of its own.
+    if (result.ok) running.span?.end();
+    else if (running.cancelled) running.span?.end("cancelled", result.error);
+    else running.span?.end("failed", jobs.get(this.home, running.key)?.state === "waiting" ? `waits and goes again by itself: ${result.error}` : result.error);
     this.jobs.delete(id);
     if (!(result.ok === false && !running.cancelled)) jobs.end(this.home, running.key);
     // The timeline it was started with stays for an export that waits to go again (it's made from that, not from
@@ -2434,9 +2523,13 @@ export class ExportRegistry implements seams.Exports {
     await upFromHere?.();
   }
 
-  /** Sends a finished export to the cloud as its `archive` job: crossed off once it's up (or stopped, or its file gone), put off and tried again by itself when it isn't. */
-  private async archive(home: string, id: string, output: string, key: string, record: ExportRecord, job: string): Promise<void> {
-    await archiveJob(this.home, job, () => this.sendUp(this.home ?? home, id, output, key, record));
+  /** Sends a finished export to the cloud as its `archive` job: crossed off once it's up (or stopped, or its file gone), put off and tried again by itself when it isn't. `heard`: how it went. */
+  private async archive(home: string, id: string, output: string, key: string, record: ExportRecord, job: string, heard: (went: Archived) => void = () => {}): Promise<void> {
+    await archiveJob(this.home, job, async () => {
+      const went = await this.sendUp(this.home ?? home, id, output, key, record);
+      heard(went);
+      return went;
+    });
   }
 }
 

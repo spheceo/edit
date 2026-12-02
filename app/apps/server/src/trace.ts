@@ -55,6 +55,8 @@ export const rotation = { bytes: 16 << 20, kept: 5 };
 export const HEADER = "x-edit-span";
 /** A stage this long or longer is said in the human log (diag.ts `SLOW_MS`). */
 const SLOW_MS = 2000;
+/** How far a stage told after it ended may stray from the one holding it (the native log's hop to this thread). */
+const TOLD_SLACK_MS = 50;
 /** Spans written at most this often; more than this many waiting and they're written at once. */
 const FLUSH_MS = 1000;
 const FLUSH_MOST = 2000;
@@ -93,6 +95,8 @@ export interface SpanRecord {
   /** A tally (`span.tally`): how many it counts, and the longest one. */
   n?: number;
   max_ms?: number;
+  /** Timed elsewhere and told after it ended (the engine's): its start is when it was told less its time. */
+  after?: true;
 }
 
 /** What a job or stage is started with. */
@@ -107,6 +111,8 @@ export interface Options {
   area?: string;
   /** Said in the human log only when it fails (a stage), or fails or is slow (a job). */
   quiet?: boolean;
+  /** Never said in the human log (its caller logs it already: a tool call's own timing). */
+  silent?: boolean;
 }
 
 const context = new AsyncLocalStorage<Span | null>();
@@ -114,6 +120,8 @@ const context = new AsyncLocalStorage<Span | null>();
 const open = new Map<string, Span>();
 /** Every span open now (for `x-edit-span`), by id. */
 const live = new Map<string, Span>();
+/** The latest job of each kind on each subject, open or ended (`latest`). */
+const recent = new Map<string, Span>();
 
 let counter = 0;
 const prefix = randomLetters(3);
@@ -152,6 +160,7 @@ export class Span {
   readonly isWait: boolean;
   readonly area: string;
   readonly quiet: boolean;
+  readonly silent: boolean;
   private readonly began = performance.now();
   private readonly root: Span;
   private readonly up: Span | null;
@@ -160,8 +169,12 @@ export class Span {
   private waitsBy = new Map<string, number>();
   private waitingFor: { what: string; since: number } | null = null;
   private tallies: Map<string, { n: number; ms: number; max: number; wait: number; start: number }> | null = null;
-  /** A job's: time by stage name (its stages' own, any depth), for its line. */
+  /** A job's: time by stage name (each stage's own, less what's under it; any depth), for its line. */
   private stages: Map<string, number> | null = null;
+  /** The time of the stages under it, so its own is told from theirs. */
+  private childMs = 0;
+  /** Stages told after they ended (`record`), so one that holds earlier ones (the engine's picture, its chunks) counts only its own time. */
+  private told: { name: string; start: number; end: number }[] = [];
   private done = false;
 
   /** `up`: the span it's a stage of (null for a job, whose `parent` is the span of the job that started it, if any). */
@@ -181,9 +194,17 @@ export class Span {
     this.isWait = isWait;
     this.area = options.area ?? up?.area ?? kind;
     this.quiet = options.quiet === true;
+    this.silent = options.silent === true;
     if (ownJob) {
       this.stages = new Map();
       open.set(this.id, this);
+      if (this.subject !== undefined) {
+        const key = `${kind}\u0000${this.subject}`;
+        recent.delete(key);
+        recent.set(key, this);
+        // The latest of a few hundred subjects is plenty (the oldest let go).
+        if (recent.size > 500) recent.delete(recent.keys().next().value!);
+      }
     }
     live.set(this.id, this);
   }
@@ -266,6 +287,18 @@ export class Span {
 
   /** A stage that ran elsewhere and has ended (the engine's, timed there): `ms` long, ending now. */
   record(name: string, ms: number, outcome: Outcome = "ok", reason?: string, attrs?: Attrs, waitMs = 0): void {
+    const end = Date.now();
+    const start = end - ms;
+    // Those told before it that it holds: units of a kind told again and again (the engine tells each chunk as it's
+    // made, the picture that made them at its end). A one-off beside it (the sound mixed alongside) is its own.
+    let held = 0;
+    const units = new Map<string, number>();
+    for (const one of this.told) units.set(one.name, (units.get(one.name) ?? 0) + 1);
+    for (const one of this.told) {
+      if (one.name !== name && (units.get(one.name) ?? 0) >= 2 && one.start >= start - TOLD_SLACK_MS && one.end <= end + TOLD_SLACK_MS) held += one.end - one.start;
+    }
+    this.told.push({ name, start, end });
+    if (this.told.length > 2000) this.told.shift();
     const record: SpanRecord = {
       id: spanId(),
       job: this.job,
@@ -273,15 +306,17 @@ export class Span {
       kind: this.kind,
       name,
       ...(this.subject === undefined ? {} : { subject: this.subject }),
-      start: Math.round(Date.now() - ms),
+      start: Math.round(start),
       ms: round(ms),
       wait_ms: round(Math.min(waitMs, ms)),
       outcome,
       ...(reason === undefined ? {} : { reason: clip(reason) }),
       ...(attrs === undefined || Object.keys(attrs).length === 0 ? {} : { attrs }),
+      after: true,
     };
     write(record);
-    this.root.noteStage(name, ms);
+    this.root.noteStage(name, Math.max(0, ms - held));
+    this.childMs += Math.max(0, ms - held);
     if (waitMs > 0) this.addWait(name, waitMs);
     this.said(record);
   }
@@ -297,6 +332,7 @@ export class Span {
       for (const [name, one] of this.tallies) {
         write({ id: spanId(), job: this.job, parent: this.id, kind: this.kind, name, ...(this.subject === undefined ? {} : { subject: this.subject }), start: Math.round(one.start), ms: round(one.ms), wait_ms: round(one.wait), outcome: "ok", n: one.n, max_ms: round(one.max) });
         this.root.noteStage(name, one.ms);
+        this.childMs += one.ms;
         if (one.wait > 0) this.addWait(name, one.wait);
       }
     }
@@ -325,7 +361,8 @@ export class Span {
       open.delete(this.id);
       this.summary(record);
     } else {
-      this.root.noteStage(this.isWait ? `waiting for ${this.name}` : this.name, ms);
+      this.root.noteStage(this.isWait ? `waiting for ${this.name}` : this.name, this.isWait ? ms : Math.max(0, ms - this.childMs));
+      if (this.up !== null) this.up.childMs += ms;
       // Its waits count in what it's under (capped there at that one's own time).
       if (this.up !== null && !this.up.done) for (const [what, took] of this.waitsBy) this.up.addWait(what, took);
       this.said(record);
@@ -372,6 +409,7 @@ export class Span {
 
   /** A stage's line in the human log: failed, or slow. */
   private said(record: SpanRecord): void {
+    if (this.silent) return;
     const head = `${this.root.id}${this.root.title === undefined ? "" : ` (${this.root.title})`}`;
     if (record.outcome === "failed") diag.warn(this.area, `${head} · ${record.name} failed after ${diag.human(record.ms)}: ${record.reason ?? "?"}`);
     else if (!this.quiet && record.outcome === "ok" && record.ms >= SLOW_MS && record.n === undefined) {
@@ -381,7 +419,7 @@ export class Span {
 
   /** The job's line as it ends: its outcome, time, what it waited on and where the time went. */
   private summary(record: SpanRecord): void {
-    if (this.quiet && record.outcome === "ok" && record.ms < SLOW_MS) return;
+    if (this.silent || (this.quiet && record.outcome === "ok" && record.ms < SLOW_MS)) return;
     const what = `${this.name} ${this.id}${this.title === undefined ? (this.subject === undefined ? "" : ` (${this.subject})`) : ` (${this.title})`}`;
     const head =
       record.outcome === "ok" ? `${what} done in ${diag.human(record.ms)}` : record.outcome === "cancelled" ? `${what} cancelled after ${diag.human(record.ms)}` : `${what} failed after ${diag.human(record.ms)}: ${record.reason ?? "?"}`;
@@ -481,6 +519,11 @@ export function find(kind: string, subject: string): Span | null {
   return found;
 }
 
+/** The latest job of `kind` on `subject`, open or ended (an end-of-turn check's turn), or null. */
+export function latest(kind: string, subject: string): Span | null {
+  return recent.get(`${kind}\u0000${subject}`) ?? null;
+}
+
 /** An open span by its id (`x-edit-span`), or null. */
 export function get(id: string | null | undefined): Span | null {
   return id === null || id === undefined ? null : (live.get(id) ?? null);
@@ -496,9 +539,21 @@ export function openRecords(): SpanRecord[] {
   return [...live.values()].map((span) => span.snapshot());
 }
 
+/** Where the engine's timings of a subject go now, ahead of its job (an export's render: `engineInto`). */
+const engineTargets = new Map<string, Span>();
+
+/** The engine's timings of `subject` go under `span` until the returned call (an export's render span). */
+export function engineInto(subject: string, span: Span): () => void {
+  engineTargets.set(subject, span);
+  return () => {
+    if (engineTargets.get(subject) === span) engineTargets.delete(subject);
+  };
+}
+
 /**
- * A stage the engine timed (native log's timings, `subject` its project): put under that project's open job, the
- * export's first when it's an export's (`area`), as one that ended now. Nothing when no job of it is open.
+ * A stage the engine timed (native log's timings, `subject` its project): put under where `engineInto` sends that
+ * project's (an export's render), else its open job of the same kind as the area ("export"), as one that ended now.
+ * Nothing when there's neither.
  */
 export function fromEngine(area: string, name: string, ms: number, failure: string | undefined, subject: string | undefined, attrs?: Attrs): void {
   fromEngineWaiting(area, name, ms, failure, subject, attrs, 0);
@@ -506,7 +561,8 @@ export function fromEngine(area: string, name: string, ms: number, failure: stri
 
 function fromEngineWaiting(area: string, name: string, ms: number, failure: string | undefined, subject: string | undefined, attrs: Attrs | undefined, waitMs: number): void {
   if (subject === undefined || subject === "") return;
-  const under = find(area, subject) ?? [...open.values()].filter((span) => span.subject === subject).sort((a, b) => b.start - a.start)[0] ?? null;
+  // Only a job of its own kind: smooth playback's renders of a project are the engine's exports too, and aren't its turn's.
+  const under = engineTargets.get(subject) ?? find(area, subject);
   if (under === null) return;
   const stage = name.startsWith(`${area}: `) ? name.slice(area.length + 2) : name;
   // The engine says a failure as "<subject>: <why>" (log.rs `time_on`).
@@ -607,6 +663,8 @@ function flushSync(): void {
 /** Tests: nothing open, nothing written, no file. */
 export function resetForTests(): void {
   open.clear();
+  recent.clear();
+  engineTargets.clear();
   live.clear();
   if (writer.timer !== null) clearTimeout(writer.timer);
   writer.timer = null;

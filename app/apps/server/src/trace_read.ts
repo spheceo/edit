@@ -85,7 +85,11 @@ export function jobsNamed(spans: SpanRecord[], query: string): SpanRecord[] {
     if (started.length > 0) return started;
   }
   const lower = q.toLowerCase();
-  return jobs.filter((span) => span.subject !== undefined && (span.subject === q || span.title?.toLowerCase() === lower || (/^[a-z2-7]{5}$/u.test(lower) && shortId(span.subject) === lower)));
+  const onIt = jobs.filter((span) => span.subject !== undefined && (span.subject === q || span.title?.toLowerCase() === lower || (/^[a-z2-7]{5}$/u.test(lower) && shortId(span.subject) === lower)));
+  // A project's jobs, the outermost: one another of them started (a task's export) is in that one's timeline.
+  const jobOf = new Map(spans.map((span) => [span.id, span.job]));
+  const named = new Set(onIt.map((span) => span.id));
+  return onIt.filter((span) => span.parent === null || !named.has(jobOf.get(span.parent) ?? ""));
 }
 
 function attr(span: SpanRecord, name: string): unknown {
@@ -128,7 +132,32 @@ export function timeline(spans: SpanRecord[], query: string): Timeline | null {
       grew = true;
     }
   }
-  return { job, spans: [job, ...out.filter((span) => span !== job).sort((a, b) => a.start - b.start)], others: named.slice(1) };
+  return { job, spans: nestTold([job, ...out.filter((span) => span !== job).sort((a, b) => a.start - b.start)]), others: named.slice(1) };
+}
+
+/**
+ * Stages told after they ended (the engine's, `after`) under the one of them that holds them: the engine tells each
+ * chunk as it's made and the picture that made them at its end, all under the export's render; read, the chunks are
+ * the picture's. Only units told again and again (two or more of a name) move; a one-off beside them (the sound, mixed
+ * alongside) stays where it was. Within 50 ms (the native log's hop), the smallest that holds it.
+ */
+function nestTold(spans: SpanRecord[]): SpanRecord[] {
+  const told = spans.filter((span) => span.after === true);
+  if (told.length < 2) return spans;
+  const units = new Map<string, number>();
+  for (const one of told) units.set(`${one.parent}\u0000${one.name}`, (units.get(`${one.parent}\u0000${one.name}`) ?? 0) + 1);
+  const moved = new Map<string, string>();
+  for (const one of told) {
+    if ((units.get(`${one.parent}\u0000${one.name}`) ?? 0) < 2) continue;
+    let best: SpanRecord | null = null;
+    for (const other of told) {
+      if (other === one || other.parent !== one.parent || other.name === one.name || other.ms <= one.ms) continue;
+      if (one.start < other.start - 50 || one.start + one.ms > other.start + other.ms + 50) continue;
+      if (best === null || other.ms < best.ms) best = other;
+    }
+    if (best !== null) moved.set(one.id, best.id);
+  }
+  return moved.size === 0 ? spans : spans.map((span) => (moved.has(span.id) ? { ...span, parent: moved.get(span.id)! } : span));
 }
 
 /** One row of a waterfall: a span or several of one name folded into one. */
@@ -389,15 +418,20 @@ function stamp(at: number): string {
 
 const outcomeWord = (outcome: SpanRecord["outcome"]) => (outcome === "ok" ? "done" : outcome === "running" ? "running" : outcome);
 
-/** Small facts worth a glance in a row: frames, bytes, tokens, usd, model. */
+/** Small facts worth a glance in a row: frames first, sizes in MB, times as times, dollars as dollars. */
 function facts(attrs: SpanRecord["attrs"]): string {
   if (attrs === undefined) return "";
   const out: string[] = [];
-  for (const [name, value] of Object.entries(attrs)) {
+  const entries = Object.entries(attrs).sort(([a], [b]) => (a === "frames" ? -1 : b === "frames" ? 1 : 0));
+  for (const [name, value] of entries) {
     if (["task", "short", "project"].includes(name)) continue;
-    if (name === "bytes" && typeof value === "number") out.push(`${(value / 1e6).toFixed(value >= 1e8 ? 0 : 1)} MB`);
-    else if (name === "usd" && typeof value === "number") out.push(`$${value.toFixed(2)}`);
-    else out.push(`${name} ${typeof value === "number" && !Number.isInteger(value) ? value.toFixed(1) : String(value)}`);
+    const words = name.replace(/_(ms|usd)$/u, "").split("_").join(" ");
+    if (typeof value !== "number") out.push(`${words} ${String(value)}`);
+    else if (name === "frames") out.push(`${value} frames`);
+    else if (name.includes("bytes")) out.push(`${words === "bytes" ? "" : `${words} `}${(value / 1e6).toFixed(value >= 1e8 ? 0 : 1)} MB`);
+    else if (name.endsWith("_ms")) out.push(`${words} ${short(value)}`);
+    else if (name === "usd" || name.endsWith("_usd")) out.push(`${words === "usd" ? "" : `${words} `}$${value.toFixed(2)}`);
+    else out.push(`${words} ${Number.isInteger(value) ? value : value.toFixed(1)}`);
   }
   return out.join(", ");
 }
@@ -414,7 +448,8 @@ export function timelineText(line: Timeline, width = 100): string {
   ].map((one) => clip(one, Math.max(width, 40)));
   head.push("");
   const columns = ["start", "took", "wait", "work"];
-  const cells = rows(line).map((row) => {
+  // A wait that took no time is kept (--json has it) but not shown.
+  const cells = rows(line).filter((row) => !(row.wait === true && row.ms < 1 && row.outcome === "ok")).map((row) => {
     const label = `${"  ".repeat(row.depth)}${row.name}${row.n > 1 ? ` ×${row.n}${row.max_ms === undefined ? "" : `, worst ${short(row.max_ms)}`}` : ""}`;
     const note = [row.outcome === "ok" ? "" : row.outcome === "running" ? "running" : `${row.outcome.toUpperCase()}${row.reason === undefined ? "" : `: ${row.reason}`}`, facts(row.attrs)].filter(Boolean).join(" · ");
     return {

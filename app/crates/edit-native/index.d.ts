@@ -397,6 +397,10 @@ export interface NativeLog {
   ms?: number
   /** Why it failed, when it did. */
   failure?: string
+  /** What a timing was of (a project's id), when the engine said: its job's stage in the server's timings. */
+  subject?: string
+  /** A timing's small facts, as a JSON object (frames, ms waited on decoding…). */
+  attrs?: string
 }
 
 export interface PlannedChunk {

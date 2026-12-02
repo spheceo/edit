@@ -29,6 +29,20 @@ pub trait Sink: Send + Sync {
     fn log(&self, level: Level, area: &str, message: String);
     /// `name` took `took` (failed, with why, when `failure` is set).
     fn record(&self, area: &str, name: &str, took: Duration, failure: Option<&str>);
+    /// A timing of work on `subject` (a project's id), with small facts as JSON (`attrs`): the host puts it under that
+    /// project's job in its timings (the server's trace.ts). A sink that keeps none records it as a plain timing.
+    fn span(
+        &self,
+        area: &str,
+        name: &str,
+        subject: &str,
+        took: Duration,
+        failure: Option<&str>,
+        attrs: Option<String>,
+    ) {
+        let _ = (subject, attrs);
+        self.record(area, name, took, failure);
+    }
 }
 
 static SINK: parking_lot::RwLock<Option<Arc<dyn Sink>>> = parking_lot::RwLock::new(None);
@@ -80,8 +94,42 @@ pub fn record(area: &str, name: &str, took: Duration, failure: Option<&str>) {
     }
 }
 
+/// Records that `name`, work on `subject` (a project's id), took `took`, with
+/// small number facts (frames, ms waited on decoding…): one stage of that
+/// project's job in the host's timings.
+pub fn span(
+    area: &str,
+    name: &str,
+    subject: &str,
+    took: Duration,
+    failure: Option<&str>,
+    attrs: &[(&str, f64)],
+) {
+    let attrs = (!attrs.is_empty()).then(|| {
+        serde_json::Value::Object(
+            attrs
+                .iter()
+                .map(|(name, value)| {
+                    let rounded = (value * 10.0).round() / 10.0;
+                    ((*name).to_owned(), serde_json::json!(rounded))
+                })
+                .collect(),
+        )
+        .to_string()
+    });
+    match sink() {
+        Some(sink) => sink.span(area, name, subject, took, failure, attrs),
+        None => {
+            if let Some(why) = failure {
+                eprintln!("edit: {area}: {name} failed after {}: {why}", human(took));
+            }
+        }
+    }
+}
+
 /// Times `work`, recording it under `name` (failed if it returns an error);
-/// the log line names what it worked on (a file, a project).
+/// the log line names what it worked on (a file, a project), and the host's
+/// timings put it under that subject's job.
 pub fn time_on<T, E: Display>(
     area: &str,
     name: &str,
@@ -98,7 +146,14 @@ pub fn time_on<T, E: Display>(
         .map(ToString::to_string)
         .filter(|error| error != "cancelled")
         .map(|error| format!("{subject}: {error}"));
-    record(area, name, started.elapsed(), failure.as_deref());
+    span(
+        area,
+        name,
+        subject,
+        started.elapsed(),
+        failure.as_deref(),
+        &[],
+    );
     result
 }
 

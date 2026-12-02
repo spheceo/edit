@@ -72,6 +72,7 @@ import * as timeLeft from "./progress.ts";
 import { turnStatus, workingLine } from "./turn_status.ts";
 import { BUILD } from "./version.ts";
 import { ANOTHER_MACHINE } from "./machine.ts";
+import * as trace from "./trace.ts";
 
 const FILE = "reviews.json";
 /** How often Repack is asked for new notes while Edit runs, and this computer checks in (`checkIn`). */
@@ -556,6 +557,8 @@ export const fullUpload = { waitMs: (attempt: number): number => Math.min(attemp
  */
 export function fullBehind(home: string, projectId: string, name: string, path: string, key: string, version?: number): Promise<void> {
   const job = jobs.begin(home, "full", projectId, { name, path, key, ...(version === undefined ? {} : { version }) }, key);
+  // A job of its own in the timings (trace.ts), under the share that published its version when one did.
+  const span = trace.job("upload", "full-quality file", { key: job, subject: projectId, title: name, ...(version === undefined ? {} : { attrs: { version } }) });
   let moved = false;
   // Out of tries with its file still here (offline for hours, signed out): put off and tried again by itself, not dropped.
   let putOff: string | null = null;
@@ -566,8 +569,9 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
     version === undefined ? Promise.resolve() : cloud.mutation("reviews:setMeta", { sourceId: projectId, version, meta }).then(() => undefined);
   let last = { sent: 0, total: fs.existsSync(path) ? fs.statSync(path).size : 0 };
   let toldAt = 0;
-  return withExport(path, async () => {
+  return trace.within(span, () => withExport(path, async () => {
     for (let attempt = 1; ; attempt++) {
+      span.set({ tries: attempt });
       let run: { since: number; from: number } | null = null;
       const say = (sent: number, total: number) => {
         last = { sent, total };
@@ -583,13 +587,14 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
         // earlier): copied inside the cloud once that upload ends, never sent from here a second time (Nov 22: on
         // JJ's 2 Mbit/s up a 5 GB file is hours a copy). A relay that can't copy (older than Nov 22) leaves it to the
         // upload below, as before.
-        const own = await ownArchive(home, projectId, path, () => jobs.beat(home, job));
+        const own = await trace.wait("the export's own cloud copy", () => ownArchive(home, projectId, path, () => jobs.beat(home, job)));
         const copied = own === null ? null : await cloud.copy(own.key, key).catch((error: unknown) => {
           diag.warn("review", `${name}: copying its export's archive in the cloud: ${diag.messageOf(error)}; sending the file instead`);
           return null;
         });
         const inCloud = copied !== null && (own?.bytes ?? copied) === copied;
         if (inCloud) {
+          span.set({ copied_in_cloud: true, bytes: copied });
           diag.info("review", `${name}: the full-quality file is the export's archive, copied in the cloud (${(copied / 1e9).toFixed(2)} GB, nothing sent from here)`);
           last = { sent: copied, total: copied };
         }
@@ -605,7 +610,7 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
           if (archived === null) return await nowhere();
           diag.info("review", `${name}: the export isn't here any more; fetching it back from its cloud copy to send the review's full-quality file`);
           try {
-            await restoreArchived({ path, bytes: null, cloudKey: archived });
+            await trace.step("fetch the export back", () => restoreArchived({ path, bytes: null, cloudKey: archived }));
           } catch (error) {
             // Its cloud copy is on record and not there (deleted with a review link, a cleanup): nowhere, said once.
             // The same every try, it would otherwise be waited on every 30 minutes for good (Nov 21).
@@ -619,7 +624,8 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
         const there = attempt === 1 && !inCloud ? await cloud.head(key).catch(() => null) : null;
         if (!inCloud && (there === null || there.size !== last.total || last.total === 0)) {
           // Behind a share on its way to its link (cloud.first): the Download button's file is waited for by nobody yet.
-          await cloud.uploadFile(path, key, (sent, total) => {
+          span.set({ bytes: last.total });
+          await trace.step("upload", () => cloud.uploadFile(path, key, (sent, total) => {
             // Parts going up this run: the restarts before don't count against it.
             if (!moved) jobs.progressed(home, job);
             moved = true;
@@ -630,7 +636,7 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
             jobs.beat(home, job);
             if (run === null || Date.now() - toldAt >= fullUpload.tellMs) say(sent, total);
             else last = { sent, total };
-          }, undefined, true);
+          }, undefined, true), { attrs: { bytes: last.total } });
         }
         // The export's own archive is the same bytes: it's kept once, as this. Named before the version is told (Nov 21):
         // a share's export has no archive of its own any more (exports.ts `BEHIND_SHARE`), and this is its one cloud
@@ -663,7 +669,9 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
         await new Promise((resolve) => setTimeout(resolve, fullUpload.waitMs(attempt)));
       }
     }
-  }).finally(() => {
+  })).finally(() => {
+    if (putOff === null) span.end();
+    else span.end("failed", `put off: ${putOff}`);
     timeLeft.end("upload", projectId, key, putOff === null);
     if (putOff === null) jobs.end(home, job);
     else jobs.wait(home, job, putOff);
@@ -920,6 +928,21 @@ function argsOf(home: string, projectId: string): ShareArgs {
 
 /** Runs a listed share from its last finished step to its end, however it ends: published (done), failed (kept, said), or cancelled (crossed off). */
 async function runShare(app: App, projectId: string): Promise<{ url: string; version: number }> {
+  // The share a job of its own in the timings (trace.ts): its export, review copy and its check, upload and publish under it.
+  const span = trace.job("share", "share", { key: shareKey(projectId), subject: projectId, title: app.store.get(projectId)?.project.name ?? projectId });
+  try {
+    const shared = await trace.within(span, () => runShareTimed(app, projectId));
+    span.set({ version: shared.version });
+    span.end();
+    return shared;
+  } catch (error) {
+    if (error instanceof ShareWaits) span.end("failed", `waits and goes on by itself: ${error.message}`);
+    else span.fail(error);
+    throw error;
+  }
+}
+
+async function runShareTimed(app: App, projectId: string): Promise<{ url: string; version: number }> {
   const home = app.store.home;
   const key = shareKey(projectId);
   const first = argsOf(home, projectId);
@@ -928,7 +951,7 @@ async function runShare(app: App, projectId: string): Promise<{ url: string; ver
   try {
     if (first.export !== undefined && first.path === undefined) {
       exporting = true;
-      const path = await exportStep(app, projectId, first);
+      const path = await trace.step("export", () => exportStep(app, projectId, first));
       exporting = false;
       haltShare(projectId);
       jobs.step(home, key, "review copy", { path });
@@ -936,7 +959,17 @@ async function runShare(app: App, projectId: string): Promise<{ url: string; ver
     // The line out is the share's from its export's end to its link: the export's own copy for the cloud, which starts
     // the moment the export ends, and any full-quality file still going up wait behind it (cloud.first). Not during
     // the export (Nov 20): an export of an hour or more held every cloud copy on this Mac for all of it.
-    return await cloud.first(() => publishSteps(app, projectId));
+    // Its wait for the line out (an upload ahead of it) told from its own steps (trace.ts), which run under the share.
+    const share = trace.current();
+    const queued = share?.waitSpan("the line out") ?? null;
+    try {
+      return await cloud.first(() => {
+        queued?.end();
+        return trace.within(share, () => trace.step("publish", () => publishSteps(app, projectId)));
+      });
+    } finally {
+      queued?.end();
+    }
   } catch (error) {
     const message = diag.messageOf(error);
     const cancelled = message === "the share was cancelled" || message === "the export was cancelled" || droppedShares.has(projectId);
@@ -997,22 +1030,22 @@ async function exportStep(app: App, projectId: string, args: ShareArgs): Promise
         diag.warn("review", `${projectId}: what its share waits on: ${diag.messageOf(error)}`);
       }
       sharing.set(projectId, "waiting for map shots");
-      await untilCancelled(
+      await trace.wait("map shots", () => untilCancelled(
         projectId,
         seams.broll.waitForMaps(app, projectId, 20 * 60_000, shareSignal(projectId)).catch((error: unknown) => {
           if (!seams.isUnavailable(error)) throw error;
         }),
-      );
+      ));
       haltShare(projectId);
       // Slowed shots still being smoothed would go out stuttering or half
       // swapped (N3on's fourth preview was shared with 16 still rendering).
       sharing.set(projectId, "waiting for slowed shots");
-      await untilCancelled(
+      await trace.wait("slowed shots", () => untilCancelled(
         projectId,
         seams.broll.waitForSmoothing(projectId, 20 * 60_000, shareSignal(projectId)).catch((error: unknown) => {
           if (!seams.isUnavailable(error)) throw error;
         }),
-      );
+      ));
       haltShare(projectId);
       const live = app.store.get(projectId);
       if (live === null) throw new failure.NeedsPerson("no such project");
@@ -1126,7 +1159,7 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
         sharing.set(projectId, "fetching the export back from the cloud");
         // Stopped by the share's Cancel (Nov 21, audit E7: a multi-GB fetch ran to its end first); what came stays as
         // its `.partial`, so the next share carries the download on.
-        await restoreArchived(chosen, undefined, signal);
+        await trace.step("fetch the export back", () => restoreArchived(chosen, undefined, signal));
         sharing.set(projectId, "making the review copy");
       }
       // On the encoder as a share's review copy (encoder.ts, Nov 22): below a person's Export, above smooth playback's
@@ -1136,12 +1169,12 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
         if (!fs.existsSync(copy)) {
           let pieced = false;
           try {
-            pieced = await reviewCopyFromChunks(app.store.cacheDir(), projectId, chosen.path, copy, run, signal, copyTell);
+            pieced = await trace.step("review copy from the chunks", () => reviewCopyFromChunks(app.store.cacheDir(), projectId, chosen.path, copy, run, signal, copyTell));
           } catch (error) {
             haltShare(projectId);
             diag.warn("review", `${projectId}: the review copy from the export's chunks: ${diag.messageOf(error)}; making it whole`);
           }
-          if (!pieced) await reviewCopy(chosen.path, copy, run, copyTell);
+          if (!pieced) await trace.step("review copy", () => reviewCopy(chosen.path, copy, run, copyTell));
         }
         // Never shared unless it plays as the export and decodes (review_check.ts): one
         // that doesn't (from pieces, or kept from before) is made whole again,
@@ -1149,8 +1182,8 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
         sharing.set(projectId, "checking the review copy");
         jobs.step(home, key, "copy check");
         // Its decodes end on the share's Cancel too (Nov 21: they ran on through it, up to the video's length).
-        const exportedLengths = await lengthsOf(chosen.path, signal);
-        let problem = await reviewCopyProblem(copy, exportedLengths, fps, signal);
+        const exportedLengths = await trace.step("copy check: the export's lengths", () => lengthsOf(chosen.path, signal));
+        let problem = await trace.step("copy check", () => reviewCopyProblem(copy, exportedLengths, fps, signal));
         if (problem !== null) {
           diag.warn("review", `${projectId}: the review copy doesn't match its export (${problem}); making it whole`);
           fs.rmSync(copy, { force: true });
@@ -1164,7 +1197,7 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       } finally {
         lease.release();
       }
-      await run([tools.ffmpeg(), "-v", "error", "-nostdin", "-y", "-ss", fixed(posterSecond(live.project, seconds), 2), "-i", chosen.path, "-frames:v", "1", "-vf", "scale=1280:-2", poster]);
+      await trace.step("poster", () => run([tools.ffmpeg(), "-v", "error", "-nostdin", "-y", "-ss", fixed(posterSecond(live.project, seconds), 2), "-i", chosen.path, "-frames:v", "1", "-vf", "scale=1280:-2", poster]));
       // How long a copy takes here, for the next share's time.
       speeds.noteCopy(home, seconds, (Date.now() - copying) / 1000);
       haltShare(projectId);
@@ -1176,11 +1209,13 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       haltShare(projectId);
       // Carried on after a restart: what's already up isn't sent again (never for a replace, whose keys hold the version it replaces).
       // Kept at through a network that comes and goes, for minutes, each try from the parts already up (cloud.ts).
-      if (!(resumed && !replace && (await alreadyUp(`${prefix}/video.mp4`, copy)))) await cloud.uploadFileKeptAt(copy, `${prefix}/video.mp4`, (done, total) => {
-        tick("uploading")(done, total);
-        jobs.beat(home, key);
-        speeds.uploadTick(home, projectId, done, total);
-      }, signal);
+      if (!(resumed && !replace && (await alreadyUp(`${prefix}/video.mp4`, copy)))) {
+        await trace.step("upload", () => cloud.uploadFileKeptAt(copy, `${prefix}/video.mp4`, (done, total) => {
+          tick("uploading")(done, total);
+          jobs.beat(home, key);
+          speeds.uploadTick(home, projectId, done, total);
+        }, signal), { attrs: { bytes: fs.statSync(copy, { throwIfNoEntry: false })?.size ?? 0 } });
+      }
       speeds.uploadFinished(home, projectId);
       haltShare(projectId);
       if (!(resumed && !replace && (await alreadyUp(`${prefix}/poster.jpg`, poster)))) await cloud.uploadFileKeptAt(poster, `${prefix}/poster.jpg`, () => haltShare(projectId), signal);
@@ -1192,7 +1227,7 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
     // under each moment (a note is pinned to its footage as it's written).
     sharing.set(projectId, "describing it");
     const describing = Date.now();
-    const extra = await describe(app, live.project, chosen.path, copy, prefix, clips, run);
+    const extra = await trace.step("describe", () => describe(app, live.project, chosen.path, copy, prefix, clips, run));
     haltShare(projectId);
     const durationMs = Math.round((chosen.frames / fps) * 1000);
     // Published: noted done in the same write that lists its full-quality upload (the export itself, for the page's

@@ -4630,6 +4630,8 @@ fn render_frames_watched(
         .map(|(from, to)| to - from)
         .sum::<i64>()
         .max(1);
+    // An export's chunks (a range each): each one's time goes to the host's timings as one span (`chunk_span`).
+    let chunked = matches!(sink, Sink::Chunks(_));
     std::thread::scope(|scope| {
         let _kill = crate::util::KillOnPanic::new();
         let (planned_tx, planned) = mpsc::sync_channel::<Planned>(LOOKAHEAD);
@@ -4702,6 +4704,42 @@ fn render_frames_watched(
             let (mut on_plan, mut on_decode, mut on_encode) =
                 (Duration::ZERO, Duration::ZERO, Duration::ZERO);
             let started = Instant::now();
+            // Each chunk's time and, of it, how long the compositor waited on planning, decoding and the encoder (the
+            // rest is compositing): one span a chunk in the host's timings (Dec 2, `edit timeline`), never one a frame.
+            let chunk_span = |frames: i64,
+                              from: (Instant, Duration, Duration, Duration),
+                              now: (Duration, Duration, Duration)| {
+                if !chunked || frames == 0 {
+                    return;
+                }
+                let took = from.0.elapsed();
+                let ms = |waited: Duration| waited.as_secs_f64() * 1000.0;
+                let plan = ms(now.0.saturating_sub(from.1));
+                let decode = ms(now.1.saturating_sub(from.2));
+                let encode = ms(now.2.saturating_sub(from.3));
+                crate::log::span(
+                    "export",
+                    "export: chunk",
+                    &project.id,
+                    took,
+                    None,
+                    &[
+                        ("frames", frames as f64),
+                        ("plan_wait_ms", plan),
+                        ("decode_wait_ms", decode),
+                        ("encode_wait_ms", encode),
+                        ("composite_ms", (ms(took) - plan - decode - encode).max(0.0)),
+                    ],
+                );
+            };
+            let mut chunk_at = 0usize;
+            let mut chunk_frames = 0i64;
+            let mut chunk_from = (
+                Instant::now(),
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+            );
             let mut planned = planned.into_iter();
             let mut done = 0;
             loop {
@@ -4710,6 +4748,19 @@ fn render_frames_watched(
                     break;
                 };
                 on_plan += waiting.elapsed();
+                // A frame past the chunk being made: that chunk is done.
+                if chunked {
+                    while ranges
+                        .get(chunk_at)
+                        .is_some_and(|range| planned.frame >= range.1)
+                    {
+                        chunk_span(chunk_frames, chunk_from, (on_plan, on_decode, on_encode));
+                        chunk_at += 1;
+                        chunk_frames = 0;
+                        chunk_from = (Instant::now(), on_plan, on_decode, on_encode);
+                    }
+                    chunk_frames += 1;
+                }
                 if cancel.load(Ordering::Acquire) {
                     return Err("cancelled".to_owned());
                 }
@@ -4830,6 +4881,7 @@ fn render_frames_watched(
             if cancel.load(Ordering::Acquire) {
                 return Err("cancelled".to_owned());
             }
+            chunk_span(chunk_frames, chunk_from, (on_plan, on_decode, on_encode));
             crate::log::info(
                 "export",
                 format!(

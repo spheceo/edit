@@ -355,7 +355,7 @@ export function table(rows: Record<string, unknown>[], columns: string[], fit: s
 }
 
 /** Flags that take a value (`--on mac`); any other takes one only as `--name=value`. */
-const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--budget", "--model", "--since"]);
+const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--budget", "--model", "--kinds", "--since"]);
 
 /**
  * A command's arguments: `--json`, the flags (`--name value` for the valued ones above, `--name=value` for any) and
@@ -425,4 +425,10 @@ export function size(bytes: number): string {
     unit += 1;
   }
   return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
+
+/** What a cancel or Stop kept and didn't, after its first words: ": 92 cleaned pieces kept; 15 pieces not done left as they were". */
+export function cancelWords(done: { kept?: string; dropped?: string }): string {
+  const said = [done.kept, done.dropped].filter((one): one is string => one !== undefined && one !== "");
+  return said.length === 0 ? "" : `: ${said.join("; ")}`;
 }

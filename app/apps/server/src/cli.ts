@@ -24,7 +24,7 @@ import { run as footageCli } from "./cli_footage.ts";
 import { allowNotifications, keepLauncher, windowCommand } from "./linux_desktop.ts";
 import { adoptShellEnv, portTaken, runWindow, windowHelper } from "./window.ts";
 // After the server's modules (seams first): busy.ts loaded before them meets cloud_media.ts half made.
-import { ago, api, find, flags, health, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, waitFor } from "./cli_client.ts";
+import { ago, api, cancelWords, find, flags, health, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, waitFor } from "./cli_client.ts";
 import { DEFAULT_PORT, defaultHome, disableHost, enableHost, hostOn, keepOnPath, startService } from "./host.ts";
 
 export { DEFAULT_PORT };
@@ -91,7 +91,11 @@ USAGE
                           Which machines hold its footage; bring it here (--wait); let this copy go
   edit footage idle       Admins: R2 footage nobody has read in 14 days (a report; nothing is deleted)
   edit jobs [cancel <key>]
-                          This machine's durable work, with progress and time left
+                          This machine's durable work, with progress and time left; any key it lists
+                          cancels, saying what was kept
+  edit removal status|stop|start <id> [--kinds watermarks,subtitles,text (start)]
+                          Its removal of their marks and text: pieces done, out and failed; the chat's
+                          Stop (what's cleaned is kept); or going again on the whole project
   edit events [-f] [--project <id>] [--since 30m]
                           What's happening: renders, exports, shares, uploads, tasks, the agent, notes,
                           locks, sign-in, memory, the server (the last 10 minutes; -f: live)
@@ -353,6 +357,7 @@ export async function main(args: string[]): Promise<void> {
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
     case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
     case "hold": case "release": try { await (await import("./cli_hold.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "removal": try { await (await import("./cli_removal.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     default:
       fail(`unknown command ${command}\n\n${HELP}`);
   }
@@ -371,6 +376,7 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   // `edit cache` only reads; `edit cache clean` asks Edit to free room.
   if (command === "cache") return rest[0] === "clean";
   if (command === "agents") return false;
+  if (command === "removal") return rest[0] === "start";
   // What a project's agent was told and its channel is taught: read only, the check too (#42).
   if (command === "chat" || command === "lessons" || command === "channel") return false;
   if (command === "feedback") return ["done", "unfixed", "answer"].includes(rest[0] ?? "");
@@ -638,8 +644,8 @@ async function jobsCommand(given: Flags, what: string | undefined, key: string |
     if (key === undefined) throw new Error("usage: edit jobs cancel <key>");
     const matches = jobs.filter((job) => job.key === key).length === 1 ? [key] : jobs.filter((job) => job.key.startsWith(key)).map((job) => job.key);
     if (matches.length !== 1) throw new Error(matches.length === 0 ? `no job ${key} (edit jobs lists them)` : `"${key}" matches ${matches.join(", ")}`);
-    const done = await api<{ cancelled: string }>("POST", "/api/host/jobs/cancel", { key: matches[0] });
-    return say(given, done, `Cancelled ${done.cancelled}`);
+    const done = await api<{ cancelled: string; kept?: string; dropped?: string }>("POST", "/api/host/jobs/cancel", { key: matches[0] });
+    return say(given, done, `Cancelled ${done.cancelled}${cancelWords(done)}`);
   }
   if (what !== undefined) throw new Error("usage: edit jobs [cancel <key>]");
   say(

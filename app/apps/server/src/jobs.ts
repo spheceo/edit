@@ -31,6 +31,7 @@ import * as fs from "node:fs";
 
 import { Effect } from "effect";
 
+import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
 import * as events from "./events.ts";
 import * as encoder from "./encoder.ts";
@@ -569,12 +570,46 @@ export interface Shown {
   updated_ms: number;
 }
 
-const shownBy = new Set<() => Shown[]>();
+/** What a cancel did, in words: what was kept and what wasn't ("92 cleaned pieces kept"). */
+export interface Cancelled {
+  cancelled: string;
+  kept?: string;
+  dropped?: string;
+}
 
-/** Adds a module's work to what `edit jobs` lists (undone by the function returned). */
-export function show(list: () => Shown[]): () => void {
+/**
+ * A module's cancel for the keys it lists (and only those): what it kept and dropped, or null when the key isn't its.
+ * `edit jobs cancel <key>` reaches every key `edit jobs` prints through here (Dec 2, #46: a removal listed as
+ * running answered "no job"; only the app's Stop route stopped it).
+ */
+export type Cancel = (key: string, app: App) => Omit<Cancelled, "cancelled"> | null;
+
+const shownBy = new Set<() => Shown[]>();
+const cancelBy = new Set<Cancel>();
+
+/** Adds a module's work to what `edit jobs` lists, and its cancel when it has one (undone by the function returned). */
+export function show(list: () => Shown[], cancel?: Cancel): () => void {
   shownBy.add(list);
-  return () => shownBy.delete(list);
+  if (cancel !== undefined) cancelBy.add(cancel);
+  return () => {
+    shownBy.delete(list);
+    if (cancel !== undefined) cancelBy.delete(cancel);
+  };
+}
+
+/** Adds a cancel for keys listed by another (background.ts: the chat's Stop of each kind it draws a line for). */
+export function cancels(cancel: Cancel): () => void {
+  cancelBy.add(cancel);
+  return () => cancelBy.delete(cancel);
+}
+
+/** Cancels work shown beside the table by its key: what was kept and dropped; null when no module owns the key. */
+export function cancelShown(app: App, key: string): Cancelled | null {
+  for (const cancel of cancelBy) {
+    const done = cancel(key, app);
+    if (done !== null) return { cancelled: key, ...done };
+  }
+  return null;
 }
 
 /** Every module's work shown beside the table, as it is now. */

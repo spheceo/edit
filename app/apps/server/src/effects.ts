@@ -3812,7 +3812,14 @@ effectCloud.renderingNow.is = rendering;
  */
 export function start(app: App): void {
   appHere = app;
-  jobs.show(() => shownRenders(app.store.home));
+  // `edit jobs cancel effect:<project>:<name>`: that render stopped where it is (#46: every key listed cancels).
+  jobs.show(
+    () => shownRenders(app.store.home),
+    (key) => {
+      const render = /^effect:([^:]+):(.+)$/u.exec(key);
+      return render !== null && cancelRender(render[1]!, render[2]!) > 0 ? {} : null;
+    },
+  );
   changed = (project) => renderSoon(app, project);
   // A project opened again here, nothing changed in it: what wasn't drawn while another computer (or nobody) held it is
   // drawn now (Nov 16, the M4: an effect brought down after its project was closed again never rendered on reopening).

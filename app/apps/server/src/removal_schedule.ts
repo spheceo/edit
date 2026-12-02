@@ -32,7 +32,7 @@ import * as jobs from "./jobs.ts";
 import * as burned from "./burned_subtitles.ts";
 import { readyWaits } from "./broll.ts";
 import { ApiError, json } from "./http/errors.ts";
-import type { Router } from "./http/router.ts";
+import { readJson, type Router } from "./http/router.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
 import * as found from "./found.ts";
@@ -450,11 +450,11 @@ function stopRemoval(app: App, projectId: string, args: Record<string, unknown>)
   const given = Array.isArray(args.kinds) ? (args.kinds as unknown[]) : [];
   if (given.some((kind) => !removal.KINDS.includes(kind as removal.Kind))) throw new Error('kinds are "subtitles", "watermarks" and "text"');
   const kinds = given.length > 0 ? (given as removal.Kind[]) : [...removal.KINDS];
-  stop(app, projectId, kinds);
+  const said = stop(app, projectId, kinds);
   const words: Record<removal.Kind, string> = { subtitles: "their subtitles", watermarks: "their watermarks", text: "their labels and other text" };
   const { out } = progressOf(projectId);
   return text(
-    `Stopped taking ${kinds.map((kind) => words[kind]).join(", ")} out: nothing more is done there, what's done stays${out > 0 ? `; ${out} piece${out === 1 ? "" : "s"} of the rest still out` : ""}. ` +
+    `Stopped taking ${kinds.map((kind) => words[kind]).join(", ")} out: nothing more is done there, what's done stays${said.kept === undefined ? "" : ` (${said.kept})`}${said.dropped === undefined ? "" : `; ${said.dropped}`}${out > 0 ? `; ${out} piece${out === 1 ? "" : "s"} of the rest still out` : ""}. ` +
       "It starts again only when someone asks (start_removal on what they point to).",
   );
 }
@@ -596,6 +596,23 @@ export function routes(router: Router<App>): void {
     if (app.store.get(id) === null) throw new ApiError(404, "no such project");
     return json({ pieces: pieceRows(id), background: backgroundOf(id), stopped: asks.isStopped(app.store.home, id), runs: runsOf(app, id), out: outParts(id) });
   });
+  // `edit removal start <project> [--kinds …]` (#46): what start_removal does when asked for the whole project (the
+  // parts taught, or `kinds`), the Stop before it set aside. Its Stop is the chat's (background.ts, `edit removal stop`).
+  router.post("/api/projects/{id}/removal/start", async (context) => {
+    const { app, params } = context;
+    const id = params.id ?? "";
+    if (app.store.get(id) === null) throw new ApiError(404, "no such project");
+    const given = await readJson<{ kinds?: unknown }>(context).catch(() => ({}) as { kinds?: unknown });
+    try {
+      await startRemoval({ app, args: { whole: true, ...(given.kinds === undefined ? {} : { kinds: given.kinds }) }, projectId: id, scope: id });
+    } catch (error) {
+      const said = diag.messageOf(error);
+      // The agent's words for it name the tool's arguments: the command's name its flag.
+      throw new ApiError(400, said.startsWith("say what to take out") ? "nothing is taught for its channel: say what to take out (--kinds subtitles,watermarks,text)" : said);
+    }
+    const { done, out, waiting: held } = progressOf(id);
+    return json({ runs: runsOf(app, id), done, out, waiting: held, why: waiting.get(id)?.said ?? null });
+  });
 }
 
 /**
@@ -678,11 +695,15 @@ export function backgroundOf(id: string): Status["background"] {
  * The person's Stop: nothing more done (what's done is kept); kept across restarts until someone asks again. With
  * `kinds`, only those parts (start_removal `stop`): their watermarks stopped, say, while their captions go on.
  */
-export function stop(app: App, id: string, kinds: readonly removal.Kind[] = removal.KINDS): void {
+export function stop(app: App, id: string, kinds: readonly removal.Kind[] = removal.KINDS): background.Said {
   const all = removal.KINDS.every((kind) => kinds.includes(kind));
+  // What it had done and had still to do, read before the workers let go of what's queued.
+  const said = stopSaid(pieceRows(id).filter((row) => (row.what === "watermark" ? kinds.includes("watermarks") : kinds.includes("subtitles") || kinds.includes("text"))));
   if (all) {
     clearTimeout(resting.get(id));
     resting.delete(id);
+    // Not waiting any more either (a sign-in, this computer taking the project): `edit jobs` no longer lists it.
+    waiting.delete(id);
     asks.setStopped(app.store.home, id, true);
   } else asks.stopParts(app.store.home, id, [...kinds]);
   if (kinds.includes("watermarks")) watermarkRemoval.stop(id);
@@ -695,6 +716,24 @@ export function stop(app: App, id: string, kinds: readonly removal.Kind[] = remo
   diag.info("removal", `${id}: ${all ? "stopped" : `${kinds.join(" and ")} stopped`} by the person`);
   // What goes on is planned again (a text part stopped alone takes the other's queued pieces with it).
   if (!all) void ensure(app, id).catch((error: unknown) => diag.warn("removal", `${id}: after a part's Stop: ${diag.messageOf(error)}`));
+  return said;
+}
+
+const piecesWord = (count: number) => `${count} piece${count === 1 ? "" : "s"}`;
+
+/**
+ * A Stop's words of the pieces it ends (#46): the cleaned ones kept (on the timeline, never made again), and those it
+ * leaves as they were (not done yet, or given up on).
+ */
+export function stopSaid(rows: readonly PieceRow[]): background.Said {
+  const cleaned = rows.filter((row) => row.state === "done").length;
+  const left = rows.filter((row) => row.state === "queued" || row.state === "running" || row.state === "waiting").length;
+  const failed = rows.filter((row) => row.state === "failed").length;
+  const dropped = [...(left > 0 ? [`${piecesWord(left)} not done`] : []), ...(failed > 0 ? [`${piecesWord(failed)} that failed`] : [])];
+  return {
+    ...(cleaned > 0 ? { kept: `${cleaned} cleaned piece${cleaned === 1 ? "" : "s"} kept` } : {}),
+    ...(dropped.length > 0 ? { dropped: `${dropped.join(" and ")} left as ${left + failed === 1 ? "it was" : "they were"}` } : {}),
+  };
 }
 
 async function tick(): Promise<void> {

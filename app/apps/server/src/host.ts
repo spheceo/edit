@@ -538,16 +538,17 @@ export function routes(router: Router<App>): void {
     .post("/api/host/jobs/cancel", async (context) => {
       const { key } = await readJson<{ key?: unknown }>(context);
       const home = context.app.store.home;
-      // An effect's render listed beside the table (`effect:<project>:<name>`): stopped where it is.
-      const render = typeof key === "string" ? /^effect:([^:]+):(.+)$/u.exec(key) : null;
-      if (render !== null) {
-        const stopped = (await import("./effects.ts")).cancelRender(render[1]!, render[2]!);
-        if (stopped === 0) throw bad(`no render ${key} (edit jobs lists them)`);
-        diag.info("jobs", `${key} cancelled from the edit command`);
-        return json({ cancelled: key });
+      if (typeof key !== "string" || key === "") throw bad("key: one of those edit jobs lists");
+      const job = jobs.get(home, key);
+      // Work listed beside the table (an effect's render, a project's removal, the end-of-turn check): stopped by the
+      // module that lists it, the app's Stop where it has one, saying what it kept (#46).
+      if (job === undefined) {
+        if (!jobs.shownNow().some((one) => one.key === key)) throw bad(`no job ${key} (edit jobs lists them)`);
+        const done = jobs.cancelShown(context.app, key);
+        if (done === null) throw bad(`${key} can't be cancelled here: nothing that lists it can stop it`);
+        diag.info("jobs", `${key} cancelled from the edit command${done.kept === undefined ? "" : `: ${done.kept}`}`);
+        return json(done);
       }
-      const job = typeof key === "string" ? jobs.get(home, key) : undefined;
-      if (job === undefined) throw bad(`no job ${String(key)} (edit jobs lists them)`);
       // An export running stops now; any other job is crossed off, so nothing starts it again.
       if (job.kind === "export") context.app.exports.cancel(job.project);
       jobs.end(home, job.key);

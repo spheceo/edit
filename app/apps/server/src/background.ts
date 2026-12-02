@@ -11,10 +11,14 @@
 // ends it. Both lines at once are each shown, the older first: each is real
 // work with its own Stop, and a line that hid another would hide what Stop
 // stops.
+//
+// A kind's Stop is also `edit jobs cancel <kind>:<project>` and `edit removal stop` (Dec 2, #46): one server path
+// for the app's Stop and the edit command's, each saying what it kept and what it didn't.
 
 import type { App } from "./app.ts";
 import { ApiError, json } from "./http/errors.ts";
 import type { Router } from "./http/router.ts";
+import * as jobs from "./jobs.ts";
 
 /** One line: what, how far (`total` 0: nothing to count, so no count and no bar), since when. */
 export interface Line {
@@ -26,9 +30,12 @@ export interface Line {
   unit?: string;
 }
 
+/** What a Stop kept and what it didn't, in words ("92 cleaned pieces kept"); nothing said when there's nothing to say. */
+export type Said = Omit<jobs.Cancelled, "cancelled">;
+
 interface Kind {
   line: (app: App, id: string) => Line | null;
-  stop: (app: App, id: string) => void;
+  stop: (app: App, id: string) => Said | void;
   /** Whether it's under way for the project or still to start the agent's turn on what it did (its line gone meanwhile). */
   underWay: (id: string) => boolean;
 }
@@ -59,6 +66,22 @@ export function linesOf(app: App, id: string): (Line & { key: string })[] {
   return out.sort((a, b) => a.started_at - b.started_at);
 }
 
+/** The person's Stop of `key`'s work on project `id` (the app's, `edit jobs cancel`, `edit removal stop`): what it kept and didn't. */
+export function stop(app: App, key: string, id: string): Said {
+  const kind = kinds.get(key);
+  if (kind === undefined) throw new ApiError(404, "nothing of that kind runs in the background");
+  return kind.stop(app, id) ?? {};
+}
+
+// `edit jobs cancel <kind>:<project>`: the same Stop, for a project here.
+jobs.cancels((key, app) => {
+  const at = key.indexOf(":");
+  const kind = at > 0 ? key.slice(0, at) : "";
+  const id = key.slice(at + 1);
+  if (!kinds.has(kind) || app.store.get(id) === null) return null;
+  return stop(app, kind, id);
+});
+
 export function routes(router: Router<App>): void {
   router.get("/api/projects/{id}/background", ({ app, params }) => {
     const id = params.id ?? "";
@@ -68,9 +91,7 @@ export function routes(router: Router<App>): void {
   router.post("/api/projects/{id}/background/{key}/stop", ({ app, params }) => {
     const id = params.id ?? "";
     if (app.store.get(id) === null) throw new ApiError(404, "no such project");
-    const kind = kinds.get(params.key ?? "");
-    if (kind === undefined) throw new ApiError(404, "nothing of that kind runs in the background");
-    kind.stop(app, id);
-    return json({ lines: linesOf(app, id) });
+    const said = stop(app, params.key ?? "", id);
+    return json({ lines: linesOf(app, id), said });
   });
 }

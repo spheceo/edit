@@ -35,6 +35,7 @@ import * as addons from "./addons.ts";
 import type { App } from "./app.ts";
 import * as background from "./background.ts";
 import * as diag from "./diag.ts";
+import * as jobs from "./jobs.ts";
 import { EDIT_EVENT } from "./edit_event.ts";
 import { audited, auditedGently, changedSpan, clipSpans, FIXABLE, scopedAudit, WHOLE_EDIT } from "./edit_tools.ts";
 import type { Project } from "./model.ts";
@@ -76,6 +77,8 @@ export function stop(_app: App, id: string): void {
 }
 
 background.provide(NAME, { line: lineOf, stop, underWay: (id) => checks.has(id) });
+// Listed in `edit jobs` as the chat's line is drawn, and cancelled there by the same Stop (background.ts, #46).
+jobs.show(() => [...checks].map(([id, check]) => ({ key: `${NAME}:${id}`, kind: NAME, project: id, state: "running" as const, step: `checking the edit${check.total > 0 ? `, ${check.done} of ${check.total} files read` : ""}`, updated_ms: check.startedAt })));
 
 /**
  * What's wrong where the edit changed since `from`, as the audit gives it (fixable kinds only), and how many of the

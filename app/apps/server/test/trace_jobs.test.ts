@@ -10,7 +10,7 @@ import * as claude from "../src/claude.ts";
 import * as diag from "../src/diag.ts";
 import { exportCloud, ExportRegistry } from "../src/exports.ts";
 import * as mcp from "../src/mcp/index.ts";
-import { registerTool, unregisterTool } from "../src/mcp/registry.ts";
+import { handlerFor, registerTool, unregisterTool } from "../src/mcp/registry.ts";
 import { whileWaiting } from "../src/turn_status.ts";
 import type { Project } from "../src/model.ts";
 import { join } from "../src/paths.ts";
@@ -133,6 +133,9 @@ function fakeQuery() {
 }
 
 const stream = (event: Record<string, unknown>) => ({ type: "stream_event", event, parent_tool_use_id: null });
+/** get_project's own handler while the turn test stands in for it. */
+let standIn: NonNullable<ReturnType<typeof handlerFor>> | null = null;
+
 const settle = async () => {
   for (let i = 0; i < 10; i++) await Bun.sleep(0);
 };
@@ -160,7 +163,11 @@ test("an agent turn reads as a timeline: its model calls with their tokens, a to
     q.push(stream({ type: "message_stop" }));
     await settle();
     // The tool call the model asked for, as Claude Code makes it through Edit's MCP server: one that waits on renders.
-    // (get_project, unregistered in this test's process: its package isn't loaded.)
+    // Stood in for get_project's own handler while the test runs, put back after: another file in this bun process may
+    // have loaded its package (effects tests do), and a tool is registered once.
+    const own = handlerFor("get_project");
+    standIn = own ?? null;
+    if (own !== undefined) unregisterTool("get_project");
     registerTool("get_project", async ({ projectId }) => {
       await whileWaiting(projectId, () => Bun.sleep(25), "the effects' renders");
       return [{ type: "text", text: "drawn" }];
@@ -200,6 +207,7 @@ test("an agent turn reads as a timeline: its model calls with their tokens, a to
     expect(diag.lines(100).some((one) => one.area === "turn" && one.message.startsWith(`turn ${line.job.id} (Turn test) done in`))).toBe(true);
   } finally {
     unregisterTool("get_project");
+    if (standIn !== null) registerTool("get_project", standIn.handler, { noProject: standIn.noProject });
     home.cleanup();
   }
 });

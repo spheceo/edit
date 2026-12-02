@@ -34,6 +34,9 @@ export function isWebKit(page: Page): page is WebKitPage {
 /** Test hooks: the helper's path in place of the one `tools.webkit` finds (null: none here). */
 export const hooks: { helper?: string | null } = {};
 
+/** How long past its own per-seek limit a page drawing a render's frames may go without one before it's given up on. */
+export const framesHooks = { quietMs: 30_000 };
+
 let known: Promise<string | null> | null = null;
 let knownFor: string | null | undefined;
 
@@ -179,11 +182,34 @@ export async function open(binary: string, opening: Opening): Promise<WebKitPage
       child.kill();
     },
     async frames(spec, landed) {
-      await ask({ op: "frames", ...spec }, null, (message) => {
-        if (message.frame === undefined) return true;
-        landed(message.frame, message.bytes ?? 0);
-        return false;
-      });
+      // Ends with the helper's answer, or when no frame has come for `quietMs` (the helper's own per-seek limit and
+      // `FRAMES_QUIET_MS` more): its page is closed and the share fails as timed out, so the render draws it again
+      // (in Chrome: effects.ts). The helper's limit starts only at a seek; a page stalled before its first (Dec 2, an 8 GB
+      // M1 Air, the fifth of six pages) drew nothing and its render sat still for 11 minutes until killed.
+      const quietMs = spec.seekMs + framesHooks.quietMs;
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          timedOut = true;
+          page.close();
+        }, quietMs);
+      };
+      arm();
+      try {
+        await ask({ op: "frames", ...spec }, null, (message) => {
+          if (message.frame === undefined) return true;
+          arm();
+          landed(message.frame, message.bytes ?? 0);
+          return false;
+        });
+      } catch (error) {
+        if (timedOut) throw new Error(`${opening.what}: WebKit drew no frame in ${Math.round(quietMs / 1000)} s (timed out)`);
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
     },
   };
   // Started: the page answers before anything is asked of it.

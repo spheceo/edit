@@ -205,15 +205,40 @@ func plain(_ value: Any?) -> Any {
 let arguments = CommandLine.arguments
 let page = Page(width: Int(arguments.count > 1 ? arguments[1] : "") ?? 1920, height: Int(arguments.count > 2 ? arguments[2] : "") ?? 1080)
 
+/// Where frames are made PNGs and written: off the main thread, so the page draws its next frame meanwhile (#48, Dec 2:
+/// the PNG of a 1080p frame took the main thread between two seeks, a page drawing nothing for that time; on an 8 GB M1
+/// Air a hearing screen at two pages went from 13.6 to 20.1 frames a second, the same video byte for byte).
+let writing = DispatchQueue(label: "edit-webkit.frames", qos: .userInitiated, attributes: .concurrent)
+/// Frames being made PNGs at once, at most: each holds its picture (8 MB at 1080p) until it's written.
+let WRITING_MOST = 2
+
 /// Writes each frame of `indexes`: seeks the page's runtime to it, draws it, and writes its PNG whole (a frame cut short
-/// by a quit is never there half-written), one line a frame.
+/// by a quit is never there half-written), one line a frame once it's written; the next frame drawn while it's written.
 func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ dir: String, _ seekMs: Int) {
+  // All of these are the main thread's alone: a frame written elsewhere comes back to it to say so.
   var at = 0
-  func fail(_ error: String) { say(["id": id, "error": error]) }
+  var writingNow = 0
+  var drawing = false
+  var ended = false
+  func fail(_ error: String) {
+    guard !ended else { return }
+    ended = true
+    say(["id": id, "error": error])
+  }
   func next() {
-    guard at < indexes.count else { return say(["id": id, "ok": true]) }
+    guard !ended, !drawing else { return }
+    guard at < indexes.count else {
+      if writingNow == 0 {
+        ended = true
+        say(["id": id, "ok": true])
+      }
+      return
+    }
+    // Two frames still being written: the next is drawn once one of them is.
+    guard writingNow < WRITING_MOST else { return }
     let index = indexes[at]
     let time = Double(index) / fps
+    drawing = true
     var answered = false
     let late = DispatchWorkItem {
       guard !answered else { return }
@@ -233,16 +258,31 @@ func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ dir: String, _ seekMs:
       if let error { return fail("its page threw at \(when) s: \(error)") }
       if let thrown = (value as? [String: Any])?["error"] as? String { return fail("its page threw at \(when) s: \(thrown)") }
       page.snapshot(NSRect(x: 0, y: 0, width: page.width, height: page.height), 1) { image, error in
-        guard let image, let data = png(image) else { return fail(error ?? "WebKit drew nothing at \(when) s") }
-        let path = (dir as NSString).appendingPathComponent(String(format: "frame-%05d.png", index))
-        do {
-          try data.write(to: URL(fileURLWithPath: path + ".partial"))
-          _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: path), withItemAt: URL(fileURLWithPath: path + ".partial"))
-        } catch {
-          return fail("frame \(index) couldn't be written: \(error.localizedDescription)")
-        }
-        say(["id": id, "frame": index, "bytes": data.count])
+        drawing = false
+        guard let image else { return fail(error ?? "WebKit drew nothing at \(when) s") }
         at += 1
+        writingNow += 1
+        writing.async {
+          let path = (dir as NSString).appendingPathComponent(String(format: "frame-%05d.png", index))
+          var said: [String: Any] = ["id": id, "frame": index]
+          if let data = png(image) {
+            do {
+              try data.write(to: URL(fileURLWithPath: path + ".partial"))
+              _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: path), withItemAt: URL(fileURLWithPath: path + ".partial"))
+              said["bytes"] = data.count
+            } catch {
+              said = ["error": "frame \(index) couldn't be written: \(error.localizedDescription)"]
+            }
+          } else {
+            said = ["error": "WebKit drew nothing at \(when) s"]
+          }
+          DispatchQueue.main.async {
+            writingNow -= 1
+            if let error = said["error"] as? String { return fail(error) }
+            if !ended { say(said) }
+            next()
+          }
+        }
         next()
       }
     }

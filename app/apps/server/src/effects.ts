@@ -1838,29 +1838,38 @@ export const MOST_WEBKIT_PAGES = 6;
  *   that by hanging every program that touches the card until the machine is restarted (Nov 22, mandalorian, twice
  *   in an evening: "can't alloc VA space for mapping" by the thousand, Chrome, FFmpeg and the desktop's shell stuck in
  *   the driver). A map's (one that loads edit-map) two at most: each holds a 3D city on the graphics card.
- * - A Mac's WebKit (#48, Dec 2): a page draws its canvas on one core of its own process (canvas isn't the GPU
- *   process's there: edit-webkit.swift), so two pages left most of the cores idle: kenobi (8 cores, 8 GB) drew 12
- *   hearing screens at 7 to 9 frames a second, 45 minutes in all. Now half the cores (the rest for the encoder, the
- *   server, the window and the person), as many as the memory free now holds beside a gigabyte kept for the rest
- *   (`headroom.RESERVE_BYTES`), `MOST_WEBKIT_PAGES` at most, and never fewer than the two it always had.
+ * - A Mac's WebKit (#48, Dec 2): kenobi (8 cores, 8 GB) drew 12 hearing screens at 7 to 9 frames a second, 45
+ *   minutes in all. A page draws its canvas on a core of its own process (canvas isn't the GPU process's there) and
+ *   edit-webkit makes and writes each frame's PNG on another while the page draws the next, so a page keeps about two
+ *   cores busy: a quarter of the cores (an 8 GB M1 Air, a hearing screen: two pages 20.1 frames a second, three 19.7,
+ *   where four drew 18.6 and two 13.6 before the PNGs left the page's thread; past that the cores ran out), as many
+ *   as the memory free now holds beside a gigabyte kept for the rest (`headroom.RESERVE_BYTES`), `MOST_WEBKIT_PAGES`
+ *   at most, and never fewer than two.
+ * A page WebKit lets down comes back as Chrome's (chrome_devtools.ts `open`): a render then opens no more pages than
+ * Chrome's count (`drawAndJoin`), its memory being what that count is for.
  */
 export function renderPagesFor(machine: { platform: string; cores: number; totalBytes: number; availableBytes: number; webkit: boolean; map: boolean }): number {
   const chromes = machine.platform === "linux" ? 2 : machine.totalBytes >= 16 * 2 ** 30 ? 4 : 2;
   if (machine.map) return Math.min(2, chromes);
   if (!machine.webkit) return chromes;
-  const byCores = Math.floor(machine.cores / 2);
+  const byCores = Math.floor(machine.cores / 4);
   const byMemory = Math.floor((machine.availableBytes - headroom.RESERVE_BYTES) / WEBKIT_PAGE_BYTES);
   return Math.max(2, Math.min(byCores, byMemory, MOST_WEBKIT_PAGES));
 }
 
-/** How many pages a render draws in here and now (tests and benches: a number of their own). */
+/** How many pages a render draws in here and now, and how many when they're Chrome's (tests and benches: numbers of their own). */
 export const renderPages = {
   count: async (map: boolean, chrome: boolean): Promise<number> => {
     const webkitHere = !map && !chrome && devtools.webkitHooks.wanted && (await webkit.helper()) !== null;
-    const room = headroom.headroom();
-    return renderPagesFor({ platform: process.platform, cores: room.load.cores, totalBytes: room.memory.totalBytes, availableBytes: room.memory.availableBytes, webkit: webkitHere, map });
+    return pagesHere(map, webkitHere);
   },
+  chromes: (map: boolean): number => pagesHere(map, false),
 };
+
+function pagesHere(map: boolean, webkit: boolean): number {
+  const room = headroom.headroom();
+  return renderPagesFor({ platform: process.platform, cores: room.load.cores, totalBytes: room.memory.totalBytes, availableBytes: room.memory.availableBytes, webkit, map });
+}
 
 /** An error's first line, and where it was thrown when that line says nothing more than its kind ("Error"). */
 export function firstLines(error: string): string {
@@ -3132,9 +3141,12 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       const map = fs.readFileSync(join(folder(app.store, id, name), ENTRY), "utf8").includes("edit-map/map.js");
       render.map = map;
       const pages = await renderPages.count(map, render.chrome === true);
+      const chromes = renderPages.chromes(map);
       for (let at = 0; at < pages; at++) {
         checkStop();
         opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true, shared: true, webkit: !map && render.chrome !== true }));
+        // WebKit let a page down and it came back as Chrome's: no more pages than Chrome's own count.
+        if (opened.length >= chromes && opened.some((page) => !webkit.isWebKit(page))) break;
       }
       render.webkit = opened.some((page) => webkit.isWebKit(page));
       diag.info("effects", `${id}: ${name}'s frames drawn in ${render.webkit ? "WebKit" : "Chrome"} (${opened.length} pages)`);

@@ -338,7 +338,7 @@ export const cutCases: Case[] = [
       const before = shape(await project(context, setup.project));
       const route = await edit.api<{ error?: string }>("POST", `/api/projects/${setup.project}/script/footage`, { file: B, skip: true });
       context.check("the route refuses to skip it by name", route.status >= 400, `${route.status}: ${route.text.slice(0, 200)}`);
-      const tool = await edit.api<{ result?: { isError?: boolean; content?: { text: string }[] } }>("POST", `/mcp?project=${setup.project}`, {
+      const tool = await edit.api<{ result?: { isError?: boolean; content?: { text: string }[] } }>("POST", `/mcp?project=${setup.project}&by=edit`, {
         jsonrpc: "2.0",
         id: 1,
         method: "tools/call",

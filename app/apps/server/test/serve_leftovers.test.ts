@@ -39,7 +39,7 @@ test("a start after a hard crash ends the agent the crashed run left on this ser
   const dir = fs.mkdtempSync(join(os.tmpdir(), "edit-orphans-"));
   fs.writeFileSync(join(dir, "claude"), "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
   const port = 47_000 + Math.floor(Math.random() * 1000);
-  const config = (at: number) => JSON.stringify({ mcpServers: { edit: { type: "http", url: `http://127.0.0.1:${at}/mcp?project=p1` } } });
+  const config = (at: number) => JSON.stringify({ mcpServers: { edit: { type: "http", url: `http://127.0.0.1:${at}/mcp?project=p1&by=edit` } } });
   // Orphaned (its parent gone, as a crashed server's are): started in the background of a shell that exits at once.
   const orphan = (at: number) => Bun.spawnSync(["/bin/sh", "-c", `nohup "${join(dir, "claude")}" --output-format stream-json --mcp-config '${config(at)}' >/dev/null 2>&1 &`]);
   orphan(port);

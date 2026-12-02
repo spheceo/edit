@@ -76,13 +76,17 @@ function remember(known: Known, project: string, name: string, key: string): str
   return list;
 }
 
-/** Says that the render `key` was in use for effect `name` until a new render replaced it (effects.ts, at the swap). */
+/**
+ * Says that the render `key` was in use for effect `name` until a new render replaced it (effects.ts, at the swap), or
+ * that it went up without being placed here (a render made where the project isn't held, or brought down and not yet
+ * placed): it's listed last, so the one in use until a swap is always the one kept beside the new one, never pushed
+ * out by an upload nobody placed (Dec 2, the review of #48: kept where it was, the render in use before the swap could
+ * go while an unused upload stayed).
+ */
 export function replaced(home: string, project: string, name: string, key: string): void {
   if (!isRender(project, key)) return;
   const known = read(home);
-  const list = ((known[project] ??= {})[name] ??= []);
-  // Known already: it stays where it is in the order. Else it was made on another computer, just before this one's.
-  if (!list.includes(key)) list.push(key);
+  remember(known, project, name, key);
   write(home, known);
 }
 
@@ -173,6 +177,9 @@ export function bringBack(cache: string, project: string, file: string, out: str
   }
 }
 
+/** How long a look for a render in the cloud may take. */
+const LOOK_MS = 5_000;
+
 /**
  * A render of `name`'s code `key` another computer made (or this one, before its cache let it go), brought down from
  * the cloud to `out` rather than drawn again (#48, Dec 2: opening a finished edit on kenobi rendered all its effects
@@ -185,13 +192,15 @@ export function bringBack(cache: string, project: string, file: string, out: str
 export async function fetchRender(app: App, project: string, name: string, key: string, alike: readonly string[], out: string): Promise<boolean> {
   if (!cloud.enabled()) return false;
   const own = keyOf(project, `${name}-${key}.mp4`);
+  // Each look a few seconds at most: a slow relay makes the render wait no longer than that before it's drawn here.
+  const there = async (cloudKey: string) => (await cloud.head(cloudKey, AbortSignal.timeout(LOOK_MS))) !== null;
   try {
-    let found = await cloud.has(own);
+    let found = await there(own);
     for (const other of alike) {
       if (found) break;
       const theirs = keyOf(project, `${other}-${key}.mp4`);
       // Copied, not fetched and sent up again: the cloud's own copy of it, under this effect's name.
-      if (await cloud.has(theirs)) found = (await cloud.copy(theirs, own)) !== null;
+      if (await there(theirs)) found = (await cloud.copy(theirs, own)) !== null;
     }
     if (!found) return false;
     const began = Date.now();

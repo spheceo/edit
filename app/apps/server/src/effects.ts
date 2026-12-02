@@ -1161,7 +1161,7 @@ export async function drawFrames(app: App, projectId: string, name: string, inde
     else wanted.push(index);
   }
   if (wanted.length === 0) return { key, files };
-  sweepDrawn(app.store, projectId, `${name}-${key}`);
+  sweepDrawn(app.store, projectId, name, key);
   fs.mkdirSync(out, { recursive: true });
   const map = fs.readFileSync(join(dir, ENTRY), "utf8").includes("edit-map/map.js");
   if (map) await waitBehindMapRender();
@@ -1211,17 +1211,32 @@ export async function drawFrames(app: App, projectId: string, name: string, inde
   return { key, files };
 }
 
-/** The frames drawn on demand no effect needs any more: of another version of its code, or one whose render is of its code now. */
-function sweepDrawn(store: Store, project: string, keep: string): void {
-  const root = drawnDir(store, project);
-  let names: string[];
-  try {
-    names = fs.readdirSync(root);
-  } catch {
-    return;
-  }
-  const wanted = new Set([keep, ...needed(store, project).flatMap((effect) => (effect.fresh || effect.current === null ? [] : [`${effect.name}-${effect.current.key}`]))]);
-  for (const one of names) if (!wanted.has(one)) fs.rmSync(join(root, one), { recursive: true, force: true });
+/** A version's drawn frames untouched this long go once its effect's code has moved on (a draw still reading them is done by then). */
+const DRAWN_OLD_MS = 5 * 60_000;
+/** Any effect's drawn frames untouched this long go (its render has landed, or nobody looks at it any more); any project's, after a day. */
+const DRAWN_IDLE_MS = 60 * 60_000;
+const DRAWN_PROJECT_MS = 24 * 60 * 60_000;
+
+/** The frames drawn on demand nobody will read again: `name`'s other versions, and whatever has gone untouched (by its folder's time). */
+function sweepDrawn(store: Store, project: string, name: string, key: string, now = Date.now()): void {
+  const sweep = (root: string, gone: (entry: string, idle: number) => boolean) => {
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(root);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      try {
+        const idle = now - fs.statSync(join(root, entry)).mtimeMs;
+        if (gone(entry, idle)) fs.rmSync(join(root, entry), { recursive: true, force: true });
+      } catch {
+        // Gone already.
+      }
+    }
+  };
+  sweep(drawnDir(store, project), (entry, idle) => entry !== `${name}-${key}` && (idle > DRAWN_IDLE_MS || (entry.startsWith(`${name}-`) && /^[0-9a-f]+$/u.test(entry.slice(name.length + 1)) && idle > DRAWN_OLD_MS)));
+  sweep(join(store.cacheDir(), "effect-frames"), (entry, idle) => entry !== project && idle > DRAWN_PROJECT_MS);
 }
 
 // ---------------------------------------------------------------------------
@@ -2463,9 +2478,12 @@ export function renderNow(app: App, project: string, name: string): Promise<void
   const active = () => workedOnHere(app, project);
   render.forSomeone = () => urgent() || active();
   const once = async () => {
+    // Made already, here or on another computer: brought in before it waits for the slot, so a download never holds up
+    // another render or counts as one someone waits on (`fetchMade`, #48).
+    const made = await fetchMade(app, render);
     // Turns with the slot until its frames are drawn and joined: it gives way at a chunk's end to another project's render
     // that goes first, and goes on from its chunks when its turn comes again.
-    for (let turn = 1; ; turn++) {
+    for (let turn = 1; !made; turn++) {
       if (render.cancelled) throw new Cancelled();
       const mine = await turns.take({ project, urgent, stale, active });
       if (render.cancelled) {
@@ -2651,13 +2669,23 @@ async function drawIn(app: App, render: Render, turn: Turn): Promise<boolean> {
   const frames = join(dir, `${name}-${key}.frames`);
   // Drawn before and kept in the cache since it went up (effect_cloud.ts): that file again, not drawn again.
   if (!fs.existsSync(out) && effectCloud.bringBack(app.store.cacheDir(), project, `${name}-${key}.mp4`, out)) diag.info("effects", `${project}: ${name}'s render of this code was here already`);
-  // Made on another computer (or an effect here of the same files): brought down from the cloud, not drawn again (#48).
+  if (fs.existsSync(out)) return false;
+  return drawAndJoin(app, render, live.project, dir, frames, out, turn);
+}
+
+/**
+ * Whether `render`'s video is made already, before it takes the slot: kept in this computer's cache since it went up,
+ * or made on another computer (or by an effect here of the same files) and brought down from the cloud (#48).
+ */
+async function fetchMade(app: App, render: Render): Promise<boolean> {
+  const { project, name, key } = render;
+  const out = join(rendersDir(app.store, project), `${name}-${key}.mp4`);
+  if (!fs.existsSync(out) && effectCloud.bringBack(app.store.cacheDir(), project, `${name}-${key}.mp4`, out)) diag.info("effects", `${project}: ${name}'s render of this code was here already`);
   if (!fs.existsSync(out) && isCloudProject(app, project)) {
     const alike = needed(app.store, project).filter((one) => one.name !== name && one.current?.key === key).map((one) => one.name);
     await effectCloud.fetchRender(app, project, name, key, alike, out);
   }
-  if (fs.existsSync(out)) return false;
-  return drawAndJoin(app, render, live.project, dir, frames, out, turn);
+  return fs.existsSync(out);
 }
 
 /** Whether `project` is one of the cloud's here (its renders go up and can come down). */

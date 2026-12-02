@@ -25,8 +25,11 @@ import * as tools from "./tools.ts";
 
 /** What the pictures show of the effects not rendered from their code yet. */
 export interface Shown {
-  /** Drawn live from their code, with the timeline frames they're drawn in. */
-  live: { effect: string; frames: number[] }[];
+  /**
+   * Drawn live from their code, with the timeline frames they're drawn in, and what their render is doing ("rendering,
+   * 12 of 180 frames", "its render failed: …"; effects.ts `pendingAt`), so a render that failed is still said.
+   */
+  live: { effect: string; frames: number[]; render?: string; failed?: boolean }[];
   /** Not drawn: what's under them (or an older render) shows in their place. */
   missing: { effect: string; why: string }[];
 }
@@ -49,14 +52,47 @@ interface Swap {
   index: number;
 }
 
+type Stale = ReturnType<typeof effects.needed>;
+
 /**
  * The frames of `found` as `asked`, with each effect not rendered from its code yet drawn live in them; `images` null
  * when none is drawn (draw them as ever), and null altogether when no such effect shows at any of `frames`. A failure
- * drawing an effect is said in `shown.missing`, the picture made without it.
+ * drawing an effect, or making the pictures with it, is said in `shown.missing`, never thrown: the caller then draws
+ * the frames as ever, as before frames were drawn live.
  */
 export async function render(app: App, found: Live, frames: readonly number[], asked: Asked): Promise<{ images: EncodedImage[] | null; shown: Shown } | null> {
+  const { project } = found;
+  // Nothing of an effect at these frames: nothing read from the effects' folders (a storyboard asks dozens of frames).
+  const graphics = new Set(project.media.flatMap((one) => (typeof one.effect === "string" ? [one.id] : [])));
+  const at = (clip: (typeof project.clips)[number]) => clip.type === "video" && graphics.has(clip.media) && frames.some((frame) => frame >= clip.start && frame < clip.start + clip.duration);
+  if (graphics.size === 0 || !project.clips.some(at)) return null;
+  const stale = effects.needed(app.store, project.id).filter((effect) => !effect.fresh);
+  const shownHere = new Set(project.clips.flatMap((clip) => (at(clip) && clip.type === "video" ? [clip.media] : [])));
+  const named = stale.filter((effect) => shownHere.has(effect.media.id)).map((effect) => effect.name);
+  if (named.length === 0) return null;
+  let drawn: { images: EncodedImage[] | null; shown: Shown } | null;
+  try {
+    drawn = await drawLive(app, found, frames, asked, stale);
+  } catch (error) {
+    const why = `couldn't be drawn from its code here: ${effects.firstLines(diag.messageOf(error))}`;
+    diag.warn("effects", `${project.id}: frames ${frames.join(", ")} with their graphics drawn live: ${diag.messageOf(error)}`);
+    return { images: null, shown: { live: [], missing: named.map((effect) => ({ effect, why })) } };
+  }
+  if (drawn === null || drawn.shown.live.length === 0) return drawn;
+  // What each one's render is doing, said beside the picture: a render that failed is the agent's to hear of.
+  const progress = new Map(effects.pendingAt(app, project.id, frames).map((one) => [one.effect, one]));
+  for (const one of drawn.shown.live) {
+    const now = progress.get(one.effect);
+    if (now === undefined) continue;
+    const count = now.frames !== undefined ? `, ${now.drawn ?? 0} of ${now.frames} frames${now.eta_s !== undefined ? `, about ${now.eta_s < 90 ? `${Math.max(1, Math.round(now.eta_s))} s` : `${Math.round(now.eta_s / 60)} min`} left` : ""}` : "";
+    one.render = `${now.state}${count}`;
+    one.failed = /\bfailed\b|not made yet/u.test(now.state);
+  }
+  return drawn;
+}
+
+async function drawLive(app: App, found: Live, frames: readonly number[], asked: Asked, stale: Stale): Promise<{ images: EncodedImage[] | null; shown: Shown } | null> {
   const projectId = found.project.id;
-  const stale = effects.needed(app.store, projectId).filter((effect) => !effect.fresh);
   if (stale.length === 0 || frames.length === 0) return null;
   await seams.cloudMedia.restoreStills(app, found.project);
   const base = localPreviews.localized(app.store.cacheDir(), found.project) ?? found.project;
@@ -180,9 +216,13 @@ async function rgbaOf(image: EncodedImage): Promise<RawImage> {
 export function note(shown: Shown | null | undefined): string | null {
   if (shown === null || shown === undefined) return null;
   const lines: string[] = [];
-  if (shown.live.length > 0) {
-    const names = shown.live.map((one) => one.effect).join(", ");
-    lines.push(`LIVE: ${names} drawn now from ${shown.live.length === 1 ? "its" : "their"} current code (${shown.live.length === 1 ? "its render isn't" : "their renders aren't"} done yet): the same page, size and inputs ${shown.live.length === 1 ? "its render draws" : "their renders draw"}, so this is what the export will show.`);
+  const going = shown.live.filter((one) => one.failed !== true);
+  if (going.length > 0) {
+    const names = going.map((one) => (one.render === undefined ? one.effect : `${one.effect} (its render: ${one.render})`)).join(", ");
+    lines.push(`LIVE: ${names} drawn now from ${going.length === 1 ? "its" : "their"} current code, ${going.length === 1 ? "its render not" : "their renders not"} done yet: the same page, size and inputs ${going.length === 1 ? "its render draws" : "their renders draw"}, so this is what the export will show.`);
+  }
+  for (const one of shown.live.filter((each) => each.failed === true)) {
+    lines.push(`LIVE: ${one.effect} drawn now from its current code, but ${one.render ?? "its render failed"}. The export can't show it until that's fixed: this picture is what its code draws, not what's rendered.`);
   }
   if (shown.missing.length > 0) {
     lines.push(`NOT DRAWN: ${shown.missing.map((one) => `${one.effect} (${one.why})`).join("; ")}. This picture shows what's under ${shown.missing.length === 1 ? "it" : "them"} (or an older render) in ${shown.missing.length === 1 ? "its" : "their"} place.`);

@@ -1,6 +1,6 @@
 // Edit's pictures with an effect drawn live where its render isn't of its code yet (effect_frames.ts, #48).
 
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
@@ -9,7 +9,7 @@ import * as effectFrames from "../src/effect_frames.ts";
 import * as effects from "../src/effects.ts";
 import { registerEffectTools } from "../src/effect_tools.ts";
 import { registerEditingTools } from "../src/edit_tools.ts";
-import { findAddon, useNative, wrap, type Native } from "../src/native/index.ts";
+import { findAddon, native, useNative, wrap, type Native } from "../src/native/index.ts";
 import * as tools from "../src/tools.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { respond } from "../src/http/server.ts";
@@ -71,7 +71,7 @@ test.skipIf(chrome === null || addon === null)("a frame with an effect whose ren
     expect(app.store.get(id)!.project.media.find((one) => one.id === added.media)!.kind).toBe("image");
     const call = async (name: string, args: Record<string, unknown>) => ((await dispatch(app, { id: 1, method: "tools/call", params: { name, arguments: args } }, id)) as Answer).result;
     const live = await call("render_frame", { frame: 30, max_size: 1920 });
-    expect(live.content.map((part) => part.text ?? "").join("\n")).toContain("LIVE: bar drawn now from its current code");
+    expect(live.content.map((part) => part.text ?? "").join("\n")).toMatch(/LIVE: bar( \(its render: [^)]*\))? drawn now from its current code/u);
     const drawn = Buffer.from(live.content.find((part) => part.type === "image")!.data!, "base64");
     // The bar where its frame 30 has it, over the blue beneath; blue where the page paints nothing.
     const [r1, g1, b1] = pixel(drawn, 960, 540);
@@ -84,6 +84,15 @@ test.skipIf(chrome === null || addon === null)("a frame with an effect whose ren
     const sheet = await call("contact_sheet", { times: [0.5, 1, 1.5] });
     expect(sheet.content.some((part) => part.type === "image")).toBe(true);
     expect(sheet.content.map((part) => part.text ?? "").join("\n")).toContain("LIVE: bar");
+    // Making the picture with it failing (here the sheet's composing): the picture as ever, the effect said not drawn.
+    const composing = spyOn(native(), "composeSheet").mockRejectedValue(new Error("no memory for the sheet"));
+    try {
+      const plain = await call("contact_sheet", { times: [0.5, 1.25] });
+      expect(plain.content.some((part) => part.type === "image")).toBe(true);
+      expect(plain.content.map((part) => part.text ?? "").join("\n")).toContain("NOT DRAWN: bar (couldn't be drawn from its code here: no memory for the sheet)");
+    } finally {
+      composing.mockRestore();
+    }
     // Its render, once made, shows the same frame.
     await seams.broll.waitForMaps(app, id, 90_000);
     expect(app.store.get(id)!.project.media.find((one) => one.id === added.media)!.kind).toBe("video");
@@ -113,8 +122,12 @@ test("a sheet's cells are drawn at least as big as the sheet shows them, never p
 test("what the picture says of its effects: drawn live, or not drawn and why", () => {
   expect(effectFrames.note(null)).toBeNull();
   expect(effectFrames.note({ live: [], missing: [] })).toBeNull();
-  expect(effectFrames.note({ live: [{ effect: "court-a", frames: [30] }], missing: [] })).toBe(
-    "LIVE: court-a drawn now from its current code (its render isn't done yet): the same page, size and inputs its render draws, so this is what the export will show.",
+  expect(effectFrames.note({ live: [{ effect: "court-a", frames: [30], render: "rendering, 12 of 180 frames" }], missing: [] })).toBe(
+    "LIVE: court-a (its render: rendering, 12 of 180 frames) drawn now from its current code, its render not done yet: the same page, size and inputs its render draws, so this is what the export will show.",
   );
+  // A render that failed is said, and the picture isn't passed off as the export's.
+  const failed = effectFrames.note({ live: [{ effect: "court-b", frames: [30], render: "its render failed: its page threw at 1.00 s", failed: true }], missing: [] })!;
+  expect(failed).toContain("court-b drawn now from its current code, but its render failed: its page threw at 1.00 s");
+  expect(failed).not.toContain("what the export will show");
   expect(effectFrames.note({ live: [], missing: [{ effect: "map", why: "couldn't be drawn from its code here: no WebGL" }] })).toContain("NOT DRAWN: map (couldn't be drawn from its code here: no WebGL)");
 });

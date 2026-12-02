@@ -177,7 +177,7 @@ test("a render of the same code another computer made is brought down from the c
   const copied: [string, string][] = [];
   const spies = [
     spyOn(cloud, "enabled").mockReturnValue(true),
-    spyOn(cloud, "has").mockImplementation(async (key) => there.has(key)),
+    spyOn(cloud, "head").mockImplementation(async (key) => (there.has(key) ? { size: 5, etag: "e" } as never : null)),
     spyOn(cloud, "copy").mockImplementation(async (from, to) => {
       copied.push([from, to]);
       there.add(to);
@@ -202,10 +202,31 @@ test("a render of the same code another computer made is brought down from the c
     // None of this code anywhere: drawn here.
     expect(await effectCloud.fetchRender(app, "p1", "court-c", "ffffffffffff", ["court-b"], join(dir, "renders", "court-c-ffffffffffff.mp4"))).toBe(false);
     // The cloud not reached: drawn here too, never an error.
-    spyOn(cloud, "has").mockRejectedValue(new Error("could not reach the relay"));
+    spyOn(cloud, "head").mockRejectedValue(new Error("could not reach the relay"));
     expect(await effectCloud.fetchRender(app, "p1", "court-d", "0123456789ab", [], join(dir, "renders", "court-d-0123456789ab.mp4"))).toBe(false);
   } finally {
     for (const spy of spies) spy.mockRestore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the render in use before a swap is kept beside the new one, never pushed out by an upload nobody placed", async () => {
+  const dir = home();
+  const app = appAt(dir);
+  const removed: string[][] = [];
+  const before = effectCloud.hooks.remove;
+  effectCloud.hooks.remove = async (keys) => void removed.push(keys);
+  try {
+    const key = (n: number) => effectCloud.keyOf("p1", `board-${String(n).padStart(12, "0")}.mp4`);
+    await effectCloud.inUse(app, "p1", "board", key(1));
+    // Made where the project wasn't held, gone up and listed, never placed.
+    effectCloud.replaced(dir, "p1", "board", key(2));
+    // The swap here: the render in use until now said, then the new one in use.
+    effectCloud.replaced(dir, "p1", "board", key(1));
+    await effectCloud.inUse(app, "p1", "board", key(3));
+    expect(removed).toEqual([[key(2)]]);
+  } finally {
+    effectCloud.hooks.remove = before;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

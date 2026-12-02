@@ -557,23 +557,6 @@ export declare function screenTextCached(source: string): Record<number, ScreenT
 export declare function screenTextDetect(source: string, size: [number, number], indexes: number[]): Promise<Record<number, ScreenText[]>>
 
 /**
- * Opens a stretch of the footage at `source` to read the words in `region`
- * (as `screen_text_at`) in time order: one decode carried through it, the
- * frames asked to be kept held for a read back (`screen_text_stretch_read`).
- * Its id; close it when done (`screen_text_stretch_close`).
- */
-export declare function screenTextStretch(source: string, size: [number, number], fps: number, region: Box): number
-
-/** Lets stretch `id` go (its decoder and frames). */
-export declare function screenTextStretchClose(id: number): void
-
-/**
- * The words at `times` (source seconds) of stretch `id`, one list a time in
- * `times`' order, the frames at `keep` held for a later read.
- */
-export declare function screenTextStretchRead(id: number, times: Array<number>, keep: Array<number>): Promise<ScreenText[][]>
-
-/**
  * Scenes and camera angles in small greyscale frames (64 × 36 bytes each,
  * two a second, one after another).
  */
@@ -587,13 +570,6 @@ export declare function sections(project: ProjectInput): Sections
  * playing.ts): the censor checks' FFmpeg stops while one is, and goes on after.
  */
 export declare function setPlaying(playing: boolean): void
-
-/**
- * Whether work someone waits on runs on this machine now (the server's
- * effects.ts: an effect's render an export or the agent waits on): a
- * watermark's cells wait while it does, and go on after.
- */
-export declare function setWaitedOn(on: boolean): void
 
 /** A contact sheet's model tokens at most unless asked otherwise. */
 export declare const SHEET_BUDGET: number
@@ -704,43 +680,6 @@ export interface TrackSample {
   x: number
   y: number
 }
-
-/**
- * Calls off the cell writing `out` (the person's Stop, or Edit giving up on one that makes no headway): its FFmpegs
- * are killed at once and `watermarkRemove` rejects with "stopped". False when no such cell is under way.
- */
-export declare function watermarkCancel(out: string): boolean
-
-/**
- * A channel's see-through watermark learned from footage that carries it
- * (the engine's watermark.rs `learn`): in `hint` (shares, x0 y0 x1 y1) when
- * the team showed where, else wherever a see-through mark stays put, never in
- * `avoid` (the camera's stamp). The model as JSON text, kept with the channel.
- */
-export declare function watermarkLearn(source: string, size: [number, number], duration: number, hint: Box | null, avoid: Box[], onProgress: (progress: number) => void): Promise<string>
-
-/** One stretch of footage to take a watermark out of. */
-export interface WatermarkPiece {
-  source: string
-  size: [number, number]
-  fps: number
-  /** Source seconds [from, to): the strip's first frame is `from`. */
-  from: number
-  to: number
-  /** The channel's model (JSON text, from `watermarkLearn`). */
-  model: string
-  /** Never touched (shares): the camera's stamp. */
-  keep: Box[]
-  /** Where the strip goes (an mp4: the restored box over its alpha). */
-  out: string
-}
-
-/**
- * Takes the watermark out of a piece (the engine's watermark.rs `remove`):
- * what it did, or null when the mark isn't in that stretch (nothing written).
- * Called off by `watermarkCancel(piece.out)`: it rejects with "stopped".
- */
-export declare function watermarkRemove(piece: WatermarkPiece, onProgress: (progress: number) => void): Promise<WatermarkRemoved | null>
 
 /** `path` ending in the format's extension. */
 export declare function withExtension(path: string, format: Format): string

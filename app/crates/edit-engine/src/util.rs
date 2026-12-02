@@ -678,22 +678,6 @@ pub fn playing() -> bool {
     PLAYING.load(Ordering::Acquire)
 }
 
-static WAITED_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The host says whether work someone waits on runs there now (the server's
-/// effects.ts: an effect's render an export or the agent waits on, or of the
-/// project being worked on): a watermark's cells wait while it does, as for an
-/// export or a play (#48, Dec 2: 107 pieces of removal took kenobi's load to
-/// 24 on 8 cores while the agent waited on its renders).
-pub fn set_waited_on(on: bool) {
-    WAITED_ON.store(on, Ordering::Release);
-}
-
-/// Whether work someone waits on runs in the host now ([`set_waited_on`]).
-pub fn waited_on() -> bool {
-    WAITED_ON.load(Ordering::Acquire)
-}
-
 /// Marks this thread as what's on screen now (macOS QoS user-interactive):
 /// the window's player, which draws each frame as it comes due. At the default
 /// class it sat idle up to 134 ms between two 1 ms draws while the server

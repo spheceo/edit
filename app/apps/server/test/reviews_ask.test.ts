@@ -339,14 +339,19 @@ test("an older build's share of its fixes, carried over to this one, doesn't go 
   }
 });
 
-test("a note fixed after it was left reads as fixed, and one left after a fix reads as left (#41)", async () => {
+test("a note fixed after it was left reads as fixed, and one left after a fix reads as left and open (#41)", async () => {
   const { app, home, cleanup } = fixtureHome("ask-left-then-done");
   const id = app.store.createAs("Judge", "courtroom", { width: 1920, height: 1080, fps: 30 }).project.id;
   panel(app);
   try {
     // A stopped turn left it ("didn't get to this note"); it was fixed after by hand.
     fs.writeFileSync(`${home}/reviews.json`, JSON.stringify({ cursor: 0, notes: { n1: keptNote(id, "n1", 1, { unfixed: "Edit's agent didn't get to this note (asked 2 times)" }) }, shared: { [id]: shared(id, [1]) } }));
-    fakeCloud({ "reviews:status": () => null });
+    fakeCloud({
+      "reviews:status": (args) => {
+        if (args.noteId === "n3") throw new Error("Only an open note can record an unresolved result.");
+        return null;
+      },
+    });
     await app.store.update(id, "test", (project) => void (project.name = "Judge, the music cut"));
     await reviews.done(app, id, "n1", "cut the music at 0:01");
     expect(reviews.read(home).notes.n1).toMatchObject({ fix: { summary: "cut the music at 0:01" }, pending: { version: null } });
@@ -357,6 +362,15 @@ test("a note fixed after it was left reads as fixed, and one left after a fix re
     expect(left.unfixed).toBe("the reviewer must choose which take");
     expect(left.fix).toBeUndefined();
     expect(left.pending).toBeUndefined();
+    // Done in this copy, reopened on the review since: Repack takes the reason, and it's open here too.
+    fs.writeFileSync(`${home}/reviews.json`, JSON.stringify({ cursor: 0, notes: { n2: keptNote(id, "n2", 1, { status: "done", fix: { clips: [], ranges: [], summary: "cut", at: 1 } }) }, shared: { [id]: shared(id, [1]) } }));
+    await reviews.unfixed(app, id, "n2", "the reviewer must choose which take");
+    expect(reviews.read(home).notes.n2).toMatchObject({ status: "open", unfixed: "the reviewer must choose which take" });
+    // Done on the review: Repack refuses, said plainly, and nothing changes here.
+    fs.writeFileSync(`${home}/reviews.json`, JSON.stringify({ cursor: 0, notes: { n3: keptNote(id, "n3", 1, { status: "done" }) }, shared: { [id]: shared(id, [1]) } }));
+    await expect(reviews.unfixed(app, id, "n3", "can't")).rejects.toThrow("n3 is done on the review: it can be left open only once a reviewer reopens it there");
+    expect(reviews.read(home).notes.n3).toMatchObject({ status: "done" });
+    expect(reviews.read(home).notes.n3!.unfixed).toBeUndefined();
   } finally {
     cleanup();
   }

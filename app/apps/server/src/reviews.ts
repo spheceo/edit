@@ -1964,6 +1964,7 @@ export async function unfixed(app: App, projectId: string, given: string, reason
   if (note === undefined || note.project !== projectId) throw new Error(`no note ${noteId} on this project's review`);
   const details = reason.trim();
   if (details === "") throw new Error("a reason is required");
+  let left = true;
   try {
     await cloud.mutation("reviews:status", {
       noteId,
@@ -1973,8 +1974,11 @@ export async function unfixed(app: App, projectId: string, given: string, reason
       ...(typeof note.claimed === "number" ? { attemptAt: note.claimed } : {}),
     });
   } catch (error) {
+    // Repack records a reason only on a note open there: one done on the review stays done until a reviewer reopens it.
+    if (/Only an open note/iu.test(diag.messageOf(error))) throw new Error(`${noteId} is done on the review: it can be left open only once a reviewer reopens it there`);
     if (!statusCallMissing(error)) throw error;
     await cloud.mutation("reviews:reply", { noteId, text: `Not changed: ${reason}`, author: "Edit's agent" });
+    left = false;
   }
   update(home, (saved) => {
     const own = saved.notes[noteId];
@@ -1983,6 +1987,10 @@ export async function unfixed(app: App, projectId: string, given: string, reason
     // A fix said before no longer holds (#41): nothing of it goes up with the next share.
     delete own.fix;
     delete own.pending;
+    // Repack took the reason, so the note is open there: open here too, even when this copy had it done (a reviewer
+    // reopened it since the last look), so it reads and counts as left open, and the next look doesn't take it for
+    // reopened and clear the reason (review fix of #41).
+    if (left) own.status = "open";
   });
   noteFixes.noteSettled(noteId);
 }

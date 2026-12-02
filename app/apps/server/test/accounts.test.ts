@@ -250,23 +250,70 @@ test("source builds keep sign-in.json private and separate for each Edit home", 
   }
 });
 
-test("a home signed in through EDIT_KEYCHAIN_FILE stays signed in when started without it (#21)", async () => {
+test("a home signed in through EDIT_KEYCHAIN_FILE stays signed in when started without it, where the Keychain isn't used and the file isn't a temporary one (#21)", async () => {
   const given = process.env.EDIT_KEYCHAIN_FILE;
+  const { scratch, keychain: usesKeychain } = keychain.where;
+  // This file's folder isn't a temporary one here, so its files may be remembered; `scratch` stands for the system's.
+  const temporary = join(dir, "scratch");
+  keychain.where.scratch = () => [temporary];
+  keychain.where.keychain = () => false;
+  keychain.forgetStores();
   const home = join(dir, "headless-home");
   const own = join(dir, "headless-keychain.json");
+  const accountOf = (at: string) => `home-${createHash("sha256").update(at).digest("hex").slice(0, 16)}`;
   try {
     process.env.EDIT_KEYCHAIN_FILE = own;
     await keychain.set(home, "refresh-headless-1");
     expect(fs.statSync(join(home, "sign-in.where")).mode & 0o777).toBe(0o600);
     // Started again from a shell (or launchd) without it: the same sign-in, from the same file.
     delete process.env.EDIT_KEYCHAIN_FILE;
+    keychain.forgetStores();
     expect(await keychain.get(home)).toBe("refresh-headless-1");
     await keychain.set(home, "refresh-headless-2");
-    expect(JSON.parse(fs.readFileSync(own, "utf8"))).toEqual({ [`home-${createHash("sha256").update(home).digest("hex").slice(0, 16)}`]: "refresh-headless-2" });
-    // The file gone: the home's own store, as before.
+    expect(JSON.parse(fs.readFileSync(own, "utf8"))).toEqual({ [accountOf(home)]: "refresh-headless-2" });
+    // Worked out once a run: the remembered file isn't read again at every look.
+    fs.writeFileSync(join(home, "sign-in.where"), `${join(dir, "elsewhere.json")}\n`);
+    expect(await keychain.get(home)).toBe("refresh-headless-2");
+    fs.writeFileSync(join(home, "sign-in.where"), `${own}\n`);
+    // The file gone (at the next start): the home's own store, as before.
     fs.rmSync(own);
+    keychain.forgetStores();
     expect(await keychain.get(home)).toBeNull();
+
+    // A file in the system's temporary folders (a test's, a smoke run's) is never remembered.
+    const passing = join(dir, "passing-home");
+    process.env.EDIT_KEYCHAIN_FILE = join(temporary, "sign-in.json");
+    await keychain.set(passing, "refresh-passing-1");
+    expect(fs.existsSync(join(passing, "sign-in.where"))).toBe(false);
+
+    // A build that keeps the sign-in in the Keychain never remembers a file, and one remembered before (nightly-107)
+    // never takes the Keychain's place.
+    keychain.where.keychain = () => true;
+    keychain.forgetStores();
+    const signedHome = join(dir, "signed-home");
+    process.env.EDIT_KEYCHAIN_FILE = join(dir, "signed-keychain.json");
+    await keychain.set(signedHome, "refresh-signed-1");
+    expect(fs.existsSync(join(signedHome, "sign-in.where"))).toBe(false);
+    fs.mkdirSync(signedHome, { recursive: true });
+    fs.writeFileSync(join(signedHome, "sign-in.where"), `${join(dir, "signed-keychain.json")}\n`);
+    delete process.env.EDIT_KEYCHAIN_FILE;
+    const items = new Map([[accountOf(signedHome), "refresh-from-keychain"]]);
+    const previous = useNative({
+      ...native(),
+      keychainGet(_service, id) {
+        const value = items.get(id);
+        return value === undefined ? { status: -25300 } : { status: 0, value };
+      },
+    });
+    try {
+      expect(await keychain.get(signedHome)).toBe("refresh-from-keychain");
+    } finally {
+      useNative(previous);
+    }
   } finally {
+    keychain.where.scratch = scratch;
+    keychain.where.keychain = usesKeychain;
+    keychain.forgetStores();
     process.env.EDIT_KEYCHAIN_FILE = given;
   }
 });

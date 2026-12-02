@@ -3,12 +3,16 @@
 // Unreadable older items can stay in place while Edit keeps a new sign-in
 // under a different account within that same keychain. Unsigned/ad-hoc builds
 // use a private sign-in.json, as on Linux. EDIT_KEYCHAIN_FILE puts it in a file of one's own (tests, a headless
-// install); the home remembers that file (`<home>/sign-in.where`), so every later start of the same home, from any
-// shell or launchd, comes up signed in without it (Dec 1: `edit whoami` started prod from a shell without it, signed out).
+// install). Where the Keychain isn't used (an unsigned or ad-hoc build, Linux), the home remembers that file
+// (`<home>/sign-in.where`), so every later start of the same home, from any shell or launchd, comes up signed in
+// without it (Dec 1, #21: an unsigned build on a Mac signed in through it, then `edit whoami` started prod from a shell
+// without it, signed out). Never over a working Keychain, and never a file in the system's temporary folders (a test's,
+// a smoke run's). Each home's store is worked out once a run, not on the server's thread at every look.
 
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
-import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve, sep } from "node:path";
 
 import { native } from "./native/index.ts";
 import { EDIT_TEAM, teamOf } from "./update.ts";
@@ -26,28 +30,79 @@ let signed: boolean | undefined;
 /** Where this home's sign-in file was put with EDIT_KEYCHAIN_FILE, kept beside it. */
 const WHERE = "sign-in.where";
 
+/** What decides where a sign-in is kept (a seam for tests). */
+export const where = {
+  /** Folders whose files are a test's or a smoke run's, never a sign-in to remember. */
+  scratch(): string[] {
+    const roots = [tmpdir(), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"];
+    try {
+      roots.push(fs.realpathSync(tmpdir()));
+    } catch {
+      // The temporary folder as given.
+    }
+    return roots;
+  },
+  /** Whether this build keeps the sign-in in the macOS Keychain (a build signed by Edit's team), asked once a run. */
+  keychain(): boolean {
+    signed ??= process.platform === "darwin" && teamOf(process.execPath) === EDIT_TEAM;
+    return signed;
+  },
+};
+
+function temporary(path: string): boolean {
+  const at = resolve(path);
+  return where.scratch().some((root) => root !== "" && (at === resolve(root) || at.startsWith(`${resolve(root)}${sep}`)));
+}
+
+/** Each home's store without EDIT_KEYCHAIN_FILE (null: the Keychain), once worked out (`forgetStores` in tests). */
+const stores = new Map<string, string | null>();
+/** The homes and files already remembered this run. */
+const remembered = new Set<string>();
+
+/** Keeps `given` as `home`'s sign-in file for later starts without EDIT_KEYCHAIN_FILE, where that's wanted. */
+function remember(home: string, given: string): void {
+  const key = `${home}\0${given}`;
+  if (remembered.has(key)) return;
+  remembered.add(key);
+  if (temporary(given) || where.keychain()) return;
+  const kept = join(home, WHERE);
+  try {
+    if (fs.existsSync(kept) && fs.readFileSync(kept, "utf8").trim() === given) return;
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(kept, `${given}\n`, { mode: 0o600 });
+    stores.delete(home);
+  } catch {
+    // Only this run has it, as before.
+  }
+}
+
+/** The file `home` remembered (`remember`), when it's still there and still to be used. */
+function rememberedFile(home: string): string | null {
+  try {
+    const path = fs.readFileSync(join(home, WHERE), "utf8").trim();
+    return path !== "" && !temporary(path) && fs.existsSync(path) ? path : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Works each home's store out afresh (tests that change `where`). */
+export function forgetStores(): void {
+  stores.clear();
+  remembered.clear();
+}
+
 function file(home: string): string | null {
   const given = process.env.EDIT_KEYCHAIN_FILE;
-  const where = join(home, WHERE);
   if (given !== undefined && given !== "") {
-    try {
-      if (!fs.existsSync(where) || fs.readFileSync(where, "utf8").trim() !== given) {
-        fs.mkdirSync(home, { recursive: true });
-        fs.writeFileSync(where, `${given}\n`, { mode: 0o600 });
-      }
-    } catch {
-      // Only this run has it, as before.
-    }
+    remember(home, given);
     return given;
   }
-  try {
-    const remembered = fs.readFileSync(where, "utf8").trim();
-    if (remembered !== "" && fs.existsSync(remembered)) return remembered;
-  } catch {
-    // None remembered.
-  }
-  signed ??= process.platform === "darwin" && teamOf(process.execPath) === EDIT_TEAM;
-  return signed ? null : join(home, "sign-in.json");
+  const known = stores.get(home);
+  if (known !== undefined) return known;
+  const store = where.keychain() ? null : (rememberedFile(home) ?? join(home, "sign-in.json"));
+  stores.set(home, store);
+  return store;
 }
 
 function readFileStore(path: string): Record<string, string> {

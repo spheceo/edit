@@ -284,6 +284,7 @@ pub fn evaluate(project: &Project, frame: i64) -> Scene {
                         feather: blur.feather.max(0.0),
                         shape: blur.shape,
                         mosaic: blur.mosaic.max(0.0),
+                        style: blur.style,
                     }),
                     shake: shake_offset(
                         take_of(&clip.id),
@@ -690,6 +691,7 @@ impl Follow {
             feather: blur.feather * scale,
             shape: blur.shape,
             mosaic: blur.mosaic * scale,
+            style: blur.style,
         }
     }
 }
@@ -1322,6 +1324,7 @@ mod tests {
             effect_from: None,
             stacked_alpha: false,
             cleans: None,
+            cleaned_from: None,
             spoken_by: None,
         });
         let v1 = project.tracks[0].id.clone();

@@ -25,7 +25,8 @@
 import { clipFrom } from "./clips.ts";
 import * as markers from "./markers.ts";
 import type { Clip, Media, Project } from "./model.ts";
-import type { Mark } from "./watermarks.ts";
+/** A box mark on a media picture (normalized x0, y0, x1, y1 from top-left). */
+export type Mark = { text: string; box: [number, number, number, number]; inset?: boolean };
 import { widthOf } from "./commentary_graphics.ts";
 import { native } from "./native/index.ts";
 import { addTrack, clipEnd, fps as fpsOf, freshId, mediaOf } from "./project.ts";

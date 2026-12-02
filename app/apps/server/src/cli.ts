@@ -103,6 +103,9 @@ USAGE
   edit footage where|pull|evict <id>
                           Which machines hold its footage; bring it here (--wait); let this copy go
   edit footage idle       Admins: R2 footage nobody has read in 14 days (a report; nothing is deleted)
+  edit clean detect|remove <video|project> [--method auto|texture|smooth|math|inpaint|keep] [--range a-b=method] [--add box@a-b=method]
+                          Detect and remove burned-in subtitles, logos, and watermarks (on a standalone
+                          file or a project's footage; run \`edit clean --help\` for all flags)
   edit jobs [cancel <key>]
                           This machine's durable work, with progress and time left; any key it lists
                           cancels, saying what was kept
@@ -308,6 +311,7 @@ export async function main(args: string[]): Promise<void> {
       return;
     case "update": await (await import("./cli_update.ts")).run(args.slice(1)); return;
     case "footage": try { await footageCli(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "clean": try { await (await import("./cli_clean.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "cache": try { await (await import("./cli_cache.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     // A boat cluster's worker renders one chunk from its job's URLs, signed out (export_farm.ts `renderJobCli`).
     case "render-chunk": try { await (await import("./export_farm.ts")).renderJobCli(args[1], home()); } catch (error) { fail(diag.messageOf(error)); } return;

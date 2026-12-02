@@ -110,10 +110,13 @@ fn look(
         as u32
         & !1)
         .max(2);
+    #[cfg(target_os = "macos")]
     let parts = indexes.len().div_ceil(400).clamp(1, 3);
+    #[cfg(not(target_os = "macos"))]
+    let parts = indexes.len().div_ceil(12).clamp(1, 3);
     let chunk = indexes.len().div_ceil(parts);
     let read = |part: &[i64]| -> Result<Seen, String> {
-        let mut reader = crate::render::VideoReader::analysis(&decode, wide, high);
+        let mut reader = crate::render::VideoReader::analysis_at(&decode, wide, high, RATE);
 
         let mut out = Vec::with_capacity(part.len());
         for &index in part {

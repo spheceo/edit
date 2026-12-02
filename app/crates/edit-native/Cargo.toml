@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 edit-core.workspace = true
+edit-clean.workspace = true
 edit-engine.workspace = true
 edit-render = { workspace = true, features = ["bundled-fonts"] }
 serde.workspace = true

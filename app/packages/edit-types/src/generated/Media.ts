@@ -64,6 +64,12 @@ stacked_alpha?: boolean,
  */
 cleans?: Cleans, 
 /**
+ * For a video cleaned by `edit-clean`: the original source media id it was
+ * cleaned from (re-cleans always start from the untouched original, keeping
+ * the same clock/duration so every cut, subtitle, and track stays aligned).
+ */
+cleaned_from?: string, 
+/**
  * For a narration take Edit spoke (a cut-in's voice-over): the voice that
  * read it, so anyone can tell whether a video is in its channel's voice
  * now (#45: a take from before a channel's voice changed looked the same

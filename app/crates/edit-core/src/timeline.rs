@@ -368,6 +368,7 @@ mod tests {
             effect_from: None,
             stacked_alpha: false,
             cleans: None,
+            cleaned_from: None,
             spoken_by: None,
         });
         let (v1, v2, a1) = (

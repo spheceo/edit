@@ -131,6 +131,26 @@ fn run(
     Ok((values, shape))
 }
 
+/// Pre-compile and cache the text finder plan for `(width, height)` before parallel frame scans.
+pub fn warm_finder(width: u32, height: u32) -> Result<(), String> {
+    let (padded_w, padded_h) = (
+        (width as usize).div_ceil(32) * 32,
+        (height as usize).div_ceil(32) * 32,
+    );
+    let _ = plan(true, padded_h, padded_w)?;
+    Ok(())
+}
+
+/// Where text is in a `width`×`height` BGRA picture (finder only, skips character recognition):
+/// normalized boxes `[x0, y0, x1, y1]` in `0..1`. Much faster than [`text`] for timed scans.
+pub fn boxes(bgra: &[u8], width: u32, height: u32) -> Result<Vec<[f32; 4]>, String> {
+    let (w, h) = (width as f32, height as f32);
+    Ok(find(bgra, width, height)?
+        .into_iter()
+        .map(|[x0, y0, x1, y1]| [x0 as f32 / w, y0 as f32 / h, x1 as f32 / w, y1 as f32 / h])
+        .collect())
+}
+
 /// The lines of text in a `width`×`height` BGRA picture: box (x0, y0, x1, y1
 /// as shares), how sure, and the words, as `mac_media::text` answers.
 pub fn text(bgra: &[u8], width: u32, height: u32) -> Result<Vec<([f32; 4], f32, String)>, String> {

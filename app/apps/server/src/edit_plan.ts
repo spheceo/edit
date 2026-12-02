@@ -17,7 +17,6 @@ import * as commentaryGraphics from "./commentary_graphics.ts";
 import * as commentaryAudit from "./commentary_audit.ts";
 import * as shortsAudit from "./shorts.ts";
 import * as intro from "./intro_graphics.ts";
-import * as markBlurs from "./mark_blurs.ts";
 import * as typing from "./typing_sounds.ts";
 import * as markers from "./markers.ts";
 import type { Clip, Keyframe, Media, Project, SoundChannel } from "./model.ts";
@@ -591,8 +590,6 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
       return graphics.placeLabel(project, args, assets.mapMeasured);
     case "markers":
       return markers.edit(project, args);
-    case "blur_marks":
-      return markBlurs.blurMarks(project, args);
     case "both_ears":
       return bothEars(project, args, assets.sides ?? {});
     default:
@@ -601,7 +598,7 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
         throw new Error(`unknown op ${op}: it's a transition, {"op": "transition", "kind": "${op}", "at": <frame>}`);
       }
       throw new Error(
-        `unknown op ${op}; use add, update, delete, keyframes, cover_cut_in, desktop, file_viewer, film_look, fill_frame, blur_bars, ease_vignettes, red_quote, annotate, call, transition, evidence_board, evidence_card, date_title, place_label, title_collage, desktop_profile, intro_captions, photo_inset, countdown, map_pin, split_screen, fast_forward, disclaimer, text_slam, timeline_bar, markers, blur_marks, both_ears, tidy_tracks`,
+        `unknown op ${op}; use add, update, delete, keyframes, cover_cut_in, desktop, file_viewer, film_look, fill_frame, blur_bars, ease_vignettes, red_quote, annotate, call, transition, evidence_board, evidence_card, date_title, place_label, title_collage, desktop_profile, intro_captions, photo_inset, countdown, map_pin, split_screen, fast_forward, disclaimer, text_slam, timeline_bar, markers, both_ears, tidy_tracks`,
       );
   }
 }

@@ -61,6 +61,8 @@ export type Kind =
   | "thumbnail"
   /** A smooth playback render (playback_render.ts): listed so `busyWith` sees it; not resumed. */
   | "playback"
+  /** Overlay/subtitle/watermark removal (`clean.ts`). */
+  | "clean"
   /** A Writer script's import (writer/imports.ts), or its chosen footage's exact hearing (`script:<id>:exact`, writer/exact_after.ts), waiting on the transcription plan's credit: woken to try again. */
   | "script"
   /** Footage from a Drive link into an edit (drive_import.ts): downloaded (resuming) and added again after a restart. */

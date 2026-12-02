@@ -2475,11 +2475,20 @@ impl Renderer {
     ) {
         let (width, height) = (self.width as f32, self.height as f32);
         let texel = [1.0 / width, 1.0 / height];
+        let is_smooth = blur.style == edit_core::BlurStyle::Smooth && !blur.is_whole_frame();
         // A mosaic's block is one colour: about its average, from a blur a third its size.
-        let sigma = if blur.mosaic > 0.0 {
+        // A smooth fill only pre-blurs the clean outer border ring slightly (matching edit-clean).
+        let sigma = if is_smooth {
+            (height / 540.0 * 3.0).clamp(2.0, 8.0)
+        } else if blur.mosaic > 0.0 {
             (blur.mosaic * 0.35).max(0.5)
         } else {
             blur.radius.max(0.5)
+        };
+        let feather = if is_smooth && blur.feather <= 0.0 {
+            (height / 540.0 * 16.0).max(8.0)
+        } else {
+            blur.feather.max(0.0)
         };
         let taps = blur_taps(sigma);
         if self
@@ -2515,7 +2524,7 @@ impl Renderer {
         // are bands a fifth of the frame high; both passes ran over all of
         // it, half of its render (Nov 3).
         let bounds = (self.blur_bounds && !blur.is_whole_frame()).then(|| {
-            let grow = 2.0 * blur.feather.max(1.0) + 3.0 * sigma + 4.0;
+            let grow = 2.0 * feather.max(1.0) + 3.0 * sigma + 8.0;
             let (cx, cy) = (width / 2.0 + blur.x, height / 2.0 + blur.y);
             let (hw, hh) = (blur.width / 2.0 + grow, blur.height / 2.0 + grow);
             let x0 = (cx - hw).floor().clamp(0.0, width);
@@ -2548,13 +2557,18 @@ impl Renderer {
             taps,
             shape: if blur.is_whole_frame() {
                 2.0
+            } else if is_smooth {
+                match blur.shape {
+                    edit_core::BlurShape::Ellipse => 3.0,
+                    edit_core::BlurShape::Rect => 4.0,
+                }
             } else {
                 match blur.shape {
                     edit_core::BlurShape::Ellipse => 0.0,
                     edit_core::BlurShape::Rect => 1.0,
                 }
             },
-            feather: blur.feather.max(0.0),
+            feather,
             center: [width / 2.0 + blur.x, height / 2.0 + blur.y],
             half: [blur.width / 2.0, blur.height / 2.0],
             size: [width, height],

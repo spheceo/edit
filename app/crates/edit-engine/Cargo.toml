@@ -13,6 +13,7 @@ ts = ["dep:ts-rs", "edit-core/ts"]
 
 [dependencies]
 edit-core.workspace = true
+edit-clean.workspace = true
 edit-render = { workspace = true, features = ["bundled-fonts"] }
 fontdue.workspace = true
 serde.workspace = true

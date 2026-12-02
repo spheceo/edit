@@ -1,0 +1,1475 @@
+//! Unified frame removal pipeline combining pure-math (`Math`), stabilized smooth fill (`Smooth`),
+//! and neural patch inpainting (`Inpaint`, e.g. `a1-lumen`) behind one cross-platform API.
+//!
+//! Works identically on Linux and macOS on native NV12 [`Frame`]s.
+
+use std::collections::VecDeque;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::inpaint::{pushpull_fill, Inpainter, Scratch};
+use crate::{
+    smooth_fill_region, smooth_fill_temporal, texture_fill_region, texture_fill_temporal,
+    Detection, Frame, Gray, Method, RemovePlan, Remover, Result, SmoothOptions, SmoothRemover,
+    Subtitles,
+};
+
+/// Default built-in model name when neural inpainting is requested without an explicit path.
+pub const DEFAULT_MODEL_NAME: &str = "a1-lumen";
+
+/// Padding around an active detection box when cropping for the neural inpainter (in reference pixels).
+const INPAINT_CONTEXT: usize = 20;
+/// Reference video height for `a1-lumen` inference: 720p/1080p crops are downscaled to this scale
+/// for inference (~6× fewer MACs at 1080p and wider receptive field across big watermarks), then
+/// bilinearly upsampled back into ONLY the masked hole while keeping everything outside native res.
+const INPAINT_REF_HEIGHT: usize = 432;
+/// Seconds before/after a span's detected timestamps to hold the mask steady (catches fades).
+const SPAN_MARGIN: f64 = 0.15;
+
+/// Resolve a model name (like `"a1-lumen"`) or file path to an existing `.aksin` weight file.
+///
+/// Search order for bare names:
+/// 1. `$AKS_MODEL_DIR/<name>.aksin`
+/// 2. `./models/<name>.aksin`
+/// 3. `./runs/<underscored>/<underscored>.aksin` (plus `best.aksin` / `latest.aksin`)
+/// 4. User data directory (`~/.local/share/aks/models/` or `~/Library/Application Support/aks/models/`)
+pub fn resolve_model(spec: &Path) -> Result<PathBuf> {
+    if spec.is_file() {
+        return Ok(spec.to_path_buf());
+    }
+    let raw = spec.to_string_lossy();
+    let stem = raw.strip_suffix(".aksin").unwrap_or(&raw);
+    let underscored = stem.replace('-', "_");
+    let file_dash = format!("{stem}.aksin");
+    let file_under = format!("{underscored}.aksin");
+    let file_prefixed = format!("aks_inpainter_{underscored}.aksin");
+
+    let mut searched = Vec::new();
+    let mut dirs = Vec::new();
+    if let Ok(dir) = env::var("AKS_MODEL_DIR") {
+        if !dir.is_empty() {
+            dirs.push(PathBuf::from(dir));
+        }
+    }
+    dirs.push(PathBuf::from("models"));
+    dirs.push(PathBuf::from("runs").join(&underscored));
+    dirs.push(PathBuf::from("runs").join(format!("{underscored}_b")));
+    if let Ok(home) = env::var("HOME") {
+        let home = PathBuf::from(home);
+        #[cfg(target_os = "macos")]
+        dirs.push(home.join("Library/Application Support/aks/models"));
+        dirs.push(home.join(".local/share/aks/models"));
+    }
+
+    for dir in dirs {
+        for name in [
+            &file_dash,
+            &file_under,
+            &file_prefixed,
+            &"best.aksin".to_string(),
+            &"latest.aksin".to_string(),
+        ] {
+            let p = dir.join(name);
+            searched.push(p.clone());
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+    }
+
+    let hint = searched
+        .iter()
+        .take(4)
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "model '{}' not found (looked in {hint}; pass --model <path> or set AKS_MODEL_DIR)",
+        spec.display()
+    )
+    .into())
+}
+
+/// Optional neural model loader: loads `model_spec` if provided, or tries `DEFAULT_MODEL_NAME`
+/// when `required` is true (or opportunistically for `Method::Auto`).
+///
+/// A bare model name that isn't found on disk falls back to the copy compiled into the binary
+/// ([`Inpainter::builtin`], `a1-lumen` by default), reported as the path `builtin:<name>`. Files
+/// win over the built-in copy, so a newer export can be dropped in without rebuilding.
+pub fn load_model_for_plan(
+    plan: &RemovePlan,
+    model_spec: Option<&Path>,
+) -> Result<Option<(PathBuf, Arc<Inpainter>)>> {
+    if let Some(spec) = model_spec {
+        return load_named(spec).map(Some);
+    }
+    if plan.requires_inpaint() {
+        return load_named(Path::new(DEFAULT_MODEL_NAME)).map(Some);
+    }
+    // For Method::Auto with no explicit --model, use a1-lumen automatically (installed or built in).
+    if plan.may_use(Method::Inpaint) {
+        if let Ok(found) = load_named(Path::new(DEFAULT_MODEL_NAME)) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// [`resolve_model`] + load, falling back to a built-in model of that name.
+fn load_named(spec: &Path) -> Result<(PathBuf, Arc<Inpainter>)> {
+    match resolve_model(spec) {
+        Ok(path) => {
+            let model = Inpainter::load(&path)
+                .map_err(|e| format!("failed to load model {}: {e}", path.display()))?;
+            Ok((path, Arc::new(model)))
+        }
+        Err(not_found) => match Inpainter::builtin(&spec.to_string_lossy()) {
+            Some(Ok(model)) => Ok((
+                PathBuf::from(format!("builtin:{}", spec.display())),
+                Arc::new(model),
+            )),
+            Some(Err(e)) => {
+                Err(format!("built-in model {} is corrupt: {e}", spec.display()).into())
+            }
+            None => Err(not_found),
+        },
+    }
+}
+
+/// Per-method operation counts recorded by a [`FramePipeline`] run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PipelineStats {
+    pub math: usize,
+    pub texture: usize,
+    pub smooth: usize,
+    pub inpaint: usize,
+    pub kept: usize,
+}
+
+/// Lightweight local scene metrics around an overlay box, used by [`Method::Auto`] to decide
+/// between neural inpainting (`a1-lumen`) and [`Method::Texture`] (Option 5).
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct SceneMetrics {
+    /// Mean full-frame luma (`0..255`), indicating overall exposure (night/indoor vs. daylight).
+    pub scene_luma: f32,
+    /// Mean luma (`0..255`) in the clean border ring around the overlay.
+    pub ring_luma: f32,
+    /// 80th-percentile local luma gradient in the border ring (high on grass, gravel, leaves;
+    /// low on walls, dashboards, interrogation rooms, night shots).
+    pub detail_p80: f32,
+    /// Overlay box height divided by frame height (`0.0..=1.0`).
+    pub height_ratio: f32,
+}
+
+/// Per-detection hysteresis & span-lock state so [`Method::Auto`] never flickers mid-sentence.
+#[derive(Clone, Debug, Default)]
+struct AutoState {
+    /// Span index (or `None` for static overlays) currently locked.
+    locked_span: Option<usize>,
+    /// Locked choice (`Effective::Inpaint` or `Effective::Texture`).
+    choice: Option<Effective>,
+    /// Timestamp when `choice` was last updated.
+    last_switch_t: f64,
+    /// Scene luma at the previous frame, for detecting sharp scene cuts.
+    prev_scene_luma: Option<f32>,
+}
+
+/// Jump in full-frame mean luma that counts as a sharp scene cut (resets `Auto` lock immediately).
+const SCENE_CUT_LUMA_JUMP: f32 = 35.0;
+
+/// Unified, cross-platform frame removal pipeline.
+///
+/// Accepts native NV12 [`Frame`]s via [`push`](Self::push) + [`flush`](Self::flush) (with full
+/// centered temporal lookahead for both [`Method::Smooth`] and [`Method::Inpaint`]) or in-place
+/// via [`apply_in_place`](Self::apply_in_place) for streaming callbacks.
+pub struct FramePipeline {
+    frame_size: (usize, usize),
+    detections: Vec<Detection>,
+    plan: RemovePlan,
+    smooth_opts: SmoothOptions,
+    /// Per-detection static math remover (`Some` for static detections when sample frames exist).
+    math_statics: Vec<Option<Arc<Remover>>>,
+    /// Per-detection static-camera subtitle remover (`Some` for timed detections when sample frames exist).
+    math_subtitles: Vec<Option<Subtitles>>,
+    /// Per-detection pure smooth remover (reused for causal in-place `Method::Smooth`).
+    smooth_removers: Vec<Option<SmoothRemover>>,
+    /// Per-detection texture-preserving remover (reused for causal in-place `Method::Texture`).
+    texture_removers: Vec<Option<SmoothRemover>>,
+    /// Loaded neural inpainter (e.g. `a1-lumen`), shared across threads.
+    inpainter: Option<Arc<Inpainter>>,
+    scratch: Scratch,
+    /// Rolling buffer of decoded frames for centered temporal windows (`push`/`flush`).
+    window: VecDeque<Frame>,
+    /// Optional per-frame removal mask for each frame in `window` (see [`push_masked`](Self::push_masked)).
+    window_masks: VecDeque<Option<Arc<Gray>>>,
+    /// Lookahead frames required after the center frame before emitting it.
+    lookahead: usize,
+    /// Past frames kept before the center frame (for `t - reach .. t`).
+    lookbehind: usize,
+    /// Index of the next frame inside `window` to emit.
+    next_emit: usize,
+    /// Past frames (and their optional masks) kept for `apply_in_place` when neural inpainting is
+    /// called without lookahead.
+    in_place_history: VecDeque<(Frame, Option<Arc<Gray>>)>,
+    /// Per-detection scene-adaptive state for [`Method::Auto`].
+    auto_states: Vec<AutoState>,
+    /// Running counts of how many overlay fills used each method.
+    stats: PipelineStats,
+}
+
+impl FramePipeline {
+    /// Pre-fit static math [`Remover`]s once for a video so parallel chunks share them without
+    /// refitting on every chunk.
+    pub fn fit_static_removers(
+        frame_size: (usize, usize),
+        sample_frames: &[Frame],
+        selected: &[&Detection],
+    ) -> Vec<Option<Arc<Remover>>> {
+        if sample_frames.is_empty() {
+            return vec![None; selected.len()];
+        }
+        selected
+            .iter()
+            .map(|d| {
+                let scaled = d.at_size(frame_size);
+                if scaled.spans.is_empty() && !scaled.pixels.is_empty() {
+                    Some(Arc::new(Remover::fit(sample_frames, &[&scaled])))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Construct a pipeline for `selected` detections and `plan`.
+    ///
+    /// `sample_frames` are used to fit pure-math [`Remover`] and [`Subtitles`] (may be empty if
+    /// only [`Method::Smooth`] or [`Method::Inpaint`] is needed).
+    pub fn new(
+        frame_size: (usize, usize),
+        sample_frames: &[Frame],
+        selected: &[&Detection],
+        plan: RemovePlan,
+        smooth_opts: SmoothOptions,
+        inpainter: Option<Arc<Inpainter>>,
+    ) -> Result<Self> {
+        let math_statics = Self::fit_static_removers(frame_size, sample_frames, selected);
+        Self::new_with_statics(
+            frame_size,
+            sample_frames,
+            selected,
+            plan,
+            smooth_opts,
+            inpainter,
+            math_statics,
+        )
+    }
+
+    /// Construct a pipeline reusing pre-fitted static [`Remover`]s across parallel chunks.
+    pub fn new_with_statics(
+        frame_size: (usize, usize),
+        sample_frames: &[Frame],
+        selected: &[&Detection],
+        plan: RemovePlan,
+        smooth_opts: SmoothOptions,
+        inpainter: Option<Arc<Inpainter>>,
+        math_statics: Vec<Option<Arc<Remover>>>,
+    ) -> Result<Self> {
+        if plan.requires_inpaint() && inpainter.is_none() {
+            return Err("removal plan requires neural inpainting, but no model was loaded".into());
+        }
+        // At the size the frames are removed at (detection may have run smaller): every remover
+        // below reads `pixels` and boxes as this frame's.
+        let detections: Vec<Detection> = selected.iter().map(|d| d.at_size(frame_size)).collect();
+        let has_samples = !sample_frames.is_empty();
+
+        let mut math_subtitles = Vec::with_capacity(detections.len());
+        let mut smooth_removers = Vec::with_capacity(detections.len());
+        let mut texture_removers = Vec::with_capacity(detections.len());
+
+        for d in &detections {
+            if has_samples && !d.spans.is_empty() && plan.may_use(Method::Math) {
+                math_subtitles.push(Subtitles::fit(sample_frames, &[d]));
+            } else {
+                math_subtitles.push(None);
+            }
+            smooth_removers.push(SmoothRemover::fit(frame_size, &[d], smooth_opts));
+            texture_removers.push(SmoothRemover::fit_textured(frame_size, &[d], smooth_opts));
+        }
+
+        let math_statics = if math_statics.len() == detections.len() {
+            math_statics
+        } else {
+            vec![None; detections.len()]
+        };
+
+        let smooth_r = if plan.may_use(Method::Smooth) || plan.may_use(Method::Texture) {
+            smooth_opts.temporal_radius
+        } else {
+            0
+        };
+        let inpaint_r = inpainter
+            .as_ref()
+            .filter(|_| plan.may_use(Method::Inpaint))
+            .map_or(0, |m| {
+                m.temporal_offsets
+                    .iter()
+                    .map(|o| o.unsigned_abs())
+                    .max()
+                    .unwrap_or(0)
+            });
+        let reach = smooth_r.max(inpaint_r);
+
+        let det_count = detections.len();
+        Ok(Self {
+            frame_size,
+            detections,
+            plan,
+            smooth_opts,
+            math_statics,
+            math_subtitles,
+            smooth_removers,
+            texture_removers,
+            inpainter,
+            scratch: Scratch::default(),
+            window: VecDeque::with_capacity(reach * 2 + 2),
+            window_masks: VecDeque::with_capacity(reach * 2 + 2),
+            lookahead: reach,
+            lookbehind: reach,
+            next_emit: 0,
+            in_place_history: VecDeque::with_capacity(inpaint_r + 1),
+            auto_states: vec![AutoState::default(); det_count],
+            stats: PipelineStats::default(),
+        })
+    }
+
+    /// Running per-method operation counts (useful for inspecting how [`Method::Auto`] routed frames).
+    pub fn stats(&self) -> PipelineStats {
+        self.stats
+    }
+
+    /// Number of lookahead frames buffered by [`push`](Self::push) before the first frame emits.
+    pub fn lookahead(&self) -> usize {
+        self.lookahead
+    }
+
+    /// Timestamps (seconds, ascending) needed as clean before/after views for pure-math
+    /// [`Subtitles`] removal between `from` and `to`. Empty if no detection uses `Method::Math`
+    /// on subtitles.
+    pub fn views_needed(&self, from: f64, to: f64) -> Vec<f64> {
+        let mut times = Vec::new();
+        for (idx, sub) in self.math_subtitles.iter().enumerate() {
+            if let Some(s) = sub {
+                if self.detection_may_use_math_subtitles(idx) {
+                    times.extend(s.views_needed(from, to));
+                }
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        times.dedup();
+        times
+    }
+
+    /// Load clean before/after view frames for pure-math [`Subtitles`] removal.
+    pub fn load_views(&mut self, frames: &[Frame]) {
+        for sub in self.math_subtitles.iter_mut().flatten() {
+            sub.load_views(frames);
+        }
+    }
+
+    /// Reset streaming buffers and causal state (e.g. between chunks or after a seek).
+    pub fn reset(&mut self) {
+        self.window.clear();
+        self.window_masks.clear();
+        self.next_emit = 0;
+        self.in_place_history.clear();
+        for s in self.smooth_removers.iter_mut().flatten() {
+            s.reset();
+        }
+        for s in self.texture_removers.iter_mut().flatten() {
+            s.reset();
+        }
+        for a in &mut self.auto_states {
+            *a = AutoState::default();
+        }
+    }
+
+    /// Push the next frame in timestamp order; returns a cleaned frame once the centered temporal
+    /// window is ready. Call [`flush`](Self::flush) at EOF to drain the remaining buffered frames.
+    pub fn push(&mut self, frame: Frame) -> Option<Frame> {
+        self.push_masked(frame, None)
+    }
+
+    /// [`push`](Self::push) with a per-frame removal mask: a [`Gray`] image (any size; scaled to
+    /// the frame) where nonzero marks overlay pixels in THIS frame, e.g. letter-tight subtitle masks
+    /// from a detector. Within each active detection's box, only masked pixels are filled, and the
+    /// neural inpainter blanks each window frame by that frame's own mask, so it rebuilds the scene
+    /// between the letters instead of repainting the whole box. `None` = whole detection box.
+    pub fn push_masked(&mut self, frame: Frame, mask: Option<Gray>) -> Option<Frame> {
+        self.window.push_back(frame);
+        self.window_masks.push_back(mask.map(Arc::new));
+        if self.window.len() <= self.next_emit + self.lookahead {
+            return None;
+        }
+        let out = self.process_buffered_frame(self.next_emit);
+        self.next_emit += 1;
+        while self.next_emit > self.lookbehind {
+            self.window.pop_front();
+            self.window_masks.pop_front();
+            self.next_emit -= 1;
+        }
+        Some(out)
+    }
+
+    /// Drain and clean all remaining frames buffered in the pipeline at EOF.
+    pub fn flush(&mut self) -> Vec<Frame> {
+        let mut out = Vec::with_capacity(self.window.len().saturating_sub(self.next_emit));
+        while self.next_emit < self.window.len() {
+            out.push(self.process_buffered_frame(self.next_emit));
+            self.next_emit += 1;
+        }
+        self.window.clear();
+        self.window_masks.clear();
+        self.next_emit = 0;
+        out
+    }
+
+    /// Clean `frame` in place with zero lookahead (for callbacks like `export_chunk` that pass
+    /// `&mut Frame`). Uses causal smoothing for `Smooth` and causal/edge-clamped history for
+    /// `Inpaint`.
+    pub fn apply_in_place(&mut self, frame: &mut Frame) {
+        self.apply_in_place_masked(frame, None);
+    }
+
+    /// [`apply_in_place`](Self::apply_in_place) with a per-frame removal mask (see
+    /// [`push_masked`](Self::push_masked)).
+    pub fn apply_in_place_masked(&mut self, frame: &mut Frame, mask: Option<Gray>) {
+        let t = frame.pts.seconds();
+        let mask = mask.map(Arc::new);
+        // Keep an untouched copy in causal history before mutating `frame`, if neural inpaint is active.
+        let need_hist = self.inpainter.is_some() && self.plan.may_use(Method::Inpaint);
+        if need_hist {
+            self.in_place_history
+                .push_back((frame.clone(), mask.clone()));
+            let max_keep = self.lookbehind + 1;
+            while self.in_place_history.len() > max_keep {
+                self.in_place_history.pop_front();
+            }
+        }
+
+        let n = self.detections.len();
+        for idx in 0..n {
+            let active = is_detection_active(&self.detections[idx], t);
+            let resolved = self.resolve_effective_for_frame(idx, t, frame);
+            if active {
+                self.record_stat(resolved);
+            }
+            match resolved {
+                Effective::Keep => {}
+                Effective::MathStatic => {
+                    if let Some(r) = &self.math_statics[idx] {
+                        r.apply(frame);
+                    }
+                }
+                Effective::MathSubs => {
+                    if let Some(s) = self.math_subtitles[idx].as_mut() {
+                        s.apply(frame);
+                    }
+                }
+                Effective::Texture | Effective::Smooth if mask.is_some() => {
+                    // Mask-limited fill (the causal removers only know whole boxes).
+                    let d = self.detections[idx].clone();
+                    if let Some((rect, m)) = detection_mask_at(&d, frame.w, frame.h, t) {
+                        if let Some(m) = restrict_mask(rect, m, mask.as_deref(), frame.w, frame.h) {
+                            if resolved == Effective::Texture {
+                                texture_fill_region(frame, rect, &m, self.smooth_opts);
+                            } else {
+                                smooth_fill_region(frame, rect, &m, self.smooth_opts);
+                            }
+                        }
+                    }
+                }
+                Effective::Texture => {
+                    if let Some(s) = self.texture_removers[idx].as_mut() {
+                        s.apply(frame);
+                    }
+                }
+                Effective::Smooth => {
+                    if let Some(s) = self.smooth_removers[idx].as_mut() {
+                        s.apply(frame);
+                    }
+                }
+                Effective::Inpaint => {
+                    let center_idx = self.in_place_history.len().saturating_sub(1);
+                    let hist_len = self.in_place_history.len();
+                    if hist_len > 0 {
+                        if let Some(model) = self.inpainter.as_ref() {
+                            let d = &self.detections[idx];
+                            let hist = &self.in_place_history;
+                            apply_inpaint_with_lookup(
+                                model,
+                                &mut self.scratch,
+                                d,
+                                self.frame_size,
+                                frame,
+                                |off| {
+                                    let target = (center_idx as isize + off)
+                                        .clamp(0, (hist_len - 1) as isize)
+                                        as usize;
+                                    (&hist[target].0, hist[target].1.as_deref())
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn process_buffered_frame(&mut self, center: usize) -> Frame {
+        let mut out = self.window[center].clone();
+        let t = out.pts.seconds();
+        let n = self.detections.len();
+        let win_len = self.window.len();
+
+        for idx in 0..n {
+            let active = is_detection_active(&self.detections[idx], t);
+            let resolved = self.resolve_effective_for_frame(idx, t, &out);
+            if active {
+                self.record_stat(resolved);
+            }
+            match resolved {
+                Effective::Keep => {}
+                Effective::MathStatic => {
+                    if let Some(r) = &self.math_statics[idx] {
+                        r.apply(&mut out);
+                    }
+                }
+                Effective::MathSubs => {
+                    if let Some(s) = self.math_subtitles[idx].as_mut() {
+                        s.apply(&mut out);
+                    }
+                }
+                Effective::Texture => {
+                    let d = self.detections[idx].clone();
+                    self.apply_centered_fill(center, win_len, &d, &mut out, true);
+                }
+                Effective::Smooth => {
+                    let d = self.detections[idx].clone();
+                    self.apply_centered_fill(center, win_len, &d, &mut out, false);
+                }
+                Effective::Inpaint => {
+                    let d = self.detections[idx].clone();
+                    let win = &self.window;
+                    let masks = &self.window_masks;
+                    let inpainter = self.inpainter.clone();
+                    if let Some(model) = inpainter {
+                        apply_inpaint_with_lookup(
+                            &model,
+                            &mut self.scratch,
+                            &d,
+                            self.frame_size,
+                            &mut out,
+                            |off| {
+                                let j = (center as isize + off).clamp(0, (win_len - 1) as isize)
+                                    as usize;
+                                (&win[j], masks[j].as_deref())
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn apply_centered_fill(
+        &self,
+        center: usize,
+        win_len: usize,
+        d: &Detection,
+        out: &mut Frame,
+        with_texture: bool,
+    ) {
+        let Some((rect, mask)) = detection_mask_at(d, out.w, out.h, out.pts.seconds()) else {
+            return;
+        };
+        let Some(mask) = restrict_mask(
+            rect,
+            mask,
+            self.window_masks[center].as_deref(),
+            out.w,
+            out.h,
+        ) else {
+            return;
+        };
+        let r = self.smooth_opts.temporal_radius;
+        if r == 0 || win_len <= 1 {
+            if with_texture {
+                texture_fill_region(out, rect, &mask, self.smooth_opts);
+            } else {
+                smooth_fill_region(out, rect, &mask, self.smooth_opts);
+            }
+            return;
+        }
+        let weights = bell_weights(r);
+        let neighbors: Vec<&Frame> = (0..weights.len())
+            .map(|wi| {
+                let off = wi as isize - r as isize;
+                let j = (center as isize + off).clamp(0, (win_len - 1) as isize) as usize;
+                &self.window[j]
+            })
+            .collect();
+        if with_texture {
+            texture_fill_temporal(&neighbors, &weights, out, rect, &mask, self.smooth_opts);
+        } else {
+            smooth_fill_temporal(&neighbors, &weights, out, rect, &mask, self.smooth_opts);
+        }
+    }
+
+    fn detection_may_use_math_subtitles(&self, idx: usize) -> bool {
+        let d = &self.detections[idx];
+        if d.spans.is_empty() {
+            return false;
+        }
+        self.plan.base_method(idx) == Method::Math || self.plan.may_use(Method::Math)
+    }
+
+    fn record_stat(&mut self, eff: Effective) {
+        match eff {
+            Effective::Keep => self.stats.kept += 1,
+            Effective::MathStatic | Effective::MathSubs => self.stats.math += 1,
+            Effective::Texture => self.stats.texture += 1,
+            Effective::Smooth => self.stats.smooth += 1,
+            Effective::Inpaint => self.stats.inpaint += 1,
+        }
+    }
+
+    fn resolve_effective_for_frame(&mut self, idx: usize, t: f64, frame: &Frame) -> Effective {
+        let is_static = self.detections[idx].spans.is_empty();
+        let wanted = self.plan.method_at(idx, &self.detections[idx], t);
+        match wanted {
+            Method::Keep => Effective::Keep,
+            Method::Texture => Effective::Texture,
+            Method::Smooth => Effective::Smooth,
+            Method::Inpaint => {
+                if self.inpainter.is_some() {
+                    Effective::Inpaint
+                } else {
+                    Effective::Texture
+                }
+            }
+            Method::Math => {
+                if is_static {
+                    if self.math_statics[idx].is_some() {
+                        Effective::MathStatic
+                    } else {
+                        Effective::Texture
+                    }
+                } else if self.math_subtitles[idx].is_some() {
+                    Effective::MathSubs
+                } else {
+                    Effective::Texture
+                }
+            }
+            Method::Auto => {
+                if is_static {
+                    if self.math_statics[idx]
+                        .as_ref()
+                        .is_some_and(|r| r.is_clean_translucent())
+                    {
+                        // Pure-math un-blending provably recovers real pixels behind this translucent mark.
+                        return Effective::MathStatic;
+                    }
+                    // Solid labels ("Actual case footage") and heavy/central watermarks
+                    // ("daily dose of crime") go to `a1-lumen` (never vertical Texture mirroring,
+                    // which scrambles subjects behind tall logos).
+                    if self.inpainter.is_some() {
+                        return Effective::Inpaint;
+                    }
+                    return Effective::Smooth;
+                }
+                if self.inpainter.is_none() {
+                    return Effective::Texture;
+                }
+                // Scene-adaptive Auto for timed subtitles & banners: pick between `a1-lumen`
+                // (Inpaint) and Option 5 (Texture) based on exposure, local detail energy, and
+                // box geometry — locked per subtitle span so it never flickers mid-shot.
+                let Some((rect, _)) = detection_mask_at(&self.detections[idx], frame.w, frame.h, t)
+                else {
+                    return Effective::Inpaint;
+                };
+                let rw = rect.2.saturating_sub(rect.0).max(1) as f32;
+                let rh = rect.3.saturating_sub(rect.1).max(1) as f32;
+                let edge_margin = (frame.h / 32).max(10);
+                let clear_of_edges = rect.1 > edge_margin && rect.3 + edge_margin < frame.h;
+                let is_thin_band =
+                    clear_of_edges && (rw / rh) >= 2.8 && (rh / frame.h.max(1) as f32) <= 0.12;
+
+                let active_span = active_span_index(&self.detections[idx], t);
+                let metrics = measure_scene_metrics(frame, rect);
+                let state = &mut self.auto_states[idx];
+
+                let scene_cut = state
+                    .prev_scene_luma
+                    .is_some_and(|prev| (metrics.scene_luma - prev).abs() >= SCENE_CUT_LUMA_JUMP);
+                state.prev_scene_luma = Some(metrics.scene_luma);
+
+                // Never lock during the pre-span `SPAN_MARGIN` bleed-in (`t < span.start`),
+                // because a scene cut right before a subtitle would otherwise lock onto the
+                // previous shot's exposure/detail.
+                let in_preroll =
+                    active_span.is_some_and(|si| t < self.detections[idx].spans[si].start);
+                if !in_preroll && state.locked_span == active_span && !scene_cut {
+                    if let Some(prev) = state.choice {
+                        return prev;
+                    }
+                }
+                let choice = if is_thin_band && prefer_texture_in_auto(metrics, false) {
+                    Effective::Texture
+                } else {
+                    Effective::Inpaint
+                };
+                if !in_preroll {
+                    state.locked_span = active_span;
+                    state.choice = Some(choice);
+                    state.last_switch_t = t;
+                }
+                choice
+            }
+        }
+    }
+}
+
+/// Decide whether [`Method::Auto`] should route this overlay to [`Method::Texture`] (Option 5)
+/// instead of neural inpainting (`a1-lumen`).
+///
+/// Calibrated on real bodycam, dashcam, night, and interrogation holdout clips:
+/// - Bright outdoor high-detail scenes (`HOLD-01`, `HOLD-08`, sunlit yard) → `Texture`
+/// - Very bright sunlit concrete/sky around the mask → `Texture`
+/// - Giant tall captions (`height_ratio >= 0.24`, measured on the padded mask rect — normal
+///   1–2 line subtitles are ~0.08–0.18 while tall stacked title cards are ≥ 0.24) → `Texture`
+/// - Dark, night, indoor, interrogation, and in-car scenes → `Inpaint` (`a1-lumen`)
+///
+/// When `currently_texture` is true, applies hysteresis (slightly lower exit thresholds) so
+/// static overlays don't oscillate near the boundary.
+pub fn prefer_texture_in_auto(m: SceneMetrics, currently_texture: bool) -> bool {
+    if m.height_ratio >= 0.24 {
+        return true;
+    }
+    // If the ring directly above/below contains sharp high-contrast text edges (e.g. another line
+    // of a multi-line subtitle), never mirror vertically with `Texture`.
+    if m.detail_p80 >= 65.0 {
+        return false;
+    }
+    if currently_texture {
+        // Stay on Texture until scene clearly becomes darker or smoother.
+        (m.scene_luma >= 72.0 && m.detail_p80 >= 15.0)
+            || (m.ring_luma >= 155.0 && m.detail_p80 >= 11.0)
+    } else {
+        // Enter Texture on bright, sustained high-detail outdoor scenes or bright textured rings.
+        (m.scene_luma >= 85.0 && m.detail_p80 >= 20.0)
+            || (m.ring_luma >= 175.0 && m.detail_p80 >= 14.0)
+    }
+}
+
+/// Fast (`< 0.05 ms`) exposure & local surface-detail probe on the clean border ring around `rect`.
+pub fn measure_scene_metrics(frame: &Frame, rect: Rect) -> SceneMetrics {
+    let (w, h) = (frame.w, frame.h);
+    if w < 16 || h < 16 {
+        return SceneMetrics {
+            scene_luma: 0.0,
+            ring_luma: 0.0,
+            detail_p80: 0.0,
+            height_ratio: 0.0,
+        };
+    }
+    let scale = (h as f32 / 540.0).max(0.5);
+    // Stride roughly equivalent to 2 px at 540p (~4 px at 1080p) so cost is tiny and resolution-independent.
+    let step = (2.0 * scale).round().max(1.0) as usize;
+    let delta = step; // gradient tap offset (±delta ≈ ±2 px at 540p)
+    let inner_pad = (6.0 * scale).round() as usize;
+    let outer_pad = (32.0 * scale).round() as usize;
+
+    // 1. Full-frame strided mean luma (overall scene exposure).
+    let fstep = (8.0 * scale).round().max(4.0) as usize;
+    let mut s_sum = 0u64;
+    let mut s_cnt = 0u64;
+    let mut y = 0;
+    while y < h {
+        let row = y * w;
+        let mut x = 0;
+        while x < w {
+            s_sum += frame.y[row + x] as u64;
+            s_cnt += 1;
+            x += fstep;
+        }
+        y += fstep;
+    }
+    let scene_luma = if s_cnt > 0 {
+        s_sum as f32 / s_cnt as f32
+    } else {
+        0.0
+    };
+
+    // 2. Clean border ring around `rect`: mean luma + 80th-percentile local gradient.
+    let (x0, y0, x1, y1) = rect;
+    let ix0 = x0.saturating_sub(inner_pad);
+    let iy0 = y0.saturating_sub(inner_pad);
+    let ix1 = (x1 + inner_pad).min(w);
+    let iy1 = (y1 + inner_pad).min(h);
+
+    let rx0 = x0.saturating_sub(outer_pad).max(delta);
+    let ry0 = y0.saturating_sub(outer_pad).max(delta);
+    let rx1 = (x1 + outer_pad).min(w.saturating_sub(delta));
+    let ry1 = (y1 + outer_pad).min(h.saturating_sub(delta));
+
+    let mut r_sum = 0u64;
+    let mut grads: Vec<f32> = Vec::with_capacity(512);
+    let mut yy = ry0;
+    while yy < ry1 {
+        let row = yy * w;
+        let row_up = (yy - delta) * w;
+        let row_dn = (yy + delta) * w;
+        let mut xx = rx0;
+        while xx < rx1 {
+            if xx >= ix0 && xx < ix1 && yy >= iy0 && yy < iy1 {
+                xx += step;
+                continue;
+            }
+            r_sum += frame.y[row + xx] as u64;
+            let gx =
+                (frame.y[row + xx + delta] as f32 - frame.y[row + xx - delta] as f32).abs() * 0.5;
+            let gy = (frame.y[row_dn + xx] as f32 - frame.y[row_up + xx] as f32).abs() * 0.5;
+            grads.push(gx + gy);
+            xx += step;
+        }
+        yy += step;
+    }
+
+    let (ring_luma, detail_p80) = if grads.is_empty() {
+        (scene_luma, 0.0)
+    } else {
+        let rl = r_sum as f32 / grads.len() as f32;
+        let p80_idx = (grads.len() * 80 / 100).min(grads.len() - 1);
+        let (_, p80, _) = grads.select_nth_unstable_by(p80_idx, f32::total_cmp);
+        (rl, *p80)
+    };
+    let height_ratio = y1.saturating_sub(y0) as f32 / h as f32;
+    SceneMetrics {
+        scene_luma,
+        ring_luma,
+        detail_p80,
+        height_ratio,
+    }
+}
+
+fn active_span_index(d: &Detection, t: f64) -> Option<usize> {
+    d.spans
+        .iter()
+        .position(|s| s.start - SPAN_MARGIN <= t && t <= s.end + SPAN_MARGIN)
+}
+
+fn is_detection_active(d: &Detection, t: f64) -> bool {
+    d.spans.is_empty() || active_span_index(d, t).is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Effective {
+    Keep,
+    MathStatic,
+    MathSubs,
+    Texture,
+    Smooth,
+    Inpaint,
+}
+
+/// Decoder NV12 is video range (luma 16..235, chroma 16..240: AVFoundation's `VideoRange` buffers,
+/// FFmpeg's default for broadcast sources). The inpainter was trained on full-range BT.601 YUV in
+/// 0..1, so expand on the way in and compress on the way out; otherwise every fill comes out with
+/// the wrong contrast.
+#[inline]
+fn luma_in(v: u8) -> f32 {
+    ((v as f32 - 16.0) / 219.0).clamp(0.0, 1.0)
+}
+#[inline]
+fn chroma_in(v: u8) -> f32 {
+    ((v as f32 - 128.0) / 224.0 + 0.5).clamp(0.0, 1.0)
+}
+#[inline]
+fn luma_out(v: f32) -> u8 {
+    (16.0 + 219.0 * v.clamp(0.0, 1.0) + 0.5) as u8
+}
+#[inline]
+fn chroma_out(v: f32) -> u8 {
+    (128.0 + 224.0 * (v.clamp(0.0, 1.0) - 0.5) + 0.5) as u8
+}
+
+/// Whether frame pixel `(x, y)` of a `fw` x `fh` frame is set in `g` (nearest-neighbor scaled).
+#[inline]
+fn gray_at(g: &Gray, x: usize, y: usize, fw: usize, fh: usize) -> bool {
+    let (gx, gy) = if (g.w, g.h) == (fw, fh) {
+        (x, y)
+    } else {
+        (x * g.w / fw.max(1), y * g.h / fh.max(1))
+    };
+    gx < g.w && gy < g.h && g.px[gy * g.w + gx] > 127
+}
+
+/// `mask` (over `rect` in a `fw` x `fh` frame) restricted to the pixels set in the per-frame mask
+/// `ext`; `None` when nothing is left to remove. Without `ext` the mask is returned unchanged.
+fn restrict_mask(
+    rect: Rect,
+    mut mask: Vec<bool>,
+    ext: Option<&Gray>,
+    fw: usize,
+    fh: usize,
+) -> Option<Vec<bool>> {
+    if let Some(g) = ext {
+        let rw = (rect.2 - rect.0).max(1);
+        for (i, m) in mask.iter_mut().enumerate() {
+            if *m {
+                *m = gray_at(g, rect.0 + i % rw, rect.1 + i / rw, fw, fh);
+            }
+        }
+    }
+    mask.iter().any(|&b| b).then_some(mask)
+}
+
+/// Run the neural [`Inpainter`] (e.g. `a1-lumen`) on one active detection on `out`, pulling each
+/// temporal context frame (and its optional per-frame removal mask) from `lookup(offset)`.
+///
+/// The hole in each window frame is the detection's box mask, narrowed to that frame's own mask
+/// when one was given (the model was trained with one mask per frame), so letters that differ from
+/// frame to frame are all blanked and the model rebuilds the scene between them. Only the center
+/// frame's hole is written back; every other pixel stays untouched.
+fn apply_inpaint_with_lookup<'a>(
+    model: &Inpainter,
+    scratch: &mut Scratch,
+    d: &Detection,
+    _frame_size: (usize, usize),
+    out: &mut Frame,
+    lookup: impl Fn(isize) -> (&'a Frame, Option<&'a Gray>),
+) {
+    let (fw, fh) = (out.w, out.h);
+    let Some((rect, box_mask)) = detection_mask_at(d, fw, fh, out.pts.seconds()) else {
+        return;
+    };
+    let (rx0, ry0, rx1, ry1) = rect;
+    let (rw, rh) = (rx1 - rx0, ry1 - ry0);
+    if rw == 0 || rh == 0 {
+        return;
+    }
+
+    // Scale context padding and inference crop down toward `a1-lumen`'s native ~540p training
+    // resolution on 720p/1080p footage: 4× fewer MACs at 1080p AND wider effective receptive
+    // field across large watermarks, while pixels outside the hole stay 100% native resolution.
+    let mult = model.size_multiple();
+    let downscale = if fh > 600 {
+        (fh as f64 / INPAINT_REF_HEIGHT as f64).clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let ctx = ((INPAINT_CONTEXT as f64) * downscale).round() as usize;
+    let extra_pad = if d.spans.is_empty() && !d.pixels.is_empty() {
+        (2.0 * downscale).round() as usize
+    } else {
+        0
+    };
+
+    let (cx0, cx1, cy0, cy1, sw, sh) = if downscale > 1.05 {
+        let want_x0 = rx0.saturating_sub(ctx + extra_pad);
+        let want_x1 = (rx1 + ctx + extra_pad).min(fw);
+        let want_y0 = ry0.saturating_sub(ctx + extra_pad);
+        let want_y1 = (ry1 + ctx + extra_pad).min(fh);
+        let max_sw = (((fw as f64 / downscale).floor() as usize) / mult) * mult;
+        let max_sh = (((fh as f64 / downscale).floor() as usize) / mult) * mult;
+        if max_sw < mult || max_sh < mult {
+            return;
+        }
+        let sw = ((((want_x1 - want_x0) as f64 / downscale).ceil() as usize).div_ceil(mult) * mult)
+            .max(32.min(max_sw))
+            .min(max_sw);
+        let sh = ((((want_y1 - want_y0) as f64 / downscale).ceil() as usize).div_ceil(mult) * mult)
+            .max(32.min(max_sh))
+            .min(max_sh);
+        let cw = (((sw as f64 * downscale).round() as usize) & !1).clamp(2, fw);
+        let ch = (((sh as f64 * downscale).round() as usize) & !1).clamp(2, fh);
+        let mid_x = (rx0 + rx1) / 2;
+        let mid_y = (ry0 + ry1) / 2;
+        let cx0 = (mid_x.saturating_sub(cw / 2).min(fw - cw)) & !1;
+        let cy0 = (mid_y.saturating_sub(ch / 2).min(fh - ch)) & !1;
+        (cx0, (cx0 + cw).min(fw), cy0, (cy0 + ch).min(fh), sw, sh)
+    } else {
+        let (cx0, cx1) = snap(
+            rx0.saturating_sub(ctx + extra_pad),
+            (rx1 + ctx + extra_pad).min(fw),
+            fw,
+            mult,
+        );
+        let (cy0, cy1) = snap(
+            ry0.saturating_sub(ctx + extra_pad),
+            (ry1 + ctx + extra_pad).min(fh),
+            fh,
+            mult,
+        );
+        let (cw, ch) = (cx1 - cx0, cy1 - cy0);
+        if cw < mult || ch < mult {
+            return;
+        }
+        (cx0, cx1, cy0, cy1, cw, ch)
+    };
+
+    let (cw, ch) = (cx1 - cx0, cy1 - cy0);
+    if cw < 2 || ch < 2 || sw < mult || sh < mult {
+        return;
+    }
+    let ox = rx0.saturating_sub(cx0);
+    let oy = ry0.saturating_sub(cy0);
+
+    // Crop-local hole at source resolution, slightly dilated for static pixel masks so anti-aliased
+    // watermark fringes don't leave ghost halos.
+    let hole_for = |ext: Option<&Gray>| -> Vec<bool> {
+        let mut m = vec![false; cw * ch];
+        for y in 0..rh {
+            let dy = oy + y;
+            if dy >= ch {
+                continue;
+            }
+            for x in 0..rw {
+                let dx = ox + x;
+                if dx < cw
+                    && box_mask[y * rw + x]
+                    && ext.is_none_or(|g| gray_at(g, rx0 + x, ry0 + y, fw, fh))
+                {
+                    m[dy * cw + dx] = true;
+                }
+            }
+        }
+        if extra_pad > 0 {
+            crate::mask::grow(&m, cw, ch, extra_pad)
+        } else {
+            m
+        }
+    };
+    let center_hole = hole_for(lookup(0).1);
+    if !center_hole.iter().any(|&b| b) {
+        return;
+    }
+
+    let t_win = model.temporal_frames;
+    let half = t_win / 2;
+    let opaque = true;
+    let s_plane = sw * sh;
+    let mut x = vec![0.0f32; model.in_channels * s_plane];
+
+    let downsample_hole = |full_hole: &[bool]| -> Vec<bool> {
+        if (sw, sh) == (cw, ch) {
+            return full_hole.to_vec();
+        }
+        let mut sm = vec![false; s_plane];
+        for sy in 0..sh {
+            let fy0 = sy * ch / sh;
+            let fy1 = ((sy + 1) * ch / sh).max(fy0 + 1).min(ch);
+            for sx in 0..sw {
+                let fx0 = sx * cw / sw;
+                let fx1 = ((sx + 1) * cw / sw).max(fx0 + 1).min(cw);
+                'hit: for fy in fy0..fy1 {
+                    let row = fy * cw;
+                    for fx in fx0..fx1 {
+                        if full_hole[row + fx] {
+                            sm[sy * sw + sx] = true;
+                            break 'hit;
+                        }
+                    }
+                }
+            }
+        }
+        sm
+    };
+    let small_center_hole = downsample_hole(&center_hole);
+
+    for (k, &off) in model.temporal_offsets.iter().enumerate() {
+        let (src, ext) = lookup(off);
+        let own_small;
+        let hole: &[bool] = if off != 0 && ext.is_some() {
+            own_small = downsample_hole(&hole_for(ext));
+            &own_small
+        } else {
+            &small_center_hole
+        };
+        let blank_frame = opaque && (model.mask_all || k == half);
+        if (sw, sh) == (cw, ch) {
+            for yy in 0..ch {
+                let gy = cy0 + yy;
+                let yrow = gy * src.w + cx0;
+                let uvrow = (gy / 2) * src.w + cx0;
+                let crow = yy * cw;
+                for xx in 0..cw {
+                    let pi = crow + xx;
+                    let mv = if hole[pi] { 1.0f32 } else { 0.0f32 };
+                    if !(blank_frame && hole[pi]) {
+                        x[(k * 3) * s_plane + pi] = luma_in(src.y[yrow + xx]);
+                        let ci = uvrow + (xx & !1);
+                        x[(k * 3 + 1) * s_plane + pi] = chroma_in(src.uv[ci]);
+                        x[(k * 3 + 2) * s_plane + pi] = chroma_in(src.uv[ci + 1]);
+                    }
+                    if model.mask_all {
+                        x[(t_win * 3 + k) * s_plane + pi] = mv;
+                    } else if k == half {
+                        x[(t_win * 3) * s_plane + pi] = mv;
+                    }
+                    if k == half && opaque {
+                        x[(model.in_channels - 1) * s_plane + pi] = mv;
+                    }
+                }
+            }
+        } else {
+            // Fast area-average downsample from `(cw, ch)` into `(sw, sh)`.
+            for sy in 0..sh {
+                let fy0 = sy * ch / sh;
+                let fy1 = ((sy + 1) * ch / sh).max(fy0 + 1).min(ch);
+                let srow = sy * sw;
+                for sx in 0..sw {
+                    let pi = srow + sx;
+                    let mv = if hole[pi] { 1.0f32 } else { 0.0f32 };
+                    if !(blank_frame && hole[pi]) {
+                        let fx0 = sx * cw / sw;
+                        let fx1 = ((sx + 1) * cw / sw).max(fx0 + 1).min(cw);
+                        let (mut ys, mut us, mut vs, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for fy in fy0..fy1 {
+                            let gy = cy0 + fy;
+                            let yrow = gy * src.w + cx0;
+                            let uvrow = (gy / 2) * src.w + cx0;
+                            for fx in fx0..fx1 {
+                                ys += luma_in(src.y[yrow + fx]);
+                                let ci = uvrow + (fx & !1);
+                                us += chroma_in(src.uv[ci]);
+                                vs += chroma_in(src.uv[ci + 1]);
+                                cnt += 1.0;
+                            }
+                        }
+                        let inv = 1.0 / cnt.max(1.0);
+                        x[(k * 3) * s_plane + pi] = ys * inv;
+                        x[(k * 3 + 1) * s_plane + pi] = us * inv;
+                        x[(k * 3 + 2) * s_plane + pi] = vs * inv;
+                    }
+                    if model.mask_all {
+                        x[(t_win * 3 + k) * s_plane + pi] = mv;
+                    } else if k == half {
+                        x[(t_win * 3) * s_plane + pi] = mv;
+                    }
+                    if k == half && opaque {
+                        x[(model.in_channels - 1) * s_plane + pi] = mv;
+                    }
+                }
+            }
+        }
+        if model.pushpull && blank_frame {
+            pushpull_fill(&mut x[(k * 3) * s_plane..][..3 * s_plane], hole, sh, sw);
+        }
+    }
+
+    let y = model.forward(&x, sh, sw, scratch);
+
+    // Bilinear sample helper from `(sw, sh)` prediction plane `ch_idx` at full-crop `(xx, yy)`.
+    let sample_pred = |ch_idx: usize, xx: usize, yy: usize| -> f32 {
+        let base = ch_idx * s_plane;
+        if (sw, sh) == (cw, ch) {
+            return y[base + yy * sw + xx];
+        }
+        let fx = ((xx as f32 + 0.5) * (sw as f32 / cw as f32) - 0.5).clamp(0.0, (sw - 1) as f32);
+        let fy = ((yy as f32 + 0.5) * (sh as f32 / ch as f32) - 0.5).clamp(0.0, (sh - 1) as f32);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let v00 = y[base + y0 * sw + x0];
+        let v10 = y[base + y0 * sw + x1];
+        let v01 = y[base + y1 * sw + x0];
+        let v11 = y[base + y1 * sw + x1];
+        (v00 * (1.0 - tx) + v10 * tx) * (1.0 - ty) + (v01 * (1.0 - tx) + v11 * tx) * ty
+    };
+
+    // Write back ONLY inside the center frame's hole so pixels outside stay 100% untouched.
+    for yy in 0..ch {
+        let yrow = (cy0 + yy) * fw + cx0;
+        let crow = yy * cw;
+        for xx in 0..cw {
+            if center_hole[crow + xx] {
+                out.y[yrow + xx] = luma_out(sample_pred(0, xx, yy));
+            }
+        }
+    }
+    for cy in 0..(ch / 2) {
+        let uvrow = (cy0 / 2 + cy) * fw + cx0;
+        let (y0, y1) = (cy * 2, cy * 2 + 1);
+        for cx in 0..(cw / 2) {
+            let (x0, x1) = (cx * 2, cx * 2 + 1);
+            let idx = [y0 * cw + x0, y0 * cw + x1, y1 * cw + x0, y1 * cw + x1];
+            if !idx.iter().any(|&i| center_hole[i]) {
+                continue;
+            }
+            let u = 0.25
+                * (sample_pred(1, x0, y0)
+                    + sample_pred(1, x1, y0)
+                    + sample_pred(1, x0, y1)
+                    + sample_pred(1, x1, y1));
+            let v = 0.25
+                * (sample_pred(2, x0, y0)
+                    + sample_pred(2, x1, y0)
+                    + sample_pred(2, x0, y1)
+                    + sample_pred(2, x1, y1));
+            let ci = uvrow + cx * 2;
+            out.uv[ci] = chroma_out(u);
+            out.uv[ci + 1] = chroma_out(v);
+        }
+    }
+}
+
+/// Snap `[a, b)` to a multiple of `mult`, clamped inside `0..limit`.
+fn snap(a: usize, b: usize, limit: usize, mult: usize) -> (usize, usize) {
+    let max_size = (limit / mult) * mult;
+    if max_size < mult {
+        return (0, 0);
+    }
+    let size = (b.saturating_sub(a).div_ceil(mult) * mult)
+        .max(32.min(max_size))
+        .min(max_size);
+    let mid = (a + b) / 2;
+    let na = (mid.saturating_sub(size / 2).min(limit - size)) & !1;
+    (na, (na + size).min(limit))
+}
+
+type Rect = (usize, usize, usize, usize);
+
+/// Active steady `(rect, mask)` for detection `d` at timestamp `t`, scaled to `(w, h)`.
+fn detection_mask_at(d: &Detection, w: usize, h: usize, t: f64) -> Option<(Rect, Vec<bool>)> {
+    if d.spans.is_empty() {
+        if !d.pixels.is_empty() && d.frame == (w, h) {
+            let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+            for &idx in &d.pixels {
+                let (x, y) = (idx % w, idx / w);
+                if y < h {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x + 1);
+                    y1 = y1.max(y + 1);
+                }
+            }
+            let r = clamp_even((x0, y0, x1, y1), w, h);
+            let (rw, rh) = (r.2.saturating_sub(r.0), r.3.saturating_sub(r.1));
+            if rw == 0 || rh == 0 {
+                return None;
+            }
+            let mut m = vec![false; rw * rh];
+            for &idx in &d.pixels {
+                let (x, y) = (idx % w, idx / w);
+                if x >= r.0 && x < r.2 && y >= r.1 && y < r.3 {
+                    m[(y - r.1) * rw + (x - r.0)] = true;
+                }
+            }
+            return Some((r, m));
+        }
+        let r = clamp_even(scale_rect(d.bbox, d.frame, (w, h)), w, h);
+        let (rw, rh) = (r.2.saturating_sub(r.0), r.3.saturating_sub(r.1));
+        return (rw > 0 && rh > 0).then(|| (r, vec![true; rw * rh]));
+    }
+
+    let mut active_boxes: Vec<Rect> = Vec::new();
+    let mut active: Option<Rect> = None;
+    for s in d
+        .spans
+        .iter()
+        .filter(|s| s.start - SPAN_MARGIN <= t && t <= s.end + SPAN_MARGIN)
+    {
+        let b = scale_rect(s.bbox, d.frame, (w, h));
+        let line = b.3.saturating_sub(b.1);
+        let pad = (line / 6).min(((8.0 * h as f64 / 540.0).round() as usize).max(2))
+            + ((2.0 * h as f64 / 540.0).round() as usize).max(1);
+        let padded = (
+            b.0.saturating_sub(pad),
+            b.1.saturating_sub(pad),
+            (b.2 + pad).min(w),
+            (b.3 + pad).min(h),
+        );
+        active_boxes.push(padded);
+        active = Some(match active {
+            None => padded,
+            Some(a) => (
+                a.0.min(padded.0),
+                a.1.min(padded.1),
+                a.2.max(padded.2),
+                a.3.max(padded.3),
+            ),
+        });
+    }
+    let r = clamp_even(active?, w, h);
+    let (rw, rh) = (r.2.saturating_sub(r.0), r.3.saturating_sub(r.1));
+    if rw == 0 || rh == 0 {
+        return None;
+    }
+    // Fill ONLY the union of individual active span boxes (not empty corners of their bounding
+    // rect, so a wide line above a narrow centered line never clips a bottom-left GPS stamp).
+    let mut mask = vec![false; rw * rh];
+    for b in active_boxes {
+        let bx0 = b.0.max(r.0) - r.0;
+        let by0 = b.1.max(r.1) - r.1;
+        let bx1 = b.2.min(r.2).saturating_sub(r.0);
+        let by1 = b.3.min(r.3).saturating_sub(r.1);
+        for y in by0..by1 {
+            let row = y * rw;
+            for x in bx0..bx1 {
+                mask[row + x] = true;
+            }
+        }
+    }
+    Some((r, mask))
+}
+
+fn scale_rect(
+    b: (usize, usize, usize, usize),
+    from: (usize, usize),
+    to: (usize, usize),
+) -> (usize, usize, usize, usize) {
+    if from == to || from.0 == 0 || from.1 == 0 {
+        return b;
+    }
+    let sx = to.0 as f64 / from.0 as f64;
+    let sy = to.1 as f64 / from.1 as f64;
+    (
+        (b.0 as f64 * sx).floor() as usize,
+        (b.1 as f64 * sy).floor() as usize,
+        (b.2 as f64 * sx).ceil() as usize,
+        (b.3 as f64 * sy).ceil() as usize,
+    )
+}
+
+fn clamp_even(
+    (x0, y0, x1, y1): (usize, usize, usize, usize),
+    w: usize,
+    h: usize,
+) -> (usize, usize, usize, usize) {
+    let ew = w & !1;
+    let eh = h & !1;
+    (
+        (x0 & !1).min(ew),
+        (y0 & !1).min(eh),
+        ((x1 + 1) & !1).min(ew),
+        ((y1 + 1) & !1).min(eh),
+    )
+}
+
+fn bell_weights(radius: usize) -> Vec<f32> {
+    if radius == 0 {
+        return vec![1.0];
+    }
+    if radius == 2 {
+        return vec![0.12, 0.22, 0.32, 0.22, 0.12];
+    }
+    let sigma = (radius as f32 * 0.65).max(0.75);
+    let mut w: Vec<f32> = (-(radius as isize)..=(radius as isize))
+        .map(|d| (-(d * d) as f32 / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let s: f32 = w.iter().sum();
+    for v in &mut w {
+        *v /= s;
+    }
+    w
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Kind, RemoveOptions, Span, Time};
+
+    fn frame(w: usize, h: usize, i: i64) -> Frame {
+        Frame {
+            w,
+            h,
+            y: vec![120; w * h],
+            uv: vec![128; w * h / 2],
+            pts: Time {
+                value: i,
+                scale: 30,
+            },
+        }
+    }
+
+    #[test]
+    fn masked_inpaint_fills_only_the_mask_and_keeps_video_range_levels() {
+        let (w, h) = (192, 96);
+        let model = Arc::new(Inpainter::builtin("a1-lumen").unwrap().unwrap());
+        let bbox = (32, 40, 160, 64);
+        let d = Detection {
+            kind: Kind::Subs,
+            id: "subs1".into(),
+            hash: "0001".into(),
+            text: String::new(),
+            bbox,
+            frame: (w, h),
+            pixels: vec![],
+            spans: vec![Span {
+                start: 0.0,
+                end: 10.0,
+                bbox,
+            }],
+        };
+        let sel = [&d];
+        let plan = RemoveOptions::default()
+            .method(Method::Inpaint)
+            .build_plan(&sel)
+            .unwrap();
+        let mut p = FramePipeline::new(
+            (w, h),
+            &[],
+            &sel,
+            plan,
+            SmoothOptions::default(),
+            Some(model),
+        )
+        .unwrap();
+
+        // Flat video-range gray scene with a bright "letter" bar burned in; the mask marks only the bar.
+        let bar = |x: usize, y: usize| (48..144).contains(&x) && (48..56).contains(&y);
+        let mut outs = Vec::new();
+        for i in 0..20 {
+            let mut f = frame(w, h, i);
+            let mut m = Gray {
+                w,
+                h,
+                px: vec![0; w * h],
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    if bar(x, y) {
+                        f.y[y * w + x] = 235;
+                        m.px[y * w + x] = 255;
+                    }
+                }
+            }
+            outs.extend(p.push_masked(f, Some(m)));
+        }
+        outs.extend(p.flush());
+        assert_eq!(outs.len(), 20);
+        for o in &outs {
+            for y in 0..h {
+                for x in 0..w {
+                    let v = o.y[y * w + x];
+                    if bar(x, y) {
+                        // Rebuilt from the flat surround at the same level (range round-trip intact).
+                        assert!((v as i32 - 120).abs() <= 8, "bar pixel ({x},{y}) = {v}");
+                    } else {
+                        // Outside the mask (even inside the detection box) nothing changes.
+                        assert_eq!(v, 120, "pixel ({x},{y}) outside the mask changed");
+                    }
+                }
+            }
+        }
+    }
+}

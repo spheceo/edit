@@ -510,6 +510,12 @@ pub struct Media {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub cleans: Option<Cleans>,
+    /// For a video cleaned by `edit-clean`: the original source media id it was
+    /// cleaned from (re-cleans always start from the untouched original, keeping
+    /// the same clock/duration so every cut, subtitle, and track stays aligned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub cleaned_from: Option<String>,
     /// For a narration take Edit spoke (a cut-in's voice-over): the voice that
     /// read it, so anyone can tell whether a video is in its channel's voice
     /// now (#45: a take from before a channel's voice changed looked the same
@@ -1874,16 +1880,43 @@ pub struct Blur {
     /// reference: a child's face in coarse blocks beside the named man).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub mosaic: f32,
+    /// How the region is blurred/filled: standard `gaussian` blur (the default)
+    /// or `smooth` border-inward feathered fill (no inside smear, wide soft
+    /// cosine feather).
+    #[serde(default, skip_serializing_if = "BlurStyle::is_gaussian")]
+    pub style: BlurStyle,
 }
 
 impl Blur {
     pub fn is_off(&self) -> bool {
+        if self.style == BlurStyle::Smooth && !self.is_whole_frame() {
+            return false;
+        }
         self.radius <= 0.0 && self.mosaic <= 0.0
     }
 
     /// Whether it covers the whole frame (no region given).
     pub fn is_whole_frame(&self) -> bool {
         self.width <= 0.0 || self.height <= 0.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum BlurStyle {
+    /// Standard 2-pass Gaussian blur (or mosaic when `mosaic > 0`).
+    #[default]
+    Gaussian,
+    /// Border-inward feathered smooth fill: fills cleanly from surrounding
+    /// clean border pixels with a soft cosine falloff (never smears text/marks
+    /// inside the box).
+    Smooth,
+}
+
+impl BlurStyle {
+    fn is_gaussian(&self) -> bool {
+        *self == Self::Gaussian
     }
 }
 
@@ -3100,6 +3133,7 @@ mod validation_tests {
                 feather: 0.0,
                 shape: BlurShape::Rect,
                 mosaic: 0.0,
+                style: BlurStyle::Gaussian,
             }
         );
         assert!(!blur.is_off() && !blur.is_whole_frame());

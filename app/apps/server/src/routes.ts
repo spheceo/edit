@@ -76,8 +76,10 @@ import * as editNotes from "./edit_notes.ts";
 import * as localFiles from "./local_files.ts";
 import * as memory from "./memory.ts";
 import * as memoryRecord from "./memory_record.ts";
-// The agent's report_problem tool (registered as it loads).
+// The agent's report_problem and clean tools (registered as they load).
 import "./agent_reports.ts";
+import * as clean from "./clean.ts";
+import "./clean_tools.ts";
 import * as presence from "./presence.ts";
 import * as channels from "./channels.ts";
 import * as devProjects from "./dev_projects.ts";
@@ -117,6 +119,7 @@ export function buildRouter(): Router<App> {
   seams.cloudProjects.routes(router);
   // Before /api/projects/{id}: /api/projects/status is its own.
   reviews.routes(router);
+  clean.routes(router);
   editNotes.routes(router);
   localFiles.routes(router);
   playbackRender.routes(router);

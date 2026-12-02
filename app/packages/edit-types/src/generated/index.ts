@@ -2,6 +2,7 @@
 export type * from "./BlendMode";
 export type * from "./Blur";
 export type * from "./BlurShape";
+export type * from "./BlurStyle";
 export type * from "./Chapter";
 export type * from "./CleanKind";
 export type * from "./Cleans";

@@ -26,13 +26,11 @@ import * as editPlan from "./edit_plan.ts";
 import * as footageLevels from "./footage_levels.ts";
 import * as framing from "./framing.ts";
 import * as tools from "./tools.ts";
+import * as clean from "./clean.ts";
 import * as onscreen from "./onscreen.ts";
-import * as burned from "./burned_subtitles.ts";
-import * as markBlurs from "./mark_blurs.ts";
 import { twoLineSubtitles } from "./one_line.ts";
 import { firstCut, pointerIssues } from "./pointers.ts";
 import * as typing from "./typing_sounds.ts";
-import * as watermarks from "./watermarks.ts";
 import { ioMessage } from "./files.ts";
 import { isBug } from "./guard.ts";
 import type { Entry } from "./agent.ts";
@@ -288,19 +286,12 @@ export const EDITING_TOOLS = TOOLS.map(([name]) => name);
 // The tools
 
 /** Projects whose edit context an agent has asked for since the server started. */
-const contextAsked = new Set<string>();
 
 async function getEditContext({ app, args, projectId, caller }: ToolCall): Promise<Content[]> {
   // What only the agent's work needs of the footage starts now, not when the project opened (media.ts `warmForAgent`).
   const first = live(app, projectId).project;
   const ours = reusedMedia(first);
   app.media.warmForAgent(first.media.filter((one) => one.effect_key === undefined && !ours.has(one.id)));
-  // The first time, the footage on the timeline is waited for a little, so a small edit's rows say where theirs are;
-  // after that it's never waited on here (the subtitling tools wait for what they subtitle).
-  if (!contextAsked.has(first.id)) {
-    contextAsked.add(first.id);
-    await burned.ready(app.media, burned.onTimeline(first).reading, burned.CONTEXT_WAIT_MS);
-  }
   // Its narration takes' voices, looked for once where none was kept (take_voice.ts, #45).
   await takeVoice.fill(app, projectId);
   const shown = showAgent(live(app, projectId));
@@ -2011,7 +2002,6 @@ export function audited(app: App, project: Project, rev: number | null): Args {
     ...soundEffectsLong(project),
     ...soundEffectsLateHit(project),
     ...soundEffectsSeveralHits(project),
-    ...(markBlurs.offShot(project) as Json[]),
   ] : [
     ...hooks.calloutTiming(project, heard),
     ...hooks.offScript(project, heard),
@@ -2032,7 +2022,6 @@ export function audited(app: App, project: Project, rev: number | null): Args {
     ...graphicsShort(project, sections.outro ?? null),
     ...textsShort(project),
     ...viewersOverCuts(project),
-    ...(markBlurs.offShot(project) as Json[]),
     ...soundEffectsLong(project),
     ...soundEffectsLateHit(project),
     ...soundEffectsSeveralHits(project),
@@ -2045,7 +2034,6 @@ export function audited(app: App, project: Project, rev: number | null): Args {
   ];
   const { issues: censored, pending } = onProject((input) => native().censorIssues(input, true));
   const picture = onscreen.issues(project);
-  const marks = watermarks.issues(project);
   const borders = framing.pending(project);
   const levels = footageLevels.issues(app, project);
   audit.issues = editPlan.sortIssues([
@@ -2053,13 +2041,12 @@ export function audited(app: App, project: Project, rev: number | null): Args {
     ...extra,
     ...censored,
     ...(picture.issues as Json[]),
-    ...(marks.issues as Json[]),
     ...(levels.issues as Json[]),
     ...(takeVoice.mismatches(project) as Json[]),
   ]);
   if (levels.pending > 0) audit.footage_level_pending = levels.pending;
   if (pending.length > 0) audit.censor_check_pending = pending;
-  const reading = [...new Set([...picture.pending, ...marks.pending, ...borders])].sort();
+  const reading = [...new Set([...picture.pending, ...borders])].sort();
   if (reading.length > 0) audit.picture_check_pending = reading;
   const subtitled = project.clips.some((clip) => clip.type === "text" && (clip.name ?? "").startsWith("Subtitle"));
   audit.issues = capIssues(audit.issues as Args[], subtitled);
@@ -2093,7 +2080,6 @@ export async function auditedGently(app: App, project: Project, rev: number | nu
       ...soundEffectsLong(project),
       ...soundEffectsLateHit(project),
       ...soundEffectsSeveralHits(project),
-      ...(markBlurs.offShot(project) as Json[]),
     ];
   } else {
     const speech = [
@@ -2119,7 +2105,6 @@ export async function auditedGently(app: App, project: Project, rev: number | nu
       ...graphicsShort(project, sections.outro ?? null),
       ...textsShort(project),
       ...viewersOverCuts(project),
-      ...(markBlurs.offShot(project) as Json[]),
       ...soundEffectsLong(project),
       ...soundEffectsLateHit(project),
       ...soundEffectsSeveralHits(project),
@@ -2135,7 +2120,6 @@ export async function auditedGently(app: App, project: Project, rev: number | nu
   const { issues: censored, pending } = onProject((input) => native().censorIssues(input, true));
   await breathe();
   const picture = onscreen.issues(project);
-  const marks = watermarks.issues(project);
   const borders = framing.pending(project);
   await breathe();
   const levels = footageLevels.issues(app, project);
@@ -2144,13 +2128,12 @@ export async function auditedGently(app: App, project: Project, rev: number | nu
     ...extra,
     ...censored,
     ...(picture.issues as Json[]),
-    ...(marks.issues as Json[]),
     ...(levels.issues as Json[]),
     ...(takeVoice.mismatches(project) as Json[]),
   ]);
   if (levels.pending > 0) audit.footage_level_pending = levels.pending;
   if (pending.length > 0) audit.censor_check_pending = pending;
-  const reading = [...new Set([...picture.pending, ...marks.pending, ...borders])].sort();
+  const reading = [...new Set([...picture.pending, ...borders])].sort();
   if (reading.length > 0) audit.picture_check_pending = reading;
   const subtitled = project.clips.some((clip) => clip.type === "text" && (clip.name ?? "").startsWith("Subtitle"));
   audit.issues = capIssues(audit.issues as Args[], subtitled);
@@ -2464,7 +2447,7 @@ export function editContext(app: App, found: Live, args: Args, preAudited?: Args
   const listedMedia = narrowed ? p.media.filter((own) => used.has(own.id)) : p.media;
   const media = listedMedia.map(
     (own) =>
-      `${own.id} ${debugKind(own)} ${fixed(own.duration, 1)}s${own.has_audio ? " sound" : ""} "${takeChars(own.name, 60)}"${burnedRow(app, p, own)}`,
+      `${own.id} ${debugKind(own)} ${fixed(own.duration, 1)}s${own.has_audio ? " sound" : ""} "${takeChars(own.name, 60)}"${cleanRow(p, own)}`,
   );
   if (narrowed && listedMedia.length < p.media.length) media.push(`(${p.media.length - listedMedia.length} more media not used here)`);
   const fullAudit = (preAudited ?? audited(app, p, found.rev)) as Args & { issues: Args[] };
@@ -2496,7 +2479,6 @@ export function editContext(app: App, found: Live, args: Args, preAudited?: Args
       return added.length === 0 ? {} : { uploads: added };
     })(),
     ...(addons.has(p, "essay-checks") ? { chapters: commentaryAudit.outline(p) } : {}),
-    ...burnedContext(p, from ?? 0, to ?? Number.MAX_SAFE_INTEGER),
     speaker_line_counts: speakers,
     subtitles_in_span: subtitles,
     ...(comments.length > 0 ? { script_comments: comments.sort((a, b) => Number((a as Args).at ?? 0) - Number((b as Args).at ?? 0)) } : {}),
@@ -2574,42 +2556,14 @@ export function editContext(app: App, found: Live, args: Args, preAudited?: Args
   return context;
 }
 
-/**
- * A media row's burned-in subtitles (burned_subtitles.ts): where in the file
- * and the band. Footage not read yet starts being read here (they're read
- * only once an agent asks: `getEditContext`).
- */
-function burnedRow(app: App, p: Project, media: Media): string {
+/** A media row's overlay-cleaning status (`clean.ts`), when known. */
+function cleanRow(p: Project, media: Media): string {
+  if (media.cleaned_from) return ` · cleaned (from ${media.cleaned_from})`;
   if (media.kind !== "video" || media.effect_key !== undefined || reusedMedia(p).has(media.id)) return "";
-  const found = burned.of(media);
-  if (found === undefined) {
-    void burned.warm(app.media, media);
-    return "";
-  }
-  if (found === null) return "";
-  const said = found.lines.length > 0 ? ` (${found.lines.slice(0, 2).map((line) => `"${takeChars(line, 40)}"`).join(", ")})` : "";
-  return ` · burned-in subtitles at ${burned.spansText(found.spans)} of it, ${burned.bandText(found.band)}${said}`;
-}
-
-/** Where the timeline shows footage's own burned-in subtitles, and what to do about ours there. */
-function burnedContext(p: Project, from: number, to: number): Args {
-  const { shown } = burned.onTimeline(p, from, to);
-  if (shown.length === 0) return {};
-  const fps = fpsOf(p);
-  const ours = p.clips.filter((clip) => trackOf(p, clip.track)?.subtitles === true || (clip.name ?? "").startsWith("Subtitle"));
-  const doubled = shown.some((one) => ours.some((clip) => clip.start < one.end && one.start < clipEnd(clip)));
-  return {
-    burned_subtitles: {
-      ...(doubled ? { fix: "ours_over_them: two sets on screen there; add_subtitles (or repack_subtitles) over those stretches again takes ours off them" } : {}),
-      shown: shown.map((one) => ({
-        media: one.media,
-        clip: one.clip,
-        seconds: [fixed(one.start / fps, 1), fixed(one.end / fps, 1)].join("–"),
-        ...(ours.some((clip) => clip.start < one.end && one.start < clipEnd(clip)) ? { ours_over_them: true } : {}),
-      })),
-      note: "This footage already has subtitles burned into its picture there: they are the subtitles, and ours stay off them (add_subtitles and repack_subtitles leave ours off there by themselves; a subtitle of ours laid over them is refused). Only a channel taught to cover theirs and place ours passes burned_in \"cover\" (a blur over their band, stuck to each clip). Never ask about it.",
-    },
-  };
+  const state = clean.readState(media.path);
+  if (state === null || state.detections.length === 0) return "";
+  const ids = state.detections.map((d) => d.id).join(", ");
+  return ` · ${state.detections.length} overlay${state.detections.length === 1 ? "" : "s"} (${ids}; clean_footage removes them)`;
 }
 
 /** Rust's `{:?}` of a MediaKind. */
@@ -3155,13 +3109,7 @@ export async function planAssets(app: App, project: Project, operations: Json[])
     needs.screens.forEach(([kind, w, h], index) => {
       keyed[screenFrameKey(kind, w, h)] = frameIds[index]!;
     });
-    // Footage marks found so far, to blur where a Video Player plays the footage.
-    const marks: Record<string, watermarks.Mark[]> = {};
-    for (const media of project.media) {
-      const found = media.kind === "video" ? watermarks.cachedMarks(media) : null;
-      if (found !== null && found.length > 0) marks[media.id] = found;
-    }
-    assets.screen = { wallpaper: wall, frames: keyed, marks };
+    assets.screen = { wallpaper: wall, frames: keyed };
   }
   if (needs.ears !== undefined) {
     const sides: Record<string, ears.Side | null> = {};

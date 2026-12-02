@@ -125,7 +125,7 @@ test("another channel's subtitles burned into the footage, under ours, are flagg
   expect(burned(p)).toEqual([
     {
       kind: "burned_subtitles", media: "hearing.mp4", start: 0, end: 300, seconds: 10, band_top: 0.88, clips: ["c1"],
-      fix: "the footage's own subtitles show under ours: scale 1.149 with y 81 puts them below the frame (the tape's one fixed framing, every clip of it; a push starts there), or crop bottom 0.13 and fill; with nothing taught, ours come off there instead (add_subtitles over it again leaves them off by itself), and burned_in \"cover\" (theirs blurred, ours on it) only for a channel taught to",
+      fix: "the footage has burned-in subtitles: call clean_footage (method \"auto\" adapts by scene exposure and detail; override any spot with ranges like \"0:48-0:55=smooth\" or \"=keep\"), or reframe/crop past them (scale 1.149 with y 81)",
     },
   ]);
   // Ours left off there: theirs are the subtitles, one set.

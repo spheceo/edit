@@ -16,7 +16,6 @@ import * as faces from "./faces.ts";
 import { fixed, round, toI64 } from "./rust.ts";
 import * as seams from "./seams.ts";
 import { stableStringify } from "./stable.ts";
-import type { BurnedIn } from "./burned_subtitles.ts";
 import * as subtitles from "./subtitles.ts";
 
 /** A JSON number argument (serde_json's `as_f64`), else null. */
@@ -47,9 +46,9 @@ function span(args: Record<string, unknown>, fps: number, from: number, to: numb
  * (burned_subtitles.ts): ours left off there by default, or "cover" (theirs
  * blurred, ours on it).
  */
-function burnedIn(args: Record<string, unknown>): BurnedIn {
+function burnedIn(args: Record<string, unknown>): "leave_off" | "cover" {
   const given = args.burned_in;
-  if (given !== undefined && given !== null && given !== "leave_off" && given !== "cover") throw new Error('burned_in is "leave_off" (the default: none of ours over theirs) or "cover" (theirs blurred, ours on it)');
+  if (given !== undefined && given !== null && given !== "leave_off" && given !== "cover") throw new Error('burned_in is "leave_off" or "cover" (prefer clean_footage to remove burned-in subtitles)');
   return given === "cover" ? "cover" : "leave_off";
 }
 

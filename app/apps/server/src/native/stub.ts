@@ -546,6 +546,15 @@ export function createStub(): Stub {
       const widest = Math.max(...lines.map((line) => [...line].length));
       return [widest * px * 0.5 + 4, lines.length * px * lineHeight + 4];
     },
+    async cleanDetect() {
+      notInStub("cleanDetect");
+    },
+    async cleanVideo() {
+      notInStub("cleanVideo");
+    },
+    cleanCancel() {
+      return false;
+    },
   };
   return stub;
 }

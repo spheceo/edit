@@ -665,6 +665,7 @@ fn blurs_only_inside_the_region() {
         feather: 24.0,
         shape: BlurShape::Ellipse,
         mosaic: 0.0,
+        ..Blur::default()
     };
     let name = Blur {
         radius: 30.0,
@@ -675,6 +676,7 @@ fn blurs_only_inside_the_region() {
         feather: 12.0,
         shape: BlurShape::Rect,
         mosaic: 0.0,
+        ..Blur::default()
     };
     let sharp = Scene {
         width: w,
@@ -1065,6 +1067,7 @@ fn a_bounded_blur_matches_the_whole_frame_blur() {
                 feather,
                 shape,
                 mosaic: 0.0,
+                ..Blur::default()
             }
         };
     let scene = Scene {

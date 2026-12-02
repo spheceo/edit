@@ -60,6 +60,7 @@ import * as scriptModule from "./script_tools.ts";
 import "./commentary_sources.ts";
 import "./links.ts";
 import "./music_removal.ts";
+import "./clean_tools.ts";
 import "./ranges.ts";
 import "./commentary_effects.ts";
 import "./reframe.ts";
@@ -67,7 +68,6 @@ import "./shorts.ts";
 import "./motion_review.ts";
 import * as sfxModule from "./sfx.ts";
 import type { Store } from "./store.ts";
-import type { BurnedIn } from "./burned_subtitles.ts";
 import type { Transcript, Word } from "./transcribe.ts";
 
 /** What a seam does until its package lands. */
@@ -587,12 +587,8 @@ export interface SubtitleOptions {
    * angle: questioning on a moving camera (bodycam at a cruiser).
    */
   moving?: boolean;
-  /**
-   * Where footage has subtitles burned into its picture (burned_subtitles.ts):
-   * "leave_off" (the default) leaves ours off there, "cover" (a channel taught
-   * so) blurs theirs and lays ours.
-   */
-  burned_in?: BurnedIn;
+  /** Legacy flag accepted for compatibility; use `clean_footage` to remove burned-in subtitles. */
+  burned_in?: "leave_off" | "cover";
 }
 
 export interface SubtitlesSeam {
@@ -743,7 +739,7 @@ export interface CaptionsSeam {
   placeCaptions(app: App, projectId: string, from: number, to: number, under: Map<string, Under>): Promise<Json>;
   /** A known speaker's first name; a short role when no name is known. */
   subtitleName(name: string): string;
-  subtitles(app: App, projectId: string, from: number, to: number, neglect: boolean, missingOnly?: boolean, burnedIn?: BurnedIn): Promise<Json>;
+  subtitles(app: App, projectId: string, from: number, to: number, neglect: boolean, missingOnly?: boolean, burnedIn?: "leave_off" | "cover"): Promise<Json>;
   /** A media's transcript, transcribing it first if needed. */
   /** A media's transcript; given the project, heard with the case's names (names.ts). */
   transcriptOf(app: App, media: Media, project?: Project): Promise<Transcript>;

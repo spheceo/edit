@@ -105,6 +105,15 @@ export interface ChunkPlan {
   extension: string
 }
 
+/** Cancel an in-flight `cleanDetect` or `cleanVideo` job registered under `job_key`. */
+export declare function cleanCancel(jobKey: string): boolean
+
+/** Detect static logos/watermarks and timed subtitles/on-screen text in `path`. */
+export declare function cleanDetect(path: string, jobKey?: string | null, onProgress?: ((progress: number) => void) | null): Promise<any>
+
+/** Clean overlays/subtitles from a video file using cached per-chunk processing. */
+export declare function cleanVideo(request: unknown, jobKey?: string | null, onProgress?: ((progress: number) => void) | null): Promise<any>
+
 /** The cloud proxy's bitrate (bits/s) for a `width` × `height` picture. */
 export declare function cloudProxyBitrate(width: number, height: number): number
 
@@ -673,12 +682,16 @@ export interface TrackRequest {
   from: number
   to: number
   anchors: Array<TrackAnchor>
+  /** Use the built-in face detector to seed and re-lock anchors when the box lies on a face. */
+  faceGuided?: boolean
 }
 
 export interface TrackSample {
   time: number
   x: number
   y: number
+  width: number
+  height: number
 }
 
 /** `path` ending in the format's extension. */

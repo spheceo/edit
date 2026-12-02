@@ -20,7 +20,7 @@ import * as fs from "node:fs";
 
 import type { App } from "./app.ts";
 import { captionSize, hex, parseTranscript, subtitleName, subtitleRow, transcriptOf } from "./captions_core.ts";
-import * as burned from "./burned_subtitles.ts";
+import * as clean from "./clean.ts";
 import * as diag from "./diag.ts";
 import { fixTurns } from "./turns.ts";
 import { post as claudeAsk, spills as post } from "./ai_claude.ts";
@@ -603,13 +603,21 @@ export function glimpses(
 }
 
 /**
- * Subtitles burned into the footage (burned_subtitles.ts) while a caption is
- * up (source seconds [from, to)): their band is one more thing on the
- * picture it keeps off, as it keeps off faces.
+ * Uncleaned subtitles detected in the footage (`clean.ts`) while a caption is
+ * up (source seconds [from, to)): their band is one more thing on the picture
+ * it keeps off, as it keeps off faces. Cleaned copies (`media.cleaned_from`)
+ * have no obstacle.
  */
 function keepOffBurned(seen: Glimpse[], media: Media, size: [number, number], fit: Transform, frame: [number, number], from: number, to: number): void {
-  const band = burned.obstacle(media, from, to);
-  if (band === null) return;
+  if (media.cleaned_from) return;
+  const state = clean.readState(media.path);
+  if (state === null) return;
+  const sub = state.detections.find(
+    (d) => d.kind === "subs" && d.spans.some((s) => s.end >= from && s.start <= to),
+  );
+  if (sub === undefined || sub.frame[0] <= 0 || sub.frame[1] <= 0) return;
+  const [fw, fh] = sub.frame;
+  const band: [number, number, number, number] = [sub.bbox[0] / fw, sub.bbox[1] / fh, sub.bbox[2] / fw, sub.bbox[3] / fh];
   const box = seams.faces.inFrame(size, fit, frame, band);
   if (seen.length === 0) seen.push({ frame: 0, faces: [box], speaker: null });
   else for (const glimpse of seen) glimpse.faces.push(box);
@@ -641,6 +649,7 @@ export async function followSpeaker(app: App, media: Media, from: number, to: nu
       from: span[0],
       to: span[1],
       anchors: usable.map((one) => ({ at: Math.min(Math.max(one.at, span[0]), span[1]), region: [one.face[0] * w, one.face[1] * h, one.face[2] * w, one.face[3] * h] })),
+      faceGuided: true,
     });
   } catch (error) {
     diag.warn("captions", `couldn't follow a speaker in ${media.name}: ${diag.messageOf(error)}`);
@@ -1021,12 +1030,7 @@ export function starredText(line: Line, found: Found[]): string {
  * and mutes made before in that span, keeping where and how big subtitles
  * moved by hand were.
  */
-export async function subtitles(app: App, projectId: string, from: number, to: number, neglect: boolean, missingOnly = false, burnedIn: burned.BurnedIn = "leave_off"): Promise<unknown> {
-  // Footage with its own subtitles burned in is read first (a minute at most): ours stay off theirs unless the
-  // channel is taught to cover them ("cover").
-  const first = app.store.get(projectId);
-  if (first === null) throw new Error("no such project");
-  const unread = await burned.ready(app.media, burned.onTimeline(first.project, from, to).reading, burned.WAIT_MS);
+export async function subtitles(app: App, projectId: string, from: number, to: number, neglect: boolean, missingOnly = false, _burnedIn: "leave_off" | "cover" = "leave_off"): Promise<unknown> {
   const live = app.store.get(projectId);
   if (live === null) throw new Error("no such project");
   const run = seams.subtitles.beginRun(projectId);
@@ -1084,12 +1088,7 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
   const inVideo = project.subtitle_look === IN_VIDEO;
   const style = subtitleStyle(width, height, project.subtitle_look ?? null);
   const transform: Transform = { x: 0, y: subtitleRow([width, height]), scale: 1, rotation: 0 };
-  // Lines that would sit over subtitles burned into the footage: left off there, or theirs covered.
-  const theirs = burned.onTimeline(project).shown;
-  const clashing = theirs.filter((one) => spans.some(([start, end]) => burned.over([one], Math.floor(start), Math.ceil(end))));
   if (!seams.subtitles.latestRun(projectId, run)) return seams.subtitles.SUPERSEDED;
-  let leftOff = 0;
-  let covers = 0;
   let handLeftOut = 0;
   let handHeld = 0;
   const [saved, [placed, kept, starred, people]] = await app.store.update(projectId, "agent", (project) => {
@@ -1098,9 +1097,6 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
     // The person's own fixes to the subtitles this replaces (repack_subtitles keeps them the same way): lines they
     // deleted stay out, holds they lengthened stay long; a line missing_only would bring back stays deleted too.
     const fixes = seams.subtitles.handFixes(app, projectId, project);
-    // Their band blurred on each clip where it shows, so ours read over it.
-    const shownNow = clashing.length > 0 ? burned.onTimeline(project).shown : [];
-    if (burnedIn === "cover" && shownNow.length > 0) covers = burned.cover(project, shownNow);
     const preserved = missingOnly ? new Map(project.clips.map((clip) => [clip.id, JSON.stringify(clip)])) : null;
     // Who each transcript voice was made out to be (a relabel: "Mother" →
     // "Tabitha:") and their colour: a re-run keeps them.
@@ -1194,10 +1190,6 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
       // Held as long as the person made it, never into the next line shown.
       const end = missingOnly ? said : fixes.heldTo(textAt(index, line), start, said, Math.min(kept[at + 1]?.[2] ?? Number.MAX_SAFE_INTEGER, to));
       if (end > said) handHeld += 1;
-      if (burnedIn === "leave_off" && burned.over(shownNow, start, end)) {
-        leftOff += 1;
-        continue;
-      }
       if (missingOnly && !subtitledSpans(project, from, to).some(([a, b]) => a <= start && end <= b)) continue;
       // Recovery never replaces, trims, shifts or talks over existing text,
       // even on another/hidden subtitle track. Check the live project here:
@@ -1289,9 +1281,6 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
     lines: said,
     hidden,
     ...(captioned > 0 ? { left_to_the_intro_captions: captioned } : {}),
-    ...(leftOff > 0 ? { left_to_the_burned_in_subtitles: leftOff } : {}),
-    ...(covers > 0 ? { burned_in_subtitles_covered: covers } : {}),
-    ...(unread.length > 0 ? { not_yet_read_for_burned_in_subtitles: unread.map((one) => one.name), burned_note: "still being read for subtitles in their picture: get_edit_context says when they are; the audit's burned_subtitles flags ours over theirs" } : {}),
     placed,
     kept_hand_adjustments: kept,
     ...(handLeftOut > 0 ? { deleted_by_hand_left_out: handLeftOut } : {}),
@@ -2073,18 +2062,23 @@ export async function followRegion(
     const point = place === "above" ? "top" : place === "below" ? "chin" : "centre";
     return `${follow}'s leader now points at the face ${point} (the one found in your box at ${fixed(time, 2)}s; faces there: ${listed(atIndex)}), followed by the face detector at ${count} points`;
   }
-  const tracked = await app.native.trackAnchors({ path, size, fps: media.fps, from, to, anchors });
-  const [w, h] = [sourceRegion[2] - sourceRegion[0], sourceRegion[3] - sourceRegion[1]];
+  const faceGuided = what === "blur" && !(target.type === "adjustment" && target.blur?.shape === "rect");
+  const tracked = await app.native.trackAnchors({ path, size, fps: media.fps, from, to, anchors, faceGuided });
+  const [initW, initH] = [sourceRegion[2] - sourceRegion[0], sourceRegion[3] - sourceRegion[1]];
   const clipSize: [number, number] = target.type === "text" ? captionSize(target.text, target.style) : [0.0, 0.0];
   const gap = (14.0 * height) / 1080.0;
   const xs: Keyframe[] = [];
   const ys: Keyframe[] = [];
+  const ws: Keyframe[] = [];
+  const hs: Keyframe[] = [];
   for (const point of tracked.samples) {
     const local = shot.start + ((point.time - shot.source_in) / shot.speed) * fps - target.start;
     if (local < 0.0 || local > target.duration) continue;
     const fit = framing(target.start + toI64(round(local)));
-    const [x0, y0] = toProject(media, fit, [width, height], [point.x - w / 2.0, point.y - h / 2.0]);
-    const [x1, y1] = toProject(media, fit, [width, height], [point.x + w / 2.0, point.y + h / 2.0]);
+    const sw = point.width !== undefined && point.width > 0 ? point.width : initW;
+    const sh = point.height !== undefined && point.height > 0 ? point.height : initH;
+    const [x0, y0] = toProject(media, fit, [width, height], [point.x - sw / 2.0, point.y - sh / 2.0]);
+    const [x1, y1] = toProject(media, fit, [width, height], [point.x + sw / 2.0, point.y + sh / 2.0]);
     let at: [number, number];
     if ((place === "above" || place === "below") && what !== "position") {
       // A point (the vignette's centre, a callout's start): the box's edge.
@@ -2096,9 +2090,21 @@ export async function followRegion(
     }
     xs.push(key(local, at[0] + offset[0]));
     ys.push(key(local, at[1] + offset[1]));
+    ws.push(key(local, f32(Math.abs(x1 - x0))));
+    hs.push(key(local, f32(Math.abs(y1 - y0))));
   }
   if (xs.length < 2) throw new Error("lost the box straight away; try a tighter box around something distinct");
   const count = xs.length;
+  const sizeVaries = (keys: Keyframe[]) => {
+    let lo = Infinity;
+    let hi = 0;
+    for (const k of keys) {
+      if (k.value < lo) lo = k.value;
+      if (k.value > hi) hi = k.value;
+    }
+    return lo > 0 && (hi - lo) / lo > 0.04;
+  };
+  const keyBlurSize = what === "blur" && (sizeVaries(ws) || sizeVaries(hs));
   await app.store.update(projectId, "agent", (project) => {
     const clip = project.clips.find((one) => one.id === follow);
     if (clip === undefined) throw new Error("clip vanished");
@@ -2109,11 +2115,15 @@ export async function followRegion(
       if (clip.type !== "adjustment") throw new Error(`${follow} isn't an adjustment, so it has no blur`);
       clip.blur ??= { radius: 0 };
       const blur = clip.blur;
-      blur.width = f32(Math.abs(region[2] - region[0]));
-      blur.height = f32(Math.abs(region[3] - region[1]));
+      blur.width = ws[0] !== undefined ? f32(ws[0].value) : f32(Math.abs(region[2] - region[0]));
+      blur.height = hs[0] !== undefined ? f32(hs[0].value) : f32(Math.abs(region[3] - region[1]));
       if (blur.radius <= 0.0) blur.radius = f32((35.0 * height) / 1080.0);
       if ((blur.feather ?? 0) <= 0.0) blur.feather = f32((20.0 * height) / 1080.0);
-      if (clip.keyframes !== undefined) {
+      clip.keyframes ??= {};
+      if (keyBlurSize) {
+        clip.keyframes["blur.width"] = ws;
+        clip.keyframes["blur.height"] = hs;
+      } else {
         delete clip.keyframes["blur.width"];
         delete clip.keyframes["blur.height"];
       }

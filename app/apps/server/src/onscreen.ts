@@ -191,7 +191,7 @@ function burnedSubtitles(
     end: clipEnd(clip),
     seconds,
     band_top: round(top * 1000) / 1000,
-    fix: `the footage's own subtitles show under ours: scale ${round(needed * 1000) / 1000} with y ${atTop} puts them below the frame (the tape's one fixed framing, every clip of it; a push starts there), or crop bottom ${round((1 - margin) * 1000) / 1000} and fill; with nothing taught, ours come off there instead (add_subtitles over it again leaves them off by itself), and burned_in "cover" (theirs blurred, ours on it) only for a channel taught to`,
+    fix: `the footage has burned-in subtitles: call clean_footage (method "auto" adapts by scene exposure and detail; override any spot with ranges like "0:48-0:55=smooth" or "=keep"), or reframe/crop past them (scale ${round(needed * 1000) / 1000} with y ${atTop})`,
   };
 }
 

@@ -572,9 +572,6 @@ export class Processor {
    * effects' renders and finished videos of ours.
    */
   warmForAgent(footage: readonly Pick<Media, "path" | "name" | "kind" | "duration" | "width" | "height">[]): void {
-    // Imported when needed: it reaches the watch and the pieces, which import this file.
-    const videos = footage.filter((one) => one.kind === "video");
-    if (videos.length > 0) void import("./burned_subtitles.ts").then((burned) => videos.forEach((one) => void burned.warm(this, one)));
     const fresh = footage.filter((one) => (one.kind === "video" || one.kind === "image") && !this.warmed.has(one.path));
     for (const one of fresh) this.warmed.add(one.path);
     if (fresh.length === 0) return;

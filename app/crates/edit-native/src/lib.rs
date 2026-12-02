@@ -15,6 +15,7 @@
 #![cfg_attr(test, allow(dead_code))]
 
 mod analysis;
+mod clean;
 mod export;
 mod lifecycle;
 mod media;

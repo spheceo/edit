@@ -33,6 +33,8 @@ pub struct TrackRequest {
     pub from: f64,
     pub to: f64,
     pub anchors: Vec<TrackAnchor>,
+    /// Use the built-in face detector to seed and re-lock anchors when the box lies on a face.
+    pub face_guided: Option<bool>,
 }
 
 #[napi(object)]
@@ -40,6 +42,8 @@ pub struct TrackSample {
     pub time: f64,
     pub x: f64,
     pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 #[napi(object)]
@@ -76,13 +80,16 @@ pub async fn track_anchors(request: TrackRequest) -> napi::Result<Tracked> {
                 _ => Err("a region is [x0, y0, x1, y1]".to_owned()),
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let tracked = edit_engine::track::track_anchors(
+        let tracked = edit_engine::track::track_anchors_with_options(
             Path::new(&request.path),
             size,
             request.fps,
             request.from,
             request.to,
             &anchors,
+            edit_engine::track::TrackOptions {
+                face_guided: request.face_guided.unwrap_or(false),
+            },
         )?;
         Ok(Tracked {
             samples: tracked
@@ -92,6 +99,8 @@ pub async fn track_anchors(request: TrackRequest) -> napi::Result<Tracked> {
                     time: sample.time,
                     x: sample.x,
                     y: sample.y,
+                    width: sample.width,
+                    height: sample.height,
                 })
                 .collect(),
             lost: tracked.lost.iter().map(|(a, b)| vec![*a, *b]).collect(),

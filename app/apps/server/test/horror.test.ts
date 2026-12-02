@@ -312,10 +312,9 @@ test("a horror card with nothing playing under it stands over a blurred copy of 
   expect(names.slice(0, 2)).toEqual(["Horror · card ground", "Horror · card ground blur"]);
 });
 
-test("the team's notes on v2: titles white, words above pictures, a tall video whole, Edit's own ink never a watermark", async () => {
+test("the team's notes on v2: titles white, words above pictures, a tall video whole", async () => {
   const { title } = await import("../src/horror_graphics.ts");
   const { textOnTop } = await import("../src/horror_look.ts");
-  const { looksForMarks } = await import("../src/watermarks.ts");
   const p = horror();
   const made = title(p, { start: 0, end: 90, text: "very weird territory", color: "red" });
   expect((p.clips.find((c) => c.id === made.text) as { style: { color: number[] } }).style.color).toEqual([1, 1, 1, 1]);
@@ -330,7 +329,6 @@ test("the team's notes on v2: titles white, words above pictures, a tall video w
   fillReels(p);
   expect((p.clips.find((c) => c.id === "zoomed") as { transform: { scale: number } }).transform.scale).toBe(1);
   expect(p.clips.some((c) => c.name === "Horror · reel backdrop" && c.start === 200)).toBe(true);
-  expect(looksForMarks(media({ id: "i", name: "ink-1793864105363-0.png", kind: "image", path: "/i.png", duration: 0, width: 100, height: 100 }))).toBe(false);
 });
 
 test("the audit catches a graphic arriving over a post's own sound, words across a cut, and words left up too long", () => {

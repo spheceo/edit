@@ -83,6 +83,101 @@ export interface RawImage {
   pixels: Buffer;
 }
 
+/** Removal method for `cleanVideo` (`edit-clean`). */
+export type CleanMethod = "auto" | "math" | "texture" | "smooth" | "inpaint" | "keep";
+
+export interface CleanSpan {
+  start: number;
+  end: number;
+  bbox: [number, number, number, number];
+}
+
+export interface CleanDetection {
+  kind: "logo" | "subs" | "text";
+  id: string;
+  hash: string;
+  text: string;
+  bbox: [number, number, number, number];
+  frame: [number, number];
+  pixels: number[];
+  spans: CleanSpan[];
+}
+
+export interface CleanDetectOutput {
+  width: number;
+  height: number;
+  fps: number;
+  duration: number;
+  detections: CleanDetection[];
+}
+
+export interface CleanSmoothOptions {
+  expand?: number;
+  feather?: number;
+  border_blur?: number;
+  temporal_radius?: number;
+  texture_radius?: number;
+  texture_strength?: number;
+}
+
+export interface CleanRangeOverride {
+  start: number;
+  end: number;
+  selector?: string | null;
+  method: CleanMethod;
+}
+
+export interface CleanCustomRegion {
+  bbox: [number, number, number, number];
+  start?: number | null;
+  end?: number | null;
+  method?: CleanMethod | null;
+  id?: string | null;
+}
+
+export interface CleanRemoveOptions {
+  only?: string[];
+  keep?: string[];
+  method?: CleanMethod;
+  overrides?: [string, CleanMethod][];
+  range_overrides?: CleanRangeOverride[];
+  custom_regions?: CleanCustomRegion[];
+  smooth?: CleanSmoothOptions;
+  model?: string | null;
+  threads?: number;
+}
+
+export interface CleanRequest {
+  input: string;
+  output: string;
+  work_dir: string;
+  detections?: CleanDetection[] | null;
+  options: CleanRemoveOptions;
+  chunk_seconds?: number | null;
+}
+
+export interface CleanStats {
+  math: number;
+  texture: number;
+  smooth: number;
+  inpaint: number;
+  kept: number;
+}
+
+export interface CleanOutput {
+  output: string;
+  width: number;
+  height: number;
+  fps: number;
+  duration: number;
+  detections: CleanDetection[];
+  stats: CleanStats;
+  chunks_total: number;
+  chunks_reused: number;
+  chunks_cleaned: number;
+  chunks_copied: number;
+}
+
 /** A face as shares of the picture: [x0, y0, x1, y1], its corners from the picture's top left (the engine's faces.rs). */
 export type Box = [number, number, number, number];
 
@@ -170,10 +265,12 @@ export interface TrackRequest {
   from: number;
   to: number;
   anchors: { at: number; region: [number, number, number, number] }[];
+  /** Use the face detector to automatically seed and re-lock face anchors. */
+  faceGuided?: boolean;
 }
 
 export interface TrackResult {
-  samples: { time: number; x: number; y: number }[];
+  samples: { time: number; x: number; y: number; width?: number; height?: number }[];
   lost: [number, number][];
   cuts: number[];
 }
@@ -307,6 +404,11 @@ export interface Native {
    * profile's notes.
    */
   textBlock(text: string, px: number, weight: number, lineHeight: number): [number, number]; // S
+
+  // Overlay, subtitle, and watermark detection & chunked removal (`edit-clean`)
+  cleanDetect(path: string, jobKey?: string | null, onProgress?: ((progress: number) => void) | null): Promise<CleanDetectOutput>; // A
+  cleanVideo(request: CleanRequest, jobKey?: string | null, onProgress?: ((progress: number) => void) | null): Promise<CleanOutput>; // A
+  cleanCancel(jobKey: string): boolean; // S
 }
 
 // ---------------------------------------------------------------------------

@@ -357,7 +357,7 @@ function pruneKeys(): void {
 }
 
 /** Made again cheaply from the source. */
-const REBUILT = /^(preview|thumbs|peaks|loudness|censor|light)/;
+const REBUILT = /^(preview|thumbs|peaks|loudness|censor|light|clean-chunks)/;
 /** A write that never finished. */
 const PARTIAL = /\.partial([.-]|$)|\.sb-[0-9a-f]+-/;
 const DAY = 24 * 3600 * 1000;

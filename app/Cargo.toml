@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/edit-core",
+    "crates/edit-clean",
     "crates/edit-render",
     "crates/edit-wasm",
     "crates/edit-engine",
@@ -17,6 +18,7 @@ publish = false
 
 [workspace.dependencies]
 edit-core = { path = "crates/edit-core" }
+edit-clean = { path = "crates/edit-clean" }
 edit-render = { path = "crates/edit-render" }
 edit-engine = { path = "crates/edit-engine" }
 serde = { version = "1", features = ["derive"] }
@@ -52,6 +54,9 @@ opt-level = 1
 # time. The engine stays at 1 so `just dev` rebuilds the addon quickly (its
 # heavy per-frame work is in AVFoundation, Accelerate and the GPU).
 [profile.dev.package.edit-core]
+opt-level = 3
+
+[profile.dev.package.edit-clean]
 opt-level = 3
 
 [profile.dev.package.edit-render]

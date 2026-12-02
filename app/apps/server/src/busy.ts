@@ -144,6 +144,7 @@ const WORDS: Record<jobs.Kind, string> = {
   idea: "Claude on an idea",
   thumbnail: "Claude on a thumbnail",
   playback: "a smooth playback render",
+  clean: "cleaning overlays",
   script: "a script's import",
   footage: "a footage import",
   writer: "Claude on a script",

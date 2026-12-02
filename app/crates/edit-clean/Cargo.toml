@@ -1,0 +1,19 @@
+[package]
+name = "edit-clean"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Overlay, subtitle, and watermark detection and removal engine (math un-blending, texture transfer, smooth fill, and built-in a1-lumen neural inpainting)"
+
+[dependencies]
+gemm = "0.18"
+serde.workspace = true
+serde_json.workspace = true
+
+[features]
+default = ["a1-lumen"]
+a1-lumen = []
+
+[lints]
+workspace = true

@@ -16,7 +16,6 @@ import * as fs from "node:fs";
 import * as addons from "./addons.ts";
 import type { App } from "./app.ts";
 import { cachedTranscript, hex, subtitleRow, transcriptOf } from "./captions_core.ts";
-import * as burned from "./burned_subtitles.ts";
 import * as diag from "./diag.ts";
 import { writeAtomic } from "./files.ts";
 import type { Clip, Media, Mute, Project, Rgba, Segment, TextStyle, Transform } from "./model.ts";
@@ -1218,13 +1217,6 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
       }
     });
   }
-  // Lines over subtitles burned into the footage: left off there, or theirs covered (a channel taught so).
-  const burnedIn = options.burned_in ?? "leave_off";
-  const unread = await burned.ready(app.media, burned.onTimeline(project, from, to).reading, burned.WAIT_MS);
-  const theirs = burned.onTimeline(app.store.get(projectId)?.project ?? project).shown;
-  const clashing = theirs.filter((one) => shownLines.some((line) => burned.over([one], frame(line.start_ms), frame(line.end_ms))));
-  let leftOff = 0;
-  let covers = 0;
   if (!latestRun(projectId, run)) return SUPERSEDED;
   // Words kept unmuted anywhere in the video stay readable wherever the starring below reaches, not only in this span.
   const keptEverywhere = (await houseWords(app, project, 0, Number.MAX_SAFE_INTEGER, neglect, [], { cachedOnly: true })).kept;
@@ -1232,9 +1224,6 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
   const seatedLines = new Map<string, [under: number, bottom: number]>();
   const [after, [placed, skipped, outside, texts, leftOutByHand, heldByHand]] = await app.store.update(projectId, "agent", (edited) => {
     seatedLines.clear();
-    leftOff = 0;
-    const shownNow = clashing.length > 0 ? burned.onTimeline(edited).shown : [];
-    covers = burnedIn === "cover" && shownNow.length > 0 ? burned.cover(edited, shownNow) : 0;
     // Stacked lines (overlap) go on tracks of their own under the
     // subtitles' track, made as needed; a re-run removes them by name.
     const tracks: string[] = [];
@@ -1293,10 +1282,6 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
       const next = pieces.slice(index + 1).find(([other, from, to]) => from > start && !deletedByHand(other, from, to))?.[1] ?? Number.MAX_SAFE_INTEGER;
       const end = fixes.heldTo(line.text, start, said, Math.min(next, to));
       if (end > said) handHeld += 1;
-      if (burnedIn === "leave_off" && burned.over(shownNow, start, end)) {
-        leftOff += 1;
-        continue;
-      }
       const free = (track: string) =>
         !edited.clips.some((clip) => clip.track === track && clip.start < end && start < clipEnd(clip));
       let track = tracks.find(free);
@@ -1411,9 +1396,6 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
     subtitles: placed,
     skipped,
     outside_segments: outside,
-    ...(leftOff > 0 ? { left_to_the_burned_in_subtitles: leftOff } : {}),
-    ...(covers > 0 ? { burned_in_subtitles_covered: covers } : {}),
-    ...(unread.length > 0 ? { not_yet_read_for_burned_in_subtitles: unread.map((one) => one.name) } : {}),
     texts_starred: texts,
     ...(leftOutByHand > 0 ? { deleted_by_hand_left_out: leftOutByHand } : {}),
     ...(heldByHand > 0 ? { holds_lengthened_by_hand_kept: heldByHand } : {}),

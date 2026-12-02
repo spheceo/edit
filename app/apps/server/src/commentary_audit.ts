@@ -1,7 +1,15 @@
 import * as addons from "./addons.ts";
-import type { Clip, Project } from "./model.ts";
+import type { Clip, Media, Project } from "./model.ts";
 import { clipEnd, footageMedia, mediaOf, trackOf } from "./project.ts";
-import { captured } from "./watermarks.ts";
+
+/** Whether `media` is a page captured by `capture_evidence` (or a retro screenshot of one). */
+function captured(project: Project, media: Media): boolean {
+  if (media.kind !== "image") return false;
+  if (/[/\\]captures[/\\]source-\d+\.png$/u.test(media.path)) return true;
+  const original = /^retro-(m\d+)-\d+x\d+\./u.exec(media.name)?.[1];
+  const from = original === undefined ? undefined : project.media.find((one) => one.id === original);
+  return from !== undefined && from !== media && captured(project, from);
+}
 import { COMMENTARY_CARDS, COMMENTARY_GRAPHICS, COMMENTARY_OVER, COMMENTARY_PLAIN, HORROR_CARDS, HORROR_LOOK, HORROR_OVER, HORROR_PICTURES, HORROR_TITLES, effectOf, isEffect, onChannel, shows, TRANSITIONS } from "./house_effects.ts";
 
 /** Most of the narration a blurred text backdrop may cover: emphasis is selective. */

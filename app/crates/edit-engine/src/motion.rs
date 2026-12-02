@@ -143,19 +143,32 @@ impl Small {
 
 /// `pixels` (`width`×`height`) averaged over `step`×`step` blocks.
 fn shrink(pixels: &[u8], width: usize, height: usize, step: usize) -> (usize, usize, Vec<u8>) {
+    if step <= 1 {
+        let len = width.saturating_mul(height).min(pixels.len());
+        return (
+            width,
+            height,
+            pixels.get(..len).unwrap_or_default().to_vec(),
+        );
+    }
     let (w, h) = ((width / step).max(1), (height / step).max(1));
     let mut out = Vec::with_capacity(w * h);
     let area = (step * step) as u32;
+    let half = area / 2;
     for y in 0..h {
+        let base_y = y * step;
         for x in 0..w {
+            let base_x = x * step;
             let mut sum = 0_u32;
             for dy in 0..step {
-                let row = (y * step + dy) * width + x * step;
-                sum += pixels
-                    .get(row..row + step)
-                    .map_or(0, |run| run.iter().map(|p| u32::from(*p)).sum());
+                let row = (base_y + dy) * width + base_x;
+                if let Some(run) = pixels.get(row..row + step) {
+                    for &p in run {
+                        sum += u32::from(p);
+                    }
+                }
             }
-            out.push(((sum + area / 2) / area) as u8);
+            out.push(((sum + half) / area) as u8);
         }
     }
     (w, h, out)
@@ -191,27 +204,92 @@ pub fn step(a: &Small, b: &Small) -> Step {
         // A flat picture (black, a white flash): nothing to go by.
         return Step::STILL;
     }
-    let mut rough: (f32, i32, i32) = (f32::MIN, 0, 0);
-    for dy in -COARSE_REACH..=COARSE_REACH {
-        for dx in -COARSE_REACH..=COARSE_REACH {
-            let score = ncc(
-                &qb,
-                &centred,
-                norm,
-                bw,
-                bh,
-                margin as i64 + i64::from(dx),
-                margin as i64 + i64::from(dy),
-            );
-            // Ties go to the smaller move.
-            if score > rough.0 + 1e-6
-                || ((score - rough.0).abs() <= 1e-6
-                    && dx.abs() + dy.abs() < rough.1.abs() + rough.2.abs())
-            {
-                rough = (score, dx, dy);
+    // Fast check for frozen/duplicate frames or static camera before searching.
+    let mut diff_sum = 0_u64;
+    for y in 0..bh {
+        let start = (y + margin) * qa.width + margin;
+        if let (Some(ra), Some(rb)) = (
+            qa.pixels.get(start..start + bw),
+            qb.pixels.get(start..start + bw),
+        ) {
+            for (&pa, &pb) in ra.iter().zip(rb) {
+                diff_sum += u64::from(pa.abs_diff(pb));
             }
         }
     }
+    let mad = diff_sum as f64 / (bw * bh).max(1) as f64;
+    if mad < 0.25 {
+        return Step {
+            motion: Motion::IDENTITY,
+            cut: false,
+            confidence: 1.0,
+        };
+    }
+
+    let coarse_score = |dx: i32, dy: i32| {
+        ncc(
+            &qb,
+            &centred,
+            norm,
+            bw,
+            bh,
+            margin as i64 + i64::from(dx),
+            margin as i64 + i64::from(dy),
+        )
+    };
+    let better_coarse = |cand: (f32, i32, i32), cur: (f32, i32, i32)| {
+        cand.0 > cur.0 + 1e-6
+            || ((cand.0 - cur.0).abs() <= 1e-6
+                && cand.1.abs() + cand.2.abs() < cur.1.abs() + cur.2.abs())
+    };
+    let s0 = coarse_score(0, 0);
+    let rough = if s0 >= 0.96
+        && s0 >= coarse_score(-1, 0)
+        && s0 >= coarse_score(1, 0)
+        && s0 >= coarse_score(0, -1)
+        && s0 >= coarse_score(0, 1)
+    {
+        (s0, 0, 0)
+    } else {
+        // Two-stage coarse search: stride-2 over the full range, then ±1 around the top 3 peaks.
+        let mut peaks: [(f32, i32, i32); 3] = [(f32::MIN, 0, 0); 3];
+        let mut dy = -COARSE_REACH;
+        while dy <= COARSE_REACH {
+            let mut dx = -COARSE_REACH;
+            while dx <= COARSE_REACH {
+                let cand = (coarse_score(dx, dy), dx, dy);
+                if better_coarse(cand, peaks[2]) {
+                    peaks[2] = cand;
+                    if better_coarse(peaks[2], peaks[1]) {
+                        peaks.swap(1, 2);
+                    }
+                    if better_coarse(peaks[1], peaks[0]) {
+                        peaks.swap(0, 1);
+                    }
+                }
+                dx += 2;
+            }
+            dy += 2;
+        }
+        let mut best = peaks[0];
+        for &(_, px, py) in &peaks {
+            if px == 0 && py == 0 && best.0 == f32::MIN {
+                continue;
+            }
+            for dy in (py - 1).max(-COARSE_REACH)..=(py + 1).min(COARSE_REACH) {
+                for dx in (px - 1).max(-COARSE_REACH)..=(px + 1).min(COARSE_REACH) {
+                    if (dx - (-COARSE_REACH)) % 2 == 0 && (dy - (-COARSE_REACH)) % 2 == 0 {
+                        continue;
+                    }
+                    let cand = (coarse_score(dx, dy), dx, dy);
+                    if better_coarse(cand, best) {
+                        best = cand;
+                    }
+                }
+            }
+        }
+        best
+    };
     let (rough_score, rx, ry) = rough;
 
     // Patches: each found near where the rough shift puts it.
@@ -297,7 +375,7 @@ pub fn steps(frames: &[Small]) -> Vec<Step> {
     }
     let threads = std::thread::available_parallelism()
         .map_or(2, std::num::NonZeroUsize::get)
-        .clamp(1, 4)
+        .clamp(1, 8)
         .min(count);
     let chunk = count.div_ceil(threads);
     std::thread::scope(|scope| {
@@ -332,27 +410,61 @@ fn best_offset(
 ) -> Option<((f32, f32), f32)> {
     let left = (near.0 - size as f32 / 2.0).round() as i64;
     let top = (near.1 - size as f32 / 2.0).round() as i64;
-    let side = (2 * reach + 1) as usize;
-    let mut scores = vec![f32::MIN; side * side];
-    let mut best = (f32::MIN, 0_i32, 0_i32);
-    for dy in -reach..=reach {
-        for dx in -reach..=reach {
-            let score = ncc(
-                image,
-                centred,
-                norm,
-                size,
-                size,
-                left + i64::from(dx),
-                top + i64::from(dy),
-            );
-            if let Some(slot) =
-                scores.get_mut(((dy + reach) as usize) * side + (dx + reach) as usize)
-            {
-                *slot = score;
+    let eval = |dx: i32, dy: i32| {
+        ncc(
+            image,
+            centred,
+            norm,
+            size,
+            size,
+            left + i64::from(dx),
+            top + i64::from(dy),
+        )
+    };
+    // Static / well-predicted fast path: check (0, 0) and its 4 neighbours first.
+    let s0 = eval(0, 0);
+    if s0 >= 0.94 {
+        let smx = eval(-1, 0);
+        let spx = eval(1, 0);
+        let smy = eval(0, -1);
+        let spy = eval(0, 1);
+        if s0 >= smx && s0 >= spx && s0 >= smy && s0 >= spy {
+            let fx = parabola(smx, s0, spx);
+            let fy = parabola(smy, s0, spy);
+            return Some(((near.0 + fx, near.1 + fy), s0));
+        }
+    }
+    // Two-stage search: stride-2 across -reach..=reach, then ±1 around the top 2 peaks.
+    let mut peaks: [(f32, i32, i32); 2] = [(s0, 0, 0), (f32::MIN, 0, 0)];
+    let mut dy = -reach;
+    while dy <= reach {
+        let mut dx = -reach;
+        while dx <= reach {
+            let score = if dx == 0 && dy == 0 { s0 } else { eval(dx, dy) };
+            if score > peaks[1].0 {
+                peaks[1] = (score, dx, dy);
+                if peaks[1].0 > peaks[0].0 {
+                    peaks.swap(0, 1);
+                }
             }
-            if score > best.0 {
-                best = (score, dx, dy);
+            dx += 2;
+        }
+        dy += 2;
+    }
+    let mut best = peaks[0];
+    for &(_, px, py) in &peaks {
+        if best.0 == f32::MIN {
+            continue;
+        }
+        for dy in (py - 1).max(-reach)..=(py + 1).min(reach) {
+            for dx in (px - 1).max(-reach)..=(px + 1).min(reach) {
+                if (dx - (-reach)) % 2 == 0 && (dy - (-reach)) % 2 == 0 {
+                    continue;
+                }
+                let score = eval(dx, dy);
+                if score > best.0 {
+                    best = (score, dx, dy);
+                }
             }
         }
     }
@@ -360,20 +472,16 @@ fn best_offset(
     if score == f32::MIN {
         return None;
     }
-    let at = |dx: i32, dy: i32| {
-        if dx.abs() > reach || dy.abs() > reach {
-            return None;
-        }
-        scores
-            .get(((dy + reach) as usize) * side + (dx + reach) as usize)
-            .copied()
+    let fx = if bx > -reach && bx < reach {
+        parabola(eval(bx - 1, by), score, eval(bx + 1, by))
+    } else {
+        0.0
     };
-    let sub = |minus: Option<f32>, plus: Option<f32>| match (minus, plus) {
-        (Some(m), Some(p)) => parabola(m, score, p),
-        _ => 0.0,
+    let fy = if by > -reach && by < reach {
+        parabola(eval(bx, by - 1), score, eval(bx, by + 1))
+    } else {
+        0.0
     };
-    let fx = sub(at(bx - 1, by), at(bx + 1, by));
-    let fy = sub(at(bx, by - 1), at(bx, by + 1));
     Some(((near.0 + bx as f32 + fx, near.1 + by as f32 + fy), score))
 }
 

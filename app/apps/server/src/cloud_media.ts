@@ -4120,7 +4120,7 @@ export function stranded(project: Project): string[] {
  * answers (`watch/<hash>.json`). Under `edit/analysis/<source path>/<file>`.
  */
 // faces-yunet-v1.json: Linux's faces (crates/edit-engine/src/face_model.rs), shared between Linux machines; a Mac reads its own Vision file.
-const ANALYSIS = ["transcript.json", "transcript-kept.json", "faces-v1.json", "faces-yunet-v1.json", "seats-v2.json"];
+const ANALYSIS = ["transcript.json", "transcript-kept.json", "faces-v1.json", "faces-yunet-v1.json", "seats-v2.json", "clean-v2.json"];
 /** The name a cache dir's transcript is shared under: `transcript-kept.json` while Scribe heard only its kept stretches. */
 function keptOrWhole(path: string): string {
   try {

@@ -4,6 +4,7 @@
 //! picture from its top left, and how sure it is. ~15 ms a 640×360 frame on
 //! one core (Nov 7, a Ryzen); faces.rs runs three stretches side by side.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -62,13 +63,25 @@ pub fn faces(bgra: &[u8], width: u32, height: u32) -> Result<Vec<[f32; 5]>, Stri
     // Planar BGR, 0–255, as OpenCV's blob of an 8-bit BGR picture.
     let plane = padded_w * padded_h;
     let mut input = vec![0f32; 3 * plane];
+    let (b_plane, rest) = input.split_at_mut(plane);
+    let (g_plane, r_plane) = rest.split_at_mut(plane);
     for (y, row) in bgra.chunks_exact(w * 4).take(h).enumerate() {
-        for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
-            let at = y * padded_w + x;
-            for (channel, value) in pixel.iter().take(3).enumerate() {
-                if let Some(slot) = input.get_mut(channel * plane + at) {
-                    *slot = f32::from(*value);
-                }
+        let row_start = y * padded_w;
+        let b_row = b_plane.get_mut(row_start..row_start + w);
+        let g_row = g_plane.get_mut(row_start..row_start + w);
+        let r_row = r_plane.get_mut(row_start..row_start + w);
+        if let (Some(b_row), Some(g_row), Some(r_row)) = (b_row, g_row, r_row) {
+            for (((pixel, b), g), r) in row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b_row)
+                .zip(g_row)
+                .zip(r_row)
+            {
+                *b = f32::from(pixel[0]);
+                *g = f32::from(pixel[1]);
+                *r = f32::from(pixel[2]);
             }
         }
     }
@@ -78,16 +91,17 @@ pub fn faces(bgra: &[u8], width: u32, height: u32) -> Result<Vec<[f32; 5]>, Stri
     let outputs = plan(padded_w, padded_h)?
         .run(tvec!(tensor.into()))
         .map_err(|error| format!("the face model: {error}"))?;
-    let read = |index: usize| -> Result<Vec<f32>, String> {
+    let read = |index: usize| -> Result<Cow<'_, [f32]>, String> {
         let output = outputs
             .get(index)
             .ok_or("the face model gave fewer outputs")?;
-        Ok(output
+        let view = output
             .to_plain_array_view::<f32>()
-            .map_err(|error| error.to_string())?
-            .iter()
-            .copied()
-            .collect())
+            .map_err(|error| error.to_string())?;
+        if let Some(slice) = view.to_slice() {
+            return Ok(Cow::Borrowed(slice));
+        }
+        Ok(Cow::Owned(view.iter().copied().collect()))
     };
     let mut heads = Vec::with_capacity(3);
     for (at, stride) in STRIDES.iter().enumerate() {
@@ -103,22 +117,22 @@ pub fn faces(bgra: &[u8], width: u32, height: u32) -> Result<Vec<[f32; 5]>, Stri
 }
 
 /// One of YuNet's heads: per cell, a class and an objectness score and a box.
-struct Head {
+struct Head<'a> {
     stride: usize,
     columns: usize,
-    cls: Vec<f32>,
-    obj: Vec<f32>,
-    bbox: Vec<f32>,
+    cls: Cow<'a, [f32]>,
+    obj: Cow<'a, [f32]>,
+    bbox: Cow<'a, [f32]>,
 }
 
 /// The heads' cells as faces (score √(cls·obj), the box from the cell's
 /// centre, OpenCV's decoding), overlapping ones merged, as shares of the
 /// `width`×`height` picture.
-fn decode(heads: &[Head], width: f32, height: f32) -> Vec<[f32; 5]> {
+fn decode(heads: &[Head<'_>], width: f32, height: f32) -> Vec<[f32; 5]> {
     let mut found: Vec<[f32; 5]> = Vec::new();
     for head in heads {
         let stride = head.stride as f32;
-        for (cell, (cls, obj)) in head.cls.iter().zip(&head.obj).enumerate() {
+        for (cell, (cls, obj)) in head.cls.iter().zip(head.obj.iter()).enumerate() {
             let score = (cls.clamp(0.0, 1.0) * obj.clamp(0.0, 1.0)).sqrt();
             if score < LEAST {
                 continue;
@@ -179,15 +193,17 @@ mod tests {
         let head = Head {
             stride: 32,
             columns: 2,
-            cls: vec![0.1, 0.0, 0.81, 0.9],
-            obj: vec![0.1, 0.0, 0.81, 0.9],
-            bbox: [
-                [0.0, 0.0, 0.0, 0.0],
-                [0.0, 0.0, 0.0, 0.0],
-                [1.0, 0.5, -std::f32::consts::LN_2, -std::f32::consts::LN_2],
-                [0.0, 0.5, -std::f32::consts::LN_2, -std::f32::consts::LN_2],
-            ]
-            .concat(),
+            cls: Cow::Owned(vec![0.1, 0.0, 0.81, 0.9]),
+            obj: Cow::Owned(vec![0.1, 0.0, 0.81, 0.9]),
+            bbox: Cow::Owned(
+                [
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [1.0, 0.5, -std::f32::consts::LN_2, -std::f32::consts::LN_2],
+                    [0.0, 0.5, -std::f32::consts::LN_2, -std::f32::consts::LN_2],
+                ]
+                .concat(),
+            ),
         };
         let faces = decode(&[head], 64.0, 64.0);
         assert_eq!(faces.len(), 1, "{faces:?}");

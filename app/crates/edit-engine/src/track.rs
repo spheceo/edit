@@ -22,7 +22,7 @@
 
 use crate::motion::{self, Small, Step};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -36,7 +36,7 @@ const FAST_RATE: f64 = 30.0;
 const SLOW_RATE: f64 = 15.0;
 const FAST_SPAN: f64 = 40.0;
 /// The box is looked at this many pixels wide (smaller is faster, bigger finer).
-const BOX_WIDTH: f64 = 40.0;
+const BOX_WIDTH: f64 = 36.0;
 /// How far (in looked-at pixels) the box may move between samples beyond
 /// where the camera's move takes it.
 const REACH: i32 = 12;
@@ -66,12 +66,23 @@ const KEEP_BYTES: usize = 256 << 20;
 /// The path is smoothed over about this long either side (seconds).
 const SMOOTHING: f64 = 0.05;
 
-/// Where the box's centre is at `time` (seconds into the source), in source pixels.
+/// Where the box's centre and size are at `time` (seconds into the source), in source pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample {
     pub time: f64,
     pub x: f64,
     pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Options controlling how a region is tracked.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TrackOptions {
+    /// When true, use the built-in face detector (Vision on macOS, YuNet
+    /// elsewhere) to seed and re-lock anchors whenever the starting box lies on
+    /// a detected face. Non-face boxes fall back seamlessly to visual tracking.
+    pub face_guided: bool,
 }
 
 /// A box ([x0, y0, x1, y1] source pixels) as it is at `at` seconds.
@@ -120,6 +131,20 @@ pub fn track_anchors(
     to: f64,
     anchors: &[Anchor],
 ) -> Result<Tracked, String> {
+    track_anchors_with_options(path, size, fps, from, to, anchors, TrackOptions::default())
+}
+
+/// Follows a box given at one or more moments (`anchors`) from `from` to `to`
+/// seconds of the source, with optional hybrid face-detector guidance.
+pub fn track_anchors_with_options(
+    path: &Path,
+    size: (u32, u32),
+    fps: f64,
+    from: f64,
+    to: f64,
+    anchors: &[Anchor],
+    options: TrackOptions,
+) -> Result<Tracked, String> {
     let (source_w, source_h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
     let widths: Vec<f64> = anchors
         .iter()
@@ -137,7 +162,7 @@ pub fn track_anchors(
     // what's worth decoding and holding.
     let count = ((to - from) * rate).ceil().max(1.0);
     let cap = (MAX_WIDTH / source_w)
-        .min((MAX_BYTES / count / (source_w * source_h)).sqrt())
+        .min((MAX_BYTES / (count * 1.5) / (source_w * source_h)).sqrt())
         .min(1.0);
     let scale = (BOX_WIDTH / box_w).min(cap).max((96.0 / source_w).min(1.0));
     let (width, height) = (even(source_w * scale), even(source_h * scale));
@@ -149,22 +174,30 @@ pub fn track_anchors(
         f64::from(width as u32) / source_w,
         f64::from(height as u32) / source_h,
     );
-    let mut starts: Vec<Start> = anchors
+    let steps = frames.steps();
+    let combined_anchors = if options.face_guided {
+        face_guided_anchors(path, size, from, to, rate, sx, sy, &frames, steps, anchors)
+    } else {
+        anchors.to_vec()
+    };
+    let mut starts: Vec<Start> = combined_anchors
         .iter()
         .map(|anchor| {
             let [x0, y0, x1, y1] = anchor.region;
+            let bw = ((x1 - x0).abs() * sx) as f32;
+            let bh = ((y1 - y0).abs() * sy) as f32;
             Start {
                 index: (((anchor.at - from) * rate).round().max(0.0) as usize)
                     .min(frames.count - 1),
                 centre: (((x0 + x1) / 2.0 * sx) as f32, ((y0 + y1) / 2.0 * sy) as f32),
-                tw: (((x1 - x0).abs() * sx).round() as usize).clamp(6, 96),
-                th: (((y1 - y0).abs() * sy).round() as usize).clamp(6, 96),
+                size: (bw.max(2.0), bh.max(2.0)),
+                tw: (bw.round() as usize).clamp(6, 96),
+                th: (bh.round() as usize).clamp(6, 96),
             }
         })
         .collect();
     starts.sort_by_key(|start| start.index);
     starts.dedup_by_key(|start| start.index);
-    let steps = frames.steps();
     let found = follow_all(&frames, steps, &starts);
     let cut_after: Vec<usize> = steps
         .iter()
@@ -193,10 +226,12 @@ pub fn track_anchors(
         samples: path
             .into_iter()
             .enumerate()
-            .map(|(index, (x, y))| Sample {
+            .map(|(index, (x, y, w, h))| Sample {
                 time: time(index),
                 x: f64::from(x) / sx,
                 y: f64::from(y) / sy,
+                width: (f64::from(w) / sx).max(2.0),
+                height: (f64::from(h) / sy).max(2.0),
             })
             .collect(),
         lost,
@@ -220,6 +255,7 @@ fn sample_rate(fps: f64, span: f64) -> f64 {
 struct Start {
     index: usize,
     centre: (f32, f32),
+    size: (f32, f32),
     tw: usize,
     th: usize,
 }
@@ -228,6 +264,7 @@ struct Start {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Spot {
     at: (f32, f32),
+    size: (f32, f32),
     score: f32,
     lost: bool,
 }
@@ -238,28 +275,66 @@ struct Spot {
 fn follow_all(frames: &Frames, steps: &[Step], starts: &[Start]) -> Vec<Spot> {
     let last = frames.count.saturating_sub(1);
     type Run = Vec<(usize, Spot)>;
-    let runs: Vec<(usize, Run, Run)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = starts
-            .iter()
-            .enumerate()
-            .map(|(k, start)| {
-                let back_to = if k == 0 {
-                    0
-                } else {
-                    starts.get(k - 1).map_or(0, |before| before.index)
-                };
-                let on_to = starts.get(k + 1).map_or(last, |after| after.index);
-                let start = *start;
-                let forward = scope.spawn(move || pass(frames, steps, start, on_to, 1));
-                let backward = pass(frames, steps, start, back_to, -1);
-                (k, forward, backward)
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|(k, forward, backward)| (k, forward.join().unwrap_or_default(), backward))
-            .collect()
-    });
+    let threads = std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(1, 8)
+        .min(starts.len().max(1));
+    let chunk = starts.len().div_ceil(threads).max(1);
+    let runs: Vec<(usize, Run, Run)> = if starts.len() <= 2 {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = starts
+                .iter()
+                .enumerate()
+                .map(|(k, start)| {
+                    let back_to = if k == 0 {
+                        0
+                    } else {
+                        starts.get(k - 1).map_or(0, |before| before.index)
+                    };
+                    let on_to = starts.get(k + 1).map_or(last, |after| after.index);
+                    let start = *start;
+                    let forward = scope.spawn(move || pass(frames, steps, start, on_to, 1));
+                    let backward = pass(frames, steps, start, back_to, -1);
+                    (k, forward, backward)
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|(k, forward, backward)| (k, forward.join().unwrap_or_default(), backward))
+                .collect()
+        })
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|worker| {
+                    let lo = worker * chunk;
+                    let hi = (lo + chunk).min(starts.len());
+                    scope.spawn(move || {
+                        let mut out = Vec::with_capacity(hi.saturating_sub(lo));
+                        for k in lo..hi {
+                            let Some(&start) = starts.get(k) else {
+                                continue;
+                            };
+                            let back_to = if k == 0 {
+                                0
+                            } else {
+                                starts.get(k - 1).map_or(0, |before| before.index)
+                            };
+                            let on_to = starts.get(k + 1).map_or(last, |after| after.index);
+                            let forward = pass(frames, steps, start, on_to, 1);
+                            let backward = pass(frames, steps, start, back_to, -1);
+                            out.push((k, forward, backward));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        })
+    };
     let mut spots: Vec<Option<(Spot, f32)>> = vec![None; frames.count];
     let mut offer = |index: usize, spot: Spot, weight: f32| {
         let Some(slot) = spots.get_mut(index) else {
@@ -279,6 +354,7 @@ fn follow_all(frames: &Frames, steps: &[Step], starts: &[Start]) -> Vec<Spot> {
                 (
                     Spot {
                         at: (mix(have.at.0, spot.at.0), mix(have.at.1, spot.at.1)),
+                        size: (mix(have.size.0, spot.size.0), mix(have.size.1, spot.size.1)),
                         score: have.score.max(spot.score),
                         lost: have.lost && spot.lost,
                     },
@@ -320,12 +396,15 @@ fn follow_all(frames: &Frames, steps: &[Step], starts: &[Start]) -> Vec<Spot> {
                 return run;
             };
             let error = (other.centre.0 - end.at.0, other.centre.1 - end.at.1);
+            let size_error = (other.size.0 - end.size.0, other.size.1 - end.size.1);
             let span = other.index.abs_diff(start.index).max(1) as f32;
             run.into_iter()
                 .map(|(index, mut spot)| {
                     let share = index.abs_diff(start.index) as f32 / span;
                     spot.at.0 += error.0 * share;
                     spot.at.1 += error.1 * share;
+                    spot.size.0 = (spot.size.0 + size_error.0 * share).max(2.0);
+                    spot.size.1 = (spot.size.1 + size_error.1 * share).max(2.0);
                     (index, spot)
                 })
                 .collect()
@@ -358,12 +437,14 @@ fn follow_all(frames: &Frames, steps: &[Step], starts: &[Start]) -> Vec<Spot> {
         }
     }
     let fallback = starts.first().map_or((0.0, 0.0), |start| start.centre);
+    let fallback_size = starts.first().map_or((20.0, 20.0), |start| start.size);
     spots
         .into_iter()
         .map(|spot| {
             spot.map_or(
                 Spot {
                     at: fallback,
+                    size: fallback_size,
                     score: 0.0,
                     lost: true,
                 },
@@ -385,6 +466,7 @@ fn pass(
     let Start {
         index: first,
         centre,
+        size: init_size,
         tw,
         th,
     } = start;
@@ -393,20 +475,23 @@ fn pass(
     frames
         .image(first)
         .patch_into(centre, tw, th, &mut given.raw);
-    given.prepare();
+    given.prepare_with_chroma(frames.chroma_view(first), centre);
     let mut template = given.clone();
     let mut tracker = Tracker::default();
     let middle = (frames.width as f64 / 2.0, frames.height as f64 / 2.0);
     let mut at = centre;
+    let mut cur_size = init_size;
     // The box's own movement a frame, beyond the camera's.
     let mut own = (0.0_f32, 0.0_f32);
     let mut lost = false;
     let mut new_shot = false;
     let mut confirming = false;
+    let mut steps_taken = 0_usize;
     let mut found = vec![(
         first,
         Spot {
             at,
+            size: cur_size,
             score: 1.0,
             lost: false,
         },
@@ -436,6 +521,7 @@ fn pass(
             step.motion.inverse()
         };
         let image = frames.image(next_frame);
+        let chroma = frames.chroma_view(next_frame);
         if step.cut {
             new_shot = true;
             own = (0.0, 0.0);
@@ -444,6 +530,13 @@ fn pass(
             let (x, y) = camera.apply((f64::from(at.0), f64::from(at.1)), middle);
             (x as f32, y as f32)
         };
+        if !step.cut {
+            let cam_scale = (camera.scale as f32).clamp(0.92, 1.08);
+            cur_size = (
+                (cur_size.0 * cam_scale).clamp(2.0, frames.width as f32),
+                (cur_size.1 * cam_scale).clamp(2.0, frames.height as f32),
+            );
+        }
         let was_confirming = confirming;
         let spot = if new_shot {
             // Another shot: the box as first given, anywhere in it; taken
@@ -456,8 +549,10 @@ fn pass(
                     lost = true;
                     template = given.clone();
                     at = spot;
+                    cur_size = init_size;
                     Spot {
                         at,
+                        size: cur_size,
                         score,
                         lost: true,
                     }
@@ -466,6 +561,7 @@ fn pass(
                     lost = true;
                     Spot {
                         at,
+                        size: cur_size,
                         score: 0.0,
                         lost: true,
                     }
@@ -474,10 +570,12 @@ fn pass(
         } else {
             let predicted = (carried.0 + own.0, carried.1 + own.1);
             let reach = if lost { 2 * REACH } else { REACH };
-            let mut best = tracker.best_match(&image, &template, predicted, reach);
+            let mut best = tracker.best_match_with_aux(&image, chroma, &template, predicted, reach);
             // The camera's move misread (a person filling the frame): where it was.
             if best.is_none_or(|(_, score)| score < GOOD) {
-                if let Some(other) = tracker.best_match(&image, &template, at, reach) {
+                if let Some(other) =
+                    tracker.best_match_with_aux(&image, chroma, &template, at, reach)
+                {
                     if best.is_none_or(|(_, score)| other.1 > score) {
                         best = Some(other);
                     }
@@ -501,7 +599,9 @@ fn pass(
                 Some((spot, score)) if trusted(spot, score) => {
                     // Held to the box as first given, so small errors don't add up.
                     let mut spot = spot;
-                    if let Some((held, held_score)) = tracker.best_match(&image, &given, spot, 3) {
+                    if let Some((held, held_score)) =
+                        tracker.best_match_with_aux(&image, chroma, &given, spot, 3)
+                    {
                         if held_score >= GOOD && (held.0 - spot.0).hypot(held.1 - spot.1) <= 3.0 {
                             spot = held;
                         }
@@ -512,44 +612,69 @@ fn pass(
                     );
                     at = spot;
                     lost = false;
+                    steps_taken += 1;
+                    // Every few frames, test slight scale drift when matching well.
+                    if steps_taken.is_multiple_of(4) && score >= GOOD && !template.flat() {
+                        let ratio = (cur_size.0 / init_size.0.max(1.0)).clamp(0.45, 2.2);
+                        let base_s = template.scaled_score(&image, at, ratio);
+                        let down_s = template.scaled_score(&image, at, (ratio * 0.95).max(0.45));
+                        let up_s = template.scaled_score(&image, at, (ratio * 1.05).min(2.2));
+                        if up_s > base_s + 0.015 && up_s >= down_s {
+                            cur_size = (
+                                (cur_size.0 * 1.025).min(init_size.0 * 2.2),
+                                (cur_size.1 * 1.025).min(init_size.1 * 2.2),
+                            );
+                        } else if down_s > base_s + 0.015 {
+                            cur_size = (
+                                (cur_size.0 * 0.975).max(init_size.0 * 0.45),
+                                (cur_size.1 * 0.975).max(init_size.1 * 0.45),
+                            );
+                        }
+                    }
                     // Let the pattern follow slow changes (a turning head) when the match is good.
                     if score > 0.7 {
                         image.patch_into(at, tw, th, &mut tracker.fresh);
                         for (old, new) in template.raw.iter_mut().zip(&tracker.fresh) {
                             *old = *old * 0.85 + new * 0.15;
                         }
-                        template.prepare();
+                        template.prepare_with_chroma(chroma, at);
                     }
                     Spot {
                         at,
+                        size: cur_size,
                         score,
                         lost: false,
                     }
                 }
-                _ => match tracker.best_match(&image, &given, carried, 2 * REACH) {
-                    Some((spot, score)) if score >= REFOUND => {
-                        template = given.clone();
-                        own = (0.0, 0.0);
-                        at = spot;
-                        lost = false;
-                        Spot {
-                            at,
-                            score,
-                            lost: false,
+                _ => {
+                    match tracker.best_match_with_aux(&image, chroma, &given, carried, 2 * REACH) {
+                        Some((spot, score)) if score >= REFOUND => {
+                            template = given.clone();
+                            own = (0.0, 0.0);
+                            at = spot;
+                            cur_size = init_size;
+                            lost = false;
+                            Spot {
+                                at,
+                                size: cur_size,
+                                score,
+                                lost: false,
+                            }
+                        }
+                        _ => {
+                            // Out of sight: it rides with the camera.
+                            at = carried;
+                            own = (own.0 * 0.5, own.1 * 0.5);
+                            lost = true;
+                            Spot {
+                                at,
+                                size: cur_size,
+                                score: best.map_or(0.0, |(_, score)| score),
+                                lost: true,
+                            }
                         }
                     }
-                    _ => {
-                        // Out of sight: it rides with the camera.
-                        at = carried;
-                        own = (own.0 * 0.5, own.1 * 0.5);
-                        lost = true;
-                        Spot {
-                            at,
-                            score: best.map_or(0.0, |(_, score)| score),
-                            lost: true,
-                        }
-                    }
-                },
+                }
             }
         };
         // A spot found anywhere in a new shot that the next frame doesn't
@@ -670,14 +795,15 @@ fn moving_parts(
 /// Gaussian window of `sigma` frames centred on each (so it doesn't lag or
 /// cut corners at the ends), never across a cut (the frame after one in
 /// `cuts`). Lost frames count for little.
-fn smooth(spots: &[Spot], cuts: &[usize], sigma: f64) -> Vec<(f32, f32)> {
+fn smooth(spots: &[Spot], cuts: &[usize], sigma: f64) -> Vec<(f32, f32, f32, f32)> {
     let reach = (3.0 * sigma).ceil() as usize;
     let segment = |index: usize| cuts.iter().filter(|cut| **cut <= index).count();
     (0..spots.len())
         .map(|index| {
             let here = segment(index);
-            let (mut s0, mut s1, mut s2, mut sx, mut sxd, mut sy, mut syd) =
-                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            let (mut s0, mut s1, mut s2) = (0.0, 0.0, 0.0);
+            let (mut sx, mut sxd, mut sy, mut syd) = (0.0, 0.0, 0.0, 0.0);
+            let (mut sw, mut swd, mut sh, mut shd) = (0.0, 0.0, 0.0, 0.0);
             for other in index.saturating_sub(reach)..(index + reach + 1).min(spots.len()) {
                 let Some(spot) = spots.get(other) else {
                     continue;
@@ -691,6 +817,7 @@ fn smooth(spots: &[Spot], cuts: &[usize], sigma: f64) -> Vec<(f32, f32)> {
                     weight *= 0.05;
                 }
                 let (x, y) = (f64::from(spot.at.0), f64::from(spot.at.1));
+                let (w, h) = (f64::from(spot.size.0), f64::from(spot.size.1));
                 s0 += weight;
                 s1 += weight * d;
                 s2 += weight * d * d;
@@ -698,20 +825,394 @@ fn smooth(spots: &[Spot], cuts: &[usize], sigma: f64) -> Vec<(f32, f32)> {
                 sxd += weight * x * d;
                 sy += weight * y;
                 syd += weight * y * d;
+                sw += weight * w;
+                swd += weight * w * d;
+                sh += weight * h;
+                shd += weight * h * d;
             }
             let det = s0 * s2 - s1 * s1;
             if s0 <= 0.0 {
-                return spots.get(index).map_or((0.0, 0.0), |spot| spot.at);
+                return spots.get(index).map_or((0.0, 0.0, 20.0, 20.0), |spot| {
+                    (spot.at.0, spot.at.1, spot.size.0, spot.size.1)
+                });
             }
             if det.abs() < 1e-9 {
-                return ((sx / s0) as f32, (sy / s0) as f32);
+                return (
+                    (sx / s0) as f32,
+                    (sy / s0) as f32,
+                    (sw / s0) as f32,
+                    (sh / s0) as f32,
+                );
             }
             (
                 ((s2 * sx - s1 * sxd) / det) as f32,
                 ((s2 * sy - s1 * syd) / det) as f32,
+                ((s2 * sw - s1 * swd) / det) as f32,
+                ((s2 * sh - s1 * shd) / det) as f32,
             )
         })
         .collect()
+}
+
+/// Hybrid face-detector guidance: runs the built-in face detector (cached per
+/// file in `faces-v1.json` / `faces-yunet-v1.json`) and, if any user anchor
+/// lies on a detected face, associates that person across `[from, to]` using
+/// camera-motion prediction + YCbCr appearance histograms, returning the user
+/// anchors augmented with automatic face anchors (preserving user padding).
+#[allow(clippy::too_many_arguments)]
+fn face_guided_anchors(
+    path: &Path,
+    size: (u32, u32),
+    from: f64,
+    to: f64,
+    rate: f64,
+    sx: f64,
+    sy: f64,
+    frames: &Frames,
+    steps: &[Step],
+    anchors: &[Anchor],
+) -> Vec<Anchor> {
+    let face_rate = crate::faces::RATE;
+    let first_idx = (from * face_rate).floor() as i64;
+    let last_idx = (to * face_rate).ceil() as i64;
+    let indexes: BTreeSet<i64> = (first_idx..=last_idx).collect();
+    let Ok(detected) = crate::faces::detect(path, size, &indexes) else {
+        return anchors.to_vec();
+    };
+    if detected.is_empty() {
+        return anchors.to_vec();
+    }
+    let (source_w, source_h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
+    let to_px = |f: [f32; 4]| -> [f64; 4] {
+        [
+            f64::from(f[0]) * source_w,
+            f64::from(f[1]) * source_h,
+            f64::from(f[2]) * source_w,
+            f64::from(f[3]) * source_h,
+        ]
+    };
+    let box_iou = |a: [f64; 4], b: [f64; 4]| -> f64 {
+        let iw = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+        let ih = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+        let inter = iw * ih;
+        let aa = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+        let ba = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+        let union = aa + ba - inter;
+        if union <= 1e-6 {
+            0.0
+        } else {
+            inter / union
+        }
+    };
+    let box_centre = |b: [f64; 4]| ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+    let box_wh = |b: [f64; 4]| ((b[2] - b[0]).abs().max(2.0), (b[3] - b[1]).abs().max(2.0));
+
+    let frame_of = |t: f64| -> usize {
+        (((t - from) * rate).round().max(0.0) as usize).min(frames.count.saturating_sub(1))
+    };
+    let middle = (frames.width as f64 / 2.0, frames.height as f64 / 2.0);
+    // Propagate a point & box scale in looked-at pixels between two frame indices
+    // using camera motion; returns None if a shot cut lies in between.
+    let carry = |from_f: usize,
+                 to_f: usize,
+                 pt: (f64, f64),
+                 scale_wh: (f64, f64)|
+     -> Option<((f64, f64), (f64, f64))> {
+        let mut p = pt;
+        let mut wh = scale_wh;
+        if to_f >= from_f {
+            for idx in from_f..to_f {
+                let step = steps.get(idx).copied().unwrap_or(Step::STILL);
+                if step.cut {
+                    return None;
+                }
+                p = step.motion.apply(p, middle);
+                let sc = step.motion.scale.clamp(0.92, 1.08);
+                wh = (wh.0 * sc, wh.1 * sc);
+            }
+        } else {
+            for idx in (to_f..from_f).rev() {
+                let step = steps.get(idx).copied().unwrap_or(Step::STILL);
+                if step.cut {
+                    return None;
+                }
+                let inv = step.motion.inverse();
+                p = inv.apply(p, middle);
+                let sc = inv.scale.clamp(0.92, 1.08);
+                wh = (wh.0 * sc, wh.1 * sc);
+            }
+        }
+        Some((p, wh))
+    };
+
+    struct FaceSeed {
+        anchor_idx: usize,
+        det_idx: i64,
+        face_px: [f64; 4],
+        pad: (f64, f64, f64, f64),
+    }
+    struct FaceCand {
+        cost: f64,
+        face_px: [f64; 4],
+        pt: (f64, f64),
+        wh: (f64, f64),
+        hist: ColorHist,
+    }
+
+    // Match each user anchor to a detected face within ±1.0 s.
+    let mut matched_seeds: Vec<FaceSeed> = Vec::new();
+    for (ai, anchor) in anchors.iter().enumerate() {
+        let target_idx = (anchor.at * face_rate).round() as i64;
+        let (acx, acy) = box_centre(anchor.region);
+        let (aw, ah) = box_wh(anchor.region);
+        let mut best_match: Option<(f64, i64, [f64; 4])> = None;
+        for delta in [0_i64, 1, -1, 2, -2] {
+            let idx = target_idx + delta;
+            let Some(list) = detected.get(&idx) else {
+                continue;
+            };
+            for &raw in list {
+                let fpx = to_px(raw);
+                let (fcx, fcy) = box_centre(fpx);
+                let (fw, fh) = box_wh(fpx);
+                let iou = box_iou(anchor.region, fpx);
+                let dist = (acx - fcx).hypot(acy - fcy);
+                let ratio_h = ah / fh;
+                let close = dist <= 0.85 * fw.max(fh) && (0.35..=2.8).contains(&ratio_h);
+                if iou >= 0.15 || close {
+                    let score = iou + 1.0 / (1.0 + dist / fh.max(1.0)) - 0.15 * delta.abs() as f64;
+                    if best_match.is_none_or(|(best_s, _, _)| score > best_s) {
+                        best_match = Some((score, idx, fpx));
+                    }
+                }
+            }
+            if best_match.is_some() && delta == 0 {
+                break;
+            }
+        }
+        if let Some((_, fidx, fpx)) = best_match {
+            let (fcx, fcy) = box_centre(fpx);
+            let (fw, fh) = box_wh(fpx);
+            let pad = (
+                (aw / fw).clamp(0.7, 2.5),
+                (ah / fh).clamp(0.7, 2.5),
+                ((acx - fcx) / fw).clamp(-0.4, 0.4),
+                ((acy - fcy) / fh).clamp(-0.4, 0.4),
+            );
+            matched_seeds.push(FaceSeed {
+                anchor_idx: ai,
+                det_idx: fidx,
+                face_px: fpx,
+                pad,
+            });
+        }
+    }
+    if matched_seeds.is_empty() {
+        return anchors.to_vec();
+    }
+
+    let sorted_idxs: Vec<i64> = detected.keys().copied().collect();
+    let mut out: Vec<Anchor> = anchors.to_vec();
+    let mut emitted_idxs: BTreeSet<i64> = BTreeSet::new();
+
+    for (seed_pos, seed) in matched_seeds.iter().enumerate() {
+        let ai = seed.anchor_idx;
+        let seed_idx = seed.det_idx;
+        let seed_face_px = seed.face_px;
+        let (pad_w, pad_h, off_x, off_y) = seed.pad;
+        let seed_anchor_at = anchors
+            .get(ai)
+            .map_or(seed_idx as f64 / face_rate, |a| a.at);
+        let seed_frame = frame_of(seed_anchor_at);
+        let (scx, scy) = box_centre(seed_face_px);
+        let (sw, sh) = box_wh(seed_face_px);
+        let ref_hist = frames.color_hist(seed_frame, (scx * sx, scy * sy), (sw * sx, sh * sy));
+
+        let prev_user_idx = seed_pos
+            .checked_sub(1)
+            .and_then(|p| matched_seeds.get(p))
+            .map(|s| s.det_idx);
+        let next_user_idx = matched_seeds.get(seed_pos + 1).map(|s| s.det_idx);
+
+        for dir in [1_i64, -1_i64] {
+            let mut cur_idx = seed_idx;
+            let mut cur_time = seed_idx as f64 / face_rate;
+            let mut cur_frame = frame_of(cur_time);
+            let mut cur_pt = (scx * sx, scy * sy);
+            let mut cur_wh = (sw * sx, sh * sy);
+            let mut cur_vel = (0.0_f64, 0.0_f64);
+            let mut cur_hist = ref_hist;
+
+            let candidates_order: Vec<i64> = if dir > 0 {
+                sorted_idxs
+                    .iter()
+                    .copied()
+                    .filter(|&i| i > seed_idx && next_user_idx.is_none_or(|n| i < n))
+                    .collect()
+            } else {
+                sorted_idxs
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&i| i < seed_idx && prev_user_idx.is_none_or(|p| i > p))
+                    .collect()
+            };
+
+            for det_idx in candidates_order {
+                let det_time = det_idx as f64 / face_rate;
+                if det_time < from - 0.05 || det_time > to + 0.05 {
+                    continue;
+                }
+                let det_frame = frame_of(det_time);
+                let Some((cam_pt, cam_wh)) = carry(cur_frame, det_frame, cur_pt, cur_wh) else {
+                    // Stop extending across a shot cut.
+                    break;
+                };
+                let dt = (det_time - cur_time).abs().max(0.05);
+                let Some(faces_here) = detected.get(&det_idx) else {
+                    continue;
+                };
+                if faces_here.is_empty() {
+                    continue;
+                }
+                let long_gap = dt > 3.0;
+                let single_face = faces_here.len() == 1;
+                let pred_pt = (
+                    cam_pt.0 + cur_vel.0 * dt.min(0.5),
+                    cam_pt.1 + cur_vel.1 * dt.min(0.5),
+                );
+                let min_ratio = if long_gap && single_face {
+                    0.25
+                } else if long_gap {
+                    0.55
+                } else {
+                    (0.52 - 0.08 * dt.min(2.0)).max(0.32)
+                };
+                let max_ratio = if long_gap && single_face {
+                    3.5
+                } else if long_gap {
+                    1.8
+                } else {
+                    (1.90 + 0.35 * dt.min(2.0)).min(3.0)
+                };
+                let min_app = if long_gap {
+                    if single_face {
+                        0.44
+                    } else {
+                        0.58
+                    }
+                } else {
+                    0.42
+                };
+
+                let mut best: Option<FaceCand> = None;
+                for &raw in faces_here {
+                    let fpx = to_px(raw);
+                    let (fcx, fcy) = box_centre(fpx);
+                    let (fw, fh) = box_wh(fpx);
+                    let c_pt = (fcx * sx, fcy * sy);
+                    let c_wh = (fw * sx, fh * sy);
+                    let ratio = c_wh.1 / cam_wh.1.max(2.0);
+                    if ratio < min_ratio || ratio > max_ratio {
+                        continue;
+                    }
+                    let d_pred = (c_pt.0 - pred_pt.0).hypot(c_pt.1 - pred_pt.1);
+                    let d_cam = (c_pt.0 - cam_pt.0).hypot(c_pt.1 - cam_pt.1);
+                    let dist = d_pred.min(d_cam);
+                    let ref_h = cam_wh.1.max(c_wh.1).max(8.0);
+                    let max_dist = if long_gap && single_face {
+                        (frames.width as f64 * 0.45).max(ref_h * 3.0)
+                    } else if long_gap {
+                        ref_h * 2.5
+                    } else {
+                        (ref_h * (1.3 + 0.65 * dt.min(3.0)))
+                            .max(frames.width as f64 * 0.12 * dt.min(2.0))
+                    };
+                    if dist > max_dist {
+                        continue;
+                    }
+                    let c_hist = frames.color_hist(det_frame, c_pt, c_wh);
+                    let app = hist_sim(&c_hist, &ref_hist).max(hist_sim(&c_hist, &cur_hist));
+                    if app < min_app {
+                        continue;
+                    }
+                    let scale_pen = (ratio.ln().abs()) * 0.4;
+                    let cost = (dist / ref_h + scale_pen) / (0.35 + f64::from(app));
+                    if best.as_ref().is_none_or(|b| cost < b.cost) {
+                        best = Some(FaceCand {
+                            cost,
+                            face_px: fpx,
+                            pt: c_pt,
+                            wh: c_wh,
+                            hist: c_hist,
+                        });
+                    }
+                }
+                if let Some(FaceCand {
+                    face_px: fpx,
+                    pt: c_pt,
+                    wh: c_wh,
+                    hist: c_hist,
+                    ..
+                }) = best
+                {
+                    let (fcx, fcy) = box_centre(fpx);
+                    let (fw, fh) = box_wh(fpx);
+                    let near_user = anchors.iter().any(|a| (a.at - det_time).abs() < 0.2);
+                    if !near_user && emitted_idxs.insert(det_idx) {
+                        let pw = fw * pad_w;
+                        let ph = fh * pad_h;
+                        let pcx = fcx + off_x * fw;
+                        let pcy = fcy + off_y * fh;
+                        out.push(Anchor {
+                            at: det_time.clamp(from, to),
+                            region: [
+                                (pcx - pw / 2.0).clamp(0.0, source_w),
+                                (pcy - ph / 2.0).clamp(0.0, source_h),
+                                (pcx + pw / 2.0).clamp(0.0, source_w),
+                                (pcy + ph / 2.0).clamp(0.0, source_h),
+                            ],
+                        });
+                    }
+                    // Smooth velocity update in looked-at pixels per second.
+                    let step_dt = (det_time - cur_time).abs().max(0.05);
+                    let inst_vx = (c_pt.0 - cam_pt.0) / step_dt;
+                    let inst_vy = (c_pt.1 - cam_pt.1) / step_dt;
+                    cur_vel = (
+                        0.5 * cur_vel.0 + 0.5 * inst_vx,
+                        0.5 * cur_vel.1 + 0.5 * inst_vy,
+                    );
+                    for (o, n) in cur_hist.bins.iter_mut().zip(&c_hist.bins) {
+                        *o = *o * 0.8 + *n * 0.2;
+                    }
+                    cur_idx = det_idx;
+                    cur_time = det_time;
+                    cur_frame = det_frame;
+                    cur_pt = c_pt;
+                    cur_wh = c_wh;
+                }
+                let _ = cur_idx;
+            }
+        }
+    }
+    out
+}
+
+/// Compact 16-bin Y + 16-bin U + 16-bin V histogram for scale- and rotation-
+/// invariant face appearance matching.
+#[derive(Clone, Copy)]
+struct ColorHist {
+    bins: [f32; 48],
+    has_chroma: bool,
+}
+
+fn hist_sim(a: &ColorHist, b: &ColorHist) -> f32 {
+    let channels = if a.has_chroma && b.has_chroma { 3 } else { 1 };
+    let mut sum = 0.0_f32;
+    for (&va, &vb) in a.bins.iter().zip(&b.bins).take(channels * 16) {
+        sum += (va * vb).sqrt();
+    }
+    (sum / channels as f32).clamp(0.0, 1.0)
 }
 
 /// The box's centre in every frame from one start, as before several starts
@@ -727,6 +1228,7 @@ fn follow(
     let starts = [Start {
         index: start,
         centre,
+        size: (tw as f32, th as f32),
         tw,
         th,
     }];
@@ -740,50 +1242,211 @@ fn even(value: f64) -> usize {
     ((value.round() as usize) / 2 * 2).max(2)
 }
 
-/// Greyscale frames, `rate` a second, one after another.
+/// Read-only view of one frame's half-resolution U and V chroma planes.
+#[derive(Clone, Copy)]
+struct ChromaView<'a> {
+    cw: usize,
+    ch: usize,
+    u: &'a [u8],
+    v: &'a [u8],
+}
+
+impl ChromaView<'_> {
+    fn at(plane: &[u8], cw: usize, ch: usize, x: i64, y: i64) -> f32 {
+        let x = x.clamp(0, cw.saturating_sub(1) as i64) as usize;
+        let y = y.clamp(0, ch.saturating_sub(1) as i64) as usize;
+        plane.get(y * cw + x).map_or(128.0, |p| f32::from(*p))
+    }
+
+    fn u_at(&self, x: i64, y: i64) -> f32 {
+        Self::at(self.u, self.cw, self.ch, x, y)
+    }
+
+    fn v_at(&self, x: i64, y: i64) -> f32 {
+        Self::at(self.v, self.cw, self.ch, x, y)
+    }
+
+    fn u_row(&self, x: i64, y: i64, n: usize) -> Option<&[u8]> {
+        if x < 0 || y < 0 || x as usize + n > self.cw || y as usize >= self.ch {
+            return None;
+        }
+        let start = y as usize * self.cw + x as usize;
+        self.u.get(start..start + n)
+    }
+
+    fn v_row(&self, x: i64, y: i64, n: usize) -> Option<&[u8]> {
+        if x < 0 || y < 0 || x as usize + n > self.cw || y as usize >= self.ch {
+            return None;
+        }
+        let start = y as usize * self.cw + x as usize;
+        self.v.get(start..start + n)
+    }
+}
+
+/// Decoded frames, `rate` a second, one after another (zero-copy YUV420p or greyscale).
 pub(crate) struct Frames {
     pub width: usize,
     pub height: usize,
     pub count: usize,
-    pixels: Vec<u8>,
+    /// Interleaved frames: each frame is `frame_stride` bytes (Y, optionally followed by U and V).
+    raw: Vec<u8>,
+    frame_stride: usize,
+    has_chroma: bool,
     /// The camera's move from each frame to the next, worked out once.
     steps: OnceLock<Vec<Step>>,
 }
 
 impl Frames {
+    #[cfg(test)]
     fn new(width: usize, height: usize, pixels: Vec<u8>) -> Self {
         let size = (width * height).max(1);
-        let mut pixels = pixels;
-        pixels.truncate(pixels.len() / size * size);
+        let mut raw = pixels;
+        raw.truncate(raw.len() / size * size);
         Self {
             width,
             height,
-            count: pixels.len() / size,
-            pixels,
+            count: raw.len() / size,
+            raw,
+            frame_stride: size,
+            has_chroma: false,
             steps: OnceLock::new(),
         }
+    }
+
+    fn from_yuv420(width: usize, height: usize, mut raw: Vec<u8>) -> Self {
+        let y_size = (width * height).max(1);
+        let cw = (width / 2).max(1);
+        let ch = (height / 2).max(1);
+        let uv_size = cw * ch;
+        let frame_stride = y_size + 2 * uv_size;
+        let count = raw.len() / frame_stride;
+        raw.truncate(count * frame_stride);
+        Self {
+            width,
+            height,
+            count,
+            raw,
+            frame_stride,
+            has_chroma: true,
+            steps: OnceLock::new(),
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        self.raw.len()
     }
 
     /// The camera's move from each frame to the next (`count − 1` of them).
     pub fn steps(&self) -> &[Step] {
         self.steps.get_or_init(|| {
-            let small: Vec<Small> = (0..self.count)
-                .map(|index| Small::of(&self.image(index)))
-                .collect();
+            let threads = std::thread::available_parallelism()
+                .map_or(2, std::num::NonZeroUsize::get)
+                .clamp(1, 8)
+                .min(self.count.max(1));
+            let chunk = self.count.div_ceil(threads).max(1);
+            let small: Vec<Small> = std::thread::scope(|scope| {
+                let parts: Vec<_> = (0..threads)
+                    .map(|worker| {
+                        let lo = worker * chunk;
+                        let hi = (lo + chunk).min(self.count);
+                        scope.spawn(move || {
+                            (lo..hi)
+                                .map(|index| Small::of(&self.image(index)))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                parts
+                    .into_iter()
+                    .flat_map(|part| part.join().unwrap_or_default())
+                    .collect()
+            });
             motion::steps(&small)
         })
     }
 
     pub fn image(&self, index: usize) -> Image<'_> {
-        let size = self.width * self.height;
+        let y_size = self.width * self.height;
+        let start = index * self.frame_stride;
         Image {
-            pixels: self
-                .pixels
-                .get(index * size..(index + 1) * size)
-                .unwrap_or_default(),
+            pixels: self.raw.get(start..start + y_size).unwrap_or_default(),
             width: self.width,
             height: self.height,
         }
+    }
+
+    fn chroma_view(&self, index: usize) -> Option<ChromaView<'_>> {
+        if !self.has_chroma {
+            return None;
+        }
+        let y_size = self.width * self.height;
+        let cw = (self.width / 2).max(1);
+        let ch = (self.height / 2).max(1);
+        let uv_size = cw * ch;
+        let base = index * self.frame_stride + y_size;
+        Some(ChromaView {
+            cw,
+            ch,
+            u: self.raw.get(base..base + uv_size)?,
+            v: self.raw.get(base + uv_size..base + 2 * uv_size)?,
+        })
+    }
+
+    /// YCbCr appearance histogram over the inner 70% of `(centre, wh)` at `frame`.
+    fn color_hist(&self, frame: usize, centre: (f64, f64), wh: (f64, f64)) -> ColorHist {
+        let img = self.image(frame);
+        let chroma = self.chroma_view(frame);
+        let mut bins = [0.0_f32; 48];
+        let hw = (wh.0 * 0.35).max(2.0);
+        let hh = (wh.1 * 0.35).max(2.0);
+        let x0 = ((centre.0 - hw).floor() as i64).clamp(0, self.width.saturating_sub(1) as i64);
+        let x1 = ((centre.0 + hw).ceil() as i64).clamp(x0 + 1, self.width as i64);
+        let y0 = ((centre.1 - hh).floor() as i64).clamp(0, self.height.saturating_sub(1) as i64);
+        let y1 = ((centre.1 + hh).ceil() as i64).clamp(y0 + 1, self.height as i64);
+        let mut y_count = 0.0_f32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let bin = ((img.at(x, y) as usize) >> 4).min(15);
+                if let Some(slot) = bins.get_mut(bin) {
+                    *slot += 1.0;
+                }
+                y_count += 1.0;
+            }
+        }
+        if y_count > 0.0 {
+            for slot in bins.iter_mut().take(16) {
+                *slot /= y_count;
+            }
+        }
+        let has_chroma = if let Some(cv) = chroma {
+            let cx0 = (x0 / 2).clamp(0, cv.cw.saturating_sub(1) as i64);
+            let cx1 = ((x1 + 1) / 2).clamp(cx0 + 1, cv.cw as i64);
+            let cy0 = (y0 / 2).clamp(0, cv.ch.saturating_sub(1) as i64);
+            let cy1 = ((y1 + 1) / 2).clamp(cy0 + 1, cv.ch as i64);
+            let mut uv_count = 0.0_f32;
+            for y in cy0..cy1 {
+                for x in cx0..cx1 {
+                    let ub = ((cv.u_at(x, y) as usize) >> 4).min(15);
+                    let vb = ((cv.v_at(x, y) as usize) >> 4).min(15);
+                    if let Some(slot) = bins.get_mut(16 + ub) {
+                        *slot += 1.0;
+                    }
+                    if let Some(slot) = bins.get_mut(32 + vb) {
+                        *slot += 1.0;
+                    }
+                    uv_count += 1.0;
+                }
+            }
+            if uv_count > 0.0 {
+                for slot in bins.iter_mut().skip(16).take(32) {
+                    *slot /= uv_count;
+                }
+            }
+            true
+        } else {
+            false
+        };
+        ColorHist { bins, has_chroma }
     }
 }
 
@@ -847,7 +1510,7 @@ pub(crate) fn frames(
         && kept
             .frames
             .values()
-            .map(|(frames, _)| frames.pixels.len())
+            .map(|(frames, _)| frames.byte_len())
             .sum::<usize>()
             > KEEP_BYTES
     {
@@ -955,6 +1618,9 @@ fn decode_native(
     // A long span is read in a few stretches side by side (each its own
     // decoder session): the hardware keeps up with more than one.
     let parts = (count / 150).clamp(1, 3);
+    let cw = (width / 2).max(1);
+    let ch = (height / 2).max(1);
+    let frame_stride = width * height + 2 * cw * ch;
     let read_part = |part: usize| -> Result<Vec<u8>, String> {
         let (first, last) = (count * part / parts, count * (part + 1) / parts);
         let open = || crate::mac_media::Reader::open(path, width as u32, height as u32);
@@ -964,7 +1630,9 @@ fn decode_native(
         // before then is a real one.
         let (end, _) = reader.span();
         let mut bgra = vec![0_u8; width * height * 4];
-        let mut pixels = Vec::with_capacity((last - first) * width * height);
+        let mut raw = Vec::with_capacity((last - first) * frame_stride);
+        let mut u_frame = Vec::with_capacity(cw * ch);
+        let mut v_frame = Vec::with_capacity(cw * ch);
         for index in first..last {
             let time = from + index as f64 / rate;
             if time >= end {
@@ -992,12 +1660,28 @@ fn decode_native(
                         format!("reading {} at {time:.2}s: {error}", path.display())
                     })?;
             }
-            // BT.601 luma, as FFmpeg's gray.
-            pixels.extend(bgra.as_chunks::<4>().0.iter().map(|[b, g, r, _]| {
-                ((77 * u32::from(*r) + 150 * u32::from(*g) + 29 * u32::from(*b) + 128) >> 8) as u8
-            }));
+            // BT.601 luma and subsampled chroma (2×2 top-left sample), matching FFmpeg yuv420p.
+            u_frame.clear();
+            v_frame.clear();
+            for (y, row) in bgra.chunks_exact(width * 4).take(height).enumerate() {
+                let take_uv = (y & 1) == 0 && (y / 2) < ch;
+                for (x, [b, g, r, _]) in row.as_chunks::<4>().0.iter().enumerate() {
+                    let (r_i, g_i, b_i) = (i32::from(*r), i32::from(*g), i32::from(*b));
+                    raw.push(((77 * r_i + 150 * g_i + 29 * b_i + 128) >> 8) as u8);
+                    if take_uv && (x & 1) == 0 && (x / 2) < cw {
+                        let u = (((-43 * r_i - 84 * g_i + 127 * b_i + 128) >> 8) + 128)
+                            .clamp(0, 255) as u8;
+                        let v = (((127 * r_i - 106 * g_i - 21 * b_i + 128) >> 8) + 128)
+                            .clamp(0, 255) as u8;
+                        u_frame.push(u);
+                        v_frame.push(v);
+                    }
+                }
+            }
+            raw.extend_from_slice(&u_frame);
+            raw.extend_from_slice(&v_frame);
         }
-        Ok(pixels)
+        Ok(raw)
     };
     let read: Vec<Result<Vec<u8>, String>> = std::thread::scope(|scope| {
         let reads: Vec<_> = (0..parts)
@@ -1011,17 +1695,17 @@ fn decode_native(
             })
             .collect()
     });
-    let mut pixels = Vec::with_capacity(count * width * height);
+    let mut raw = Vec::with_capacity(count * frame_stride);
     for (part, read) in read.into_iter().enumerate() {
-        let read = read?;
+        let part_raw = read?;
         let whole =
-            read.len() == (count * (part + 1) / parts - count * part / parts) * width * height;
-        pixels.extend(read);
+            part_raw.len() == (count * (part + 1) / parts - count * part / parts) * frame_stride;
+        raw.extend(part_raw);
         if !whole {
             break;
         }
     }
-    Ok(Frames::new(width, height, pixels))
+    Ok(Frames::from_yuv420(width, height, raw))
 }
 
 fn decode_ffmpeg(
@@ -1053,7 +1737,7 @@ fn decode_ffmpeg(
         .args([
             "-an",
             "-vf",
-            &format!("fps={rate},scale={width}:{height}:flags=area,format=gray"),
+            &format!("fps={rate},scale={width}:{height}:flags=fast_bilinear,format=yuv420p"),
             "-f",
             "rawvideo",
             "pipe:1",
@@ -1088,7 +1772,7 @@ fn decode_ffmpeg(
             path.display()
         ));
     }
-    Ok(Frames::new(width, height, pixels))
+    Ok(Frames::from_yuv420(width, height, pixels))
 }
 
 pub(crate) struct Image<'a> {
@@ -1158,6 +1842,9 @@ struct Template {
     raw: Vec<f32>,
     full: Weighted,
     half: Weighted,
+    /// Optional half-resolution chroma (U and V) templates for color-aware matching.
+    u_half: Vec<f32>,
+    v_half: Vec<f32>,
     mean: f32,
 }
 
@@ -1234,10 +1921,22 @@ impl Weighted {
             let row_y = top + y as i64;
             match image.row(left, row_y, w) {
                 Some(row) => {
-                    for ((pixel, t), weight) in row.iter().zip(wanted).zip(weights) {
-                        let value = f32::from(*pixel);
+                    let (rc, r_rem) = row.as_chunks::<8>();
+                    let (wc, w_rem) = wanted.as_chunks::<8>();
+                    let (wg, g_rem) = weights.as_chunks::<8>();
+                    for ((rp, tp), wp) in rc.iter().zip(wc).zip(wg) {
+                        for ((&p, &t), &wt) in rp.iter().zip(tp).zip(wp) {
+                            let value = f32::from(p);
+                            dot += value * t;
+                            let weighted = wt * value;
+                            sum += weighted;
+                            squares += weighted * value;
+                        }
+                    }
+                    for ((&p, &t), &wt) in r_rem.iter().zip(w_rem).zip(g_rem) {
+                        let value = f32::from(p);
                         dot += value * t;
-                        let weighted = weight * value;
+                        let weighted = wt * value;
                         sum += weighted;
                         squares += weighted * value;
                     }
@@ -1272,6 +1971,8 @@ impl Template {
             raw: Vec::with_capacity(tw * th),
             full: Weighted::new(tw, th),
             half: Weighted::new(tw / 2, th / 2),
+            u_half: Vec::new(),
+            v_half: Vec::new(),
             mean: 0.0,
         }
     }
@@ -1292,6 +1993,110 @@ impl Template {
             }
         }
         self.half.set(&half);
+    }
+
+    fn prepare_with_chroma(&mut self, chroma: Option<ChromaView<'_>>, centre: (f32, f32)) {
+        self.prepare();
+        let Some(cv) = chroma else {
+            return;
+        };
+        let (hw, hh) = (self.tw / 2, self.th / 2);
+        if hw < 3 || hh < 3 {
+            return;
+        }
+        let (left, top) = corner(centre, self.tw, self.th);
+        let (cx0, cy0) = (left.div_euclid(2), top.div_euclid(2));
+        if self.u_half.len() != hw * hh {
+            self.u_half.clear();
+            self.v_half.clear();
+            for y in 0..hh as i64 {
+                for x in 0..hw as i64 {
+                    self.u_half.push(cv.u_at(cx0 + x, cy0 + y));
+                    self.v_half.push(cv.v_at(cx0 + x, cy0 + y));
+                }
+            }
+        } else {
+            for y in 0..hh {
+                for x in 0..hw {
+                    let slot = y * hw + x;
+                    let nu = cv.u_at(cx0 + x as i64, cy0 + y as i64);
+                    let nv = cv.v_at(cx0 + x as i64, cy0 + y as i64);
+                    if let Some(ou) = self.u_half.get_mut(slot) {
+                        *ou = *ou * 0.85 + nu * 0.15;
+                    }
+                    if let Some(ov) = self.v_half.get_mut(slot) {
+                        *ov = *ov * 0.85 + nv * 0.15;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Weighted chroma similarity in `[0, 1]` at full-res top-left `(left, top)`.
+    fn chroma_score(&self, cv: ChromaView<'_>, left: i64, top: i64) -> Option<f32> {
+        let (hw, hh) = (self.half.width, self.half.height);
+        if hw < 3 || hh < 3 || self.u_half.len() != hw * hh || self.v_half.len() != hw * hh {
+            return None;
+        }
+        let (cx0, cy0) = (left.div_euclid(2), top.div_euclid(2));
+        let mut diff_sum = 0.0_f32;
+        for y in 0..hh {
+            let row_y = cy0 + y as i64;
+            let base = y * hw;
+            let weights = self.half.weights.get(base..base + hw)?;
+            let tu = self.u_half.get(base..base + hw)?;
+            let tv = self.v_half.get(base..base + hw)?;
+            if let (Some(ur), Some(vr)) = (cv.u_row(cx0, row_y, hw), cv.v_row(cx0, row_y, hw)) {
+                for (((&u, &v), (&mu, &mv)), &w) in
+                    ur.iter().zip(vr).zip(tu.iter().zip(tv)).zip(weights)
+                {
+                    diff_sum += w * ((f32::from(u) - mu).abs() + (f32::from(v) - mv).abs());
+                }
+            } else {
+                for (x, ((&mu, &mv), &w)) in tu.iter().zip(tv).zip(weights).enumerate() {
+                    let u = cv.u_at(cx0 + x as i64, row_y);
+                    let v = cv.v_at(cx0 + x as i64, row_y);
+                    diff_sum += w * ((u - mu).abs() + (v - mv).abs());
+                }
+            }
+        }
+        let mad = diff_sum / self.half.weight_sum.max(1e-6);
+        Some(1.0 - (mad / 30.0).clamp(0.0, 1.0))
+    }
+
+    /// Weighted NCC at `centre` sampled at relative scale `scale` (1.0 = native template size).
+    fn scaled_score(&self, image: &Image, centre: (f32, f32), scale: f32) -> f32 {
+        let (w, h) = (self.half.width, self.half.height);
+        if w < 3 || h < 3 || self.half.norm < 1e-6 {
+            return 0.0;
+        }
+        let step_x = (self.tw as f32 * scale) / w as f32;
+        let step_y = (self.th as f32 * scale) / h as f32;
+        let x0 = centre.0 - 0.5 * self.tw as f32 * scale + 0.5 * step_x;
+        let y0 = centre.1 - 0.5 * self.th as f32 * scale + 0.5 * step_y;
+        let (mut dot, mut sum, mut squares) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for y in 0..h {
+            let sy = y0 + y as f32 * step_y;
+            for x in 0..w {
+                let slot = y * w + x;
+                let (Some(&t), Some(&weight)) =
+                    (self.half.centred.get(slot), self.half.weights.get(slot))
+                else {
+                    continue;
+                };
+                let value = image.sample(x0 + x as f32 * step_x, sy);
+                dot += value * t;
+                let weighted = weight * value;
+                sum += weighted;
+                squares += weighted * value;
+            }
+        }
+        let energy = squares - sum * sum / self.half.weight_sum.max(1e-6);
+        if energy < 1e-3 {
+            0.0
+        } else {
+            dot / (energy.sqrt() * self.half.norm)
+        }
     }
 
     /// Weights the box's pixels by `emphasis` (tw × th, 0–1) on top of the
@@ -1362,17 +2167,59 @@ impl Tracker {
         near: (f32, f32),
         reach: i32,
     ) -> Option<((f32, f32), f32)> {
+        self.best_match_with_aux(image, None, template, near, reach)
+    }
+
+    fn best_match_with_aux(
+        &mut self,
+        image: &Image,
+        chroma: Option<ChromaView<'_>>,
+        template: &Template,
+        near: (f32, f32),
+        reach: i32,
+    ) -> Option<((f32, f32), f32)> {
         let (tw, th) = (template.tw, template.th);
         if template.flat() {
             // A flat template (a solid block): match its brightness and edges instead.
             return self.best_flat(image, template, near, reach);
         }
         let (left, top) = corner(near, tw, th);
-        let score_at = |dx: i32, dy: i32| {
+        let luma_at = |dx: i32, dy: i32| {
             template
                 .full
                 .score(image, left + i64::from(dx), top + i64::from(dy))
         };
+        let blend_chroma = |luma: f32, dx: i32, dy: i32| {
+            if luma > 0.1 {
+                if let Some(cv) = chroma {
+                    if let Some(cs) =
+                        template.chroma_score(cv, left + i64::from(dx), top + i64::from(dy))
+                    {
+                        return 0.85 * luma + 0.15 * cs;
+                    }
+                }
+            }
+            luma
+        };
+        // Fast path: when the predicted position is already a sharp local peak,
+        // skip the coarse-to-fine search completely.
+        if reach >= 2 {
+            let s0 = luma_at(0, 0);
+            if s0 >= 0.90 {
+                let smx = luma_at(-1, 0);
+                let spx = luma_at(1, 0);
+                let smy = luma_at(0, -1);
+                let spy = luma_at(0, 1);
+                if s0 >= smx && s0 >= spx && s0 >= smy && s0 >= spy {
+                    let combined = blend_chroma(s0, 0, 0);
+                    if combined >= 0.84 {
+                        let fx = motion::parabola(smx, s0, spx);
+                        let fy = motion::parabola(smy, s0, spy);
+                        return Some(((near.0 + fx, near.1 + fy), combined));
+                    }
+                }
+            }
+        }
         let mut best: Option<(f32, i32, i32)> = None;
         let mut consider = |score: f32, dx: i32, dy: i32| {
             // Ties go to the first seen, scanning rows then columns from the top-left.
@@ -1397,14 +2244,26 @@ impl Tracker {
                 (th + 2 * margin as usize) / 2 + 2,
             );
             self.half.clear();
+            let fw = hw * 2;
             for y in 0..hh as i64 {
-                for x in 0..hw as i64 {
-                    let (fx, fy) = (rx + 2 * x, ry + 2 * y);
-                    let sum = image.at(fx, fy)
-                        + image.at(fx + 1, fy)
-                        + image.at(fx, fy + 1)
-                        + image.at(fx + 1, fy + 1);
-                    self.half.push((sum / 4.0).round() as u8);
+                let fy = ry + 2 * y;
+                if let (Some(r0), Some(r1)) = (image.row(rx, fy, fw), image.row(rx, fy + 1, fw)) {
+                    for (p0, p1) in r0.as_chunks::<2>().0.iter().zip(r1.as_chunks::<2>().0) {
+                        let sum = u32::from(p0[0])
+                            + u32::from(p0[1])
+                            + u32::from(p1[0])
+                            + u32::from(p1[1]);
+                        self.half.push(((sum + 2) >> 2) as u8);
+                    }
+                } else {
+                    for x in 0..hw as i64 {
+                        let fx = rx + 2 * x;
+                        let sum = image.at(fx, fy)
+                            + image.at(fx + 1, fy)
+                            + image.at(fx, fy + 1)
+                            + image.at(fx + 1, fy + 1);
+                        self.half.push((sum / 4.0).round() as u8);
+                    }
                 }
             }
             let half = Image {
@@ -1424,13 +2283,15 @@ impl Tracker {
                     self.scores.push((score, 2 * dx, 2 * dy));
                 }
             }
-            // …then every offset around the three best at full size.
+            // …then refine around the three best coarse peaks at full size,
+            // re-ranking each peak's local winner with chroma when available.
             self.scores.sort_by(|a, b| b.0.total_cmp(&a.0));
             let side = (2 * reach + 1) as usize;
             self.seen.clear();
             self.seen.resize(side * side, false);
             let picks: Vec<(i32, i32)> = self.scores.iter().take(3).map(|s| (s.1, s.2)).collect();
             for (cx, cy) in picks {
+                let mut local_best: Option<(f32, i32, i32)> = None;
                 for dy in (cy - 2).max(-reach)..=(cy + 2).min(reach) {
                     for dx in (cx - 2).max(-reach)..=(cx + 2).min(reach) {
                         let slot = ((dy + reach) as usize) * side + (dx + reach) as usize;
@@ -1438,22 +2299,36 @@ impl Tracker {
                             Some(seen) if !*seen => *seen = true,
                             _ => continue,
                         }
-                        consider(score_at(dx, dy), dx, dy);
+                        let s = luma_at(dx, dy);
+                        let better = match local_best {
+                            None => true,
+                            Some((top, bx, by)) => s > top || (s == top && (dy, dx) < (by, bx)),
+                        };
+                        if better {
+                            local_best = Some((s, dx, dy));
+                        }
                     }
+                }
+                if let Some((ls, ldx, ldy)) = local_best {
+                    consider(blend_chroma(ls, ldx, ldy), ldx, ldy);
                 }
             }
         } else {
             for dy in -reach..=reach {
                 for dx in -reach..=reach {
-                    consider(score_at(dx, dy), dx, dy);
+                    consider(luma_at(dx, dy), dx, dy);
                 }
+            }
+            if let Some((ls, ldx, ldy)) = best {
+                best = Some((blend_chroma(ls, ldx, ldy), ldx, ldy));
             }
         }
         let (score, dx, dy) = best?;
         // A fraction of a pixel: the peak of a parabola through the
         // neighbours' scores.
-        let fx = motion::parabola(score_at(dx - 1, dy), score, score_at(dx + 1, dy));
-        let fy = motion::parabola(score_at(dx, dy - 1), score, score_at(dx, dy + 1));
+        let mid_luma = luma_at(dx, dy);
+        let fx = motion::parabola(luma_at(dx - 1, dy), mid_luma, luma_at(dx + 1, dy));
+        let fy = motion::parabola(luma_at(dx, dy - 1), mid_luma, luma_at(dx, dy + 1));
         Some(((near.0 + dx as f32 + fx, near.1 + dy as f32 + fy), score))
     }
 
@@ -1545,8 +2420,18 @@ pub(crate) fn ncc(
         let row_y = top + y as i64;
         match image.row(left, row_y, tw) {
             Some(row) => {
-                for (pixel, t) in row.iter().zip(wanted) {
-                    let value = f32::from(*pixel);
+                let (rc, r_rem) = row.as_chunks::<8>();
+                let (wc, w_rem) = wanted.as_chunks::<8>();
+                for (rp, tp) in rc.iter().zip(wc) {
+                    for (&pixel, &t) in rp.iter().zip(tp) {
+                        let value = f32::from(pixel);
+                        dot += value * t;
+                        sum += value;
+                        squares += value * value;
+                    }
+                }
+                for (&pixel, &t) in r_rem.iter().zip(w_rem) {
+                    let value = f32::from(pixel);
                     dot += value * t;
                     sum += value;
                     squares += value * value;
@@ -1840,6 +2725,7 @@ mod tests {
             &[Start {
                 index: start,
                 centre: truth[start],
+                size: (24.0, 24.0),
                 tw: 24,
                 th: 24,
             }],
@@ -1864,6 +2750,7 @@ mod tests {
         let one = [Start {
             index: 10,
             centre: truth[10],
+            size: (24.0, 24.0),
             tw: 24,
             th: 24,
         }];
@@ -1880,6 +2767,7 @@ mod tests {
             Start {
                 index: 50,
                 centre: given,
+                size: (24.0, 24.0),
                 tw: 24,
                 th: 24,
             },
@@ -1913,18 +2801,58 @@ mod tests {
                 } else {
                     (500.0, 300.0)
                 },
+                size: if index < 20 {
+                    (20.0 + index as f32, 24.0 + index as f32)
+                } else {
+                    (80.0, 90.0)
+                },
                 score: 1.0,
                 lost: false,
             })
             .collect();
         let path = smooth(&spots, &[20], 2.0);
-        for (index, (x, y)) in path.iter().enumerate() {
+        for (index, (x, y, w, h)) in path.iter().enumerate() {
             let want = spots[index].at;
+            let want_size = spots[index].size;
             assert!(
-                (x - want.0).abs() < 1e-3 && (y - want.1).abs() < 1e-3,
-                "{index}: {x},{y}"
+                (x - want.0).abs() < 1e-3
+                    && (y - want.1).abs() < 1e-3
+                    && (w - want_size.0).abs() < 1e-3
+                    && (h - want_size.1).abs() < 1e-3,
+                "{index}: {x},{y} {w}x{h}"
             );
         }
+    }
+
+    /// Multiple anchors of different sizes blend width and height smoothly.
+    #[test]
+    fn blends_dynamic_box_sizes_between_anchors() {
+        let frames = moving_square(200, 80, 30, 2);
+        let steps = frames.steps();
+        let starts = [
+            Start {
+                index: 0,
+                centre: (30.0, 40.0),
+                size: (20.0, 20.0),
+                tw: 20,
+                th: 20,
+            },
+            Start {
+                index: 20,
+                centre: (70.0, 40.0),
+                size: (40.0, 44.0),
+                tw: 20,
+                th: 20,
+            },
+        ];
+        let found = follow_all(&frames, steps, &starts);
+        let mid = found[10];
+        assert!(
+            (mid.size.0 - 30.0).abs() < 3.0 && (mid.size.1 - 32.0).abs() < 3.0,
+            "mid size {:?}",
+            mid.size
+        );
+        assert!((found[20].size.0 - 40.0).abs() < 1.0);
     }
 
     /// The Mom & Teen intro's bench shot (Hanan on the porch, bodycam, shown

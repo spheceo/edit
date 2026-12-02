@@ -10,7 +10,6 @@ import * as framing from "../src/framing.ts";
 import { bordersOf, fill, letterboxed } from "../src/framing.ts";
 import type { Project, VideoClip } from "../src/model.ts";
 import type { Transcript } from "../src/transcribe.ts";
-import { readMarks } from "../src/watermarks.ts";
 import { clip, media, project, stubNative } from "./helpers/model.ts";
 
 const saved = { ...hooks };
@@ -230,13 +229,6 @@ test("a_pause_inside_a_teaser_is_dead_air_to_cut_out", () => {
   expect(deadAir(p, heard, [[200, 300]])).toEqual([]);
 });
 
-test("marks_on_a_photo_are_read_as_shares_of_the_picture", () => {
-  expect(readMarks('```json\n{"marks": [{"text": "#DATELINE", "box": [900, 20, 960, 200]}, {"text": "bad", "box": [1, 2]}]}\n```')).toEqual([
-    { text: "#DATELINE", box: [0.02, 0.9, 0.2, 0.96] },
-  ]);
-  expect(readMarks('{"marks": []}')).toEqual([]);
-});
-
 test("a_pause_cut_out_of_a_script_range_isnt_off_script_but_a_word_cut_out_is", () => {
   const p = tape();
   p.clips = [];
@@ -322,11 +314,4 @@ test("wide_static_teasers_and_a_bridge_room_never_close_are_flagged", () => {
   expect(found("room_wide")[0]).toMatchObject({ bridges: ["Cut-in 1"] });
   (p.clips.find((own) => own.id === "r1") as VideoClip).keyframes = { scale: [{ frame: 0, value: 1.6, ease: "linear" }, { frame: 399, value: 1.8, ease: "linear" }] };
   expect(found("room_wide")).toEqual([]);
-});
-
-test("footage marks keep whether they're a picture in a box", () => {
-  expect(readMarks('{"marks":[{"text":"INTERROGATOR","box":[400,250,480,750]},{"text":"other footage","box":[0,0,330,330],"inset":true}]}')).toEqual([
-    { text: "INTERROGATOR", box: [0.25, 0.4, 0.75, 0.48] },
-    { text: "other footage", box: [0, 0, 0.33, 0.33], inset: true },
-  ]);
 });

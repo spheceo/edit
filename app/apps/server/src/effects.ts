@@ -62,6 +62,7 @@ import * as frameCapture from "./frame_capture.ts";
 import * as diag from "./diag.ts";
 import * as events from "./events.ts";
 import * as memory from "./memory.ts";
+import * as headroom from "./headroom.ts";
 import * as cloudProjects from "./cloud_projects.ts";
 import * as jobs from "./jobs.ts";
 import * as opened from "./opened.ts";
@@ -1817,18 +1818,49 @@ export function onTimeline(project: Project): string[] {
 
 /** How long an effect's code has to stay unchanged before it's rendered: the agent saves a page several times a minute while it works. */
 const SETTLE_MS = 6_000;
-/**
- * Chromes drawing one render side by side: as the map shots, by the computer's memory. Two at most on Linux, where
- * each draws through Vulkan on the one graphics card everything else there shares: four (some 56 Chrome processes
- * with a render under way) beside the encoder, the desktop and a frame asked for filled an 8 GB card's address space,
- * and NVIDIA's driver answers that by hanging every program that touches the card until the machine is restarted
- * (Nov 22, mandalorian, twice in an evening: "can't alloc VA space for mapping" by the thousand, Chrome, FFmpeg and
- * the desktop's shell stuck in the driver).
- */
-const CHROMES = process.platform === "linux" ? 2 : os.totalmem() >= 16 * 2 ** 30 ? 4 : 2;
-/** Chromes drawing a map's render (one that loads edit-map): each holds a 3D city on the graphics card. */
-const MAP_CHROMES = Math.min(2, CHROMES);
 const RENDER_PROFILE = "edit-effect-render-";
+
+/**
+ * What one of a Mac's WebKit pages holds while it draws a render: edit-webkit and its page's WebContent, GPU and
+ * Networking processes, 221 MB of footprint each with six drawing a hearing screen (Dec 2, an 8 GB M1 Air), and a
+ * little over for a heavier page.
+ */
+export const WEBKIT_PAGE_BYTES = 256 * 2 ** 20;
+/** The most WebKit pages one render draws in. */
+export const MOST_WEBKIT_PAGES = 6;
+
+/**
+ * Pages drawing one render side by side. Every frame is the page's `seek(t)` alone, so any page draws any frame and
+ * the video is the same whichever drew it (effect_renders.test.ts).
+ * - Chrome: as the map shots, by the computer's memory. Two at most on Linux, where each draws through Vulkan on the
+ *   one graphics card everything else there shares: four (some 56 Chrome processes with a render under way) beside
+ *   the encoder, the desktop and a frame asked for filled an 8 GB card's address space, and NVIDIA's driver answers
+ *   that by hanging every program that touches the card until the machine is restarted (Nov 22, mandalorian, twice
+ *   in an evening: "can't alloc VA space for mapping" by the thousand, Chrome, FFmpeg and the desktop's shell stuck in
+ *   the driver). A map's (one that loads edit-map) two at most: each holds a 3D city on the graphics card.
+ * - A Mac's WebKit (#48, Dec 2): a page draws its canvas on one core of its own process (canvas isn't the GPU
+ *   process's there: edit-webkit.swift), so two pages left most of the cores idle: kenobi (8 cores, 8 GB) drew 12
+ *   hearing screens at 7 to 9 frames a second, 45 minutes in all. Now half the cores (the rest for the encoder, the
+ *   server, the window and the person), as many as the memory free now holds beside a gigabyte kept for the rest
+ *   (`headroom.RESERVE_BYTES`), `MOST_WEBKIT_PAGES` at most, and never fewer than the two it always had.
+ */
+export function renderPagesFor(machine: { platform: string; cores: number; totalBytes: number; availableBytes: number; webkit: boolean; map: boolean }): number {
+  const chromes = machine.platform === "linux" ? 2 : machine.totalBytes >= 16 * 2 ** 30 ? 4 : 2;
+  if (machine.map) return Math.min(2, chromes);
+  if (!machine.webkit) return chromes;
+  const byCores = Math.floor(machine.cores / 2);
+  const byMemory = Math.floor((machine.availableBytes - headroom.RESERVE_BYTES) / WEBKIT_PAGE_BYTES);
+  return Math.max(2, Math.min(byCores, byMemory, MOST_WEBKIT_PAGES));
+}
+
+/** How many pages a render draws in here and now (tests and benches: a number of their own). */
+export const renderPages = {
+  count: async (map: boolean, chrome: boolean): Promise<number> => {
+    const webkitHere = !map && !chrome && devtools.webkitHooks.wanted && (await webkit.helper()) !== null;
+    const room = headroom.headroom();
+    return renderPagesFor({ platform: process.platform, cores: room.load.cores, totalBytes: room.memory.totalBytes, availableBytes: room.memory.availableBytes, webkit: webkitHere, map });
+  },
+};
 
 /** An error's first line, and where it was thrown when that line says nothing more than its kind ("Error"). */
 export function firstLines(error: string): string {
@@ -2387,7 +2419,7 @@ async function rekey(app: App, project: string): Promise<void> {
 
 /**
  * Renders an effect's code as it is now, unless it's rendered already or
- * under way: the frames drawn in `CHROMES` Chromes at once, kept on disk as
+ * under way: the frames drawn in several pages at once (`renderPagesFor`), kept on disk as
  * they land (a render cut short goes on from them), joined into a video, and
  * that put in place of the still. Answers when it's in place. A failure that
  * was the computer's at that moment (`passing`) is tried again once at once;
@@ -3099,7 +3131,8 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       // (Nov 13: call-map-a failed at the same second every try, where its camera rose).
       const map = fs.readFileSync(join(folder(app.store, id, name), ENTRY), "utf8").includes("edit-map/map.js");
       render.map = map;
-      for (let at = 0; at < (map ? MAP_CHROMES : CHROMES); at++) {
+      const pages = await renderPages.count(map, render.chrome === true);
+      for (let at = 0; at < pages; at++) {
         checkStop();
         opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true, shared: true, webkit: !map && render.chrome !== true }));
       }

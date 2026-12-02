@@ -288,3 +288,28 @@ test("on the team's machines: effects asked of V2's cloud by Edit itself a few a
   const lines = MEMORY.map((machine) => `${machine.who} (${machine.total / GiB} GB): ${effects.PROJECTS_AT_ONCE} projects' effects at a time, ${effects.EFFECTS_AT_ONCE} of each at once (at most ${effects.PROJECTS_AT_ONCE * effects.EFFECTS_AT_ONCE} asks); a project open or the agent's on it: all of its at once, no wait`);
   console.log(lines.join("\n"));
 });
+
+// Dec 2, #48: pages one effect's render draws in (effects.ts `renderPagesFor`). A Mac's WebKit page draws its canvas on
+// a core of its own, so a render takes half the cores, as many as the memory free then holds; Chrome (maps, Linux, a
+// render WebKit let down) as before. More cores or more memory free never draws in fewer; never fewer than two.
+test("on the team's machines: the pages an effect's render draws in, by cores and the memory free then", async () => {
+  const effects = await import("../src/effects.ts");
+  const cores: Record<string, number> = { "kenobi (the test M1)": 8, "Sphe's M4 Air": 10, "JJ's MacBook Pro (M4 Pro)": 12, "mandalorian (Linux)": 32 };
+  const lines: string[] = [];
+  for (const machine of MEMORY) {
+    const platform = machine.who.includes("Linux") ? "linux" : "darwin";
+    const at = (share: number, map = false) =>
+      effects.renderPagesFor({ platform, cores: cores[machine.who]!, totalBytes: machine.total, availableBytes: share * machine.total, webkit: platform === "darwin" && !map, map });
+    let before = 0;
+    for (let share = 0; share <= 1; share += 0.05) {
+      const now = at(share);
+      expect([machine.who, share, now >= before, now >= 2, now <= effects.MOST_WEBKIT_PAGES]).toEqual([machine.who, share, true, true, true]);
+      before = now;
+    }
+    expect(at(0.5, true)).toBeLessThanOrEqual(2);
+    if (platform === "linux") expect(at(1)).toBe(2);
+    const was = platform === "linux" ? 2 : machine.total >= 16 * GiB ? 4 : 2;
+    lines.push(`${machine.who} (${machine.total / GiB} GB, ${cores[machine.who]} cores): was ${was} pages; now ${[0.2, 0.35, 0.5].map((share) => `${at(share)} with ${(share * machine.total / GiB).toFixed(1)} GB free`).join(", ")}; a map's ${at(0.5, true)}`);
+  }
+  console.log(lines.join("\n"));
+});

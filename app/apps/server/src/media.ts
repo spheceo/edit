@@ -13,6 +13,7 @@ import * as fs from "node:fs";
 import { Semaphore } from "./semaphore.ts";
 
 import * as diag from "./diag.ts";
+import * as trace from "./trace.ts";
 import { playbackKey } from "./cloud_playback.ts";
 import { writeAtomic } from "./files.ts";
 import * as framing from "./framing.ts";
@@ -651,7 +652,7 @@ export class Processor {
     // Scribe's words and voices, never YouTube's captions: they have no voices (every line its own
     // `caption_turn_N`) and JJ's notes caught their words wrong ("bit*", "slept", a "you" missing).
     const words = async () => {
-      if (shared !== null && mediaHooks.wholeTranscript !== null && (await mediaHooks.wholeTranscript(shared, target).catch(() => false))) return;
+      if (shared !== null && mediaHooks.wholeTranscript !== null && (await trace.step("shared words", () => mediaHooks.wholeTranscript!(shared, target).catch(() => false)))) return;
       // A pieced proxy is heard from its original, as its other analyses are: read through the proxy, a long
       // recording made every piece at once (Killer Pastor in dev, Nov 8: its 1 h 52 min tape heard again took Edit
       // past 23 GB and Bun aborted).
@@ -662,7 +663,7 @@ export class Processor {
       if (!again && !whole && (seconds > FIRST_PASS_FROM_S || localWhole !== null)) {
         const work = join(parent(target) ?? ".", "first");
         try {
-          if (await firstWords(this.store.home, this.cloudSource(source), input, target, work, seconds)) return;
+          if (await trace.step("free first words", () => firstWords(this.store.home, this.cloudSource(source), input, target, work, seconds))) return;
         } finally {
           fs.rmSync(work, { recursive: true, force: true });
         }
@@ -682,16 +683,24 @@ export class Processor {
     // the transcript is ready, so speakers.ts names the voices that will stay.
     const hear = async () => {
       await words();
-      if (await voices.on()) await voices.revoice(this.store.cacheDir(), await this.inputOf(source), target, this.cloudSource(source));
+      if (await voices.on()) await trace.step("voices (pyannote)", async () => voices.revoice(this.store.cacheDir(), await this.inputOf(source), target, this.cloudSource(source)));
     };
-    void diag
-      .timeOnAsync("media", "media: transcription", source, hear)
+    // A job in the timings under whatever asked (an import's layout, a turn: `edit timings --category transcribe`),
+    // its stages the shared words, the free first words, the audio extracted, Scribe and the bodycams; silent, as
+    // `media: transcription` and the hearing log say it already.
+    const job = trace.job("transcribe", again ? "transcription again" : "transcription", { subject: source, silent: true, attrs: { names: keyterms.length, ...(whole ? { whole } : {}) } });
+    void trace
+      .within(job, () => diag.timeOnAsync("media", "media: transcription", source, hear))
       .then(
-        () =>
+        () => {
+          job.end();
           this.set(source, (status) => {
             status.transcript = "ready";
-          }),
+          });
+        },
         (error: unknown) => {
+          if (error instanceof NothingFree) job.end("cancelled", "only free words were asked for and there are none");
+          else job.fail(error);
           // Only free words were asked for and there are none here: nothing was done, nothing failed.
           if (error instanceof NothingFree) {
             this.set(source, (status) => {

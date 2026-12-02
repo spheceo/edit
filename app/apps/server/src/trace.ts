@@ -45,6 +45,8 @@
 //   reason, attrs)`. The engine's own timings of a project (Rust `log::span`/`time_on` with the project's id) land
 //   under that project's open job of the same kind as their area, or where `trace.engineInto(subject, span)` points.
 // - `quiet`: a job said in the log only when it fails or is slow; `silent`: never (its caller logs it already).
+// - A `diag.timeOnAsync` call site becomes a stage with `trace.timed(area, table, name, subject, fn)`: under a span its
+//   time is in the timings and its job's line (no "took" line of its own), with none it's said as before.
 // - Attrs are small numbers and words (frames, bytes, model, tokens, usd), never text a person wrote.
 
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -511,6 +513,25 @@ export function step<T>(name: string, work: () => T, options: Options = {}): T {
 export function wait<T>(what: string, work: () => T, options: Options = {}): T {
   const under = current();
   return under === null ? work() : under.wait(what, work, options);
+}
+
+/**
+ * `diag.timeOnAsync` as a stage: under a span, `work` is its stage `name` (in the timings, said by its job's line, a
+ * failure said as before: "<table> failed after …: <subject>: why"); with none (or one ended), said as before, slow or
+ * failed. Kept in the report's table under `table` either way (imports, Dec 2: their "script: download took 3 min").
+ */
+export async function timed<T>(area: string, table: string, name: string, subject: string, work: () => Promise<T>, options: Options = {}): Promise<T> {
+  const under = current();
+  if (under === null || under.ended) return diag.timeOnAsync(area, table, subject, work);
+  const began = performance.now();
+  try {
+    const value = await under.step(name, work, { ...options, silent: true });
+    diag.keep(table, performance.now() - began);
+    return value;
+  } catch (error) {
+    diag.record(area, table, performance.now() - began, `${subject}: ${diag.messageOf(error)}`);
+    throw error;
+  }
 }
 
 /** Facts onto the current span, if any. */

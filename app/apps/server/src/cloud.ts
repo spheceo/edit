@@ -39,6 +39,7 @@ import * as relay from "./relay.ts";
 import { byteLength, debugStr, takeChars } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
 import { validId } from "./store.ts";
+import * as trace from "./trace.ts";
 
 const MIB = 1024 * 1024;
 /**
@@ -133,6 +134,189 @@ export function relayJson(path: string, body: unknown, signal?: AbortSignal): Pr
   return relay.json<Record<string, unknown>>("POST", `/v1/cloud/${path}`, body, "cloud storage", 120, signal);
 }
 
+// ---------------------------------------------------------------------------
+// Timings (Sphe, Dec 2: know EXACTLY how long each stage takes). Every cloud call is timed into trace.ts's timings, not
+// said in the log one line each: a log was 78% `[cloud]`, 25,000 of its lines "cloud: convex query took 2.8 s" in
+// bursts of 400 a minute that didn't even say which query. Now:
+// - A small call (an R2 head, list or delete, a Convex call, a transfer under `SMALL_TRANSFER`) is counted under the
+//   span that asked (an import's step, a turn), as a tally by name ("convex query edit:getMedia": count, total,
+//   worst); with none, under the minute's own `cloud` job (`edit timings --category cloud`), said in the log as one
+//   line at the minute's end only when some of it took 2 s or more, failed or was asked again.
+// - A transfer of `SMALL_TRANSFER` or more is a span of its own: a stage of the job that asked for it (an import, an
+//   export), else a quiet `upload`/`download` job, with its bytes, MB/s, parts asked again and its wait for the line
+//   (an upload sent `behind` giving way to one someone waits on). The log says it only when it fails or takes a minute.
+// - A failure is said as before ("cloud: head failed after 3.1 s: <key>: …"), and every call stays in the report's
+//   table (diag `keep`).
+
+/** A transfer under this is counted, not a span of its own (a chat's JSON, an analysis file, a picture). */
+const SMALL_TRANSFER = 8 * MIB;
+/** A transfer this long is said in the log as it ends. */
+const SAID_TRANSFER_MS = 60_000;
+/** The calls nobody's span holds, gathered for this long into one `cloud` job. */
+const MINUTE_MS = 60_000;
+const SLOW_CALL_MS = 2_000;
+
+/** The minute's cloud calls that no span asked for. */
+const minute = {
+  job: null as trace.Span | null,
+  timer: null as ReturnType<typeof setTimeout> | null,
+  calls: 0,
+  failed: 0,
+  bytes: 0,
+  slow: new Map<string, { n: number; max: number }>(),
+  retries: new Map<string, number>(),
+};
+
+/** The span a cloud call asked under now, if it's still open (work outliving its span goes to the minute's job). */
+function asker(): trace.Span | null {
+  const under = trace.current();
+  return under === null || under.ended ? null : under;
+}
+
+function minuteJob(): trace.Span {
+  if (minute.job === null) {
+    minute.job = trace.job("cloud", "cloud calls", { silent: true, parent: null });
+    minute.timer = setTimeout(endMinute, MINUTE_MS);
+    unref(minute.timer);
+  }
+  return minute.job;
+}
+
+/** Ends the minute's job: its tallies written, and one line when any of it was slow, failed or asked again. */
+export function endMinute(): void {
+  if (minute.timer !== null) clearTimeout(minute.timer);
+  minute.timer = null;
+  const job = minute.job;
+  minute.job = null;
+  if (job === null) return;
+  job.set({ calls: minute.calls, ...(minute.failed > 0 ? { failed: minute.failed } : {}), ...(minute.bytes > 0 ? { bytes: minute.bytes } : {}) });
+  const slow = [...minute.slow].sort((a, b) => b[1].n - a[1].n);
+  const retries = [...minute.retries].sort((a, b) => b[1] - a[1]);
+  const slowCount = slow.reduce((n, [, one]) => n + one.n, 0);
+  const retried = retries.reduce((n, [, count]) => n + count, 0);
+  if (retried > 0) job.set({ retries: retried });
+  job.end();
+  if (slowCount > 0 || retried > 0) {
+    const parts = [`${minute.calls} cloud call${minute.calls === 1 ? "" : "s"} in ${diag.human(job.elapsed())} (${job.id})`];
+    if (slowCount > 0) parts.push(`${slowCount} took 2 s or more: ${slow.slice(0, 4).map(([name, one]) => `${name} ×${one.n} up to ${diag.human(one.max)}`).join(", ")}`);
+    if (retried > 0) parts.push(`asked again ${retried}×: ${retries.slice(0, 3).map(([name, count]) => `${name} ×${count}`).join(", ")}`);
+    if (minute.failed > 0) parts.push(`${minute.failed} failed (said above)`);
+    diag.info("cloud", parts.join("; "));
+  }
+  minute.calls = 0;
+  minute.failed = 0;
+  minute.bytes = 0;
+  minute.slow.clear();
+  minute.retries.clear();
+}
+
+/** A small call that took `ms`, counted under the span that asked or in the minute's job. */
+function counted(name: string, ms: number, failed: boolean, under: trace.Span | null, bytes = 0): void {
+  if (under !== null && !under.ended) {
+    under.tally(name).add(ms);
+    return;
+  }
+  minuteJob().tally(name).add(ms);
+  minute.calls += 1;
+  minute.bytes += bytes;
+  if (failed) minute.failed += 1;
+  if (ms >= SLOW_CALL_MS) {
+    const one = minute.slow.get(name) ?? { n: 0, max: 0 };
+    one.n += 1;
+    one.max = Math.max(one.max, ms);
+    minute.slow.set(name, one);
+  }
+}
+
+/** A call asked again after a temporary failure (`name`'s), on the span that asked or in the minute's count. */
+function retried(name: string, under: trace.Span | null): void {
+  if (under !== null && !under.ended) {
+    under.add("cloud retries", 1);
+    return;
+  }
+  minuteJob();
+  minute.retries.set(name, (minute.retries.get(name) ?? 0) + 1);
+}
+
+/**
+ * Times a small cloud call (`name`: "r2 head", "convex query edit:getMedia"): counted (`counted`), kept in the report's
+ * table under `table`, and a failure said as before (`table` failed after …: `subject`: why).
+ */
+async function call<T>(table: string, name: string, subject: string, work: (under: trace.Span | null) => Promise<T>): Promise<T> {
+  const under = asker();
+  const began = performance.now();
+  try {
+    const value = await work(under);
+    const ms = performance.now() - began;
+    diag.keep(table, ms);
+    counted(name, ms, false, under);
+    return value;
+  } catch (error) {
+    const ms = performance.now() - began;
+    diag.record("cloud", table, ms, `${subject}: ${diag.messageOf(error)}`);
+    counted(name, ms, true, under);
+    throw error;
+  }
+}
+
+/** One transfer to or from R2 under way: a span of its own once it's known to be big (`sized`), else counted. */
+class Transfer {
+  private readonly began = performance.now();
+  private readonly under = asker();
+  span: trace.Span | null = null;
+  bytes = 0;
+
+  constructor(
+    readonly kind: "upload" | "download",
+    readonly table: string,
+    readonly key: string,
+  ) {}
+
+  /** Its size is known: a span of its own from here when it's big (`bytes` null: unknown, taken as big). */
+  sized(bytes: number | null): trace.Span | null {
+    this.bytes = bytes ?? 0;
+    if (bytes !== null && bytes < SMALL_TRANSFER) return null;
+    const options = { silent: true, attrs: { ...(bytes === null ? {} : { bytes }) } };
+    this.span = this.under !== null ? this.under.child(this.kind, options) : trace.job(this.kind, this.kind, { ...options, key: this.key, parent: null });
+    return this.span;
+  }
+
+  /** Runs the rest of it under its span (when it has one). */
+  within<T>(work: () => Promise<T>): Promise<T> {
+    return this.span === null ? work() : trace.within(this.span, work);
+  }
+
+  ended(error: unknown | null, bytes = this.bytes): void {
+    const ms = performance.now() - this.began;
+    if (error === null) diag.keep(this.table, ms);
+    else diag.record("cloud", this.table, ms, `${this.key}: ${diag.messageOf(error)}`);
+    const span = this.span;
+    if (span === null) {
+      counted(`${this.kind} (small)`, ms, error !== null, this.under, bytes);
+      return;
+    }
+    const rate = bytes > 0 && ms > 0 ? Math.round((bytes / 1e6 / (ms / 1000)) * 10) / 10 : 0;
+    span.set({ bytes, ...(rate > 0 ? { "MB/s": rate } : {}) });
+    if (error === null) span.end();
+    else span.fail(error);
+    if (error === null && ms >= SAID_TRANSFER_MS) {
+      diag.info("cloud", `${this.kind} of ${this.key}: ${(bytes / 1e6).toFixed(bytes >= 1e8 ? 0 : 1)} MB in ${diag.human(ms)} (${rate} MB/s${this.under === null ? `, ${span.id}` : ""})`);
+    }
+  }
+
+  /** Runs `work` as this whole transfer, ended as it goes (`work` calls `sized`, then goes on `within` its span). */
+  async run<T>(work: () => Promise<T>, bytesOf: (value: T) => number | null = () => null): Promise<T> {
+    try {
+      const value = await work();
+      this.ended(null, bytesOf(value) ?? this.bytes);
+      return value;
+    } catch (error) {
+      this.ended(error);
+      throw error;
+    }
+  }
+}
+
 const CONTROL_OR_BACKSLASH = /[\u0000-\u001f\u007f-\u009f\\]/u;
 
 /**
@@ -194,7 +378,7 @@ function asU64(value: unknown): number | null {
 /** The object at `key`, or null when there isn't one. */
 export function head(key: string, signal?: AbortSignal): Promise<Head | null> {
   checkKey(key);
-  return diag.timeOnAsync("cloud", "cloud: head", key, async () => parseHead(await relayJson("r2/head", { key }, signal)));
+  return call("cloud: head", "r2 head", key, async () => parseHead(await relayJson("r2/head", { key }, signal)));
 }
 
 export function parseHead(answer: Record<string, unknown>): Head | null {
@@ -217,7 +401,7 @@ export function list(prefix: string): Promise<CloudObject[]> {
   if (!prefix.startsWith("edit/")) {
     return Promise.reject(new Error(`not a cloud prefix Edit may use: ${debugStr(prefix)}`));
   }
-  return diag.timeOnAsync("cloud", "cloud: list", prefix, async () => {
+  return call("cloud: list", "r2 list", prefix, async () => {
     const objects: CloudObject[] = [];
     let cursor: string | null = null;
     for (;;) {
@@ -238,7 +422,7 @@ export function list(prefix: string): Promise<CloudObject[]> {
 /** Deletes `keys` (missing ones are fine). */
 export async function remove(keys: string[]): Promise<void> {
   for (const key of keys) checkKey(key);
-  await diag.timeOnAsync("cloud", "cloud: delete", `${keys.length} keys`, async () => {
+  await call("cloud: delete", "r2 delete", `${keys.length} keys`, async () => {
     for (let at = 0; at < keys.length; at += DELETE_BATCH) {
       await relayJson("r2/delete", { keys: keys.slice(at, at + DELETE_BATCH) });
     }
@@ -391,6 +575,18 @@ export function lineTaken(): boolean {
  * (jobs.ts `still`, 15 min) though it was only waiting its turn (Nov 21).
  */
 async function lineFree(signal?: AbortSignal, beat: () => void = () => {}): Promise<void> {
+  if (waitedOn === 0 || signal?.aborted === true) return;
+  // Its transfer's span waits, named (trace.ts).
+  const span = asker();
+  span?.waiting("the line (an upload someone waits on)");
+  try {
+    await lineFreeNow(signal, beat);
+  } finally {
+    span?.working();
+  }
+}
+
+async function lineFreeNow(signal: AbortSignal | undefined, beat: () => void): Promise<void> {
   while (waitedOn > 0 && signal?.aborted !== true) {
     const woken = await new Promise<boolean>((resolve) => {
       const done = (woke: boolean) => {
@@ -675,7 +871,8 @@ const PACED_CHUNK = 64 * 1024;
 export async function uploadFile(path: string, key: string, progress: Report = () => {}, signal?: AbortSignal, behind = false): Promise<void> {
   checkUploadKey(key);
   if (signal?.aborted) throw new Error("the share was cancelled");
-  await diag.timeOnAsync("cloud", "cloud: upload file", `${path} → ${key}`, async () => {
+  const transfer = new Transfer("upload", "cloud: upload file", key);
+  await transfer.run(async () => {
     let handle: fs.promises.FileHandle;
     let stat: fs.Stats;
     try {
@@ -692,15 +889,18 @@ export async function uploadFile(path: string, key: string, progress: Report = (
     }
     try {
       const size = stat.size;
-      const journal = size >= timing.resumableFrom ? journalPath(key) : null;
-      if (journal !== null) {
-        await resumable(fd, journal, { key, size, mtimeMs: stat.mtimeMs, part: partSize(timing.filePart, size) }, progress, signal, behind);
-        const now = fs.statSync(path);
-        if (now.size !== size || now.mtimeMs !== stat.mtimeMs) throw new TransferMismatch({ message: `${path} changed while uploading` });
-        return;
-      }
-      const sent = await upload(fileSource(handle), key, size, partSize(timing.filePart, size), FILE_PARALLEL, progress, signal, behind);
-      if (sent !== size) throw new TransferMismatch({ message: `${path} changed while uploading (${size} bytes, sent ${sent})` });
+      transfer.sized(size);
+      await transfer.within(async () => {
+        const journal = size >= timing.resumableFrom ? journalPath(key) : null;
+        if (journal !== null) {
+          await resumable(fd, journal, { key, size, mtimeMs: stat.mtimeMs, part: partSize(timing.filePart, size) }, progress, signal, behind);
+          const now = fs.statSync(path);
+          if (now.size !== size || now.mtimeMs !== stat.mtimeMs) throw new TransferMismatch({ message: `${path} changed while uploading` });
+          return;
+        }
+        const sent = await upload(fileSource(handle), key, size, partSize(timing.filePart, size), FILE_PARALLEL, progress, signal, behind);
+        if (sent !== size) throw new TransferMismatch({ message: `${path} changed while uploading (${size} bytes, sent ${sent})` });
+      });
     } finally {
       await handle.close().catch(() => {});
     }
@@ -966,8 +1166,13 @@ async function sendParts(fd: number, journal: string, state: Journal, report: Re
  */
 export function uploadStream(source: Source, key: string, sizeHint: number | null, progress: Report = () => {}): Promise<number> {
   checkKey(key);
-  return diag.timeOnAsync("cloud", "cloud: upload stream", key, () =>
-    upload(source, key, sizeHint, partSize(timing.streamPart, sizeHint), STREAM_PARALLEL, progress),
+  const transfer = new Transfer("upload", "cloud: upload stream", key);
+  return transfer.run(
+    () => {
+      transfer.sized(sizeHint);
+      return transfer.within(() => upload(source, key, sizeHint, partSize(timing.streamPart, sizeHint), STREAM_PARALLEL, progress));
+    },
+    (sent) => sent,
   );
 }
 
@@ -1221,6 +1426,8 @@ function putPart(key: string, uploadId: string, number: number, data: Uint8Array
  */
 export function retry<T>(what: string, attempt: () => Promise<T>): Promise<T> {
   let tries = 0;
+  // Each try again counted on the transfer's span (its `retries`), as well as said.
+  const under = asker();
   const once = Effect.tryPromise({ try: () => ((tries += 1), attempt()), catch: (error) => error as Error });
   return runPromise(
     once.pipe(
@@ -1229,7 +1436,10 @@ export function retry<T>(what: string, attempt: () => Promise<T>): Promise<T> {
           Schedule.setInputType<Error>(),
           Schedule.while(({ input }) => !isBug(input) && !diag.messageOf(input).includes("was cancelled") && service.isTemporary(input)),
           Schedule.tap(({ input }) =>
-            Effect.logWarning(`${what} failed (try ${tries}): ${diag.messageOf(input)}`).pipe(Effect.andThen(Effect.promise(() => timing.sleep((1 << tries) * 1000)))),
+            Effect.logWarning(`${what} failed (try ${tries}): ${diag.messageOf(input)}`).pipe(
+              Effect.andThen(Effect.sync(() => under?.add("retries", 1))),
+              Effect.andThen(Effect.promise(() => timing.sleep((1 << tries) * 1000))),
+            ),
           ),
         ),
       ),
@@ -1444,10 +1654,12 @@ export const notThere = (error: unknown): boolean => error instanceof Error && e
 export function download(key: string, dest: string, progress: Report = () => {}, signal?: AbortSignal): Promise<void> {
   checkKey(key);
   if (signal?.aborted) return Promise.reject(new Error("download was cancelled"));
-  return diag.timeOnAsync("cloud", "cloud: download", key, async () => {
+  const transfer = new Transfer("download", "cloud: download", key);
+  return transfer.run(async () => {
     const object = await head(key, signal);
     if (signal?.aborted) throw new Error("download was cancelled");
     if (object === null) throw new Error(`${key}${NOT_THERE}`);
+    transfer.sized(object.size);
     const dir = parent(dest);
     try {
       if (dir !== null && dir !== "") fs.mkdirSync(dir, { recursive: true });
@@ -1474,7 +1686,7 @@ export function download(key: string, dest: string, progress: Report = () => {},
     } catch (error) {
       throw new Error(ioMessage(error));
     }
-    await retry(`download of ${key}`, () => fetchRest(key, object, partial, progress, signal));
+    await transfer.within(() => retry(`download of ${key}`, () => fetchRest(key, object, partial, progress, signal)));
     if (signal?.aborted) throw new Error("download was cancelled");
     const got = sizeOf(partial);
     if (got !== object.size) {
@@ -1725,17 +1937,20 @@ function asConvexFailure(error: service.ServiceError): ConvexFailure {
 }
 
 /** One Convex function call through the relay; `timeoutMs` for each request. */
-export const convexEffect = Effect.fn("cloud.convex")(function* (kind: string, path: string, args: unknown, timeoutMs: number) {
+export const convexEffect = Effect.fn("cloud.convex")(function* (kind: string, path: string, args: unknown, timeoutMs: number, heard?: (attempt: number, error: unknown) => void) {
   if (kind !== "query" && kind !== "mutation" && kind !== "action") return yield* Effect.fail(ConvexFailure.relay(`not a Convex function kind: ${kind}`));
   if (typeof args !== "object" || args === null || Array.isArray(args)) return yield* Effect.fail(ConvexFailure.relay("Convex args must be an object"));
   const asked = relay.askJson("POST", "/v1/cloud/convex", { kind, path, args }, "cloud storage", timeoutMs).pipe(Effect.mapError(asConvexFailure));
-  const answer = yield* kind === "query" ? asked.pipe(Effect.retry(service.temporaryRetries(`Convex ${path}`, { times: 2, base: convexRetry.baseMs }))) : asked;
+  const answer = yield* kind === "query" ? asked.pipe(Effect.retry(service.temporaryRetries(`Convex ${path}`, { times: 2, base: convexRetry.baseMs, ...(heard === undefined ? {} : { heard }) }))) : asked;
   return yield* Effect.try({ try: () => convexValue(answer), catch: (error) => (error instanceof ConvexFailure ? error : ConvexFailure.relay(diag.messageOf(error))) });
 });
 
 /** [`convex`] with the failure kept apart ([`ConvexFailure`]) and a timeout in seconds. */
 export async function convexCall(kind: string, path: string, args: unknown, timeout: number): Promise<unknown> {
-  return diag.timeOnAsync("cloud", `cloud: convex ${kind}`, path, () => runPromise(convexEffect(kind, path, args, timeout * 1000).pipe(inArea("cloud"))));
+  // Its tries again counted in its timings, not a line each (the relay down, a query asked three times a poll).
+  return call(`cloud: convex ${kind}`, `convex ${kind} ${path}`, path, (under) =>
+    runPromise(convexEffect(kind, path, args, timeout * 1000, () => retried(`convex ${kind} ${path}`, under)).pipe(inArea("cloud"))),
+  );
 }
 
 /** A Convex query (see [`convex`]). */

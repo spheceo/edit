@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
+import * as trace from "./trace.ts";
 import { NeedsPerson, NoRoom, surely } from "./failure.ts";
 import * as folderAccess from "./folder_access.ts";
 import * as media from "./media.ts";
@@ -67,7 +68,20 @@ export async function importPaths(
 ): Promise<Imported> {
   going += 1;
   try {
-    return await importNow(app, id, paths, place, origin);
+    // In the timings (Dec 2): a stage of the work that asked (a script import's excerpts, a turn's tool call), else a
+    // job of its own (`edit timings --category import`), said in the log when it fails or takes 2 s or more.
+    const under = trace.current();
+    if (under !== null && !under.ended) return await under.step("import files", () => importNow(app, id, paths, place, origin), { silent: true, attrs: { files: paths.length } });
+    const job = trace.job("import", "file import", { subject: id, title: app.store.get(id)?.project.name ?? id, quiet: true, attrs: { files: paths.length } });
+    try {
+      const done = await trace.within(job, () => importNow(app, id, paths, place, origin));
+      if (done[2].length > 0) job.set({ failed: done[2].length });
+      job.end();
+      return done;
+    } catch (error) {
+      job.fail(error);
+      throw error;
+    }
   } finally {
     going -= 1;
   }
@@ -86,7 +100,7 @@ async function importNow(app: App, id: string, paths: string[], place: boolean, 
   const names = new Map<string, string>();
   // Footage on a drive, or in Downloads or Desktop: macOS may ask the person first, and a sync look at it below
   // would hold the whole server while it asks. Asked off the event loop; the import waits for the answer.
-  await folderAccess.reach(paths);
+  await trace.wait("the folders' access", () => folderAccess.reach(paths));
   for (const given of paths) {
     let path: string;
     try {
@@ -141,7 +155,7 @@ async function importNow(app: App, id: string, paths: string[], place: boolean, 
       continue;
     }
     try {
-      probed.push([path, await media.probe(path)]);
+      probed.push([path, await trace.step("probe", () => media.probe(path))]);
       givenAs.set(path, given);
     } catch (error) {
       // A file that can't be read as media is the person's (another file), unless what stopped the look is known to
@@ -169,7 +183,7 @@ async function importNow(app: App, id: string, paths: string[], place: boolean, 
     }
     if (local && probe.kind === "video") {
       try {
-        items.push(await diag.timeOnAsync("cloud", "cloud: import here", path, () => hooks.importHere(app.store.home, app.store.cacheDir(), path, probe, name)));
+        items.push(await trace.timed("cloud", "cloud: import here", "import here", path, () => hooks.importHere(app.store.home, app.store.cacheDir(), path, probe, name)));
       } catch (error) {
         fail(givenAs.get(path) ?? path, error, `${name} couldn't be imported: ${diag.messageOf(error)}`);
       }
@@ -179,7 +193,7 @@ async function importNow(app: App, id: string, paths: string[], place: boolean, 
     // proxy (`cloud_media`); the file on disk is left as it is.
     try {
       items.push(
-        await diag.timeOnAsync("cloud", "cloud: import", path, () =>
+        await trace.timed("cloud", "cloud: import", "import", path, () =>
           hooks.importLocal(app.store.cacheDir(), path, probe, name),
         ),
       );

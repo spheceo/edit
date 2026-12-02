@@ -95,16 +95,18 @@ function retryAfter(error: unknown): number | null {
 /**
  * Asks again only after a temporary failure: `times` more tries, `base`
  * doubling (2, 4, 8 s by default), a Retry-After waited instead, each retry
- * logged as `what`.
+ * logged as `what`, or told to `heard` in its place (a Convex query's, counted in its timings: cloud.ts).
  */
-export const temporaryRetries = (what: string, options: { readonly times?: number; readonly base?: Duration.Input } = {}) =>
+export const temporaryRetries = (what: string, options: { readonly times?: number; readonly base?: Duration.Input; readonly heard?: (attempt: number, error: unknown) => void } = {}) =>
   Schedule.exponential(options.base ?? "2 seconds").pipe(
     Schedule.upTo({ times: options.times ?? 3 }),
     Schedule.setInputType<unknown>(),
     Schedule.while(({ input }) => isTemporary(input)),
     Schedule.modifyDelay(({ input, duration }) => Effect.succeed(retryAfter(input) ?? Duration.toMillis(duration))),
     Schedule.tap(({ input, duration, attempt }) =>
-      Effect.logWarning(`${what} failed (try ${attempt}): ${diag.messageOf(input)}; asking again in ${Math.round(Duration.toMillis(duration) / 1000)} s`),
+      options.heard !== undefined
+        ? Effect.sync(() => options.heard!(attempt, input))
+        : Effect.logWarning(`${what} failed (try ${attempt}): ${diag.messageOf(input)}; asking again in ${Math.round(Duration.toMillis(duration) / 1000)} s`),
     ),
   );
 

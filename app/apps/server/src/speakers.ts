@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
+import * as trace from "./trace.ts";
 import { ioMessage, writeAtomic } from "./files.ts";
 import { catchBugs, catchBugsAsync } from "./guard.ts";
 import type { Person } from "./seams.ts";
@@ -156,10 +157,14 @@ export function ensure(app: App, source: string): void {
   if (transcript === null) return;
   if (!unnamed(transcript)) return;
   if (naming.has(source)) return;
+  // A job in the timings under what heard the file (its transcription, an import: `edit timings --category speakers`).
+  const job = trace.job("speakers", "naming voices", { subject: source, silent: true });
   const run = (async () => {
     try {
-      await catchBugsAsync("naming speakers", () => name(app, source, target));
+      await trace.within(job, () => catchBugsAsync("naming speakers", () => name(app, source, target)));
+      job.end();
     } catch (error) {
+      job.fail(error);
       diag.error("speakers", `naming speakers in ${source}: ${diag.messageOf(error)}`);
     }
   })().finally(() => naming.delete(source));

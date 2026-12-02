@@ -146,6 +146,13 @@ function writeFile(line: Line): void {
 
 /** Records that `name` took `ms`, and logs it if it failed or was slow. */
 export function record(area: string, name: string, ms: number, failure?: string | null): void {
+  keep(name, ms, failure !== undefined && failure !== null);
+  if (failure !== undefined && failure !== null) error(area, `${name} failed after ${human(ms)}: ${failure}`);
+  else if (ms >= SLOW_MS) info(area, `${name} took ${human(ms)}`);
+}
+
+/** Records that `name` took `ms` for the report's table, with no line (its time is in trace.ts's timings: a cloud call). */
+export function keep(name: string, ms: number, failed = false): void {
   let stat = state.timings.get(name);
   if (stat === undefined) {
     stat = { count: 0, failed: 0, totalMs: 0, maxMs: 0, recent: [] };
@@ -154,11 +161,9 @@ export function record(area: string, name: string, ms: number, failure?: string 
   stat.count += 1;
   stat.totalMs += ms;
   stat.maxMs = Math.max(stat.maxMs, ms);
-  if (failure !== undefined && failure !== null) stat.failed += 1;
+  if (failed) stat.failed += 1;
   if (stat.recent.length >= RECENT) stat.recent.shift();
   stat.recent.push(ms);
-  if (failure !== undefined && failure !== null) error(area, `${name} failed after ${human(ms)}: ${failure}`);
-  else if (ms >= SLOW_MS) info(area, `${name} took ${human(ms)}`);
 }
 
 /** The text an error shows: its message (a thrown string as it is). */

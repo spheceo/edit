@@ -29,6 +29,7 @@ import { Effect, Fiber, Option, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as diag from "./diag.ts";
+import * as trace from "./trace.ts";
 import { inArea, runPromise } from "./effect/runtime.ts";
 import * as relay from "./relay.ts";
 import * as tools from "./tools.ts";
@@ -414,12 +415,24 @@ export function download(
   const key = join(dir, id);
   const already = running.get(key);
   if (already !== undefined) return already;
-  const work = runPromise(downloadWhole(home, id, dir, progress).pipe(inArea("youtube"))).finally(() => running.delete(key));
+  // Its tries (by route) and waits are a stage of the span that asked (an import's footage: trace.ts), carried in by
+  // hand past Effect's fibers; silent, as each try's failure is said already.
+  const asked = trace.current();
+  const span = asked === null || asked.ended ? null : asked.child("youtube download", { silent: true });
+  const work = runPromise(downloadWhole(home, id, dir, progress, span).pipe(inArea("youtube")))
+    .then(
+      (got) => (span?.set({ bytes: got.size }).end(), got),
+      (error: unknown) => {
+        span?.fail(error);
+        throw error;
+      },
+    )
+    .finally(() => running.delete(key));
   running.set(key, work);
   return work;
 }
 
-const downloadWhole = Effect.fn("youtube.download")(function* (home: string, id: string, dir: string, progress: Progress) {
+const downloadWhole = Effect.fn("youtube.download")(function* (home: string, id: string, dir: string, progress: Progress, span: trace.Span | null = null) {
   fs.mkdirSync(dir, { recursive: true });
   const done = join(dir, ".done");
   const kept = (() => {
@@ -436,7 +449,7 @@ const downloadWhole = Effect.fn("youtube.download")(function* (home: string, id:
     progress(kept.size, kept.size, kept.name);
     return kept;
   }
-  const path = yield* overRoutes(home, id, dir, 2, null, null, progress, `YouTube video ${id} couldn't be downloaded`);
+  const path = yield* overRoutes(home, id, dir, 2, null, null, progress, `YouTube video ${id} couldn't be downloaded`, false, span);
   const name = path.slice(dir.length + 1);
   fs.writeFileSync(done, name);
   const size = fs.statSync(path).size;
@@ -512,8 +525,12 @@ const overRoutes = Effect.fn("youtube.overRoutes")(function* (
   progress: Progress,
   saying: string,
   sparing = false,
+  span: trace.Span | null = null,
 ) {
+  const fetching = Date.now();
   let binary = yield* Effect.promise(() => ytdlp(home));
+  // yt-dlp fetched or brought up to date first (its first use here, or a day old): told as a stage when it took a while.
+  if (span !== null && !span.ended && Date.now() - fetching >= 100) span.record("yt-dlp itself", Date.now() - fetching);
   const url = `https://www.youtube.com/watch?v=${id}`;
   let updated = false;
   let last: TryFailure = new Unrecognised({ line: "yt-dlp failed" });
@@ -543,6 +560,8 @@ const overRoutes = Effect.fn("youtube.overRoutes")(function* (
         continue;
       }
       diag.record("youtube", "youtube: download", Date.now() - began, tried.path === null ? `${id}${said(route)}: ${errorLine(tried.stderr)}` : null);
+      // Each try a stage of the span that asked, by its route (straight, proxy, sign-in), its failure's kind said.
+      if (span !== null && !span.ended) span.record(`yt-dlp (${route})`, Date.now() - began, tried.path === null ? "failed" : "ok", tried.path === null ? errorLine(tried.stderr) : undefined, { route });
       if (tried.path !== null) {
         if (route === "straight") straightRefusedAt = -Infinity;
         return tried.path;
@@ -577,6 +596,7 @@ const overRoutes = Effect.fn("youtube.overRoutes")(function* (
               })()
             : nextFrom(attempt);
       if (to === null) break;
+      if (span !== null && !span.ended) span.add("retries", 1);
       yield* Effect.logWarning(`${id}: ${last.line}${last._tag === "Unrecognised" ? " (not a failure Edit knows: the next route may still get it)" : ""}; trying again${said(routes[to]!)}`);
       yield* Effect.promise(() => timing.pause(attempt === 0 ? 3000 : 1000));
       attempt = to;
@@ -588,7 +608,8 @@ const overRoutes = Effect.fn("youtube.overRoutes")(function* (
     if (ended || sparing || !refusedEvery || last._tag !== "RouteRefused" || wait === undefined) break;
     yield* Effect.logWarning(`${id}: YouTube refused every address it was asked from (${last.line}); trying again in ${Math.round(wait / 60_000)} min`);
     park(id, Date.now() + wait);
-    yield* Effect.promise(() => timing.pause(wait)).pipe(Effect.ensuring(Effect.sync(() => park(id, null))));
+    span?.waiting("YouTube's wave of refusals to pass");
+    yield* Effect.promise(() => timing.pause(wait)).pipe(Effect.ensuring(Effect.sync(() => (park(id, null), span?.working()))));
   }
   return yield* new DownloadFailed({ reason: last._tag, message: `${saying}: ${last.line}` });
 });

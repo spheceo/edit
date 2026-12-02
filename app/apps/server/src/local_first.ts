@@ -25,6 +25,7 @@ import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
+import * as trace from "./trace.ts";
 import * as encoder from "./encoder.ts";
 import { NoRoom } from "./failure.ts";
 import { nextFileId, writeAtomic } from "./files.ts";
@@ -285,11 +286,25 @@ export function makeBehind(home: string, cache: string, one: Making): Promise<vo
   const running = making.get(one.proxy);
   if (running !== undefined) return running;
   const key = jobs.begin(home, "upload", "-", jobArgs(cache, one), `${one.source}#working`, "making it quick to scrub");
-  const done: Promise<void> = makingSlot
-    .with(() => diag.timeOnAsync("cloud", "cloud: working copy", one.source, () => makeNow(home, key, cache, one)))
+  // A job in the timings under what imported it (`edit timings --category proxy`): its wait for the one making at a
+  // time, each stretch encoded (a tally, with its wait for the encoder), the join, or its copy brought down whole.
+  const span = trace.job("proxy", "working copy", { key, subject: one.source, silent: true, attrs: { seconds: Math.round(one.probe.duration) } });
+  const done: Promise<void> = trace
+    .within(span, async () => {
+      const release = await trace.wait("the one working copy made at a time", () => makingSlot.acquire());
+      try {
+        await trace.timed("cloud", "cloud: working copy", "make", one.source, () => makeNow(home, key, cache, one));
+      } finally {
+        release();
+      }
+    })
     .then(
-      () => jobs.end(home, key),
+      () => {
+        span.end();
+        jobs.end(home, key);
+      },
       (error: unknown) => {
+        span.fail(error);
         if (error instanceof jobs.Gone) {
           diag.warn("cloud", `${one.source}: ${diag.messageOf(error)}; its working copy isn't made`);
           fs.rmSync(workDir(cache, one.proxy), { recursive: true, force: true });
@@ -403,7 +418,7 @@ async function makeNow(home: string, key: string, cache: string, one: Making): P
   if (cloud.enabled() && (await headSoon(one.proxy)) !== null) {
     const temp = `${at}.${process.pid}-${nextFileId()}.coming`;
     try {
-      await cloud.download(one.proxy, temp);
+      await trace.step("bring it down whole", () => cloud.download(one.proxy, temp));
       fs.renameSync(temp, at);
     } finally {
       fs.rmSync(temp, { force: true });
@@ -424,7 +439,9 @@ async function makeNow(home: string, key: string, cache: string, one: Making): P
     // Room for a stretch at its rate, kept to the floor footage keeps (storage.ts).
     const room = Math.ceil((WORKING.segment_s * WORKING.bitrate * 1.25) / 8);
     if (storage.spare(cache, room, storage.WORK_FLOOR_BYTES) < 0) throw new NoRoom(room, "The disk is too full to make the footage quick to scrub: make room, and Edit goes on by itself.");
+    const asked = performance.now();
     const hold = await encoder.turn("an import's working copy");
+    const waited = performance.now() - asked;
     const temp = join(dir, `${n}.part.mp4`);
     try {
       await hooks.run(stretchCommand(one.input, one.probe, n, temp, rate));
@@ -433,6 +450,8 @@ async function makeNow(home: string, key: string, cache: string, one: Making): P
       hold.release();
       fs.rmSync(temp, { force: true });
     }
+    // Each stretch counted (its time, and of it its wait for the encoder), not a stage each.
+    trace.current()?.tally("encode a stretch").add(performance.now() - asked, waited);
     jobs.progressed(home, key);
   }
   jobs.step(home, key, `Making it quick to scrub, ${length} of ${length} min`);
@@ -440,15 +459,15 @@ async function makeNow(home: string, key: string, cache: string, one: Making): P
   const list = join(dir, "list.txt");
   writeAtomic(list, Array.from({ length: total }, (_, n) => `file '${stretch(n).replaceAll("'", "'\\''")}'`).join("\n") + "\n");
   const joined = join(dir, "joined.mp4");
-  const hold = await encoder.turn("an import's working copy");
+  const hold = await trace.wait("the encoder", () => encoder.turn("an import's working copy"));
   try {
-    await hooks.run([
+    await trace.step("join", () => hooks.run([
       tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
       "-f", "concat", "-safe", "0", "-i", list,
       ...(one.probe.has_audio ? ["-i", one.input] : []),
       "-map", "0:v:0", ...(one.probe.has_audio ? ["-map", "1:a:0?", "-c:a", "aac", "-b:a", WORKING.audio, "-ac", "2"] : []),
       "-c:v", "copy", "-movflags", "+faststart", "-f", "mp4", joined,
-    ]);
+    ]));
   } finally {
     hold.release();
   }

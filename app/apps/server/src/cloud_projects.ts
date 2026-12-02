@@ -86,6 +86,7 @@ import { stableStringify } from "./stable.ts";
 import * as kinds from "./kinds.ts";
 import { isSubtitled, NotHeldHere, nowMs, shapeOf, validId, type CloudHook, type Store } from "./store.ts";
 import * as busy from "./busy.ts";
+import * as trace from "./trace.ts";
 import { RELEASE } from "./version.ts";
 import * as os from "node:os";
 import * as nodePath from "node:path";
@@ -1068,7 +1069,7 @@ export const remote = {
     const body = JSON.stringify(project);
     const url = await cloud.convexCall("mutation", "edit:uploadUrl", {}, quick);
     if (typeof url !== "string") throw ConvexFailure.relay("uploadUrl gave no URL");
-    const answer = await http("POST", url, body, slow);
+    const answer = await trace.step("send", () => http("POST", url, body, slow), { attrs: { bytes: byteLength(body) } });
     let storage: unknown = null;
     try {
       storage = field(JSON.parse(new TextDecoder().decode(answer)) as unknown, "storageId");
@@ -1094,7 +1095,11 @@ export const remote = {
 
   /** The project stored at `url` (a `getProject` body URL). */
   async download(url: string): Promise<Project> {
-    const bytes = await http("GET", url, null, SLOW);
+    const bytes = await trace.step("fetch", async () => {
+      const got = await http("GET", url, null, SLOW);
+      trace.attrs({ bytes: got.length });
+      return got;
+    });
     let value: unknown;
     try {
       value = serdeParse(new TextDecoder().decode(bytes));
@@ -1394,6 +1399,18 @@ async function catchUp(app: App, cloudProjects: Cloud, id: string): Promise<void
 
 /** Takes the cloud's version (and the footage it needs here). */
 async function pull(app: App, cloudProjects: Cloud, id: string): Promise<void> {
+  // Its time in the timings (`edit timings --category sync`), never a line of its own: failures say themselves (`failure`).
+  const job = trace.job("sync", "pull", { subject: id, silent: true });
+  try {
+    await trace.within(job, () => pullTimed(app, cloudProjects, id, job));
+    job.end();
+  } catch (error) {
+    job.fail(error);
+    throw error;
+  }
+}
+
+async function pullTimed(app: App, cloudProjects: Cloud, id: string, job: trace.Span): Promise<void> {
   cloudProjects.with(id, (entry) => {
     entry.wantPull = false;
   });
@@ -1414,10 +1431,12 @@ async function pull(app: App, cloudProjects: Cloud, id: string): Promise<void> {
       fetched = [project, meta.rev];
     }
   } catch (error) {
+    job.end("failed", diag.messageOf(error));
     return failure(app, cloudProjects, id, error);
   }
   if (fetched === null) throw new Error("it isn't in the cloud any more");
   const [project, rev] = fetched;
+  job.set({ rev });
   // Changes made here since are kept, never overwritten.
   if (cloudProjects.dirty(id)) keepOurs(app, cloudProjects, id, null);
   cloudProjects.take(id, project, rev);
@@ -1560,6 +1579,9 @@ async function lost(app: App, cloudProjects: Cloud, id: string, holder: string):
   if (afterLost(hadChanges, newer).pull) await pull(app, cloudProjects, id);
 }
 
+/** A push this long is said in the log as it ends (the rest are in the timings). */
+const PUSH_SAID_MS = 30_000;
+
 async function push(app: App, cloudProjects: Cloud, id: string): Promise<void> {
   const live = app.store.get(id);
   if (live === null) {
@@ -1574,12 +1596,20 @@ async function push(app: App, cloudProjects: Cloud, id: string): Promise<void> {
   const sent = hooks.outgoing(app, id, live.project);
   // What's being sent, written down before it goes: an answer lost (a timeout, Edit quitting) is known as ours later (`ownSave`).
   cloudProjects.attempting(id, base, JSON.stringify(sent));
+  // Its time in the timings (`edit timings --category sync`: the send, the Convex calls), not a line each push (a
+  // thousand "cloud: push took 4.1 s" in a week's log); one that takes `PUSH_SAID_MS` is said.
+  const job = trace.job("sync", "push", { subject: id, silent: true, attrs: { base } });
   try {
-    rev = await remote.push(sent, base, token, cloudProjects.holder());
+    rev = await trace.within(job, () => remote.push(sent, base, token, cloudProjects.holder()));
   } catch (error) {
+    job.fail(error);
     return failure(app, cloudProjects, id, error);
   }
-  diag.record("cloud", "cloud: push", performance.now() - started, null);
+  job.set({ rev });
+  job.end();
+  const took = performance.now() - started;
+  diag.keep("cloud: push", took);
+  if (took >= PUSH_SAID_MS) diag.info("cloud", `${id}: push of rev ${rev} took ${diag.human(took)} (${job.id})`);
   cloudProjects.with(id, (entry) => {
     entry.pushed(rev, edits);
     delete entry.saved.attempt;

@@ -75,6 +75,7 @@ import * as cloud from "./cloud.ts";
 import * as effectCloud from "./effect_cloud.ts";
 import { PLAYBACK_ROUTE, playbackKey, playbackPath } from "./cloud_playback.ts";
 import * as diag from "./diag.ts";
+import * as trace from "./trace.ts";
 import * as encoder from "./encoder.ts";
 import * as log from "./hearing_log.ts";
 import * as sharedWords from "./shared_words.ts";
@@ -960,18 +961,27 @@ export function uploadLater(home: string, upload: Upload): void {
   if (upload.uploadOriginal) cloud.goingUp(upload.originalKey);
   // `landed`: its original is in R2 (the job's own flags stay as asked: a second ask for the same upload matches them).
   const entry = { key, home, upload, done: Promise.resolve(true), landed: false };
-  entry.done = uploadSlot
-    .with(() =>
-      diag.timeOnAsync("cloud", "cloud: upload import", upload.file, () =>
-        runUpload(upload, () => jobs.progressed(home, key), () => jobs.beat(home, key), () => {
-          // Up: a retry of the row (the proxy's, after a restart) neither sends it nor counts it as not up again.
-          entry.landed = true;
-          jobs.patch(home, key, { uploadOriginal: false });
-        }),
-      ),
-    )
+  // A job in the timings (`edit timings --category upload`) under what imported it (an import's footage, a drop):
+  // its wait for the imports' one upload at a time, then its upload (bytes, MB/s, parts asked again).
+  const span = trace.job("upload", upload.uploadOriginal ? "import's upload" : "working copy's upload", { key, subject: upload.source, silent: true, attrs: { bytes: upload.size } });
+  entry.done = trace
+    .within(span, async () => {
+      const release = await trace.wait("the imports' upload slot", () => uploadSlot.acquire());
+      try {
+        await trace.timed("cloud", "cloud: upload import", "upload", upload.file, () =>
+          runUpload(upload, () => jobs.progressed(home, key), () => jobs.beat(home, key), () => {
+            // Up: a retry of the row (the proxy's, after a restart) neither sends it nor counts it as not up again.
+            entry.landed = true;
+            jobs.patch(home, key, { uploadOriginal: false });
+          }),
+        );
+      } finally {
+        release();
+      }
+    })
     .then(
       () => {
+        span.end();
         jobs.end(home, key);
         if (upload.removeAfter === true) fs.rmSync(upload.file, { force: true });
         tellLanded(upload.file, null);
@@ -981,7 +991,8 @@ export function uploadLater(home: string, upload: Upload): void {
         // Its file gone (the only thing that can't change): crossed off. Anything else (offline, signed out, the relay
         // down) is put off and tried again by itself on failure.ts's schedule (jobs.ts putOff), or at the next start.
         const gone = (upload.uploadOriginal && !entry.landed && !isFile(upload.file)) || (upload.local !== null && !isFile(upload.local));
-        diag.error("cloud", `uploading ${upload.file}: ${scrub(failure(error))}${gone ? " (its file is gone: not tried again)" : ""}`);
+        span.fail(error);
+        diag.error("cloud", `uploading ${upload.file}: ${scrub(failure(error))}${gone ? " (its file is gone: not tried again)" : ""} (${span.id})`);
         if (gone) {
           jobs.end(home, key);
           tellLanded(upload.file, new Error("its copy here is gone"));
@@ -1180,7 +1191,7 @@ async function publish(
   if (later !== null) {
     // The import needs only the proxy here: the uploads go on after it answers.
     if (!isFile(local)) {
-      await diag.timeOnAsync("cloud", "cloud: make proxy", source, async () => {
+      await trace.timed("cloud", "cloud: make proxy", "make proxy", source, async () => {
         if (parent(local) !== null) fs.mkdirSync(parent(local)!, { recursive: true });
         try {
           await makeProxy(file, probe, local);
@@ -1199,7 +1210,7 @@ async function publish(
     settle(uploadOriginal ? cloud.uploadFile(file, originalKey) : Promise.resolve()),
     settle(
       makeHere
-        ? diag.timeOnAsync("cloud", "cloud: make proxy", source, async () => {
+        ? trace.timed("cloud", "cloud: make proxy", "make proxy", source, async () => {
             if (parent(local) !== null) fs.mkdirSync(parent(local)!, { recursive: true });
             await makeProxy(file, probe, local);
           })
@@ -1486,7 +1497,7 @@ export async function youtubeOriginal(
   const name = scriptParts.safeName(got.name);
   const key = record !== null && cloud.validKey(record.originalKey) ? record.originalKey : `edit/originals/youtube/${id}/${segment(name)}`;
   if (record === null) await putRecord({ source, name, originalKey: key, size: got.size });
-  await diag.timeOnAsync("cloud", "cloud: upload youtube", source, () => cloud.uploadFile(got.path, key));
+  await trace.timed("cloud", "cloud: upload youtube", "upload youtube", source, () => cloud.uploadFile(got.path, key));
   let duration: number | null = null;
   try {
     duration = await scriptParts.durationOf(got.path);
@@ -1524,7 +1535,7 @@ export async function postOriginal(
   const name = scriptParts.safeName(got.name);
   const key = record !== null && cloud.validKey(record.originalKey) ? record.originalKey : `edit/originals/posts/${Bun.hash(url).toString(16)}/${segment(name)}`;
   if (record === null) await putRecord({ source, name, originalKey: key, size: got.size });
-  await diag.timeOnAsync("cloud", "cloud: upload post", source, () => cloud.uploadFile(got.path, key));
+  await trace.timed("cloud", "cloud: upload post", "upload post", source, () => cloud.uploadFile(got.path, key));
   let duration: number | null = null;
   try {
     duration = await scriptParts.durationOf(got.path);
@@ -1564,11 +1575,11 @@ export async function reviewOriginal(
   const name = scriptParts.safeName(`${full.title} v${at.version}.${ext}`);
   const dir = join(scratch, `review-${at.project}-${at.version}`);
   const local = join(dir, name);
-  await diag.timeOnAsync("cloud", "cloud: fetch finished video", source, () => cloud.download(full.key, local, (done, total) => progress(done, total ?? null, name)));
+  await trace.timed("cloud", "cloud: fetch finished video", "fetch finished video", source, () => cloud.download(full.key, local, (done, total) => progress(done, total ?? null, name)));
   const size = sizeOf(local);
   const key = record !== null && cloud.validKey(record.originalKey) ? record.originalKey : `edit/originals/review/${at.project}/${at.version}/${segment(name)}`;
   if (record === null) await putRecord({ source, name, originalKey: key, size });
-  await diag.timeOnAsync("cloud", "cloud: keep finished video", source, () => cloud.uploadFile(local, key));
+  await trace.timed("cloud", "cloud: keep finished video", "keep finished video", source, () => cloud.uploadFile(local, key));
   let duration: number | null = null;
   try {
     duration = await scriptParts.durationOf(local);
@@ -1908,7 +1919,7 @@ async function excerptsOf(
     const [at, to] = spans[index]!;
     const through = from === url && reader !== null ? reader : null;
     const start = await scriptParts.keyframeBefore(through?.url ?? from, at);
-    const made = await diag.timeOnAsync("cloud", "cloud: excerpt", `${original.name} ${scriptParts.clock(start)}–${scriptParts.clock(to)}`, () =>
+    const made = await trace.timed("cloud", "cloud: excerpt", "excerpt", `${original.name} ${scriptParts.clock(start)}–${scriptParts.clock(to)}`, () =>
       excerptMedia(cache, original, through?.at(start, to) ?? from, start, to, stem, ext, through === null ? undefined : (cut) => overTheLine.with(cut), through === null ? undefined : () => through.bytes(start, to)),
     );
     out[index] = { path: made.path, from: start, to, cloud: made };
@@ -1977,7 +1988,7 @@ async function wholeHere(cache: string, original: Original): Promise<string> {
   const dest = join(dir, `whole-${original.key.split("/").slice(-2).join("-")}`);
   const held = storage.claim(original.size);
   try {
-    await diag.timeOnAsync("cloud", "cloud: original here to cut", original.key, () => cloud.download(original.key, dest));
+    await trace.timed("cloud", "cloud: original here to cut", "original here to cut", original.key, () => cloud.download(original.key, dest));
   } finally {
     held.release();
   }
@@ -2453,7 +2464,7 @@ async function wholeMedia(cache: string, original: Original, url: string): Promi
     const madeHere = !isFile(local);
     try {
       if (madeHere) {
-        await diag.timeOnAsync("cloud", "cloud: make proxy", original.source, async () => {
+        await trace.timed("cloud", "cloud: make proxy", "make proxy", original.source, async () => {
           if (parent(local) !== null) fs.mkdirSync(parent(local)!, { recursive: true });
           await makeProxy(url, probe, local);
         });
@@ -2527,7 +2538,7 @@ async function excerptMedia(
     }
   }
   try {
-    await cutting(() => diag.timeOnAsync("cloud", "cloud: cut excerpt", source, () => scriptParts.cut(url, start, end, scratch)));
+    await cutting(() => trace.timed("cloud", "cloud: cut excerpt", "cut excerpt", source, () => scriptParts.cut(url, start, end, scratch)));
     const probe = await native().probe(scratch);
     const size = sizeOf(scratch);
     await putRecord({ source, name, originalKey: key, size });
@@ -3131,7 +3142,7 @@ export async function restoreStills(app: App, project: Project): Promise<void> {
     gone.map((media) => {
       const key = media.cloud!.proxy ?? media.cloud!.original;
       if (!cloud.validKey(key)) return Promise.resolve();
-      return diag.timeOnAsync("cloud", "cloud: fetch image again", key, () => fetchKey(key, media.path)).catch((error: unknown) => diag.warn("cloud", `${media.name}: ${failure(error)}`));
+      return trace.timed("cloud", "cloud: fetch image again", "fetch image again", key, () => fetchKey(key, media.path)).catch((error: unknown) => diag.warn("cloud", `${media.name}: ${failure(error)}`));
     }),
   );
   await Promise.race([fetched, waited]);
@@ -3233,7 +3244,7 @@ async function preparePlayback(app: App, id: string, round = 0): Promise<void> {
             return { error: `${key} isn't on this machine and Edit isn't signed in (the cloud needs it)` };
           }
           try {
-            if (playbackKey(local) === null) await diag.timeOnAsync("cloud", "cloud: fetch image", key, () => fetchKey(key, local));
+            if (playbackKey(local) === null) await trace.timed("cloud", "cloud: fetch image", "fetch image", key, () => fetchKey(key, local));
             return { ok: [media, key, playbackKey(local) === null ? canonical(local) : local, source] as [string, string, string, string] };
           } catch (error) {
             return { error: failure(error) };
@@ -3864,7 +3875,7 @@ export async function uploadRender(cache: string, project: string, path: string,
  */
 export async function renderUp(app: App, id: string, path: string, probe: Probe, name: string): Promise<Made | null> {
   if (!cloudProject(app, id)) return null;
-  return diag.timeOnAsync("cloud", "cloud: render up", path, () => uploadRender(app.store.cacheDir(), id, path, probe, name));
+  return trace.timed("cloud", "cloud: render up", "render up", path, () => uploadRender(app.store.cacheDir(), id, path, probe, name));
 }
 
 /**
@@ -3993,6 +4004,20 @@ function isMapStandIn(path: string): boolean {
  * time, so a long backfill keeps what it has done.
  */
 async function backfillNow(app: App, id: string, retryFailed: boolean): Promise<Record<string, unknown>> {
+  // A job of its own in the timings (`edit timings --category backfill`): each media put up a stage, its upload under
+  // it. Said in the log only when one failed (one after every push put an effect's render up: 1,700 lines a week).
+  const job = trace.job("backfill", "backfill", { subject: id, silent: true, parent: null });
+  try {
+    const done = await trace.within(job, () => backfillTimed(app, id, retryFailed, job));
+    job.end();
+    return done;
+  } catch (error) {
+    job.fail(error);
+    throw error;
+  }
+}
+
+async function backfillTimed(app: App, id: string, retryFailed: boolean, job: trace.Span): Promise<Record<string, unknown>> {
   const live = app.store.get(id);
   if (live === null) throw new Error("no such project");
   const at = performance.now();
@@ -4022,10 +4047,10 @@ async function backfillNow(app: App, id: string, retryFailed: boolean): Promise<
   const failed: Record<string, unknown>[] = [];
   for (const [mediaId, path, probe, name, render] of todo) {
     // An upload nobody waits on: after a play, and after footage someone waits on to open a project (playing.ts).
-    await playing.whenIdle();
+    await trace.wait("a play to stop", () => playing.whenIdle());
     let made: Made;
     try {
-      made = await diag.timeOnAsync("cloud", "cloud: backfill", path, () => (render !== null ? uploadRender(cache, id, path, probe, name) : uploadMade(cache, path, probe, name)));
+      made = await trace.timed("cloud", "cloud: backfill", render !== null ? "put a render up" : "put media up", path, () => (render !== null ? uploadRender(cache, id, path, probe, name) : uploadMade(cache, path, probe, name)));
     } catch (error) {
       backfills.failed.set(path, at);
       failed.push({ error: scrub(failure(error)), media: mediaId, name });
@@ -4075,9 +4100,8 @@ async function backfillNow(app: App, id: string, retryFailed: boolean): Promise<
       skipped.push(`${name} (changed meanwhile)`);
     }
   }
-  if (uploaded.length > 0 || failed.length > 0) {
-    diag.info("cloud", `${id}: backfill put ${uploaded.length} media in the cloud, ${failed.length} failed`);
-  }
+  job.set({ uploaded: uploaded.length, failed: failed.length });
+  if (failed.length > 0) diag.info("cloud", `${id}: backfill put ${uploaded.length} media in the cloud, ${failed.length} failed (${job.id})`);
   const shared = await shareAnalysis(app, id);
   return { analysis_shared: shared, failed, missing, skipped, uploaded };
 }

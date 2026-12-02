@@ -17,6 +17,7 @@ import type { App } from "./app.ts";
 import { parseTranscript } from "./captions_core.ts";
 import { clipFrom, textStyleFrom } from "./clips.ts";
 import * as diag from "./diag.ts";
+import * as trace from "./trace.ts";
 import * as endpoints from "./endpoints.ts";
 import { tokenRenewal } from "./writer/drive.ts";
 import { nowMs } from "./files.ts";
@@ -1026,7 +1027,7 @@ async function fetchRecording(app: App, id: string): Promise<void> {
   const note = (project.script?.blocks ?? []).flatMap((block) => block.notes ?? []).find((n) => n.startsWith(RECORDING_NOTE));
   const file = note === undefined ? null : driveFileId(note.slice(RECORDING_NOTE.length));
   if (file === null) return;
-  const path = await diag.timeOnAsync("script", "script: the recording", `Drive file ${file}`, () => download(join(app.store.driveDir(), file), file, () => {}));
+  const path = await trace.timed("script", "script: the recording", "the recording", `Drive file ${file}`, () => download(join(app.store.driveDir(), file), file, () => {}));
   const [, ids, errors] = await importPaths(app, id, [path], false, "script");
   if (ids[0] === undefined) throw new Error(errors[0] ?? "the recording didn't import");
 }
@@ -2929,30 +2930,63 @@ export function start(app: App, projectId: string, recut: boolean): Promise<void
   // message waiting for good.
   const id = projectId;
   let settled = false;
+  // How the import ended, for its job in the timings: laid out, waiting (on what), or stopped.
+  let ended: { outcome: "ok" | "failed"; reason?: string; waiting?: string } = { outcome: "ok" };
   const finish = (how: Parameters<typeof app.scripts.finish>[1]) => {
     settled = true;
+    if (how.state === "waiting") ended = { outcome: "ok", waiting: how.step ?? "waiting" };
+    else if (how.state === "failed") ended = { outcome: "failed", reason: how.error ?? "failed" };
     app.scripts.finish(id, how);
   };
+  // The whole import is a job in the timings (`edit timeline <project|import id>`, `edit timings --category import`;
+  // Sphe, Dec 2: know EXACTLY how long each stage takes): each footage file's fetch (its wait for a download slot, the
+  // download, the cut, the proxy, the upload, YouTube's tries by route and its waves of refusals waited out), the
+  // layout with its transcription and voices, then the voice-over; its line in the log as it ends says where the
+  // time went.
+  const caller = trace.current();
   const work = async () => {
     // As tokio::spawn: the job runs after the caller has answered with it (files still queued).
     await Promise.resolve();
+    const span = trace.job("import", recut ? "script re-cut" : "script import", {
+      key: durableJobs.keyOf("case", id),
+      subject: id,
+      title: app.store.get(id)?.project.name ?? id,
+      parent: caller,
+      attrs: { files: files.length, kept: files.length - fetched.filter((one) => one === undefined).length },
+    });
+    try {
+      await trace.within(span, importing);
+    } catch (error) {
+      span.fail(error);
+      throw error;
+    }
+    if (ended.waiting !== undefined) span.set({ waiting: ended.waiting });
+    span.end(ended.outcome, ended.reason);
+  };
+  const importing = async () => {
     // Where its footage lives, chosen at its first import and kept (local_first.ts).
-    if (cloudEnabled()) await localFirst.settle(app, id);
+    if (cloudEnabled()) await trace.step("where its footage lives", () => localFirst.settle(app, id));
     const began = timing.now();
     const title = app.store.get(id)?.project.name ?? id;
     const fresh = fetched.filter((one) => one === undefined).length;
     diag.info("script", `${title}: getting ${files.length} footage ${files.length === 1 ? "file" : "files"} ready (${cloudEnabled() ? "from the cloud" : `to ${THIS_MACHINE}`})${fresh < files.length ? `, ${files.length - fresh} kept from before` : ""}`);
     const errors: (unknown | undefined)[] = new Array(files.length);
-    const fetchOne = async (index: number, file: string) => {
-      // Its download slot, let go as soon as it no longer brings bytes (its original in hand, or waiting on another's
-      // download or cut), so a file waiting never holds the Mac's downloads (Nov 20).
-      const letGo = await cloudDownloads.acquire();
-      try {
-        await fetchHolding(index, file, letGo);
-      } finally {
-        letGo();
-      }
-    };
+    const fetchOne = (index: number, file: string) =>
+      // Each file a stage, by where it comes from (its number among the files and its tries so far as facts).
+      trace.step(
+        "footage file",
+        async () => {
+          // Its download slot, let go as soon as it no longer brings bytes (its original in hand, or waiting on another's
+          // download or cut), so a file waiting never holds the Mac's downloads (Nov 20).
+          const letGo = await trace.wait("a download slot", () => cloudDownloads.acquire());
+          try {
+            await fetchHolding(index, file, letGo);
+          } finally {
+            letGo();
+          }
+        },
+        { silent: true, attrs: { file: index + 1, from: footageFrom(file), ...(before.get(file)?.tries === undefined ? {} : { tries: before.get(file)!.tries! }) } },
+      );
     const fetchHolding = async (index: number, file: string, letGo: () => void) => {
       // Looked at quietly: its row stays asked about until it shows it's coming in (`heard`).
       const quietly = quiet && due[index] === true;
@@ -2968,6 +3002,8 @@ export function start(app: App, projectId: string, recut: boolean): Promise<void
       }
       errors[index] = undefined;
       const fileBegan = timing.now();
+      // This file's stage (`fetchOne`): its YouTube waves said as its waits, its facts and failure on it.
+      const fileSpan = trace.current();
       // A YouTube file waiting a wave of refusals out says when it goes again (a downloading file with a `retry_at`): nothing for the person to do.
       const video = youtube.idOf(file);
       const stopWatching =
@@ -2975,6 +3011,8 @@ export function start(app: App, projectId: string, recut: boolean): Promise<void
           ? () => {}
           : youtube.onWaiting((key, at) => {
               if (key !== video) return;
+              if (at === null) fileSpan?.working();
+              else fileSpan?.waiting("YouTube's wave of refusals to pass");
               app.scripts.set(app, id, (job) => {
                 const entry = job.files[index];
                 if (entry === undefined || entry.state !== "downloading") return;
@@ -3000,10 +3038,16 @@ export function start(app: App, projectId: string, recut: boolean): Promise<void
           else entry.name = name;
         });
         fetched[index] = [file, cut];
+        const seconds = cut.reduce((sum, one) => sum + Math.max(0, one.to - one.from), 0);
+        const ms = timing.now() - fileBegan;
+        fileSpan?.set({ bytes, seconds: Math.round(seconds * 10) / 10, pieces: cut.length, ...(ms > 0 && bytes > 0 ? { "MB/s": Math.round((bytes / 1e6 / (ms / 1000)) * 10) / 10 } : {}) });
         diag.info("script", `${title}: file ${index + 1} of ${files.length} ready (${name ?? file}, ${cut.length} ${cut.length === 1 ? "piece" : "excerpts"}, ${diag.human(timing.now() - fileBegan)})`);
       } catch (error) {
         if (isBug(error)) throw error;
         const why = failure.kindOf(error);
+        // The stage failed (its kind as a fact: passing, the person's, credit, room…), the import going on without it.
+        fileSpan?.set({ why });
+        fileSpan?.end("failed", diag.messageOf(error));
         diag.warn("script", `${title}: file ${index + 1} of ${files.length} (${file}) failed after ${diag.human(timing.now() - fileBegan)} (${why}): ${diag.messageOf(error)}`);
         errors[index] = error;
         app.scripts.set(app, id, (job) => {
@@ -3123,7 +3167,7 @@ export function start(app: App, projectId: string, recut: boolean): Promise<void
     try {
       if ((app.store.get(id)?.project.script?.source ?? null) !== source) throw new Error("another script was attached while this one was importing: this import stops");
       if (inserting && done.length !== files.length) throw new Error("The new case is not fully downloaded. Retry it; the existing edit has not been moved.");
-      late = await diag.timeAsync("script", "script: lay out", () => place(app, id, done, recut));
+      late = await trace.timed("script", "script: lay out", "lay out", id, () => place(app, id, done, recut));
     } catch (error) {
       if (isBug(error)) throw error;
       if (error instanceof CreditWait) {
@@ -3172,6 +3216,15 @@ export function start(app: App, projectId: string, recut: boolean): Promise<void
     });
     if (!settled) finish({ state: "failed", error: message });
   });
+}
+
+/** Where a footage file comes from, as a fact of its stage in the timings (never its name). */
+function footageFrom(file: string): string {
+  if (youtube.idOf(file) !== null) return "youtube";
+  if (posts.urlOf(file) !== null) return "post";
+  if (reviewOf(file) !== null) return "finished video";
+  if (file.startsWith("sha256:")) return "shared master";
+  return "drive";
 }
 
 /**
@@ -3296,7 +3349,7 @@ async function followOn(app: App, id: string, inserting: string | null, recut: b
   if (inserting === null && project !== undefined && narrationOf(project) === "recording" && unplacedAudio(project)) {
     say("recording", "running");
     try {
-      await diag.timeAsync("script", "script: place the recording", () => seams.voiceover.place(app, id, null));
+      await trace.timed("script", "script: place the recording", "place the recording", id, () => seams.voiceover.place(app, id, null));
       say("recording", "done");
     } catch (error) {
       if (isBug(error)) throw error;
@@ -3330,7 +3383,7 @@ async function followOn(app: App, id: string, inserting: string | null, recut: b
   };
   for (let attempt = 0; ; attempt++) {
     try {
-      await diag.timeAsync("script", "script: voice-over", () => steps.bounded("the voice-over", steps.LIMITS.voiceover, () => speak()));
+      await trace.timed("script", "script: voice-over", "voice-over", id, () => steps.bounded("the voice-over", steps.LIMITS.voiceover, () => speak()));
       say("voiceover", "done");
       break;
     } catch (error) {
@@ -3477,7 +3530,7 @@ async function footageToDisk(app: App, id: string, index: number, file: string):
   const progress = fileProgress(app, id, index);
   const video = youtube.idOf(file);
   const post = posts.urlOf(file);
-  const path = await diag.timeOnAsync("script", "script: download", post !== null ? `post ${post}` : video === null ? `Drive file ${file}` : `YouTube video ${video}`, async () => {
+  const path = await trace.timed("script", "script: download", "download", post !== null ? `post ${post}` : video === null ? `Drive file ${file}` : `YouTube video ${video}`, async () => {
     if (post !== null) return (await posts.download(app.store.home, post, join(app.store.driveDir(), "posts"), progress)).path;
     if (video !== null) {
       const dir = join(app.store.driveDir(), "youtube", video);
@@ -3490,7 +3543,7 @@ async function footageToDisk(app: App, id: string, index: number, file: string):
   setFileState(app, id, index, "cutting");
   const live = app.store.get(id);
   const ranges = live === null ? [] : fileRanges(live.project, file);
-  const cutUp = await diag.timeOnAsync("script", "script: cut excerpts", path, () => excerpts(path, ranges, cutProgress(app, id, index)));
+  const cutUp = await trace.timed("script", "script: cut excerpts", "cut excerpts", path, () => excerpts(path, ranges, cutProgress(app, id, index)));
   let bytes = 0;
   try {
     bytes = fs.statSync(path).size;
@@ -3551,15 +3604,15 @@ async function footageAsBefore(app: App, id: string, index: number, file: string
       : shared
       ? [await seams.cloudMedia.registeredOriginal(file, expectedKey), null]
       : reviewOf(file) !== null
-        ? await diag.timeOnAsync("script", "script: finished video to cloud", file, () => seams.cloudMedia.reviewOriginal(file, scratch, progress))
+        ? await trace.timed("script", "script: finished video to cloud", "finished video to cloud", file, () => seams.cloudMedia.reviewOriginal(file, scratch, progress))
         : posts.urlOf(file) !== null
-        ? await diag.timeOnAsync("script", "script: post to cloud", file, () => seams.cloudMedia.postOriginal(app.store.home, file, scratch, progress))
+        ? await trace.timed("script", "script: post to cloud", "post to cloud", file, () => seams.cloudMedia.postOriginal(app.store.home, file, scratch, progress))
         : youtube.idOf(file) !== null
-      ? await diag.timeOnAsync("script", "script: youtube to cloud", file, () =>
+      ? await trace.timed("script", "script: youtube to cloud", "youtube to cloud", file, () =>
           seams.cloudMedia.youtubeOriginal(app.store.home, file, scratch, progress, letGo),
         )
       : [
-          await diag.timeOnAsync("script", "script: download to cloud", `Drive file ${file}`, () =>
+          await trace.timed("script", "script: download to cloud", "download to cloud", `Drive file ${file}`, () =>
             seams.cloudMedia.driveOriginal(file, scratch, progress, letGo),
           ),
           null,
@@ -3578,12 +3631,15 @@ async function footageAsBefore(app: App, id: string, index: number, file: string
     // In line behind this project's other file being cut: said as waiting its turn, its bytes kept, never "cutting"
     // with no count.
     setFileState(app, id, index, "queued");
-    const cutUp = await diag.timeOnAsync("script", "script: cloud excerpts", original.key, () =>
-      cutLane(id).with(() => {
+    const cutUp = await trace.timed("script", "script: cloud excerpts", "cloud excerpts", original.key, async () => {
+      const release = await trace.wait("this project's other file to be cut", () => cutLane(id).acquire());
+      try {
         setFileState(app, id, index, "cutting");
-        return seams.cloudMedia.driveExcerpts(cache, original, ranges, here, cutProgress(app, id, index));
-      }),
-    );
+        return await seams.cloudMedia.driveExcerpts(cache, original, ranges, here, cutProgress(app, id, index));
+      } finally {
+        release();
+      }
+    });
     return [original.size, original.name, cutUp];
   } finally {
     held?.release();
@@ -3678,7 +3734,7 @@ async function localFootage(app: App, id: string, index: number, file: string, l
   const { held, record } = way;
   let here: localFirst.Here;
   try {
-    here = await diag.timeOnAsync("script", "script: footage here", file, () => originalHere(app, file, source, cache, scratch, held, progress, record));
+    here = await trace.timed("script", "script: footage here", "footage here", file, () => originalHere(app, file, source, cache, scratch, held, progress, record));
   } finally {
     held?.release();
   }
@@ -3728,7 +3784,7 @@ async function originalHere(
   const video = youtube.idOf(file);
   if (video === null || (record !== null && ready !== null)) throw new AsBefore(null);
   const dir = join(scratch, `youtube-${video}`);
-  const got = await diag.timeOnAsync("script", "script: youtube download", file, () => youtube.download(app.store.home, video, dir, progress));
+  const got = await trace.timed("script", "script: youtube download", "youtube download", file, () => youtube.download(app.store.home, video, dir, progress));
   // Kept whole here beside its working copy only with room for both (the download itself takes what today's path's
   // does): short, it's left in its folder for today's path, which finds it there and downloads nothing again.
   // Its length unread, the copy is taken to be as big as the download (a copy is at most its rate, and smaller).
@@ -3829,7 +3885,8 @@ async function place(app: App, id: string, done: [string, Excerpt[]][], recut: b
     );
   }
   const files = new Map(done);
-  const [live] = await app.store.update(id, "script", (project) => {
+  // Its stages in the import's timings (Dec 2): the ranges matched to media, the words, the reused cases, the layout.
+  const [live] = await trace.step("match ranges to media", () => app.store.update(id, "script", (project) => {
     // Which media each range plays from.
     const byPath = new Map(project.media.map((media) => [media.path, media.id]));
     const inserting = pendingCase(project);
@@ -3854,17 +3911,17 @@ async function place(app: App, id: string, done: [string, Excerpt[]][], recut: b
       if (found.from > 0) block.media_start = found.from;
       else delete block.media_start;
     }
-  });
+  }));
 
   app.scripts.set(app, id, (job) => {
     job.state = "transcribing";
   });
   const said: Unheard = { late: [], credit: [] };
-  const heard = await transcripts(app, live.project, undefined, false, said);
+  const heard = await trace.step("words", () => transcripts(app, live.project, undefined, false, said));
   // The plan out of credit: the words decide every cut, so it waits for them (the job table tries again).
   if (said.credit.length > 0) throw new CreditWait(`The transcription plan is out of credit: ${said.credit.length === 1 ? "1 file waits" : `${said.credit.length} files wait`} for ${said.credit.length === 1 ? "its" : "their"} words before the edit is laid out; Edit tries again every ${Math.round(failure.QUOTA_EVERY_MS.value / 60_000)} min.`);
 
-  const cases = await reusedCases(app, live.project);
+  const cases = await trace.step("find reused cases", () => reusedCases(app, live.project));
   if (cases.size > 0) {
     const problems = [...cases.values()].flatMap((one) => ("problem" in one ? [one.problem] : []));
     app.scripts.set(app, id, (job) => {
@@ -3875,7 +3932,7 @@ async function place(app: App, id: string, done: [string, Excerpt[]][], recut: b
   app.scripts.set(app, id, (job) => {
     job.state = "placing";
   });
-  await app.store.update(id, "script", (project) => {
+  await trace.step("place on the timeline", () => app.store.update(id, "script", (project) => {
     const inserting = pendingCase(project);
     const previous = new Set(project.clips.map((clip) => clip.id));
     const blocks = project.script?.blocks ?? [];
@@ -3908,7 +3965,7 @@ async function place(app: App, id: string, done: [string, Excerpt[]][], recut: b
     else if (outOfOrder(project)) throw new Error("some ranges came in after the rest was laid out: Re-cut to lay the script out again (it starts the layout over)");
     layOut(project);
     if (inserting) finishCase(project, previous);
-  });
+  }));
   return said.late;
 }
 
@@ -4051,7 +4108,7 @@ async function transcripts(app: App, project: Project, within: (block: ScriptBlo
   }
   const media = project.media.filter((item) => used.has(item.id) && item.has_audio);
   // Listening for the case's names (names.ts: the script's narration and any research).
-  const names = await seams.research.caseNames(app, project);
+  const names = await trace.step("the case's names", () => seams.research.caseNames(app, project));
   for (const item of media) app.media.transcribe(item.path, true, names);
   const out = new Map<string, Heard>();
   const started = timing.now();
@@ -4092,7 +4149,8 @@ async function transcripts(app: App, project: Project, within: (block: ScriptBlo
     }
   };
   for (const item of media) {
-    const found = await heard(item);
+    // Its words waited for (its transcription a job of its own, under this one: media.ts).
+    const found = await trace.wait("a file's words", () => heard(item), { attrs: { seconds: Math.round(item.duration) } });
     if (found === null) continue;
     // Rough words (captions or Apple's, here or from Script mode) where a range is cut: Scribe hears the ranges
     // the script keeps, only those (media.ts `refine`), before they're cut on, else a range is cut at rough times
@@ -4107,7 +4165,7 @@ async function transcripts(app: App, project: Project, within: (block: ScriptBlo
     );
     if (found.heard !== undefined && !hearsAll(found, ranges)) {
       try {
-        if (await app.media.refine(item.path, ranges, names)) {
+        if (await trace.step("hear the kept ranges", () => app.media.refine(item.path, ranges, names), { attrs: { ranges: ranges.length } })) {
           const again = await heard(item);
           if (again !== null) {
             out.set(item.id, { words: again.words, peaks: again.peaks });
@@ -4149,7 +4207,7 @@ async function reusedCases(app: App, project: Project): Promise<Map<number, Awai
     const words = heard.get(media.id);
     out.set(
       index,
-      await diag.timeOnAsync("script", "script: a reused video's case", `${block.file} case ${number}`, () =>
+      await trace.timed("script", "script: a reused video's case", "a reused video's case", `${block.file} case ${number}`, () =>
         reuseCases.findCase(
           { home: app.store.home, file: block.file, name: media.name, words: words?.words ?? null, peaks: words?.peaks ?? null, length: media.duration, shots: (from, to) => reuseCases.shotChanges(media.path, from, to) },
           number,

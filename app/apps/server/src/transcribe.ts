@@ -42,6 +42,7 @@ import { Cause, Clock, Context, Duration, Effect, Option, Predicate, Schedule, S
 import * as cameras from "./cameras.ts";
 import * as log from "./hearing_log.ts";
 import * as diag from "./diag.ts";
+import * as trace from "./trace.ts";
 import * as proc from "./effect/proc.ts";
 import { inArea, runPromise } from "./effect/runtime.ts";
 import * as service from "./effect/service.ts";
@@ -745,20 +746,28 @@ function forgetHeard(target: string): void {
  * the case's names, which the relay gives only a share of each day's
  * allowance (first hearings come first).
  */
-export const transcribeFile = Effect.fn("transcribe.file")(function* (source: string, target: string, keyterms: readonly string[] = [], again: boolean = false) {
+export const transcribeFile = Effect.fn("transcribe.file")(function* (source: string, target: string, keyterms: readonly string[] = [], again: boolean = false, span: trace.Span | null = null) {
   // Asked before the media's other work has made its cache folder.
   yield* Effect.sync(() => fs.mkdirSync(target.slice(0, target.lastIndexOf("/")) || ".", { recursive: true }));
   const began = yield* Clock.currentTimeMillis;
+  // Its stages told to the span that asked (a transcription job: media.ts), carried in by hand past Effect's fibers.
+  const told = (name: string, from: number, attrs?: trace.Attrs) => {
+    if (span !== null && !span.ended) span.record(name, Date.now() - from, "ok", undefined, attrs);
+  };
   const transcript: Transcript = yield* Effect.gen(function* () {
     const audio = yield* temporary(withExtension(target, "ogg"));
+    const extracting = Date.now();
     yield* encode(["-protocol_whitelist", tools.protocols(source), ...tools.urlArgs(source), "-i", source, "-map", "0:a:0"], audio, "could not extract audio");
     const seconds = yield* lengthOf(audio);
+    told("extract audio", extracting, { seconds: Math.round(seconds), bytes: Bun.file(audio).size });
+    const hearing = Date.now();
     const heard = yield* hearFile(source, audio, seconds, target, keyterms, again);
     const took = (yield* Clock.currentTimeMillis) - began;
     const longest = yield* Longest;
     const jobs = yield* Jobs;
     const how = seconds > longest ? `in ${plan(seconds, Bun.file(audio).size).length} parts` : seconds > jobs.longerThan ? "by link" : "in one request";
     const voices = new Set(heard.words.map((word) => word.speaker).filter(Boolean)).size;
+    told("scribe", hearing, { seconds: Math.round(seconds), words: heard.words.length, voices, how, model: heard.model, ...(keyterms.length > 0 ? { names: keyterms.length } : {}) });
     yield* Effect.sync(() =>
       log.line(
         `${log.said(heard.model)} heard ${log.labelOf(source)} (${log.clock(seconds)}) ${how}${again ? ", again" : ""}${keyterms.length > 0 ? `, listening for ${keyterms.length} names` : ""}: ${log.count(heard.words.length)} words, ${voices} voices, in ${log.took(took)}`,
@@ -786,7 +795,9 @@ export const transcribeFile = Effect.fn("transcribe.file")(function* (source: st
   // The names asked with, even when refused: asked again they'd be refused again.
   if (keyterms.length > 0) transcript.keyterms = [...keyterms];
   // Two officers' bodycams: one voice to Scribe, two people. Never fails the transcript.
+  const splitting = Date.now();
   yield* Effect.tryPromise(() => cameras.split(source, transcript)).pipe(
+    Effect.tap(() => Effect.sync(() => told("bodycams", splitting))),
     Effect.catch((error) => Effect.logWarning(`${source}: reading its bodycams: ${diag.messageOf(error.cause)}; its voices stay as heard`)),
   );
   yield* Effect.try({
@@ -801,7 +812,8 @@ export const asConfigured = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Ef
 
 /** `transcribeFile` for code that isn't Effect yet: rejects with the same words it always has. */
 export function run(source: string, target: string, keyterms: readonly string[] = [], again = false): Promise<void> {
-  return runPromise(asConfigured(transcribeFile(source, target, keyterms, again).pipe(inArea("media"))));
+  const asked = trace.current();
+  return runPromise(asConfigured(transcribeFile(source, target, keyterms, again, asked === null || asked.ended ? null : asked).pipe(inArea("media"))));
 }
 
 const round3 = (value: number) => Math.round(value * 1000) / 1000;

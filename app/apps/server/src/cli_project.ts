@@ -5,6 +5,7 @@
 //   edit answer <project> <question> <value>   another link for footage that couldn't come, skip/keep, or retry
 
 import { ago, api, flags, resolveProject } from "./cli_client.ts";
+import { agentStep } from "./turn_status.ts";
 
 /** The server's `ProjectState` (project_state.ts), as the command reads it. */
 export interface State {
@@ -13,7 +14,8 @@ export interface State {
   name: string;
   import: { state: string; done: number; total: number; line: string } | null;
   questions: { id: string; kind: string; asks: string; answers: string }[];
-  agent: { running: boolean; since: number | null; queued: number; budget: number | null; first: { at: number; why: string } | null };
+  /** `line`: its turn in words (turn_status.ts); absent from a server before #44. */
+  agent: { running: boolean; since: number | null; line?: string | null; queued: number; budget: number | null; first: { at: number; why: string } | null };
   lock: { cloud: boolean; holder: string | null; here: boolean } | null;
   renders: string | null;
   export: { state: string; progress: number; line: string } | null;
@@ -32,6 +34,7 @@ export interface ProjectTask {
   why: string | null;
   place?: string;
   machine: string | null;
+  startedAt?: number | null;
 }
 
 export function getState(id: string): Promise<State> {
@@ -44,7 +47,7 @@ export function stateLines(state: State, tasks: readonly ProjectTask[] = [], pad
   const say = (line: string) => lines.push(`${pad}${line}`);
   if (state.import !== null && state.import.state !== "done") say(`Import: ${state.import.line}`);
   const { agent } = state;
-  if (agent.running) say(`Agent: working${agent.since === null ? "" : ` for ${ago(agent.since)}`}${agent.budget === null ? "" : ` (budget $${agent.budget})`}${agent.queued > 0 ? ` · ${agent.queued} message${agent.queued === 1 ? "" : "s"} queued` : ""}`);
+  if (agent.running) say(`Agent: ${agent.line ?? `working${agent.since === null ? "" : ` for ${ago(agent.since)}`}`}${agent.budget === null ? "" : ` (budget $${agent.budget})`}${agent.queued > 0 ? ` · ${agent.queued} message${agent.queued === 1 ? "" : "s"} queued` : ""}`);
   else if (agent.first !== null) say(`Agent: its first message waits (${agent.first.why})`);
   else if (agent.queued > 0) say(`Agent: ${agent.queued} message${agent.queued === 1 ? "" : "s"} queued`);
   if (state.lock !== null && state.lock.cloud && state.lock.holder !== null) say(`Lock: ${state.lock.here ? "held here" : `held by ${state.lock.holder}`}`);
@@ -52,7 +55,8 @@ export function stateLines(state: State, tasks: readonly ProjectTask[] = [], pad
   if (state.export !== null) say(`Export: ${state.export.line}`);
   if (state.share !== null) say(`Share: ${state.share}`);
   for (const task of tasks.filter((one) => one.state === "queued" || one.state === "placed" || one.state === "running")) {
-    const where = task.state === "running" ? `${task.place ?? `on ${task.machine ?? "?"}`} · ${Math.round(task.progress * 100)}%${task.step ? ` ${task.step}` : ""}` : task.state === "queued" ? (task.why ?? "waiting for a machine") : (task.place ?? `next on ${task.machine ?? "?"}`);
+    const doing = task.kind === "agent" ? agentStep({ step: task.step, startedAt: task.startedAt ?? null }) : `${Math.round(task.progress * 100)}%${task.step ? ` ${task.step}` : ""}`;
+    const where = task.state === "running" ? `${task.place ?? `on ${task.machine ?? "?"}`} · ${doing}` : task.state === "queued" ? (task.why ?? "waiting for a machine") : (task.place ?? `next on ${task.machine ?? "?"}`);
     say(`Farm: ${task.kind} ${task.shortId} ${task.state} · ${where}`);
   }
   for (const why of state.waiting) say(`Waiting: ${why}`);

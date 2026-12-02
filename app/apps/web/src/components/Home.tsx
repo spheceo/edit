@@ -1167,7 +1167,7 @@ function StateChips({ state, projectId, onChanged, editor = null }: { state?: Pr
         </span>
       ),
     state.working && (
-        <span key="working" title="Its agent is working on it" className={cx(CHIP, "text-agent")}>
+        <span key="working" title={state.working_line ? `Its agent is ${state.working_line}` : "Its agent is working on it"} className={cx(CHIP, "text-agent")}>
           <span className="size-1.5 animate-pulse rounded-full bg-agent" />
           Agent working
         </span>

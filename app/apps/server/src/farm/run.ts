@@ -29,6 +29,7 @@ import * as speeds from "../export_speeds.ts";
 import * as exportSteps from "../export_steps.ts";
 import * as seams from "../seams.ts";
 import { shortId } from "../short_id.ts";
+import { turnStatus, workingLine } from "../turn_status.ts";
 import { BUILD } from "../version.ts";
 import { clusterHere } from "./boat.ts";
 import type { Backend } from "./convex.ts";
@@ -448,8 +449,12 @@ async function agentTask(app: App, task: Claimed, io: TaskIo, farmed = true): Pr
     } finally {
       slot.release();
     }
-    io.progress(0.1, "the agent is working");
+    // No fraction while the turn runs: it has no measure of how far it is (#44: a fixed 10%, and a time left worked out
+    // from it that grew ~9 minutes a minute). Its step is turn_status.ts's line instead: how long, the agent's latest words.
     const began = Date.now();
+    let step = "working";
+    let last: string | null = null;
+    io.progress(0, step);
     let started = false;
     // Ends when the turn with this message is over, after TURN_MAX_MS, or the task stops.
     for (;;) {
@@ -457,6 +462,15 @@ async function agentTask(app: App, task: Claimed, io: TaskIo, farmed = true): Pr
       const chat = await local<Chat>(app, "GET", `/api/projects/${project}/agent`);
       const at = chat.entries.findIndex((entry) => entry.send_id === sendId);
       const queued = (chat.queue ?? []).some((one) => one.send_id === sendId);
+      const now = turnStatus(app, id);
+      const line = queued ? "queued behind the turn running on it" : now.running && at >= 0 ? workingLine(now, Date.now(), began) : step;
+      if (line !== step) io.progress(0, (step = line));
+      // Its milestones in the task's log too (`edit task <id> logs`), each once it's whole: when the agent has gone on to
+      // words that aren't merely more of it (they stream in).
+      if (now.running && at >= 0 && now.last !== null && now.last !== last) {
+        if (last !== null && !now.last.startsWith(last.replace(/…$/u, ""))) io.log(`the agent: ${last}`);
+        last = now.last;
+      }
       const after = at < 0 ? [] : chat.entries.slice(at + 1);
       if (at >= 0 && chat.running) started = true;
       const answered = after.some((entry) => entry.kind === "assistant" || entry.kind === "error");

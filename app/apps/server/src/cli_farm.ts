@@ -21,6 +21,7 @@
 import { api, flags, resolveProject, table } from "./cli_client.ts";
 import { waitAndSay } from "./cli_wait.ts";
 import { about, leftAtPace } from "./progress.ts";
+import { agentStep } from "./turn_status.ts";
 
 /** How often `-f` and `--wait` look again. */
 const FOLLOW_MS = 2_000;
@@ -78,6 +79,7 @@ function ago(ms: number | null): string {
 }
 const gb = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`);
 const pct = (fraction: number) => `${Math.round(fraction * 100)}%`;
+const cut = (text: string, most: number) => (text.length > most ? `${text.slice(0, most - 1)}…` : text);
 
 /** Where a task is, in words: its machine, its chunks' machines, or why it waits. */
 export function where(t: Task): string {
@@ -90,9 +92,17 @@ export function where(t: Task): string {
 
 /** " · 6 min left", at its pace since it started (progress.ts); "" before it can tell. */
 function left(t: Task): string {
-  // An agent's turn has no measure of how far it is: no guess (waits.ts `eta`).
-  const ms = t.kind === "agent" ? null : leftAtPace(t.progress, t.startedAt);
+  const ms = leftAtPace(t.progress, t.startedAt);
   return ms === null ? "" : ` · ${about(ms).replace(/^about /u, "")} left`;
+}
+
+/**
+ * A running task's progress in words: its share done, its step and time left; an agent's turn, which has no measure of
+ * how far it is, how long it has run and the agent's latest words instead (#44: a fixed 10% and a time left that grew).
+ */
+export function progressWords(t: Task, most = 30): string {
+  if (t.kind === "agent") return agentStep(t);
+  return `${pct(t.progress)}${t.step ? ` ${t.step.slice(0, most)}` : ""}${left(t)}`;
 }
 
 export function taskRows(tasks: Task[]): Record<string, unknown>[] {
@@ -103,7 +113,7 @@ export function taskRows(tasks: Task[]): Record<string, unknown>[] {
     what: t.what.slice(0, 40),
     state: t.state === "failed" && t.error ? `failed: ${t.error.slice(0, 40)}` : t.state,
     where: where(t).slice(0, 90),
-    progress: t.state === "running" ? `${pct(t.progress)}${t.step ? ` ${t.step.slice(0, 30)}` : ""}${left(t)}` : t.state === "done" ? "100%" : "",
+    progress: t.state === "running" ? cut(progressWords(t), 110) : t.state === "done" ? "100%" : "",
     when: ago(t.endedAt ?? t.startedAt ?? t.createdAt),
   }));
 }
@@ -121,7 +131,7 @@ export function machineRows(machines: Machine[]): Record<string, unknown>[] {
       encoders: m.encoders.join(","),
       footage: m.footage.totalBytes > 0 ? `${gb(m.footage.totalBytes)} · ${m.footage.projects.length}` : "",
       build: m.build,
-      running: m.running.map((r) => `${r.kind} ${r.shortId} ${pct(r.progress)}`).join(", "),
+      running: m.running.map((r) => `${r.kind} ${r.shortId}${r.kind === "agent" ? "" : ` ${pct(r.progress)}`}`).join(", "),
       seen: m.status === "down" ? ago(m.lastSeen) : "",
     };
   });
@@ -240,6 +250,7 @@ export async function run(args: string[]): Promise<void> {
             [
               `${task.shortId}  ${task.kind}  ${task.state}  ${where(task)}`,
               `${task.projectName ?? task.projectId ?? ""}: ${task.what}`,
+              task.state === "running" ? progressWords(task, 200) : "",
               task.error ? `error: ${task.error}` : "",
               task.result ? `result: ${resultLine(task.result)}` : "",
               task.children && task.children.length > 0 ? `\n${table(taskRows(task.children), ["id", "what", "state", "where", "progress", "when"])}` : "",

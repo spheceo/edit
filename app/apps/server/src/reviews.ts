@@ -69,6 +69,7 @@ import * as tools from "./tools.ts";
 import { bounded, whileMoving } from "./import_steps.ts";
 import { putOff } from "./put_off.ts";
 import * as timeLeft from "./progress.ts";
+import { turnStatus, workingLine } from "./turn_status.ts";
 import { BUILD } from "./version.ts";
 import { ANOTHER_MACHINE } from "./machine.ts";
 
@@ -2966,6 +2967,8 @@ const statusCache = new Map<string, { rev: number; exportsAt: number; exported: 
 type Status = {
   feedback: number; complete: boolean; exported: boolean; approved: number | null; archived: { restoring: boolean; error: string | null } | null;
   importing: { state: string; ready: number; files: number; share: number | null; error: string | null } | null; working: boolean; sharing: string | null;
+  /** Its agent's turn in words while it runs (turn_status.ts: how long, waiting on renders, its latest words), for Home's chip. */
+  working_line: string | null;
   footage: FootageComing | null;
   /** When its import got to done here (null: none known here), for Home's New. */
   imported_ms: number | null;
@@ -3004,6 +3007,7 @@ export async function projectStatus(app: App): Promise<Record<string, Status>> {
     out[summary.id] = { feedback: open[summary.id] ?? 0, complete: finished(app, summary.id), exported: cached.exported, approved: shared[summary.id]?.approved?.version ?? null,
       archived: here[summary.id] === undefined ? null : { restoring: here[summary.id]!.restoring === true, error: here[summary.id]!.error ?? null },
       importing: importing(app.scripts.get(summary.id)), working: working(app, summary.id), sharing: shareNow(app.store.home, summary.id).line,
+      working_line: turnLine(app, summary.id),
       footage: await footageReady.coming(app, summary.id),
       imported_ms: app.scripts.get(summary.id)?.done_at ?? null,
       exported_new: exportedNew.has(summary.id),
@@ -3019,6 +3023,12 @@ function turnOf(app: App, project: string): { running?: boolean; entries?: reado
 }
 
 /** Whether the project's agent is on a turn. */
+/** Its turn in words while it runs, null when none does. */
+function turnLine(app: App, project: string): string | null {
+  const turn = turnStatus(app, project);
+  return turn.running ? workingLine(turn) : null;
+}
+
 function working(app: App, project: string): boolean {
   try {
     return turnOf(app, project).running === true;

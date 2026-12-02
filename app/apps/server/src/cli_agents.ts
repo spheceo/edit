@@ -7,10 +7,12 @@
 
 import { ago, api, flags, table } from "./cli_client.ts";
 import { farmTasks } from "./cli_project.ts";
+import { agentStep } from "./turn_status.ts";
 
 type Here = {
   cap: number;
-  running: { project: string; short: string; name: string; since: number | null; budget: number | null }[];
+  /** `line`: the turn in words (turn_status.ts); absent from a server before #44. */
+  running: { project: string; short: string; name: string; since: number | null; line?: string; budget: number | null }[];
   waiting: { project: string; short: string; name: string; since: number; why: string }[];
 };
 
@@ -20,7 +22,7 @@ const cut = (text: string, most: number) => (text.length > most ? `${text.slice(
 export async function run(args: string[]): Promise<void> {
   const given = flags(args);
   const [here, tasks] = await Promise.all([api<Here>("GET", "/api/host/agents"), farmTasks()]);
-  const farm = (tasks as unknown as { shortId: string; kind: string; state: string; projectName: string | null; what?: string; machine: string | null; place?: string; why: string | null; startedAt?: number | null; createdAt?: number }[]).filter(
+  const farm = (tasks as unknown as { shortId: string; kind: string; state: string; projectName: string | null; what?: string; machine: string | null; place?: string; why: string | null; startedAt?: number | null; createdAt?: number; step?: string | null }[]).filter(
     (task) => task.kind === "agent" && (task.state === "queued" || task.state === "placed" || task.state === "running"),
   );
   if (given.json) {
@@ -29,7 +31,7 @@ export async function run(args: string[]): Promise<void> {
   }
   const lines = [`Agent turns here: ${here.running.length} running, at most ${here.cap} at once on this machine`];
   if (here.running.length > 0) {
-    lines.push(table(here.running.map((one) => ({ id: one.short, project: cut(one.name, 40), working: ago(one.since), budget: one.budget === null ? "" : `$${one.budget}` })), ["id", "project", "working", "budget"]));
+    lines.push(table(here.running.map((one) => ({ id: one.short, project: cut(one.name, 40), working: one.line === undefined ? ago(one.since) : cut(one.line, 120), budget: one.budget === null ? "" : `$${one.budget}` })), ["id", "project", "working", "budget"]));
   }
   if (here.waiting.length > 0) {
     lines.push("", "Waiting to start here:");
@@ -44,9 +46,10 @@ export async function run(args: string[]): Promise<void> {
           project: cut(task.projectName ?? "", 32),
           state: task.state,
           where: task.state === "queued" ? (task.why ?? "waiting for a machine") : (task.place ?? task.machine ?? ""),
+          doing: task.state === "running" ? cut(agentStep({ step: task.step ?? null, startedAt: task.startedAt ?? null }), 110) : "",
           since: ago(task.startedAt ?? task.createdAt ?? null),
         })),
-        ["task", "project", "state", "where", "since"],
+        ["task", "project", "state", "where", "since", "doing"],
       ),
     );
   }

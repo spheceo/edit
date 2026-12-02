@@ -35,6 +35,7 @@ import * as projectState from "./project_state.ts";
 import { requireLocalCli } from "./remote_support.ts";
 import * as reviews from "./reviews.ts";
 import type { AgentPanel } from "./seams.ts";
+import { agentStep, turnStatus, workingLine } from "./turn_status.ts";
 import { BUILD } from "./version.ts";
 
 export const WHATS = ["render", "export", "review", "full", "task", "agent", "notes", "idle", "import"] as const;
@@ -177,13 +178,14 @@ function taskOutcome(task: Task): Outcome {
   if (task.state === "done") return { state: "done", line: resultWords(task) || `${task.kind} ${task.shortId} done`, data };
   if (task.state === "failed") return { state: "failed", line: `${task.kind} ${task.shortId} failed: ${task.error ?? "?"}`, data };
   if (task.state === "cancelled") return { state: "failed", line: `${task.kind} ${task.shortId} was cancelled`, data };
+  // An agent's turn: its line (turn_status.ts), no fraction (#44); a farm machine on an older build still says 10%.
+  if (task.state === "running" && task.kind === "agent") return { state: "pending", line: `${task.kind} ${task.shortId} on ${task.machine ?? "?"}: ${agentStep(task)}`, data };
   if (task.state === "running") return { state: "pending", line: `${task.kind} ${task.shortId} on ${task.machine ?? "?"}: ${Math.round(task.progress * 100)}%${task.step ? ` ${task.step}` : ""}${eta(task)}`, data: { ...data, progress: task.progress } };
   return { state: "pending", line: `${task.kind} ${task.shortId} ${task.state === "placed" ? `next on ${task.machine ?? "?"}` : (task.why ?? "waiting for a machine")}`, data };
 }
 
 /** " · about 6 min left", at its pace since it started; "" before there's enough to tell. */
 function eta(task: Task): string {
-  // An agent's turn has no measure of how far it is (it reads 10% from the message going in to its end): no guess.
   const left = task.state === "running" && task.kind !== "agent" ? progress.leftAtPace(task.progress, task.startedAt) : null;
   return left === null ? "" : ` · ${progress.about(left)} left`;
 }
@@ -260,7 +262,7 @@ function turnNow(app: App, project: string, since?: number): Outcome {
   } catch {
     turn = undefined;
   }
-  if (turn?.running === true) return { state: "pending", line: "the agent is working on it" };
+  if (turn?.running === true) return { state: "pending", line: `the agent is ${workingLine(turnStatus(app, project))}` };
   const entries = turn?.entries ?? [];
   const asked = entries.findLastIndex((entry) => entry.kind === "user");
   if (since !== undefined && (asked < 0 || (entries[asked]!.at ?? 0) < since - RECENT_MS)) return { state: "none", line: "no agent turn of it is running or just ended (edit do starts one)" };

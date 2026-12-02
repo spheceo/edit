@@ -36,6 +36,7 @@ import * as script from "./script.ts";
 import * as seams from "./seams.ts";
 import { shortId } from "./short_id.ts";
 import * as teachingGate from "./teaching_gate.ts";
+import { turnStatus, workingLine } from "./turn_status.ts";
 
 export interface Question {
   /** The same each time it's asked: `edit answer <p> <id> <value>`. */
@@ -55,7 +56,8 @@ export interface ProjectState {
   name: string;
   import: { state: string; done: number; total: number; line: string } | null;
   questions: Question[];
-  agent: { running: boolean; since: number | null; queued: number; budget: number | null; first: { at: number; why: string } | null };
+  /** `line`: its turn as turn_status.ts says it ("working · 34 min so far · last: “…”"), null when none runs. */
+  agent: { running: boolean; since: number | null; line: string | null; queued: number; budget: number | null; first: { at: number; why: string } | null };
   lock: { cloud: boolean; holder: string | null; here: boolean } | null;
   renders: string | null;
   export: { state: string; progress: number; line: string } | null;
@@ -187,7 +189,7 @@ export async function stateOf(app: App, id: string, holders: Map<string, { holde
     name: project.name,
     import: importOf(app, project),
     questions: questionsOf(app, project),
-    agent: { running, since, queued, budget: budgetOf(app, id) ?? null, first: first === null ? null : { at: first.at, why: first.why ?? (job !== null && job.state !== "done" ? "waits for its import" : "about to go") } },
+    agent: { running, since, line: running ? workingLine(turnStatus(app, id)) : null, queued, budget: budgetOf(app, id) ?? null, first: first === null ? null : { at: first.at, why: first.why ?? (job !== null && job.state !== "done" ? "waits for its import" : "about to go") } },
     lock: lockOf(id, holders),
     renders: effects.renderingLine(id),
     export: exporting,
@@ -261,17 +263,11 @@ export async function answer(app: App, id: string, question: string, value: stri
 }
 
 /** The agent turns running here and the ones waiting for this machine (first messages), with the cap. */
-export function agentsHere(app: App): { cap: number; running: { project: string; short: string; name: string; since: number | null; budget: number | null }[]; waiting: { project: string; short: string; name: string; since: number; why: string }[] } {
+export function agentsHere(app: App): { cap: number; running: { project: string; short: string; name: string; since: number | null; line: string; budget: number | null }[]; waiting: { project: string; short: string; name: string; since: number; why: string }[] } {
   const named = (id: string) => app.store.get(id)?.project.name ?? id;
   const running = turnsRunning(app).map((project) => {
-    let since: number | null = null;
-    try {
-      const chat = seams.agentPanel(app).chat(project) as { entries?: { kind?: string; at?: number }[] };
-      since = [...(chat.entries ?? [])].reverse().find((entry) => entry.kind === "user")?.at ?? null;
-    } catch {
-      since = null;
-    }
-    return { project, short: shortId(project), name: named(project), since, budget: budgetOf(app, project) ?? null };
+    const turn = turnStatus(app, project);
+    return { project, short: shortId(project), name: named(project), since: turn.since, line: workingLine(turn), budget: budgetOf(app, project) ?? null };
   });
   const waiting = firstPrompt.waitingAll(app).map((one) => {
     const job = app.scripts.get(one.project);

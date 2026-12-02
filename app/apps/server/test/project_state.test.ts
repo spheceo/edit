@@ -79,7 +79,8 @@ test("a project's state says its import, its agent's turn and how long it's run,
   (app as unknown as Mutable).scripts = { get: (id: string) => jobs[id] ?? null, working: () => true, running: () => true };
   try {
     const state = (await stateOf(app, busy, null))!;
-    expect(state.agent).toEqual({ running: true, since, queued: 0, budget: null, first: null });
+    // No fraction or time left for a turn (#44): how long it has run.
+    expect(state.agent).toEqual({ running: true, since, line: "working · 1 min so far", queued: 0, budget: null, first: null });
     expect(state.import).toBeNull();
     expect((await stateOf(app, importing, null))!.import).toEqual({ state: "downloading", done: 1, total: 2, line: "fetching footage: 1 of 2 files in, 50% of the rest" });
     const flight = await inFlightAll(app);

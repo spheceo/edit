@@ -82,9 +82,11 @@ export function places(tasks: readonly QueueTask[], machines: readonly QueueMach
       out.set(t.shortId, { position: i + 1, machine: name, after: i === 0 ? null : renders[i - 1]!.shortId, startsIn, doneIn, waits: t.state === "placed" ? waitsOn(machine, t.kind) : null });
       at = doneIn;
     });
+    // An agent turn has no measure of how far it is (#44: its 10% gave "done ~4 h 32 min" for a 34-minute turn): no end
+    // is guessed for it; its step says how long it has run and what the agent last said (turn_status.ts).
     for (const t of line.filter((one) => !RENDERS.has(one.kind))) {
-      const own = t.state === "running" ? left(t, now) : typical(tasks, t.kind);
-      out.set(t.shortId, { position: 1, machine: name, after: null, startsIn: t.state === "running" ? 0 : null, doneIn: t.state === "running" ? own : null, waits: t.state === "placed" ? waitsOn(machine, t.kind) : null });
+      const own = t.state === "running" && t.kind !== "agent" ? left(t, now) : null;
+      out.set(t.shortId, { position: 1, machine: name, after: null, startsIn: t.state === "running" ? 0 : null, doneIn: own, waits: t.state === "placed" ? waitsOn(machine, t.kind) : null });
     }
   }
   return out;

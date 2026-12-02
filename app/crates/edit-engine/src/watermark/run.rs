@@ -1286,7 +1286,9 @@ pub fn remove(
                         let mut room = FLOWS_BYTES.saturating_sub(flows_held);
                         let mut keep = 0;
                         for (_, _, f, b) in &flows.pairs {
-                            let bytes = (f.u.data.len() + f.v.data.len() + b.u.data.len() + b.v.data.len()) * 4;
+                            let bytes =
+                                (f.u.data.len() + f.v.data.len() + b.u.data.len() + b.v.data.len())
+                                    * 4;
                             if bytes > room {
                                 break;
                             }

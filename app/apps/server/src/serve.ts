@@ -477,6 +477,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     optional("end check", () => endCheck.start(app));
     // The agent's old Claude Code sessions (a chat's left ones, one-off questions) removed from this computer.
     if (!trials) optional("agent sessions", () => void agentSessions.start(app));
+    // Claude Code's model list asked again once it's a day old, so `edit models` and the menu name today's models (#47).
+    if (!trials) optional("models", () => seams.agentPanel(app).freshenModels?.());
     // Effect render files nothing plays from any more (replaced by one in the cloud, or of an effect gone).
     optional("effect renders", () => void effectCloud.start(app));
     // Exports made ahead: once a project's edits rest, its next share's export is made in the background, so the share reuses it.

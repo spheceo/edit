@@ -38,6 +38,7 @@ import { rateText } from "./project.ts";
 import { compareStrings, takeChars, charCount } from "./rust.ts";
 import { nameOf, projectModel } from "@edit/types/models";
 
+import * as agentModels from "./agent_models.ts";
 import * as claudeUsage from "./claude_usage.ts";
 import * as modelChoice from "./model_choice.ts";
 import * as notices from "./notices.ts";
@@ -489,6 +490,7 @@ export class Agents implements seams.AgentPanel {
     private port: number,
   ) {
     this.dir = join(home, "agent");
+    agentModels.use(this.dir);
     claudeUsage.use(home);
     modelChoice.use(home);
     // A turn the last run left, cut short by restarts too often to be carried on: its chat says so.
@@ -657,10 +659,53 @@ export class Agents implements seams.AgentPanel {
 
   // --- models --------------------------------------------------------------
 
-  /** Claude Code's models, refreshed in the background once a day (or now with `refresh`). */
+  /**
+   * Claude Code's models, refreshed in the background once a day (or now with `refresh`): the menu's rows, each with
+   * the id it resolves to and its efforts (`rows`), Edit's own default for an edit's turn, and what each chat's latest
+   * turn ran on (agent_models.ts; `edit models`).
+   */
   async models(refresh: boolean): Promise<Json> {
     const found = await this.claudeModels(refresh);
-    return { models: claude.catalog(found.models), fetched_ms: found.fetched_ms, provider: "claude" };
+    const choice = modelChoice.current();
+    const model = projectModel(choice, "").id;
+    return {
+      models: claude.catalog(found.models),
+      rows: agentModels.rows(found.models),
+      default: { model, name: nameOf(model), effort: choice.edit_effort },
+      used: agentModels.turnsUsed(),
+      fetched_ms: found.fetched_ms,
+      provider: "claude",
+    };
+  }
+
+  /**
+   * Why a turn can't run on `model` at `effort` (`edit do --model --effort`, the chat's message), said with the names
+   * it takes; null when it can (agent_models.ts `checkTurn`). Against the list as kept (asked again in the background
+   * once it's a day old); none kept yet (Claude Code missing, or never asked: `freshenModels` asks at start), only the
+   * effort's words are checked, and Claude Code says what it thinks of the name. Never waits on Claude Code itself.
+   */
+  async checkTurn(model: string | null, effort: string | null, project?: string): Promise<string | null> {
+    if (model === null && effort === null) return null;
+    const kept = this.claudeCatalog !== null && this.claudeCatalog.models.length > 0 ? await this.claudeModels(false).catch(() => null) : null;
+    return agentModels.checkTurn(kept?.models ?? null, model, effort, project === undefined ? projectModel(modelChoice.current(), "").id : this.turnModel(project));
+  }
+
+  /** At Edit's start: the model list asked again in the background once it's a day old, or when there's none (#47). */
+  freshenModels(delayMs = 20_000): void {
+    const cached = this.claudeCatalog;
+    if (cached !== null && cached.models.length > 0 && nowMs() - cached.fetched_ms <= MODELS_TTL_MS) return;
+    const later = setTimeout(() => {
+      void this.claudeModels(true).then(
+        (found) => diag.info("agent", `Claude Code's models: ${agentModels.names(found.models)}`),
+        (error: unknown) => diag.warn("agent", `refreshing Claude Code's models: ${diag.messageOf(error)}`),
+      );
+    }, delayMs);
+    later.unref?.();
+  }
+
+  /** What `chat`'s latest turn ran on, its budget and spend (agent_models.ts), or null. */
+  turnUse(chat: string): agentModels.TurnUse | null {
+    return agentModels.turnOf(chat);
   }
 
   /** Claude Code's models (what the user's plan offers), cached a day. */
@@ -1191,6 +1236,8 @@ export class Agents implements seams.AgentPanel {
     // The edit agent thinks at its own level (high until picked), the other chats at theirs; a caller naming a level gets it.
     const level = chat.effort ?? modelChoice.current().edit_effort;
     if (claude.EFFORTS.includes(level)) options.effort = level as claude.Options["effort"];
+    // What it runs on, for `edit models`, `edit agents` and `edit task` (#47).
+    agentModels.noteTurn(project, projectOf(project), generation, options.model ?? this.turnModel(project), options.effort ?? null, budget ?? null);
     if (chat.thread !== null) options.resume = chat.thread;
     // A resumed session keeps the tool schemas it read: tell it once what this build changed (tool_changes.ts).
     const tools = toolChanges.current();
@@ -1292,12 +1339,15 @@ export class Agents implements seams.AgentPanel {
       // The chat's session total so far, less what its earlier turns spent (claude_usage.ts).
       const spent = typeof result.total_cost_usd === "number" ? claudeUsage.record(`edit chat ${typeof result.model === "string" ? result.model : (this.withChat(project).model ?? this.turnModel(project))}`, result.total_cost_usd, Date.now(), typeof result.duration_ms === "number" ? result.duration_ms : 0, typeof result.session_id === "string" ? result.session_id : null) : null;
       const cost = spent === null ? "" : `; $${spent.toFixed(2)} at API prices`;
+      // Its spend, for `edit agents` and `edit task` (#47).
+      agentModels.noteEnd(project, spent);
       diag.info(
         "agent",
         `${project}: the Claude turn took ${diag.human(nowMs() - turn.started)} over ${turn.calls} model calls and ${turn.tools} tool calls, reading ${(usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0)} tokens (${usage.cache_read_input_tokens ?? 0} cached) and writing ${usage.output_tokens ?? 0}${cost}`,
       );
-    } else if (error === null) {
-      error = "Claude Code stopped before the turn finished; send your message again.";
+    } else {
+      agentModels.noteEnd(project, null);
+      if (error === null) error = "Claude Code stopped before the turn finished; send your message again.";
     }
     if (error !== null && claude.signInProblem(error) && this.waitForClaudeLogin(project, generation, text, turn.tools > 0)) return;
     // The plan ran out: the message goes again at the reset, said plainly, not Claude's own words.

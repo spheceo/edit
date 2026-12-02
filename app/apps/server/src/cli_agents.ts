@@ -1,11 +1,11 @@
 // `edit agents`: the agent turns running and waiting, here and on the farm (#40, Dec 1: `edit do` on two projects
 // started two full agents on one 8 GB machine, and nothing listed them).
 //
-//   edit agents        here: each turn running (project, for how long, its budget) and the most this machine runs
+//   edit agents        here: each turn running (project, for how long, its model, effort and spend against its budget) and the most this machine runs
 //                      at once (agent_slots.ts: from its memory); the first messages waiting for their import or a
 //                      slot; then the farm's agent tasks, queued or running, and where
 
-import { ago, api, flags, table } from "./cli_client.ts";
+import { ago, api, flags, table, turnWords } from "./cli_client.ts";
 import { farmTasks } from "./cli_project.ts";
 import { agentStep } from "./turn_status.ts";
 
@@ -17,6 +17,15 @@ type Here = {
 };
 
 const cut = (text: string, most: number) => (text.length > most ? `${text.slice(0, most - 1)}…` : text);
+
+/**
+ * A turn's model, effort and spend against its budget, "opus · high · $0.84 of $5" (agent_models.ts `TurnUse` here,
+ * farm/routes.ts `withTurn` of a task; "" from a server before #47).
+ */
+function turnOf(one: object): string {
+  const turn = (one as { turn?: { model: string | null; effort: string | null; budget_usd: number | null; spent_usd: number | null } | null }).turn;
+  return turn == null ? "" : turnWords(turn);
+}
 
 /** `edit agents` (`args` after the command's name). */
 export async function run(args: string[]): Promise<void> {
@@ -31,7 +40,7 @@ export async function run(args: string[]): Promise<void> {
   }
   const lines = [`Agent turns here: ${here.running.length} running, at most ${here.cap} at once on this machine`];
   if (here.running.length > 0) {
-    lines.push(table(here.running.map((one) => ({ id: one.short, project: cut(one.name, 40), working: one.line === undefined ? ago(one.since) : cut(one.line, 120), budget: one.budget === null ? "" : `$${one.budget}` })), ["id", "project", "working", "budget"]));
+    lines.push(table(here.running.map((one) => ({ id: one.short, project: cut(one.name, 40), working: one.line === undefined ? ago(one.since) : cut(one.line, 120), budget: one.budget === null ? "" : `$${one.budget}`, turn: turnOf(one) })), ["id", "project", "working", "turn", "budget"]));
   }
   if (here.waiting.length > 0) {
     lines.push("", "Waiting to start here:");
@@ -48,8 +57,9 @@ export async function run(args: string[]): Promise<void> {
           where: task.state === "queued" ? (task.why ?? "waiting for a machine") : (task.place ?? task.machine ?? ""),
           doing: task.state === "running" ? cut(agentStep({ step: task.step ?? null, startedAt: task.startedAt ?? null }), 110) : "",
           since: ago(task.startedAt ?? task.createdAt ?? null),
+          turn: turnOf(task),
         })),
-        ["task", "project", "state", "where", "since", "doing"],
+        ["task", "project", "state", "where", "since", "turn", "doing"],
       ),
     );
   }

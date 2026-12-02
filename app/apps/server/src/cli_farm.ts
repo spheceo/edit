@@ -9,7 +9,7 @@
 // how it ended, and without `--wait` leaves the waiting to the server.
 //
 //   edit export <id> [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--notify]
-//   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine> | --anywhere] [--wait] [--notify]
+//   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--on <machine> | --anywhere] [--wait] [--notify]
 //   edit tasks [-f] [--all]                the queue (yours; everyone's for an admin with --all), live with -f
 //   edit task <id> [logs [-f]|cancel|retry|move <machine>]
 //   edit machines                          load, idle, power, encoders, footage held, build, what runs, up or down
@@ -18,7 +18,7 @@
 //
 // `--json` prints what the server answered instead of a table.
 
-import { api, flags, resolveProject, table } from "./cli_client.ts";
+import { api, flags, resolveProject, table, turnWords } from "./cli_client.ts";
 import { waitAndSay } from "./cli_wait.ts";
 import { about, leftAtPace } from "./progress.ts";
 import { agentStep } from "./turn_status.ts";
@@ -50,6 +50,8 @@ type Task = {
   children?: Task[];
   /** Its place in its machine's line, in words ("2nd on kenobi, after l6ihm · starts ~12 min"; farm/queue.ts). */
   place?: string;
+  /** An agent task's model, effort, budget and spend (farm/routes.ts `withTurn`). */
+  turn?: { model: string | null; effort: string | null; budget_usd: number | null; spent_usd: number | null };
 };
 type Machine = {
   name: string;
@@ -115,6 +117,7 @@ export function taskRows(tasks: Task[]): Record<string, unknown>[] {
     where: where(t).slice(0, 90),
     progress: t.state === "running" ? cut(progressWords(t), 110) : t.state === "done" ? "100%" : "",
     when: ago(t.endedAt ?? t.startedAt ?? t.createdAt),
+    turn: t.turn === undefined ? "" : turnWords(t.turn),
   }));
 }
 
@@ -166,7 +169,7 @@ export function waitOf(kind: "export" | "review" | "agent", given: { has(name: s
   throw new Error(kind === "review" ? "--wait, --wait=review (the link) or --wait=full (its full-quality file too)" : "--wait follows it to its end");
 }
 
-async function create(kind: "export" | "review" | "agent", project: string, instruction: string | undefined, on: string | undefined, wait: false | "task" | "full", json: boolean, turn: { model?: string; budget?: number } = {}, notify = false, anywhere = false): Promise<void> {
+async function create(kind: "export" | "review" | "agent", project: string, instruction: string | undefined, on: string | undefined, wait: false | "task" | "full", json: boolean, turn: { model?: string; effort?: string; budget?: number } = {}, notify = false, anywhere = false): Promise<void> {
   // A full id that isn't here is still sent (a prod project from a dev Edit, a cloud one not brought here yet).
   const id = await resolveProject(project).then(
     (found) => found.id,
@@ -198,13 +201,14 @@ async function create(kind: "export" | "review" | "agent", project: string, inst
   if (code !== 0) process.exit(code);
 }
 
-/** `edit do`'s --budget (US dollars) and --model, checked. */
-export function turnFlags(given: { get(name: string): string | undefined }): { model?: string; budget?: number } {
+/** `edit do`'s --budget (US dollars), --model and --effort, checked (the model and effort by the server, against Claude Code's list: `edit models`). */
+export function turnFlags(given: { get(name: string): string | undefined }): { model?: string; effort?: string; budget?: number } {
   const model = given.get("model");
+  const effort = given.get("effort");
   const usd = given.get("budget");
   const budget = usd === undefined ? undefined : Number(usd.replace(/^\$/u, ""));
   if (budget !== undefined && (!Number.isFinite(budget) || budget <= 0)) throw new Error(`--budget is US dollars (5, 12.50), not ${usd}`);
-  return { ...(model === undefined ? {} : { model }), ...(budget === undefined ? {} : { budget }) };
+  return { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), ...(budget === undefined ? {} : { budget }) };
 }
 
 /** Runs one of the farm's `edit` commands (`args[0]` is its name). */
@@ -222,7 +226,7 @@ export async function run(args: string[]): Promise<void> {
         return;
       }
       case "do": {
-        if (words[0] === undefined || words.length < 2) throw new Error('edit do <project> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine> | --anywhere] [--wait]');
+        if (words[0] === undefined || words.length < 2) throw new Error('edit do <project> "<instruction>" [--budget <usd>] [--model <name>] [--effort low|medium|high|xhigh|max] [--on <machine> | --anywhere] [--wait]');
         await create("agent", words[0], words.slice(1).join(" "), given.get("on"), waitOf("agent", given), given.json, turnFlags(given), given.has("notify"), given.has("anywhere"));
         return;
       }
@@ -232,7 +236,7 @@ export async function run(args: string[]): Promise<void> {
         // -f: ends with Ctrl-C.
         for (;;) {
           const tasks = await api<Task[]>("GET", path);
-          const out = given.json ? JSON.stringify(tasks, null, 2) : tasks.length === 0 ? "No tasks." : table(taskRows(tasks), ["id", "kind", "project", "what", "state", "where", "progress", "when"]);
+          const out = given.json ? JSON.stringify(tasks, null, 2) : tasks.length === 0 ? "No tasks." : table(taskRows(tasks), ["id", "kind", "project", "what", "state", "where", "progress", "when", ...(tasks.some((t) => t.turn !== undefined) ? ["turn"] : [])]);
           if (live && process.stdout.isTTY) process.stdout.write("\x1b[2J\x1b[H");
           console.log(out);
           if (!live) return;
@@ -251,6 +255,7 @@ export async function run(args: string[]): Promise<void> {
               `${task.shortId}  ${task.kind}  ${task.state}  ${where(task)}`,
               `${task.projectName ?? task.projectId ?? ""}: ${task.what}`,
               task.state === "running" ? progressWords(task, 200) : "",
+              task.turn === undefined ? "" : `turn: ${turnWords(task.turn) || "the project's own model and effort"}`,
               task.error ? `error: ${task.error}` : "",
               task.result ? `result: ${resultLine(task.result)}` : "",
               task.children && task.children.length > 0 ? `\n${table(taskRows(task.children), ["id", "what", "state", "where", "progress", "when"])}` : "",

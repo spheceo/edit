@@ -355,7 +355,7 @@ export function table(rows: Record<string, unknown>[], columns: string[], fit: s
 }
 
 /** Flags that take a value (`--on mac`); any other takes one only as `--name=value`. */
-const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--budget", "--model", "--kinds", "--since"]);
+const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--budget", "--model", "--effort", "--kinds", "--since"]);
 
 /**
  * A command's arguments: `--json`, the flags (`--name value` for the valued ones above, `--name=value` for any) and
@@ -431,4 +431,10 @@ export function size(bytes: number): string {
 export function cancelWords(done: { kept?: string; dropped?: string }): string {
   const said = [done.kept, done.dropped].filter((one): one is string => one !== undefined && one !== "");
   return said.length === 0 ? "" : `: ${said.join("; ")}`;
+}
+
+/** "opus · high · $0.84 of $5": a turn's model, effort and spend against its budget (agent_models.ts `TurnUse`), as `edit agents`, `edit tasks` and `edit task` show it. */
+export function turnWords(turn: { model?: string | null; effort?: string | null; budget_usd?: number | null; spent_usd?: number | null }): string {
+  const money = turn.spent_usd != null ? `$${turn.spent_usd.toFixed(2)}${turn.budget_usd != null ? ` of $${turn.budget_usd}` : ""}` : turn.budget_usd != null ? `budget $${turn.budget_usd}` : "";
+  return [turn.model ?? "", turn.effort ?? "", money].filter((one) => one !== "").join(" · ");
 }

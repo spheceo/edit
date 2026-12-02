@@ -579,6 +579,10 @@ async function agentSendRoute(context: RouteContext<App>): Promise<Response> {
   // (agent.ts `Queued.budget`), so a message refused or sent again leaves no budget behind for another turn.
   const budget = given.budget_usd === null ? null : Number(given.budget_usd);
   if (budget !== null && (!Number.isFinite(budget) || budget <= 0 || budget > 1000)) throw bad("budget_usd is a number of US dollars, more than 0 and at most 1000");
+  // A model or effort named (`edit do --model --effort`, a caller of its own) is one Claude Code takes here: refused
+  // now with the names it does, never once the turn starts (#47).
+  const refused = await seams.agentPanel(app).checkTurn?.(given.model ?? null, given.effort ?? null, id);
+  if (refused) throw bad(refused);
   const sendId = given.send_id ?? null;
   if (sendId === null) return sortedJson(await takeMessage(context, said, given, null, budget));
   if (!/^[\w-]{1,100}$/u.test(sendId)) throw bad("send_id is up to 100 letters, digits, dashes and underscores");

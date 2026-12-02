@@ -350,8 +350,10 @@ test("edit export and edit do run here by default; only --on another machine or 
     await expect(createTask(app, backend, { kind: "export", project: id, anywhere: true })).rejects.toThrow(/only on/);
     // A cloud project: still here by default, on this machine named too.
     spies.push(spyOn(seams.cloudProjects, "synced").mockReturnValue({ rev: 1, dirty: false }));
-    await createTask(app, backend, { kind: "agent", project: id, instruction: "trim it", model: "haiku", budget: 0.5 });
-    expect(ran.at(-1)).toMatchObject({ kind: "agent", args: { instruction: "trim it", model: "haiku", budget: 0.5 } });
+    await createTask(app, backend, { kind: "agent", project: id, instruction: "trim it", model: "haiku", effort: "low", budget: 0.5 });
+    expect(ran.at(-1)).toMatchObject({ kind: "agent", args: { instruction: "trim it", model: "haiku", effort: "low", budget: 0.5 } });
+    // An effort that isn't one is refused before anything is made (#47).
+    await expect(createTask(app, backend, { kind: "agent", project: id, instruction: "trim it", effort: "huge" })).rejects.toThrow(/effort is low, medium, high, xhigh, max/);
     await createTask(app, backend, { kind: "export", project: id, on: app.machine });
     expect(sent).toHaveLength(0);
     // --anywhere: to the farm; the first short id was taken, so sent again with a new id.

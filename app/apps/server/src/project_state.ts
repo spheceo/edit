@@ -389,7 +389,11 @@ export function routes(router: Router<App>): void {
       }
     })
     .get("/api/host/inflight", async ({ app }) => Response.json({ projects: await inFlightAll(app) }))
-    .get("/api/host/agents", ({ app }) => Response.json(agentsHere(app)))
+    // Each running turn with what it runs on and its spend against its budget (agent_models.ts, `edit agents`; #47).
+    .get("/api/host/agents", ({ app }) => {
+      const here = agentsHere(app);
+      return Response.json({ ...here, running: here.running.map((one) => ({ ...one, turn: seams.agentPanel(app).turnUse?.(one.project) ?? null })) });
+    })
     .get("/api/host/note-project", ({ app, query }) => Response.json(noteProject(app, query.get("note") ?? "")))
     .get("/api/host/review-project", async ({ app, query }) => Response.json(await reviewProject(app, query.get("link") ?? "")))
     .get("/api/host/projects/{id}/feedback", async ({ app, params }) => Response.json({ notes: await feedbackOf(app, params.id ?? "") }));

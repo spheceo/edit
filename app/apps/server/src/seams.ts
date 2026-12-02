@@ -908,6 +908,12 @@ export interface AgentPanel extends Agents {
   claudeSupport?: { afterNightly(build: string): void; settled(): Promise<void> };
   /** The models the user's Claude Code offers (cached a day; `refresh` asks now). */
   models(refresh: boolean): Promise<Json>;
+  /** Why a turn can't run on that model at that effort, with the names it takes; null when it can (agent_models.ts). */
+  checkTurn?(model: string | null, effort: string | null, project?: string): Promise<string | null>;
+  /** At Edit's start: the model list asked again in the background once it's a day old. */
+  freshenModels?(): void;
+  /** What a chat's latest turn ran on: its model, effort, budget and spend (agent_models.ts). */
+  turnUse?(chat: string): import("./agent_models.ts").TurnUse | null;
   /** A project's chat: its entries, whether a turn is running, its model and effort. */
   chat(project: string): Json;
   /** Whether a project's turn is running and its entries, read without building its chat (agent.ts `turn`). */

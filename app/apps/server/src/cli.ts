@@ -70,14 +70,17 @@ USAGE
                           What the person told its agent against what its channel is taught: missing,
                           clashing, awaiting a decision (one model call)
   edit channel <name|key> Its settings as its page has them: narration, style, group, watermark, board
-  edit agents             Agent turns running and waiting, here and on the farm
+  edit agents             Agent turns running and waiting, here and on the farm: model, effort, spend
+  edit models [--refresh] Claude Code's models (alias, id, name, efforts), Edit's default, and what
+                          each project's latest turn ran on and spent; --refresh asks Claude Code now
   edit open <id|link>     Open a project in Edit's window
   edit export <id> [<id2> …] [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--notify]
                           Export (or make a review link) on this machine. Answers its task id at once;
                           --wait follows it (a review through its full-quality upload, or =review to
                           stop at the link)
-  edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine> | --anywhere] [--wait]
-                          An agent turn on the project, on this machine
+  edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--on <machine> | --anywhere] [--wait]
+                          An agent turn on the project, on this machine (edit models: the names and
+                          efforts it takes; an unknown one is refused at once)
                           Both go to the farm only when asked: --on one of your machines, or --anywhere
                           (any free one, an export split over several when that's sooner)
   edit tasks [-f] [--all] The farm's queue, each task's place in its machine's line (-f: live)
@@ -357,6 +360,7 @@ export async function main(args: string[]): Promise<void> {
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
     case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
     case "hold": case "release": try { await (await import("./cli_hold.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "models": try { await (await import("./cli_models.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "removal": try { await (await import("./cli_removal.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     default:
       fail(`unknown command ${command}\n\n${HELP}`);
@@ -377,6 +381,8 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   if (command === "cache") return rest[0] === "clean";
   if (command === "agents") return false;
   if (command === "removal") return rest[0] === "start";
+  // The list is Claude Code's, read through the running Edit: a read.
+  if (command === "models") return false;
   // What a project's agent was told and its channel is taught: read only, the check too (#42).
   if (command === "chat" || command === "lessons" || command === "channel") return false;
   if (command === "feedback") return ["done", "unfixed", "answer"].includes(rest[0] ?? "");

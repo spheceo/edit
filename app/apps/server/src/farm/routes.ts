@@ -26,6 +26,7 @@ import { type Backend, convex, support } from "./convex.ts";
 import { cancelHere, linesHere, runHere, taskHere, tasksHere } from "./here.ts";
 import { devEdit } from "./index.ts";
 import { exportEstimates } from "./plan.ts";
+import { turnArgs } from "./run.ts";
 import { places, placeLine, type QueueMachine, type QueueTask } from "./queue.ts";
 
 /** How long `edit on` waits for the other machine's answer by default, and at most. */
@@ -67,7 +68,7 @@ export function farmAbsent(error: unknown): string | null {
  * the farm isn't there (`farmAbsent`), it's refused, saying so, never run here instead. A dev Edit's projects and one
  * only on this machine never go (#36).
  */
-export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; anywhere?: unknown; options?: unknown; watermark?: unknown; model?: unknown; budget?: unknown }): Promise<Created> {
+export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; anywhere?: unknown; options?: unknown; watermark?: unknown; model?: unknown; effort?: unknown; budget?: unknown }): Promise<Created> {
   const kind = given.kind;
   if (kind !== "export" && kind !== "review" && kind !== "agent") throw bad("kind: export, review or agent");
   if (typeof given.project !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/u.test(given.project)) throw bad("Name the project.");
@@ -91,10 +92,14 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
     const instruction = typeof given.instruction === "string" ? given.instruction.trim() : "";
     if (instruction === "") throw bad("Say what the agent should do.");
     if (instruction.length > 20_000) throw bad("An instruction is at most 20,000 characters.");
-    // `edit do --model --budget`: the turn's model, and the US dollars it may spend (run.ts `turnArgs`).
+    // `edit do --model --effort --budget`: the turn's model and thinking level, and the US dollars it may spend (run.ts `turnArgs`).
     if (given.model !== undefined && (typeof given.model !== "string" || !/^[\w.:[\]-]{1,80}$/u.test(given.model))) throw bad("model: a model's name, as Claude Code takes it (opus, sonnet, claude-opus-5-5…)");
+    if (given.effort !== undefined && typeof given.effort !== "string") throw bad("effort: low, medium, high, xhigh or max");
     if (given.budget !== undefined && (typeof given.budget !== "number" || !Number.isFinite(given.budget) || given.budget <= 0 || given.budget > 1000)) throw bad("budget: US dollars, more than 0 and at most 1000");
-    args = { instruction, ...(given.model === undefined ? {} : { model: given.model }), ...(given.budget === undefined ? {} : { budget: given.budget }) };
+    // Against Claude Code's own list here, before the task is made (#47): an unknown name is refused now, with the names.
+    const refused = await seams.agentPanel(app).checkTurn?.((given.model as string | undefined) ?? null, (given.effort as string | undefined) ?? null, live === null ? undefined : id);
+    if (refused) throw bad(refused);
+    args = { instruction, ...(given.model === undefined ? {} : { model: given.model }), ...(given.effort === undefined ? {} : { effort: given.effort }), ...(given.budget === undefined ? {} : { budget: given.budget }) };
     what = instruction.replace(/\s+/g, " ").slice(0, 300);
     estimates = { seconds: TURN_S, memoryBytes: 1e9, footageBytes: 0 };
   } else if (given.options !== undefined) {
@@ -238,6 +243,35 @@ export async function tasksWithHere(backend: Backend, all: boolean, limit?: numb
   }
 }
 
+/**
+ * An agent task with its turn's model, effort, budget and spend (`turn`; #47): what it was asked to run on (its
+ * arguments), what it ran on and spent once done (its result), and while it runs here, the turn itself as it goes.
+ */
+export function withTurn(app: App, task: unknown): unknown {
+  const one = task as { kind?: unknown; state?: unknown; projectId?: unknown; machine?: unknown; here?: unknown; startedAt?: unknown; args?: unknown; result?: unknown } | null;
+  if (one === null || typeof one !== "object" || one.kind !== "agent") return task;
+  const read = (text: unknown): Record<string, unknown> => {
+    try {
+      const value: unknown = typeof text === "string" ? JSON.parse(text) : null;
+      return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  };
+  const asked = turnArgs(read(one.args));
+  const ended = read(one.result);
+  const here = one.here === true || one.machine === app.machine;
+  const live = here && one.state === "running" && typeof one.projectId === "string" ? (seams.agentPanel(app).turnUse?.(one.projectId) ?? null) : null;
+  const current = live !== null && (typeof one.startedAt !== "number" || live.started >= one.startedAt - 60_000) ? live : null;
+  const turn = {
+    model: current?.model ?? (typeof ended.model === "string" ? ended.model : (asked.model ?? null)),
+    effort: current?.effort ?? (typeof ended.effort === "string" ? ended.effort : (asked.effort ?? null)),
+    budget_usd: current?.budget_usd ?? (typeof ended.budget_usd === "number" ? ended.budget_usd : (asked.budget ?? null)),
+    spent_usd: current?.spent_usd ?? (typeof ended.spent_usd === "number" ? ended.spent_usd : null),
+  };
+  return { ...one, turn };
+}
+
 const id = (context: RouteContext<App>) => {
   const given = context.params.id ?? "";
   if (!/^[a-zA-Z0-9_-]{3,120}$/u.test(given)) throw bad("Give a task's id or short id.");
@@ -246,12 +280,12 @@ const id = (context: RouteContext<App>) => {
 
 export function routes(router: Router<App>): void {
   const b = (context: RouteContext<App>) => backendFor.make(context.app);
-  router.get("/api/farm/tasks", (context) => call(() => tasksWithHere(b(context), context.query.get("all") === "1", context.query.has("limit") ? Number(context.query.get("limit")) : undefined)));
+  router.get("/api/farm/tasks", (context) => call(async () => (await tasksWithHere(b(context), context.query.get("all") === "1", context.query.has("limit") ? Number(context.query.get("limit")) : undefined)).map((task) => withTurn(context.app, task))));
   router.post("/api/farm/tasks", async (context) => {
     const given = await readJson<Record<string, unknown>>(context);
     return call(() => createTask(context.app, b(context), given ?? {}));
   });
-  router.get("/api/farm/tasks/{id}", (context) => call(async () => taskHere(id(context)) ?? b(context).query("task", { task: id(context) })));
+  router.get("/api/farm/tasks/{id}", (context) => call(async () => withTurn(context.app, taskHere(id(context)) ?? (await b(context).query("task", { task: id(context) })))));
   router.get("/api/farm/tasks/{id}/logs", (context) => call(async () => linesHere(id(context), Number(context.query.get("after") ?? 0) || 0) ?? b(context).query("logs", { task: id(context), after: Number(context.query.get("after") ?? 0) || 0 })));
   router.post("/api/farm/tasks/{id}/cancel", (context) => call(async () => cancelHere(id(context)) ?? b(context).mutation("cancel", { task: id(context) })));
   router.post("/api/farm/tasks/{id}/retry", (context) => call(() => b(context).mutation("retry", { task: id(context) })));

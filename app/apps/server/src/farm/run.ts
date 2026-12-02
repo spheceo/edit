@@ -393,11 +393,12 @@ async function reviewTask(app: App, task: Claimed, io: TaskIo): Promise<unknown>
 type CloudStatus = { cloud: boolean; writable?: boolean; holder?: string | null };
 type Chat = { running: boolean; entries: { kind: string; text?: string; send_id?: string }[]; queue?: { send_id?: string }[] };
 
-/** An agent task's model and budget (`edit do --model --budget`), as its arguments carry them. */
-export function turnArgs(args: Record<string, unknown>): { model?: string; budget?: number } {
+/** An agent task's model, effort and budget (`edit do --model --effort --budget`), as its arguments carry them. */
+export function turnArgs(args: Record<string, unknown>): { model?: string; effort?: string; budget?: number } {
   const model = typeof args.model === "string" && /^[\w.:[\]-]{1,80}$/u.test(args.model) ? args.model : undefined;
+  const effort = typeof args.effort === "string" && /^[a-z]{1,10}$/u.test(args.effort) ? args.effort : undefined;
   const budget = typeof args.budget === "number" && Number.isFinite(args.budget) && args.budget > 0 ? args.budget : undefined;
-  return { ...(model === undefined ? {} : { model }), ...(budget === undefined ? {} : { budget }) };
+  return { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), ...(budget === undefined ? {} : { budget }) };
 }
 
 /**
@@ -433,7 +434,7 @@ async function agentTask(app: App, task: Claimed, io: TaskIo, farmed = true): Pr
   io.signal.addEventListener("abort", stopTurn, { once: true });
   // One message an attempt: a retry (here or on another machine, whose chat came from the cloud) is a new message.
   const sendId = `${task.taskId}-${task.attempts ?? 0}`;
-  const { model, budget } = turnArgs(parse(task.args));
+  const { model, effort, budget } = turnArgs(parse(task.args));
   try {
     // This machine's agent turns at their most (agent_slots.ts): it waits for one to end, saying so. The slot is held
     // from here until the message is in (its turn running, or queued behind the project's own) or refused.
@@ -445,7 +446,7 @@ async function agentTask(app: App, task: Claimed, io: TaskIo, farmed = true): Pr
     }
     const by = task.ownerName ?? "Someone";
     try {
-      await local(app, "POST", `/api/projects/${project}/agent`, { text: farmed ? `${by} (from the farm): ${instruction}` : instruction, send_id: sendId, ...(model === undefined ? {} : { model }), ...(budget === undefined ? {} : { budget_usd: String(budget) }) });
+      await local(app, "POST", `/api/projects/${project}/agent`, { text: farmed ? `${by} (from the farm): ${instruction}` : instruction, send_id: sendId, ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), ...(budget === undefined ? {} : { budget_usd: String(budget) }) });
     } finally {
       slot.release();
     }
@@ -478,7 +479,9 @@ async function agentTask(app: App, task: Claimed, io: TaskIo, farmed = true): Pr
         const error = after.find((entry) => entry.kind === "error");
         if (error !== undefined) throw new Error(error.text ?? "The agent's turn failed.");
         const said = after.filter((entry) => entry.kind === "assistant" && entry.text).map((entry) => entry.text!);
-        return { said: said.at(-1) ?? "" };
+        // What it ran on and spent, for `edit task <id>` once it's done (#47).
+        const used = seams.agentPanel(app).turnUse?.(id) ?? null;
+        return { said: said.at(-1) ?? "", ...(used === null ? {} : { model: used.model, effort: used.effort, budget_usd: used.budget_usd, spent_usd: used.spent_usd }) };
       }
       if (!started && !queued && Date.now() - began > START_MS) throw new Error("The agent's turn didn't start.");
       if (Date.now() - began > TURN_MAX_MS) throw new Error(`The turn didn't end in ${TURN_MAX_MS / 3600_000} hours.`);

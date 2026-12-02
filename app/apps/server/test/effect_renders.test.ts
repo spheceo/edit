@@ -17,6 +17,8 @@ import * as playing from "../src/playing.ts";
 import * as seams from "../src/seams.ts";
 import * as storage from "../src/storage.ts";
 import { messageContext } from "../src/media_tools.ts";
+import * as trace from "../src/trace.ts";
+import * as traceRead from "../src/trace_read.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
 // An effect rendered from its code, a file of its own beside effects.test.ts: its renders in Chrome are most of that
@@ -43,6 +45,12 @@ function hq(name: string, size = { width: 1920, height: 1080 }) {
   const home = fixtureHome(name);
   const live = home.app.store.create("Welfare check", { ...size, fps: 30 });
   return { ...home, id: live.project.id };
+}
+
+/** The timings written under `home` so far (trace.ts), read back as `edit timeline` reads them. */
+async function spans(home: string): Promise<trace.SpanRecord[]> {
+  await trace.flush();
+  return traceRead.read(join(home, "logs"));
 }
 
 function write(app: ReturnType<typeof fixtureHome>["app"], project: string, name: string, files: Record<string, string>): string {
@@ -454,9 +462,10 @@ const counting = (seconds: number) =>
     .replace("font:700 64px", "font:700 40px")
     .replace("document.getElementById(\"n\").textContent", "const n = Math.round(t * 30); document.body.style.background = `rgb(${(n * 37) % 256},${(n * 91) % 256},${(n * 53) % 256})`; document.getElementById(\"n\").textContent");
 
-test.skipIf(chrome === null)("renders take turns at a chunk's end: another project's render an export waits on starts after at most one chunk of a long one, which goes on from its chunks and comes out the same as drawn in one go; each says how long it waited in the queue (Sphe's M4, Nov 18)", async () => {
+test.skipIf(chrome === null)("renders take turns at a chunk's end: another project's render an export waits on starts after at most one chunk of a long one, which goes on from its chunks and comes out the same as drawn in one go; each says how long it waited for the slot, and behind whose render (Sphe's M4, Nov 18; timings Dec 2)", async () => {
   const size = { width: 640, height: 360 };
   const { app, cleanup, id: long } = hq("effects-turns", size);
+  trace.openFile(app.store.home);
   const router = buildRouter();
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   const bytes = effects.chunkHooks.bytes;
@@ -489,7 +498,9 @@ test.skipIf(chrome === null)("renders take turns at a chunk's end: another proje
     expect(effects.drawing()).toEqual(["Welfare check's interview effect"]);
     // An export of the other project waits on its card.
     const asked = Number(/(\d+) of 180/.exec(effects.renderingLine(long)!)![1]);
-    const exported = seams.broll.waitForMaps(app, short, 120_000);
+    // As an export's wait (exports.ts): the render it starts is nested under it, and its wait names that render.
+    const asker = trace.job("export", "export", { subject: short });
+    const exported = trace.within(asker, () => trace.wait("graphics", () => seams.broll.waitForMaps(app, short, 120_000))).finally(() => asker.end());
     let shortStarted = false;
     let longAtShort = -1;
     let exportDone = false;
@@ -522,14 +533,40 @@ test.skipIf(chrome === null)("renders take turns at a chunk's end: another proje
     const frames = [...psnr.matchAll(/psnr_avg:(\S+)/g)].map((match) => (match[1] === "inf" ? Number.POSITIVE_INFINITY : Number(match[1])));
     expect(frames.length).toBe(180);
     expect(Math.min(...frames)).toBeGreaterThan(35);
-    // Each start, and each turn again, says how long it waited in the queue, by project.
     const said = diag.lines(400).map((line) => line.message);
-    expect(said.some((line) => new RegExp(`^${short}: card's render starts after \\d+\\.\\d s in the queue \\(waited on\\)$`).test(line))).toBe(true);
     expect(said.some((line) => new RegExp(`^${long}: interview's render gives way to another project's at \\d+ of 180 frames`).test(line))).toBe(true);
-    expect(said.some((line) => new RegExp(`^${long}: interview's render takes its turn again after \\d+\\.\\d s in the queue, \\d+ of 180 frames drawn$`).test(line))).toBe(true);
-    expect(said.some((line) => new RegExp(`^${long}: interview rendered \\(180 frames, \\d+\\.\\d s drawing and joining, \\d+\\.\\d s in the queue\\)$`).test(line))).toBe(true);
+    // Each render a job in the timings, by the key `edit jobs` lists it by: its waits for the slot (and behind whose
+    // render), its turns, its pages and frames.
+    const read = await spans(app.store.home);
+    const cardLine = traceRead.timeline(read, `effect:${short}:card`)!;
+    const longLine = traceRead.timeline(read, `effect:${long}:interview`)!;
+    expect(cardLine.job.name).toBe("effect render");
+    expect(cardLine.job.outcome).toBe("ok");
+    expect(longLine.job.outcome).toBe("ok");
+    expect(longLine.job.attrs).toMatchObject({ effect: "interview", frames: 180, from: "drawn", engine: "Chrome" });
+    const slot = (line: traceRead.Timeline) => line.spans.filter((span) => span.wait === true && span.name === "the render slot");
+    // The card waited behind the long one, waited on (an export's).
+    expect(slot(cardLine).some((span) => span.attrs?.waited_on === true && String(span.attrs?.behind ?? "").includes(longLine.job.id))).toBe(true);
+    // The long one took the slot twice, giving way once, and waited behind the card the second time.
+    expect(slot(longLine).length).toBe(2);
+    expect(String(slot(longLine)[1]!.attrs?.behind ?? "")).toContain(cardLine.job.id);
+    const turns = longLine.spans.filter((span) => span.name === "turn with the slot");
+    expect(turns.map((span) => span.attrs?.gave_way === true)).toEqual([true, false]);
+    // Its frames drawn: each chunk counted, the draw's facts, the join, put in.
+    const draws = longLine.spans.filter((span) => span.name === "draw");
+    expect(draws.length).toBe(2);
+    expect(draws.reduce((sum, span) => sum + Number(span.attrs?.frames ?? 0), 0)).toBe(180);
+    expect(draws[0]!.attrs?.seek_avg_ms).toBeGreaterThan(0);
+    expect(String(draws[0]!.attrs?.pages)).toMatch(/^\d+ at [\d.]+ fps, \d+ at [\d.]+ fps$/u);
+    expect(longLine.spans.some((span) => span.name === "chunk drawn" && (span.n ?? 0) >= 1)).toBe(true);
+    for (const name of ["open pages", "load pages", "join", "put in", "save into the project"]) expect(longLine.spans.some((span) => span.name === name)).toBe(true);
+    // The card's render is under the export that waited on it, and that wait names it.
+    const exportLine = traceRead.timeline(read, asker.id)!;
+    expect(exportLine.spans.some((span) => span.id === cardLine.job.id)).toBe(true);
+    expect(exportLine.spans.some((span) => span.wait === true && span.name === "the card effect's render" && span.attrs?.render === cardLine.job.id)).toBe(true);
   } finally {
     effects.chunkHooks.bytes = bytes;
+    trace.resetForTests();
     await server.stop(true);
     cleanup();
   }
@@ -602,6 +639,7 @@ test.skipIf(chrome === null)("a render the hardware encoder refuses is made with
   const router = buildRouter();
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   const hardware = effects.encoderHooks.hardware;
+  trace.openFile(app.store.home);
   const said: string[] = [];
   const info = spyOn(diag, "info").mockImplementation((_area: string, line: string) => void said.push(line));
   const warn = spyOn(diag, "warn").mockImplementation((_area: string, line: string) => void said.push(line));
@@ -627,9 +665,12 @@ test.skipIf(chrome === null)("a render the hardware encoder refuses is made with
     // FFmpeg's reason, not its knock-on last line.
     expect(refused).not.toContain("Nothing was written");
     expect(refused).toContain("made with libx264 instead");
-    expect(said.some((line) => line.includes("bar's 2 chunks joined, encoded with libx264"))).toBe(true);
+    // Which encoder made it: its render's job says so (trace.ts).
+    const job = traceRead.timeline(await spans(app.store.home), `effect:${id}:bar`)!.job;
+    expect(job.attrs).toMatchObject({ encoder: "libx264" });
   } finally {
     effects.encoderHooks.hardware = hardware;
+    trace.resetForTests();
     info.mockRestore();
     warn.mockRestore();
     await server.stop(true);

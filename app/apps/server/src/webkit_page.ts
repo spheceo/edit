@@ -15,7 +15,7 @@ import type { Opening, Page } from "./chrome_devtools.ts";
 import * as playing from "./playing.ts";
 import * as tools from "./tools.ts";
 
-/** A render's frames: drawn into `dir` as `frame-00042.png`, `landed` told each one's size as it's written. */
+/** A render's frames: drawn into `dir` as `frame-00042.png`, `landed` told each one's size as it's written, and how long its seek, snapshot and write took. */
 export interface FramesSpec {
   indexes: number[];
   fps: number;
@@ -24,7 +24,14 @@ export interface FramesSpec {
 }
 
 export interface WebKitPage extends Page {
-  frames(spec: FramesSpec, landed: (index: number, bytes: number) => void): Promise<void>;
+  frames(spec: FramesSpec, landed: (index: number, bytes: number, times: FrameTimes) => void): Promise<void>;
+}
+
+/** A frame's times as the helper tells them (ms): the render's timings (effects.ts `drawnFacts`). An older helper tells none. */
+export interface FrameTimes {
+  seek_ms?: number;
+  shot_ms?: number;
+  write_ms?: number;
 }
 
 export function isWebKit(page: Page): page is WebKitPage {
@@ -64,7 +71,7 @@ async function prepare(path: string, build: string[] | null): Promise<string | n
   return (await Bun.file(path).exists()) ? path : null;
 }
 
-type Answer = { id?: number; ok?: boolean; error?: string; value?: unknown; data?: string; frame?: number; bytes?: number; event?: string };
+type Answer = { id?: number; ok?: boolean; error?: string; value?: unknown; data?: string; frame?: number; bytes?: number; event?: string } & FrameTimes;
 
 /** The page in a new edit-webkit at `opening`'s size. */
 export async function open(binary: string, opening: Opening): Promise<WebKitPage> {
@@ -201,7 +208,7 @@ export async function open(binary: string, opening: Opening): Promise<WebKitPage
         await ask({ op: "frames", ...spec }, null, (message) => {
           if (message.frame === undefined) return true;
           arm();
-          landed(message.frame, message.bytes ?? 0);
+          landed(message.frame, message.bytes ?? 0, { seek_ms: message.seek_ms, shot_ms: message.shot_ms, write_ms: message.write_ms });
           return false;
         });
       } catch (error) {

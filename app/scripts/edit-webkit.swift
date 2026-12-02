@@ -13,7 +13,8 @@
 //   {"id":3,"op":"eval","expression":"…"}                {"id":3,"value":…}, its promise waited for, or {"id":3,"error":"…"}
 //   {"id":4,"op":"shot","x":0,"y":0,"width":…,"height":…,"scale":1}   {"id":4,"data":"<PNG, base64>"}
 //   {"id":5,"op":"frames","indexes":[…],"fps":30,"dir":"…","seekMs":60000}
-//       {"id":5,"frame":12,"bytes":81234} for each frame written to <dir>/frame-00012.png, then {"id":5,"ok":true}
+//       {"id":5,"frame":12,"bytes":81234,"seek_ms":…,"shot_ms":…,"write_ms":…} for each frame written to
+//       <dir>/frame-00012.png (how long its seek, snapshot and write took: the render's timings), then {"id":5,"ok":true}
 //
 // It ends when stdin closes, so a server that goes leaves none running.
 //
@@ -212,6 +213,12 @@ let writing = DispatchQueue(label: "edit-webkit.frames", qos: .userInitiated, at
 /// Frames being made PNGs at once, at most: each holds its picture (8 MB at 1080p) until it's written.
 let WRITING_MOST = 2
 
+/// The time from `from` to `to` in ms, to a tenth.
+func msBetween(_ from: DispatchTime, _ to: DispatchTime) -> Double {
+  let nanos = to.uptimeNanoseconds >= from.uptimeNanoseconds ? to.uptimeNanoseconds - from.uptimeNanoseconds : 0
+  return (Double(nanos) / 100_000).rounded() / 10
+}
+
 /// Writes each frame of `indexes`: seeks the page's runtime to it, draws it, and writes its PNG whole (a frame cut short
 /// by a quit is never there half-written), one line a frame once it's written; the next frame drawn while it's written.
 func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ dir: String, _ seekMs: Int) {
@@ -250,16 +257,19 @@ func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ dir: String, _ seekMs:
       }
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(seekMs), execute: late)
+    let began = DispatchTime.now()
     page.evaluate("window.__edit.seek(\(time))") { value, error in
       guard !answered else { return }
       answered = true
       late.cancel()
+      let sought = DispatchTime.now()
       let when = String(format: "%.2f", time)
       if let error { return fail("its page threw at \(when) s: \(error)") }
       if let thrown = (value as? [String: Any])?["error"] as? String { return fail("its page threw at \(when) s: \(thrown)") }
       page.snapshot(NSRect(x: 0, y: 0, width: page.width, height: page.height), 1) { image, error in
         drawing = false
         guard let image else { return fail(error ?? "WebKit drew nothing at \(when) s") }
+        let shot = DispatchTime.now()
         at += 1
         writingNow += 1
         writing.async {
@@ -270,6 +280,9 @@ func frames(_ id: Int, _ indexes: [Int], _ fps: Double, _ dir: String, _ seekMs:
               try data.write(to: URL(fileURLWithPath: path + ".partial"))
               _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: path), withItemAt: URL(fileURLWithPath: path + ".partial"))
               said["bytes"] = data.count
+              said["seek_ms"] = msBetween(began, sought)
+              said["shot_ms"] = msBetween(sought, shot)
+              said["write_ms"] = msBetween(shot, DispatchTime.now())
             } catch {
               said = ["error": "frame \(index) couldn't be written: \(error.localizedDescription)"]
             }

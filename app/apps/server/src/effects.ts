@@ -49,6 +49,16 @@
 // its code is newer than its render, the engine draws a clear picture for it
 // (`standIn`) and the page plays alone, so nothing shows twice.
 //
+// Each render is a job of trace.ts's (Dec 2: `edit timeline effect:<project>:<name>`, `edit timings --category
+// render`), under whatever waits on it when that started it (an export's or a tool call's wait), else of its own: the
+// render found made already (here, or brought from the cloud), its wait for the render slot (and whose renders it
+// waited behind), each turn with the slot (its pages opened, WebKit or Chrome and how many, loaded, its frames drawn
+// with each frame's seek, screenshot and write and each page's speed, its waits for a play and the encoder, the join),
+// then its video put in (the play waited out, the upload, the save). Its outcome, frames and frames a second are its
+// own, and the log has one line for it as it ends, unless it was quick and went well. The pass that makes a project
+// ready for its renders is a job too (`effects made ready`: code brought down, keys, fonts, what's beneath), and so is
+// each picture with an effect drawn live (`live frames`, effect_frames.ts).
+//
 // Not yet: sound.
 
 import { randomBytes } from "node:crypto";
@@ -98,6 +108,7 @@ import * as tools from "./tools.ts";
 import * as agentLibrary from "./agent_library.ts";
 import * as fonts from "./fonts.ts";
 import * as accounts from "./accounts.ts";
+import * as trace from "./trace.ts";
 
 import font0 from "../../../crates/edit-render/fonts/Geist-Regular.ttf" with { type: "file" };
 import font1 from "../../../crates/edit-render/fonts/Geist-Medium.ttf" with { type: "file" };
@@ -1143,11 +1154,18 @@ function drawnDir(store: Store, project: string): string {
  * at the project's size, see-through where the page leaves it unpainted, and the code's version they're of. The page
  * failing to load, or throwing at a frame, is the error, in the words its render would fail with.
  */
-export async function drawFrames(app: App, projectId: string, name: string, indexes: readonly number[]): Promise<{ key: string; files: Map<number, string> }> {
+export function drawFrames(app: App, projectId: string, name: string, indexes: readonly number[]): Promise<{ key: string; files: Map<number, string> }> {
+  // A stage of whatever asked (a tool call's, a live frame's: effect_frames.ts), with how many were drawn before and
+  // kept (`cached`), how many drawn now, in what, its wait for a page and its load, and each frame's seek, screenshot
+  // and write.
+  return trace.step("effect drawn live", () => drawFramesNow(app, projectId, name, indexes), { silent: true, attrs: { effect: name, frames: new Set(indexes).size } });
+}
+
+async function drawFramesNow(app: App, projectId: string, name: string, indexes: readonly number[]): Promise<{ key: string; files: Map<number, string> }> {
   const dir = folder(app.store, projectId, name);
   if (!fs.existsSync(join(dir, ENTRY))) throw new Error(`no effect "${name}"`);
   // What's beneath it made again first when it changed, as before its render (effect_inputs.ts): this frame is the render's.
-  if (drawsBeneath(app.store, projectId, name)) await beforeRenders.get("beneath")?.(app, projectId, new Set([name]));
+  if (drawsBeneath(app.store, projectId, name)) await trace.step("beneath", async () => beforeRenders.get("beneath")?.(app, projectId, new Set([name])), { silent: true });
   const live = app.store.get(projectId);
   if (live === null) throw new Error("no such project");
   const frame = frameOf(live.project);
@@ -1160,17 +1178,28 @@ export async function drawFrames(app: App, projectId: string, name: string, inde
     if (fs.existsSync(path)) files.set(index, path);
     else wanted.push(index);
   }
+  const span = trace.current();
+  span?.set({ cached: files.size, drawn: wanted.length });
   if (wanted.length === 0) return { key, files };
   sweepDrawn(app.store, projectId, name, key);
   fs.mkdirSync(out, { recursive: true });
   const map = fs.readFileSync(join(dir, ENTRY), "utf8").includes("edit-map/map.js");
-  if (map) await waitBehindMapRender();
+  if (map) await trace.wait("the map's render", () => waitBehindMapRender(), { silent: true });
   const host = seams.broll.pageHost(app);
   const version = `${host} ${key}`;
-  const draw = (inWebKit: boolean) =>
-    inChrome(frame.width, frame.height, { owner: `${projectId}/${name}${inWebKit ? "#webkit" : ""}`, map, webkit: inWebKit }, async (page, _interval, held) => {
+  const seeks = span?.tally("seek");
+  const shots = span?.tally("screenshot");
+  const pageWaits = span?.tally("a page to draw in");
+  const draw = (inWebKit: boolean) => {
+    // Its wait for a kept page of its own (another look may hold it) until the work starts on it, when it held it up.
+    const asked = performance.now();
+    return inChrome(frame.width, frame.height, { owner: `${projectId}/${name}${inWebKit ? "#webkit" : ""}`, map, webkit: inWebKit }, async (page, _interval, held) => {
+      const waited = performance.now() - asked;
+      if (waited >= 1) pageWaits?.add(waited, waited);
       let warm = held !== null && held.version === version ? held : null;
-      if (warm === null) {
+      span?.set({ engine: inWebKit ? "WebKit" : "Chrome", warm: warm !== null });
+      // By its span, not the current one: the kept page's line (`inChrome`) runs this from another caller's promise.
+      const loadPage = async (): Promise<Warm> => {
         const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
         const loaded = await load(page, `http://${host}${addressOf(projectId, name)}${ENTRY}?render=${token}`, token, projectId, name);
         // As it renders: nothing behind the page, its unpainted parts see-through.
@@ -1182,14 +1211,19 @@ export async function drawFrames(app: App, projectId: string, name: string, inde
         const rejected = errors.find((error) => error.startsWith("window.ready was rejected"));
         if (rejected !== undefined) throw new Error(`its ${rejected}`);
         if (!loaded.seek) throw new Error("its page has no window.seek(t)");
-        warm = { version, duration: loaded.duration, seek: loaded.seek, problems: said.problems, errors, animation: null };
-      }
+        return { version, duration: loaded.duration, seek: loaded.seek, problems: said.problems, errors, animation: null };
+      };
+      if (warm === null) warm = await (span === null ? loadPage() : span.step("load page", loadPage, { silent: true }));
       for (const index of wanted) {
         const time = index / frame.fps;
+        const began = performance.now();
         const drawn = await seekIn(page, time);
         if (drawn.error !== undefined) throw new Error(`its page threw at ${time.toFixed(2)} s: ${firstLines(drawn.error)}`);
+        const sought = performance.now();
+        seeks?.add(sought - began);
         const shot = await page.call("Page.captureScreenshot", { format: "png", optimizeForSpeed: true, clip: { x: 0, y: 0, width: frame.width, height: frame.height, scale: 1 } }, 60_000);
         if (typeof shot.data !== "string") throw new Error(`it drew nothing at ${time.toFixed(2)} s`);
+        shots?.add(performance.now() - sought);
         const path = join(out, frameName(index));
         await Bun.write(`${path}.partial`, Buffer.from(shot.data, "base64"));
         fs.renameSync(`${path}.partial`, path);
@@ -1197,7 +1231,7 @@ export async function drawFrames(app: App, projectId: string, name: string, inde
       }
       return { value: undefined, warm };
     });
-  const started = Date.now();
+  };
   const inWebKit = !map && devtools.webkitHooks.wanted && (await webkit.helper()) !== null;
   try {
     await draw(inWebKit);
@@ -1205,9 +1239,9 @@ export async function drawFrames(app: App, projectId: string, name: string, inde
     // WebKit is the render's faster way, never the only one (`renderNow`): Chrome draws it then, as the render would.
     if (!inWebKit) throw error;
     diag.warn("effects", `${projectId}: ${name}'s frames on demand failed in WebKit (${diag.messageOf(error)}); drawing them in Chrome`);
+    span?.set({ engine: "Chrome", webkit_failed: true });
     await draw(false);
   }
-  diag.record("effects", "frames on demand", Date.now() - started);
   return { key, files };
 }
 
@@ -1967,6 +2001,8 @@ interface Render {
   abort?: () => void;
   /** Someone waits on it (an export, a tool) or works on its project here (its editor, the agent): `drawingForSomeone`. */
   forSomeone?: () => boolean;
+  /** Its job in the timings (trace.ts): `edit timeline effect:<project>:<name>`. */
+  span?: trace.Span;
 }
 
 const renders = new Map<string, Render>();
@@ -2298,6 +2334,61 @@ async function giveWayToPlay(project: string, name: string): Promise<void> {
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 const id = (project: string, name: string, key: string) => `${project}/${name}/${key}`;
 
+/** Six letters for a render's job id (`render-<effect>-<letters>`), as trace.ts makes its own. */
+function letters(): string {
+  const alphabet = "abcdefghijkmnpqrstuvwxyz23456789";
+  return [...crypto.getRandomValues(new Uint8Array(6))].map((byte) => alphabet[byte % alphabet.length]).join("");
+}
+
+/** Renders waiting for the slot now, each with the jobs of the renders that held it meanwhile (its wait's `behind`). */
+const slotWaits = new Set<Set<string>>();
+
+/**
+ * `work` told as stage `name` of the current span (with `wait`, all of it waiting) only when it took a millisecond or
+ * more, or failed: the steps before a render that are nearly always nothing (fonts read, no code to bring, keys as they
+ * were) don't fill every round of every timeline. What it does meanwhile is under the current span.
+ */
+export async function ifItTook<T>(name: string, work: () => Promise<T>, wait = false): Promise<T> {
+  const under = trace.current();
+  const began = performance.now();
+  try {
+    const value = await work();
+    const took = performance.now() - began;
+    if (under !== null && !under.ended && took >= 1) under.record(name, took, "ok", undefined, undefined, wait ? took : 0);
+    return value;
+  } catch (error) {
+    if (under !== null && !under.ended) under.record(name, performance.now() - began, trace.cancelled(error) ? "cancelled" : "failed", diag.messageOf(error));
+    throw error;
+  }
+}
+
+/** Why a render's stage ended short of done without failing: its code changed, a cancel, or not this computer's to put in. */
+function endedShort(error: unknown): string | null {
+  if (error instanceof Outdated) return "its code changed";
+  if (error instanceof Cancelled) return "cancelled";
+  if (error instanceof NotHeldHere) return `not put in here: ${error.message}`;
+  return trace.cancelled(error) ? diag.messageOf(error) : null;
+}
+
+/**
+ * `work` as a stage (with `wait`, a wait) of the current span, as trace.ts `step`/`wait`, but a render that ended
+ * short (`endedShort`) is said cancelled, never failed, and never in the log. With no current span it just runs.
+ */
+async function stage<T>(name: string, work: () => Promise<T> | T, options: trace.Options & { wait?: boolean } = {}): Promise<T> {
+  const under = trace.current();
+  if (under === null) return work();
+  const span = options.wait === true ? under.waitSpan(name, options) : under.child(name, options);
+  try {
+    const value = await trace.within(span, work);
+    span.end();
+    return value;
+  } catch (error) {
+    const short = endedShort(error);
+    span.end(short === null ? "failed" : "cancelled", short ?? diag.messageOf(error));
+    throw error;
+  }
+}
+
 /** The disk can't hold a render: said as how much to free. */
 class DiskShort extends Error {
   constructor(readonly short: number) {
@@ -2468,6 +2559,18 @@ export function renderNow(app: App, project: string, name: string): Promise<void
   if (failure !== undefined) return Promise.reject(new Error(failure.told));
   const render: Render = { project, title: live.project.name, name, key, drawn: 0, frames: 0, done: Promise.resolve(), spent: 0, queued: 0, made: 0 };
   const since = Date.now();
+  // Its job in the timings (trace.ts), under what waits on it now (an export's wait, a tool call's), if anything; its
+  // key is the one `edit jobs` lists it by.
+  const job = trace.job("render", "effect render", { id: `render-${name}-${letters()}`, key: `effect:${project}:${name}`, subject: project, title: live.project.name, quiet: true, attrs: { effect: name } });
+  render.span = job;
+  let tries = 0;
+  /** Its job ended as the render did, with its frames and speed. */
+  const finish = (outcome: trace.Outcome, reason?: string) => {
+    if (render.frames > 0) job.set({ frames: render.frames });
+    if (render.made > 0) job.set({ drawn: render.made, fps: Math.round((render.made / Math.max(render.spent / 1000, 1e-3)) * 10) / 10 });
+    if (tries > 1) job.set({ tries });
+    job.end(outcome, reason);
+  };
   // Dropped before it draws when cancelled or its code (or what it's given from the timeline) changed while it waited.
   const stale = () => {
     if (render.cancelled) return true;
@@ -2477,30 +2580,47 @@ export function renderNow(app: App, project: string, name: string): Promise<void
   const urgent = () => waitedFor.has(`${project}/${name}`);
   const active = () => workedOnHere(app, project);
   render.forSomeone = () => urgent() || active();
-  const once = async () => {
+  const once = () => trace.within(job, async () => {
+    tries += 1;
     // Made already, here or on another computer: brought in before it waits for the slot, so a download never holds up
     // another render or counts as one someone waits on (`fetchMade`, #48).
-    const made = await fetchMade(app, render);
+    const made = await stage("made already", () => fetchMade(app, render), { silent: true });
     // Turns with the slot until its frames are drawn and joined: it gives way at a chunk's end to another project's render
     // that goes first, and goes on from its chunks when its turn comes again.
     for (let turn = 1; !made; turn++) {
       if (render.cancelled) throw new Cancelled();
-      const mine = await turns.take({ project, urgent, stale, active });
+      // Its wait said with the renders it waited behind (their jobs), and whether someone waited on it meanwhile. Said in
+      // the log when it's 2 s or more, as "starts after … in the queue" was.
+      const behind = new Set<string>();
+      if (holding?.span !== undefined) behind.add(holding.span.id);
+      slotWaits.add(behind);
+      const mine = await stage(
+        "the render slot",
+        async () => {
+          try {
+            return await turns.take({ project, urgent, stale, active });
+          } finally {
+            slotWaits.delete(behind);
+            const ids = [...behind];
+            trace.attrs({ turn, ...(ids.length === 0 ? {} : { behind: `${ids.slice(0, 4).join(" ")}${ids.length > 4 ? ` and ${ids.length - 4} more` : ""}` }), ...(urgent() ? { waited_on: true } : {}) });
+          }
+        },
+        { wait: true },
+      );
       if (render.cancelled) {
         mine.release();
         throw new Cancelled();
       }
       holding = render;
+      for (const waiting of slotWaits) waiting.add(job.id);
       sayForSomeone();
       render.queued += mine.waited;
       const began = Date.now();
-      const progress = render.frames > 0 ? `, ${render.drawn} of ${render.frames} frames drawn` : "";
-      diag.info("effects", `${project}: ${name}'s render ${turn === 1 ? "starts" : "takes its turn again"} after ${seconds(mine.waited)} in the queue${progress}${urgent() ? " (waited on)" : ""}`);
       let gaveWay: boolean;
       render.began = undefined;
       render.from = undefined;
       try {
-        gaveWay = await drawIn(app, render, mine);
+        gaveWay = await stage("turn with the slot", () => drawIn(app, render, mine), { silent: true, attrs: { turn, from: render.drawn } });
       } finally {
         render.spent += Date.now() - began;
         if (render.began !== undefined && render.from !== undefined) render.made += Math.max(0, render.drawn - render.from);
@@ -2516,13 +2636,13 @@ export function renderNow(app: App, project: string, name: string): Promise<void
     if (render.cancelled) throw new Cancelled();
     render.placing = true;
     try {
-      await place(app, render);
+      await stage("put in", () => place(app, render), { silent: true });
     } finally {
       render.placing = false;
     }
     // Its speed here, frames drawn and joined a second: the next renders' times.
     if (render.made > 0) speeds.noteGraphic(app.store.home, render.map === true, render.made, render.spent / 1000);
-  };
+  });
   render.done = once()
     .catch((error: unknown) => {
       if (render.cancelled) throw new Cancelled();
@@ -2542,7 +2662,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
     .catch((error: unknown) => {
       if (render.cancelled || error instanceof Cancelled) {
         if (renders.get(id(project, name, key)) === render) renders.delete(id(project, name, key));
-        diag.info("effects", `${project}: ${name}'s render was cancelled at ${render.drawn}${render.frames > 0 ? ` of ${render.frames}` : ""} frames`);
+        finish("cancelled", `cancelled at ${render.drawn}${render.frames > 0 ? ` of ${render.frames}` : ""} frames`);
         throw new Error(`The ${name} effect's render was cancelled.`);
       }
       // The code changed under it: started again once the code has settled, never at once (Nov 11, on kenobi: renders
@@ -2552,12 +2672,15 @@ export function renderNow(app: App, project: string, name: string): Promise<void
       // until Edit restarted (Nov 23, cutin-keys, stuck from 15:52 to 16:11; the same at 12:29, 14:10 and 14:29).
       if (error instanceof Outdated) {
         if (renders.get(id(project, name, key)) === render) renders.delete(id(project, name, key));
+        finish("cancelled", `its code changed${render.drawn > 0 ? ` at ${render.drawn} of ${render.frames} frames` : ""}: drawn again once it settles`);
         return settled(app, project, name).then(() => renderNow(app, project, name));
       }
       // Drawn, but the project isn't this computer's to change now (signed out, or another computer took it meanwhile):
       // nothing failed. Its video waits in its folder and is placed once this computer edits the project again (`hooks.held`).
       if (error instanceof NotHeldHere) {
         if (renders.get(id(project, name, key)) === render) renders.delete(id(project, name, key));
+        job.set({ placed: false });
+        finish("ok");
         diag.info("effects", `${project}: ${name} rendered; placed once this computer edits the project (${error.message})`);
         throw new Error(`The ${name} effect is rendered and goes into the edit once it's open on this computer.`);
       }
@@ -2566,7 +2689,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
         const mins = Math.max(1, Math.round(waits.renderMostMs / 60_000));
         const told = `The ${name} effect took longer than ${mins} minutes to render and was stopped: press Retry when the computer is quieter.`;
         failed.set(id(project, name, key), { said: diag.messageOf(error), told, at: now, kind: "passing", until: now + 30 * 60_000 });
-        diag.warn("effects", `${project}: ${name} stopped at its time limit: ${diag.messageOf(error)}`);
+        finish("failed", `stopped at its time limit: ${diag.messageOf(error)}`);
         events.publish("render", told, { project, severity: "error", data: { effect: name } });
         throw new Error(told);
       }
@@ -2596,13 +2719,16 @@ export function renderNow(app: App, project: string, name: string): Promise<void
       }
       // Its code's to fix, and nothing starts it again: the graphic held back for it goes on over what's there.
       else if (drawnOver(app, project, name)) renderSoon(app, project);
-      diag.warn("effects", `${project}: ${name} didn't render: ${said}`);
+      // Said by its job's line as it ends (trace.ts), with its kind.
+      job.set({ failure: kind });
+      finish("failed", said);
       events.publish("render", `${name} didn't render: ${said}`, { project, severity: kind === "network" ? "warn" : "error", data: { effect: name } });
       throw new Error(told);
     })
     .then(() => {
       strikes.delete(id(project, name, key));
       passingTries.delete(id(project, name, key));
+      finish("ok");
     })
     .finally(() => {
       // Only its own place: the render that took over from it may be under the same key.
@@ -2668,7 +2794,7 @@ async function drawIn(app: App, render: Render, turn: Turn): Promise<boolean> {
   const out = join(dir, `${name}-${key}.mp4`);
   const frames = join(dir, `${name}-${key}.frames`);
   // Drawn before and kept in the cache since it went up (effect_cloud.ts): that file again, not drawn again.
-  if (!fs.existsSync(out) && effectCloud.bringBack(app.store.cacheDir(), project, `${name}-${key}.mp4`, out)) diag.info("effects", `${project}: ${name}'s render of this code was here already`);
+  if (!fs.existsSync(out) && effectCloud.bringBack(app.store.cacheDir(), project, `${name}-${key}.mp4`, out)) render.span?.set({ from: "this computer's cache" });
   if (fs.existsSync(out)) return false;
   return drawAndJoin(app, render, live.project, dir, frames, out, turn);
 }
@@ -2680,12 +2806,17 @@ async function drawIn(app: App, render: Render, turn: Turn): Promise<boolean> {
 async function fetchMade(app: App, render: Render): Promise<boolean> {
   const { project, name, key } = render;
   const out = join(rendersDir(app.store, project), `${name}-${key}.mp4`);
-  if (!fs.existsSync(out) && effectCloud.bringBack(app.store.cacheDir(), project, `${name}-${key}.mp4`, out)) diag.info("effects", `${project}: ${name}'s render of this code was here already`);
+  // Where it was found (its job's `from`): here already, this computer's cache, the cloud, or nowhere (drawn).
+  if (fs.existsSync(out)) render.span?.set({ from: "here" });
+  else if (effectCloud.bringBack(app.store.cacheDir(), project, `${name}-${key}.mp4`, out)) render.span?.set({ from: "this computer's cache" });
   if (!fs.existsSync(out) && isCloudProject(app, project)) {
     const alike = needed(app.store, project).filter((one) => one.name !== name && one.current?.key === key).map((one) => one.name);
-    await effectCloud.fetchRender(app, project, name, key, alike, out);
+    if (await effectCloud.fetchRender(app, project, name, key, alike, out)) render.span?.set({ from: "the cloud" });
   }
-  return fs.existsSync(out);
+  const found = fs.existsSync(out);
+  trace.attrs({ found });
+  if (!found) render.span?.set({ from: "drawn" });
+  return found;
 }
 
 /** Whether `project` is one of the cloud's here (its renders go up and can come down). */
@@ -2705,13 +2836,28 @@ async function place(app: App, render: Render): Promise<void> {
   const frame = frameOf(live.project);
   const dir = rendersDir(app.store, project);
   const out = join(dir, `${name}-${key}.mp4`);
-  const probe = await probeFile(out);
+  const probe = await stage("read its video", () => probeFile(out), { silent: true });
   if (probe.kind !== "video" || !(probe.duration > 0)) throw new Error("its render isn't a video Edit can read");
   // A stacked render is twice as tall as the frame is for its width (whatever size it was kept at).
   const stacked = probe.width > 0 && Math.abs(probe.height / probe.width - (2 * frame.height) / frame.width) < 0.01;
   // Put in once nobody's watching: swapped in under a play, the page playing it live gave way to a video still opening,
   // a blink in the picture (Sphe, Nov 17: the agent's work goes on "as if it's not even happening").
+  // A wait in its timeline only when a play held it up (nearly always none).
+  const playFrom = performance.now();
   await giveWayToPlay(project, name);
+  const played = performance.now() - playFrom;
+  if (played >= 1) trace.current()?.record("the play to stop", played, "ok", undefined, undefined, played);
+  // Up to the cloud, as a stage of its own: its size, or that it stays here (a project only here, or the cloud off).
+  const upload = () =>
+    stage(
+      "upload",
+      async () => {
+        const up = await seams.cloudMedia.renderUp(app, project, out, probe, name);
+        trace.attrs(up?.cloud == null ? { up: false } : { bytes: up.cloud.size ?? 0 });
+        return up;
+      },
+      { silent: true },
+    );
   // Code changed while the video was made: the next render takes over.
   if (keyOf(app.store, project, folder(app.store, project, name), frame) !== key) throw new Outdated();
   // Saved only into a project this computer is editing (its lock held here): elsewhere the render waits in its folder
@@ -2719,7 +2865,7 @@ async function place(app: App, render: Render): Promise<void> {
   // the computer that does edit it brings it down rather than drawing it again (`fetchRender`, #48).
   if (!editingHere(app, project)) {
     if (isCloudProject(app, project)) {
-      const up = await seams.cloudMedia.renderUp(app, project, out, probe, name).catch((error: unknown) => {
+      const up = await upload().catch((error: unknown) => {
         diag.warn("effects", `${project}: ${name}'s render didn't go up: ${diag.messageOf(error)}`);
         return null;
       });
@@ -2729,12 +2875,12 @@ async function place(app: App, render: Render): Promise<void> {
     throw new NotHeldHere(project, "its lock isn't held here");
   }
   // A cloud project's graphic only ever names the cloud's copy: the render goes up first, then it's saved with its key.
-  const made = await seams.cloudMedia.renderUp(app, project, out, probe, name);
+  const made = await upload();
   if (keyOf(app.store, project, folder(app.store, project, name), frame) !== key) throw new Outdated();
   let placed = false;
   // The render this one replaces, when it went up as the project's own (effect_cloud.ts keeps it, the one before it goes).
   let before = null as string | null;
-  await app.store.update(
+  await stage("save into the project", () => app.store.update(
     project,
     "effects",
     (edited) => {
@@ -2759,7 +2905,7 @@ async function place(app: App, render: Render): Promise<void> {
     },
     undefined,
     { background: true },
-  );
+  ), { silent: true });
   if (!placed) return;
   const kept = readKept(app.store.home);
   const mine = kept[project];
@@ -2773,9 +2919,8 @@ async function place(app: App, render: Render): Promise<void> {
   if (drawnOver(app, project, name)) renderSoon(app, project);
   // Its own preview: no copy of it made to seek in (see the encode above).
   app.media.ensure(made?.path ?? out, probe, true);
-  if (made !== null) await seams.cloudMedia.renderPlaced(app, project, name, out, made);
-  diag.record("effects", "render", render.spent);
-  diag.info("effects", `${project}: ${name} rendered (${render.frames} frames, ${seconds(render.spent)} drawing and joining, ${seconds(render.queued)} in the queue)`);
+  if (made !== null) await stage("placed in the cloud", () => seams.cloudMedia.renderPlaced(app, project, name, out, made), { silent: true });
+  // Said by its job's line as it ends (trace.ts): its time drawing and joining, and waiting for the slot, by stage.
   events.publish("render", `${name} rendered (${render.frames} frames)`, { project, data: { effect: name, done: true } });
   void keepVersion(app, project, name, key);
 }
@@ -2940,8 +3085,8 @@ export function bringDown(app: App, project: string): Promise<string[]> {
   const going = bringing.get(project);
   if (going !== undefined) return going;
   // Its own fonts and its effects' code side by side (one after the other, a first open waited 14 s more on kenobi), in
-  // its turn (`bringTurn`).
-  const work = bringTurn(app, project)
+  // its turn (`bringTurn`), that turn a wait of whoever asked first (trace.ts), and what came its fact.
+  const work = ifItTook("a turn to ask the cloud", () => bringTurn(app, project), true)
     .then((ended) =>
       Promise.all([
         fonts.bringDownProject(app.store, project).catch((error: unknown) => {
@@ -2953,6 +3098,7 @@ export function bringDown(app: App, project: string): Promise<string[]> {
     )
     .then(([fontsCame, code]) => [...fontsCame.map((slug) => `font ${slug}`), ...code])
     .then((brought) => {
+      trace.attrs({ brought: brought.length });
       // Said here, not left to the folder's watch (which may not hear a folder swapped in whole): the viewer plays it
       // live, and its render follows on the computer editing it.
       if (brought.length > 0) {
@@ -2981,13 +3127,26 @@ async function bringDownNow(app: App, project: string): Promise<string[]> {
   // cleared each other's (PR #14's CodeRabbit review). A few at a time for a project nobody works on here (#26).
   const seen = new Set<string>();
   const asking = workedOnHere(app, project) ? null : new Semaphore(EFFECTS_AT_ONCE);
+  // Each effect asked counted (its time, and its wait for a place among the few asked at once), not a stage each.
+  const span = trace.current();
+  const asked = span?.tally("an effect's code asked");
+  const forPlace = span?.tally("a place to ask the cloud");
   const came = await Promise.all(
     live.project.media.map(async (media): Promise<string | null> => {
       const name = media.effect;
       if (name === undefined || name === null || !NAME.test(name) || seen.has(name)) return null;
       seen.add(name);
       try {
-        const one = () => bringOne(app, project, name, typeof media.effect_key === "string" ? media.effect_key : null, frame, editing);
+        const queued = performance.now();
+        const one = async () => {
+          const began = performance.now();
+          if (began - queued >= 1) forPlace?.add(began - queued, began - queued);
+          try {
+            return await bringOne(app, project, name, typeof media.effect_key === "string" ? media.effect_key : null, frame, editing);
+          } finally {
+            asked?.add(performance.now() - began);
+          }
+        };
         return (await (asking === null ? one() : asking.with(one))) ? name : null;
       } catch (error) {
         diag.warn("effects", `${project}: ${name} couldn't come down from the library: ${diag.messageOf(error)}`);
@@ -3160,6 +3319,8 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
   const chunkPath = (n: number, alpha: boolean) => join(frames, `chunk-${String(n).padStart(5, "0")}${alpha ? ".alpha" : ""}.mp4`);
   const rangeOf = (n: number): [number, number] => [n * per, Math.min(render.frames, (n + 1) * per)];
   const rate = rateArg(project);
+  // This turn's stage in the timings (`renderNow`): whether it gave way, and how far it got.
+  const turnSpan = trace.current();
   try {
     try {
       checkStop();
@@ -3168,20 +3329,29 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       // (Nov 13: call-map-a failed at the same second every try, where its camera rose).
       const map = fs.readFileSync(join(folder(app.store, id, name), ENTRY), "utf8").includes("edit-map/map.js");
       render.map = map;
-      const pages = await renderPages.count(map, render.chrome === true);
-      const chromes = renderPages.chromes(map);
-      for (let at = 0; at < pages; at++) {
-        checkStop();
-        opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true, shared: true, webkit: !map && render.chrome !== true }));
-        // WebKit let a page down and it came back as Chrome's: no more pages than Chrome's own count.
-        if (opened.length >= chromes && opened.some((page) => !webkit.isWebKit(page))) break;
-      }
-      render.webkit = opened.some((page) => webkit.isWebKit(page));
-      diag.info("effects", `${id}: ${name}'s frames drawn in ${render.webkit ? "WebKit" : "Chrome"} (${opened.length} pages)`);
+      // Its pages, WebKit's or Chrome's and how many: a stage, and its job's facts (they were a line of the log).
+      await stage(
+        "open pages",
+        async () => {
+          const pages = await renderPages.count(map, render.chrome === true);
+          const chromes = renderPages.chromes(map);
+          for (let at = 0; at < pages; at++) {
+            checkStop();
+            opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true, shared: true, webkit: !map && render.chrome !== true }));
+            // WebKit let a page down and it came back as Chrome's: no more pages than Chrome's own count.
+            if (opened.length >= chromes && opened.some((page) => !webkit.isWebKit(page))) break;
+          }
+          render.webkit = opened.some((page) => webkit.isWebKit(page));
+          const facts = { engine: render.webkit ? "WebKit" : "Chrome", pages: opened.length, ...(map ? { map } : {}) };
+          trace.attrs(facts);
+          render.span?.set(facts);
+        },
+        { silent: true },
+      );
       checkStop();
       // Nothing behind the page: what it leaves unpainted is see-through.
       await Promise.all(opened.map((page) => page.call("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } })));
-      const loaded = await inWebKit(render, async () => {
+      const loaded = await stage("load pages", () => inWebKit(render, async () => {
         const loaded = await Promise.all(opened.map((page, at) => load(page, `${url}${key}-${at}`, `${key}-${at}`, id, name)));
         checkStop();
         // A page whose WebGL wouldn't start here says so first (this computer's, whatever broke after it), then one whose
@@ -3194,7 +3364,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
         if (!(loaded[0]!.duration > 0)) throw new Error("its page has no window.duration");
         if (!loaded[0]!.seek) throw new Error("its page has no window.seek(t)");
         return loaded;
-      });
+      }), { silent: true });
       const duration = loaded[0]!.duration;
       render.frames = Math.max(1, Math.ceil(duration * frame.fps - 1e-6));
       count = Math.ceil(render.frames / per);
@@ -3224,10 +3394,11 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       // draws, beside every other write under way (storage.ts claims), the disk's floor kept; the cleaner asked once.
       need = renderBytes(frame, toDraw, duration);
       let left = storage.spare(dir, need, WORK_FLOOR_BYTES);
-      if (left < 0 && (await storage.askForRoomAsync(storage.freeBytes(dir) - left)) > 0) left = storage.spare(dir, need, WORK_FLOOR_BYTES);
+      if (left < 0 && (await stage("room on the disk", () => storage.askForRoomAsync(storage.freeBytes(dir) - left), { wait: true })) > 0) left = storage.spare(dir, need, WORK_FLOOR_BYTES);
       if (left < 0) throw new DiskShort(-left);
       claim.bytes = need;
       const pixels = frame.width * frame.height;
+      const stats = newDrawStats();
       const drawChunk = async (n: number) => {
         checkStop();
         // The code changed while it rendered: these frames are an older version's.
@@ -3257,25 +3428,29 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
               killActive.add(kill);
               return () => killActive.delete(kill);
             },
+            (page, ms, said) => noteFrame(stats, page, ms, said),
           );
           return;
         }
         let next = 0;
         await Promise.all(
-          opened.map(async (page) => {
+          opened.map(async (page, at) => {
             for (;;) {
               checkStop();
               const index = wanted[next++];
               if (index === undefined) return;
               if (index % 60 === 0 && keyOf(app.store, id, folder(app.store, id, name), frame) !== key) throw new Outdated();
               const time = index / frame.fps;
+              const began = performance.now();
               // A map's frame waits for its tiles while they keep coming (effect_map.html), the first ones longest.
               const drawn = await seekIn(page, time);
               checkStop();
               if (drawn.error !== undefined) throw new Error(`its page threw at ${time.toFixed(2)} s: ${firstLines(drawn.error)}`);
+              const sought = performance.now();
               const shot = await page.call("Page.captureScreenshot", { format: "png", optimizeForSpeed: true, clip: { x: 0, y: 0, width: frame.width, height: frame.height, scale: 1 } }, 60_000);
               checkStop();
               if (typeof shot.data !== "string") throw new Error(`Chrome drew nothing at ${time.toFixed(2)} s`);
+              const shotAt = performance.now();
               // Whole frames only: one cut short by a quit is drawn again.
               const path = join(frames, frameName(index));
               const png = Buffer.from(shot.data, "base64");
@@ -3283,6 +3458,8 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
               fs.renameSync(`${path}.partial`, path);
               hold(png.length);
               render.drawn += 1;
+              const done = performance.now();
+              noteFrame(stats, at, done - began, { seek_ms: sought - began, shot_ms: shotAt - sought, write_ms: done - shotAt });
             }
           }),
         );
@@ -3306,7 +3483,15 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
             }
           }
           const partial = join(frames, `chunk-${String(n).padStart(5, "0")}.partial.mp4`);
-          const encode = () => tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", ...input, ...limit, ...encodeArgs(frame, stacked, software), "-an", partial], { background: true });
+          const encode = async () => {
+            const began = performance.now();
+            try {
+              await tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", ...input, ...limit, ...encodeArgs(frame, stacked, software), "-an", partial], { background: true });
+            } finally {
+              stats.encode.n += 1;
+              stats.encode.ms += performance.now() - began;
+            }
+          };
           try {
             await encode();
           } catch (error) {
@@ -3347,31 +3532,62 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
           throw new Error(`its frames didn't join into a video: ${tools.saidOf(error)}`);
         }
       };
-      // One chunk drawn while the one before it is encoded: at most two chunks' frames on the disk.
+      // One chunk drawn while the one before it is encoded: at most two chunks' frames on the disk. A stage of its own,
+      // each chunk's drawing counted (`chunk drawn`), its waits for a play and for the encoder said as waits, and what
+      // each page drew (frames, its seeks, screenshots and writes) and the encoding's time its facts (`drawnFacts`).
       let encoding: Promise<void> = Promise.resolve();
       let drawnThisTurn = 0;
-      for (;;) {
-        checkStop();
-        if (queue.length === 0) {
-          await encoding;
-          if (queue.length === 0) break;
-        }
-        // Another project's render goes first (render_turns.ts): this one gives way at a chunk's end, at least one chunk
-        // drawn each turn, its chunks kept for its next turn, which goes on from them.
-        if (drawnThisTurn > 0 && turn.shouldYield()) {
-          await encoding;
-          return true;
-        }
-        const n = queue.shift()!;
-        // A play on this Mac comes first: the next chunk waits for it to stop (kenobi, Nov 17: a render's FFmpeg at
-        // 160–400% CPU beside a cold play of Cops Found 3 Bodies); for a few seconds only when an export waits on it.
-        await giveWayToPlay(render.project, render.name);
-        checkStop();
-        await inWebKit(render, () => drawChunk(n));
-        drawnThisTurn += 1;
-        await encoding;
-        encoding = encodeChunk(n);
-        encoding.catch(() => {});
+      const gaveWay = await stage(
+        "draw",
+        async () => {
+          const span = trace.current();
+          const drawing = span?.tally("chunk drawn");
+          const forPlay = span?.tally("a play");
+          const forEncoder = span?.tally("the encoder");
+          /** `work`, its time counted as a wait on `tally` when it held anything up. */
+          const waitedOn = async (tally: trace.Tally | undefined, work: () => Promise<void>) => {
+            const began = performance.now();
+            await work();
+            const took = performance.now() - began;
+            if (took >= 1) tally?.add(took, took);
+          };
+          try {
+            for (;;) {
+              checkStop();
+              if (queue.length === 0) {
+                await waitedOn(forEncoder, () => encoding);
+                if (queue.length === 0) return false;
+              }
+              // Another project's render goes first (render_turns.ts): this one gives way at a chunk's end, at least one chunk
+              // drawn each turn, its chunks kept for its next turn, which goes on from them.
+              if (drawnThisTurn > 0 && turn.shouldYield()) {
+                await waitedOn(forEncoder, () => encoding);
+                return true;
+              }
+              const n = queue.shift()!;
+              // A play on this Mac comes first: the next chunk waits for it to stop (kenobi, Nov 17: a render's FFmpeg at
+              // 160–400% CPU beside a cold play of Cops Found 3 Bodies); for a few seconds only when an export waits on it.
+              await waitedOn(forPlay, () => giveWayToPlay(render.project, render.name));
+              checkStop();
+              const began = performance.now();
+              await inWebKit(render, () => drawChunk(n));
+              const took = performance.now() - began;
+              drawing?.add(took);
+              stats.drawMs += took;
+              drawnThisTurn += 1;
+              await waitedOn(forEncoder, () => encoding);
+              encoding = encodeChunk(n);
+              encoding.catch(() => {});
+            }
+          } finally {
+            span?.set(drawnFacts(stats, render.drawn - (render.from ?? 0), drawnThisTurn));
+          }
+        },
+        { silent: true },
+      );
+      if (gaveWay) {
+        turnSpan?.set({ gave_way: true, at: render.drawn });
+        return true;
       }
     } finally {
       render.abort = undefined;
@@ -3386,16 +3602,18 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
     held = 0;
     claim.bytes = 0;
     let room = storage.spare(dir, chunkBytes, WORK_FLOOR_BYTES, claim);
-    if (room < 0 && (await storage.askForRoomAsync(storage.freeBytes(dir) - room)) > 0) room = storage.spare(dir, chunkBytes, WORK_FLOOR_BYTES, claim);
+    if (room < 0 && (await stage("room on the disk", () => storage.askForRoomAsync(storage.freeBytes(dir) - room), { wait: true })) > 0) room = storage.spare(dir, chunkBytes, WORK_FLOOR_BYTES, claim);
     if (room < 0) throw new DiskShort(-room);
     claim.bytes = chunkBytes;
     try {
       const list = join(frames, "chunks.txt");
       fs.writeFileSync(list, `${Array.from({ length: count }, (_, n) => `file '${chunkPath(n, stacked).replaceAll("'", "'\\''")}'`).join("\n")}\n`);
-      await tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-an", "-movflags", "+faststart", partial]);
+      // Which encoder made it (Nov 22: whether a render was the card's or the processor's couldn't be told): its join's
+      // facts and its job's, with its size and whether it's stacked (see-through).
+      const encoder = software ? "libx264" : (encoderHooks.hardware()?.[1] ?? "libx264");
+      await stage("join", () => tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-an", "-movflags", "+faststart", partial]), { silent: true, attrs: { chunks: count, bytes: chunkBytes } });
       fs.renameSync(partial, out);
-      // Which encoder made it (Nov 22: whether a render was the card's or the processor's couldn't be told).
-      diag.info("effects", `${id}: ${name}'s ${count} ${count === 1 ? "chunk" : "chunks"} joined, encoded with ${software ? "libx264" : (encoderHooks.hardware()?.[1] ?? "libx264")}`);
+      render.span?.set({ encoder, bytes: chunkBytes, ...(stacked ? { stacked } : {}) });
     } catch (error) {
       fs.rmSync(partial, { force: true });
       throw new Error(`its frames didn't join into a video: ${tools.saidOf(error)}`);
@@ -3494,9 +3712,70 @@ function captureCommand(): string[] {
   return compiled ? [process.execPath, "capture-frames"] : [process.execPath, join(import.meta.dir, "frame_capture.ts")];
 }
 
+/** One frame's times as a capture tells them (frame_capture.ts, WebKit's helper): its seek, its screenshot and its write (ms). */
+type FrameTimes = webkit.FrameTimes;
+
+/** What a turn's pages drew (`drawAndJoin`), for its draw stage's facts (`drawnFacts`). */
+interface DrawStats {
+  /** Each page's frames and their time (from its share's start, frame to frame). */
+  pages: { frames: number; ms: number }[];
+  seek: { n: number; ms: number; worst: number };
+  shot: { n: number; ms: number };
+  write: { n: number; ms: number };
+  encode: { n: number; ms: number };
+  /** The chunks' drawing, one after another (ms). */
+  drawMs: number;
+}
+
+function newDrawStats(): DrawStats {
+  return { pages: [], seek: { n: 0, ms: 0, worst: 0 }, shot: { n: 0, ms: 0 }, write: { n: 0, ms: 0 }, encode: { n: 0, ms: 0 }, drawMs: 0 };
+}
+
+/** A frame page `page` drew in `ms`, with its own times when the capture told them. */
+function noteFrame(stats: DrawStats, page: number, ms: number, said: FrameTimes): void {
+  const one = (stats.pages[page] ??= { frames: 0, ms: 0 });
+  one.frames += 1;
+  one.ms += ms;
+  if (typeof said.seek_ms === "number") {
+    stats.seek.n += 1;
+    stats.seek.ms += said.seek_ms;
+    stats.seek.worst = Math.max(stats.seek.worst, said.seek_ms);
+  }
+  if (typeof said.shot_ms === "number") {
+    stats.shot.n += 1;
+    stats.shot.ms += said.shot_ms;
+  }
+  if (typeof said.write_ms === "number") {
+    stats.write.n += 1;
+    stats.write.ms += said.write_ms;
+  }
+}
+
+/**
+ * A draw stage's facts, the most telling first: its frames and their speed, a frame's seek (the page drawing it: a
+ * map's tiles, a heavy page), screenshot and write, the chunks' encoding, then each page's frames and speed.
+ */
+function drawnFacts(stats: DrawStats, frames: number, chunks: number): trace.Attrs {
+  const tenth = (value: number) => Math.round(value * 10) / 10;
+  const out: trace.Attrs = { frames };
+  if (stats.drawMs > 0 && frames > 0) out.fps = tenth(frames / (stats.drawMs / 1000));
+  if (stats.seek.n > 0) {
+    out.seek_avg_ms = tenth(stats.seek.ms / stats.seek.n);
+    out.seek_worst_ms = tenth(stats.seek.worst);
+  }
+  if (stats.shot.n > 0) out.shot_avg_ms = tenth(stats.shot.ms / stats.shot.n);
+  if (stats.write.n > 0) out.write_avg_ms = tenth(stats.write.ms / stats.write.n);
+  if (stats.encode.n > 0) out.encode_ms = Math.round(stats.encode.ms);
+  out.chunks = chunks;
+  const pages = stats.pages.flatMap((one) => (one === undefined ? [] : [`${one.frames} at ${one.ms > 0 ? tenth(one.frames / (one.ms / 1000)) : "?"} fps`]));
+  if (pages.length > 0) out.pages = pages.join(", ");
+  return out;
+}
+
 /**
  * Draws `wanted` across `pages`, each page's share by a process of its own (frame_capture.ts), counting each frame as
- * it lands (`landed`, its PNG's size). Its code changing meanwhile (`outdated`, asked every 60 frames) stops them all.
+ * it lands (`landed`, its PNG's size; `told`, which page drew it, in how long, and its own times when Chrome's capture
+ * says them). Its code changing meanwhile (`outdated`, asked every 60 frames) stops them all.
  */
 async function captureShares(
   pages: devtools.Page[],
@@ -3507,6 +3786,7 @@ async function captureShares(
   landed: (bytes: number) => void,
   stopError?: () => Error | null,
   registerKill?: (kill: () => void) => () => void,
+  told?: (page: number, ms: number, said: FrameTimes) => void,
 ): Promise<void> {
   const children: ReturnType<typeof Bun.spawn>[] = [];
   /** WebKit's pages drawing their own shares (webkit_page.ts): stopped by closing them. */
@@ -3535,15 +3815,23 @@ async function captureShares(
     checkStop();
   }, 2_000);
   timer?.unref?.();
-  const one = async (page: devtools.Page, indexes: number[]) => {
+  const one = async (page: devtools.Page, indexes: number[], at: number) => {
     if (indexes.length === 0) return;
     if (checkStop()) throw stopped!;
+    // Each frame's time on its page: from the share's start, then from the frame before.
+    let last = performance.now();
+    const timed = (said: FrameTimes) => {
+      const now = performance.now();
+      told?.(at, now - last, said);
+      last = now;
+    };
     if (webkit.isWebKit(page)) {
       drawing.push(page);
       let failed: unknown = null;
       await page
-        .frames({ indexes, fps: frame.fps, dir, seekMs: waits.seekMs }, (_, bytes) => {
+        .frames({ indexes, fps: frame.fps, dir, seekMs: waits.seekMs }, (_, bytes, times) => {
           landed(bytes);
+          timed(times);
           if (checkStop()) return;
           if (++counted % 60 === 0 && outdated()) {
             stale = true;
@@ -3571,7 +3859,7 @@ async function captureShares(
         const line = rest.slice(0, at);
         rest = rest.slice(at + 1);
         at = rest.indexOf("\n");
-        let message: { index?: number; bytes?: number; error?: string };
+        let message: { index?: number; bytes?: number; error?: string } & FrameTimes;
         try {
           message = JSON.parse(line) as typeof message;
         } catch {
@@ -3580,6 +3868,7 @@ async function captureShares(
         if (message.error !== undefined) said = message.error;
         else if (typeof message.bytes === "number") {
           landed(message.bytes);
+          timed(message);
           if (checkStop()) continue;
           if (++counted % 60 === 0 && outdated()) {
             stale = true;
@@ -3597,7 +3886,7 @@ async function captureShares(
     if (code !== 0) throw new Error(`its frames stopped being drawn (the drawing process ended with ${code})`);
   };
   try {
-    await Promise.all(pages.map((page, at) => one(page, wanted.filter((_, k) => k % pages.length === at))));
+    await Promise.all(pages.map((page, at) => one(page, wanted.filter((_, k) => k % pages.length === at), at)));
   } finally {
     if (timer !== null) clearInterval(timer);
     unregister?.();
@@ -3650,15 +3939,16 @@ function cloudFontsRead(app: App): Promise<void> {
   return fontsRead;
 }
 
+/** Each step a stage of whatever made the project ready (a render pass's job, an export's or a tool's wait), its failure said as before. */
 async function readyToRender(app: App, project: string, only?: ReadonlySet<string>): Promise<void> {
-  await cloudFontsRead(app);
+  await ifItTook("the cloud's fonts", () => cloudFontsRead(app), true);
   // Code here older than the render another computer made comes down first: never drawn again over it.
-  await bringDown(app, project).catch(() => []);
-  await rekey(app, project).catch((error: unknown) => diag.warn("effects", `${project}: its renders' keys: ${diag.messageOf(error)}`));
+  await ifItTook("effects' code from the cloud", () => bringDown(app, project).catch(() => []));
+  await ifItTook("render keys", () => rekey(app, project)).catch((error: unknown) => diag.warn("effects", `${project}: its renders' keys: ${diag.messageOf(error)}`));
   // Its own fonts kept in the cloud by the computer editing it, those from before they were kept there among them.
-  if (editingHere(app, project)) await fonts.keepUp(app.store, project).catch((error: unknown) => diag.warn("effects", `${project}: its fonts didn't go to the cloud: ${diag.messageOf(error)}`));
+  if (editingHere(app, project)) await ifItTook("fonts to the cloud", () => fonts.keepUp(app.store, project)).catch((error: unknown) => diag.warn("effects", `${project}: its fonts didn't go to the cloud: ${diag.messageOf(error)}`));
   for (const [what, before] of beforeRenders) {
-    await before(app, project, only).catch((error: unknown) => diag.warn("effects", `${project}: before its renders (${what}): ${diag.messageOf(error)}`));
+    await ifItTook(what, () => before(app, project, only)).catch((error: unknown) => diag.warn("effects", `${project}: before its renders (${what}): ${diag.messageOf(error)}`));
   }
 }
 
@@ -3682,7 +3972,8 @@ export function renderSoon(app: App, project: string): void {
   if (waiting !== undefined) clearTimeout(waiting);
   const timer = setTimeout(() => {
     settling.delete(project);
-    prepareAndRender(app, project);
+    // A pass of its own, under no one's span: the timer keeps the one current when it was set (trace.ts), long ended.
+    trace.within(null, () => prepareAndRender(app, project));
   }, SETTLE_MS);
   timer.unref?.();
   settling.set(project, timer);
@@ -3710,18 +4001,29 @@ function prepareAndRender(app: App, project: string): void {
   if (!editingHere(app, project)) return;
   const pass = { again: false };
   preparing.set(project, pass);
-  void readyToRender(app, project)
+  // A job in the timings when an effect is to render (trace.ts): its steps (code brought down, keys, fonts, what's
+  // beneath each graphic made again) and how many renders it starts. A pass with nothing to render writes nothing.
+  const job = needed(app.store, project).some((one) => !one.fresh) ? trace.job("render", "effects made ready", { subject: project, title: app.store.get(project)?.project.name ?? project, quiet: true, parent: null }) : null;
+  void trace
+    .within(job, () => readyToRender(app, project))
     .then(() => {
-      if (!editingHere(app, project)) return;
+      if (!editingHere(app, project)) {
+        job?.end("cancelled", "the project isn't edited here now");
+        return;
+      }
       const due = needed(app.store, project).filter((one) => !one.fresh && one.current !== null);
       // Its code in the cloud before it's drawn: a render can take long, or never finish here. Not while a newer change
       // is still settling (it landed while this pass made ready): the pass that change starts keeps it (PR #14's CodeRabbit review).
       if (!settling.has(project)) for (const effect of due) void keepVersion(app, project, effect.name, effect.current!.key, "settled");
-      for (const effect of startable(app.store, project, due)) {
-        renderNow(app, project, effect.name).catch(() => {});
-      }
+      const starting = startable(app.store, project, due);
+      // Each a job of its own on the project, not under this pass's (a few ms, where a render takes minutes).
+      for (const effect of starting) renderNow(app, project, effect.name).catch(() => {});
+      job?.set({ renders: starting.length }).end();
     })
-    .catch((error: unknown) => diag.warn("effects", `${project}: its renders didn't start: ${diag.messageOf(error)}`))
+    .catch((error: unknown) => {
+      job?.fail(error);
+      diag.warn("effects", `${project}: its renders didn't start: ${diag.messageOf(error)}`);
+    })
     .finally(() => {
       preparing.delete(project);
       if (pass.again) prepareAndRender(app, project);
@@ -3945,7 +4247,7 @@ export async function waitForRenders(app: App, project: string, limitMs: number,
       if (round > 0) askedHere(app, project);
       const live = app.store.get(project);
       const only = range === undefined || range === null || live === null ? undefined : graphicsIn(app.store, live.project, range);
-      await preparedFor(readyToRender(app, project, only), limitMs, signal);
+      await trace.step("made ready", () => preparedFor(readyToRender(app, project, only), limitMs, signal), { silent: true, attrs: { round: round + 1 } });
       const todo = needed(app.store, project).filter((effect) => !effect.fresh && (only === undefined || only.has(effect.name)));
       if (todo.length === 0) return;
       for (const effect of todo) {
@@ -3964,7 +4266,10 @@ export async function waitForRenders(app: App, project: string, limitMs: number,
       }
       for (const { effect, done } of waits) {
         const left = until - Date.now();
-        const timedOut = await Promise.race([done.then(() => false), Bun.sleep(Math.max(0, left)).then(() => true), aborted]);
+        // Each render it waits on a wait of its own, with the render's job (`edit timeline <it>`), nested under this one
+        // when it started it.
+        const job = effect.current === null ? undefined : renders.get(id(project, effect.name, effect.current.key))?.span;
+        const timedOut = await trace.wait(`the ${effect.name} effect's render`, () => Promise.race([done.then(() => false), Bun.sleep(Math.max(0, left)).then(() => true), aborted]), { silent: true, ...(job === undefined ? {} : { attrs: { render: job.id } }) });
         if (timedOut === "cancelled") throw new Error("cancelled while waiting for its graphics");
         if (timedOut) {
           const state = renderState(project, effect.name, effect.current!.key);
@@ -4044,7 +4349,7 @@ export async function remake(project: string, name: string, key: string, unreada
   // as it isn't for a render that's current (effect_inputs.ts `beneath`, the #43 review).
   const one = new Set([name]);
   for (const [what, before] of beforeRenders) {
-    await before(app, project, one, one).catch((error: unknown) => diag.warn("effects", `${project}: before ${name}'s render again (${what}): ${diag.messageOf(error)}`));
+    await trace.step(what, () => before(app, project, one, one), { silent: true }).catch((error: unknown) => diag.warn("effects", `${project}: before ${name}'s render again (${what}): ${diag.messageOf(error)}`));
   }
   const done = waitOn(project, name);
   try {
@@ -4060,6 +4365,9 @@ function rendering(project: string, file: string): boolean {
   return false;
 }
 effectCloud.renderingNow.is = rendering;
+
+/** What the start began and ends later, for its timings (serve.ts): every project's effects brought down from the cloud. */
+export const atStart = { broughtDown: Promise.resolve() };
 
 /**
  * From Edit's start: every change to a project made the new way (a clip of an
@@ -4100,7 +4408,8 @@ export function start(app: App): void {
     renderSoon(app, summary.id);
   }
   // Once the kept sign-in is back (a second or so in: before it, there's no cloud), what the library and this computer each lack.
-  void accounts
+  // Kept for the start's timings (serve.ts: "effects brought down").
+  atStart.broughtDown = accounts
     .tokenWhenReady()
     .catch(() => null)
     .then(async () => {

@@ -7,7 +7,9 @@
 // render's Chrome page gets a second DevTools connection from this process, which seeks, shoots and writes each frame
 // it's given and says one short line a frame on stdout: the server only counts them.
 //
-//   stdin: a Spec as JSON. stdout: one JSON line a frame, `{"index":n,"bytes":b}`, or `{"error":"…"}` and exit 1.
+//   stdin: a Spec as JSON. stdout: one JSON line a frame, `{"index":n,"bytes":b,"seek_ms":…,"shot_ms":…,"write_ms":…}`
+//   (how long its seek, screenshot and write took: the render's timings, effects.ts `drawnFacts`), or
+//   `{"error":"…"}` and exit 1.
 //
 // Chrome speaks DevTools over a pipe (fds 3 and 4, `--remote-debugging-pipe`), not a port: Edit listens on one port
 // and nothing else (Nov 30). A pipe has one end, so a render's Chrome gets a relay (`edit capture-frames relay
@@ -134,6 +136,7 @@ export async function capture(spec: Spec, say: (line: Record<string, unknown>) =
     await call("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } }, 15_000);
     for (const index of spec.indexes) {
       const time = index / spec.fps;
+      const began = performance.now();
       let drawn: { error?: string };
       try {
         drawn = await evaluate<{ error?: string }>(`window.__edit.seek(${time})`, spec.seekMs);
@@ -145,14 +148,17 @@ export async function capture(spec: Spec, say: (line: Record<string, unknown>) =
         throw new Error(`its page's seek(${time.toFixed(2)}) never finished in ${spec.seekMs / 1000} s, after it said: ${errors.map(firstLines).join("; ")}`);
       }
       if (drawn?.error !== undefined) throw new Error(`its page threw at ${time.toFixed(2)} s: ${firstLines(drawn.error)}`);
+      const sought = performance.now();
       const shot = await call("Page.captureScreenshot", { format: "png", optimizeForSpeed: true, clip: { x: 0, y: 0, width: spec.width, height: spec.height, scale: 1 } }, 60_000);
       if (typeof shot.data !== "string") throw new Error(`Chrome drew nothing at ${time.toFixed(2)} s`);
+      const shotAt = performance.now();
       // Whole frames only: one cut short by a quit is drawn again.
       const path = join(spec.dir, frameName(index));
       const png = Buffer.from(shot.data, "base64");
       await fs.promises.writeFile(`${path}.partial`, png);
       await fs.promises.rename(`${path}.partial`, path);
-      say({ index, bytes: png.length });
+      const ms = (from: number, to: number) => Math.round((to - from) * 10) / 10;
+      say({ index, bytes: png.length, seek_ms: ms(began, sought), shot_ms: ms(sought, shotAt), write_ms: ms(shotAt, performance.now()) });
     }
   } finally {
     socket.end();

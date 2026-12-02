@@ -15,6 +15,8 @@ import { dispatch } from "../src/mcp/index.ts";
 import { respond } from "../src/http/server.ts";
 import { buildRouter } from "../src/routes.ts";
 import * as seams from "../src/seams.ts";
+import * as trace from "../src/trace.ts";
+import * as traceRead from "../src/trace_read.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
 registerEffectTools();
@@ -54,6 +56,7 @@ test.skipIf(chrome === null || addon === null)("a frame with an effect whose ren
   const router = buildRouter();
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   const before = useNative(wrap(require(addon!) as Native));
+  trace.openFile(app.store.home);
   try {
     app.port = server.port!;
     (require(addon!) as Native).init({ home: app.store.home, cacheDir: app.store.cacheDir(), ffmpeg: tools.ffmpeg(), ffprobe: tools.ffprobe(), log: () => {} });
@@ -80,6 +83,17 @@ test.skipIf(chrome === null || addon === null)("a frame with an effect whose ren
     const [r2, , b2] = pixel(drawn, 400, 540);
     expect(b2).toBeGreaterThan(220);
     expect(r2).toBeLessThan(30);
+    // Each picture drawn live a job in the timings, under the tool call that asked: the effect's frames drawn (none of
+    // them drawn before, on the page its still was drawn on), each frame's seek and screenshot, and the engine's picture.
+    await trace.flush();
+    const first = traceRead.timeline(await traceRead.read(join(app.store.home, "logs")), id)!;
+    const frames = first.spans.find((span) => span.name === "live frames")!;
+    expect(frames.outcome).toBe("ok");
+    expect(frames.attrs).toMatchObject({ frames: 1, effects: 1, live: 1 });
+    const drawnLive = first.spans.find((span) => span.name === "effect drawn live" && span.job === frames.id)!;
+    expect(drawnLive.attrs).toMatchObject({ effect: "bar", cached: 0, drawn: 1, engine: "Chrome", warm: true });
+    expect(frames.parent?.startsWith("tool-")).toBe(true);
+    for (const name of ["seek", "screenshot", "pictures"]) expect(first.spans.some((span) => span.job === frames.id && span.name === name)).toBe(true);
     // A sheet of it: its cells drawn live and composed.
     const sheet = await call("contact_sheet", { times: [0.5, 1, 1.5] });
     expect(sheet.content.some((part) => part.type === "image")).toBe(true);
@@ -105,6 +119,7 @@ test.skipIf(chrome === null || addon === null)("a frame with an effect whose ren
     }
   } finally {
     useNative(before);
+    trace.resetForTests();
     await server.stop(true);
     cleanup();
   }

@@ -11,6 +11,11 @@
 // Each frame with an effect drawn live is its own engine job (its effect's picture differs frame by frame, and a
 // media is one file in a job), its project the edit's with that effect's media swapped for the frame's PNG; a contact
 // sheet's cells are then composed here (the engine's own sheet, `composeSheet`).
+//
+// Each such picture is a job of trace.ts's (`live frames`, kind render, Dec 2), under the tool call or request that
+// asked when there is one: the stills brought back, each effect drawn live (its frames found drawn before or drawn
+// now, in WebKit or Chrome, its page's load and each frame's seek and screenshot: effects.ts `drawFrames`), the
+// engine's pictures and the sheet, with how many frames and effects; said in the log only when slow or failed.
 
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
@@ -22,6 +27,7 @@ import { DEFAULT_SETTINGS, fps as fpsOf, newProject } from "./project.ts";
 import * as seams from "./seams.ts";
 import type { Live } from "./store.ts";
 import * as tools from "./tools.ts";
+import * as trace from "./trace.ts";
 
 /** What the pictures show of the effects not rendered from their code yet. */
 export interface Shown {
@@ -71,11 +77,14 @@ export async function render(app: App, found: Live, frames: readonly number[], a
   const named = stale.filter((effect) => shownHere.has(effect.media.id)).map((effect) => effect.name);
   if (named.length === 0) return null;
   let drawn: { images: EncodedImage[] | null; shown: Shown } | null;
+  const job = trace.job("render", "live frames", { subject: project.id, title: project.name, quiet: true, attrs: { frames: frames.length, effects: named.length, ...(asked.sheet === undefined ? {} : { sheet: true }) } });
   try {
-    drawn = await drawLive(app, found, frames, asked, stale);
+    drawn = await trace.within(job, () => drawLive(app, found, frames, asked, stale));
+    job.set({ live: drawn?.shown.live.length ?? 0, missing: drawn?.shown.missing.length ?? 0 }).end();
   } catch (error) {
+    // Said by its job's line (trace.ts), with its project.
+    job.fail(error);
     const why = `couldn't be drawn from its code here: ${effects.firstLines(diag.messageOf(error))}`;
-    diag.warn("effects", `${project.id}: frames ${frames.join(", ")} with their graphics drawn live: ${diag.messageOf(error)}`);
     return { images: null, shown: { live: [], missing: named.map((effect) => ({ effect, why })) } };
   }
   if (drawn === null || drawn.shown.live.length === 0) return drawn;
@@ -94,7 +103,7 @@ export async function render(app: App, found: Live, frames: readonly number[], a
 async function drawLive(app: App, found: Live, frames: readonly number[], asked: Asked, stale: Stale): Promise<{ images: EncodedImage[] | null; shown: Shown } | null> {
   const projectId = found.project.id;
   if (stale.length === 0 || frames.length === 0) return null;
-  await seams.cloudMedia.restoreStills(app, found.project);
+  await trace.step("stills back", () => seams.cloudMedia.restoreStills(app, found.project), { silent: true });
   const base = localPreviews.localized(app.store.cacheDir(), found.project) ?? found.project;
   const fps = fpsOf(base);
   const byMedia = new Map(stale.map((effect) => [effect.media.id, effect]));
@@ -152,15 +161,18 @@ async function drawLive(app: App, found: Live, frames: readonly number[], asked:
   });
   const shown: Shown = { live: [...live].map(([effect, at]) => ({ effect, frames: at })), missing: [...missing].filter(([effect]) => !live.has(effect)).map(([effect, why]) => ({ effect, why })) };
   if (inputs.every((one) => one === null)) return { images: null, shown };
+  // The engine's pictures: those with an effect drawn live each a job of its own.
+  const pictures = { silent: true, attrs: { frames: frames.length, live: inputs.filter((one) => one !== null).length } };
   if (asked.sheet === undefined) {
-    const images = await each(frames, inputs, json, { ...asked });
+    const images = await trace.step("pictures", () => each(frames, inputs, json, { ...asked }), pictures);
     return { images, shown };
   }
   // A sheet: each cell drawn at least as big as the sheet will show it (`cellSide`), then composed as the engine does.
   const side = cellSide(width, height, frames.length, asked.sheet);
-  const cells = await each(frames, inputs, json, { ...asked, maxSide: side, encode: "png", sheet: undefined });
-  const raw = await Promise.all(cells.map(rgbaOf));
-  return { images: [await native().composeSheet(raw, asked.sheet, asked.encode)], shown };
+  const sheet = asked.sheet;
+  const cells = await trace.step("pictures", () => each(frames, inputs, json, { ...asked, maxSide: side, encode: "png", sheet: undefined }), pictures);
+  const image = await trace.step("sheet", async () => native().composeSheet(await Promise.all(cells.map(rgbaOf)), sheet, asked.encode), { silent: true });
+  return { images: [image], shown };
 }
 
 /** A picture of each frame, in order: those with nothing drawn live in one job, each other one in its own, `AT_ONCE` at a time. */

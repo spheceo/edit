@@ -15,6 +15,12 @@
 //
 // Both land in the folder like effect_footage's video and levels: the page
 // still has no network, and the same t is still the same picture.
+//
+// What's beneath each graphic, made again before a render, is a stage of what
+// made the project ready (trace.ts, Dec 2: a render pass's job, an export's or
+// a tool's wait): its wait for the project's beneath slot, the plan, the
+// engine's render of it and the seekable copy, with its seconds and whether it
+// was made at all.
 
 import fs from "node:fs";
 
@@ -33,6 +39,7 @@ import { jsonForSerde } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
 import * as thread from "./thread.ts";
 import * as tools from "./tools.ts";
+import * as trace from "./trace.ts";
 
 type Box = [number, number, number, number];
 
@@ -391,68 +398,93 @@ function beneathTargetMb(frames: number, fps: number): number {
  * kenobi exported what's beneath five graphics of a finished edit it had
  * only opened, from footage streamed off the cloud, for renders it had).
  */
-export async function beneath(app: App, projectId: string, name: string, forRender = false): Promise<{ made: boolean; seconds: number }> {
-  return beneathSlot(projectId).with(async () => {
-    const live = app.store.get(projectId);
-    if (live === null) throw new Error("no such project");
-    const dir = effects.folder(app.store, projectId, name);
-    if (!fs.existsSync(join(dir, effects.ENTRY))) throw new Error(`no effect "${name}"`);
-    const found = under(live.project, name, codeHere(app, projectId));
-    if (found === null) throw new Error(`${name} isn't on the timeline: place it first (what's beneath it is what's on the tracks below its clip)`);
-    // A graphic below it not drawn yet shows as its clear still. The agent asking now gets that, marked so, and it's made
-    // again once that one is drawn; the key alone wouldn't say so, as it's of the graphic's code.
-    const early = effects.belowNotDrawn(app.store, projectId, name).length > 0;
-    const fps = fpsOf(live.project);
-    const seconds = (found.end - found.start) / fps;
-    const keyFile = join(dir, effects.BENEATH_MARK);
-    let text: string | null = null;
-    try {
-      text = fs.readFileSync(keyFile, "utf8");
-    } catch {
-      // Never made: made now.
-    }
-    // Over a stand-in only its own exact mark holds: taken as today's, an older one would stand once the graphic has landed.
-    const holds = early ? saidKey(text) === found.key : markHolds(app, projectId, name, text, found) && !overStandIn(text);
-    if (holds && fs.existsSync(join(dir, BENEATH))) return { made: false, seconds };
-    if (holds && !early && forRender && effects.rendersItsCode(app.store, projectId, name)) return { made: false, seconds };
-    const work = join(app.store.cacheDir(), "beneath");
-    fs.mkdirSync(work, { recursive: true });
-    const exported = join(work, `${projectId}-${name}-${found.key}.mp4`);
-    const partial = join(dir, `${BENEATH}.partial.mp4`);
-    try {
-      const fine = seconds <= BENEATH_FINE_SECONDS;
-      const asked = { ...native().exportDefaults(), format: "h264" as const, size: null, range: [found.start, found.end] as [number, number], quality: "high" as const, audio: false, loudness: null };
-      thread.note(`beneath ${name}: the project as JSON for its render`);
-      const input = { json: jsonForSerde(missingMedia.playable(app.store.home, found.project)) };
-      // Planned off the server's thread (native/index.ts `planOffThread`, Nov 21): sent as JSON, a long edit's plan
-      // reads the whole project again, and a process's first plan ran FFmpeg for the encoders, all on the thread.
-      const { plan } = await planOffThread(input, asked);
-      // Its size from the span the plan renders, which ends where the tracks below do: sized on the effect's whole
-      // clip, 8 frames of footage under a 5.9 s title card asked 940 Mbit/s, which NVENC refuses ("Invalid Level";
-      // Nov 22, "When Cops Rescue Boyfriends…", at every start of the Linux prod Edit).
-      const options = fine ? { ...asked, target_mb: beneathTargetMb(plan.end - plan.start, fps) } : asked;
-      const job = native().ExportJob.start({ project: input, options, plan, output: exported, cacheDir: app.store.cacheDir() }, () => {});
-      const timer = setTimeout(() => job.cancel(), 10 * 60_000);
+export function beneath(app: App, projectId: string, name: string, forRender = false): Promise<{ made: boolean; seconds: number }> {
+  return trace.step(
+    "what's beneath",
+    async () => {
+      const release = await effects.ifItTook("what's beneath's slot", () => beneathSlot(projectId).acquire(), true);
       try {
-        await job.wait();
+        const made = await beneathNow(app, projectId, name, forRender);
+        trace.attrs({ made: made.made, seconds: Math.round(made.seconds * 10) / 10 });
+        return made;
       } finally {
-        clearTimeout(timer);
+        release();
       }
-      // Seekable as the page plays it: a keyframe every third of a second, as effect_footage's.
-      await tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-i", exported, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", fine ? "12" : "18", "-g", "10", "-pix_fmt", "yuv420p", "-movflags", "+faststart", partial]);
-      fs.renameSync(partial, join(dir, BENEATH));
-      // The video alone when the mark still holds (it's never kept in the cloud: made again on each computer).
-      if (!holds || early) {
-        const mark = JSON.stringify(early ? { key: found.key, over_stand_in: true } : { key: found.key });
-        writeAtomic(keyFile, mark);
-        ownMark(app, projectId, name, mark, found.key);
-      }
-    } finally {
-      fs.rmSync(exported, { force: true });
-      fs.rmSync(partial, { force: true });
+    },
+    { silent: true, attrs: { effect: name } },
+  );
+}
+
+async function beneathNow(app: App, projectId: string, name: string, forRender: boolean): Promise<{ made: boolean; seconds: number }> {
+  const live = app.store.get(projectId);
+  if (live === null) throw new Error("no such project");
+  const dir = effects.folder(app.store, projectId, name);
+  if (!fs.existsSync(join(dir, effects.ENTRY))) throw new Error(`no effect "${name}"`);
+  const found = under(live.project, name, codeHere(app, projectId));
+  if (found === null) throw new Error(`${name} isn't on the timeline: place it first (what's beneath it is what's on the tracks below its clip)`);
+  // A graphic below it not drawn yet shows as its clear still. The agent asking now gets that, marked so, and it's made
+  // again once that one is drawn; the key alone wouldn't say so, as it's of the graphic's code.
+  const early = effects.belowNotDrawn(app.store, projectId, name).length > 0;
+  const fps = fpsOf(live.project);
+  const seconds = (found.end - found.start) / fps;
+  const keyFile = join(dir, effects.BENEATH_MARK);
+  let text: string | null = null;
+  try {
+    text = fs.readFileSync(keyFile, "utf8");
+  } catch {
+    // Never made: made now.
+  }
+  // Over a stand-in only its own exact mark holds: taken as today's, an older one would stand once the graphic has landed.
+  const holds = early ? saidKey(text) === found.key : markHolds(app, projectId, name, text, found) && !overStandIn(text);
+  if (holds && fs.existsSync(join(dir, BENEATH))) return { made: false, seconds };
+  if (holds && !early && forRender && effects.rendersItsCode(app.store, projectId, name)) return { made: false, seconds };
+  const work = join(app.store.cacheDir(), "beneath");
+  fs.mkdirSync(work, { recursive: true });
+  const exported = join(work, `${projectId}-${name}-${found.key}.mp4`);
+  const partial = join(dir, `${BENEATH}.partial.mp4`);
+  try {
+    const fine = seconds <= BENEATH_FINE_SECONDS;
+    const asked = { ...native().exportDefaults(), format: "h264" as const, size: null, range: [found.start, found.end] as [number, number], quality: "high" as const, audio: false, loudness: null };
+    thread.note(`beneath ${name}: the project as JSON for its render`);
+    const input = { json: jsonForSerde(missingMedia.playable(app.store.home, found.project)) };
+    // Planned off the server's thread (native/index.ts `planOffThread`, Nov 21): sent as JSON, a long edit's plan
+    // reads the whole project again, and a process's first plan ran FFmpeg for the encoders, all on the thread.
+    const { plan } = await trace.step("plan", () => planOffThread(input, asked), { silent: true });
+    // Its size from the span the plan renders, which ends where the tracks below do: sized on the effect's whole
+    // clip, 8 frames of footage under a 5.9 s title card asked 940 Mbit/s, which NVENC refuses ("Invalid Level";
+    // Nov 22, "When Cops Rescue Boyfriends…", at every start of the Linux prod Edit).
+    const options = fine ? { ...asked, target_mb: beneathTargetMb(plan.end - plan.start, fps) } : asked;
+    await trace.step(
+      "render",
+      async () => {
+        // The engine's own stages of it (its chunks) under this one, unless an export of the project is open to take them.
+        const here = trace.current();
+        const into = here === null || trace.find("export", projectId) !== null ? () => {} : trace.engineInto(projectId, here);
+        const job = native().ExportJob.start({ project: input, options, plan, output: exported, cacheDir: app.store.cacheDir() }, () => {});
+        const timer = setTimeout(() => job.cancel(), 10 * 60_000);
+        try {
+          await job.wait();
+        } finally {
+          clearTimeout(timer);
+          into();
+        }
+      },
+      { silent: true, attrs: { frames: plan.end - plan.start } },
+    );
+    // Seekable as the page plays it: a keyframe every third of a second, as effect_footage's.
+    await trace.step("seekable copy", () => tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-i", exported, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", fine ? "12" : "18", "-g", "10", "-pix_fmt", "yuv420p", "-movflags", "+faststart", partial]), { silent: true });
+    fs.renameSync(partial, join(dir, BENEATH));
+    // The video alone when the mark still holds (it's never kept in the cloud: made again on each computer).
+    if (!holds || early) {
+      const mark = JSON.stringify(early ? { key: found.key, over_stand_in: true } : { key: found.key });
+      writeAtomic(keyFile, mark);
+      ownMark(app, projectId, name, mark, found.key);
     }
-    return { made: true, seconds };
-  });
+  } finally {
+    fs.rmSync(exported, { force: true });
+    fs.rmSync(partial, { force: true });
+  }
+  return { made: true, seconds };
 }
 
 /**

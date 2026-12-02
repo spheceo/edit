@@ -25,6 +25,7 @@ import fs from "node:fs";
 import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
+import * as trace from "./trace.ts";
 import { pinned } from "./file_pins.ts";
 import { writeAtomic } from "./files.ts";
 import { join, parent } from "./paths.ts";
@@ -195,24 +196,36 @@ export async function fetchRender(app: App, project: string, name: string, key: 
   // Each look a few seconds at most: a slow relay makes the render wait no longer than that before it's drawn here.
   const there = async (cloudKey: string) => (await cloud.head(cloudKey, AbortSignal.timeout(LOOK_MS))) !== null;
   try {
-    let found = await there(own);
-    for (const other of alike) {
-      if (found) break;
-      const theirs = keyOf(project, `${other}-${key}.mp4`);
-      // Copied, not fetched and sent up again: the cloud's own copy of it, under this effect's name.
-      if (await there(theirs)) found = (await cloud.copy(theirs, own)) !== null;
-    }
+    // Its look and its download stages of the render's (trace.ts): found or not, under which effect, and its size.
+    const found = await trace.step(
+      "looked for in the cloud",
+      async () => {
+        let found = await there(own);
+        let as = found ? "its own" : null;
+        for (const other of alike) {
+          if (found) break;
+          const theirs = keyOf(project, `${other}-${key}.mp4`);
+          // Copied, not fetched and sent up again: the cloud's own copy of it, under this effect's name.
+          if (await there(theirs)) {
+            found = (await cloud.copy(theirs, own)) !== null;
+            if (found) as = "an alike effect's";
+          }
+        }
+        trace.attrs({ found, ...(as === null ? {} : { as }), ...(alike.length === 0 ? {} : { alike: alike.length }) });
+        return found;
+      },
+      { silent: true },
+    );
     if (!found) return false;
-    const began = Date.now();
     const here = cachePath(app.store.cacheDir(), own);
-    if (!fs.existsSync(here)) await cloud.download(own, here);
+    if (!fs.existsSync(here)) await trace.step("download", () => cloud.download(own, here), { silent: true });
     fs.mkdirSync(parent(out)!, { recursive: true });
     if (!fs.existsSync(out)) fs.linkSync(here, out);
+    trace.attrs({ bytes: fs.statSync(out).size });
     // On the list of this computer's, so it goes from the cloud once two newer ones are in use (`inUse`).
     const known = read(app.store.home);
     remember(known, project, name, own);
     write(app.store.home, known);
-    diag.info("effects", `${project}: ${name}'s render of this code brought from the cloud in ${((Date.now() - began) / 1000).toFixed(1)} s, not drawn again`);
     return true;
   } catch (error) {
     diag.warn("effects", `${project}: ${name}'s render looked for in the cloud: ${diag.messageOf(error)}; drawn here`);

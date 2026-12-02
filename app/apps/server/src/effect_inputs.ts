@@ -386,8 +386,12 @@ function beneathTargetMb(frames: number, fps: number): number {
  * Renders what's beneath effect `name`'s clip, for its span, into its folder
  * (`beneath.mp4`: no sound, a keyframe every third of a second for seeking),
  * unless it's already of what's there now. Answers whether it was made.
+ * `forRender`: only as an effect's render needs it, so not when its mark
+ * still holds and its render is of its code (nothing is drawn: Dec 2, #43,
+ * kenobi exported what's beneath five graphics of a finished edit it had
+ * only opened, from footage streamed off the cloud, for renders it had).
  */
-export async function beneath(app: App, projectId: string, name: string): Promise<{ made: boolean; seconds: number }> {
+export async function beneath(app: App, projectId: string, name: string, forRender = false): Promise<{ made: boolean; seconds: number }> {
   return beneathSlot(projectId).with(async () => {
     const live = app.store.get(projectId);
     if (live === null) throw new Error("no such project");
@@ -410,6 +414,7 @@ export async function beneath(app: App, projectId: string, name: string): Promis
     // Over a stand-in only its own exact mark holds: taken as today's, an older one would stand once the graphic has landed.
     const holds = early ? saidKey(text) === found.key : markHolds(app, projectId, name, text, found) && !overStandIn(text);
     if (holds && fs.existsSync(join(dir, BENEATH))) return { made: false, seconds };
+    if (holds && !early && forRender && effects.rendersItsCode(app.store, projectId, name)) return { made: false, seconds };
     const work = join(app.store.cacheDir(), "beneath");
     fs.mkdirSync(work, { recursive: true });
     const exported = join(work, `${projectId}-${name}-${found.key}.mp4`);
@@ -464,7 +469,7 @@ async function keepBeneath(app: App, projectId: string, only?: ReadonlySet<strin
     if (!fs.existsSync(join(effects.folder(app.store, projectId, name), effects.BENEATH_MARK))) continue;
     if (effects.belowNotDrawn(app.store, projectId, name).length > 0) continue;
     try {
-      await beneath(app, projectId, name);
+      await beneath(app, projectId, name, true);
     } catch (error) {
       diag.warn("effects", `${projectId}: what's beneath ${name}: ${diag.messageOf(error)}`);
     }

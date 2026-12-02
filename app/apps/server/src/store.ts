@@ -96,8 +96,11 @@ export interface CloudHook {
    * is refused unless this machine holds it (`NotHeldHere`).
    */
   mayWrite(id: string, background?: boolean): Promise<void>;
-  /** A write landed (the push loop picks it up). */
-  wrote(id: string): void;
+  /**
+   * A write landed (the push loop picks it up), saved by `origin`; `background` when it's Edit's own work nobody here
+   * asked for (see `mayWrite`).
+   */
+  wrote(id: string, origin?: string, background?: boolean): void;
   /** A project was made on this machine (a new cloud project). */
   created(id: string): void;
 }
@@ -742,7 +745,7 @@ export class Store {
     this.enforceRoom(current.project, project);
     try {
       const live = this.commitUnguarded(id, current.rev, this.prepare(id, project), origin);
-      cloud?.wrote(id);
+      cloud?.wrote(id, origin, options.background === true);
       // What the agent knows now: what it read, with its own change on top (not what changed by hand meanwhile, which
       // it hasn't read). Its change as it was saved, not as the tool wrote it: saving rounds numbers and drops empty
       // fields, and a view holding the tool's own spelling of a clip read as "changed since you read it" the next time
@@ -814,7 +817,7 @@ export class Store {
     if (stableStringify(JSON.parse(prepared.json)) !== wanted) throw new Error("Moving it would have changed more than its channel, so nothing was changed: tell Sphe which edit it was.");
     try {
       const live = this.commitUnguarded(id, current.rev, prepared, origin);
-      cloud?.wrote(id);
+      cloud?.wrote(id, origin);
       agentView.background(id, current.project, live.project);
       return { live, changed: true };
     } catch (error) {
@@ -849,7 +852,7 @@ export class Store {
       }
     }
     const live = this.commitUnguarded(id, rev, prepared, origin);
-    cloud?.wrote(id);
+    cloud?.wrote(id, origin);
     return live;
   }
 

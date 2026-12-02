@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -276,9 +276,9 @@ test("settings_are_private_and_writes_follow_the_lock", () => {
     expect(state.get("p3-3")!.dirty).toBe(true);
     expect(state.get("p4-4")!.rev).toBe(9);
     expect(new Entry(state.get("p4-4")!).lock).toEqual({ kind: "held" });
-    // serde's shape: the token left out when there's none.
+    // serde's shape: the token left out when there's none; made here, it's worked on here from the start.
     expect(JSON.parse(fs.readFileSync(`${home}/${STATE_DIR}/${STATE}`, "utf8"))).toEqual({
-      "p3-3": { rev: 0, dirty: true },
+      "p3-3": { rev: 0, dirty: true, worked: true },
       "p4-4": { rev: 9, dirty: false, token: "lock" },
     });
     if (process.env.EDIT_CLOUD_HOLDER === undefined) expect(kept.holder()).toMatch(/^Sphe's Mac #[a-z0-9]{12}$/);
@@ -417,8 +417,9 @@ test("Edit's own work never takes a cloud project's lock: written only while thi
     for (const id of [nobodys, theirs, kept]) expect(projects.status(id).dirty).toBe(false);
     // Nor does its work running here take one: only a lock held here is kept while it lands.
     expect(projects.projects.get(nobodys)!.step(nowMs(), false, true)).toBeNull();
-    // Held here (a person or the agent took it): written.
+    // Held here and worked on here (a person or the agent changed it): written.
     await runStep(app, projects, mine, "Acquire");
+    await store.update(mine, "agent", (project) => void (project.name = "Mine"));
     await background(mine);
     expect(store.get(mine)!.project.name).toBe("Mine +");
     expect(projects.holdsHere(mine)).toBe(true);
@@ -690,6 +691,79 @@ test("opening a project only in the cloud downloads it, and an unknown one is no
     expect(listed.holder).toBe(projects.holder());
     expect(listed.projects.find((item) => item.id === "p42-1")).toMatchObject({ name: "From kenobi", local: true, here: true, rev: 1 });
   } finally {
+    cleanup();
+  }
+});
+
+test("a finished project opened here only to look is never changed by Edit's own work, and closing it lets the lock go at once; a change made here, or an export asked here, lets that work go (Dec 2, #43)", async () => {
+  const { app, store, projects, events, cleanup } = setup("cloud-open-to-look");
+  const held = spyOn(cloudHooks, "held");
+  try {
+    const finished = newProject("p43-1", "1986 Female Felons", SETTINGS_1080);
+    mock.cloud.convex.saveElsewhere(finished as unknown as Record<string, unknown>, "mandalorian #abcdefabcdef");
+    // Clicked in the app (or `POST …/cloud/open` from the command): downloaded, its lock taken for the editor.
+    const status = await open(app, "p43-1", "cli");
+    expect(status).toMatchObject({ lock: "held", rev: 1, dirty: false });
+    const rev = store.get("p43-1")!.rev;
+    const saves = events.filter((event) => event.type === "project" && event.id === "p43-1").length;
+    // Nobody has changed it here: nothing of Edit's own writes it (a render placed, a stand-in, a key, a backfill's cloud
+    // key), nor takes the cloud's lock for it, and nothing waits on it to keep the lock.
+    expect(projects.holdsHere("p43-1")).toBe(false);
+    await expect(store.update("p43-1", "effects", (project) => void (project.name = "drawn over"), undefined, { background: true })).rejects.toBeInstanceOf(NotHeldHere);
+    expect(store.get("p43-1")!.rev).toBe(rev);
+    expect(events.filter((event) => event.type === "project" && event.id === "p43-1").length).toBe(saves);
+    expect(projects.status("p43-1")).toMatchObject({ dirty: false, rev: 1 });
+    expect(mock.cloud.convex.projects.get("p43-1")!.rev).toBe(1);
+    expect(heldHere(app)[0]).toMatchObject({ id: "p43-1", keeping: ["open in the editor here"] });
+    // Which computer edited it last, for `edit project`.
+    const host = await import("../src/host.ts");
+    expect((await host.projects(app, false)).find((row) => row.id === "p43-1")).toMatchObject({ edited_on: "mandalorian", cloud: true });
+    // Closed: let go at once, nothing of Edit's own holding it.
+    projects.closed("p43-1", "cli");
+    const entry = projects.projects.get("p43-1")!;
+    expect(entry.step(clock(), false, false)).toBe("Release");
+    await runStep(app, projects, "p43-1", "Release");
+    expect(mock.cloud.convex.locks.has("p43-1")).toBe(false);
+    expect(heldHere(app)).toEqual([]);
+    // Only for taking the lock (what waits on that is Edit's own work, which waits for this too): never as worked on here.
+    expect(held.mock.calls).toEqual([["p43-1", false]]);
+
+    // Opened again and changed here by a person (the page) or an agent: worked on here, so what waited may go now.
+    await open(app, "p43-1", "page");
+    await store.update("p43-1", "effects", (project) => void (project.name = "1986 Female Felons"), undefined, {}).catch(() => {});
+    expect(projects.holdsHere("p43-1")).toBe(false);
+    await store.update("p43-1", "page", (project) => void (project.name = "1986 Female Felons (cut 2)"));
+    expect(projects.holdsHere("p43-1")).toBe(true);
+    expect(held).toHaveBeenCalledWith("p43-1", true);
+    await store.update("p43-1", "effects", (project) => void (project.name = "1986 Female Felons (cut 3)"), undefined, { background: true });
+    // Kept across a restart while the lock is; gone with the lock.
+    projects.persist();
+    expect(readState(app.store.home).get("p43-1")!.worked).toBe(true);
+    projects.closed("p43-1", "page");
+    await runStep(app, projects, "p43-1", "Push");
+    await runStep(app, projects, "p43-1", "Release");
+    expect(projects.projects.get("p43-1")!.worked).toBe(false);
+    projects.persist();
+    expect(readState(app.store.home).get("p43-1")!.worked).toBeUndefined();
+
+    // An export (or a look) asked here waits on Edit's own work: worked on here too, while the lock is held here.
+    projects.asked("p43-1");
+    expect(projects.projects.get("p43-1")!.worked).toBe(false);
+    await open(app, "p43-1", "page");
+    expect(projects.holdsHere("p43-1")).toBe(false);
+    projects.asked("p43-1");
+    expect(projects.holdsHere("p43-1")).toBe(true);
+    // An agent turn running on it here is work on it too, before it has changed anything.
+    projects.closed("p43-1", "page");
+    await runStep(app, projects, "p43-1", "Release");
+    await open(app, "p43-1", "page");
+    let turn = false;
+    projects.working = (id) => turn && id === "p43-1";
+    expect(projects.holdsHere("p43-1")).toBe(false);
+    turn = true;
+    expect(projects.holdsHere("p43-1")).toBe(true);
+  } finally {
+    held.mockRestore();
     cleanup();
   }
 });

@@ -446,6 +446,8 @@ interface Project {
   here: boolean;
   locked_by: string | null;
   modified_ms: number | null;
+  /** The computer its last change in the cloud was made on, or "here" (host.ts `HostProject`). */
+  edited_on?: string | null;
   machines?: { machine: string; bytes: number; complete: boolean; lastSeen: number }[];
 }
 
@@ -593,8 +595,8 @@ async function project(given: Flags, query: string): Promise<void> {
   const value = { ...one, exports, review: review?.review?.url ?? null, jobs: own, state, tasks: farm };
   const lines = [
     `${one.name} · ${one.short} · ${one.id}`,
-    `Channel ${one.channel ?? "none"} · ${one.cloud ? `cloud${one.locked_by !== null ? `, being edited on ${one.locked_by}` : ""}` : "this machine only"} · changed ${ago(one.modified_ms) || "?"} ago`,
-    `Footage: ${(one.machines ?? []).map((where) => `${where.machine} ${size(where.bytes)}${where.complete ? "" : " (partly)"}`).join(", ") || (one.here ? "here" : "not on any machine yet")}`,
+    `Channel ${one.channel ?? "none"} · ${one.cloud ? `cloud${one.locked_by !== null ? `, being edited on ${one.locked_by}` : ""}` : "this machine only"} · changed ${ago(one.modified_ms) || "?"} ago${one.edited_on == null ? "" : one.edited_on === "here" ? " here" : ` on ${one.edited_on}`}`,
+    `Footage: ${(one.machines ?? []).map((where) => `${where.machine} ${size(where.bytes)}${where.complete ? "" : " (partly)"}`).join(", ") || (one.here ? "here" : one.cloud ? "in the cloud, on no computer whole" : "not on any machine yet")}`,
     ...(value.review !== null ? [`Review: ${value.review}`] : []),
     ...(exports.length > 0 ? ["Exports:", table(exports.slice(0, 5).map((made) => ({ file: made.missing ? `${made.name} (gone)` : made.path, size: made.bytes === null ? "" : size(made.bytes), when: `${ago(made.finished_ms)} ago` })), ["file", "size", "when"])] : []),
     ...(own.length > 0 ? ["Jobs:", table(own.map((job) => ({ key: job.key, state: job.state, step: job.step ?? "" })), ["key", "state", "step"])] : []),

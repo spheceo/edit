@@ -39,6 +39,7 @@ import { debugStrings, lines, serdeParse, trim } from "./rust.ts";
 import * as seams from "./seams.ts";
 import type { Sound } from "./seams.ts";
 import { compareKeys } from "./stable.ts";
+import { NotHeldHere } from "./store.ts";
 
 export type { Sound } from "./seams.ts";
 
@@ -443,13 +444,22 @@ export async function tagSounds(app: App, project: string): Promise<void> {
   }
   if (tags.size === 0) return;
   try {
-    await app.store.update(project, "cloud", (edited) => {
-      for (const media of edited.media) {
-        const kind = tags.get(media.id);
-        if (kind !== undefined && media.library === undefined) media.library = kind;
-      }
-    });
+    // Edit's own upkeep: never taking a cloud project's lock, and only on a project someone works on here (#35, #43).
+    await app.store.update(
+      project,
+      "cloud",
+      (edited) => {
+        for (const media of edited.media) {
+          const kind = tags.get(media.id);
+          if (kind !== undefined && media.library === undefined) media.library = kind;
+        }
+      },
+      undefined,
+      { background: true },
+    );
   } catch (error) {
+    // Tagged when someone works on it here: its next footage check (cloud_media.ts `ensureLocal`) asks again.
+    if (error instanceof NotHeldHere) return;
     diag.warn("library", `${project}: tagging library sounds: ${diag.messageOf(error)}`);
   }
 }

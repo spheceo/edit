@@ -102,7 +102,7 @@ import * as tools from "./tools.ts";
 import { stableStringify } from "./stable.ts";
 import { serialize, type Transcript } from "./transcribe.ts";
 import { THIS_MACHINE } from "./machine.ts";
-import { NotHeldHere } from "./store.ts";
+import { agentView, NotHeldHere } from "./store.ts";
 
 /**
  * A media's cloud proxy: footage's from the addon (the preview's picture and
@@ -3270,30 +3270,20 @@ async function preparePlayback(app: App, id: string, round = 0): Promise<void> {
         media.cloud.proxy = key;
       }
     };
-    // One change (one undo step, one event), retried if another writer lands in between.
-    let saved: Project | null = null;
-    for (let tries = 1; saved === null; tries++) {
-      try {
-        const [now] = await app.store.update(id, "cloud", (project) => {
-          repoint(project);
-        });
-        saved = now.project;
-      } catch (error) {
-        const message = failure(error);
-        if (tries < 3 && message.includes("retry")) continue;
-        // A cloud project another machine is editing is read-only here, but
-        // where its files are on this machine is this machine's business:
-        // saved here only, as a pull is (the next pull brings the other
-        // machine's paths, and this runs again).
-        const current = app.store.checkout(id);
-        if (current === null) throw new Error("no such project");
-        repoint(current.project);
-        try {
-          saved = app.store.putFromCloud(current.project, "cloud").project;
-        } catch (local) {
-          throw new Error(`${message}; ${failure(local)}`);
-        }
-      }
+    // Where its files are on this computer is this computer's business, never a change of the shared project: saved
+    // here only, as a pull is, and only when it changes something (Dec 2, #43: a finished project opened on kenobi to
+    // read it took the lock and pushed "Edit (cloud)" revisions of its footage's places). The next push, if someone
+    // works on it here, takes it along; the next pull brings the cloud's, and this runs again.
+    const current = app.store.checkout(id);
+    if (current === null) throw new Error("no such project");
+    const before = JSON.stringify(current.project.media);
+    repoint(current.project);
+    let saved: Project = app.store.get(id)!.project;
+    if (JSON.stringify(current.project.media) !== before) {
+      const was = saved;
+      saved = app.store.putFromCloud(current.project, "cloud").project;
+      // Edit's own change, not a person's: what the agent knows takes it along (store.ts `agentView`).
+      agentView.background(id, was, saved);
     }
     // Compact thumbnails and waveforms; streamed inputs never make local previews.
     for (const [mediaId] of found) {

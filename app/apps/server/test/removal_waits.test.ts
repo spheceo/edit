@@ -75,7 +75,7 @@ test("signed out, a removal of footage only the cloud has waits for a sign-in, i
     expect(await schedule.waitForPieces(app, untaught.id, 1_000).then(() => null, (error: unknown) => error)).toBeNull();
     asks.setStopped(app.store.home, local.id, false);
     // Signed in: the cloud project nobody here has taken waits for this computer to edit it (never taking its lock),
-    // and goes on once this computer holds it (its lock taken or renewed since Edit started).
+    // and goes on once this computer holds it (its lock taken or renewed since Edit started) and someone works on it here.
     process.env.EDIT_RELAY_TOKEN = "test";
     expect(schedule.heldBack(app, local.id)).toBeNull();
     expect(schedule.heldBack(app, shared.id)?.why).toBe("project");
@@ -83,6 +83,9 @@ test("signed out, a removal of footage only the cloud has waits for a sign-in, i
     cloud.projects.set(shared.id, held);
     expect(schedule.heldBack(app, shared.id)?.why).toBe("project");
     held.renewedAt = performance.now();
+    // Held, but only open here to look (Dec 2, #43): its footage is cleaned once someone works on it here.
+    expect(schedule.heldBack(app, shared.id)?.said).toContain("only open here");
+    held.workedOn();
     expect(schedule.heldBack(app, shared.id)).toBeNull();
   } finally {
     stop();

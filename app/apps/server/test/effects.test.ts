@@ -247,6 +247,7 @@ test("a render made on another computer whose code comes down on a first open is
   const spies = [
     spyOn(relay, "cloudEnabled").mockReturnValue(true),
     spyOn(agentLibrary, "versions").mockResolvedValue([version]),
+    spyOn(agentLibrary, "version").mockResolvedValue({ item: { key: item, current: 3 }, version } as unknown as Awaited<ReturnType<typeof agentLibrary.version>>),
     spyOn(agentLibrary, "fetchInto").mockImplementation(async (_key, n, dir) => {
       // The version in use (here the render's own, which is what makes it this code's).
       expect(n).toBeNull();
@@ -275,6 +276,87 @@ test("a render made on another computer whose code comes down on a first open is
     // Its key written as this computer's, nothing drawn again.
     expect(media.effect_key).toBe(effects.list(app.store, id)[0]!.key);
     expect(effects.notReady(app.store, app.store.get(id)!.project)).toBeNull();
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+    cleanup();
+  }
+});
+
+test("a finished edit's render comes down with its own code, not a version \"in use\" no render on the timeline is of; code settled after the render and not drawn yet comes down so its work goes on (Dec 2, #43: kenobi drew 1986 Female Felons' Nov 23 graphics again over its finished ones)", async () => {
+  const { app, cleanup, id } = hq("effects-render-own-version");
+  const sha = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+  const OLD = GOOD.replace("#e0343c", "#3434e0");
+  const NEXT = GOOD.replace("#e0343c", "#e0e034");
+  const item = agentLibrary.effectKey(id, "bar");
+  const files = (text: string) => [{ path: "scene.html", sha256: sha(text), size: text.length }];
+  // Version 3, Nov 23's code; version 7, the code the finished edit's render (its key "777777777777") is of; version 8,
+  // Nov 23's code kept again by a computer with an older copy of the edit, and so "in use".
+  const v3 = { key: item, n: 3, files: files(OLD), reason: "rendered", from: null, source: "333333333333", at: 0, by: null };
+  const v7 = { key: item, n: 7, files: files(GOOD), reason: "rendered", from: null, source: "777777777777", at: 1, by: null };
+  const v8 = { key: item, n: 8, files: files(OLD), reason: "rendered", from: null, source: "333333333333", at: 2, by: null };
+  let versions: agentLibrary.Version[] = [v8, v7, v3];
+  let inUse: agentLibrary.Version = v8;
+  const fetched: (number | null)[] = [];
+  const texts = new Map<number, string>([
+    [3, OLD],
+    [7, GOOD],
+    [8, OLD],
+    [9, NEXT],
+  ]);
+  const spies = [
+    spyOn(relay, "cloudEnabled").mockReturnValue(true),
+    spyOn(agentLibrary, "versions").mockImplementation(async () => versions),
+    spyOn(agentLibrary, "version").mockImplementation(async () => ({ item: { key: item, current: inUse.n }, version: inUse }) as unknown as Awaited<ReturnType<typeof agentLibrary.version>>),
+    spyOn(agentLibrary, "fetchInto").mockImplementation(async (_key, n, dir) => {
+      fetched.push(n);
+      const which = n === null ? inUse : versions.find((one) => one.n === n)!;
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(join(dir, "scene.html"), texts.get(which.n)!);
+      return which;
+    }),
+  ];
+  try {
+    const render = join(app.store.uploadsDir(id), "bar-render.mp4");
+    fs.mkdirSync(join(render, ".."), { recursive: true });
+    fs.writeFileSync(render, "the finished render");
+    const cloud = { source: "sha256:feed", original: `edit/exports/${id}/effect-bar-777777777777.mp4`, proxy: `edit/exports/${id}/effect-bar-777777777777.mp4`, size: 10 };
+    await app.store.update(id, "test", (project) => {
+      project.media.push({ id: "m1", name: "bar", path: render, kind: "video", duration: 2, width: 1920, height: 1080, fps: 30, has_audio: false, effect: "bar", effect_key: "777777777777", cloud } as (typeof project.media)[number]);
+      project.tracks.push({ id: "t1", kind: "video", name: "V1" } as unknown as (typeof project.tracks)[number]);
+      project.clips.push({ id: "c1", type: "video", track: "t1", start: 0, duration: 60, media: "m1", source_in: 0 } as unknown as (typeof project.clips)[number]);
+    });
+    // A cloud project this computer has open only to look at (cloud_projects.ts `holdsHere`).
+    const looking = Object.assign(Object.create(cloudProjects.Cloud.prototype) as InstanceType<typeof cloudProjects.Cloud>, {
+      status: () => ({ cloud: true, on: true, lock: "held" }),
+      holdsHere: () => false,
+      mayWrite: async () => {},
+      wrote: () => {},
+      created: () => {},
+    });
+    (app.store as unknown as { cloudHook: unknown }).cloudHook = looking;
+    await effects.bringUpToDate(app, id);
+    // Its render's own code, version 7: the render is of it, so it isn't drawn again or stood in for.
+    expect(fetched).toEqual([7]);
+    expect(fs.readFileSync(join(effects.folder(app.store, id, "bar"), "scene.html"), "utf8")).toBe(GOOD);
+    expect(app.store.get(id)!.project.media.find((one) => one.id === "m1")).toMatchObject({ path: render, kind: "video", cloud });
+    expect(effects.notReady(app.store, app.store.get(id)!.project)).toBeNull();
+
+    // Holding version 8's code (it came down before, the way it used to), it's brought to version 7.
+    fs.writeFileSync(join(effects.folder(app.store, id, "bar"), "scene.html"), OLD);
+    effects.forgetCloudForTests();
+    await effects.bringDown(app, id);
+    expect(fetched).toEqual([7, 7]);
+    expect(fs.readFileSync(join(effects.folder(app.store, id, "bar"), "scene.html"), "utf8")).toBe(GOOD);
+
+    // Code settled after the render and not drawn yet (its work going on): that comes down, so the work carries on from it.
+    const v9 = { key: item, n: 9, files: files(NEXT), reason: "settled", from: null, source: null, at: 3, by: null };
+    versions = [v9, v8, v7, v3];
+    inUse = v9;
+    fs.rmSync(effects.folder(app.store, id, "bar"), { recursive: true });
+    effects.forgetCloudForTests();
+    await effects.bringDown(app, id);
+    expect(fetched.at(-1)).toBeNull();
+    expect(fs.readFileSync(join(effects.folder(app.store, id, "bar"), "scene.html"), "utf8")).toBe(NEXT);
   } finally {
     for (const spy of spies) spy.mockRestore();
     cleanup();

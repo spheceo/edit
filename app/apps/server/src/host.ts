@@ -429,6 +429,8 @@ export interface HostProject {
   here: boolean;
   locked_by: string | null;
   modified_ms: number | null;
+  /** The computer its last change in the cloud was made on, as teammates see it, or "here" (null: only on this computer, or not said). */
+  edited_on?: string | null;
   machines?: { machine: string; bytes: number; complete: boolean; lastSeen: number }[];
 }
 
@@ -439,7 +441,7 @@ export async function projects(app: App, machines: boolean): Promise<HostProject
   }
   try {
     // Loaded as asked: the command (cli.ts) loads this module too, and needs none of the cloud.
-    const cloud = (await (await import("./cloud_projects.ts")).list(app)) as { projects?: { id: string; name?: unknown; holder?: string | null; summary?: { channel?: unknown } | null; updated_ms?: unknown }[] };
+    const cloud = (await (await import("./cloud_projects.ts")).list(app)) as { projects?: { id: string; name?: unknown; holder?: string | null; summary?: { channel?: unknown } | null; updated_ms?: unknown; updated_by?: unknown; updated_here?: unknown }[] };
     for (const item of cloud.projects ?? []) {
       if (item.id === "") continue;
       const local = rows.get(item.id);
@@ -454,6 +456,8 @@ export async function projects(app: App, machines: boolean): Promise<HostProject
         here: local !== undefined,
         locked_by: item.holder ?? null,
         modified_ms: Math.max(local?.modified_ms ?? 0, updated ?? 0) || null,
+        // Which computer edited it last (#43: kenobi's edit project said nothing of the one that edited it for a week).
+        edited_on: item.updated_here === true ? "here" : typeof item.updated_by === "string" && item.updated_by !== "" ? item.updated_by : null,
       });
     }
   } catch (error) {

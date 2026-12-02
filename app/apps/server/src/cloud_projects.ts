@@ -36,6 +36,23 @@
 // lost (a timeout, Edit quitting) is known as this machine's own on the next
 // look and never counts as a conflict.
 //
+// Open only to look, nothing changes (Dec 2, #43: kenobi opened 1986 Female
+// Felons, finished on another computer, to read it; within a minute it had
+// written 11 revisions by "Edit (cloud)" and "Edit (effects)", swapped five
+// graphics for clear stills, queued their renders, 2,327 frames the longest,
+// and still held the lock after the close for "Edit's own work"). Holding the
+// lock because the editor has it open isn't working on it: Edit's own work on
+// a cloud project (a `background` write: a render placed, a stand-in, a key
+// rewritten, a backfill's cloud key, footage cleaned; and with it the renders
+// and passes that end in one) goes only once someone works on it here, which
+// is `Entry.worked`: a change of a person's or an agent's landed here (not
+// Edit's own upkeep, `UPKEEP`), or something asked here waits on Edit's own
+// work (`asked`: an export or a look waiting on its graphics), or an agent
+// turn or a script import runs on it here. It holds until the lock goes, and
+// a restart keeps it while the lock is held. A project made here is worked on
+// from the start. The editor closing on a project nobody worked on lets the
+// lock go at once, as nothing of Edit's own was started to keep it.
+//
 // Rust ran the network calls on blocking threads; here they're awaited. The
 // store's `mayWrite` is async, so the store re-checks the rev after it.
 
@@ -78,6 +95,8 @@ export { afterLost, isOwnSave, nextAttempt } from "./sync_core.ts";
 const { DEBOUNCE, RENEW_EVERY, VIEWER_TTL, LINGER, CHECK_EVERY } = TIMING;
 /** Retries after a failure wait 5 s, 10 s, 20 s… up to this. */
 export const BACKOFF_MAX = 60_000;
+/** Who saves Edit's own upkeep of a project (cloud_media's footage keys, effects' renders and keys): no one's work on it here. */
+const UPKEEP = new Set(["cloud", "effects"]);
 /** Seconds a lock or status call may take; bodies get longer. */
 const QUICK = TIMING.QUICK / 1000;
 const SLOW = TIMING.SLOW / 1000;
@@ -107,6 +126,11 @@ export interface Saved {
   token?: string;
   /** The push sent last and not yet answered, written down before it went (`ownSave`). */
   attempt?: Attempt;
+  /**
+   * Someone worked on it here since this machine took its lock (`Entry.worked`): kept across a restart while the lock
+   * is, so Edit's own work a turn left (its renders) still lands after one.
+   */
+  worked?: true;
 }
 
 /** Who may edit a cloud project, as far as this machine knows. */
@@ -227,11 +251,23 @@ export class Entry {
     this.lock = saved.token !== undefined ? { kind: "held" } : { kind: "unknown" };
   }
 
-  /** A project made here (or moved to the cloud): pushed as rev 1. */
+  /** A project made here (or moved to the cloud): pushed as rev 1, and worked on here from the start. */
   static fresh(): Entry {
-    const entry = new Entry({ rev: 0, dirty: true });
+    const entry = new Entry({ rev: 0, dirty: true, worked: true });
     entry.lock = { kind: "provisional" };
     return entry;
+  }
+
+  /** Whether someone worked on it here since this machine took its lock: a person's or an agent's change, or an export here waiting on its graphics. */
+  get worked(): boolean {
+    return this.saved.worked === true;
+  }
+
+  /** Someone works on it here (see `worked`); whether that's new. */
+  workedOn(): boolean {
+    if (this.saved.worked === true) return false;
+    this.saved.worked = true;
+    return true;
   }
 
   watched(now: number): boolean {
@@ -288,15 +324,18 @@ export class Entry {
   /**
    * Why Edit's own work, which nobody here asked for, may not write it now (`Cloud.mayWrite` with `background`), or
    * null when it may: only while this machine holds its lock, taken or renewed since Edit started (a token kept from
-   * before a restart may be another computer's by now), or a project made here that hasn't gone up yet. Never signed
-   * out, never one nobody here has taken, and it never takes the lock itself.
+   * before a restart may be another computer's by now), and someone works on it here (`worked`, or `working`: an agent
+   * turn or a script import on it now), or a project made here that hasn't gone up yet. Never signed out, never one
+   * nobody here has taken or only has open to look, and it never takes the lock itself.
    */
-  backgroundRefusal(on: boolean): string | null {
+  backgroundRefusal(on: boolean, working = false): string | null {
     if (this.lock.kind === "provisional" && this.saved.rev === 0) return null;
     if (!on) return "signed out";
     if (this.lock.kind === "elsewhere") return `${displayName(this.lock.holder)} is editing it`;
-    if (this.lock.kind === "held" && this.renewedAt !== null) return null;
-    return this.lock.kind === "held" ? "its lock isn't confirmed since Edit started" : "nobody here has it open";
+    if (this.lock.kind !== "held") return "nobody here has it open";
+    if (this.renewedAt === null) return "its lock isn't confirmed since Edit started";
+    // Open here only to look (Dec 2, #43): nobody has changed it here, so nothing of Edit's own changes it either.
+    return this.worked || working ? null : "it's only open here: nobody has changed it on this computer";
   }
 
   /**
@@ -345,6 +384,7 @@ export class Entry {
   /** Someone else holds it (this machine's changes are dealt with first). */
   elsewhere(holder: string, now: number): void {
     delete this.saved.token;
+    delete this.saved.worked;
     this.lock = { kind: "elsewhere", holder };
     this.lapsed = false;
     this.checkedAt = now;
@@ -361,6 +401,7 @@ export class Entry {
 
   released(): void {
     delete this.saved.token;
+    delete this.saved.worked;
     this.lock = { kind: "unknown" };
     this.lapsed = false;
     this.closing = false;
@@ -447,6 +488,7 @@ function readSaved(value: unknown): Saved | null {
   if (token !== null && typeof token !== "string") return null;
   const saved: Saved = { rev, dirty };
   if (token !== null) saved.token = token;
+  if (fields.worked === true) saved.worked = true;
   const attempt = fields.attempt as Partial<Attempt> | undefined;
   if (typeof attempt?.base === "number" && typeof attempt.hash === "string") {
     const earlier = Array.isArray(attempt.earlier) ? attempt.earlier.filter((one): one is string => typeof one === "string") : [];
@@ -460,6 +502,7 @@ function writeSaved(saved: Saved): Saved {
   const out: Saved = { rev: saved.rev, dirty: saved.dirty };
   if (saved.token !== undefined) out.token = saved.token;
   if (saved.attempt !== undefined) out.attempt = saved.attempt;
+  if (saved.worked === true) out.worked = true;
   return out;
 }
 
@@ -474,6 +517,8 @@ export class Cloud implements CloudHook {
   private permit = false;
   private waiter: (() => void) | null = null;
   stopped = false;
+  /** Whether an agent turn or a script import runs on a project here (busy.ts `workingOn`, set by `attach`): Edit's own work on it may go meanwhile. */
+  working: (id: string) => boolean = () => false;
 
   constructor(home: string, machine: string, settings: Settings = {}) {
     this.home = home;
@@ -648,7 +693,7 @@ export class Cloud implements CloudHook {
   /** Why Edit's own work may not write project `id` now (`Entry.backgroundRefusal`), or null: always null for one only on this machine. */
   backgroundRefusal(id: string): string | null {
     const entry = this.projects.get(id);
-    return entry === undefined ? null : entry.backgroundRefusal(this.on());
+    return entry === undefined ? null : entry.backgroundRefusal(this.on(), entry.lock.kind === "held" && !entry.worked && this.working(id));
   }
 
   /** Whether this machine is the one editing project `id` now, for Edit's own work: its own project, or the cloud's with its lock held here. */
@@ -719,15 +764,40 @@ export class Cloud implements CloudHook {
     }
   }
 
-  /** A project was saved here. */
-  wrote(id: string): void {
-    const flipped = this.with(id, (entry) => {
+  /**
+   * A project was saved here, by `origin`. A person's or an agent's change (not Edit's own upkeep: `background`, or what
+   * the cloud and the effects write of themselves) makes it worked on here, so Edit's own work on it may go from now.
+   */
+  wrote(id: string, origin?: string, background = false): void {
+    const own = background || (origin !== undefined && UPKEEP.has(origin));
+    const [flipped, worked] = this.with(id, (entry) => {
       const was = entry.saved.dirty;
       entry.wrote(now());
-      return !was;
-    });
-    if (flipped === true) this.persist();
+      return [!was, !own && entry.workedOn()] as const;
+    }) ?? [false, false];
+    if (flipped || worked) this.persist();
+    if (worked) this.nowWorked(id);
     this.wake();
+  }
+
+  /**
+   * Someone here asked for work on `id` that Edit's own work does (an export or a look waiting on its graphics, effects.ts
+   * `waitForRenders`): worked on here from now, while this machine holds its lock.
+   */
+  asked(id: string): void {
+    const worked = this.with(id, (entry) => entry.lock.kind === "held" && entry.workedOn()) === true;
+    if (!worked) return;
+    this.persist();
+    this.nowWorked(id);
+  }
+
+  /** What waited for someone to work on `id` here (an effect's render, its stand-in) may go now (`hooks.held`). */
+  private nowWorked(id: string): void {
+    try {
+      hooks.held(id, true);
+    } catch (error) {
+      diag.warn("cloud", `${id}: starting what waited for it to be worked on here: ${diag.messageOf(error)}`);
+    }
   }
 
   /** A push of `body` on cloud rev `base` is about to go: written down first (`ownSave`). */
@@ -1091,6 +1161,7 @@ export function start(app: App): Cloud {
 /** Attaches `cloudProjects` to `app`'s store and runs its loop (tests attach their own). */
 export function attach(app: App, cloudProjects: Cloud): void {
   cloudProjects.attach(app.store);
+  cloudProjects.working = (id) => workingHere(app, id);
   // Signing out lets go of this machine's locks first, while its token still works.
   accounts.beforeSignOut(() => releaseAll(app));
   server ??= { cloud: cloudProjects, app };

@@ -2178,7 +2178,8 @@ export function rendersItsCode(store: Store, project: string, name: string): boo
 /**
  * Whether this computer is the one editing `project`: its own project (only
  * on this computer), or the cloud's with its lock held here, taken or renewed
- * since Edit started (cloud_projects.ts `Entry.backgroundRefusal`). Another
+ * since Edit started, and someone working on it here, not only having it open
+ * to look (cloud_projects.ts `Entry.backgroundRefusal`, #43). Another
  * computer's edit is never written from here by what Edit does by itself, and
  * neither is the cloud's signed out: until Dec 1 a cloud project counted as
  * this computer's whenever it was signed out, so kenobi, restarted signed
@@ -2190,6 +2191,15 @@ function editingHere(app: App, project: string): boolean {
     return cloudProjects.cloudOf(app)?.holdsHere(project) ?? true;
   } catch {
     return true;
+  }
+}
+
+/** Someone here waits on `project`'s graphics (an export, a look): it's worked on here from now (cloud_projects.ts `asked`). */
+function askedHere(app: App, project: string): void {
+  try {
+    cloudProjects.cloudOf(app)?.asked(project);
+  } catch {
+    // No cloud here (tests): every project is this computer's.
   }
 }
 
@@ -2730,6 +2740,23 @@ async function bringDownNow(app: App, project: string): Promise<string[]> {
   return came.filter((name): name is string => name !== null);
 }
 
+/**
+ * Of an effect's versions kept in V2's cloud, the one to have here: the one in use (the code its agent last settled on,
+ * rendered or not: a render still to come, or one that never finished on the computer it was made on, Nov 25, the 1957
+ * murder edit's maps, so the work goes on from it), unless the edit's render is of another version kept there and the
+ * one in use isn't work settled after it. Then the render's own: the edit is what the team made and saw, and a version
+ * "in use" that no render on the timeline is of was put there by a computer with an older copy of the edit (Dec 2, #43:
+ * 1986 Female Felons' glass-timeline was rendered from version 7 and its edit finished so, but a computer still on its
+ * Nov 23 copy kept version 3's code again as version 8 on Nov 28; kenobi, opening it to read it, brought version 8
+ * down, judged all five such renders older than their code, put clear stills in their place and drew the Nov 23
+ * graphics again over the finished ones). Null: none kept.
+ */
+function wantedVersion(versions: agentLibrary.Version[], inUse: agentLibrary.Version | null, rendered: string | null): agentLibrary.Version | null {
+  const its = rendered === null ? undefined : versions.find((one) => one.source === rendered && one.files !== null);
+  if (its === undefined || inUse === null || inUse.n === its.n) return inUse;
+  return inUse.reason === "settled" && inUse.n > its.n ? inUse : its;
+}
+
 /** One effect's code brought down from V2's cloud when what's here is older (`bringDown`): whether it came. */
 async function bringOne(app: App, project: string, name: string, rendered: string | null, frame: { width: number; height: number; fps: number }, editing: boolean): Promise<boolean> {
   const dir = folder(app.store, project, name);
@@ -2737,10 +2764,11 @@ async function bringOne(app: App, project: string, name: string, rendered: strin
   if (!fs.existsSync(dir)) {
     const asked = `${project}/${name}/${rendered}/none`;
     if (lookedForLately(asked, editing)) return false;
-    // The version in use: the code its agent last settled on, rendered or not (a render still to come, or one that
-    // never finished on the computer it was made on: Nov 25, the 1957 murder edit's maps), so the work goes on from it.
-    // Not swapped in over a folder its agent made meanwhile.
-    const came = await agentLibrary.fetchInto(item, null, dir, () => !fs.existsSync(dir));
+    // The version to have here (`wantedVersion`); not swapped in over a folder its agent made meanwhile.
+    const versions = rendered === null ? [] : await agentLibrary.versions(item);
+    const inUse = versions.length === 0 ? null : ((await agentLibrary.version(item))?.version ?? null);
+    const want = wantedVersion(versions, inUse, rendered);
+    const came = await agentLibrary.fetchInto(item, want === null || want === inUse ? null : want.n, dir, () => !fs.existsSync(dir));
     if (came === null) {
       lookedFor.set(asked, Date.now());
       return false;
@@ -2772,9 +2800,10 @@ async function bringOne(app: App, project: string, name: string, rendered: strin
   const its = versions.find((one) => one.source === rendered && one.files !== null);
   // The same files under another computer's key: the render is of this code.
   if (rendered !== null && its !== undefined && !sameCode(project, name, rendered, here) && same(its.files!)) alike.set(`${project}/${name}/${rendered}`, here.key);
-  // The version in use here already (the render's, or settled since and its render to come): left as it is.
-  const inUse = versions.length === 0 ? null : await agentLibrary.version(item);
-  if (inUse === null || inUse.version.files === null || same(inUse.version.files)) return looked(false);
+  // The version to have here already (`wantedVersion`: the render's, or settled since and its render to come): left as it is.
+  const inUse = versions.length === 0 ? null : ((await agentLibrary.version(item))?.version ?? null);
+  const want = wantedVersion(versions, inUse, rendered);
+  if (want === null || want.files === null || same(want.files)) return looked(false);
   // An older version of it here (the render's among them): the one in use comes in its place. Code that's no version
   // kept is the agent's work, not settled yet: left as it is, and so is code its agent changed while the cloud was
   // asked (judged again just before the swap, PR #14's CodeRabbit review: the folder was swapped whole over it).
@@ -2782,7 +2811,7 @@ async function bringOne(app: App, project: string, name: string, rendered: strin
   // Where it's edited, only once it's just been taken over: else the older code here is its agent's own.
   const catching = catchingUp.get(project);
   if (editing && (catching === undefined || catching.has(name))) return looked(false);
-  const came = await agentLibrary.fetchInto(item, inUse.version.n, dir, () => fs.existsSync(join(dir, ENTRY)) && codeKey(codeIn(dir), frame, fontsUsed(app.store, project, dir)) === here.key);
+  const came = await agentLibrary.fetchInto(item, want.n, dir, () => fs.existsSync(join(dir, ENTRY)) && codeKey(codeIn(dir), frame, fontsUsed(app.store, project, dir)) === here.key);
   if (came === null) return looked(false);
   if (rendered !== null && came.source === rendered) sameFilesHere(app.store, project, name, rendered, frame);
   return looked(true);
@@ -3629,6 +3658,8 @@ async function preparedFor(work: Promise<void>, limitMs: number, signal?: AbortS
  */
 export async function waitForRenders(app: App, project: string, limitMs: number, signal?: AbortSignal, range?: readonly [number, number] | null): Promise<void> {
   const until = Date.now() + limitMs;
+  // Asked here: the project is worked on here, so its renders may land in it (cloud_projects.ts `asked`, #43).
+  askedHere(app, project);
   // Every render it waits on is waited on from now (render_turns.ts: it goes ahead of renders nobody waits on, another
   // project's long one giving way at its next chunk), started now if it isn't under way.
   const held: (() => void)[] = [];
@@ -3740,7 +3771,8 @@ export async function remake(project: string, name: string, key: string, unreada
   const current = list(app.store, project).find((one) => one.name === name) ?? null;
   if (current === null) throw new Error(`the ${name} effect's render isn't on this computer and its code isn't either: open the project where it was made`);
   if (!sameCode(project, name, key, current)) throw new Error(`The ${name} effect is still rendering: export again in a minute or two.`);
-  // An export waits on it: it goes first.
+  // An export waits on it: it goes first, and lands in the project it's asked here for.
+  askedHere(app, project);
   const done = waitOn(project, name);
   try {
     await renderNow(app, project, name);

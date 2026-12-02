@@ -12,7 +12,7 @@ import * as vm from "node:vm";
 import { registerEffectTools } from "../src/effect_tools.ts";
 import { stableStringify } from "../src/stable.ts";
 import * as effects from "../src/effects.ts";
-import { beneathSlot } from "../src/effect_inputs.ts";
+import { beneath, beneathKey, beneathSlot } from "../src/effect_inputs.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { findAddon, useNative, wrap, type Native } from "../src/native/index.ts";
 import * as tools from "../src/tools.ts";
@@ -265,6 +265,35 @@ test.skipIf(addon === null)("a mark keyed before the tracks' order counted is ta
     cleanup();
   }
 }, 120_000);
+
+// Dec 2, #43: kenobi made what's beneath five graphics of a finished edit it had only opened, each an export of footage
+// streamed off the cloud, for renders it already had. Before a render it's made only when a render will be drawn.
+test("what's beneath a graphic isn't made before its renders while its mark holds and its render is of its code; asked for, it is", async () => {
+  const { app, cleanup } = fixtureHome("effect-beneath-not-needed");
+  const id = app.store.create("Finished", { width: 1280, height: 720, fps: 30 }).project.id;
+  try {
+    await app.store.update(id, "test", (project) => {
+      project.media.push({ id: "m2", name: "glass", path: "/nowhere/glass.mp4", kind: "video", duration: 1, width: 1280, height: 720, fps: 30, has_audio: false, effect: "glass" });
+      project.tracks.push({ id: "t1", kind: "video", name: "t1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
+      project.tracks.push({ id: "t2", kind: "video", name: "t2", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
+      project.clips.push({ id: "c0", type: "solid", track: "t1", start: 0, duration: 90, fill: [0, 0, 1, 1], opacity: 1 } as unknown as (typeof project.clips)[number]);
+      project.clips.push({ id: "c1", type: "video", track: "t2", start: 30, duration: 30, media: "m2", source_in: 0, speed: 1, transform: { x: 0, y: 0, scale: 1, rotation: 0 } } as unknown as (typeof project.clips)[number]);
+    });
+    const dir = effects.folder(app.store, id, "glass");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(join(dir, "scene.html"), "<p>glass</p>");
+    // Its mark says what's beneath now, and its render (made on the computer that finished it) is of its code.
+    const key = beneathKey(app.store.get(id)!.project, "glass", (name, whole) => effects.codeNow(app.store, id, name, whole));
+    fs.writeFileSync(join(dir, ".beneath.json"), JSON.stringify({ key }));
+    await app.store.update(id, "test", (project) => void (project.media.find((one) => one.id === "m2")!.effect_key = effects.list(app.store, id)[0]!.key));
+    expect(effects.rendersItsCode(app.store, id, "glass")).toBe(true);
+    expect(await beneath(app, id, "glass", true)).toEqual({ made: false, seconds: 1 });
+    expect(fs.existsSync(join(dir, "beneath.mp4"))).toBe(false);
+    expect(fs.readFileSync(join(dir, ".beneath.json"), "utf8")).toBe(JSON.stringify({ key }));
+  } finally {
+    cleanup();
+  }
+});
 
 // Nov 26, four Cuffed & Caught compilations on mandalorian: one slot for the whole computer had each edit's 25 to 30
 // renders of what's beneath wait 2 to 3 min a call on the others'. Each project renders its own one at a time.

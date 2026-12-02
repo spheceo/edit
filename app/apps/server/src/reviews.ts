@@ -562,6 +562,8 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
   let moved = false;
   // Out of tries with its file still here (offline for hours, signed out): put off and tried again by itself, not dropped.
   let putOff: string | null = null;
+  // Why it ended without going up (nowhere to send it from, out of tries, the version not told): its timing says so.
+  let failed: string | null = null;
   // How it's going, on the review page where its Download button will be (Sphe, Nov 8: "we need a way to see progress of
   // when we'll get the full quality download"): sent of total bytes, when, and this run's start, for the page's time left.
   // Said now and then (a version's meta, which the page follows live), and the version never waits on it.
@@ -603,6 +605,7 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
         // (Nov 21). With no copy in the cloud either there's nothing to send, and that's said once.
         else if (!fs.existsSync(path)) {
           const nowhere = async () => {
+            failed = "not on this computer or in the cloud any more";
             diag.warn("review", `${name}: the full-quality file isn't on this computer or in the cloud any more, so the review has no Download; export and share again for one`);
             await tell({ fullUpload: { ...last, at: Date.now(), failed: "The export isn't on this computer any more. Share again for a download." } }).catch(() => undefined);
           };
@@ -649,6 +652,7 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
             await tell({ fullKey: key, fullUpload: null });
           } catch (error) {
             diag.warn("review", `${name}: the full-quality file is up, but v${version} couldn't be told: ${diag.messageOf(error)}`);
+            failed = `v${version} couldn't be told: ${diag.messageOf(error)}`;
             return;
           }
         }
@@ -663,6 +667,7 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
           // Put off while there's something to send from, here or its cloud copy to fetch back (Nov 21, audit E6: with
           // the file gone, a fetch-back that failed offline for an hour or two ended the row, and the Download never came).
           if (!fullGone(home, path)) putOff = `the full-quality file didn't go up after ${attempt} tries: ${diag.messageOf(error)}`;
+          else failed = `didn't go up after ${attempt} tries: ${diag.messageOf(error)}`;
           return;
         }
         diag.warn("review", `${name}: the full-quality file (try ${attempt}): ${diag.messageOf(error)}; trying again`);
@@ -670,8 +675,9 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
       }
     }
   })).finally(() => {
-    if (putOff === null) span.end();
-    else span.end("failed", `put off: ${putOff}`);
+    if (putOff !== null) span.end("failed", `put off: ${putOff}`);
+    else if (failed !== null) span.end("failed", failed);
+    else span.end();
     timeLeft.end("upload", projectId, key, putOff === null);
     if (putOff === null) jobs.end(home, job);
     else jobs.wait(home, job, putOff);

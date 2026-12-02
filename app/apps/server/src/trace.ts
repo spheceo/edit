@@ -631,8 +631,10 @@ diag.engineTimings.heard = (area, name, ms, failure, subject, attrs) => {
   } catch {
     given = undefined;
   }
-  // Its wait (a chunk's on decoding and on the encoder) is said as `wait_ms` among its attrs.
-  const waitMs = typeof given?.wait_ms === "number" ? given.wait_ms : 0;
+  // Its wait among its attrs: a chunk's on its plan, decoding and the encoder (render.rs `chunk_span`: `plan_wait_ms`,
+  // `decode_wait_ms`, `encode_wait_ms`, kept as they are for the timeline), or one `wait_ms` (taken out).
+  const num = (key: string) => (typeof given?.[key] === "number" ? (given[key] as number) : 0);
+  const waitMs = typeof given?.wait_ms === "number" ? given.wait_ms : num("plan_wait_ms") + num("decode_wait_ms") + num("encode_wait_ms");
   if (given !== undefined) delete given.wait_ms;
   return fromEngineWaiting(area, name, ms, failure, subject, given, waitMs);
 };

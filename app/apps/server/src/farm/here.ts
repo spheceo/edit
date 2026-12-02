@@ -67,8 +67,13 @@ export function tasksHere(): HereTask[] {
   return [...held.values()].reverse().map((one) => ({ ...one.task })).sort((a, b) => b.createdAt - a.createdAt);
 }
 
-function find(ref: string): Held | undefined {
-  return held.get(ref) ?? [...held.values()].find((one) => one.task.shortId === ref || (ref.length >= 3 && one.task.shortId.startsWith(ref)));
+/** A task here by its id, its short id, or a start of its short id (3 or more) that only one task here has. */
+function find(ref: string, exactOnly = false): Held | undefined {
+  const exact = held.get(ref) ?? [...held.values()].find((one) => one.task.shortId === ref);
+  if (exact !== undefined || exactOnly || ref.length < 3) return exact;
+  // A start two tasks here share names neither (it may be the farm's: the routes ask here first), so a cancel never stops the wrong one.
+  const started = [...held.values()].filter((one) => one.task.shortId.startsWith(ref));
+  return started.length === 1 ? started[0] : undefined;
 }
 
 /** One task here by its id or short id (a unique start of it), or null. */
@@ -83,9 +88,12 @@ export function linesHere(ref: string, after: number): { at: number; machine: st
   return one === undefined ? null : one.lines.filter((line) => line.at > after);
 }
 
-/** Stops a task here (its export or share cancelled, its turn stopped); null when it isn't one here. */
+/**
+ * Stops a task here (its export or share cancelled, its turn stopped); null when it isn't one here. Only by its id or
+ * whole short id: a start of one may be the farm's task (the routes ask here first), and a stop isn't undone.
+ */
 export function cancelHere(ref: string): { shortId: string; state: string } | null {
-  const one = find(ref);
+  const one = find(ref, true);
   if (one === undefined) return null;
   if (one.task.state === "running") one.stop.abort(new Error("cancelled"));
   return { shortId: one.task.shortId, state: one.task.state === "running" ? "cancelled" : one.task.state };

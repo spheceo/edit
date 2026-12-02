@@ -772,6 +772,11 @@ test("a finished project opened here only to look is never changed by Edit's own
     projects.asked("p43-1");
     expect(projects.projects.get("p43-1")!.lock.kind).toBe("unknown");
     expect(projects.holdsHere("p43-1")).toBe(false);
+    // Kept in memory only (the Dec 2 review): an export of a project nobody here holds never leaves it worked on for a
+    // later look to find, after a restart or a release.
+    projects.persist();
+    expect(readState(app.store.home).get("p43-1")?.worked).toBeUndefined();
+    expect(projects.projects.get("p43-1")!.asking).toBe(true);
     await open(app, "p43-1", "page");
     expect(projects.holdsHere("p43-1")).toBe(true);
     // Not while another computer edits it.

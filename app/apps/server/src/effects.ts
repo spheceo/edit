@@ -1180,6 +1180,17 @@ async function drawFramesNow(app: App, projectId: string, name: string, indexes:
   }
   const span = trace.current();
   span?.set({ cached: files.size, drawn: wanted.length });
+  // Kept frames used now count as used (their folder's time), so another effect's draw beside this one, which sweeps
+  // what's gone unused for an hour (`sweepDrawn`), never takes them from under it (the Dec 2 review).
+  if (files.size > 0) {
+    const at = new Date();
+    try {
+      fs.utimesSync(out, at, at);
+      fs.utimesSync(drawnDir(app.store, projectId), at, at);
+    } catch {
+      // Swept between the look and now: what's missing is drawn again next time.
+    }
+  }
   if (wanted.length === 0) return { key, files };
   sweepDrawn(app.store, projectId, name, key);
   fs.mkdirSync(out, { recursive: true });

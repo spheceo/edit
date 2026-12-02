@@ -134,7 +134,7 @@ export function mismatches(project: Project): Record<string, unknown>[] {
  * Keeps `records` (media id → who spoke it) on the project's media, and on its cut-ins in the writer's script. Edit's
  * own save of what it just made (`origin`), so it goes as the work that made the takes does.
  */
-export async function keep(app: App, id: string, records: Map<string, SpokenBy>, origin: string, options: { upkeep?: boolean } = {}): Promise<void> {
+export async function keep(app: App, id: string, records: Map<string, SpokenBy>, origin: string, options: { upkeep?: boolean; background?: boolean } = {}): Promise<void> {
   if (records.size === 0) return;
   const [saved] = await app.store.update(
     id,
@@ -183,6 +183,8 @@ export function inScript(app: App, project: Project): void {
 
 /** Projects whose takes were looked for among the voice-over projects since the server started. */
 const filled = new Set<string>();
+/** Records found whose save was refused (nobody works on the project here yet), by project: saved at a later read, not looked for again. */
+const found = new Map<string, Map<string, SpokenBy>>();
 /** The look under way, by project, which every caller shares. */
 const looking = new Map<string, Promise<void>>();
 
@@ -216,7 +218,12 @@ async function lookFor(app: App, id: string): Promise<boolean> {
   const project = app.store.get(id)?.project;
   if (project === undefined) return false;
   const unknown = project.media.filter((media) => media.kind === "audio" && media.spoken_by === undefined && EDITS_TAKE.test(media.name));
-  if (unknown.length === 0) return true;
+  if (unknown.length === 0) {
+    found.delete(id);
+    return true;
+  }
+  const before = found.get(id);
+  if (before !== undefined) return save(app, id, new Map([...before].filter(([mediaId]) => unknown.some((media) => media.id === mediaId))));
   const takes: { path: string; take: Take }[] = [];
   for (const summary of app.voices.list()) {
     let voice;
@@ -246,8 +253,28 @@ async function lookFor(app: App, id: string): Promise<boolean> {
       break;
     }
   }
-  if (records.size === 0) return true;
-  await keep(app, id, records, "voice", { upkeep: true });
+  return save(app, id, records);
+}
+
+/**
+ * Found records saved as Edit's own work (`background`): a read (`edit project`, the narration route, get_edit_context)
+ * never takes a cloud project's lock or changes one only open here to look (#43, the Dec 2 review). Refused, they're
+ * kept for the next read (false: not done), said once.
+ */
+async function save(app: App, id: string, records: Map<string, SpokenBy>): Promise<boolean> {
+  if (records.size === 0) {
+    found.delete(id);
+    return true;
+  }
+  try {
+    await keep(app, id, records, "voice", { background: true });
+  } catch (error) {
+    if (isBug(error)) throw error;
+    if (!found.has(id)) diag.info("voice", `${id}: ${records.size} take${records.size === 1 ? "'s" : "s'"} voice found, saved once it's worked on here: ${diag.messageOf(error)}`);
+    found.set(id, records);
+    return false;
+  }
+  found.delete(id);
   diag.info("voice", `${id}: ${records.size} take${records.size === 1 ? "'s" : "s'"} voice found among its voice-overs`);
   return true;
 }

@@ -446,6 +446,11 @@ test("a task run here is the farm's task to edit task, edit wait and cancel: its
     expect(await waits.check(app, { what: "agent", project: id, since: Date.now() })).toMatchObject({ state: "failed", line: `agent ${other.shortId} was cancelled` });
     // edit tasks: the ones here still running before the farm's (every one of the hour with --all), cut to the limit.
     const third = here.runHere(app, { kind: "export", projectId: id, projectName: "Cops", what: "Export", args: {}, why: "the farm isn't set up yet" });
+    // A start of its short id finds it to read, but never stops it: it may be the farm's task (the Dec 2 review).
+    const start = third.shortId.slice(0, -1);
+    expect(here.taskHere(start)?.taskId).toBe(third.taskId);
+    expect(here.cancelHere(start)).toBeNull();
+    expect(here.taskHere(third.taskId)?.state).toBe("running");
     const farmed = [{ shortId: "f1" }, { shortId: "f2" }, { shortId: "f3" }];
     const backend = { query: async (name: string) => (name === "tasks" ? farmed : []), mutation: async () => null, watch: () => () => {} } as unknown as Backend;
     const shorts = (tasks: unknown[]) => tasks.map((task) => (task as { shortId: string }).shortId);

@@ -233,6 +233,12 @@ export class Entry {
   lapsed = false;
   /** The editor closed it: push now and let go. */
   closing = false;
+  /**
+   * Something asked here waits on Edit's own work for it (`Cloud.asked`) while its lock isn't held here yet: worked on
+   * once the lock is taken (`acquired`), never written down before then, so an export of a project nobody holds doesn't
+   * leave it worked on for a later look to find (the Dec 2 review).
+   */
+  asking = false;
   wantPull = false;
   wantMedia = false;
   /** UI clients with it open, and when they last said so. */
@@ -378,6 +384,8 @@ export class Entry {
     this.lock = { kind: "held" };
     this.lapsed = false;
     this.renewedAt = now;
+    if (this.asking) this.saved.worked = true;
+    this.asking = false;
     this.succeeded();
   }
 
@@ -385,6 +393,7 @@ export class Entry {
   elsewhere(holder: string, now: number): void {
     delete this.saved.token;
     delete this.saved.worked;
+    this.asking = false;
     this.lock = { kind: "elsewhere", holder };
     this.lapsed = false;
     this.checkedAt = now;
@@ -402,6 +411,7 @@ export class Entry {
   released(): void {
     delete this.saved.token;
     delete this.saved.worked;
+    this.asking = false;
     this.lock = { kind: "unknown" };
     this.lapsed = false;
     this.closing = false;
@@ -785,11 +795,20 @@ export class Cloud implements CloudHook {
   /**
    * Someone here asked for work on `id` that Edit's own work does (an export or a look waiting on its graphics, effects.ts
    * `waitForRenders`): worked on here from now, kept until the lock goes. Asked before its lock is taken here (an export
-   * right after the open, its lock still being asked for), it's kept for when it is: Edit's own work still goes only
-   * once the lock is held (the #43 review). Not while another computer edits it.
+   * right after the open, its lock still being asked for), it's kept in memory for when it is (`Entry.asking`): Edit's
+   * own work still goes only once the lock is held (the #43 review), and nothing is written down for a lock nobody here
+   * took. Not while another computer edits it.
    */
   asked(id: string): void {
-    const worked = this.with(id, (entry) => entry.lock.kind !== "elsewhere" && entry.workedOn()) === true;
+    const worked =
+      this.with(id, (entry) => {
+        if (entry.lock.kind === "elsewhere") return false;
+        if (entry.lock.kind !== "held") {
+          entry.asking = true;
+          return false;
+        }
+        return entry.workedOn();
+      }) === true;
     if (!worked) return;
     this.persist();
     this.nowWorked(id);

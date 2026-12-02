@@ -412,7 +412,8 @@ export class Span {
     if (this.silent) return;
     const head = `${this.root.id}${this.root.title === undefined ? "" : ` (${this.root.title})`}`;
     if (record.outcome === "failed") diag.warn(this.area, `${head} · ${record.name} failed after ${diag.human(record.ms)}: ${record.reason ?? "?"}`);
-    else if (!this.quiet && record.outcome === "ok" && record.ms >= SLOW_MS && record.n === undefined) {
+    // One told after it ended (the engine's: a chunk, the picture) is in its job's line, not one of its own.
+    else if (!this.quiet && record.outcome === "ok" && record.ms >= SLOW_MS && record.n === undefined && record.after !== true) {
       diag.info(this.area, `${head} · ${record.wait === true ? `waited ${diag.human(record.ms)} for ${record.name}` : `${record.name} took ${diag.human(record.ms)}${record.wait_ms >= 1000 ? ` (${diag.human(record.wait_ms)} of it waiting)` : ""}`}`);
     }
   }

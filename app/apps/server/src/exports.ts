@@ -2408,6 +2408,8 @@ export class ExportRegistry implements seams.Exports {
       emit("done", 1, { seconds: (performance.now() - started) / 1000, bytes, drive: upload });
       running.span?.set({ ...(bytes === null ? {} : { bytes }), fps: Math.round((frames / Math.max(took / 1000, 1e-3)) * 10) / 10, ...(running.made === undefined ? {} : { reused: Math.round(running.made * 100) / 100 }) });
       this.held.delete(id);
+      // Listed (exports.json, its clip map): written whole and synced, a stage of its own in its timings.
+      const listing = running.span?.child("list the file") ?? null;
       try {
         remember(this.home ?? store.home, id, {
           path: output,
@@ -2426,7 +2428,9 @@ export class ExportRegistry implements seams.Exports {
         });
         fs.mkdirSync(join(this.home ?? store.home, "export-maps"), { recursive: true });
         writeAtomic(mapFile(this.home ?? store.home, running.timeline), JSON.stringify(running.clips ?? clipMap(project)));
+        listing?.end();
       } catch (error) {
+        listing?.fail(error);
         diag.warn("export", `couldn't list ${output}: ${diag.messageOf(error)}`);
       }
       // Cloud is canonical: upload, verify by size, then delete the local

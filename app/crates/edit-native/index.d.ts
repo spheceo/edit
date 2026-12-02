@@ -192,6 +192,14 @@ export interface ExportProject {
   json: string
 }
 
+/**
+ * Waits up to `within_ms` for every export's thread to end after `shutdown`:
+ * true once none is left. It holds the calling thread, so only for the way
+ * out, where nothing else may run: an export left going while the process
+ * exits renders and encodes under its teardown.
+ */
+export declare function exportsEnded(withinMs: number): boolean
+
 export interface ExportStart {
   project: ExportProject
   options: ExportOptions

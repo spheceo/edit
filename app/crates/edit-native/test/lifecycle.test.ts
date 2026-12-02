@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { closeSync, constants, openSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { cache, home, native } from "./native";
@@ -40,6 +40,58 @@ describe("the data folder's lock", () => {
     const answer = JSON.parse((await new Response(other.stdout).text()).trim());
     expect(answer).toBe(false);
   });
+});
+
+describe("quitting", () => {
+  /**
+   * A process that starts an export, waits on it and exits 300 ms later (after `shutdown` and `exportsEnded` when
+   * `shutdown`): its exit code and what it printed. The export's sound is read from a FIFO nothing writes to, so it
+   * waits there for good, before any picture or GPU.
+   */
+  async function quitMidExport(name: string, shutdown: boolean): Promise<{ code: number; said: string }> {
+    const fifo = join(home, `${name}.wav`);
+    expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `const n = require(${JSON.stringify(join(import.meta.dir, "..", "edit-native.node"))});
+         n.init({ home: ${JSON.stringify(home)}, cacheDir: ${JSON.stringify(cache)}, ffmpeg: ${JSON.stringify(process.env.EDIT_FFMPEG || "ffmpeg")}, ffprobe: ${JSON.stringify(process.env.EDIT_FFPROBE || "ffprobe")}, log: () => {} });
+         const project = { version: 1, id: ${JSON.stringify(name)}, name: "quit", settings: { width: 320, height: 180, fps: 30 },
+           media: [{ id: "a", name: "a", path: ${JSON.stringify(fifo)}, kind: "audio", duration: 600, has_audio: true }],
+           tracks: [{ id: "a1", kind: "audio" }],
+           clips: [{ id: "s", track: "a1", type: "audio", media: "a", start: 0, duration: 18000 }] };
+         const options = { ...n.exportDefaults(), format: "mp3" };
+         const { plan } = n.exportPlan({ json: JSON.stringify(project) }, options);
+         const job = n.ExportJob.start({ project: { json: JSON.stringify(project) }, options, plan, output: ${JSON.stringify(join(home, `${name}.mp3`))}, cacheDir: ${JSON.stringify(cache)} }, () => {});
+         job.wait().then(() => console.log("finished"), (error) => console.log(error.message));
+         setTimeout(() => {
+           if (${shutdown}) { n.shutdown(); console.log("ended " + n.exportsEnded(5000)); }
+           process.exit(0);
+         }, 300);`,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const code = await child.exited;
+    // Its FFmpeg, left waiting for the FIFO, reads its end and goes.
+    try {
+      closeSync(openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK));
+    } catch {
+      // Nothing reading it.
+    }
+    return { code, said: (await new Response(child.stdout).text()).trim() };
+  }
+
+  // #22: a quit with an export running aborted the process (SIGABRT) as napi's runtime shut down, every `edit stop`.
+  test("a process that exits with an export's wait pending exits cleanly", async () => {
+    if (process.platform === "win32") return;
+    expect(await quitMidExport("p-quit", false)).toEqual({ code: 0, said: "" });
+  }, 30_000);
+
+  test("shutdown cancels the exports running and exportsEnded waits for them", async () => {
+    if (process.platform === "win32") return;
+    expect(await quitMidExport("p-quit-shutdown", true)).toEqual({ code: 0, said: "ended true" });
+  }, 30_000);
 });
 
 describe("constants", () => {

@@ -51,7 +51,7 @@ import * as effects from "./effects.ts";
 import { prepareShell } from "./chrome_devtools.ts";
 import { messageContext, registerMediaTools } from "./media_tools.ts";
 import { allowedHosts, readTailscaleWith } from "./http/host.ts";
-import { encodersListed, initNative, native } from "./native/index.ts";
+import { encodersListed, initNative, native, quitNative } from "./native/index.ts";
 import { join } from "./paths.ts";
 import * as archive from "./archive.ts";
 import * as firstPrompt from "./first_prompt.ts";
@@ -249,6 +249,9 @@ export function endLeftovers(pid = process.pid, port: number | null = null): str
   return ended;
 }
 
+/** How long a quit waits for its cancelled exports to end: after QUIT_BUDGET, inside the window's WINDOW_KILL. */
+const QUIT_EXPORTS_MS = 800;
+
 /** How long a restart waits for paid requests in flight (a transcription piece is at most ~90 s of audio). */
 const PAID_WAIT_MS = 120_000;
 
@@ -342,8 +345,11 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   // And on the way out: a quit, Edit.app closed or a server stopped leaves its FFmpeg and `claude` running for
   // nobody, with a new process id the next start can't tell apart (the 10-hour trial, Nov 4: a sound copy and a
   // thumbnail pass went on reading 58 GB beside the restarted server's own). Their jobs start again with the next run.
+  // Exports first (#22): cancelled, their FFmpeg ended, and given QUIT_EXPORTS_MS to stop, so none renders or encodes
+  // while the process tears down. Here, inside exit, no answer of theirs reaches the page, the job table or a share:
+  // each carries on at the next start from the chunks it made, as after any quit.
   process.on("exit", () => {
-    endLeftovers();
+    quitNative(() => endLeftovers(), QUIT_EXPORTS_MS);
   });
   for (const [tool, path] of [
     ["ffmpeg", tools.ffmpeg()],

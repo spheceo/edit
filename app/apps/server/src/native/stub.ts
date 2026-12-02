@@ -285,6 +285,9 @@ export function createStub(): Stub {
       config = { ...given };
     },
     shutdown() {},
+    exportsEnded() {
+      return true;
+    },
     holdLock(path) {
       // As the addon: held already by this process is held.
       if (locks.has(path)) return true;

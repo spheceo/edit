@@ -114,6 +114,15 @@ pub fn shutdown() {
     crate::export::cancel_all();
 }
 
+/// Waits up to `within_ms` for every export's thread to end after `shutdown`:
+/// true once none is left. It holds the calling thread, so only for the way
+/// out, where nothing else may run: an export left going while the process
+/// exits renders and encodes under its teardown.
+#[napi]
+pub fn exports_ended(within_ms: u32) -> bool {
+    crate::export::ended_within(Duration::from_millis(u64::from(within_ms)))
+}
+
 /// Locks held for the life of the process, by path.
 static HELD: Mutex<Option<HashMap<PathBuf, std::fs::File>>> = Mutex::new(None);
 

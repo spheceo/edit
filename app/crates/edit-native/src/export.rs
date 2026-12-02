@@ -6,12 +6,14 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use edit_core::Project;
 use edit_engine::export::{ExportOptions, Format, Plan};
+use napi::bindgen_prelude::PromiseRaw;
+use napi::Env;
 use napi_derive::napi;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tokio::sync::oneshot;
 
 fn options_of(value: serde_json::Value) -> Result<ExportOptions, String> {
@@ -189,6 +191,40 @@ pub(crate) fn cancel_all() {
     }
 }
 
+/// How many exports' threads are still going, and word when one ends (`ended_within`).
+static GOING: Mutex<usize> = Mutex::new(0);
+static ENDED: Condvar = Condvar::new();
+
+/// One export's thread, counted in `GOING` until it ends (a panic too).
+struct Going;
+
+impl Going {
+    fn start() -> Self {
+        *GOING.lock() += 1;
+        Self
+    }
+}
+
+impl Drop for Going {
+    fn drop(&mut self) {
+        let mut going = GOING.lock();
+        *going = going.saturating_sub(1);
+        ENDED.notify_all();
+    }
+}
+
+/// Waits up to `within` for every export's thread to end: true once none is left.
+pub(crate) fn ended_within(within: Duration) -> bool {
+    let until = Instant::now() + within;
+    let mut going = GOING.lock();
+    while *going > 0 {
+        if ENDED.wait_until(&mut going, until).timed_out() {
+            return *going == 0;
+        }
+    }
+    true
+}
+
 #[napi(object)]
 pub struct ExportProject {
     /// The project as it's exported (cloud media pointing at originals).
@@ -242,7 +278,7 @@ type Outcome = Result<ExportDone, String>;
 #[napi]
 pub struct ExportJob {
     cancel: Arc<AtomicBool>,
-    done: tokio::sync::Mutex<Option<oneshot::Receiver<Outcome>>>,
+    done: Mutex<Option<oneshot::Receiver<Outcome>>>,
 }
 
 #[napi]
@@ -294,7 +330,9 @@ impl ExportJob {
         let (send, done) = oneshot::channel();
         let stop = Arc::clone(&cancel);
         let background = job.background == Some(true);
+        let going = Going::start();
         std::thread::spawn(move || {
+            let _going = going;
             // Smooth playback's render: behind the player and the page, as the analyses are.
             if background {
                 edit_engine::util::background_thread();
@@ -346,7 +384,7 @@ impl ExportJob {
         });
         Ok(ExportJob {
             cancel,
-            done: tokio::sync::Mutex::new(Some(done)),
+            done: Mutex::new(Some(done)),
         })
     }
 
@@ -358,17 +396,25 @@ impl ExportJob {
 
     /// How long it took and how big the file is; rejects with why it failed
     /// ("cancelled" when cancelled).
-    #[napi]
-    pub async fn wait(&self) -> napi::Result<ExportDone> {
-        let done = self.done.lock().await.take();
-        let Some(done) = done else {
-            return Err(crate::fail("this export was already waited for"));
-        };
-        match done.await {
-            Ok(result) => result.map_err(crate::fail),
-            Err(_) => Err(crate::fail(
-                "the export stopped without saying why; this is a bug in Edit",
-            )),
-        }
+    // Not an `async fn (&self)`: napi-rs roots the job's JS object for such a
+    // method's future and lets it go when the future is dropped, which it
+    // allows only on the JS thread. The server quitting mid-export dropped the
+    // pending wait on a tokio worker as the runtime shut down, and that
+    // aborted the process (#22: every `edit stop` and SIGTERM with an export
+    // running was a crash). The future here holds only the job's answer.
+    #[napi(ts_return_type = "Promise<ExportDone>")]
+    pub fn wait<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, ExportDone>> {
+        let done = self.done.lock().take();
+        env.spawn_future(async move {
+            let Some(done) = done else {
+                return Err(crate::fail("this export was already waited for"));
+            };
+            match done.await {
+                Ok(result) => result.map_err(crate::fail),
+                Err(_) => Err(crate::fail(
+                    "the export stopped without saying why; this is a bug in Edit",
+                )),
+            }
+        })
     }
 }

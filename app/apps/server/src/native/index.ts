@@ -226,6 +226,7 @@ export interface Native {
   // Lifecycle and process
   init(config: InitConfig): void; // S
   shutdown(): void; // S
+  exportsEnded(withinMs: number): boolean; // S: holds the thread up to withinMs, so only on the way out
   holdLock(path: string): boolean; // S: flock, held for the life of the process
   reexec(exe: string, args: string[], env?: Record<string, string>): never; // S
 
@@ -350,6 +351,26 @@ export interface Native {
 export const STALE = "stale project";
 
 let current: Native | null = null;
+
+/**
+ * The way out (serve.ts, as the process exits): running exports cancelled, `between` run (ending the FFmpeg they read
+ * from), then up to `withinMs` for their threads to end, so none renders or encodes under the process's teardown.
+ * Nothing when the addon was never loaded.
+ */
+export function quitNative(between: () => void, withinMs: number): void {
+  const addon = current;
+  try {
+    addon?.shutdown();
+  } catch (error) {
+    warn("native", `on the way out: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  between();
+  try {
+    if (addon !== null && !addon.exportsEnded(withinMs)) warn("export", `quitting with an export still ending after ${withinMs} ms`);
+  } catch (error) {
+    warn("native", `on the way out: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 
 /** The addon in use: the real one when it's found, else the stub. */
 export function native(): Native {

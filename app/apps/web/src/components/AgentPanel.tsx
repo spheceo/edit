@@ -44,7 +44,7 @@ import { UserWords } from "./Quotes";
 import { ProblemView } from "./ProblemView";
 import { Button, cx } from "./ui";
 import { pictureItems, viewImageFrom } from "./ImageViewer";
-import { RemovalRow } from "./RemovalRow";
+import { BackgroundRow } from "./BackgroundRow";
 import { ClaudeSetupCard } from "./ClaudeSetupCard";
 import { ClaudeMark } from "./ClaudeMark";
 import { MOD, THIS_MACHINE } from "../lib/platform";
@@ -392,7 +392,7 @@ function MainAgentPanel() {
   const modelName = useAgent((state) => state.chatModel ?? state.modelName);
   // Edits: its own model menu, every model at any time, and messages sent while it works queue on the server.
   const resetAsked = useEditor((state) => state.resetAsked);
-  // A channel's project: what its lesson takes out of the footage runs in the background (RemovalRow).
+  // A channel's project: its end-of-turn check runs in the background (BackgroundRow).
   const channel = useEditor((state) => typeof state.project?.channel === "string" && state.project.channel !== "");
   const untaught = useUntaughtChannel();
   const times = useEditTimes();
@@ -457,8 +457,8 @@ function MainAgentPanel() {
           ),
       }}
     >
-      {/* What runs on in the background (removal, the channel's end-of-turn check): pinned at the end, between turns. */}
-      {entries.length > 0 && projectId !== undefined && <RemovalRow projectId={projectId} marked={channel} running={running} />}
+      {/* What runs on in the background (the channel's end-of-turn check): pinned at the end, between turns. */}
+      {entries.length > 0 && projectId !== undefined && <BackgroundRow projectId={projectId} marked={channel} running={running} />}
     </AgentChat>
   );
 }
@@ -592,7 +592,7 @@ const TurnView = memo(function TurnView({ turn, known, thinking: said }: { turn:
           <SentFiles files={turn.user.attachments.map((one) => ({ name: one.name, kind: one.kind, url: one.url ?? (one.kind === "image" && one.media !== undefined && project !== undefined ? mediaUrl(project, one.media, "proxy") : null) }))} />
         </motion.div>
       )}
-      {/* A turn Edit started itself (a removal finished) shows only the agent's work and answer: never as the person's message. */}
+      {/* A turn Edit started itself (the end-of-turn check's fix) shows only the agent's work and answer: never as the person's message. */}
       {turn.user && turn.user.by !== "edit" && (
         <motion.div
           {...appear(fresh(turn.user.id) && !turn.user.id.startsWith("user-"))}

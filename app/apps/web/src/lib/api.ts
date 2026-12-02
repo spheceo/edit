@@ -222,14 +222,14 @@ export interface ExportActivity {
  */
 export const byPerson = (): { person?: true } => (navigator.webdriver ? {} : { person: true });
 
-/** Work under way in the background (removal, a channel's end-of-turn check), for the chat's waiting row (the server's background.ts). */
+/** Work under way in the background (a channel's end-of-turn check), for the chat's waiting row (the server's background.ts). */
 export interface Background {
-  /** Each under way, the older first: the chat's waiting row (RemovalRow.tsx) says each. */
+  /** Each under way, the older first: the chat's waiting row (BackgroundRow.tsx) says each. */
   lines: BackgroundLine[];
 }
 
 export interface BackgroundLine {
-  /** Its kind ("removal", "end-check"): its Stop's address. */
+  /** Its kind ("end-check"): its Stop's address. */
   key: string;
   label: string;
   done: number;
@@ -288,7 +288,7 @@ export const api = {
   scriptChanges: (id: string) => request<ScriptChanges>("GET", `/api/projects/${id}/script/pull`),
   /** Takes the Doc's changed ranges and cuts their clips again; the rest is left for the agent. */
   pullScript: (id: string) => request<ScriptChanges>("POST", `/api/projects/${id}/script/pull`, { apply: true }),
-  /** What runs on in the background (removal of their text, a channel's end-of-turn check): the chat's waiting row. */
+  /** What runs on in the background (a channel's end-of-turn check): the chat's waiting row. */
   background: (id: string) => request<Background>("GET", `/api/projects/${id}/background`),
   /** A waiting row's Stop: nothing more is done (what's done stays), and nobody is woken for it. */
   stopBackground: (id: string, key: string) => request<Background>("POST", `/api/projects/${id}/background/${key}/stop`),

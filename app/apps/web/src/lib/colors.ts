@@ -29,5 +29,5 @@ export const ROW_HEX = {
   sfx: CLIP_HEX.yellow,
 } as const;
 
-/** What covers part of a footage's picture (a removal, a blur), drawn along its foot. */
+/** What covers part of a footage's picture (a cleaned strip, a blur), drawn along its foot. */
 export const COVER_HEX = "#fbbf24";

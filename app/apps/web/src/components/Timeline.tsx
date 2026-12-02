@@ -250,7 +250,7 @@ export function Timeline() {
 
   const seekTo = (x: number) => preview.seek(Math.max(0, Math.round(xToFrame(x))));
 
-  /** What's under the pointer: a block, or a removal or blur's band on its footage. */
+  /** What's under the pointer: a block, or a cleaned strip's or blur's band on its footage. */
   function hit(x: number, y: number): Block | Cover | null {
     const { rows, layout } = latest.current;
     const scrollY = heldScroll(useView.getState().scrollY, rows.content, rows.held, canvasRef.current?.clientHeight ?? 0);

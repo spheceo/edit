@@ -245,7 +245,7 @@ html.viewer-full [data-viewer-full] *:not(.invisible, .invisible *) {
   to { transform: rotate(360deg); }
 }
 .step-spin { animation: step-spin 0.9s linear infinite; }
-/* Work in the background the chat waits on (a removal): a dashed ring turning slowly. */
+/* Work in the background the chat waits on (the end-of-turn check): a dashed ring turning slowly. */
 .wait-ring { animation: step-spin 3s linear infinite; }
 
 @media (prefers-reduced-motion: reduce) {

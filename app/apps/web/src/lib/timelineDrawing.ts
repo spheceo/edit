@@ -309,7 +309,7 @@ function drawWave(ctx: CanvasRenderingContext2D, scene: Scene, block: Block, x0:
   void w;
 }
 
-/** Removals and blurs, a band along the foot of the footage each covers. */
+/** Cleaned strips and blurs, a band along the foot of the footage each covers. */
 function drawCovers(ctx: CanvasRenderingContext2D, scene: Scene): void {
   const { layout, rows, ppf, scrollX, scrollY, width } = scene;
   if (layout.covers.length === 0) return;

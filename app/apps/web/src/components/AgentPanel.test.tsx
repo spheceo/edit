@@ -53,8 +53,8 @@ describe("the editor's chat as a turn ends", () => {
     const entries = [
       { id: "u0", kind: "user", text: "Cut the case", at: 1_000, updated: 1_000 },
       { id: "a0", kind: "assistant", text: "Cut.", at: 1_001, updated: 1_001 },
-      { id: "u1", kind: "user", by: "edit", text: "(Edit, background) Their text and watermarks are out of the footage (24 pieces, 1 blurred).\n\nCleaned:\n- tape: watermark 0–30 s", at: 2_000, updated: 2_000 },
-      { id: "a1", kind: "assistant", text: "Their watermarks are out of all 23 pieces.", at: 2_001, updated: 2_001 },
+      { id: "u1", kind: "user", by: "edit", text: "(Edit, background) The end-of-turn check found 2 subtitles over a face (24 files read).\n\nFound:\n- c12: under a face 0–3 s", at: 2_000, updated: 2_000 },
+      { id: "a1", kind: "assistant", text: "Both subtitles are moved off the face.", at: 2_001, updated: 2_001 },
     ];
     useAgent.setState({ project: "p1", loaded: true, running: false, entries: entries as never, status: { ready: true }, activityAt: Date.now() - 5_000 });
     const container = document.createElement("div");
@@ -63,8 +63,8 @@ describe("the editor's chat as a turn ends", () => {
     act(() => root.render(<AgentPanel />));
     await act(async () => void (await new Promise((done) => setTimeout(done, 50))));
     expect(container.textContent).not.toContain("(Edit, background)");
-    expect(container.textContent).not.toContain("out of the footage (24 pieces");
-    expect(container.textContent).toContain("Their watermarks are out of all 23 pieces.");
+    expect(container.textContent).not.toContain("over a face (24 files read");
+    expect(container.textContent).toContain("Both subtitles are moved off the face.");
     expect(container.querySelector('[data-quote="my earlier message"]')?.textContent).toBe("Cut the case");
     expect(container.querySelectorAll('[data-quote="my earlier message"]').length).toBe(1);
     expect(errors).toEqual([]);

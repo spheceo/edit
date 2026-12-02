@@ -4,8 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { api, type BackgroundLine } from "../lib/api";
-import { runLine } from "../lib/removal";
-import { RemovalRow } from "./RemovalRow";
+import { runLine } from "../lib/background";
+import { BackgroundRow } from "./BackgroundRow";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 delete (Element.prototype as { animate?: unknown }).animate;
@@ -23,7 +23,8 @@ const settle = () =>
     for (let n = 0; n < 5; n++) await Promise.resolve();
   });
 
-const RUN: BackgroundLine = { key: "removal", label: "Removing their text and watermarks", done: 12, total: 25, started_at: Date.now() - 1_084_000 };
+/** Work with a count (any kind the server registers can say how far it is). */
+const RUN: BackgroundLine = { key: "work", label: "Doing the work", done: 12, total: 25, started_at: Date.now() - 1_084_000 };
 /** A channel's end-of-turn check (the server's end_check.ts), from the same registry: nothing to count. */
 const CHECK: BackgroundLine = { key: "end-check", label: "Checking the edit", done: 0, total: 0, started_at: Date.now() - 12_000, unit: "files read" };
 
@@ -31,18 +32,18 @@ function mount(running: boolean): HTMLElement {
   const container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
-  act(() => root!.render(<RemovalRow projectId="p1" marked running={running} />));
+  act(() => root!.render(<BackgroundRow projectId="p1" marked running={running} />));
   return container;
 }
 
-describe("the chat's waiting row for a removal in the background", () => {
+describe("the chat's waiting row for work in the background", () => {
   it("a dashed ring, what, how far and how long, never cut (it wraps), a thin line of how far; one button, Stop, and the row goes", async () => {
     vi.spyOn(api, "background").mockResolvedValue({ lines: [RUN] });
     const stop = vi.spyOn(api, "stopBackground").mockResolvedValue({ lines: [] });
     const container = mount(false);
     await settle();
-    const row = container.querySelector("[data-testid=removal-row]")!;
-    expect(row.textContent).toContain("Waiting · Removing their text and watermarks · 12 of 25 pieces · 18m 4s");
+    const row = container.querySelector("[data-testid=background-row]")!;
+    expect(row.textContent).toContain("Waiting · Doing the work · 12 of 25 pieces · 18m 4s");
     expect(row.querySelector(".wait-ring")).not.toBeNull();
     // How far: 12 of 25.
     expect((row.querySelector(".bg-primary") as HTMLElement).style.width).toBe("48%");
@@ -51,27 +52,27 @@ describe("the chat's waiting row for a removal in the background", () => {
     expect([...row.querySelectorAll("button")].map((one) => one.textContent)).toEqual(["Stop"]);
     await act(async () => row.querySelector("button")!.click());
     await settle();
-    expect(stop).toHaveBeenCalledWith("p1", "removal");
+    expect(stop).toHaveBeenCalledWith("p1", "work");
     await act(async () => void (await new Promise((resolve) => setTimeout(resolve, 400))));
-    expect(container.querySelector("[data-testid=removal-row]")).toBeNull();
+    expect(container.querySelector("[data-testid=background-row]")).toBeNull();
   });
 
   it("shows only between turns: hidden while the agent's turn runs", async () => {
     vi.spyOn(api, "background").mockResolvedValue({ lines: [RUN] });
     const container = mount(true);
     await settle();
-    expect(container.querySelector("[data-testid=removal-row]")).toBeNull();
+    expect(container.querySelector("[data-testid=background-row]")).toBeNull();
   });
 
   it("nothing under way: no row", async () => {
     vi.spyOn(api, "background").mockResolvedValue({ lines: [] });
     const container = mount(false);
     await settle();
-    expect(container.querySelector("[data-testid=removal-row]")).toBeNull();
+    expect(container.querySelector("[data-testid=background-row]")).toBeNull();
   });
 
   it("its words", () => {
-    expect(runLine(RUN)).toBe("Removing their text and watermarks · 12 of 25 pieces");
+    expect(runLine(RUN)).toBe("Doing the work · 12 of 25 pieces");
   });
 });
 
@@ -81,7 +82,7 @@ describe("the same row for a channel's end-of-turn check (Nov 21)", () => {
     const stop = vi.spyOn(api, "stopBackground").mockResolvedValue({ lines: [] });
     const container = mount(false);
     await settle();
-    const row = container.querySelector("[data-testid=removal-row]")!;
+    const row = container.querySelector("[data-testid=background-row]")!;
     expect(row.textContent).toBe("Waiting · Checking the edit · 12sStop");
     expect(row.querySelector(".wait-ring")).not.toBeNull();
     expect(row.querySelector(".bg-primary")).toBeNull();
@@ -91,17 +92,17 @@ describe("the same row for a channel's end-of-turn check (Nov 21)", () => {
     expect(stop).toHaveBeenCalledWith("p1", "end-check");
   });
 
-  it("files its checks are still reading are counted as removal's pieces are", () => {
+  it("files its checks are still reading are counted as other work's pieces are", () => {
     expect(runLine({ ...CHECK, done: 2, total: 5 })).toBe("Checking the edit · 2 of 5 files read");
   });
 
-  it("with removal under way too, one line each, the older first, each its own Stop", async () => {
+  it("with other work under way too, one line each, the older first, each its own Stop", async () => {
     vi.spyOn(api, "background").mockResolvedValue({ lines: [RUN, CHECK] });
     const stop = vi.spyOn(api, "stopBackground").mockResolvedValue({ lines: [RUN] });
     const container = mount(false);
     await settle();
-    const rows = [...container.querySelectorAll("[data-testid=removal-row]")];
-    expect(rows.map((one) => one.textContent!.split(" · ")[1])).toEqual(["Removing their text and watermarks", "Checking the edit"]);
+    const rows = [...container.querySelectorAll("[data-testid=background-row]")];
+    expect(rows.map((one) => one.textContent!.split(" · ")[1])).toEqual(["Doing the work", "Checking the edit"]);
     await act(async () => rows[1]!.querySelector("button")!.click());
     await settle();
     expect(stop).toHaveBeenCalledWith("p1", "end-check");
@@ -113,9 +114,9 @@ describe("the same row for a channel's end-of-turn check (Nov 21)", () => {
     await settle();
     expect(asked).toHaveBeenCalledTimes(1);
     asked.mockResolvedValue({ lines: [CHECK] });
-    act(() => root!.render(<RemovalRow projectId="p1" marked running={false} />));
+    act(() => root!.render(<BackgroundRow projectId="p1" marked running={false} />));
     await settle();
     expect(asked).toHaveBeenCalledTimes(2);
-    expect(document.querySelector("[data-testid=removal-row]")?.textContent).toContain("Checking the edit");
+    expect(document.querySelector("[data-testid=background-row]")?.textContent).toContain("Checking the edit");
   });
 });

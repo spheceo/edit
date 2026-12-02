@@ -1,16 +1,16 @@
 // Work under way in the background, at the end of the agent's chat (Sphe,
 // Nov 17, like T3's background task; ~/.cache/mockups/background-wait.html):
-// a dashed ring turning, "Waiting · Removing their text and watermarks · 12 of
-// 25 pieces · 18m 04s", Stop (nothing more is done; what's done stays), a
+// a dashed ring turning, "Waiting · Checking the edit · 2 of 5 files read ·
+// 18m 04s", Stop (nothing more is done; what's done stays), a
 // thin red line of how far under it. Only between turns: a turn's own work
 // shows while it runs, and the row comes back below it when it ends. Its
 // words are never cut: they wrap. When the run is done the row goes, and Edit
 // wakes the agent itself: its turn and its answer are all that shows.
 //
-// Removal's, and since Nov 21 anything else the server runs on after a turn
-// (background.ts: a channel's end-of-turn check, "Checking the edit"), each
-// the same line, the older first ("I like this UI and only this UI"). One
-// with nothing to count has no count and no line of how far.
+// First the old removal's (gone Dec 2); since Nov 21 anything the server runs
+// on after a turn (background.ts: a channel's end-of-turn check, "Checking the
+// edit"), each the same line, the older first ("I like this UI and only this
+// UI"). One with nothing to count has no count and no line of how far.
 
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useState } from "react";
@@ -18,9 +18,9 @@ import { useEffect, useState } from "react";
 import { api, type BackgroundLine } from "../lib/api";
 import { shortSpan } from "../lib/agentTurns";
 import { useNow } from "../lib/now";
-import { runLine } from "../lib/removal";
+import { runLine } from "../lib/background";
 
-export function RemovalRow({ projectId, marked, running }: { projectId: string; marked: boolean; running: boolean }) {
+export function BackgroundRow({ projectId, marked, running }: { projectId: string; marked: boolean; running: boolean }) {
   const [lines, setLines] = useState<BackgroundLine[]>([]);
   const [tick, setTick] = useState(0);
   const [stopping, setStopping] = useState<string | null>(null);
@@ -62,7 +62,7 @@ export function RemovalRow({ projectId, marked, running }: { projectId: string; 
             exit={{ opacity: 0, transition: { duration: 0.12 } }}
             transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
             className="flex flex-col gap-1 px-0.5 py-1.5 text-[12.5px]"
-            data-testid="removal-row"
+            data-testid="background-row"
           >
             <div className="flex items-start gap-2.5">
               <span className="wait-ring mt-[3px] block size-3.5 shrink-0 rounded-full border-[1.5px] border-dashed border-faint" aria-hidden />

@@ -218,6 +218,21 @@ export async function withPlaces(backend: Backend, args: Record<string, unknown>
   });
 }
 
+/**
+ * The farm's queue with the tasks run here (here.ts) before it: those still running, every one of the last hour with
+ * `all`; the whole cut to `limit`. The farm not there, the ones here alone (when there are any).
+ */
+export async function tasksWithHere(backend: Backend, all: boolean, limit?: number): Promise<unknown[]> {
+  const here = tasksHere().filter((task) => all || task.state === "running");
+  const cut = (tasks: unknown[]) => (limit !== undefined && Number.isFinite(limit) && limit >= 0 ? tasks.slice(0, limit) : tasks);
+  try {
+    return cut([...here, ...(await withPlaces(backend, { all, ...(limit === undefined ? {} : { limit }) }))]);
+  } catch (error) {
+    if (here.length > 0 && farmAbsent(error) !== null) return cut(here);
+    throw error;
+  }
+}
+
 const id = (context: RouteContext<App>) => {
   const given = context.params.id ?? "";
   if (!/^[a-zA-Z0-9_-]{3,120}$/u.test(given)) throw bad("Give a task's id or short id.");
@@ -226,19 +241,7 @@ const id = (context: RouteContext<App>) => {
 
 export function routes(router: Router<App>): void {
   const b = (context: RouteContext<App>) => backendFor.make(context.app);
-  // The farm's queue with the tasks run here (here.ts) beside it; the farm not there, those alone (when there are any).
-  router.get("/api/farm/tasks", (context) =>
-    call(async () => {
-      const here = tasksHere();
-      try {
-        const farmed = await withPlaces(b(context), { all: context.query.get("all") === "1", ...(context.query.has("limit") ? { limit: Number(context.query.get("limit")) } : {}) });
-        return [...here, ...farmed];
-      } catch (error) {
-        if (here.length > 0 && farmAbsent(error) !== null) return here;
-        throw error;
-      }
-    }),
-  );
+  router.get("/api/farm/tasks", (context) => call(() => tasksWithHere(b(context), context.query.get("all") === "1", context.query.has("limit") ? Number(context.query.get("limit")) : undefined)));
   router.post("/api/farm/tasks", async (context) => {
     const given = await readJson<Record<string, unknown>>(context);
     return call(() => createTask(context.app, b(context), given ?? {}));

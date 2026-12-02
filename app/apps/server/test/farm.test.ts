@@ -14,7 +14,7 @@ import { demandWanted, noteDemand, queueDemand } from "../src/farm/demand.ts";
 import { beatArgs, devEdit, farmRuns, kindHere } from "../src/farm/index.ts";
 import { type PoolMachine, shouldSplit, splitSeconds } from "../src/farm/plan.ts";
 import * as here from "../src/farm/here.ts";
-import { createTask } from "../src/farm/routes.ts";
+import { createTask, tasksWithHere } from "../src/farm/routes.ts";
 import * as run from "../src/farm/run.ts";
 import { type Claimed, Final, type TaskIo, Worker, Yield } from "../src/farm/worker.ts";
 import { editCommand, run as runCommand } from "../src/remote_control.ts";
@@ -432,6 +432,16 @@ test("a task run here is the farm's task to edit task, edit wait and cancel: its
     await Bun.sleep(0);
     expect(here.taskHere(other.taskId)?.state).toBe("cancelled");
     expect(await waits.check(app, { what: "agent", project: id, since: Date.now() })).toMatchObject({ state: "failed", line: `agent ${other.shortId} was cancelled` });
+    // edit tasks: the ones here still running before the farm's (every one of the hour with --all), cut to the limit.
+    const third = here.runHere(app, { kind: "export", projectId: id, projectName: "Cops", what: "Export", args: {}, why: "the farm isn't set up yet" });
+    const farmed = [{ shortId: "f1" }, { shortId: "f2" }, { shortId: "f3" }];
+    const backend = { query: async (name: string) => (name === "tasks" ? farmed : []), mutation: async () => null, watch: () => () => {} } as unknown as Backend;
+    const shorts = (tasks: unknown[]) => tasks.map((task) => (task as { shortId: string }).shortId);
+    expect(shorts(await tasksWithHere(backend, false))).toEqual([third.shortId, "f1", "f2", "f3"]);
+    expect(shorts(await tasksWithHere(backend, false, 2))).toEqual([third.shortId, "f1"]);
+    expect(shorts(await tasksWithHere(backend, true))).toEqual([third.shortId, other.shortId, made.shortId, "f1", "f2", "f3"]);
+    const absent = { ...backend, query: async () => Promise.reject(new Error("Could not find public function for 'editFarm:tasks'")) } as unknown as Backend;
+    expect(shorts(await tasksWithHere(absent, true, 2))).toEqual([third.shortId, other.shortId]);
   } finally {
     spy.mockRestore();
     here.resetForTests();

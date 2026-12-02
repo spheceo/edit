@@ -64,7 +64,8 @@ function forget(): void {
 /** The tasks run here, newest first: running, or ended within the hour. */
 export function tasksHere(): HereTask[] {
   forget();
-  return [...held.values()].map((one) => ({ ...one.task })).sort((a, b) => b.createdAt - a.createdAt);
+  // Newest first, the later of two made in the same millisecond too.
+  return [...held.values()].reverse().map((one) => ({ ...one.task })).sort((a, b) => b.createdAt - a.createdAt);
 }
 
 function find(ref: string): Held | undefined {

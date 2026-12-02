@@ -17,7 +17,9 @@
 // `cover`) gives way: blurring the clean picture would undo it.
 //
 // The old removal's tracked blurs over their words ("Text blur · <clip>"
-// adjustments) stay as the clips they are; their frames count as covered.
+// adjustments) stay as the clips they are; their frames count as covered, so
+// that name stays reserved: a new blur of the agent's under it would count its
+// frames as clean of their subtitles too.
 
 import type { Clip, Keyframe, Media, Project, Track, VideoClip } from "./model.ts";
 import { clipEnd, fps as fpsOf, freshId, sample, trackOf } from "./project.ts";
@@ -314,8 +316,11 @@ function trimCovers(project: Project, stripped: Map<string, [number, number][]>)
   project.clips = next;
 }
 
-/** The names of the clips laid here, on the clips they're laid as: such a clip is taken out and laid again from its strip, or (a stand-in) taken out. */
-const RESERVED: [string, Clip["type"]][] = [[`${NAME} · `, "video"], [`${WATERMARK_NAME} · `, "video"], [STAND_IN, "adjustment"]];
+/**
+ * The names of the clips laid here, on the clips they're laid as: such a clip is taken out and laid again from its strip,
+ * or (a stand-in) taken out; and the old removal's tracked blurs (`TRACKED`), whose frames count as clean of their text.
+ */
+const RESERVED: [string, Clip["type"]][] = [[`${NAME} · `, "video"], [`${WATERMARK_NAME} · `, "video"], [`${TRACKED} · `, "adjustment"], [STAND_IN, "adjustment"]];
 
 /**
  * Why the agent's save may not stand, when it brings a clip under a name kept for the strips laid here that wasn't in
@@ -330,7 +335,7 @@ export function reservedNameRefusal(before: Project | null, after: Project): str
     return RESERVED.some(([prefix, type]) => clip.type === type && name.startsWith(prefix)) && !had.has(name);
   });
   if (taken === undefined) return null;
-  return `"${taken.name}" is a name Edit keeps for the cleaned strips it lays, and it takes away any clip under it that it didn't lay: name it something else (e.g. "Logo blur · …"; names starting ${RESERVED.map(([prefix]) => `"${prefix.trim()}"`).join(", ")} are Edit's).`;
+  return `"${taken.name}" is a name Edit keeps for the cleaned strips and blurs it laid, and a clip under it is taken away or counted as theirs: name it something else (e.g. "Logo blur · …"; names starting ${RESERVED.map(([prefix]) => `"${prefix.trim()}"`).join(", ")} are Edit's).`;
 }
 
 /**

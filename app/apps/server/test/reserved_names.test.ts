@@ -1,7 +1,8 @@
 // The agent's clips never take a name kept for the cleaned strips Edit lays ("Subtitles removed · …", "Watermark
 // removed · …", and the stand-in "Burned-in cover · until removed"): Edit takes away what it didn't lay under them
-// (Nov 25, Boyfriends: the agent's logo blurs went at once). Its own clips under those names (a cut's second half) stay
-// the agent's to move, and Edit's saves are as before. The old removal's "Text blur · …" (gone Dec 2) is free again.
+// (Nov 25, Boyfriends: the agent's logo blurs went at once). Nor the old removal's "Text blur · …" (gone Dec 2): its
+// frames still count as clean of their subtitles. Its own clips under those names (a cut's second half) stay the
+// agent's to move, and Edit's saves are as before.
 
 import { expect, test } from "bun:test";
 
@@ -27,9 +28,13 @@ test("a new clip under a name kept for the strips is refused; one already there 
     const before = withClips(store.create("p", { width: 1920, height: 1080, fps: 30 }).project, [strip("c1", "Subtitles removed · c9")]);
     // Edit's own, moved or cut in two: the same name as one before.
     expect(reservedNameRefusal(before, withClips(before, [strip("c1", "Subtitles removed · c9", 10), strip("c2", "Subtitles removed · c9", 40)]))).toBeNull();
-    // Anything named otherwise, the old removal's tracked blur's name among them.
+    // Anything named otherwise.
     expect(reservedNameRefusal(before, withClips(before, [...before.clips, blur("c3", "Logo blur · c12")]))).toBeNull();
-    expect(reservedNameRefusal(before, withClips(before, [...before.clips, blur("c3", "Text blur · c12")]))).toBeNull();
+    // The old removal's tracked blur: a new one is refused (its frames would count as clean of their subtitles), one
+    // already in the project moves or is cut in two as before.
+    expect(reservedNameRefusal(before, withClips(before, [...before.clips, blur("c3", "Text blur · c12")]))).toContain('"Text blur · c12" is a name Edit keeps');
+    const tracked = withClips(before, [...before.clips, blur("c5", "Text blur · c9")]);
+    expect(reservedNameRefusal(tracked, withClips(tracked, [...before.clips, blur("c5", "Text blur · c9", 10), blur("c6", "Text blur · c9", 40)]))).toBeNull();
     // A new one under the strips' names, or one renamed into them.
     for (const [name, type] of [["Subtitles removed · c12", "video"], ["Watermark removed · c12", "video"], [STAND_IN, "adjustment"]]) {
       const clip = { ...blur("c3", name!), type } as unknown as Clip;

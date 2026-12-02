@@ -71,6 +71,8 @@ test("a round tells a folder with no script from a script whose footage can't go
   const broken = "bbbbbbbb-1111-4222-8333-444444444444";
   fs.mkdirSync(store.scriptDir(data, broken), { recursive: true });
   fs.writeFileSync(join(store.scriptDir(data, broken), "script.json"), "{ not json");
+  // With footage that could go (a script with none isn't read at all: nothing of it could leave).
+  fs.writeFileSync(join(store.scriptDir(data, broken), "proxy.mp4"), "footage");
   const said = new Map<string, string>();
   const warned = () => diag.lines(10_000).filter((line) => line.level === "warn" && line.message.includes("its footage stays here")).length;
   const before = warned();

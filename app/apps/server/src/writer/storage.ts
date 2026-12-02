@@ -29,6 +29,7 @@ import * as diag from "../diag.ts";
 import { idle, inArea, runPromise, runtime } from "../effect/runtime.ts";
 import { isFile, join } from "../paths.ts";
 import { keepFreeBytes } from "../storage.ts";
+import { breather } from "../thread.ts";
 import * as archive from "./archive.ts";
 import * as cloud from "./cloud.ts";
 import * as handoff from "./handoff.ts";
@@ -98,7 +99,12 @@ const offered = new Set<string>();
 export async function free(data: string, id: string, now = Date.now(), idle = IDLE_MS): Promise<number> {
   if (busy(id) || archive.archived(data, id)) return 0;
   const dir = store.scriptDir(data, id);
-  const script = store.read(dir);
+  // Its state and age from its row as last read when the file is unchanged since (`store.rowOf`), and nothing read at
+  // all with no footage here to leave (#26: every round read every script whole, on the server's thread).
+  const row = store.rowOf(dir);
+  if (row !== null && (row.status !== "ready" || now - row.updatedAt < idle)) return 0;
+  if (footageFiles(dir).length === 0) return 0;
+  const script = await store.readAsync(dir);
   if (script.status !== "ready" || now - script.updatedAt < idle || cloud.revOf(data, id) === null || cloud.refused(id) !== null) return 0;
   const own = recordings(dir, script).flatMap((recording) => (recording.span === null && recording.file.startsWith(`${dir}/`) && isFile(recording.file) ? [recording.file.slice(dir.length + 1)] : []));
   if (own.some((name) => !shared(dir).has(name)) && !offered.has(id) && editCloud.enabled()) {
@@ -256,10 +262,16 @@ function freeAt(path: string): number {
   }
 }
 
-/** When a script was last changed (0 when it can't be read: tried first, and said why). */
+/**
+ * When a script was last changed, from its row as `store.prime` read it (0 when it can't be read: tried first, and
+ * said why). A script changed since the prime is read again here, alone.
+ */
 function changedAt(data: string, id: string): number {
+  const dir = store.scriptDir(data, id);
+  const row = store.rowOf(dir);
+  if (row !== null) return row.updatedAt;
   try {
-    return store.read(store.scriptDir(data, id)).updatedAt;
+    return store.read(dir).updatedAt;
   } catch {
     return 0;
   }
@@ -269,17 +281,30 @@ function changedAt(data: string, id: string): number {
  * One round over every script: while `over` bytes must still go, the idle
  * footage of the scripts left alone longest; the bytes freed. Folders with no
  * script are gathered into `strays` whether or not anything must go.
+ *
+ * Until Dec 2 (#26) every round read and parsed every script.json on the
+ * server's thread to order them, room short or not: 537 MB of JSON on Sphe's
+ * Linux Edit, a 3.6 s hold every ten minutes (30 s to 73 s once the machine
+ * swapped), and kenobi's 2.9 to 6.9 s holds on nightly-108. Now the scripts are
+ * ordered only when room must be made, from their rows as `store.prime` read
+ * them (each file read asynchronously, a breath between), and a breath is
+ * taken between scripts.
  */
 const round = (data: string, said: Said, strays: Set<string>, over: number) =>
   Effect.gen(function* () {
-    const order = store.ids(data).map((id) => ({ id, at: changedAt(data, id) })).sort((a, b) => a.at - b.at);
+    const scripts = store.ids(data).filter((id) => {
+      if (isFile(join(store.scriptDir(data, id), "script.json"))) return true;
+      strays.add(id);
+      return false;
+    });
+    if (over <= 0) return 0;
+    yield* Effect.promise(() => store.prime(data));
+    const order = scripts.map((id) => ({ id, at: changedAt(data, id) })).sort((a, b) => a.at - b.at);
+    const breathe = breather();
     let freed = 0;
     for (const { id } of order) {
-      if (!isFile(join(store.scriptDir(data, id), "script.json"))) {
-        strays.add(id);
-        continue;
-      }
-      if (freed >= over) continue;
+      if (freed >= over) break;
+      yield* Effect.promise(breathe);
       freed += yield* freeOne(data, id).pipe(
         Effect.tap(() => Effect.sync(() => said.delete(id))),
         Effect.catchTags({
@@ -328,23 +353,28 @@ function newest(dir: string): number {
   return latest;
 }
 
-/** The script folders Edit's projects play media from, or null when a project won't read (then nothing is cleared). */
-function usedByProjects(data: string, projects: string): Set<string> | null {
+/**
+ * The script folders Edit's projects play media from, or null when a project won't read (then nothing is cleared).
+ * Each project read off the thread's way, a breath between (#26: every project parsed at once every ten minutes).
+ */
+async function usedByProjects(data: string, projects: string): Promise<Set<string> | null> {
   const root = `${store.scriptsRoot(data)}/`;
   const used = new Set<string>();
   let names: string[];
   try {
-    names = fs.readdirSync(projects).filter((name) => name.endsWith(".json"));
+    names = (await fs.promises.readdir(projects)).filter((name) => name.endsWith(".json"));
   } catch {
     return fs.existsSync(projects) ? null : used;
   }
+  const breathe = breather();
   for (const name of names) {
     let media: unknown;
     try {
-      media = (JSON.parse(fs.readFileSync(join(projects, name), "utf8")) as { media?: unknown }).media;
+      media = (JSON.parse(await fs.promises.readFile(join(projects, name), "utf8")) as { media?: unknown }).media;
     } catch {
       return null;
     }
+    await breathe();
     for (const item of Array.isArray(media) ? (media as { path?: unknown }[]) : []) {
       if (typeof item?.path === "string" && item.path.startsWith(root)) used.add(item.path.slice(root.length).split("/")[0]!);
     }
@@ -355,11 +385,14 @@ function usedByProjects(data: string, projects: string): Set<string> | null {
 /** Of `strays`, the folders nothing needs, removed: their ids. */
 export const clearStrays = (data: string, projects: string, strays: Iterable<string>, now = Date.now()) =>
   Effect.gen(function* () {
-    const live = cloud.liveInCloud();
-    const used = usedByProjects(data, projects);
     const cleared: string[] = [];
+    // Nothing to clear: no project is read.
+    const all = [...strays];
+    if (all.length === 0) return cleared;
+    const live = cloud.liveInCloud();
+    const used = yield* Effect.promise(() => usedByProjects(data, projects));
     if (live === null || used === null) return cleared;
-    for (const id of strays) {
+    for (const id of all) {
       const dir = store.scriptDir(data, id);
       if (live.has(id) || used.has(id) || importing(id) || jobs.running(id) || isFile(join(dir, "script.json"))) continue;
       if (now - newest(dir) < STRAY_QUIET_MS) continue;

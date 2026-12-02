@@ -66,7 +66,7 @@ export function read(dir: string): Script {
 }
 
 /** `read`, its file read off the thread's way (only the parse is on it). */
-async function readAsync(dir: string): Promise<Script> {
+export async function readAsync(dir: string): Promise<Script> {
   let text: string;
   try {
     text = await fs.promises.readFile(join(dir, "script.json"), "utf8");
@@ -270,6 +270,15 @@ function listedIn(dir: string): Listed | null {
     return null;
   }
   return keepListed(dir, stamp, script);
+}
+
+/**
+ * A script's row as last read, while its files are as they were then (only their stamps are looked at), else null:
+ * for passes over every script that need only its state or when it last changed (writer/storage.ts), after `prime`.
+ */
+export function rowOf(dir: string): Summary | null {
+  const had = listedCache.get(dir);
+  return had !== undefined && had.stamp === stampIn(dir) ? had.row : null;
 }
 
 /**

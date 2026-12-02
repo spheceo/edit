@@ -78,6 +78,8 @@ USAGE
                           (a review through its full-quality upload, or =review to stop at the link)
   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine>] [--wait]
                           An agent turn on the project, on the farm
+                          Both run on this machine, saying so, when the farm can't take them: a project
+                          only here, a dev Edit's, the farm not set up, or nobody signed in
   edit tasks [-f] [--all] The farm's queue, each task's place in its machine's line (-f: live)
   edit task <id> [logs [-f]|cancel|retry|move <machine>]
   edit machines           Your machines: load, idle, power, encoders, disk, footage, task, up/down

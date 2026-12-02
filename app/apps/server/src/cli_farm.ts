@@ -1,5 +1,7 @@
 // The farm's `edit` commands (farm/, Convex's editFarm.ts): each task-making
-// one answers at once with the task's id, so many can be sent in a row, and
+// one answers at once with the task's id, so many can be sent in a row (run on
+// this machine instead, said so, when the farm can't have it: a project only
+// here, a dev Edit's, the farm not set up, nobody signed in; farm/here.ts), and
 // `--wait` follows it to the end (cli_wait.ts: a review's through its
 // full-quality upload unless `--wait=review`); `--notify` tells the desktop
 // how it ended, and without `--wait` leaves the waiting to the server.
@@ -86,7 +88,8 @@ export function where(t: Task): string {
 
 /** " · 6 min left", at its pace since it started (progress.ts); "" before it can tell. */
 function left(t: Task): string {
-  const ms = leftAtPace(t.progress, t.startedAt);
+  // An agent's turn has no measure of how far it is: no guess (waits.ts `eta`).
+  const ms = t.kind === "agent" ? null : leftAtPace(t.progress, t.startedAt);
   return ms === null ? "" : ` · ${about(ms).replace(/^about /u, "")} left`;
 }
 
@@ -160,18 +163,25 @@ async function create(kind: "export" | "review" | "agent", project: string, inst
       throw error;
     },
   );
-  const made = await api<{ taskId: string; shortId: string; state: string; machine: string | null; why: string | null }>("POST", "/api/farm/tasks", { kind, project: id, ...(instruction === undefined ? {} : { instruction }), ...(on === undefined ? {} : { on }), ...turn });
-  if (!wait || json) print(json && !wait, made, () => `${made.shortId}  ${made.state === "placed" ? `on ${made.machine}` : (made.why ?? made.state)}`);
-  const full = kind === "review" ? { what: "full", project: id, since: String(Date.now()) } : null;
+  const since = String(Date.now());
+  const made = await api<{ taskId: string; shortId: string; state: string; machine: string | null; why: string | null; here?: string }>("POST", "/api/farm/tasks", { kind, project: id, ...(instruction === undefined ? {} : { instruction }), ...(on === undefined ? {} : { on }), ...turn });
+  // Run on this machine, not the farm (farm/here.ts, #36): said plainly, on stderr when the wait's line is what stdout carries.
+  const here = made.here === undefined ? null : `${made.shortId}  running on this machine (${made.machine ?? "here"}): ${made.here}`;
+  if (!wait || json) print(json && !wait, made, () => here ?? `${made.shortId}  ${made.state === "placed" ? `on ${made.machine}` : (made.why ?? made.state)}`);
+  else if (here !== null) console.error(`edit: ${here}`);
+  const full = kind === "review" ? { what: "full", project: id, since } : null;
+  // A task here is waited on as the app's own export, share or turn (waits.ts reads the task first), so a wait
+  // carries on through a restart; a farm task by its id.
+  const task: Record<string, string> = made.here === undefined ? { what: "task", task: made.taskId } : { what: kind, project: id, since };
   // --notify alone: the server waits (a watch) and tells the desktop, the shell goes on (cli_wait.ts).
   if (!wait && notify) {
-    const watch = await api<{ id: string }>("POST", "/api/watches", { ...(full ?? { what: "task", task: made.taskId }), since: Date.now(), notify: true });
+    const watch = await api<{ id: string }>("POST", "/api/watches", { ...(full ?? task), since: Date.now(), notify: true });
     if (!json) console.error(`edit: the desktop is told when it's done or fails (watch ${watch.id}: edit watches)`);
     return;
   }
   if (!wait) return;
   // The task to its end, its progress said as it goes; a review's then on to its Download button's file.
-  let code = await waitAndSay({ what: "task", task: made.taskId }, { notify: notify && (wait === "full" ? "failure" : true), json });
+  let code = await waitAndSay(task, { notify: notify && (wait === "full" ? "failure" : true), json });
   if (code === 0 && wait === "full" && full !== null) code = await waitAndSay(full, { notify, json });
   if (code !== 0) process.exit(code);
 }

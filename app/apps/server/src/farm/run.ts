@@ -134,6 +134,30 @@ export async function execute(app: App, deps: RunDeps, task: Claimed, io: TaskIo
   }
 }
 
+/**
+ * A task run on this machine without the farm (here.ts, #36: the farm not set up, nobody signed in, or a project only
+ * here): an export made whole here (the export's own queue and room checks), the Share button's flow, or a turn of the
+ * project's agent with the instruction as the person typed it, as the app's chat sends it.
+ */
+export async function executeHere(app: App, task: Claimed, io: TaskIo): Promise<unknown> {
+  switch (task.kind) {
+    case "export": {
+      const id = task.projectId!;
+      const args = parse(task.args);
+      await bringHere(app, id);
+      const options = typeof args.options === "object" && args.options !== null ? (args.options as Record<string, unknown>) : {};
+      await needRoom(app, id, false, options);
+      return wholeExport(app, id, io, { ...args, watermark: (await markOf(app, id, args)) ?? "" });
+    }
+    case "review":
+      return reviewTask(app, task, io);
+    case "agent":
+      return agentTask(app, task, io, false);
+    default:
+      throw new Final(`A ${task.kind} task runs only on the farm.`);
+  }
+}
+
 // ---------------------------------------------------------------- exports
 
 /** Seconds an export of `videoSeconds` takes whole here, as this machine's exports have gone. */
@@ -373,8 +397,11 @@ export function turnArgs(args: Record<string, unknown>): { model?: string; budge
   return { ...(model === undefined ? {} : { model }), ...(budget === undefined ? {} : { budget }) };
 }
 
-/** A turn of the project's agent with the instruction, under its edit lock; ends when the turn does (or the task is stopped: the turn too). */
-async function agentTask(app: App, task: Claimed, io: TaskIo): Promise<unknown> {
+/**
+ * A turn of the project's agent with the instruction, under its edit lock; ends when the turn does (or the task is
+ * stopped: the turn too). `farmed`: sent from the farm, so the chat says whose it is; run here, it's as typed.
+ */
+async function agentTask(app: App, task: Claimed, io: TaskIo, farmed = true): Promise<unknown> {
   const id = task.projectId!;
   const given = parse(task.args).instruction;
   const instruction = typeof given === "string" ? given.trim() : "";
@@ -415,7 +442,7 @@ async function agentTask(app: App, task: Claimed, io: TaskIo): Promise<unknown> 
     }
     const by = task.ownerName ?? "Someone";
     try {
-      await local(app, "POST", `/api/projects/${project}/agent`, { text: `${by} (from the farm): ${instruction}`, send_id: sendId, ...(model === undefined ? {} : { model }), ...(budget === undefined ? {} : { budget_usd: String(budget) }) });
+      await local(app, "POST", `/api/projects/${project}/agent`, { text: farmed ? `${by} (from the farm): ${instruction}` : instruction, send_id: sendId, ...(model === undefined ? {} : { model }), ...(budget === undefined ? {} : { budget_usd: String(budget) }) });
     } finally {
       slot.release();
     }

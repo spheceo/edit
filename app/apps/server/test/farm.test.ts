@@ -1,21 +1,25 @@
 // The farm on Edit's side (farm/): whether an export splits, the worker's
 // claim → run → renew → finish, a cancel or a move stopping it at once, the
 // person coming back giving it back to the queue, a kicked machine stopping,
-// what a task is sent with (a dev Edit's projects never; a project only here
-// runs only here), `edit on`'s request, and the CLI's words. Convex's side is
+// what a task is sent with (a dev Edit's projects and one only here run here,
+// as anything does when the farm isn't there: farm/here.ts), `edit on`'s request, and the CLI's words. Convex's side is
 // tested in the accounts repo (test/farm.test.ts): placement, one claim per
 // task, leases, retries elsewhere.
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 
 import { where } from "../src/cli_farm.ts";
 import type { Backend } from "../src/farm/convex.ts";
 import { demandWanted, noteDemand, queueDemand } from "../src/farm/demand.ts";
 import { beatArgs, devEdit, farmRuns, kindHere } from "../src/farm/index.ts";
 import { type PoolMachine, shouldSplit, splitSeconds } from "../src/farm/plan.ts";
+import * as here from "../src/farm/here.ts";
 import { createTask } from "../src/farm/routes.ts";
+import * as run from "../src/farm/run.ts";
 import { type Claimed, Final, type TaskIo, Worker, Yield } from "../src/farm/worker.ts";
-import { editCommand, run } from "../src/remote_control.ts";
+import { editCommand, run as runCommand } from "../src/remote_control.ts";
+import * as seams from "../src/seams.ts";
+import * as waits from "../src/waits.ts";
 import { shortId } from "../src/short_id.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import * as fs from "node:fs";
@@ -329,34 +333,108 @@ function recording(answer: Record<string, unknown> = { taskId: "x", shortId: "ab
   return { backend, sent };
 }
 
-test("a task is sent with its project's length, footage and short id; a project only here runs only here", async () => {
+test("a cloud project's task is sent with its project's length, footage and short id; a project only here runs here", async () => {
   const { app, cleanup } = fixtureHome("farm-create");
   const before = process.env.EDIT_RELAY_URL;
   delete process.env.EDIT_RELAY_URL;
+  const ran: Record<string, unknown>[] = [];
+  const spies: { mockRestore(): void }[] = [spyOn(here, "runHere").mockImplementation((_app, given) => (ran.push(given), { taskId: "h1", shortId: "hhhhh", state: "running", machine: app.machine } as here.HereTask))];
   try {
     const id = app.store.create("Cops", { width: 1920, height: 1080, fps: 30 }).project.id;
     const { backend, sent } = recording(undefined, 1);
+    // Only on this machine: run here, the farm not asked.
+    expect(await createTask(app, backend, { kind: "export", project: id })).toMatchObject({ shortId: "hhhhh", here: `it's only on ${app.machine}` });
+    expect(sent).toHaveLength(0);
+    expect(ran.at(-1)).toMatchObject({ kind: "export", projectId: id, projectName: "Cops", what: "Export" });
+    await expect(createTask(app, backend, { kind: "export", project: id, on: "elsewhere" })).rejects.toThrow(/only on/);
+    // A cloud project goes to the farm.
+    spies.push(spyOn(seams.cloudProjects, "synced").mockReturnValue({ rev: 1, dirty: false }));
     await createTask(app, backend, { kind: "export", project: id });
     // The first short id was taken: sent again with a new id.
     expect(sent).toHaveLength(2);
     const args = sent[1]!;
     expect(args.shortId).toBe(shortId(String(args.taskId)));
     expect(args).toMatchObject({ kind: "export", projectId: id, projectName: "Cops", what: "Export" });
-    // Not a cloud project: pinned to this machine.
-    expect(typeof args.pinned).toBe("string");
-    await expect(createTask(app, backend, { kind: "export", project: id, on: "elsewhere" })).rejects.toThrow(/only on/);
+    expect(args.pinned).toBeUndefined();
     await createTask(app, backend, { kind: "agent", project: id, instruction: "  tighten   the intro " });
     expect(sent.at(-1)).toMatchObject({ kind: "agent", what: "tighten the intro", args: JSON.stringify({ instruction: "tighten   the intro" }) });
     await expect(createTask(app, backend, { kind: "agent", project: id })).rejects.toThrow(/Say what/);
     await expect(createTask(app, backend, { kind: "delete", project: id })).rejects.toThrow(/kind/);
-    // A dev Edit's own projects never go; a prod project named by id may.
+    // A dev Edit's own projects run here (never on the farm); a prod project named by id may go.
     process.env.EDIT_RELAY_URL = "https://edit-relay-dev.sphe-g-personal.workers.dev";
-    await expect(createTask(app, backend, { kind: "export", project: id })).rejects.toThrow(/dev Edit/);
+    const sentBefore = sent.length;
+    expect(await createTask(app, backend, { kind: "agent", project: id, instruction: "trim it", model: "haiku", budget: 0.5 })).toMatchObject({ here: "this is dev Edit, whose projects never go to the farm" });
+    expect(ran.at(-1)).toMatchObject({ kind: "agent", args: { instruction: "trim it", model: "haiku", budget: 0.5 } });
+    await expect(createTask(app, backend, { kind: "export", project: id, on: "elsewhere" })).rejects.toThrow(/dev Edit/);
+    expect(sent).toHaveLength(sentBefore);
     await createTask(app, backend, { kind: "export", project: "p1794436996566-38" });
     expect(sent.at(-1)!.build).toBeUndefined();
   } finally {
+    for (const spy of spies) spy.mockRestore();
     if (before === undefined) delete process.env.EDIT_RELAY_URL;
     else process.env.EDIT_RELAY_URL = before;
+    cleanup();
+  }
+});
+
+test("the farm not set up (its functions not in Convex) or nobody signed in: a project here runs here, saying why; for another machine it's refused", async () => {
+  const { app, cleanup } = fixtureHome("farm-absent");
+  const before = process.env.EDIT_RELAY_URL;
+  delete process.env.EDIT_RELAY_URL;
+  const spies = [spyOn(seams.cloudProjects, "synced").mockReturnValue({ rev: 1, dirty: false }), spyOn(here, "runHere").mockImplementation(() => ({ taskId: "h1", shortId: "hhhhh", state: "running", machine: app.machine }) as here.HereTask)];
+  let said = "Could not find public function for 'editFarm:create'. Did you forget to run `npx convex dev` or `npx convex deploy`?";
+  const backend = { query: async () => [], mutation: async () => Promise.reject(new Error(said)), watch: () => () => {} } as unknown as Backend;
+  try {
+    const id = app.store.create("Cops", { width: 1920, height: 1080, fps: 30 }).project.id;
+    expect(await createTask(app, backend, { kind: "review", project: id })).toMatchObject({ here: "the farm isn't set up yet" });
+    await expect(createTask(app, backend, { kind: "review", project: id, on: "studio" })).rejects.toThrow(/the farm isn't set up yet, so it can't go to studio/);
+    // Not here and not signed in: nothing to bring it here with.
+    said = "Sign in to Edit first.";
+    expect(await createTask(app, backend, { kind: "agent", project: id, instruction: "trim it" })).toMatchObject({ here: "nobody is signed in to the farm" });
+    await expect(createTask(app, backend, { kind: "export", project: "p1794436996566-38" })).rejects.toThrow(/can't be brought here/);
+    // Any other failure is said as it was.
+    said = "Convex didn't answer in time.";
+    await expect(createTask(app, backend, { kind: "export", project: id })).rejects.toThrow("Convex didn't answer in time.");
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+    if (before === undefined) delete process.env.EDIT_RELAY_URL;
+    else process.env.EDIT_RELAY_URL = before;
+    cleanup();
+  }
+});
+
+test("a task run here is the farm's task to edit task, edit wait and cancel: its progress, its end, and a cancel stopping it", async () => {
+  const { app, cleanup } = fixtureHome("farm-here");
+  let finish: (value: unknown) => void = () => {};
+  let seen: TaskIo | null = null;
+  const spy = spyOn(run, "executeHere").mockImplementation((_app, _task, io) => {
+    seen = io;
+    return new Promise((resolve, reject) => {
+      finish = resolve;
+      io.signal.addEventListener("abort", () => reject(io.signal.reason), { once: true });
+    });
+  });
+  try {
+    const id = app.store.create("Cops", { width: 1920, height: 1080, fps: 30 }).project.id;
+    const made = here.runHere(app, { kind: "export", projectId: id, projectName: "Cops", what: "Export", args: {}, why: "the farm isn't set up yet" });
+    seen!.progress(0.4, "rendering");
+    expect(here.taskHere(made.shortId)).toMatchObject({ state: "running", progress: 0.4, step: "rendering", machine: app.machine });
+    const going = await waits.check(app, { what: "export", project: id, since: Date.now() });
+    expect(going.state).toBe("pending");
+    expect(going.line).toStartWith(`export ${made.shortId} on ${app.machine}: 40% rendering`);
+    finish({ path: "/exports/cops.mp4" });
+    await Bun.sleep(0);
+    expect(await waits.check(app, { what: "task", task: made.shortId, since: Date.now() })).toMatchObject({ state: "done", line: "/exports/cops.mp4" });
+    expect(here.linesHere(made.taskId, 0)!.map((one) => one.line)).toEqual([`running on ${app.machine}: the farm isn't set up yet`, "done: /exports/cops.mp4"]);
+    // Cancelled: its work stopped, said as cancelled.
+    const other = here.runHere(app, { kind: "agent", projectId: id, projectName: "Cops", what: "trim it", args: { instruction: "trim it" }, why: "the farm isn't set up yet" });
+    expect(here.cancelHere(other.shortId)).toEqual({ shortId: other.shortId, state: "cancelled" });
+    await Bun.sleep(0);
+    expect(here.taskHere(other.taskId)?.state).toBe("cancelled");
+    expect(await waits.check(app, { what: "agent", project: id, since: Date.now() })).toMatchObject({ state: "failed", line: `agent ${other.shortId} was cancelled` });
+  } finally {
+    spy.mockRestore();
+    here.resetForTests();
     cleanup();
   }
 });
@@ -387,8 +465,8 @@ test("edit on: the command there is this machine's own edit, quoted whole; it ne
   expect(editCommand({ store: { home: "/h" } } as never, ["tasks"], "/usr/bin/bun", "/src/main.ts")).toBe(`EDIT_HOME='/h' '/usr/bin/bun' '/src/main.ts' 'tasks'`);
   const { app, cleanup } = fixtureHome("farm-on");
   try {
-    await expect(run(app, JSON.stringify({ do: "edit", args: ["on", "studio", "sh", "ls"] }), "Sphe")).rejects.toThrow(/isn't run from afar/);
-    await expect(run(app, JSON.stringify({ do: "edit", args: [] }), "Sphe")).rejects.toThrow(/needs the command/);
+    await expect(runCommand(app, JSON.stringify({ do: "edit", args: ["on", "studio", "sh", "ls"] }), "Sphe")).rejects.toThrow(/isn't run from afar/);
+    await expect(runCommand(app, JSON.stringify({ do: "edit", args: [] }), "Sphe")).rejects.toThrow(/needs the command/);
   } finally {
     cleanup();
   }

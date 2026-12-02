@@ -22,6 +22,7 @@ import * as seams from "../seams.ts";
 import { shortId } from "../short_id.ts";
 import { BUILD } from "../version.ts";
 import { type Backend, convex, support } from "./convex.ts";
+import { cancelHere, linesHere, runHere, taskHere, tasksHere } from "./here.ts";
 import { devEdit } from "./index.ts";
 import { exportEstimates } from "./plan.ts";
 import { places, placeLine, type QueueMachine, type QueueTask } from "./queue.ts";
@@ -47,22 +48,35 @@ async function call<T>(work: () => Promise<T>): Promise<Response> {
   }
 }
 
-type Created = { taskId: string; shortId: string; state: string; machine: string | null; why: string | null };
+/** A task made: on the farm, or run on this machine (`here`: why, in words; here.ts). */
+type Created = { taskId: string; shortId: string; state: string; machine: string | null; why: string | null; here?: string };
 
-/** A new task: an export, a review link or an agent turn, placed by Convex (or onto `on`). */
+/** Why the farm can't take a task, from its error, so it runs here instead: its functions not in Convex yet, nobody signed in. Null: another failure. */
+export function farmAbsent(error: unknown): string | null {
+  const said = diag.messageOf(error);
+  if (/Could not find public function/iu.test(said)) return "the farm isn't set up yet";
+  if (/Sign in to Edit/iu.test(said)) return "nobody is signed in to the farm";
+  return null;
+}
+
+/**
+ * A new task: an export, a review link or an agent turn, placed by Convex (or onto `on`), or run on this machine when
+ * the farm can't have it (here.ts, #36): a project only here, a dev Edit's own (they never go to the farm, prod), or
+ * the farm not there (`farmAbsent`). `on` another machine needs the farm.
+ */
 export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; options?: unknown; watermark?: unknown; model?: unknown; budget?: unknown }): Promise<Created> {
   const kind = given.kind;
   if (kind !== "export" && kind !== "review" && kind !== "agent") throw bad("kind: export, review or agent");
   if (typeof given.project !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/u.test(given.project)) throw bad("Name the project.");
   const id = given.project;
   const on = typeof given.on === "string" && given.on.trim() !== "" ? given.on.trim() : undefined;
+  const elsewhere = on !== undefined && on !== machine.id() && on !== app.machine;
   const live = app.store.get(id);
-  // A dev Edit's projects are dev's: they never go to the farm (prod). A prod project named by id it may send.
-  if (devEdit() && live !== null) throw bad("This is dev Edit: its projects never go to the farm. Send it from the installed Edit.");
+  // A dev Edit's projects are dev's: they never go to the farm (prod), so they run here. A prod project named by id it may send.
+  if (devEdit() && live !== null && elsewhere) throw bad("This is dev Edit: its projects never go to the farm, so they run only here.");
   // A project only on this machine (not a cloud one) can run only here.
   const cloudOne = live === null || seams.cloudProjects.synced(app, id) !== null;
-  if (!cloudOne && on !== undefined && on !== machine.id()) throw bad(`It's only on ${app.machine} (not in the cloud): it can run only here.`);
-  const pinned = on ?? (cloudOne ? undefined : machine.id());
+  if (!cloudOne && elsewhere) throw bad(`It's only on ${app.machine} (not in the cloud): it can run only here.`);
   let args: Record<string, unknown> = {};
   let what = kind === "export" ? "Export" : "Review link";
   let estimates = live === null ? { seconds: 0, memoryBytes: 2e9, footageBytes: 0 } : exportEstimates(live.project);
@@ -82,6 +96,14 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
   }
   // The watermark it carries ("" none); none named: the one its next share would carry (run.ts `markOf`).
   if (kind === "export" && typeof given.watermark === "string") args = { ...args, watermark: given.watermark };
+  const here = (why: string): Created => {
+    const task = runHere(app, { kind, projectId: id, projectName: live?.project.name ?? null, what, args, why });
+    return { taskId: task.taskId, shortId: task.shortId, state: task.state, machine: task.machine, why: null, here: why };
+  };
+  if (live !== null && !elsewhere) {
+    if (devEdit()) return here("this is dev Edit, whose projects never go to the farm");
+    if (!cloudOne) return here(`it's only on ${app.machine}`);
+  }
   // A dev Edit's build isn't a prod one: its tasks run on whatever build the farm's machines are on.
   const build = devEdit() ? undefined : BUILD;
   // Ends when a short id isn't taken (a collision is one in millions: tried with a new id, three times at most).
@@ -96,11 +118,16 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
         ...(live === null ? {} : { projectName: live.project.name.slice(0, 300) }),
         what,
         args: JSON.stringify(args),
-        ...(pinned === undefined ? {} : { pinned }),
+        ...(on === undefined ? {} : { pinned: on }),
         ...(build === undefined ? {} : { build }),
         estimates,
       });
     } catch (error) {
+      const absent = farmAbsent(error);
+      // Not there: here instead, unless it's for another machine, or it's a project this Edit can't bring here
+      // (a prod one from a dev Edit; one in the cloud with nobody signed in).
+      if (absent !== null && !elsewhere && (live !== null || (!devEdit() && !absent.startsWith("nobody")))) return here(absent);
+      if (absent !== null) throw bad(`${absent}, so ${elsewhere ? `it can't go to ${on}` : "it can't be brought here to run"}: ${diag.messageOf(error)}`);
       if (tries >= 3 || !/short id taken/i.test(diag.messageOf(error))) throw error;
     }
   }
@@ -199,14 +226,26 @@ const id = (context: RouteContext<App>) => {
 
 export function routes(router: Router<App>): void {
   const b = (context: RouteContext<App>) => backendFor.make(context.app);
-  router.get("/api/farm/tasks", (context) => call(() => withPlaces(b(context), { all: context.query.get("all") === "1", ...(context.query.has("limit") ? { limit: Number(context.query.get("limit")) } : {}) })));
+  // The farm's queue with the tasks run here (here.ts) beside it; the farm not there, those alone (when there are any).
+  router.get("/api/farm/tasks", (context) =>
+    call(async () => {
+      const here = tasksHere();
+      try {
+        const farmed = await withPlaces(b(context), { all: context.query.get("all") === "1", ...(context.query.has("limit") ? { limit: Number(context.query.get("limit")) } : {}) });
+        return [...here, ...farmed];
+      } catch (error) {
+        if (here.length > 0 && farmAbsent(error) !== null) return here;
+        throw error;
+      }
+    }),
+  );
   router.post("/api/farm/tasks", async (context) => {
     const given = await readJson<Record<string, unknown>>(context);
     return call(() => createTask(context.app, b(context), given ?? {}));
   });
-  router.get("/api/farm/tasks/{id}", (context) => call(() => b(context).query("task", { task: id(context) })));
-  router.get("/api/farm/tasks/{id}/logs", (context) => call(() => b(context).query("logs", { task: id(context), after: Number(context.query.get("after") ?? 0) || 0 })));
-  router.post("/api/farm/tasks/{id}/cancel", (context) => call(() => b(context).mutation("cancel", { task: id(context) })));
+  router.get("/api/farm/tasks/{id}", (context) => call(async () => taskHere(id(context)) ?? b(context).query("task", { task: id(context) })));
+  router.get("/api/farm/tasks/{id}/logs", (context) => call(async () => linesHere(id(context), Number(context.query.get("after") ?? 0) || 0) ?? b(context).query("logs", { task: id(context), after: Number(context.query.get("after") ?? 0) || 0 })));
+  router.post("/api/farm/tasks/{id}/cancel", (context) => call(async () => cancelHere(id(context)) ?? b(context).mutation("cancel", { task: id(context) })));
   router.post("/api/farm/tasks/{id}/retry", (context) => call(() => b(context).mutation("retry", { task: id(context) })));
   router.post("/api/farm/tasks/{id}/move", async (context) => {
     requireLocalCli(context);

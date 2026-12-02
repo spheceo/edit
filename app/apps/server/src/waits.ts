@@ -22,6 +22,7 @@ import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
 import * as effects from "./effects.ts";
 import * as events from "./events.ts";
+import { taskHere, tasksHere } from "./farm/here.ts";
 import { backendFor } from "./farm/routes.ts";
 import * as firstPrompt from "./first_prompt.ts";
 import { readState, writeAtomic } from "./files.ts";
@@ -182,13 +183,14 @@ function taskOutcome(task: Task): Outcome {
 
 /** " · about 6 min left", at its pace since it started; "" before there's enough to tell. */
 function eta(task: Task): string {
-  const left = task.state === "running" ? progress.leftAtPace(task.progress, task.startedAt) : null;
+  // An agent's turn has no measure of how far it is (it reads 10% from the message going in to its end): no guess.
+  const left = task.state === "running" && task.kind !== "agent" ? progress.leftAtPace(task.progress, task.startedAt) : null;
   return left === null ? "" : ` · ${progress.about(left)} left`;
 }
 
-/** The newest of a project's tasks of a kind, when it's still going or ended near when the wait began. */
+/** The newest of a project's tasks of a kind, on the farm or run here (farm/here.ts), when it's still going or ended near when the wait began. */
 function latestTask(app: App, kind: string, project: string, since: number): Task | null {
-  const tasks = farmTasks(app) ?? [];
+  const tasks = [...tasksHere(), ...(farmTasks(app) ?? [])];
   const found = tasks.filter((task) => task.kind === kind && task.projectId === project).sort((a, b) => b.createdAt - a.createdAt)[0];
   if (found === undefined) return null;
   return !ENDED.has(found.state) || (found.endedAt ?? 0) >= since - RECENT_MS ? found : null;
@@ -202,6 +204,8 @@ function farmUnheard(): boolean {
 /** One task, by id or short id: the list's, else asked (at most every 10 s). */
 const asked = new Map<string, { at: number; task: Task | null; error: string | null }>();
 async function oneTask(app: App, ref: string): Promise<Task | null> {
+  const here = taskHere(ref);
+  if (here !== null) return here;
   const listed = (farmTasks(app) ?? []).find((task) => task.taskId === ref || task.shortId === ref || (ref.length >= 3 && task.shortId.startsWith(ref)));
   if (listed !== undefined) return listed;
   const was = asked.get(ref);

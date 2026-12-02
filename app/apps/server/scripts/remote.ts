@@ -8,7 +8,8 @@
 //
 //   bun apps/server/scripts/remote.ts devices                    every Mac: build, last report, id
 //   bun apps/server/scripts/remote.ts latest [mac]                its latest report and how old it is (or every Mac's first lines)
-//   bun apps/server/scripts/remote.ts logs <mac> [since=2h] [grep=re] [level=warn|error] [area=x] [lines=500]   its log, sent every 5 min: works with the Mac off
+//   bun apps/server/scripts/remote.ts logs <mac> [since=2h] [grep=re] [level=warn|error] [area=x] [job=id] [lines=500]   its log, sent every 5 min: works with the Mac off
+//     (the same as `edit logs --mac <mac>`; `edit timeline --mac` and `edit timings --mac` read its timings)
 //   bun apps/server/scripts/remote.ts crashes <mac> [days=7]      its crashes and the times Edit stopped without quitting
 //   bun apps/server/scripts/remote.ts ask <mac> <question…>       read-only: help, log, system, ps, net, work, project, ls, file, get
 //   bun apps/server/scripts/remote.ts diagnostics <mac>           a fresh full report
@@ -59,6 +60,7 @@ const { encodeAsk } = await import("../src/remote_ask.ts");
 const { duration, parse } = await import("../src/remote_ask.ts");
 const lastRun = await import("../src/last_run.ts");
 const logShip = await import("../src/log_ship.ts");
+const logRead = await import("../src/log_read.ts");
 
 const OUT = path.join(os.tmpdir(), "edit-remote");
 fs.mkdirSync(OUT, { recursive: true });
@@ -321,18 +323,21 @@ try {
     case "logs": {
       const mac = await sentFrom(rest[0]);
       const { options } = parse(`logs ${rest.slice(1).join(" ")}`);
-      const since = duration(options.get("since") ?? "2h");
+      const job = options.get("job");
+      const since = duration(options.get("since") ?? (job === undefined ? "2h" : "30d"));
       if (since === null) fail(`since=${options.get("since")} isn't a time: 30m, 2h, 1d`);
-      const from = Date.now() - since;
-      const paths = await logShip.pullLogs(mac, from, path.join(OUT, "logs", mac));
-      if (paths.length === 0) fail(`${mac} sent no log since ${new Date(from).toISOString()}: Edit wasn't open there, or its build is from before Nov 15`);
-      const chunks = paths.map(logShip.readSent);
-      for (const note of chunks.flatMap((chunk) => chunk.notes.slice(1))) console.error(`remote: ${note}`);
-      const picked = logShip.pick(chunks, { from, level: options.get("level")?.toLowerCase(), area: options.get("area"), grep: options.get("grep"), limit: Math.max(Number(options.get("lines") ?? 500) || 500, 1) });
+      // The reading is the server's (log_read.ts), as `edit logs --mac` does it.
+      const picked = await logRead.logs(home, {
+        from: Date.now() - since,
+        mac,
+        limit: Math.max(Number(options.get("lines") ?? 500) || 500, 1),
+        ...Object.fromEntries(["level", "area", "grep", "job"].flatMap((name) => (options.get(name) === undefined ? [] : [[name, options.get(name)!]]))),
+      });
+      for (const note of picked.notes) console.error(`remote: ${note}`);
       const kept = path.join(OUT, `${mac}-log-${Date.now()}.log`);
       fs.writeFileSync(kept, `${picked.lines.join("\n")}\n`);
       console.log(picked.lines.join("\n"));
-      console.error(`remote: ${picked.matched} line(s) matched in ${chunks.length} chunk(s), the latest sent ${ago(logShip.keyTime(paths.at(-1)!) ?? Number.NaN)}; kept in ${kept}`);
+      console.error(`remote: ${picked.matched} line(s) matched${picked.job === null ? "" : ` (job ${picked.job.id})`}; kept in ${kept}`);
       break;
     }
     case "crashes": {

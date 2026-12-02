@@ -39,6 +39,7 @@ import * as jobs from "./jobs.ts";
 import * as planUse from "./plan_use.ts";
 import * as editTime from "./edit_time.ts";
 import * as logShip from "./log_ship.ts";
+import * as logRead from "./log_read.ts";
 import * as outages from "./outages.ts";
 import { join } from "./paths.ts";
 import * as storage from "./storage.ts";
@@ -417,6 +418,10 @@ export async function report(app: App, why = "Diagnostics asked for by an admin 
     // What the person's Claude plan paid for (Nov 4: Max plans used up in hours), and whether it was Edit (Nov 5).
     "Claude plan (Anthropic's meter; Edit's calls and other Claude Code on this Mac, at API prices; `ask usage` for every stretch):",
     ...(await planUse.reportLines()),
+    "",
+    // Each kind of job and stage, and the latest failed jobs stage by stage (trace.ts; edit timings, edit timeline).
+    "Jobs (the last two days: edit timings, edit timeline <id>):",
+    ...(await logRead.reportLines(app.store.home).catch((error: unknown) => [`the timings couldn't be read: ${diag.messageOf(error)}`])),
     "",
     "Timings:",
     ...slow,

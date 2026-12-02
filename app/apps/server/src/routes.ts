@@ -6,6 +6,7 @@ import * as windowFocus from "./window_focus.ts";
 import * as hostMode from "./host.ts";
 import * as linuxDesktop from "./linux_desktop.ts";
 import * as accounts from "./accounts.ts";
+import * as logRead from "./log_read.ts";
 import * as fs from "node:fs";
 import * as folders from "./folders.ts";
 
@@ -132,6 +133,7 @@ export function buildRouter(): Router<App> {
   teachingRead.routes(router);
   reset.routes(router);
   accounts.routes(router);
+  logRead.routes(router);
   remoteSupport.routes(router);
   farm.routes(router);
   waits.routes(router);

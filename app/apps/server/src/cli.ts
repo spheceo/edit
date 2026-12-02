@@ -13,7 +13,6 @@ import { spawn } from "node:child_process";
 
 import * as accounts from "./accounts.ts";
 import * as diag from "./diag.ts";
-import { join } from "./paths.ts";
 import * as seams from "./seams.ts";
 import { fail, start } from "./serve.ts";
 import { native } from "./native/index.ts";
@@ -36,7 +35,18 @@ USAGE
   edit start | stop       Start Edit headless (one server per machine, owned by the system, not this
                           terminal), or stop it (a busy one too). Only commands that ask Edit to do
                           something start it; the ones that read never do
-  edit logs [-f] [-n N]   Its log (-f: follow)
+  edit logs [-f] [-n N] [--area a,b] [--since 2h] [--grep re] [--level warn|error] [--job <id>] [--mac <name>]
+                          Its log (-f: follow), picked by area (export, agent, cloud…), time, pattern,
+                          level, or one job's lines while it ran; --mac: another Mac's as it sent it
+                          to the team's cloud (admins), with it off too
+  edit timeline <id|task|job key|project> [--since 7d] [--mac <name>]
+                          One job as a waterfall: each stage under the one it's part of, when it began,
+                          how long it took, how much of that was waiting (and on what) or working, its
+                          outcome, and where the time went. An export's or turn's id, a task id, a job
+                          key (edit jobs), or a project for its latest job
+  edit timings [--category export,turn] [--since 1d] [--name pattern] [--mac <name>]
+                          Each kind of job and stage: how many, failed, median, p90, worst, total, and
+                          how much of it was waiting
   edit host on | off      Background mode: Edit serves from login and after a reboot, and keeps
                           serving with its window closed (Quit, edit stop or host off stop it);
                           any install, Edit.app or a lone edit binary
@@ -334,7 +344,6 @@ export async function main(args: string[]): Promise<void> {
     case "status":
     case "start":
     case "stop":
-    case "logs":
     case "host":
     case "login":
     case "logout":
@@ -358,6 +367,7 @@ export async function main(args: string[]): Promise<void> {
     case "agents": try { await (await import("./cli_agents.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "chat": case "lessons": case "channel": try { await (await import("./cli_teaching.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
+    case "logs": case "timeline": case "timings": await (await import("./cli_trace.ts")).run(args); return;
     case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
     case "hold": case "release": try { await (await import("./cli_hold.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     case "models": try { await (await import("./cli_models.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
@@ -373,7 +383,7 @@ export async function main(args: string[]): Promise<void> {
  * A command not listed here starts one for a call that changes something, not for a read (cli_client.ts `api`).
  */
 export function startsServer(command: string | undefined, rest: string[]): boolean | null {
-  const reads = ["status", "stop", "logs", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine", "hold", "release"];
+  const reads = ["status", "stop", "logs", "timeline", "timings", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine", "hold", "release"];
   if (command === undefined || command.startsWith("-") || reads.includes(command)) return false;
   if (command === "tool") return !rest.includes("--list") && !rest.includes("--help") && !rest.includes("-h");
   if (command === "footage") return rest[0] === "pull";
@@ -418,8 +428,6 @@ async function hostCommand(command: string, given: Flags): Promise<void> {
       const how = done.forced ? ` (too busy to stop when asked: stopped from outside${done.pid === null ? "" : `, pid ${done.pid}`})` : "";
       return say(given, { running: false, host: hostOn(home), pid: done.pid, forced: done.forced }, hostOn(home) ? `Edit stopped${how} (host mode stays on: it starts again at login; edit host off ends that)` : `Edit stopped${how}`);
     }
-    case "logs":
-      return logs(join(home, "logs", "edit.log"), Number(given.get("n") ?? given.get("lines") ?? 50) || 50, given.has("f"));
     case "host":
       return hostMode(given, first);
     case "login":
@@ -504,36 +512,6 @@ async function status(given: Flags): Promise<void> {
   const { inFlightLines } = await import("./cli_project.ts");
   const flight = await inFlightLines().catch(() => ({ projects: [], lines: [] as string[] }));
   say(given, { serving: true, answering: true, port, ...now, projects: flight.projects }, [...lines, ...flight.lines].join("\n"));
-}
-
-/** `<log>`'s last `count` lines, and with `follow` what's written after, as it's written (a new file once it rotates). */
-async function logs(path: string, count: number, follow: boolean): Promise<void> {
-  let at = 0;
-  try {
-    const text = fs.readFileSync(path, "utf8");
-    process.stdout.write(`${text.split("\n").slice(-count - 1).join("\n")}`);
-    at = Buffer.byteLength(text);
-  } catch {
-    if (!follow) throw new Error(`no log at ${path} yet`);
-  }
-  while (follow) {
-    await Bun.sleep(500);
-    let bytes = 0;
-    try {
-      bytes = fs.statSync(path).size;
-    } catch {
-      continue;
-    }
-    // Rotated (edit.log set aside as edit.log.1): the new file from its start.
-    if (bytes < at) at = 0;
-    if (bytes === at) continue;
-    const fd = fs.openSync(path, "r");
-    const chunk = Buffer.alloc(bytes - at);
-    fs.readSync(fd, chunk, 0, chunk.length, at);
-    fs.closeSync(fd);
-    process.stdout.write(chunk);
-    at = bytes;
-  }
 }
 
 async function hostMode(given: Flags, what: string | undefined): Promise<void> {

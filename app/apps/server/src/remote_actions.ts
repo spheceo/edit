@@ -174,7 +174,7 @@ export async function attention(app: App, setup: { id: string; ok: boolean; titl
     if (status.message && status.sync !== "synced") out.push(`Project ${summary.id} "${summary.name}": cloud ${status.sync ?? "?"}: ${status.message}`);
   }
   const data = writerStore.dataDir(app.store.home);
-  for (const row of writerStore.list(data)) {
+  for (const row of await writerStore.listAsync(data)) {
     const refused = writerCloud.refused(row.id);
     if (refused !== null) out.push(`Script ${row.id} "${row.title}": NOT IN THE CLOUD: ${refused}`);
     if (row.status === "error" && !writerImports.importing(row.id)) out.push(`Script ${row.id} "${row.title}": its import stopped${row.error ? ` (${row.error})` : ""}${row.retryHelps === false ? "; this build stops there again however often it's retried: it needs a fix in Edit, then an update" : ""}.`);

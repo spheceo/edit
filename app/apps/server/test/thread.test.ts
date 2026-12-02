@@ -72,3 +72,50 @@ test("the beat hands a busy gap to the thread's holds, and a sleep to the wake's
   expect(holds[0]!.ms).toBeGreaterThan(2000);
   expect(holds[0]!.during).toBe("a test's long loop");
 }, 15_000);
+
+/** A sample of the thread in `names` (innermost first), at `at` seconds, as JSC's sampler gives it. */
+const trace = (at: number, ...names: string[]) => ({
+  timestamp: at,
+  frames: names.map((name, index) => ({ name, sourceURL: index === 0 ? undefined : `/x/apps/server/src/${name}.ts`, line: 10 + index })),
+});
+
+test("a hold's samples say what its JavaScript was in, most first, and how much of the hold it was", () => {
+  const traces = [...Array.from({ length: 60 }, (_, i) => trace(i / 1000, "parse", "listedIn", "list")), ...Array.from({ length: 20 }, (_, i) => trace(0.06 + i / 1000, "", "pushOne"))];
+  const ran = thread.sampled(traces, 1);
+  expect(ran.jsMs).toBe(80);
+  expect(ran.top).toEqual([
+    { where: "parse ← listedIn (listedIn.ts:11) ← list (list.ts:12)", ms: 60 },
+    { where: "pushOne (pushOne.ts:11)", ms: 20 },
+  ]);
+});
+
+test("the beat hands the hold its own samples, and the hold names them (#26: holds named whatever page asked last)", async () => {
+  const restore = { ...thread.sampler };
+  let taken: ReturnType<typeof trace>[] = [];
+  thread.sampler.start = () => {};
+  thread.sampler.take = () => {
+    const out = { interval: 0.001, traces: taken };
+    taken = [];
+    return out;
+  };
+  try {
+    thread.sampleHolds();
+    wake.GAP_MS.value = 10_000;
+    wake.onWake(() => {});
+    await Bun.sleep(1100);
+    thread.note("GET /api/health");
+    const began = performance.now() / 1000;
+    keep(3300);
+    // What JSC would have sampled meanwhile: 3 s in one function.
+    taken = [...Array.from({ length: 3000 }, (_, i) => trace(began + i / 1000, "parse", "listedIn"))];
+    await Bun.sleep(1200);
+    const holds = thread.recentHolds();
+    expect(holds.length).toBe(1);
+    expect(holds[0]!.during).toBe("GET /api/health");
+    expect(holds[0]!.ran?.top[0]?.where).toBe("parse ← listedIn (listedIn.ts:11)");
+    expect(holds[0]!.ran?.jsMs).toBe(3000);
+    expect(thread.report()).toContain("mostly in parse ← listedIn (listedIn.ts:11)");
+  } finally {
+    Object.assign(thread.sampler, restore);
+  }
+}, 15_000);

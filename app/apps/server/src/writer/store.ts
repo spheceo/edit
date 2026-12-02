@@ -9,6 +9,7 @@ import type { Script, Summary } from "@edit/types/writer";
 
 import * as diag from "../diag.ts";
 import { writeAtomic } from "../files.ts";
+import { breather } from "../thread.ts";
 import { join } from "../paths.ts";
 import { BUILD } from "../version.ts";
 import { isCutIn } from "./blocks.ts";
@@ -49,6 +50,10 @@ function readBody(dir: string): Script {
   } catch {
     throw new Error("That script is missing.");
   }
+  return parseBody(text);
+}
+
+function parseBody(text: string): Script {
   try {
     return JSON.parse(text) as Script;
   } catch {
@@ -57,7 +62,21 @@ function readBody(dir: string): Script {
 }
 
 export function read(dir: string): Script {
-  const script = readBody(dir);
+  return completed(dir, readBody(dir));
+}
+
+/** `read`, its file read off the thread's way (only the parse is on it). */
+async function readAsync(dir: string): Promise<Script> {
+  let text: string;
+  try {
+    text = await fs.promises.readFile(join(dir, "script.json"), "utf8");
+  } catch {
+    throw new Error("That script is missing.");
+  }
+  return completed(dir, parseBody(text));
+}
+
+function completed(dir: string, script: Script): Script {
   script.words ??= [];
   script.clips ??= [];
   script.overview ??= [];
@@ -228,8 +247,19 @@ function stampOf(path: string): string {
   }
 }
 
-function listedIn(dir: string): { row: Summary; title: string; sources: string[] } | null {
-  const stamp = `${stampOf(join(dir, "script.json"))}|${stampOf(join(dir, "chat.json"))}|${stampOf(join(dir, NOTE_FILE))}|${stampOf(join(dir, TEST_FILE))}`;
+type Listed = { stamp: string; row: Summary; title: string; sources: string[] };
+
+const stampIn = (dir: string): string => `${stampOf(join(dir, "script.json"))}|${stampOf(join(dir, "chat.json"))}|${stampOf(join(dir, NOTE_FILE))}|${stampOf(join(dir, TEST_FILE))}`;
+
+function keepListed(dir: string, stamp: string, script: Script): Listed {
+  const sources = (script.commentary?.sources ?? []).flatMap((source) => (source.origin.startsWith("writer:") ? [source.origin.slice("writer:".length)] : []));
+  const kept = { stamp, row: summary(script, dir), title: script.title, sources };
+  listedCache.set(dir, kept);
+  return kept;
+}
+
+function listedIn(dir: string): Listed | null {
+  const stamp = stampIn(dir);
   const had = listedCache.get(dir);
   if (had !== undefined && had.stamp === stamp) return had;
   let script: Script;
@@ -239,10 +269,67 @@ function listedIn(dir: string): { row: Summary; title: string; sources: string[]
     listedCache.delete(dir);
     return null;
   }
-  const sources = (script.commentary?.sources ?? []).flatMap((source) => (source.origin.startsWith("writer:") ? [source.origin.slice("writer:".length)] : []));
-  const kept = { stamp, row: summary(script, dir), title: script.title, sources };
-  listedCache.set(dir, kept);
-  return kept;
+  return keepListed(dir, stamp, script);
+}
+
+/**
+ * Reads every script here not read since it last changed, one at a time, each file read asynchronously and a breath
+ * between, into what `list` keeps (Dec 1, #26: a list on a just-started Edit parsed every script in one go, 0.9 s for
+ * 41 scripts on mandalorian and GET /api/writer/scripts held an 8 GB Mac 15 s; a start also parsed every script
+ * once more, all at once, to name old folder cases' masters). `each` is given each script read (the stamping of
+ * those masters, writer/index.ts). `list` afterwards only looks at the files' stamps.
+ */
+export function prime(data: string, each?: (dir: string, script: Script) => void): Promise<void> {
+  // One at a time: Home asks every few seconds, and a second read of the same scripts meanwhile is all waste.
+  const going = priming.get(data);
+  if (going !== undefined && each === undefined) return going;
+  const run = (going ?? Promise.resolve()).then(() => primeNow(data, each)).finally(() => {
+    if (priming.get(data) === run) priming.delete(data);
+  });
+  priming.set(data, run);
+  return run;
+}
+
+const priming = new Map<string, Promise<void>>();
+
+async function primeNow(data: string, each: ((dir: string, script: Script) => void) | undefined): Promise<void> {
+  const root = scriptsRoot(data);
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(root, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const breathe = breather();
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = join(root, entry.name);
+    const stamp = stampIn(dir);
+    // Read already as it is, unless `each` is to see every script.
+    if (each === undefined && listedCache.get(dir)?.stamp === stamp) continue;
+    let script: Script;
+    try {
+      script = await readAsync(dir);
+    } catch {
+      // Not a script (any more): the list leaves it out.
+      continue;
+    }
+    await breathe();
+    each?.(dir, script);
+    try {
+      // Changed while it was read (or by `each`): the next list reads it as it is now.
+      if (stampIn(dir) === stamp) keepListed(dir, stamp, script);
+    } catch {
+      // A body its row can't be made from: the list says why, as it did before.
+    }
+    await breathe();
+  }
+}
+
+/** `list`, every script that changed since it was last read read first, off the thread's way (`prime`). */
+export async function listAsync(data: string, archived?: (id: string) => Summary["archive"] | undefined): Promise<Summary[]> {
+  await prime(data);
+  return list(data, archived);
 }
 
 export function list(data: string, archived: (id: string) => Summary["archive"] | undefined = () => undefined): Summary[] {

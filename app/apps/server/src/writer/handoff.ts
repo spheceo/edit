@@ -438,19 +438,13 @@ export async function settlePending(data: string): Promise<void> {
   }
 }
 
-/** Scripts saved before Nov 4 whose folder cases were shared but never named their masters: named once, at start. */
-export function stampAll(data: string): void {
-  let ids: string[];
+/** A script saved before Nov 4 whose folder cases were shared but never named their masters, as `store.prime` reads it at start: named once. */
+export function stampOld(dir: string, script: Script): void {
+  // Most scripts have nothing to name: only one that does is read again, as it is now, and saved.
+  if (withSharedKeys(dir, script) === script) return;
   try {
-    ids = store.ids(data);
-  } catch {
-    return;
-  }
-  for (const id of ids) {
-    try {
-      if (stampShared(store.scriptDir(data, id))) diag.info("writer", `${named(id, store.read(store.scriptDir(data, id)).title)}: its Drive folder cases name their masters in Edit's originals`);
-    } catch (error) {
-      diag.warn("writer", `${id}: its folder cases weren't named: ${diag.messageOf(error)}`);
-    }
+    if (stampShared(dir)) diag.info("writer", `${named(script.id, script.title)}: its Drive folder cases name their masters in Edit's originals`);
+  } catch (error) {
+    diag.warn("writer", `${script.id}: its folder cases weren't named: ${diag.messageOf(error)}`);
   }
 }

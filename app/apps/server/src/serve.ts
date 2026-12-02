@@ -36,6 +36,7 @@ import * as missingMediaTries from "./missing_media.ts";
 import * as outages from "./outages.ts";
 import * as relay from "./relay.ts";
 import * as storage from "./storage.ts";
+import * as thread from "./thread.ts";
 import * as wake from "./wake.ts";
 import type { ExportOptions, Project } from "./model.ts";
 import { listen } from "./http/server.ts";
@@ -608,6 +609,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     if (RELEASE && NIGHTLY !== null && !process.env.CI && process.env.EDIT_CLAUDE_MAINTENANCE !== "0") seams.agentPanel(app).claudeSupport?.afterNightly(BUILD);
     void Promise.race([signedIn.catch(() => undefined), Bun.sleep(20_000)]).then(() => resumeJobs(app));
     wakeAfterTrouble(app);
+    // A hold names what its JavaScript was in (#26), now the beat that lets the samples go runs (wakeAfterTrouble).
+    thread.sampleHolds();
   };
   if (asked.length === 0) afterListen();
   else {

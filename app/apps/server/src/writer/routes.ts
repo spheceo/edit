@@ -221,10 +221,9 @@ async function prepareScript(context: Context) {
 export function routes(router: Router<App>): void {
   router
     .get("/api/writer/scripts", ({ app }) =>
-      answer(() => {
+      answer(async () => {
         const data = dataOf(app);
-        return store
-          .list(data)
+        return (await store.listAsync(data))
           .filter((row) => can.sees(row))
           .map((row) => {
             const refusal = cloud.refused(row.id);

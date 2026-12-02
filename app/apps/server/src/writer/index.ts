@@ -47,7 +47,9 @@ export function start(app: App, options: { trials?: boolean } = {}): void {
   // Every save names a Drive folder case's master in Edit's originals, so Start the edit finds it on any Mac;
   // scripts saved before that (Nov 4) are named once now, before anything else writes them.
   store.hooks.withSharedKeys = handoff.withSharedKeys;
-  handoff.stampAll(data);
+  // Read in the background, a script at a time (store.prime: a start parsed every script in one go), which also
+  // readies Home's list of them.
+  void store.prime(data, handoff.stampOld).catch((error: unknown) => diag.warn("writer", `reading the scripts here: ${diag.messageOf(error)}`));
   // And a master named while it went up whose upload a restart or a failed try came between: named once it's up.
   void handoff.settlePending(data);
   // Claude's jobs are written down in Edit's job table, so a restart carries them on (work.ts), and stopped where they are before Edit restarts itself.

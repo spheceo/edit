@@ -302,7 +302,7 @@ export async function list(
   // This Mac's copies: one changed here since the cloud's (a rename, a new category) shows as it is here until its push lands.
   let here = new Map<string, { title: string; kind: string | undefined; updatedAt: number; note: string; test: boolean; shown: boolean; channel: string | undefined }>();
   try {
-    const local = writerStore.list(writerStore.dataDir(app.store.home));
+    const local = await writerStore.listAsync(writerStore.dataDir(app.store.home));
     sources = new Set(local.flatMap((one) => (one.inCommentary ? [one.id] : [])));
     here = new Map(local.map((one) => [one.id, { title: one.title, kind: one.kind, updatedAt: one.updatedAt, note: one.note ?? "", test: one.test === true, shown: one.shown === true, channel: one.channel }]));
   } catch {

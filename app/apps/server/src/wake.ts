@@ -54,6 +54,8 @@ function start(): void {
     const busy = used - cpu;
     last = now;
     cpu = used;
+    // The thread's samples since the last beat (thread.ts `sampleHolds`): let go of every beat, kept only for a hold.
+    const traces = thread.drain();
     // Asleep or frozen, the process used almost no processor time across the gap; a server that was only busy (a
     // long synchronous step) used most of it, and isn't a wake (verify.md finding 10: 10–12 s stalls taken as sleeps).
     if (gap > GAP_MS.value && busy < gap * 0.25) woke(gap);
@@ -62,7 +64,7 @@ function start(): void {
     // one INFO line each, naming nothing).
     // A gap in which the process hardly worked isn't counted as one: a short sleep, a Mac napping its timers, or the
     // thread waiting on a program it started; said plainly, so that last one can still be found.
-    else if (gap - BEAT_MS >= thread.HELD_MS && busy >= (gap - BEAT_MS) * 0.25) thread.held(gap - BEAT_MS, busy);
+    else if (gap - BEAT_MS >= thread.HELD_MS && busy >= (gap - BEAT_MS) * 0.25) thread.held(gap - BEAT_MS, busy, traces);
     else if (gap - BEAT_MS >= thread.HELD_MS) diag.info("wake", `the server's thread had no turn for ${diag.human(gap - BEAT_MS)} with little work done (${Math.round(busy)} ms of processor time): asleep, napping, or waiting on a program it started`);
   }, BEAT_MS);
   timer.unref?.();

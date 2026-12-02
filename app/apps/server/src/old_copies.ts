@@ -53,6 +53,8 @@ const day = (ms: number): string => new Date(ms).toLocaleDateString("en-GB", { d
 
 /** Folds every old copy on this machine; answers how many went. */
 export async function fold(app: App): Promise<number> {
+  // The scripts read a breath at a time first (writer/store.ts `prime`), so the list below only looks at their stamps.
+  await scripts.prime(scripts.dataDir(app.store.home));
   return (await foldEdits(app)) + foldScripts(app);
 }
 

@@ -90,8 +90,8 @@ test("a script shared before Nov 4 (or pulled from an older Edit) names its fold
     // Start the edit reads it named, without waiting for a save.
     expect(toParsed(await fetchScript(ID, home)).blocks[0]).toMatchObject({ file: `sha256:${hash}` });
 
-    // The start's repair writes it into the body, which syncs to every Mac.
-    handoff.stampAll(store.dataDir(home));
+    // The start's repair (its read of every script, in the background) writes it into the body, which syncs to every Mac.
+    await store.prime(store.dataDir(home), handoff.stampOld);
     expect(store.read(dir).parts?.[0]).toMatchObject({ mediaSource: `sha256:${hash}`, originalKey: key });
 
     // A pull from an older Edit drops it again: the next save puts it back.

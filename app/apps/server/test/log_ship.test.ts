@@ -156,6 +156,8 @@ test("what's sent is scrubbed and gzipped: the log, a crash report once, and the
     fs.writeFileSync(log, `${line(1, "WARN", "cloud")}2026-11-15 10:00:02.000 ERROR [cloud] upload of https://r2.example/x?X-Amz-Signature=secret failed\n  at a stack line\n`);
     fs.writeFileSync(join(reports, "edit-2026-11-15-100000.ips"), '{"app_name":"edit"}\n{"note":"see https://example.com/?token=abc"}');
     fs.writeFileSync(join(reports, "Safari-2026-11-15-100000.ips"), "not ours");
+    // The timings beside the log (trace.ts): sent the same way.
+    fs.writeFileSync(join(home, "logs", "timings.jsonl"), `${JSON.stringify({ id: "export-a", job: "export-a", parent: null, kind: "export", name: "export", start: 1, ms: 5, wait_ms: 0, outcome: "failed", reason: "could not decode https://r2.example/x?X-Amz-Signature=secret" })}\n`);
     fs.writeFileSync(join(home, "logs", "running.json"), JSON.stringify({ pid: process.pid + 1, started: Date.now() - 60_000, build: "nightly-79" }));
     lastRun.begin(home, reports);
     accounts.signedInForTests(["use"]);
@@ -166,7 +168,8 @@ test("what's sent is scrubbed and gzipped: the log, a crash report once, and the
     const sentOnce = [...mock.cloud.objects.keys()].filter((key) => key.startsWith("edit/reports/")).sort();
     await logShip.ship();
     expect([...mock.cloud.objects.keys()].filter((key) => key.startsWith("edit/reports/")).sort()).toEqual(sentOnce);
-    expect(sentOnce.filter((key) => key.startsWith("edit/reports/logs/kenobi/"))).toHaveLength(1);
+    expect(sentOnce.filter((key) => key.startsWith("edit/reports/logs/kenobi/") && key.endsWith(".log.gz"))).toHaveLength(1);
+    expect(sentOnce.filter((key) => key.startsWith("edit/reports/logs/kenobi/") && key.endsWith(".timings.gz"))).toHaveLength(1);
     expect(sentOnce.filter((key) => key.startsWith("edit/reports/crashes/kenobi/") && key.endsWith("-edit-2026-11-15-100000.ips.gz"))).toHaveLength(1);
     expect(sentOnce.filter((key) => key.endsWith("-stopped.txt.gz"))).toHaveLength(1);
     expect(sentOnce.some((key) => key.includes("Safari"))).toBe(false);
@@ -187,6 +190,10 @@ test("what's sent is scrubbed and gzipped: the log, a crash report once, and the
     expect(all).toContain("upload of <url> failed");
     expect(chunks[0]!.notes[0]).toContain("Edit's log from kenobi");
     expect(chunks[1]!.lines).toEqual([line(3).trimEnd()]);
+    const timings = (await logShip.pullTimings("kenobi", Date.now() - 3_600_000, inbox)).map(logShip.readSent);
+    expect(timings).toHaveLength(1);
+    expect(timings[0]!.notes[0]).toContain("Edit's timings from kenobi");
+    expect(timings[0]!.lines.map((one) => JSON.parse(one) as { reason: string })).toEqual([expect.objectContaining({ id: "export-a", reason: "could not decode <url>" })]);
     const crashes = (await logShip.pullCrashes("kenobi", 7, join(box.dir, "crashes"))).map(logShip.readSent);
     const crashText = crashes.map((one) => [...one.notes, ...one.lines].join("\n")).join("\n");
     expect(crashText).not.toContain("token=abc");

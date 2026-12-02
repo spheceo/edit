@@ -88,6 +88,7 @@ import * as writerStore from "./writer/store.ts";
 import * as ideas from "./ideas/index.ts";
 import * as thumbnails from "./thumbnails/index.ts";
 import * as oldCopies from "./old_copies.ts";
+import * as trace from "./trace.ts";
 import { BUILD, NIGHTLY, RELEASE } from "./version.ts";
 import { transcriptWords } from "./sound_room.ts";
 
@@ -333,6 +334,8 @@ export function start(home: string, host: string | null, port: number): { app: A
 
 function startHere(home: string, host: string | null, port: number): { app: App; servers: Server<unknown>[] } {
   diag.open(home);
+  // Every stage's time, beside the log (trace.ts).
+  trace.openFile(home);
   // A stop asked for while starting is a quit too, said in the log (Nov 29: a run stopped 0.1 s after it started,
   // before its handlers were there, and the next start would have called it a crash); the full quit takes over below.
   let onSignal: (code: number, why: string) => void = (code, why) => {
@@ -537,7 +540,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     void (async () => {
       try {
         // Edits' and scripts' locks let go together, inside the quit budget; the log's last lines go up beside them (at most 3 s).
-        await Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), logShip.finish(), farm.shutdown(), events.drained()]);
+        // The timings held for their next write go first, so they leave with the log (trace.ts).
+        await Promise.all([seams.cloudProjects.shutdown(), writerLocks.releaseAll(), trace.flush().then(() => logShip.finish()), farm.shutdown(), events.drained()]);
       } catch (error) {
         if (!seams.isUnavailable(error)) diag.warn("cloud", `on the way out: ${diag.messageOf(error)}`);
       }

@@ -1,0 +1,187 @@
+// trace.ts and trace_read.ts: spans nest (through awaits and timers), waiting is told from working and rolls up, a
+// failure and a cancel are said as such, the file is written off the thread and set aside, and a job reads back as a
+// waterfall and as per-stage timings.
+
+import { afterEach, expect, test } from "bun:test";
+import * as fs from "node:fs";
+
+import * as diag from "../src/diag.ts";
+import * as trace from "../src/trace.ts";
+import * as traceRead from "../src/trace_read.ts";
+import { join } from "../src/paths.ts";
+import { scratch } from "./helpers/home.ts";
+import { fixture } from "./helpers/trace_fixture.ts";
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+afterEach(() => trace.resetForTests());
+
+async function written(home: string): Promise<trace.SpanRecord[]> {
+  await trace.flush();
+  return traceRead.read(join(home, "logs"));
+}
+
+test("stages nest under their job through awaits and timers, and waiting is told from working", async () => {
+  const { dir, cleanup } = scratch("trace");
+  try {
+    trace.openFile(dir);
+    const job = trace.job("export", "export", { id: "export-t1", key: "export:p1", subject: "p1", title: "Boyfriends" });
+    await trace.within(job, async () => {
+      await trace.wait("the export slot", () => sleep(30));
+      await trace.step("plan", async () => {
+        // A timer's callback is still under the stage.
+        await new Promise<void>((resolve) => setTimeout(() => {
+          trace.attrs({ chunks: 3 });
+          resolve();
+        }, 5));
+      });
+      const chunk = trace.current()!.tally("chunk");
+      for (let n = 0; n < 3; n++) chunk.add(10, 2);
+      // A stage marked waiting for part of its life.
+      const upload = trace.current()!.child("upload");
+      upload.waiting("the line");
+      await sleep(20);
+      upload.working();
+      await sleep(5);
+      upload.end();
+    });
+    job.end();
+    const spans = await written(dir);
+    const byName = (name: string) => spans.find((span) => span.name === name)!;
+    const root = byName("export");
+    expect(root.id).toBe("export-t1");
+    expect(root.job).toBe("export-t1");
+    expect(root.outcome).toBe("ok");
+    expect(byName("plan").parent).toBe("export-t1");
+    expect(byName("plan").attrs).toEqual({ chunks: 3 });
+    const slot = byName("the export slot");
+    expect(slot.wait).toBe(true);
+    expect(slot.wait_ms).toBe(slot.ms);
+    expect(byName("chunk")).toMatchObject({ n: 3, ms: 30, wait_ms: 6, max_ms: 10 });
+    const upload = byName("upload");
+    expect(upload.wait_ms).toBeGreaterThanOrEqual(15);
+    expect(upload.wait_ms).toBeLessThan(upload.ms);
+    // The job's wait is all of its stages' (by what), never more than its time.
+    expect(root.waits?.["the export slot"]).toBeGreaterThanOrEqual(25);
+    expect(root.waits?.["the line"]).toBeGreaterThanOrEqual(15);
+    expect(root.waits?.chunk).toBe(6);
+    expect(root.wait_ms).toBeLessThanOrEqual(root.ms);
+    // Its line in the human log: id, outcome, what it waited on, where the time went.
+    const line = diag.lines(20).find((one) => one.message.startsWith("export export-t1 (Boyfriends) done in"));
+    expect(line?.message).toContain("most time:");
+  } finally {
+    cleanup();
+  }
+});
+
+test("a failed stage and a cancelled job are said as such; a job inside another has it as its parent", async () => {
+  const { dir, cleanup } = scratch("trace");
+  try {
+    trace.openFile(dir);
+    const task = trace.job("task", "export task", { id: "task-abcde", attrs: { task: "uuid-1" } });
+    let inner: trace.Span | null = null;
+    await trace.within(task, async () => {
+      await expect(trace.step("join", async () => {
+        throw new Error("joined 33826 frames, not 33786");
+      })).rejects.toThrow("33786");
+      inner = trace.job("export", "export", { subject: "p2" });
+      trace.within(inner, () => trace.step("sound", () => 1));
+      inner.fail(new Error("cancelled"));
+    });
+    task.end("failed", "the export was cancelled");
+    const spans = await written(dir);
+    const join_ = spans.find((span) => span.name === "join")!;
+    expect(join_.outcome).toBe("failed");
+    expect(join_.reason).toBe("joined 33826 frames, not 33786");
+    const exported = spans.find((span) => span.id === inner!.id)!;
+    expect(exported.outcome).toBe("cancelled");
+    expect(exported.parent).toBe("task-abcde");
+    expect(exported.job).toBe(exported.id);
+    expect(diag.lines(30).some((one) => one.level === "warn" && one.message.includes("task-abcde · join failed after"))).toBe(true);
+    // The task's timeline holds the export it started, nested; the export's holds only itself.
+    const line = traceRead.timeline(spans, "abcde")!;
+    expect(line.job.id).toBe("task-abcde");
+    expect(line.spans[0]!.name).toBe("export task");
+    expect(line.spans.map((span) => span.name).sort()).toEqual(["export", "export task", "join", "sound"]);
+    expect(traceRead.timeline(spans, "uuid-1")!.job.id).toBe("task-abcde");
+    expect(traceRead.timeline(spans, inner!.id)!.spans.map((span) => span.name)).toEqual(["export", "sound"]);
+    expect(traceRead.timeline(spans, "p2")!.job.id).toBe(inner!.id);
+  } finally {
+    cleanup();
+  }
+});
+
+test("with no span open, step and wait just run; the engine's timings go under the project's open job", async () => {
+  const { dir, cleanup } = scratch("trace");
+  try {
+    trace.openFile(dir);
+    expect(trace.step("alone", () => 7)).toBe(7);
+    expect(await trace.wait("nothing", async () => 8)).toBe(8);
+    trace.fromEngine("export", "export: join", 120, undefined, "nobody's");
+    const job = trace.job("export", "export", { subject: "p3" });
+    trace.fromEngine("export", "export: join", 120, undefined, "p3", { frames: 300 });
+    trace.fromEngine("export", "export: video", 50, "p3: cancelled", "p3");
+    expect(trace.find("export", "p3")).toBe(job);
+    expect(trace.openRecords().map((span) => span.outcome)).toEqual(["running"]);
+    job.end();
+    expect(trace.find("export", "p3")).toBeNull();
+    const spans = await written(dir);
+    expect(spans.map((span) => span.name).sort()).toEqual(["export", "join", "video"]);
+    expect(spans.find((span) => span.name === "join")).toMatchObject({ ms: 120, parent: job.id, attrs: { frames: 300 } });
+    expect(spans.find((span) => span.name === "video")!.outcome).toBe("cancelled");
+  } finally {
+    cleanup();
+  }
+});
+
+test("the file is set aside past its size, and a cut-short line is skipped on reading", async () => {
+  const { dir, cleanup } = scratch("trace");
+  const was = { ...trace.rotation };
+  try {
+    trace.rotation.bytes = 600;
+    trace.rotation.kept = 2;
+    trace.openFile(dir);
+    for (let n = 0; n < 12; n++) {
+      trace.job("render", "render", { id: `render-${n}` }).end();
+      await trace.flush();
+    }
+    const logs = join(dir, "logs");
+    expect(fs.existsSync(join(logs, "timings.jsonl.1"))).toBe(true);
+    expect(fs.existsSync(join(logs, "timings.jsonl.2"))).toBe(true);
+    expect(fs.existsSync(join(logs, "timings.jsonl.3"))).toBe(false);
+    fs.appendFileSync(join(logs, "timings.jsonl"), '{"id":"cut');
+    const spans = await traceRead.read(logs);
+    expect(spans.length).toBeGreaterThan(0);
+    expect(spans.every((span) => span.id.startsWith("render-"))).toBe(true);
+    expect(spans.some((span) => span.id === "render-11")).toBe(true);
+  } finally {
+    Object.assign(trace.rotation, was);
+    cleanup();
+  }
+});
+
+test("a job reads as a waterfall that fits the terminal, and stages as timings", () => {
+  const spans = fixture();
+  const line = traceRead.timeline(spans, "k2m9qa")!;
+  const text = traceRead.timelineText(line, 80);
+  for (const row of text.split("\n")) expect(row.length).toBeLessThanOrEqual(80);
+  expect(text).toContain("export export-k2m9qa · Boyfriends (p1794436996566-38)");
+  expect(text).toContain("done in 4 min 12 s · waited 1 min 01 s (24%)");
+  expect(text).toMatch(/\+0\.0s\s+58\.0s\s+58\.0s\s+waiting for the export slot/u);
+  expect(text).toMatch(/\+58\.0s\s+1\.2s\s+1\.2s\s+plan/u);
+  // Six chunks: three shown, the rest one row.
+  expect(text).toContain("chunk (3 more) ×3, worst 17.0s");
+  expect(text).toContain("join  FAILED: joined 33826 frames, not 33786");
+  expect(text).toContain("Where the time went: chunk 1 min 45 s (42%),\n  waiting for the export slot 58.0 s (23%), render 15.0 s (6%)");
+  const { jobs, stages } = traceRead.stats(spans, { category: "export" });
+  expect(jobs).toEqual([expect.objectContaining({ kind: "export", name: "export", count: 1, max_ms: 252_000, waits_on: "the export slot" })]);
+  const chunk = stages.find((one) => one.name === "chunk")!;
+  expect(chunk).toMatchObject({ count: 6, median_ms: 18_000, p90_ms: 20_000, max_ms: 20_000, total_ms: 105_000, wait_ms: 3000 });
+  expect(stages.find((one) => one.name === "waiting for the export slot")!.wait_share).toBe(1);
+  expect(traceRead.stats(spans, { name: "^jo" }).stages.map((one) => one.name)).toEqual(["join"]);
+  expect(traceRead.stats(spans, { category: "turn" }).stages).toEqual([]);
+  const said = traceRead.statsText(traceRead.stats(spans), 100);
+  expect(said).toContain("export: 1 · typical 4 min 12 s · worst 4 min 12 s · 24% waiting (mostly on the export slot)");
+  expect(said).toMatch(/6\s+18\.0s\s+20\.0s\s+20\.0s\s+1m45s\s+3%\s+export: chunk/u);
+  for (const row of said.split("\n")) expect(row.length).toBeLessThanOrEqual(100);
+});

@@ -7,7 +7,8 @@
 // on the way out (within `timing.quitMs`). Under edit/reports/, so anyone
 // signed in writes and only an admin reads or lists (the relay's authz.ts);
 // R2 keeps them 30 days (a lifecycle rule on each prefix). Read with
-// scripts/remote.ts `logs` and `crashes`.
+// `edit logs --mac`, `edit timeline --mac`, `edit timings --mac` (log_read.ts) and scripts/remote.ts `crashes`.
+// The timings trace.ts writes (timings.jsonl) go the same way beside the log, as `<time>.timings.gz`.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -17,6 +18,7 @@ import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
 import { writeAtomic } from "./files.ts";
 import * as lastRun from "./last_run.ts";
+import * as trace from "./trace.ts";
 import { join } from "./paths.ts";
 import { slug } from "./problem_reports.ts";
 import { BUILD } from "./version.ts";
@@ -44,6 +46,8 @@ export interface Mark {
 /** What's been sent, kept in `<home>/logs/shipped.json` across restarts. */
 interface Shipped {
   log: Mark | null;
+  /** Where timings.jsonl was sent up to. */
+  timings: Mark | null;
   /** The crash reports sent (their file names), the latest 200. */
   crashes: string[];
   /** When the crash reports were last looked at. */
@@ -57,14 +61,15 @@ function statePath(home: string): string {
 function readState(home: string): Shipped {
   try {
     const value = JSON.parse(fs.readFileSync(statePath(home), "utf8")) as Partial<Shipped>;
-    const log = value.log;
+    const mark = (one: Mark | null | undefined) => (one !== null && typeof one === "object" && typeof one.ino === "number" && typeof one.offset === "number" ? { ino: one.ino, offset: one.offset } : null);
     return {
-      log: log !== null && typeof log === "object" && typeof log.ino === "number" && typeof log.offset === "number" ? { ino: log.ino, offset: log.offset } : null,
+      log: mark(value.log),
+      timings: mark(value.timings),
       crashes: Array.isArray(value.crashes) ? value.crashes.filter((name): name is string => typeof name === "string") : [],
       crashesAt: typeof value.crashesAt === "number" ? value.crashesAt : null,
     };
   } catch {
-    return { log: null, crashes: [], crashesAt: null };
+    return { log: null, timings: null, crashes: [], crashesAt: null };
   }
 }
 
@@ -84,6 +89,12 @@ export function timeName(at: number): string {
 export function chunkKey(machine: string, at: number): string {
   const time = timeName(at);
   return `${LOGS}${slug(machine)}/${time.slice(0, 10)}/${time}.log.gz`;
+}
+
+/** Where a chunk of `machine`'s timings (trace.ts) sent at `at` goes: beside its log's. */
+export function timingsKey(machine: string, at: number): string {
+  const time = timeName(at);
+  return `${LOGS}${slug(machine)}/${time.slice(0, 10)}/${time}.timings.gz`;
 }
 
 /** Where a crash report (or the stopped note, `stopped.txt`) from `machine` goes, named by when it was written. */
@@ -125,8 +136,8 @@ export interface Collected {
  * bytes, the newest, and only whole lines (one being written waits for the
  * next send). Null when there's no log.
  */
-export function collect(dir: string, mark: Mark | null, max = MAX_CHUNK, kept = diag.rotation.kept): Collected | null {
-  const path = join(dir, "edit.log");
+export function collect(dir: string, mark: Mark | null, max = MAX_CHUNK, kept = diag.rotation.kept, file = "edit.log"): Collected | null {
+  const path = join(dir, file);
   let fd: number;
   try {
     fd = fs.openSync(path, "r");
@@ -313,12 +324,28 @@ async function put(key: string, text: string, signal?: AbortSignal): Promise<voi
 async function sendLog(here: Place, signal?: AbortSignal): Promise<void> {
   const state = readState(here.home);
   const got = collect(join(here.home, "logs"), state.log);
-  if (got === null) return;
-  if (got.bytes.length > 0) {
-    const now = Date.now();
-    await put(chunkKey(here.machine, now), chunkText(here.machine, now, got), signal);
+  if (got !== null) {
+    if (got.bytes.length > 0) {
+      const now = Date.now();
+      await put(chunkKey(here.machine, now), chunkText(here.machine, now, got), signal);
+    }
+    writeState(here.home, { ...readState(here.home), log: got.next });
   }
-  writeState(here.home, { ...readState(here.home), log: got.next });
+  // The timings since the last send, the same way (what's held in memory written first).
+  await trace.flush();
+  const timings = collect(join(here.home, "logs"), state.timings, MAX_CHUNK, trace.rotation.kept, trace.FILE);
+  if (timings === null) return;
+  if (timings.bytes.length > 0) {
+    const now = Date.now();
+    await put(timingsKey(here.machine, now), timingsText(here.machine, now, timings), signal);
+  }
+  writeState(here.home, { ...readState(here.home), timings: timings.next });
+}
+
+/** A timings chunk as it's sent: a `# ` line saying whose and when, then its spans (a JSON line each), scrubbed. */
+export function timingsText(machine: string, at: number, collected: Pick<Collected, "bytes" | "why">): string {
+  const said = [`# Edit's timings from ${machine} · ${BUILD} · sent ${new Date(at).toISOString()} · times UTC${utcOffset(at)}`, ...collected.why.map((why) => `# ${why}`)];
+  return `${said.join("\n")}\n${scrubLines(collected.bytes.toString("utf8"))}`;
 }
 
 /** The note of a run that stopped without quitting: when, macOS's crash report's words, and its log's last lines. */
@@ -384,9 +411,14 @@ async function sendCrashes(here: Place, dir: string, signal?: AbortSignal): Prom
 
 // ---------------------------------------------------------------- reading them (an admin, scripts/remote.ts)
 
-/** `mac`'s (its slug's) chunks sent since `from`, fetched to `dir` (each once: a chunk never changes), oldest first. */
+/** `mac`'s (its slug's) log chunks sent since `from`, fetched to `dir` (each once: a chunk never changes), oldest first. */
 export async function pullLogs(mac: string, from: number, dir: string, now = Date.now()): Promise<string[]> {
-  return pull(LOGS, mac, from, dir, now);
+  return pull(LOGS, mac, from, dir, now, ".log.gz");
+}
+
+/** `mac`'s timings chunks sent since `from`, fetched to `dir`, oldest first. */
+export async function pullTimings(mac: string, from: number, dir: string, now = Date.now()): Promise<string[]> {
+  return pull(LOGS, mac, from, dir, now, ".timings.gz");
 }
 
 /** `mac`'s crash reports and stopped notes of the last `days` days, fetched to `dir`, oldest first. */
@@ -394,13 +426,13 @@ export async function pullCrashes(mac: string, days: number, dir: string, now = 
   return pull(CRASHES, mac, now - days * DAY, dir, now);
 }
 
-async function pull(prefix: string, mac: string, from: number, dir: string, now: number): Promise<string[]> {
+async function pull(prefix: string, mac: string, from: number, dir: string, now: number, ending = ""): Promise<string[]> {
   fs.mkdirSync(dir, { recursive: true });
   const keys: string[] = [];
   for (let at = Date.parse(new Date(from).toISOString().slice(0, 10)); at <= now; at += DAY) {
     for (const object of await cloud.list(`${prefix}${mac}/${new Date(at).toISOString().slice(0, 10)}/`)) {
       const time = keyTime(object.key);
-      if (time !== null && time >= from) keys.push(object.key);
+      if (time !== null && time >= from && object.key.endsWith(ending)) keys.push(object.key);
     }
   }
   const out: string[] = [];
@@ -437,8 +469,13 @@ export function lineTime(line: string, tz: number): number | null {
  * entry with its continuation lines; the last `limit` entries, and how many
  * matched.
  */
-export function pick(chunks: { tz: number | null; lines: string[] }[], options: { from: number; level?: string; area?: string; grep?: string; limit: number }): { matched: number; lines: string[] } {
+export function pick(
+  chunks: { tz: number | null; lines: string[] }[],
+  options: { from: number; to?: number; level?: string; area?: string; grep?: string; limit: number; test?: (entry: string[], at: number) => boolean },
+): { matched: number; lines: string[] } {
   const grep = options.grep === undefined ? null : new RegExp(options.grep, "i");
+  // Several areas at once: `export,agent`.
+  const areas = options.area === undefined ? null : options.area.split(",").map((one) => one.trim()).filter(Boolean);
   const levels = options.level === "error" ? ["ERROR"] : options.level === "warn" ? ["WARN", "ERROR"] : null;
   const entries: string[][] = [];
   let matched = 0;
@@ -451,9 +488,11 @@ export function pick(chunks: { tz: number | null; lines: string[] }[], options: 
       const keep =
         at !== null &&
         at >= options.from &&
+        (options.to === undefined || at <= options.to) &&
         (levels === null || levels.some((one) => head.includes(` ${one} [`))) &&
-        (options.area === undefined || head.includes(` [${options.area}] `)) &&
-        (grep === null || grep.test(entry.join("\n")));
+        (areas === null || areas.some((area) => head.includes(` [${area}] `))) &&
+        (grep === null || grep.test(entry.join("\n"))) &&
+        (options.test === undefined || options.test(entry, at));
       if (keep) {
         matched++;
         entries.push(entry);

@@ -12,6 +12,7 @@ import * as diag from "../diag.ts";
 import { savedExportFolder } from "../export_folder.ts";
 import * as folderAccess from "../folder_access.ts";
 import * as thread from "../thread.ts";
+import * as trace from "../trace.ts";
 import * as mapTiles from "../map_tiles.ts";
 import { isBug, panicResponse } from "../guard.ts";
 import * as mcp from "../mcp/index.ts";
@@ -151,7 +152,9 @@ export async function respond(
         });
         // Said as it starts: a handler that keeps the server's thread is named by the hold's line (thread.ts).
         thread.note(`${method} ${route}`);
-        const answer = await match.route.handler({
+        // A call from our own work carrying its span (farm/run.ts `local`): what the route starts is under it (trace.ts).
+        const under = trace.get(request.headers.get(trace.HEADER));
+        const answer = await trace.within(under, () => match.route.handler({
           app,
           request,
           peerAddress: server?.requestIP(request)?.address ?? null,
@@ -161,7 +164,7 @@ export async function respond(
           query: url.searchParams,
           bodyLimit: match.route.bodyLimit,
           upgrade: (data) => server?.upgrade(request, { data: data as Socket }) ?? false,
-        });
+        }));
         response = answer === undefined ? undefined : await compressed(request, answer);
       } else if (match.kind === "method") {
         response = new Response(null, { status: 405, headers: { allow: match.allowed.join(",") } });

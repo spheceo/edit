@@ -297,14 +297,21 @@ export function gist(text: string, max = 600): string {
   return kept.join("; ") + (left > 0 ? ` (and ${left} more line${left === 1 ? "" : "s"})` : "");
 }
 
+/** Who hears the engine's timings of a project's stages (trace.ts sets it: diag can't import trace, which imports diag). */
+export const engineTimings: { heard: ((area: string, name: string, ms: number, failure: string | undefined, subject: string, attrs: string | undefined) => void) | null } = { heard: null };
+
 /** Where native log lines go (`native.init({log})`): logged, scrubbed, timings kept. */
 export function nativeLog(
   line:
     | { level: Level; area: string; message: string }
-    | { timing: true; area: string; name: string; ms: number; failure?: string },
+    | { timing: true; area: string; name: string; ms: number; failure?: string; subject?: string; attrs?: string },
 ): void {
   if ("timing" in line) {
-    record(line.area, line.name, line.ms, line.failure === undefined ? null : scrub(line.failure));
+    // A stage the engine timed on a project: also under that project's open job (trace.ts `fromEngine`).
+    if (line.subject !== undefined && line.subject !== null) engineTimings.heard?.(line.area, line.name, line.ms, line.failure ?? undefined, line.subject, line.attrs ?? undefined);
+    // Its per-chunk spans go to the trace alone: one a chunk is no line for the timings table.
+    if (line.name.endsWith(": chunk")) return;
+    record(line.area, line.name, line.ms, line.failure === undefined || line.failure === null ? null : scrub(line.failure));
   } else {
     log(line.level, line.area, scrub(line.message));
   }

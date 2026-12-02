@@ -248,9 +248,9 @@ test("a render made on another computer whose code comes down on a first open is
     spyOn(relay, "cloudEnabled").mockReturnValue(true),
     spyOn(agentLibrary, "versions").mockResolvedValue([version]),
     spyOn(agentLibrary, "version").mockResolvedValue({ item: { key: item, current: 3 }, version } as unknown as Awaited<ReturnType<typeof agentLibrary.version>>),
-    spyOn(agentLibrary, "fetchInto").mockImplementation(async (_key, n, dir) => {
+    spyOn(agentLibrary, "fetchVersion").mockImplementation(async (given, dir) => {
       // The version in use (here the render's own, which is what makes it this code's).
-      expect(n).toBeNull();
+      expect(given.n).toBe(3);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(join(dir, "scene.html"), GOOD);
       return version;
@@ -269,6 +269,8 @@ test("a render made on another computer whose code comes down on a first open is
     expect(fs.existsSync(effects.folder(app.store, id, "bar"))).toBe(false);
     await effects.bringUpToDate(app, id);
     expect(fs.readFileSync(join(effects.folder(app.store, id, "bar"), "scene.html"), "utf8")).toBe(GOOD);
+    // The one in use is the render's own: one question of the cloud, not its every version too (the #43 review).
+    expect(spies[1]).not.toHaveBeenCalled();
     const media = app.store.get(id)!.project.media.find((one) => one.id === "m1")!;
     expect(media.kind).toBe("video");
     expect(media.path).toBe(render);
@@ -307,12 +309,11 @@ test("a finished edit's render comes down with its own code, not a version \"in 
     spyOn(relay, "cloudEnabled").mockReturnValue(true),
     spyOn(agentLibrary, "versions").mockImplementation(async () => versions),
     spyOn(agentLibrary, "version").mockImplementation(async () => ({ item: { key: item, current: inUse.n }, version: inUse }) as unknown as Awaited<ReturnType<typeof agentLibrary.version>>),
-    spyOn(agentLibrary, "fetchInto").mockImplementation(async (_key, n, dir) => {
-      fetched.push(n);
-      const which = n === null ? inUse : versions.find((one) => one.n === n)!;
+    spyOn(agentLibrary, "fetchVersion").mockImplementation(async (given, dir) => {
+      fetched.push(given.n);
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(join(dir, "scene.html"), texts.get(which.n)!);
-      return which;
+      fs.writeFileSync(join(dir, "scene.html"), texts.get(given.n)!);
+      return given;
     }),
   ];
   try {
@@ -355,7 +356,7 @@ test("a finished edit's render comes down with its own code, not a version \"in 
     fs.rmSync(effects.folder(app.store, id, "bar"), { recursive: true });
     effects.forgetCloudForTests();
     await effects.bringDown(app, id);
-    expect(fetched.at(-1)).toBeNull();
+    expect(fetched.at(-1)).toBe(9);
     expect(fs.readFileSync(join(effects.folder(app.store, id, "bar"), "scene.html"), "utf8")).toBe(NEXT);
   } finally {
     for (const spy of spies) spy.mockRestore();

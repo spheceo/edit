@@ -2605,11 +2605,18 @@ const bringWaiting = new Set<() => void>();
 
 /** A turn to bring a project's effects down: at once when it's worked on here, else when fewer than `PROJECTS_AT_ONCE` go. Its end, to call once done. */
 export async function bringTurn(app: App, project: string): Promise<() => void> {
-  // Ends when another pass ends, or after a second, to look again.
+  // Ends when another pass ends, or after a second, to look again: either way its waker goes, so a project waiting
+  // long leaves one behind, not one a second (the #43 review).
   const look = () =>
     new Promise<void>((resolve) => {
-      bringWaiting.add(resolve);
-      setTimeout(resolve, 1_000).unref?.();
+      const wake = () => {
+        clearTimeout(timer);
+        bringWaiting.delete(wake);
+        resolve();
+      };
+      const timer = setTimeout(wake, 1_000);
+      timer.unref?.();
+      bringWaiting.add(wake);
     });
   for (;;) {
     if (workedOnHere(app, project)) return () => {};
@@ -2622,8 +2629,7 @@ export async function bringTurn(app: App, project: string): Promise<() => void> 
     if (ended) return;
     ended = true;
     bringingNow -= 1;
-    for (const wake of bringWaiting) wake();
-    bringWaiting.clear();
+    for (const wake of [...bringWaiting]) wake();
   };
 }
 /** Effects already looked for in V2's cloud (`project/name/render key/key here`), and when: nothing there to bring. */
@@ -2764,11 +2770,11 @@ async function bringOne(app: App, project: string, name: string, rendered: strin
   if (!fs.existsSync(dir)) {
     const asked = `${project}/${name}/${rendered}/none`;
     if (lookedForLately(asked, editing)) return false;
-    // The version to have here (`wantedVersion`); not swapped in over a folder its agent made meanwhile.
-    const versions = rendered === null ? [] : await agentLibrary.versions(item);
-    const inUse = versions.length === 0 ? null : ((await agentLibrary.version(item))?.version ?? null);
-    const want = wantedVersion(versions, inUse, rendered);
-    const came = await agentLibrary.fetchInto(item, want === null || want === inUse ? null : want.n, dir, () => !fs.existsSync(dir));
+    // The version to have here (`wantedVersion`); not swapped in over a folder its agent made meanwhile. One question of
+    // the cloud when the one in use is the render's own or there's no render (nearly always), the versions only else.
+    const inUse = (await agentLibrary.version(item))?.version ?? null;
+    const want = inUse === null || rendered === null || inUse.source === rendered ? inUse : wantedVersion(await agentLibrary.versions(item), inUse, rendered);
+    const came = want === null ? null : await agentLibrary.fetchVersion(want, dir, () => !fs.existsSync(dir));
     if (came === null) {
       lookedFor.set(asked, Date.now());
       return false;
@@ -2811,7 +2817,7 @@ async function bringOne(app: App, project: string, name: string, rendered: strin
   // Where it's edited, only once it's just been taken over: else the older code here is its agent's own.
   const catching = catchingUp.get(project);
   if (editing && (catching === undefined || catching.has(name))) return looked(false);
-  const came = await agentLibrary.fetchInto(item, want.n, dir, () => fs.existsSync(join(dir, ENTRY)) && codeKey(codeIn(dir), frame, fontsUsed(app.store, project, dir)) === here.key);
+  const came = await agentLibrary.fetchVersion(want, dir, () => fs.existsSync(join(dir, ENTRY)) && codeKey(codeIn(dir), frame, fontsUsed(app.store, project, dir)) === here.key);
   if (came === null) return looked(false);
   if (rendered !== null && came.source === rendered) sameFilesHere(app.store, project, name, rendered, frame);
   return looked(true);
@@ -3363,8 +3369,11 @@ function rateArg(project: Project): string {
  * What runs before a project's effects are rendered (by name): what an effect
  * is given from the timeline made again where it changed (effect_inputs.ts:
  * the picture beneath it), so its code, and so its render, is of what's there.
+ * `only`: those effects alone. `redraw`: effects drawn again whatever their
+ * render (one an export found gone or unreadable, `remake`), so what they're
+ * given is made even where their render is of their code.
  */
-export const beforeRenders = new Map<string, (app: App, project: string, only?: ReadonlySet<string>) => Promise<void>>();
+export const beforeRenders = new Map<string, (app: App, project: string, only?: ReadonlySet<string>, redraw?: ReadonlySet<string>) => Promise<void>>();
 
 /**
  * V2's cloud's fonts read once since Edit started (after its sign-in is back):
@@ -3676,6 +3685,8 @@ export async function waitForRenders(app: App, project: string, limitMs: number,
     // by the export itself (`notReady`).
     const rounds = needed(app.store, project).length + 2;
     for (let round = 0; round < rounds; round++) {
+      // Asked again each round: its lock may have come since (an export asked as the project opened).
+      if (round > 0) askedHere(app, project);
       const live = app.store.get(project);
       const only = range === undefined || range === null || live === null ? undefined : graphicsIn(app.store, live.project, range);
       await preparedFor(readyToRender(app, project, only), limitMs, signal);
@@ -3773,6 +3784,12 @@ export async function remake(project: string, name: string, key: string, unreada
   if (!sameCode(project, name, key, current)) throw new Error(`The ${name} effect is still rendering: export again in a minute or two.`);
   // An export waits on it: it goes first, and lands in the project it's asked here for.
   askedHere(app, project);
+  // Drawn again though its render is of its code: what it's given from the timeline (what's beneath it) is made first,
+  // as it isn't for a render that's current (effect_inputs.ts `beneath`, the #43 review).
+  const one = new Set([name]);
+  for (const [what, before] of beforeRenders) {
+    await before(app, project, one, one).catch((error: unknown) => diag.warn("effects", `${project}: before ${name}'s render again (${what}): ${diag.messageOf(error)}`));
+  }
   const done = waitOn(project, name);
   try {
     await renderNow(app, project, name);

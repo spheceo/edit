@@ -3,7 +3,7 @@
 // picture beneath it, rendered there and made again when it changes. On the
 // real engine (its tracker and export), when it's built.
 
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
@@ -12,8 +12,9 @@ import * as vm from "node:vm";
 import { registerEffectTools } from "../src/effect_tools.ts";
 import { stableStringify } from "../src/stable.ts";
 import * as effects from "../src/effects.ts";
-import { beneath, beneathKey, beneathSlot } from "../src/effect_inputs.ts";
+import { beneath, beneathKey, beneathSlot, start as startInputs } from "../src/effect_inputs.ts";
 import { dispatch } from "../src/mcp/index.ts";
+import * as nativeIndex from "../src/native/index.ts";
 import { findAddon, useNative, wrap, type Native } from "../src/native/index.ts";
 import * as tools from "../src/tools.ts";
 import { fixtureHome } from "./helpers/home.ts";
@@ -290,6 +291,21 @@ test("what's beneath a graphic isn't made before its renders while its mark hold
     expect(await beneath(app, id, "glass", true)).toEqual({ made: false, seconds: 1 });
     expect(fs.existsSync(join(dir, "beneath.mp4"))).toBe(false);
     expect(fs.readFileSync(join(dir, ".beneath.json"), "utf8")).toBe(JSON.stringify({ key }));
+    // Before its renders, the same; but drawn again whatever its render (an export found it gone or unreadable,
+    // effects.ts `remake`), it's made first, never drawn over nothing (the #43 review).
+    startInputs();
+    const keep = effects.beforeRenders.get("beneath")!;
+    const planned = spyOn(nativeIndex, "planOffThread").mockImplementation(async () => {
+      throw new Error("planned");
+    });
+    try {
+      await keep(app, id, new Set(["glass"]));
+      expect(planned).not.toHaveBeenCalled();
+      await keep(app, id, new Set(["glass"]), new Set(["glass"]));
+      expect(planned).toHaveBeenCalledTimes(1);
+    } finally {
+      planned.mockRestore();
+    }
   } finally {
     cleanup();
   }

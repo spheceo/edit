@@ -46,7 +46,8 @@
 // rewritten, a backfill's cloud key, footage cleaned; and with it the renders
 // and passes that end in one) goes only once someone works on it here, which
 // is `Entry.worked`: a change of a person's or an agent's landed here (not
-// Edit's own upkeep, `UPKEEP`), or something asked here waits on Edit's own
+// Edit's own upkeep: store.ts `update`'s `background` or `upkeep`, said by
+// whoever saves it), or something asked here waits on Edit's own
 // work (`asked`: an export or a look waiting on its graphics), or an agent
 // turn or a script import runs on it here. It holds until the lock goes, and
 // a restart keeps it while the lock is held. A project made here is worked on
@@ -95,8 +96,6 @@ export { afterLost, isOwnSave, nextAttempt } from "./sync_core.ts";
 const { DEBOUNCE, RENEW_EVERY, VIEWER_TTL, LINGER, CHECK_EVERY } = TIMING;
 /** Retries after a failure wait 5 s, 10 s, 20 s… up to this. */
 export const BACKOFF_MAX = 60_000;
-/** Who saves Edit's own upkeep of a project (cloud_media's footage keys, effects' renders and keys): no one's work on it here. */
-const UPKEEP = new Set(["cloud", "effects"]);
 /** Seconds a lock or status call may take; bodies get longer. */
 const QUICK = TIMING.QUICK / 1000;
 const SLOW = TIMING.SLOW / 1000;
@@ -128,9 +127,10 @@ export interface Saved {
   attempt?: Attempt;
   /**
    * Someone worked on it here since this machine took its lock (`Entry.worked`): kept across a restart while the lock
-   * is, so Edit's own work a turn left (its renders) still lands after one.
+   * is, so Edit's own work a turn left (its renders) still lands after one. Written beside every lock held (false too):
+   * a lock kept by a build from before Dec 2 has none, and is read as worked on (`readSaved`).
    */
-  worked?: true;
+  worked?: boolean;
 }
 
 /** Who may edit a cloud project, as far as this machine knows. */
@@ -488,7 +488,9 @@ function readSaved(value: unknown): Saved | null {
   if (token !== null && typeof token !== "string") return null;
   const saved: Saved = { rev, dirty };
   if (token !== null) saved.token = token;
-  if (fields.worked === true) saved.worked = true;
+  // A lock a build from before #43 kept says nothing of it: that build let Edit's own work go on whatever it held, so
+  // what was left under way then (a turn's renders) goes on after the update, as it would have (the #43 review).
+  if (fields.worked === true || (token !== null && fields.worked === undefined)) saved.worked = true;
   const attempt = fields.attempt as Partial<Attempt> | undefined;
   if (typeof attempt?.base === "number" && typeof attempt.hash === "string") {
     const earlier = Array.isArray(attempt.earlier) ? attempt.earlier.filter((one): one is string => typeof one === "string") : [];
@@ -502,7 +504,7 @@ function writeSaved(saved: Saved): Saved {
   const out: Saved = { rev: saved.rev, dirty: saved.dirty };
   if (saved.token !== undefined) out.token = saved.token;
   if (saved.attempt !== undefined) out.attempt = saved.attempt;
-  if (saved.worked === true) out.worked = true;
+  if (saved.worked === true || saved.token !== undefined) out.worked = saved.worked === true;
   return out;
 }
 
@@ -765,15 +767,15 @@ export class Cloud implements CloudHook {
   }
 
   /**
-   * A project was saved here, by `origin`. A person's or an agent's change (not Edit's own upkeep: `background`, or what
-   * the cloud and the effects write of themselves) makes it worked on here, so Edit's own work on it may go from now.
+   * A project was saved here. `work` (as the store says, from its caller: store.ts `update`'s `background` and
+   * `upkeep`): a person's or an agent's change, not Edit's own upkeep, which makes it worked on here, so Edit's own work
+   * on it may go from now.
    */
-  wrote(id: string, origin?: string, background = false): void {
-    const own = background || (origin !== undefined && UPKEEP.has(origin));
+  wrote(id: string, work = true): void {
     const [flipped, worked] = this.with(id, (entry) => {
       const was = entry.saved.dirty;
       entry.wrote(now());
-      return [!was, !own && entry.workedOn()] as const;
+      return [!was, work && entry.workedOn()] as const;
     }) ?? [false, false];
     if (flipped || worked) this.persist();
     if (worked) this.nowWorked(id);
@@ -782,10 +784,12 @@ export class Cloud implements CloudHook {
 
   /**
    * Someone here asked for work on `id` that Edit's own work does (an export or a look waiting on its graphics, effects.ts
-   * `waitForRenders`): worked on here from now, while this machine holds its lock.
+   * `waitForRenders`): worked on here from now, kept until the lock goes. Asked before its lock is taken here (an export
+   * right after the open, its lock still being asked for), it's kept for when it is: Edit's own work still goes only
+   * once the lock is held (the #43 review). Not while another computer edits it.
    */
   asked(id: string): void {
-    const worked = this.with(id, (entry) => entry.lock.kind === "held" && entry.workedOn()) === true;
+    const worked = this.with(id, (entry) => entry.lock.kind !== "elsewhere" && entry.workedOn()) === true;
     if (!worked) return;
     this.persist();
     this.nowWorked(id);

@@ -131,18 +131,32 @@ async function foldEdits(app: App): Promise<number> {
     const cloudRev = inCloud.find((other) => other.id === copy.id)?.rev ?? null;
     try {
       if (original === undefined) {
-        await app.store.update(copy.id, "cloud", (project) => {
-          project.name = name;
-        });
+        // Edit's own tidying, nobody's work on it here (#43).
+        await app.store.update(
+          copy.id,
+          "cloud",
+          (project) => {
+            project.name = name;
+          },
+          undefined,
+          { upkeep: true },
+        );
         // The original now, for another copy of it.
         here.push({ id: copy.id, name, modified_ms: Date.now() });
         diag.info("copies", `${copy.id}: an old conflicted copy of an edit that's gone, named “${name}” again`);
       } else if (workedIn(app, copy, cloudRev)) {
         // Someone's work: a project of its own, never folded away.
         const kept = `${name} (kept ${day(madeAt(copy.id) ?? copy.modified_ms)})`;
-        await app.store.update(copy.id, "cloud", (project) => {
-          project.name = kept;
-        });
+        // Edit's own tidying, nobody's work on it here (#43).
+        await app.store.update(
+          copy.id,
+          "cloud",
+          (project) => {
+            project.name = kept;
+          },
+          undefined,
+          { upkeep: true },
+        );
         diag.info("copies", `${copy.id}: an old conflicted copy of ${original.id} worked in since it was made, kept as “${kept}”`);
       } else {
         // From the cloud first (one left there would come back down); refused, it waits, and nothing is kept twice.

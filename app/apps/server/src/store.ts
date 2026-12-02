@@ -97,10 +97,10 @@ export interface CloudHook {
    */
   mayWrite(id: string, background?: boolean): Promise<void>;
   /**
-   * A write landed (the push loop picks it up), saved by `origin`; `background` when it's Edit's own work nobody here
-   * asked for (see `mayWrite`).
+   * A write landed (the push loop picks it up). `work`: someone's work on it here (a person's or an agent's change, or
+   * what they asked for), not Edit's own upkeep (`update`'s `background` and `upkeep`).
    */
-  wrote(id: string, origin?: string, background?: boolean): void;
+  wrote(id: string, work?: boolean): void;
   /** A project was made on this machine (a new cloud project). */
   created(id: string): void;
 }
@@ -701,8 +701,13 @@ export class Store {
    * no await between them: another save can't land in between and turn this
    * one into a conflict (edits count and collect as they go, so they aren't
    * run twice).
+   *
+   * `background`: Edit's own work nobody here asked for, which never takes a
+   * cloud project's lock (`CloudHook.mayWrite`). `upkeep`: Edit's own change
+   * that may take it but is nobody's work on the project (an old conflicted
+   * copy renamed). Neither makes it worked on here (cloud_projects.ts, #43).
    */
-  async update<T>(id: string, origin: string, edit: (project: Project) => T, read?: { rev: number; project: Project }, options: { restore?: boolean; background?: boolean } = {}): Promise<[Live, T]> {
+  async update<T>(id: string, origin: string, edit: (project: Project) => T, read?: { rev: number; project: Project }, options: { restore?: boolean; background?: boolean; upkeep?: boolean } = {}): Promise<[Live, T]> {
     if (this.get(id) === null) throw new Error(`no project ${id}`);
     const cloud = this.cloudHook;
     if (cloud !== null) {
@@ -745,7 +750,7 @@ export class Store {
     this.enforceRoom(current.project, project);
     try {
       const live = this.commitUnguarded(id, current.rev, this.prepare(id, project), origin);
-      cloud?.wrote(id, origin, options.background === true);
+      cloud?.wrote(id, options.background !== true && options.upkeep !== true);
       // What the agent knows now: what it read, with its own change on top (not what changed by hand meanwhile, which
       // it hasn't read). Its change as it was saved, not as the tool wrote it: saving rounds numbers and drops empty
       // fields, and a view holding the tool's own spelling of a clip read as "changed since you read it" the next time
@@ -817,7 +822,7 @@ export class Store {
     if (stableStringify(JSON.parse(prepared.json)) !== wanted) throw new Error("Moving it would have changed more than its channel, so nothing was changed: tell Sphe which edit it was.");
     try {
       const live = this.commitUnguarded(id, current.rev, prepared, origin);
-      cloud?.wrote(id, origin);
+      cloud?.wrote(id, true);
       agentView.background(id, current.project, live.project);
       return { live, changed: true };
     } catch (error) {
@@ -852,7 +857,7 @@ export class Store {
       }
     }
     const live = this.commitUnguarded(id, rev, prepared, origin);
-    cloud?.wrote(id, origin);
+    cloud?.wrote(id, true);
     return live;
   }
 

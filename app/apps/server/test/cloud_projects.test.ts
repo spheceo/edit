@@ -279,9 +279,22 @@ test("settings_are_private_and_writes_follow_the_lock", () => {
     // serde's shape: the token left out when there's none; made here, it's worked on here from the start.
     expect(JSON.parse(fs.readFileSync(`${home}/${STATE_DIR}/${STATE}`, "utf8"))).toEqual({
       "p3-3": { rev: 0, dirty: true, worked: true },
-      "p4-4": { rev: 9, dirty: false, token: "lock" },
+      "p4-4": { rev: 9, dirty: false, token: "lock", worked: false },
     });
     if (process.env.EDIT_CLOUD_HOLDER === undefined) expect(kept.holder()).toMatch(/^Sphe's Mac #[a-z0-9]{12}$/);
+    // A lock kept by a build from before #43 says nothing of who worked on it: read as worked on, so what a turn left
+    // under way (its renders) goes on after the update; one this build kept says so either way (the #43 review).
+    fs.writeFileSync(`${home}/${STATE_DIR}/${STATE}`, JSON.stringify({ "p5-5": { rev: 4, dirty: false, token: "older" }, "p6-6": { rev: 4, dirty: false } }));
+    const upgraded = readState(home);
+    expect(new Entry(upgraded.get("p5-5")!).worked).toBe(true);
+    expect(upgraded.get("p6-6")!.worked).toBeUndefined();
+    const looked = new Entry({ rev: 4, dirty: false });
+    looked.acquired("mine", now);
+    const again = new Cloud(home, "kenobi");
+    again.projects.set("p7-7", looked);
+    again.persist();
+    expect(JSON.parse(fs.readFileSync(`${home}/${STATE_DIR}/${STATE}`, "utf8"))["p7-7"]).toEqual({ rev: 4, dirty: false, token: "mine", worked: false });
+    expect(new Entry(readState(home).get("p7-7")!).worked).toBe(false);
   } finally {
     cleanup();
   }
@@ -730,9 +743,11 @@ test("a finished project opened here only to look is never changed by Edit's own
 
     // Opened again and changed here by a person (the page) or an agent: worked on here, so what waited may go now.
     await open(app, "p43-1", "page");
-    await store.update("p43-1", "effects", (project) => void (project.name = "1986 Female Felons"), undefined, {}).catch(() => {});
+    // Edit's own tidying (an old copy renamed) is nobody's work, whoever saves it; a person's is, saved under the
+    // cloud's name too (footage given again, the first import's choice of where footage lives).
+    await store.update("p43-1", "cloud", (project) => void (project.name = "1986 Female Felons"), undefined, { upkeep: true });
     expect(projects.holdsHere("p43-1")).toBe(false);
-    await store.update("p43-1", "page", (project) => void (project.name = "1986 Female Felons (cut 2)"));
+    await store.update("p43-1", "cloud", (project) => void (project.name = "1986 Female Felons (cut 2)"));
     expect(projects.holdsHere("p43-1")).toBe(true);
     expect(held).toHaveBeenCalledWith("p43-1", true);
     await store.update("p43-1", "effects", (project) => void (project.name = "1986 Female Felons (cut 3)"), undefined, { background: true });
@@ -746,16 +761,26 @@ test("a finished project opened here only to look is never changed by Edit's own
     projects.persist();
     expect(readState(app.store.home).get("p43-1")!.worked).toBeUndefined();
 
-    // An export (or a look) asked here waits on Edit's own work: worked on here too, while the lock is held here.
-    projects.asked("p43-1");
-    expect(projects.projects.get("p43-1")!.worked).toBe(false);
+    // An export (or a look) asked here waits on Edit's own work: worked on here too. Asked before the lock is taken (an
+    // export right as the project opens), it's kept for when it is; Edit's own work still waits for the lock.
     await open(app, "p43-1", "page");
     expect(projects.holdsHere("p43-1")).toBe(false);
     projects.asked("p43-1");
     expect(projects.holdsHere("p43-1")).toBe(true);
-    // An agent turn running on it here is work on it too, before it has changed anything.
     projects.closed("p43-1", "page");
     await runStep(app, projects, "p43-1", "Release");
+    projects.asked("p43-1");
+    expect(projects.projects.get("p43-1")!.lock.kind).toBe("unknown");
+    expect(projects.holdsHere("p43-1")).toBe(false);
+    await open(app, "p43-1", "page");
+    expect(projects.holdsHere("p43-1")).toBe(true);
+    // Not while another computer edits it.
+    projects.projects.get("p43-1")!.elsewhere("kenobi", clock());
+    projects.asked("p43-1");
+    expect(projects.projects.get("p43-1")!.worked).toBe(false);
+    projects.projects.get("p43-1")!.released();
+    // An agent turn running on it here is work on it too, before it has changed anything.
+    mock.cloud.convex.locks.delete("p43-1");
     await open(app, "p43-1", "page");
     let turn = false;
     projects.working = (id) => turn && id === "p43-1";

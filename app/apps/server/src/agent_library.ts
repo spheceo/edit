@@ -343,6 +343,12 @@ export async function fetchInto(key: string, n: number | null, dir: string, stil
   return (await getFiles(found.version.files, dir, still)) ? found.version : null;
 }
 
+/** `fetchInto` of a version already read (`versions`, `version`): its files put in `dir`, nothing asked of the cloud again. */
+export async function fetchVersion(given: Version, dir: string, still?: () => boolean): Promise<Version | null> {
+  if (given.files === null) return null;
+  return (await getFiles(given.files, dir, still)) ? given : null;
+}
+
 // ---------------------------------------------------------------- channels' lanes (Nov 14, channels.ts)
 
 /** A channel's lanes: one per part of the work, each its own style; one lane's agent never sees another's. */

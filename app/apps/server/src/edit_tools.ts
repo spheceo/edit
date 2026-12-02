@@ -234,7 +234,7 @@ async function waitTool({ app, args, projectId }: ToolCall): Promise<Content[]> 
   const most = clamp(linking ? Math.min(asked, progress.LINK_WAIT_S) : asked, 1, 300);
   const started = progress.timing.now();
   // Its turn's agent slot lent meanwhile (agent_slots.ts, #48).
-  const done = await whileWaiting(projectId, () => progress.waitFor(projectId, kinds, most * 1000, exporting));
+  const done = await whileWaiting(projectId, () => progress.waitFor(projectId, kinds, most * 1000, exporting), kinds.join(", ") || "its work");
   const waited = `${Math.round((progress.timing.now() - started) / 1000)} s`;
   if (done) return text(`done (waited ${waited}; it was ${before})`);
   const still = progress.summary(projectId, kinds) ?? (exporting() ? before : null);
@@ -1159,7 +1159,7 @@ async function effectsShown(app: App, projectId: string, frames: readonly number
     const range: [number, number] = [Math.min(...frames), Math.max(...frames) + 1];
     // One that fails or runs past the wait is said below, with the picture as it is.
     // Its turn's agent slot lent meanwhile (agent_slots.ts, #48).
-    await whileWaiting(projectId, () => effectRenders.waitForRenders(app, projectId, EFFECTS_WAIT.ms, undefined, range)).catch(() => {});
+    await whileWaiting(projectId, () => effectRenders.waitForRenders(app, projectId, EFFECTS_WAIT.ms, undefined, range), "the effects' renders").catch(() => {});
   }
   return effectRenders.pendingLine(effectRenders.pendingAt(app, projectId, frames));
 }

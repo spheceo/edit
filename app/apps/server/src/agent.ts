@@ -10,6 +10,10 @@
 //
 // `ask` is the one-off question other packages use (speakers.ts names voices
 // with it): no chat, no tools.
+//
+// Each turn is a job of trace.ts's (`edit timeline <turn id>`, Dec 2): each model call under it (its model, tokens
+// read, cached and written, its time), each compaction, and each tool call (mcp/index.ts, with what it waited on:
+// renders, an export), its spend at the end; under the `edit do` task that asked for it when one did.
 
 import * as localPreviews from "./local_previews.ts";
 import { EDIT_EVENT } from "./edit_event.ts";
@@ -48,6 +52,7 @@ import { stableStringify } from "./stable.ts";
 import type { Project } from "./model.ts";
 import type { Store } from "./store.ts";
 import * as toolChanges from "./tool_changes.ts";
+import * as trace from "./trace.ts";
 import { DRAFT_RULE, keepRule, keepsAnswer } from "./teaching.ts";
 
 type Json = unknown;
@@ -471,6 +476,8 @@ export class Agents implements seams.AgentPanel {
   private claudeCatalog: { fetched_ms: number; models: claude.ModelInfo[] } | null = null;
   /** Each project's running Claude query, to stop it. */
   private claudeQueries = new Map<string, claude.Query>();
+  /** Each chat's turn running now, as a job in the timings (trace.ts): ended with the turn (`finish`). */
+  private turnSpans = new Map<string, trace.Span>();
   /** Looks for stalled turns while any runs. */
   private watchdog: ReturnType<typeof setInterval> | null = null;
   /** Edit is quitting: the turns it ends stay listed as running (jobs.json kind `turn`). */
@@ -1099,6 +1106,15 @@ export class Agents implements seams.AgentPanel {
       chat.started = timing.now();
       chat.heard = chat.started;
       chat.dropped = false;
+      // The turn a job in the timings, under the task that asked for it (`edit do`) when one did (trace.ts).
+      this.turnSpans.get(project)?.end("cancelled", "another turn of the chat began");
+      const root = projectOf(project);
+      this.turnSpans.set(project, trace.job("turn", project === root ? "turn" : `turn of ${project.slice(root.length + SUB.length)}`, {
+        subject: root,
+        title: live.project.name,
+        attrs: { model: model ?? chat.model ?? this.turnModel(project), ...(generation === null ? {} : { again: true }), ...(text.startsWith(EDIT_EVENT) ? { by: "edit" } : {}) },
+        parent: trace.current() ?? trace.find("task", root),
+      }));
       this.noteRunning();
       this.watch();
       const current = chat.generation;
@@ -1281,7 +1297,7 @@ export class Agents implements seams.AgentPanel {
             const { resume: _gone, ...rest } = options;
             return this.runClaude(project, generation, `${SESSION_GONE}\n\n${text}`, rest, 0, given);
           };
-    void this.followClaude(project, generation, new ClaudeTurn(nowMs()), running, fresh, text, again);
+    void this.followClaude(project, generation, new ClaudeTurn(nowMs(), this.turnSpans.get(project) ?? null), running, fresh, text, again);
     const after = this.withChat(project);
     // Stop can arrive while the query starts.
     if (after.generation !== generation || after.halted || !after.running) await running.interrupt().catch(() => undefined);
@@ -1320,6 +1336,11 @@ export class Agents implements seams.AgentPanel {
     } finally {
       if (this.claudeQueries.get(project) === running) this.claudeQueries.delete(project);
       running.close();
+      // A call cut off with the query (a stop, Claude Code gone) ends with it.
+      turn.call?.end("cancelled", "the query ended before the call stopped");
+      turn.call = null;
+      turn.compacting?.end("cancelled", "the query ended during the compaction");
+      turn.compacting = null;
     }
     if (toolsMissing && again !== null) {
       try {
@@ -1341,6 +1362,15 @@ export class Agents implements seams.AgentPanel {
       const cost = spent === null ? "" : `; $${spent.toFixed(2)} at API prices`;
       // Its spend, for `edit agents` and `edit task` (#47).
       agentModels.noteEnd(project, spent);
+      turn.span?.set({
+        calls: turn.calls,
+        tools: turn.tools,
+        tokens_in: (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0),
+        tokens_cached: usage.cache_read_input_tokens ?? 0,
+        tokens_out: usage.output_tokens ?? 0,
+        ...(spent === null ? {} : { usd: Math.round(spent * 1000) / 1000 }),
+        ...(typeof result.duration_api_ms === "number" ? { api_ms: result.duration_api_ms } : {}),
+      });
       diag.info(
         "agent",
         `${project}: the Claude turn took ${diag.human(nowMs() - turn.started)} over ${turn.calls} model calls and ${turn.tools} tool calls, reading ${(usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0)} tokens (${usage.cache_read_input_tokens ?? 0} cached) and writing ${usage.output_tokens ?? 0}${cost}`,
@@ -1395,9 +1425,12 @@ export class Agents implements seams.AgentPanel {
         } else if (message.subtype === "status" && message.status === "compacting") {
           // Shown as it happens (Sphe, Nov 12: "show when there is compaction occurring, as it occurs"), then how much it took off.
           if (turn.compaction?.open !== true) turn.compaction = { id: `claude-compact-${turn.started}-${++turn.compactions}`, pre: null, post: null, open: true };
+          turn.compacting ??= turn.span?.child("compaction", { quiet: true }) ?? null;
           this.upsert(project, entry({ id: turn.compaction.id, kind: "compact", status: "running" }));
         } else if (message.subtype === "status" && turn.compaction?.open === true && message.compact_result === "failed") {
           this.upsert(project, entry({ id: turn.compaction.id, kind: "compact", status: "failed", text: typeof message.compact_error === "string" ? takeChars(message.compact_error, 300) : "" }));
+          turn.compacting?.end("failed", typeof message.compact_error === "string" ? message.compact_error : "the compaction failed");
+          turn.compacting = null;
           // Over, and not one that went through: the next call's size isn't its "after" (message_start).
           turn.compaction = null;
         } else if (message.subtype === "compact_boundary") {
@@ -1405,6 +1438,8 @@ export class Agents implements seams.AgentPanel {
           const pre = typeof meta.pre_tokens === "number" ? meta.pre_tokens : null;
           const post = typeof meta.post_tokens === "number" ? meta.post_tokens : null;
           diag.info("agent", `${project}: Claude Code compacted the conversation (${pre ?? "?"} → ${post ?? "?"} tokens)`);
+          (turn.compacting ?? turn.span?.child("compaction", { quiet: true }))?.set({ ...(pre === null ? {} : { tokens_before: pre }), ...(post === null ? {} : { tokens_after: post }) }).end();
+          turn.compacting = null;
           if (turn.compaction?.open !== true) turn.compaction = { id: `claude-compact-${turn.started}-${++turn.compactions}`, pre: null, post: null, open: true };
           turn.compaction.open = false;
           turn.compaction.pre = pre;
@@ -1423,6 +1458,19 @@ export class Agents implements seams.AgentPanel {
           case "message_start": {
             turn.calls += 1;
             turn.blocks.clear();
+            // Each model call a stage of the turn: its model and tokens (trace.ts), from its start to its stop.
+            turn.call?.end("failed", "the next call began before this one stopped");
+            const said = (event.message ?? {}) as { model?: unknown; usage?: Record<string, unknown> };
+            const tokens = (key: string) => (typeof said.usage?.[key] === "number" ? (said.usage[key] as number) : 0);
+            turn.call =
+              turn.span?.child("model call", {
+                quiet: true,
+                attrs: {
+                  ...(typeof said.model === "string" ? { model: said.model } : {}),
+                  tokens_in: tokens("input_tokens") + tokens("cache_creation_input_tokens") + tokens("cache_read_input_tokens"),
+                  tokens_cached: tokens("cache_read_input_tokens"),
+                },
+              }) ?? null;
             // A compaction that didn't say its size after: the first call after it reads that much.
             const compaction = turn.compaction;
             if (compaction !== null && !compaction.open && compaction.post === null) {
@@ -1473,6 +1521,16 @@ export class Agents implements seams.AgentPanel {
               this.save(project);
               if (found?.text.includes("![") === true) void this.showPictures(project, found.id);
             }
+            break;
+          }
+          case "message_delta": {
+            const usage = (event.usage ?? {}) as Record<string, unknown>;
+            if (typeof usage.output_tokens === "number") turn.call?.set({ tokens_out: usage.output_tokens });
+            break;
+          }
+          case "message_stop": {
+            turn.call?.end();
+            turn.call = null;
             break;
           }
           default:
@@ -1788,6 +1846,13 @@ export class Agents implements seams.AgentPanel {
   /** A turn over: `error` is what the chat says when it failed (`detail` the words it came from, kept off screen). */
   private finish(project: string, error: string | null, detail?: string): void {
     const chat = this.withChat(project);
+    const span = this.turnSpans.get(project);
+    if (span !== undefined) {
+      this.turnSpans.delete(project);
+      if (error === null) span.end();
+      else if (chat.halted || error === "Stopped.") span.end("cancelled", error);
+      else span.end("failed", detail === undefined ? error : `${error} (${detail})`);
+    }
     if (error === null) chat.retries = 0;
     const started = chat.started;
     chat.started = null;
@@ -1972,7 +2037,14 @@ class ClaudeTurn {
   /** Claude Code compacting the conversation: its chat line, and its size before, until the size after is known. */
   compaction: { id: string; pre: number | null; post: number | null; open: boolean } | null = null;
   compactions = 0;
-  constructor(readonly started: number) {}
+  /** The model call under way, and a compaction, as stages of the turn's job (trace.ts). */
+  call: trace.Span | null = null;
+  compacting: trace.Span | null = null;
+  /** `span`: the turn's job in the timings, when it has one. */
+  constructor(
+    readonly started: number,
+    readonly span: trace.Span | null = null,
+  ) {}
 }
 
 /** The developer instructions every turn carries: who the agent is, how to work fast, the house style, every tool on one line. */

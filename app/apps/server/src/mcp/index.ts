@@ -9,6 +9,7 @@ import { agentCalls } from "../store.ts";
 import * as reviewGuard from "../review_guard.ts";
 import type { App } from "../app.ts";
 import * as diag from "../diag.ts";
+import * as trace from "../trace.ts";
 import { extensionOf, keepPicture, pruneToolPictures, TOOL_PICTURES } from "../chat_pictures.ts";
 import * as otherProjects from "../other_projects.ts";
 import { workedOn } from "../opened.ts";
@@ -128,7 +129,7 @@ export async function dispatch(app: App, message: unknown, scope: string | null,
       const args =
         given.arguments !== undefined && given.arguments !== null ? (given.arguments as Record<string, unknown>) : {};
       try {
-        const content = await diag.timeAsync("agent", `tool ${tool}`, () => call(app, tool, args, scope, signal, who.caller));
+        const content = await timedTool(scope, who.caller.inApp, tool, () => diag.timeAsync("agent", `tool ${tool}`, () => call(app, tool, args, scope, signal, who.caller)));
         result = { content: withAgentRunning(app, tool, args, scope, who.caller, content), isError: false };
       } catch (error) {
         const said = isBug(error) ? crashed(`tool ${tool}`, error) : diag.messageOf(error);
@@ -140,6 +141,25 @@ export async function dispatch(app: App, message: unknown, scope: string | null,
       return { jsonrpc: "2.0", id, error: { code: -32601, message: `unknown method ${name}` } };
   }
   return { jsonrpc: "2.0", id, result };
+}
+
+/**
+ * A tool call in the timings (trace.ts): a stage of Edit's own agent's turn on the project when one runs (what it waits
+ * on, renders or an export, under it: turn_status.ts `whileWaiting`), else a job of its own (an outside client's,
+ * `edit tool`). Its line in the log is diag's, as before.
+ */
+async function timedTool<T>(scope: string | null, inApp: boolean, tool: string, work: () => Promise<T>): Promise<T> {
+  const turn = scope !== null && inApp ? trace.find("turn", scope) : null;
+  if (turn !== null) return turn.step(`tool: ${tool}`, work, { silent: true });
+  const job = trace.job("tool", tool, { ...(scope === null ? {} : { subject: scope }), silent: true, parent: null });
+  try {
+    const result = await trace.within(job, work);
+    job.end();
+    return result;
+  } catch (error) {
+    job.fail(error);
+    throw error;
+  }
 }
 
 /**

@@ -11,6 +11,7 @@ import * as channels from "./channels.ts";
 import * as effectInputs from "./effect_inputs.ts";
 import * as effectKept from "./effect_kept.ts";
 import * as effects from "./effects.ts";
+import * as trace from "./trace.ts";
 import * as looker from "./effect_looker.ts";
 import * as frameCompare from "./frame_compare.ts";
 import * as fonts from "./fonts.ts";
@@ -102,7 +103,7 @@ async function lookAtStretch(app: ToolCall["app"], projectId: string, name: stri
   const count = Math.min(last - first + 1, EFFECT_FRAMES_MOST);
   const times = Array.from({ length: count }, (_, index) => (first + index) / fps);
   // A stretch says nothing of a frame's cost: not measured.
-  const look = await effects.look(app, projectId, name, times, SHEET_FRAME, false).catch(toldOfWebgl);
+  const look = await trace.step("draw the stills", () => effects.look(app, projectId, name, times, SHEET_FRAME, false)).catch(toldOfWebgl);
   const sheets: { data: Uint8Array; caption: string }[] = [];
   const dir = fs.mkdtempSync(join(app.store.cacheDir(), "effect-frames-"));
   let seen: looker.Seen | null = null;
@@ -246,7 +247,8 @@ async function lookAtEffect({ app, args, projectId }: ToolCall): Promise<Content
   const fps = app.store.get(projectId)!.project.settings.fps;
   // detail "full": each still at the frame's own size, for small text and fine edges.
   const full = args.detail === "full";
-  const look = await effects.look(app, projectId, name, times, full ? 0 : 960).catch(toldOfWebgl);
+  // Its stills drawn, a stage of the tool call (trace.ts).
+  const look = await trace.step("draw the stills", () => effects.look(app, projectId, name, times, full ? 0 : 960)).catch(toldOfWebgl);
   const out: Content[] = [];
   for (const still of look.stills) out.push(...image(still.picture, `${name} at ${fixed(still.time, 2)} s${full ? ", at full size" : ""}`, still.mime));
   const lines = [`${name}: ${look.duration > 0 ? `${fixed(look.duration, 2)} s long` : "no length (window.duration)"}.`];

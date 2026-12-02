@@ -36,6 +36,7 @@ import type { App } from "./app.ts";
 import * as background from "./background.ts";
 import * as diag from "./diag.ts";
 import * as jobs from "./jobs.ts";
+import * as trace from "./trace.ts";
 import { EDIT_EVENT } from "./edit_event.ts";
 import { audited, auditedGently, changedSpan, clipSpans, FIXABLE, scopedAudit, WHOLE_EDIT } from "./edit_tools.ts";
 import type { Project } from "./model.ts";
@@ -207,7 +208,14 @@ function turnEnds(app: App, id: string): void {
   void run(app, id, from.project);
 }
 
+/** The check, a job in the timings under the turn it checks (trace.ts); a turn it wakes is under it. */
 async function run(app: App, id: string, from: Project): Promise<void> {
+  const span = trace.job("check", "end check", { subject: id, parent: trace.latest("turn", id), quiet: true });
+  await trace.within(span, () => runChecked(app, id, from));
+  span.end();
+}
+
+async function runChecked(app: App, id: string, from: Project): Promise<void> {
   const check: Check = { startedAt: Date.now(), done: 0, total: 0 };
   checks.set(id, check);
   const on = () => checks.get(id) === check;
@@ -228,6 +236,7 @@ async function run(app: App, id: string, from: Project): Promise<void> {
       if (!on()) return;
     }
     if (!on() || result === null) return;
+    trace.attrs({ issues: result.issues.length });
     if (result.issues.length === 0) {
       checks.delete(id);
       began.delete(id);

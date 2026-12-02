@@ -10,19 +10,23 @@
 // A time left from past turns was weighed and left out: a "trim this cut" and a whole polish pass are the same kind of
 // turn on the same video, minutes against half an hour, so any prior would be a guess dressed as a number.
 //
-// Only type imports: the `edit` command's tables use the words here too.
+// Type imports and trace.ts (no server modules): the `edit` command's tables use the words here too.
 
 import type { App } from "./app.ts";
 import type { AgentPanel } from "./seams.ts";
+import * as trace from "./trace.ts";
 
 /** The projects whose turn is blocked now on work it waits for, with how many such waits are open (a tool's calls may overlap). */
 const waiting = new Map<string, number>();
 
-/** Runs `work`, a wait of `project`'s turn on work it doesn't do itself (renders, an export), its agent slot lent meanwhile (agent_slots.ts). */
-export async function whileWaiting<T>(project: string, work: () => Promise<T>): Promise<T> {
+/**
+ * Runs `work`, a wait of `project`'s turn on work it doesn't do itself (`what`: renders, an export), its agent slot lent
+ * meanwhile (agent_slots.ts); timed as that wait under the tool call it's in (trace.ts).
+ */
+export async function whileWaiting<T>(project: string, work: () => Promise<T>, what = "renders"): Promise<T> {
   waiting.set(project, (waiting.get(project) ?? 0) + 1);
   try {
-    return await work();
+    return await trace.wait(what, work);
   } finally {
     const left = (waiting.get(project) ?? 1) - 1;
     if (left <= 0) waiting.delete(project);

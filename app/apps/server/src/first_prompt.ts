@@ -17,6 +17,7 @@ import { ApiError, bad } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
 import * as seams from "./seams.ts";
 import * as teachingGate from "./teaching_gate.ts";
+import * as trace from "./trace.ts";
 
 /** How often waiting prompts are looked at. */
 const EVERY_MS = 5_000;
@@ -92,13 +93,27 @@ export async function sendReady(app: App): Promise<void> {
       // held from here until the turn is running (send returns) or didn't start.
       const slot = agentSlots.takeSlot(app, project);
       held.set(project, "why" in slot ? slot.why : "");
-      if ("why" in slot) continue;
+      // Its wait for a slot timed (trace.ts): a job from its first refusal, the turn it starts nested under it.
+      let span = waits.get(project);
+      if ("why" in slot) {
+        if (span === undefined) {
+          span = trace.job("task", "first message", { subject: project, title: live.project.name, parent: null });
+          waits.set(project, span);
+        }
+        span.waiting("an agent slot");
+        continue;
+      }
+      span ??= trace.job("task", "first message", { subject: project, title: live.project.name, parent: null });
+      waits.delete(project);
+      span.working();
       try {
         await app.store.mayWrite(project);
-        await panel.send(project, text, null, null);
+        await trace.within(span, () => panel.send(project, text, null, null));
+        span.end();
         diag.info("agent", `${live.project.name}: its import is done, so its first message went to the agent`);
         forget(app, project);
       } catch (error) {
+        span.fail(error);
         diag.warn("agent", `${live.project.name}: sending its first message: ${diag.messageOf(error)}; trying again`);
       } finally {
         slot.release();
@@ -109,8 +124,13 @@ export async function sendReady(app: App): Promise<void> {
   }
 }
 
+/** A first message's job while it waits for an agent slot (trace.ts), by project. */
+const waits = new Map<string, trace.Span>();
+
 function forget(app: App, project: string): void {
   held.delete(project);
+  waits.get(project)?.end("cancelled", "the message went without its turn");
+  waits.delete(project);
   const now = read(app.store.home);
   delete now[project];
   write(app.store.home, now);

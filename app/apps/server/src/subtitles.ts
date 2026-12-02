@@ -333,24 +333,40 @@ export function parseTerm(entry: string): [string, string | null] {
   return [term, display === undefined || display === "" ? null : display];
 }
 
+/** A listed word or phrase as `suggestions` matches it. */
+interface Listed {
+  key: string;
+  term: string;
+  display: string | null;
+  parts: string[];
+}
+
 /**
- * Repack's `muteSuggestions` with the house lists (and the neglect list
- * when `neglect`): whole words and phrases, longest first, a phrase's words
- * from one speaker with no pause over 750 ms; muted from 30 ms before the
- * first word (further back for a word timed as an instant) to 25 ms after
- * the last, within `fromMs`..`toMs`.
+ * The lists `suggestions` matches, longest first, with each entry's place found by its first word (`first`), and the
+ * single words by the first letter another form of them starts with (`loose`, `looseAny` for one with none): a word
+ * is tried only against the entries it could be, in the list's order. Every entry was tried at every word, twice
+ * (Dec 2, #26: an effect's code, 77,000 words of it in a wave's numbers, took 3.8 s on mandalorian and held kenobi's
+ * server 12 s in `every ← suggestions ← unstarredIn`). Made once for each list.
  */
-export function suggestions(words: TimedWord[], neglect: boolean, fromMs: number, toMs: number, extra: readonly string[] = []): Suggestion[] {
-  const stream: [string, number][] = [];
-  words.forEach((word, index) => {
-    for (const token of tokens(word.text)) stream.push([token, index]);
-  });
-  interface Listed {
-    key: string;
-    term: string;
-    display: string | null;
-    parts: string[];
-  }
+interface Lists {
+  listed: Listed[];
+  first: Map<string, number[]>;
+  loose: Map<string, number[]>;
+  looseAny: number[];
+}
+
+const listsMade = new Map<string, Lists>();
+
+/** The first letter of `text` (a whole code point, as `chars` has it), or "". */
+const firstLetter = (text: string): string => {
+  const point = text.codePointAt(0);
+  return point === undefined ? "" : String.fromCodePoint(point);
+};
+
+function listsFor(neglect: boolean, extra: readonly string[]): Lists {
+  const key = `${neglect ? 1 : 0}\u0000${extra.join("\u0000")}`;
+  const made = listsMade.get(key);
+  if (made !== undefined) return made;
   let listed: Listed[] = [];
   // A later entry with a set form ("word = w**d") replaces an earlier one.
   const add = (entry: string, override = false) => {
@@ -371,12 +387,54 @@ export function suggestions(words: TimedWord[], neglect: boolean, fromMs: number
   for (const entry of extra) add(entry, entry.includes("="));
   // Longest first (a stable sort, as Rust's).
   listed = [...listed].sort((a, b) => b.parts.length - a.parts.length);
+  const first = new Map<string, number[]>();
+  const loose = new Map<string, number[]>();
+  const looseAny: number[] = [];
+  listed.forEach((term, index) => {
+    const head = term.parts[0]!;
+    first.set(head, [...(first.get(head) ?? []), index]);
+    if (term.parts.length !== 1) return;
+    // Every form of a word starts with it, or with it less a last "e" (`isFormOf`: "choke" → "choking").
+    const stem = head.endsWith("e") ? head.slice(0, -1) : head;
+    const letter = firstLetter(stem);
+    if (letter === "") looseAny.push(index);
+    else loose.set(letter, [...(loose.get(letter) ?? []), index]);
+  });
+  const lists = { listed, first, loose, looseAny };
+  // Each video's own words make lists of their own: a few kept, never a pile.
+  if (listsMade.size >= 32) listsMade.clear();
+  listsMade.set(key, lists);
+  return lists;
+}
+
+/** Two lists of places in the list, each in order, as one in order. */
+function inOrder(a: readonly number[], b: readonly number[]): readonly number[] {
+  if (b.length === 0) return a;
+  if (a.length === 0) return b;
+  return [...a, ...b].sort((x, y) => x - y);
+}
+
+/**
+ * Repack's `muteSuggestions` with the house lists (and the neglect list
+ * when `neglect`): whole words and phrases, longest first, a phrase's words
+ * from one speaker with no pause over 750 ms; muted from 30 ms before the
+ * first word (further back for a word timed as an instant) to 25 ms after
+ * the last, within `fromMs`..`toMs`.
+ */
+export function suggestions(words: TimedWord[], neglect: boolean, fromMs: number, toMs: number, extra: readonly string[] = []): Suggestion[] {
+  const stream: [string, number][] = [];
+  words.forEach((word, index) => {
+    for (const token of tokens(word.text)) stream.push([token, index]);
+  });
+  const { listed, first: byFirst, loose: byLetter, looseAny } = listsFor(neglect, extra);
   const out: Suggestion[] = [];
   let i = 0;
   while (i < stream.length) {
+    const token = stream[i]![0];
     // Words as listed first; then another form of one ("punched").
     matched: for (const loose of [false, true]) {
-      for (const term of listed) {
+      for (const at of loose ? inOrder(byLetter.get(firstLetter(token)) ?? [], looseAny) : (byFirst.get(token) ?? [])) {
+        const term = listed[at]!;
         if (loose && term.parts.length !== 1) continue;
         if (i + term.parts.length > stream.length) continue;
         const found = stream.slice(i, i + term.parts.length);

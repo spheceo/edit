@@ -148,8 +148,12 @@ export function start(app: App): void {
   });
 }
 
-/** The files of an effect read for words it shows: its page and scripts, not pictures, fonts or big data. */
-const CODE = /\.(html?|m?js|json|txt|svg)$/iu;
+/**
+ * The files of an effect read for words it shows: its page and scripts, not pictures, fonts or big data, nor the
+ * sound's levels and wave Edit writes beside its footage (effects.ts `giveFootage`): numbers only, read as 77,000
+ * words, they made each look at an effect take seconds (#26).
+ */
+const CODE = /(?<!\.levels|\.wave)\.(html?|m?js|json|txt|svg)$/iu;
 const LARGEST_CODE = 512 * 1024;
 
 /** A string in code that names something rather than shows it: one lower-case word, a key, a path ("dead", "crack-sound", "./shot.png"). */

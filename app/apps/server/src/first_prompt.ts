@@ -88,10 +88,11 @@ export async function sendReady(app: App): Promise<void> {
       untaughtSaid.delete(project);
       const panel = seams.agentPanel(app);
       if ((panel.turn?.(project) ?? (panel.chat(project) as { running?: boolean })).running === true) continue;
-      // The machine's agent turns at their most (agent_slots.ts): it starts as one frees, oldest first.
-      const full = agentSlots.mayStartTurn(app, project);
-      held.set(project, full ?? "");
-      if (full !== null) continue;
+      // The machine's agent turns at their most (agent_slots.ts): it starts as one frees, oldest first. The slot is
+      // held from here until the turn is running (send returns) or didn't start.
+      const slot = agentSlots.takeSlot(app, project);
+      held.set(project, "why" in slot ? slot.why : "");
+      if ("why" in slot) continue;
       try {
         await app.store.mayWrite(project);
         await panel.send(project, text, null, null);
@@ -99,6 +100,8 @@ export async function sendReady(app: App): Promise<void> {
         forget(app, project);
       } catch (error) {
         diag.warn("agent", `${live.project.name}: sending its first message: ${diag.messageOf(error)}; trying again`);
+      } finally {
+        slot.release();
       }
     }
   } finally {

@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 
-import { agentCap } from "../src/agent_slots.ts";
+import { agentCap, takeSlot } from "../src/agent_slots.ts";
 import * as firstPrompt from "../src/first_prompt.ts";
 import type { ScriptJob } from "../src/model.ts";
 import { agentsHere, answer, feedbackOf, inFlightAll, noteProject, questionsOf, reviewProject, stateOf } from "../src/project_state.ts";
@@ -116,6 +116,31 @@ test("a new project's first message waits for a free agent slot when this machin
     await firstPrompt.sendReady(app);
     expect(sent).toEqual([next]);
     expect(agentsHere(app).waiting).toEqual([]);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a first message never takes the last agent slot the farm's task has just taken, and goes once that slot is let go", async () => {
+  const { app, cleanup } = fixtureHome("state-agents-taken");
+  const cap = agentCap();
+  const running = Array.from({ length: cap - 1 }, (_, at) => app.store.createAs(`Running ${at}`, "bodycam", SIZE).project.id);
+  const farmed = app.store.createAs("Farmed", "bodycam", SIZE).project.id;
+  const next = app.store.createAs("Next", "bodycam", SIZE).project.id;
+  const sent: string[] = [];
+  (app as unknown as Mutable).agents = agentsRunning(running, Date.now() - 1000, sent);
+  (app as unknown as Mutable).scripts = { get: () => ({ state: "done", files: [] }), working: () => false, running: () => false };
+  try {
+    // The farm's agent task took the last slot and is starting its turn (not running yet).
+    const slot = takeSlot(app, farmed);
+    expect("release" in slot).toBe(true);
+    firstPrompt.give(app, next, "Start the editing workflow.");
+    await firstPrompt.sendReady(app);
+    expect(sent).toEqual([]);
+    // Its start failed: the slot is let go, and the first message goes.
+    (slot as { release(): void }).release();
+    await firstPrompt.sendReady(app);
+    expect(sent).toEqual([next]);
   } finally {
     cleanup();
   }

@@ -20,7 +20,7 @@
 // Every wait here names what ends it.
 
 import type { App } from "../app.ts";
-import { mayStartTurn } from "../agent_slots.ts";
+import { takeSlot } from "../agent_slots.ts";
 import * as channels from "../channels.ts";
 import { FROM_AFAR } from "../dev_projects.ts";
 import * as exportFarm from "../export_farm.ts";
@@ -405,13 +405,20 @@ async function agentTask(app: App, task: Claimed, io: TaskIo): Promise<unknown> 
   const sendId = `${task.taskId}-${task.attempts ?? 0}`;
   const { model, budget } = turnArgs(parse(task.args));
   try {
-    // This machine's agent turns at their most (agent_slots.ts): it waits for one to end, saying so.
-    for (let full = mayStartTurn(app, id); full !== null; full = mayStartTurn(app, id)) {
-      io.progress(0, `waiting for an agent slot: ${full}`);
+    // This machine's agent turns at their most (agent_slots.ts): it waits for one to end, saying so. The slot is held
+    // from here until the message is in (its turn running, or queued behind the project's own) or refused.
+    let slot = takeSlot(app, id);
+    while ("why" in slot) {
+      io.progress(0, `waiting for an agent slot: ${slot.why}`);
       await sleep(SLOT_POLL_MS, io.signal);
+      slot = takeSlot(app, id);
     }
     const by = task.ownerName ?? "Someone";
-    await local(app, "POST", `/api/projects/${project}/agent`, { text: `${by} (from the farm): ${instruction}`, send_id: sendId, ...(model === undefined ? {} : { model }), ...(budget === undefined ? {} : { budget_usd: String(budget) }) });
+    try {
+      await local(app, "POST", `/api/projects/${project}/agent`, { text: `${by} (from the farm): ${instruction}`, send_id: sendId, ...(model === undefined ? {} : { model }), ...(budget === undefined ? {} : { budget_usd: String(budget) }) });
+    } finally {
+      slot.release();
+    }
     io.progress(0.1, "the agent is working");
     const began = Date.now();
     let started = false;

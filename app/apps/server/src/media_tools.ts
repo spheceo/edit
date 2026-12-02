@@ -9,7 +9,6 @@ import * as broll from "./broll.ts";
 import { readAttached, type Attached } from "./chat_attachments.ts";
 import { CHAT_PICTURES, fetchPicture, keptPicture } from "./chat_pictures.ts";
 import { subKey } from "./agent.ts";
-import * as agentSlots from "./agent_slots.ts";
 import * as archive from "./archive.ts";
 import * as missingMedia from "./missing_media.ts";
 import * as diag from "./diag.ts";
@@ -576,14 +575,12 @@ async function agentSendRoute(context: RouteContext<App>): Promise<Response> {
   const given = await body(context, "AgentMessage", ["text"], ["attachments", "budget_usd", "effort", "model", "playhead", "send_id"]);
   const said = given.text!.trim();
   if (said === "") throw bad("say something");
-  // `edit do --budget`: this message's turn stops once it has spent that many US dollars (agent_slots.ts).
-  if (given.budget_usd !== null) {
-    const usd = Number(given.budget_usd);
-    if (!Number.isFinite(usd) || usd <= 0 || usd > 1000) throw bad("budget_usd is a number of US dollars, more than 0 and at most 1000");
-    agentSlots.setBudget(id, usd);
-  }
+  // `edit do --budget`: this message's turn stops once it has spent that many US dollars. It rides the message
+  // (agent.ts `Queued.budget`), so a message refused or sent again leaves no budget behind for another turn.
+  const budget = given.budget_usd === null ? null : Number(given.budget_usd);
+  if (budget !== null && (!Number.isFinite(budget) || budget <= 0 || budget > 1000)) throw bad("budget_usd is a number of US dollars, more than 0 and at most 1000");
   const sendId = given.send_id ?? null;
-  if (sendId === null) return sortedJson(await takeMessage(context, said, given, null));
+  if (sendId === null) return sortedJson(await takeMessage(context, said, given, null, budget));
   if (!/^[\w-]{1,100}$/u.test(sendId)) throw bad("send_id is up to 100 letters, digits, dashes and underscores");
   const key = `${id}\n${sendId}`;
   const first = sending.get(key);
@@ -592,7 +589,7 @@ async function agentSendRoute(context: RouteContext<App>): Promise<Response> {
     const before = sentBefore(app, id, sendId);
     if (before !== null) return sortedJson(before);
   }
-  const taking = takeMessage(context, said, given, sendId);
+  const taking = takeMessage(context, said, given, sendId, budget);
   sending.set(key, taking);
   try {
     return sortedJson(await taking);
@@ -603,7 +600,7 @@ async function agentSendRoute(context: RouteContext<App>): Promise<Response> {
 }
 
 /** The person's message taken into the chat: sent now, or (Edit V2, a turn running) queued. */
-async function takeMessage(context: RouteContext<App>, said: string, given: Record<string, string | null>, sendId: string | null): Promise<Taken> {
+async function takeMessage(context: RouteContext<App>, said: string, given: Record<string, string | null>, sendId: string | null, budget: number | null): Promise<Taken> {
   const { app } = context;
   const id = context.params.id ?? "";
   // Files attached to it, already in the project (chat_attachments.ts): a JSON list, as the fields here are strings.
@@ -629,7 +626,7 @@ async function takeMessage(context: RouteContext<App>, said: string, given: Reco
   const panel = seams.agentPanel(app);
   try {
     if (panel.message !== undefined) {
-      const queued = await panel.message(id, said, given.model ?? null, given.effort ?? null, read, attached, playhead, sendId);
+      const queued = await panel.message(id, said, given.model ?? null, given.effort ?? null, read, attached, playhead, sendId, budget);
       if (queued !== null) return { ok: true, queued };
     } else await panel.send(id, said, given.model ?? null, given.effort ?? null, read, attached);
   } catch (error) {

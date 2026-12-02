@@ -3,7 +3,9 @@
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 
+import { Agents } from "../src/agent.ts";
 import type { App } from "../src/app.ts";
+import type * as claude from "../src/claude.ts";
 import { baseRouter, respond } from "../src/http/server.ts";
 import * as fs from "node:fs";
 
@@ -128,6 +130,54 @@ test("a message sent again with its send_id (its answer lost) is the same messag
     await ask("POST", `/api/projects/${project}/agent`, { text: "and a stamp" });
     expect(sent).toEqual(["make it red", "and a stamp", "and a stamp", "and a stamp"]);
     expect((await ask("POST", `/api/projects/${project}/agent`, { text: "hi", send_id: "no spaces" })).status).toBe(400);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a message's budget rides that message: one refused, or sent again, leaves the next turn at the usual limits", async () => {
+  const { app, cleanup } = fixtureHome("routes-agent-budget");
+  const agents = new Agents(app.store, app.store.home, 7700);
+  const asked: claude.Options[] = [];
+  agents.findClaude = async () => "/test/claude";
+  agents.listClaudeModels = async () => [];
+  // A turn that ends as soon as it starts.
+  agents.claudeQuery = async (params) => {
+    asked.push(params.options);
+    async function* messages() {
+      yield { type: "system", subtype: "init", session_id: "s1" };
+      yield { type: "result", subtype: "success", is_error: false, usage: {} };
+    }
+    return Object.assign(messages(), { interrupt: async () => undefined, close: () => {} }) as unknown as claude.Query;
+  };
+  (app as unknown as { agents: unknown }).agents = agents;
+  const ended = async (project: string) => {
+    for (let i = 0; i < 100 && agents.turn(project).running; i++) await Bun.sleep(10);
+  };
+  try {
+    const ask = asker(app);
+    const project = app.store.create("p", { width: 1920, height: 1080, fps: 30 }).project.id;
+    // Refused: another computer holds the edit.
+    const mayWrite = app.store.mayWrite.bind(app.store);
+    app.store.mayWrite = async () => {
+      throw new Error("kenobi is editing it");
+    };
+    expect((await ask("POST", `/api/projects/${project}/agent`, { text: "Tighten the intro", budget_usd: "7.5", send_id: "f1-0" })).status).toBe(423);
+    app.store.mayWrite = mayWrite;
+    // The person types in the editor: the usual limits.
+    expect((await ask("POST", `/api/projects/${project}/agent`, { text: "Make it red" })).status).toBe(200);
+    await ended(project);
+    expect(asked[0]!.maxBudgetUsd).toBeUndefined();
+    // Taken with its budget; sent again (its answer lost) with another, the first's answer and nothing kept.
+    expect((await ask("POST", `/api/projects/${project}/agent`, { text: "Now the outro", budget_usd: "5", send_id: "f2-0" })).status).toBe(200);
+    await ended(project);
+    expect(asked[1]!.maxBudgetUsd).toBe(5);
+    expect((await ask("POST", `/api/projects/${project}/agent`, { text: "Now the outro", budget_usd: "9", send_id: "f2-0" })).json()).toEqual({ ok: true });
+    expect((await ask("POST", `/api/projects/${project}/agent`, { text: "And the music" })).status).toBe(200);
+    await ended(project);
+    expect(asked).toHaveLength(3);
+    expect(asked[2]!.maxBudgetUsd).toBeUndefined();
+    expect((await ask("POST", `/api/projects/${project}/agent`, { text: "x", budget_usd: "-1" })).status).toBe(400);
   } finally {
     cleanup();
   }

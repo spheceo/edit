@@ -23,6 +23,7 @@ import * as diag from "./diag.ts";
 import * as effects from "./effects.ts";
 import * as events from "./events.ts";
 import { backendFor } from "./farm/routes.ts";
+import * as firstPrompt from "./first_prompt.ts";
 import { readState, writeAtomic } from "./files.ts";
 import { ApiError, bad, json } from "./http/errors.ts";
 import { readJson, type RouteContext, type Router } from "./http/router.ts";
@@ -244,8 +245,11 @@ function sizeOf(bytes: number): string {
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;
 }
 
-/** A project's agent here: working, or how its last turn ended (its last words, or its error). */
-function turnNow(app: App, project: string): Outcome {
+/**
+ * A project's agent here: working, or how its last turn ended (its last words, or its error). With `since` (a wait's
+ * start), a last turn begun more than `RECENT_MS` before it, or none at all, isn't the one waited on: nothing to wait on.
+ */
+function turnNow(app: App, project: string, since?: number): Outcome {
   let turn: ReturnType<NonNullable<AgentPanel["turn"]>> | undefined;
   try {
     turn = (app.agents as AgentPanel).turn?.(project);
@@ -254,7 +258,9 @@ function turnNow(app: App, project: string): Outcome {
   }
   if (turn?.running === true) return { state: "pending", line: "the agent is working on it" };
   const entries = turn?.entries ?? [];
-  const after = entries.slice(entries.findLastIndex((entry) => entry.kind === "user") + 1);
+  const asked = entries.findLastIndex((entry) => entry.kind === "user");
+  if (since !== undefined && (asked < 0 || (entries[asked]!.at ?? 0) < since - RECENT_MS)) return { state: "none", line: "no agent turn of it is running or just ended (edit do starts one)" };
+  const after = entries.slice(asked + 1);
   const error = after.findLast((entry) => entry.kind === "error");
   const said = after.findLast((entry) => entry.kind === "assistant" || entry.kind === "text");
   if (error !== undefined && (said === undefined || after.indexOf(error) > after.indexOf(said))) return { state: "failed", line: `the agent's turn ended with an error: ${(error.text ?? "").slice(0, 300)}` };
@@ -280,8 +286,10 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
     case "export": {
       const task = latestTask(app, "export", project, spec.since);
       if (task !== null) return taskOutcome(task);
-      const stop = stalled(jobs.get(home, jobs.keyOf("export", project)), "the export");
-      if (stop !== null) return stop;
+      // A failure from before the wait began (by more than RECENT_MS) isn't this export's, as for a share below.
+      const job = jobs.get(home, jobs.keyOf("export", project));
+      const stop = stalled(job, "the export");
+      if (stop !== null && !(job?.state === "failed" && job.updated_ms < spec.since - RECENT_MS)) return stop;
       const row = app.exports.activity?.().find((one) => one.id === project);
       if (row !== undefined && (row.state === "queued" || row.state === "running")) {
         const left = progress.remainingMs(project, ["export"]);
@@ -346,9 +354,14 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
     case "agent": {
       const task = latestTask(app, "agent", project, spec.since);
       if (task !== null && !ENDED.has(task.state)) return taskOutcome(task);
-      const turn = turnNow(app, project);
+      const turn = turnNow(app, project, spec.since);
       if (turn.state === "pending") return turn;
       if (task !== null) return taskOutcome(task);
+      // An `edit do` just sent may not be heard yet: the turn that ended before it would read as the one waited on.
+      if (farmUnheard()) return { state: "pending", line: "looking at the farm's tasks" };
+      // A new project's first message still to go (its import, or an agent slot): its turn is the one to come.
+      const first = firstPrompt.waitingAll(app).find((one) => one.project === project);
+      if (first !== undefined) return { state: "pending", line: first.why === null ? "its first message waits for its import" : `its first message waits for an agent slot: ${first.why}` };
       return turn;
     }
     case "notes": {
@@ -760,6 +773,8 @@ export function resetForTests(): void {
 export function farmForTests(tasks: Task[] | null): void {
   const before = farm.tasks;
   farm.tasks = tasks;
+  // null: followed but not heard from yet (`farmUnheard`).
+  if (tasks === null) farm.since = Date.now();
   if (before !== null && tasks !== null) for (const task of tasks) told(task, before.find((one) => one.taskId === task.taskId));
   farm.stop ??= () => {};
   farm.wanted = Date.now();

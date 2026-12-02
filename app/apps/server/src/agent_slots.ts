@@ -5,7 +5,12 @@
 // agent tasks (farm/run.ts); each starts, oldest first, as a slot frees. A person's own message in the window is
 // never held (they're there, waiting on it).
 //
-// A turn's budget (`edit do --budget`): kept here for the project's next turn, read once by agent.ts as it starts.
+// A slot is taken (`takeSlot`) in the same step as it's found free, and held until the turn it's for shows as running
+// or its start failed: two starters in one tick (the farm's agent task and a first message) never both see the last
+// slot free (the review of #40: both checked, neither had registered, and an 8 GB Mac ran two turns).
+//
+// A turn's budget (`edit do --budget`) rides its own message (agent.ts `Queued.budget`), never this machine's state:
+// a message refused or sent twice leaves nothing behind for the next turn.
 
 import * as os from "node:os";
 
@@ -39,35 +44,36 @@ export function slotWhy(running: readonly string[], cap = agentCap(), memory: "o
   return null;
 }
 
-/** Whether a new turn on `project` may start here now: null, or why it waits. */
-export function mayStartTurn(app: App, project: string): string | null {
+/** Slots taken for turns about to start, by taker (one project may be taken for twice: each lets its own go). */
+const taken = new Map<symbol, string>();
+
+/** What a turn being started holds until it's running or its start failed. */
+export interface Slot {
+  release(): void;
+}
+
+/**
+ * A slot for a new turn on `project`, taken now, or why it waits. Taken, the caller lets it go once the turn's start
+ * has returned (the turn is then running, so counted as one) or failed. Its own chat's turn running, the message
+ * waits for that one anyway, not for a slot: nothing is taken. `cap` and `memory` stand in, in tests.
+ */
+export function takeSlot(app: App, project: string, cap = agentCap(), memory?: "ok" | "low" | "tight"): Slot | { why: string } {
   const running = turnsRunning(app);
-  // Its own chat's turn running: the message waits for that one anyway, not for a slot.
-  if (running.includes(project)) return null;
-  return slotWhy(running);
+  if (running.includes(project)) return { release: () => {} };
+  const busy = [...new Set([...running, ...taken.values()])];
+  const why = slotWhy(busy, cap, memory);
+  if (why !== null) return { why };
+  const key = Symbol(project);
+  taken.set(key, project);
+  return { release: () => void taken.delete(key) };
 }
 
-/** The next turn's budget by project (US dollars), until it starts. */
-const budgets = new Map<string, number>();
-
-/** `edit do --budget`: the project's next turn stops once it has spent `usd`. */
-export function setBudget(project: string, usd: number): void {
-  if (Number.isFinite(usd) && usd > 0) budgets.set(project, usd);
-}
-
-/** The budget of the turn that started last on each project (`edit agents` shows it beside the turn running). */
-const started = new Map<string, number>();
-
-/** The budget for the turn starting now on `project` (taken: the one after it has none), or undefined. */
-export function takeBudget(project: string): number | undefined {
-  const usd = budgets.get(project);
-  budgets.delete(project);
-  if (usd === undefined) started.delete(project);
-  else started.set(project, usd);
-  return usd;
-}
-
-/** The budget of `project`'s turn running now, else of its next one; undefined: the usual limits. */
-export function budgetOf(project: string): number | undefined {
-  return budgets.get(project) ?? started.get(project);
+/** The budget of `project`'s turn running now, else of its next queued message; undefined: the usual limits. */
+export function budgetOf(app: App, project: string): number | undefined {
+  const agents = app.agents as { budgetOf?: (project: string) => number | undefined } | undefined;
+  try {
+    return agents?.budgetOf?.(project);
+  } catch {
+    return undefined;
+  }
 }

@@ -781,6 +781,11 @@ export async function exportAndShare(app: App, projectId: string, options: Parti
   return startShare(app, projectId, { export: { options, ...(mark === undefined ? {} : { watermark: mark }) }, ...(replace ? { replace } : {}), ...(note === undefined ? {} : { note }) });
 }
 
+/** The export settings a share sent with none (Home's Share, the farm's review task) goes with: the last Share's. */
+export function nextShareOptions(home: string, projectId: string): Partial<ExportOptions> {
+  return read(home).shareOptions?.[projectId] ?? {};
+}
+
 /**
  * Whether a share waits out `error` by itself: anything but the person's to answer (its own refusals are
  * `NeedsPerson`: "export the whole edit first") and Edit's own bug. What nothing recognises waits as passing, as an
@@ -3035,7 +3040,7 @@ export function routes(router: Router<App>): void {
     if (context.app.store.get(id) === null) throw new ApiError(404, "no such project");
     // From Home (no options): the last Share's settings, and in place of the latest version unless it has comments, as every share goes.
     const home = context.app.store.home;
-    const options = typeof given?.options === "object" && given.options !== null && !Array.isArray(given.options) ? (given.options as Partial<ExportOptions>) : (read(home).shareOptions?.[id] ?? {});
+    const options = typeof given?.options === "object" && given.options !== null && !Array.isArray(given.options) ? (given.options as Partial<ExportOptions>) : nextShareOptions(home, id);
     // Comments decide. No comments on the latest version: this replaces it. Any comment: the next version. The dialog's flags do not override that.
     const { replace } = nextShare(home, id);
     // The dialog's watermark: a channel's picture id, or null for none; from Home, the last Share's.

@@ -28,7 +28,6 @@ import * as reviewGuard from "./review_guard.ts";
 import { nowMs, writeAtomic } from "./files.ts";
 import { crashed, isBug } from "./guard.ts";
 import * as agentLibrary from "./agent_library.ts";
-import * as agentSlots from "./agent_slots.ts";
 import * as channels from "./channels.ts";
 import * as addons from "./addons.ts";
 import * as addonTools from "./addon_tools.ts";
@@ -98,6 +97,8 @@ export interface Queued {
   effort?: string;
   /** The id its page sent it with (`Entry.sendId`). */
   sendId?: string;
+  /** `edit do --budget`: its turn stops once it has spent this many US dollars (the turn after it has the usual limits). */
+  budget?: number;
 }
 
 /** A queued message as it's saved and sent: its fields in order, the empty options left out. */
@@ -107,6 +108,7 @@ function queuedJson(item: Queued): Record<string, unknown> {
   if (item.model !== undefined) out.model = item.model;
   if (item.effort !== undefined) out.effort = item.effort;
   if (item.sendId !== undefined) out.send_id = item.sendId;
+  if (item.budget !== undefined) out.budget_usd = item.budget;
   return out;
 }
 
@@ -128,6 +130,7 @@ function readQueue(value: unknown): Queued[] {
         ...(typeof given.model === "string" ? { model: given.model } : {}),
         ...(typeof given.effort === "string" ? { effort: given.effort } : {}),
         ...(typeof given.send_id === "string" ? { sendId: given.send_id } : {}),
+        ...(typeof given.budget_usd === "number" && Number.isFinite(given.budget_usd) && given.budget_usd > 0 ? { budget: given.budget_usd } : {}),
       },
     ];
   });
@@ -158,6 +161,8 @@ export interface Chat {
   tools: toolChanges.ToolSchema | null;
   /** The person's messages waiting for the running turn to end, in order. */
   queue: Queued[];
+  /** The running turn's budget in US dollars (its message's `budget`, kept through its retries), null: the usual limits. */
+  budget: number | null;
 }
 
 export interface Model {
@@ -185,6 +190,7 @@ function freshChat(): Chat {
     dropped: false,
     tools: null,
     queue: [],
+    budget: null,
   };
 }
 
@@ -411,6 +417,13 @@ export class Agents implements seams.AgentPanel {
   private turnKey(chat: string): string {
     const project = projectOf(chat);
     return jobs.keyOf("turn", project, chat === project ? "" : chat);
+  }
+
+  /** The budget (US dollars) of `project`'s turn running now, else of its next queued message; undefined: the usual limits. */
+  budgetOf(project: string): number | undefined {
+    const chat = this.chats.get(project);
+    if (chat === undefined) return undefined;
+    return (chat.running ? chat.budget : chat.queue[0]?.budget) ?? undefined;
   }
 
   /** The projects whose agent turn is running now. */
@@ -852,8 +865,9 @@ export class Agents implements seams.AgentPanel {
    * (and returned) to go when it ends. `playhead`: the editor's frame, for when
    * a queued one goes (`context` is what's read with it if it goes now).
    * `sendId`: the id the page sent it with, kept on its entry and in the queue.
+   * `budget`: its turn's spend in US dollars (`edit do --budget`), carried with it into the queue.
    */
-  message(project: string, text: string, model: string | null, effort: string | null, context: string, attached: Attached[], playhead: number | null, sendId: string | null = null): Promise<Queued | null> {
+  message(project: string, text: string, model: string | null, effort: string | null, context: string, attached: Attached[], playhead: number | null, sendId: string | null = null, budget: number | null = null): Promise<Queued | null> {
     const item: Queued = {
       id: newId("queued"),
       text,
@@ -863,6 +877,7 @@ export class Agents implements seams.AgentPanel {
       ...(model === null ? {} : { model }),
       ...(effort === null ? {} : { effort }),
       ...(sendId === null ? {} : { sendId }),
+      ...(budget === null ? {} : { budget }),
     };
     return this.sendTurn(project, text, model, effort, null, false, context, attached, { front: false, item });
   }
@@ -1029,6 +1044,8 @@ export class Agents implements seams.AgentPanel {
         // it, and Edit's own retries and follow-ups stay on it.
         chat.model = model;
         chat.effort = effort;
+        // Its own message's budget, else the usual limits: nothing of an earlier message's carries over.
+        chat.budget = queue?.item.budget ?? null;
       }
       chat.running = true;
       chat.started = timing.now();
@@ -1147,8 +1164,8 @@ export class Agents implements seams.AgentPanel {
     const code = effects.workshop(this.store, projectOf(project));
     // What a teacher has saved since, read before the turn's instructions are made.
     await Promise.all([agentLibrary.refreshSkills(), channels.refresh()]);
-    // A budget the caller set for this turn (`edit do --budget`, agent_slots.ts).
-    const budget = agentSlots.takeBudget(project);
+    // A budget its message carried (`edit do --budget`).
+    const budget = chat.budget ?? undefined;
     const options: claude.Options = {
       ...claude.baseOptions(binary, code),
       model: chat.model ?? this.turnModel(project),

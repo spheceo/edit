@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 
 import { Agents } from "../src/agent.ts";
-import { agentCap, setBudget, slotWhy, takeBudget, budgetOf } from "../src/agent_slots.ts";
+import { agentCap, budgetOf, slotWhy, takeSlot } from "../src/agent_slots.ts";
+import type { App } from "../src/app.ts";
 import type * as claude from "../src/claude.ts";
 import { room } from "../src/exports.ts";
 import { diskWhy, resetDisk, roomForTask } from "../src/farm/disk.ts";
@@ -9,6 +10,7 @@ import { about, ordinal, placeLine, places, type QueueMachine, type QueueTask } 
 import { withPlaces } from "../src/farm/routes.ts";
 import { turnArgs } from "../src/farm/run.ts";
 import type { Backend } from "../src/farm/convex.ts";
+import { writeAtomic } from "../src/files.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { clip, media } from "./helpers/model.ts";
 
@@ -61,7 +63,7 @@ afterEach(() => {
   resetDisk();
 });
 
-test("an export short of disk here goes back to the queue with why, and this machine takes no heavy work until that much is free", async () => {
+test("an export short of disk here goes back to the queue with why, and this machine takes no new heavy work until that much is free", async () => {
   const { app, cleanup } = fixtureHome("farm-disk");
   const id = app.store.createAs("Long case", "bodycam", { width: 1920, height: 1080, fps: 30 }).project.id;
   // 47 minutes of 1080p.
@@ -83,7 +85,57 @@ test("an export short of disk here goes back to the queue with why, and this mac
   }
 });
 
-test("agent turns: one for every 8 GB of memory (at most 4), none new while memory is short, a budget for the next turn alone", () => {
+test("each task is decided by its own need: a small export that fits goes after a big one was refused, and only the smallest refused need holds new heavy work", async () => {
+  const { app, cleanup } = fixtureHome("farm-disk-each");
+  const made = async (name: string, minutes: number) => {
+    const id = app.store.createAs(name, "bodycam", { width: 1920, height: 1080, fps: 30 }).project.id;
+    await app.store.update(id, "test", (project) => {
+      project.media.push(media({ id: "m1", name: "cam.mp4", path: "/tmp/cam.mp4", kind: "video", duration: minutes * 60 }));
+      project.clips.push(clip({ id: "c1", type: "video", track: project.tracks[0]!.id, start: 0, duration: minutes * 60 * 30, media: "m1", source_in: 0 }));
+    });
+    return app.store.get(id)!.project;
+  };
+  try {
+    const long = await made("Long case", 47);
+    const middle = await made("Middle case", 20);
+    const short = await made("Short case", 2);
+    room.free = () => 2e9;
+    const big = await roomForTask(app, long, false);
+    expect(big).not.toBeNull();
+    // The 2-minute export fits in 2 GB: it goes, whatever the long one needed.
+    expect(await roomForTask(app, short, false)).toBeNull();
+    // A smaller refusal is the one held to; a bigger one after it doesn't raise the bar.
+    const mid = await roomForTask(app, middle, false);
+    expect(mid).not.toBeNull();
+    expect(diskWhy()).toBe(mid);
+    expect(await roomForTask(app, long, false)).toBe(big);
+    expect(diskWhy()).toBe(mid);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a review link's room is counted with its share's own settings, not the export defaults", async () => {
+  const { app, home, cleanup } = fixtureHome("farm-disk-review");
+  const id = app.store.createAs("Long case", "bodycam", { width: 1920, height: 1080, fps: 30 }).project.id;
+  await app.store.update(id, "test", (project) => {
+    project.media.push(media({ id: "m1", name: "cam.mp4", path: "/tmp/cam.mp4", kind: "video", duration: 47 * 60 }));
+    project.clips.push(clip({ id: "c1", type: "video", track: project.tracks[0]!.id, start: 0, duration: 47 * 60 * 30, media: "m1", source_in: 0 }));
+  });
+  try {
+    room.free = () => 3e9;
+    // At the defaults, 47 minutes of 1080p at high quality with its review copy doesn't fit in 3 GB.
+    expect(await roomForTask(app, app.store.get(id)!.project, false)).not.toBeNull();
+    resetDisk();
+    // Its last Share asked for a 50 MB file: the review link fits.
+    writeAtomic(`${home}/reviews.json`, JSON.stringify({ shared: {}, notes: {}, shareOptions: { [id]: { target_mb: 50 } } }));
+    expect(await roomForTask(app, app.store.get(id)!.project, true)).toBeNull();
+  } finally {
+    cleanup();
+  }
+});
+
+test("agent turns: one for every 8 GB of memory (at most 4), none new while memory is short", () => {
   expect(agentCap(8 * 1024 ** 3)).toBe(1);
   expect(agentCap(16e9)).toBe(2);
   expect(agentCap(32 * 1024 ** 3)).toBe(4);
@@ -92,15 +144,29 @@ test("agent turns: one for every 8 GB of memory (at most 4), none new while memo
   expect(slotWhy([], 1, "ok")).toBeNull();
   expect(slotWhy(["p1"], 1, "ok")).toBe("1 agent turn running here, the most this machine runs at once");
   expect(slotWhy(["p1"], 2, "low")).toBe("memory is short here");
-  setBudget("p9", 12.5);
-  expect(budgetOf("p9")).toBe(12.5);
-  expect(takeBudget("p9")).toBe(12.5);
-  // Shown beside the turn it went to; the next turn has none.
-  expect(budgetOf("p9")).toBe(12.5);
-  expect(takeBudget("p9")).toBeUndefined();
-  expect(budgetOf("p9")).toBeUndefined();
   expect(turnArgs({ instruction: "x", model: "opus", budget: 20 })).toEqual({ model: "opus", budget: 20 });
   expect(turnArgs({ model: "rm -rf /", budget: -1 })).toEqual({});
+});
+
+test("a slot is taken as it's found free: two starters in one tick never both get the last one, and a slot let go is free again", () => {
+  const running: string[] = ["p1"];
+  const app = { agents: { runningProjects: () => running } } as unknown as App;
+  // A cap of 2, one turn running: the farm's task takes the last slot; a first message in the same tick waits.
+  const farm = takeSlot(app, "p2", 2, "ok");
+  expect("release" in farm).toBe(true);
+  expect(takeSlot(app, "p3", 2, "ok")).toEqual({ why: "2 agent turns running here, the most this machine runs at once" });
+  // The farm's turn started: it shows as running, and its slot is let go without freeing one.
+  running.push("p2");
+  (farm as { release(): void }).release();
+  expect("why" in takeSlot(app, "p3", 2, "ok")).toBe(true);
+  // Its start failed instead: the slot is free again.
+  running.pop();
+  const again = takeSlot(app, "p3", 2, "ok");
+  expect("why" in again).toBe(false);
+  (again as { release(): void }).release();
+  // A project's own turn running: its message waits for that, not for a slot.
+  running.push("p2");
+  expect("release" in takeSlot(app, "p1", 1, "ok")).toBe(true);
 });
 
 test("edit do --budget stops that turn at its dollars, and the turn after it has the usual limits", async () => {
@@ -120,12 +186,13 @@ test("edit do --budget stops that turn at its dollars, and the turn after it has
       }
       return Object.assign(messages(), { interrupt: async () => undefined, close: () => {} }) as unknown as claude.Query;
     };
-    setBudget(project, 7.5);
-    await agents.send(project, "Tighten the intro", null, null);
+    const app = { agents } as unknown as App;
+    await agents.message(project, "Tighten the intro", null, null, "", [], null, null, 7.5);
     for (let i = 0; i < 50 && agents.turn(project).running; i++) await Bun.sleep(10);
     await agents.send(project, "Now the outro", null, null);
     expect(asked[0]!.maxBudgetUsd).toBe(7.5);
     expect(asked[1]!.maxBudgetUsd).toBeUndefined();
+    expect(budgetOf(app, project)).toBeUndefined();
   } finally {
     home.cleanup();
   }

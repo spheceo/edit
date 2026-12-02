@@ -111,6 +111,42 @@ test("a wait ends as failed at once when its work stalls waiting on something it
   expect((await waits.check(appWith(), { what: "export", project: "p1", since })).state).toBe("none");
 });
 
+test("edit wait export: a failed export from before the wait isn't this one's, and doesn't end it", async () => {
+  waits.farmForTests([]);
+  const key = jobs.begin(home, "export", "p1", {});
+  jobs.settle(home, key, "failed", { error: "yesterday's disk was full" });
+  // The wait began well after that failure (by more than the ten minutes a just-ended export counts for).
+  const later = Date.now() + 11 * 60_000;
+  expect(await waits.check(appWith(), { what: "export", project: "p1", since: later })).toMatchObject({ state: "none" });
+  // One that failed as the wait began is still its outcome.
+  expect(await waits.check(appWith(), { what: "export", project: "p1", since: Date.now() })).toMatchObject({ state: "failed", line: "the export failed: yesterday's disk was full" });
+});
+
+test("edit wait agent: waits while the farm hasn't answered, and a turn from before the wait isn't the one waited on", async () => {
+  const since = Date.now();
+  let entries: { kind: string; at?: number; text?: string }[] = [
+    { kind: "user", at: since - 3 * 3600_000, text: "Tighten the intro" },
+    { kind: "assistant", at: since - 3 * 3600_000, text: "Tightened." },
+  ];
+  const app = { ...appWith(), agents: { turn: () => ({ running: false, entries }) } } as unknown as App;
+  // `edit do` just sent its task; the farm hasn't answered yet.
+  waits.farmForTests(null);
+  expect(await waits.check(app, { what: "agent", project: "p1", since })).toEqual({ state: "pending", line: "looking at the farm's tasks" });
+  // Heard, its task placed: it waits on that.
+  const task = { taskId: "t1", shortId: "ag12c", kind: "agent", projectId: "p1", projectName: "Boyfriends", what: "Now the outro", state: "placed", machine: "kenobi", progress: 0, step: null, why: null, error: null, attempts: 0, createdAt: since, startedAt: null, endedAt: null };
+  waits.farmForTests([task]);
+  expect((await waits.check(app, { what: "agent", project: "p1", since })).state).toBe("pending");
+  // No task and only a turn from hours ago: nothing to wait on, never done.
+  waits.farmForTests([]);
+  expect((await waits.check(app, { what: "agent", project: "p1", since })).state).toBe("none");
+  // A turn that ended just now is the one waited on.
+  entries = [
+    { kind: "user", at: since - 30_000, text: "Now the outro" },
+    { kind: "assistant", at: since - 1_000, text: "Outro tightened." },
+  ];
+  expect(await waits.check(app, { what: "agent", project: "p1", since })).toMatchObject({ state: "done", line: "the agent's turn ended: Outro tightened." });
+});
+
 test("a farm task is followed to its end, and its changes are said on the stream (a retry, a failure)", async () => {
   const app = appWith();
   const task = { taskId: "t1", shortId: "ab12c", kind: "review", projectId: "p1", projectName: "Boyfriends", what: "review link", state: "running", machine: "kenobi", progress: 0.5, step: "exporting", why: null, error: null, attempts: 0, createdAt: Date.now(), startedAt: Date.now() - 60_000, endedAt: null };

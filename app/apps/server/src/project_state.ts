@@ -187,7 +187,7 @@ export async function stateOf(app: App, id: string, holders: Map<string, { holde
     name: project.name,
     import: importOf(app, project),
     questions: questionsOf(app, project),
-    agent: { running, since, queued, budget: budgetOf(id) ?? null, first: first === null ? null : { at: first.at, why: first.why ?? (job !== null && job.state !== "done" ? "waits for its import" : "about to go") } },
+    agent: { running, since, queued, budget: budgetOf(app, id) ?? null, first: first === null ? null : { at: first.at, why: first.why ?? (job !== null && job.state !== "done" ? "waits for its import" : "about to go") } },
     lock: lockOf(id, holders),
     renders: effects.renderingLine(id),
     export: exporting,
@@ -271,7 +271,7 @@ export function agentsHere(app: App): { cap: number; running: { project: string;
     } catch {
       since = null;
     }
-    return { project, short: shortId(project), name: named(project), since, budget: budgetOf(project) ?? null };
+    return { project, short: shortId(project), name: named(project), since, budget: budgetOf(app, project) ?? null };
   });
   const waiting = firstPrompt.waitingAll(app).map((one) => {
     const job = app.scripts.get(one.project);

@@ -1619,6 +1619,12 @@ export async function releaseHere(app: App, id: string): Promise<Record<string, 
     await Bun.sleep(100);
   }
   const watched = entry.watched(now());
+  // Closed for the push (no wait for the edits to settle) and the release; put back as they were unless it was let go:
+  // left cleared, a push that failed here went up later by itself and let the lock go after all, from a project still
+  // open in the editor here (the Dec 1 review of #35).
+  const viewers = new Map(entry.viewers);
+  const closing = entry.closing;
+  let letGo = false;
   entry.viewers.clear();
   entry.closing = true;
   try {
@@ -1629,7 +1635,13 @@ export async function releaseHere(app: App, id: string): Promise<Record<string, 
     }
     entry.busy = "Release";
     await release(cloudProjects, id);
+    letGo = true;
   } finally {
+    if (!letGo) {
+      // One that said it's open meanwhile, or a write since (each sets closing false), stays as it now is.
+      for (const [client, seen] of viewers) if (!entry.viewers.has(client)) entry.viewers.set(client, seen);
+      if (entry.closing) entry.closing = closing;
+    }
     entry.busy = null;
     cloudProjects.persist();
     cloudProjects.emit(id);

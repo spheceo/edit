@@ -30,6 +30,7 @@ import {
   guardsTeamProjects,
   GUARDED,
   heldHere,
+  now as clock,
   readOnly,
   releaseHere,
 } from "../src/cloud_projects.ts";
@@ -459,6 +460,35 @@ test("edit hold lists what this machine holds and why; edit release pushes its c
     expect(heldHere(app)).toEqual([]);
     // Edit's own work on it running here keeps nothing it doesn't hold.
     expect(projects.projects.get(id)!.step(nowMs(), false, true)).toBeNull();
+  } finally {
+    cleanup();
+  }
+});
+
+test("edit release whose push fails keeps the project here as it was: open in the editor, it's never let go by the push that goes up later (the Dec 1 review of #35)", async () => {
+  const { app, store, projects, cleanup } = setup("cloud-release-kept");
+  try {
+    const id = store.create("SMART Cops", SETTINGS_1080).project.id;
+    await runStep(app, projects, id, "Acquire");
+    await runStep(app, projects, id, "Push");
+    await store.update(id, "agent", (project) => void (project.name = "SMART Cops 2"));
+    projects.viewing(id, "page");
+    const back = mock.useEnv({ EDIT_RELAY_URL: "http://127.0.0.1:9" });
+    try {
+      await expect(releaseHere(app, id)).rejects.toThrow("kept here");
+    } finally {
+      back();
+    }
+    const entry = projects.projects.get(id)!;
+    expect(entry.watched(clock())).toBe(true);
+    expect(entry.closing).toBe(false);
+    // Back on line, its changes go up by themselves and the lock stays: the editor here still has it open.
+    entry.retryAt = null;
+    await runStep(app, projects, id, "Push");
+    expect(projects.status(id)).toMatchObject({ lock: "held", dirty: false });
+    expect(entry.step(clock())).not.toBe("Release");
+    expect(mock.cloud.convex.locks.has(id)).toBe(true);
+    expect(heldHere(app)[0]?.keeping).toContain("open in the editor here");
   } finally {
     cleanup();
   }

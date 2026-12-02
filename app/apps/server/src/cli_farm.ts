@@ -1,13 +1,15 @@
-// The farm's `edit` commands (farm/, Convex's editFarm.ts): each task-making
-// one answers at once with the task's id, so many can be sent in a row (run on
-// this machine instead, said so, when the farm can't have it: a project only
-// here, a dev Edit's, the farm not set up, nobody signed in; farm/here.ts), and
+// The farm's `edit` commands (farm/, Convex's editFarm.ts). `edit export` and
+// `edit do` run on this machine (farm/here.ts); only `--on <machine>` or
+// `--anywhere` (any free machine) sends them to the farm (Sphe, Dec 2: going to
+// any free machine "by default it should be off and only on as an option"), and
+// with the farm not there that's refused, never run here instead. Each
+// task-making one answers at once with the task's id, so many can be sent in a row, and
 // `--wait` follows it to the end (cli_wait.ts: a review's through its
 // full-quality upload unless `--wait=review`); `--notify` tells the desktop
 // how it ended, and without `--wait` leaves the waiting to the server.
 //
-//   edit export <id> [--review] [--on <machine>] [--wait[=review|full]] [--notify]
-//   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine>] [--wait] [--notify]
+//   edit export <id> [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--notify]
+//   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine> | --anywhere] [--wait] [--notify]
 //   edit tasks [-f] [--all]                the queue (yours; everyone's for an admin with --all), live with -f
 //   edit task <id> [logs [-f]|cancel|retry|move <machine>]
 //   edit machines                          load, idle, power, encoders, footage held, build, what runs, up or down
@@ -154,7 +156,7 @@ export function waitOf(kind: "export" | "review" | "agent", given: { has(name: s
   throw new Error(kind === "review" ? "--wait, --wait=review (the link) or --wait=full (its full-quality file too)" : "--wait follows it to its end");
 }
 
-async function create(kind: "export" | "review" | "agent", project: string, instruction: string | undefined, on: string | undefined, wait: false | "task" | "full", json: boolean, turn: { model?: string; budget?: number } = {}, notify = false): Promise<void> {
+async function create(kind: "export" | "review" | "agent", project: string, instruction: string | undefined, on: string | undefined, wait: false | "task" | "full", json: boolean, turn: { model?: string; budget?: number } = {}, notify = false, anywhere = false): Promise<void> {
   // A full id that isn't here is still sent (a prod project from a dev Edit, a cloud one not brought here yet).
   const id = await resolveProject(project).then(
     (found) => found.id,
@@ -164,9 +166,9 @@ async function create(kind: "export" | "review" | "agent", project: string, inst
     },
   );
   const since = String(Date.now());
-  const made = await api<{ taskId: string; shortId: string; state: string; machine: string | null; why: string | null; here?: string }>("POST", "/api/farm/tasks", { kind, project: id, ...(instruction === undefined ? {} : { instruction }), ...(on === undefined ? {} : { on }), ...turn });
-  // Run on this machine, not the farm (farm/here.ts, #36): said plainly, on stderr when the wait's line is what stdout carries.
-  const here = made.here === undefined ? null : `${made.shortId}  running on this machine (${made.machine ?? "here"}): ${made.here}`;
+  const made = await api<{ taskId: string; shortId: string; state: string; machine: string | null; why: string | null; here?: string }>("POST", "/api/farm/tasks", { kind, project: id, ...(instruction === undefined ? {} : { instruction }), ...(on === undefined ? {} : { on }), ...(anywhere ? { anywhere: true } : {}), ...turn });
+  // Run on this machine (farm/here.ts): said plainly, on stderr when the wait's line is what stdout carries.
+  const here = made.here === undefined ? null : `${made.shortId}  running on this machine (${made.machine ?? "here"})${made.here === "" ? "" : `: ${made.here}`}`;
   if (!wait || json) print(json && !wait, made, () => here ?? `${made.shortId}  ${made.state === "placed" ? `on ${made.machine}` : (made.why ?? made.state)}`);
   else if (here !== null) console.error(`edit: ${here}`);
   const full = kind === "review" ? { what: "full", project: id, since } : null;
@@ -203,15 +205,15 @@ export async function run(args: string[]): Promise<void> {
   try {
     switch (command) {
       case "export": {
-        if (words[0] === undefined) throw new Error("edit export <project> [<project2> …] [--review] [--on <machine>] [--wait[=review|full]] [--notify]");
+        if (words[0] === undefined) throw new Error("edit export <project> [<project2> …] [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--notify]");
         const kind = given.has("review") ? "review" : "export";
         // Several projects: a task each, sent together, each followed on its own (#40: "queue up both exports").
-        await Promise.all(words.map((project) => create(kind, project, undefined, given.get("on"), waitOf(kind, given), given.json, {}, given.has("notify"))));
+        await Promise.all(words.map((project) => create(kind, project, undefined, given.get("on"), waitOf(kind, given), given.json, {}, given.has("notify"), given.has("anywhere"))));
         return;
       }
       case "do": {
-        if (words[0] === undefined || words.length < 2) throw new Error('edit do <project> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine>] [--wait]');
-        await create("agent", words[0], words.slice(1).join(" "), given.get("on"), waitOf("agent", given), given.json, turnFlags(given), given.has("notify"));
+        if (words[0] === undefined || words.length < 2) throw new Error('edit do <project> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine> | --anywhere] [--wait]');
+        await create("agent", words[0], words.slice(1).join(" "), given.get("on"), waitOf("agent", given), given.json, turnFlags(given), given.has("notify"), given.has("anywhere"));
         return;
       }
       case "tasks": {

@@ -1,8 +1,7 @@
-// Farm work run on this machine when the farm can't take it (#36, Dec 2: `edit do` and `edit export [--review]` went
-// only through the farm, whose Convex side isn't deployed, so a whole feedback round couldn't be done with `edit`
-// commands alone). routes.ts `createTask` sends a task here when the project is only on this machine, this is a dev
-// Edit (its projects never go to the farm), the farm's functions aren't in Convex yet, or nobody is signed in; once
-// the farm answers, a cloud project's task goes there again with no change here.
+// `edit do` and `edit export [--review]` run on this machine (Sphe, Dec 2: work going to any free machine "by default
+// it should be off and only on as an option"; #36: they went only through the farm, whose Convex side isn't deployed,
+// so a whole feedback round couldn't be done with `edit` commands alone). routes.ts `createTask` sends a task here
+// unless `--on <machine>` or `--anywhere` asks for the farm.
 //
 // A task here is the farm's own work (run.ts `executeHere`: the export made whole, the Share button's flow, a turn of
 // the project's agent), held in memory with the farm's task shape, so `edit task`, `edit tasks` and `edit wait` read
@@ -35,7 +34,7 @@ export interface HereTask {
   pinned: null;
   progress: number;
   step: string | null;
-  /** Why it runs here and not on the farm, in words. */
+  /** Why it runs here and not on the farm, in words; "" when it's the default. */
   why: string;
   error: string | null;
   attempts: number;
@@ -140,8 +139,8 @@ export function runHere(app: App, given: { kind: HereTask["kind"]; projectId: st
     log,
     waiting: () => {},
   };
-  log(`running on ${app.machine}: ${given.why}`);
-  events.publish("task", `${name} running on this machine (${given.why}): ${task.what}`, { project: task.projectId, data: data() });
+  log(`running on ${app.machine}${given.why === "" ? "" : `: ${given.why}`}`);
+  events.publish("task", `${name} running on this machine${given.why === "" ? "" : ` (${given.why})`}: ${task.what}`, { project: task.projectId, data: data() });
   const claimed: Claimed = {
     taskId,
     shortId: task.shortId,

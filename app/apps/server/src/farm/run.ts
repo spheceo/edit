@@ -4,8 +4,9 @@
 // see in the app):
 //
 //   export        the project brought here if it's only in the cloud (never
-//                 its lock: an export works from the edit as it is), then
-//                 split into chunks when that finishes sooner over the free
+//                 its lock: an export works from the edit as it is), then,
+//                 sent to any free machine (`edit export --anywhere`), split
+//                 into chunks when that finishes sooner over the free
 //                 machines (plan.ts; all chunks sw-x264, the one profile any
 //                 machine makes alike), else exported whole here
 //                 (either way under the watermark its next share would carry,
@@ -135,9 +136,9 @@ export async function execute(app: App, deps: RunDeps, task: Claimed, io: TaskIo
 }
 
 /**
- * A task run on this machine without the farm (here.ts, #36: the farm not set up, nobody signed in, or a project only
- * here): an export made whole here (the export's own queue and room checks), the Share button's flow, or a turn of the
- * project's agent with the instruction as the person typed it, as the app's chat sends it.
+ * A task run on this machine, as `edit do` and `edit export` are unless sent to the farm (here.ts): an export made
+ * whole here (the export's own queue and room checks), the Share button's flow, or a turn of the project's agent with
+ * the instruction as the person typed it, as the app's chat sends it.
  */
 export async function executeHere(app: App, task: Claimed, io: TaskIo): Promise<unknown> {
   switch (task.kind) {
@@ -173,7 +174,8 @@ async function exportTask(app: App, deps: RunDeps, task: Claimed, io: TaskIo): P
   const options = typeof args.options === "object" && args.options !== null ? (args.options as Record<string, unknown>) : {};
   await needRoom(app, id, false, options);
   const mark = await markOf(app, id, args);
-  const split = await splitPlan(app, deps, task, io);
+  // Split over the free machines only when it was sent to any of them (`edit export --anywhere`); one sent to a named machine runs whole there.
+  const split = args.anywhere === true ? await splitPlan(app, deps, task, io) : null;
   if (split !== null) {
     const settings = { ...app.native.exportDefaults(), ...options, ...(mark === undefined ? {} : { extra: { watermark: mark } }) };
     let planned: Awaited<ReturnType<typeof exportFarm.planChunks>> | null = null;

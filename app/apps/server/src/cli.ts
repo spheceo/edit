@@ -72,14 +72,14 @@ USAGE
   edit channel <name|key> Its settings as its page has them: narration, style, group, watermark, board
   edit agents             Agent turns running and waiting, here and on the farm
   edit open <id|link>     Open a project in Edit's window
-  edit export <id> [<id2> …] [--review] [--on <machine>] [--wait[=review|full]] [--notify]
-                          Export (or make a review link) on the farm: your own signed-in machines,
-                          wherever it finishes first. Answers its task id at once; --wait follows it
-                          (a review through its full-quality upload, or =review to stop at the link)
-  edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine>] [--wait]
-                          An agent turn on the project, on the farm
-                          Both run on this machine, saying so, when the farm can't take them: a project
-                          only here, a dev Edit's, the farm not set up, or nobody signed in
+  edit export <id> [<id2> …] [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--notify]
+                          Export (or make a review link) on this machine. Answers its task id at once;
+                          --wait follows it (a review through its full-quality upload, or =review to
+                          stop at the link)
+  edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--on <machine> | --anywhere] [--wait]
+                          An agent turn on the project, on this machine
+                          Both go to the farm only when asked: --on one of your machines, or --anywhere
+                          (any free one, an export split over several when that's sooner)
   edit tasks [-f] [--all] The farm's queue, each task's place in its machine's line (-f: live)
   edit task <id> [logs [-f]|cancel|retry|move <machine>]
   edit machines           Your machines: load, idle, power, encoders, disk, footage, task, up/down

@@ -1,8 +1,8 @@
 // The farm on Edit's side (farm/): whether an export splits, the worker's
 // claim → run → renew → finish, a cancel or a move stopping it at once, the
 // person coming back giving it back to the queue, a kicked machine stopping,
-// what a task is sent with (a dev Edit's projects and one only here run here,
-// as anything does when the farm isn't there: farm/here.ts), `edit on`'s request, and the CLI's words. Convex's side is
+// what a task is sent with (every one runs here unless --on or --anywhere asks
+// for the farm, and a dev Edit's projects and one only here never go: farm/here.ts), `edit on`'s request, and the CLI's words. Convex's side is
 // tested in the accounts repo (test/farm.test.ts): placement, one claim per
 // task, leases, retries elsewhere.
 
@@ -333,7 +333,7 @@ function recording(answer: Record<string, unknown> = { taskId: "x", shortId: "ab
   return { backend, sent };
 }
 
-test("a cloud project's task is sent with its project's length, footage and short id; a project only here runs here", async () => {
+test("edit export and edit do run here by default; only --on another machine or --anywhere sends a cloud project's task to the farm, with its length, footage and short id", async () => {
   const { app, cleanup } = fixtureHome("farm-create");
   const before = process.env.EDIT_RELAY_URL;
   delete process.env.EDIT_RELAY_URL;
@@ -342,32 +342,39 @@ test("a cloud project's task is sent with its project's length, footage and shor
   try {
     const id = app.store.create("Cops", { width: 1920, height: 1080, fps: 30 }).project.id;
     const { backend, sent } = recording(undefined, 1);
-    // Only on this machine: run here, the farm not asked.
-    expect(await createTask(app, backend, { kind: "export", project: id })).toMatchObject({ shortId: "hhhhh", here: `it's only on ${app.machine}` });
-    expect(sent).toHaveLength(0);
-    expect(ran.at(-1)).toMatchObject({ kind: "export", projectId: id, projectName: "Cops", what: "Export" });
+    // By default: here, the farm not asked, saying nothing more.
+    expect(await createTask(app, backend, { kind: "export", project: id })).toMatchObject({ shortId: "hhhhh", here: "" });
+    expect(ran.at(-1)).toMatchObject({ kind: "export", projectId: id, projectName: "Cops", what: "Export", why: "" });
+    // Only on this machine: it can't go anywhere else.
     await expect(createTask(app, backend, { kind: "export", project: id, on: "elsewhere" })).rejects.toThrow(/only on/);
-    // A cloud project goes to the farm.
+    await expect(createTask(app, backend, { kind: "export", project: id, anywhere: true })).rejects.toThrow(/only on/);
+    // A cloud project: still here by default, on this machine named too.
     spies.push(spyOn(seams.cloudProjects, "synced").mockReturnValue({ rev: 1, dirty: false }));
-    await createTask(app, backend, { kind: "export", project: id });
-    // The first short id was taken: sent again with a new id.
+    await createTask(app, backend, { kind: "agent", project: id, instruction: "trim it", model: "haiku", budget: 0.5 });
+    expect(ran.at(-1)).toMatchObject({ kind: "agent", args: { instruction: "trim it", model: "haiku", budget: 0.5 } });
+    await createTask(app, backend, { kind: "export", project: id, on: app.machine });
+    expect(sent).toHaveLength(0);
+    // --anywhere: to the farm; the first short id was taken, so sent again with a new id.
+    await createTask(app, backend, { kind: "export", project: id, anywhere: true });
     expect(sent).toHaveLength(2);
     const args = sent[1]!;
     expect(args.shortId).toBe(shortId(String(args.taskId)));
-    expect(args).toMatchObject({ kind: "export", projectId: id, projectName: "Cops", what: "Export" });
+    expect(args).toMatchObject({ kind: "export", projectId: id, projectName: "Cops", what: "Export", args: JSON.stringify({ anywhere: true }) });
     expect(args.pinned).toBeUndefined();
-    await createTask(app, backend, { kind: "agent", project: id, instruction: "  tighten   the intro " });
-    expect(sent.at(-1)).toMatchObject({ kind: "agent", what: "tighten the intro", args: JSON.stringify({ instruction: "tighten   the intro" }) });
+    // --on another machine: pinned there, run whole (no split).
+    await createTask(app, backend, { kind: "agent", project: id, instruction: "  tighten   the intro ", on: "studio" });
+    expect(sent.at(-1)).toMatchObject({ kind: "agent", what: "tighten the intro", pinned: "studio", args: JSON.stringify({ instruction: "tighten   the intro" }) });
+    await expect(createTask(app, backend, { kind: "export", project: id, on: "studio", anywhere: true })).rejects.toThrow(/give one of them/);
     await expect(createTask(app, backend, { kind: "agent", project: id })).rejects.toThrow(/Say what/);
     await expect(createTask(app, backend, { kind: "delete", project: id })).rejects.toThrow(/kind/);
-    // A dev Edit's own projects run here (never on the farm); a prod project named by id may go.
+    // A dev Edit's own projects run here, never on the farm; a prod project named by id goes only when asked.
     process.env.EDIT_RELAY_URL = "https://edit-relay-dev.sphe-g-personal.workers.dev";
     const sentBefore = sent.length;
-    expect(await createTask(app, backend, { kind: "agent", project: id, instruction: "trim it", model: "haiku", budget: 0.5 })).toMatchObject({ here: "this is dev Edit, whose projects never go to the farm" });
-    expect(ran.at(-1)).toMatchObject({ kind: "agent", args: { instruction: "trim it", model: "haiku", budget: 0.5 } });
-    await expect(createTask(app, backend, { kind: "export", project: id, on: "elsewhere" })).rejects.toThrow(/dev Edit/);
+    expect(await createTask(app, backend, { kind: "review", project: id })).toMatchObject({ here: "" });
+    await expect(createTask(app, backend, { kind: "export", project: id, anywhere: true })).rejects.toThrow(/dev Edit/);
+    await expect(createTask(app, backend, { kind: "export", project: "p1794436996566-38" })).rejects.toThrow(/isn't in this dev Edit/);
     expect(sent).toHaveLength(sentBefore);
-    await createTask(app, backend, { kind: "export", project: "p1794436996566-38" });
+    await createTask(app, backend, { kind: "export", project: "p1794436996566-38", anywhere: true });
     expect(sent.at(-1)!.build).toBeUndefined();
   } finally {
     for (const spy of spies) spy.mockRestore();
@@ -377,24 +384,27 @@ test("a cloud project's task is sent with its project's length, footage and shor
   }
 });
 
-test("the farm not set up (its functions not in Convex) or nobody signed in: a project here runs here, saying why; for another machine it's refused", async () => {
+test("sent to the farm and the farm not there (its functions not in Convex, nobody signed in): refused in words, nothing run here", async () => {
   const { app, cleanup } = fixtureHome("farm-absent");
   const before = process.env.EDIT_RELAY_URL;
   delete process.env.EDIT_RELAY_URL;
-  const spies = [spyOn(seams.cloudProjects, "synced").mockReturnValue({ rev: 1, dirty: false }), spyOn(here, "runHere").mockImplementation(() => ({ taskId: "h1", shortId: "hhhhh", state: "running", machine: app.machine }) as here.HereTask)];
+  let ran = 0;
+  const spies = [spyOn(seams.cloudProjects, "synced").mockReturnValue({ rev: 1, dirty: false }), spyOn(here, "runHere").mockImplementation(() => (ran++, { taskId: "h1", shortId: "hhhhh", state: "running", machine: app.machine }) as here.HereTask)];
   let said = "Could not find public function for 'editFarm:create'. Did you forget to run `npx convex dev` or `npx convex deploy`?";
   const backend = { query: async () => [], mutation: async () => Promise.reject(new Error(said)), watch: () => () => {} } as unknown as Backend;
   try {
     const id = app.store.create("Cops", { width: 1920, height: 1080, fps: 30 }).project.id;
-    expect(await createTask(app, backend, { kind: "review", project: id })).toMatchObject({ here: "the farm isn't set up yet" });
-    await expect(createTask(app, backend, { kind: "review", project: id, on: "studio" })).rejects.toThrow(/the farm isn't set up yet, so it can't go to studio/);
-    // Not here and not signed in: nothing to bring it here with.
+    await expect(createTask(app, backend, { kind: "review", project: id, anywhere: true })).rejects.toThrow("the farm isn't set up yet, so it wasn't sent to another machine: leave out --anywhere to run it on this one.");
+    await expect(createTask(app, backend, { kind: "review", project: id, on: "studio" })).rejects.toThrow("the farm isn't set up yet, so it wasn't sent to studio: leave out --on to run it on this one.");
     said = "Sign in to Edit first.";
-    expect(await createTask(app, backend, { kind: "agent", project: id, instruction: "trim it" })).toMatchObject({ here: "nobody is signed in to the farm" });
-    await expect(createTask(app, backend, { kind: "export", project: "p1794436996566-38" })).rejects.toThrow(/can't be brought here/);
+    await expect(createTask(app, backend, { kind: "agent", project: id, instruction: "trim it", anywhere: true })).rejects.toThrow(/nobody is signed in to the farm/);
     // Any other failure is said as it was.
     said = "Convex didn't answer in time.";
-    await expect(createTask(app, backend, { kind: "export", project: id })).rejects.toThrow("Convex didn't answer in time.");
+    await expect(createTask(app, backend, { kind: "export", project: id, anywhere: true })).rejects.toThrow("Convex didn't answer in time.");
+    expect(ran).toBe(0);
+    // Not asked for elsewhere: here, whatever the farm.
+    await createTask(app, backend, { kind: "export", project: id });
+    expect(ran).toBe(1);
   } finally {
     for (const spy of spies) spy.mockRestore();
     if (before === undefined) delete process.env.EDIT_RELAY_URL;

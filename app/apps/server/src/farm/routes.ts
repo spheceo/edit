@@ -1,5 +1,6 @@
 // The farm's routes, for the `edit` command (cli_farm.ts) and the app's tasks
-// list: the queue, a task and its log, cancel, retry, move, the machines, and
+// list: making a task (here by default, on the farm only when asked: `createTask`), the queue, a task and its log,
+// cancel, retry, move, the machines, and
 // `edit on` (any edit command, or `sh …`, on another machine, sent through
 // remote support's run channel: editSupport:requestRun, carried out there by
 // remote_control.ts, its answer read back from where it put it). What acts on
@@ -48,10 +49,10 @@ async function call<T>(work: () => Promise<T>): Promise<Response> {
   }
 }
 
-/** A task made: on the farm, or run on this machine (`here`: why, in words; here.ts). */
+/** A task made: on the farm, or run on this machine (`here`: why, in words, "" when it's simply the default; here.ts). */
 type Created = { taskId: string; shortId: string; state: string; machine: string | null; why: string | null; here?: string };
 
-/** Why the farm can't take a task, from its error, so it runs here instead: its functions not in Convex yet, nobody signed in. Null: another failure. */
+/** Why the farm can't take a task, from its error: its functions not in Convex yet, nobody signed in. Null: another failure. */
 export function farmAbsent(error: unknown): string | null {
   const said = diag.messageOf(error);
   if (/Could not find public function/iu.test(said)) return "the farm isn't set up yet";
@@ -60,23 +61,29 @@ export function farmAbsent(error: unknown): string | null {
 }
 
 /**
- * A new task: an export, a review link or an agent turn, placed by Convex (or onto `on`), or run on this machine when
- * the farm can't have it (here.ts, #36): a project only here, a dev Edit's own (they never go to the farm, prod), or
- * the farm not there (`farmAbsent`). `on` another machine needs the farm.
+ * A new task: an export, a review link or an agent turn. It runs on this machine (here.ts) unless it's asked for
+ * elsewhere (Sphe, Dec 2: "having export automatically go to any free machine … by default it should be off and only
+ * on as an option"): `on` another machine, or `anywhere` (any free machine, placed by Convex). Asked for elsewhere and
+ * the farm isn't there (`farmAbsent`), it's refused, saying so, never run here instead. A dev Edit's projects and one
+ * only on this machine never go (#36).
  */
-export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; options?: unknown; watermark?: unknown; model?: unknown; budget?: unknown }): Promise<Created> {
+export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; anywhere?: unknown; options?: unknown; watermark?: unknown; model?: unknown; budget?: unknown }): Promise<Created> {
   const kind = given.kind;
   if (kind !== "export" && kind !== "review" && kind !== "agent") throw bad("kind: export, review or agent");
   if (typeof given.project !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/u.test(given.project)) throw bad("Name the project.");
   const id = given.project;
   const on = typeof given.on === "string" && given.on.trim() !== "" ? given.on.trim() : undefined;
+  const anywhere = given.anywhere === true;
+  if (anywhere && on !== undefined) throw bad("--on names one machine and --anywhere any free one: give one of them.");
   const elsewhere = on !== undefined && on !== machine.id() && on !== app.machine;
+  const farmed = elsewhere || anywhere;
   const live = app.store.get(id);
   // A dev Edit's projects are dev's: they never go to the farm (prod), so they run here. A prod project named by id it may send.
-  if (devEdit() && live !== null && elsewhere) throw bad("This is dev Edit: its projects never go to the farm, so they run only here.");
+  if (devEdit() && live !== null && farmed) throw bad("This is dev Edit: its projects never go to the farm, so they run only here (leave out --on and --anywhere).");
+  if (devEdit() && live === null && !farmed) throw bad("That project isn't in this dev Edit: --anywhere (or --on <machine>) sends a prod project to the farm.");
   // A project only on this machine (not a cloud one) can run only here.
   const cloudOne = live === null || seams.cloudProjects.synced(app, id) !== null;
-  if (!cloudOne && elsewhere) throw bad(`It's only on ${app.machine} (not in the cloud): it can run only here.`);
+  if (!cloudOne && farmed) throw bad(`It's only on ${app.machine} (not in the cloud): it can run only here.`);
   let args: Record<string, unknown> = {};
   let what = kind === "export" ? "Export" : "Review link";
   let estimates = live === null ? { seconds: 0, memoryBytes: 2e9, footageBytes: 0 } : exportEstimates(live.project);
@@ -96,14 +103,14 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
   }
   // The watermark it carries ("" none); none named: the one its next share would carry (run.ts `markOf`).
   if (kind === "export" && typeof given.watermark === "string") args = { ...args, watermark: given.watermark };
+  // Any free machine: an export may also be split over the free ones (run.ts `exportTask`); one sent to a named machine runs whole there.
+  if (kind === "export" && anywhere) args = { ...args, anywhere: true };
   const here = (why: string): Created => {
     const task = runHere(app, { kind, projectId: id, projectName: live?.project.name ?? null, what, args, why });
     return { taskId: task.taskId, shortId: task.shortId, state: task.state, machine: task.machine, why: null, here: why };
   };
-  if (live !== null && !elsewhere) {
-    if (devEdit()) return here("this is dev Edit, whose projects never go to the farm");
-    if (!cloudOne) return here(`it's only on ${app.machine}`);
-  }
+  // Here unless asked for elsewhere: a cloud project not on this machine yet is brought here first (run.ts `bringHere`).
+  if (!farmed) return here("");
   // A dev Edit's build isn't a prod one: its tasks run on whatever build the farm's machines are on.
   const build = devEdit() ? undefined : BUILD;
   // Ends when a short id isn't taken (a collision is one in millions: tried with a new id, three times at most).
@@ -123,11 +130,9 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
         estimates,
       });
     } catch (error) {
+      // Asked for elsewhere and the farm isn't there: said, and nothing runs (never here instead, unasked).
       const absent = farmAbsent(error);
-      // Not there: here instead, unless it's for another machine, or it's a project this Edit can't bring here
-      // (a prod one from a dev Edit; one in the cloud with nobody signed in).
-      if (absent !== null && !elsewhere && (live !== null || (!devEdit() && !absent.startsWith("nobody")))) return here(absent);
-      if (absent !== null) throw bad(`${absent}, so ${elsewhere ? `it can't go to ${on}` : "it can't be brought here to run"}: ${diag.messageOf(error)}`);
+      if (absent !== null) throw bad(`${absent}, so it wasn't sent ${elsewhere ? `to ${on}` : "to another machine"}: leave out ${elsewhere ? "--on" : "--anywhere"} to run it on this one.`);
       if (tries >= 3 || !/short id taken/i.test(diag.messageOf(error))) throw error;
     }
   }

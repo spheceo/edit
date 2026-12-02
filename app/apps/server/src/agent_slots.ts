@@ -9,6 +9,15 @@
 // or its start failed: two starters in one tick (the farm's agent task and a first message) never both see the last
 // slot free (the review of #40: both checked, neither had registered, and an 8 GB Mac ran two turns).
 //
+// A turn blocked on work it waits for (turn_status.ts `whileWaiting`: render_frame or contact_sheet with
+// wait_for_effects, the wait tool on an export or smoothing) lends its slot (#48 part 4, Dec 2: on kenobi, an 8 GB Air,
+// the Killer Cop redraw waited ~40 minutes for the one slot while the Woman Swears turn mostly sat waiting on renders).
+// A turn is light here (its model is Claude's, far away); the cores and memory go to the renders, which take turns at
+// this machine's render slot (render_turns.ts) however many turns wait on them. So a turn may start while every slot's
+// turn is waiting, up to one lent turn per slot (`LENT_PER_SLOT`: two on an 8 GB Air), and never while memory is short
+// (headroom.ts), which is what keeps an 8 GB Mac safe: a lent turn that finds memory short waits as before. A turn
+// whose wait ends goes on beside the one it lent to; nothing is taken back.
+//
 // A turn's budget (`edit do --budget`) rides its own message (agent.ts `Queued.budget`), never this machine's state:
 // a message refused or sent twice leaves nothing behind for the next turn.
 
@@ -16,11 +25,14 @@ import * as os from "node:os";
 
 import type { App } from "./app.ts";
 import { quietly, headroom } from "./headroom.ts";
+import { waitsNow } from "./turn_status.ts";
 
 const GB = 1e9;
 /** Memory a turn is given, for the cap (Claude Code, its MCP calls, the renders and frames it asks for). */
 const PER_TURN_BYTES = 8 * GB;
 const MOST = 4;
+/** Turns a slot holds at most, its own and the one it lends while that one waits (`whileWaiting`). */
+const LENT_PER_SLOT = 2;
 
 /** The most agent turns this machine runs at once. */
 export function agentCap(totalBytes = os.totalmem()): number {
@@ -60,8 +72,11 @@ export interface Slot {
 export function takeSlot(app: App, project: string, cap = agentCap(), memory?: "ok" | "low" | "tight"): Slot | { why: string } {
   const running = turnsRunning(app);
   if (running.includes(project)) return { release: () => {} };
-  const busy = [...new Set([...running, ...taken.values()])];
-  const why = slotWhy(busy, cap, memory);
+  const all = [...new Set([...running, ...taken.values()])];
+  // A turn waiting on renders doesn't count against the cap; the lent turns it allows do, as any.
+  const busy = all.filter((one) => !waitsNow(one) || !running.includes(one));
+  const lent = all.length - busy.length;
+  const why = slotWhy(busy, cap, memory) ?? (all.length >= cap * LENT_PER_SLOT ? `${all.length} agent turns running here, ${lent} of them waiting on renders: the most this machine runs at once` : null);
   if (why !== null) return { why };
   const key = Symbol(project);
   taken.set(key, project);

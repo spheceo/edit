@@ -49,6 +49,7 @@ import * as ears from "./ears.ts";
 import * as horrorLook from "./horror_look.ts";
 import * as markers from "./markers.ts";
 import { agentRunning, call, ORIGIN } from "./mcp/index.ts";
+import { whileWaiting } from "./turn_status.ts";
 import { handlerFor, image, registerTool, text, type Caller, type Content, type ToolCall } from "./mcp/registry.ts";
 import type { AudioClip, Clip, ExportOptions, Marker, Media, Project } from "./model.ts";
 import * as addons from "./addons.ts";
@@ -230,7 +231,8 @@ async function waitTool({ app, args, projectId }: ToolCall): Promise<Content[]> 
   const asked = uint(args.at_most) ?? (linking ? progress.LINK_WAIT_S : estimate > 0 ? Math.ceil(estimate / 1000) + 5 : 300);
   const most = clamp(linking ? Math.min(asked, progress.LINK_WAIT_S) : asked, 1, 300);
   const started = progress.timing.now();
-  const done = await progress.waitFor(projectId, kinds, most * 1000, exporting);
+  // Its turn's agent slot lent meanwhile (agent_slots.ts, #48).
+  const done = await whileWaiting(projectId, () => progress.waitFor(projectId, kinds, most * 1000, exporting));
   const waited = `${Math.round((progress.timing.now() - started) / 1000)} s`;
   if (done) return text(`done (waited ${waited}; it was ${before})`);
   const still = progress.summary(projectId, kinds) ?? (exporting() ? before : null);
@@ -1152,7 +1154,8 @@ async function effectsShown(app: App, projectId: string, frames: readonly number
   if (wait && effectRenders.pendingAt(app, projectId, frames).length > 0) {
     const range: [number, number] = [Math.min(...frames), Math.max(...frames) + 1];
     // One that fails or runs past the wait is said below, with the picture as it is.
-    await effectRenders.waitForRenders(app, projectId, EFFECTS_WAIT.ms, undefined, range).catch(() => {});
+    // Its turn's agent slot lent meanwhile (agent_slots.ts, #48).
+    await whileWaiting(projectId, () => effectRenders.waitForRenders(app, projectId, EFFECTS_WAIT.ms, undefined, range)).catch(() => {});
   }
   return effectRenders.pendingLine(effectRenders.pendingAt(app, projectId, frames));
 }

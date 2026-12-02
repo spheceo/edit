@@ -505,7 +505,7 @@ test("a cell that makes no headway is called off: its engine told to stop, its p
   }
 }, 60_000);
 
-test("a cell giving way to a play isn't counted as stalled, and one whose engine never ends is let go: its slot freed", async () => {
+test("a cell giving way to a play or a render someone waits on isn't counted as stalled, and one whose engine never ends is let go: its slot freed", async () => {
   const playing = await import("../src/playing.ts");
   const { app, dir, cleanup } = fixtureHome("watermark-headway-play");
   const base = standIn([]);
@@ -539,6 +539,11 @@ test("a cell giving way to a play isn't counted as stalled, and one whose engine
     expect(wm.piecesOf(id)).toMatchObject([{ state: "running" }]);
     expect(wm.outOf(id)).toBe(1);
     playing.note("someone", false);
+    // A render someone waits on drawing (effects.ts `drawingForSomeone`, #48): giving way to it isn't a stall either.
+    wm.givesWayTo.render = () => true;
+    await Bun.sleep(500);
+    expect(wm.piecesOf(id)).toMatchObject([{ state: "running" }]);
+    wm.givesWayTo.render = () => false;
     // Then quiet past the limit: called off; the engine doesn't end, so it's let go after its grace.
     await wm.settled();
     expect(ended).toBe(false);
@@ -547,6 +552,7 @@ test("a cell giving way to a play isn't counted as stalled, and one whose engine
   } finally {
     release();
     playing.note("someone", false);
+    wm.givesWayTo.render = () => false;
     playing.hooks.staleMs = stale;
     Object.assign(wm.HEADWAY, was);
     cleanup();

@@ -584,6 +584,13 @@ export declare function sections(project: ProjectInput): Sections
  */
 export declare function setPlaying(playing: boolean): void
 
+/**
+ * Whether work someone waits on runs on this machine now (the server's
+ * effects.ts: an effect's render an export or the agent waits on): a
+ * watermark's cells wait while it does, and go on after.
+ */
+export declare function setWaitedOn(on: boolean): void
+
 /** A contact sheet's model tokens at most unless asked otherwise. */
 export declare const SHEET_BUDGET: number
 

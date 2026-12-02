@@ -315,6 +315,14 @@ pub fn set_playing(playing: bool) {
     edit_engine::util::set_playing(playing);
 }
 
+/// Whether work someone waits on runs on this machine now (the server's
+/// effects.ts: an effect's render an export or the agent waits on): a
+/// watermark's cells wait while it does, and go on after.
+#[napi]
+pub fn set_waited_on(on: bool) {
+    edit_engine::util::set_waited_on(on);
+}
+
 /// Has every analysis of the media at `path` decode `read` in its place (a
 /// pieced proxy's original); none: `path` itself again.
 #[napi]

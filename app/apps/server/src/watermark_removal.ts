@@ -341,9 +341,15 @@ interface Job {
  */
 export const HEADWAY = { stallMs: 15 * 60_000, mostMs: 3 * 3_600_000, everyMs: 30_000, graceMs: 60_000 };
 
-/** Whether the engine's cells give way now: an export running here, or a play watched (the engine's `wait_for_foreground`). */
+/**
+ * An effect's render someone waits on or works beside (serve.ts sets it: effects.ts `drawingForSomeone`, which the
+ * engine is told too): the cells give way to it as to an export or a play (#48, Dec 2).
+ */
+export const givesWayTo = { render: (): boolean => false };
+
+/** Whether the engine's cells give way now: an export running here, a play watched, or a render someone waits on (the engine's `wait_for_foreground`). */
 function givingWay(app: App): boolean {
-  if (playing.isPlaying()) return true;
+  if (playing.isPlaying() || givesWayTo.render()) return true;
   try {
     return app.exports.localRunning?.() ?? app.exports.running();
   } catch {
@@ -439,8 +445,11 @@ let lookingNow = 0;
 /**
  * Cells at once: each takes about 1.7 GB, so one on a Mac under 12 GB, up to
  * three with room for the rest of Edit and the person's apps (Sphe, Nov 17:
- * "8 GB Macs 1, ≥16 GB up to 3"). Every cell's work is at background
- * priority (the engine's threads: utility QoS and nice 10; its FFmpeg niced).
+ * "8 GB Macs 1, ≥16 GB up to 3"). A cell's threads and FFmpegs are at utility
+ * priority on a Mac (QoS, and nice 10 for its FFmpegs), unniced on Linux
+ * (the engine's run.rs `cell_ffmpeg` says why), and every cell waits while an
+ * export runs, a play is watched or a render someone waits on draws
+ * (`givingWay`).
  */
 export function cellsAtOnceFor(totalBytes: number): number {
   const gb = totalBytes / 2 ** 30;

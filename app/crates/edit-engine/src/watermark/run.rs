@@ -91,8 +91,7 @@ impl Decoder {
         _frame_bytes: usize,
         fast: bool,
     ) -> Result<Self, String> {
-        // At the cell's own priority, not background: an export waits on it.
-        let mut command = crate::util::ffmpeg_command();
+        let mut command = cell_ffmpeg();
         command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
         if fast {
             command.args(["-skip_frame", "noref"]);
@@ -184,6 +183,18 @@ struct Encoder {
     errors: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
 
+/// A cell's FFmpeg, at the cell's own priority. On a Mac that's utility (its threads' QoS, `util::utility_thread`), which
+/// a nice of 10 is about (`util::BACKGROUND_NICE`), so its reads and its encoder no longer ran above the cell they serve
+/// (#48, Dec 2: kenobi's load at 24 on 8 cores while the agent waited on its renders). On Linux the cell isn't niced
+/// (edit-native's analysis.rs: at nice 10 on a full machine no cell finished in two days, Nov 27), nor are its FFmpegs.
+fn cell_ffmpeg() -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = crate::util::ffmpeg_command();
+    #[cfg(target_os = "macos")]
+    crate::util::background_command(&mut command);
+    command
+}
+
 /// A frame rate as FFmpeg reads it (NTSC's exactly).
 fn rate(fps: f64) -> String {
     for (num, den) in [(24000, 1001), (30000, 1001), (60000, 1001)] {
@@ -197,8 +208,7 @@ fn rate(fps: f64) -> String {
 impl Encoder {
     fn open(out: &Path, w: usize, h: usize, fps: f64) -> Result<Self, String> {
         let gop = ((fps / 2.0).round() as u32).max(1).to_string();
-        // At the cell's own priority, not background: an export waits on it.
-        let mut command = crate::util::ffmpeg_command();
+        let mut command = cell_ffmpeg();
         command.args([
             "-hide_banner",
             "-loglevel",
@@ -849,9 +859,12 @@ struct Slot {
     weight: Option<Plane>,
 }
 
-/// Waits while an export runs or a play is watched here; ends early once the cell is called off (`cancel`).
+/// Waits while an export runs, a play is watched here or the host runs work someone waits on (an effect's render:
+/// `util::waited_on`); ends early once the cell is called off (`cancel`).
 fn wait_for_foreground(cancel: &AtomicBool) -> Result<(), String> {
-    while (crate::media::exporting() || crate::util::playing()) && !cancel.load(Ordering::Acquire) {
+    while (crate::media::exporting() || crate::util::playing() || crate::util::waited_on())
+        && !cancel.load(Ordering::Acquire)
+    {
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
     called_off(cancel)
@@ -2076,6 +2089,33 @@ mod tests {
 mod called_off {
     use super::*;
     use std::time::Duration;
+
+    /// A render someone waits on (the host's `util::set_waited_on`, #48): a cell waits while it draws and goes on
+    /// after; called off meanwhile, it ends at once.
+    #[test]
+    fn a_cell_waits_while_work_someone_waits_on_runs_in_the_host() {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        crate::util::set_waited_on(true);
+        let waiting = {
+            let cancel = std::sync::Arc::clone(&cancel);
+            std::thread::spawn(move || wait_for_foreground(&cancel))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert!(!waiting.is_finished());
+        crate::util::set_waited_on(false);
+        let started = std::time::Instant::now();
+        assert_eq!(waiting.join().unwrap(), Ok(()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        crate::util::set_waited_on(true);
+        let waiting = {
+            let cancel = std::sync::Arc::clone(&cancel);
+            std::thread::spawn(move || wait_for_foreground(&cancel))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        cancel.store(true, Ordering::Release);
+        assert_eq!(waiting.join().unwrap(), Err(STOPPED.to_owned()));
+        crate::util::set_waited_on(false);
+    }
 
     #[test]
     fn a_cell_called_off_ends_at_once_with_its_ffmpeg_killed_even_on_a_read_that_never_comes() {

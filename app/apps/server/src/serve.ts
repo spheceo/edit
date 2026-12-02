@@ -67,6 +67,7 @@ import * as exportAhead from "./export_ahead.ts";
 import * as exportFarm from "./export_farm.ts";
 import * as farm from "./farm/index.ts";
 import * as removalSchedule from "./removal_schedule.ts";
+import * as watermarkRemoval from "./watermark_removal.ts";
 import * as remoteAsk from "./remote_ask.ts";
 import * as reviews from "./reviews.ts";
 import * as retryAfterUpdate from "./retry_after_update.ts";
@@ -413,6 +414,9 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   const background = () => {
     // Smoothing waits while an export runs (previews and proxies do in the addon).
     pauseForExports(() => app.exports.localRunning?.() ?? app.exports.running());
+    // A watermark's cells wait while a render someone waits on draws (#48), in the engine and in their headway's count.
+    effects.onDrawingForSomeone((on) => native().setWaitedOn?.(on));
+    watermarkRemoval.givesWayTo.render = effects.drawingForSomeone;
     // Slowed cut-in shots are smoothed unless asked not to, where it takes seconds.
     setSmoothByDefault(app.native.smoothSupported());
     // The encoders are listed once now, off the thread (Nov 21): the first export plan of a process listed them by

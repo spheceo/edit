@@ -289,6 +289,8 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
         { status: "awaiting", instruction: "Make the hospital red.", said: "11-26", lesson: "", line: "", why: "asked, no answer" },
         { status: "missing", instruction: "no music", said: "11-26", lesson: "", line: "", why: "" },
       ]);
+      // A body of null is the whole chat, as no body is.
+      expect((await ask(app, "POST", `/api/host/projects/${project}/lessons/check`, null)).status).toBe(200);
       expect(prompt).toContain("Make the hospital red.");
       expect(prompt).toContain("--- cut-ins (part, read when: Placing cut-ins, the group's)\nPeople pop-ups: v1-file-viewer.");
       expect(prompt).toContain("--- outro (memory)\nEnd on the mugshot.");

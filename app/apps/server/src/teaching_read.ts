@@ -641,7 +641,8 @@ export function routes(router: Router<App>): void {
     })
     .post("/api/host/projects/{id}/lessons/check", async (context) => {
       const { app, params } = context;
-      const given = await readJson<{ since?: unknown }>(context).catch(() => ({}) as { since?: unknown });
+      // No body, `null` or one that isn't JSON: the whole chat.
+      const given = (await readJson<{ since?: unknown } | null>(context).catch(() => null)) ?? {};
       const since = typeof given.since === "number" && given.since > 0 ? given.since : 0;
       const chat = await readChat(app, params.id ?? "");
       if (chat.project.channel === null) throw bad(`${chat.project.name} isn't a channel's project, so nothing it was told is kept as teaching`);

@@ -49,6 +49,7 @@ import * as avatars from "./avatars.ts";
 import * as kinds from "./kinds.ts";
 import * as reset from "./reset.ts";
 import * as firstPrompt from "./first_prompt.ts";
+import * as projectState from "./project_state.ts";
 import * as uploads from "./uploads.ts";
 import * as timelineMedia from "./timeline_media.ts";
 import * as playbackRender from "./playback_render.ts";
@@ -123,6 +124,7 @@ export function buildRouter(): Router<App> {
   ranges.routes(router);
   storyboard.routes(router);
   firstPrompt.routes(router);
+  projectState.routes(router);
   reset.routes(router);
   accounts.routes(router);
   remoteSupport.routes(router);

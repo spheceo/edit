@@ -1,7 +1,7 @@
 // The server's side of `edit events` and `edit wait` (#38): nobody polls Edit to learn that something is done.
 //
 //   GET  /api/events?project=&since=&follow=1   the events kept (events.ts), then each as it comes: NDJSON
-//   GET  /api/wait?what=&project=&task=&effect=&since=
+//   GET  /api/wait?what=&project=&task=&effect=&since=   (what: render, export, review, full, task, agent, notes, idle, import)
 //                                               one thing waited on: its state as it changes, the warnings and
 //                                               errors on its project, then one `end` line (done, failed or none)
 //   GET  /api/watches · POST /api/watches · DELETE /api/watches/{id}
@@ -29,12 +29,13 @@ import { readJson, type RouteContext, type Router } from "./http/router.ts";
 import * as jobs from "./jobs.ts";
 import { join } from "./paths.ts";
 import * as progress from "./progress.ts";
+import * as projectState from "./project_state.ts";
 import { requireLocalCli } from "./remote_support.ts";
 import * as reviews from "./reviews.ts";
 import type { AgentPanel } from "./seams.ts";
 import { BUILD } from "./version.ts";
 
-export const WHATS = ["render", "export", "review", "full", "task", "agent", "notes", "idle"] as const;
+export const WHATS = ["render", "export", "review", "full", "task", "agent", "notes", "idle", "import"] as const;
 export type What = (typeof WHATS)[number];
 
 export interface Spec {
@@ -359,6 +360,19 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       }
       if (state.shared[project] === undefined) return { state: "none", line: "it has no review link here (edit export --review makes one)" };
       return { state: "pending", line: "no new notes yet (Edit looks every 2 minutes)" };
+    }
+    case "import": {
+      // A script's import (`edit new --wait`, #39): in, or asking the person something (that ends it: it waits on them).
+      const live = app.store.get(project);
+      if (live === null) return { state: "none", line: "it isn't on this machine" };
+      const state = await projectState.stateOf(app, project, null);
+      const asked = state?.questions[0];
+      if (asked !== undefined) return { state: "failed", line: `it asks: ${asked.asks} (edit answer ${state!.short} ${asked.id} <${asked.answers}>)`, data: { questions: state!.questions } };
+      const job = state?.import ?? null;
+      if (job === null) return (live.project.script?.blocks.length ?? 0) > 0 ? { state: "done", line: "imported" } : { state: "none", line: "it has no import (edit new makes one)" };
+      if (job.state === "done") return { state: "done", line: `imported: ${job.total} file${job.total === 1 ? "" : "s"} in and laid out` };
+      if (job.state === "failed") return { state: "failed", line: job.line };
+      return { state: "pending", line: job.line, ...(job.total > 0 ? { data: { progress: job.done / job.total } } : {}) };
     }
     case "idle": {
       let running: string[] = [];

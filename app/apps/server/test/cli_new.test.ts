@@ -1,0 +1,174 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as nodePath from "node:path";
+
+import { target } from "../src/cli_client.ts";
+import { channelNamed, defaultChannel, run as editNew, START, type Channel } from "../src/cli_new.ts";
+import { stateLines, type State } from "../src/cli_project.ts";
+import { HELP, startsServer } from "../src/cli.ts";
+
+const CHANNELS: Channel[] = [
+  { key: "ch-1", title: "Cuffed & Caught", label: "Channel 1", handle: "@cuffedandcaught" },
+  { key: "ch-2", title: "Inspector Ted", label: "Channel 2", handle: "@inspectorted" },
+];
+
+test("--channel names a channel by its title, label, handle or key, any case, else a unique part of one", () => {
+  expect(channelNamed("cuffed & caught", CHANNELS).key).toBe("ch-1");
+  expect(channelNamed("Cuffed and", CHANNELS).key).toBe("ch-1");
+  expect(channelNamed("@inspectorted", CHANNELS).key).toBe("ch-2");
+  expect(channelNamed("ch-2", CHANNELS).key).toBe("ch-2");
+  expect(channelNamed("ted", CHANNELS).key).toBe("ch-2");
+  expect(() => channelNamed("channel", CHANNELS)).toThrow("could be Cuffed & Caught or Inspector Ted");
+  expect(() => channelNamed("horror", CHANNELS)).toThrow("no channel is called horror: Cuffed & Caught, Inspector Ted");
+});
+
+test("with no --channel a new project goes on the channel used last here, else the only one, else it's asked for", () => {
+  const projects = [
+    { id: "p1764000000000-1", channel: "ch-1" },
+    { id: "p1764500000000-2", channel: "ch-2" },
+    { id: "p1764900000000-3", channel: null },
+    // A channel no longer given: passed over.
+    { id: "p1765000000000-4", channel: "ch-gone" },
+  ];
+  expect(defaultChannel(CHANNELS, projects)).toEqual({ channel: CHANNELS[1]!, why: "the last one used" });
+  expect(defaultChannel([CHANNELS[0]!], [])).toEqual({ channel: CHANNELS[0]!, why: "the only one" });
+  expect(defaultChannel(CHANNELS, [])).toBeNull();
+});
+
+test("a project's state reads as lines: its import, agent, lock, renders, export, farm tasks, waits and questions", () => {
+  const state: State = {
+    id: "p1-1",
+    short: "k3x9a",
+    name: "Airport",
+    import: { state: "waiting", done: 2, total: 3, line: "waiting for an answer (edit answer)" },
+    questions: [{ id: "abcde", kind: "footage", asks: "“cam 2” couldn't be fetched: is there another link for it?", answers: "another link, or skip" }],
+    agent: { running: true, since: Date.now() - 125_000, queued: 1, budget: 20, first: null },
+    lock: { cloud: true, holder: "kenobi", here: false },
+    renders: "rendering the intro effect · 10 of 90 frames",
+    export: null,
+    share: null,
+    waiting: ["its first message waits for its channel to be taught"],
+  };
+  const tasks = [{ shortId: "l6ihm", kind: "export", state: "placed", projectId: "p1-1", progress: 0, step: null, why: null, machine: "kenobi", place: "2nd on kenobi, after x1y2z · starts ~12 min" }];
+  expect(stateLines(state, tasks, "  ")).toEqual([
+    "  Import: waiting for an answer (edit answer)",
+    "  Agent: working for 2m (budget $20) · 1 message queued",
+    "  Lock: held by kenobi",
+    "  Renders: rendering the intro effect · 10 of 90 frames",
+    "  Farm: export l6ihm placed · 2nd on kenobi, after x1y2z · starts ~12 min",
+    "  Waiting: its first message waits for its channel to be taught",
+    "  Question abcde: “cam 2” couldn't be fetched: is there another link for it?\n    edit answer k3x9a abcde <another link, or skip>",
+  ]);
+});
+
+test("the new commands are in the help, and only the ones that ask Edit to do something start it", () => {
+  for (const words of ["edit new <script-url>", "edit answer <id> <question> <value>"]) expect(HELP).toContain(words);
+  expect(startsServer("new", ["https://docs.google.com/document/d/x"])).toBe(true);
+});
+
+// ── edit new and edit stills against a stand-in Edit ──
+
+type Call = { method: string; path: string; body: unknown };
+const calls: Call[] = [];
+let fake: ReturnType<typeof Bun.serve> | null = null;
+let home = "";
+const PNG = Buffer.from("89504e470d0a1a0a", "hex");
+
+beforeAll(() => {
+  home = fs.mkdtempSync(nodePath.join(os.tmpdir(), "edit-cli-new-"));
+  let made = 0;
+  fake = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      const body = request.method === "GET" || request.method === "DELETE" ? null : await request.json();
+      calls.push({ method: request.method, path: url.pathname + url.search, body });
+      const path = url.pathname;
+      if (path === "/api/health") return Response.json({ name: "edit", machine: "test", version: "0", busy: [] });
+      if (path === "/api/channels") return Response.json({ channels: CHANNELS });
+      if (path === "/api/host/projects") return Response.json({ projects: [{ id: "p1764000000000-1", name: "Old", channel: "ch-2" }, { id: "p1764000000000-9", name: "Stills", channel: null }] });
+      if (path === "/api/scripts/preview") {
+        const given = (body as { url: string }).url;
+        if (given.includes("broken")) return Response.json({ error: "That Doc has no linked footage ranges." }, { status: 400 });
+        return Response.json({ title: given.includes("two") ? "Second case" : "First case", files: 2 });
+      }
+      if (path === "/api/projects" && request.method === "POST") return Response.json({ project: { id: `p176500000000${++made}-1`, name: (body as { name: string }).name } });
+      if (/^\/api\/projects\/[^/]+\/script$/u.test(path)) {
+        if (path.includes("p1765000000002")) return Response.json({ error: "a script is importing into this project" }, { status: 409 });
+        return Response.json({ job: { state: "downloading", files: [] } });
+      }
+      if (path.endsWith("/first-prompt")) return Response.json({ ok: true });
+      if (request.method === "DELETE") return Response.json({ ok: true });
+      if (path === "/api/projects/p1764000000000-9") return Response.json({ project: { settings: { width: 1920, height: 1080 } } });
+      if (path === "/mcp") return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "image", mimeType: "image/png", data: PNG.toString("base64") }] } });
+      return Response.json({ error: `no route ${path}` }, { status: 404 });
+    },
+  });
+  target.port = fake.port ?? 0;
+  target.home = home;
+  target.start = false;
+});
+
+afterAll(() => {
+  void fake?.stop(true);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+/** What `fn` printed to stdout and stderr, and whether it exited. */
+async function printed(fn: () => Promise<void>): Promise<{ out: string[]; err: string[]; exit: number | null }> {
+  const out: string[] = [];
+  const err: string[] = [];
+  const log = console.log;
+  const error = console.error;
+  const exit = process.exit;
+  let code: number | null = null;
+  console.log = (...words: unknown[]) => void out.push(words.join(" "));
+  console.error = (...words: unknown[]) => void err.push(words.join(" "));
+  process.exit = ((given?: number) => {
+    code = given ?? 0;
+  }) as typeof process.exit;
+  try {
+    await fn();
+  } finally {
+    console.log = log;
+    console.error = error;
+    process.exit = exit;
+  }
+  return { out, err, exit: code };
+}
+
+test("edit new makes a project of each link at once, on the channel used last, starts each first edit, and leaves nothing of a refused one", async () => {
+  calls.length = 0;
+  const said = await printed(() => editNew(["https://docs.google.com/document/d/one", "https://docs.google.com/document/d/two", "--start"]));
+  // Its channel said once: the one used last here.
+  expect(said.err[0]).toBe("edit: on Inspector Ted (the last one used; --channel picks another)");
+  // The first made is printed (id · short id · name); the second's script was refused: said, its project deleted, exit 1.
+  expect(said.out).toHaveLength(1);
+  expect(said.out[0]).toMatch(/^p1765000000001-1 {2}[a-z2-7]{5} {2}(First case|Second case)$/u);
+  expect(said.err.some((line) => line.includes("a script is importing into this project"))).toBe(true);
+  expect(said.exit).toBe(1);
+  const made = calls.filter((call) => call.path === "/api/projects" && call.method === "POST");
+  expect(made.map((call) => call.body)).toEqual([
+    { name: expect.any(String), channel: "ch-2", person: true },
+    { name: expect.any(String), channel: "ch-2", person: true },
+  ]);
+  expect(calls.some((call) => call.method === "DELETE" && call.path === "/api/projects/p1765000000002-1")).toBe(true);
+  expect(calls.filter((call) => call.path.endsWith("/first-prompt")).map((call) => [call.path, call.body])).toEqual([["/api/projects/p1765000000001-1/first-prompt", { text: START }]]);
+});
+
+test("edit new takes --channel and --name, and refuses a script it can't read without making anything", async () => {
+  calls.length = 0;
+  const one = await printed(() => editNew(["https://docs.google.com/document/d/one", "--channel", "cuffed", "--name", "Airport case"]));
+  expect(one.exit).toBeNull();
+  expect(calls.find((call) => call.path === "/api/projects")?.body).toEqual({ name: "Airport case", channel: "ch-1", person: true });
+  expect(calls.some((call) => call.path.endsWith("/first-prompt"))).toBe(false);
+  calls.length = 0;
+  const broken = await printed(() => editNew(["https://docs.google.com/document/d/broken"]));
+  expect(broken.exit).toBe(1);
+  expect(broken.err.at(-1)).toContain("That Doc has no linked footage ranges.");
+  expect(calls.some((call) => call.path === "/api/projects")).toBe(false);
+  await expect(editNew(["https://a", "https://b", "--name", "x"])).rejects.toThrow("--name names one project");
+});

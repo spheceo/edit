@@ -43,7 +43,15 @@ USAGE
   edit login | logout | whoami
                           The sign-in, shared with the app
   edit projects           id · name · channel · cloud · machines · locked by · last change
-  edit project <id>       One project: its footage per machine, exports, review link, jobs
+  edit project <id>       One project: its footage per machine, exports, review link, jobs, and what
+                          goes on: its import and questions, agent, lock holder, renders, farm tasks
+  edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify]
+                          A project from each script (Doc, Trello card, Drive, YouTube), its import
+                          started: id · short id · name at once. --start: the first edit starts once
+                          it's in; --wait: until each import is in or asks something; --notify: the
+                          desktop is told then
+  edit answer <id> <question> <value>
+                          Answer what an import asks (edit project lists it): a link, skip, retry
   edit open <id|link>     Open a project in Edit's window
   edit export <id> [--review] [--on <machine>] [--wait[=review|full]] [--notify]
                           Export (or make a review link) on the farm: your own signed-in machines,
@@ -66,14 +74,12 @@ USAGE
   edit events [-f] [--project <id>] [--since 30m]
                           What's happening: renders, exports, shares, uploads, tasks, the agent, notes,
                           locks, sign-in, memory, the server (the last 10 minutes; -f: live)
-  edit wait render|export|review|full|agent|notes <id> | task <id> | idle
+  edit wait render|export|review|full|agent|notes|import <id> | task <id> | idle
                           Blocks until it's done: one line, exit 0. At once if it fails or stalls (1),
                           nothing to wait on (2), Edit stops (3), --timeout 2h (4). --effect <name>
                           (render), --notify (the desktop, failures too), --then '<cmd>' (EDIT_URL,
                           EDIT_PATH… set), --detach (the server waits and notifies; the shell returns)
   edit watches [rm <id>]  The waits left to the server
-  edit hold               The cloud projects this machine holds the lock of, and what keeps each here
-  edit release <id>       Push its changes and let go of its lock here
   edit cache              What the cache holds, by area and by project, and why each project's copies are here
   edit cache clean [--project <id>] [--older-than 7d]
                           Free what's safe now (and say why the rest stays); one project's copies; or
@@ -315,9 +321,10 @@ export async function main(args: string[]): Promise<void> {
       return;
     // Commands of their own files, one line each: case "<name>": await (await import("./cli_<file>.ts")).run(args.slice(1)); return;
     case "tool": case "frame": case "sheet": await (await import("./cli_tool.ts")).run(args); return;
+    case "new": try { await (await import("./cli_new.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "answer": try { await (await import("./cli_project.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
     case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
-    case "hold": case "release": try { await (await import("./cli_hold.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     default:
       fail(`unknown command ${command}\n\n${HELP}`);
   }
@@ -329,13 +336,13 @@ export async function main(args: string[]): Promise<void> {
  * A command not listed here starts one for a call that changes something, not for a read (cli_client.ts `api`).
  */
 export function startsServer(command: string | undefined, rest: string[]): boolean | null {
-  const reads = ["status", "stop", "logs", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine", "hold", "release"];
+  const reads = ["status", "stop", "logs", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine"];
   if (command === undefined || command.startsWith("-") || reads.includes(command)) return false;
   if (command === "tool") return !rest.includes("--list") && !rest.includes("--help") && !rest.includes("-h");
   if (command === "footage") return rest[0] === "pull";
   // `edit cache` only reads; `edit cache clean` asks Edit to free room.
   if (command === "cache") return rest[0] === "clean";
-  if (["start", "login", "open", "export", "do", "on", "frame", "sheet"].includes(command)) return true;
+  if (["start", "login", "open", "export", "do", "on", "frame", "sheet", "new"].includes(command)) return true;
   return null;
 }
 
@@ -544,9 +551,13 @@ async function project(given: Flags, query: string): Promise<void> {
     api<{ review?: { url?: string } | null }>("GET", `/api/projects/${path}/review`).catch(() => null),
     api<{ jobs: { key: string; kind: string; project: string; state: string; step?: string; updated_ms: number }[] }>("GET", "/api/host/jobs"),
   ]);
+  // What goes on (cli_project.ts): its import and questions, agent, lock, renders, farm tasks; none for a project not here.
+  const { getState, farmTasks, stateLines } = await import("./cli_project.ts");
+  const [state, tasks] = await Promise.all([getState(found.id).catch(() => null), farmTasks()]);
+  const farm = tasks.filter((task) => task.projectId === found.id);
   const one = projects.find((row) => row.id === found.id)!;
   const own = jobs.filter((job) => job.project === found.id);
-  const value = { ...one, exports, review: review?.review?.url ?? null, jobs: own };
+  const value = { ...one, exports, review: review?.review?.url ?? null, jobs: own, state, tasks: farm };
   const lines = [
     `${one.name} · ${one.short} · ${one.id}`,
     `Channel ${one.channel ?? "none"} · ${one.cloud ? `cloud${one.locked_by !== null ? `, being edited on ${one.locked_by}` : ""}` : "this machine only"} · changed ${ago(one.modified_ms) || "?"} ago`,
@@ -554,6 +565,7 @@ async function project(given: Flags, query: string): Promise<void> {
     ...(value.review !== null ? [`Review: ${value.review}`] : []),
     ...(exports.length > 0 ? ["Exports:", table(exports.slice(0, 5).map((made) => ({ file: made.missing ? `${made.name} (gone)` : made.path, size: made.bytes === null ? "" : size(made.bytes), when: `${ago(made.finished_ms)} ago` })), ["file", "size", "when"])] : []),
     ...(own.length > 0 ? ["Jobs:", table(own.map((job) => ({ key: job.key, state: job.state, step: job.step ?? "" })), ["key", "state", "step"])] : []),
+    ...(state === null ? [] : stateLines(state, farm)),
   ];
   say(given, value, lines.join("\n"));
 }

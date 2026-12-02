@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import { join } from "node:path";
 
 import type { App } from "./app.ts";
+import * as agentSlots from "./agent_slots.ts";
 import * as diag from "./diag.ts";
 import { writeAtomic } from "./files.ts";
 import { ApiError, bad } from "./http/errors.ts";
@@ -47,6 +48,16 @@ export function waiting(app: App, project: string): string | null {
   return read(app.store.home)[project]?.text ?? null;
 }
 
+/** Why each waiting first message was last held for an agent slot ("" when it wasn't). */
+const held = new Map<string, string>();
+
+/** Every first message still waiting, oldest first: its project, since when, and why it hasn't gone (null: its import). */
+export function waitingAll(app: App): { project: string; text: string; at: number; why: string | null }[] {
+  return Object.entries(read(app.store.home))
+    .map(([project, { text, at }]) => ({ project, text, at, why: held.get(project) || null }))
+    .sort((a, b) => a.at - b.at);
+}
+
 let sending = false;
 /** The projects whose message is said to wait for their channel's teaching (once each, not every 5 s). */
 const untaughtSaid = new Set<string>();
@@ -77,6 +88,10 @@ export async function sendReady(app: App): Promise<void> {
       untaughtSaid.delete(project);
       const panel = seams.agentPanel(app);
       if ((panel.turn?.(project) ?? (panel.chat(project) as { running?: boolean })).running === true) continue;
+      // The machine's agent turns at their most (agent_slots.ts): it starts as one frees, oldest first.
+      const full = agentSlots.mayStartTurn(app, project);
+      held.set(project, full ?? "");
+      if (full !== null) continue;
       try {
         await app.store.mayWrite(project);
         await panel.send(project, text, null, null);
@@ -92,6 +107,7 @@ export async function sendReady(app: App): Promise<void> {
 }
 
 function forget(app: App, project: string): void {
+  held.delete(project);
   const now = read(app.store.home);
   delete now[project];
   write(app.store.home, now);

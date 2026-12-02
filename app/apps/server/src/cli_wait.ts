@@ -1,6 +1,6 @@
 // `edit wait` and `edit watches` (#38): the command waits so nobody writes a polling loop.
 //
-//   edit wait <render|export|review|full|task|agent|notes|idle> [<project|task>] [--effect <name>] [--timeout 2h]
+//   edit wait <render|export|review|full|task|agent|notes|idle|import> [<project|task>] [--effect <name>] [--timeout 2h]
 //             [--notify] [--then '<cmd>'] [--detach] [--json]
 //   edit watches [rm <id>]
 //
@@ -14,9 +14,9 @@ import { api, flags, health, resolveProject, server, table, target } from "./cli
 import * as events from "./events.ts";
 import type { Outcome, What } from "./waits.ts";
 
-const WHATS: readonly What[] = ["render", "export", "review", "full", "task", "agent", "notes", "idle"];
+const WHATS: readonly What[] = ["render", "export", "review", "full", "task", "agent", "notes", "idle", "import"];
 
-export const USAGE = `edit wait <render|export|review|full|task|agent|notes|idle> [<project|task>] [--effect <name>] [--timeout 2h] [--notify] [--then '<cmd>'] [--detach]`;
+export const USAGE = `edit wait <render|export|review|full|task|agent|notes|idle|import> [<project|task>] [--effect <name>] [--timeout 2h] [--notify] [--then '<cmd>'] [--detach]`;
 
 /** Exit codes: done, failed or stalled, nothing to wait on, the server gone, timed out. */
 export const EXIT = { done: 0, failed: 1, none: 2, gone: 3, timeout: 4 } as const;

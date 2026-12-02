@@ -75,7 +75,7 @@ test("commands that only read never start Edit; the ones that ask it to do somet
   expect(startsServer("footage", ["pull", "x"])).toBe(true);
   expect(startsServer("footage", ["where", "x"])).toBe(false);
   // Another command (a new one): a call that changes something starts it, a read doesn't (cli_client.ts api).
-  expect(startsServer("new", [])).toBeNull();
+  expect(startsServer("brand-new", [])).toBeNull();
   const home = fs.mkdtempSync(nodePath.join(os.tmpdir(), "edit-cli-"));
   try {
     const port = String(sparePort());

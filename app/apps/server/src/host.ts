@@ -34,7 +34,7 @@ import { footageWhere } from "./footage_map.ts";
 import { bad, json } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
 import * as jobs from "./jobs.ts";
-import * as memory from "./memory.ts";
+import { memoryRecord } from "./memory_record.ts";
 import { join, parent } from "./paths.ts";
 import * as progress from "./progress.ts";
 import { shortId } from "./short_id.ts";
@@ -477,8 +477,8 @@ export function status(app: App): Record<string, unknown> {
   } catch {
     running = [];
   }
-  // Agent 4's memory record, once it's there (memory.ts `memoryRecord`).
-  const record = (memory as unknown as { memoryRecord?: () => unknown }).memoryRecord?.() ?? null;
+  // The memory record (memory_record.ts).
+  const record = memoryRecord();
   let bundle: string | null = null;
   try {
     bundle = appBundle(fs.realpathSync(process.execPath));

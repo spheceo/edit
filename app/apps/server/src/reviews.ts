@@ -3022,13 +3022,13 @@ function turnOf(app: App, project: string): { running?: boolean; entries?: reado
   return panel.turn !== undefined ? panel.turn(project) : (panel.chat(project) as { running?: boolean; entries?: { kind?: string; tool?: string; text?: string }[] });
 }
 
-/** Whether the project's agent is on a turn. */
 /** Its turn in words while it runs, null when none does. */
 function turnLine(app: App, project: string): string | null {
   const turn = turnStatus(app, project);
   return turn.running ? workingLine(turn) : null;
 }
 
+/** Whether the project's agent is on a turn. */
 function working(app: App, project: string): boolean {
   try {
     return turnOf(app, project).running === true;

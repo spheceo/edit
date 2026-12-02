@@ -16,7 +16,7 @@ import { cachePath } from "./effect_cloud.ts";
 import * as filePins from "./file_pins.ts";
 import * as folderAccess from "./folder_access.ts";
 import * as capacity from "./export_capacity.ts";
-import { diskFull, freeOn, outOfSpace, shownProgress } from "./export_prep.ts";
+import { diskFull, outOfSpace, shownProgress } from "./export_prep.ts";
 import * as speeds from "./export_speeds.ts";
 import { runPromise } from "./effect/runtime.ts";
 import * as jobs from "./jobs.ts";
@@ -131,9 +131,10 @@ interface Running {
   stitch?: boolean;
   /** The row in jobs.json its progress notes as moving (`beatRows`): its own, or a stretch's batch's. */
   beats?: string;
-  /** About how big its file is (`exportBytes`), and a share's review copy beside it: what the disks are asked for again as it starts. */
+  /** About how big its file is (`expectedBytes`), a share's review copy beside it, and the last export fetched back to copy its chunks from: what the disks are asked for again as it starts (`exportNeed`, the same sum as at its start). */
   bytes?: number;
   review?: number;
+  restore?: number;
   /** How long the video is, and when it was asked for: its steps (export_steps.ts). */
   seconds?: number;
   started_ms?: number;
@@ -1895,8 +1896,17 @@ export class ExportRegistry implements seams.Exports {
     }
     // Rendered here: refused up front when the disks can't hold it, never halfway (TODO, Oct 18: a 2h35m export
     // needed ~8 GB with 2.8 GB free).
-    const size = exportBytes(options, plan, options.fps ?? fps);
-    let short = roomFor(size, store.cacheDir(), folder);
+    // What it writes, counted once and asked for alike here, as it starts and when the disk runs out under it
+    // (`exportNeed`; #37, kenobi Dec 1: asked 7.4 GB here, then 8.6 as it started, a share's review copy counted only
+    // there, so at 7.9 GB free it failed three times in seconds with "free about 1 GB").
+    const last = lastChunks(store.cacheDir(), chunks ?? project.id);
+    const sizes: ExportSizes = {
+      bytes: expectedBytes(options, plan, options.fps ?? fps, last),
+      review: extra.share === true ? reviewBytes(Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1)) : 0,
+      restore: last !== null && !isFile(last.output) ? last.size : 0,
+    };
+    const size = sizes.bytes;
+    let short = roomFor(sizes, store.cacheDir(), folder);
     // Short of room: what Edit's own cache holds can be fetched again, so its least recently used copies go
     // first, and it's refused only if that isn't enough (JJ's Mac, Nov 10: a share refused twice for 3 GB,
     // until he cleared the disk by hand).
@@ -1906,11 +1916,11 @@ export class ExportRegistry implements seams.Exports {
       if (room.make === null) return;
       try {
         // As far as what Edit keeps free on the disk, from projects not in work (cache_cleanup.ts `makeRoomAsync`).
-        await room.make(roomWanted(size, store.cacheDir(), folder) + storage.keepFreeBytes(store.cacheDir()));
+        await room.make(roomWanted(sizes, store.cacheDir(), folder) + storage.keepFreeBytes(store.cacheDir()));
       } catch (error) {
         diag.warn("export", `making room for ${project.name}'s export: ${diag.messageOf(error)}`);
       }
-      short = roomFor(size, store.cacheDir(), folder);
+      short = roomFor(sizes, store.cacheDir(), folder);
     };
     if (short !== null) await make();
     if (short !== null && room.make !== null && letReuseGo !== null) {
@@ -1963,10 +1973,10 @@ export class ExportRegistry implements seams.Exports {
     // after enqueueing must never change the export that was accepted.
     project = structuredClone(project);
     options = structuredClone(options);
-    const review = extra.share === true ? reviewBytes(Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1)) : 0;
+    const review = sizes.review;
     const beats = extra.stretch === true ? extra.beats : key;
     const note = extra.note || undefined;
-    const running: Running = { output: path, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), ...(extra.stitch === true ? { stitch: true } : {}), bytes: size, review, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
+    const running: Running = { output: path, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), ...(extra.stitch === true ? { stitch: true } : {}), bytes: size, review, restore: sizes.restore, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
     this.jobs.set(project.id, running);
     let upload = false;
     try {
@@ -2074,16 +2084,17 @@ export class ExportRegistry implements seams.Exports {
     /** Room for it now, as it starts (it may have waited in line a long while since it was asked for), and once the excerpts it reads are cut. */
     const roomNow = async () => {
       if (running.bytes === undefined) return;
-      const bytes = running.bytes;
-      let short = roomShort(bytes, running.review ?? 0, store.cacheDir(), folder);
+      // The chunks a run cut short left (by the disk, a restart) are written already: only the rest is asked for.
+      const sizes: ExportSizes = { bytes: running.bytes, review: running.review ?? 0, restore: running.restore ?? 0, made: running.made ?? 0 };
+      let short = roomShort(sizes, 0, store.cacheDir(), folder);
       const make = async () => {
         if (room.make === null) return;
         try {
-          await room.make(roomWanted(bytes, store.cacheDir(), folder) + (running.review ?? 0) + storage.keepFreeBytes(store.cacheDir()));
+          await room.make(roomWanted(sizes, store.cacheDir(), folder) + storage.keepFreeBytes(store.cacheDir()));
         } catch (error) {
           diag.warn("export", `making room for ${project.name}'s export: ${diag.messageOf(error)}`);
         }
-        short = roomShort(bytes, running.review ?? 0, store.cacheDir(), folder);
+        short = roomShort(sizes, 0, store.cacheDir(), folder);
       };
       if (short > 0) await make();
       // The export it copies from goes last, as at its start.
@@ -2091,8 +2102,9 @@ export class ExportRegistry implements seams.Exports {
         running.letReuseGo();
         await make();
       }
-      // Room it needs, known as room (failure.ts `NoRoom`): it waits for it and goes by itself (Nov 22: Retry to press).
-      if (short > 0) throw new failure.NoRoom(short, diskFull(short));
+      // Room it needs, known as room (failure.ts `NoRoom`): it waits for it and goes by itself (Nov 22: Retry to press),
+      // said in the same words, with the same numbers, as at its start (`roomFor`).
+      if (short > 0) throw new failure.NoRoom(short, roomFor(sizes, store.cacheDir(), folder) ?? diskFull(short));
     };
     // A speed sample (`fresh_fps`): rendered here from the start, every frame new, never restarted.
     let fresh = options.format === "h264" && nothingToReuse(store.cacheDir(), running.chunks ?? id);
@@ -2283,8 +2295,11 @@ export class ExportRegistry implements seams.Exports {
       result = { ok: true };
     } catch (error) {
       // The disk ran out under it: said as what to free (the room it needed less what's free now).
-      const short = (running.bytes ?? 0) + (running.review ?? 0) - freeOn(store.cacheDir());
-      result = { ok: false, error: outOfSpace(error) && !running.cancelled && !diag.messageOf(error).startsWith("Your disk is full") ? diskFull(short) : diag.messageOf(error) };
+      const sizes: ExportSizes = { bytes: running.bytes ?? 0, review: running.review ?? 0, restore: running.restore ?? 0 };
+      const short = roomShort(sizes, 0, store.cacheDir(), parent(output) ?? ".");
+      // Said as the room it needs, in the words its start uses (`roomFor`): a NoRoom keeps its own.
+      const said = diag.messageOf(error);
+      result = { ok: false, error: outOfSpace(error) && !running.cancelled && !(error instanceof failure.NoRoom) && !said.startsWith("Your disk is full") ? (roomFor(sizes, store.cacheDir(), parent(output) ?? ".") ?? diskFull(Math.max(short, 0))) : said };
       failedWith = error;
     } finally {
       // Archiving/uploading a completed file doesn't occupy the renderer, nor hold what it read.
@@ -2447,9 +2462,44 @@ export const room = {
   free: (path: string): number => freeAt(path),
 };
 
-/** The free bytes an export of `bytes` needs on the cache's disk (`roomFor`'s sum for it). */
-export function roomWanted(bytes: number, cacheDir: string, outputDir: string, device: (path: string) => number = deviceOf): number {
-  return Math.max(bytes * 0.1, GB) + bytes * (device(cacheDir) === device(outputDir) ? 2 : 1);
+/**
+ * What an export writes, for the room it needs (#37): its file (and its chunks before they're joined), a share's
+ * review copy beside its chunks, and the last export fetched back from the cloud so its unchanged chunks are copied
+ * (`restorePrevious`), in the export folder; `made`, the share of its chunks already written (a run cut short, by the
+ * disk or a restart, carries on from them: only the rest is asked for again).
+ */
+export interface ExportSizes {
+  bytes: number;
+  review: number;
+  restore: number;
+  made?: number;
+}
+
+const sizesOf = (bytes: number | ExportSizes, review = 0): ExportSizes => (typeof bytes === "number" ? { bytes, review, restore: 0 } : bytes);
+
+/**
+ * The room an export needs on each disk it writes to, the one sum every check reads (its start's `roomFor`, the
+ * render's `roomShort`, the room asked of the cache, `roomWanted`; and the farm's before it takes one): its chunks still
+ * to write and a share's review copy in `cacheDir`, its joined file and the last export fetched back in `outputDir`,
+ * with a margin of a tenth or a gigabyte. Both on one disk, one sum.
+ */
+export function exportNeed(given: number | ExportSizes, cacheDir: string, outputDir: string, device: (path: string) => number = deviceOf): { path: string; bytes: number }[] {
+  const sizes = sizesOf(given);
+  const margin = Math.max(sizes.bytes * 0.1, GB);
+  const chunks = sizes.bytes * (1 - Math.min(1, Math.max(0, sizes.made ?? 0)));
+  const need = new Map<number, { path: string; bytes: number }>();
+  for (const [path, more] of [[cacheDir, chunks + sizes.review], [outputDir, sizes.bytes + sizes.restore]] as const) {
+    const disk = device(path);
+    const had = need.get(disk);
+    need.set(disk, { path: had?.path ?? path, bytes: (had?.bytes ?? margin) + more });
+  }
+  return [...need.values()];
+}
+
+/** The free bytes an export needs on the cache's disk (`exportNeed`'s sum there). */
+export function roomWanted(bytes: number | ExportSizes, cacheDir: string, outputDir: string, device: (path: string) => number = deviceOf): number {
+  const disk = device(cacheDir);
+  return exportNeed(bytes, cacheDir, outputDir, device).find((one) => device(one.path) === disk)?.bytes ?? 0;
 }
 
 /** About how big a share's review copy of `seconds` is (reviews.ts `reviewCopy`: 720p at 3 Mbit/s, the sound at 128k). */
@@ -2458,44 +2508,41 @@ export function reviewBytes(seconds: number): number {
 }
 
 /**
- * How many bytes the disks are short of for an export of `bytes` as it starts
- * (0: there's room): its chunks in `cacheDir` with a share's review copy
- * (`review`) beside them, joined into a file in `outputDir`, with a margin of
- * a tenth or a gigabyte; the excerpts it reads are on the disk already when
- * it's asked again after they're cut.
+ * About how big an export's file is: the last export of the same project here as it came out (`last`, its manifest:
+ * its file's size over its frames), for this one's length and a quarter more, when that's less than `exportBytes`'
+ * reckoning by its pixels (#37: a 47-minute edit at high quality was reckoned 3.2 GB whatever its last export came to);
+ * else that.
  */
-export function roomShort(bytes: number, review: number, cacheDir: string, outputDir: string, free: (path: string) => number = room.free, device: (path: string) => number = deviceOf): number {
-  if (bytes <= 0 && review <= 0) return 0;
-  const margin = Math.max(bytes * 0.1, GB);
-  const need = new Map<number, { path: string; bytes: number }>();
-  for (const [path, more] of [[cacheDir, bytes + review], [outputDir, bytes]] as const) {
-    const disk = device(path);
-    const had = need.get(disk);
-    need.set(disk, { path: had?.path ?? path, bytes: (had?.bytes ?? margin) + more });
-  }
-  let short = 0;
-  for (const { path, bytes: wanted } of need.values()) short = Math.max(short, wanted - free(path));
-  return short;
+export function expectedBytes(options: ExportOptions, plan: Plan, fps: number, last: { size: number; fps: number; chunks: { frames: number }[] } | null): number {
+  const estimate = exportBytes(options, plan, fps);
+  if (estimate <= 0 || last === null || !(last.size > 0) || !(last.fps > 0)) return estimate;
+  const frames = last.chunks.reduce((sum, one) => sum + Math.max(0, one.frames), 0);
+  if (frames <= 0) return estimate;
+  const perSecond = last.size / (frames / last.fps);
+  const seconds = Math.max(plan.end - plan.start, 0) / Math.max(fps, 1);
+  return Math.min(estimate, Math.ceil(perSecond * seconds * 1.25));
 }
 
 /**
- * Why the disks can't hold an export of `bytes`, or null: its chunks go in
- * `cacheDir`, then are joined into a file in `outputDir` (both on one disk:
- * twice the room), with a margin of a tenth or a gigabyte.
+ * How many bytes the disks are short of for an export (0: there's room), by `exportNeed` (`review`: a share's copy,
+ * when `bytes` is a plain count).
  */
-export function roomFor(bytes: number, cacheDir: string, outputDir: string, free: (path: string) => number = room.free, device: (path: string) => number = deviceOf): string | null {
-  if (bytes <= 0) return null;
-  const margin = Math.max(bytes * 0.1, GB);
-  const need = new Map<number, { path: string; bytes: number }>();
-  for (const path of [cacheDir, outputDir]) {
-    const disk = device(path);
-    const had = need.get(disk);
-    need.set(disk, { path: had?.path ?? path, bytes: (had?.bytes ?? margin) + bytes });
-  }
-  for (const { path, bytes: wanted } of need.values()) {
+export function roomShort(bytes: number | ExportSizes, review: number, cacheDir: string, outputDir: string, free: (path: string) => number = room.free, device: (path: string) => number = deviceOf): number {
+  const sizes = sizesOf(bytes, review);
+  if (sizes.bytes <= 0 && sizes.review <= 0 && sizes.restore <= 0) return 0;
+  let short = 0;
+  for (const { path, bytes: wanted } of exportNeed(sizes, cacheDir, outputDir, device)) short = Math.max(short, wanted - free(path));
+  return short;
+}
+
+/** Why the disks can't hold an export, or null, by `exportNeed`: in one line with the numbers, before anything is written. */
+export function roomFor(bytes: number | ExportSizes, cacheDir: string, outputDir: string, free: (path: string) => number = room.free, device: (path: string) => number = deviceOf): string | null {
+  const sizes = sizesOf(bytes);
+  if (sizes.bytes <= 0 && sizes.review <= 0 && sizes.restore <= 0) return null;
+  for (const { path, bytes: wanted } of exportNeed(sizes, cacheDir, outputDir, device)) {
     const has = free(path);
     if (has < wanted) {
-      // In one line with the numbers, before anything is written (storage.ts `roomLine`); an export folder on another disk is named.
+      // In one line with the numbers (storage.ts `roomLine`); an export folder on another disk is named.
       const what = path === cacheDir || device(path) === device(cacheDir) ? "This export" : `This export (into ${path})`;
       return storage.roomLine(what, wanted, has, "export it again, or export a shorter span, a smaller size or a lower quality");
     }

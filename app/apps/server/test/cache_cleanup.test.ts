@@ -3,7 +3,9 @@ import * as fs from "node:fs";
 
 import { createHash } from "node:crypto";
 
-import { cleanCache, cleanCloudPreviews, cleanExports, cleanPass, ownerToken } from "../src/cache_cleanup.ts";
+import { areaOf, cacheView, cleanCache, cleanCloudPreviews, cleanExports, cleanNow, cleanPass, ownerToken } from "../src/cache_cleanup.ts";
+import * as jobs from "../src/jobs.ts";
+import * as storage from "../src/storage.ts";
 import { ledger } from "../src/storage.ts";
 import { pin } from "../src/export_excerpts.ts";
 import { forget, markOpened } from "../src/opened.ts";
@@ -423,12 +425,13 @@ test("cloud copies go by project state: a done project's at any pass; for room, 
       put(`${cache}/cloud/blocks/${createHash("sha1").update(proxy).digest("hex")}/0`, 1000);
     }
     put(`${cache}/cloud/sound/originals/drive/nobodysFile1/x.mp4.mov`, 1000);
-    // Opened here 1 hour and 3 days ago; "done" was opened 2 hours ago but is marked done. "agent" was opened 3 days
-    // ago too, and the agent has saved it since, an hour ago, with the editor closed (JJ's day, Nov 10).
+    // Opened here 1 hour and 3 days ago; "done" was opened 2 hours ago but is marked done. "agent" was opened two days
+    // ago, and the agent has saved it since, an hour ago, with the editor closed (JJ's day, Nov 10). One the agent or
+    // the farm alone saved, not opened here in 3 days, keeps nothing for its saves when room is short (#37: the next test).
     markOpened(store.home, ids.open!, Date.now() - hour);
     markOpened(store.home, ids.stale!, Date.now() - 72 * hour);
     markOpened(store.home, ids.done!, Date.now() - 2 * hour);
-    markOpened(store.home, ids.agent!, Date.now() - 72 * hour);
+    markOpened(store.home, ids.agent!, Date.now() - 48 * hour);
     const at = (hours: number) => (Date.now() - hours * hour) / 1000;
     for (const [name, hours] of [["open", 1], ["stale", 72], ["done", 2], ["agent", 1]] as const) {
       fs.utimesSync(`${store.home}/projects/${ids[name]!}.json`, at(hours), at(hours));
@@ -447,8 +450,7 @@ test("cloud copies go by project state: a done project's at any pass; for room, 
     expect(fs.existsSync(`${cache}/cloud/sound/originals/drive/nobodysFile1/x.mp4.mov`)).toBe(false);
     expect(gone("stale")).toBe(false);
     // Short by more: the stale one's, whole (its sound copy and its proxy's blocks); never the one open an hour ago,
-    // nor the one the agent worked on an hour ago (by its open alone it went with the stale one, and came down again
-    // when it was opened).
+    // nor the one opened two days ago that the agent worked on an hour ago.
     report = cleanCache(app, false, Date.now(), { freeBytes: 2e12, free: 1e12 }, done);
     expect(report.bytes).toBe(2000);
     expect(gone("stale")).toBe(true);
@@ -751,3 +753,137 @@ test("cleanExports removes superseded plain R2 export archives once a newer expo
   }
 });
 
+
+// #37, kenobi Dec 1: 5.6 GB free of 245 GB, 58 GB of Edit's here, and `edit cache clean` freed 0 B: the farm's agent
+// turns had saved a dozen projects that day, so every copy of theirs was "in work" for three days, and an export that
+// needed 7.4 GB found nothing the cleaner would give.
+test("short of what Edit keeps free: after the idle projects, what resting projects' exports left, then the copies of projects saved by agents or the farm but not opened here; never one opened lately, nor one with work running (#37)", async () => {
+  const { store, app, cleanup } = fixtureHome("cache-resting");
+  try {
+    const cache = store.cacheDir();
+    const day = 24 * 3600 * 1000;
+    const idle = await cloudProject(store, "idle", Date.now() - 5 * day);
+    // Never opened here; an agent's turn (the farm's) saved it an hour ago.
+    const farm = await cloudProject(store, "farm", null);
+    const hourAgo = (Date.now() - 3600 * 1000) / 1000;
+    fs.utimesSync(`${store.home}/projects/${farm.id}.json`, hourAgo, hourAgo);
+    // Opened here yesterday, exported and shared: its export left its sound minutes.
+    const lately = await cloudProject(store, "lately", Date.now() - day);
+    const leftover = `${cache}/export-chunks/${lately.id}/sound/aaaa.aac`;
+    fs.mkdirSync(leftover.slice(0, leftover.lastIndexOf("/")), { recursive: true });
+    fs.writeFileSync(leftover, Buffer.alloc(500));
+    // A day old: past the hours a fresh copy keeps, short of the 3 days after which any pass takes an export's leftovers.
+    const yesterday = (Date.now() - day) / 1000;
+    fs.utimesSync(leftover, yesterday, yesterday);
+    // Saved by the farm too, but an export of it waits in the job table: work, kept whatever.
+    const busy = await cloudProject(store, "busy", null);
+    fs.utimesSync(`${store.home}/projects/${busy.id}.json`, hourAgo, hourAgo);
+    jobs.begin(store.home, "export", busy.id, {});
+    // Room enough: nothing goes from any of them.
+    expect(cleanCache(app, false, Date.now(), { freeBytes: 0, free: 1e12 }).files).toBe(0);
+    // 2.6 KB short (over the hard floor, as kenobi was): the idle one whole (2 KB), then the leftover of the one opened
+    // yesterday (0.5 KB), then the farm's derived copy (1 KB), and no more.
+    let report = cleanCache(app, false, Date.now(), { freeBytes: 1e12 + 2600, free: 1e12 });
+    expect(report.bytes).toBe(3500);
+    expect(idle.here()).toEqual({ sound: false, block: false, original: true });
+    expect(fs.existsSync(leftover)).toBe(false);
+    expect(lately.here()).toEqual({ sound: true, block: true, original: true });
+    expect(farm.here()).toEqual({ sound: false, block: true, original: true });
+    // However short over the hard floor: the farm's proxy blocks go too; the one opened yesterday keeps its footage,
+    // the one with work waiting all of it, and originals stay (only a done project's go, once R2 holds them).
+    cleanCache(app, false, Date.now(), { freeBytes: 9e12, free: 1e12 });
+    expect(farm.here()).toEqual({ sound: false, block: false, original: true });
+    expect(lately.here()).toEqual({ sound: true, block: true, original: true });
+    expect(busy.here()).toEqual({ sound: true, block: true, original: true });
+    // The hourly pass with the disk as kenobi's (5.6 GB free, 15 kept): R2 is asked about the farm's original and holds
+    // it at its size, so it goes too; the one opened yesterday and the idle one keep theirs.
+    const free = storage.diskHooks.free;
+    storage.diskHooks.free = () => 5.6e9;
+    try {
+      await cleanPass(app, Date.now(), async () => ({ size: 3000 }));
+    } finally {
+      storage.diskHooks.free = free;
+    }
+    expect(farm.here().original).toBe(false);
+    expect(lately.here().original && idle.here().original && busy.here().original).toBe(true);
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});
+
+test("while an export runs, only copies no project here uses keep their last two days; a resting project's from yesterday go for room (#37)", async () => {
+  const { store, app, cleanup } = fixtureHome("cache-exporting");
+  const running = spyOn(app.exports, "running").mockReturnValue(true);
+  try {
+    const cache = store.cacheDir();
+    const yesterday = (Date.now() - 24 * 3600 * 1000) / 1000;
+    const idle = await cloudProject(store, "idle", Date.now() - 5 * 24 * 3600 * 1000);
+    fs.utimesSync(idle.files.sound, yesterday, yesterday);
+    const nobodys = `${cache}/cloud/sound/originals/drive/nobodysFile1/x.mp4.mov`;
+    fs.mkdirSync(nobodys.slice(0, nobodys.lastIndexOf("/")), { recursive: true });
+    fs.writeFileSync(nobodys, Buffer.alloc(1000));
+    fs.utimesSync(nobodys, yesterday, yesterday);
+    cleanCache(app, false, Date.now(), { freeBytes: 9e12, free: 1e12 });
+    // Until #37 both stayed: every copy written in two days was kept while any export ran, so room asked for by an
+    // export freed nothing on a Mac that had worked all day.
+    expect(idle.here().sound).toBe(false);
+    expect(fs.existsSync(nobodys)).toBe(true);
+  } finally {
+    running.mockRestore();
+    forget(store.home);
+    cleanup();
+  }
+});
+
+test("edit cache says what the cache holds by area and by project, each project's state and why its copies are here; a clean that frees nothing says the same (#37)", async () => {
+  const { store, app, cleanup } = fixtureHome("cache-view");
+  try {
+    const day = 24 * 3600 * 1000;
+    const cache = store.cacheDir();
+    const idle = await cloudProject(store, "idle", Date.now() - 5 * day);
+    const farm = await cloudProject(store, "farm", null);
+    const hourAgo = (Date.now() - 3600 * 1000) / 1000;
+    fs.utimesSync(`${store.home}/projects/${farm.id}.json`, hourAgo, hourAgo);
+    const lately = await cloudProject(store, "lately", Date.now() - day);
+    const view = await cacheView(app);
+    const of = (id: string) => view.projects.find((one) => one.id === id)!;
+    expect(of(idle.id)).toMatchObject({ name: "idle", bytes: 5000, copies: 5000, state: "idle" });
+    expect(of(idle.id).why).toMatch(/not worked on in 3 days/u);
+    expect(of(farm.id)).toMatchObject({ state: "work", opened: 0 });
+    expect(of(farm.id).why).toMatch(/not opened: goes when room is short/u);
+    expect(of(lately.id).why).toMatch(/opened here in the last 3 days/u);
+    expect(view.areas.map((one) => one.area).sort()).toEqual(["cloud/blocks", "cloud/originals", "cloud/sound"]);
+    expect(view.bytes).toBe(15000);
+    expect(view.keepFree).toBe(15e9);
+    expect(areaOf(cache, store.home, `${cache}/0123456789abcdef/preview.mp4`)).toBe("previews");
+    expect(areaOf(cache, store.home, `${cache}/export-chunks/p/sound/a.aac`)).toBe("export-chunks");
+    // A clean with the disk over what Edit keeps free takes none of them, and hands back the same view to say why.
+    const done = await cleanNow(app, {}, Date.now(), async () => null);
+    expect(done.bytes).toBe(0);
+    expect(done.view.projects.find((one) => one.id === farm.id)?.why).toMatch(/not opened/u);
+    // Let go by hand: projects not opened here in 2 days (the farm's, never opened, by its save an hour ago, stays).
+    const older = await cleanNow(app, { olderThanMs: 2 * day }, Date.now(), async () => null);
+    expect(idle.here()).toEqual({ sound: false, block: false, original: true });
+    expect(farm.here()).toEqual({ sound: true, block: true, original: true });
+    expect(lately.here()).toEqual({ sound: true, block: true, original: true });
+    expect(older.bytes).toBe(2000);
+    // What the person reads after a clean on a disk still short (kenobi's): each reason, with what it keeps.
+    const { cleanText, duration } = await import("../src/cli_cache.ts");
+    const short = { ...done.view, free: 5.6e9, projects: done.view.projects.map((one) => ({ ...one, bytes: one.bytes * 1e6, copies: one.copies * 1e6 })) };
+    const said = cleanText({ files: 0, bytes: 0, kept: null, view: short }, null);
+    expect(said).toContain("Cleaned 0 files: 0 B freed · 5.6 GB free on the cache's disk, Edit keeps 15 GB free");
+    expect(said).toContain("What's still here, and why:");
+    expect(said).toMatch(/5\.0 GB +saved here in the last 3 days \(an agent's turn or the farm's\), not opened: goes when room is short, after idle projects \(its originals once R2 has them\) \(1 project\)/u);
+    expect(cleanText({ files: 0, bytes: 0, kept: null, view: { ...short, free: 20e9 } }, null)).toContain("nothing needed to go");
+    expect([duration("7d"), duration("36h"), duration("90m"), duration("2"), duration("soon")]).toEqual([7 * day, 36 * 3600_000, 90 * 60_000, 2 * day, null]);
+    // One project let go by hand.
+    const one = await cleanNow(app, { project: lately.id }, Date.now(), async () => null);
+    // Its footage (the proxy's blocks) counted as let go; its sound copy goes with it.
+    expect(one.bytes).toBe(1000);
+    expect(lately.here()).toEqual({ sound: false, block: false, original: true });
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});

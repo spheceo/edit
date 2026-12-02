@@ -573,7 +573,9 @@ test("an export asks the disks again as it starts, a share's review copy counted
     await registry.start(store, app.library, store.get(id)!.project, native.exportDefaults(), `${dir}/full.mp4`, { drive: false, keepLocal: true });
     for (let tries = 0; registry.runningFor(id) !== null && tries < 200; tries++) await Bun.sleep(5);
     expect(render).not.toHaveBeenCalled();
-    expect(registry.activity().find((one) => one.id === id)!.waiting).toBe("Your disk is full: free about 1 GB. Edit goes on by itself once there's room.");
+    // In the words its start would have used, with the same sum (#37: "free about 1 GB" at 7.9 GB free, after its
+    // start had asked for 7.4).
+    expect(registry.activity().find((one) => one.id === id)!.waiting).toMatch(/^This export needs about 1\.0 GB free and this (Mac|computer) has 0\.5 GB\. Edit goes on by itself once there's room\.$/);
   } finally {
     room.free = free;
     render.mockRestore();
@@ -985,4 +987,40 @@ test("signed out, an export of footage only the cloud has waits for a sign-in be
     plan.mockRestore();
     cleanup();
   }
+});
+
+// #37, kenobi Dec 1: a 47-minute share was asked for 7.4 GB at its start, passed at 7.9 GB free, then asked for 8.6 GB
+// as it began (its review copy counted only there) and failed three times in seconds with "free about 1 GB".
+test("an export's room is one sum at its start, as it begins and when the disk runs out: what it says it needs is what lets it go (#37)", async () => {
+  const { exportBytes, exportNeed, expectedBytes, reviewBytes, roomFor, roomShort } = await import("../src/exports.ts");
+  const oneDisk = () => 1;
+  const plan = { start: 0, end: 85_725, width: 1920, height: 1080, audio: true };
+  const high = { format: "h264", quality: "high", target_mb: null } as never;
+  const bytes = exportBytes(high, plan, 30);
+  const review = reviewBytes(85_725 / 30);
+  // The old pair, as kenobi met it: the start's check passed at 7.9 GB free, the one as it began didn't.
+  expect(roomFor(bytes, "/cache", "/out", () => 7.9e9, oneDisk)).toBeNull();
+  expect(roomShort(bytes, review, "/cache", "/out", () => 7.9e9, oneDisk)).toBeGreaterThan(0);
+  // Now one sum: at every free space, the start's line and the check as it begins agree, and having what the line
+  // says is enough.
+  const sizes = { bytes, review, restore: 0 };
+  for (let free = 0; free <= 20e9; free += 0.1e9) {
+    const line = roomFor(sizes, "/cache", "/out", () => free, oneDisk);
+    expect([free, line === null]).toEqual([free, roomShort(sizes, 0, "/cache", "/out", () => free, oneDisk) <= 0]);
+    if (line === null) continue;
+    const needs = Number(/needs about ([\d.]+) GB free/u.exec(line)?.[1]) * 1e9;
+    expect([free, roomFor(sizes, "/cache", "/out", () => needs + 0.05e9, oneDisk)]).toEqual([free, null]);
+  }
+  // The chunks a run cut short left are written: only the rest is asked for again; the last export fetched back to
+  // copy its chunks from is asked for on the export folder's disk.
+  expect(roomShort({ ...sizes, made: 0.5 }, 0, "/cache", "/out", () => 5e9, oneDisk)).toBeLessThan(roomShort(sizes, 0, "/cache", "/out", () => 5e9, oneDisk));
+  const twoDisks = (path: string) => (path === "/cache" ? 1 : 2);
+  expect(exportNeed({ ...sizes, restore: 2e9 }, "/cache", "/out", twoDisks).find((one) => one.path === "/out")!.bytes).toBe(exportNeed(sizes, "/cache", "/out", twoDisks).find((one) => one.path === "/out")!.bytes + 2e9);
+  // Its size by the last export of it here when that came out smaller than the reckoning by pixels (a quarter more for
+  // what changed), never more than the reckoning.
+  const last = { size: 1.5e9, fps: 30, chunks: [{ frames: 85_725 }] };
+  expect(expectedBytes(high, plan, 30, last)).toBe(Math.ceil(1.5e9 * 1.25));
+  expect(expectedBytes(high, plan, 30, { ...last, size: 9e9 })).toBe(bytes);
+  expect(expectedBytes(high, plan, 30, null)).toBe(bytes);
+  expect(expectedBytes(high, { ...plan, end: 85_725 / 2 }, 30, last)).toBe(Math.ceil(0.75e9 * 1.25));
 });

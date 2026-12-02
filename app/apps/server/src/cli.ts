@@ -72,7 +72,10 @@ USAGE
                           (render), --notify (the desktop, failures too), --then '<cmd>' (EDIT_URL,
                           EDIT_PATH… set), --detach (the server waits and notifies; the shell returns)
   edit watches [rm <id>]  The waits left to the server
-  edit cache [clean]      The cache's size, or clean it now
+  edit cache              What the cache holds, by area and by project, and why each project's copies are here
+  edit cache clean [--project <id>] [--older-than 7d]
+                          Free what's safe now (and say why the rest stays); one project's copies; or
+                          what wasn't opened here in 7 days
   edit tool <name> ['<json>'] [--project <id>] [-o <file|dir/>]
                           Run one of the agent's MCP tools through the running Edit; a picture it
                           answers is a file (its path printed: the cache's, or -o's)
@@ -260,6 +263,7 @@ export async function main(args: string[]): Promise<void> {
       return;
     case "update": await (await import("./cli_update.ts")).run(args.slice(1)); return;
     case "footage": try { await footageCli(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "cache": try { await (await import("./cli_cache.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     // A boat cluster's worker renders one chunk from its job's URLs, signed out (export_farm.ts `renderJobCli`).
     case "render-chunk": try { await (await import("./export_farm.ts")).renderJobCli(args[1], home()); } catch (error) { fail(diag.messageOf(error)); } return;
     case "export":
@@ -301,7 +305,6 @@ export async function main(args: string[]): Promise<void> {
     case "project":
     case "open":
     case "jobs":
-    case "cache":
       try {
         await hostCommand(command === undefined || command.startsWith("-") ? "status" : command, flags(args.slice(command === undefined || command.startsWith("-") ? 0 : 1)));
       } catch (error) {
@@ -323,10 +326,12 @@ export async function main(args: string[]): Promise<void> {
  * A command not listed here starts one for a call that changes something, not for a read (cli_client.ts `api`).
  */
 export function startsServer(command: string | undefined, rest: string[]): boolean | null {
-  const reads = ["status", "stop", "logs", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine", "cache"];
+  const reads = ["status", "stop", "logs", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine"];
   if (command === undefined || command.startsWith("-") || reads.includes(command)) return false;
   if (command === "tool") return !rest.includes("--list") && !rest.includes("--help") && !rest.includes("-h");
   if (command === "footage") return rest[0] === "pull";
+  // `edit cache` only reads; `edit cache clean` asks Edit to free room.
+  if (command === "cache") return rest[0] === "clean";
   if (["start", "login", "open", "export", "do", "on", "frame", "sheet"].includes(command)) return true;
   return null;
 }
@@ -389,8 +394,6 @@ async function hostCommand(command: string, given: Flags): Promise<void> {
       return openProject(given, first);
     case "jobs":
       return jobsCommand(given, first, second);
-    case "cache":
-      return cache(given, first);
   }
 }
 
@@ -602,26 +605,6 @@ async function jobsCommand(given: Flags, what: string | undefined, key: string |
           ["key", "project", "state", "step", "left", "updated", "why"],
         ),
   );
-}
-
-/** Runs `command` and answers its output (a CLI's process, not the server's thread). */
-async function output(command: string[]): Promise<string> {
-  const child = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
-  const text = await new Response(child.stdout).text();
-  await child.exited;
-  return text;
-}
-
-async function cache(given: Flags, what: string | undefined): Promise<void> {
-  if (what === "clean") {
-    const report = await api<{ files: number; bytes: number }>("POST", "/api/host/cache/clean");
-    return say(given, report, `Cleaned ${report.files} file${report.files === 1 ? "" : "s"}: ${size(report.bytes)} freed`);
-  }
-  if (what !== undefined) throw new Error("usage: edit cache [clean]");
-  const dir = join(target.home, "cache");
-  const used = Number((await output(["du", "-sk", dir])).split(/\s/u)[0] ?? 0) * 1024;
-  const free = Number((await output(["df", "-k", target.home])).trim().split("\n").at(-1)?.split(/\s+/u)[3] ?? 0) * 1024;
-  say(given, { dir, bytes: used, free }, `The cache holds ${size(used)} (${dir}) · ${size(free)} free on its disk · edit cache clean cleans it now`);
 }
 
 /** The desktop app: the same server, in this process, with a window onto it (on Linux, Chrome's). */

@@ -20,7 +20,7 @@
 // - `edit` on PATH from just installing (`keepOnPath`): a release links itself into Homebrew's bin when that's there
 //   and writable (on every Mac shell's PATH, no admin prompt), else into ~/.local/bin, adding one guarded PATH line to
 //   the login shell's rc file when that folder isn't on it yet. Done as Edit starts and by `edit launcher`.
-// - The CLI's routes (`/api/host/*`): status, stop, open in the window, projects with short ids, jobs, cache clean.
+// - The CLI's routes (`/api/host/*`): status, stop, open in the window, projects with short ids, jobs, the cache and its clean.
 // - With no window and no work for a while, what can be let go is: headroom.ts's memory guard (memory.ts `letGo`).
 
 import * as fs from "node:fs";
@@ -540,5 +540,14 @@ export function routes(router: Router<App>): void {
       diag.info("jobs", `${job.key} cancelled from the edit command`);
       return json({ cancelled: job.key });
     })
-    .post("/api/host/cache/clean", async ({ app }) => json(await (await import("./cache_cleanup.ts")).cleanPass(app)));
+    // What the cache holds by area and by project, and why each project's copies are here (#37).
+    .get("/api/host/cache", async ({ app }) => json(await (await import("./cache_cleanup.ts")).cacheView(app)))
+    // The pass now (an older client posts nothing), or one project let go, or projects not opened here in a while.
+    .post("/api/host/cache/clean", async (context) => {
+      const asked = context.request.headers.get("content-type")?.includes("json") === true ? await readJson<{ project?: unknown; older_than_ms?: unknown }>(context) : {};
+      const project = typeof asked.project === "string" && asked.project !== "" ? asked.project : undefined;
+      const older = typeof asked.older_than_ms === "number" && Number.isFinite(asked.older_than_ms) && asked.older_than_ms > 0 ? asked.older_than_ms : undefined;
+      if (project !== undefined && !context.app.store.list().some((one) => one.id === project)) throw bad(`no project ${project} here`);
+      return json(await (await import("./cache_cleanup.ts")).cleanNow(context.app, { ...(project === undefined ? {} : { project }), ...(older === undefined ? {} : { olderThanMs: older }) }));
+    });
 }

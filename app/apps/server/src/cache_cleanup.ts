@@ -27,6 +27,17 @@
 //   pieces, excerpts, sound and scrub copies, smooth playback renders), then
 //   its proxies. Whole projects, the one worked on
 //   longest ago first, before any project in work is touched.
+// - In work but resting (not open now, nothing running), with the disk still
+//   short of what Edit keeps free once every idle project's copies are gone
+//   (#37, kenobi Dec 1: 5.6 GB free of 245, 58 GB of Edit's here, and a pass
+//   freed 0 B, every copy kept for a project the farm's agent turns had saved
+//   that day): what its exports left (sound minutes, a share's review pieces,
+//   smooth playback's chunks: only a head start for the next one) goes first,
+//   the project opened here longest ago first; then, of a project in work by
+//   its saves alone (an agent's or the farm's, not opened here in 3 days), its
+//   copies as an idle project's, and then its originals R2 holds at their
+//   size. A project opened here in the last 3 days
+//   keeps its footage until the disk is under the hard floor, as before.
 // - Done on Home, or idle 7 days: its local footage goes at each pass, room
 //   needed or not, its originals only once R2 has said it holds them at their
 //   size (`confirmOriginals`), never a file from someone's disk (only Edit's
@@ -363,6 +374,8 @@ export interface Limits {
   confirmed?: Set<string>;
   /** Projects let go by hand now (`evictProject`): as done ones, their files written in the last hours too. */
   evict?: ReadonlySet<string>;
+  /** `edit cache clean --older-than`: a project not opened here this long (never opened: not saved) is let go as a done one. */
+  letGoMs?: number;
 }
 
 export interface CleanReport {
@@ -696,12 +709,14 @@ export interface Standing {
   state: State;
   /** When it was last worked on here: the later of its last open in the editor and its last save. */
   last: number;
+  /** When it was last opened in the editor here (0: never). */
+  opened: number;
   /** Opened in the editor in the last minutes, or with work running: kept even with the disk all but full. */
   active: boolean;
 }
 
-/** Each project's state on this computer (see the top). */
-function standings(app: App, inUse: Used, done: Set<string>, now: number): Map<string, Standing> {
+/** Each project's state on this computer (see the top); with `letGoMs` (`edit cache clean --older-than`), one not opened here that long (never opened: not saved) is let go as a done one, unless it's in work now. */
+function standings(app: App, inUse: Used, done: Set<string>, now: number, letGoMs?: number): Map<string, Standing> {
   const opened = openedTimes(app.store.home);
   let archived: Record<string, unknown> = {};
   try {
@@ -720,8 +735,10 @@ function standings(app: App, inUse: Used, done: Set<string>, now: number): Map<s
     const active = working || now - (opened[id] ?? 0) < OPEN_NOW;
     // Marked done on Home (or archived) is let go once it's closed, though it was opened in the last days to look at;
     // open now, with work running or with something not up yet, it's in work whatever it's marked.
-    const state: State = active || working || project.unconfirmed ? "work" : done.has(id) || archived[id] !== undefined || now - last >= LET_GO_MS ? "done" : now - last < IN_WORK_MS ? "work" : "idle";
-    out.set(id, { state, last, active });
+    const seen = opened[id] ?? project.saved;
+    const old = letGoMs !== undefined && now - seen >= letGoMs;
+    const state: State = active || working || project.unconfirmed ? "work" : done.has(id) || archived[id] !== undefined || now - last >= LET_GO_MS || old ? "done" : now - last < IN_WORK_MS ? "work" : "idle";
+    out.set(id, { state, last, opened: opened[id] ?? 0, active });
   }
   return out;
 }
@@ -796,6 +813,8 @@ interface Group {
   id: string;
   state: State | "nobody's";
   last: number;
+  /** The latest open in the editor here of the projects it's of (0: never). */
+  opened: number;
   active: boolean;
   files: Entry[];
 }
@@ -811,14 +830,14 @@ interface Survey {
  * never one that's pinned, on its way up, written lately, half-written, a block folder's note, a script's original,
  * or not Edit's own copy.
  */
-function* survey(app: App, entries: Entry[], now: number, done: Set<string>, known?: Used | null, evict: ReadonlySet<string> = new Set()): Steps<Survey> {
+function* survey(app: App, entries: Entry[], now: number, done: Set<string>, known?: Used | null, evict: ReadonlySet<string> = new Set(), letGoMs?: number): Steps<Survey> {
   const cache = app.store.cacheDir();
   const home = app.store.home;
   const pending = pendingUploads(home);
   const inUse = known === undefined ? yield* used(app, pending) : known;
   if (inUse === null) return { inUse, groups: [] };
   yield* attribute(entries, cache, home, inUse);
-  const standing = standings(app, inUse, done, now);
+  const standing = standings(app, inUse, done, now, letGoMs);
   let exporting = true;
   try {
     exporting = app.exports.running();
@@ -826,8 +845,10 @@ function* survey(app: App, entries: Entry[], now: number, done: Set<string>, kno
     // No exports here to ask (tests): kept as if one ran.
   }
   // Files from the last few hours stay (one may be uploading or playing), and while an export runs (it mixes from
-  // the sound copies) the last two days'.
-  const fresh = exporting ? RECENT : COPY_RECENT;
+  // the sound copies) the last two days' of those no project here is known to use: the exporting project's own are
+  // its own (in work, never taken while it runs), and two days of every project's copies kept room asked for by an
+  // export from being made at all (#37: "freed 0.00 GB for work that needs 15.6 GB free", kenobi's every copy that new).
+  const freshFor = (entry: Entry) => (exporting && entry.owners.length === 0 ? RECENT : COPY_RECENT);
   const scripts = yield* scriptOriginals(home);
   // Script mode's copies go by its own word alone (`cleanCache`'s step for them), never with a project's.
   const scriptCopies = `${ledgerOf.scriptsOf(home)}/`;
@@ -839,20 +860,22 @@ function* survey(app: App, entries: Entry[], now: number, done: Set<string>, kno
     if (PARTIAL.test(name) || (name === "meta.json" && entry.path.includes("/cloud/blocks/"))) continue;
     // Written lately stays, but a project let go by hand gives up even its newest copies (it isn't in work: `evictProject`).
     const letGo = entry.owners.length > 0 && entry.owners.every((id) => evict.has(id));
-    if ((now - entry.at < fresh && !letGo) || pinned(entry.path) || scripts.has(entry.path)) continue;
+    if ((now - entry.at < freshFor(entry) && !letGo) || pinned(entry.path) || scripts.has(entry.path)) continue;
     if (pending === null || pending.has(entry.path) || uploadingNow(entry.path)) continue;
     let group: Group;
     if (entry.owners.length === 0) {
-      group = groups.get("") ?? { id: "", state: "nobody's", last: Number.NEGATIVE_INFINITY, active: false, files: [] };
+      group = groups.get("") ?? { id: "", state: "nobody's", last: Number.NEGATIVE_INFINITY, opened: 0, active: false, files: [] };
       groups.set("", group);
     } else {
       // A project deleted here (its folder's name is all that's left of it) is let go.
-      const of = entry.owners.map((id) => ({ id, ...(standing.get(id) ?? { state: "done" as const, last: 0, active: false }) }));
+      const of = entry.owners.map((id) => ({ id, ...(standing.get(id) ?? { state: "done" as const, last: 0, opened: 0, active: false }) }));
       const state: State = of.some((one) => one.state === "work") ? "work" : of.every((one) => one.state === "done") ? "done" : "idle";
       const newest = of.reduce((a, b) => (b.last > a.last ? b : a));
       const key = `${state}\n${newest.id}`;
-      group = groups.get(key) ?? { id: newest.id, state, last: newest.last, active: of.some((one) => one.active), files: [] };
+      const opened = Math.max(...of.map((one) => one.opened));
+      group = groups.get(key) ?? { id: newest.id, state, last: newest.last, opened, active: of.some((one) => one.active), files: [] };
       group.active ||= of.some((one) => one.active);
+      group.opened = Math.max(group.opened, opened);
       groups.set(key, group);
     }
     group.files.push(entry);
@@ -937,6 +960,7 @@ export async function confirmOriginals(
   now = Date.now(),
   head: (key: string) => Promise<{ size: number } | null> = (key) => cloud.head(key),
   evict: ReadonlySet<string> = new Set(),
+  letGoMs?: number,
 ): Promise<Set<string>> {
   const confirmed = new Set<string>();
   const cache = app.store.cacheDir();
@@ -947,18 +971,20 @@ export async function confirmOriginals(
   const short = diskHooks.free(cache) < keepFreeBytes(cache);
   // A local-first project's (idle or in work) only as room gets short, so their used stretches are ready by then.
   const soon = diskHooks.free(cache) < keepFreeBytes(cache) + LOCAL_SOON_BYTES;
-  const surveyed = await gently(survey(app, entries, now, done, undefined, evict));
+  const surveyed = await gently(survey(app, entries, now, done, undefined, evict, letGoMs));
   const local = surveyed.inUse === null ? new Map<string, LocalFile>() : localFiles(cache, surveyed.inUse);
   const asked = new Set<string>();
   for (const group of surveyed.groups) {
     const localToo = soon && (group.state === "idle" || group.state === "work");
     // Nobody's untouched a week go at any pass (see the top), so they're asked about too.
     const nobodys = group.state === "nobody's";
-    if (group.state !== "done" && !nobodys && !localToo) continue;
+    // A resting project in work by its saves alone gives up its originals R2 holds for room (#37), so they're asked about while the disk is short.
+    const resting = short && group.state === "work" && !group.active && now - group.opened >= IN_WORK_MS;
+    if (group.state !== "done" && !nobodys && !localToo && !resting) continue;
     for (const entry of group.files) {
       if (ledgerOf.tierOf(entry.kind) !== 2) continue;
       if (nobodys && !short && !staleCloudCopy(cache, entry, now)) continue;
-      if (group.state !== "done" && group.state !== "nobody's" && local.get(entry.path)?.source.original !== entry.path) continue;
+      if (group.state !== "done" && !nobodys && !resting && local.get(entry.path)?.source.original !== entry.path) continue;
       const key = originalKeyOf(cache, entry.path, downloads);
       if (key !== null && cloud.validKey(key)) {
         asks.push([entry, key]);
@@ -1210,7 +1236,7 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
   // By project state (see the top).
   if (inUse === null) scriptCopies();
   else {
-    const { groups } = yield* survey(app, entries, now, done, inUse, limits.evict);
+    const { groups } = yield* survey(app, entries, now, done, inUse, limits.evict, limits.letGoMs);
     const take = function* (entry: Entry): Steps<void> {
       const before = report.files;
       yield* remove(entry.path);
@@ -1327,6 +1353,25 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
       yield* wholeTier(group, 1);
     }
     yield* localOrder(local, groups, false);
+    // Still short: projects in work that are resting (not open now, nothing running or waiting for them), the one
+    // opened here longest ago first (see the top). First what their exports left (sound minutes, a share's review
+    // pieces, smooth playback's chunks: made again by the next export or play); then, of those in work by their saves
+    // alone (an agent's turns or the farm's; not opened here in 3 days), their copies as an idle project's.
+    const resting = groups.filter((one) => one.state === "work" && !one.active).sort((a, b) => a.opened - b.opened || a.last - b.last);
+    for (const group of resting) {
+      if (short() <= 0) break;
+      for (const entry of group.files) if (entry.kind === "chunks" && !local.has(entry.path)) yield* take(entry);
+    }
+    for (const group of resting) {
+      if (short() <= 0) break;
+      if (now - group.opened < IN_WORK_MS) continue;
+      yield* wholeTier(group, 0);
+      if (short() <= 0) break;
+      yield* wholeTier(group, 1);
+      if (short() <= 0) break;
+      // Its originals last, only those R2 has said it holds at their size (the hourly pass asks: `confirmOriginals`).
+      for (const entry of group.files) if (tierOf(entry) === 2 && confirmed.has(entry.path) && !local.has(entry.path)) yield* take(entry);
+    }
     // Under the cache's hard floor with nothing else left: projects in work give their copies up too, the oldest
     // first, but never one open in the last minutes or with work running.
     if (short() > 0 && free() < CACHE_FLOOR_BYTES) {
@@ -1637,7 +1682,7 @@ export async function makeRoomAsync(app: App, wanted: number): Promise<number> {
     if (waiting === ask) waiting = null;
     thread.note("room asked of the cache for work");
     const cache = app.store.cacheDir();
-    const exported = archivedExports(app, ask.wanted);
+    const exported = archivedExports(app, ask.wanted) + (await trimChunkCache(cache));
     if (diskHooks.free(cache) >= ask.wanted) return exported;
     // Local-first originals the last pass found in R2 have their used stretches cut first, so they can go (local_first_room.ts).
     if (heldInR2.size > 0) await localRoom.keep(app, (path, bytes) => heldInR2.get(path) === bytes, doneLately, undefined, localProjects);
@@ -1664,6 +1709,16 @@ function archivedExports(app: App, wanted: number): number {
   }
 }
 
+/** The farm's chunk cache kept to its budget (export_farm.ts `trimCache`: none while the disk is short of what Edit keeps free); bytes freed. */
+async function trimChunkCache(cache: string): Promise<number> {
+  try {
+    return await (await import("./export_farm.ts")).trimCache(cache);
+  } catch (error) {
+    diag.warn("cache", `the chunk cache: ${diag.messageOf(error)}`);
+    return 0;
+  }
+}
+
 /** The edits marked done on Home (none when Later can't be reached: ordered by when they were worked on alone). */
 async function doneOnHome(): Promise<Set<string>> {
   const done = new Set<string>();
@@ -1680,9 +1735,12 @@ async function doneOnHome(): Promise<Set<string>> {
  * R2, then the cache cleaned to keep what Edit keeps free (`head`: tests stand in for R2). All of it gently (see the
  * top), after any pass for room already running.
  */
-export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Promise<{ size: number } | null>): Promise<CleanReport> {
+export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Promise<{ size: number } | null>, letGoMs?: number): Promise<CleanReport> {
   return inLane(async () => {
     const cache = app.store.cacheDir();
+    // The farm's chunk cache to its budget (export_farm.ts: nothing over what Edit keeps free), before the ledger is counted.
+    thread.note("the hourly cache clean (the chunk cache)");
+    const trimmed = await trimChunkCache(cache);
     thread.note("the hourly cache clean (cloud previews)");
     const previews = await cleanCloudPreviews(app, false, head);
     const done = await doneOnHome();
@@ -1690,7 +1748,7 @@ export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Pr
     ledger.useRoots(ledgerOf.rootsOf(app.store.home, cache));
     const entries = await ledger.rebuild();
     thread.note("the hourly cache clean (originals asked of R2)");
-    const confirmed = await confirmOriginals(app, entries, done, now, head);
+    const confirmed = await confirmOriginals(app, entries, done, now, head, new Set(), letGoMs);
     // Room getting short: local-first originals R2 holds have their used stretches cut here, so they can go (local_first_room.ts).
     if (diskHooks.free(cache) < keepFreeBytes(cache) + LOCAL_SOON_BYTES) {
       thread.note("the hourly cache clean (local-first stretches kept)");
@@ -1699,11 +1757,11 @@ export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Pr
     // Each said as it starts (thread.ts): until Nov 21 the next two kept the server's thread 3 to 4.4 s each hour on a
     // home of 14,000 cached files; now each gives it back every few milliseconds.
     thread.note("the hourly cache clean (the cache)");
-    const report = await cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed }, done);
+    const report = await cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed, ...(letGoMs === undefined ? {} : { letGoMs }) }, done);
     thread.note("the hourly cache clean (old exports)");
     const old = await cleanExports(app, false, now);
     pruneKeys();
-    report.bytes += old.bytes + previews.bytes;
+    report.bytes += old.bytes + previews.bytes + trimmed;
     report.files += old.files + previews.files;
     return report;
   });
@@ -1759,6 +1817,150 @@ export function evictProject(app: App, id: string, now = Date.now(), head?: (key
       kept: left > 0 ? `${left} of its files stay: originals R2 hasn't said it holds yet, uploads not landed, or files an export is reading` : null,
     };
   });
+}
+
+// ---------------------------------------------------------------------------
+// What the cache holds, and why (`edit cache`, #37): by area and by project, each project's state and what keeps its
+// copies here, so a pass that frees little says why.
+
+/** A project's share of what's here (`id` "" for what no project here uses). */
+export interface Held {
+  id: string;
+  name: string | null;
+  /** Everything here that's its, each file once. */
+  bytes: number;
+  /** Of those, Edit's own copies the cleaner may take (the rest: its own media, paid analysis, Edit's state). */
+  copies: number;
+  state: State | "nobody's";
+  /** Worked on here last (opened or saved), and opened in the editor here last (0: never). */
+  last: number;
+  opened: number;
+  /** What keeps its copies here, or when they go. */
+  why: string;
+}
+
+export interface CacheView {
+  dir: string;
+  free: number;
+  /** What Edit keeps free on the cache's disk (storage.ts `keepFreeBytes`). */
+  keepFree: number;
+  bytes: number;
+  areas: { area: string; bytes: number }[];
+  projects: Held[];
+}
+
+/** Where a file here is, in a word a person reads: `cloud/proxies`, `export-chunks`, `previews`, `media`, `script copies`. */
+export function areaOf(cache: string, home: string, path: string): string {
+  if (path.startsWith(`${cache}/`)) {
+    const [top, second] = path.slice(cache.length + 1).split("/");
+    if (top === "cloud" && second !== undefined && path.slice(cache.length + 1).includes("/", "cloud/".length)) return `cloud/${second}`;
+    if (top !== undefined && /^[0-9a-f]{16}$/u.test(top)) return "previews";
+    return top ?? "cache";
+  }
+  if (path.startsWith(`${ledgerOf.scriptsOf(home)}/`)) return "script copies";
+  if (path.startsWith(`${join(home, "media")}/`)) return "media";
+  return "other";
+}
+
+/** What keeps a project's copies here, or when they go (the rules at the top, in a line). */
+function whyOf(standing: Standing | undefined, project: UsedProject | undefined, now: number): string {
+  if (standing === undefined) return "no project here uses it: goes when room is short, or a week after it was last written";
+  if (standing.active) return "open here now, or work running for it: kept";
+  if (standing.state === "done") return "done, or not worked on in a week: goes at the next pass (its originals once R2 holds them)";
+  if (standing.state === "idle") return "not worked on in 3 days: its copies go when room is short (its originals once it's let go)";
+  if (project?.unconfirmed === true) return "some of its footage isn't in the cloud yet: kept until it is";
+  if (now - standing.opened < IN_WORK_MS) return "opened here in the last 3 days: kept until the disk is all but full (what its exports left goes when room is short)";
+  return "saved here in the last 3 days (an agent's turn or the farm's), not opened: goes when room is short, after idle projects (its originals once R2 has them)";
+}
+
+/** The cache by area and by project, each with its state and why its copies are here; counted again from the disk, off the thread. */
+export function cacheView(app: App, now = Date.now()): Promise<CacheView> {
+  return inLane(async () => {
+    const cache = app.store.cacheDir();
+    const home = app.store.home;
+    thread.note("what the cache holds (edit cache)");
+    ledger.useRoots(ledgerOf.rootsOf(home, cache));
+    const entries = await ledger.rebuild();
+    const names = new Map<string, string>();
+    try {
+      for (const one of app.store.list()) names.set(one.id, one.name);
+    } catch {
+      // Named by their ids.
+    }
+    return gently((function* (): Steps<CacheView> {
+      const inUse = yield* used(app, pendingUploads(home));
+      if (inUse !== null) yield* attribute(entries, cache, home, inUse);
+      const standing = inUse === null ? new Map<string, Standing>() : standings(app, inUse, doneLately, now);
+      const areas = new Map<string, number>();
+      const owned = new Map<string, { bytes: number; copies: number }>();
+      const seen = new Set<string>();
+      let bytes = 0;
+      for (const entry of entries) {
+        yield BREATH;
+        if (!seen.has(entry.file)) {
+          seen.add(entry.file);
+          bytes += entry.bytes;
+          const area = areaOf(cache, home, entry.path);
+          areas.set(area, (areas.get(area) ?? 0) + entry.bytes);
+        }
+        for (const owner of entry.owners.length === 0 ? [""] : entry.owners) {
+          const key = `${owner}\n${entry.file}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const one = owned.get(owner) ?? { bytes: 0, copies: 0 };
+          one.bytes += entry.bytes;
+          if (entry.evictable && ledgerOf.tierOf(entry.kind) !== null) one.copies += entry.bytes;
+          owned.set(owner, one);
+        }
+      }
+      const projects: Held[] = [...owned].map(([id, one]) => {
+        const at = id === "" ? undefined : standing.get(id);
+        return {
+          id,
+          name: id === "" ? null : (names.get(id) ?? null),
+          ...one,
+          state: at?.state ?? (id === "" ? "nobody's" : "done"),
+          last: at?.last ?? 0,
+          opened: at?.opened ?? 0,
+          why: id === "" ? whyOf(undefined, undefined, now) : at === undefined ? "a project no longer here: goes at the next pass" : whyOf(at, inUse?.projects.get(id), now),
+        };
+      });
+      projects.sort((a, b) => b.bytes - a.bytes);
+      return {
+        dir: cache,
+        free: diskHooks.free(cache),
+        keepFree: keepFreeBytes(cache),
+        bytes,
+        areas: [...areas].map(([area, held]) => ({ area, bytes: held })).sort((a, b) => b.bytes - a.bytes),
+        projects,
+      };
+    })());
+  });
+}
+
+/** What `edit cache clean` asks: one project let go now, or projects not opened here in `olderThanMs` let go as done ones; else the pass. */
+export interface CleanAsk {
+  project?: string;
+  olderThanMs?: number;
+}
+
+/** `edit cache clean`: the pass (or one project let go), and the cache as it's left, so the person reads why what stayed stayed. */
+export async function cleanNow(app: App, ask: CleanAsk = {}, now = Date.now(), head?: (key: string) => Promise<{ size: number } | null>): Promise<{ files: number; bytes: number; kept: string | null; view: CacheView }> {
+  let files = 0;
+  let bytes = 0;
+  let kept: string | null = null;
+  if (ask.project !== undefined) {
+    const done = await evictProject(app, ask.project, now, head);
+    files = done.files;
+    bytes = done.freed;
+    kept = done.kept;
+  } else {
+    const report = await cleanPass(app, now, head, ask.olderThanMs);
+    files = report.files;
+    bytes = report.bytes;
+  }
+  diag.info("cache", `cleaned by hand${ask.project === undefined ? "" : ` (${ask.project})`}${ask.olderThanMs === undefined ? "" : ` (not opened in ${Math.round(ask.olderThanMs / 3_600_000)} h)`}: ${(bytes / 1e9).toFixed(2)} GB in ${files} files`);
+  return { files, bytes, kept, view: await cacheView(app, now) };
 }
 
 /** Process memory (RSS and V8/JSC heap) in MB, logged alongside the hourly cache summary. */

@@ -335,7 +335,7 @@ export function table(rows: Record<string, unknown>[], columns: string[]): strin
 }
 
 /** Flags that take a value (`--on mac`); any other takes one only as `--name=value`. */
-const VALUED = new Set(["--port", "--home", "--on", "--project", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel"]);
+const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel"]);
 
 /**
  * A command's arguments: `--json`, the flags (`--name value` for the valued ones above, `--name=value` for any) and

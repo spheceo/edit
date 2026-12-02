@@ -400,3 +400,18 @@ test("edit tasks says where each is: its machine, its chunks' machines, or why i
   expect(where({ ...base, state: "placed", machine: "studio", why: null })).toBe("next on studio");
   expect(where({ ...base, state: "running", machine: "studio", why: null, chunks: { total: 12, done: 3, running: 9, machines: 9 } })).toBe("3/12 chunks on 9 machines");
 });
+
+// #37, kenobi Dec 1: a farm review task said 85% while its share waited for room before a frame was made, then "started
+// again at 0%" as its export began; nothing had been lost but the number was wrong.
+test("a farm review task's percent is its export's while it renders, 85% once it's made, and stays where it was while the share waits", async () => {
+  const { shareProgress } = await import("../src/farm/run.ts");
+  // Waiting for room before its export: nothing made yet, so 0, not 85%.
+  expect(shareProgress(null, { state: "running", step: "This export needs about 7.4 GB free and this Mac has 6.6 GB. Edit goes on by itself once there's room." }, 0)).toBe(0);
+  // Its export rendering, then waiting again (the disk ran out under it): where it was.
+  const at = shareProgress({ state: "running", progress: 0.5 }, { state: "running", step: "exporting" }, 0);
+  expect(at).toBe(0.4);
+  expect(shareProgress({ state: "queued", progress: 0 }, { state: "running", step: "Your disk is full: free about 1 GB. Edit goes on by itself once there's room." }, at)).toBe(0.4);
+  // Made, going up, up.
+  expect(shareProgress(null, { state: "running", step: "uploading" }, at)).toBe(0.85);
+  expect(shareProgress(null, { state: "done", step: "published" }, 0.85)).toBe(1);
+});

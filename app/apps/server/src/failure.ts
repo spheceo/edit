@@ -119,8 +119,12 @@ export const DAILY = /for today|today's|resets at midnight/i;
 const DRIVE_LIMIT = /download limit for this file|Too many users|downloadQuotaExceeded/i;
 /** Text from outside Edit that only the person can answer (Drive's pages; posts; older builds' words kept in a job). */
 const PERSON = /isn't shared|can't find this file|deleted, or in the trash|Private video|This video is private|confirm your age|age.restricted|members.only|Join this channel|not available in your country|blocked it in your country|Video unavailable|has been removed|has been terminated|no longer available|isn't a Drive file|isn't a Google Drive|isn't a YouTube video|has no bytes|A shared folder master|is not uploaded yet|pictures only, with no video|only shown to someone signed in|couldn't be read as video/i;
-/** The disk full, in the system's words or Edit's own (older builds' "There isn't room on this Mac for …"). */
-const ROOM = /no space left on device|ENOSPC|There isn't room on this|needs? (about )?[\d.]+ ?[MG]B free|out of room/i;
+/**
+ * The disk full, in the system's words or Edit's own (older builds' "There isn't room on this Mac for …", an export's
+ * "Your disk is full: free about 1 GB": #37, a share read that last one as nothing it knew and stopped, three times in
+ * seconds, while its export waited for room).
+ */
+const ROOM = /no space left on device|ENOSPC|There isn't room on this|needs? (about )?[\d.]+ ?[MG]B free|out of room|disk is full/i;
 /** A connection, a timeout or a busy service, in the words a job keeps (Edit's own, FFmpeg's, Bun's fetch; macOS yt-dlp's for a dead line, Nov 20). */
 // "failed to fill whole buffer" of a URL: the engine's read of footage in the cloud ended short (the line dropped under an
 // export, Nov 21). Of a file on this disk the same words are a damaged file, and aren't here.

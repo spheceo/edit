@@ -85,6 +85,8 @@ test("surely: what's known to pass, or null for Edit's own plain refusals (a sha
   expect(failure.surely("Repack didn't answer")).toBe("passing");
   expect(failure.surely("could not reach Edit's relay: The socket connection was closed unexpectedly")).toBe("passing");
   expect(failure.surely(new failure.NoRoom(1e9))).toBe("room");
+  // An export's own words for a full disk, as a share hears them (#37: the share stopped on it while the export waited).
+  expect(failure.surely("the export failed: Your disk is full: free about 1 GB, then press Retry.")).toBe("room");
   expect(failure.surely(new Error("export the whole edit first: a review shares an export"))).toBeNull();
   expect(failure.surely("that isn't one of this project's whole exports")).toBeNull();
   // kindOf still takes what nothing recognises as passing (an import waits it out).

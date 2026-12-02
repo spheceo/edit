@@ -11,6 +11,7 @@ import { afterEach, expect, test } from "bun:test";
 
 import * as headroom from "../src/headroom.ts";
 import { chunkBudget } from "../src/export_farm.ts";
+import { expectedBytes, exportNeed, reviewBytes, roomFor, roomShort } from "../src/exports.ts";
 import * as localFirst from "../src/local_first.ts";
 import * as memory from "../src/memory.ts";
 import * as record from "../src/memory_record.ts";
@@ -238,6 +239,42 @@ test("on the team's Macs: what the chunk cache may hold, and more room never hol
     const now = chunkBudget(free, 0);
     expect(now >= before).toBe(true);
     before = now;
+  }
+  console.log(lines.join("\n"));
+});
+
+// #37, Dec 1: an export's room, one sum at its start and as it begins (exports.ts `exportNeed`), on the team's Macs and
+// on kenobi that evening (5.6 GB free, then 7.9 after 1.8 GB was freed by hand): a 47-minute share at 1080p, high,
+// reckoned by its pixels the first time, then by its last export here (1.5 GB, a quarter more for what changed).
+test("on the team's Macs: the room a 47-minute share asks for, the same at its start and as it begins, and more free room never waits where less went", () => {
+  const plan = { start: 0, end: 47.6 * 60 * 30, width: 1920, height: 1080, audio: true };
+  const high = { format: "h264", quality: "high", target_mb: null } as never;
+  const review = reviewBytes(47.6 * 60);
+  const first = { bytes: expectedBytes(high, plan, 30, null), review, restore: 0 };
+  const again = { bytes: expectedBytes(high, plan, 30, { size: 1.5 * GB, fps: 30, chunks: [{ frames: plan.end }] }), review, restore: 0 };
+  const oneDisk = () => 1;
+  const goes = (sizes: typeof first, free: number) => roomFor(sizes, "/cache", "/out", () => free, oneDisk) === null;
+  const lines: string[] = [];
+  for (const mac of [...MACS, { who: "kenobi, Dec 1 at 98%", disk: 245 * GB, free: 5.6 * GB }, { who: "kenobi, Dec 1 after 1.8 GB freed", disk: 245 * GB, free: 7.9 * GB }]) {
+    const said = (sizes: typeof first) => {
+      const need = exportNeed(sizes, "/cache", "/out", oneDisk)[0]!.bytes;
+      // The start's word and the check as it begins agree.
+      expect([mac.who, goes(sizes, mac.free)]).toEqual([mac.who, roomShort(sizes, 0, "/cache", "/out", () => mac.free, oneDisk) <= 0]);
+      return `${(need / GB).toFixed(1)} GB, ${goes(sizes, mac.free) ? "starts" : "waits for room (the cache's resting copies asked first)"}`;
+    };
+    lines.push(`${mac.who} (${mac.free / GB} GB free): the first share needs ${said(first)}; after a 1.5 GB export of it, ${said(again)}`);
+  }
+  // kenobi's evening: at 7.9 GB free the reckoned share still waits, now saying so at its start in the same words as
+  // when it begins (it started, then failed in seconds); once it has exported here it starts.
+  expect(goes(first, 7.9 * GB)).toBe(false);
+  expect(goes(again, 7.9 * GB)).toBe(true);
+  for (const sizes of [first, again]) {
+    let before = false;
+    for (let free = 0; free <= 30 * GB; free += 0.1 * GB) {
+      const now = goes(sizes, free);
+      expect([free, before && !now]).toEqual([free, false]);
+      before = now;
+    }
   }
   console.log(lines.join("\n"));
 });

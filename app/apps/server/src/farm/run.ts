@@ -306,7 +306,22 @@ function freshRow(app: App, id: string, since: number): boolean {
 
 // ---------------------------------------------------------------- review links
 
-type ReviewView = { sharing: string | null; share: { state: string; started: number; url?: string; version?: number; error?: string } | null; review: { url: string } | null };
+type ReviewView = { sharing: string | null; share: { state: string; step?: string | null; started: number; url?: string; version?: number; error?: string } | null; review: { url: string } | null };
+
+/** A share's steps after its export: its review copy, the copy's check, the upload, the link. */
+const AFTER_EXPORT = new Set(["review copy", "copy check", "uploading", "publishing", "published"]);
+
+/**
+ * How far a share is (0–1): its export's bar for the first 80%, 85% once the export is made, 100% once it's up; while
+ * it waits (for room, for the encoder, for the line) where it last was (#37: a share waiting for room read 85% before a
+ * frame was made, then "started again at 0%" as its export began).
+ */
+export function shareProgress(exporting: { state: string; progress: number } | null, share: { state: string; step?: string | null }, shown: number): number {
+  if (share.state === "done") return 1;
+  if (exporting?.state === "running") return Math.max(0, Math.min(1, exporting.progress)) * 0.8;
+  if (share.step !== undefined && share.step !== null && AFTER_EXPORT.has(share.step)) return 0.85;
+  return shown;
+}
 
 /** The Share button's flow; ends when the share started here is done or failed, or the task is stopped (its Cancel sent). */
 async function reviewTask(app: App, task: Claimed, io: TaskIo): Promise<unknown> {
@@ -317,13 +332,15 @@ async function reviewTask(app: App, task: Claimed, io: TaskIo): Promise<unknown>
   const cancel = () => void local(app, "POST", `/api/projects/${encodeURIComponent(id)}/share/cancel`, {}).catch(() => {});
   io.signal.addEventListener("abort", cancel, { once: true });
   try {
+    let shown = 0;
     for (;;) {
       await sleep(POLL_MS, io.signal);
       const view = await local<ReviewView>(app, "GET", `/api/projects/${encodeURIComponent(id)}/review`);
       const share = view.share;
       if (share === null || share.started < began) continue;
       const exporting = exportSteps.exportNow(app, id) as ExportRow | null;
-      io.progress(exporting?.state === "running" ? exporting.progress * 0.8 : share.state === "done" ? 1 : 0.85, view.sharing ?? share.state);
+      shown = shareProgress(exporting, share, shown);
+      io.progress(shown, view.sharing ?? share.state);
       if (share.state === "done") return { url: share.url ?? view.review?.url ?? null, version: share.version ?? null };
       if (share.state === "failed") throw new Error(share.error ?? "The share failed.");
     }

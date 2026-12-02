@@ -1,0 +1,132 @@
+// `edit cache [clean]` (#37): what the cache holds by area and by project, each project's state and what keeps its
+// copies here, through this machine's running server (cache_cleanup.ts has the rules):
+//
+//   edit cache                          the cache by area and by project, with why each project's copies are here
+//   edit cache clean                    the cleaner's pass now; what stayed, and why, when the disk is still short
+//   edit cache clean --project <id>     that project's copies let go now (never while it's open or working)
+//   edit cache clean --older-than 7d    projects not opened here in 7 days let go as done ones, then the pass
+//
+// Kenobi, Dec 1: `edit cache clean` said "Cleaned 0 files: 0 B freed" with 48 GB cached at 98% disk, and nothing said
+// why; the person deleted 2 GB of originals by hand.
+
+import { ago, api, flags, resolveProject, size, table, target } from "./cli_client.ts";
+import { join } from "./paths.ts";
+import { shortId } from "./short_id.ts";
+
+interface Held {
+  id: string;
+  name: string | null;
+  bytes: number;
+  copies: number;
+  state: string;
+  last: number;
+  opened: number;
+  why: string;
+}
+
+interface View {
+  dir: string;
+  free: number;
+  keepFree: number;
+  bytes: number;
+  areas: { area: string; bytes: number }[];
+  projects: Held[];
+}
+
+export const USAGE = "use edit cache, or edit cache clean [--project <id>] [--older-than 7d]";
+
+/** `7d`, `36h`, `90m` (a bare number is days) as milliseconds; null when it isn't one. */
+export function duration(text: string): number | null {
+  const match = /^(\d+(?:\.\d+)?)\s*(d|h|m)?$/iu.exec(text.trim());
+  if (match === null) return null;
+  const value = Number(match[1]);
+  const unit = (match[2] ?? "d").toLowerCase();
+  const ms = value * (unit === "d" ? 86_400_000 : unit === "h" ? 3_600_000 : 60_000);
+  return ms > 0 ? ms : null;
+}
+
+export async function run(args: string[]): Promise<void> {
+  const given = flags(args);
+  const [what] = given.rest;
+  const out = (value: unknown, text: string) => console.log(given.json ? JSON.stringify(value, null, 2) : text);
+  if (what === undefined) {
+    // A read never starts Edit (cli.ts `startsServer`): with none running, said so, rather than counted without it.
+    const view = await api<View>("GET", "/api/host/cache").catch((error: unknown) => {
+      if (error instanceof Error && /isn't running/u.test(error.message)) return null;
+      throw error;
+    });
+    if (view === null) {
+      out({ dir: join(target.home, "cache"), running: false }, `Edit isn't running here: edit start, then edit cache shows what the cache (${join(target.home, "cache")}) holds and why`);
+      return;
+    }
+    out(view, viewText(view));
+    return;
+  }
+  if (what !== "clean" || given.rest.length > 1) throw new Error(USAGE);
+  const query = given.get("project");
+  const older = given.get("older-than");
+  const olderThanMs = older === undefined ? undefined : duration(older);
+  if (olderThanMs === null) throw new Error(`--older-than takes a time like 7d, 36h or 90m, not "${older}"`);
+  const project = query === undefined ? undefined : await resolveProject(query);
+  const done = await api<{ files: number; bytes: number; kept: string | null; view: View }>("POST", "/api/host/cache/clean", {
+    ...(project === undefined ? {} : { project: project.id }),
+    ...(olderThanMs === undefined ? {} : { older_than_ms: olderThanMs }),
+  });
+  out(done, cleanText(done, project?.name ?? null));
+}
+
+function head(view: View): string {
+  return `The cache holds ${size(view.bytes)} (${view.dir}) · ${size(view.free)} free on its disk, Edit keeps ${size(view.keepFree)} free`;
+}
+
+/** A name a table row holds: the first 36 letters. */
+const short = (name: string | null): string => (name === null ? "" : name.length > 36 ? `${name.slice(0, 35)}…` : name);
+
+export function viewText(view: View, now = Date.now()): string {
+  const areas = table(
+    view.areas.filter((one) => one.bytes >= 1_000_000).map((one) => ({ area: one.area, size: size(one.bytes) })),
+    ["area", "size"],
+  );
+  const projects = table(
+    view.projects
+      .filter((one) => one.bytes >= 1_000_000)
+      .map((one) => ({
+        project: one.id === "" ? "(none)" : shortId(one.id),
+        name: one.id === "" ? "no project here uses these" : short(one.name),
+        size: size(one.bytes),
+        copies: size(one.copies),
+        state: one.state,
+        opened: one.opened > 0 ? ago(one.opened, now) : "",
+        why: one.why,
+      })),
+    ["project", "name", "size", "copies", "state", "opened", "why"],
+  );
+  return `${head(view)}\n\n${areas}\n\n${projects}\n\nedit cache clean frees what's safe now · --project <id> lets one go · --older-than 7d lets go what wasn't opened here in 7 days`;
+}
+
+/** What stayed, by what keeps it, when the disk is still short of what Edit keeps free (or nothing went): the reason a clean freed little. */
+export function keptText(view: View): string[] {
+  const byWhy = new Map<string, { bytes: number; projects: number }>();
+  for (const one of view.projects) {
+    if (one.copies < 1_000_000) continue;
+    const kept = byWhy.get(one.why) ?? { bytes: 0, projects: 0 };
+    kept.bytes += one.copies;
+    kept.projects += one.id === "" ? 0 : 1;
+    byWhy.set(one.why, kept);
+  }
+  return [...byWhy]
+    .sort((a, b) => b[1].bytes - a[1].bytes)
+    .map(([why, kept]) => `  ${size(kept.bytes).padEnd(8)} ${why}${kept.projects > 0 ? ` (${kept.projects} project${kept.projects === 1 ? "" : "s"})` : ""}`);
+}
+
+export function cleanText(done: { files: number; bytes: number; kept: string | null; view: View }, project: string | null): string {
+  const freed = `${project === null ? "Cleaned" : `${project}: let go of`} ${done.files} file${done.files === 1 ? "" : "s"}: ${size(done.bytes)} freed${done.kept === null ? "" : `; ${done.kept}`}`;
+  const view = done.view;
+  const room = `${size(view.free)} free on the cache's disk, Edit keeps ${size(view.keepFree)} free`;
+  if (view.free >= view.keepFree) return `${freed} · ${room}${done.bytes === 0 ? ": nothing needed to go, and projects in work keep their copies while there's room" : ""}`;
+  const kept = keptText(view);
+  const lines = [`${freed} · ${room}`];
+  if (kept.length > 0) lines.push("What's still here, and why:", ...kept);
+  lines.push("edit cache shows each project · edit cache clean --project <id> lets one go now · --older-than 2d lets go what wasn't opened here in 2 days");
+  return lines.join("\n");
+}

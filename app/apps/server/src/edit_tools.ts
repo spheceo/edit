@@ -48,6 +48,7 @@ import { houseMedia, houseMediaSaved, importPaths } from "./import.ts";
 import * as ears from "./ears.ts";
 import * as horrorLook from "./horror_look.ts";
 import * as markers from "./markers.ts";
+import * as takeVoice from "./take_voice.ts";
 import { agentRunning, call, ORIGIN } from "./mcp/index.ts";
 import { whileWaiting } from "./turn_status.ts";
 import { handlerFor, image, registerTool, text, type Caller, type Content, type ToolCall } from "./mcp/registry.ts";
@@ -306,6 +307,8 @@ async function getEditContext({ app, args, projectId, caller }: ToolCall): Promi
     contextAsked.add(first.id);
     await burned.ready(app.media, burned.onTimeline(first).reading, burned.CONTEXT_WAIT_MS);
   }
+  // Its narration takes' voices, looked for once where none was kept (take_voice.ts, #45).
+  await takeVoice.fill(app, projectId);
   const shown = showAgent(live(app, projectId));
   const audit = await auditedGently(app, shown.project, shown.rev);
   const context = editContext(app, shown, args, audit);
@@ -2058,6 +2061,7 @@ export function audited(app: App, project: Project, rev: number | null): Args {
     ...(picture.issues as Json[]),
     ...(marks.issues as Json[]),
     ...(levels.issues as Json[]),
+    ...(takeVoice.mismatches(project) as Json[]),
   ]);
   if (levels.pending > 0) audit.footage_level_pending = levels.pending;
   if (pending.length > 0) audit.censor_check_pending = pending;
@@ -2148,6 +2152,7 @@ export async function auditedGently(app: App, project: Project, rev: number | nu
     ...(picture.issues as Json[]),
     ...(marks.issues as Json[]),
     ...(levels.issues as Json[]),
+    ...(takeVoice.mismatches(project) as Json[]),
   ]);
   if (levels.pending > 0) audit.footage_level_pending = levels.pending;
   if (pending.length > 0) audit.censor_check_pending = pending;
@@ -2174,7 +2179,7 @@ export const FIXABLE = [
   "vignette_snaps", "line_under_black", "punch_in_off_face", "callout_off_speech", "profile_line_off_speech", "subtitle_coloured", "actual_label_in_window", "intro_long", "intro_no_arrest", "windows_underused", "desktop_sparse",
   "blur_off_shot", "sfx_long", "sfx_late_hit", "sfx_several_hits", "riser_off_cut", "sfx_loud", "typing_sound_off", "subtitle_two_lines", "pointer_off_target", "graphic_short", "text_short", "viewer_over_cut",
   "intro_uncaptioned", "short_length", "short_unfilled", "short_subject_off", "short_unsubtitled", "short_no_music", "short_music_stops",
-  "face_overused", "countdown_late", "end_new_picture", "stacked_copies", "pause_jump",
+  "face_overused", "countdown_late", "end_new_picture", "stacked_copies", "pause_jump", "voice_mismatch",
 ];
 
 /** Fixable flags that come once for the whole edit: one is enough for a follow-up. */
@@ -2418,6 +2423,8 @@ export function editContext(app: App, found: Live, args: Args, preAudited?: Args
         start: placed?.start ?? null,
         end: placed === undefined ? null : clipEnd(placed),
         words: overview || voiceover === undefined ? null : cutInWords(app, p, voiceover),
+        // Who spoke its take (take_voice.ts, #45): the audit's voice_mismatch says when it isn't the channel's voice now.
+        ...(voiceover?.type === "audio" ? { voice: takeVoice.said(p.media.find((one) => one.id === voiceover.media)) } : {}),
       });
     } else {
       const placed = typeof block.clip === "string" ? clipOf(p, block.clip) : undefined;

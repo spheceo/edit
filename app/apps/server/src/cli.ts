@@ -590,11 +590,13 @@ async function project(given: Flags, query: string): Promise<void> {
   ]);
   // What goes on (cli_project.ts): its import and questions, agent, lock, renders, farm tasks; none for a project not here.
   const { getState, farmTasks, stateLines } = await import("./cli_project.ts");
-  const [state, tasks] = await Promise.all([getState(found.id).catch(() => null), farmTasks()]);
+  // Which voice spoke each cut-in's take (cli_narration.ts, #45); none for a project not here.
+  const { narrationOf, narrationLines } = await import("./cli_narration.ts");
+  const [state, tasks, narration] = await Promise.all([getState(found.id).catch(() => null), farmTasks(), narrationOf(found.id).catch(() => null)]);
   const farm = tasks.filter((task) => task.projectId === found.id);
   const one = projects.find((row) => row.id === found.id)!;
   const own = jobs.filter((job) => job.project === found.id);
-  const value = { ...one, exports, review: review?.review?.url ?? null, jobs: own, state, tasks: farm };
+  const value = { ...one, exports, review: review?.review?.url ?? null, jobs: own, state, tasks: farm, narration };
   const lines = [
     `${one.name} · ${one.short} · ${one.id}`,
     `Channel ${one.channel ?? "none"} · ${one.cloud ? `cloud${one.locked_by !== null ? `, being edited on ${one.locked_by}` : ""}` : "this machine only"} · changed ${ago(one.modified_ms) || "?"} ago${one.edited_on == null ? "" : one.edited_on === "here" ? " here" : ` on ${one.edited_on}`}`,
@@ -602,6 +604,7 @@ async function project(given: Flags, query: string): Promise<void> {
     ...(value.review !== null ? [`Review: ${value.review}`] : []),
     ...(exports.length > 0 ? ["Exports:", table(exports.slice(0, 5).map((made) => ({ file: made.missing ? `${made.name} (gone)` : made.path, size: made.bytes === null ? "" : size(made.bytes), when: `${ago(made.finished_ms)} ago` })), ["file", "size", "when"])] : []),
     ...(own.length > 0 ? ["Jobs:", table(own.map((job) => ({ key: job.key, state: job.state, step: job.step ?? "" })), ["key", "state", "step"])] : []),
+    ...(narration === null ? [] : narrationLines(narration)),
     ...(state === null ? [] : stateLines(state, farm)),
   ];
   say(given, value, lines.join("\n"));

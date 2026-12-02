@@ -868,6 +868,7 @@ mod tests {
                 effect_from: None,
                 stacked_alpha: false,
                 cleans: None,
+                spoken_by: None,
             });
             let (v1, v2) = (project.tracks[0].id.clone(), project.tracks[1].id.clone());
             let clip = |id: &str, track: String, content: ClipContent| Clip {
@@ -952,6 +953,7 @@ mod tests {
                     effect_from: None,
                     stacked_alpha: false,
                     cleans: None,
+                    spoken_by: None,
                 });
             }
             project.clips.push(Clip {

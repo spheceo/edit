@@ -509,6 +509,31 @@ pub struct Media {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub cleans: Option<Cleans>,
+    /// For a narration take Edit spoke (a cut-in's voice-over): the voice that
+    /// read it, so anyone can tell whether a video is in its channel's voice
+    /// now (#45: a take from before a channel's voice changed looked the same
+    /// as one after). None: a recording, or a take made before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub spoken_by: Option<SpokenBy>,
+}
+
+/// Which voice spoke a narration take ([`Media::spoken_by`]).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct SpokenBy {
+    /// The voice's ElevenLabs id.
+    pub voice_id: String,
+    /// Its name when the take was made (the channel's name for it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub voice_name: Option<String>,
+    /// The model that spoke it (`eleven_v4`).
+    #[serde(default)]
+    pub model: String,
+    /// When it was made (ms since 1970).
+    #[serde(default)]
+    pub made_ms: u64,
 }
 
 /// What a cleaned strip ([`Media::cleans`]) stands in for.

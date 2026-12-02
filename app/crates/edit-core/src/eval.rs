@@ -1322,6 +1322,7 @@ mod tests {
             effect_from: None,
             stacked_alpha: false,
             cleans: None,
+            spoken_by: None,
         });
         let v1 = project.tracks[0].id.clone();
         let v2 = project.tracks[1].id.clone();

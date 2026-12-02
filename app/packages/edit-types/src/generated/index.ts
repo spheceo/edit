@@ -59,6 +59,7 @@ export type * from "./ShakePreset";
 export type * from "./Shape";
 export type * from "./SoundChannel";
 export type * from "./SoundRoom";
+export type * from "./SpokenBy";
 export type * from "./Style";
 export type * from "./TextAlign";
 export type * from "./TextAnimation";

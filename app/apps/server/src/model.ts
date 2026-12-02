@@ -52,6 +52,7 @@ export type {
   ShakePreset,
   Shape,
   SoundChannel,
+  SpokenBy,
   Style,
   TextAnimation,
   TextBox,

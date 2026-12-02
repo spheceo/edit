@@ -2,6 +2,8 @@
 // keeps it and the UI shows it: one shape for both sides. A script's file is
 // `<home>/writer/scripts/<id>/script.json`, the same body Writer synced.
 
+import type { SpokenBy } from "./generated";
+
 export type Word = {
   id: string;
   text: string;
@@ -18,6 +20,8 @@ export type Clip = {
   kind?: "cut-in";
   narration?: string;
   narrationRole?: "intro" | "bridge" | "conclusion";
+  /** The voice that spoke the take its edit plays for this cut-in (#45), as the take's media keeps it (`Media.spoken_by`); none before a take is placed, for a recording, or for one made before Dec 2026. */
+  narrationVoice?: SpokenBy;
   /** On a compilation's transition into a reused case: the earlier video's link, a comment there, never narration. */
   reuse?: string;
   /** The producer's comments for the editor, on a footage clip's timestamp or a cut-in; each goes into the Doc as a comment there and to the edit's agent. */

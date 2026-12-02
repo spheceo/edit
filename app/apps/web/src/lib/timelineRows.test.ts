@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { adjustment, audio, bigProject, media, projectOf, solid, text, track, video } from "./timelineFixture";
-import { blockAt, layoutOf, shownName } from "./timelineRows";
+import { blockAt, layoutOf, shownName, takeVoice } from "./timelineRows";
 
 // A small project with one of everything the real channel projects hold (Nov 21: 45, 1,355 and 3,173 clips).
 function everything() {
@@ -99,5 +99,17 @@ describe("the V2 timeline's rows", () => {
     expect(placed).toBe(3173);
     expect(layout.rows.find((row) => row.kind === "subtitles")!.blocks.length).toBe(2028);
     expect(layout.covers.every((cover) => cover.host !== null)).toBe(true);
+  });
+});
+
+describe("takeVoice", () => {
+  const channel = { id: "v-new", name: "Sphe's voice" };
+  it("names a take's voice, says when it isn't the channel's, and leaves a recording alone", () => {
+    const made = (voice_id: string, voice_name: string) => media("t", { kind: "audio", name: "Story (voice-over) - Cut-in 3.mp3", spoken_by: { voice_id, voice_name, model: "eleven_v4", made_ms: 0 } });
+    expect(takeVoice(made("v-new", "Sphe's voice"), channel)).toBe("Sphe's voice");
+    expect(takeVoice(made("v-old", "Old voice"), channel)).toBe("Old voice, not the channel's voice (Sphe's voice)");
+    expect(takeVoice(made("v-old", "Old voice"), null)).toBe("Old voice");
+    expect(takeVoice(media("u", { kind: "audio", name: "Story (voice-over) - Cut-in 3.mp3" }), channel)).toBe("Unknown voice");
+    expect(takeVoice(media("r", { kind: "audio", name: "narration.mp3" }), channel)).toBeNull();
   });
 });

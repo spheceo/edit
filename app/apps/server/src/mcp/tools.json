@@ -2040,7 +2040,7 @@
     "name": "generate_voiceover"
   },
   {
-    "description": "Speaks one cut-in's narration again with the house voice and puts the new take in place of its voice-over, played at the speed that fits the cut-in as it is (0.85–1.2), so nothing else on the timeline moves; the script's cut-in text follows. Give text to change the words: a word the narration gets wrong (\"himself\" for a woman: \"herself\"), a name misspoken. The whole cut-in's text, not just the changed words. Its mutes are cleared: run mute_house_words after. Costs a paid ElevenLabs line; a take too far off the cut-in's length is refused (reword nearer it).",
+    "description": "Speaks one cut-in's narration again in the project's narration voice (its channel's narrator now, else its style's or the house voice) and puts the new take in place of its voice-over, played at the speed that fits the cut-in as it is (0.85–1.2), so nothing else on the timeline moves; the script's cut-in text follows. Give text to change the words: a word the narration gets wrong (\"himself\" for a woman: \"herself\"), a name misspoken. The whole cut-in's text, not just the changed words. Its mutes are cleared: run mute_house_words after. Also the fix for the audit's voice_mismatch (a take spoken by another voice than the channel's now; get_edit_context's cut_ins say each take's voice): with no text it says the same words in the channel's voice. Costs a paid ElevenLabs line; a take too far off the cut-in's length is refused (reword nearer it).",
     "inputSchema": {
       "properties": {
         "cut_in": {

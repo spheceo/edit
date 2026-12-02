@@ -103,6 +103,21 @@ function coversPart(clip: Extract<Clip, { type: "adjustment" }>, project: Projec
   return (blur.width !== undefined && blur.width < width) || (blur.height !== undefined && blur.height < height);
 }
 
+/** Edit's own spoken takes, as the server names them (take_voice.ts `EDITS_TAKE`). */
+const EDITS_TAKE = /\((?:voice-over|case [^)]*)\) - (?:Cut-in|Added case line) \d+/u;
+
+/**
+ * Who spoke a voice-over take, for its tooltip (the server's take_voice.ts, #45): its voice, and when it isn't the
+ * channel's narrator now, which is; "Unknown voice" for a take made before Edit kept it; null for a recording.
+ */
+export function takeVoice(media: Media | null, channel: { id: string; name: string } | null): string | null {
+  if (media === null) return null;
+  const by = media.spoken_by;
+  if (by === undefined) return EDITS_TAKE.test(media.name) ? "Unknown voice" : null;
+  const name = by.voice_name ?? "Another voice";
+  return channel !== null && by.voice_id !== channel.id ? `${name}, not the channel's voice (${channel.name})` : name;
+}
+
 /** Whether `clip` is a voice-over, as the server's voiceover.ts `isVoiceover` says. */
 export function isVoiceover(project: Project, clip: Clip, media: Media | null): boolean {
   if (clip.type !== "audio") return false;

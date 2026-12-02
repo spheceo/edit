@@ -14,15 +14,17 @@ import { copyFile, ioMessage } from "./files.ts";
 import * as footageLevels from "./footage_levels.ts";
 import { isBug } from "./guard.ts";
 import { importPaths } from "./import.ts";
-import type { Clip, Media, Project, ScriptBlock } from "./model.ts";
+import type { Clip, Media, Project, ScriptBlock, SpokenBy } from "./model.ts";
 import { native } from "./native/index.ts";
 import { addTrack, clipEnd, clipMedia, clipOf, cutTime, footageMedia, fps as fpsOf, freshId, insertTime, isSoundEffect, marksCut, mediaOf, trackOf } from "./project.ts";
-import { join } from "./paths.ts";
+import { fileName, join } from "./paths.ts";
 import { debugStrings, f32Saved, isAlphanumeric, isWhitespace, jsonForSerde, round, splitWhitespace, toI64, trim } from "./rust.ts";
 import * as seams from "./seams.ts";
+import * as takeVoice from "./take_voice.ts";
 import { caseNarration } from "./case_insertion.ts";
 import { moveMarks } from "@edit/types/marks";
 import type { Word } from "./transcribe.ts";
+import { speakIn, type Take, type VoiceProject } from "./voice.ts";
 
 /** Lead-in kept before the first word and tail after the last (seconds). */
 const LEAD = 0.12;
@@ -388,15 +390,49 @@ export async function send(app: App, voiceId: string, id: string, targets?: stri
   }
   const [, added, errors] = await importPaths(app, id, paths, false, "voice");
   if (added.length === 0) throw new Error(`Couldn't import the takes: ${debugStrings(errors)}`);
-  const report = await diag.timeAsync("voice", "voice: place in a project", () => place(app, id, [...added], targets ? new Set(targets) : undefined, expected));
-  return { media: added, report };
+  try {
+    const report = await diag.timeAsync("voice", "voice: place in a project", () => place(app, id, [...added], targets ? new Set(targets) : undefined, expected));
+    return { media: added, report };
+  } finally {
+    // After placing, so the script's cut-ins that play them have them too; kept on the media even when placing failed.
+    await keepVoices(app, id, voice, takes, paths, added).catch((error: unknown) => {
+      if (isBug(error)) throw error;
+      diag.warn("voice", `${id}: the takes' voices weren't kept: ${diag.messageOf(error)}`);
+    });
+  }
+}
+
+/**
+ * Each take's voice on the media it became (take_voice.ts, #45): matched by its file's name, which `send` gave it and
+ * the import keeps.
+ */
+async function keepVoices(app: App, id: string, voice: VoiceProject, takes: [number, string | null, string][], paths: string[], added: string[]): Promise<void> {
+  const project = app.store.get(id)?.project;
+  if (project === undefined) return;
+  const named = new Map<string, Take>();
+  takes.forEach(([number], index) => {
+    const line = voice.lines[number - 1];
+    const take = line?.takes.find((one) => one.id === line.chosen);
+    if (take !== undefined) named.set(fileName(paths[index]!) ?? "", take);
+  });
+  const records = new Map<string, SpokenBy>();
+  const names = new Map<string, string | null>();
+  for (const mediaId of added) {
+    const media = mediaOf(project, mediaId);
+    const take = media === undefined ? undefined : named.get(media.name);
+    if (take === undefined) continue;
+    const voiceId = take.settings.voice_id ?? "";
+    if (!names.has(voiceId)) names.set(voiceId, await takeVoice.voiceName(app, project, voiceId));
+    records.set(mediaId, takeVoice.recordOf(take, names.get(voiceId) ?? null));
+  }
+  await takeVoice.keep(app, id, records, "agent");
 }
 
 /** How far a new take may be sped or slowed to fit its cut-in (`revoice`). */
 const REVOICE_SPEEDS: [number, number] = [0.85, 1.2];
 
 /**
- * Speaks cut-in `cutIn` (1-based) again with the house voice, with `text`
+ * Speaks cut-in `cutIn` (1-based) again in the project's voice (`voiceOf`), with `text`
  * when given (a word fixed: "himself" → "herself"; a house word reworded so
  * the narration needn't be muted), and puts the new take in place of its
  * voice-over, played at the speed that fits the cut-in as it is, so nothing
@@ -425,14 +461,24 @@ export async function revoice(app: App, id: string, cutIn: number, text: string 
     .map((summary) => app.voices.get((summary as { id: string }).id))
     .filter((own) => own.source === id && own.lines.some((line) => line.label === label))
     .sort((a, b) => b.modified_ms - a.modified_ms)[0];
-  voice ??= app.voices.create(`${live.project.name} (voice-over)`, id, lines, await voiceOf(live.project));
+  const wanted = await voiceOf(live.project);
+  voice ??= app.voices.create(`${live.project.name} (voice-over)`, id, lines, wanted);
   const line = voice.lines.find((own) => own.label === label);
   if (line === undefined) throw new Error(`the voice-over has no line for ${label}`);
   line.text = words;
+  // Spoken in the project's voice now, whatever its voice-over was made in (#45: revoice_cut_in is voice_mismatch's fix).
+  speakIn(voice, wanted);
   app.voices.save(voice);
+  // Spoken again in another voice (a voice_mismatch's fix), whose pace isn't the old one's: a take too far from the
+  // cut-in's length to fit by speed plays as it is and the time at its end opens or closes to it, as for new words.
+  const before = mediaOf(live.project, placed.media)?.spoken_by;
+  if (before !== undefined && before.voice_id !== voice.voice.voice_id) stretch = true;
   const spoken = await diag.timeAsync("voice", "voice: revoice a cut-in", () => app.voices.generate(voice.id, line.id));
-  const take = spoken.lines.find((own) => own.id === line.id)?.chosen ?? null;
+  const spokenLine = spoken.lines.find((own) => own.id === line.id);
+  const take = spokenLine?.chosen ?? null;
   if (take === null) throw new Error("the line wasn't spoken");
+  const made = spokenLine!.takes.find((own) => own.id === take)!;
+  const record = takeVoice.recordOf(made, await takeVoice.voiceName(app, live.project, made.settings.voice_id ?? ""));
   const file = join(app.store.uploadsDir(id), "voice-over", `${voice.name.replaceAll("/", "-")} - ${label} (${take}).mp3`);
   try {
     fs.mkdirSync(join(app.store.uploadsDir(id), "voice-over"), { recursive: true });
@@ -468,14 +514,16 @@ export async function revoice(app: App, id: string, cutIn: number, text: string 
       speed = 1;
     }
     placedClip.media = mediaId;
+    media.spoken_by = record;
     placedClip.source_in = 0;
     placedClip.speed = f32Saved(speed);
     // Its house words are muted again by the next mute_house_words.
     placedClip.mutes = [];
     const own = (project.script?.blocks ?? []).filter((one) => one.kind === "narration")[cutIn - 1];
     if (own !== undefined && own.kind === "narration") own.text = words;
-    return { cut_in: cutIn, clip: clip.id, media: mediaId, take_seconds: round(media.duration * 100) / 100, speed: round(speed * 1000) / 1000, text: words };
+    return { cut_in: cutIn, clip: clip.id, media: mediaId, take_seconds: round(media.duration * 100) / 100, speed: round(speed * 1000) / 1000, text: words, voice: takeVoice.said(media) };
   });
+  takeVoice.inScript(app, saved.project);
   // Its words, for get_edit_context's cut-in timings and the mutes.
   const media = mediaOf(saved.project, mediaId);
   if (media !== undefined) await transcript(app, media);

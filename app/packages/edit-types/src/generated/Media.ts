@@ -4,6 +4,7 @@ import type { CloudMedia } from "./CloudMedia";
 import type { LibraryKind } from "./LibraryKind";
 import type { Marker } from "./Marker";
 import type { MediaKind } from "./MediaKind";
+import type { SpokenBy } from "./SpokenBy";
 
 export type Media = { id: string, name: string, path: string, kind: MediaKind, 
 /**
@@ -60,4 +61,11 @@ stacked_alpha?: boolean,
  * Stacked (see-through outside a feathered box), laid by Edit over every
  * clip of that media it covers, stuck to the clip.
  */
-cleans?: Cleans, };
+cleans?: Cleans, 
+/**
+ * For a narration take Edit spoke (a cut-in's voice-over): the voice that
+ * read it, so anyone can tell whether a video is in its channel's voice
+ * now (#45: a take from before a channel's voice changed looked the same
+ * as one after). None: a recording, or a take made before this was kept.
+ */
+spoken_by?: SpokenBy, };

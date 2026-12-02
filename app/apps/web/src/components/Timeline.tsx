@@ -3,7 +3,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useEffects } from "../lib/effects";
 import { playhead, preview } from "../lib/playback";
 import { useEditor } from "../lib/store";
-import { layoutOf, SOUND_ROWS, blockAt, type Block, type Cover } from "../lib/timelineRows";
+import { useChannels } from "../lib/channels";
+import { layoutOf, SOUND_ROWS, blockAt, takeVoice, type Block, type Cover } from "../lib/timelineRows";
 import { timelineMedia } from "../lib/timelineMedia";
 import { bandOf, drawLanes, drawOver, laneAt, NOT_RENDERED, notRendered, placeRows, TOP, topOf, type Scene } from "../lib/timelineDrawing";
 import { contentFrames, getLanesWidth, leftTheWindow, MOST_PPF, nextFollow, setLanesWidth, setView, useView } from "../lib/timelineView";
@@ -68,7 +69,7 @@ export function Timeline() {
   const effects = useEffects((state) => state.effects);
   const view = useView();
   const [size, setSize] = useState({ w: 0, h: 0 });
-  const [tip, setTip] = useState<{ x: number; y: number; name: string; time: string } | null>(null);
+  const [tip, setTip] = useState<{ x: number; y: number; name: string; time: string; voice: string | null } | null>(null);
   const layout = useMemo(() => layoutOf(project), [project]);
   const rows = useMemo(() => placeRows(layout), [layout]);
   const stale = useMemo(() => staleOf(project, effects, pinnedNow), [project, effects, pinnedNow]);
@@ -275,7 +276,10 @@ export function Timeline() {
     const unmade = "kind" in found && found.kind === "graphics" && notRendered(found.media, latest.current.stale);
     const time = `${unmade ? `${NOT_RENDERED} · ` : ""}${clock(found.start, fps)} – ${clock(found.end, fps)}`;
     const name = found.name || ("kind" in found && SOUND_ROWS.has(found.kind) ? "Sound" : "");
-    setTip((was) => (was !== null && was.name === name && was.time === time && Math.abs(was.x - x) < 1 && Math.abs(was.y - y) < 1 ? was : { x, y, name, time }));
+    // A voice-over take's voice (#45), so a take not in the channel's voice is seen where it plays.
+    const narration = useChannels.getState().channels?.find((one) => one.key === latest.current.project.channel)?.narration;
+    const voice = "kind" in found && found.kind === "voiceover" ? takeVoice(found.media, narration?.kind === "voice" ? narration : null) : null;
+    setTip((was) => (was !== null && was.name === name && was.time === time && was.voice === voice && Math.abs(was.x - x) < 1 && Math.abs(was.y - y) < 1 ? was : { x, y, name, time, voice }));
   }
 
   const onPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -371,6 +375,7 @@ export function Timeline() {
               style={{ left: Math.min(tip.x + 12, Math.max(0, size.w - 330)), top: tip.y + 16 > size.h - 44 ? tip.y - 44 : tip.y + 16 }}
             >
               {tip.name !== "" && <div className="truncate">{tip.name}</div>}
+              {tip.voice !== null && <div className="truncate text-muted">{tip.voice}</div>}
               <div className="text-muted tabular">{tip.time}</div>
             </div>
           )}

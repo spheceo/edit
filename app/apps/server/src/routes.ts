@@ -54,6 +54,7 @@ import * as takeVoice from "./take_voice.ts";
 import * as teachingRead from "./teaching_read.ts";
 import * as uploads from "./uploads.ts";
 import * as timelineMedia from "./timeline_media.ts";
+import * as effectFrames from "./effect_frames.ts";
 import * as playbackRender from "./playback_render.ts";
 import * as playbackReady from "./playback_ready.ts";
 import * as footageReady from "./footage_ready.ts";
@@ -999,9 +1000,17 @@ async function framePng(context: Context): Promise<Response> {
   const max = u32Query(context, "max");
   const live = liveOr404(app, params.id!);
   let images;
+  let drawnLive = false;
   try {
+    // A graphic whose render isn't of its code yet drawn live in it, as the agent's frames are (effect_frames.ts, #48); as
+    // ever when that can't be.
+    const drawn = await uiFrames.with(() => effectFrames.render(app, live, [frame], { maxSide: max ?? 0, priority: "ui", encode: "png" })).catch((error: unknown) => {
+      diag.warn("effects", `${live.project.id}: frame ${frame} with its graphics drawn live: ${diag.messageOf(error)}`);
+      return null;
+    });
+    drawnLive = (drawn?.images ?? null) !== null;
     await seams.cloudMedia.restoreStills(app, live.project);
-    images = await withProjectAsync(
+    images = drawn?.images ?? await withProjectAsync(
       live.project.id,
       live.rev,
       () => jsonForSerde(live.project),
@@ -1016,7 +1025,8 @@ async function framePng(context: Context): Promise<Response> {
   // `v` names the project's version (its modified time): a picture of it can
   // be kept, so a revisit renders nothing.
   const headers: Record<string, string> = { "content-type": "image/png" };
-  if (context.query.has("v")) headers["cache-control"] = "private, max-age=86400";
+  // Not one with a graphic drawn live: its code changes without the project's version.
+  if (context.query.has("v") && !drawnLive) headers["cache-control"] = "private, max-age=86400";
   return new Response(image.data, { headers });
 }
 

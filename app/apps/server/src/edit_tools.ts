@@ -58,6 +58,7 @@ import { closeMarks } from "@edit/types/marks";
 import * as localFirst from "./local_first.ts";
 import { probe as mediaProbe } from "./media.ts";
 import * as localPreviews from "./local_previews.ts";
+import * as effectFrames from "./effect_frames.ts";
 import { native, withProject, withProjectAsync, type EncodedImage, type ProjectInput, type SheetSpec } from "./native/index.ts";
 import { basename, dirname, resolve as resolvePath } from "node:path";
 
@@ -1169,13 +1170,15 @@ async function renderFrame({ app, args, projectId }: ToolCall): Promise<Content[
   const time = num(args.time);
   const frame = given ?? (time !== null ? asInt(Math.floor(time * fps)) : 0);
   const max = uint(args.max_size) ?? 960;
-  const pending = await effectsShown(app, projectId, [frame], args.wait_for_effects === true);
-  const images = await onLiveAsync(app, live(app, projectId), (project) =>
-    native().renderFrames({ project, frames: [frame], maxSide: max, priority: "agent", encode: "agent" }),
-  );
+  // Asked to, their renders are waited for first; an effect whose render still isn't of its code is drawn live (#48).
+  if (args.wait_for_effects === true) await effectsShown(app, projectId, [frame], true);
+  const asked = { maxSide: max, priority: "agent", encode: "agent" } as const;
+  const drawn = await effectFrames.render(app, live(app, projectId), [frame], asked);
+  const images = drawn?.images ?? (await onLiveAsync(app, live(app, projectId), (project) => native().renderFrames({ project, frames: [frame], ...asked })));
   const rendered = images[0];
   if (rendered === undefined) throw new Error("nothing was rendered");
-  return imageContent(rendered, `frame ${frame} (${fixed(frame / fps, 2)}s)${pending === null ? "" : `\n${pending}`}`);
+  const said = effectFrames.note(drawn?.shown);
+  return imageContent(rendered, `frame ${frame} (${fixed(frame / fps, 2)}s)${said === null ? "" : `\n${said}`}`);
 }
 
 async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content[]> {
@@ -1200,21 +1203,16 @@ async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content
     });
   }
   const count = frames.length;
-  const pending = await effectsShown(app, projectId, frames, args.wait_for_effects === true);
-  const sheet = await onLiveAsync(app, live(app, projectId), (project) =>
-    native().renderFrames({
-      project,
-      frames,
-      maxSide: native().SHEET_CELL,
-      priority: "agent",
-      encode: "agent",
-      sheet: sheetSpec(args, frames.map((frame) => frame / fps)),
-    }),
-  );
+  // Asked to, their renders are waited for first; an effect whose render still isn't of its code is drawn live (#48).
+  if (args.wait_for_effects === true) await effectsShown(app, projectId, frames, true);
+  const asked = { maxSide: native().SHEET_CELL, priority: "agent", encode: "agent", sheet: sheetSpec(args, frames.map((frame) => frame / fps)) } as const;
+  const drawn = await effectFrames.render(app, live(app, projectId), frames, asked);
+  const sheet = drawn?.images ?? (await onLiveAsync(app, live(app, projectId), (project) => native().renderFrames({ project, frames, ...asked })));
   const rendered = sheet[0];
   if (rendered === undefined) throw new Error("nothing was rendered");
   const times = frames.map((frame) => `${fixed(frame / fps, 2)}s`);
-  return imageContent(rendered, `${count} frames, left-to-right then down: ${times.join(", ")}${pending === null ? "" : `\n${pending}`}`);
+  const said = effectFrames.note(drawn?.shown);
+  return imageContent(rendered, `${count} frames, left-to-right then down: ${times.join(", ")}${said === null ? "" : `\n${said}`}`);
 }
 
 /**
@@ -1244,7 +1242,10 @@ async function checkShots({ app, args, projectId }: ToolCall): Promise<Content[]
     for (const word of heard.words) if (word.end > clip.source_in && word.start < out) said.push([clip.start + ((word.start - clip.source_in) / clip.speed) * fps, trim(word.text)]);
   }
   const middles = picked.map((one) => asInt(Math.floor((one.from + one.to) / 2)));
-  const sheet = await onLiveAsync(app, found, (project) => native().renderFrames({ project, frames: middles, maxSide: native().SHEET_CELL, priority: "agent", encode: "agent", sheet: sheetSpec(args, middles.map((frame) => frame / fps)) }));
+  const asked = { maxSide: native().SHEET_CELL, priority: "agent", encode: "agent", sheet: sheetSpec(args, middles.map((frame) => frame / fps)) } as const;
+  // A graphic whose render isn't of its code yet drawn live in its shot (effect_frames.ts, #48).
+  const drawn = await effectFrames.render(app, found, middles, asked);
+  const sheet = drawn?.images ?? (await onLiveAsync(app, found, (project) => native().renderFrames({ project, frames: middles, ...asked })));
   const rendered = sheet[0]; if (rendered === undefined) throw new Error("nothing was rendered");
   const rows = picked.map((one, i) => {
     const c = p.clips.find((own) => own.id === one.id);
@@ -1253,7 +1254,7 @@ async function checkShots({ app, args, projectId }: ToolCall): Promise<Content[]
     return `${i + 1}. ${fixed(one.from / fps, 1)}–${fixed(one.to / fps, 1)}s ${one.id} ${c?.name ?? c?.type ?? ""}${m ? ` [${m.name}]` : ""}: ${words === "" ? "(no narration: its own sound or a pause)" : `"${words}"`}`;
   });
   const more = all.length > picked.length ? ` ${all.length - picked.length} more shots after these: check from ${fixed(picked[picked.length - 1]!.to / fps, 1)}s.` : "";
-  return imageContent(rendered, `${picked.length} shots, left to right then down, each with what's said over it. For each: does the picture show the person, event or thing the words name? Replace any that don't (an empty place, the wrong person, a mark or caption that contradicts the line).${more}\n${rows.join("\n")}`);
+  return imageContent(rendered, `${picked.length} shots, left to right then down, each with what's said over it. For each: does the picture show the person, event or thing the words name? Replace any that don't (an empty place, the wrong person, a mark or caption that contradicts the line).${more}\n${rows.join("\n")}${effectFrames.note(drawn?.shown) === null ? "" : `\n${effectFrames.note(drawn?.shown)}`}`);
 }
 
 /**

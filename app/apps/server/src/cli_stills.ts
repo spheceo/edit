@@ -52,6 +52,9 @@ export function timeName(at: { time: number } | { frame: number }): string {
 
 const EXTENSIONS: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" };
 
+/** Stills asked of the running Edit at once. */
+const STILLS_AT_ONCE = 3;
+
 /** `edit stills …` (`args` after the command's name). */
 export async function run(args: string[]): Promise<void> {
   const given = flags(args);
@@ -63,15 +66,27 @@ export async function run(args: string[]): Promise<void> {
   const longest = Math.max(live.settings.width, live.settings.height);
   const out = given.get("out") ?? given.get("o") ?? fs.mkdtempSync(path.join(os.tmpdir(), `edit-stills-${found.shortId}-`));
   fs.mkdirSync(out, { recursive: true });
-  const written: { at: string; path: string }[] = [];
-  for (const [i, at] of ats.entries()) {
+  // A few asked at once (#48: 12 one after another took 19 s): the engine draws one at a time, but each one's live
+  // graphics, its picture's encoding and its trip here overlap the next one's drawing. Printed in the order given.
+  const written: { at: string; path: string }[] = Array.from({ length: ats.length });
+  const still = async (i: number) => {
+    const at = ats[i]!;
     const parts = await callTool("render_frame", { project_id: found.id, ...at, max_size: longest }, found.id);
     const picture = parts.find((part) => part.type === "image" && part.data !== undefined);
     if (picture === undefined) throw new Error(`${times[i]}: no picture came back${parts[0]?.text ? ` (${parts[0].text})` : ""}`);
     const file = path.join(out, `${found.shortId}-${timeName(at)}.${EXTENSIONS[picture.mimeType ?? ""] ?? "png"}`);
     fs.writeFileSync(file, Buffer.from(picture.data!, "base64"));
-    written.push({ at: times[i]!, path: path.resolve(file) });
-    if (!given.json) console.log(path.resolve(file));
-  }
+    written[i] = { at: times[i]!, path: path.resolve(file) };
+  };
+  let next = 0;
+  let shown = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(STILLS_AT_ONCE, ats.length) }, async () => {
+      while (next < ats.length) {
+        await still(next++);
+        while (!given.json && shown < written.length && written[shown] !== undefined) console.log(written[shown++]!.path);
+      }
+    }),
+  );
   if (given.json) console.log(JSON.stringify({ project: found.id, stills: written }, null, 2));
 }

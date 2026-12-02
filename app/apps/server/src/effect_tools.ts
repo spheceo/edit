@@ -285,7 +285,7 @@ async function addEffect({ app, args, projectId }: ToolCall): Promise<Content[]>
   const added = await effects.add(app, projectId, name);
   const fps = app.store.get(projectId)!.project.settings.fps;
   const house = houseWords.effectLine(app.store, projectId, name);
-  return text(`${name} is media ${added.media}: ${fixed(added.duration, 2)} s (${Math.max(1, Math.ceil(added.duration * fps - 1e-6))} frames). Place it like a video (add_clip or apply_edit_plan with media ${added.media}); the viewer plays its page live wherever its clip is, and a change to its code shows there at once. Edit's frames (render_frame, contact_sheet) show it once its render lands, a few seconds after its code stops changing.${house === null ? "" : `\n${house}`}`);
+  return text(`${name} is media ${added.media}: ${fixed(added.duration, 2)} s (${Math.max(1, Math.ceil(added.duration * fps - 1e-6))} frames). Place it like a video (add_clip or apply_edit_plan with media ${added.media}); the viewer plays its page live wherever its clip is, and a change to its code shows there at once. Edit's frames (render_frame, contact_sheet) show it at once too, drawn live from its code until its render lands.${house === null ? "" : `\n${house}`}`);
 }
 
 async function effectPicture({ app, args, projectId }: ToolCall): Promise<Content[]> {

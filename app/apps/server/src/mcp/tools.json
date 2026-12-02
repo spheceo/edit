@@ -2157,7 +2157,7 @@
           "type": "number"
         },
         "wait_for_effects": {
-          "description": "Wait (up to 10 min) for the coded effects in the frame to finish rendering first. Without it, effects not rendered yet are named under the picture with their progress.",
+          "description": "Wait (up to 10 min) for the coded effects in the frame to finish rendering first. Without it, an effect whose render isn't done is drawn live from its current code (the same page, size and inputs its render draws, in about a second), said under the picture.",
           "type": "boolean"
         }
       },
@@ -2204,7 +2204,7 @@
           "description": "Instead of start/end: the moments (timeline seconds) to set side by side, in this order: before and after a change, a comment's moment and another like it, two places a look repeats. At most 24."
         },
         "wait_for_effects": {
-          "description": "Wait (up to 10 min) for the coded effects in the frame to finish rendering first. Without it, effects not rendered yet are named under the picture with their progress.",
+          "description": "Wait (up to 10 min) for the coded effects in the frame to finish rendering first. Without it, an effect whose render isn't done is drawn live from its current code (the same page, size and inputs its render draws, in about a second), said under the picture.",
           "type": "boolean"
         }
       },

@@ -689,6 +689,8 @@ interface Kept {
   /** The effect it's for (`project/name`), null for any work; and whether that's a map. */
   owner: string | null;
   map: boolean;
+  /** A Mac's own WebKit, as renders draw in it (`drawFrames`), not Chrome. */
+  webkit: boolean;
   warm: Warm | null;
   /** Looks waiting on it or under way. */
   busy: number;
@@ -722,7 +724,9 @@ function open(slot: Kept, width: number, height: number): void {
   slot.width = width;
   slot.height = height;
   slot.interval = 0;
-  slot.page = devtools.open({ profile: PROFILE, width, height, gpu: true, what: "Looking at an effect", below: true }).then(async (page) => {
+  slot.page = devtools.open({ profile: PROFILE, width, height, gpu: true, what: "Looking at an effect", below: true, webkit: slot.webkit }).then(async (page) => {
+    // WebKit's page only draws frames (`drawFrames`): nothing of it is measured, and its window may never animate.
+    if (webkit.isWebKit(page)) return page;
     // The screen's own interval there, with nothing to draw: what a frame's cost is held against.
     slot.interval = await page.evaluate<number>(
       "new Promise((resolve) => { const gaps = []; let last = 0; const tick = (now) => { if (last) gaps.push(now - last); last = now; if (gaps.length === 12) resolve(gaps.sort((a, b) => a - b)[6]); else requestAnimationFrame(tick); }; requestAnimationFrame(tick); })",
@@ -737,7 +741,7 @@ function open(slot: Kept, width: number, height: number): void {
  * turns on it), else a free one or a new one, the one used longest ago
  * giving its page up when all are taken.
  */
-function slotFor(owner: string | null, map: boolean): Kept | null {
+function slotFor(owner: string | null, map: boolean, wantWebKit = false): Kept | null {
   if (owner !== null) {
     const own = kept.find((slot) => slot.owner === owner);
     if (own !== undefined) return own;
@@ -750,7 +754,7 @@ function slotFor(owner: string | null, map: boolean): Kept | null {
     // Opened at its size by its first turn.
     const none = Promise.reject(new Error("not opened"));
     none.catch(() => {});
-    const slot: Kept = { page: none, width: 0, height: 0, interval: 0, owner, map, warm: null, busy: 0, line: Promise.resolve(), used: 0, idle: null };
+    const slot: Kept = { page: none, width: 0, height: 0, interval: 0, owner, map, webkit: wantWebKit, warm: null, busy: 0, line: Promise.resolve(), used: 0, idle: null };
     kept.push(slot);
     return slot;
   }
@@ -764,17 +768,23 @@ function slotFor(owner: string | null, map: boolean): Kept | null {
  * the page, the screen's interval and the slot's `warm` (null: the page is
  * whatever was there, to load afresh); what it returns as `warm` stays loaded.
  */
-async function inChrome<T>(width: number, height: number, want: { owner: string | null; map: boolean }, work: (page: devtools.Page, interval: number, warm: Warm | null) => Promise<{ value: T; warm: Warm | null }>): Promise<T> {
-  let slot = slotFor(want.owner, want.map);
+async function inChrome<T>(width: number, height: number, want: { owner: string | null; map: boolean; webkit?: boolean }, work: (page: devtools.Page, interval: number, warm: Warm | null) => Promise<{ value: T; warm: Warm | null }>): Promise<T> {
+  const wantWebKit = want.webkit === true;
+  let slot = slotFor(want.owner, want.map, wantWebKit);
   while (slot === null) {
     await new Promise<void>((resolve) => freed.push(resolve));
-    slot = slotFor(want.owner, want.map);
+    slot = slotFor(want.owner, want.map, wantWebKit);
   }
   const mine = slot;
   if (mine.owner !== want.owner) {
     // Taken over from another effect (or for work of no effect's): what it had loaded is gone.
     mine.owner = want.owner;
     mine.warm = null;
+  }
+  if (mine.webkit !== wantWebKit) {
+    // Chrome for a look, WebKit for frames as a Mac's render draws them: opened again as the other.
+    mine.webkit = wantWebKit;
+    mine.width = 0;
   }
   mine.map = want.map;
   mine.busy += 1;
@@ -1111,6 +1121,106 @@ export async function look(app: App, projectId: string, name: string, times: num
     stopListening();
     diag.record("effects", "look", Date.now() - started);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Frames on demand (#48, Dec 2): an effect is a function of t, so the frames Edit's pictures need of one whose render
+// isn't of its code yet (render_frame, contact_sheet, a frame saved in the app: effect_frames.ts) are drawn now, a
+// second or so, rather than after the whole render: on kenobi the agent waited 5 to 45 minutes for renders before it
+// could look at one frame of 12 hearing screens. Drawn as the render draws them: the same page at the project's size,
+// its frame's moment (index / fps), nothing behind it, a full-size PNG, in WebKit on a Mac as its render is (Chrome for
+// a map, and where WebKit won't); what's beneath it made first when that's what it draws. Kept on disk by the code's
+// version and the frame, so the same frame of the same code is drawn once.
+
+/** Where effect `name`'s frames drawn on demand are kept: by project, then by effect and its code's version. */
+function drawnDir(store: Store, project: string): string {
+  return join(store.cacheDir(), "effect-frames", project);
+}
+
+/**
+ * Frames `indexes` of effect `name` as its code is now (each `index / fps` seconds in), drawn now: each one's PNG file
+ * at the project's size, see-through where the page leaves it unpainted, and the code's version they're of. The page
+ * failing to load, or throwing at a frame, is the error, in the words its render would fail with.
+ */
+export async function drawFrames(app: App, projectId: string, name: string, indexes: readonly number[]): Promise<{ key: string; files: Map<number, string> }> {
+  const dir = folder(app.store, projectId, name);
+  if (!fs.existsSync(join(dir, ENTRY))) throw new Error(`no effect "${name}"`);
+  // What's beneath it made again first when it changed, as before its render (effect_inputs.ts): this frame is the render's.
+  if (drawsBeneath(app.store, projectId, name)) await beforeRenders.get("beneath")?.(app, projectId, new Set([name]));
+  const live = app.store.get(projectId);
+  if (live === null) throw new Error("no such project");
+  const frame = frameOf(live.project);
+  const key = keyOf(app.store, projectId, dir, frame);
+  const out = join(drawnDir(app.store, projectId), `${name}-${key}`);
+  const files = new Map<number, string>();
+  const wanted: number[] = [];
+  for (const index of new Set(indexes)) {
+    const path = join(out, frameName(index));
+    if (fs.existsSync(path)) files.set(index, path);
+    else wanted.push(index);
+  }
+  if (wanted.length === 0) return { key, files };
+  sweepDrawn(app.store, projectId, `${name}-${key}`);
+  fs.mkdirSync(out, { recursive: true });
+  const map = fs.readFileSync(join(dir, ENTRY), "utf8").includes("edit-map/map.js");
+  if (map) await waitBehindMapRender();
+  const host = seams.broll.pageHost(app);
+  const version = `${host} ${key}`;
+  const draw = (inWebKit: boolean) =>
+    inChrome(frame.width, frame.height, { owner: `${projectId}/${name}${inWebKit ? "#webkit" : ""}`, map, webkit: inWebKit }, async (page, _interval, held) => {
+      let warm = held !== null && held.version === version ? held : null;
+      if (warm === null) {
+        const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const loaded = await load(page, `http://${host}${addressOf(projectId, name)}${ENTRY}?render=${token}`, token, projectId, name);
+        // As it renders: nothing behind the page, its unpainted parts see-through.
+        await page.call("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } });
+        const said = await page.evaluate<{ problems: string[]; errors: string[] }>("({ problems: [...window.__edit.problems], errors: [...window.__edit.errors] })");
+        const errors = await withWebgl(page, said.errors);
+        const computer = errors.find(noWebgl);
+        if (computer !== undefined) throw new Error(`its page couldn't start: ${computer}`);
+        const rejected = errors.find((error) => error.startsWith("window.ready was rejected"));
+        if (rejected !== undefined) throw new Error(`its ${rejected}`);
+        if (!loaded.seek) throw new Error("its page has no window.seek(t)");
+        warm = { version, duration: loaded.duration, seek: loaded.seek, problems: said.problems, errors, animation: null };
+      }
+      for (const index of wanted) {
+        const time = index / frame.fps;
+        const drawn = await seekIn(page, time);
+        if (drawn.error !== undefined) throw new Error(`its page threw at ${time.toFixed(2)} s: ${firstLines(drawn.error)}`);
+        const shot = await page.call("Page.captureScreenshot", { format: "png", optimizeForSpeed: true, clip: { x: 0, y: 0, width: frame.width, height: frame.height, scale: 1 } }, 60_000);
+        if (typeof shot.data !== "string") throw new Error(`it drew nothing at ${time.toFixed(2)} s`);
+        const path = join(out, frameName(index));
+        await Bun.write(`${path}.partial`, Buffer.from(shot.data, "base64"));
+        fs.renameSync(`${path}.partial`, path);
+        files.set(index, path);
+      }
+      return { value: undefined, warm };
+    });
+  const started = Date.now();
+  const inWebKit = !map && devtools.webkitHooks.wanted && (await webkit.helper()) !== null;
+  try {
+    await draw(inWebKit);
+  } catch (error) {
+    // WebKit is the render's faster way, never the only one (`renderNow`): Chrome draws it then, as the render would.
+    if (!inWebKit) throw error;
+    diag.warn("effects", `${projectId}: ${name}'s frames on demand failed in WebKit (${diag.messageOf(error)}); drawing them in Chrome`);
+    await draw(false);
+  }
+  diag.record("effects", "frames on demand", Date.now() - started);
+  return { key, files };
+}
+
+/** The frames drawn on demand no effect needs any more: of another version of its code, or one whose render is of its code now. */
+function sweepDrawn(store: Store, project: string, keep: string): void {
+  const root = drawnDir(store, project);
+  let names: string[];
+  try {
+    names = fs.readdirSync(root);
+  } catch {
+    return;
+  }
+  const wanted = new Set([keep, ...needed(store, project).flatMap((effect) => (effect.fresh || effect.current === null ? [] : [`${effect.name}-${effect.current.key}`]))]);
+  for (const one of names) if (!wanted.has(one)) fs.rmSync(join(root, one), { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -2170,7 +2280,7 @@ function toldOf(name: string, kind: Failure, error: unknown): string {
 }
 
 /** The effects on a project's timeline, each with its media, its code now (null: not on this computer) and whether its render is that code's. */
-function needed(store: Store, project: string): { name: string; media: Media; current: Effect | null; fresh: boolean }[] {
+export function needed(store: Store, project: string): { name: string; media: Media; current: Effect | null; fresh: boolean }[] {
   const live = store.get(project);
   if (live === null) return [];
   const effects = list(store, project);
@@ -3528,7 +3638,7 @@ export function renderLine(app: App, project: string, name: string): string | nu
   const state = effect.current === null ? null : renderState(project, name, effect.current.key);
   // A failure said here isn't said again with the next message (`untoldFailures`).
   if (effect.current !== null && state?.startsWith("its render failed") === true) untold.delete(id(project, name, effect.current.key));
-  return state === null ? "Its render follows a few seconds after the code stops changing; until then the viewer plays the code live, and Edit's frames (render_frame, contact_sheet) show nothing of it: look_at_effect does." : `Its render: ${state}.`;
+  return state === null ? "Its render follows a few seconds after the code stops changing; until then the viewer plays the code live, and Edit's frames (render_frame, contact_sheet) draw it live from its code." : `Its render: ${state}.`;
 }
 
 /** Each effect on the timeline: rendered from its code as it is (`fresh`), else what its render is doing (`edit wait render`, waits.ts). */

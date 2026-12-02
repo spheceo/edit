@@ -41,6 +41,7 @@ import * as wake from "./wake.ts";
 import type { ExportOptions, Project } from "./model.ts";
 import { listen } from "./http/server.ts";
 import { registerEffectTools } from "./effect_tools.ts";
+import * as effectFrames from "./effect_frames.ts";
 import { registerChannelTools } from "./channel_tools.ts";
 import * as changes from "./changes.ts";
 import * as busy from "./busy.ts";
@@ -447,6 +448,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     prepareShell(store.home);
     // Coded effects (Edit V2): rendered as their code settles, and those left undone when Edit last closed.
     effects.start(app);
+    // The frame renderer started now, not by the first frame someone asks for (effect_frames.ts, #48).
+    effectFrames.warmRenderer();
     changes.start(app);
     // A whole edit that ends with fixable flags gets one follow-up from Edit.
     // The script's comments, written on any Mac, reach the edit before each agent turn.

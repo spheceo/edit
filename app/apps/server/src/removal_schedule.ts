@@ -105,21 +105,30 @@ async function ensureNow(app: App, id: string): Promise<void> {
   if (live === null) return;
   // Opened from the cloud with removal already done elsewhere and not re-cut here: stay quiet on open, resume, and export.
   if (asks.isUnchangedFromCloud(app.store.home, id, live.project)) return;
-  // Signed out with its footage in the cloud, or a cloud project this computer isn't editing: nothing is done or laid
-  // now, and it's brought up to date once that changes (`heldBack`, Dec 1, #23 and #35).
+  // A cloud project this computer isn't editing: nothing is done or laid now, and it's brought up to date once this
+  // computer takes it (`heldBack`, Dec 1, #35).
   const why = heldBack(app, id);
-  if (why !== null) {
+  if (why?.why === "project") {
     holdBack(app, id, why);
     return;
   }
-  waiting.delete(id);
   // A Reuse link to someone else's upload is a source played whole: planned as any footage (reuse_owner.ts).
   await reuseOwner.check(app, id).catch((error: unknown) => diag.warn("removal", `${id}: checking whose its Reuse links are: ${diag.messageOf(error)}`));
   await removal.refresh();
   // The parts that run by themselves, and those asked for here (a part taught to wait for an ask does nothing until then).
   const lesson = asks.inForce(removal.lessonOf(live.project), app.store.home, id);
-  if (lesson?.remove.watermarks === true) await watermarkRemoval.ensure(app, id);
-  if (removal.kinds(lesson).blur.length > 0) await textRemoval.ensure(app, id);
+  const marks = lesson?.remove.watermarks === true;
+  const blurs = removal.kinds(lesson).blur.length > 0;
+  // Signed out with its footage only in the cloud: waits for the sign-in (#23), but only when there's removal to do.
+  // A project the person stopped, or with nothing to take out, never waits on one: until Dec 2 its export was held
+  // "Sign in to Edit to go on" for removal that wasn't going to run (CI, text_blur_travel's Stop scenario).
+  if (why !== null && (marks || blurs)) {
+    holdBack(app, id, why);
+    return;
+  }
+  waiting.delete(id);
+  if (marks) await watermarkRemoval.ensure(app, id);
+  if (blurs) await textRemoval.ensure(app, id);
   noteRun(app, id);
 }
 

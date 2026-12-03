@@ -1558,7 +1558,10 @@ export async function giveFootage(app: App, projectId: string, name: string, med
   fs.mkdirSync(dir, { recursive: true });
   const stem = (as ?? media.name).replace(/\.[A-Za-z0-9]+$/, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "footage";
   const { width, fps } = frameOf(live.project);
-  const range = ["-ss", start.toFixed(3), "-to", end.toFixed(3), "-i", media.path];
+  // The original, as an export reads it: a cloud footage's path is its 720p proxy, and an effect drawn on that never
+  // matches the 1080p it's placed over (Dec 3, slimming v1-windows-desktop: the footage handed back was the proxy).
+  const input = await seams.cloudMedia.originalInput(app.store.cacheDir(), media);
+  const range = ["-ss", start.toFixed(3), "-to", end.toFixed(3), "-i", input];
   let video: string | null = null;
   if (media.kind === "video") {
     video = `${stem}.mp4`;

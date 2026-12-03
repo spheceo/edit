@@ -194,6 +194,8 @@ export interface CloudMediaSeam {
   renderUp(app: App, id: string, path: string, probe: Probe, name: string): Promise<Made | null>;
   /** The render placed: its own file let go once the cache has it, and its older renders gone from the cloud. */
   renderPlaced(app: App, id: string, render: string, path: string, made: Made): Promise<void>;
+  /** Where `media`'s full-quality picture is read from here: its original on this machine, else R2's, else its own file. */
+  originalInput(cache: string, media: Pick<Media, "path" | "cloud">): Promise<string>;
   /** The media a script plays from Drive file `original`: an excerpt per span the `ranges` need. */
   driveExcerpts(cache: string, original: Original, ranges: [number, number][], input?: string | null, onCut?: (done: number, total: number) => void): Promise<Excerpt[]>;
   /** Puts YouTube video `file` (`youtube:<id>`) on R2 unless the registry has it; the download it was cut from here, for the caller to remove. */

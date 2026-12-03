@@ -17,6 +17,7 @@ function keep(ms: number): void {
 }
 
 test("a hold of the thread is said from beside it while it lasts, again while it goes on, and as it ends", async () => {
+  const started = Date.now();
   const dir = fs.mkdtempSync(join(tmpdir(), "edit-thread-watch-"));
   const logPath = join(dir, "edit.log");
   threadWatch.stopForTests();
@@ -45,7 +46,9 @@ test("a hold of the thread is said from beside it while it lasts, again while it
     expect(back[0]).toMatch(/back after 2\.[0-2] s stalled; resident/);
     // Kept for the report too, once the thread had its turn.
     await Bun.sleep(50);
-    expect(diag.lines(2000).filter((line) => line.area === "thread").length).toBe(3);
+    // Only the watchdog's own lines: other files in the same process log holds under "thread" too.
+    const watchdog = (line: diag.Line) => line.area === "thread" && /^stalled |^the server.s thread is back after /.test(line.message);
+    expect(diag.lines(2000).filter((line) => line.at >= started && watchdog(line)).length).toBe(3);
   } finally {
     stop();
     fs.rmSync(dir, { recursive: true, force: true });

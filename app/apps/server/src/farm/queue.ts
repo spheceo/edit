@@ -39,8 +39,8 @@ export interface Place {
   waits: string | null;
 }
 
-const RENDERS = new Set(["export", "review", "export-chunk"]);
-const heavy = (kind: string) => kind === "export" || kind === "review";
+const RENDERS = new Set(["export", "review", "export-chunk", "clean", "frames", "clip"]);
+const heavy = (kind: string) => kind === "export" || kind === "review" || kind === "clean" || kind === "clip";
 
 /** Seconds a task of `kind` has taken lately (the mean of the last few done), null when none has. */
 export function typical(tasks: readonly QueueTask[], kind: string): number | null {

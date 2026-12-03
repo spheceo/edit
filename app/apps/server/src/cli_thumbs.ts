@@ -11,6 +11,10 @@
 //   thumb <id> stop                            its Claude's turn stopped
 //   thumb <id>                                 its title, channel, guide, versions and Claude's last words
 //
+// `thumb new` and `thumb <id> "<instruction>"` take `--on <machine>` or `--anywhere`: the turn runs on that machine of
+// the farm (a `thumb` task, made_farm.ts; only where Claude is signed in), the pictures put on the thumbnail from here
+// first; followed to its end, then the drawing it kept in the cloud saved here as ever.
+//
 // A thumbnail is named by its id, a part of it (its start, 3+ letters; any part, 5+), or its title (whole, else a part only it has). What's saved
 // lands in `--out <dir>` (default a fresh folder in the temp directory), its path printed; a turn's progress goes to
 // stderr (cli_client.ts `progress`): what Claude is on, on one line on a terminal, JSON lines otherwise.
@@ -21,11 +25,12 @@ import * as path from "node:path";
 import type { Thumbnail, ThumbRow } from "@edit/types/thumbnails";
 
 import { ago, api, apiBytes, channelNames, checkFlags, flags, outDir, progress, resolveProject, table, wantHelp, width } from "./cli_client.ts";
+import { farmOf, onFarm } from "./cli_make.ts";
 import { matchChannel } from "./cli_teaching.ts";
 
 const USAGE = `usage: edit thumbs [--json]
-       edit thumb new "<idea>" [<picture>…] [--project <id> | --channel <name>] [--out <dir>] [--json]
-       edit thumb <id|title> "<instruction>" [<picture>…] [--out <dir>] [--json]
+       edit thumb new "<idea>" [<picture>…] [--project <id> | --channel <name>] [--on <machine> | --anywhere] [--out <dir>] [--json]
+       edit thumb <id|title> "<instruction>" [<picture>…] [--on <machine> | --anywhere] [--out <dir>] [--json]
        edit thumb <id|title> [save [--out <dir>] | stop] [--json]`;
 
 /** How often a turn is looked at. */
@@ -53,8 +58,10 @@ export async function run(args: string[]): Promise<void> {
     const [ref, ...words] = given.rest;
     if (ref === undefined) throw new Error(USAGE);
     if (ref === "new") return await make(given, words);
-    checkFlags(given, ["out", "o"], USAGE);
+    checkFlags(given, ["out", "o", "on", "anywhere"], USAGE);
+    const farm = farmOf(given);
     const thumb = await resolveThumb(ref);
+    if (farm !== null && (words.length === 0 || (words.length === 1 && (words[0] === "save" || words[0] === "stop")))) throw new Error("--on and --anywhere send a message to its Claude: edit thumb <id> \"<instruction>\" --anywhere");
     if (words.length === 0) return await show(given, thumb.id);
     if (words.length === 1 && words[0] === "save") return await save(given, thumb.id);
     if (words.length === 1 && words[0] === "stop") {
@@ -62,7 +69,7 @@ export async function run(args: string[]): Promise<void> {
       return void console.log(given.json ? JSON.stringify({ id: thumb.id, stopped }) : stopped ? `Stopped Claude on ${thumb.summary.title}` : `Claude wasn't working on ${thumb.summary.title}`);
     }
     const { text, pictures } = messageOf(words);
-    await ask(given, thumb.id, text, pictures);
+    await ask(given, thumb.id, text, pictures, farm);
   } catch (error) {
     console.error(`edit: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
@@ -111,7 +118,8 @@ export function messageOf(words: string[]): { text: string; pictures: string[] }
 
 /** `edit thumb new`. */
 async function make(given: Flags, words: string[]): Promise<void> {
-  checkFlags(given, ["project", "channel", "out", "o"], USAGE);
+  checkFlags(given, ["project", "channel", "out", "o", "on", "anywhere"], USAGE);
+  const farm = farmOf(given);
   const { text: idea, pictures } = messageOf(words);
   if (idea === "" && pictures.length === 0) throw new Error(USAGE);
   if (given.has("project") && given.has("channel")) throw new Error("--project gives its channel: one or the other");
@@ -135,11 +143,14 @@ async function make(given: Flags, words: string[]): Promise<void> {
   if (!given.json) console.error(`edit: made ${id} (${title || "Thumbnail"})`);
   // As the window's New asks it (thumbnails/new.tsx).
   const asked = idea !== "" && pictures.length > 0 ? "Make it from the guide, with these reference pictures." : idea !== "" ? "Make it from the guide." : "Make it from these reference pictures.";
-  await ask(given, id, asked, pictures);
+  await ask(given, id, asked, pictures, farm);
 }
 
-/** A message to its Claude with `pictures` beside it, its turn followed to the end, then the thumbnail saved. */
-async function ask(given: Flags, id: string, text: string, pictures: string[]): Promise<void> {
+/**
+ * A message to its Claude with `pictures` beside it, its turn followed to the end, then the thumbnail saved. `farm`:
+ * the turn runs on that machine of the farm (made_farm.ts `thumbOnFarm`), followed as its task, then read here.
+ */
+async function ask(given: Flags, id: string, text: string, pictures: string[], farm: ReturnType<typeof farmOf> = null): Promise<void> {
   const at = encodeURIComponent(id);
   const images: string[] = [];
   for (const file of pictures) {
@@ -147,7 +158,9 @@ async function ask(given: Flags, id: string, text: string, pictures: string[]): 
     images.push((JSON.parse(new TextDecoder().decode(bytes)) as { image: { id: string } }).image.id);
   }
   const asked = Date.now();
-  await api("POST", `/api/thumbnails/${at}/chat`, { text, images });
+  // On the farm: its task to its end (a failure there said, and the command ends), then the turn as the cloud has it.
+  if (farm !== null) await onFarm("thumb", { ...farm, thumb: { thumb: id, text, images } }, progress());
+  else await api("POST", `/api/thumbnails/${at}/chat`, { text, images });
   const thumb = await follow(async () => (await api<{ thumb: Thumbnail }>("GET", `/api/thumbnails/${at}`)).thumb, asked);
   const run = thumb.run;
   const said = [...thumb.chat].reverse().find((turn) => turn.role === "claude" && turn.at >= asked - 5_000)?.text ?? run?.said ?? "";

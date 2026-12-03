@@ -61,13 +61,6 @@ export function farmAbsent(error: unknown): string | null {
   return null;
 }
 
-/**
- * A new task: an export, a review link or an agent turn. It runs on this machine (here.ts) unless it's asked for
- * elsewhere (Sphe, Dec 2: "having export automatically go to any free machine … by default it should be off and only
- * on as an option"): `on` another machine, or `anywhere` (any free machine, placed by Convex). Asked for elsewhere and
- * the farm isn't there (`farmAbsent`), it's refused, saying so, never run here instead. A dev Edit's projects and one
- * only on this machine never go (#36).
- */
 /** Where a task is asked for: `on` a machine (named, trimmed), `anywhere`, and whether either sends it to the farm (`on` this machine doesn't). */
 export function askedFor(app: App, given: { on?: unknown; anywhere?: unknown }): { on: string | undefined; anywhere: boolean; elsewhere: boolean; farmed: boolean } {
   const on = typeof given.on === "string" && given.on.trim() !== "" ? given.on.trim() : undefined;
@@ -90,9 +83,18 @@ function cleanArgs(given: unknown): { items: { media: string; options: Record<st
   return { items: items as { media: string; options: Record<string, unknown> }[], ...(chunkSeconds === undefined ? {} : { chunkSeconds }) };
 }
 
-export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; anywhere?: unknown; options?: unknown; watermark?: unknown; model?: unknown; effort?: unknown; budget?: unknown; clean?: unknown }): Promise<Created> {
+/**
+ * A new task: an export, a review link or an agent turn. It runs on this machine (here.ts) unless it's asked for
+ * elsewhere (Sphe, Dec 2: "having export automatically go to any free machine … by default it should be off and only
+ * on as an option"): `on` another machine, or `anywhere` (any free machine, placed by Convex). Asked for elsewhere and
+ * the farm isn't there (`farmAbsent`), it's refused, saying so, never run here instead. A dev Edit's projects and one
+ * only on this machine never go (#36). A clean, frames, a clip and a thumbnail's turn only ever go to the farm:
+ * here they run as their commands always have.
+ */
+export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; anywhere?: unknown; options?: unknown; watermark?: unknown; model?: unknown; effort?: unknown; budget?: unknown; clean?: unknown; frames?: unknown; clip?: unknown; thumb?: unknown }): Promise<Created> {
   const kind = given.kind;
-  if (kind !== "export" && kind !== "review" && kind !== "agent" && kind !== "clean") throw bad("kind: export, review, agent or clean");
+  if (kind !== "export" && kind !== "review" && kind !== "agent" && kind !== "clean" && kind !== "frames" && kind !== "clip" && kind !== "thumb") throw bad("kind: export, review, agent, clean, frames, clip or thumb");
+  if (kind === "thumb") return thumbTask(app, backend, given);
   if (typeof given.project !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/u.test(given.project)) throw bad("Name the project.");
   const id = given.project;
   const { on, anywhere, elsewhere, farmed } = askedFor(app, given);
@@ -128,6 +130,15 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
     args = clean;
     what = "Clean";
     estimates = (await import("../clean_farm.ts")).cleanEstimates(live.project, clean.items.map((one) => one.media));
+  } else if (kind === "frames" || kind === "clip") {
+    // Only to the farm: here, `edit frames` and `edit clip` draw and export through this machine's routes, never a task.
+    if (!farmed) throw bad(`edit ${kind} goes to the farm only with --on <another machine> or --anywhere.`);
+    const made = await import("../made_farm.ts");
+    const asked = kind === "frames" ? made.framesArgs(given.frames) : made.clipArgs(given.clip);
+    if (asked === null || live === null) throw bad(`Say which stretch of a project on this machine (${kind}: its frames${kind === "clip" ? " and its file's name" : ""}).`);
+    args = { ...asked };
+    what = `${kind === "frames" ? "Frames" : "Clip"} ${asked.start}–${asked.end}${kind === "frames" && (asked as { every: number }).every > 1 ? ` every ${(asked as { every: number }).every}` : ""}`;
+    estimates = made.madeEstimates(live.project, kind, asked);
   } else if (given.options !== undefined) {
     if (typeof given.options !== "object" || given.options === null || Array.isArray(given.options)) throw bad("options: an object");
     args = { options: given.options };
@@ -137,13 +148,42 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
   // Any free machine: an export may also be split over the free ones (run.ts `exportTask`); one sent to a named machine runs whole there.
   if (kind === "export" && anywhere) args = { ...args, anywhere: true };
   const here = (why: string): Created => {
-    // A clean never runs here as a task (refused above unless it's farmed).
-    if (kind === "clean") throw bad("A clean goes to the farm only with --on <another machine> or --anywhere.");
+    // A clean, frames or a clip never runs here as a task (refused above unless it's farmed).
+    if (kind === "clean" || kind === "frames" || kind === "clip") throw bad(`${kind} goes to the farm only with --on <another machine> or --anywhere.`);
     const task = runHere(app, { kind, projectId: id, projectName: live?.project.name ?? null, what, args, why });
     return { taskId: task.taskId, shortId: task.shortId, state: task.state, machine: task.machine, why: null, here: why };
   };
   // Here unless asked for elsewhere: a cloud project not on this machine yet is brought here first (run.ts `bringHere`).
   if (!farmed) return here("");
+  return toFarm(backend, {
+    kind,
+    projectId: id,
+    ...(live === null ? {} : { projectName: live.project.name.slice(0, 300) }),
+    what,
+    args: JSON.stringify(args),
+    // A clean's chunks are sw-x264 (the one profile any machine makes alike), as a split export's are.
+    ...(kind === "clean" ? { encoder: "sw-x264" } : {}),
+    estimates,
+  }, { on, elsewhere });
+}
+
+/**
+ * `edit thumb --on/--anywhere`: a turn of a thumbnail's Claude on another machine where Claude is signed in (Convex
+ * places a thumb only there). The thumbnail is the team's, in the cloud, so no project goes with it; a dev Edit's
+ * thumbnails are dev's, so they never go (the farm is prod's).
+ */
+async function thumbTask(app: App, backend: Backend, given: { on?: unknown; anywhere?: unknown; thumb?: unknown }): Promise<Created> {
+  const { on, elsewhere, farmed } = askedFor(app, given);
+  if (!farmed) throw bad("A thumbnail's turn goes to the farm only with --on <another machine> or --anywhere.");
+  if (devEdit()) throw bad("This is dev Edit: its thumbnails are dev's and never go to the farm (leave out --on and --anywhere).");
+  const asked = (await import("../made_farm.ts")).thumbArgs(given.thumb);
+  if (asked === null) throw bad("Say which thumbnail and what to tell its Claude.");
+  return toFarm(backend, { kind: "thumb", what: asked.text.replace(/\s+/g, " ").slice(0, 300), args: JSON.stringify(asked), estimates: { seconds: TURN_S, memoryBytes: 1e9, footageBytes: 0 } }, { on, elsewhere });
+}
+
+/** A task made on the farm, pinned `on` a machine when asked; the farm not there, refused (never run here instead, unasked). */
+async function toFarm(backend: Backend, row: Record<string, unknown>, asked: { on: string | undefined; elsewhere: boolean }): Promise<Created> {
+  const { on, elsewhere } = asked;
   // A dev Edit's build isn't a prod one: its tasks run on whatever build the farm's machines are on.
   const build = devEdit() ? undefined : BUILD;
   // Ends when a short id isn't taken (a collision is one in millions: tried with a new id, three times at most).
@@ -153,16 +193,9 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
       return await backend.mutation<Created>("create", {
         taskId,
         shortId: shortId(taskId),
-        kind,
-        projectId: id,
-        ...(live === null ? {} : { projectName: live.project.name.slice(0, 300) }),
-        what,
-        args: JSON.stringify(args),
+        ...row,
         ...(on === undefined ? {} : { pinned: on }),
         ...(build === undefined ? {} : { build }),
-        // A clean's chunks are sw-x264 (the one profile any machine makes alike), as a split export's are.
-        ...(kind === "clean" ? { encoder: "sw-x264" } : {}),
-        estimates,
       });
     } catch (error) {
       // Asked for elsewhere and the farm isn't there: said, and nothing runs (never here instead, unasked).
@@ -171,6 +204,18 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
       if (tries >= 3 || !/short id taken/i.test(diag.messageOf(error))) throw error;
     }
   }
+}
+
+/**
+ * A file a frames or clip task put up on another machine (made_farm.ts), by its key in the task's result: a link to
+ * fetch it by and its size; 404 until it's there.
+ */
+async function madeInCloud(key: string): Promise<{ url: string; bytes: number }> {
+  const { isMadeKey } = await import("../made_farm.ts");
+  if (!isMadeKey(key)) throw bad("key: a file a farm task made");
+  const there = await cloud.head(key).catch(() => null);
+  if (there === null) throw new ApiError(404, `${key.slice(key.lastIndexOf("/") + 1)} isn't in the cloud yet`);
+  return { url: await cloud.presign(key, "GET"), bytes: there.size };
 }
 
 type Machine = { machineId: string; name: string; supportDevice: string | null; status: string };
@@ -325,6 +370,7 @@ export function routes(router: Router<App>): void {
     if (typeof given?.machine !== "string" || given.machine.trim() === "") throw bad("Name the machine.");
     return call(() => b(context).mutation("move", { task: id(context), machine: given.machine as string }));
   });
+  router.get("/api/farm/made", (context) => call(() => madeInCloud(context.query.get("key") ?? "")));
   router.get("/api/farm/machines", (context) => call(() => b(context).query("machines", {})));
   router.post("/api/farm/machines/{name}/{action}", async (context) => {
     requireLocalCli(context);

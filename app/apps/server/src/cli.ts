@@ -164,6 +164,8 @@ USAGE
                           idea's titles, guide, summary and card
   A stretch is <from>-<to>: 0:10-0:20, 10-20.5 or 300f-600f. What a command makes lands in --out (a fresh
   temp folder without it), each path printed; how far it's got goes to stderr (a bar, or JSON lines in a pipe).
+  edit frames, clip, thumb new and thumb <id> "…" take --on <machine> | --anywhere, as edit export does: made on
+  that machine of yours (a thumbnail's turn only where Claude is signed in), then fetched here.
   The window's other work is the agent's: edit do <id> "…" (subtitles, captions, blurs, cuts, effects, script
   mode's changes, stretches to export), or one of its tools by name (edit tool --list).
   A project <id> is its full id, its 5-letter short id, a unique prefix of 3+ letters, or a link.

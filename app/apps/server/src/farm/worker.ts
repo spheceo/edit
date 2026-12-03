@@ -38,7 +38,7 @@ export interface Claimed {
   shortId: string;
   owner: string;
   ownerName?: string;
-  kind: "agent" | "export" | "export-chunk" | "review" | "clean" | "command";
+  kind: "agent" | "export" | "export-chunk" | "review" | "clean" | "frames" | "clip" | "thumb" | "command";
   projectId?: string;
   projectName?: string;
   what: string;

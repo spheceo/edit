@@ -16,6 +16,10 @@
 //   review        the review link's flow: export, share, the link
 //   clean         the project brought here (no lock), its footage cleaned where it plays and put up
 //                 for the machine that asked to import (clean_farm.ts `cleanOnFarm`)
+//   frames, clip  the project brought here (no lock), a stretch of the edit drawn as PNGs or exported as an MP4
+//                 as `edit frames`/`edit clip` do here, and put up for the machine that asked (made_farm.ts)
+//   thumb         a turn of a thumbnail's Claude (the team's thumbnail, no project), its drawing kept in the
+//                 cloud (made_farm.ts `thumbOnFarm`)
 //   agent         a turn of the project's agent with the instruction, under the
 //                 project's edit lock (waited for while someone else edits it)
 //   command       an admin's run request, as remote_control.ts carries it out
@@ -98,7 +102,7 @@ export async function local<T>(app: App, method: string, path: string, body?: un
 }
 
 /** The project here, brought from the cloud first when it's only there (no lock taken). */
-async function bringHere(app: App, id: string): Promise<void> {
+export async function bringHere(app: App, id: string): Promise<void> {
   if (app.store.get(id) !== null) return;
   try {
     await seams.cloudProjects.fetch(app, id);
@@ -164,6 +168,12 @@ async function executeOne(app: App, deps: RunDeps, task: Claimed, io: TaskIo): P
     case "clean":
       await bringHere(app, task.projectId!);
       return (await import("../clean_farm.ts")).cleanOnFarm(app, task, io);
+    case "frames":
+      return (await import("../made_farm.ts")).framesOnFarm(app, task, io);
+    case "clip":
+      return (await import("../made_farm.ts")).clipOnFarm(app, task, io);
+    case "thumb":
+      return (await import("../made_farm.ts")).thumbOnFarm(app, task, io);
     case "agent":
       return agentTask(app, task, io);
     case "command": {
@@ -233,7 +243,7 @@ async function exportTask(app: App, deps: RunDeps, task: Claimed, io: TaskIo): P
 }
 
 /** Room on the disk for the export (and a review copy) before it starts (disk.ts); short, it goes back to the queue, saying why. */
-async function needRoom(app: App, id: string, review: boolean, options: Record<string, unknown> = {}): Promise<void> {
+export async function needRoom(app: App, id: string, review: boolean, options: Record<string, unknown> = {}): Promise<void> {
   const why = await roomForTask(app, app.store.get(id)!.project, review, options);
   if (why !== null) throw new Yield(`Waiting for ${why}`);
 }
@@ -345,10 +355,19 @@ async function chunkTask(app: App, task: Claimed, io: TaskIo): Promise<unknown> 
 
 type ExportRow = { state: string; progress: number; path: string; error?: string; waiting?: string; phase?: string };
 
-/** The project exported whole here, as its Export button does; ends when its row says done, failed or cancelled, or the task is stopped (the export's Cancel is sent). */
-async function wholeExport(app: App, id: string, io: TaskIo, args: Record<string, unknown>): Promise<unknown> {
+/**
+ * The project exported whole here, as its Export button does (or, with a range in its options, `edit clip`'s stretch,
+ * to `path`, kept here alone with `keepLocal`); ends when its row says done, failed or cancelled, or the task is
+ * stopped (the export's Cancel is sent).
+ */
+export async function wholeExport(app: App, id: string, io: TaskIo, args: Record<string, unknown>): Promise<{ path: string }> {
   const began = Date.now();
-  const body = { ...(typeof args.options === "object" && args.options !== null ? { options: args.options } : {}), ...(typeof args.watermark === "string" ? { watermark: args.watermark } : {}) };
+  const body = {
+    ...(typeof args.options === "object" && args.options !== null ? { options: args.options } : {}),
+    ...(typeof args.watermark === "string" ? { watermark: args.watermark } : {}),
+    ...(typeof args.path === "string" ? { path: args.path } : {}),
+    ...(args.keepLocal === true ? { keepLocal: true } : {}),
+  };
   const asked = await local<{ path?: string; cancelled?: boolean }>(app, "POST", `/api/projects/${encodeURIComponent(id)}/export`, body);
   if (asked?.cancelled === true) throw new Yield("The export was cancelled on this machine.");
   const cancel = () => void local(app, "POST", `/api/projects/${encodeURIComponent(id)}/export/cancel`, {}).catch(() => {});

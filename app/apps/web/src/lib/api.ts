@@ -245,7 +245,7 @@ export interface BackgroundLine {
 export interface FarmTask {
   taskId: string;
   shortId: string;
-  kind: "agent" | "export" | "export-chunk" | "review" | "command";
+  kind: "agent" | "export" | "export-chunk" | "review" | "clean" | "frames" | "clip" | "thumb" | "command";
   projectId: string | null;
   projectName: string | null;
   what: string;

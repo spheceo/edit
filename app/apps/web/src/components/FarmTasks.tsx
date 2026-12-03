@@ -31,7 +31,8 @@ export function shown(tasks: FarmTask[], now: number): FarmTask[] {
 /** The row's two lines: what it is, and where it is. */
 export function words(t: FarmTask): { title: string; line: string; link: string | null } {
   const project = t.projectName ?? "A project";
-  const title = t.kind === "agent" ? `${project}: ${t.what}` : `${project} · ${t.kind === "review" ? "Review link" : "Export"}`;
+  // An agent's or a thumbnail's turn by what it was told; anything else by what it makes (Export, Clean, Frames 0–300…).
+  const title = t.kind === "agent" ? `${project}: ${t.what}` : t.kind === "thumb" ? `Thumbnail: ${t.what}` : `${project} · ${t.kind === "review" ? "Review link" : t.kind === "export" ? "Export" : t.what}`;
   let link: string | null = null;
   let line: string;
   if (t.state === "running") {

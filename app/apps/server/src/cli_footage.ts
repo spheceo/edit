@@ -8,7 +8,7 @@
 //   idle         what a sweep of R2 would delete: footage no machine has read in 14 days (only a report: nothing is
 //                deleted; admins only)
 
-import { api, flags, resolveProject, table } from "./cli_client.ts";
+import { api, checkFlags, flags, resolveProject, table, wantHelp } from "./cli_client.ts";
 
 const gb = (bytes: number): string => `${(Math.max(0, bytes) / 1e9).toFixed(bytes < 10e9 ? 2 : 1)} GB`;
 const ago = (at: number, now = Date.now()): string => {
@@ -35,14 +35,20 @@ export const USAGE = "use edit footage where|pull|evict <project> [--json] (pull
 
 export async function run(args: string[]): Promise<void> {
   const given = flags(args);
+  if (wantHelp(given)) {
+    console.log(USAGE);
+    return;
+  }
   const [what, query] = given.rest;
   const out = (value: unknown, text: string) => console.log(given.json ? JSON.stringify(value, null, 2) : text);
   if (what === "idle") {
+    checkFlags(given, ["fresh"], USAGE);
     const report = await api<Record<string, unknown>>("GET", `/api/footage/idle${given.has("fresh") ? "?fresh=1" : ""}`);
     out(report, idleText(report));
     return;
   }
   if (what === undefined || query === undefined || !["where", "pull", "evict"].includes(what)) throw new Error(USAGE);
+  checkFlags(given, what === "pull" ? ["wait"] : [], USAGE);
   const project = await resolveProject(query);
   const path = `/api/projects/${encodeURIComponent(project.id)}/footage`;
   if (what === "where") {

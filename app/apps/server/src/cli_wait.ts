@@ -10,13 +10,14 @@
 // work carried on. --notify tells the desktop how it ended, failures too; --then runs a command once it's done, with
 // EDIT_* set; --detach leaves the wait to the server (a watch), which tells the desktop, and the shell returns.
 
-import { api, flags, health, resolveProject, server, table, target } from "./cli_client.ts";
+import { api, checkFlags, flags, health, resolveProject, resolveWriterScript, server, table, target, wantHelp } from "./cli_client.ts";
 import * as events from "./events.ts";
 import type { Outcome, What } from "./waits.ts";
 
-const WHATS: readonly What[] = ["render", "export", "review", "full", "task", "agent", "notes", "idle", "import"];
+const WHATS: readonly What[] = ["render", "export", "review", "full", "task", "agent", "notes", "feedback", "idle", "import", "script"];
 
-export const USAGE = `edit wait <render|export|review|full|task|agent|notes|idle|import> [<project|task>] [--effect <name>] [--timeout 2h] [--notify] [--then '<cmd>'] [--detach]`;
+export const USAGE = `usage: edit wait <render|export|review|full|task|agent|notes|feedback|idle|import|script> [<project|script|task>] [--effect <name>] [--idle 30m] [--open] [--since 2h] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach] [--json]`;
+export const WATCHES_USAGE = "usage: edit watches [rm <id>] [--json]";
 
 /** Exit codes: done, failed or stalled, nothing to wait on, the server gone, timed out. */
 export const EXIT = { done: 0, failed: 1, none: 2, gone: 3, timeout: 4 } as const;
@@ -25,7 +26,7 @@ export const EXIT = { done: 0, failed: 1, none: 2, gone: 3, timeout: 4 } as cons
 export const timing = { backMs: 30_000, lookMs: 1_000 };
 
 /** The flags of these commands that take a value, given as `--name value` (cli_client's `flags` knows `--name=value`). */
-const VALUED = new Set(["--effect", "--timeout", "--then", "--since"]);
+const VALUED = new Set(["--effect", "--timeout", "--then", "--since", "--idle"]);
 
 /** `args` with this file's valued flags joined to their values, for `flags`. */
 export function joined(args: string[]): string[] {
@@ -249,13 +250,34 @@ export async function waitAndSay(query: Record<string, string>, opts: { name?: s
   return code;
 }
 
-/** The query for `edit wait <what> <ref>`: the project resolved (its name for the words), or the task as given. */
-async function queryOf(what: What, ref: string | undefined, effect: string | undefined): Promise<{ query: Record<string, string>; name: string | null }> {
+/** The query for `edit wait <what> <ref>`: the project or Writer script resolved, or the task as given. */
+async function queryOf(
+  what: What,
+  ref: string | undefined,
+  opts: { effect?: string; idleMs?: number; open?: boolean; since?: number },
+): Promise<{ query: Record<string, string>; name: string | null }> {
   if (what === "idle") return { query: { what }, name: null };
-  if (ref === undefined) throw new Error(`name the ${what === "task" ? "task" : "project"}: ${USAGE}`);
+  if (ref === undefined) throw new Error(`name the ${what === "task" ? "task" : what === "script" ? "script" : "project"}: ${USAGE}`);
   if (what === "task") return { query: { what, task: ref }, name: null };
+  if (what === "script") {
+    const found = await resolveWriterScript(ref);
+    return { query: { what, script: found.id }, name: found.title };
+  }
+  const extra: Record<string, string> = {
+    ...(opts.effect === undefined ? {} : { effect: opts.effect }),
+    ...(opts.idleMs === undefined ? {} : { idle_ms: String(opts.idleMs) }),
+    ...(opts.open === true ? { open: "1" } : {}),
+    ...(opts.since === undefined ? {} : { since: String(opts.since) }),
+  };
+  // For `notes` / `feedback`, accept both Edit video reviews and Writer script review links / script ids.
+  if (what === "notes" || what === "feedback") {
+    const writer = await resolveWriterScript(ref).catch(() => null);
+    if (writer !== null && (/^https?:\/\/feedback\.[^/]+\/r\//iu.test(ref.trim()) || writer.editProject === null)) {
+      return { query: { what, script: writer.id, ...extra }, name: writer.title };
+    }
+  }
   const found = await resolveProject(ref);
-  return { query: { what, project: found.id, ...(effect === undefined ? {} : { effect }) }, name: found.name };
+  return { query: { what, project: found.id, ...extra }, name: found.name };
 }
 
 type Watch = { id: string; title: string; made: number; line?: string; notify: boolean };
@@ -265,6 +287,12 @@ export async function run(args: string[]): Promise<void> {
   const [command, ...rest] = args;
   const given = flags(joined(rest));
   try {
+    if (wantHelp(given)) {
+      console.log(command === "watches" ? WATCHES_USAGE : USAGE);
+      return;
+    }
+    if (command === "watches") checkFlags(given, [], WATCHES_USAGE);
+    else checkFlags(given, ["effect", "timeout", "then", "since", "idle", "open", "notify", "detach"], USAGE);
     // Never starts a server: there's nothing to wait on in one that wasn't running.
     try {
       await server({ start: false });
@@ -280,7 +308,7 @@ export async function run(args: string[]): Promise<void> {
         console.log(given.json ? JSON.stringify(done) : `Removed watch ${done.removed}`);
         return;
       }
-      if (what !== undefined) throw new Error("edit watches [rm <id>]");
+      if (what !== undefined) throw new Error(WATCHES_USAGE);
       const { watches } = await api<{ watches: Watch[] }>("GET", "/api/watches");
       const ago = (ms: number) => `${Math.max(1, Math.round((Date.now() - ms) / 60_000))} min`;
       console.log(given.json ? JSON.stringify(watches, null, 2) : watches.length === 0 ? "No watches (edit wait … --detach --notify makes one)" : table(watches.map((one) => ({ id: one.id, watching: one.title, for: ago(one.made), now: one.line ?? "" })), ["id", "watching", "for", "now"]));
@@ -290,14 +318,30 @@ export async function run(args: string[]): Promise<void> {
     if (what === undefined || !(WHATS as readonly string[]).includes(what)) throw new Error(USAGE);
     const effect = given.get("effect");
     if (effect !== undefined && what !== "render") throw new Error("--effect goes with edit wait render");
+    const idleText = given.get("idle");
+    const idleMs = idleText === undefined ? undefined : duration(idleText);
+    if (idleMs === null && idleText !== undefined) throw new Error(`--idle ${idleText}: say it as 30m, 1h, 45m or 0`);
+    if ((idleMs !== undefined || given.has("open")) && what !== "notes" && what !== "feedback") throw new Error("--idle and --open go with edit wait feedback or edit wait notes");
+    const sinceText = given.get("since");
+    let since: number | undefined;
+    if (sinceText !== undefined) {
+      const back = duration(sinceText);
+      if (back === null) throw new Error(`--since ${sinceText}: say it as 30m, 2h or 1d`);
+      since = Date.now() - back;
+    }
     const timeoutText = given.get("timeout");
     const timeoutMs = timeoutText === undefined ? null : duration(timeoutText);
     if (timeoutMs === null && timeoutText !== undefined) throw new Error(`--timeout ${timeoutText}: say it as 2h, 90m, 1h30m or 45s`);
     const then = given.get("then");
-    const { query, name } = await queryOf(what as What, ref, effect);
+    const { query, name } = await queryOf(what as What, ref, {
+      ...(effect === undefined ? {} : { effect }),
+      ...(idleMs === undefined || idleMs === null ? {} : { idleMs }),
+      ...(given.has("open") ? { open: true } : {}),
+      ...(since === undefined ? {} : { since }),
+    });
     if (given.has("detach")) {
       if (then !== undefined) throw new Error("--then runs in this shell, so it can't go with --detach (--notify tells you instead)");
-      const watch = await api<Watch>("POST", "/api/watches", { ...query, since: Date.now(), notify: given.has("notify"), ...(timeoutMs === null ? {} : { until: Date.now() + timeoutMs }) });
+      const watch = await api<Watch>("POST", "/api/watches", { ...query, since: since ?? Date.now(), notify: given.has("notify"), ...(timeoutMs === null ? {} : { until: Date.now() + timeoutMs }) });
       console.log(given.json ? JSON.stringify(watch, null, 2) : `Watching ${watch.title} (watch ${watch.id})${watch.notify ? ": the desktop is told when it's done or fails" : ""}. edit watches lists it; edit watches rm ${watch.id} ends it`);
       return;
     }

@@ -9,7 +9,7 @@
 // Kenobi, Dec 1: `edit cache clean` said "Cleaned 0 files: 0 B freed" with 48 GB cached at 98% disk, and nothing said
 // why; the person deleted 2 GB of originals by hand.
 
-import { ago, api, flags, resolveProject, size, table, target } from "./cli_client.ts";
+import { ago, api, checkFlags, flags, resolveProject, size, table, target, wantHelp } from "./cli_client.ts";
 import { join } from "./paths.ts";
 import { shortId } from "./short_id.ts";
 
@@ -47,9 +47,14 @@ export function duration(text: string): number | null {
 
 export async function run(args: string[]): Promise<void> {
   const given = flags(args);
+  if (wantHelp(given)) {
+    console.log(USAGE);
+    return;
+  }
   const [what] = given.rest;
   const out = (value: unknown, text: string) => console.log(given.json ? JSON.stringify(value, null, 2) : text);
   if (what === undefined) {
+    checkFlags(given, [], USAGE);
     // A read never starts Edit (cli.ts `startsServer`): with none running, said so, rather than counted without it.
     const view = await api<View>("GET", "/api/host/cache").catch((error: unknown) => {
       if (error instanceof Error && /isn't running/u.test(error.message)) return null;
@@ -63,6 +68,7 @@ export async function run(args: string[]): Promise<void> {
     return;
   }
   if (what !== "clean" || given.rest.length > 1) throw new Error(USAGE);
+  checkFlags(given, ["project", "older-than"], USAGE);
   const query = given.get("project");
   const older = given.get("older-than");
   const olderThanMs = older === undefined ? undefined : duration(older);
@@ -123,7 +129,16 @@ export function cleanText(done: { files: number; bytes: number; kept: string | n
   const freed = `${project === null ? "Cleaned" : `${project}: let go of`} ${done.files} file${done.files === 1 ? "" : "s"}: ${size(done.bytes)} freed${done.kept === null ? "" : `; ${done.kept}`}`;
   const view = done.view;
   const room = `${size(view.free)} free on the cache's disk, Edit keeps ${size(view.keepFree)} free`;
-  if (view.free >= view.keepFree) return `${freed} · ${room}${done.bytes === 0 ? ": nothing needed to go, and projects in work keep their copies while there's room" : ""}`;
+  const leftoverDone = view.projects.filter((one) => one.state === "done" && one.copies >= 1_000_000);
+  if (view.free >= view.keepFree) {
+    if (leftoverDone.length === 0) return `${freed} · ${room}${done.bytes === 0 ? ": nothing needed to go, and projects in work keep their copies while there's room" : ""}`;
+    // Done projects that survived a pass (#49): explain why they stayed (originals R2 hasn't confirmed yet, recent writes, uploads or pins).
+    const heldBytes = leftoverDone.reduce((sum, one) => sum + one.copies, 0);
+    return [
+      `${freed} · ${room}`,
+      `${size(heldBytes)} of done projects (${leftoverDone.length}) still kept: originals stay until R2 confirms them at size, uploads land, or files age past the recent-write window (edit cache lists each; edit cache clean --project <id> retries one).`,
+    ].join("\n");
+  }
   const kept = keptText(view);
   const lines = [`${freed} · ${room}`];
   if (kept.length > 0) lines.push("What's still here, and why:", ...kept);

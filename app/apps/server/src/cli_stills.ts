@@ -11,7 +11,17 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { api, flags, resolveProject } from "./cli_client.ts";
+import { api, checkFlags, flags, resolveProject, wantHelp } from "./cli_client.ts";
+
+const USAGE = "usage: edit stills <project> <time> [<time> …] [--out <dir>] [--json]  (times: 14, 0:14, 1:02.5, 300f)";
+
+/** Extracts any `LIVE:` notices returned by `render_frame` when an effect was drawn live (#53). */
+export function liveNotices(parts: readonly Part[]): string[] {
+  return parts
+    .filter((part) => part.type === "text" && typeof part.text === "string")
+    .flatMap((part) => part.text!.split("\n").map((line) => line.trim()))
+    .filter((line) => line.startsWith("LIVE:"));
+}
 
 type Part = { type: string; text?: string; mimeType?: string; data?: string };
 
@@ -58,8 +68,13 @@ const STILLS_AT_ONCE = 3;
 /** `edit stills …` (`args` after the command's name). */
 export async function run(args: string[]): Promise<void> {
   const given = flags(args);
+  if (wantHelp(given)) {
+    console.log(USAGE);
+    return;
+  }
+  checkFlags(given, ["o", "out"], USAGE);
   const [project, ...times] = given.rest;
-  if (project === undefined || times.length === 0) throw new Error("usage: edit stills <project> <time> [<time> …] [--out <dir>]  (times: 14, 0:14, 1:02.5, 300f)");
+  if (project === undefined || times.length === 0) throw new Error(USAGE);
   const ats = times.map(parseTime);
   const found = await resolveProject(project);
   const { project: live } = await api<{ project: { settings: { width: number; height: number } } }>("GET", `/api/projects/${encodeURIComponent(found.id)}`);
@@ -68,7 +83,7 @@ export async function run(args: string[]): Promise<void> {
   fs.mkdirSync(out, { recursive: true });
   // A few asked at once (#48: 12 one after another took 19 s): the engine draws one at a time, but each one's live
   // graphics, its picture's encoding and its trip here overlap the next one's drawing. Printed in the order given.
-  const written: { at: string; path: string }[] = Array.from({ length: ats.length });
+  const written: { at: string; path: string; live?: string[] }[] = Array.from({ length: ats.length });
   const still = async (i: number) => {
     const at = ats[i]!;
     const parts = await callTool("render_frame", { project_id: found.id, ...at, max_size: longest }, found.id);
@@ -76,7 +91,8 @@ export async function run(args: string[]): Promise<void> {
     if (picture === undefined) throw new Error(`${times[i]}: no picture came back${parts[0]?.text ? ` (${parts[0].text})` : ""}`);
     const file = path.join(out, `${found.shortId}-${timeName(at)}.${EXTENSIONS[picture.mimeType ?? ""] ?? "png"}`);
     fs.writeFileSync(file, Buffer.from(picture.data!, "base64"));
-    written[i] = { at: times[i]!, path: path.resolve(file) };
+    const liveLines = liveNotices(parts);
+    written[i] = { at: times[i]!, path: path.resolve(file), ...(liveLines.length > 0 ? { live: liveLines } : {}) };
   };
   let next = 0;
   let shown = 0;
@@ -84,7 +100,11 @@ export async function run(args: string[]): Promise<void> {
     Array.from({ length: Math.min(STILLS_AT_ONCE, ats.length) }, async () => {
       while (next < ats.length) {
         await still(next++);
-        while (!given.json && shown < written.length && written[shown] !== undefined) console.log(written[shown++]!.path);
+        while (!given.json && shown < written.length && written[shown] !== undefined) {
+          const item = written[shown++]!;
+          console.log(item.path);
+          for (const notice of item.live ?? []) console.error(`  ${notice}`);
+        }
       }
     }),
   );

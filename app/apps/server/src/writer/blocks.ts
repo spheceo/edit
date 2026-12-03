@@ -279,17 +279,45 @@ export function outline(script: Script, blocks: Block[]): Mark[] {
       ? script.clips.findIndex(isCutIn)
       : script.clips.findIndex((clip) => isCutIn(clip) && clip.narrationRole !== "intro" && clip.narrationRole !== "conclusion");
     const body = opening < 0 ? script.clips : script.clips.slice(opening + 1);
-    let cases = 0;
-    for (const [index, part] of parts.entries()) {
-      const end = part.startMs + part.durationMs;
-      const clip = body.find((one) => !isCutIn(one) && one.startMs >= part.startMs && one.startMs < end);
-      if (clip === undefined) continue;
-      let title: string;
-      let kind: string;
-      if (part.reuse !== undefined) [title, kind] = [`Reused: ${part.title}`, "case"];
-      else if (script.compilation) [title, kind] = [`Case ${++cases}: ${part.title}`, "case"];
-      else [title, kind] = [`Recording ${index + 1}: ${part.title}`, "recording"];
-      if (!out.some((kept) => kept.blockId === clip.id)) out.push(mark(clip.id, title, kind));
+    if (script.compilation) {
+      // In a compilation, multiple source videos can be merged into a single case. Only a transition cut-in
+      // (a bare cut-in with no footage between it and the previous cut-in: plan.ts `purposes`) starts a new case;
+      // a second source video that enters mid-case without a transition is labeled as a continuation, never "Case N" (#55).
+      let cases = 0;
+      let expectNewCase = true;
+      let prevWasCutIn = false;
+      const seenParts = new Set<number>();
+      for (const clip of body) {
+        if (isCutIn(clip)) {
+          if (prevWasCutIn && clip.reuse === undefined && cases > 0) expectNewCase = true;
+          prevWasCutIn = true;
+          continue;
+        }
+        prevWasCutIn = false;
+        const partIndex = parts.findIndex((part) => clip.startMs >= part.startMs && clip.startMs < part.startMs + part.durationMs);
+        if (partIndex < 0 || seenParts.has(partIndex)) continue;
+        seenParts.add(partIndex);
+        const part = parts[partIndex]!;
+        let title: string;
+        let kind: string;
+        if (part.reuse !== undefined) [title, kind] = [`Reused: ${part.title}`, "case"];
+        else if (expectNewCase) {
+          cases += 1;
+          expectNewCase = false;
+          [title, kind] = [`Case ${cases}: ${part.title}`, "case"];
+        } else {
+          [title, kind] = [`Case ${cases}, cont. — Video ${partIndex + 1}: ${part.title}`, "recording"];
+        }
+        if (!out.some((kept) => kept.blockId === clip.id)) out.push(mark(clip.id, title, kind));
+      }
+    } else {
+      for (const [index, part] of parts.entries()) {
+        const end = part.startMs + part.durationMs;
+        const clip = body.find((one) => !isCutIn(one) && one.startMs >= part.startMs && one.startMs < end);
+        if (clip === undefined) continue;
+        const [title, kind] = part.reuse !== undefined ? [`Reused: ${part.title}`, "case"] : [`Recording ${index + 1}: ${part.title}`, "recording"];
+        if (!out.some((kept) => kept.blockId === clip.id)) out.push(mark(clip.id, title, kind));
+      }
     }
   }
   const ending = script.clips.findLast((clip) => clip.narrationRole === "conclusion");

@@ -35,6 +35,7 @@ import * as addons from "./addons.ts";
 import type { App } from "./app.ts";
 import * as background from "./background.ts";
 import * as diag from "./diag.ts";
+import * as effects from "./effects.ts";
 import * as jobs from "./jobs.ts";
 import * as trace from "./trace.ts";
 import { EDIT_EVENT } from "./edit_event.ts";
@@ -182,10 +183,42 @@ function turnStarts(app: App, id: string): void {
   began.set(id, { rev: live.rev, project: live.project });
 }
 
+/** Whether the agent's last answer claimed all effect renders are already done (#53). */
+export const CLAIMED_RENDERED = /\b(?:nothing is still rendering|all (?:effects?|graphics?) (?:are |have )?(?:already )?rendered|all renders? (?:are |have )?(?:done|finished|complete)|no (?:effects?|graphics?) (?:are )?(?:still )?rendering)\b/iu;
+
+/** Unrendered or failed timeline effects to report at turn end (#53): kicks off any stranded renders too. */
+export function unrenderedIssues(app: App, id: string, lastAgentText: string): Record<string, unknown>[] {
+  const states = effects.renderStates(app, id);
+  const pending = states.filter((one) => !one.fresh);
+  if (pending.length === 0) return [];
+  if (pending.some((one) => one.state === null)) effects.ensureRendering(app, id);
+  const failed = pending.filter((one) => one.state !== null && (one.state.startsWith("its render failed") || one.state.startsWith("not made yet")));
+  const claimedDone = CLAIMED_RENDERED.test(lastAgentText);
+  if (failed.length === 0 && !claimedDone) return [];
+  const listed = (failed.length > 0 ? failed : pending).slice(0, 12).map((one) => `${one.name} (${one.state ?? "waiting to render"})`);
+  const extra = (failed.length > 0 ? failed : pending).length - listed.length;
+  return [
+    {
+      kind: "unrendered_effects",
+      count: pending.length,
+      failed: failed.length,
+      effects: listed,
+      ...(extra > 0 ? { more: extra } : {}),
+      fix: failed.length > 0
+        ? "Fix the failing effect(s) above so they render cleanly."
+        : `${pending.length} timeline effect${pending.length === 1 ? "" : "s"} ${pending.length === 1 ? "has" : "have"} not finished rendering yet (queued now). Do not tell the person nothing is still rendering until they are rendered.`,
+    },
+  ];
+}
+
 /** A turn of the project's ended: its check starts when the person started it, the add-on is on and the edit changed. */
 function turnEnds(app: App, id: string): void {
   const from = began.get(id);
   const live = app.store.get(id);
+  // Kick off any stranded unqueued effect renders whenever a turn changes the project, even without the end-check add-on (#53).
+  if (from !== undefined && live !== null && live.rev !== from.rev && effects.renderStates(app, id).some((one) => !one.fresh && one.state === null)) {
+    effects.ensureRendering(app, id);
+  }
   if (from === undefined || live === null || !addons.has(live.project, NAME)) {
     began.delete(id);
     return;
@@ -236,14 +269,17 @@ async function runChecked(app: App, id: string, from: Project): Promise<void> {
       if (!on()) return;
     }
     if (!on() || result === null) return;
-    trace.attrs({ issues: result.issues.length });
-    if (result.issues.length === 0) {
+    const panel = seams.agentPanel(app);
+    const entries = (panel.turn?.(id).entries ?? []) as readonly { kind?: string; text?: string }[];
+    const lastAgentText = entries.findLast((one) => one.kind === "assistant" && typeof one.text === "string" && one.text.trim() !== "")?.text ?? "";
+    const issues = [...result.issues, ...unrenderedIssues(app, id, lastAgentText)];
+    trace.attrs({ issues: issues.length });
+    if (issues.length === 0) {
       checks.delete(id);
       began.delete(id);
       diag.info("end check", `${id}: nothing wrong where the turn changed the edit`);
       return;
     }
-    const panel = seams.agentPanel(app);
     const running = () => panel.turn?.(id).running === true;
     // A turn started as it finished (a message of the person's): theirs goes first, and its end checks again.
     if (running()) return void checks.delete(id);
@@ -253,9 +289,9 @@ async function runChecked(app: App, id: string, from: Project): Promise<void> {
     checks.delete(id);
     // Let go only now: the woken turn's start keeps the edit as it is then, and is never checked itself.
     began.delete(id);
-    const kinds = [...new Set(result.issues.map((issue) => String(issue.kind)))].join(", ");
-    diag.info("end check", `${id}: ${result.issues.length} wrong where the turn changed the edit (${kinds}); the agent is told`);
-    await panel.send(id, EDIT_EVENT, null, null, wakeText(result.issues));
+    const kinds = [...new Set(issues.map((issue) => String(issue.kind)))].join(", ");
+    diag.info("end check", `${id}: ${issues.length} wrong where the turn changed the edit (${kinds}); the agent is told`);
+    await panel.send(id, EDIT_EVENT, null, null, wakeText(issues));
   } catch (error) {
     if (on()) checks.delete(id);
     diag.warn("end check", `${id}: ${diag.messageOf(error)}`);

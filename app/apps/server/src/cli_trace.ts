@@ -11,7 +11,7 @@
 import fs from "node:fs";
 
 import * as accounts from "./accounts.ts";
-import { api, flags, health, listening, target, width } from "./cli_client.ts";
+import { api, checkFlags, flags, health, listening, target, wantHelp, width } from "./cli_client.ts";
 import * as logRead from "./log_read.ts";
 import { join } from "./paths.ts";
 import type { SpanRecord } from "./trace.ts";
@@ -19,13 +19,31 @@ import * as traceRead from "./trace_read.ts";
 
 type Flags = ReturnType<typeof flags>;
 
+const TRACE_USAGE: Record<string, string> = {
+  logs: "usage: edit logs [-f|--follow] [-n N|--lines N] [--area a,b] [--since 2h] [--grep re] [--level warn|error] [--job <id>] [--mac <name>] [--json]",
+  timeline: "usage: edit timeline <export|turn|task id, job key or project> [--since 7d] [--mac <name>] [--json]",
+  timings: "usage: edit timings [--category export,turn] [--since 1d] [--name pattern] [--mac <name>] [--json]",
+};
+
 /** Runs `edit logs|timeline|timings …` (`args` with the command first). */
 export async function run(args: string[]): Promise<void> {
   const [command, ...rest] = args;
   const given = flags(rest.flatMap((arg) => (arg === "-f" ? ["--follow"] : [arg])));
   try {
-    if (command === "timeline") return await timelineCommand(given);
-    if (command === "timings") return await timingsCommand(given);
+    const usage = TRACE_USAGE[command ?? "logs"] ?? TRACE_USAGE.logs!;
+    if (wantHelp(given)) {
+      console.log(usage);
+      return;
+    }
+    if (command === "timeline") {
+      checkFlags(given, ["since", "mac"], usage);
+      return await timelineCommand(given);
+    }
+    if (command === "timings") {
+      checkFlags(given, ["category", "since", "name", "mac"], usage);
+      return await timingsCommand(given);
+    }
+    checkFlags(given, ["follow", "n", "lines", "area", "since", "grep", "level", "job", "mac"], usage);
     return await logsCommand(given);
   } catch (error) {
     console.error(`edit: ${error instanceof Error ? error.message : String(error)}`);

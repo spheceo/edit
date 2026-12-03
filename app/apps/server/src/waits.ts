@@ -37,15 +37,28 @@ import * as reviews from "./reviews.ts";
 import type { AgentPanel } from "./seams.ts";
 import { agentStep, turnStatus, workingLine } from "./turn_status.ts";
 import { BUILD } from "./version.ts";
+import * as writerImports from "./writer/imports.ts";
+import * as writerJobs from "./writer/jobs.ts";
+import * as writerReviews from "./writer/reviews.ts";
+import * as writerStore from "./writer/store.ts";
 
-export const WHATS = ["render", "export", "review", "full", "task", "agent", "notes", "idle", "import"] as const;
+export const WHATS = ["render", "export", "review", "full", "task", "agent", "notes", "feedback", "idle", "import", "script"] as const;
 export type What = (typeof WHATS)[number];
+
+/** Default quiet period for `edit wait feedback` (30 minutes of no new reviewer comments/replies). */
+export const DEFAULT_FEEDBACK_IDLE_MS = 30 * 60_000;
 
 export interface Spec {
   what: What;
   project?: string;
+  /** Writer script id, for `what: "script"` or Writer script review waits (`notes` / `feedback`). */
+  script?: string;
   task?: string;
   effect?: string;
+  /** Quiet period (ms) after the last reviewer comment/reply before `notes`/`feedback` completes (0 = immediate). */
+  idleMs?: number;
+  /** For `notes`/`feedback`: also count already-open reviewer notes created before `since`. */
+  open?: boolean;
   /** When the wait began (ms): what ended before it, by more than `RECENT_MS`, isn't what's waited on. */
   since: number;
 }
@@ -273,6 +286,106 @@ function turnNow(app: App, project: string, since?: number): Outcome {
   return { state: "done", line: said?.text ? `the agent's turn ended: ${said.text.replace(/\s+/gu, " ").slice(0, 400)}` : "the agent isn't working on it", data: { said: said?.text ?? null } };
 }
 
+/** Human-readable minutes/seconds for feedback quiet windows ("30m", "1h 15m", "45s"). */
+function quietWords(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return rem === 0 ? `${h}h` : `${h}h ${rem}m`;
+}
+
+/**
+ * Checks review feedback for either an Edit project (`spec.project`) or a Writer script (`spec.script`).
+ * When `idleMs > 0` (default 30m for `feedback`, opt-in `--idle` for `notes`), waits until at least one relevant
+ * open reviewer comment exists AND no new reviewer comments or replies have landed for `idleMs` (overnight jobs).
+ */
+export function checkFeedback(app: App, spec: Spec, now = Date.now()): Outcome {
+  const home = app.store.home;
+  const idleMs = spec.idleMs ?? (spec.what === "feedback" ? DEFAULT_FEEDBACK_IDLE_MS : 0);
+  const includeOpen = spec.open === true;
+  type Item = { id: string; parentId: string | null; status: string; fromApp: boolean; author: string; text: string; createdAt: number; updatedAt: number };
+  let items: Item[];
+  let url: string | null = null;
+  let hasReview = false;
+  if (spec.script !== undefined) {
+    const data = writerStore.dataDir(home);
+    let scriptReview: { url?: string } | undefined;
+    try {
+      scriptReview = writerStore.read(writerStore.scriptDir(data, spec.script)).review ?? undefined;
+    } catch {
+      return { state: "none", line: `no Writer script ${spec.script}` };
+    }
+    hasReview = scriptReview !== undefined;
+    url = scriptReview?.url ?? null;
+    items = writerReviews
+      .notesOf(data, spec.script)
+      .filter((n) => n.deleted !== true)
+      .map((n) => ({
+        id: n.id,
+        parentId: n.parentId ?? null,
+        status: n.status,
+        fromApp: n.fromApp === true,
+        author: n.author,
+        text: n.text,
+        createdAt: n.createdAt,
+        updatedAt: n.updatedAt || n.createdAt,
+      }));
+  } else {
+    const project = spec.project ?? "";
+    const state = reviews.read(home);
+    hasReview = state.shared[project] !== undefined;
+    url = state.shared[project]?.url ?? null;
+    items = Object.values(state.notes)
+      .filter((n) => n.project === project)
+      .map((n) => ({
+        id: n.id,
+        parentId: n.parentId ?? null,
+        status: n.status,
+        fromApp: n.fromApp === true,
+        author: n.author,
+        text: n.text,
+        createdAt: n.createdAt,
+        updatedAt: n.updatedAt || n.createdAt,
+      }));
+  }
+  const reviewerItems = items.filter((n) => !n.fromApp);
+  // Any reviewer reply since `since` counts as fresh activity on its parent thread too.
+  const freshReplyParents = new Set(reviewerItems.filter((n) => n.parentId !== null && n.createdAt >= spec.since).map((n) => n.parentId!));
+  const roots = reviewerItems.filter(
+    (n) => n.parentId === null && n.status === "open" && (includeOpen || n.createdAt >= spec.since || freshReplyParents.has(n.id)),
+  );
+  if (roots.length === 0) {
+    if (!hasReview) return { state: "none", line: spec.script !== undefined ? "that script has no review link yet (edit script share makes one)" : "it has no review link here (edit export --review makes one)" };
+    return {
+      state: "pending",
+      line: idleMs > 0 ? `waiting for feedback (will wait ${quietWords(idleMs)} of quiet after the last comment)` : "no new notes yet (Edit looks every 2 minutes)",
+    };
+  }
+  const rootIds = new Set(roots.map((n) => n.id));
+  // Latest reviewer activity across the matched open threads (root notes + any reviewer replies on them).
+  const active = reviewerItems.filter((n) => rootIds.has(n.id) || (n.parentId !== null && rootIds.has(n.parentId)) || n.createdAt >= spec.since);
+  const lastAt = active.reduce((max, n) => Math.max(max, n.createdAt, n.updatedAt), 0);
+  const who = [...new Set(roots.map((n) => n.author).filter((a) => a !== ""))].join(", ") || "reviewer";
+  const quietMs = Math.max(0, now - lastAt);
+  if (idleMs > 0 && quietMs < idleMs) {
+    const leftMs = idleMs - quietMs;
+    return {
+      state: "pending",
+      line: `${roots.length} note${roots.length === 1 ? "" : "s"} from ${who} (last ${quietWords(quietMs)} ago); waiting ${quietWords(leftMs)} more of quiet`,
+      data: { notes: roots.map((n) => n.id), count: roots.length, lastAt, quietMs, remainingMs: leftMs, url },
+    };
+  }
+  const firstText = roots[0]!.text.replace(/\s+/gu, " ").slice(0, 200);
+  return {
+    state: "done",
+    line: `${roots.length} ${includeOpen ? "open" : "new"} note${roots.length === 1 ? "" : "s"} from ${who}${idleMs > 0 ? ` (quiet ${quietWords(quietMs)})` : ""}: “${firstText}”${roots.length > 1 ? " …" : ""}`,
+    data: { notes: roots.map((n) => n.id), count: roots.length, authors: [...new Set(roots.map((n) => n.author))], lastAt, quietMs, url },
+  };
+}
+
 /** Where what's waited on stands now. */
 export async function check(app: App, spec: Spec): Promise<Outcome> {
   const home = app.store.home;
@@ -287,6 +400,8 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       if (failed !== undefined) return { state: "failed", line: `${failed.name}: ${failed.state}`, data: { effect: failed.name } };
       if (mine.every((one) => one.fresh)) return { state: "done", line: `${mine.map((one) => one.name).join(", ")} rendered: what plays and exports is current`, data: { effects: mine.map((one) => one.name) } };
       const waiting = mine.filter((one) => !one.fresh);
+      // Start any waiting renders that aren't currently queued/running so `edit wait render` never sits idle (#53).
+      if (waiting.some((one) => one.state === null)) effects.ensureRendering(app, project, spec.effect);
       return { state: "pending", line: effects.renderingLine(project, new Set(waiting.map((one) => one.name))) ?? `${waiting.map((one) => one.name).join(", ")} waiting to render` };
     }
     case "export": {
@@ -370,15 +485,51 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       if (first !== undefined) return { state: "pending", line: first.why === null ? "its first message waits for its import" : `its first message waits for an agent slot: ${first.why}` };
       return turn;
     }
-    case "notes": {
-      const state = reviews.read(home);
-      const fresh = Object.values(state.notes).filter((note) => note.project === project && note.parentId === null && note.status === "open" && note.fromApp !== true && note.createdAt >= spec.since);
-      if (fresh.length > 0) {
-        const who = [...new Set(fresh.map((note) => note.author))].join(", ");
-        return { state: "done", line: `${fresh.length} new note${fresh.length === 1 ? "" : "s"} from ${who}: “${fresh[0]!.text.replace(/\s+/gu, " ").slice(0, 200)}”${fresh.length > 1 ? " …" : ""}`, data: { notes: fresh.map((note) => note.id), url: state.shared[project]?.url ?? null } };
+    case "notes":
+    case "feedback": {
+      return checkFeedback(app, spec);
+    }
+    case "script": {
+      const scriptId = spec.script ?? spec.project ?? "";
+      const data = writerStore.dataDir(home);
+      let loaded: ReturnType<typeof writerStore.read>;
+      try {
+        loaded = writerStore.read(writerStore.scriptDir(data, scriptId));
+      } catch {
+        return { state: "none", line: `no Writer script ${scriptId} (edit scripts lists them)` };
       }
-      if (state.shared[project] === undefined) return { state: "none", line: "it has no review link here (edit export --review makes one)" };
-      return { state: "pending", line: "no new notes yet (Edit looks every 2 minutes)" };
+      if (writerImports.importing(scriptId)) {
+        return { state: "pending", line: `importing ${loaded.title}${loaded.stage ? `: ${loaded.stage}` : ""}` };
+      }
+      const share = writerReviews.shareState(scriptId);
+      if (share.sharing) {
+        return { state: "pending", line: `sharing ${loaded.title}: ${String(share.sharing)}` };
+      }
+      const job = writerJobs.status(data, scriptId);
+      if (job?.running === true) {
+        return { state: "pending", line: job.stage || `working on ${loaded.title}` };
+      }
+      if (share.shareFailed && share.shareFailed.at >= spec.since - RECENT_MS) {
+        return { state: "failed", line: `share failed: ${share.shareFailed.error}` };
+      }
+      if (job !== null && !job.running && (job.finishedAt ?? 0) >= spec.since - RECENT_MS) {
+        if (job.error) return { state: "failed", line: job.error };
+        const proposals = (loaded.proposals ?? []).length;
+        const report = (job.report ?? "").replace(/\s+/gu, " ").trim();
+        return {
+          state: "done",
+          line: report || `${loaded.title} done${proposals > 0 ? ` (${proposals} proposal${proposals === 1 ? "" : "s"} pending)` : ""}`,
+          data: { report: job.report ?? null, proposals, revision: loaded.revision, url: loaded.review?.url ?? null, version: loaded.review?.version ?? null },
+        };
+      }
+      if (loaded.review !== undefined && loaded.review !== null && (loaded.review.sharedAt ?? 0) >= spec.since - RECENT_MS) {
+        return {
+          state: "done",
+          line: `${loaded.review.url} v${loaded.review.version}`,
+          data: { url: loaded.review.url, version: loaded.review.version, revision: loaded.revision },
+        };
+      }
+      return { state: "none", line: `no build, revision, or share of ${loaded.title} is running or just ended` };
     }
     case "import": {
       // A script's import (`edit new --wait`, #39): in, or asking the person something (that ends it: it waits on them).
@@ -411,11 +562,29 @@ export function specOf(given: Record<string, unknown>): Spec {
   if (typeof what !== "string" || !(WHATS as readonly string[]).includes(what)) throw bad(`wait for one of: ${WHATS.join(", ")}`);
   const text = (name: string) => (typeof given[name] === "string" && given[name] !== "" ? (given[name] as string) : undefined);
   const project = text("project");
+  const script = text("script");
   const task = text("task");
   if (what === "task" && task === undefined) throw bad("Name the task.");
-  if (what !== "task" && what !== "idle" && project === undefined) throw bad("Name the project.");
+  if (what === "script" && script === undefined && project === undefined) throw bad("Name the script.");
+  if (what === "notes" || what === "feedback") {
+    if (project === undefined && script === undefined) throw bad("Name the project or Writer script.");
+  } else if (what !== "task" && what !== "idle" && what !== "script" && project === undefined) {
+    throw bad("Name the project.");
+  }
   const since = Number(given.since);
-  return { what: what as What, ...(project === undefined ? {} : { project }), ...(task === undefined ? {} : { task }), ...(text("effect") === undefined ? {} : { effect: text("effect")! }), since: Number.isFinite(since) && since > 0 ? since : Date.now() };
+  const idleRaw = given.idle_ms ?? given.idleMs;
+  const idleNum = idleRaw === undefined || idleRaw === "" ? undefined : Number(idleRaw);
+  const open = given.open === true || given.open === "1" || given.open === "true";
+  return {
+    what: what as What,
+    ...(project === undefined ? {} : { project }),
+    ...(script === undefined ? {} : { script }),
+    ...(task === undefined ? {} : { task }),
+    ...(text("effect") === undefined ? {} : { effect: text("effect")! }),
+    ...(idleNum !== undefined && Number.isFinite(idleNum) && idleNum >= 0 ? { idleMs: idleNum } : {}),
+    ...(open ? { open: true } : {}),
+    since: Number.isFinite(since) && since > 0 ? since : Date.now(),
+  };
 }
 
 /** How long a wait goes on not being able to tell (the relay down, the farm not answering) before it ends as failed. */
@@ -602,7 +771,18 @@ function writeWatches(home: string, watches: Watch[]): void {
 
 /** What a watch is of, in words: "review of Boyfriends". */
 function watchTitle(app: App, spec: Spec): string {
-  const name = spec.project === undefined ? null : (app.store.get(spec.project)?.project.name ?? spec.project);
+  const name =
+    spec.project !== undefined
+      ? (app.store.get(spec.project)?.project.name ?? spec.project)
+      : spec.script !== undefined
+        ? (() => {
+            try {
+              return writerStore.read(writerStore.scriptDir(writerStore.dataDir(app.store.home), spec.script)).title;
+            } catch {
+              return spec.script;
+            }
+          })()
+        : null;
   return spec.what === "task" ? `task ${spec.task ?? ""}` : spec.what === "idle" ? "this machine going idle" : `${spec.what}${spec.effect ? ` (${spec.effect})` : ""} of ${name ?? "?"}`;
 }
 

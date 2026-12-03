@@ -1,0 +1,270 @@
+// `edit scripts` and `edit script` (#54): Writer script commands mirroring `edit projects` / `edit project`.
+//
+//   edit scripts                                         id · short · title · channel · status · review link
+//   edit script <id|review link> [--outline]             stage, revision, pending proposals (before → after), review version;
+//                                                        --outline shows cut-ins with role and clips with length and words
+//   edit script revise <id|link> "<request>" [--wait]    start a revision (with --wait, follows to completion and prints proposals)
+//   edit script proposals <id|link> [accept|reject] [<pid>…]  list, accept or reject pending wording proposals
+//   edit script share <id|link> [--wait]                 publish a new version to the review link
+
+import { ago, api, checkFlags, clip, flags, resolveWriterScript, table, wantHelp, width, type WriterScriptRef } from "./cli_client.ts";
+import { duration, waitAndSay } from "./cli_wait.ts";
+import { shortId } from "./short_id.ts";
+
+export const SCRIPTS_USAGE = "usage: edit scripts [--json]";
+export const SCRIPT_USAGE = `usage:
+  edit script <id|review link> [--outline] [--json]
+  edit script revise <id|review link> "<request>" [--wait] [--timeout 1h] [--notify] [--json]
+  edit script proposals <id|review link> [accept|reject] [<pid>…] [--json]
+  edit script share <id|review link> [--wait] [--timeout 1h] [--notify] [--json]`;
+
+interface Proposal {
+  id: string;
+  cutIn: string;
+  before?: string;
+  after: string;
+}
+
+interface ScriptDetail {
+  id: string;
+  title: string;
+  channel?: string | null;
+  status: string;
+  stage?: string | null;
+  revision: number;
+  review?: { url: string; version: number; sharedAt?: number } | null;
+  proposals?: Proposal[];
+  clips?: { id: string; kind?: string; narration?: string }[];
+  edit?: { project: string } | null;
+  sharing?: string | null;
+}
+
+interface BuildInfo {
+  running: boolean;
+  stage?: string;
+  report?: string | null;
+  error?: string | null;
+}
+
+interface OutlineFootage {
+  id: string;
+  short: string;
+  title: string;
+  commentary: false;
+  durationMs: number;
+  items: (
+    | { index: number; id: string; kind: "cut-in"; role: string; narration: string; proposal?: { id: string; after: string }; notes: string[] }
+    | { index: number; id: string; kind: "clip"; startMs: number; endMs: number; durationMs: number; part: string | null; words: string; wordCount: number; notes: string[] }
+  )[];
+}
+
+interface OutlineCommentary {
+  id: string;
+  short: string;
+  title: string;
+  commentary: true;
+  sections: { index: number; heading: string; paragraphs: { index: number; id: string | null; words: number; clips: number; text: string }[] }[];
+}
+
+function clock(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(s / 60);
+  const rem = String(s % 60).padStart(2, "0");
+  return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}:${rem}` : `${m}:${rem}`;
+}
+
+/** Formats `edit scripts` table. */
+export function scriptsTable(scripts: readonly WriterScriptRef[], room = width()): string {
+  if (scripts.length === 0) return "No Writer scripts yet";
+  return table(
+    scripts.map((one) => ({
+      short: one.short,
+      id: one.id,
+      title: one.title,
+      channel: one.channel ?? "",
+      status: one.building ? "working" : one.sharing ? "sharing" : one.proposalsCount > 0 ? `${one.status} (${one.proposalsCount} prop.)` : one.status,
+      review: one.reviewUrl ?? "",
+      changed: ago(one.updatedAt),
+    })),
+    ["short", "title", "channel", "status", "review", "changed", "id"],
+    ["title", "review", "id"],
+    room,
+  );
+}
+
+/** Formats pending proposals with before → after and the accept command. */
+export function proposalsText(script: ScriptDetail, short = shortId(script.id)): string {
+  const list = script.proposals ?? [];
+  if (list.length === 0) return "No pending proposals";
+  const byClip = new Map((script.clips ?? []).map((c) => [c.id, (c.narration ?? "").trim()]));
+  const lines = list.map((p) => {
+    const before = (p.before ?? byClip.get(p.cutIn) ?? "").replace(/\s+/gu, " ").trim();
+    const after = p.after.replace(/\s+/gu, " ").trim();
+    return `  ${p.id}\n    before: ${before || "(empty)"}\n    after:  ${after}`;
+  });
+  return [`Pending proposals (${list.length}):`, ...lines, `Accept all: edit script proposals ${short} accept  (or: reject, or pass specific proposal ids)`].join("\n");
+}
+
+/** Formats `edit script <id>` summary. */
+export function scriptDetailText(script: ScriptDetail, build: BuildInfo | null, ref: WriterScriptRef): string {
+  const short = shortId(script.id);
+  const lines = [
+    `${script.title} · ${short} · ${script.id}`,
+    `Channel ${script.channel ?? "none"} · status ${script.status}${script.stage ? ` (${script.stage})` : ""} · rev ${script.revision}`,
+  ];
+  if (script.review) lines.push(`Review: ${script.review.url} (v${script.review.version})`);
+  else lines.push("Review: not shared yet (edit script share)");
+  if (ref.editProject) lines.push(`Edit project: ${ref.editProject.name} (${ref.editProject.short} · ${ref.editProject.id})`);
+  if (script.sharing) lines.push(`Sharing: ${script.sharing}`);
+  if (build?.running) lines.push(`Working: ${build.stage || "running"}`);
+  else if (build?.error) lines.push(`Last run failed: ${build.error}`);
+  else if (build?.report) lines.push(`Last report: ${build.report.replace(/\s+/gu, " ").slice(0, 240)}`);
+  if ((script.proposals ?? []).length > 0) lines.push("", proposalsText(script, short));
+  return lines.join("\n");
+}
+
+/** Formats `edit script <id> --outline`. */
+export function outlineText(outline: OutlineFootage | OutlineCommentary, room = width()): string {
+  if (outline.commentary) {
+    const lines = [`${outline.title} (${outline.short}) — commentary outline`];
+    for (const sec of outline.sections) {
+      lines.push("", `## ${sec.index}. ${sec.heading}`);
+      for (const p of sec.paragraphs) {
+        lines.push(`  p${p.index} (${p.words} words${p.clips > 0 ? `, ${p.clips} clips` : ""}): ${clip(p.text.replace(/\s+/gu, " "), Math.max(40, room - 28))}`);
+      }
+    }
+    return lines.join("\n");
+  }
+  const lines = [`${outline.title} (${outline.short}) — ${clock(outline.durationMs)} · ${outline.items.length} items`];
+  for (const item of outline.items) {
+    if (item.kind === "cut-in") {
+      const text = item.narration === "" ? "(empty)" : `"${item.narration.replace(/\s+/gu, " ")}"`;
+      lines.push(`  i${item.index}  cut-in [${item.role}]  ${clip(text, Math.max(40, room - 32))}`);
+      if (item.proposal) lines.push(`       pending proposal (${item.proposal.id}): "${clip(item.proposal.after.replace(/\s+/gu, " "), Math.max(40, room - 36))}"`);
+    } else {
+      const len = `${(item.durationMs / 1000).toFixed(1)}s`;
+      const part = item.part ? ` · ${clip(item.part, 24)}` : "";
+      const words = item.words === "" ? "(no words)" : `"${item.words.replace(/\s+/gu, " ")}"`;
+      lines.push(`  i${item.index}  clip [${clock(item.startMs)}–${clock(item.endMs)}, ${len}${part}] (${item.wordCount}w)  ${clip(words, Math.max(32, room - 48))}`);
+    }
+    for (const note of item.notes) lines.push(`       note: ${note}`);
+  }
+  return lines.join("\n");
+}
+
+/** Runs `edit scripts` or `edit script …` (`args[0]` is `scripts` or `script`). */
+export async function run(args: string[]): Promise<void> {
+  const [command, ...rest] = args;
+  const given = flags(rest);
+  if (command === "scripts") {
+    if (wantHelp(given)) {
+      console.log(SCRIPTS_USAGE);
+      return;
+    }
+    checkFlags(given, [], SCRIPTS_USAGE);
+    if (given.rest.length > 0) throw new Error(SCRIPTS_USAGE);
+    const { scripts } = await api<{ scripts: WriterScriptRef[] }>("GET", "/api/host/writer-scripts");
+    console.log(given.json ? JSON.stringify(scripts, null, 2) : scriptsTable(scripts));
+    return;
+  }
+  if (wantHelp(given)) {
+    console.log(SCRIPT_USAGE);
+    return;
+  }
+  const [first, ...more] = given.rest;
+  if (first === undefined) throw new Error(SCRIPT_USAGE);
+
+  if (first === "revise") {
+    checkFlags(given, ["wait", "timeout", "notify"], SCRIPT_USAGE);
+    const [ref, ...words] = more;
+    if (ref === undefined || words.length === 0) throw new Error('usage: edit script revise <id|review link> "<request>" [--wait] [--timeout 1h] [--notify]');
+    const found = await resolveWriterScript(ref);
+    const started = await api<BuildInfo>("POST", `/api/writer/scripts/${encodeURIComponent(found.id)}/revise`, { request: words.join(" ") });
+    if (!given.has("wait")) {
+      console.log(given.json ? JSON.stringify({ script: found.id, short: found.short, status: started }, null, 2) : `${found.title} (${found.short}): revision started (${started.stage ?? "running"}). Follow with: edit wait script ${found.short}`);
+      return;
+    }
+    const timeoutText = given.get("timeout");
+    const timeoutMs = timeoutText === undefined ? null : duration(timeoutText);
+    if (timeoutMs === null && timeoutText !== undefined) throw new Error(`--timeout ${timeoutText}: say it as 2h, 90m, 1h30m or 45s`);
+    const code = await waitAndSay({ what: "script", script: found.id }, { name: found.title, timeoutMs, notify: given.has("notify"), json: given.json });
+    if (code !== 0) process.exit(code);
+    if (!given.json) {
+      const after = await api<ScriptDetail>("GET", `/api/writer/scripts/${encodeURIComponent(found.id)}`).catch(() => null);
+      if (after !== null && (after.proposals ?? []).length > 0) console.log(`\n${proposalsText(after, found.short)}`);
+    }
+    return;
+  }
+
+  if (first === "proposals") {
+    checkFlags(given, [], SCRIPT_USAGE);
+    const [ref, action, ...pids] = more;
+    if (ref === undefined) throw new Error("usage: edit script proposals <id|review link> [accept|reject] [<pid>…]");
+    const found = await resolveWriterScript(ref);
+    const detail = await api<ScriptDetail>("GET", `/api/writer/scripts/${encodeURIComponent(found.id)}`);
+    const pending = detail.proposals ?? [];
+    if (action === undefined) {
+      console.log(given.json ? JSON.stringify({ script: found.id, revision: detail.revision, proposals: pending }, null, 2) : proposalsText(detail, found.short));
+      return;
+    }
+    if (action !== "accept" && action !== "reject") throw new Error(`action must be accept or reject, not "${action}"`);
+    if (pending.length === 0) {
+      console.log(given.json ? JSON.stringify({ script: found.id, revision: detail.revision, resolved: 0 }, null, 2) : `${found.title} (${found.short}): no pending proposals`);
+      return;
+    }
+    const chosen = pids.length > 0 ? pids : pending.map((p) => p.id);
+    const updated = await api<ScriptDetail>("POST", `/api/writer/scripts/${encodeURIComponent(found.id)}/proposals`, {
+      revision: detail.revision,
+      proposals: chosen,
+      accept: action === "accept",
+    });
+    console.log(
+      given.json
+        ? JSON.stringify({ script: found.id, action, count: chosen.length, revision: updated.revision, remaining: (updated.proposals ?? []).length }, null, 2)
+        : `${found.title} (${found.short}): ${action === "accept" ? "accepted" : "rejected"} ${chosen.length} proposal${chosen.length === 1 ? "" : "s"} (rev ${updated.revision}; ${(updated.proposals ?? []).length} left)`,
+    );
+    return;
+  }
+
+  if (first === "share") {
+    checkFlags(given, ["wait", "timeout", "notify"], SCRIPT_USAGE);
+    const [ref] = more;
+    if (ref === undefined || more.length > 1) throw new Error("usage: edit script share <id|review link> [--wait] [--timeout 1h] [--notify]");
+    const found = await resolveWriterScript(ref);
+    const started = await api<ScriptDetail>("POST", `/api/writer/scripts/${encodeURIComponent(found.id)}/share`, {});
+    if (!given.has("wait")) {
+      const words = started.sharing
+        ? `${found.title} (${found.short}): sharing (${started.sharing}). Follow with: edit wait script ${found.short}`
+        : started.review
+          ? `${found.title} (${found.short}): shared ${started.review.url} (v${started.review.version})`
+          : `${found.title} (${found.short}): share started`;
+      console.log(given.json ? JSON.stringify({ script: found.id, short: found.short, review: started.review ?? null, sharing: started.sharing ?? null }, null, 2) : words);
+      return;
+    }
+    if (!started.sharing && started.review) {
+      console.log(given.json ? JSON.stringify({ script: found.id, url: started.review.url, version: started.review.version }, null, 2) : `${started.review.url} v${started.review.version}`);
+      return;
+    }
+    const timeoutText = given.get("timeout");
+    const timeoutMs = timeoutText === undefined ? null : duration(timeoutText);
+    if (timeoutMs === null && timeoutText !== undefined) throw new Error(`--timeout ${timeoutText}: say it as 2h, 90m, 1h30m or 45s`);
+    const code = await waitAndSay({ what: "script", script: found.id }, { name: found.title, timeoutMs, notify: given.has("notify"), json: given.json });
+    if (code !== 0) process.exit(code);
+    return;
+  }
+
+  // `edit script <id|review link> [--outline]`
+  checkFlags(given, ["outline"], SCRIPT_USAGE);
+  if (more.length > 0) throw new Error(SCRIPT_USAGE);
+  const found = await resolveWriterScript(first);
+  if (given.has("outline")) {
+    const outline = await api<OutlineFootage | OutlineCommentary>("GET", `/api/host/writer-scripts/${encodeURIComponent(found.id)}/outline`);
+    console.log(given.json ? JSON.stringify(outline, null, 2) : outlineText(outline));
+    return;
+  }
+  const [detail, build] = await Promise.all([
+    api<ScriptDetail>("GET", `/api/writer/scripts/${encodeURIComponent(found.id)}`),
+    api<BuildInfo | null>("GET", `/api/writer/scripts/${encodeURIComponent(found.id)}/build`).catch(() => null),
+  ]);
+  console.log(given.json ? JSON.stringify({ ...detail, build, editProject: found.editProject }, null, 2) : scriptDetailText(detail, build, found));
+}

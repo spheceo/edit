@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { resolve } from "node:path";
 
-import { api, flags, resolveProject, table, target } from "./cli_client.ts";
+import { api, checkFlags, flags, resolveProject, table, target, wantHelp } from "./cli_client.ts";
 import { join, parent } from "./paths.ts";
 import declared from "./mcp/tools.json" with { type: "json" };
 
@@ -118,20 +118,32 @@ export function helpOf(one: Declared): string {
   return [`${one.name}: ${one.description}`, "", rows.length === 0 ? "No arguments." : table(rows, ["argument", "type", "what"]), "", `Example: ${exampleOf(one)}`, ...(READ_WITH[one.name] === undefined ? [] : [`To read it: ${READ_WITH[one.name]}`])].join("\n");
 }
 
+const TOOL_USAGE = "usage: edit tool <name> ['<json>'] [--project <id>] [-o <file>], edit tool <name> --help, or edit tool --list";
+const FRAME_USAGE = "usage: edit frame <project> <time> [-o <file>] (time: 12.5 seconds, 1:02.5, or 300f for a frame)";
+const SHEET_USAGE = "usage: edit sheet <project> <start> <end> [-n 12] [-o <file>] (seconds, or 1:02.5)";
+
 async function tool(given: Flags): Promise<void> {
   const [name, json] = given.rest;
   if (given.has("list") || name === "help" || name === "list") {
+    checkFlags(given, ["list"], TOOL_USAGE);
     const rows = TOOLS.map((one) => ({ name: one.name, what: firstLine(one.description) }));
     console.log(given.json ? JSON.stringify(TOOLS.map((one) => ({ name: one.name, description: one.description })), null, 2) : `${table(rows, ["name", "what"])}\n${LIST_FOOTER}`);
     return;
   }
-  if (name === undefined) throw new Error("usage: edit tool <name> ['<json>'] [--project <id>] [-o <file>], edit tool <name> --help, or edit tool --list");
+  if (name === undefined) {
+    if (wantHelp(given)) {
+      console.log(TOOL_USAGE);
+      return;
+    }
+    throw new Error(TOOL_USAGE);
+  }
   const one = TOOLS.find((candidate) => candidate.name === name);
-  if (given.has("help") || given.has("h")) {
+  if (wantHelp(given)) {
     if (one === undefined) throw new Error(`no tool ${name} (edit tool --list lists them)`);
     console.log(given.json ? JSON.stringify(one, null, 2) : helpOf(one));
     return;
   }
+  checkFlags(given, ["project", "o", "out"], TOOL_USAGE);
   let args: Record<string, unknown> = {};
   if (json !== undefined) {
     try {
@@ -147,8 +159,13 @@ async function tool(given: Flags): Promise<void> {
 
 /** `edit frame <id> <time>`. */
 async function frame(given: Flags): Promise<void> {
+  if (wantHelp(given)) {
+    console.log(FRAME_USAGE);
+    return;
+  }
+  checkFlags(given, ["o", "out"], FRAME_USAGE);
   const [query, at] = given.rest;
-  if (query === undefined || at === undefined) throw new Error("usage: edit frame <project> <time> [-o <file>] (time: 12.5 seconds, 1:02.5, or 300f for a frame)");
+  if (query === undefined || at === undefined) throw new Error(FRAME_USAGE);
   const { id } = await resolveProject(query);
   const frameNumber = /^(?:f(\d+)|(\d+)f)$/iu.exec(at);
   const where = frameNumber !== null ? { frame: Number(frameNumber[1] ?? frameNumber[2]) } : { time: seconds(at) };
@@ -157,8 +174,13 @@ async function frame(given: Flags): Promise<void> {
 
 /** `edit sheet <id> <start> <end>`. */
 async function sheet(given: Flags): Promise<void> {
+  if (wantHelp(given)) {
+    console.log(SHEET_USAGE);
+    return;
+  }
+  checkFlags(given, ["n", "count", "o", "out"], SHEET_USAGE);
   const [query, from, to] = given.rest;
-  if (query === undefined || from === undefined || to === undefined) throw new Error("usage: edit sheet <project> <start> <end> [-n 12] [-o <file>] (seconds, or 1:02.5)");
+  if (query === undefined || from === undefined || to === undefined) throw new Error(SHEET_USAGE);
   const { id } = await resolveProject(query);
   const count = given.get("n") ?? given.get("--n") ?? given.get("count");
   if (count !== undefined && !/^\d+$/u.test(count)) throw new Error("-n is how many frames: a number");

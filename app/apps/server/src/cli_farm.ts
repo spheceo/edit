@@ -18,7 +18,7 @@
 //
 // `--json` prints what the server answered instead of a table.
 
-import { api, flags, resolveProject, table, turnWords } from "./cli_client.ts";
+import { api, checkFlags, flags, resolveProject, table, turnWords, wantHelp } from "./cli_client.ts";
 import { waitAndSay } from "./cli_wait.ts";
 import { about, leftAtPace } from "./progress.ts";
 import { agentStep } from "./turn_status.ts";
@@ -211,26 +211,49 @@ export function turnFlags(given: { get(name: string): string | undefined }): { m
   return { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), ...(budget === undefined ? {} : { budget }) };
 }
 
+const FARM_USAGE: Record<string, string> = {
+  export: "usage: edit export <project> [<project2> …] [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--notify] [--json]",
+  do: 'usage: edit do <project> "<instruction>" [--budget <usd>] [--model <name>] [--effort low|medium|high|xhigh|max] [--on <machine> | --anywhere] [--wait] [--notify] [--json]',
+  tasks: "usage: edit tasks [-f|--follow] [--all] [--json]",
+  task: "usage: edit task <id> [logs [-f]|cancel|retry|move <machine>] [--json]",
+  machines: "usage: edit machines [--json]",
+  machine: "usage: edit machine <name> kick|unkick|drain|undrain|rename <new> [--json]",
+  on: "usage: edit on <machine> <command…>  (an edit command, or sh …)",
+};
+
 /** Runs one of the farm's `edit` commands (`args[0]` is its name). */
 export async function run(args: string[]): Promise<void> {
   const [command, ...rest] = args;
+  // `edit on <machine> <cmd…>` forwards flags to the remote machine; only handle `--help`/`-h` before `<machine>`.
+  if (command === "on" && (rest[0] === "--help" || rest[0] === "-h")) {
+    console.log(FARM_USAGE.on);
+    return;
+  }
   const given = flags(rest);
   const words = given.rest;
   try {
+    const usage = FARM_USAGE[command ?? ""];
+    if (command !== "on" && usage !== undefined && wantHelp(given)) {
+      console.log(usage);
+      return;
+    }
     switch (command) {
       case "export": {
-        if (words[0] === undefined) throw new Error("edit export <project> [<project2> …] [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--notify]");
+        checkFlags(given, ["review", "on", "anywhere", "wait", "notify"], FARM_USAGE.export!);
+        if (words[0] === undefined) throw new Error(FARM_USAGE.export!);
         const kind = given.has("review") ? "review" : "export";
         // Several projects: a task each, sent together, each followed on its own (#40: "queue up both exports").
         await Promise.all(words.map((project) => create(kind, project, undefined, given.get("on"), waitOf(kind, given), given.json, {}, given.has("notify"), given.has("anywhere"))));
         return;
       }
       case "do": {
-        if (words[0] === undefined || words.length < 2) throw new Error('edit do <project> "<instruction>" [--budget <usd>] [--model <name>] [--effort low|medium|high|xhigh|max] [--on <machine> | --anywhere] [--wait]');
+        checkFlags(given, ["budget", "model", "effort", "on", "anywhere", "wait", "notify"], FARM_USAGE.do!);
+        if (words[0] === undefined || words.length < 2) throw new Error(FARM_USAGE.do!);
         await create("agent", words[0], words.slice(1).join(" "), given.get("on"), waitOf("agent", given), given.json, turnFlags(given), given.has("notify"), given.has("anywhere"));
         return;
       }
       case "tasks": {
+        checkFlags(given, ["f", "follow", "all"], FARM_USAGE.tasks!);
         const live = rest.includes("-f") || given.has("follow");
         const path = `/api/farm/tasks${given.has("all") ? "?all=1" : ""}`;
         // -f: ends with Ctrl-C.
@@ -244,9 +267,10 @@ export async function run(args: string[]): Promise<void> {
         }
       }
       case "task": {
+        checkFlags(given, ["f", "follow"], FARM_USAGE.task!);
         const ref = words[0];
         const action = words[1];
-        if (ref === undefined) throw new Error("edit task <id> [logs [-f]|cancel|retry|move <machine>]");
+        if (ref === undefined) throw new Error(FARM_USAGE.task!);
         const at = `/api/farm/tasks/${encodeURIComponent(ref)}`;
         if (action === undefined) {
           const task = await api<Task>("GET", at);
@@ -292,13 +316,15 @@ export async function run(args: string[]): Promise<void> {
         throw new Error(`edit task <id> logs|cancel|retry|move <machine>, not ${action}`);
       }
       case "machines": {
+        checkFlags(given, [], FARM_USAGE.machines!);
         const machines = await api<Machine[]>("GET", "/api/farm/machines");
         print(given.json, machines, () => (machines.length === 0 ? "No machines yet: a signed-in, installed Edit joins by itself." : table(machineRows(machines), ["machine", "state", "load", "idle", "memory", "power", "encoders", "footage", "build", "running", "seen"])));
         return;
       }
       case "machine": {
+        checkFlags(given, [], FARM_USAGE.machine!);
         const [name, action, ...more] = words;
-        if (name === undefined || action === undefined || !["kick", "unkick", "drain", "undrain", "rename"].includes(action)) throw new Error("edit machine <name> kick|unkick|drain|undrain|rename <new>");
+        if (name === undefined || action === undefined || !["kick", "unkick", "drain", "undrain", "rename"].includes(action)) throw new Error(FARM_USAGE.machine!);
         if (action === "rename" && more.length === 0) throw new Error("edit machine <name> rename <new name>");
         const done = await api<{ name: string; status: string }>("POST", `/api/farm/machines/${encodeURIComponent(name)}/${action}`, action === "rename" ? { name: more.join(" ") } : {});
         print(given.json, done, () => `${done.name}: ${done.status}`);

@@ -2,14 +2,21 @@
 // (events.ts): the last minutes, and with -f each as it comes, through a server that stops and starts again (said).
 // A harness attaches it as one background command and wakes on the lines it cares about, instead of polling.
 
-import { flags, resolveProject, server } from "./cli_client.ts";
+import { checkFlags, flags, resolveProject, server, wantHelp } from "./cli_client.ts";
 import { alive, cameBack, duration, joined, ndjson, Refused } from "./cli_wait.ts";
 import * as events from "./events.ts";
+
+const USAGE = "usage: edit events [-f|--follow] [--project <id>] [--since 30m] [--json]";
 
 /** Runs `edit events …` (`args` after its name). */
 export async function run(args: string[]): Promise<void> {
   const given = flags(joined(args));
   try {
+    if (wantHelp(given)) {
+      console.log(USAGE);
+      return;
+    }
+    checkFlags(given, ["f", "follow", "project", "since"], USAGE);
     const follow = args.includes("-f") || given.has("follow");
     const sinceText = given.get("since");
     const back = sinceText === undefined ? 10 * 60_000 : duration(sinceText);

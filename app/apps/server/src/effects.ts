@@ -652,6 +652,20 @@ export function routes(router: Router<App>): void {
       }
       return json({ cancelled: cancelRender(project, name) });
     })
+    .post("/api/projects/{id}/effects/render", async ({ app, params, request }: RouteContext<App>) => {
+      const project = params.id!;
+      if (app.store.get(project) === null) throw notFound("no such project");
+      const why = app.store.unavailable(project);
+      if (why !== null) throw new ApiError(403, why);
+      let name: string | undefined;
+      try {
+        const body = (await request.json()) as { name?: unknown } | null;
+        if (typeof body?.name === "string" && body.name !== "") name = body.name;
+      } catch {
+        // Empty or non-JSON body starts all unrendered effects for this project.
+      }
+      return json(await startRenders(app, project, name));
+    })
     .get("/api/effects/{key}/{id}/{name}/{a}", file)
     .get("/api/effects/{key}/{id}/{name}/{a}/{b}", file)
     .get("/api/effects/{key}/{id}/{name}/{a}/{b}/{c}", file);
@@ -2636,7 +2650,10 @@ export function renderNow(app: App, project: string, name: string): Promise<void
       if (error instanceof Outdated) {
         if (renders.get(id(project, name, key)) === render) renders.delete(id(project, name, key));
         finish("cancelled", `its code changed${render.drawn > 0 ? ` at ${render.drawn} of ${render.frames} frames` : ""}: drawn again once it settles`);
-        return settled(app, project, name).then(() => renderNow(app, project, name));
+        return settled(app, project, name).then(() => {
+          if (editingHere(app, project) && hasStrandedRenders(app, project)) renderSoon(app, project);
+          return renderNow(app, project, name);
+        });
       }
       // Drawn, but the project isn't this computer's to change now (signed out, or another computer took it meanwhile):
       // nothing failed. Its video waits in its folder and is placed once this computer edits the project again (`hooks.held`).
@@ -2696,6 +2713,9 @@ export function renderNow(app: App, project: string, name: string): Promise<void
     .finally(() => {
       // Only its own place: the render that took over from it may be under the same key.
       if (renders.get(id(project, name, key)) === render) renders.delete(id(project, name, key));
+      // If another unrendered effect on this project isn't queued/failed (e.g. held back or dropped after giving way),
+      // re-queue it automatically so renders are never left stranded (#53).
+      if (!render.cancelled && editingHere(app, project) && hasStrandedRenders(app, project)) renderSoon(app, project);
     });
   renders.set(id(project, name, key), render);
   // Its error goes to whoever waits on it; one nobody waits on is in the log.
@@ -4002,6 +4022,78 @@ export function renderLine(app: App, project: string, name: string): string | nu
   // A failure said here isn't said again with the next message (`untoldFailures`).
   if (effect.current !== null && state?.startsWith("its render failed") === true) untold.delete(id(project, name, effect.current.key));
   return state === null ? "Its render follows a few seconds after the code stops changing; until then the viewer plays the code live, and Edit's frames (render_frame, contact_sheet) draw it live from its code." : `Its render: ${state}.`;
+}
+
+/** Whether `project` has timeline effects that are unrendered, not currently queued/running, and not failed (#53). */
+function hasStrandedRenders(app: App, project: string): boolean {
+  return needed(app.store, project).some((one) => !one.fresh && one.current !== null && renderState(project, one.name, one.current.key) === null);
+}
+
+/** Projects whose unqueued renders are currently being started by `ensureRendering` (prevents duplicate kick-offs). */
+const ensuring = new Set<string>();
+
+/**
+ * Starts (or re-queues) unrendered effects for `project` (`edit render`, `edit wait render`, end-of-turn check; #53).
+ * Marks the project worked on here so renders can be placed, runs `readyToRender`, clears passing/network failures for
+ * explicitly requested effects, and queues all `startable` unrendered effects.
+ */
+export async function startRenders(
+  app: App,
+  project: string,
+  effectName?: string,
+  opts: { retryFailed?: boolean } = { retryFailed: true },
+): Promise<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[] }> {
+  const all = needed(app.store, project);
+  const scoped = effectName === undefined ? all : all.filter((one) => one.name === effectName);
+  if (effectName !== undefined && scoped.length === 0) throw new ApiError(400, `the ${effectName} effect isn't on the timeline`);
+  const fresh = scoped.filter((one) => one.fresh).map((one) => one.name);
+  const todo = scoped.filter((one) => !one.fresh);
+  if (todo.length === 0) return { started: [], rendering: [], fresh, failed: [] };
+  askedHere(app, project);
+  const only = effectName === undefined ? undefined : new Set([effectName]);
+  await readyToRender(app, project, only);
+  const after = needed(app.store, project).filter((one) => !one.fresh && (effectName === undefined || one.name === effectName));
+  const started: string[] = [];
+  const rendering: string[] = [];
+  const failedOut: { name: string; state: string }[] = [];
+  for (const one of after) {
+    if (one.current === null) {
+      failedOut.push({ name: one.name, state: "made on another computer and never rendered there" });
+      continue;
+    }
+    const key = id(project, one.name, one.current.key);
+    if (renders.has(key)) {
+      rendering.push(one.name);
+      continue;
+    }
+    if (opts.retryFailed === true) failed.delete(key);
+    else {
+      const state = renderState(project, one.name, one.current.key);
+      if (state !== null && (state.startsWith("its render failed") || state.startsWith("not made yet"))) {
+        failedOut.push({ name: one.name, state });
+        continue;
+      }
+    }
+  }
+  const toStart = after.filter((one) => one.current !== null && !renders.has(id(project, one.name, one.current.key)) && !failedOut.some((f) => f.name === one.name));
+  for (const one of startable(app.store, project, toStart)) {
+    started.push(one.name);
+    renderNow(app, project, one.name).catch(() => {});
+  }
+  return { started, rendering, fresh, failed: failedOut };
+}
+
+/**
+ * Non-blocking kick-off for stranded unqueued renders (`edit wait render` and end-of-turn check, #53). Deduplicated
+ * per project so repeated polls never stack up passes.
+ */
+export function ensureRendering(app: App, project: string, effectName?: string): void {
+  const key = effectName === undefined ? project : `${project}/${effectName}`;
+  if (ensuring.has(key)) return;
+  ensuring.add(key);
+  void startRenders(app, project, effectName, { retryFailed: false })
+    .catch((error: unknown) => diag.warn("effects", `${project}: starting waiting renders: ${diag.messageOf(error)}`))
+    .finally(() => ensuring.delete(key));
 }
 
 /** Each effect on the timeline: rendered from its code as it is (`fresh`), else what its render is doing (`edit wait render`, waits.ts). */

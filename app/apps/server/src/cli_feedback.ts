@@ -10,8 +10,38 @@
 // A note is its id as listed (the start of a review note's, or app:<id> for the team's own notes in Edit); the project is found
 // from it when this machine has heard the review, else given with --project.
 
-import { api, flags, resolveProject } from "./cli_client.ts";
+import { api, checkFlags, flags, resolveProject, resolveWriterScript, wantHelp, type WriterScriptRef } from "./cli_client.ts";
 import { callTool } from "./cli_stills.ts";
+
+const USAGE = `usage:
+  edit feedback <project|writer script|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach]] [--json]
+  edit feedback done|unfixed|answer <note> "<words>" [--project <p>] [--json]`;
+
+interface WriterNote {
+  id: string;
+  version: number;
+  author: string;
+  text: string;
+  quote: string | null;
+  blockId: string | null;
+  intent: string | null;
+  replacement: string | null;
+  status: string;
+  fix: string | null;
+  replies: { author: string; text: string }[];
+}
+
+/** One line for a Writer script review note (#50). */
+export function writerNoteLine(note: WriterNote, width: number): string {
+  const id = note.id.length > 12 ? note.id.slice(0, 10) : note.id;
+  const head = `v${note.version}  ${id}  `;
+  const quote = note.quote ? `on “${note.quote.replace(/\s+/gu, " ").slice(0, 32)}”: ` : "";
+  const body = note.intent === "suggestion" && note.replacement !== null ? `${note.text ? `${note.text} → ` : "suggest: "}“${note.replacement}”` : note.text;
+  const said = `${note.author === "" ? "" : `${note.author}: `}${quote}${body.replace(/\s+/gu, " ")}${note.replies.length > 0 ? ` (+${note.replies.length} repl${note.replies.length === 1 ? "y" : "ies"})` : ""}`;
+  const tail = `  [${note.status}]`;
+  const room = Math.max(16, width - head.length - tail.length);
+  return `${head}${said.length > room ? `${said.slice(0, room - 1)}…` : said}${tail}`;
+}
 
 type Note = { id: string; on: "review" | "app"; at: number | null; clip: string | null; author: string; text: string; status: string; replies: { author: string; text: string }[]; fix: string | null };
 
@@ -70,9 +100,14 @@ const ACTIONS = { done: ["feedback_done", "summary"], unfixed: ["feedback_unfixe
 /** `edit feedback …` (`args` after the command's name). */
 export async function run(args: string[]): Promise<void> {
   const given = flags(args);
+  if (wantHelp(given)) {
+    console.log(USAGE);
+    return;
+  }
   const [first, ...rest] = given.rest;
-  if (first === undefined) throw new Error('usage: edit feedback <project> | edit feedback done|unfixed|answer <note> "<words>" [--project <p>]');
+  if (first === undefined) throw new Error(USAGE);
   if (first in ACTIONS) {
+    checkFlags(given, ["project"], USAGE);
     const [tool, key] = ACTIONS[first as keyof typeof ACTIONS];
     const [note, ...words] = rest;
     if (note === undefined || words.length === 0) throw new Error(`usage: edit feedback ${first} <note> "<${key}>" [--project <p>]`);
@@ -85,6 +120,34 @@ export async function run(args: string[]): Promise<void> {
     const parts = await callTool(tool, { project_id: project, note: id, [key]: words.join(" ") }, project);
     const said = parts.map((part) => part.text ?? "").join("\n").trim();
     console.log(given.json ? JSON.stringify({ note: id, project, said }, null, 2) : saidLine(said) || "done");
+    return;
+  }
+  checkFlags(given, ["wait", "idle", "open", "timeout", "since", "notify", "then", "detach"], USAGE);
+  if (rest.length > 0) throw new Error(USAGE);
+  // Shorthand for `edit wait feedback <id|link> [--idle 30m] ...`: waits until feedback arrives and settles quiet.
+  if (given.has("wait")) {
+    const { run: runWait } = await import("./cli_wait.ts");
+    const forward = args.filter((a) => a !== "--wait");
+    await runWait(["wait", "feedback", ...forward]);
+    return;
+  }
+  // If `first` is a Writer script review link or Writer script id, show the Writer script's review notes (#50).
+  const writer = await resolveWriterScript(first).catch(() => null);
+  if (writer !== null && (/^https?:\/\/feedback\.[^/]+\/r\//iu.test(first.trim()) || writer.editProject === null)) {
+    const { script: ref, notes } = await api<{ script: WriterScriptRef; notes: WriterNote[] }>("GET", `/api/host/writer-scripts/${encodeURIComponent(writer.id)}/feedback`);
+    if (given.json) {
+      console.log(JSON.stringify({ script: ref.id, title: ref.title, editProject: ref.editProject, notes }, null, 2));
+      return;
+    }
+    const linked = ref.editProject ? ` · edit: ${ref.editProject.short}` : " · no edit yet (edit new starts one)";
+    if (notes.length === 0) {
+      console.log(`${ref.title} (${ref.short}, Writer script${linked}): no notes`);
+      return;
+    }
+    const width = process.stdout.columns ?? 120;
+    const open = notes.filter((n) => n.status !== "done").length;
+    console.log(`${ref.title} (${ref.short}, Writer script${linked}): ${notes.length} note${notes.length === 1 ? "" : "s"}, ${open} open`);
+    for (const note of notes) console.log(writerNoteLine(note, width));
     return;
   }
   const found = await resolveProject(first);

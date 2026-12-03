@@ -4,8 +4,10 @@
 // alias with the id it resolves to, its name and the efforts it takes; Edit's default for an edit's turn; and what
 // each chat's latest turn ran on and spent. `--refresh` asks Claude Code for the list now.
 
-import { ago, api, flags, table, turnWords } from "./cli_client.ts";
+import { ago, api, checkFlags, flags, table, turnWords, wantHelp } from "./cli_client.ts";
 import { shortId } from "./short_id.ts";
+
+const USAGE = "usage: edit models [--refresh] [--json]";
 
 type Models = {
   rows: { alias: string; resolved: string | null; name: string; description: string; efforts: string[] }[];
@@ -19,7 +21,12 @@ const USED_MOST = 15;
 
 export async function run(args: string[]): Promise<void> {
   const given = flags(args);
-  if (given.rest.length > 0) throw new Error("usage: edit models [--refresh]");
+  if (wantHelp(given)) {
+    console.log(USAGE);
+    return;
+  }
+  checkFlags(given, ["refresh"], USAGE);
+  if (given.rest.length > 0) throw new Error(USAGE);
   const models = await api<Models>("GET", `/api/agent/models${given.has("refresh") ? "?refresh=true" : ""}`);
   if (given.json) {
     console.log(JSON.stringify(models, null, 2));

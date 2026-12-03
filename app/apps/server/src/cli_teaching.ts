@@ -20,17 +20,36 @@
 //
 // On a terminal each row is a line cut to its width; piped, lines are whole. `--json` gives the server's answer.
 
-import { ago, api, clip, flags, resolveProject, table, width } from "./cli_client.ts";
+import { ago, api, checkFlags, clip, flags, resolveProject, table, wantHelp, width } from "./cli_client.ts";
 import { duration } from "./cli_wait.ts";
 
 type Flags = ReturnType<typeof flags>;
+
+const CHAT_USAGE = "usage: edit chat <project|link> [--user] [--teaching] [--since 7d] [--json]";
+const LESSONS_USAGE = "usage: edit lessons <channel|project> [<name>] [--json] | edit lessons check <project> [--since 7d] [--json]";
+const CHANNEL_USAGE = "usage: edit channel <name|key> [--json]";
 
 /** `edit chat|lessons|channel …` (`args` with the command's name first). */
 export async function run(args: string[]): Promise<void> {
   const [command, ...rest] = args;
   const given = flags(rest);
-  if (command === "chat") return chat(given);
-  if (command === "lessons") return given.rest[0] === "check" ? check(given) : lessons(given);
+  if (wantHelp(given)) {
+    console.log(command === "chat" ? CHAT_USAGE : command === "lessons" ? LESSONS_USAGE : CHANNEL_USAGE);
+    return;
+  }
+  if (command === "chat") {
+    checkFlags(given, ["user", "teaching", "since"], CHAT_USAGE);
+    return chat(given);
+  }
+  if (command === "lessons") {
+    if (given.rest[0] === "check") {
+      checkFlags(given, ["since"], LESSONS_USAGE);
+      return check(given);
+    }
+    checkFlags(given, [], LESSONS_USAGE);
+    return lessons(given);
+  }
+  checkFlags(given, [], CHANNEL_USAGE);
   return channel(given);
 }
 
@@ -146,6 +165,8 @@ export interface Lesson {
   changed_by: string | null;
   reason: string | null;
   text: string | null;
+  dormant?: boolean;
+  obsolete_tools?: string[];
 }
 
 export interface Piece {
@@ -233,7 +254,16 @@ async function channelOrProject(query: string): Promise<{ channel: string; proje
 }
 
 const version = (one: { version: number; latest: number }) => `v${one.version}${one.latest !== one.version ? ` of ${one.latest}` : ""}`;
-const state = (one: { archived: boolean; shadowed: boolean }) => (one.archived ? "put away" : one.shadowed ? "overridden" : "");
+const state = (one: { archived: boolean; shadowed: boolean; dormant?: boolean; obsolete_tools?: string[] }) =>
+  one.archived
+    ? "put away"
+    : one.dormant
+      ? "dormant (obsolete removal)"
+      : one.obsolete_tools !== undefined && one.obsolete_tools.length > 0
+        ? `obsolete tools: ${one.obsolete_tools.join(", ")}`
+        : one.shadowed
+          ? "overridden"
+          : "";
 const changed = (one: { changed_ms: number; changed_by: string | null }) => `${ago(one.changed_ms)}${one.changed_by === null ? "" : ` ${one.changed_by}`}`;
 
 /** What a channel is taught, as tables: lessons, effects and sounds, then the draft. */
@@ -270,6 +300,8 @@ export function lessonText(lesson: Lesson): string {
   return [
     `${lesson.name} · ${lesson.lane} lane · the ${lesson.scope}'s ${lesson.kind} · ${version(lesson)}${state(lesson) === "" ? "" : ` · ${state(lesson)}`}`,
     `Last changed ${ago(lesson.changed_ms)} ago (${when(lesson.changed_ms)})${lesson.changed_by === null ? "" : ` by ${lesson.changed_by}`}`,
+    ...(lesson.dormant ? ["Dormant: not loaded into agent turns (references the removed old removal system)."] : []),
+    ...(lesson.obsolete_tools !== undefined && lesson.obsolete_tools.length > 0 ? [`Warning: references removed tools (${lesson.obsolete_tools.join(", ")}) — update or put away.`] : []),
     ...(lesson.note !== null ? [`Read when: ${lesson.note}`] : []),
     ...(lesson.reason !== null ? [`Kept with: ${lesson.reason}`] : []),
     "",
@@ -368,7 +400,21 @@ interface ChannelPage {
   };
   taught: Record<string, { kind: string }[]>;
   group: { key: string; channels: string[]; taught: Record<string, { kind: string }[]> | null } | null;
-  addons: string[];
+  /** Add-ons set on the channel: by lane (`{ edit: [...], script: [...] }`, channels.ts `addons.namesOn`) or legacy `string[]`. */
+  addons: Record<string, string[]> | string[] | null | undefined;
+}
+
+/** Formats a channel page's add-ons whether returned as `{ edit, script }` or an array (#51). */
+export function addonsText(addons: ChannelPage["addons"]): string {
+  if (addons == null) return "none";
+  if (Array.isArray(addons)) return addons.length === 0 ? "none" : addons.join(", ");
+  if (typeof addons === "object") {
+    const parts = Object.entries(addons)
+      .filter(([, list]) => Array.isArray(list) && list.length > 0)
+      .map(([lane, list]) => `${lane}: ${list.join(", ")}`);
+    return parts.length === 0 ? "none" : parts.join(" · ");
+  }
+  return "none";
 }
 
 /** A lane's teaching counted: "4 lessons, 2 effects", "nothing". */
@@ -402,7 +448,7 @@ export function channelText(page: ChannelPage, names: ReadonlyMap<string, string
     ["ideas board", channel.trello == null ? "none" : `${channel.trello.name} ${channel.trello.url}${channel.trello.lanes.length > 0 ? ` (to ${channel.trello.lanes.map((one) => one.name).join(", ")})` : ""}`],
     ["competitors", channel.competitors == null || channel.competitors.trim() === "" ? "none" : channel.competitors.trim()],
     ["makes", [...(channel.forms ?? ["long"]).map((one) => (one === "short" ? "Shorts" : "long form")), ...(channel.scripts ?? []).map((one) => `${one} scripts`)].join(", ")],
-    ["add-ons", page.addons.length === 0 ? "none" : page.addons.join(", ")],
+    ["add-ons", addonsText(page.addons)],
     ...Object.keys(channel.lanes).map((lane): [string, string] => [`${lane} lane`, `${counted(page.taught[lane])}${page.group?.taught == null ? "" : `, the group's ${counted(page.group.taught[lane])}`}${channel.lanes[lane]!.trim() === "" ? "" : ` · ${channel.lanes[lane]!.trim()}`}`]),
     ["added by", channel.addedBy?.name ?? "?"],
   ];

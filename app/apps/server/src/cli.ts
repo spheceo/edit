@@ -23,7 +23,7 @@ import { run as footageCli } from "./cli_footage.ts";
 import { allowNotifications, keepLauncher, windowCommand } from "./linux_desktop.ts";
 import { adoptShellEnv, portTaken, runWindow, windowHelper } from "./window.ts";
 // After the server's modules (seams first): busy.ts loaded before them meets cloud_media.ts half made.
-import { ago, api, cancelWords, find, flags, health, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, waitFor } from "./cli_client.ts";
+import { ago, api, cancelWords, checkFlags, find, flags, health, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, waitFor, wantHelp } from "./cli_client.ts";
 import { DEFAULT_PORT, defaultHome, disableHost, enableHost, hostOn, keepOnPath, startService } from "./host.ts";
 
 export { DEFAULT_PORT };
@@ -53,17 +53,27 @@ USAGE
   edit login | logout | whoami
                           The sign-in, shared with the app
   edit projects           id · name · channel · cloud · machines · locked by · last change
-  edit project <id>       One project: its footage per machine, exports, review link, jobs, and what
+  edit project <id|link>  One project: its footage per machine, exports, review link, jobs, and what
                           goes on: its import and questions, agent, lock holder, renders, farm tasks
+  edit scripts            Writer scripts: short id · title · channel · status · review link · full id
+  edit script <id|link> [--outline]
+                          One Writer script: stage, revision, pending proposals, review version
+                          (--outline: cut-ins with role, clips with length and spoken words)
+  edit script revise <id|link> "<request>" [--wait]
+  edit script proposals <id|link> [accept|reject] [<pid>…]
+  edit script share <id|link> [--wait]
+  edit render <id|link> [--effect <name>] [--wait]
+                          Start (or re-queue) unrendered timeline effects for a project
   edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify]
-                          A project from each script (Doc, Trello card, Drive, YouTube), its import
-                          started: id · short id · name at once. --start: the first edit starts once
-                          it's in; --wait: until each import is in or asks something; --notify: the
-                          desktop is told then
+                          A project from each script (Doc, Trello card, Drive, YouTube, Writer script
+                          or Writer review link), its import started: id · short id · name at once.
+                          --start: the first edit starts once it's in; --wait: until each import is in
+                          or asks something; --notify: the desktop is told then
   edit answer <id> <question> <value>
                           Answer what an import asks (edit project lists it): a link, skip, retry
-  edit feedback <id|review link>
-                          Its review's notes, read only: time, the footage there, who said what
+  edit feedback <id|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>']]
+                          Its review's notes (video or Writer script), read only; --wait blocks until
+                          feedback arrives and stays quiet for --idle (default 30m)
   edit feedback done|unfixed|answer <note> "<words>" [--project <id>]
                           Mark a note fixed (what changed), left open (why), or a question answered
   edit stills <id> <time> [<time> …] [--out <dir>]
@@ -112,11 +122,13 @@ USAGE
   edit events [-f] [--project <id>] [--since 30m]
                           What's happening: renders, exports, shares, uploads, tasks, the agent, notes,
                           locks, sign-in, memory, the server (the last 10 minutes; -f: live)
-  edit wait render|export|review|full|agent|notes|import <id> | task <id> | idle
+  edit wait render|export|review|full|agent|notes|feedback|import|script <id|link> | task <id> | idle
                           Blocks until it's done: one line, exit 0. At once if it fails or stalls (1),
                           nothing to wait on (2), Edit stops (3), --timeout 2h (4). --effect <name>
-                          (render), --notify (the desktop, failures too), --then '<cmd>' (EDIT_URL,
-                          EDIT_PATH… set), --detach (the server waits and notifies; the shell returns)
+                          (render), --idle 30m (feedback/notes: wait for quiet after the last comment;
+                          feedback defaults to 30m; --open counts existing open notes), --notify (the
+                          desktop, failures too), --then '<cmd>' (EDIT_URL, EDIT_PATH… set), --detach
+                          (the server waits and notifies; the shell returns)
   edit watches [rm <id>]  The waits left to the server
   edit hold               The cloud projects this machine holds the lock of, and what keeps each here
   edit release <id>       Push its changes and let go of its lock here
@@ -372,6 +384,8 @@ export async function main(args: string[]): Promise<void> {
     case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
     case "hold": case "release": try { await (await import("./cli_hold.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     case "models": try { await (await import("./cli_models.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "render": try { await renderCommand(flags(args.slice(1))); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "scripts": case "script": try { await (await import("./cli_script.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     default:
       fail(`unknown command ${command}\n\n${HELP}`);
   }
@@ -383,20 +397,54 @@ export async function main(args: string[]): Promise<void> {
  * A command not listed here starts one for a call that changes something, not for a read (cli_client.ts `api`).
  */
 export function startsServer(command: string | undefined, rest: string[]): boolean | null {
-  const reads = ["status", "stop", "logs", "timeline", "timings", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine", "hold", "release"];
+  if (rest.includes("--help") || rest.includes("-h")) return false;
+  const reads = ["status", "stop", "logs", "timeline", "timings", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine", "hold", "release", "scripts"];
   if (command === undefined || command.startsWith("-") || reads.includes(command)) return false;
   if (command === "tool") return !rest.includes("--list") && !rest.includes("--help") && !rest.includes("-h");
   if (command === "footage") return rest[0] === "pull";
   // `edit cache` only reads; `edit cache clean` asks Edit to free room.
   if (command === "cache") return rest[0] === "clean";
+  if (command === "script") return ["revise", "proposals", "share"].includes(rest[0] ?? "");
   if (command === "agents") return false;
   // The list is Claude Code's, read through the running Edit: a read.
   if (command === "models") return false;
   // What a project's agent was told and its channel is taught: read only, the check too (#42).
   if (command === "chat" || command === "lessons" || command === "channel") return false;
   if (command === "feedback") return ["done", "unfixed", "answer"].includes(rest[0] ?? "");
-  if (["start", "login", "open", "export", "do", "on", "frame", "sheet", "new", "stills"].includes(command)) return true;
+  if (["start", "login", "open", "export", "do", "on", "frame", "sheet", "new", "stills", "render"].includes(command)) return true;
   return null;
+}
+
+const HOST_USAGE: Record<string, string> = {
+  status: "usage: edit [status] [--json]",
+  start: "usage: edit start [--json]",
+  stop: "usage: edit stop [--json]",
+  host: "usage: edit host [on|off] [--json]",
+  login: "usage: edit login [--json]",
+  logout: "usage: edit logout [--json]",
+  whoami: "usage: edit whoami [--json]",
+  projects: "usage: edit projects [--json]",
+  project: "usage: edit project <id|link> [--json]",
+  open: "usage: edit open <id|link> [--json]",
+  jobs: "usage: edit jobs [cancel <key>] [--json]",
+};
+
+/** Formats `edit status`'s memory record into one readable line; full JSON stays under `--json` (#49). */
+export function memoryLine(rss: number, memory: unknown): string {
+  if (memory === null || memory === undefined) return `Memory: ${size(rss)}`;
+  if (typeof memory === "string") return `Memory: ${size(rss)} · ${memory}`;
+  if (typeof memory === "object") {
+    const rec = memory as { now?: { level?: string; availableBytes?: number; totalBytes?: number; total?: number; parts?: { kind: string; count: number; bytes: number }[] } | null };
+    const minute = rec.now;
+    if (minute && typeof minute.availableBytes === "number" && typeof minute.totalBytes === "number") {
+      const children = Array.isArray(minute.parts) ? minute.parts.filter((one) => one.bytes >= 10_000_000) : [];
+      const held = typeof minute.total === "number" && minute.total > rss && children.length > 0
+        ? `${size(minute.total)} (server ${size(rss)}, ${children.slice(0, 3).map((one) => `${one.kind}${one.count > 1 ? ` ×${one.count}` : ""} ${size(one.bytes)}`).join(", ")})`
+        : size(rss);
+      return `Memory: ${held} · ${size(minute.availableBytes)} free of ${size(minute.totalBytes)}${typeof minute.level === "string" ? ` · ${minute.level}` : ""}`;
+    }
+  }
+  return `Memory: ${size(rss)}`;
 }
 
 type Flags = ReturnType<typeof flags>;
@@ -408,6 +456,12 @@ function say(given: Flags, value: unknown, words: string): void {
 
 /** The commands of this machine's Edit (host.ts serves their side). */
 async function hostCommand(command: string, given: Flags): Promise<void> {
+  const usage = HOST_USAGE[command] ?? `usage: edit ${command} [--json]`;
+  if (wantHelp(given)) {
+    console.log(usage);
+    return;
+  }
+  checkFlags(given, [], usage);
   const [first, second] = given.rest;
   const { port, home } = target;
   switch (command) {
@@ -505,7 +559,7 @@ async function status(given: Flags): Promise<void> {
     `Host mode ${now.host ? "on" : "off"}${now.window ? " · window open" : " · no window"}`,
     now.running.length > 0 ? `Running: ${now.running.join("; ")}` : found.health.busy.length > 0 ? `Busy: ${found.health.busy.join("; ")}` : "Nothing running",
     ...(now.jobs > 0 ? [`${now.jobs} job${now.jobs === 1 ? "" : "s"} to do (edit jobs)`] : []),
-    `Memory: the server holds ${size(now.rss)}${now.memory === null ? "" : ` · ${typeof now.memory === "string" ? now.memory : JSON.stringify(now.memory)}`}`,
+    memoryLine(now.rss, now.memory),
   ];
   // Each project in flight: its import, agent, renders, export or share, lock, what it waits on and asks (cli_project.ts).
   const { inFlightLines } = await import("./cli_project.ts");
@@ -597,6 +651,40 @@ async function project(given: Flags, query: string): Promise<void> {
     ...(state === null ? [] : stateLines(state, farm)),
   ];
   say(given, value, lines.join("\n"));
+}
+
+const RENDER_USAGE = "usage: edit render <project|link> [--effect <name>] [--wait] [--timeout 2h] [--notify] [--json]";
+
+/** Starts (or re-queues) unrendered timeline effects for a project (#53). */
+async function renderCommand(given: Flags): Promise<void> {
+  if (wantHelp(given)) {
+    console.log(RENDER_USAGE);
+    return;
+  }
+  checkFlags(given, ["effect", "wait", "timeout", "notify"], RENDER_USAGE);
+  const [query] = given.rest;
+  if (query === undefined || given.rest.length > 1) throw new Error(RENDER_USAGE);
+  const effect = given.get("effect");
+  const found = await resolveProject(query);
+  const done = await api<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[] }>(
+    "POST",
+    `/api/projects/${encodeURIComponent(found.id)}/effects/render`,
+    effect === undefined ? {} : { name: effect },
+  );
+  if (!given.has("wait")) {
+    const parts: string[] = [];
+    if (done.started.length > 0) parts.push(`started ${done.started.length} (${done.started.join(", ")})`);
+    if (done.rendering.length > 0) parts.push(`${done.rendering.length} already rendering`);
+    if (done.failed.length > 0) parts.push(`${done.failed.length} failed (${done.failed.map((f) => `${f.name}: ${f.state}`).join("; ")})`);
+    if (parts.length === 0) parts.push(done.fresh.length > 0 ? `all ${done.fresh.length} effects already rendered` : "no effects on the timeline to render");
+    return say(given, { project: found.id, ...done }, `${found.name} (${found.shortId}): ${parts.join("; ")}`);
+  }
+  const { duration, waitAndSay } = await import("./cli_wait.ts");
+  const timeoutText = given.get("timeout");
+  const timeoutMs = timeoutText === undefined ? null : duration(timeoutText);
+  if (timeoutMs === null && timeoutText !== undefined) throw new Error(`--timeout ${timeoutText}: say it as 2h, 90m, 1h30m or 45s`);
+  const code = await waitAndSay({ what: "render", project: found.id, ...(effect === undefined ? {} : { effect }) }, { name: found.name, timeoutMs, notify: given.has("notify"), json: given.json });
+  if (code !== 0) process.exit(code);
 }
 
 /** Shows a project in Edit's window: the open one, told to; else a window opened onto it. */

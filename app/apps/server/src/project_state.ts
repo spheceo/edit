@@ -36,7 +36,15 @@ import * as script from "./script.ts";
 import * as seams from "./seams.ts";
 import { shortId } from "./short_id.ts";
 import * as teachingGate from "./teaching_gate.ts";
+import { breather } from "./thread.ts";
 import { turnStatus, workingLine } from "./turn_status.ts";
+import * as writerBlocks from "./writer/blocks.ts";
+import * as writerJobs from "./writer/jobs.ts";
+import * as writerPlan from "./writer/plan.ts";
+import * as writerRevise from "./writer/revise.ts";
+import * as writerReviews from "./writer/reviews.ts";
+import * as writerStore from "./writer/store.ts";
+import { projectFor as writerProjectFor } from "./writer_handoff.ts";
 
 export interface Question {
   /** The same each time it's asked: `edit answer <p> <id> <value>`. */
@@ -183,6 +191,13 @@ export async function stateOf(app: App, id: string, holders: Map<string, { holde
   } catch {
     share = null;
   }
+  const rendering = effects.renderingLine(id);
+  const unrendered = effects.renderStates(app, id).filter((one) => !one.fresh);
+  const renders =
+    rendering ??
+    (unrendered.length > 0
+      ? `${unrendered.length} graphic${unrendered.length === 1 ? "" : "s"} not rendered (edit render ${shortId(id)} starts ${unrendered.length === 1 ? "it" : "them"})`
+      : null);
   return {
     id,
     short: shortId(id),
@@ -191,7 +206,7 @@ export async function stateOf(app: App, id: string, holders: Map<string, { holde
     questions: questionsOf(app, project),
     agent: { running, since, line: running ? workingLine(turnStatus(app, id)) : null, queued, budget: budgetOf(app, id) ?? null, first: first === null ? null : { at: first.at, why: first.why ?? (job !== null && job.state !== "done" ? "waits for its import" : "about to go") } },
     lock: lockOf(id, holders),
-    renders: effects.renderingLine(id),
+    renders,
     export: exporting,
     share,
     waiting,
@@ -277,7 +292,174 @@ export function agentsHere(app: App): { cap: number; running: { project: string;
   return { cap: agentCap(), running, waiting };
 }
 
-/** The project a review link is: one shared from here, else the team's open reviews (its id is the review's source). */
+export interface WriterScriptRow {
+  id: string;
+  short: string;
+  title: string;
+  channel: string | null;
+  status: string;
+  stage: string | null;
+  revision: number;
+  reviewUrl: string | null;
+  reviewToken: string | null;
+  reviewVersion: number | null;
+  proposalsCount: number;
+  building: boolean;
+  sharing: string | null;
+  editProject: { id: string; short: string; name: string } | null;
+  updatedAt: number;
+}
+
+/** Reads every local Writer script's metadata gently (off the main thread via `readAsync` + `breather`). */
+export async function listWriterScripts(app: App): Promise<WriterScriptRow[]> {
+  const data = writerStore.dataDir(app.store.home);
+  const ids = writerStore.ids(data);
+  const pause = breather();
+  const rows: WriterScriptRow[] = [];
+  for (const id of ids) {
+    await pause();
+    try {
+      const s = await writerStore.readAsync(writerStore.scriptDir(data, id));
+      const linked = s.edit?.project ?? writerProjectFor(app, s.id) ?? null;
+      const editProject = linked ? { id: linked, short: shortId(linked), name: app.store.get(linked)?.project.name ?? s.title } : null;
+      const share = writerReviews.shareState(s.id);
+      rows.push({
+        id: s.id,
+        short: shortId(s.id),
+        title: s.title,
+        channel: s.channel ?? null,
+        status: s.status,
+        stage: s.stage ?? null,
+        revision: s.revision ?? 0,
+        reviewUrl: s.review?.url ?? null,
+        reviewToken: s.review?.token ?? null,
+        reviewVersion: s.review?.version ?? null,
+        proposalsCount: (s.proposals ?? []).length,
+        building: writerJobs.running(s.id),
+        sharing: share.sharing ? String(share.sharing) : null,
+        editProject,
+        updatedAt: s.updatedAt ?? 0,
+      });
+    } catch {
+      // Unreadable or being written: skipped.
+    }
+  }
+  return rows.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+/** Resolves a Writer script by review link, full UUID, short id, unique prefix (3+), or title match (#50, #54). */
+export async function resolveWriterScript(app: App, ref: string): Promise<WriterScriptRow | null> {
+  const query = ref.trim();
+  if (query === "") return null;
+  const rows = await listWriterScripts(app);
+  const code = reviewCode(query);
+  if (code !== null) {
+    return rows.find((row) => row.reviewToken === code || (row.reviewUrl !== null && reviewCode(row.reviewUrl) === code)) ?? null;
+  }
+  const low = query.toLowerCase();
+  const exact = rows.filter((row) => row.id.toLowerCase() === low || row.short.toLowerCase() === low || row.title.toLowerCase() === low);
+  if (exact.length === 1) return exact[0]!;
+  if (exact.length > 1) throw bad(`"${query}" matches ${exact.length} Writer scripts: ${exact.map((r) => `${r.short} (${r.title})`).join(", ")}`);
+  if (low.length >= 3) {
+    const prefix = rows.filter((row) => row.id.toLowerCase().startsWith(low) || row.short.toLowerCase().startsWith(low));
+    if (prefix.length === 1) return prefix[0]!;
+    if (prefix.length > 1) throw bad(`"${query}" matches ${prefix.length} Writer scripts: ${prefix.map((r) => `${r.short} (${r.title})`).join(", ")}`);
+    const title = rows.filter((row) => row.title.toLowerCase().includes(low));
+    if (title.length === 1) return title[0]!;
+    if (title.length > 1) throw bad(`"${query}" matches ${title.length} Writer scripts: ${title.map((r) => `${r.short} (${r.title})`).join(", ")}`);
+  }
+  return null;
+}
+
+/** A Writer script's outline: cut-ins with role + narration, and clips with length and words (#54). */
+export async function writerScriptOutline(app: App, id: string): Promise<Record<string, unknown>> {
+  const data = writerStore.dataDir(app.store.home);
+  const s = await writerStore.readAsync(writerStore.scriptDir(data, id));
+  if (s.commentary?.draft) {
+    const sections = s.commentary.draft.sections.map((section, si) => ({
+      index: si + 1,
+      heading: section.heading,
+      paragraphs: section.paragraphs.map((p, pi) => {
+        const words = p.pieces.filter((one) => one.kind === "say").map((one) => one.text).join(" ").trim();
+        const clips = p.pieces.filter((one) => one.kind === "clip").length;
+        return { index: pi + 1, id: p.id ?? null, words: words.split(/\s+/u).filter(Boolean).length, clips, text: words };
+      }),
+    }));
+    return { id: s.id, short: shortId(s.id), title: s.title, commentary: true, sections };
+  }
+  const format = writerPlan.formatOfScript(s);
+  const roles = writerPlan.purposes(s.clips, format, writerRevise.openingOf(s.clips, format));
+  const parts = s.parts ?? [];
+  const shownWord = (idx: number) => s.corrections?.[s.words[idx]!.id] ?? s.words[idx]!.text;
+  let cue = 0;
+  const items = s.clips.map((clip, index) => {
+    if (writerBlocks.isCutIn(clip)) {
+      const role = roles[cue++] ?? "story-development";
+      const proposal = (s.proposals ?? []).find((p) => p.cutIn === clip.id);
+      return {
+        index: index + 1,
+        id: clip.id,
+        kind: "cut-in" as const,
+        role,
+        narration: (clip.narration ?? "").trim(),
+        ...(proposal ? { proposal: { id: proposal.id, after: proposal.after } } : {}),
+        notes: (clip.notes ?? []).map((n) => n.text),
+      };
+    }
+    const wordsIn: string[] = [];
+    for (let i = 0; i < s.words.length; i++) {
+      const w = s.words[i]!;
+      const mid = Math.floor((w.startMs + w.endMs) / 2);
+      if (mid >= clip.startMs && mid < clip.endMs) wordsIn.push(shownWord(i));
+      else if (w.startMs >= clip.endMs) break;
+    }
+    const partIndex = parts.length > 1 ? parts.findIndex((p) => clip.startMs >= p.startMs && clip.startMs < p.startMs + p.durationMs) : 0;
+    return {
+      index: index + 1,
+      id: clip.id,
+      kind: "clip" as const,
+      startMs: clip.startMs,
+      endMs: clip.endMs,
+      durationMs: Math.max(0, clip.endMs - clip.startMs),
+      part: partIndex >= 0 ? (parts[partIndex]?.title ?? null) : null,
+      words: wordsIn.join(" "),
+      wordCount: wordsIn.length,
+      notes: (clip.notes ?? []).map((n) => n.text),
+    };
+  });
+  const totalMs = s.clips.reduce((sum, clip) => sum + Math.max(0, clip.endMs - clip.startMs), 0);
+  return { id: s.id, short: shortId(s.id), title: s.title, commentary: false, durationMs: totalMs, items };
+}
+
+/** A Writer script's review notes in a clean CLI-friendly shape (#50). */
+export async function writerScriptFeedback(app: App, id: string): Promise<{ script: WriterScriptRow; notes: Record<string, unknown>[] }> {
+  const data = writerStore.dataDir(app.store.home);
+  const row = await resolveWriterScript(app, id);
+  if (row === null) throw notFound("no such Writer script");
+  const all = writerReviews.notesOf(data, row.id);
+  const roots = all.filter((n) => writerReviews.isRoot(n) && n.deleted !== true);
+  const notes = roots.map((n) => {
+    const anchor = (n.anchor && typeof n.anchor === "object" ? (n.anchor as { quote?: unknown; blockId?: unknown }) : null);
+    return {
+      id: n.id,
+      version: n.version,
+      author: n.author,
+      text: n.text,
+      quote: typeof anchor?.quote === "string" ? anchor.quote : null,
+      blockId: typeof anchor?.blockId === "string" ? anchor.blockId : null,
+      intent: n.intent ?? null,
+      replacement: n.replacement ?? null,
+      status: n.status,
+      fix: n.fixSummary ?? null,
+      createdAt: n.createdAt,
+      updatedAt: n.updatedAt,
+      replies: all.filter((r) => r.parentId === n.id && r.deleted !== true).map((r) => ({ author: r.author, text: r.text, createdAt: r.createdAt })),
+    };
+  });
+  return { script: row, notes };
+}
+
+/** The project a review link is: one shared from here, else the team's open reviews, else a Writer script's review link (#50). */
 export async function reviewProject(app: App, link: string): Promise<{ id: string; name: string }> {
   const code = reviewCode(link.trim());
   if (code === null) throw bad("That isn't a review link (feedback…/r/…).");
@@ -289,7 +471,12 @@ export async function reviewProject(app: App, link: string): Promise<{ id: strin
     const row = rows.find((one) => typeof one.url === "string" && reviewCode(one.url) === code);
     if (row !== undefined && typeof row.sourceId === "string") return { id: row.sourceId, name: app.store.get(row.sourceId)?.project.name ?? row.title ?? row.sourceId };
   }
-  throw notFound("No project of Edit's has that review link (only a video shared for review from Edit has one).");
+  const writer = await resolveWriterScript(app, link.trim());
+  if (writer !== null) {
+    if (writer.editProject !== null) return { id: writer.editProject.id, name: writer.editProject.name };
+    throw notFound(`a Writer script ("${writer.title}"), no edit yet: edit new ${link.trim()} starts one`);
+  }
+  throw notFound("No project of Edit's has that review link (only a video or Writer script shared for review from Edit has one).");
 }
 
 export interface FeedbackNote {
@@ -396,5 +583,13 @@ export function routes(router: Router<App>): void {
     })
     .get("/api/host/note-project", ({ app, query }) => Response.json(noteProject(app, query.get("note") ?? "")))
     .get("/api/host/review-project", async ({ app, query }) => Response.json(await reviewProject(app, query.get("link") ?? "")))
-    .get("/api/host/projects/{id}/feedback", async ({ app, params }) => Response.json({ notes: await feedbackOf(app, params.id ?? "") }));
+    .get("/api/host/projects/{id}/feedback", async ({ app, params }) => Response.json({ notes: await feedbackOf(app, params.id ?? "") }))
+    .get("/api/host/writer-scripts", async ({ app }) => Response.json({ scripts: await listWriterScripts(app) }))
+    .get("/api/host/writer-scripts/resolve", async ({ app, query }) => {
+      const found = await resolveWriterScript(app, query.get("ref") ?? "");
+      if (found === null) throw notFound(`no Writer script matches "${query.get("ref") ?? ""}" (edit scripts lists them)`);
+      return Response.json(found);
+    })
+    .get("/api/host/writer-scripts/{id}/outline", async ({ app, params }) => Response.json(await writerScriptOutline(app, params.id ?? "")))
+    .get("/api/host/writer-scripts/{id}/feedback", async ({ app, params }) => Response.json(await writerScriptFeedback(app, params.id ?? "")));
 }

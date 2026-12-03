@@ -5,9 +5,11 @@
 //                      at once (agent_slots.ts: from its memory); the first messages waiting for their import or a
 //                      slot; then the farm's agent tasks, queued or running, and where
 
-import { ago, api, flags, table, turnWords } from "./cli_client.ts";
+import { ago, api, checkFlags, flags, table, turnWords, wantHelp } from "./cli_client.ts";
 import { farmTasks } from "./cli_project.ts";
 import { agentStep } from "./turn_status.ts";
+
+const USAGE = "usage: edit agents [--json]";
 
 type Here = {
   cap: number;
@@ -30,6 +32,12 @@ function turnOf(one: object): string {
 /** `edit agents` (`args` after the command's name). */
 export async function run(args: string[]): Promise<void> {
   const given = flags(args);
+  if (wantHelp(given)) {
+    console.log(USAGE);
+    return;
+  }
+  checkFlags(given, [], USAGE);
+  if (given.rest.length > 0) throw new Error(USAGE);
   const [here, tasks] = await Promise.all([api<Here>("GET", "/api/host/agents"), farmTasks()]);
   const farm = (tasks as unknown as { shortId: string; kind: string; state: string; projectName: string | null; what?: string; machine: string | null; place?: string; why: string | null; startedAt?: number | null; createdAt?: number; step?: string | null }[]).filter(
     (task) => task.kind === "agent" && (task.state === "queued" || task.state === "placed" || task.state === "running"),

@@ -4,7 +4,7 @@
 //
 //   edit answer <project> <question> <value>   another link for footage that couldn't come, skip/keep, or retry
 
-import { ago, api, flags, resolveProject } from "./cli_client.ts";
+import { ago, api, checkFlags, flags, resolveProject, wantHelp } from "./cli_client.ts";
 import { agentStep } from "./turn_status.ts";
 
 /** The server's `ProjectState` (project_state.ts), as the command reads it. */
@@ -95,11 +95,18 @@ export async function inFlightLines(): Promise<{ projects: (State & { tasks: Pro
 /** A project with nothing going on here (a farm task's own block). */
 const EMPTY: State = { id: "", short: "", name: "", import: null, questions: [], agent: { running: false, since: null, queued: 0, budget: null, first: null }, lock: null, renders: null, export: null, share: null, waiting: [] };
 
+const ANSWER_USAGE = "usage: edit answer <project> <question> <value>  (edit project <p> lists its questions)";
+
 /** `edit answer <project> <question> <value>`. */
 export async function run(args: string[]): Promise<void> {
   const given = flags(args);
+  if (wantHelp(given)) {
+    console.log(ANSWER_USAGE);
+    return;
+  }
+  checkFlags(given, [], ANSWER_USAGE);
   const [project, question, ...value] = given.rest;
-  if (project === undefined || question === undefined || value.length === 0) throw new Error("usage: edit answer <project> <question> <value>  (edit project <p> lists its questions)");
+  if (project === undefined || question === undefined || value.length === 0) throw new Error(ANSWER_USAGE);
   const found = await resolveProject(project);
   const done = await api<{ done: string }>("POST", `/api/host/projects/${encodeURIComponent(found.id)}/answer`, { question, value: value.join(" ") });
   console.log(given.json ? JSON.stringify(done, null, 2) : `${found.name} (${found.shortId}): ${done.done}`);

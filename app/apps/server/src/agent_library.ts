@@ -444,16 +444,25 @@ let addonSkills: Skill[] = [];
 export { ADDON_PREFIX };
 export const isAddon = (name: string) => name.startsWith(ADDON_PREFIX);
 
+/** Tool names from the old removal system removed in Dec 2 (666263a1): lessons still calling them are flagged and dormant (#52). */
+export const OBSOLETE_REMOVAL_TOOLS = ["teach_removal", "start_removal", "check_removal"] as const;
+
+/** Removed tool names referenced as identifiers in `text`, in order of `OBSOLETE_REMOVAL_TOOLS`. */
+export function obsoleteToolsIn(text: string): string[] {
+  return OBSOLETE_REMOVAL_TOOLS.filter((tool) => new RegExp(`\\b${tool}\\b`, "u").test(text));
+}
+
 /**
  * A channel's `removal` lesson, kept by the removal Edit had until Dec 2 (Sphe: "completely remove the old ... watermark
- * removal blurring system ... start from the ground up"): its data (`<removal>{…}</removal>`) stays in the cloud as it
- * is, and it's never one of the agent's lessons.
+ * removal blurring system ... start from the ground up"): its data (`<removal>{…}</removal>`) or old removal-tool
+ * instructions stay in the cloud as they are, and it's never loaded as an agent lesson (#52).
  */
-const oldRemoval = (one: Skill): boolean => one.name === "removal" && one.text.includes("<removal>");
+export const isOldRemoval = (one: Pick<Skill, "name" | "text">): boolean =>
+  one.name === "removal" && (one.text.includes("<removal>") || obsoleteToolsIn(one.text).length > 0);
 
 /** The skills as read: the lessons, and the add-ons apart. */
 function asRead(given: Skill[]): void {
-  skills = given.filter((one) => !isAddon(one.name) && !oldRemoval(one));
+  skills = given.filter((one) => !isAddon(one.name) && !isOldRemoval(one));
   addonSkills = given.filter((one) => isAddon(one.name));
 }
 

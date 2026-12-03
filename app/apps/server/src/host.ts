@@ -230,6 +230,47 @@ export function startService(home: string): boolean {
 }
 
 /**
+ * Finds the launchd job label owning `pid` on macOS from `launchctl list` (catches both Edit's own host-mode plist
+ * and any custom LaunchAgent such as `com.spheceo.edit.prod`, #49). Null when `pid` isn't a launchd job.
+ */
+export function launchdLabelOf(pid: number): string | null {
+  if (hostHooks.platform() !== "darwin") return null;
+  const listed = hostHooks.run(["launchctl", "list"]);
+  if (listed.code !== 0) return null;
+  for (const line of listed.out.split("\n")) {
+    const match = /^\s*(\d+)\s+\S+\s+(\S+)\s*$/u.exec(line);
+    if (match !== null && Number(match[1]) === pid) return match[2]!;
+  }
+  return null;
+}
+
+/**
+ * Restarts a hosted Edit service in place (`edit update --restart`, #49): on macOS kickstarts the launchd job owning
+ * `pid` (or the host-mode plist's job), on Linux restarts the systemd user unit. False when Edit isn't hosted by a
+ * service manager (the caller stops and starts it instead).
+ */
+export function restartService(home: string, pid?: number | null): boolean {
+  const platform = hostHooks.platform();
+  if (platform === "darwin") {
+    const domain = `gui/${hostHooks.uid()}`;
+    const owned = pid != null && pid > 0 ? launchdLabelOf(pid) : null;
+    if (owned !== null && hostHooks.run(["launchctl", "kickstart", "-k", `${domain}/${owned}`]).code === 0) return true;
+    const one = service(home);
+    if (one !== null && fs.existsSync(one.file)) {
+      return hostHooks.run(["launchctl", "kickstart", "-k", `${domain}/${one.name}`]).code === 0 || hostHooks.run(["launchctl", "bootstrap", domain, one.file]).code === 0;
+    }
+    return false;
+  }
+  if (platform === "linux") {
+    const one = service(home);
+    if (one !== null && fs.existsSync(one.file)) {
+      return hostHooks.run(["systemctl", "--user", "restart", `${one.name}.service`]).code === 0;
+    }
+  }
+  return false;
+}
+
+/**
  * Stops the login service's server through its manager, for a server too busy to be asked (`edit stop`): a signal
  * would read as a crash, which launchd's KeepAlive starts again. launchd's is booted out (loaded again at the next
  * login, or by `startService`); systemd's stopped. False when host mode is off or the manager refused.

@@ -8,8 +8,10 @@
 // Kenobi, Dec 1: nothing said it held SMART Cops while mandalorian exported it; the only clue was the render folders'
 // times under ~/.edit/media.
 
-import { api, flags, resolveProject, table } from "./cli_client.ts";
+import { api, checkFlags, flags, resolveProject, table, wantHelp } from "./cli_client.ts";
 import { shortId } from "./short_id.ts";
+
+const USAGE = "usage: edit hold [--json] | edit release <project> [--json]";
 
 interface Held {
   id: string;
@@ -22,6 +24,11 @@ interface Held {
 export async function run(args: string[]): Promise<void> {
   const [command, ...rest] = args;
   const given = flags(rest);
+  if (wantHelp(given)) {
+    console.log(USAGE);
+    return;
+  }
+  checkFlags(given, [], USAGE);
   const out = (value: unknown, text: string) => console.log(given.json ? JSON.stringify(value, null, 2) : text);
   if (command === "release") {
     const [which] = given.rest;

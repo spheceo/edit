@@ -14,8 +14,10 @@
 // until each is in or asks something (`edit wait import`, waits.ts); `--notify` tells the desktop then, the shell
 // returning at once without `--wait`.
 
-import { api, flags } from "./cli_client.ts";
+import { api, checkFlags, flags, resolveWriterScript, wantHelp } from "./cli_client.ts";
 import { shortId } from "./short_id.ts";
+
+const USAGE = 'usage: edit new <script-url|writer-link|script-id> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify] [--json]';
 
 /** The first message `--start` gives a project: Home's, word for word (Home.tsx `create`). */
 export const START = "Start the editing workflow.";
@@ -59,8 +61,24 @@ export function defaultChannel(channels: readonly Channel[], projects: readonly 
 
 type Made = { url: string; id: string; short: string; name: string; channel: string | null; started: boolean };
 
-/** One link made into a project, its import started (and its first message given, with `start`). */
-async function make(url: string, name: string | undefined, channel: Channel | null, start: boolean): Promise<Made> {
+/** Whether `ref` could be a Writer script review link or Writer script id (not a Doc, Trello, Drive, or YouTube URL). */
+function mayBeWriterRef(ref: string): boolean {
+  const s = ref.trim();
+  if (/^https?:\/\/feedback\.[^/]+\/r\//iu.test(s)) return true;
+  if (/^https?:\/\//iu.test(s)) return false;
+  return s.length >= 3;
+}
+
+/** One link or Writer script made into a project, its import started (and its first message given, with `start`). */
+async function make(url: string, name: string | undefined, channel: Channel | null, explicitChannel: boolean, start: boolean): Promise<Made> {
+  if (mayBeWriterRef(url)) {
+    const writer = await resolveWriterScript(url).catch(() => null);
+    if (writer !== null) {
+      const imported = await api<{ project: string }>("POST", `/api/writer/handoff/${encodeURIComponent(writer.id)}/import`, explicitChannel && channel !== null ? { channel: channel.key } : {});
+      if (start) await api("POST", `/api/projects/${encodeURIComponent(imported.project)}/first-prompt`, { text: START });
+      return { url, id: imported.project, short: shortId(imported.project), name: name?.trim() || writer.title, channel: (explicitChannel ? channel?.title : writer.channel) ?? null, started: start };
+    }
+  }
   const preview = await api<{ title?: string; style?: string; files?: number }>("POST", "/api/scripts/preview", { url });
   const title = (name ?? preview.title ?? "").trim() || "Untitled";
   const { project } = await api<{ project: { id: string; name: string } }>("POST", "/api/projects", {
@@ -83,8 +101,13 @@ async function make(url: string, name: string | undefined, channel: Channel | nu
 /** `edit new …` (`args` after the command's name). */
 export async function run(args: string[]): Promise<void> {
   const given = flags(args);
+  if (wantHelp(given)) {
+    console.log(USAGE);
+    return;
+  }
+  checkFlags(given, ["channel", "name", "start", "wait", "notify"], USAGE);
   const urls = given.rest.filter((one) => one.trim() !== "");
-  if (urls.length === 0) throw new Error('usage: edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify]');
+  if (urls.length === 0) throw new Error(USAGE);
   const name = given.get("name");
   if (name !== undefined && urls.length > 1) throw new Error("--name names one project: give it with one link (each of several is named from its script)");
   const { channels } = await api<{ channels: Channel[] }>("GET", "/api/channels");
@@ -95,9 +118,11 @@ export async function run(args: string[]): Promise<void> {
     else {
       const { projects } = await api<{ projects: { id: string; channel: string | null }[] }>("GET", "/api/host/projects");
       const picked = defaultChannel(channels, projects);
-      if (picked === null) throw new Error(`say which channel with --channel: ${channels.map((one) => one.title).join(", ")}`);
-      channel = picked.channel;
-      if (!given.json) console.error(`edit: on ${channel.title} (${picked.why}; --channel picks another)`);
+      if (picked === null && !urls.every(mayBeWriterRef)) throw new Error(`say which channel with --channel: ${channels.map((one) => one.title).join(", ")}`);
+      if (picked !== null) {
+        channel = picked.channel;
+        if (!given.json && !urls.every(mayBeWriterRef)) console.error(`edit: on ${channel.title} (${picked.why}; --channel picks another)`);
+      }
     }
   } else if (asked !== undefined) throw new Error("no channel is given to you here (or channels are off): leave --channel out");
   const start = given.has("start");
@@ -107,7 +132,7 @@ export async function run(args: string[]): Promise<void> {
   await Promise.all(
     urls.map(async (url) => {
       try {
-        const one = await make(url, name, channel, start);
+        const one = await make(url, name, channel, asked !== undefined, start);
         made.push(one);
         if (!given.json) console.log(`${one.id}  ${one.short}  ${one.name}`);
       } catch (error) {

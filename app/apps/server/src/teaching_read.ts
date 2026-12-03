@@ -28,6 +28,8 @@ import * as diag from "./diag.ts";
 import { projects as hostProjects, type HostProject } from "./host.ts";
 import { ApiError, bad, json, notFound } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
+import type { Project, TextClip } from "./model.ts";
+import { fps as fpsOf } from "./project.ts";
 import { join } from "./paths.ts";
 import type { AgentPanel } from "./seams.ts";
 import { validId } from "./store.ts";
@@ -367,6 +369,10 @@ export interface Lesson {
   reason: string | null;
   text: string | null;
   key: string;
+  /** True when the lesson is dormant (not loaded into agent turns), e.g. an obsolete removal lesson (#52). */
+  dormant?: boolean;
+  /** Removed tool names still referenced by this lesson (#52). */
+  obsolete_tools?: string[];
 }
 
 /** One effect or sound of a channel's lanes. */
@@ -419,22 +425,29 @@ export async function taughtTo(channelKey: string): Promise<Omit<Taught, "draft"
   const shadowed = (item: agentLibrary.Item) => scope(item) === "group" && own.has(`${item.kind} ${laneOfItem(item)} ${item.name}`);
   const ownSkills = skills!.filter(mine);
   const read = await agentLibrary.eachAtOnce(ownSkills, async (item) => (await agentLibrary.version(item.key).catch(() => null))?.version ?? null);
-  const lessons = ownSkills.map((item, at): Lesson => ({
-    lane: laneOfItem(item),
-    name: item.name,
-    scope: scope(item),
-    kind: item.note !== null && item.note !== "" ? "part" : "memory",
-    note: item.note,
-    version: item.current,
-    latest: item.latest,
-    archived: item.archived,
-    shadowed: shadowed(item),
-    changed_ms: item.at,
-    changed_by: item.by?.name ?? null,
-    reason: read[at]?.reason ?? null,
-    text: read[at]?.text ?? null,
-    key: item.key,
-  }));
+  const lessons = ownSkills.map((item, at): Lesson => {
+    const text = read[at]?.text ?? null;
+    const obsolete = text === null ? [] : agentLibrary.obsoleteToolsIn(text);
+    const dormant = text !== null && agentLibrary.isOldRemoval({ name: item.name, text });
+    return {
+      lane: laneOfItem(item),
+      name: item.name,
+      scope: scope(item),
+      kind: item.note !== null && item.note !== "" ? "part" : "memory",
+      note: item.note,
+      version: item.current,
+      latest: item.latest,
+      archived: item.archived,
+      shadowed: shadowed(item),
+      changed_ms: item.at,
+      changed_by: item.by?.name ?? null,
+      reason: read[at]?.reason ?? null,
+      text,
+      key: item.key,
+      ...(dormant ? { dormant: true } : {}),
+      ...(obsolete.length > 0 ? { obsolete_tools: obsolete } : {}),
+    };
+  });
   const effects = [...templates!, ...sounds!].filter(mine).map((item): Piece => ({
     lane: laneOfItem(item),
     kind: item.kind === "sound" ? "sound" : "effect",
@@ -536,9 +549,11 @@ const SCHEMA = {
 const SYSTEM =
   "You check whether what a person told a video team's AI editor in one project has been kept as its channel's teaching (the lessons every video of the channel is edited by). " +
   "You get the person's messages from the project's chat, oldest first (with the agent's question just before, when they answered one), what the agent kept, changed, drafted or refused from the chat, " +
-  "the channel's edit lessons as they are now (memories always in mind; parts read when needed), its effects and sounds (put-away ones marked), and its pending teaching draft with what was asked. " +
+  "the channel's edit lessons as they are now (memories always in mind; parts read when needed), its effects and sounds (put-away ones marked), its pending teaching draft with what was asked, " +
+  "and (when on disk) THE PROJECT AS IT ENDED (what is actually on the edit's timeline now). " +
   "List each instruction that holds beyond this one video: said to always, never, from now on, for every video, to remember or teach; said yes to when the agent asked; or a taste the agent asked about and is still waiting on. " +
   "Never a fix for this video only (this clip, this name, this moment), and never a question or a thank-you. Several messages saying one thing are one instruction. " +
+  "Before calling something clashes, check THE PROJECT AS IT ENDED: if the finished edit uses both looks in different parts (for example, boxed captions in the intro and a different subtitle look after the intro), they apply to different parts and are NOT a clash. " +
   "For each, a status: taught (a lesson says it: name that lesson); missing (nothing taught says it, and it isn't waiting on the person); " +
   "clashes (a lesson says otherwise, or a lesson still names an effect the person moved away from, or one that's put away or not in the library: name the lesson and quote its line exactly as written); " +
   "awaiting (the agent asked about it, or it's in the draft, and the person hasn't said yes or no). " +
@@ -560,8 +575,53 @@ const LESSON_MOST = 12_000;
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace("T", " ");
 const cut = (text: string, most: number) => (text.length <= most ? text : `${text.slice(0, most)}… (${text.length - most} more characters)`);
 
-/** What the check asks the model: the person's messages (newest kept when long), the teaching calls, the edit lessons, effects and draft. */
-export async function checkPrompt(entries: readonly ChatEntry[], taught: Omit<Taught, "draft">, draft: DraftItem[], since = 0): Promise<string> {
+/** Compact read-only summary of what a finished project actually has on its timeline, for `lessons check` (#52). */
+export function projectSummaryOf(project: Project): string {
+  const fps = fpsOf(project);
+  const clock = (frames: number) => {
+    const s = Math.max(0, Math.round(frames / fps));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  };
+  const endFrame = project.clips.reduce((max, clip) => Math.max(max, clip.start + clip.duration), 0);
+  const lines: string[] = [
+    `Frame: ${project.settings.width}x${project.settings.height} @ ${fps}fps, length ${clock(endFrame)}${project.subtitle_look ? `, subtitle_look=${project.subtitle_look}` : ""}`,
+  ];
+  const markers = (project.markers ?? []).slice().sort((a, b) => a.frame - b.frame);
+  if (markers.length > 0) {
+    lines.push(`Markers: ${markers.slice(0, 20).map((m) => `${clock(m.frame)} ${m.name}`).join(" | ")}`);
+  }
+  // Summarize text/caption/subtitle looks in the intro vs after the intro so check doesn't flag different-part styles as clashes.
+  const texts = project.clips.filter((clip): clip is TextClip => clip.type === "text");
+  if (texts.length > 0) {
+    const introMarker = markers.find((m) => /body|case\s*1|main|part\s*1|chapter/iu.test(m.name) && m.frame > 0);
+    const introEnd = introMarker?.frame ?? Math.round(60 * fps);
+    const describe = (clips: TextClip[]) => {
+      if (clips.length === 0) return "none";
+      const buckets = new Map<string, number>();
+      for (const clip of clips) {
+        const bg = clip.style.background != null && (clip.style.background.opacity ?? 1) > 0;
+        const font = clip.style.font || "default";
+        const key = `${bg ? "boxed" : "unboxed"} (${font})`;
+        buckets.set(key, (buckets.get(key) ?? 0) + 1);
+      }
+      return [...buckets.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 4)
+        .map(([k, n]) => `${n} ${k}`)
+        .join(", ");
+    };
+    const introTexts = texts.filter((clip) => clip.start < introEnd);
+    const bodyTexts = texts.filter((clip) => clip.start >= introEnd);
+    lines.push(`Text/captions before ${clock(introEnd)}: ${describe(introTexts)}`);
+    lines.push(`Text/captions from ${clock(introEnd)} onward: ${describe(bodyTexts)}`);
+  }
+  const effects = [...new Set(project.media.map((m) => m.effect).filter((name): name is string => typeof name === "string" && name !== ""))];
+  if (effects.length > 0) lines.push(`Effects on project: ${effects.slice(0, 30).join(", ")}${effects.length > 30 ? ` (+${effects.length - 30} more)` : ""}`);
+  return lines.join("\n");
+}
+
+/** What the check asks the model: the person's messages (newest kept when long), the teaching calls, the edit lessons, effects, draft, and project summary. */
+export async function checkPrompt(entries: readonly ChatEntry[], taught: Omit<Taught, "draft">, draft: DraftItem[], since = 0, projectSummary?: string | null): Promise<string> {
   const pause = breather();
   // The person's messages, each with the agent's question it answered when the agent's last words before it asked one.
   const said: string[] = [];
@@ -587,12 +647,13 @@ export async function checkPrompt(entries: readonly ChatEntry[], taught: Omit<Ta
     room -= one.length;
   }
   const calls = (await teachingCalls(entries, since)).map((call) => `- [${day(call.at)}] ${call.tool} ${call.name} (${call.status}${call.in_batch ? ", in a batch" : ""}): ${cut(call.what, 300)}${call.result !== null && call.status === "failed" ? ` — refused: ${cut(call.result, 300)}` : ""}`);
-  const lessons = taught.lessons.filter((one) => one.lane === "edit" && !one.archived && !one.shadowed);
+  const lessons = taught.lessons.filter((one) => one.lane === "edit" && !one.archived && !one.shadowed && one.dormant !== true);
   const putAway = taught.lessons.filter((one) => one.lane === "edit" && one.archived).map((one) => one.name);
   const pieces = taught.effects.filter((one) => one.lane === "edit");
   return [
     `THE PERSON'S MESSAGES IN THE PROJECT'S CHAT, oldest first:\n${kept.reverse().join("\n\n") || "(none)"}`,
     `WHAT THE AGENT KEPT, CHANGED, DRAFTED OR WAS REFUSED FROM THE CHAT:\n${calls.join("\n") || "(nothing)"}`,
+    ...(projectSummary ? [`THE PROJECT AS IT ENDED (what is actually on the edit's timeline now):\n${projectSummary}`] : []),
     `THE CHANNEL'S EDIT LESSONS NOW:\n${lessons.map((one) => `--- ${one.name} (${one.kind}${one.note ? `, read when: ${one.note}` : ""}${one.scope === "group" ? ", the group's" : ""})\n${cut(one.text ?? "", LESSON_MOST)}`).join("\n\n") || "(none)"}${putAway.length > 0 ? `\n\nLessons put away: ${putAway.join(", ")}` : ""}`,
     `ITS EFFECTS AND SOUNDS:\n${pieces.map((one) => `- ${one.kind} ${one.name}${one.archived ? " (PUT AWAY)" : ""}: ${one.note ?? ""}`).join("\n") || "(none)"}`,
     `ITS PENDING TEACHING DRAFT:\n${draft.map((one) => `- ${one.type} ${one.name}: ${one.type === "lesson" ? one.text : one.note} (said: ${one.said})${one.question === null ? (one.asked === true ? " — asked" : " — not asked yet") : ` — asked ${day(one.question.at)}: "${cut(one.question.text, 300)}"; the person's next message: ${one.question.answer === null ? "none yet" : `"${cut(one.question.answer, 300)}"`}`}`).join("\n") || "(empty)"}`,
@@ -646,7 +707,9 @@ export function routes(router: Router<App>): void {
       if (chat.project.channel === null) throw bad(`${chat.project.name} isn't a channel's project, so nothing it was told is kept as teaching`);
       const [taught, draft] = await Promise.all([taughtTo(chat.project.channel), readDraft(app, chat.project.id)]);
       const items = await draftItems(draft, chat.entries);
-      const answer = await hooks.ask(await checkPrompt(chat.entries, taught, items, since));
+      const live = app.store.get(chat.project.id);
+      const summary = live === null ? null : projectSummaryOf(live.project);
+      const answer = await hooks.ask(await checkPrompt(chat.entries, taught, items, since, summary));
       const findings = keptFindings(answer, taught.lessons.filter((one) => one.lane === "edit"));
       return json({ project: { id: chat.project.id, short: chat.project.short, name: chat.project.name }, channel: taught.channel, from: chat.from, findings });
     });

@@ -14,6 +14,7 @@ import * as otherProjects from "../other_projects.ts";
 import { join } from "../paths.ts";
 import { probe as probeFile } from "../media.ts";
 import { isFile } from "../paths.ts";
+import { shortId } from "../short_id.ts";
 import * as build from "./build.ts";
 import * as casefiles from "./casefiles.ts";
 import * as chat from "./chat.ts";
@@ -552,7 +553,12 @@ export async function reviseWith(data: string, id: string, request: string, said
     house.withMuteNotes(now);
     save(dir, before, now);
     const open = await settle(before, done.feedback);
-    const answer = done.answer + noted + open;
+    // Surface pending wording proposals clearly in the report and chat along with the exact CLI accept command (#54).
+    const pending =
+      done.proposals.length > 0
+        ? `\n\n${done.proposals.length} wording change${done.proposals.length === 1 ? " is" : "s are"} pending as proposal${done.proposals.length === 1 ? "" : "s"} (not applied yet): run \`edit script proposals ${shortId(id)} accept\` (or accept them in Edit).`
+        : "";
+    const answer = done.answer + noted + open + pending;
     chat.add(dir, "editor", answer, done.costUsd);
     // Footage it brought in is heard exactly after it's done, its cuts moved onto those times a moment later (exact_after.ts).
     hearSoon(data, id);

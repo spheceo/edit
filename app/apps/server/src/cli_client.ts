@@ -355,13 +355,28 @@ export function table(rows: Record<string, unknown>[], columns: string[], fit: s
 }
 
 /** Flags that take a value (`--on mac`); any other takes one only as `--name=value`. */
-const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--budget", "--model", "--effort", "--kinds", "--since", "--category", "--area", "--grep", "--level", "--job", "--mac"]);
+const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--budget", "--model", "--effort", "--kinds", "--since", "--category", "--area", "--grep", "--level", "--job", "--mac", "--effect", "--timeout", "--then", "--idle", "--poll"]);
+
+/** Global flags accepted by every `edit` command. */
+const GLOBAL_FLAGS = new Set(["--port", "--home", "--json"]);
+
+/** Normalizes a flag name ("channel" → "--channel", "h" → "-h", "--foo" → "--foo"). */
+const namedFlag = (name: string) => (name.startsWith("-") ? name : name.length === 1 ? `-${name}` : `--${name}`);
+
+export type ParsedFlags = {
+  json: boolean;
+  rest: string[];
+  /** Every flag name passed on the command line (e.g. `--channel`, `-h`), in order. */
+  names: string[];
+  get(name: string): string | undefined;
+  has(name: string): boolean;
+};
 
 /**
  * A command's arguments: `--json`, the flags (`--name value` for the valued ones above, `--name=value` for any) and
  * the rest, in order.
  */
-export function flags(args: string[]): { json: boolean; rest: string[]; get(name: string): string | undefined; has(name: string): boolean } {
+export function flags(args: string[]): ParsedFlags {
   const rest: string[] = [];
   const given = new Map<string, string | true>();
   for (let at = 0; at < args.length; at++) {
@@ -375,21 +390,59 @@ export function flags(args: string[]): { json: boolean; rest: string[]; get(name
     else if (VALUED.has(arg) && at + 1 < args.length) given.set(arg, args[++at]!);
     else given.set(arg, true);
   }
-  const named = (name: string) => (name.startsWith("-") ? name : name.length === 1 ? `-${name}` : `--${name}`);
   return {
     json: given.has("--json"),
     rest,
+    names: [...given.keys()],
     get: (name) => {
-      const value = given.get(named(name));
+      const value = given.get(namedFlag(name));
       return typeof value === "string" ? value : undefined;
     },
-    has: (name) => given.has(named(name)),
+    has: (name) => given.has(namedFlag(name)),
   };
 }
 
-/** A project by its full id, short id, a unique prefix (3+), a link to it or its review link: one, or an Error naming the matches. */
+/** Whether `--help` or `-h` was passed. */
+export function wantHelp(given: Pick<ParsedFlags, "has">): boolean {
+  return given.has("help") || given.has("h");
+}
+
+/**
+ * Refuses any flag not in `allowed` (or the global `--port`, `--home`, `--json`), so an unknown flag is never silently
+ * treated as "go" (#49). Call after handling `wantHelp(given)`.
+ */
+export function checkFlags(given: Pick<ParsedFlags, "names">, allowed: readonly string[], usage: string): void {
+  const ok = new Set([...GLOBAL_FLAGS, ...allowed.map(namedFlag)]);
+  const unknown = given.names.filter((name) => !ok.has(name));
+  if (unknown.length > 0) throw new Error(`unknown flag ${unknown.join(", ")}\n${usage}`);
+}
+
+export interface WriterScriptRef {
+  id: string;
+  short: string;
+  title: string;
+  channel: string | null;
+  status: string;
+  stage: string | null;
+  revision: number;
+  reviewUrl: string | null;
+  reviewToken: string | null;
+  reviewVersion: number | null;
+  proposalsCount: number;
+  building: boolean;
+  sharing: string | null;
+  editProject: { id: string; short: string; name: string } | null;
+  updatedAt: number;
+}
+
+/** Resolves a Writer script by review link, full UUID, short id, unique prefix, or title (#50, #54). */
+export async function resolveWriterScript(ref: string): Promise<WriterScriptRef> {
+  return api<WriterScriptRef>("GET", `/api/host/writer-scripts/resolve?ref=${encodeURIComponent(ref.trim())}`);
+}
+
+/** A project by its full id, short id, a unique prefix (3+), a link to it, its review link, or a Writer script id/review link (#50). */
 export async function resolveProject(idOrLink: string): Promise<{ id: string; shortId: string; name: string }> {
-  // A review link (feedback…/r/…): the project it's of, by the server (project_state.ts `reviewProject`).
+  // A review link (feedback…/r/…): the project it's of, by the server (project_state.ts `reviewProject`, including Writer scripts).
   if (/^https?:\/\/feedback\.[^/]+\/r\//iu.test(idOrLink.trim())) {
     const found = await api<{ id: string; name: string }>("GET", `/api/host/review-project?link=${encodeURIComponent(idOrLink.trim())}`);
     return { id: found.id, shortId: shortId(found.id), name: found.name };
@@ -397,7 +450,15 @@ export async function resolveProject(idOrLink: string): Promise<{ id: string; sh
   const { projects } = await api<{ projects: { id: string; name: string }[] }>("GET", "/api/host/projects");
   const found = matchProjects(idOrLink, projects);
   if (found.length === 1) return { id: found[0]!.id, shortId: shortId(found[0]!.id), name: found[0]!.name };
-  if (found.length === 0) throw new Error(`no project matches "${idOrLink}" (edit projects lists them)`);
+  if (found.length === 0) {
+    // Also accept a Writer script id (UUID, short id, prefix) and resolve to its Edit project (#50).
+    const writer = await resolveWriterScript(idOrLink).catch(() => null);
+    if (writer !== null) {
+      if (writer.editProject !== null) return { id: writer.editProject.id, shortId: writer.editProject.short, name: writer.editProject.name };
+      throw new Error(`a Writer script ("${writer.title}"), no edit yet: edit new ${idOrLink} starts one`);
+    }
+    throw new Error(`no project matches "${idOrLink}" (edit projects lists them)`);
+  }
   const listed = table(
     found.map((one) => ({ id: shortId(one.id), name: one.name, full: one.id })),
     ["id", "name", "full"],

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::inpaint::{pushpull_fill, Inpainter, Scratch};
 #[cfg(feature = "gpu")]
 use crate::inpaint_gpu::GpuInpainter;
-use crate::remove::still::Still;
+use crate::remove::still::{is_cut_between, Still};
 use crate::{
     smooth_fill_region, smooth_fill_temporal, texture_fill_region, texture_fill_temporal,
     Detection, Frame, Gray, Method, RemovePlan, Remover, Result, SmoothOptions, SmoothRemover,
@@ -951,7 +951,14 @@ impl FramePipeline {
             return;
         }
         let win_len = self.window.len();
-        let r = self.smooth_opts.temporal_radius;
+        // Letter by letter, a fill is made from the scene right beside each stroke; other
+        // frames' pixels there are other words (yellow left in the strokes, Dec 3).
+        let letters = mask_has_gaps(rect, mask);
+        let r = if letters {
+            0
+        } else {
+            self.smooth_opts.temporal_radius
+        };
         if r == 0 || win_len <= 1 {
             if with_texture {
                 texture_fill_region(out, rect, mask, self.smooth_opts);
@@ -961,10 +968,13 @@ impl FramePipeline {
             return;
         }
         let weights = bell_weights(r);
+        // Neighbours from this shot only: across a cut they'd fill with the other shot (a
+        // bright patch from the shot before on a dark one, Dec 3).
+        let (lo, hi) = self.shot_span(center, r);
         let neighbors: Vec<&Frame> = (0..weights.len())
             .map(|wi| {
                 let off = wi as isize - r as isize;
-                let j = (center as isize + off).clamp(0, (win_len - 1) as isize) as usize;
+                let j = (center as isize + off).clamp(lo as isize, hi as isize) as usize;
                 &self.window[j]
             })
             .collect();
@@ -986,12 +996,14 @@ impl FramePipeline {
         let (w, h) = still.frame_size();
         let decided = {
             let original = self.original(around);
-            detection_mask_at(&self.detections[idx], w, h, t, Some(original)).map(|(rect, hole)| {
-                let decision = still.decide(idx, rect, &hole, original);
-                (rect, hole, decision)
-            })
+            detection_masks_at(&self.detections[idx], w, h, t, Some(original), true).map(
+                |(rect, hole, letters)| {
+                    let decision = still.decide(idx, rect, &hole, letters.as_deref(), original);
+                    (rect, hole, letters, decision)
+                },
+            )
         };
-        let Some((rect, hole, mut decision)) = decided else {
+        let Some((rect, hole, letters, mut decision)) = decided else {
             self.still = Some(still);
             return;
         };
@@ -1023,10 +1035,11 @@ impl FramePipeline {
                 (Around::Window(center), Some((x0, x1))) => {
                     let rw = rect.2 - rect.0;
                     let part = (x0, rect.1, x1, rect.3);
+                    let fill = letters.as_deref().unwrap_or(&hole);
                     let mask: Vec<bool> = (rect.1..rect.3)
                         .flat_map(|y| {
                             let row = (y - rect.1) * rw;
-                            hole[row + x0 - rect.0..row + x1 - rect.0].iter().copied()
+                            fill[row + x0 - rect.0..row + x1 - rect.0].iter().copied()
                         })
                         .collect();
                     self.fill_rect_centered(center, part, &mask, out, texture);
@@ -1038,6 +1051,11 @@ impl FramePipeline {
         }
         still.paste(idx, rect, &decision, out);
         self.still = Some(still);
+        // The plate and a kept fill cover the whole box; only the letters are taken from them:
+        // the scene between and around the letters is this frame's own.
+        if let Some(letters) = letters.filter(|l| l.iter().any(|&v| !v)) {
+            keep_outside(self.original(around), out, rect, &letters);
+        }
     }
 
     /// A copy of the window's frame `j`, in a spare frame's buffers when there is one.
@@ -1131,7 +1149,20 @@ impl FramePipeline {
         }
     }
 
-    /// The neural model's fill of `idx` into `out`, from the frames around it.
+    /// The window's frames within `r` of `center` in the same shot (no cut between).
+    fn shot_span(&self, center: usize, r: usize) -> (usize, usize) {
+        let w = &self.window;
+        let (mut lo, mut hi) = (center, center);
+        while lo > 0 && center - lo < r && !is_cut_between(&w[lo - 1], &w[lo]) {
+            lo -= 1;
+        }
+        while hi + 1 < w.len() && hi - center < r && !is_cut_between(&w[hi], &w[hi + 1]) {
+            hi += 1;
+        }
+        (lo, hi)
+    }
+
+    /// The neural model's fill of `idx` into `out`, from the frames around it (this shot's).
     fn model_fill(&mut self, idx: usize, around: Around<'_>, out: &mut Frame) {
         let Some(model) = self.inpainter.clone() else {
             return;
@@ -1141,8 +1172,8 @@ impl FramePipeline {
         let d = &self.detections[idx];
         match around {
             Around::Window(center) => {
+                let (lo, hi) = self.shot_span(center, self.window.len());
                 let (win, masks) = (&self.window, &self.window_masks);
-                let win_len = win.len();
                 apply_inpaint_with_lookup(
                     &model,
                     #[cfg(feature = "gpu")]
@@ -1152,7 +1183,7 @@ impl FramePipeline {
                     self.frame_size,
                     out,
                     |off| {
-                        let j = (center as isize + off).clamp(0, (win_len - 1) as isize) as usize;
+                        let j = (center as isize + off).clamp(lo as isize, hi as isize) as usize;
                         (&win[j], masks[j].as_deref())
                     },
                 );
@@ -2257,7 +2288,9 @@ pub fn expand_subtitle_plate(frame: &Frame, bbox: Rect) -> Option<Rect> {
     ))
 }
 
-/// Active steady `(rect, mask)` for detection `d` at timestamp `t`, scaled to `(w, h)`.
+/// Active `(rect, mask)` for detection `d` at `t`, scaled to `(w, h)`. What to fill for detection `d` at `t`: with a frame, text with no box of its own letter by
+/// letter (the scene between the letters is real; a whole box filled was the flat block left on
+/// moving shots, Dec 3), otherwise its boxes.
 fn detection_mask_at(
     d: &Detection,
     w: usize,
@@ -2265,6 +2298,20 @@ fn detection_mask_at(
     t: f64,
     frame: Option<&Frame>,
 ) -> Option<(Rect, Vec<bool>)> {
+    detection_masks_at(d, w, h, t, frame, frame.is_some()).map(|(r, m, g)| (r, g.unwrap_or(m)))
+}
+
+/// The box mask, and with `glyphs` (and a frame) the part of it that is really the overlay:
+/// letter by letter for text with no box of its own (see [`glyph_mask`]), the whole box
+/// otherwise. [`detection_mask_at`] is the second when there's a frame to look at.
+fn detection_masks_at(
+    d: &Detection,
+    w: usize,
+    h: usize,
+    t: f64,
+    frame: Option<&Frame>,
+    glyphs: bool,
+) -> Option<(Rect, Vec<bool>, Option<Vec<bool>>)> {
     if d.spans.is_empty() {
         if !d.pixels.is_empty() && d.frame == (w, h) {
             let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
@@ -2289,14 +2336,14 @@ fn detection_mask_at(
                     m[(y - r.1) * rw + (x - r.0)] = true;
                 }
             }
-            return Some((r, m));
+            return Some((r, m, None));
         }
         let r = clamp_even(scale_rect(d.bbox, d.frame, (w, h)), w, h);
         let (rw, rh) = (r.2.saturating_sub(r.0), r.3.saturating_sub(r.1));
-        return (rw > 0 && rh > 0).then(|| (r, vec![true; rw * rh]));
+        return (rw > 0 && rh > 0).then(|| (r, vec![true; rw * rh], None));
     }
 
-    let mut active_boxes: Vec<Rect> = Vec::new();
+    let mut active_boxes: Vec<(Rect, Option<&Frame>)> = Vec::new();
     let mut active: Option<Rect> = None;
     for s in d
         .spans
@@ -2314,18 +2361,23 @@ fn detection_mask_at(
             (b.3 + pad).min(h),
         );
         // When a subtitle sits inside an opaque/semi-opaque background box, grow its mask past the
-        // outer box edge so the dark plate border isn't left behind or smudged into the fill.
+        // outer box edge so the dark plate border isn't left behind or smudged into the fill
+        // (a few pixels more than found: a box's edge line or shadow stopped the search short and
+        // was left as a thin line, Dec 3 Mac trial).
+        let mut boxed = false;
         if let Some(f) = frame {
             if let Some(plate) = expand_subtitle_plate(f, b) {
+                let m = ((3.0 * h as f64 / 1080.0).round() as usize).max(2);
+                boxed = true;
                 padded = (
-                    padded.0.min(plate.0),
-                    padded.1.min(plate.1),
-                    padded.2.max(plate.2),
-                    padded.3.max(plate.3),
+                    padded.0.min(plate.0.saturating_sub(m)),
+                    padded.1.min(plate.1.saturating_sub(m)),
+                    padded.2.max((plate.2 + m).min(w)),
+                    padded.3.max((plate.3 + m).min(h)),
                 );
             }
         }
-        active_boxes.push(padded);
+        active_boxes.push((padded, if boxed { None } else { frame }));
         active = Some(match active {
             None => padded,
             Some(a) => (
@@ -2344,19 +2396,170 @@ fn detection_mask_at(
     // Fill ONLY the union of individual active span boxes (not empty corners of their bounding
     // rect, so a wide line above a narrow centered line never clips a bottom-left GPS stamp).
     let mut mask = vec![false; rw * rh];
-    for b in active_boxes {
+    let mut glyph = glyphs.then(|| vec![false; rw * rh]);
+    for (b, glyph_frame) in active_boxes {
         let bx0 = b.0.max(r.0) - r.0;
         let by0 = b.1.max(r.1) - r.1;
         let bx1 = b.2.min(r.2).saturating_sub(r.0);
         let by1 = b.3.min(r.3).saturating_sub(r.1);
+        let letters = glyph
+            .is_some()
+            .then(|| {
+                glyph_frame
+                    .and_then(|f| glyph_mask(f, (bx0 + r.0, by0 + r.1, bx1 + r.0, by1 + r.1)))
+            })
+            .flatten();
+        let bw = bx1.saturating_sub(bx0);
         for y in by0..by1 {
             let row = y * rw;
             for x in bx0..bx1 {
                 mask[row + x] = true;
+                if let Some(g) = glyph.as_mut() {
+                    if letters
+                        .as_ref()
+                        .is_none_or(|l| l[(y - by0) * bw + (x - bx0)])
+                    {
+                        g[row + x] = true;
+                    }
+                }
             }
         }
     }
-    Some((r, mask))
+    Some((r, mask, glyph))
+}
+
+/// The pixels of unboxed subtitle text inside `b` (a padded span box) in `f`, grown to take its
+/// outline and anti-aliasing: the colours far more common inside the box than in the band
+/// around it are the text's. `None` when that isn't clear (text the colour of the scene, a box
+/// mostly text or mostly not): the whole box is filled then.
+fn glyph_mask(f: &Frame, b: Rect) -> Option<Vec<bool>> {
+    let (w, h) = (f.w, f.h);
+    let (x0, y0, x1, y1) = (b.0.min(w), b.1.min(h), b.2.min(w), b.3.min(h));
+    let (bw, bh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    if bw < 8 || bh < 8 || f.uv.len() < w * (h / 2) {
+        return None;
+    }
+    let bin = |x: usize, y: usize| -> usize {
+        let c = (y / 2) * w + (x & !1);
+        (usize::from(f.y[y * w + x] >> 4) << 6)
+            | (usize::from(f.uv[c] >> 5) << 3)
+            | usize::from(f.uv[c + 1] >> 5)
+    };
+    // Inside: every other pixel. Around: a band a box-height tall above and below, and as wide
+    // either side, every other pixel.
+    let mut inside = vec![0u32; 1024];
+    let mut around = vec![0u32; 1024];
+    let (mut n_in, mut n_out) = (0u32, 0u32);
+    for y in (y0..y1).step_by(2) {
+        for x in (x0..x1).step_by(2) {
+            inside[bin(x, y)] += 1;
+            n_in += 1;
+        }
+    }
+    let (ox0, oy0) = (x0.saturating_sub(bh), y0.saturating_sub(bh));
+    let (ox1, oy1) = ((x1 + bh).min(w), (y1 + bh).min(h));
+    for y in (oy0..oy1).step_by(2) {
+        for x in (ox0..ox1).step_by(2) {
+            if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
+                continue;
+            }
+            around[bin(x, y)] += 1;
+            n_out += 1;
+        }
+    }
+    if n_in == 0 || n_out < n_in / 2 {
+        return None;
+    }
+    let text: Vec<bool> = (0..1024)
+        .map(|i| {
+            let pi = inside[i] as f32 / n_in as f32;
+            let po = around[i] as f32 / n_out as f32;
+            // Subtitle text is bright (white, yellow): a bright colour common in the box is
+            // the text's even where the scene has it too (a gold badge beside yellow words).
+            let bright = (i >> 6) >= 10;
+            (pi > 0.003 && pi > 4.0 * po + 0.002) || (bright && pi > 0.01 && pi > 1.5 * po)
+        })
+        .collect();
+    let mut core = vec![false; bw * bh];
+    let mut count = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if text[bin(x, y)] {
+                core[(y - y0) * bw + (x - x0)] = true;
+                count += 1;
+            }
+        }
+    }
+    let share = count as f32 / (bw * bh) as f32;
+    if !(0.03..=0.6).contains(&share) {
+        return None;
+    }
+    // An outline up to ~5 px and a soft edge at 1080p.
+    let r = ((7.0 * h as f64 / 1080.0).round() as usize).max(3);
+    Some(crate::mask::grow(&core, bw, bh, r))
+}
+
+/// Put `original` back in `out` inside `rect` wherever `keep_out` (rect-sized) is false,
+/// blending over a couple of pixels at its edge.
+fn keep_outside(original: &Frame, out: &mut Frame, rect: Rect, keep_out: &[bool]) {
+    let (x0, y0, x1, y1) = rect;
+    let (rw, rh, w) = (x1 - x0, y1 - y0, out.w);
+    if original.w != w || original.h != out.h || keep_out.len() != rw * rh {
+        return;
+    }
+    // Weight of the fill: 1 inside the letters, 0 a couple of pixels out from them.
+    let r = 2usize;
+    let grown = crate::mask::grow(keep_out, rw, rh, r);
+    let mut wgt = vec![0u8; rw * rh];
+    for k in 0..rw * rh {
+        if keep_out[k] {
+            wgt[k] = 255;
+        } else if grown[k] {
+            wgt[k] = 110;
+        }
+    }
+    let mix = |o: u8, f: u8, a: u8| -> u8 {
+        ((u16::from(o) * u16::from(255 - a) + u16::from(f) * u16::from(a) + 127) / 255) as u8
+    };
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let a = wgt[(y - y0) * rw + (x - x0)];
+            if a < 255 {
+                let i = y * w + x;
+                out.y[i] = mix(original.y[i], out.y[i], a);
+            }
+        }
+    }
+    for cy in y0 / 2..y1 / 2 {
+        for cx in (x0..x1).step_by(2) {
+            let (ly, lx) = (cy * 2 - y0, cx - x0);
+            let a = [
+                wgt[ly * rw + lx],
+                wgt[ly * rw + (lx + 1).min(rw - 1)],
+                wgt[(ly + 1).min(rh - 1) * rw + lx],
+                wgt[(ly + 1).min(rh - 1) * rw + (lx + 1).min(rw - 1)],
+            ]
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+            if a < 255 {
+                let c = cy * w + cx;
+                out.uv[c] = mix(original.uv[c], out.uv[c], a);
+                out.uv[c + 1] = mix(original.uv[c + 1], out.uv[c + 1], a);
+            }
+        }
+    }
+}
+
+/// Whether `mask` (rect-sized) is letters rather than boxes: a row with filled runs broken by
+/// gaps a box mask never has (a union of whole boxes breaks a row at most once).
+fn mask_has_gaps(rect: Rect, mask: &[bool]) -> bool {
+    let rw = rect.2.saturating_sub(rect.0);
+    if rw == 0 {
+        return false;
+    }
+    mask.chunks(rw)
+        .any(|row| row.windows(2).filter(|p| p[0] != p[1]).count() > 4)
 }
 
 fn scale_rect(

@@ -23,6 +23,13 @@
 //!   caller fills those strips (and only those) every frame with an instant fill, smooth or
 //!   texture, until the ring holds still for a while. On a 4-minute 1080p clip the model ran on
 //!   57–304 frames of 7200 (Dec 3).
+//! - **Never stale, never seamed** (the first Mac trial on real footage, Dec 3, left hard-edged
+//!   blocks, a patch of wall over a chair that had moved, a bright patch from the shot before):
+//!   a cut drops every plate and kept fill; plate pixels older than `PLATE_MAX_AGE` count as
+//!   unseen and kept fills are remade after `KEPT_MAX_AGE`; where the overlay is letters, the
+//!   scene seen between them must match the plate too; a plate or kept fill is shifted to the
+//!   ring's luma as it is now (exposure drift); and strips filled from different sources
+//!   cross-fade over half a strip instead of meeting at a hard edge.
 //!
 //! The caller (`pipeline.rs`) owns the fills; this module keeps the plate, the fills made once,
 //! and says per strip which to use.
@@ -37,10 +44,27 @@ use crate::Frame;
 /// come on up to half a second before its span says.
 pub(crate) const LEAD: f64 = 0.75;
 /// A strip's ring matches when its mean luma difference is under this…
-const RING_MAD: f32 = 7.0;
+/// (7 / 10% / 26 let a stale patch through on dark and flat scenes, where a chair or an arm
+/// moving behind the band shifts few ring points by little, Dec 3 Mac trial.)
+const RING_MAD: f32 = 4.5;
 /// …and fewer than this share of its points differ by more than `RING_BIG`.
-const RING_BIG_SHARE: f32 = 0.1;
-const RING_BIG: i32 = 26;
+const RING_BIG_SHARE: f32 = 0.04;
+const RING_BIG: i32 = 18;
+/// A plate pixel older than this is treated as never seen: behind back-to-back subtitles the
+/// scene is never seen again, and a long-held plate drifts from what's really there.
+const PLATE_MAX_AGE: f64 = 4.0;
+/// A fill made once is made again after this long even if the ring still matches.
+const KEPT_MAX_AGE: u32 = 240;
+/// A cut: the frame's luma (sampled on a coarse grid) changed by this much on average, or this
+/// share of the samples changed by more than `CUT_BIG`. Everything kept is from another shot.
+const CUT_MAD: f32 = 18.0;
+const CUT_BIG: i32 = 40;
+const CUT_BIG_SHARE: f32 = 0.35;
+/// Grid step for the cut check.
+const CUT_STEP: usize = 12;
+/// Largest luma shift a plate or a kept fill is brought into line with the ring around it by
+/// (exposure drift, a light turned on); more than that and it's a different scene.
+const MAX_SHIFT: f32 = 14.0;
 /// Frames back the ring is compared with to tell a moving scene from a still one (a slow pan
 /// moves little from one frame to the next, but a lot over a quarter of a second).
 const MOTION_LAG: usize = 8;
@@ -65,8 +89,12 @@ pub(crate) struct Still {
     bands: Vec<Rect>,
     plate_y: Vec<u8>,
     plate_uv: Vec<u8>,
-    /// Luma pixels of `area` seen at least once (frame-sized).
-    seen: Vec<bool>,
+    /// When each luma pixel of the bands was last seen (frame-sized; never: -inf).
+    seen: Vec<f32>,
+    /// Luma on the cut-check grid from the last frame observed.
+    cut_grid: Vec<u8>,
+    /// Seconds of the frame being decided, for plate age.
+    now_t: f64,
     regions: HashMap<(usize, Rect), Region>,
     ring_px: usize,
     strip_px: usize,
@@ -89,6 +117,9 @@ pub(crate) struct Decision {
     /// Per strip: the ring around it keeps changing, so a `Fill` there is an instant one made
     /// every frame, not one made to keep.
     pub(crate) moving: Vec<bool>,
+    /// Per strip: luma to add to the plate / the kept fill so it meets the ring as it is now.
+    plate_shift: Vec<f32>,
+    kept_shift: Vec<f32>,
 }
 
 impl Decision {
@@ -109,10 +140,15 @@ impl Decision {
                 self.strips[s] = Source::Kept;
             }
         }
+        // Made from this very frame: it meets the ring as it is.
+        self.kept_shift.iter_mut().for_each(|v| *v = 0.0);
     }
 }
 
 struct Region {
+    /// Rect-sized: the overlay's pixels `paste` was made from (text is masked letter by letter,
+    /// so it changes with the words).
+    hole: Vec<bool>,
     /// Rect-sized: what's filled, grown a little to take the overlay's soft edge.
     paste: Vec<bool>,
     /// Rect-sized feather weight (0..=255) for `paste`.
@@ -184,11 +220,95 @@ impl Still {
             bands,
             plate_y: vec![0; w * h],
             plate_uv: vec![128; w * (h / 2)],
-            seen: vec![false; w * h],
+            seen: vec![f32::NEG_INFINITY; w * h],
+            cut_grid: vec![],
+            now_t: 0.0,
             regions: HashMap::new(),
             ring_px,
             strip_px,
         })
+    }
+
+    /// Whether `f` is the first frame of a new shot (against the last frame observed).
+    fn is_cut(&mut self, f: &Frame) -> bool {
+        let grid: Vec<u8> = (CUT_STEP / 2..self.h)
+            .step_by(CUT_STEP)
+            .flat_map(|y| {
+                (CUT_STEP / 2..self.w)
+                    .step_by(CUT_STEP)
+                    .map(move |x| y * f.w + x)
+            })
+            .map(|i| f.y[i])
+            .collect();
+        let prev = std::mem::replace(&mut self.cut_grid, grid);
+        if prev.len() != self.cut_grid.len() || prev.is_empty() {
+            return false;
+        }
+        let (mut sum, mut big) = (0u64, 0usize);
+        for (a, b) in prev.iter().zip(&self.cut_grid) {
+            let d = (i32::from(*a) - i32::from(*b)).abs();
+            sum += d as u64;
+            big += usize::from(d > CUT_BIG);
+        }
+        let n = prev.len() as f32;
+        sum as f32 / n > CUT_MAD || big as f32 > CUT_BIG_SHARE * n
+    }
+
+    fn seen_at(&self, i: usize) -> bool {
+        self.now_t - f64::from(self.seen[i]) <= PLATE_MAX_AGE
+    }
+
+    /// Per column of `rect`: the weight of the plate and of the kept fill, and the luma shift
+    /// each gets. Where neighbouring strips are filled from different sources the weights
+    /// cross-fade over half a strip either side, so no seam is left between them (hard-edged
+    /// blocks where strips switched, Dec 3). Where the caller didn't fill a column, what
+    /// would have been its share goes to the other two.
+    fn column_weights(&self, rect: Rect, d: &Decision, has_kept: bool) -> Vec<[f32; 5]> {
+        let (x0, x1) = (rect.0, rect.2);
+        let n = x1 - x0;
+        let strips = d.strips.len();
+        let strip = |x: usize| (x / self.strip_px).min(strips - 1);
+        let filled: Option<(usize, usize)> = d.needs_instant_fill().then(|| {
+            self.fill_columns(rect, d)
+                .map_or((0, n), |(a, b)| (a - x0, b - x0))
+        });
+        let ind = |src: Source| -> Vec<f32> {
+            (0..n)
+                .map(|x| f32::from(u8::from(d.strips[strip(x)] == src)))
+                .collect()
+        };
+        let r = (self.strip_px / 2).max(1);
+        let bp = box_blur(&ind(Source::Plate), r);
+        let bk = if has_kept {
+            box_blur(&ind(Source::Kept), r)
+        } else {
+            vec![0.0; n]
+        };
+        let sp = box_blur(
+            &(0..n).map(|x| d.plate_shift[strip(x)]).collect::<Vec<_>>(),
+            r,
+        );
+        let sk = box_blur(
+            &(0..n).map(|x| d.kept_shift[strip(x)]).collect::<Vec<_>>(),
+            r,
+        );
+        (0..n)
+            .map(|x| {
+                let (mut p, mut k) = (bp[x], bk[x]);
+                let is_filled = filled.is_some_and(|(a, b)| x >= a && x < b);
+                if !is_filled && p + k > 0.0 {
+                    let s = p + k;
+                    p /= s;
+                    k /= s;
+                }
+                let f = if is_filled {
+                    (1.0 - p - k).max(0.0)
+                } else {
+                    0.0
+                };
+                [p, k, sp[x], sk[x], f]
+            })
+            .collect()
     }
 
     /// Keep this frame's unguarded pixels around the overlays. Frames must come in time order.
@@ -197,6 +317,15 @@ impl Still {
             return;
         }
         let t = f.pts.seconds();
+        if self.is_cut(f) {
+            // Nothing kept from the last shot is behind anything in this one.
+            // (A fast pan can read as one every frame: what's moving stays known, so those
+            // strips keep getting instant fills, not a fill made to keep every frame.)
+            self.seen.fill(f32::NEG_INFINITY);
+            for r in self.regions.values_mut() {
+                r.kept = None;
+            }
+        }
         let guarded: Vec<Rect> = self
             .timed
             .iter()
@@ -223,7 +352,7 @@ impl Still {
                     }
                     let row = y * w;
                     s.plate_y[row + a..row + b].copy_from_slice(&f.y[row + a..row + b]);
-                    s.seen[row + a..row + b].fill(true);
+                    s.seen[row + a..row + b].fill(t as f32);
                     if y % 2 == 0 {
                         let c = (y / 2) * w;
                         s.plate_uv[c + a..c + b].copy_from_slice(&f.uv[c + a..c + b]);
@@ -241,8 +370,16 @@ impl Still {
 
     /// Say per strip how to fill `rect` of overlay `key` in `f` (the original frame), whose
     /// overlay pixels are `hole` (rect-sized).
-    pub(crate) fn decide(&mut self, key: usize, rect: Rect, hole: &[bool], f: &Frame) -> Decision {
+    pub(crate) fn decide(
+        &mut self,
+        key: usize,
+        rect: Rect,
+        hole: &[bool],
+        letters: Option<&[bool]>,
+        f: &Frame,
+    ) -> Decision {
         let t = f.pts.seconds();
+        self.now_t = t;
         let (ring_px, strip_px) = (self.ring_px, self.strip_px);
         let (w, h) = (self.w, self.h);
         let region = self
@@ -250,6 +387,9 @@ impl Still {
             .entry((key, rect))
             .or_insert_with(|| Region::new(rect, hole, w, h, ring_px, strip_px));
         region.last_t = t;
+        if region.hole != hole {
+            region.set_hole(rect, hole);
+        }
         let now: Vec<u8> = region.ring.iter().map(|&(i, _)| f.y[i]).collect();
 
         // Moving, per strip: its ring changed since `MOTION_LAG` frames back.
@@ -274,15 +414,19 @@ impl Still {
             region.history.remove(0);
         }
 
-        // The plate, per strip: every pixel seen, and its ring as it is now.
+        // The plate, per strip: every pixel seen lately, and its ring as it is now (after the
+        // luma shift that brings it in line, so exposure drift alone doesn't refuse it).
+        let (seen, now_t) = (&self.seen, self.now_t);
+        let fresh = |i: usize| now_t - f64::from(seen[i]) <= PLATE_MAX_AGE;
         let plate_ring: Vec<u8> = region.ring.iter().map(|&(i, _)| self.plate_y[i]).collect();
-        let mut plate_ok = strip_mismatch(&region.ring, &plate_ring, &now, region.strips)
-            .into_iter()
-            .map(|bad| !bad)
-            .collect::<Vec<bool>>();
-        for (k, &(i, s)) in region.ring.iter().enumerate() {
-            let _ = k;
-            if !self.seen[i] {
+        let plate_shift = strip_shift(&region.ring, &plate_ring, &now, region.strips);
+        let mut plate_ok =
+            strip_mismatch_shifted(&region.ring, &plate_ring, &now, region.strips, &plate_shift)
+                .into_iter()
+                .map(|bad| !bad)
+                .collect::<Vec<bool>>();
+        for &(i, s) in &region.ring {
+            if !fresh(i) {
                 plate_ok[s as usize] = false;
             }
         }
@@ -291,19 +435,60 @@ impl Still {
         for (k, &p) in region.paste.iter().enumerate() {
             if p {
                 let (x, y) = (rx0 + k % rw, ry0 + k / rw);
-                if !self.seen[y * w + x] {
-                    plate_ok[((x - rx0) / strip_px).min(region.strips - 1)] = false;
+                let s = ((x - rx0) / strip_px).min(region.strips - 1);
+                if plate_ok[s] && !fresh(y * w + x) {
+                    plate_ok[s] = false;
                 }
             }
         }
-        let kept_ok: Vec<bool> = match &region.kept {
-            Some(kept) => strip_mismatch(&region.ring, &kept.ring, &now, region.strips)
-                .into_iter()
-                .map(|bad| !bad)
-                .collect(),
-            None => vec![false; region.strips],
-        };
+        // Where the overlay is letters, the scene between them is in view: the plate must match
+        // it too (a ring can hold still while what's behind the band changes, Dec 3).
+        if let Some(letters) = letters.filter(|l| l.len() == region.paste.len()) {
+            let strips = region.strips;
+            let (mut sum, mut big, mut n) =
+                (vec![0u64; strips], vec![0u32; strips], vec![0u32; strips]);
+            let rh = region.paste.len() / rw;
+            for ly in (0..rh).step_by(2) {
+                for lx in (0..rw).step_by(2) {
+                    let k = ly * rw + lx;
+                    // Clear of the letters' grown edge, too.
+                    if region.paste[k] && !letters[k] {
+                        let i = (ry0 + ly) * w + rx0 + lx;
+                        if !fresh(i) {
+                            continue;
+                        }
+                        let s = (lx / strip_px).min(strips - 1);
+                        let d = (i32::from(self.plate_y[i]) + plate_shift[s].round() as i32
+                            - i32::from(f.y[i]))
+                        .abs();
+                        sum[s] += d as u64;
+                        big[s] += u32::from(d > RING_BIG);
+                        n[s] += 1;
+                    }
+                }
+            }
+            for s in 0..strips {
+                if n[s] >= 16
+                    && (sum[s] as f32 / n[s] as f32 > RING_MAD
+                        || big[s] as f32 > RING_BIG_SHARE * n[s] as f32)
+                {
+                    plate_ok[s] = false;
+                }
+            }
+        }
         region.since_kept = region.since_kept.saturating_add(1);
+        let (kept_ok, kept_shift): (Vec<bool>, Vec<f32>) = match &region.kept {
+            Some(kept) if region.since_kept <= KEPT_MAX_AGE => {
+                let shift = strip_shift(&region.ring, &kept.ring, &now, region.strips);
+                let ok =
+                    strip_mismatch_shifted(&region.ring, &kept.ring, &now, region.strips, &shift)
+                        .into_iter()
+                        .map(|bad| !bad)
+                        .collect();
+                (ok, shift)
+            }
+            _ => (vec![false; region.strips], vec![0.0; region.strips]),
+        };
         // A fill made to keep that's out of date again within a few frames is in a moving
         // scene: fill those strips instantly instead of making one to keep every frame.
         let churn = region.since_kept < CHURN_FRAMES;
@@ -321,7 +506,12 @@ impl Still {
         let moving = (0..region.strips)
             .map(|s| region.moving[s] || (churn && strips[s] == Source::Fill))
             .collect();
-        Decision { strips, moving }
+        Decision {
+            strips,
+            moving,
+            plate_shift,
+            kept_shift,
+        }
     }
 
     /// Keep `rect` of `filled` (a frame whose overlay was just filled) as the fill made once for
@@ -353,27 +543,33 @@ impl Still {
         };
         let (x0, y0, x1, y1) = rect;
         let (rw, w) = (x1 - x0, self.w);
-        let strip = |x: usize| decision.strips[((x - x0) / self.strip_px).min(region.strips - 1)];
-        let mix = |now: u8, src: u8, a: u8| -> u8 {
-            ((u16::from(now) * u16::from(255 - a) + u16::from(src) * u16::from(a) + 127) / 255)
-                as u8
+        let cols = self.column_weights(rect, decision, region.kept.is_some());
+        // `now` is the caller's fill where it made one (weight `wf`), never the overlay itself;
+        // a plate pixel not seen lately gives its share to the others.
+        let blend = |now: f32, plate: Option<f32>, kept: Option<f32>, [wp, wk, wn]: [f32; 3]| {
+            let wp = if plate.is_some() { wp } else { 0.0 };
+            let wk = if kept.is_some() { wk } else { 0.0 };
+            let s = wp + wk + wn;
+            if s <= 0.0 {
+                return now;
+            }
+            (now * wn + plate.unwrap_or(0.0) * wp + kept.unwrap_or(0.0) * wk) / s
         };
         for y in y0..y1 {
             for x in x0..x1 {
                 let k = (y - y0) * rw + (x - x0);
                 let a = region.alpha[k];
-                if a == 0 {
+                let [wp, wk, sp, sk, wf] = cols[x - x0];
+                if a == 0 || wp + wk <= 0.0 {
                     continue;
                 }
-                let src = match strip(x) {
-                    Source::Plate => self.plate_y[y * w + x],
-                    Source::Kept => match &region.kept {
-                        Some(kept) => kept.y[k],
-                        None => continue,
-                    },
-                    Source::Fill => continue,
-                };
-                out.y[y * w + x] = mix(out.y[y * w + x], src, a);
+                let i = y * w + x;
+                let plate = self.seen_at(i).then(|| f32::from(self.plate_y[i]) + sp);
+                let kept = region.kept.as_ref().map(|kp| f32::from(kp.y[k]) + sk);
+                let now = f32::from(out.y[i]);
+                let src = blend(now, plate, kept, [wp, wk, wf]);
+                let af = f32::from(a) / 255.0;
+                out.y[i] = (now + (src - now) * af).round().clamp(0.0, 255.0) as u8;
             }
         }
         for cy in y0 / 2..y1 / 2 {
@@ -391,18 +587,21 @@ impl Still {
                 if a == 0 {
                     continue;
                 }
+                let [wp, wk, _, _, wf] = cols[cx - x0];
+                if wp + wk <= 0.0 {
+                    continue;
+                }
                 let c = cy * w + cx;
                 let kc = (cy - y0 / 2) * rw + (cx - x0);
-                let (u, v) = match strip(cx) {
-                    Source::Plate => (self.plate_uv[c], self.plate_uv[c + 1]),
-                    Source::Kept => match &region.kept {
-                        Some(kept) => (kept.uv[kc], kept.uv[kc + 1]),
-                        None => continue,
-                    },
-                    Source::Fill => continue,
-                };
-                out.uv[c] = mix(out.uv[c], u, a);
-                out.uv[c + 1] = mix(out.uv[c + 1], v, a);
+                let seen = self.seen_at(cy * 2 * w + cx);
+                let af = f32::from(a) / 255.0;
+                for o in 0..2 {
+                    let plate = seen.then(|| f32::from(self.plate_uv[c + o]));
+                    let kept = region.kept.as_ref().map(|kp| f32::from(kp.uv[kc + o]));
+                    let now = f32::from(out.uv[c + o]);
+                    let src = blend(now, plate, kept, [wp, wk, wf]);
+                    out.uv[c + o] = (now + (src - now) * af).round().clamp(0.0, 255.0) as u8;
+                }
             }
         }
     }
@@ -427,7 +626,8 @@ impl Still {
         Self {
             plate_y: vec![0; self.w * self.h],
             plate_uv: vec![128; self.w * (self.h / 2)],
-            seen: vec![false; self.w * self.h],
+            seen: vec![f32::NEG_INFINITY; self.w * self.h],
+            cut_grid: vec![],
             regions: HashMap::new(),
             timed: self.timed.clone(),
             statics: self.statics.clone(),
@@ -465,15 +665,7 @@ impl Region {
         let (x0, y0, x1, y1) = rect;
         let (rw, rh) = (x1 - x0, y1 - y0);
         let strips = rw.div_ceil(strip_px).max(1);
-        // Take in the overlay's soft edge (anti-aliasing, a glow): what's filled is the hole
-        // grown a little, and its last pixels are blended with the frame.
-        const SOFT: usize = 2;
-        let paste = if hole.len() == rw * rh {
-            grow(hole, rw, rh, SOFT)
-        } else {
-            vec![true; rw * rh]
-        };
-        let alpha = feather(&paste, rw, rh, SOFT + 1);
+        let (paste, alpha) = paste_of(hole, rw, rh);
         // Ring: a band just outside the rect, every other pixel.
         let gap = 2;
         let (ox0, oy0) = (
@@ -494,6 +686,7 @@ impl Region {
             }
         }
         Self {
+            hole: hole.to_vec(),
             paste,
             alpha,
             strips,
@@ -506,6 +699,27 @@ impl Region {
             last_t: f64::NEG_INFINITY,
         }
     }
+}
+
+impl Region {
+    fn set_hole(&mut self, rect: Rect, hole: &[bool]) {
+        let (rw, rh) = (rect.2 - rect.0, rect.3 - rect.1);
+        (self.paste, self.alpha) = paste_of(hole, rw, rh);
+        self.hole = hole.to_vec();
+    }
+}
+
+/// What's filled for `hole` (rw by rh) and its feather: the overlay's soft edge (anti-aliasing,
+/// a glow) taken in by growing it a little, its last pixels blended with the frame.
+fn paste_of(hole: &[bool], rw: usize, rh: usize) -> (Vec<bool>, Vec<u8>) {
+    const SOFT: usize = 2;
+    let paste = if hole.len() == rw * rh {
+        grow(hole, rw, rh, SOFT)
+    } else {
+        vec![true; rw * rh]
+    };
+    let alpha = feather(&paste, rw, rh, SOFT + 1);
+    (paste, alpha)
 }
 
 /// Per strip: whether rings `a` and `b` (luma at `points`) differ by more than noise.
@@ -534,6 +748,77 @@ fn strip_mismatch(points: &[(usize, u16)], a: &[u8], b: &[u8], strips: usize) ->
             };
             let mad = sm as f32 / nn as f32;
             mad > RING_MAD || bg as f32 > RING_BIG_SHARE * nn as f32
+        })
+        .collect()
+}
+
+/// Per strip: the mean luma that brings ring `a` (a plate's or a kept fill's) to ring `b` (now),
+/// at most `MAX_SHIFT` either way.
+fn strip_shift(points: &[(usize, u16)], a: &[u8], b: &[u8], strips: usize) -> Vec<f32> {
+    let mut sum = vec![0i64; strips];
+    let mut n = vec![0i64; strips];
+    for (k, &(_, s)) in points.iter().enumerate() {
+        sum[s as usize] += i64::from(b[k]) - i64::from(a[k]);
+        n[s as usize] += 1;
+    }
+    let (all, alln): (i64, i64) = (sum.iter().sum(), n.iter().sum());
+    (0..strips)
+        .map(|s| {
+            let m = if n[s] > 0 {
+                sum[s] as f32 / n[s] as f32
+            } else {
+                all as f32 / alln.max(1) as f32
+            };
+            m.clamp(-MAX_SHIFT, MAX_SHIFT)
+        })
+        .collect()
+}
+
+/// [`strip_mismatch`] after adding each strip's `shift` to `a`.
+fn strip_mismatch_shifted(
+    points: &[(usize, u16)],
+    a: &[u8],
+    b: &[u8],
+    strips: usize,
+    shift: &[f32],
+) -> Vec<bool> {
+    let shifted: Vec<u8> = points
+        .iter()
+        .zip(a)
+        .map(|(&(_, s), &v)| (f32::from(v) + shift[s as usize]).round().clamp(0.0, 255.0) as u8)
+        .collect();
+    strip_mismatch(points, &shifted, b, strips)
+}
+
+/// Whether `b` is in another shot than `a` (frames the same size).
+pub(crate) fn is_cut_between(a: &Frame, b: &Frame) -> bool {
+    if a.w != b.w || a.h != b.h || a.y.len() < a.w * a.h || b.y.len() < b.w * b.h {
+        return false;
+    }
+    let (mut sum, mut big, mut n) = (0u64, 0usize, 0usize);
+    for y in (CUT_STEP / 2..a.h).step_by(CUT_STEP) {
+        for x in (CUT_STEP / 2..a.w).step_by(CUT_STEP) {
+            let i = y * a.w + x;
+            let d = (i32::from(a.y[i]) - i32::from(b.y[i])).abs();
+            sum += d as u64;
+            big += usize::from(d > CUT_BIG);
+            n += 1;
+        }
+    }
+    n > 0 && (sum as f32 / n as f32 > CUT_MAD || big as f32 > CUT_BIG_SHARE * n as f32)
+}
+
+/// Mean over a window `r` either side (shrinking at the ends).
+fn box_blur(v: &[f32], r: usize) -> Vec<f32> {
+    let mut pre = Vec::with_capacity(v.len() + 1);
+    pre.push(0.0f64);
+    for &x in v {
+        pre.push(pre[pre.len() - 1] + f64::from(x));
+    }
+    (0..v.len())
+        .map(|i| {
+            let (a, b) = (i.saturating_sub(r), (i + r + 1).min(v.len()));
+            ((pre[b] - pre[a]) / (b - a) as f64) as f32
         })
         .collect()
 }
@@ -621,7 +906,7 @@ mod tests {
             still.observe(&f);
             if on {
                 let hole = vec![true; 120 * 16];
-                let d = still.decide(1, text, &hole, &f);
+                let d = still.decide(1, text, &hole, None, &f);
                 assert!(!d.moving.contains(&true));
                 assert!(
                     d.strips.iter().all(|&s| s == Source::Plate),
@@ -660,7 +945,7 @@ mod tests {
             let t = i as f64 / 30.0;
             let f = lean(scene(t, Some(text)));
             still.observe(&f);
-            let d = still.decide(1, text, &hole, &f);
+            let d = still.decide(1, text, &hole, None, &f);
             assert_eq!(d.strips[d.strips.len() - 1], Source::Plate);
             if d.needs_kept_fill() {
                 fills += 1;
@@ -688,7 +973,7 @@ mod tests {
                 }
             }
             still.observe(&f);
-            let d = still.decide(7, rect, &hole, &f);
+            let d = still.decide(7, rect, &hole, None, &f);
             assert!(
                 d.strips.iter().all(|&s| s != Source::Plate),
                 "a logo has no plate"

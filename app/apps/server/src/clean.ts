@@ -383,6 +383,7 @@ export interface CleanProjectArgs {
   ranges?: CleanRangeOverride[];
   add?: CleanCustomRegion[];
   smooth?: CleanSmoothOptions;
+  subsExpand?: number;
   model?: string | null;
   threads?: number;
   device?: CleanDevice;
@@ -417,6 +418,7 @@ function mergeOptions(prev: CleanRemoveOptions | undefined, next: CleanProjectAr
       range_overrides: next.ranges ?? [],
       custom_regions: next.add ?? [],
       ...(next.smooth ? { smooth: next.smooth } : {}),
+      ...(next.subsExpand !== undefined ? { subs_expand: next.subsExpand } : {}),
       ...(next.model !== undefined ? { model: next.model } : {}),
       ...(next.threads !== undefined ? { threads: next.threads } : {}),
       ...(next.device !== undefined ? { device: next.device } : {}),
@@ -430,6 +432,7 @@ function mergeOptions(prev: CleanRemoveOptions | undefined, next: CleanProjectAr
     range_overrides: [...(prev.range_overrides ?? []), ...(next.ranges ?? [])],
     custom_regions: [...(prev.custom_regions ?? []), ...(next.add ?? [])],
     smooth: { ...(prev.smooth ?? {}), ...(next.smooth ?? {}) },
+    ...(next.subsExpand !== undefined ? { subs_expand: next.subsExpand } : prev.subs_expand !== undefined ? { subs_expand: prev.subs_expand } : {}),
     model: next.model !== undefined ? next.model : prev.model ?? null,
     threads: next.threads !== undefined ? next.threads : prev.threads ?? 0,
     ...(next.device !== undefined ? { device: next.device } : prev.device !== undefined ? { device: prev.device } : {}),

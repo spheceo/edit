@@ -122,6 +122,7 @@ registerTool("clean_footage", async ({ app, args, projectId }) => {
     ranges: parseRanges(args.ranges),
     add: parseAddRegions(args.add),
     smooth: parseSmooth(args.smooth),
+    subsExpand: typeof args.subs_expand === "number" && Number.isFinite(args.subs_expand) && args.subs_expand >= 0 ? Math.round(args.subs_expand) : undefined,
     model: typeof args.model === "string" ? args.model : undefined,
     threads: typeof args.threads === "number" ? args.threads : undefined,
     device: typeof args.device === "string" ? parseCleanDevice(args.device) : undefined,

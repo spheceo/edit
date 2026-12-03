@@ -11,7 +11,7 @@ use std::str::FromStr;
 /// The removal code's version, in every chunk's fingerprint: bump it when what a chunk's frames come
 /// out as changes, so chunks cleaned by older code are cleaned again (Dec 2: a fix to where logos
 /// are removed was never seen, the old chunks reused as they were).
-pub const CHUNK_VERSION: u32 = 5;
+pub const CHUNK_VERSION: u32 = 6;
 
 use serde::{Deserialize, Serialize};
 

@@ -155,6 +155,18 @@ test("chunked clean_video reuses untouched chunks when only one time range chang
     expect(r3.backend).toBe("cpu");
     expect(r3.encoder).toBe("sw-x264");
     expect(r3.stats.inpaint).toBeGreaterThan(0);
+
+    // Pass 4: explicit subs_expand invalidates cached chunks and re-cleans cleanly (#56).
+    const out4 = nodePath.join(tmp, "clean4.mp4");
+    const r4 = await cleanFile(
+      input,
+      out4,
+      { method: "smooth", subs_expand: 8, device: "cpu" },
+      { detections, workDir, chunkSeconds: 5 },
+    );
+    expect(fs.existsSync(out4)).toBe(true);
+    expect(r4.chunks_cleaned).toBe(2);
+    expect(r4.stats.smooth).toBeGreaterThan(0);
   } finally {
     useNative(prevNative);
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -32,16 +32,16 @@ pub mod pipeline;
 pub mod remove;
 
 pub use detect::{
-    detect, detect_text, detect_text_with_options, detect_with_ignored, is_camera_stamp, Detection,
-    Kind, Span, TextBox,
+    detect, detect_text, detect_text_with_options, detect_with_ignored, detect_with_ignored_color,
+    is_camera_stamp, is_corner_hud_candidate, Detection, Kind, Span, TextBox,
 };
 pub use frame::{Frame, Gray, Time};
 pub use inpaint::{Inpainter, Scratch, BUILTIN_MODELS};
 #[cfg(feature = "gpu")]
 pub use inpaint_gpu::GpuInpainter;
 pub use pipeline::{
-    load_model_for_plan, measure_scene_metrics, prefer_texture_in_auto, FramePipeline,
-    PipelineStats, SceneMetrics, DEFAULT_MODEL_NAME,
+    expand_subtitle_plate, load_model_for_plan, measure_scene_metrics, prefer_texture_in_auto,
+    FramePipeline, PipelineStats, SceneMetrics, DEFAULT_MODEL_NAME,
 };
 pub use remove::{
     parse_custom_region, parse_override, parse_range_override, parse_time, smooth_fill_region,
@@ -80,6 +80,10 @@ pub struct RemoveOptions {
     /// Tuning for `Smooth` / `Texture` fill.
     #[serde(default)]
     pub smooth: SmoothOptions,
+    /// Extra outward expansion (in source frame pixels) applied to every timed subtitle/text span
+    /// box (useful when a subtitle sits inside an unusually wide background plate or border).
+    #[serde(default)]
+    pub subs_expand: usize,
     /// Optional neural model name (`a1-lumen`) or `.aksin` path.
     #[serde(default)]
     pub model: Option<PathBuf>,
@@ -139,6 +143,33 @@ impl RemoveOptions {
             .into_iter()
             .cloned()
             .collect();
+        if self.subs_expand > 0 {
+            let (fw, fh) = (frame_size.0.max(2), frame_size.1.max(2));
+            for d in &mut combined {
+                if d.spans.is_empty() {
+                    continue;
+                }
+                let (dw, dh) = if d.frame.0 > 0 && d.frame.1 > 0 {
+                    d.frame
+                } else {
+                    (fw, fh)
+                };
+                let ex = ((self.subs_expand as f64 * dw as f64) / fw as f64).round() as usize;
+                let ey = ((self.subs_expand as f64 * dh as f64) / fh as f64).round() as usize;
+                let grow_rect = |r: (usize, usize, usize, usize)| {
+                    (
+                        r.0.saturating_sub(ex),
+                        r.1.saturating_sub(ey),
+                        (r.2 + ex).min(dw),
+                        (r.3 + ey).min(dh),
+                    )
+                };
+                d.bbox = grow_rect(d.bbox);
+                for s in &mut d.spans {
+                    s.bbox = grow_rect(s.bbox);
+                }
+            }
+        }
         let base_count = combined.len();
 
         // Append manual custom regions as synthetic detections.

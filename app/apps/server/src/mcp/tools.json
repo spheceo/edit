@@ -4350,6 +4350,10 @@
             ]
           }
         },
+        "subs_expand": {
+          "type": "number",
+          "description": "Optional extra outward expansion in source pixels applied to every subtitle span box (default: automatic background-box plate detection)."
+        },
         "smooth": {
           "type": "object",
           "description": "Optional tuning for smooth/texture fill at 540p reference (expand, feather, border_blur, temporal_radius, texture_radius, texture_strength).",

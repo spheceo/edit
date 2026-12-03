@@ -24,9 +24,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 
 use edit_clean::{
-    detect_text_with_options, detect_with_ignored, load_model_for_plan, ComputeDevice, Detection,
-    Frame, FramePipeline, GpuInpainter, Gray, Inpainter, PipelineStats, RemoveOptions, RemovePlan,
-    Remover, TextBox, Time,
+    detect_text_with_options, detect_with_ignored_color, is_camera_stamp, is_corner_hud_candidate,
+    load_model_for_plan, ComputeDevice, Detection, Frame, FramePipeline, GpuInpainter, Inpainter,
+    Kind, PipelineStats, RemoveOptions, RemovePlan, Remover, TextBox, Time,
 };
 use serde::{Deserialize, Serialize};
 
@@ -260,8 +260,8 @@ pub fn detect_video(
         ));
     }
 
-    let (mut found, ignored) = detect_with_ignored(&static_frames, |gray| {
-        ocr_gray(gray).map_err(|e| -> edit_clean::Error { e.into() })
+    let (mut found, ignored) = detect_with_ignored_color(&static_frames, |median| {
+        ocr_nv12_color(median).map_err(|e| -> edit_clean::Error { e.into() })
     })
     .map_err(|e| e.to_string())?;
     progress(0.92);
@@ -282,14 +282,32 @@ pub fn detect_video(
     }
 
     let step = 1.0 / scan_fps;
-    let timed = detect_text_with_options(
-        &scans,
-        step,
-        duration,
-        (det_w as usize, det_h as usize),
-        &found,
-        &ignored,
-    );
+    let det_frame = (det_w as usize, det_h as usize);
+    let mut timed = detect_text_with_options(&scans, step, duration, det_frame, &found, &ignored);
+    // Ticking camera timestamps (e.g. a bottom-left interrogation clock) blur in the median frame
+    // and have empty text during fast box scans on Linux. Verify any corner-anchored persistent
+    // subtitle candidate against a sharp sampled frame and drop authentic camera timestamps.
+    if let Some(sharp) = static_frames.get(static_frames.len() / 2) {
+        let before_len = timed.len();
+        timed.retain(|d| !is_corner_camera_timestamp(d, sharp, duration, det_frame));
+        if timed.len() != before_len {
+            let mut subs_n = 0usize;
+            let mut text_n = 0usize;
+            for d in &mut timed {
+                match d.kind {
+                    Kind::Subs => {
+                        subs_n += 1;
+                        d.id = format!("subs{subs_n}");
+                    }
+                    Kind::Text => {
+                        text_n += 1;
+                        d.id = format!("text{text_n}");
+                    }
+                    Kind::Logo => {}
+                }
+            }
+        }
+    }
     found.extend(timed);
     progress(1.0);
 
@@ -1505,12 +1523,84 @@ fn scan_box_dims(det_w: usize, det_h: usize, max_w: usize) -> (usize, usize) {
     (sw, sh)
 }
 
-fn ocr_gray(gray: &Gray) -> Result<Vec<TextBox>, String> {
-    let mut bgra = Vec::with_capacity(gray.w * gray.h * 4);
-    for &y in &gray.px {
-        bgra.extend_from_slice(&[y, y, y, 255]);
+/// Convert an NV12 region `[x0..x1, y0..y1]` into BGRA so OCR sees colored marks (like a
+/// solid red channel logo on a mid-gray wall) in full color instead of low-contrast grayscale.
+fn nv12_crop_to_bgra(frame: &Frame, x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<u8> {
+    let (w, h) = (frame.w, frame.h);
+    let has_uv = frame.uv.len() >= w * (h / 2);
+    let mut bgra = Vec::with_capacity(x1.saturating_sub(x0) * y1.saturating_sub(y0) * 4);
+    for y in y0..y1 {
+        let y_row = y * w;
+        let uv_row = (y / 2) * w;
+        for x in x0..x1 {
+            let yv = f32::from(frame.y.get(y_row + x).copied().unwrap_or(0));
+            let (cb, cr) = if has_uv {
+                let c = uv_row + (x / 2) * 2;
+                (
+                    f32::from(frame.uv.get(c).copied().unwrap_or(128)) - 128.0,
+                    f32::from(frame.uv.get(c + 1).copied().unwrap_or(128)) - 128.0,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let r = (yv + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+            let g = (yv - 0.344136 * cb - 0.714136 * cr)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let b = (yv + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+            bgra.extend_from_slice(&[b, g, r, 255]);
+        }
     }
-    ocr_bgra(&bgra, gray.w as u32, gray.h as u32)
+    bgra
+}
+
+fn ocr_nv12_color(frame: &Frame) -> Result<Vec<TextBox>, String> {
+    let bgra = nv12_crop_to_bgra(frame, 0, 0, frame.w, frame.h);
+    ocr_bgra(&bgra, frame.w as u32, frame.h as u32)
+}
+
+/// Crop `d.bbox` from a sharp sampled frame and verify whether a persistent corner-anchored
+/// timed detection is actually a ticking camera/interrogation timestamp.
+fn is_corner_camera_timestamp(
+    d: &Detection,
+    sharp: &Frame,
+    duration: f64,
+    det_frame: (usize, usize),
+) -> bool {
+    if d.spans.is_empty() || !is_corner_hud_candidate(d.bbox, det_frame) {
+        return false;
+    }
+    let covered: f64 = d.spans.iter().map(|s| (s.end - s.start).max(0.0)).sum();
+    if duration > 0.0 && covered < duration * 0.45 {
+        return false;
+    }
+    let (w, h) = (sharp.w, sharp.h);
+    let pad = 8usize;
+    let x0 = d.bbox.0.saturating_sub(pad);
+    let y0 = d.bbox.1.saturating_sub(pad);
+    let x1 = (d.bbox.2 + pad).min(w);
+    let y1 = (d.bbox.3 + pad).min(h);
+    let (cw, ch) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    if cw < 8 || ch < 8 {
+        return false;
+    }
+    let bgra = nv12_crop_to_bgra(sharp, x0, y0, x1, y1);
+    let Ok(boxes) = ocr_bgra(&bgra, cw as u32, ch as u32) else {
+        return false;
+    };
+    if boxes.is_empty() {
+        return false;
+    }
+    let joined = boxes
+        .iter()
+        .map(|b| b.text.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    is_camera_stamp(&joined, d.bbox, det_frame)
+        || boxes
+            .iter()
+            .any(|b| is_camera_stamp(&b.text, d.bbox, det_frame))
 }
 
 /// Fast text-box detection for timed subtitle scans (skips character recognition on Linux,

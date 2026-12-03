@@ -147,6 +147,7 @@ export interface CleanRemoveOptions {
   range_overrides?: CleanRangeOverride[];
   custom_regions?: CleanCustomRegion[];
   smooth?: CleanSmoothOptions;
+  subs_expand?: number;
   model?: string | null;
   threads?: number;
   device?: CleanDevice;

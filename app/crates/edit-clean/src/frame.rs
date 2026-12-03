@@ -26,6 +26,17 @@ pub struct Frame {
     pub pts: Time,
 }
 
+impl Frame {
+    /// Extract the full-resolution luma plane as a [`Gray`] image.
+    pub fn luma(&self) -> Gray {
+        Gray {
+            w: self.w,
+            h: self.h,
+            px: self.y.clone(),
+        }
+    }
+}
+
 /// A grayscale image, one byte per pixel, rows top to bottom.
 #[derive(Clone)]
 pub struct Gray {

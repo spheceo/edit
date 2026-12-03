@@ -339,7 +339,7 @@ impl FramePipeline {
                 .iter()
                 .map(|d| {
                     if d.spans.is_empty() {
-                        compute_inpaint_geom(model, d, frame_size.0, frame_size.1, 0.0, None)
+                        compute_inpaint_geom(model, d, frame_size.0, frame_size.1, 0.0, None, None)
                             .map(Arc::new)
                     } else {
                         None
@@ -566,7 +566,8 @@ impl FramePipeline {
                 Effective::Texture | Effective::Smooth if mask.is_some() => {
                     // Mask-limited fill (the causal removers only know whole boxes).
                     let d = self.detections[idx].clone();
-                    if let Some((rect, m)) = detection_mask_at(&d, frame.w, frame.h, t) {
+                    if let Some((rect, m)) = detection_mask_at(&d, frame.w, frame.h, t, Some(frame))
+                    {
                         if let Some(m) = restrict_mask(rect, m, mask.as_deref(), frame.w, frame.h) {
                             if resolved == Effective::Texture {
                                 texture_fill_region(frame, rect, &m, self.smooth_opts);
@@ -823,7 +824,8 @@ impl FramePipeline {
         out: &mut Frame,
         with_texture: bool,
     ) {
-        let Some((rect, mask)) = detection_mask_at(d, out.w, out.h, out.pts.seconds()) else {
+        let Some((rect, mask)) = detection_mask_at(d, out.w, out.h, out.pts.seconds(), Some(out))
+        else {
             return;
         };
         let Some(mask) = restrict_mask(
@@ -927,7 +929,8 @@ impl FramePipeline {
                 // Scene-adaptive Auto for timed subtitles & banners: pick between `a1-lumen`
                 // (Inpaint) and Option 5 (Texture) based on exposure, local detail energy, and
                 // box geometry — locked per subtitle span so it never flickers mid-shot.
-                let Some((rect, _)) = detection_mask_at(&self.detections[idx], frame.w, frame.h, t)
+                let Some((rect, _)) =
+                    detection_mask_at(&self.detections[idx], frame.w, frame.h, t, Some(frame))
                 else {
                     return Effective::Inpaint;
                 };
@@ -1272,9 +1275,10 @@ fn compute_inpaint_geom(
     fw: usize,
     fh: usize,
     t: f64,
+    frame: Option<&Frame>,
     center_ext: Option<&Gray>,
 ) -> Option<InpaintGeom> {
-    let (rect, box_mask) = detection_mask_at(d, fw, fh, t)?;
+    let (rect, box_mask) = detection_mask_at(d, fw, fh, t, frame)?;
     let (rx0, ry0, rx1, ry1) = rect;
     let (rw, rh) = (rx1 - rx0, ry1 - ry0);
     if rw == 0 || rh == 0 {
@@ -1438,6 +1442,7 @@ fn prepare_inpaint_crop<'a>(
             fw,
             fh,
             out.pts.seconds(),
+            Some(out),
             center_ext,
         )?),
     };
@@ -1695,8 +1700,210 @@ fn snap(a: usize, b: usize, limit: usize, mult: usize) -> (usize, usize) {
 
 type Rect = (usize, usize, usize, usize);
 
+/// Detect whether a subtitle text box sits inside an opaque or semi-opaque rectangular background
+/// box ("plate", e.g. white text on a black caption bar) in `frame`, and if so return the outer
+/// plate rectangle plus an anti-aliased edge margin so no dark box edges remain after removal.
+///
+/// Returns `None` when the text sits directly on the scene (including over a flat unbounded wall,
+/// where no bounded box edge terminates within a plausible plate margin).
+pub fn expand_subtitle_plate(frame: &Frame, bbox: Rect) -> Option<Rect> {
+    let (w, h) = (frame.w, frame.h);
+    if w < 16 || h < 16 || frame.y.len() < w * h {
+        return None;
+    }
+    let (x0, y0, x1, y1) = (bbox.0.min(w), bbox.1.min(h), bbox.2.min(w), bbox.3.min(h));
+    let (bw, bh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    if bw < 6 || bh < 6 {
+        return None;
+    }
+    let has_uv = frame.uv.len() >= w * (h / 2);
+    let sample_yuv = |x: usize, y: usize| -> (u8, u8, u8) {
+        let yy = frame.y[y * w + x];
+        if has_uv {
+            let c = (y / 2) * w + (x / 2) * 2;
+            (yy, frame.uv[c], frame.uv[c + 1])
+        } else {
+            (yy, 128, 128)
+        }
+    };
+
+    // 1. Sample the 2 px ring immediately outside the tight text box to estimate a candidate plate
+    //    color `(py, pcb, pcr)`.
+    let mut ring: Vec<(u8, u8, u8)> = Vec::with_capacity((bw + bh) * 4);
+    for d in 1..=2usize {
+        if y0 >= d {
+            let y = y0 - d;
+            for x in x0..x1 {
+                ring.push(sample_yuv(x, y));
+            }
+        }
+        if y1 + d - 1 < h {
+            let y = y1 + d - 1;
+            for x in x0..x1 {
+                ring.push(sample_yuv(x, y));
+            }
+        }
+        if x0 >= d {
+            let x = x0 - d;
+            for y in y0..y1 {
+                ring.push(sample_yuv(x, y));
+            }
+        }
+        if x1 + d - 1 < w {
+            let x = x1 + d - 1;
+            for y in y0..y1 {
+                ring.push(sample_yuv(x, y));
+            }
+        }
+    }
+    if ring.len() < 16 {
+        return None;
+    }
+
+    let mid = ring.len() / 2;
+    let mut ys: Vec<u8> = ring.iter().map(|p| p.0).collect();
+    let mut cbs: Vec<u8> = ring.iter().map(|p| p.1).collect();
+    let mut crs: Vec<u8> = ring.iter().map(|p| p.2).collect();
+    let py = *ys.select_nth_unstable(mid).1;
+    let pcb = *cbs.select_nth_unstable(mid).1;
+    let pcr = *crs.select_nth_unstable(mid).1;
+
+    const PLATE_TOL_Y: u8 = 24;
+    const PLATE_TOL_UV: u8 = 14;
+    let dark_plate = py <= 52 && pcb.abs_diff(128) <= 18 && pcr.abs_diff(128) <= 18;
+    let is_plate_px = |x: usize, y: usize| -> bool {
+        let (yy, cb, cr) = sample_yuv(x, y);
+        let color_match = yy.abs_diff(py) <= PLATE_TOL_Y
+            && cb.abs_diff(pcb) <= PLATE_TOL_UV
+            && cr.abs_diff(pcr) <= PLATE_TOL_UV;
+        if color_match {
+            return true;
+        }
+        // Semi-transparent dark box over slightly varying background luma.
+        dark_plate && yy <= 64 && cb.abs_diff(128) <= 18 && cr.abs_diff(128) <= 18
+    };
+
+    let ring_match = ring
+        .iter()
+        .filter(|&&(yy, cb, cr)| {
+            let cm = yy.abs_diff(py) <= PLATE_TOL_Y
+                && cb.abs_diff(pcb) <= PLATE_TOL_UV
+                && cr.abs_diff(pcr) <= PLATE_TOL_UV;
+            cm || (dark_plate && yy <= 64 && cb.abs_diff(128) <= 18 && cr.abs_diff(128) <= 18)
+        })
+        .count();
+    if ring_match * 100 < ring.len() * 70 {
+        return None;
+    }
+
+    // 2. March outward independently from each of the 4 sides until the plate share drops off
+    //    sharply (< 45%), confirming a bounded rectangular subtitle box rather than a flat wall.
+    let max_pad_y = (bh * 7 / 10).clamp(10, ((36.0 * h as f64 / 540.0).round() as usize).max(16));
+    let max_pad_x = (bh * 9 / 10).clamp(12, ((48.0 * h as f64 / 540.0).round() as usize).max(20));
+
+    let row_is_plate = |y: usize, rx0: usize, rx1: usize| -> bool {
+        let len = rx1.saturating_sub(rx0).max(1);
+        let hits = (rx0..rx1).filter(|&x| is_plate_px(x, y)).count();
+        hits * 100 >= len * 45
+    };
+    let col_is_plate = |x: usize, ry0: usize, ry1: usize| -> bool {
+        let len = ry1.saturating_sub(ry0).max(1);
+        let hits = (ry0..ry1).filter(|&y| is_plate_px(x, y)).count();
+        hits * 100 >= len * 45
+    };
+
+    let mut top = 0usize;
+    let mut top_ended = false;
+    while top < max_pad_y && y0 > top {
+        let y = y0 - 1 - top;
+        if row_is_plate(y, x0, x1) {
+            top += 1;
+        } else {
+            top_ended = true;
+            break;
+        }
+    }
+
+    let mut bottom = 0usize;
+    let mut bottom_ended = false;
+    while bottom < max_pad_y && y1 + bottom < h {
+        let y = y1 + bottom;
+        if row_is_plate(y, x0, x1) {
+            bottom += 1;
+        } else {
+            bottom_ended = true;
+            break;
+        }
+    }
+
+    let mut left = 0usize;
+    let mut left_ended = false;
+    while left < max_pad_x && x0 > left {
+        let x = x0 - 1 - left;
+        if col_is_plate(x, y0, y1) {
+            left += 1;
+        } else {
+            left_ended = true;
+            break;
+        }
+    }
+
+    let mut right = 0usize;
+    let mut right_ended = false;
+    while right < max_pad_x && x1 + right < w {
+        let x = x1 + right;
+        if col_is_plate(x, y0, y1) {
+            right += 1;
+        } else {
+            right_ended = true;
+            break;
+        }
+    }
+
+    let ended_count =
+        top_ended as usize + bottom_ended as usize + left_ended as usize + right_ended as usize;
+    if ended_count < 2 {
+        return None;
+    }
+
+    // Clamp any side that merged into a same-color background shadow to its opposite side's pad.
+    let fallback_pad = (bh / 4).max(4);
+    if !top_ended {
+        top = if bottom_ended { bottom } else { fallback_pad };
+    }
+    if !bottom_ended {
+        bottom = if top_ended { top } else { fallback_pad };
+    }
+    if !left_ended {
+        left = if right_ended { right } else { fallback_pad };
+    }
+    if !right_ended {
+        right = if left_ended { left } else { fallback_pad };
+    }
+
+    // Only treat it as a plate if at least one side actually extended past the text box.
+    if top == 0 && bottom == 0 && left == 0 && right == 0 {
+        return None;
+    }
+
+    // Add anti-alias safety margin outside the plate's hard edge so border context is pure scene.
+    let aa = ((3.0 * h as f64 / 540.0).round() as usize).max(2);
+    Some((
+        x0.saturating_sub(left + aa),
+        y0.saturating_sub(top + aa),
+        (x1 + right + aa).min(w),
+        (y1 + bottom + aa).min(h),
+    ))
+}
+
 /// Active steady `(rect, mask)` for detection `d` at timestamp `t`, scaled to `(w, h)`.
-fn detection_mask_at(d: &Detection, w: usize, h: usize, t: f64) -> Option<(Rect, Vec<bool>)> {
+fn detection_mask_at(
+    d: &Detection,
+    w: usize,
+    h: usize,
+    t: f64,
+    frame: Option<&Frame>,
+) -> Option<(Rect, Vec<bool>)> {
     if d.spans.is_empty() {
         if !d.pixels.is_empty() && d.frame == (w, h) {
             let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
@@ -1739,12 +1946,24 @@ fn detection_mask_at(d: &Detection, w: usize, h: usize, t: f64) -> Option<(Rect,
         let line = b.3.saturating_sub(b.1);
         let pad = (line / 6).min(((8.0 * h as f64 / 540.0).round() as usize).max(2))
             + ((2.0 * h as f64 / 540.0).round() as usize).max(1);
-        let padded = (
+        let mut padded = (
             b.0.saturating_sub(pad),
             b.1.saturating_sub(pad),
             (b.2 + pad).min(w),
             (b.3 + pad).min(h),
         );
+        // When a subtitle sits inside an opaque/semi-opaque background box, grow its mask past the
+        // outer box edge so the dark plate border isn't left behind or smudged into the fill.
+        if let Some(f) = frame {
+            if let Some(plate) = expand_subtitle_plate(f, b) {
+                padded = (
+                    padded.0.min(plate.0),
+                    padded.1.min(plate.1),
+                    padded.2.max(plate.2),
+                    padded.3.max(plate.3),
+                );
+            }
+        }
         active_boxes.push(padded);
         active = Some(match active {
             None => padded,
@@ -2006,5 +2225,84 @@ mod tests {
         }
         assert!(max_y_diff <= 1, "GPU vs CPU Y drift: {max_y_diff}");
         assert!(max_uv_diff <= 1, "GPU vs CPU UV drift: {max_uv_diff}");
+    }
+
+    #[test]
+    fn expand_subtitle_plate_covers_opaque_black_box_and_skips_flat_wall() {
+        // Reproduces #56 item 3: white subtitle text at (140, 390, 500, 414) inside an opaque
+        // black background box (128, 380, 512, 424) over a mid-tone room (Y = 110).
+        let (w, h) = (640, 480);
+        let mut f = frame(w, h, 0);
+        f.y.fill(110);
+        for y in 380..424 {
+            for x in 128..512 {
+                f.y[y * w + x] = 18;
+            }
+        }
+        // White letters inside the tight text bbox.
+        for y in 394..410 {
+            for x in (148..492).step_by(6) {
+                f.y[y * w + x] = 235;
+            }
+        }
+        let plate = expand_subtitle_plate(&f, (140, 390, 500, 414))
+            .expect("should detect opaque black subtitle plate");
+        assert!(
+            plate.0 <= 126,
+            "left edge should clear black box: {plate:?}"
+        );
+        assert!(plate.1 <= 378, "top edge should clear black box: {plate:?}");
+        assert!(
+            plate.2 >= 514,
+            "right edge should clear black box: {plate:?}"
+        );
+        assert!(
+            plate.3 >= 426,
+            "bottom edge should clear black box: {plate:?}"
+        );
+
+        // Over an unbounded flat dark wall (no box edge), plate detection must return None.
+        let mut dark_wall = frame(w, h, 0);
+        dark_wall.y.fill(20);
+        assert!(
+            expand_subtitle_plate(&dark_wall, (140, 390, 500, 414)).is_none(),
+            "flat unbounded dark wall must not trigger plate expansion"
+        );
+    }
+
+    #[test]
+    fn subs_expand_option_grows_subtitle_spans_only() {
+        let logo = Detection {
+            kind: crate::Kind::Logo,
+            id: "logo1".into(),
+            hash: "aaaa".into(),
+            text: "Logo".into(),
+            bbox: (20, 20, 100, 60),
+            frame: (854, 480),
+            pixels: vec![],
+            spans: vec![],
+        };
+        let subs = Detection {
+            kind: crate::Kind::Subs,
+            id: "subs1".into(),
+            hash: "bbbb".into(),
+            text: String::new(),
+            bbox: (140, 390, 500, 414),
+            frame: (854, 480),
+            pixels: vec![],
+            spans: vec![crate::Span {
+                start: 1.0,
+                end: 4.0,
+                bbox: (140, 390, 500, 414),
+            }],
+        };
+        let opts = crate::RemoveOptions {
+            subs_expand: 8,
+            ..Default::default()
+        };
+        let (resolved, _) = opts.resolve(&[logo, subs], (854, 480)).unwrap();
+        assert_eq!(resolved[0].bbox, (20, 20, 100, 60));
+        assert_eq!(resolved[1].bbox, (132, 382, 508, 422));
+        assert_eq!(resolved[1].spans[0].bbox, (132, 382, 508, 422));
     }
 }

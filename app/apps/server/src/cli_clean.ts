@@ -44,6 +44,7 @@ REMOVE FLAGS
   --range <[sel@]a-b=method>   Time-range override (repeatable: 0:48-0:55=smooth, subs1@0:50-0:55=keep)
   --add <box[@a-b][=method]>   Manual region (repeatable: 0.1,0.8,0.9,0.95@0:48-0:55=smooth)
   --model <name|path>          Neural model name (a1-lumen) or .aksin file path
+  --subs-expand <px>           Extra outward expansion (px) on subtitle span boxes (default: auto plate)
   --smooth-expand <px>         Fill mask expansion at 540p ref (default: 3)
   --smooth-feather <px>        Fill edge feather width at 540p ref (default: 16)
   --smooth-border-blur <px>    Fill border pre-blur radius at 540p ref (default: 3)
@@ -120,6 +121,7 @@ export async function run(args: string[]): Promise<void> {
   let reset = false;
   let asJson = false;
   let chunkSeconds: number | undefined;
+  let subsExpand: number | undefined;
   let threads: number | undefined;
   let device: CleanDevice | undefined;
   let encoder: CleanEncoder | undefined;
@@ -165,6 +167,11 @@ export async function run(args: string[]): Promise<void> {
       for (const part of splitComma(need(i++, a))) ranges.push(parseRangeSpec(part));
     } else if (a === "--add") {
       customRegions.push(parseCustomRegionSpec(need(i++, a)));
+    } else if (a === "--subs-expand") {
+      const raw = need(i++, a);
+      const val = Number(raw);
+      if (!Number.isFinite(val) || val < 0) throw new Error(`invalid --subs-expand '${raw}' (expected non-negative pixels)`);
+      subsExpand = Math.round(val);
     } else if (a === "--smooth-expand") {
       smooth.expand = Number(need(i++, a));
     } else if (a === "--smooth-feather") {
@@ -250,6 +257,7 @@ export async function run(args: string[]): Promise<void> {
       range_overrides: ranges,
       custom_regions: customRegions,
       ...(hasSmooth ? { smooth } : {}),
+      ...(subsExpand !== undefined ? { subs_expand: subsExpand } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(threads !== undefined ? { threads } : {}),
       ...(device !== undefined ? { device } : {}),
@@ -284,6 +292,7 @@ export async function run(args: string[]): Promise<void> {
     ...(ranges.length > 0 ? { ranges } : {}),
     ...(customRegions.length > 0 ? { add: customRegions } : {}),
     ...(hasSmooth ? { smooth } : {}),
+    ...(subsExpand !== undefined ? { subsExpand } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(threads !== undefined ? { threads } : {}),
     ...(device !== undefined ? { device } : {}),

@@ -164,6 +164,9 @@ impl Detection {
 
 /// An edge is a brightness jump bigger than this (0–255).
 const EDGE_MIN: i32 = 24;
+/// A chroma edge is a Cb/Cr jump bigger than this across neighboring chroma samples
+/// (catches solid colored logos like red "RC" on a mid-tone background where luma contrast is low).
+const CHROMA_EDGE_MIN: i32 = 20;
 /// A pixel is static if it's an edge in at least this share of sampled frames.
 const PERSIST_SHARE: f32 = 0.72;
 /// Minimum ratio of persistent edges to median single-frame edges inside a box:
@@ -175,12 +178,31 @@ const STATIC_EDGE_STABILITY_DEFAULT: f32 = 0.16;
 const BOX_PAD: usize = 6;
 const MASK_GROW: usize = 3;
 
-/// Whether a static HUD text box looks like an authentic bodycam / dashcam stamp (camera brand,
-/// unit serial, date/time, or GPS coordinates) that should stay untouched by default.
+/// Whether a box sits in a compact top/bottom HUD strip or corner where camera timestamps,
+/// device codes, and GPS coordinates live (never centered creator subtitles).
+pub fn is_corner_hud_candidate(bbox: Rect, (w, h): (usize, usize)) -> bool {
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let bh = bbox.3.saturating_sub(bbox.1) as f32 / h as f32;
+    let bw = bbox.2.saturating_sub(bbox.0) as f32 / w as f32;
+    let xc = ((bbox.0 + bbox.2) as f32 * 0.5) / w as f32;
+    let yc = ((bbox.1 + bbox.3) as f32 * 0.5) / h as f32;
+    let in_corner_x = (xc < 0.40 || xc > 0.60) && bw < 0.52;
+    let top_corner = yc < 0.17 && bh < 0.10 && in_corner_x;
+    let bottom_corner = yc > 0.82 && bh < 0.10 && in_corner_x;
+    let top_strip = yc < 0.13 && bh < 0.08;
+    let bottom_strip = yc > 0.88 && bh < 0.075 && bw < 0.62;
+    top_corner || bottom_corner || top_strip || bottom_strip
+}
+
+/// Whether a static HUD text box looks like an authentic bodycam / dashcam / interrogation
+/// camera stamp (camera brand, unit serial, date/time, or GPS coordinates) that should stay
+/// untouched by default.
 ///
-/// Only matches compact HUD text sitting in the narrow top/bottom camera-stamp strips, so large
-/// channel watermarks like "BODYCAM SUMMIT" or editorial labels like "Actual case footage" are
-/// never mistaken for camera metadata.
+/// Only matches compact HUD text sitting in the narrow top/bottom camera-stamp strips or corners,
+/// so large channel watermarks like "BODYCAM SUMMIT" or editorial labels like "Actual case footage"
+/// are never mistaken for camera metadata.
 pub fn is_camera_stamp(text: &str, bbox: Rect, (w, h): (usize, usize)) -> bool {
     if w == 0 || h == 0 {
         return false;
@@ -190,16 +212,19 @@ pub fn is_camera_stamp(text: &str, bbox: Rect, (w, h): (usize, usize)) -> bool {
         return false;
     }
     let bh = bbox.3.saturating_sub(bbox.1) as f32 / h as f32;
+    let xc = ((bbox.0 + bbox.2) as f32 * 0.5) / w as f32;
     let yc = ((bbox.1 + bbox.3) as f32 * 0.5) / h as f32;
-    let in_top_hud = yc < 0.12 && bh < 0.068;
-    let in_bottom_hud = yc > 0.91 && bh < 0.062;
+    let in_corner_x = xc < 0.40 || xc > 0.60;
+    let in_top_hud = (yc < 0.13 && bh < 0.075) || (yc < 0.17 && bh < 0.10 && in_corner_x);
+    let in_bottom_hud = (yc > 0.89 && bh < 0.075) || (yc > 0.82 && bh < 0.10 && in_corner_x);
     if !in_top_hud && !in_bottom_hud {
         return false;
     }
 
     let upper = trimmed.to_ascii_uppercase();
 
-    // 1. Date / timestamp / timezone patterns (e.g. "2024-10-16 14:10:38 -0500", "09/26/2025 11:27:45").
+    // 1. Date / timestamp / timezone patterns (e.g. "2024-10-16 14:10:38 -0500", "09/26/2025 11:27:45",
+    //    "03.15.2023 02:14 PM", "14:22:08", or a corner clock "14:22").
     if has_date_or_time(&upper) {
         return true;
     }
@@ -243,6 +268,14 @@ pub fn is_camera_stamp(text: &str, bbox: Rect, (w, h): (usize, usize)) -> bool {
             return true;
         }
     }
+    if let Some(rest) = upper.strip_prefix("CH") {
+        let rest = rest.trim_start_matches([' ', '#', '-', '_']);
+        if rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && rest.chars().take(3).all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
 
     // 4. Compact camera serial / unit / officer code in the very top/bottom HUD strip
     //    (e.g. "BWL7-045834", "D01AQ3501", "X81048392").
@@ -266,9 +299,10 @@ pub fn is_camera_stamp(text: &str, bbox: Rect, (w, h): (usize, usize)) -> bool {
 
 fn has_date_or_time(s: &str) -> bool {
     let bytes = s.as_bytes();
-    // Look for HH:MM or YYYY-MM-DD / MM/DD/YYYY style digit runs with ':' or '-'/'/'.
+    // Look for HH:MM(:SS) or YYYY-MM-DD / MM/DD/YYYY / YYYY.MM.DD style digit runs.
     let mut colon_digits = 0usize;
     let mut date_seps = 0usize;
+    let mut dot_seps = 0usize;
     for i in 1..bytes.len().saturating_sub(1) {
         if bytes[i] == b':' && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_digit() {
             colon_digits += 1;
@@ -279,15 +313,54 @@ fn has_date_or_time(s: &str) -> bool {
         {
             date_seps += 1;
         }
+        if bytes[i] == b'.' && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_digit() {
+            dot_seps += 1;
+        }
     }
-    if colon_digits >= 1 && (colon_digits >= 2 || date_seps >= 1 || s.contains("00")) {
+    let digit_count = s.chars().filter(|c| c.is_ascii_digit()).count();
+    let alpha_count = s.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let alnum = (digit_count + alpha_count).max(1);
+    let has_meridiem = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "AM" || tok == "PM");
+    let has_month = s.split(|c: char| !c.is_ascii_alphabetic()).any(|tok| {
+        matches!(
+            tok,
+            "JAN"
+                | "FEB"
+                | "MAR"
+                | "APR"
+                | "MAY"
+                | "JUN"
+                | "JUL"
+                | "AUG"
+                | "SEP"
+                | "SEPT"
+                | "OCT"
+                | "NOV"
+                | "DEC"
+        )
+    });
+    if colon_digits >= 2 {
         return true;
     }
-    if date_seps >= 2 {
+    if colon_digits >= 1
+        && (date_seps >= 1
+            || dot_seps >= 2
+            || has_meridiem
+            || has_month
+            || s.contains("00")
+            || digit_count * 100 >= alnum * 40)
+    {
+        return true;
+    }
+    if date_seps >= 2 || dot_seps >= 2 {
+        return true;
+    }
+    if has_month && digit_count >= 4 {
         return true;
     }
     // Timezone offset like -0500 / +0000 alongside digits.
-    let digit_count = s.chars().filter(|c| c.is_ascii_digit()).count();
     digit_count >= 6
         && (s.contains("UTC")
             || s.contains("GMT")
@@ -339,6 +412,16 @@ pub fn detect_with_ignored(
     frames: &[Frame],
     find_text: impl Fn(&Gray) -> Result<Vec<TextBox>>,
 ) -> Result<(Vec<Detection>, Vec<Rect>)> {
+    detect_with_ignored_color(frames, |median| find_text(&median.luma()))
+}
+
+/// Same as [`detect_with_ignored`], passing the full color NV12 median [`Frame`] to `find_text`
+/// so OCR sees colored watermarks (like solid red logos on a mid-tone wall) in full color, and
+/// also discovering compact static colored marks that OCR misses.
+pub fn detect_with_ignored_color(
+    frames: &[Frame],
+    find_text: impl Fn(&Frame) -> Result<Vec<TextBox>>,
+) -> Result<(Vec<Detection>, Vec<Rect>)> {
     let Some(first) = frames.first() else {
         return Ok((vec![], vec![]));
     };
@@ -350,6 +433,7 @@ pub fn detect_with_ignored(
 
     let mut ignored: Vec<Rect> = Vec::new();
     let mut raw_candidates: Vec<(Rect, String, Vec<bool>)> = Vec::new();
+    let sub_band_top = h * 78 / 100;
 
     for b in boxes {
         let bb = (b.x0, b.y0, b.x1, b.y1);
@@ -380,15 +464,27 @@ pub fn detect_with_ignored(
         let line_h = b.y1.saturating_sub(b.y0).max(8);
         let box_pad = BOX_PAD + line_h / 4;
         // Expand horizontally into adjacent persistent edges of the same line (e.g. if OCR read
-        // "daily" but missed the faint "dose" right beside it), while keeping vertical reach
-        // tight so a central watermark never leaks down into the bottom subtitle band.
+        // "daily" but missed the faint "dose" right beside it). Vertically, allow multi-line logos
+        // (e.g. a 3-line serif channel logo whose bottom line "Stories" OCR missed or clipped) to
+        // grow within the logo's horizontal column while never leaking into the bottom subtitle band.
         let search_x = (line_h * 5).min(w / 3);
-        let search_y = box_pad.min(12);
+        let search_y_up = if b.y0 < sub_band_top {
+            line_h.clamp(box_pad, (h / 6).max(box_pad))
+        } else {
+            box_pad.min(12)
+        };
+        let search_y_down = if b.y1 < sub_band_top {
+            (line_h * 3 / 2)
+                .clamp(box_pad, (h / 5).max(box_pad))
+                .min(sub_band_top.saturating_sub(b.y1).max(box_pad.min(12)))
+        } else {
+            box_pad.min(12)
+        };
         let search_area = (
             b.x0.saturating_sub(search_x),
-            b.y0.saturating_sub(search_y),
+            b.y0.saturating_sub(search_y_up),
             (b.x1 + search_x).min(w),
-            (b.y1 + search_y).min(h),
+            (b.y1 + search_y_down).min(h),
         );
         let seed_area = (
             b.x0.saturating_sub(box_pad),
@@ -396,14 +492,16 @@ pub fn detect_with_ignored(
             (b.x1 + box_pad).min(w),
             (b.y1 + box_pad).min(h),
         );
+        let col_band = (b.x0.saturating_sub(line_h), (b.x1 + line_h).min(w));
         let bridge_x = (line_h * 2 / 3).clamp(6, 26);
-        let bridge_y = (line_h / 6).clamp(2, 6);
+        let bridge_y = (line_h / 2).clamp(6, 18);
         let collected = collect_connected_persistent(
             &persistent,
             w,
             h,
             seed_area,
             search_area,
+            col_band,
             bridge_x,
             bridge_y,
             &ignored,
@@ -422,6 +520,15 @@ pub fn detect_with_ignored(
         fill_holes(&mut mask, w, fill_area);
         let final_bbox = union(bb, mask_bounds(&mask, w, h).unwrap_or(bb));
         raw_candidates.push((final_bbox, b.text, mask));
+    }
+
+    // Also discover compact static colored marks (e.g. a solid red "RC" badge/monogram mid-frame)
+    // that OCR missed because they are stylized graphics or low luma contrast.
+    let existing_boxes: Vec<Rect> = raw_candidates.iter().map(|(r, _, _)| *r).collect();
+    for (bb, mask) in
+        detect_static_chromatic_marks(frames, &median, &persistent, &existing_boxes, &ignored)
+    {
+        raw_candidates.push((bb, String::new(), mask));
     }
 
     // Merge closely stacked or adjacent static overlay pieces (e.g. two lines of one watermark
@@ -501,15 +608,19 @@ fn should_merge_static(a: Rect, b: Rect) -> bool {
     let bh = b.3.saturating_sub(b.1);
     let min_h = ah.min(bh).max(8);
     let max_h = ah.max(bh).max(8);
-    // Reject merging wildly different heights (e.g. a huge banner and a tiny icon far away).
-    if max_h > min_h * 3 {
+    // Allow a multi-line merged logo block (e.g. 2 lines already merged) to absorb a 3rd line
+    // stacked directly below it, while still rejecting huge banners merging with tiny far icons.
+    if max_h > min_h * 5 {
         return false;
     }
     let dx = b.0.saturating_sub(a.2).max(a.0.saturating_sub(b.2));
     let dy = b.1.saturating_sub(a.3).max(a.1.saturating_sub(b.3));
     // Vertically stacked lines of one logo/watermark (overlapping horizontally, small vertical gap).
     let horiz_overlap = a.2.min(b.2).saturating_sub(a.0.max(b.0));
-    if horiz_overlap >= min_h / 2 && dy <= min_h.max(14) {
+    let acx = (a.0 + a.2) / 2;
+    let bcx = (b.0 + b.2) / 2;
+    let centered_under = (acx >= b.0 && acx <= b.2) || (bcx >= a.0 && bcx <= a.2);
+    if (horiz_overlap >= min_h / 3 || centered_under) && dy <= min_h.max(18) {
         return true;
     }
     // Same-line adjacent words of one logo/label.
@@ -573,6 +684,7 @@ fn collect_connected_persistent(
     h: usize,
     seed: Rect,
     search: Rect,
+    col_band: (usize, usize),
     bridge_x: usize,
     bridge_y: usize,
     ignored: &[Rect],
@@ -584,6 +696,26 @@ fn collect_connected_persistent(
             .iter()
             .any(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
     };
+    // Rows outside the primary seed band where persistent horizontal background lines (e.g. a wall
+    // trim or door molding running across the frame) extend well past both sides of `col_band` are
+    // blocked so vertical multi-line logo growth never leaks into room architecture.
+    let row_is_scene_line = |y: usize| -> bool {
+        if y >= seed.1 && y < seed.3 {
+            return false;
+        }
+        let row = y * w;
+        let left_out = col_band.0 >= 16
+            && (col_band.0 - 16..col_band.0)
+                .filter(|&x| persistent[row + x])
+                .count()
+                >= 10;
+        let right_out = col_band.1 + 16 <= w
+            && (col_band.1..col_band.1 + 16)
+                .filter(|&x| persistent[row + x])
+                .count()
+                >= 10;
+        left_out && right_out
+    };
     for y in seed.1..seed.3.min(h) {
         let row = y * w;
         for x in seed.0..seed.2.min(w) {
@@ -593,22 +725,259 @@ fn collect_connected_persistent(
             }
         }
     }
-    // Expand to nearby persistent pixels within `search` using an anisotropic bridge so adjacent
-    // letters/words of the same static watermark (e.g. "dose" beside "daily") are captured.
+    // Expand to nearby persistent pixels within `search`: horizontally across the seed's line for
+    // missed sibling words, and vertically inside `col_band` for stacked lines of multi-line logos.
     while let Some((cx, cy)) = queue.pop() {
-        let x0 = cx.saturating_sub(bridge_x).max(search.0);
-        let x1 = (cx + bridge_x + 1).min(search.2).min(w);
+        let in_seed_y = cy >= seed.1 && cy < seed.3;
+        let bx = if in_seed_y {
+            bridge_x
+        } else {
+            bridge_x.min(12)
+        };
+        let x0 = cx
+            .saturating_sub(bx)
+            .max(if in_seed_y { search.0 } else { col_band.0 });
+        let x1 = (cx + bx + 1)
+            .min(if in_seed_y { search.2 } else { col_band.1 })
+            .min(w);
         let y0 = cy.saturating_sub(bridge_y).max(search.1);
         let y1 = (cy + bridge_y + 1).min(search.3).min(h);
         for ny in y0..y1 {
+            let ny_outside_seed = ny < seed.1 || ny >= seed.3;
+            if ny_outside_seed && row_is_scene_line(ny) {
+                continue;
+            }
+            let nx0 = if ny_outside_seed {
+                x0.max(col_band.0)
+            } else {
+                x0
+            };
+            let nx1 = if ny_outside_seed {
+                x1.min(col_band.1)
+            } else {
+                x1
+            };
             let row = ny * w;
-            for nx in x0..x1 {
+            for nx in nx0..nx1 {
                 let idx = row + nx;
                 if persistent[idx] && !out[idx] && !is_ignored(nx, ny) {
                     out[idx] = true;
                     queue.push((nx, ny));
                 }
             }
+        }
+    }
+    out
+}
+
+/// Discover compact, high-saturation, temporally constant static marks (e.g. a solid red "RC"
+/// badge or colored channel monogram) that OCR missed.
+fn detect_static_chromatic_marks(
+    frames: &[Frame],
+    median: &Frame,
+    persistent: &[bool],
+    existing: &[Rect],
+    ignored: &[Rect],
+) -> Vec<(Rect, Vec<bool>)> {
+    let (w, h, n) = (median.w, median.h, frames.len());
+    let (cw, ch) = (w / 2, h / 2);
+    if n < 3 || cw < 8 || ch < 8 || median.uv.len() < w * ch {
+        return Vec::new();
+    }
+
+    // 1. Identify chroma cells with strong saturation and high temporal color+luma constancy.
+    const MIN_SAT: f32 = 38.0;
+    const UV_TOL: u8 = 8;
+    const Y_TOL: u8 = 14;
+    const CONSTANCY_SHARE: f32 = 0.80;
+    let min_frames = (n as f32 * CONSTANCY_SHARE).ceil() as usize;
+
+    let mut sat_static = vec![false; cw * ch];
+    for cy in 1..ch - 1 {
+        let uv_row = cy * w;
+        let y_row = (cy * 2) * w;
+        for cx in 1..cw - 1 {
+            let uvi = uv_row + cx * 2;
+            let med_cb = median.uv[uvi];
+            let med_cr = median.uv[uvi + 1];
+            let dcb = med_cb as f32 - 128.0;
+            let dcr = med_cr as f32 - 128.0;
+            if (dcb * dcb + dcr * dcr).sqrt() < MIN_SAT {
+                continue;
+            }
+            let yi = y_row + cx * 2;
+            let med_y = median.y[yi];
+            let mut stable = 0usize;
+            for f in frames {
+                if f.uv.len() <= uvi + 1 || f.y.len() <= yi {
+                    continue;
+                }
+                if f.uv[uvi].abs_diff(med_cb) <= UV_TOL
+                    && f.uv[uvi + 1].abs_diff(med_cr) <= UV_TOL
+                    && f.y[yi].abs_diff(med_y) <= Y_TOL
+                {
+                    stable += 1;
+                }
+            }
+            if stable >= min_frames {
+                sat_static[cy * cw + cx] = true;
+            }
+        }
+    }
+
+    // 2. Group nearby saturated static cells into connected components (bridging up to 6 chroma
+    //    cells = 12 luma pixels so adjacent letters like "R" and "C" merge cleanly).
+    const BRIDGE_C: usize = 6;
+    let mut visited = vec![false; cw * ch];
+    let mut out: Vec<(Rect, Vec<bool>)> = Vec::new();
+    let frame_area = (w * h) as f64;
+    let min_w = (w / 60).max(12);
+    let min_h = (h / 45).max(12);
+    let max_w = (w * 30 / 100).max(min_w + 1);
+    let max_h = (h * 28 / 100).max(min_h + 1);
+
+    let overlap_share = |a: Rect, b: Rect| -> f64 {
+        let ix = a.2.min(b.2).saturating_sub(a.0.max(b.0));
+        let iy = a.3.min(b.3).saturating_sub(a.1.max(b.1));
+        let inter = (ix * iy) as f64;
+        let area = ((a.2 - a.0) * (a.3 - a.1)).max(1) as f64;
+        inter / area
+    };
+
+    for sy in 1..ch - 1 {
+        for sx in 1..cw - 1 {
+            let start = sy * cw + sx;
+            if !sat_static[start] || visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            let mut stack = vec![(sx, sy)];
+            let mut cells: Vec<(usize, usize)> = Vec::new();
+            let (mut min_cx, mut min_cy, mut max_cx, mut max_cy) = (sx, sy, sx + 1, sy + 1);
+            while let Some((cx, cy)) = stack.pop() {
+                cells.push((cx, cy));
+                min_cx = min_cx.min(cx);
+                min_cy = min_cy.min(cy);
+                max_cx = max_cx.max(cx + 1);
+                max_cy = max_cy.max(cy + 1);
+                let x0 = cx.saturating_sub(BRIDGE_C).max(1);
+                let x1 = (cx + BRIDGE_C + 1).min(cw - 1);
+                let y0 = cy.saturating_sub(BRIDGE_C).max(1);
+                let y1 = (cy + BRIDGE_C + 1).min(ch - 1);
+                for ny in y0..y1 {
+                    let row = ny * cw;
+                    for nx in x0..x1 {
+                        let idx = row + nx;
+                        if sat_static[idx] && !visited[idx] {
+                            visited[idx] = true;
+                            stack.push((nx, ny));
+                        }
+                    }
+                }
+            }
+            let bb: Rect = (
+                min_cx * 2,
+                min_cy * 2,
+                (max_cx * 2).min(w),
+                (max_cy * 2).min(h),
+            );
+            let bw = bb.2.saturating_sub(bb.0);
+            let bh = bb.3.saturating_sub(bb.1);
+            let area = (bw * bh) as f64;
+            if bw < min_w
+                || bh < min_h
+                || bw > max_w
+                || bh > max_h
+                || area < frame_area * 0.0005
+                || area > frame_area * 0.05
+            {
+                continue;
+            }
+            // Skip anything already covered by an OCR-seeded logo or an ignored camera stamp.
+            if existing.iter().any(|&r| overlap_share(bb, r) >= 0.35)
+                || ignored.iter().any(|&r| overlap_share(bb, r) >= 0.30)
+            {
+                continue;
+            }
+            // Verify the component stands out sharply in chroma from the surrounding clean ring
+            // (so broad colored room surfaces never false-positive).
+            let (mut sum_cb, mut sum_cr) = (0.0f64, 0.0f64);
+            for &(cx, cy) in &cells {
+                let uvi = cy * w + cx * 2;
+                sum_cb += median.uv[uvi] as f64;
+                sum_cr += median.uv[uvi + 1] as f64;
+            }
+            let mean_cb = sum_cb / cells.len() as f64;
+            let mean_cr = sum_cr / cells.len() as f64;
+            let ring_pad = 4usize;
+            let rx0 = min_cx.saturating_sub(ring_pad);
+            let ry0 = min_cy.saturating_sub(ring_pad);
+            let rx1 = (max_cx + ring_pad).min(cw);
+            let ry1 = (max_cy + ring_pad).min(ch);
+            let (mut r_diff, mut r_cnt) = (0.0f64, 0usize);
+            for cy in ry0..ry1 {
+                for cx in rx0..rx1 {
+                    if cx >= min_cx && cx < max_cx && cy >= min_cy && cy < max_cy {
+                        continue;
+                    }
+                    let uvi = cy * w + cx * 2;
+                    let dcb = median.uv[uvi] as f64 - mean_cb;
+                    let dcr = median.uv[uvi + 1] as f64 - mean_cr;
+                    r_diff += (dcb * dcb + dcr * dcr).sqrt();
+                    r_cnt += 1;
+                }
+            }
+            if r_cnt == 0 || (r_diff / r_cnt as f64) < 26.0 {
+                continue;
+            }
+            // Verify persistent edges exist around/within the mark (crisp graphic overlay).
+            let ex0 = bb.0.saturating_sub(2);
+            let ey0 = bb.1.saturating_sub(2);
+            let ex1 = (bb.2 + 2).min(w);
+            let ey1 = (bb.3 + 2).min(h);
+            let mut p_edges = 0usize;
+            for y in ey0..ey1 {
+                let row = y * w;
+                for x in ex0..ex1 {
+                    if persistent[row + x] {
+                        p_edges += 1;
+                    }
+                }
+            }
+            let min_edges = (bw + bh) / 2;
+            if p_edges < min_edges {
+                continue;
+            }
+
+            let mut raw = vec![false; w * h];
+            for &(cx, cy) in &cells {
+                let y0 = cy * 2;
+                let x0 = cx * 2;
+                for dy in 0..2 {
+                    let y = y0 + dy;
+                    if y >= h {
+                        continue;
+                    }
+                    let row = y * w;
+                    for dx in 0..2 {
+                        let x = x0 + dx;
+                        if x < w {
+                            raw[row + x] = true;
+                        }
+                    }
+                }
+            }
+            let mut mask = grow(&raw, w, h, MASK_GROW);
+            let mask_bb = mask_bounds(&mask, w, h).unwrap_or(bb);
+            let fill_area = (
+                mask_bb.0.saturating_sub(2),
+                mask_bb.1.saturating_sub(2),
+                (mask_bb.2 + 2).min(w),
+                (mask_bb.3 + 2).min(h),
+            );
+            fill_holes(&mut mask, w, fill_area);
+            let final_bb = union(bb, mask_bounds(&mask, w, h).unwrap_or(bb));
+            out.push((final_bb, mask));
         }
     }
     out
@@ -881,22 +1250,41 @@ fn merge_same_frame_subtitles(
     rects
 }
 
-/// Which luma pixels are persistent edges, the per-pixel median frame, and sampled per-frame
-/// edge maps (used to distinguish static overlays from changing subtitles).
-fn static_layers(frames: &[Frame]) -> (Vec<bool>, Gray, Vec<Vec<bool>>) {
+/// Which luma pixels are persistent edges (luma or chroma), the per-pixel median NV12 frame,
+/// and sampled per-frame edge maps (used to distinguish static overlays from changing subtitles).
+fn static_layers(frames: &[Frame]) -> (Vec<bool>, Frame, Vec<Vec<bool>>) {
     let (w, h, n) = (frames[0].w, frames[0].h, frames.len());
+    let (cw, ch) = (w / 2, h / 2);
     let mut edges = vec![0u16; w * h];
     let keep_step = (n / 12).max(1);
     let mut kept_edges: Vec<Vec<bool>> = Vec::with_capacity(n.min(12));
     for (fi, f) in frames.iter().enumerate() {
         let save = fi % keep_step == 0 && kept_edges.len() < 12;
         let mut fe = if save { vec![false; w * h] } else { Vec::new() };
+        let has_uv = cw >= 3 && ch >= 3 && f.uv.len() >= w * ch;
         for y in 1..h - 1 {
+            let cy = y / 2;
+            let uv_ok_y = has_uv && cy > 0 && cy + 1 < ch;
             for x in 1..w - 1 {
                 let p = |i: usize| f.y[i] as i32;
                 let i = y * w + x;
-                let g = (p(i + 1) - p(i - 1)).abs() + (p(i + w) - p(i - w)).abs();
-                if g > EDGE_MIN {
+                let gy = (p(i + 1) - p(i - 1)).abs() + (p(i + w) - p(i - w)).abs();
+                let mut is_edge = gy > EDGE_MIN;
+                if !is_edge && uv_ok_y {
+                    let cx = x / 2;
+                    if cx > 0 && cx + 1 < cw {
+                        let left = cy * w + (cx - 1) * 2;
+                        let right = cy * w + (cx + 1) * 2;
+                        let up = (cy - 1) * w + cx * 2;
+                        let down = (cy + 1) * w + cx * 2;
+                        let guv = (f.uv[right] as i32 - f.uv[left] as i32).abs()
+                            + (f.uv[right + 1] as i32 - f.uv[left + 1] as i32).abs()
+                            + (f.uv[down] as i32 - f.uv[up] as i32).abs()
+                            + (f.uv[down + 1] as i32 - f.uv[up + 1] as i32).abs();
+                        is_edge = guv > CHROMA_EDGE_MIN;
+                    }
+                }
+                if is_edge {
                     edges[i] += 1;
                     if save {
                         fe[i] = true;
@@ -914,7 +1302,7 @@ fn static_layers(frames: &[Frame]) -> (Vec<bool>, Gray, Vec<Vec<bool>>) {
         .collect();
 
     let mut column = vec![0u8; n];
-    let px = (0..w * h)
+    let y = (0..w * h)
         .map(|i| {
             for (k, f) in frames.iter().enumerate() {
                 column[k] = f.y[i];
@@ -922,7 +1310,23 @@ fn static_layers(frames: &[Frame]) -> (Vec<bool>, Gray, Vec<Vec<bool>>) {
             *column.select_nth_unstable(n / 2).1
         })
         .collect();
-    (persistent, Gray { w, h, px }, kept_edges)
+    let uv_len = frames[0].uv.len();
+    let uv = (0..uv_len)
+        .map(|i| {
+            for (k, f) in frames.iter().enumerate() {
+                column[k] = f.uv.get(i).copied().unwrap_or(128);
+            }
+            *column.select_nth_unstable(n / 2).1
+        })
+        .collect();
+    let median = Frame {
+        pts: frames[0].pts,
+        w,
+        h,
+        y,
+        uv,
+    };
+    (persistent, median, kept_edges)
 }
 
 /// Within `area` (x0, y0, x1, y1), add every pixel the mask fully encloses, such as the
@@ -1005,5 +1409,133 @@ mod tests {
         assert!(!is_camera_stamp("daily dose", (381, 351, 583, 392), f));
         assert!(!is_camera_stamp("of crime", (382, 398, 582, 437), f));
         assert!(!is_camera_stamp("BODYCAM SUMMIT", (200, 460, 760, 520), f));
+
+        // Issue #56: bottom-left interrogation camera timestamps (slightly higher than 0.91 or
+        // using single-colon HH:MM, dots, AM/PM, or month names) must be classified as footage.
+        let f480 = (854, 480);
+        assert!(is_camera_stamp(
+            "03/15/2023 14:22:08",
+            (14, 408, 220, 444),
+            f480
+        ));
+        assert!(is_camera_stamp(
+            "2023.05.14 02:15 PM",
+            (12, 412, 230, 446),
+            f480
+        ));
+        assert!(is_camera_stamp("14:22", (16, 420, 96, 446), f480));
+        assert!(is_camera_stamp(
+            "MAR 15 2023 14:22",
+            (12, 418, 210, 446),
+            f480
+        ));
+        assert!(is_corner_hud_candidate((14, 408, 220, 444), f480));
+        // Centered subtitle mentioning a time is NOT a camera stamp.
+        assert!(!is_camera_stamp(
+            "We left the house at 2:30 yesterday",
+            (180, 390, 674, 424),
+            f480
+        ));
+        assert!(!is_corner_hud_candidate((180, 390, 674, 424), f480));
+    }
+
+    #[test]
+    fn static_red_mark_mid_frame_detected_even_when_ocr_misses_it() {
+        // Reproduces #56 item 1: solid red "RC" mark mid-frame on a mid-gray background where
+        // luma matches the background (Y ≈ 90) so grayscale OCR returns nothing.
+        let (w, h) = (320, 180);
+        let mut frames = Vec::new();
+        for fi in 0..8 {
+            let mut y = vec![90u8; w * h];
+            let mut uv = vec![128u8; w * (h / 2)];
+            // Moving scene texture everywhere except the static red mark.
+            for py in 0..h {
+                for px in 0..w {
+                    y[py * w + px] = (86 + ((px + py + fi * 7) % 10)) as u8;
+                }
+            }
+            // Static solid red mark at mid-frame (~0.45..0.55 x, ~0.42..0.54 y).
+            let (mx0, my0, mx1, my1) = (144, 76, 176, 98);
+            for py in my0..my1 {
+                for px in mx0..mx1 {
+                    y[py * w + px] = 90;
+                    let c = (py / 2) * w + (px / 2) * 2;
+                    uv[c] = 90; // Cb
+                    uv[c + 1] = 224; // Cr (strong red)
+                }
+            }
+            frames.push(Frame {
+                pts: crate::Time {
+                    value: fi as i64,
+                    scale: 1,
+                },
+                w,
+                h,
+                y,
+                uv,
+            });
+        }
+
+        let (found, _) = detect_with_ignored(&frames, |_| Ok(vec![])).unwrap();
+        assert_eq!(found.len(), 1, "expected red mark detection, got {found:?}");
+        let d = &found[0];
+        assert_eq!(d.kind, Kind::Logo);
+        assert!(d.bbox.0 <= 146 && d.bbox.2 >= 174, "bbox x: {:?}", d.bbox);
+        assert!(d.bbox.1 <= 78 && d.bbox.3 >= 96, "bbox y: {:?}", d.bbox);
+    }
+
+    #[test]
+    fn multiline_logo_expands_through_missed_bottom_line_without_clipping() {
+        // Reproduces #56 item 2: 3-line top-left serif logo where OCR only boxes lines 1–2
+        // (y = 14..52) and misses line 3 ("Stories") sitting at y = 60..76 (8 px below line 2,
+        // extending 24 px past b.y1 — previously hard-clipped at b.y1 + 12 = 64).
+        let (w, h) = (320, 180);
+        let mut frames = Vec::new();
+        for fi in 0..8 {
+            let mut y = vec![60u8; w * h];
+            let uv = vec![128u8; w * (h / 2)];
+            // Draw 3 crisp white text-like bars stacked top-left.
+            for &(x0, y0, x1, y1) in &[
+                (16usize, 14usize, 108usize, 30usize),
+                (16, 36, 100, 52),
+                (20, 60, 96, 76), // 3rd line ("Stories")
+            ] {
+                for py in y0..y1 {
+                    for px in x0..x1 {
+                        if (px + py) % 3 != 0 {
+                            y[py * w + px] = 225;
+                        }
+                    }
+                }
+            }
+            frames.push(Frame {
+                pts: crate::Time {
+                    value: fi as i64,
+                    scale: 1,
+                },
+                w,
+                h,
+                y,
+                uv,
+            });
+        }
+
+        let (found, _) = detect_with_ignored(&frames, |_| {
+            Ok(vec![TextBox {
+                text: "Red Crime".into(),
+                confidence: 0.95,
+                x0: 16,
+                y0: 14,
+                x1: 108,
+                y1: 52,
+            }])
+        })
+        .unwrap();
+        assert_eq!(found.len(), 1, "expected single merged logo, got {found:?}");
+        assert!(
+            found[0].bbox.3 >= 76,
+            "3rd line should not be clipped: {:?}",
+            found[0].bbox
+        );
     }
 }

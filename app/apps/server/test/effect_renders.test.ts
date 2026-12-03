@@ -18,6 +18,7 @@ import * as seams from "../src/seams.ts";
 import * as storage from "../src/storage.ts";
 import { messageContext } from "../src/media_tools.ts";
 import * as trace from "../src/trace.ts";
+import * as webkit from "../src/webkit_page.ts";
 import * as traceRead from "../src/trace_read.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
@@ -543,7 +544,9 @@ test.skipIf(chrome === null)("renders take turns at a chunk's end: another proje
     expect(cardLine.job.name).toBe("effect render");
     expect(cardLine.job.outcome).toBe("ok");
     expect(longLine.job.outcome).toBe("ok");
-    expect(longLine.job.attrs).toMatchObject({ effect: "interview", frames: 180, from: "drawn", engine: "Chrome" });
+    // In WebKit where it's here (a Mac's, Linux's WebKitGTK), else Chrome (CI).
+    const engine = devtools.webkitHooks.wanted && (await webkit.helper()) !== null ? "WebKit" : "Chrome";
+    expect(longLine.job.attrs).toMatchObject({ effect: "interview", frames: 180, from: "drawn", engine });
     const slot = (line: traceRead.Timeline) => line.spans.filter((span) => span.wait === true && span.name === "the render slot");
     // The card waited behind the long one, waited on (an export's).
     expect(slot(cardLine).some((span) => span.attrs?.waited_on === true && String(span.attrs?.behind ?? "").includes(longLine.job.id))).toBe(true);

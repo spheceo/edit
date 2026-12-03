@@ -124,9 +124,10 @@ ffmpeg:
     host="$(rustc -vV | sed -n 's/^host: //p')"
     scripts/ffmpeg.sh "$host" "target/ffmpeg/$host"
 
-# edit-webkit, the Mac's own WebKit effects are drawn in (scripts/edit-webkit.swift,
-# apps/server/src/webkit_page.ts), for this Mac (target/webkit/edit-webkit); a dev run
-# builds it on demand
+# edit-webkit, the WebKit effects are drawn in (apps/server/src/webkit_page.ts): the Mac's
+# own (scripts/edit-webkit.swift), or WebKitGTK on Linux (scripts/edit-webkit-linux.c, with
+# libwebkit2gtk-4.1-dev), for this machine (target/webkit/edit-webkit); a dev run builds it
+# on demand
 webkit:
     scripts/build-webkit.sh target/webkit/edit-webkit
 

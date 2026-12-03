@@ -107,11 +107,12 @@ export function speech(): { path: string; build: string[] | null } | null {
 }
 
 /**
- * edit-webkit, the Mac's own WebKit that effects are drawn in (`webkit_page.ts`, macOS only): found as `speech` finds
- * edit-speech, a dev run's built from `scripts/edit-webkit.swift` (`scripts/build-webkit.sh`, as `just webkit` does).
+ * edit-webkit, the WebKit effects are drawn in (`webkit_page.ts`): the Mac's own, or WebKitGTK on Linux. Found as
+ * `speech` finds edit-speech; a dev run's built from scripts/edit-webkit.swift, or on Linux edit-webkit-linux.c and its
+ * page shim (`scripts/build-webkit.sh`, as `just webkit` does).
  */
 export function webkit(): { path: string; build: string[] | null } | null {
-  if (process.platform !== "darwin") return null;
+  if (process.platform !== "darwin" && process.platform !== "linux") return null;
   let beside: string | null = null;
   try {
     beside = parent(fs.realpathSync(process.execPath));
@@ -124,10 +125,10 @@ export function webkit(): { path: string; build: string[] | null } | null {
     }
   }
   const app = join(import.meta.dir, "../../..");
-  const source = join(app, "scripts/edit-webkit.swift");
-  if (!isFile(source)) return null;
+  const sources = process.platform === "darwin" ? ["scripts/edit-webkit.swift"] : ["scripts/edit-webkit-linux.c", "scripts/edit-webkit-linux.js"];
+  if (!sources.every((source) => isFile(join(app, source)))) return null;
   const path = join(app, "target/webkit/edit-webkit");
-  const stale = !isFile(path) || fs.statSync(path).mtimeMs < fs.statSync(source).mtimeMs;
+  const stale = !isFile(path) || sources.some((source) => fs.statSync(path).mtimeMs < fs.statSync(join(app, source)).mtimeMs);
   return { path, build: stale ? [join(app, "scripts/build-webkit.sh"), path] : null };
 }
 

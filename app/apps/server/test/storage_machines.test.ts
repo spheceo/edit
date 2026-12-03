@@ -291,8 +291,8 @@ test("on the team's machines: effects asked of V2's cloud by Edit itself a few a
 
 // Dec 2, #48: pages one effect's render draws in (effects.ts `renderPagesFor`). A Mac's WebKit page keeps about two
 // cores busy (its canvas, and its PNGs made beside it), so a render takes a quarter of the cores, as many as the memory
-// free then holds; Chrome (maps, Linux, a render WebKit let down) as before. More cores or more memory free never draws
-// in fewer; never fewer than two.
+// free then holds; Chrome (maps, a render WebKit let down) as before, and Linux's WebKit (Dec 3) as many as its Chrome.
+// More cores or more memory free never draws in fewer; never fewer than two.
 test("on the team's machines: the pages an effect's render draws in, by cores and the memory free then", async () => {
   const effects = await import("../src/effects.ts");
   const cores: Record<string, number> = { "kenobi (the test M1)": 8, "Sphe's M4 Air": 10, "JJ's MacBook Pro (M4 Pro)": 12, "mandalorian (Linux)": 32 };
@@ -300,7 +300,7 @@ test("on the team's machines: the pages an effect's render draws in, by cores an
   for (const machine of MEMORY) {
     const platform = machine.who.includes("Linux") ? "linux" : "darwin";
     const at = (share: number, map = false) =>
-      effects.renderPagesFor({ platform, cores: cores[machine.who]!, totalBytes: machine.total, availableBytes: share * machine.total, webkit: platform === "darwin" && !map, map });
+      effects.renderPagesFor({ platform, cores: cores[machine.who]!, totalBytes: machine.total, availableBytes: share * machine.total, webkit: !map, map });
     let before = 0;
     for (let share = 0; share <= 1; share += 0.05) {
       const now = at(share);

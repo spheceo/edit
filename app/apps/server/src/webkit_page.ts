@@ -1,14 +1,16 @@
-// An effect's page in this Mac's own WebKit (scripts/edit-webkit.swift, which says why and what it sets right), as the
-// same `Page` the Chrome Edit drives is (chrome_devtools.ts), so looks and renders run it as they ran Chrome: the few
+// An effect's page in WebKit: this Mac's own (scripts/edit-webkit.swift), or WebKitGTK on Linux
+// (scripts/edit-webkit-linux.c), each saying why and what it sets right, both speaking the one protocol, as the same
+// `Page` the Chrome Edit drives is (chrome_devtools.ts), so looks and renders run it as they ran Chrome: the few
 // DevTools commands they send are answered here, and a render's frames are drawn and written by the helper itself
 // (`frames`), as `edit capture-frames` does for Chrome, so no frame's PNG crosses the server's thread.
 //
-// Used for effects' renders on a Mac where the helper is found or built (`tools.webkit`); anywhere else, or if it won't
-// start, they're drawn in Chrome as before, and a render that fails here is drawn again in Chrome (effects.ts). Maps
-// stay in Chrome, and so do the agent's looks: WebKit gives a page's errors without their words (a thrown error's stack
-// has no message, and what a page with no origin throws as it loads is only "Script error."), which the agent fixes
-// its code by. A play here can't keep WebKit's own page processes below it (`playing.keepBelow` reaches the helper,
-// not the processes macOS starts for its pages).
+// Used for effects' renders where the helper is found or built (`tools.webkit`); anywhere else, or if it won't start
+// (on Linux: no WebKitGTK, or no display), they're drawn in Chrome as before, and a render that fails here is drawn
+// again in Chrome (effects.ts). Maps stay in Chrome, so does footage on Linux (effects.ts `webkitDraws`), and so do
+// the agent's looks: WebKit gives a page's errors without their words (a thrown error's stack has no message, and what
+// a page with no origin throws as it loads is only "Script error."), which the agent fixes its code by. A play here
+// can't keep WebKit's own page processes below it (`playing.keepBelow` reaches the helper, not the processes WebKit
+// starts for its pages).
 
 import * as diag from "./diag.ts";
 import type { Opening, Page } from "./chrome_devtools.ts";

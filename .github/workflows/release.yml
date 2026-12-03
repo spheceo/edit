@@ -331,6 +331,14 @@ jobs:
             [ -x webkit/edit-webkit ] || scripts/build-webkit.sh webkit/edit-webkit
             cp webkit/edit-webkit package/
           fi
+          # Linux's WebKit effects are drawn in (WebKitGTK: apps/server/src/webkit_page.ts, scripts/edit-webkit-linux.c),
+          # never the build's undoing: without it Linux draws effects in Chrome, as before Dec 3.
+          if [ "${{ runner.os }}" = Linux ]; then
+            if ! { sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev && scripts/build-webkit.sh package/edit-webkit; } > webkit.log 2>&1; then
+              echo "::warning::edit-webkit didn't build, so Linux draws effects in Chrome: $(tail -n 1 webkit.log)"
+              rm -f package/edit-webkit
+            fi
+          fi
           if [ "${{ runner.os }}" = macOS ] && [ ! -x ~/Library/Caches/edit/dmgbuild/bin/dmgbuild ]; then
             python3 -m venv ~/Library/Caches/edit/dmgbuild
             ~/Library/Caches/edit/dmgbuild/bin/pip install -q dmgbuild
@@ -356,6 +364,7 @@ jobs:
           set -euo pipefail
           files=(edit edit-ffmpeg edit-ffprobe "qjs-${{ matrix.target }}" edit-firecrawl edit-firecrawl-LICENSE.txt)
           if [ "${{ runner.os }}" = macOS ]; then files+=(edit-speech edit-webkit); fi
+          if [ "${{ runner.os }}" = Linux ] && [ -x package/edit-webkit ]; then files+=(edit-webkit); fi
           (tar -czf "dist/$NAME" -C package "${files[@]}" && cd dist && { sha256sum "$NAME" > "$NAME.sha256" 2>/dev/null || shasum -a 256 "$NAME" > "$NAME.sha256"; }) &
           archive=$!
           # Edit.app, the zip installed apps update from, and the disk image (scripts/package-app.sh):

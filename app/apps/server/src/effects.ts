@@ -1280,7 +1280,7 @@ async function drawFramesNow(app: App, projectId: string, name: string, indexes:
       return { value: undefined, warm };
     });
   };
-  const inWebKit = !map && devtools.webkitHooks.wanted && (await webkit.helper()) !== null;
+  const inWebKit = webkitDraws(dir, map) && devtools.webkitHooks.wanted && (await webkit.helper()) !== null;
   try {
     await draw(inWebKit);
   } catch (error) {
@@ -1917,6 +1917,25 @@ export function onTimeline(project: Project): string[] {
 // ---------------------------------------------------------------------------
 // The render
 
+/** Footage an effect's folder can hold: what its page plays. */
+const FOOTAGE = /\.(mp4|m4v|mov|webm|mkv)$/i;
+
+/**
+ * Whether WebKit draws effect folder `dir` here, where it's found (webkit_page.ts), Chrome otherwise: never a map (its
+ * WebGL 3D city isn't tried in WebKit yet), and on Linux never one that plays footage. WebKitGTK plays video through
+ * GStreamer, which plays no H.264 without gstreamer1.0-libav (not on mandalorian, Dec 3), and what it draws of footage
+ * isn't checked against Chrome's yet; such a page waited 15 s for its video, failed and was drawn in Chrome anyway.
+ */
+export function webkitDraws(dir: string, map: boolean): boolean {
+  if (map) return false;
+  if (process.platform !== "linux") return true;
+  try {
+    return !fs.readdirSync(dir, { recursive: true, encoding: "utf8" }).some((name) => FOOTAGE.test(name));
+  } catch {
+    return false;
+  }
+}
+
 /** How long an effect's code has to stay unchanged before it's rendered: the agent saves a page several times a minute while it works. */
 const SETTLE_MS = 6_000;
 const RENDER_PROFILE = "edit-effect-render-";
@@ -1946,13 +1965,16 @@ export const MOST_WEBKIT_PAGES = 6;
  *   where four drew 18.6 and two 13.6 before the PNGs left the page's thread; past that the cores ran out), as many
  *   as the memory free now holds beside a gigabyte kept for the rest (`headroom.RESERVE_BYTES`), `MOST_WEBKIT_PAGES`
  *   at most, and never fewer than two.
+ * - Linux's WebKit (WebKitGTK, Dec 3): two, as Chrome there. Its pages draw WebGL on the same one graphics card whose
+ *   driver hung the machine under four Chromes; two already drew ten of the team's effects 1.05-2.8x faster than
+ *   Chrome's two, and more weren't tried on that card.
  * A page WebKit lets down comes back as Chrome's (chrome_devtools.ts `open`): a render then opens no more pages than
  * Chrome's count (`drawAndJoin`), its memory being what that count is for.
  */
 export function renderPagesFor(machine: { platform: string; cores: number; totalBytes: number; availableBytes: number; webkit: boolean; map: boolean }): number {
   const chromes = machine.platform === "linux" ? 2 : machine.totalBytes >= 16 * 2 ** 30 ? 4 : 2;
   if (machine.map) return Math.min(2, chromes);
-  if (!machine.webkit) return chromes;
+  if (!machine.webkit || machine.platform === "linux") return chromes;
   const byCores = Math.floor(machine.cores / 4);
   const byMemory = Math.floor((machine.availableBytes - headroom.RESERVE_BYTES) / WEBKIT_PAGE_BYTES);
   return Math.max(2, Math.min(byCores, byMemory, MOST_WEBKIT_PAGES));
@@ -3340,15 +3362,17 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       // (Nov 13: call-map-a failed at the same second every try, where its camera rose).
       const map = fs.readFileSync(join(folder(app.store, id, name), ENTRY), "utf8").includes("edit-map/map.js");
       render.map = map;
+      // Chrome's alone: what WebKit doesn't draw here (`webkitDraws`), or a render WebKit let down.
+      const chromeOnly = render.chrome === true || !webkitDraws(folder(app.store, id, name), map);
       // Its pages, WebKit's or Chrome's and how many: a stage, and its job's facts (they were a line of the log).
       await stage(
         "open pages",
         async () => {
-          const pages = await renderPages.count(map, render.chrome === true);
+          const pages = await renderPages.count(map, chromeOnly);
           const chromes = renderPages.chromes(map);
           for (let at = 0; at < pages; at++) {
             checkStop();
-            opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true, shared: true, webkit: !map && render.chrome !== true }));
+            opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true, shared: true, webkit: !chromeOnly }));
             // WebKit let a page down and it came back as Chrome's: no more pages than Chrome's own count.
             if (opened.length >= chromes && opened.some((page) => !webkit.isWebKit(page))) break;
           }

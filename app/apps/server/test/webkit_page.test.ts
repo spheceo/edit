@@ -1,10 +1,13 @@
-// A Mac's WebKit helper (webkit_page.ts) seen through a stand-in that speaks its protocol, so it runs anywhere: a share of
+// WebKit's helper (webkit_page.ts) seen through a stand-in that speaks its protocol, so it runs anywhere: a share of
 // a render's frames ends when no frame comes for its limit, never hangs (#48, Dec 2: a page stalled before its first
 // seek, and the render sat still 11 minutes until killed).
 import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import { join } from "node:path";
 
+import * as devtools from "../src/chrome_devtools.ts";
+import * as effects from "../src/effects.ts";
+import * as seams from "../src/seams.ts";
 import * as webkit from "../src/webkit_page.ts";
 import { scratch } from "./helpers/home.ts";
 
@@ -73,3 +76,127 @@ test("a page drawing its frames slower than its limit in all, but each within it
     cleanup();
   }
 });
+
+// Linux's helper (scripts/edit-webkit-linux.c, WebKitGTK), run for real where it's built and there's a display to draw
+// on: the same protocol as the Mac's, and what it sets right of WebKitGTK's drawing (Dec 3).
+const linuxHelper = process.platform === "linux" ? await webkit.helper().catch(() => null) : null;
+const FONT = join(import.meta.dir, "../../../crates/edit-render/fonts/Geist-Bold.ttf");
+const PAGE = `<!doctype html><style>@font-face { font-family: Probe; src: url(probe.ttf); }</style>
+<body style="margin:0"><canvas id="c" width="64" height="36"></canvas><script>
+const out = document.getElementById("c").getContext("2d");
+window.__edit = {
+  errors: [],
+  seek: async (t) => {
+    if (t >= 1) return { error: "drawn wrong at " + t };
+    out.clearRect(0, 0, 64, 36);
+    out.fillStyle = "rgba(255, 0, 0, 0.5)";
+    out.fillRect(0, 0, 32, 36);
+    return {};
+  },
+};
+window.middle = document.fonts.load("100px Probe").then(() => {
+  const x = document.createElement("canvas").getContext("2d");
+  x.font = "100px Probe";
+  x.textBaseline = "alphabetic";
+  const alphabetic = x.measureText("H").actualBoundingBoxAscent;
+  x.textBaseline = "middle";
+  return alphabetic - x.measureText("H").actualBoundingBoxAscent;
+});
+</script></body>`;
+
+/** The pixel at `x, y` of PNG `path` (straight RGBA). */
+function pixel(path: string, x: number, y: number): number[] {
+  return [...Bun.spawnSync(["ffmpeg", "-v", "error", "-i", path, "-vf", `crop=1:1:${x}:${y}`, "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).stdout];
+}
+
+test.skipIf(linuxHelper === null)("Linux's WebKit helper loads a page, answers its scripts and draws a render's frames as the Mac's does", async () => {
+  const { dir, cleanup } = scratch("webkit-linux");
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (request) => (new URL(request.url).pathname === "/probe.ttf" ? new Response(Bun.file(FONT)) : new Response(PAGE, { headers: { "content-type": "text/html" } })),
+  });
+  let page: webkit.WebKitPage | null = null;
+  try {
+    try {
+      page = await webkit.open(linuxHelper!, { profile: "edit-test-", width: 64, height: 36, what: "Rendering an effect" });
+    } catch (error) {
+      // Built, but no display to draw on here (a machine with no desktop session): renders are Chrome's there.
+      console.warn(`webkit_page: Linux's helper didn't start here (${String(error)})`);
+      return;
+    }
+    const loaded = new Promise<void>((resolve) => page!.on("Page.loadEventFired", () => resolve()));
+    await page.call("Page.navigate", { url: `http://127.0.0.1:${server.port}/` });
+    await loaded;
+    expect(await page.evaluate("1 + 1")).toBe(2);
+    expect(await page.evaluate("({ a: [1, 'é'], b: null })")).toEqual({ a: [1, "é"], b: null });
+    // A thrown error's words come back (Chrome's say "Error: boom" too).
+    await expect(page.evaluate("(() => { throw new Error('boom'); })()")).rejects.toThrow("boom");
+    // Canvas text on its middle baseline sits where Chrome puts it (Geist Bold at 100 px: 27.31 px over the alphabetic one; WebKitGTK alone, 36).
+    expect(Math.abs((await page.evaluate<number>("window.middle")) - 27.31)).toBeLessThan(0.1);
+    // A generic family is Chrome's face for it.
+    expect(await page.evaluate("(() => { const x = document.createElement('canvas').getContext('2d'); const w = (f) => { x.font = '40px ' + f; return x.measureText('Hamburgefontsiv').width; }; return w('serif') === w('\"Times New Roman\"') && w('sans-serif') === w('Arial'); })()")).toBe(true);
+    // Its frames: written whole with their alpha, each told with its times.
+    const landed: number[] = [];
+    await page.frames({ indexes: [0, 2], fps: 3, dir, seekMs: 10_000 }, (index, bytes, times) => {
+      landed.push(index);
+      expect(bytes).toBeGreaterThan(0);
+      expect(typeof times.seek_ms).toBe("number");
+    });
+    expect(landed.sort()).toEqual([0, 2]);
+    expect(fs.readdirSync(dir).filter((name) => name.endsWith(".partial"))).toEqual([]);
+    const drawn = join(dir, "frame-00002.png");
+    expect(pixel(drawn, 8, 8)).toEqual([255, 0, 0, 128]);
+    expect(pixel(drawn, 48, 8)).toEqual([0, 0, 0, 0]);
+    // What a seek says went wrong ends the frames with it.
+    await expect(page.frames({ indexes: [3], fps: 3, dir, seekMs: 10_000 }, () => {})).rejects.toThrow("its page threw at 1.00 s: drawn wrong at 1");
+    // A page that won't load says why (a port nothing listens on; one WebKit bars, as 9, loads a blank page instead).
+    const closed = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+    const port = closed.port;
+    void closed.stop(true);
+    await expect(page.call("Page.navigate", { url: `http://127.0.0.1:${port}/` })).rejects.toThrow(/connect/i);
+  } finally {
+    page?.close();
+    void server.stop(true);
+    cleanup();
+  }
+}, 60_000);
+
+test("on Linux an effect that plays footage is drawn in Chrome, a map everywhere, the rest in WebKit", () => {
+  const { dir, cleanup } = scratch("webkit-draws");
+  try {
+    fs.writeFileSync(join(dir, "scene.html"), "<!doctype html>");
+    expect(effects.webkitDraws(dir, false)).toBe(true);
+    expect(effects.webkitDraws(dir, true)).toBe(false);
+    fs.mkdirSync(join(dir, "clips"));
+    fs.writeFileSync(join(dir, "clips", "beneath.mp4"), "");
+    expect(effects.webkitDraws(dir, false)).toBe(process.platform !== "linux");
+  } finally {
+    cleanup();
+  }
+});
+
+test.skipIf(seams.broll.chrome() === null)("a page asked of WebKit whose helper won't start, or isn't here, is drawn in Chrome", async () => {
+  const { dir, cleanup } = scratch("webkit-fallback");
+  const wanted = devtools.webkitHooks.wanted;
+  try {
+    devtools.webkitHooks.wanted = true;
+    const broken = join(dir, "edit-webkit");
+    fs.writeFileSync(broken, "#!/bin/sh\necho 'edit-webkit: no display to draw on' >&2\nexit 1\n");
+    fs.chmodSync(broken, 0o755);
+    for (const helper of [broken, null]) {
+      webkit.hooks.helper = helper;
+      const page = await devtools.open({ profile: "edit-test-webkit-", width: 64, height: 36, what: "Rendering an effect", webkit: true });
+      try {
+        expect(webkit.isWebKit(page)).toBe(false);
+        expect(await page.evaluate("1 + 1")).toBe(2);
+      } finally {
+        page.close();
+      }
+    }
+  } finally {
+    webkit.hooks.helper = undefined;
+    devtools.webkitHooks.wanted = wanted;
+    cleanup();
+  }
+}, 60_000);

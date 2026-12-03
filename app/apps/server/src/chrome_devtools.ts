@@ -45,7 +45,7 @@ export interface Opening {
    * while one is watched here (`playing.belowCommand`, `keepBelow`), so the player plays as if it weren't there.
    */
   below?: boolean;
-  /** Drawn in this Mac's own WebKit when it's here (webkit_page.ts: effects' renders but maps'), else in Chrome. */
+  /** Drawn in WebKit when it's here (webkit_page.ts: a Mac's own, WebKitGTK on Linux; effects' renders but maps'), else in Chrome. */
   webkit?: boolean;
   /** Another process draws from the page too (a render's frames, frame_capture.ts): its Chrome gets a relay, and the page a `target`. */
   shared?: boolean;
@@ -54,8 +54,8 @@ export interface Opening {
 /** Whether `gpu` asks draw on the graphics card at all: tests on CI's virtual Macs turn it off (test/setup.ts). */
 export const drawing = { gpu: true };
 
-/** Whether an opening that asks for WebKit gets it (a Mac): tests on CI's virtual Macs keep Chrome (test/setup.ts). */
-export const webkitHooks = { wanted: process.platform === "darwin" };
+/** Whether an opening that asks for WebKit gets it (a Mac, Linux): tests on CI keep Chrome (test/setup.ts). */
+export const webkitHooks = { wanted: process.platform === "darwin" || process.platform === "linux" };
 
 /** The Chromes this Edit started and hasn't closed: leaving closes them (an exit handler can't wait on a promise). */
 const started = new Set<ReturnType<typeof Bun.spawn>>();

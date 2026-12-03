@@ -11,7 +11,6 @@ The one list of work that isn't done. An item is deleted from this file when it'
 - **Commentary and horror on their channels (carry to prod)**: carry horror (22 edit lessons, 16 effects in `~/.cache/v1fx/horror/`) and commentary (`v1-web`, `v1-rotate`, `v1-tweet`, `~/.cache/v1fx/carry-court/DECISIONS.md`) from dev to prod; settle the three horror rule disagreements.
 - **Courtroom and Shorts on their channels (prod & dev)**: slim `v1-windows-desktop` (55 MB) and `v1-shorts-blur-bars` (14 MB) with `remove_effect_files` on dev then prod; resolve Shorts' `final-pass` lesson beside the global frame-by-frame lesson on prod.
 - **Daily Interrogation prod cleanup**: ask the 1957 murder script's chat on prod to `forget` `watermarks-zoom`, and run Retry speaker checks on the "Helpful" Mom script (`2d7c84ff`).
-- **The accounts repo's dead functions (mamagi)**: Edit no longer calls `reviewPage:requestFix`/`cancelFix`/`remove` (Repack's page dropped them Nov 22), `reviews:takeFix`/`declineFix`, or the lessons inbox (`edit:listLessons`/`noteLesson`/`closeLesson`, the `editLessons` table; Courtroom's open inbox items are taught on prod as `subtitles`, `speaker-labels`, `star-what-is-muted`). Remove them from accounts' `convex/` with its tests and deploy mamagi.
 - **Cloudflare R2 & footage sweep**:
   - Transient-prefix lifecycle rules are live in dev and prod. Audit remaining orphan objects before deleting them.
   - Turn on `footage:sweep` in the `accounts` repo (`convex/footage.ts` `SWEEP = { clear: false }`) once every Mac can restore archived footage.

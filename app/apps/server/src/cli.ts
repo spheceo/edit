@@ -552,11 +552,12 @@ async function status(given: Flags): Promise<void> {
   }
   const now = await api<{
     pid: number; build: string; machine: string; up_ms: number; host: boolean; service: boolean; window: boolean; signed_in: boolean;
-    person: string | null; admin: boolean; running: string[]; jobs: number; rss: number; memory: unknown;
+    person: string | null; admin: boolean; sign_in_problem?: string | null; running: string[]; jobs: number; rss: number; memory: unknown;
   }>("GET", "/api/host/status");
+  const signedOutLine = `NOT SIGNED IN: cloud work (footage, cleaning, renders, exports) is blocked until edit login${now.sign_in_problem ? ` (${now.sign_in_problem})` : ""}`;
   const lines = [
     `Edit ${now.build} on ${now.machine} · :${port} · pid ${now.pid} · up ${ago(Date.now() - now.up_ms)}`,
-    now.signed_in ? `Signed in as ${now.person ?? "?"}${now.admin ? " (admin)" : ""}` : "NOT SIGNED IN: cloud work (footage, cleaning, renders, exports) waits until edit login",
+    now.signed_in ? `Signed in as ${now.person ?? "?"}${now.admin ? " (admin)" : ""}` : signedOutLine,
     `Host mode ${now.host ? "on" : "off"}${now.window ? " · window open" : " · no window"}`,
     now.running.length > 0 ? `Running: ${now.running.join("; ")}` : found.health.busy.length > 0 ? `Busy: ${found.health.busy.join("; ")}` : "Nothing running",
     ...(now.jobs > 0 ? [`${now.jobs} job${now.jobs === 1 ? "" : "s"} to do (edit jobs)`] : []),

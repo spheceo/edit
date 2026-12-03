@@ -301,8 +301,13 @@ impl FramePipeline {
         let mut smooth_removers = Vec::with_capacity(detections.len());
         let mut texture_removers = Vec::with_capacity(detections.len());
 
-        for d in &detections {
-            if has_samples && !d.spans.is_empty() && plan.may_use(Method::Math) {
+        for (idx, d) in detections.iter().enumerate() {
+            let needs_math_subs = !d.spans.is_empty()
+                && (plan.base_method(idx) == Method::Math
+                    || d.spans
+                        .iter()
+                        .any(|s| plan.method_at(idx, d, (s.start + s.end) * 0.5) == Method::Math));
+            if has_samples && needs_math_subs {
                 math_subtitles.push(Subtitles::fit(sample_frames, &[d]));
             } else {
                 math_subtitles.push(None);
@@ -2304,5 +2309,69 @@ mod tests {
         assert_eq!(resolved[0].bbox, (20, 20, 100, 60));
         assert_eq!(resolved[1].bbox, (132, 382, 508, 422));
         assert_eq!(resolved[1].spans[0].bbox, (132, 382, 508, 422));
+    }
+
+    #[test]
+    fn timed_custom_region_between_samples_never_panics() {
+        // Reproduces #57: a 90-minute video's 48 samples (every ~112 s) have zero frames inside
+        // a short time-ranged `--add 0.3,0.9,0.6,0.96@40-50` span, while a static logo requires
+        // sample frames (`has_samples == true`). Previously panicked in `plate()`.
+        let (w, h) = (320, 180);
+        let samples: Vec<Frame> = [0i64, 112, 225, 337]
+            .into_iter()
+            .map(|sec| {
+                let mut f = frame(w, h, sec);
+                f.pts = crate::Time {
+                    value: sec * 1000,
+                    scale: 1000,
+                };
+                f
+            })
+            .collect();
+        let logo = Detection {
+            kind: crate::Kind::Logo,
+            id: "logo1".into(),
+            hash: "aaaa".into(),
+            text: "Logo".into(),
+            bbox: (16, 16, 80, 48),
+            frame: (w, h),
+            pixels: (16..48)
+                .flat_map(|y| (16..80).map(move |x| y * w + x))
+                .collect(),
+            spans: vec![],
+        };
+        let opts = crate::RemoveOptions {
+            method: Method::Auto,
+            custom_regions: vec![crate::CustomRegion {
+                bbox: [0.3, 0.9, 0.6, 0.96],
+                start: Some(40.0),
+                end: Some(50.0),
+                method: None,
+                id: None,
+            }],
+            ..Default::default()
+        };
+        let (resolved, plan) = opts.resolve(&[logo], (w, h)).unwrap();
+        let refs: Vec<&Detection> = resolved.iter().collect();
+        // Both Auto and explicit Math must construct cleanly without panicking.
+        let _pipe = FramePipeline::new(
+            (w, h),
+            &samples,
+            &refs,
+            plan,
+            SmoothOptions::default(),
+            None,
+        )
+        .expect("Auto pipeline should build cleanly");
+        let math_plan = RemovePlan::new(Method::Math, refs.len());
+        let _math_pipe = FramePipeline::new(
+            (w, h),
+            &samples,
+            &refs,
+            math_plan,
+            SmoothOptions::default(),
+            None,
+        )
+        .expect("Math pipeline should build cleanly even with 0 samples inside span");
     }
 }

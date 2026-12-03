@@ -33,6 +33,9 @@ pub(super) fn plate(frames: &[Frame], spans: &[Span], clean: &View) -> Option<[u
             }
         }
     }
+    if seen == 0 || px.is_empty() {
+        return None;
+    }
     let mut bins = [0usize; 34];
     px.iter().for_each(|p| bins[p[0] as usize / 8 + 1] += 1);
     let b = (1..33).max_by_key(|&b| bins[b - 1] + bins[b] + bins[b + 1])?;
@@ -43,6 +46,9 @@ pub(super) fn plate(frames: &[Frame], spans: &[Span], clean: &View) -> Option<[u
         .into_iter()
         .filter(|p| (p[0] as usize / 8 + 1).abs_diff(b) <= 1)
         .collect();
+    if on.is_empty() {
+        return None;
+    }
     let mid = on.len() / 2;
     Some(std::array::from_fn(|k| {
         on.select_nth_unstable_by_key(mid, |p| p[k]).1[k]

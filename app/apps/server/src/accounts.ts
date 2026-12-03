@@ -23,6 +23,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import * as fs from "node:fs";
 
 import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Option, Queue, Schedule, Schema } from "effect";
 
@@ -34,6 +35,7 @@ import * as service from "./effect/service.ts";
 import { readJson, type Router } from "./http/router.ts";
 import * as keychain from "./keychain.ts";
 import * as machine from "./machine.ts";
+import { join } from "./paths.ts";
 import * as windowFocus from "./window_focus.ts";
 import { BUILD } from "./version.ts";
 
@@ -319,7 +321,91 @@ function forget(problem: string | null): void {
 // asking is answered by that one request, as a refresh token rotates on use.
 
 /** The site ended the sign-in (`invalid_grant`: signed out elsewhere, removed by an admin, gone stale): the only answer that signs out here. */
-export class SignInEnded extends Schema.TaggedError<SignInEnded>()("SignInEnded", { message: Schema.String }) {}
+export class SignInEnded extends Schema.TaggedError<SignInEnded>()("SignInEnded", {
+  message: Schema.String,
+  token: Schema.optional(Schema.String),
+}) {}
+
+/** How long to pause before retrying an `invalid_grant` once (kept short so restarts recover cleanly and tests stay fast; #59). */
+export const retryTiming = { invalidGrantMs: 1_500, lockWaitMs: 20_000, lockStaleMs: 30_000 };
+
+/** Whether process `pid` is still alive (`EPERM` means alive under another user). */
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code === "EPERM";
+  }
+}
+
+/**
+ * Cross-process exclusive lock on `<home>/.sign-in.lock` so a newly restarted server and a dying
+ * one never refresh the same rotating refresh token concurrently (#59). Returns a release callback.
+ */
+const acquireRefreshLock = Effect.fn("accounts.lock")(function* (home: string) {
+  const lockPath = join(home, ".sign-in.lock");
+  const deadline = Date.now() + retryTiming.lockWaitMs;
+  const tag = `${process.pid}:${Date.now()}:${randomBytes(6).toString("hex")}`;
+  for (;;) {
+    try {
+      fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+      const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), tag }));
+      } finally {
+        fs.closeSync(fd);
+      }
+      return () => {
+        try {
+          const current = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { tag?: unknown };
+          if (current.tag === tag) fs.rmSync(lockPath, { force: true });
+        } catch {
+          // Already removed or unreadable.
+        }
+      };
+    } catch (error) {
+      if ((error as { code?: string }).code !== "EEXIST") {
+        // Non-lock error (e.g. read-only test dir): proceed without blocking refresh.
+        return () => {};
+      }
+      // Break stale locks left by a dead or hung server.
+      let stale = false;
+      try {
+        const held = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: unknown; at?: unknown };
+        const age = typeof held.at === "number" ? Date.now() - held.at : Number.POSITIVE_INFINITY;
+        const dead = typeof held.pid === "number" && held.pid !== process.pid && !pidAlive(held.pid);
+        stale = dead || age > retryTiming.lockStaleMs;
+      } catch {
+        stale = true;
+      }
+      if (stale) {
+        try {
+          fs.rmSync(lockPath, { force: true });
+        } catch {
+          // Another process beat us to it.
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        return () => {};
+      }
+      yield* idle(150);
+    }
+  }
+});
+
+/** Single token exchange call against `/app/token` with one immediate retry on dropped connection. */
+const exchangeRefresh = Effect.fn("accounts.exchange")(function* (refresh: string) {
+  const ask = postEffect("/app/token", { grant_type: "refresh_token", refresh_token: refresh, client_id: CLIENT });
+  // A connection closed under it (a Mac just awake, its network coming back) is asked again at once, on a new one:
+  // the site still takes a refresh token it may have just rotated, for a minute.
+  return yield* ask.pipe(
+    Effect.catchTag("ServiceUnreachable", (error) => Effect.logInfo(`renewing the sign-in: ${error.message}; asking again at once`).pipe(Effect.andThen(ask))),
+    Effect.mapError((error) => new RenewalFailed({ message: error.message })),
+  );
+});
 
 /** The site answered, but not with tokens (its per-minute limit's 429, a 5xx): the refresh token is kept and it's asked again, after its Retry-After when it gives one. */
 export class AccountsSaidLater extends Schema.TaggedError<AccountsSaidLater>()("AccountsSaidLater", {
@@ -345,35 +431,64 @@ export const renewalRetries: Schedule.Schedule<unknown, RenewError> = Schedule.c
   Schedule.modifyDelay(({ input, duration }) => Effect.succeed(input._tag === "AccountsSaidLater" && input.retryAfterMs !== null ? Duration.millis(input.retryAfterMs) : duration)),
 );
 
-/** One request to the site with the Keychain's refresh token; "signed-out" when there's none kept. */
+/** One request to the site with the Keychain's refresh token (under a cross-process lock, with one retry on `invalid_grant` before signing out, #59); "signed-out" when there's none kept. */
 const attempt = Effect.fn("accounts.renew")(function* (home: string) {
-  const refresh = yield* Effect.tryPromise({
-    try: () => keychain.get(home),
-    catch: (error) => new RenewalFailed({ message: `reading the Keychain: ${diag.messageOf(error)}` }),
-  });
-  if (refresh === null) return "signed-out" as const;
-  state.kept = true;
-  const ask = postEffect("/app/token", { grant_type: "refresh_token", refresh_token: refresh, client_id: CLIENT });
-  // A connection closed under it (a Mac just awake, its network coming back) is asked again at once, on a new one:
-  // the site still takes a refresh token it may have just rotated, for a minute.
-  const answer = yield* ask.pipe(
-    Effect.catchTag("ServiceUnreachable", (error) => Effect.logInfo(`renewing the sign-in: ${error.message}; asking again at once`).pipe(Effect.andThen(ask))),
-    Effect.mapError((error) => new RenewalFailed({ message: error.message })),
+  const release = yield* acquireRefreshLock(home);
+  return yield* Effect.ensuring(
+    Effect.gen(function* () {
+      const readToken = () =>
+        Effect.tryPromise({
+          try: () => keychain.get(home),
+          catch: (error) => new RenewalFailed({ message: `reading the Keychain: ${diag.messageOf(error)}` }),
+        });
+
+      const refresh = yield* readToken();
+      if (refresh === null) return "signed-out" as const;
+      state.kept = true;
+      const answer = yield* exchangeRefresh(refresh);
+      if (answer.status === 200) {
+        yield* Effect.tryPromise({ try: () => take(home, answer.value), catch: (error) => new RenewalFailed({ message: diag.messageOf(error) }) });
+        return "renewed" as const;
+      }
+      if (answer.value.error === "invalid_grant") {
+        // Keep the last good credentials until a retry also fails (#59): if an overlapping server
+        // just rotated the token, re-reading picks up the rotated token immediately; otherwise wait
+        // briefly and retry once before ever signing out.
+        let nextToken = yield* readToken();
+        if (nextToken === null) return "signed-out" as const;
+        if (nextToken === refresh) {
+          yield* Effect.logWarning("renewing the sign-in: invalid_grant; keeping credentials and retrying once");
+          if (retryTiming.invalidGrantMs > 0) yield* idle(retryTiming.invalidGrantMs);
+          nextToken = yield* readToken();
+          if (nextToken === null) return "signed-out" as const;
+        } else {
+          yield* Effect.logInfo("renewing the sign-in: refresh token already rotated by another process; retrying with latest");
+        }
+        const retryAnswer = yield* exchangeRefresh(nextToken);
+        if (retryAnswer.status === 200) {
+          yield* Effect.tryPromise({ try: () => take(home, retryAnswer.value), catch: (error) => new RenewalFailed({ message: diag.messageOf(error) }) });
+          return "renewed" as const;
+        }
+        if (retryAnswer.value.error === "invalid_grant") {
+          return yield* new SignInEnded({
+            message: typeof retryAnswer.value.error_description === "string" ? retryAnswer.value.error_description : "Your sign-in ended: sign in again.",
+            token: nextToken,
+          });
+        }
+        return yield* new AccountsSaidLater({
+          status: retryAnswer.status,
+          retryAfterMs: retryAnswer.retryAfter,
+          message: `the accounts site answered ${retryAnswer.status}${typeof retryAnswer.value.error === "string" ? ` (${retryAnswer.value.error})` : ""}`,
+        });
+      }
+      return yield* new AccountsSaidLater({
+        status: answer.status,
+        retryAfterMs: answer.retryAfter,
+        message: `the accounts site answered ${answer.status}${typeof answer.value.error === "string" ? ` (${answer.value.error})` : ""}`,
+      });
+    }),
+    Effect.sync(release),
   );
-  if (answer.status === 200) {
-    yield* Effect.tryPromise({ try: () => take(home, answer.value), catch: (error) => new RenewalFailed({ message: diag.messageOf(error) }) });
-    return "renewed" as const;
-  }
-  // Only `invalid_grant` ends a sign-in (signed out elsewhere, removed, gone stale): anything
-  // else, the per-minute limit's 429 above all, keeps the refresh token and tries again.
-  if (answer.value.error === "invalid_grant") {
-    return yield* new SignInEnded({ message: typeof answer.value.error_description === "string" ? answer.value.error_description : "Your sign-in ended: sign in again." });
-  }
-  return yield* new AccountsSaidLater({
-    status: answer.status,
-    retryAfterMs: answer.retryAfter,
-    message: `the accounts site answered ${answer.status}${typeof answer.value.error === "string" ? ` (${answer.value.error})` : ""}`,
-  });
 });
 
 /** Someone asking for a renewal now (`done`: answered once it's been asked), or only telling the renewer a new token came in (null). */
@@ -416,10 +531,18 @@ const renewer = Effect.gen(function* () {
       const failure = Cause.squash(exit.cause);
       const error: RenewError = failure instanceof SignInEnded || failure instanceof AccountsSaidLater || failure instanceof RenewalFailed ? failure : new RenewalFailed({ message: diag.messageOf(failure) });
       if (error._tag === "SignInEnded") {
-        yield* Effect.tryPromise(() => keychain.remove(home!)).pipe(Effect.ignore);
-        forget(error.message);
-        yield* Effect.logInfo("sign-in ended (invalid_grant); signed out");
-        due = null;
+        // Compare-and-delete: never wipe a newer token written by another server (#59).
+        const removed = yield* Effect.tryPromise(() =>
+          error.token !== undefined ? keychain.removeIf(home!, error.token) : keychain.remove(home!).then(() => true),
+        ).pipe(Effect.catch(() => Effect.succeed(true)));
+        if (removed) {
+          forget(error.message);
+          yield* Effect.logInfo("sign-in ended (invalid_grant); signed out");
+          due = null;
+        } else {
+          yield* Effect.logInfo("refresh token changed while signing out; keeping newer sign-in");
+          due = now + 1_000;
+        }
       } else {
         lapsed = true;
         state.problem = `Couldn't renew the sign-in: ${error.message}`;

@@ -194,3 +194,22 @@ export async function remove(home: string): Promise<void> {
 
   macKeychain.remove(home);
 }
+
+/**
+ * Forgets this home's secret ONLY if it still equals `expected` (compare-and-delete so a losing
+ * refresh after a restart never wipes a newer token rotated by another server, #59).
+ */
+export async function removeIf(home: string, expected: string): Promise<boolean> {
+  const store = file(home);
+  if (store !== null) {
+    const values = readFileStore(store);
+    const key = account(home);
+    if (values[key] !== expected) return false;
+    delete values[key];
+    writeFileStore(store, values);
+    return true;
+  }
+  if (macKeychain.get(home) !== expected) return false;
+  macKeychain.remove(home);
+  return true;
+}

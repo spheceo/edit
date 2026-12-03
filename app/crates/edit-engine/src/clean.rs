@@ -16,12 +16,13 @@
 //!   node without a hardware GPU) uses pure-Rust CPU (`gemm`) + `sw-x264` chunks.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 
 use edit_clean::{
     detect_text_with_options, detect_with_ignored_color, is_camera_stamp, is_corner_hud_candidate,
@@ -123,7 +124,76 @@ fn scan_cadence(duration: f64, fps: f64) -> (f64, usize) {
 ///
 /// Streams sampled NV12 frames through a bounded channel so RAM stays O(1) (~50 MB)
 /// even on 2–4 hour episodes while overlapping decode and parallel text-box scans.
+/// Serializes concurrent in-process clean runs targeting the same chunk cache directory so two
+/// runs never race on chunk files or pruning (#58).
+fn work_dir_lock(work_dir: &Path) -> Arc<parking_lot::Mutex<()>> {
+    static LOCKS: OnceLock<parking_lot::Mutex<HashMap<PathBuf, Arc<parking_lot::Mutex<()>>>>> =
+        OnceLock::new();
+    let key = std::fs::canonicalize(work_dir).unwrap_or_else(|_| work_dir.to_path_buf());
+    let mut map = LOCKS.get_or_init(Default::default).lock();
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(()))),
+    )
+}
+
+/// Process-unique temp path beside `target` so two runs never collide on a shared `.tmp` name.
+fn unique_tmp_path(target: &Path, ext: &str) -> PathBuf {
+    static NONCE: AtomicU64 = AtomicU64::new(1);
+    let id = NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let stem = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clean");
+    target.with_file_name(format!("{stem}.p{pid}-{id}.{ext}"))
+}
+
+/// Removes a temporary file on drop unless `disarm()` is called after a successful rename.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Runs `work` under `util::killed_on_cancel` when a cancellation flag is provided so every
+/// `Watched` FFmpeg child is terminated immediately upon cancellation (#58).
+fn run_with_cancel<T>(cancel: Option<&AtomicBool>, work: impl FnOnce() -> T) -> T {
+    match cancel {
+        Some(flag) => crate::util::killed_on_cancel(flag, work),
+        None => work(),
+    }
+}
+
 pub fn detect_video(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    progress: impl Fn(f64) + Sync,
+) -> Result<DetectOutput, String> {
+    run_with_cancel(cancel, || detect_video_inner(path, cancel, progress))
+}
+
+fn detect_video_inner(
     path: &Path,
     cancel: Option<&AtomicBool>,
     progress: impl Fn(f64) + Sync,
@@ -167,6 +237,7 @@ pub fn detect_video(
         parking_lot::Mutex::new(Vec::with_capacity(STATIC_SAMPLES));
     let scan_err: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
+    let active_decoders = crate::util::decoders();
     // Stream sampled NV12 frames from FFmpeg while worker threads scan text boxes in parallel.
     std::thread::scope(|scope| {
         for _ in 0..scan_workers {
@@ -175,30 +246,40 @@ pub fn detect_video(
             let scan_results = &scan_results;
             let scan_err = &scan_err;
             let progress = &progress;
-            scope.spawn(move || loop {
-                if is_cancelled(cancel) || scan_err.lock().is_some() {
-                    break;
-                }
-                let item = rx.lock().recv();
-                let Ok((i, frame)) = item else {
-                    break;
-                };
-                match ocr_nv12_boxes(&frame, scan_w, scan_h) {
-                    Ok(boxes) => {
-                        scan_results
-                            .lock()
-                            .push((i, frame.pts.seconds(), Some(boxes)));
-                        let d = done_scan.fetch_add(1, Ordering::Relaxed) + 1;
-                        progress(0.05 + 0.75 * (d as f64 / expected_scans as f64).min(1.0));
-                    }
-                    Err(err) => {
+            let active_decoders = active_decoders.clone();
+            scope.spawn(move || {
+                crate::util::with_decoders(active_decoders, || {
+                    if let Err(err) = crate::util::catch("clean detect worker", || loop {
+                        if is_cancelled(cancel) || scan_err.lock().is_some() {
+                            break;
+                        }
+                        let item = rx.lock().recv();
+                        let Ok((i, frame)) = item else {
+                            break;
+                        };
+                        match ocr_nv12_boxes(&frame, scan_w, scan_h) {
+                            Ok(boxes) => {
+                                scan_results
+                                    .lock()
+                                    .push((i, frame.pts.seconds(), Some(boxes)));
+                                let d = done_scan.fetch_add(1, Ordering::Relaxed) + 1;
+                                progress(0.05 + 0.75 * (d as f64 / expected_scans as f64).min(1.0));
+                            }
+                            Err(err) => {
+                                let mut guard = scan_err.lock();
+                                if guard.is_none() {
+                                    *guard = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    }) {
                         let mut guard = scan_err.lock();
                         if guard.is_none() {
                             *guard = Some(err);
                         }
-                        break;
                     }
-                }
+                });
             });
         }
 
@@ -393,6 +474,17 @@ pub fn clean_video(
     cancel: Option<&AtomicBool>,
     progress: impl Fn(f64) + Sync,
 ) -> Result<CleanOutput, String> {
+    run_with_cancel(cancel, || clean_video_inner(req, cancel, progress))
+}
+
+fn clean_video_inner(
+    req: &CleanRequest,
+    cancel: Option<&AtomicBool>,
+    progress: impl Fn(f64) + Sync,
+) -> Result<CleanOutput, String> {
+    if is_cancelled(cancel) {
+        return Err("cancelled".into());
+    }
     let info = crate::media::probe(&req.input)?;
     let (src_w, src_h) = ((info.width & !1).max(2), (info.height & !1).max(2));
     let exact_src_size = src_w == info.width && src_h == info.height;
@@ -404,7 +496,7 @@ pub fn clean_video(
 
     let detections = match &req.detections {
         Some(d) => d.clone(),
-        None => detect_video(&req.input, cancel, |p| progress(p * 0.25))?.detections,
+        None => detect_video_inner(&req.input, cancel, |p| progress(p * 0.25))?.detections,
     };
     let base_progress = if req.detections.is_some() { 0.0 } else { 0.25 };
 
@@ -421,6 +513,12 @@ pub fn clean_video(
 
     std::fs::create_dir_all(&req.work_dir)
         .map_err(|e| format!("create work dir {}: {e}", req.work_dir.display()))?;
+    // Never let two in-process runs share the same chunk cache directory concurrently (#58).
+    let dir_mutex = work_dir_lock(&req.work_dir);
+    let _dir_guard = dir_mutex.lock();
+    if is_cancelled(cancel) {
+        return Err("cancelled".into());
+    }
 
     // Deterministic chunk length: shorter on short clips so workers stay busy,
     // longer on full episodes so chunk counts stay modest.
@@ -582,6 +680,7 @@ pub fn clean_video(
         parking_lot::Mutex::new(Vec::with_capacity(chunks_total));
     let first_err: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
+    let active_decoders = crate::util::decoders();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let planned_chunks = &planned_chunks;
@@ -599,89 +698,101 @@ pub fn clean_video(
             let cleaned_count = &cleaned_count;
             let copied_count = &copied_count;
             let progress = &progress;
+            let active_decoders = active_decoders.clone();
 
-            scope.spawn(move || loop {
-                if is_cancelled(cancel) || first_err.lock().is_some() {
-                    break;
-                }
-                let pos = next_idx.fetch_add(1, Ordering::Relaxed);
-                let Some(pc) = planned_chunks.get(pos) else {
-                    break;
-                };
-                let (ci, f_start, f_end) = (pc.ci, pc.f_start, pc.f_end);
-                let chunk_path = pc.chunk_path.clone();
+            scope.spawn(move || {
+                crate::util::with_decoders(active_decoders, || {
+                    let _kill_on_panic = crate::util::KillOnPanic::new();
+                    if let Err(err) = crate::util::catch("cleaning video", || loop {
+                        if is_cancelled(cancel) || first_err.lock().is_some() {
+                            break;
+                        }
+                        let pos = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(pc) = planned_chunks.get(pos) else {
+                            break;
+                        };
+                        let (ci, f_start, f_end) = (pc.ci, pc.f_start, pc.f_end);
+                        let chunk_path = pc.chunk_path.clone();
 
-                let res = if pc.cached {
-                    reused_count.fetch_add(1, Ordering::Relaxed);
-                    Ok(PipelineStats::default())
-                } else if !pc.has_work {
-                    let r = encode_untouched_chunk(
-                        &req.input,
-                        &chunk_path,
-                        f_start,
-                        f_end - f_start,
-                        src_w,
-                        src_h,
-                        exact_src_size,
-                        fps,
-                        enc_profile,
-                        use_hw_decode,
-                    );
-                    if r.is_ok() {
-                        copied_count.fetch_add(1, Ordering::Relaxed);
-                    }
-                    r.map(|()| PipelineStats::default())
-                } else {
-                    let r = clean_chunk(
-                        &req.input,
-                        &chunk_path,
-                        f_start,
-                        f_end,
-                        total_frames,
-                        (src_w as usize, src_h as usize),
-                        exact_src_size,
-                        fps,
-                        &sample_frames,
-                        math_statics,
-                        selected,
-                        plan,
-                        req.options.smooth,
-                        inpainter.clone(),
-                        gpu_inpainter.clone(),
-                        enc_profile,
-                        use_hw_decode,
-                        cancel,
-                    );
-                    if r.is_ok() {
-                        cleaned_count.fetch_add(1, Ordering::Relaxed);
-                    }
-                    r
-                };
+                        let res = if pc.cached {
+                            reused_count.fetch_add(1, Ordering::Relaxed);
+                            Ok(PipelineStats::default())
+                        } else if !pc.has_work {
+                            let r = encode_untouched_chunk(
+                                &req.input,
+                                &chunk_path,
+                                f_start,
+                                f_end - f_start,
+                                src_w,
+                                src_h,
+                                exact_src_size,
+                                fps,
+                                enc_profile,
+                                use_hw_decode,
+                                cancel,
+                            );
+                            if r.is_ok() {
+                                copied_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                            r.map(|()| PipelineStats::default())
+                        } else {
+                            let r = clean_chunk(
+                                &req.input,
+                                &chunk_path,
+                                f_start,
+                                f_end,
+                                total_frames,
+                                (src_w as usize, src_h as usize),
+                                exact_src_size,
+                                fps,
+                                &sample_frames,
+                                math_statics,
+                                selected,
+                                plan,
+                                req.options.smooth,
+                                inpainter.clone(),
+                                gpu_inpainter.clone(),
+                                enc_profile,
+                                use_hw_decode,
+                                cancel,
+                            );
+                            if r.is_ok() {
+                                cleaned_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                            r
+                        };
 
-                match res {
-                    Ok(st) => {
-                        results.lock().push((ci, chunk_path, st));
-                        let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                        let frac = done as f64 / chunks_total.max(1) as f64;
-                        progress(base_progress + (0.95 - base_progress) * frac);
-                    }
-                    Err(err) => {
+                        match res {
+                            Ok(st) => {
+                                results.lock().push((ci, chunk_path, st));
+                                let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                                let frac = done as f64 / chunks_total.max(1) as f64;
+                                progress(base_progress + (0.95 - base_progress) * frac);
+                            }
+                            Err(err) => {
+                                let mut guard = first_err.lock();
+                                if guard.is_none() {
+                                    *guard = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    }) {
                         let mut guard = first_err.lock();
                         if guard.is_none() {
                             *guard = Some(err);
                         }
-                        break;
                     }
-                }
+                });
             });
         }
     });
 
-    if let Some(err) = first_err.into_inner() {
-        return Err(err);
-    }
     if is_cancelled(cancel) {
         return Err("cancelled".into());
+    }
+    if let Some(err) = first_err.into_inner() {
+        return Err(err);
     }
 
     let mut ordered = results.into_inner();
@@ -697,7 +808,7 @@ pub fn clean_video(
         chunk_files.push(path);
     }
 
-    concat_chunks_with_audio(&chunk_files, &req.input, &req.output, &req.work_dir)?;
+    concat_chunks_with_audio(&chunk_files, &req.input, &req.output, &req.work_dir, cancel)?;
     prune_stale_chunks(&req.work_dir, &chunk_files);
     progress(1.0);
 
@@ -918,25 +1029,28 @@ fn clean_chunk_once(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut dec_child = dec
-        .spawn()
-        .map_err(|e| format!("failed to spawn ffmpeg decoder: {e}"))?;
-    let Some(mut dec_out) = dec_child.stdout.take() else {
+    let mut dec_child = crate::util::Watched::new(
+        dec.spawn()
+            .map_err(|e| format!("failed to spawn ffmpeg decoder: {e}"))?,
+    );
+    let Some(mut dec_out) = dec_child.child.stdout.take() else {
+        dec_child.stop();
         return Err("ffmpeg decoder had no stdout".into());
     };
-    let dec_errors = stderr_tail(dec_child.stderr.take());
+    let dec_errors = stderr_tail(dec_child.child.stderr.take());
 
-    let tmp_path = chunk_path.with_extension("mp4.tmp");
-    let mut enc = build_chunk_encoder_cmd(&tmp_path, w as u32, h as u32, fps, enc_profile);
-    let mut enc_child = enc
-        .spawn()
-        .map_err(|e| format!("failed to spawn ffmpeg encoder: {e}"))?;
-    let Some(mut enc_in) = enc_child.stdin.take() else {
-        let _ = dec_child.kill();
-        let _ = dec_child.wait();
+    let mut tmp_guard = TempFileGuard::new(unique_tmp_path(chunk_path, "tmp.mp4"));
+    let mut enc = build_chunk_encoder_cmd(tmp_guard.path(), w as u32, h as u32, fps, enc_profile);
+    let mut enc_child = crate::util::Watched::new(
+        enc.spawn()
+            .map_err(|e| format!("failed to spawn ffmpeg encoder: {e}"))?,
+    );
+    let Some(mut enc_in) = enc_child.child.stdin.take() else {
+        dec_child.stop();
+        enc_child.stop();
         return Err("ffmpeg encoder had no stdin".into());
     };
-    let enc_errors = stderr_tail(enc_child.stderr.take());
+    let enc_errors = stderr_tail(enc_child.child.stderr.take());
 
     let y_len = w * h;
     let uv_len = w * h / 2;
@@ -950,11 +1064,8 @@ fn clean_chunk_once(
 
     while dec_out.read_exact(&mut y_buf).is_ok() && dec_out.read_exact(&mut uv_buf).is_ok() {
         if is_cancelled(cancel) {
-            let _ = dec_child.kill();
-            let _ = enc_child.kill();
-            let _ = dec_child.wait();
-            let _ = enc_child.wait();
-            let _ = std::fs::remove_file(&tmp_path);
+            dec_child.stop();
+            enc_child.stop();
             return Err("cancelled".into());
         }
         let t_s = (dec_start_frame + dec_idx) as f64 / fps;
@@ -980,6 +1091,12 @@ fn clean_chunk_once(
         dec_idx += 1;
     }
 
+    if is_cancelled(cancel) {
+        dec_child.stop();
+        enc_child.stop();
+        return Err("cancelled".into());
+    }
+
     ready_batch.clear();
     pipeline.flush_batched(&mut ready_batch);
     for clean in ready_batch.drain(..) {
@@ -993,22 +1110,24 @@ fn clean_chunk_once(
 
     let dec_status = dec_child.wait().map_err(|e| format!("decoder wait: {e}"))?;
     let enc_status = enc_child.wait().map_err(|e| format!("encoder wait: {e}"))?;
+    if is_cancelled(cancel) {
+        return Err("cancelled".into());
+    }
     if !dec_status.success() || written == 0 {
-        let _ = std::fs::remove_file(&tmp_path);
         return Err(format!(
             "ffmpeg decode failed for chunk frames {f_start}..{f_end} (written {written}): {}",
             dec_errors.join().unwrap_or_default()
         ));
     }
     if !enc_status.success() {
-        let _ = std::fs::remove_file(&tmp_path);
         return Err(format!(
             "ffmpeg encode failed for chunk frames {f_start}..{f_end}: {}",
             enc_errors.join().unwrap_or_default()
         ));
     }
-    std::fs::rename(&tmp_path, chunk_path)
+    std::fs::rename(tmp_guard.path(), chunk_path)
         .map_err(|e| format!("rename chunk {}: {e}", chunk_path.display()))?;
+    tmp_guard.disarm();
     Ok(pipeline.stats())
 }
 
@@ -1025,9 +1144,13 @@ fn encode_untouched_chunk(
     fps: f64,
     enc_profile: ChunkEncoder,
     use_hw_decode: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let run = |hw_dec: bool| -> Result<(), String> {
-        let tmp_path = chunk_path.with_extension("mp4.tmp");
+        if is_cancelled(cancel) {
+            return Err("cancelled".into());
+        }
+        let mut tmp_guard = TempFileGuard::new(unique_tmp_path(chunk_path, "tmp.mp4"));
         let c_start = f_start as f64 / fps;
         let vf = if exact_src_size {
             format!("fps={fps:.6}")
@@ -1057,46 +1180,70 @@ fn encode_untouched_chunk(
             "-f",
             "mp4",
         ])
-        .arg(&tmp_path)
-        .stdin(Stdio::null());
+        .arg(tmp_guard.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
-        let out = cmd
-            .output()
+        let mut child = crate::util::Watched::new(
+            cmd.spawn()
+                .map_err(|e| format!("untouched chunk encode spawn failed: {e}"))?,
+        );
+        let errors = stderr_tail(child.child.stderr.take());
+        let status = child
+            .wait()
             .map_err(|e| format!("untouched chunk encode failed: {e}"))?;
-        if !out.status.success() {
-            let _ = std::fs::remove_file(&tmp_path);
+        if is_cancelled(cancel) {
+            return Err("cancelled".into());
+        }
+        if !status.success() {
             return Err(format!(
                 "untouched chunk encode failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                errors.join().unwrap_or_default()
             ));
         }
-        std::fs::rename(&tmp_path, chunk_path)
+        std::fs::rename(tmp_guard.path(), chunk_path)
             .map_err(|e| format!("rename chunk {}: {e}", chunk_path.display()))?;
+        tmp_guard.disarm();
         Ok(())
     };
     if use_hw_decode {
-        if let Ok(()) = run(true) {
-            return Ok(());
+        match run(true) {
+            Ok(()) => return Ok(()),
+            Err(err) if err == "cancelled" => return Err(err),
+            Err(_) => {}
         }
     }
     run(false)
 }
 
 /// Remove superseded `chunk-*.mp4` files from `work_dir` while preserving the active run's chunks
-/// for instant re-clean tweaks.
+/// for instant re-clean tweaks. Temp files written by another live process are left untouched.
 fn prune_stale_chunks(work_dir: &Path, keep: &[PathBuf]) {
     let kept: std::collections::HashSet<&std::ffi::OsStr> =
         keep.iter().filter_map(|p| p.file_name()).collect();
+    let own_tag = format!(".p{}-", std::process::id());
     let Ok(entries) = std::fs::read_dir(work_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        if s.starts_with("chunk-")
-            && (s.ends_with(".mp4") || s.ends_with(".mp4.tmp"))
-            && !kept.contains(name.as_os_str())
-        {
+        if !s.starts_with("chunk-") || kept.contains(name.as_os_str()) {
+            continue;
+        }
+        if s.ends_with(".tmp.mp4") {
+            let stale = s.contains(&own_tag)
+                || entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() > 600);
+            if stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        } else if s.ends_with(".mp4") || s.ends_with(".mp4.tmp") {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1108,64 +1255,79 @@ fn concat_chunks_with_audio(
     original: &Path,
     output: &Path,
     work_dir: &Path,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
+    if is_cancelled(cancel) {
+        return Err("cancelled".into());
+    }
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
         }
     }
-    let list_path = work_dir.join("concat-list.txt");
+    let list_guard = TempFileGuard::new(unique_tmp_path(&work_dir.join("concat-list"), "txt"));
     let mut list = String::new();
     for p in chunks {
         let escaped = p.to_string_lossy().replace('\'', "'\\''");
         list.push_str(&format!("file '{escaped}'\n"));
     }
-    std::fs::write(&list_path, &list).map_err(|e| format!("write concat list: {e}"))?;
+    std::fs::write(list_guard.path(), &list).map_err(|e| format!("write concat list: {e}"))?;
 
-    let tmp_out = output.with_extension("clean.tmp.mp4");
-    let out = crate::util::ffmpeg_command()
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-        ])
-        .arg(&list_path)
-        .arg("-i")
-        .arg(original)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a?",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "copy",
-            "-shortest",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(&tmp_out)
-        .stdin(Stdio::null())
-        .output()
+    let mut tmp_out = TempFileGuard::new(unique_tmp_path(output, "clean.tmp.mp4"));
+    let mut cmd = crate::util::ffmpeg_command();
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+    ])
+    .arg(list_guard.path())
+    .arg("-i")
+    .arg(original)
+    .args([
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a?",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "copy",
+        "-shortest",
+        "-movflags",
+        "+faststart",
+    ])
+    .arg(tmp_out.path())
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let mut child = crate::util::Watched::new(
+        cmd.spawn()
+            .map_err(|e| format!("concat chunks spawn failed: {e}"))?,
+    );
+    let errors = stderr_tail(child.child.stderr.take());
+    let status = child
+        .wait()
         .map_err(|e| format!("concat chunks failed: {e}"))?;
-    let _ = std::fs::remove_file(&list_path);
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp_out);
+    if is_cancelled(cancel) {
+        return Err("cancelled".into());
+    }
+    if !status.success() {
         return Err(format!(
             "concat chunks failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            errors.join().unwrap_or_default()
         ));
     }
-    std::fs::rename(&tmp_out, output)
+    std::fs::rename(tmp_out.path(), output)
         .map_err(|e| format!("rename output {}: {e}", output.display()))?;
+    tmp_out.disarm();
     Ok(())
 }
 
@@ -1326,10 +1488,12 @@ fn stream_nv12_sampled(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn sample decoder: {e}"))?;
-    let Some(mut stdout) = child.stdout.take() else {
+    let mut child = crate::util::Watched::new(
+        cmd.spawn()
+            .map_err(|e| format!("spawn sample decoder: {e}"))?,
+    );
+    let Some(mut stdout) = child.child.stdout.take() else {
+        child.stop();
         return Err("sample decoder had no stdout".into());
     };
     let y_len = w * h;
@@ -1340,8 +1504,7 @@ fn stream_nv12_sampled(
     let mut prev_probe: Option<Vec<u8>> = None;
     while stdout.read_exact(&mut y_buf).is_ok() && stdout.read_exact(&mut uv_buf).is_ok() {
         if is_cancelled(cancel) {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.stop();
             return Err("cancelled".into());
         }
         let t_s = idx as f64 / sample_fps;
@@ -1356,10 +1519,14 @@ fn stream_nv12_sampled(
             uv: uv_buf.clone(),
         };
         if !on_frame(idx, frame, &mut prev_probe) {
-            let _ = child.kill();
+            child.stop();
             break;
         }
         idx += 1;
+    }
+    if is_cancelled(cancel) {
+        child.stop();
+        return Err("cancelled".into());
     }
     let _ = child.wait();
     Ok(())
@@ -1395,69 +1562,74 @@ fn decode_nv12_seek_samples(
         .clamp(2, 8)
         .min(n);
 
+    let active_decoders = crate::util::decoders();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let times = &times;
             let next = &next;
             let out = &out;
-            scope.spawn(move || loop {
-                if is_cancelled(cancel) {
-                    break;
-                }
-                let pos = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&(idx, t_s)) = times.get(pos) else {
-                    break;
-                };
-                let Ok(mut child) = crate::util::ffmpeg_command()
-                    .args([
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-ss",
-                        &format!("{t_s:.3}"),
-                        "-i",
-                    ])
-                    .arg(path)
-                    .args([
-                        "-map",
-                        "0:v:0",
-                        "-frames:v",
-                        "1",
-                        "-vf",
-                        &format!("scale={w}:{h}"),
-                        "-f",
-                        "rawvideo",
-                        "-pix_fmt",
-                        "nv12",
-                        "pipe:1",
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                else {
-                    continue;
-                };
-                if let Some(mut stdout) = child.stdout.take() {
-                    let mut y = vec![0u8; y_len];
-                    let mut uv = vec![0u8; uv_len];
-                    if stdout.read_exact(&mut y).is_ok() && stdout.read_exact(&mut uv).is_ok() {
-                        out.lock().push((
-                            idx,
-                            Frame {
-                                pts: Time {
-                                    value: (t_s * 1000.0).round() as i64,
-                                    scale: 1000,
-                                },
-                                w,
-                                h,
-                                y,
-                                uv,
-                            },
-                        ));
+            let active_decoders = active_decoders.clone();
+            scope.spawn(move || {
+                crate::util::with_decoders(active_decoders, || loop {
+                    if is_cancelled(cancel) {
+                        break;
                     }
-                }
-                let _ = child.wait();
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(idx, t_s)) = times.get(pos) else {
+                        break;
+                    };
+                    let Ok(spawned) = crate::util::ffmpeg_command()
+                        .args([
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-ss",
+                            &format!("{t_s:.3}"),
+                            "-i",
+                        ])
+                        .arg(path)
+                        .args([
+                            "-map",
+                            "0:v:0",
+                            "-frames:v",
+                            "1",
+                            "-vf",
+                            &format!("scale={w}:{h}"),
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "nv12",
+                            "pipe:1",
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    else {
+                        continue;
+                    };
+                    let mut child = crate::util::Watched::new(spawned);
+                    if let Some(mut stdout) = child.child.stdout.take() {
+                        let mut y = vec![0u8; y_len];
+                        let mut uv = vec![0u8; uv_len];
+                        if stdout.read_exact(&mut y).is_ok() && stdout.read_exact(&mut uv).is_ok() {
+                            out.lock().push((
+                                idx,
+                                Frame {
+                                    pts: Time {
+                                        value: (t_s * 1000.0).round() as i64,
+                                        scale: 1000,
+                                    },
+                                    w,
+                                    h,
+                                    y,
+                                    uv,
+                                },
+                            ));
+                        }
+                    }
+                    let _ = child.wait();
+                });
             });
         }
     });

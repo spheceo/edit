@@ -48,6 +48,9 @@ import * as trace from "./trace.ts";
 const STATE_FILE = "clean-v2.json";
 const CHUNKS_DIR = "clean-chunks";
 
+/** In-flight project clean runs keyed by chunk workDir so two runs never collide in the same chunk cache (#58). */
+const activeCleansByWorkDir = new Map<string, { jobKey: string; done: Promise<void> }>();
+
 export interface CleanState {
   version: 2;
   width: number;
@@ -443,6 +446,7 @@ export async function cleanProjectMedia(
   app: App,
   projectId: string,
   args: CleanProjectArgs,
+  signal?: AbortSignal,
 ): Promise<CleanProjectItemResult[]> {
   const live = app.store.get(projectId);
   if (live === null) throw new Error("no such project");
@@ -462,15 +466,24 @@ export async function cleanProjectMedia(
     native().cleanCancel(jobKey);
     return {};
   });
+  const onAbort = () => {
+    native().cleanCancel(jobKey);
+  };
+  if (signal !== undefined) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
   const job = trace.job("clean", "clean footage", {
     subject: projectId,
     title: live.project.name,
     attrs: { files: targets.length },
   });
 
+  const isAborted = () => signal?.aborted === true;
   const results: CleanProjectItemResult[] = [];
   try {
     for (let i = 0; i < targets.length; i++) {
+      if (isAborted()) throw new Error("cancelled");
       const original = targets[i]!;
       const srcPath = await localOriginalPath(app, original);
       const prevState = readState(srcPath);
@@ -486,24 +499,48 @@ export async function cleanProjectMedia(
       }
 
       const workDir = workDirFor(srcPath);
+      // If a previous run (active or just cancelled) still holds this chunk cache, cancel it and
+      // wait for its FFmpeg workers to finish exiting before touching the directory (#58).
+      const prev = activeCleansByWorkDir.get(workDir);
+      if (prev !== undefined) {
+        native().cleanCancel(prev.jobKey);
+        await prev.done.catch(() => {});
+        if (isAborted()) throw new Error("cancelled");
+      }
+
       fs.mkdirSync(workDir, { recursive: true });
       const outDir = join(app.store.uploadsDir(projectId), "cleaned");
       fs.mkdirSync(outDir, { recursive: true });
       const stem = nodePath.parse(original.name).name.replaceAll("/", "-");
       const outPath = join(outDir, `${stem} (cleaned ${Date.now().toString(36)}).mp4`);
 
-      const cleaned = await trace.within(job, () =>
-        cleanFile(srcPath, outPath, merged, {
-          detections: det.detections,
-          workDir,
-          chunkSeconds: args.chunkSeconds,
-          encoder: args.encoder,
-          jobKey,
-          onProgress: () => {
-            jobs.progressed(app.store.home, jobKey);
-          },
-        }),
-      );
+      let releaseWorkDir: () => void = () => {};
+      const donePromise = new Promise<void>((resolve) => {
+        releaseWorkDir = resolve;
+      });
+      const entry = { jobKey, done: donePromise };
+      activeCleansByWorkDir.set(workDir, entry);
+
+      let cleaned: CleanOutput;
+      try {
+        cleaned = await trace.within(job, () =>
+          cleanFile(srcPath, outPath, merged, {
+            detections: det.detections,
+            workDir,
+            chunkSeconds: args.chunkSeconds,
+            encoder: args.encoder,
+            jobKey,
+            onProgress: () => {
+              jobs.progressed(app.store.home, jobKey);
+            },
+          }),
+        );
+      } finally {
+        if (activeCleansByWorkDir.get(workDir) === entry) {
+          activeCleansByWorkDir.delete(workDir);
+        }
+        releaseWorkDir();
+      }
 
       // Preserve the original's cached transcript/peaks on the cleaned copy (clock is identical).
       try {
@@ -591,6 +628,7 @@ export async function cleanProjectMedia(
     job.fail(error);
     throw error;
   } finally {
+    if (signal !== undefined) signal.removeEventListener("abort", onAbort);
     stopCancel();
   }
 }
@@ -624,7 +662,7 @@ async function removeRoute(context: RouteContext<App>): Promise<Response> {
   if (context.app.store.get(id) === null) throw notFound("no such project");
   const body = await readJson<CleanProjectArgs>(context);
   try {
-    const items = await cleanProjectMedia(context.app, id, body);
+    const items = await cleanProjectMedia(context.app, id, body, context.request.signal);
     return json({ items });
   } catch (error) {
     failed(error);

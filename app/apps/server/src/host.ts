@@ -511,7 +511,7 @@ export async function projects(app: App, machines: boolean): Promise<HostProject
 
 /** What `edit status` shows of the server. */
 export function status(app: App): Record<string, unknown> {
-  const account = accounts.status() as { signed_in?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean };
+  const account = accounts.status() as { signed_in?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean; problem?: string | null };
   let running: string[] = [];
   try {
     running = busy.runningNow(app);
@@ -541,6 +541,7 @@ export function status(app: App): Record<string, unknown> {
     signed_in: account.signed_in === true,
     person: account.person?.email ?? null,
     admin: account.admin === true,
+    sign_in_problem: account.problem ?? null,
     running,
     jobs: jobs.list(app.store.home).filter(jobs.live).length,
     memory: record,
@@ -590,11 +591,13 @@ export function routes(router: Router<App>): void {
         diag.info("jobs", `${key} cancelled from the edit command${done.kept === undefined ? "" : `: ${done.kept}`}`);
         return json(done);
       }
-      // An export running stops now; any other job is crossed off, so nothing starts it again.
+      // An export running stops now; any registered cancel handler (e.g. `clean:<project>` killing
+      // its edit-ffmpeg workers, #58) runs before the job row is cleared.
       if (job.kind === "export") context.app.exports.cancel(job.project);
+      const done = jobs.cancelShown(context.app, job.key);
       jobs.end(home, job.key);
-      diag.info("jobs", `${job.key} cancelled from the edit command`);
-      return json({ cancelled: job.key });
+      diag.info("jobs", `${job.key} cancelled from the edit command${done?.kept === undefined ? "" : `: ${done.kept}`}`);
+      return json(done ?? { cancelled: job.key });
     })
     // What the cache holds by area and by project, and why each project's copies are here (#37).
     .get("/api/host/cache", async ({ app }) => json(await (await import("./cache_cleanup.ts")).cacheView(app)))

@@ -1028,12 +1028,17 @@ function summaryOf(project: Project, modifiedMs: number): ProjectSummary {
   if (project.origin === "dev" && project.shown === true) summary.shown = true;
   if (typeof project.note === "string" && project.note !== "") summary.note = project.note;
   if (typeof project.channel === "string" && project.channel !== "") summary.channel = project.channel;
-  const missing = missingMedia(project);
-  const used = usedMedia(project).length;
-  if (used > 0) summary.media_used = used;
-  if (missing.length > 0) summary.missing = missing.length;
-  const remote = usedMedia(project).filter((media) => media.cloud !== undefined && media.cloud !== null && !isRegularFile(media.path)).length;
-  if (remote > 0) summary.remote = remote;
+  const used = usedMedia(project);
+  if (used.length > 0) summary.media_used = used.length;
+  let missingCount = 0;
+  let remoteCount = 0;
+  for (const media of used) {
+    if (isRegularFile(media.path)) continue;
+    if (media.cloud !== undefined && media.cloud !== null) remoteCount += 1;
+    else missingCount += 1;
+  }
+  if (missingCount > 0) summary.missing = missingCount;
+  if (remoteCount > 0) summary.remote = remoteCount;
   return summary;
 }
 

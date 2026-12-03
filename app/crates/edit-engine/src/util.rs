@@ -507,6 +507,30 @@ impl Drop for Watched {
 // ---------------------------------------------------------------------------
 // Panics
 
+thread_local! {
+    /// Panic location and backtrace captured on the panicking thread before unwinding, so `crashed`
+    /// can log actionable diagnostics instead of just a terse message.
+    static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
+
+fn ensure_panic_hook() {
+    PANIC_HOOK_INSTALLED.get_or_init(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".to_owned());
+            let bt = std::backtrace::Backtrace::force_capture();
+            let detail = format!("at {loc}\n{bt}");
+            let _ = LAST_PANIC.try_with(|slot| *slot.borrow_mut() = Some(detail));
+            prev(info);
+        }));
+    });
+}
+
 /// What a panic said, for logs and the job's error.
 pub fn message(payload: &(dyn Any + Send)) -> String {
     payload
@@ -516,16 +540,26 @@ pub fn message(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "unknown panic".to_owned())
 }
 
-/// Logs a crash in `what` and words it as the error the caller returns.
+/// Logs a crash in `what` (with file:line location and backtrace when available) and words it as
+/// the error the caller returns.
 pub fn crashed(what: &str, payload: &(dyn Any + Send)) -> String {
     let message = message(payload);
-    crate::log::error("crash", format!("{what} crashed: {message}"));
+    let detail = LAST_PANIC
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten();
+    match detail {
+        Some(extra) => crate::log::error("crash", format!("{what} crashed: {message} ({extra})")),
+        None => crate::log::error("crash", format!("{what} crashed: {message}")),
+    }
     format!("{what} crashed ({message}); this is a bug in Edit")
 }
 
 /// Runs `work`, turning a panic into an error naming `what`: a bug in one
 /// job must not take the server down or leave the job "working" forever.
 pub fn catch<T>(what: &str, work: impl FnOnce() -> T) -> Result<T, String> {
+    ensure_panic_hook();
+    let _ = LAST_PANIC.try_with(|slot| *slot.borrow_mut() = None);
     std::panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| crashed(what, &*payload))
 }
 

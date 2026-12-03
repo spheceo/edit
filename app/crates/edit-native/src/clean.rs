@@ -12,8 +12,8 @@ use edit_engine::clean::{
 use napi_derive::napi;
 use parking_lot::Mutex;
 
-fn cancels() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
-    static CANCELS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+fn cancels() -> &'static Mutex<HashMap<String, Vec<Arc<AtomicBool>>>> {
+    static CANCELS: OnceLock<Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>> = OnceLock::new();
     CANCELS.get_or_init(Default::default)
 }
 
@@ -26,7 +26,11 @@ impl CancelGuard {
     fn register(key: Option<String>) -> Self {
         let flag = Arc::new(AtomicBool::new(false));
         if let Some(k) = &key {
-            cancels().lock().insert(k.clone(), Arc::clone(&flag));
+            cancels()
+                .lock()
+                .entry(k.clone())
+                .or_default()
+                .push(Arc::clone(&flag));
         }
         Self { key, flag }
     }
@@ -35,7 +39,13 @@ impl CancelGuard {
 impl Drop for CancelGuard {
     fn drop(&mut self) {
         if let Some(k) = &self.key {
-            cancels().lock().remove(k);
+            let mut map = cancels().lock();
+            if let Some(list) = map.get_mut(k) {
+                list.retain(|entry| !Arc::ptr_eq(entry, &self.flag));
+                if list.is_empty() {
+                    map.remove(k);
+                }
+            }
         }
     }
 }
@@ -87,9 +97,11 @@ pub async fn clean_video(
 /// Cancel an in-flight `cleanDetect` or `cleanVideo` job registered under `job_key`.
 #[napi]
 pub fn clean_cancel(job_key: String) -> bool {
-    if let Some(flag) = cancels().lock().get(&job_key) {
-        flag.store(true, Ordering::Relaxed);
-        return true;
+    if let Some(flags) = cancels().lock().get(&job_key) {
+        for flag in flags {
+            flag.store(true, Ordering::Release);
+        }
+        return !flags.is_empty();
     }
     false
 }

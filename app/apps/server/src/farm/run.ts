@@ -14,6 +14,8 @@
 //   export-chunk  one chunk rendered into the shared chunk cache (export_farm.ts);
 //                 on a boat cluster's head, on one of its workers (boat.ts)
 //   review        the review link's flow: export, share, the link
+//   clean         the project brought here (no lock), its footage cleaned where it plays and put up
+//                 for the machine that asked to import (clean_farm.ts `cleanOnFarm`)
 //   agent         a turn of the project's agent with the instruction, under the
 //                 project's edit lock (waited for while someone else edits it)
 //   command       an admin's run request, as remote_control.ts carries it out
@@ -159,6 +161,9 @@ async function executeOne(app: App, deps: RunDeps, task: Claimed, io: TaskIo): P
       return chunkTask(app, task, io);
     case "review":
       return reviewTask(app, task, io);
+    case "clean":
+      await bringHere(app, task.projectId!);
+      return (await import("../clean_farm.ts")).cleanOnFarm(app, task, io);
     case "agent":
       return agentTask(app, task, io);
     case "command": {

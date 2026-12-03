@@ -68,16 +68,34 @@ export function farmAbsent(error: unknown): string | null {
  * the farm isn't there (`farmAbsent`), it's refused, saying so, never run here instead. A dev Edit's projects and one
  * only on this machine never go (#36).
  */
-export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; anywhere?: unknown; options?: unknown; watermark?: unknown; model?: unknown; effort?: unknown; budget?: unknown }): Promise<Created> {
-  const kind = given.kind;
-  if (kind !== "export" && kind !== "review" && kind !== "agent") throw bad("kind: export, review or agent");
-  if (typeof given.project !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/u.test(given.project)) throw bad("Name the project.");
-  const id = given.project;
+/** Where a task is asked for: `on` a machine (named, trimmed), `anywhere`, and whether either sends it to the farm (`on` this machine doesn't). */
+export function askedFor(app: App, given: { on?: unknown; anywhere?: unknown }): { on: string | undefined; anywhere: boolean; elsewhere: boolean; farmed: boolean } {
   const on = typeof given.on === "string" && given.on.trim() !== "" ? given.on.trim() : undefined;
   const anywhere = given.anywhere === true;
   if (anywhere && on !== undefined) throw bad("--on names one machine and --anywhere any free one: give one of them.");
   const elsewhere = on !== undefined && on !== machine.id() && on !== app.machine;
-  const farmed = elsewhere || anywhere;
+  return { on, anywhere, elsewhere, farmed: elsewhere || anywhere };
+}
+
+/**
+ * A clean's request (clean_farm.ts `sendClean`, only ever to the farm): each footage with the options it's cleaned
+ * with, and the chunks' length. Checked, or null when it isn't one.
+ */
+function cleanArgs(given: unknown): { items: { media: string; options: Record<string, unknown> }[]; chunkSeconds?: number } | null {
+  if (typeof given !== "object" || given === null) return null;
+  const { items, chunkSeconds } = given as { items?: unknown; chunkSeconds?: unknown };
+  if (!Array.isArray(items) || items.length === 0 || items.length > 50) return null;
+  const ok = items.every((one) => typeof one === "object" && one !== null && typeof (one as { media?: unknown }).media === "string" && typeof (one as { options?: unknown }).options === "object" && (one as { options?: unknown }).options !== null);
+  if (!ok || (chunkSeconds !== undefined && (typeof chunkSeconds !== "number" || !(chunkSeconds > 0)))) return null;
+  return { items: items as { media: string; options: Record<string, unknown> }[], ...(chunkSeconds === undefined ? {} : { chunkSeconds }) };
+}
+
+export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; anywhere?: unknown; options?: unknown; watermark?: unknown; model?: unknown; effort?: unknown; budget?: unknown; clean?: unknown }): Promise<Created> {
+  const kind = given.kind;
+  if (kind !== "export" && kind !== "review" && kind !== "agent" && kind !== "clean") throw bad("kind: export, review, agent or clean");
+  if (typeof given.project !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/u.test(given.project)) throw bad("Name the project.");
+  const id = given.project;
+  const { on, anywhere, elsewhere, farmed } = askedFor(app, given);
   const live = app.store.get(id);
   // A dev Edit's projects are dev's: they never go to the farm (prod), so they run here. A prod project named by id it may send.
   if (devEdit() && live !== null && farmed) throw bad("This is dev Edit: its projects never go to the farm, so they run only here (leave out --on and --anywhere).");
@@ -102,6 +120,14 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
     args = { instruction, ...(given.model === undefined ? {} : { model: given.model }), ...(given.effort === undefined ? {} : { effort: given.effort }), ...(given.budget === undefined ? {} : { budget: given.budget }) };
     what = instruction.replace(/\s+/g, " ").slice(0, 300);
     estimates = { seconds: TURN_S, memoryBytes: 1e9, footageBytes: 0 };
+  } else if (kind === "clean") {
+    // Only to the farm: here, `edit clean` cleans as it always has (clean.ts), never through a task.
+    if (!farmed) throw bad("A clean goes to the farm only with --on <another machine> or --anywhere.");
+    const clean = cleanArgs(given.clean);
+    if (clean === null || live === null) throw bad("Say which footage to clean, in a project on this machine.");
+    args = clean;
+    what = "Clean";
+    estimates = (await import("../clean_farm.ts")).cleanEstimates(live.project, clean.items.map((one) => one.media));
   } else if (given.options !== undefined) {
     if (typeof given.options !== "object" || given.options === null || Array.isArray(given.options)) throw bad("options: an object");
     args = { options: given.options };
@@ -111,6 +137,8 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
   // Any free machine: an export may also be split over the free ones (run.ts `exportTask`); one sent to a named machine runs whole there.
   if (kind === "export" && anywhere) args = { ...args, anywhere: true };
   const here = (why: string): Created => {
+    // A clean never runs here as a task (refused above unless it's farmed).
+    if (kind === "clean") throw bad("A clean goes to the farm only with --on <another machine> or --anywhere.");
     const task = runHere(app, { kind, projectId: id, projectName: live?.project.name ?? null, what, args, why });
     return { taskId: task.taskId, shortId: task.shortId, state: task.state, machine: task.machine, why: null, here: why };
   };
@@ -132,6 +160,8 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
         args: JSON.stringify(args),
         ...(on === undefined ? {} : { pinned: on }),
         ...(build === undefined ? {} : { build }),
+        // A clean's chunks are sw-x264 (the one profile any machine makes alike), as a split export's are.
+        ...(kind === "clean" ? { encoder: "sw-x264" } : {}),
         estimates,
       });
     } catch (error) {

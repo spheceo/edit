@@ -22,7 +22,8 @@
 // subtitles left elsewhere, the agent is told). Only clips it's clean through
 // move onto it: one cut in past it while the clean ran stays where it was and
 // the footage goes again for it. The job shows chunks done of those to clean
-// and time left (jobs.ts `chunkProgress`), in `edit jobs` and `--wait`.
+// and time left (jobs.ts `chunkProgress`), in `edit jobs` and `--wait`. Asked `--on <machine>` or `--anywhere`,
+// it's cleaned on the farm instead (clean_farm.ts) and ends here as a clean here does (`adoptCleaned`).
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
@@ -33,9 +34,10 @@ import * as cloudProjects from "./cloud_projects.ts";
 import * as diag from "./diag.ts";
 import { ApiError, bad, json, notFound } from "./http/errors.ts";
 import { readJson, type RouteContext, type Router } from "./http/router.ts";
-import { importPaths } from "./import.ts";
+import { importMade, importPaths } from "./import.ts";
 import * as jobs from "./jobs.ts";
 import type { Media, Project } from "./model.ts";
+import type { Made } from "./seams.ts";
 import {
   isReal,
   native,
@@ -343,7 +345,12 @@ function targetProjectMedia(project: Project, selector?: string): Media[] {
   return [...originals.values()];
 }
 
-async function localOriginalPath(app: App, media: Media): Promise<string> {
+/** Where `media`'s saved clean state is read here: its file, or its cloud original's copy here (`localOriginalPath` without fetching). */
+export function statePathOf(app: App, media: Media): string {
+  return media.cloud?.original && !fs.existsSync(media.path) ? cloudMedia.localPath(app.store.cacheDir(), media.cloud.original) : media.path;
+}
+
+export async function localOriginalPath(app: App, media: Media): Promise<string> {
   if (fs.existsSync(media.path)) return media.path;
   if (typeof media.cloud?.original === "string") {
     const local = cloudMedia.localPath(app.store.cacheDir(), media.cloud.original);
@@ -530,7 +537,8 @@ export function follow(app: App): void {
   });
 }
 
-async function cleanPlayed(app: App, id: string): Promise<void> {
+/** Each original played past where its cleaned copy is clean, cleaned again here (`follow`, and after a farm clean: clean_farm.ts). */
+export async function cleanPlayed(app: App, id: string): Promise<void> {
   const live = app.store.get(id);
   if (live === null || jobs.owned(app.store.home, jobs.keyOf("clean", id))) return;
   if (!(cloudProjects.cloudOf(app)?.holdsHere(id) ?? true)) return;
@@ -661,78 +669,7 @@ export async function cleanProjectMedia(
         releaseWorkDir();
       }
 
-      // Preserve the original's cached transcript/peaks on the cleaned copy (clock is identical).
-      try {
-        const origPaths = app.media.paths(srcPath);
-        const cleanPaths = app.media.paths(cleaned.output);
-        if (fs.existsSync(origPaths.transcript) && !fs.existsSync(cleanPaths.transcript)) {
-          fs.mkdirSync(nodePath.dirname(cleanPaths.transcript), { recursive: true });
-          fs.copyFileSync(origPaths.transcript, cleanPaths.transcript);
-        }
-      } catch {
-        // Non-fatal: transcript can still be read from original.
-      }
-
-      // Sync clean-v2.json to R2 alongside the source when cloud is enabled.
-      void cloudMedia.shareAnalysis(app, projectId).catch(() => {});
-
-      // Import cleaned video into the project and swap video clips pointing to original (or prior cleaned copy).
-      const [, addedIds, errors] = await importPaths(app, projectId, [cleaned.output], false, "clean");
-      const importedId = addedIds[0];
-      if (importedId === undefined) {
-        throw new Error(errors[0] ?? `failed to import cleaned video ${cleaned.output}`);
-      }
-
-      // Where it's clean: what played as it began, with the engine's margin (none given: all of it).
-      const cleanedIn = used.length > 0 ? used.map(([from, to]): [number, number] => [Math.max(0, from - USED_MARGIN), to + USED_MARGIN]) : null;
-      let clipsUpdated = 0;
-      let notCovered = 0;
-      const obsoleteFiles: string[] = [];
-      await app.store.update(projectId, "clean", (project) => {
-        const cleanMedia = project.media.find((m) => m.id === importedId);
-        if (cleanMedia !== undefined) {
-          cleanMedia.cleaned_from = original.id;
-          if (cleanedIn !== null) cleanMedia.cleaned_ranges = cleanedIn;
-          else delete cleanMedia.cleaned_ranges;
-        }
-        const rate = fps(project);
-        const priorCleaned = project.media.filter(
-          (m) => m.cleaned_from === original.id && m.id !== importedId,
-        );
-        const replaceable = new Set<string>([
-          original.id,
-          ...priorCleaned.map((m) => m.id),
-        ]);
-        // Only a clip the new copy is clean through moves onto it: one cut in or trimmed out while this ran (it can take
-        // hours) stays on what it played, clean or not, and this footage goes again for it.
-        for (const clip of project.clips) {
-          if (clip.type !== "video" || !replaceable.has(clip.media)) continue;
-          const [from, to] = sourceStretch(clip, rate);
-          if (cleanedIn === null || cleanedIn.some(([a, b]) => a <= from + 0.05 && to <= b + 0.05)) {
-            clip.media = importedId;
-            clipsUpdated += 1;
-          } else notCovered += 1;
-        }
-        // Drop superseded prior cleaned copies that no clip references anymore so disk stays bounded.
-        const stillUsed = new Set(project.clips.flatMap((c) => ("media" in c ? [c.media] : [])));
-        const obsoleteIds = new Set<string>();
-        for (const old of priorCleaned) {
-          if (!stillUsed.has(old.id)) {
-            obsoleteIds.add(old.id);
-            if (old.path.startsWith(outDir)) obsoleteFiles.push(old.path);
-          }
-        }
-        if (obsoleteIds.size > 0) {
-          project.media = project.media.filter((m) => !obsoleteIds.has(m.id));
-        }
-      });
-      for (const file of obsoleteFiles) {
-        try {
-          fs.unlinkSync(file);
-        } catch {
-          // Best-effort cleanup of superseded cleaned file.
-        }
-      }
+      const { importedId, clipsUpdated, notCovered } = await adoptCleaned(app, projectId, original, { path: cleaned.output }, used, srcPath);
 
       if (notCovered > 0 && (passes.get(original.id) ?? 0) < MOST_PASSES) {
         passes.set(original.id, (passes.get(original.id) ?? 0) + 1);
@@ -766,6 +703,97 @@ export async function cleanProjectMedia(
     if (signal !== undefined) signal.removeEventListener("abort", onAbort);
     stopCancel();
   }
+}
+
+/**
+ * A cleaned copy of `original` into the project, as a clean ends (here, or put up by a farm machine: `cleaned.made`,
+ * clean_farm.ts): imported, marked where it's clean (`used` with the engine's margin; none: all of it), and only the
+ * video clips it's clean through moved onto it; earlier cleaned copies no clip plays any more are dropped. Its
+ * original's transcript (from `transcriptOf`, the original's file here) is kept on it, the clock being the same.
+ */
+export async function adoptCleaned(
+  app: App,
+  projectId: string,
+  original: Media,
+  cleaned: { path: string } | { made: Made },
+  used: [number, number][],
+  transcriptOf: string,
+): Promise<{ importedId: string; clipsUpdated: number; notCovered: number }> {
+  const outDir = join(app.store.uploadsDir(projectId), "cleaned");
+  const cleanedPath = "path" in cleaned ? cleaned.path : cleaned.made.path;
+  // Preserve the original's cached transcript/peaks on the cleaned copy (clock is identical).
+  try {
+    const origPaths = app.media.paths(transcriptOf);
+    const cleanPaths = app.media.paths(cleanedPath);
+    if (fs.existsSync(origPaths.transcript) && !fs.existsSync(cleanPaths.transcript)) {
+      fs.mkdirSync(nodePath.dirname(cleanPaths.transcript), { recursive: true });
+      fs.copyFileSync(origPaths.transcript, cleanPaths.transcript);
+    }
+  } catch {
+    // Non-fatal: transcript can still be read from original.
+  }
+
+  // Sync clean-v2.json to R2 alongside the source when cloud is enabled.
+  void cloudMedia.shareAnalysis(app, projectId).catch(() => {});
+
+  // Import cleaned video into the project and swap video clips pointing to original (or prior cleaned copy).
+  const [, addedIds, errors] = "path" in cleaned ? await importPaths(app, projectId, [cleaned.path], false, "clean") : await importMade(app, projectId, [cleaned.made], false, "clean");
+  const importedId = addedIds[0];
+  if (importedId === undefined) {
+    throw new Error(errors[0] ?? `failed to import cleaned video ${cleanedPath}`);
+  }
+
+  // Where it's clean: what played as it began, with the engine's margin (none given: all of it).
+  const cleanedIn = used.length > 0 ? used.map(([from, to]): [number, number] => [Math.max(0, from - USED_MARGIN), to + USED_MARGIN]) : null;
+  let clipsUpdated = 0;
+  let notCovered = 0;
+  const obsoleteFiles: string[] = [];
+  await app.store.update(projectId, "clean", (project) => {
+    const cleanMedia = project.media.find((m) => m.id === importedId);
+    if (cleanMedia !== undefined) {
+      cleanMedia.cleaned_from = original.id;
+      if (cleanedIn !== null) cleanMedia.cleaned_ranges = cleanedIn;
+      else delete cleanMedia.cleaned_ranges;
+    }
+    const rate = fps(project);
+    const priorCleaned = project.media.filter(
+      (m) => m.cleaned_from === original.id && m.id !== importedId,
+    );
+    const replaceable = new Set<string>([
+      original.id,
+      ...priorCleaned.map((m) => m.id),
+    ]);
+    // Only a clip the new copy is clean through moves onto it: one cut in or trimmed out while this ran (it can take
+    // hours) stays on what it played, clean or not, and this footage goes again for it.
+    for (const clip of project.clips) {
+      if (clip.type !== "video" || !replaceable.has(clip.media)) continue;
+      const [from, to] = sourceStretch(clip, rate);
+      if (cleanedIn === null || cleanedIn.some(([a, b]) => a <= from + 0.05 && to <= b + 0.05)) {
+        clip.media = importedId;
+        clipsUpdated += 1;
+      } else notCovered += 1;
+    }
+    // Drop superseded prior cleaned copies that no clip references anymore so disk stays bounded.
+    const stillUsed = new Set(project.clips.flatMap((c) => ("media" in c ? [c.media] : [])));
+    const obsoleteIds = new Set<string>();
+    for (const old of priorCleaned) {
+      if (!stillUsed.has(old.id)) {
+        obsoleteIds.add(old.id);
+        if (old.path.startsWith(outDir)) obsoleteFiles.push(old.path);
+      }
+    }
+    if (obsoleteIds.size > 0) {
+      project.media = project.media.filter((m) => !obsoleteIds.has(m.id));
+    }
+  });
+  for (const file of obsoleteFiles) {
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      // Best-effort cleanup of superseded cleaned file.
+    }
+  }
+  return { importedId, clipsUpdated, notCovered };
 }
 
 // ---------------------------------------------------------------------------
@@ -809,16 +837,23 @@ export function routes(router: Router<App>): void {
     const id = context.params.id ?? "";
     const live = context.app.store.get(id);
     if (!live) throw notFound("no such project");
-    const args = await readJson<CleanProjectArgs>(context);
+    const { on, anywhere, ...args } = await readJson<CleanProjectArgs & { on?: string; anywhere?: boolean }>(context);
     const key = jobs.keyOf("clean", id);
     if (jobs.owned(context.app.store.home, key)) throw bad("a clean is already running for this project");
     const targets = targetProjectMedia(live.project, args.media);
     if (!targets.length) return json({ key, items: [] });
-    const options = targets.map((m) => {
-      const path = m.cloud?.original && !fs.existsSync(m.path) ? cloudMedia.localPath(context.app.store.cacheDir(), m.cloud.original) : m.path;
-      return { media: m.id, options: mergeOptions(readState(path)?.options, args) };
-    });
+    const options = targets.map((m) => ({ media: m.id, options: mergeOptions(readState(statePathOf(context.app, m))?.options, args) }));
     const ticket = crypto.randomUUID();
+    // `--on <machine>` / `--anywhere`: cleaned on the farm, imported here as it ends (clean_farm.ts); the same job and ticket.
+    const farm = await import("./clean_farm.ts");
+    if (farm.farmed(context.app, { on, anywhere })) {
+      try {
+        const sent = await farm.sendClean(context.app, id, ticket, options, args.chunkSeconds, { on, anywhere });
+        return json({ key, ticket, options, task: sent });
+      } catch (error) {
+        failed(error);
+      }
+    }
     // cleanProjectMedia records its terminal outcome in the jobs ledger.
     void cleanProjectMedia(context.app, id, args, undefined, ticket).catch((error) => diag.warn("clean", diag.messageOf(error)));
     return json({ key, ticket, options });

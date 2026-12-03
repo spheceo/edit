@@ -1,6 +1,9 @@
 // `edit clean detect|remove <video|project> [...]` — full parity with the `aks`
 // CLI, working identically on standalone video files (directly via `edit-native`,
 // no running server needed) and on Edit projects (through the running server).
+// A project's clean runs here unless `--on <machine>` or `--anywhere` sends it to
+// the farm (clean_farm.ts), as `edit export` does; `--wait` follows either the same
+// way: its share done, chunks and time left, and where it runs.
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
@@ -33,7 +36,7 @@ export const USAGE = `edit clean — detect and remove burned-in subtitles, logo
 
 USAGE
   edit clean detect <video|project> [--media <id|name>] [--force] [--json]
-  edit clean remove <video|project> [flags] [--wait for a project]
+  edit clean remove <video|project> [flags] [--on <machine> | --anywhere] [--wait for a project]
 
 REMOVE FLAGS
   --media <id|name>            (project) Clean only this footage item
@@ -56,9 +59,37 @@ REMOVE FLAGS
   --device <mode>              Compute backend: auto (GPU default), gpu, or cpu (default: auto)
   --encoder <profile>          Chunk encoder: hw-nvenc, hw-videotoolbox, or sw-x264
   --reset                      (project) Replace previously saved overrides instead of merging
+  --on <machine>               (project) Clean on that machine of yours (the farm), imported here as it ends
+  --anywhere                   (project) Clean on whichever free machine of yours finishes first
   -o, --output <file>          (standalone file) Output path (default: <video>.clean.mp4)
   -y, --yes                    (standalone file) Overwrite existing output
   --json                       Print JSON output`;
+
+/** `/clean/start`'s answer: its job, its ticket, the options each footage is cleaned with, and its farm task when sent there. */
+type StartAnswer = { key: string; ticket?: string; options?: unknown; items?: CleanProjectItemResult[]; task?: { shortId: string; state: string; machine: string | null; why: string | null } };
+/** `/clean/status`'s answer: the project's clean job (a farm clean's notes where it runs, or why it waits). */
+export type CleanStatus = {
+  state: string;
+  error?: string;
+  chunks?: { done: number; total: number };
+  eta_s?: number;
+  args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[]; task?: string; short?: string; machine?: string | null; why?: string | null };
+};
+
+/** What started, in a line: its job and options, and where a farm clean went (or why it waits). */
+export function startedLine(started: StartAnswer): string {
+  const task = started.task;
+  const farm = task === undefined ? "" : ` · on the farm as ${task.shortId}: ${task.machine !== null ? `on ${task.machine}` : (task.why ?? task.state)}`;
+  return `${started.key}${farm} · ${JSON.stringify(started.options)}`;
+}
+
+/** A clean's progress in a line, here or on the farm: its share done, chunks and time left, and a farm clean's machine or why it waits. */
+export function statusLine(job: CleanStatus): string {
+  const chunks = job.chunks ? ` · ${job.chunks.done} of ${job.chunks.total} chunks` : "";
+  const remaining = job.eta_s !== undefined ? ` · about ${Math.max(1, Math.round(job.eta_s / 60))} min left` : "";
+  const where = job.args.task === undefined ? "" : job.args.machine ? ` · on ${job.args.machine}` : job.args.why ? ` · ${job.args.why}` : " · waiting for a machine";
+  return `${job.args.percent ?? 0}%${chunks}${remaining}${where}`;
+}
 
 function splitComma(raw: string): string[] {
   return raw
@@ -120,6 +151,8 @@ export async function run(args: string[]): Promise<void> {
   let overwrite = false;
   let reset = false;
   let wait = false;
+  let on: string | undefined;
+  let anywhere = false;
   let asJson = false;
   let chunkSeconds: number | undefined;
   let subsExpand: number | undefined;
@@ -144,6 +177,10 @@ export async function run(args: string[]): Promise<void> {
     const a = args[i]!;
     if (a === "--wait") {
       wait = true;
+    } else if (a === "--on") {
+      on = need(i++, a);
+    } else if (a === "--anywhere") {
+      anywhere = true;
     } else if (a === "--json") {
       asJson = true;
     } else if (a === "--force") {
@@ -211,6 +248,8 @@ export async function run(args: string[]): Promise<void> {
   const isLocalFile = fs.existsSync(targetArg) && fs.statSync(targetArg).isFile();
 
   if (wait && (isLocalFile || sub !== "remove")) throw new Error("--wait is for removing overlays from a project");
+  if ((on !== undefined || anywhere) && (isLocalFile || sub !== "remove")) throw new Error("--on and --anywhere are for removing overlays from a project");
+  if (on !== undefined && anywhere) throw new Error("--on names one machine and --anywhere any free one: give one of them");
   if (sub === "detect") {
     if (isLocalFile) {
       ensureStandaloneNative();
@@ -305,21 +344,20 @@ export async function run(args: string[]): Promise<void> {
     reset,
   };
   const route = `/api/projects/${encodeURIComponent(project.id)}/clean`;
-  const started = await api<{ key: string; ticket?: string; options?: unknown; items?: CleanProjectItemResult[] }>("POST", route + "/start", body);
+  const started = await api<StartAnswer>("POST", route + "/start", { ...body, ...(on !== undefined ? { on } : {}), ...(anywhere ? { anywhere: true } : {}) });
   if (!wait || !started.ticket) {
-    console.log(asJson ? JSON.stringify(started) : started.ticket ? `${started.key} · ${JSON.stringify(started.options)}` : "Nothing to clean.");
+    console.log(asJson ? JSON.stringify(started) : started.ticket ? startedLine(started) : "Nothing to clean.");
     return;
   }
-  console.error(started.key, JSON.stringify(started.options));
+  console.error(startedLine(started));
   let items: CleanProjectItemResult[];
   for (;;) {
-    const job = await api<{ state: string; error?: string; chunks?: { done: number; total: number }; eta_s?: number; args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[] } }>("GET", route + "/status");
+    const job = await api<CleanStatus>("GET", route + "/status");
     if (job.args.ticket !== started.ticket) throw new Error("clean job was replaced");
     if (job.state === "done") { items = job.args.items ?? []; break; }
-    if (job.state !== "running") throw new Error(job.error ?? `clean job ${job.state}`);
-    const chunks = job.chunks ? ` · ${job.chunks.done} of ${job.chunks.total} chunks` : "";
-    const remaining = job.eta_s !== undefined ? ` · about ${Math.max(1, Math.round(job.eta_s / 60))} min left` : "";
-    console.error(`${started.key} · ${job.args.percent ?? 0}%${chunks}${remaining}`);
+    // A farm clean whose task can't be followed now (signed out, Convex down) waits, and is followed again by itself.
+    if (job.state !== "running" && job.state !== "waiting") throw new Error(job.error ?? `clean job ${job.state}`);
+    console.error(`${started.key} · ${statusLine(job)}`);
     await Bun.sleep(2000);
   }
   if (asJson) {

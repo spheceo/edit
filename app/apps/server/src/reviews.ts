@@ -45,7 +45,7 @@ import { DEFAULT_RELAY, url as relayUrl } from "./relay.ts";
 import { ApiError } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
 import * as busy from "./busy.ts";
-import { archiveAgain, archiveGoing, chunkFolder, copiedBack, clipMap, cloudKeyFor, deleteExport, heldByReview, heldUnder, lastChunks, listExports, mapFile, optionsKey, ownArchive, timelineHash, wakeBehindShare, withExport, withWatermarkKey } from "./exports.ts";
+import { archiveAgain, archiveGoing, chunkFolder, copiedBack, clipMap, cloudKeyFor, deleteExport, exportCloudKey, heldByReview, heldUnder, lastChunks, listExports, mapFile, optionsKey, ownArchive, repointHeld, timelineHash, wakeBehindShare, withExport, withWatermarkKey } from "./exports.ts";
 import { shareLine } from "./export_prep.ts";
 import * as speeds from "./export_speeds.ts";
 import * as effects from "./effects.ts";
@@ -53,7 +53,7 @@ import { readState, writeAtomic } from "./files.ts";
 import { IN_APP, registerTool, text, type Caller, type ToolCall } from "./mcp/registry.ts";
 import * as noteFixes from "./changes.ts";
 import type { Clip, ExportOptions, Project, ScriptJob } from "./model.ts";
-import { join } from "./paths.ts";
+import { fileName, join } from "./paths.ts";
 import { defaultExportPath } from "./server_seam.ts";
 import { clipEnd, clipOf, fps as fpsOf, trackOf, footageMedia } from "./project.ts";
 import { lengthsOf, oddPieces, reviewCopyProblem } from "./review_check.ts";
@@ -2091,6 +2091,10 @@ export async function removeLink(app: App, projectId: string): Promise<{ removed
     });
     if (key !== null) diag.info("review", `${projectId}: ${record.path} was kept in the cloud only as the link's ${record.cloudKey}: copied there to ${key}`);
   }
+  // The records are per computer: another Mac's export may be kept only as this link's download too, and this one can't
+  // see it. Each version's full-quality file goes to its export's own archive (the key that Mac's record moves to when
+  // it hears the link is gone: exports.ts `repointHeld`) unless one of the same size is there already.
+  await rescueVersions(projectId, shared, new Set(heldUnder(home, projectId, prefix).map((record) => record.path)));
   const held = heldUnder(home, projectId, prefix);
   const away = held.filter((record) => !fs.existsSync(record.path));
   if (away.length > 0) {
@@ -2121,6 +2125,29 @@ export async function removeLink(app: App, projectId: string): Promise<{ removed
     return { removed: answer.removed === true, versions: answer.versions ?? 0, notes: answer.notes ?? 0, files };
   } finally {
     removing.delete(projectId);
+  }
+}
+
+/**
+ * Each version's full-quality file of a review link about to be deleted, copied inside the cloud to its export's own
+ * archive (`edit/exports/<id>/<the export's file name>`) where none of its size is there: an export another computer
+ * keeps in the cloud only as this download (exports.ts `heldByReview`) keeps its one copy. A superseded one comes back
+ * only until that computer's export cleanup takes it again.
+ */
+async function rescueVersions(projectId: string, shared: Shared, heldHere: Set<string>): Promise<void> {
+  for (const version of shared.versions) {
+    if (heldHere.has(version.path)) continue; // this computer's own record: `copiedBack` and `archiveAgain` keep it
+    const full = fullKeyOf(`edit/reviews/${projectId}/${version.timeline}`, version.path);
+    const archive = exportCloudKey(projectId, fileName(version.path) ?? "export.mp4");
+    try {
+      const source = await cloud.head(full);
+      if (source === null) continue;
+      if ((await cloud.head(archive))?.size === source.size) continue;
+      const size = await cloud.copy(full, archive);
+      if (size !== null) diag.info("review", `${projectId}: v${version.n}'s ${full} kept as ${archive} before its link goes`);
+    } catch (error) {
+      diag.warn("review", `${projectId}: keeping v${version.n}'s ${full} as ${archive}: ${diag.messageOf(error)}`);
+    }
   }
 }
 
@@ -2294,6 +2321,10 @@ export async function poll(app: App): Promise<void> {
       if (alive.has(was.reviewId) || shareGoing(home, projectId) || readying.has(projectId) || read(home).shared[projectId]?.reviewId !== was.reviewId) continue;
       forget(home, projectId);
       diag.info("review", `${projectId}: its review link was deleted elsewhere (${was.url}); forgotten here`);
+      // An export here kept in the cloud only as its download now points at its own archive (or goes up again).
+      void repointHeld(home, projectId, `edit/reviews/${projectId}/`, (output, archive, listed) => app.exports.sendUp?.(home, projectId, output, archive, listed) ?? archiveGoing(home, projectId, output, archive, listed)).catch((error: unknown) =>
+        diag.warn("review", `${projectId}: its exports kept only as the deleted link's downloads: ${diag.messageOf(error)}`),
+      );
     }
   }
   for (const row of Array.isArray(rows) ? rows : []) {

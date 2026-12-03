@@ -1429,6 +1429,28 @@ export function archiveAgain(home: string, id: string, path: string, send: (outp
 }
 
 /**
+ * Project `id`'s exports kept in the cloud only as a review link's download (under `prefix`), the link deleted on another
+ * computer: each record moves to its own archive, which the deleting computer copied there (reviews.ts
+ * `rescueVersions`) when it's whole; else one still here goes up again (`archiveAgain`); else it's lost, and said.
+ */
+export async function repointHeld(home: string, id: string, prefix: string, send: (output: string, key: string, record: ExportRecord) => Promise<Archived>, head: (key: string) => Promise<{ size: number } | null> = cloud.head): Promise<void> {
+  for (const record of heldUnder(home, id, prefix)) {
+    const key = exportCloudKey(id, fileName(record.path) ?? "export.mp4");
+    const there = await head(key);
+    if (there !== null && (record.bytes === null || there.size === record.bytes)) {
+      const now = readRecords(home);
+      const fresh = (now[id] ?? []).find((one) => one.path === record.path);
+      if (fresh === undefined) continue;
+      fresh.cloudKey = key;
+      writeRecords(home, now);
+      diag.info("export", `${id}: ${record.path} was kept in the cloud only as a deleted link's download: now its own ${key}`);
+    } else if (archiveAgain(home, id, record.path, send) === null) {
+      diag.warn("export", `${id}: ${record.path} was kept in the cloud only as ${record.cloudKey}, deleted with its link elsewhere, and isn't here: lost`);
+    }
+  }
+}
+
+/**
  * Project `id`'s export at `path` as its own archive in the cloud (`edit/exports/<id>/…`), once an upload of it going
  * now has ended (`moving` heard meanwhile, every 20 s): what a share's full-quality file is copied from inside the
  * cloud instead of being sent from here again (Nov 22: a share that followed a plain export sent the same gigabytes

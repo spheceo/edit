@@ -44,6 +44,10 @@ function relay(base: string, answers: Record<string, (args: Record<string, unkno
     const { prefix } = request.json<{ prefix: string }>();
     return Response.json({ objects: [...objects].filter((key) => key.startsWith(prefix)).map((key) => ({ key, size: 1 })) });
   });
+  mock.on("POST", `${base}/r2/head`, (request) => {
+    const { key } = request.json<{ key: string }>();
+    return Response.json(objects.has(key) ? { exists: true, size: 10 } : { exists: false });
+  });
   mock.on("POST", `${base}/r2/delete`, (request) => {
     const { keys } = request.json<{ keys: string[] }>();
     for (const key of keys) objects.delete(key);
@@ -159,6 +163,41 @@ test("with a relay that copies (Nov 22), an export held only by the link is copi
     expect((reviews.view(app, id) as { review: unknown }).review).toBeNull();
   } finally {
     cleanup();
+  }
+});
+
+// The records are per computer (TODO, Dec 3): an export Mac A keeps in the cloud only as the link's download, the link
+// deleted on Mac B, which has no record of it. B copies each version's download to its export's archive first; A, hearing
+// the link is gone, points its record there.
+test("a link deleted on a computer that doesn't hold the export keeps its one cloud copy, and the computer that does finds it", async () => {
+  const b = fixtureHome("review-delete-other-mac");
+  const id = b.app.store.createAs("Judge", "courtroom", { width: 1920, height: 1080, fps: 30 }).project.id;
+  const full = `edit/reviews/${id}/t/full.mp4`;
+  const archive = `edit/exports/${id}/Judge.mp4`;
+  try {
+    const version = { n: 1, timeline: "t", path: "/Users/a/Edit/Judge.mp4", fps: 30, durationMs: 10_000, clips: [] };
+    fs.writeFileSync(`${b.home}/reviews.json`, JSON.stringify({ cursor: 0, notes: {}, shared: { [id]: { reviewId: "r1", url: "u1", versions: [version] } } }));
+    const objects = new Set([full]);
+    mock.on("POST", "/v1/cloud/r2/copy", (request) => {
+      const body = request.json<{ from: string; to: string }>();
+      objects.add(body.to);
+      return Response.json({ ok: true, size: 10 });
+    }, 1);
+    relay("/v1/cloud", { "reviews:remove": () => ({ removed: true, versions: 1, notes: 0, keys: [full] }) }, objects);
+    await reviews.removeLink(b.app, id);
+    expect([...objects]).toEqual([archive]);
+  } finally {
+    b.cleanup();
+  }
+  const a = fixtureHome("review-held-elsewhere");
+  try {
+    const record = { path: "/Users/a/Edit/Judge.mp4", name: "Judge.mp4", finished_ms: 1, seconds: 1, bytes: 10, frames: 300, whole: true, start: 0, format: "h264", timeline: "t", cloudKey: full };
+    fs.writeFileSync(`${a.home}/exports.json`, JSON.stringify({ [id]: [record] }));
+    const { repointHeld } = await import("../src/exports.ts");
+    await repointHeld(a.home, id, `edit/reviews/${id}/`, async () => { throw new Error("nothing goes up"); }, async (key) => (key === archive ? { size: 10 } : null));
+    expect(JSON.parse(fs.readFileSync(`${a.home}/exports.json`, "utf8"))[id][0].cloudKey).toBe(archive);
+  } finally {
+    a.cleanup();
   }
 });
 

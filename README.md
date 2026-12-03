@@ -10,7 +10,7 @@ Edit is the team's video editor for macOS: scripts and edits in one app, with an
    curl -fsSL https://raw.githubusercontent.com/spheceo/edit/main/install.sh | sh
    ```
 
-2. Install [Claude Code](https://claude.com/claude-code) and sign in to it, and install Google Chrome.
+2. Install [Claude Code](https://claude.com/claude-code) and sign in, then install Google Chrome.
 3. Open Edit and sign in with your Google account (an admin adds you at [accounts.spheceo.com](https://accounts.spheceo.com)).
 
 Edit updates itself. Developers: see [AGENTS.md](AGENTS.md).

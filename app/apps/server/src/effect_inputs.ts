@@ -28,6 +28,7 @@ import type { App } from "./app.ts";
 import { footageFraming, toProject, toSource } from "./captions.ts";
 import * as diag from "./diag.ts";
 import * as effects from "./effects.ts";
+import * as exportExcerpts from "./export_excerpts.ts";
 import { writeAtomic } from "./files.ts";
 import { Semaphore } from "./semaphore.ts";
 import * as missingMedia from "./missing_media.ts";
@@ -36,6 +37,7 @@ import { native, planOffThread } from "./native/index.ts";
 import { join } from "./paths.ts";
 import { clipContains, clipEnd, fps as fpsOf, mediaOf } from "./project.ts";
 import { jsonForSerde } from "./rust.ts";
+import * as seams from "./seams.ts";
 import { stableStringify } from "./stable.ts";
 import * as thread from "./thread.ts";
 import * as tools from "./tools.ts";
@@ -461,12 +463,23 @@ async function beneathNow(app: App, projectId: string, name: string, forRender: 
         // rendering at the same time claims them too, and then they go to neither (trace.ts `engineInto`).
         const here = trace.current();
         const into = here === null ? () => {} : trace.engineInto(projectId, here);
-        const job = native().ExportJob.start({ project: input, options, plan, output: exported, cacheDir: app.store.cacheDir() }, () => {});
-        const timer = setTimeout(() => job.cancel(), 10 * 60_000);
+        // Its cloud footage read here or straight from R2, never through this server's preview path (cloud_media.ts
+        // `renderExcerpts`): what's left out (a cell that couldn't be cut) is read through it, as before.
+        const excerpts = await trace.step("footage", () => seams.cloudMedia.renderExcerpts(found.project, plan.start, plan.end, app.store.cacheDir(), () => false, { signal: AbortSignal.timeout(10 * 60_000) }), { silent: true }).catch((error: unknown) => {
+          diag.warn("effects", `${projectId}: what's beneath ${name}: its footage is read over the preview path (${diag.messageOf(error)})`);
+          return [];
+        });
+        const unpin = exportExcerpts.pin(excerpts.map((one) => one.path));
         try {
-          await job.wait();
+          const job = native().ExportJob.start({ project: input, options, plan, output: exported, cacheDir: app.store.cacheDir(), excerpts }, () => {});
+          const timer = setTimeout(() => job.cancel(), 10 * 60_000);
+          try {
+            await job.wait();
+          } finally {
+            clearTimeout(timer);
+          }
         } finally {
-          clearTimeout(timer);
+          unpin();
           into();
         }
       },

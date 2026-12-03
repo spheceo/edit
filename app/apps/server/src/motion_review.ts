@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
+import * as exportExcerpts from "./export_excerpts.ts";
 import { planExport, revOf } from "./exports.ts";
 import { Semaphore } from "./semaphore.ts";
 import type { ExportOptions } from "./model.ts";
@@ -85,12 +86,20 @@ registerTool("review_motion", async ({ app, args, projectId, signal }) => {
       const { plan } = planExport(p, options as ExportOptions, revOf(app.store, p));
       thread.note(`review_motion: starting the sample's render of ${p.name}`);
       const project = { json: jsonForSerde(p) };
-      const job = native().ExportJob.start({ project, options, plan, output, cacheDir: app.store.cacheDir() }, () => {});
-      const timer = setTimeout(() => job.cancel(), 180_000);
-      // Its render stopped with the request that asked for it (Nov 21 audit: it rendered on for nobody).
-      const stop = () => job.cancel();
-      signal?.addEventListener("abort", stop, { once: true });
-      try { await job.wait(); } finally { clearTimeout(timer); signal?.removeEventListener("abort", stop); }
+      // Its cloud footage read here or straight from R2, never through this server's preview path (cloud_media.ts `renderExcerpts`).
+      const excerpts = await seams.cloudMedia.renderExcerpts(p, plan.start, plan.end, app.store.cacheDir(), () => signal?.aborted === true, { ...(signal === undefined ? {} : { signal }) }).catch(() => []);
+      if (signal?.aborted) throw new Error("the review was stopped: its request went");
+      const unpin = exportExcerpts.pin(excerpts.map((one) => one.path));
+      try {
+        const job = native().ExportJob.start({ project, options, plan, output, cacheDir: app.store.cacheDir(), excerpts }, () => {});
+        const timer = setTimeout(() => job.cancel(), 180_000);
+        // Its render stopped with the request that asked for it (Nov 21 audit: it rendered on for nobody).
+        const stop = () => job.cancel();
+        signal?.addEventListener("abort", stop, { once: true });
+        try { await job.wait(); } finally { clearTimeout(timer); signal?.removeEventListener("abort", stop); }
+      } finally {
+        unpin();
+      }
       if (signal?.aborted) throw new Error("the review was stopped: its request went");
       // Claude, from frames (Oct 30: Edit no longer asks Gemini): four a second
       // on contact sheets. It can't hear, so sound is said to be unjudged.

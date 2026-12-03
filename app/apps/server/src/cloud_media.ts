@@ -41,7 +41,8 @@
 // This machine's copy of a key is `<cache>/cloud/<key without edit/>`
 // (`localPath`), so another machine finds (or fetches) the same file in its
 // own cache for images; video and sound stream. `ensureLocal` prepares
-// playback metadata and shared analysis. Exports read originals (`forExport`).
+// playback metadata and shared analysis. Exports read originals (`forExport`);
+// other renders read the preview's copy here or R2's, never the preview path (`renderExcerpts`).
 // Scratch files (an excerpt between cutting and uploading) live in
 // `<cache>/cloud/tmp` and are removed when done or failed.
 //
@@ -261,6 +262,92 @@ function originalFor(cache: string, key: string): Promise<string> {
 export function originalInput(cache: string, media: Pick<Media, "path" | "cloud">): Promise<string> {
   const key = media.cloud?.original;
   return key !== undefined && key !== "" && cloud.validKey(key) ? originalFor(cache, key) : Promise.resolve(media.path);
+}
+
+// ---------------------------------------------------------------------------
+// Renders read footage here, or straight from R2, never through this server.
+//
+// A cloud media's `path` is this server's preview path (`playbackPath`): the
+// window's player and the agent's frames read through it. Renders read it the
+// same way, so every byte of what's beneath an effect, a smooth-playback render
+// and a motion sample went through this server's one thread (Dec 3: four
+// Cuffed & Caught renders at once, the server's heap and GC on the edge). The
+// path stays as it is (the engine keys chunks, waveforms and analysis by it, so
+// nothing made before is made again); the engine is handed excerpts named by
+// it instead (export_excerpts.ts): its whole copy here, else its 30 s cells,
+// kept here and cut straight from R2. What a render reads (the proxy, an
+// original) stays its path's choice: only where the bytes come from changes.
+// A pieced proxy (proxy_pieces.ts) has no object in R2 and is still read, and
+// cut, through the preview path, as is footage when the cloud can't sign.
+
+/** Where a render reads the bytes behind `media`'s path, and how. */
+export type RenderSource = { how: "file" | "here" | "cloud" | "stream"; path: string };
+
+/**
+ * Where a render reads `media` from: its own path when that isn't the preview path (`file`: its own file, or an
+ * original's URL already), the preview's whole copy on this machine (`here`), else R2's object (`cloud`: a presigned
+ * URL, `sign`ed only then), else the preview path itself (`stream`: a pieced proxy, or nothing could sign).
+ */
+export async function renderSource(cache: string, media: Pick<Media, "path">, sign: (key: string) => Promise<string> = (key) => getUrl(key, 6 * HOUR)): Promise<RenderSource> {
+  const key = playbackKey(media.path);
+  if (key === null) return { how: "file", path: media.path };
+  const here = localPath(cache, key);
+  if (isFile(here)) return { how: "here", path: here };
+  if (pieces.baseOf(key) !== null || !cloud.enabled()) return { how: "stream", path: media.path };
+  try {
+    return { how: "cloud", path: await sign(key) };
+  } catch (error) {
+    diag.warn("cloud", `signing ${key} for a render: ${diag.messageOf(error)}; it's read through the preview path`);
+    return { how: "stream", path: media.path };
+  }
+}
+
+/**
+ * What a render of frames `start..end` of `project` reads its cloud footage from (see above): a whole-file excerpt
+ * of each preview here, and cells of the rest cut here from R2 (or kept from before). Media read from their own
+ * files need none. Pinned by the caller for as long as its render reads them (`exportExcerpts.pin`).
+ */
+export async function renderExcerpts(
+  project: Project,
+  start: number,
+  end: number,
+  cache: string,
+  cancelled: () => boolean = () => false,
+  options: { atOnce?: number; behindViewer?: boolean; restMaxMs?: number; signal?: AbortSignal; sign?: (key: string) => Promise<string> } = {},
+): Promise<ExportExcerpt[]> {
+  const { sign, ...cutting } = options;
+  const used = new Set(usedMedia(project, start, end));
+  const whole: ExportExcerpt[] = [];
+  const urls = new Map<string, string>();
+  const keys = new Map<string, string>();
+  // Each media's source, looked for once and only for a cell that isn't here yet.
+  const sources = new Map<string, Promise<RenderSource>>();
+  for (const media of project.media) {
+    if (media.kind !== "video" || !used.has(media.id)) continue;
+    const key = playbackKey(media.path);
+    if (key === null) continue;
+    const here = localPath(cache, key);
+    if (isFile(here)) {
+      // Its whole copy, one excerpt, never cut again (V2 Cops Found 3 Bodies' render cut 2 GB of excerpts from copies already here, Nov 15).
+      whole.push({ object: exportExcerpts.objectOf(media.path), from: 0, to: exportExcerpts.TO_THE_END, path: here });
+      continue;
+    }
+    urls.set(media.id, media.path);
+    keys.set(media.id, key);
+  }
+  if (urls.size === 0) return whole;
+  const reads = async (id: string): Promise<string | null> => {
+    const path = urls.get(id);
+    if (path === undefined) return null;
+    let source = sources.get(id);
+    if (source === undefined) {
+      source = renderSource(cache, { path }, sign);
+      sources.set(id, source);
+    }
+    return (await source).path;
+  };
+  const cut = await exportExcerpts.prepare(project, start, end, cache, urls, keys, cancelled, { ...cutting, reads });
+  return [...whole, ...cut];
 }
 
 /** This Mac's pieced proxies' context (where pieces are kept, how they're made): for native_preview.ts. */

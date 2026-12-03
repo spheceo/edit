@@ -211,8 +211,8 @@ export async function cut(url: string, from: number, to: number, out: string, si
 /** Excerpts an export is reading: the cache's cleaner leaves them (cache_cleanup.ts); one registry for every file an export holds (file_pins.ts). */
 export { pin, pinned } from "./file_pins.ts";
 
-/** One cell as a local file and the seconds it holds: this Mac's copy, or cut now from `url`. Null when it can't be had. */
-async function cellFile(cache: string, key: string, url: string, cell: Cell, signal: AbortSignal): Promise<{ path: string; seconds: number; how: "here" | "cut" } | null> {
+/** One cell as a local file and the seconds it holds: this Mac's copy, or cut now from `source`. Null when it can't be had. */
+async function cellFile(cache: string, key: string, source: string | (() => Promise<string>), cell: Cell, signal: AbortSignal): Promise<{ path: string; seconds: number; how: "here" | "cut" } | null> {
   if (signal.aborted) return null;
   const local = localPath(cache, key);
   const wanted = cell.to - cell.from;
@@ -232,6 +232,9 @@ async function cellFile(cache: string, key: string, url: string, cell: Cell, sig
   }
   const scratch = join(scratchDir(cache), `cell-${process.pid}-${crypto.randomUUID().slice(0, 8)}.${extension(key) ?? "mp4"}`);
   try {
+    // Where it's cut from, had only now (a URL signed only for a cell not here yet).
+    const url = typeof source === "string" ? source : await source();
+    if (signal.aborted) return null;
     await cut(url, cell.from, cell.to, scratch, signal);
     if (signal.aborted) return null;
     const seconds = await lengthOf(scratch, wanted, signal);
@@ -252,16 +255,21 @@ async function cellFile(cache: string, key: string, url: string, cell: Cell, sig
   }
 }
 
-/**
- * Local excerpts of the cloud originals frames `start..end` of `project`
- * show: `urls` are the media read from the cloud (media id → presigned URL
- * of its original, `originals` → its key). Cells in timeline order,
- * `AT_ONCE` at a time; `cancelled` stops it between cells.
- */
 /** `url` read behind the viewer: said to this server's preview path, so a pieced proxy's pieces for it give way to the viewer's. */
 export function behind(url: string): string {
   return url.includes(`${PLAYBACK_ROUTE}?`) ? `${url}&behind=1` : url;
 }
+
+/**
+ * Local excerpts of the cloud originals frames `start..end` of `project`
+ * show: `urls` are the media read from the cloud (media id → presigned URL
+ * of its original, `originals` → its key). Cells in timeline order,
+ * `AT_ONCE` at a time; `cancelled` stops it between cells. `reads`: where a
+ * media's cells are cut from when that isn't its URL, asked only for a cell
+ * not here yet (null: its URL). A render's proxy is cut straight from R2 so,
+ * its excerpts still named by the preview path the engine reads
+ * (cloud_media.ts `renderExcerpts`).
+ */
 
 export async function prepare(
   project: Project,
@@ -271,7 +279,7 @@ export async function prepare(
   urls: Map<string, string>,
   originals: Map<string, string>,
   cancelled: () => boolean = () => false,
-  options: { atOnce?: number; behindViewer?: boolean; restMaxMs?: number; onStep?: (done: number, total: number) => void; signal?: AbortSignal } = {},
+  options: { atOnce?: number; behindViewer?: boolean; restMaxMs?: number; onStep?: (done: number, total: number) => void; signal?: AbortSignal; reads?: (media: string) => Promise<string | null> } = {},
 ): Promise<ExportExcerpt[]> {
   if (options.signal?.aborted || cancelled()) throw new Error("cancelled");
   const cells = cellsOf(project, start, end, new Set(urls.keys()));
@@ -330,7 +338,10 @@ export async function prepare(
         const release = await slots.acquire();
         try {
           if (cancelled() || stop.signal.aborted) return null;
-          const file = await cellFile(cache, key, options.behindViewer === true ? behind(url) : url, cell, stop.signal);
+          const reads = options.reads;
+          const viewed = (read: string): string => (options.behindViewer === true ? behind(read) : read);
+          const source = reads === undefined ? viewed(url) : async () => viewed((await reads(cell.media)) ?? url);
+          const file = await cellFile(cache, key, source, cell, stop.signal);
           if (file === null) {
             counts.failed += 1;
             return null;

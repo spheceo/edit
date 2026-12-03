@@ -88,6 +88,24 @@ export async function readable(path: string): Promise<boolean> {
 
 export const toolTime = (durationMs: number): number => Math.max(600_000 + durationMs / 2, 3_600_000);
 
+/** Last packet end in seconds, optionally starting at a seek point near the tail. */
+async function packetEnd(path: string, stream: string, claimedMs: number, fromSeconds?: number): Promise<number> {
+  const interval = fromSeconds === undefined ? [] : ["-read_intervals", `${fromSeconds}%`];
+  let last = 0;
+  try {
+    await run(ffprobe(), ["-v", "error", ...interval, "-select_streams", stream, "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path], {
+      timeoutMs: toolTime(claimedMs),
+      onLine: (line) => {
+        const [pts, duration] = line.split(",").map((field) => Number(field.trim()));
+        if (Number.isFinite(pts) && Number.isFinite(duration)) last = Math.max(last, pts! + duration!);
+      },
+    });
+  } catch {
+    return 0;
+  }
+  return last;
+}
+
 /**
  * How much of a file actually plays, from its last packet. An interrupted
  * upload keeps the header of the whole recording, so the length it claims can
@@ -96,28 +114,21 @@ export const toolTime = (durationMs: number): number => Math.max(600_000 + durat
 export async function heldMs(path: string, claimedMs: number): Promise<number | null> {
   // A cloud original would be read whole, twice, to find it: its claimed length stands.
   if (isUrl(path)) return null;
-  // One stream at a time: ffprobe takes a single specifier.
-  const lastOf = async (stream: string): Promise<number> => {
-    let last = 0;
-    try {
-      await run(ffprobe(), ["-v", "error", "-select_streams", stream, "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path], {
-        timeoutMs: toolTime(claimedMs),
-        onLine: (line) => {
-          const [pts, duration] = line.split(",").map((field) => Number(field.trim()));
-          if (Number.isFinite(pts) && Number.isFinite(duration)) last = Math.max(last, pts! + duration!);
-        },
-      });
-    } catch {
-      return 0;
-    }
-    return last;
-  };
-  const last = Math.max(await lastOf("a:0"), await lastOf("v:0"));
+  const last = Math.max(await packetEnd(path, "a:0", claimedMs), await packetEnd(path, "v:0", claimedMs));
   return last > 0 ? Math.round(last * 1000) : null;
 }
 
 /** The length to use: what the file holds when it's cut short by more than two seconds, otherwise what it claims. */
 export async function playableMs(path: string, claimedMs: number): Promise<number> {
+  if (isUrl(path)) return claimedMs;
+  // A packet within two seconds of the claimed end proves the full scan
+  // would accept the header. A failed seek, short stream or partial upload
+  // still gets the exact packet scan across both streams.
+  if (claimedMs > 2_000) {
+    const from = (claimedMs - 2_000) / 1000;
+    const tail = await packetEnd(path, "v:0", claimedMs, from);
+    if (tail > 0 && Math.round(tail * 1000) + 2_000 >= claimedMs) return claimedMs;
+  }
   const held = await heldMs(path, claimedMs);
   return held !== null && held > 0 && held + 2_000 < claimedMs ? held : claimedMs;
 }

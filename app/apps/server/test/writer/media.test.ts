@@ -5,12 +5,25 @@ import { join as joinPath } from "node:path";
 
 import { ffmpeg, ffprobe } from "../../src/tools.ts";
 import * as encoder from "../../src/encoder.ts";
-import { append, encodeProxy, input, inputsOf, join, overview, PACE, peaks, streams } from "../../src/writer/media.ts";
+import { append, encodeProxy, input, inputsOf, join, overview, PACE, playableMs, peaks, streams } from "../../src/writer/media.ts";
 
 function make(args: string[], out: string) {
   const done = Bun.spawnSync([ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", ...args, out]);
   if (done.exitCode !== 0) throw new Error(done.stderr.toString());
 }
+
+test("playable duration accepts an intact tail and recovers the longer stream after a short upload", async () => {
+  const dir = fs.mkdtempSync(joinPath(os.tmpdir(), "writer-duration-"));
+  try {
+    const file = joinPath(dir, "recording.mp4");
+    make(["-f", "lavfi", "-i", "color=s=32x32:d=3", "-f", "lavfi", "-i", "anullsrc=d=6"], file);
+    expect(await playableMs(file, 4000)).toBe(4000);
+    expect(await playableMs(file, 6000)).toBe(6000);
+    expect(await playableMs(file, 20000)).toBeCloseTo(6000, -2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("joins mixed recordings, appends by copying, and reads the sound's peaks", async () => {
   const dir = fs.mkdtempSync(joinPath(os.tmpdir(), "writer-join-"));

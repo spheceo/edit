@@ -8,7 +8,10 @@
 // full-quality upload unless `--wait=review`); `--notify` tells the desktop
 // how it ended, and without `--wait` leaves the waiting to the server.
 //
-//   edit export <id> [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--notify]
+//   edit export <id> [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--out <dir>] [--notify]
+//                                          an export waited for lands in --out (implies --wait), a bar showing how far
+//                                          it is; made on another machine, it's fetched from the cloud here (into a
+//                                          fresh temp folder without --out)
 //   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--on <machine> | --anywhere] [--wait] [--notify]
 //   edit tasks [-f] [--all]                the queue (yours; everyone's for an admin with --all), live with -f
 //   edit task <id> [logs [-f]|cancel|retry|move <machine>]
@@ -18,15 +21,18 @@
 //
 // `--json` prints what the server answered instead of a table.
 
-import { api, checkFlags, flags, resolveProject, table, turnWords, wantHelp } from "./cli_client.ts";
-import { waitAndSay } from "./cli_wait.ts";
+import { ago as agoWord, api, checkFlags, flags, outDir, progress, resolveProject, table, turnWords, wantHelp, width } from "./cli_client.ts";
+import * as fs from "node:fs";
+
+import { bringExport, shareOf } from "./cli_make.ts";
+import { tell, waitAndSay, waitOn } from "./cli_wait.ts";
 import { about, leftAtPace } from "./progress.ts";
 import { agentStep } from "./turn_status.ts";
 
 /** How often `-f` and `--wait` look again. */
 const FOLLOW_MS = 2_000;
 
-type Task = {
+export type Task = {
   taskId: string;
   shortId: string;
   kind: string;
@@ -53,7 +59,7 @@ type Task = {
   /** An agent task's model, effort, budget and spend (farm/routes.ts `withTurn`). */
   turn?: { model: string | null; effort: string | null; budget_usd: number | null; spent_usd: number | null };
 };
-type Machine = {
+export type Machine = {
   name: string;
   owner: string;
   mine: boolean;
@@ -74,14 +80,9 @@ type Machine = {
 
 const ENDED = new Set(["done", "failed", "cancelled"]);
 
-function ago(ms: number | null): string {
-  if (ms === null) return "";
-  const s = Math.max(0, (Date.now() - ms) / 1000);
-  return s < 60 ? `${Math.round(s)} s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 172_800 ? `${(s / 3600).toFixed(1)} h ago` : `${Math.round(s / 86_400)} days ago`;
-}
+const ago = (ms: number | null): string => (ms === null ? "" : `${agoWord(ms)} ago`);
 const gb = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`);
 const pct = (fraction: number) => `${Math.round(fraction * 100)}%`;
-const cut = (text: string, most: number) => (text.length > most ? `${text.slice(0, most - 1)}…` : text);
 
 /** Where a task is, in words: its machine, its chunks' machines, or why it waits. */
 export function where(t: Task): string {
@@ -111,14 +112,19 @@ export function taskRows(tasks: Task[]): Record<string, unknown>[] {
   return tasks.map((t) => ({
     id: t.shortId,
     kind: t.kind,
-    project: (t.projectName ?? t.projectId ?? "").slice(0, 32),
-    what: t.what.slice(0, 40),
-    state: t.state === "failed" && t.error ? `failed: ${t.error.slice(0, 40)}` : t.state,
-    where: where(t).slice(0, 90),
-    progress: t.state === "running" ? cut(progressWords(t), 110) : t.state === "done" ? "100%" : "",
+    project: t.projectName ?? t.projectId ?? "",
+    what: t.what,
+    state: t.state === "failed" && t.error ? `failed: ${t.error}` : t.state,
+    where: where(t),
+    progress: t.state === "running" ? progressWords(t, 200) : t.state === "done" ? "100%" : "",
     when: ago(t.endedAt ?? t.startedAt ?? t.createdAt),
     turn: t.turn === undefined ? "" : turnWords(t.turn),
   }));
+}
+
+/** `edit tasks` (and a task's parts): a line each; its project and instruction cut first, its turn and machine left out before wrapping. */
+export function tasksTable(tasks: Task[], room = width(), columns = ["id", "kind", "project", "what", "state", "where", "progress", "when", "turn"]): string {
+  return table(taskRows(tasks), columns, ["project", "what", "where", "progress", "state", "turn"], room, ["turn", "where", "what"], ["where"]);
 }
 
 export function machineRows(machines: Machine[]): Record<string, unknown>[] {
@@ -138,6 +144,12 @@ export function machineRows(machines: Machine[]): Record<string, unknown>[] {
       seen: m.status === "down" ? ago(m.lastSeen) : "",
     };
   });
+}
+
+/** `edit machines`: a line each; what each runs and its name cut first, its encoders, build, power and load left out before wrapping. */
+export function machinesTable(machines: Machine[], room = width()): string {
+  if (machines.length === 0) return "No machines yet: a signed-in, installed Edit joins by itself.";
+  return table(machineRows(machines), ["machine", "state", "load", "idle", "memory", "power", "encoders", "footage", "build", "running", "seen"], ["machine", "running", "memory"], room, ["encoders", "build", "power", "load", "footage", "seen", "running"], ["machine"]);
 }
 
 function print(json: boolean, value: unknown, human: () => string): void {
@@ -169,7 +181,12 @@ export function waitOf(kind: "export" | "review" | "agent", given: { has(name: s
   throw new Error(kind === "review" ? "--wait, --wait=review (the link) or --wait=full (its full-quality file too)" : "--wait follows it to its end");
 }
 
-async function create(kind: "export" | "review" | "agent", project: string, instruction: string | undefined, on: string | undefined, wait: false | "task" | "full", json: boolean, turn: { model?: string; effort?: string; budget?: number } = {}, notify = false, anywhere = false): Promise<void> {
+/**
+ * A task of `kind` on `project`, here or on the farm, followed to its end with `wait`. An export followed to its end
+ * lands in `out` (a folder; none: where Edit put it, or a fresh temp folder when another machine made it, fetched from
+ * the cloud), its path printed; `alone`: the only one this command follows, its progress a bar.
+ */
+async function create(kind: "export" | "review" | "agent", project: string, instruction: string | undefined, on: string | undefined, wait: false | "task" | "full", json: boolean, turn: { model?: string; effort?: string; budget?: number } = {}, notify = false, anywhere = false, bring: { out: string | undefined; alone: boolean } = { out: undefined, alone: true }): Promise<void> {
   // A full id that isn't here is still sent (a prod project from a dev Edit, a cloud one not brought here yet).
   const id = await resolveProject(project).then(
     (found) => found.id,
@@ -195,10 +212,30 @@ async function create(kind: "export" | "review" | "agent", project: string, inst
     return;
   }
   if (!wait) return;
+  if (kind === "export") return exportHere(id, made, task, json, notify, bring);
   // The task to its end, its progress said as it goes; a review's then on to its Download button's file.
   let code = await waitAndSay(task, { notify: notify && (wait === "full" ? "failure" : true), json });
   if (code === 0 && wait === "full" && full !== null) code = await waitAndSay(full, { notify, json });
   if (code !== 0) process.exit(code);
+}
+
+/** An export followed to its end (`create`), its file then put in `bring.out` here, or left where Edit made it here. */
+async function exportHere(id: string, made: { shortId: string; machine: string | null }, task: Record<string, string>, json: boolean, notify: boolean, bring: { out: string | undefined; alone: boolean }): Promise<void> {
+  const bar = progress();
+  const hear = (share: number | null, line: string) => (bring.alone ? bar.say(share, line) : console.error(`${made.shortId}  ${line}`));
+  const { code, outcome } = await waitOn(task, null, (status) => hear(shareOf(status.data), status.line));
+  bar.end();
+  const said = typeof outcome.data?.path === "string" ? outcome.data.path : null;
+  if (code !== 0 || said === null) {
+    const failed = code !== 0 ? outcome : { ...outcome, state: "failed" as const, line: `${made.shortId} ended without a file: ${outcome.line}` };
+    console.error(`edit: ${failed.line}`);
+    if (notify) tell("export", null, failed);
+    process.exit(code !== 0 ? code : 1);
+  }
+  const file = bring.out === undefined && fs.existsSync(said) ? said : await bringExport(id, said, outDir({ get: (name) => (name === "out" ? bring.out : undefined) }, `export-${made.shortId}`), hear, made.machine ?? undefined);
+  bar.end();
+  if (notify) tell("export", null, { ...outcome, line: file });
+  console.log(json ? JSON.stringify({ ...outcome, data: { ...outcome.data, path: file }, code: 0 }, null, 2) : file);
 }
 
 /** `edit do`'s --budget (US dollars), --model and --effort, checked (the model and effort by the server, against Claude Code's list: `edit models`). */
@@ -212,7 +249,7 @@ export function turnFlags(given: { get(name: string): string | undefined }): { m
 }
 
 const FARM_USAGE: Record<string, string> = {
-  export: "usage: edit export <project> [<project2> …] [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--notify] [--json]",
+  export: "usage: edit export <project> [<project2> …] [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--out <dir>] [--notify] [--json]",
   do: 'usage: edit do <project> "<instruction>" [--budget <usd>] [--model <name>] [--effort low|medium|high|xhigh|max] [--on <machine> | --anywhere] [--wait] [--notify] [--json]',
   tasks: "usage: edit tasks [-f|--follow] [--all] [--json]",
   task: "usage: edit task <id> [logs [-f]|cancel|retry|move <machine>] [--json]",
@@ -239,11 +276,15 @@ export async function run(args: string[]): Promise<void> {
     }
     switch (command) {
       case "export": {
-        checkFlags(given, ["review", "on", "anywhere", "wait", "notify"], FARM_USAGE.export!);
+        checkFlags(given, ["review", "on", "anywhere", "wait", "notify", "out", "o"], FARM_USAGE.export!);
         if (words[0] === undefined) throw new Error(FARM_USAGE.export!);
         const kind = given.has("review") ? "review" : "export";
+        const out = given.get("out") ?? given.get("o");
+        if (out !== undefined && kind === "review") throw new Error("--out is for an export's file; a review's is its link (edit export <id> --out <dir> for the file)");
+        // --out: followed to its end, its file put there.
+        const wait = out !== undefined && !given.has("wait") ? "task" : waitOf(kind, given);
         // Several projects: a task each, sent together, each followed on its own (#40: "queue up both exports").
-        await Promise.all(words.map((project) => create(kind, project, undefined, given.get("on"), waitOf(kind, given), given.json, {}, given.has("notify"), given.has("anywhere"))));
+        await Promise.all(words.map((project) => create(kind, project, undefined, given.get("on"), wait, given.json, {}, given.has("notify"), given.has("anywhere"), { out, alone: words.length === 1 })));
         return;
       }
       case "do": {
@@ -259,7 +300,7 @@ export async function run(args: string[]): Promise<void> {
         // -f: ends with Ctrl-C.
         for (;;) {
           const tasks = await api<Task[]>("GET", path);
-          const out = given.json ? JSON.stringify(tasks, null, 2) : tasks.length === 0 ? "No tasks." : table(taskRows(tasks), ["id", "kind", "project", "what", "state", "where", "progress", "when", ...(tasks.some((t) => t.turn !== undefined) ? ["turn"] : [])]);
+          const out = given.json ? JSON.stringify(tasks, null, 2) : tasks.length === 0 ? "No tasks." : tasksTable(tasks);
           if (live && process.stdout.isTTY) process.stdout.write("\x1b[2J\x1b[H");
           console.log(out);
           if (!live) return;
@@ -282,7 +323,7 @@ export async function run(args: string[]): Promise<void> {
               task.turn === undefined ? "" : `turn: ${turnWords(task.turn) || "the project's own model and effort"}`,
               task.error ? `error: ${task.error}` : "",
               task.result ? `result: ${resultLine(task.result)}` : "",
-              task.children && task.children.length > 0 ? `\n${table(taskRows(task.children), ["id", "what", "state", "where", "progress", "when"])}` : "",
+              task.children && task.children.length > 0 ? `\n${tasksTable(task.children, width(), ["id", "what", "state", "where", "progress", "when"])}` : "",
             ]
               .filter(Boolean)
               .join("\n"),
@@ -318,7 +359,7 @@ export async function run(args: string[]): Promise<void> {
       case "machines": {
         checkFlags(given, [], FARM_USAGE.machines!);
         const machines = await api<Machine[]>("GET", "/api/farm/machines");
-        print(given.json, machines, () => (machines.length === 0 ? "No machines yet: a signed-in, installed Edit joins by itself." : table(machineRows(machines), ["machine", "state", "load", "idle", "memory", "power", "encoders", "footage", "build", "running", "seen"])));
+        print(given.json, machines, () => machinesTable(machines));
         return;
       }
       case "machine": {

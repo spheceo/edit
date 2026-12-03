@@ -23,7 +23,7 @@ import { run as footageCli } from "./cli_footage.ts";
 import { allowNotifications, keepLauncher, windowCommand } from "./linux_desktop.ts";
 import { adoptShellEnv, portTaken, runWindow, windowHelper } from "./window.ts";
 // After the server's modules (seams first): busy.ts loaded before them meets cloud_media.ts half made.
-import { ago, api, apiHeaders, cancelWords, checkFlags, find, flags, health, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, waitFor, wantHelp } from "./cli_client.ts";
+import { ago, api, apiHeaders, cancelWords, channelNames, checkFlags, find, flags, health, machineWords, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, thisMachine, waitFor, wantHelp, width } from "./cli_client.ts";
 import { DEFAULT_PORT, defaultHome, disableHost, enableHost, hostOn, keepOnPath, startService } from "./host.ts";
 
 export { DEFAULT_PORT };
@@ -94,10 +94,11 @@ USAGE
   edit models [--refresh] Claude Code's models (alias, id, name, efforts), Edit's default, and what
                           each project's latest turn ran on and spent; --refresh asks Claude Code now
   edit open <id|link>     Open a project in Edit's window
-  edit export <id> [<id2> …] [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--notify]
+  edit export <id> [<id2> …] [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--out <dir>] [--notify]
                           Export (or make a review link) on this machine. Answers its task id at once;
                           --wait follows it (a review through its full-quality upload, or =review to
-                          stop at the link)
+                          stop at the link); --out: the file put there once it's done (fetched here when
+                          another machine made it)
   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--on <machine> | --anywhere] [--wait]
                           An agent turn on the project, on this machine (edit models: the names and
                           efforts it takes; an unknown one is refused at once)
@@ -145,6 +146,26 @@ USAGE
                           One frame as it exports: 12.5 (seconds), 1:02.5, or 300f (a frame number)
   edit sheet <id> <start> <end> [-n 12] [-o <file>]
                           Frames from start to end (seconds) in one picture
+  edit frames <id> <from>-<to> [--every N] [--out <dir>]  |  edit frames <id> --all [--every N]
+                          Every (Nth) frame of a stretch, or of all of it, as it exports: a PNG each
+  edit clip <id> <from>-<to> [--out <dir>]
+                          That stretch as an MP4, as the Export dialog's in to out makes it
+  edit import <id> <file|folder|Drive link>… [--place]
+                          Footage into a project (--place: onto the timeline too)
+  edit thumbs             The team's thumbnails
+  edit thumb new "<idea>" [<picture>…] [--project <id> | --channel <name>] [--out <dir>]
+  edit thumb <id|title> "<instruction>" [<picture>…] [--out <dir>]
+                          A thumbnail made or changed by its Claude, followed live, then saved
+  edit thumb <id|title> [save [--out <dir>] | stop]
+                          Its versions and Claude's last words; saved as it's drawn now; its turn stopped
+  edit ideas              The ideas you work on
+  edit idea new <link>… ["<angle>"] [--channel <name>]  |  edit idea <id|title> ["<message>" | stop]
+                          An idea a link, repackaged by its Claude (followed live); a message to it; one
+                          idea's titles, guide, summary and card
+  A stretch is <from>-<to>: 0:10-0:20, 10-20.5 or 300f-600f. What a command makes lands in --out (a fresh
+  temp folder without it), each path printed; how far it's got goes to stderr (a bar, or JSON lines in a pipe).
+  The window's other work is the agent's: edit do <id> "…" (subtitles, captions, blurs, cuts, effects, script
+  mode's changes, stretches to export), or one of its tools by name (edit tool --list).
   A project <id> is its full id, its 5-letter short id, a unique prefix of 3+ letters, or a link.
   Every command takes --json (for scripts), --port N and --home DIR.
 
@@ -374,6 +395,10 @@ export async function main(args: string[]): Promise<void> {
       return;
     // Commands of their own files, one line each: case "<name>": await (await import("./cli_<file>.ts")).run(args.slice(1)); return;
     case "tool": case "frame": case "sheet": await (await import("./cli_tool.ts")).run(args); return;
+    case "frames": case "clip": await (await import("./cli_make.ts")).run(args); return;
+    case "thumbs": case "thumb": await (await import("./cli_thumbs.ts")).run(args); return;
+    case "ideas": case "idea": await (await import("./cli_ideas.ts")).run(args); return;
+    case "import": await (await import("./cli_import.ts")).run(args.slice(1)); return;
     case "new": try { await (await import("./cli_new.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "answer": try { await (await import("./cli_project.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "feedback": try { await (await import("./cli_feedback.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
@@ -412,7 +437,10 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   // What a project's agent was told and its channel is taught: read only, the check too (#42).
   if (command === "chat" || command === "lessons" || command === "channel") return false;
   if (command === "feedback") return ["done", "unfixed", "answer"].includes(rest[0] ?? "");
-  if (["start", "login", "open", "export", "do", "on", "frame", "sheet", "new", "stills", "render"].includes(command)) return true;
+  if (command === "thumbs" || command === "ideas") return false;
+  // `edit thumb <id>`, `edit idea <id>` and a thumbnail's `save` read; a new one and a message ask Claude.
+  if (command === "thumb" || command === "idea") return rest[0] === "new" || (rest[1] !== undefined && !["save", "stop"].includes(rest[1]) && !rest[1].startsWith("-"));
+  if (["start", "login", "open", "export", "do", "on", "frame", "sheet", "frames", "clip", "import", "new", "stills", "render"].includes(command)) return true;
   return null;
 }
 
@@ -499,8 +527,8 @@ async function hostCommand(command: string, given: Flags): Promise<void> {
       return say(given, account, `${account.person?.email ?? "?"}${account.admin === true ? " (admin)" : ""}`);
     }
     case "projects": {
-      const { projects } = await api<{ projects: Project[] }>("GET", "/api/host/projects?machines=1");
-      return say(given, projects, projects.length === 0 ? "No projects yet" : table(projects.map(projectRow), ["id", "name", "channel", "cloud", "machines", "locked by", "changed"]));
+      const [{ projects }, names] = await Promise.all([api<{ projects: Project[] }>("GET", "/api/host/projects?machines=1"), given.json ? new Map<string, string>() : channelNames()]);
+      return say(given, projects, projectsTable(projects, names));
     }
     case "project":
       if (first === undefined) throw new Error("usage: edit project <id>");
@@ -527,17 +555,31 @@ interface Project {
   machines?: { machine: string; bytes: number; complete: boolean; lastSeen: number }[];
 }
 
-function projectRow(one: Project): Record<string, unknown> {
-  const machines = (one.machines ?? []).map((where) => `${where.machine}${where.complete ? "" : "*"}`);
-  return {
-    id: one.short,
-    name: one.name.length > 40 ? `${one.name.slice(0, 39)}…` : one.name,
-    channel: one.channel ?? "",
-    cloud: one.cloud ? "cloud" : "",
-    machines: machines.length > 0 ? machines.join(",") : one.here ? "here" : "",
-    "locked by": one.locked_by ?? "",
-    changed: ago(one.modified_ms),
-  };
+/**
+ * `edit projects`: a line each, whatever the terminal's width: its name cut first, then where its footage is, then its
+ * channel (by name); who's editing it only when someone is. A machine holding only part of its footage is marked `*`,
+ * said under the table; one not in the cloud, on this machine alone, "only".
+ */
+export function projectsTable(projects: Project[], channels: Map<string, string>, room = width()): string {
+  if (projects.length === 0) return "No projects yet";
+  let partly = false;
+  const rows = projects.map((one) => {
+    // Those holding all of it first: a cell cut in the middle keeps its end, and a partial one's `*` with it.
+    const machines = [...(one.machines ?? [])].sort((a, b) => Number(b.complete) - Number(a.complete)).map((where) => {
+      partly ||= !where.complete;
+      return `${machineWords(where.machine)}${where.complete ? "" : "*"}`;
+    });
+    return {
+      id: one.short,
+      name: one.name,
+      channel: one.channel === null ? "" : (channels.get(one.channel) ?? one.channel),
+      footage: machines.length > 0 ? machines.join(", ") : one.here ? `${thisMachine()}${one.cloud ? "" : " only"}` : "",
+      "editing on": machineWords(one.locked_by),
+      changed: ago(one.modified_ms),
+    };
+  });
+  const listed = table(rows, ["id", "name", "channel", "footage", "editing on", "changed"], ["name", "footage", "channel", "editing on"], room, ["editing on", "footage", "channel"], ["footage", "editing on"]);
+  return partly && listed.includes("*") ? `${listed}\n* holds part of its footage` : listed;
 }
 
 async function status(given: Flags): Promise<void> {
@@ -637,18 +679,18 @@ async function project(given: Flags, query: string): Promise<void> {
   const { getState, farmTasks, stateLines } = await import("./cli_project.ts");
   // Which voice spoke each cut-in's take (cli_narration.ts, #45); none for a project not here.
   const { narrationOf, narrationLines } = await import("./cli_narration.ts");
-  const [state, tasks, narration] = await Promise.all([getState(found.id).catch(() => null), farmTasks(), narrationOf(found.id).catch(() => null)]);
+  const [state, tasks, narration, channels] = await Promise.all([getState(found.id).catch(() => null), farmTasks(), narrationOf(found.id).catch(() => null), given.json ? new Map<string, string>() : channelNames()]);
   const farm = tasks.filter((task) => task.projectId === found.id);
   const one = projects.find((row) => row.id === found.id)!;
   const own = jobs.filter((job) => job.project === found.id);
   const value = { ...one, exports, review: review?.review?.url ?? null, jobs: own, state, tasks: farm, narration };
   const lines = [
     `${one.name} · ${one.short} · ${one.id}`,
-    `Channel ${one.channel ?? "none"} · ${one.cloud ? `cloud${one.locked_by !== null ? `, being edited on ${one.locked_by}` : ""}` : "this machine only"} · changed ${ago(one.modified_ms) || "?"} ago${one.edited_on == null ? "" : one.edited_on === "here" ? " here" : ` on ${one.edited_on}`}`,
-    `Footage: ${(one.machines ?? []).map((where) => `${where.machine} ${size(where.bytes)}${where.complete ? "" : " (partly)"}`).join(", ") || (one.here ? "here" : one.cloud ? "in the cloud, on no computer whole" : "not on any machine yet")}`,
+    `Channel ${one.channel === null ? "none" : (channels.get(one.channel) ?? one.channel)} · ${one.cloud ? `cloud${one.locked_by !== null ? `, being edited on ${machineWords(one.locked_by)}` : ""}` : `${thisMachine()} only`} · changed ${ago(one.modified_ms) || "?"} ago${one.edited_on == null ? "" : ` on ${machineWords(one.edited_on)}`}`,
+    `Footage: ${(one.machines ?? []).map((where) => `${machineWords(where.machine)} ${size(where.bytes)}${where.complete ? "" : " (partly)"}`).join(", ") || (one.here ? thisMachine() : one.cloud ? "in the cloud, on no computer whole" : "not on any machine yet")}`,
     ...(value.review !== null ? [`Review: ${value.review}`] : []),
     ...(exports.length > 0 ? ["Exports:", table(exports.slice(0, 5).map((made) => ({ file: made.missing ? `${made.name} (gone)` : made.path, size: made.bytes === null ? "" : size(made.bytes), when: `${ago(made.finished_ms)} ago` })), ["file", "size", "when"])] : []),
-    ...(own.length > 0 ? ["Jobs:", table(own.map((job) => ({ key: job.key, state: job.state, step: job.step ?? "" })), ["key", "state", "step"])] : []),
+    ...(own.length > 0 ? ["Jobs:", table(own.map((job) => ({ key: job.key, state: job.state, step: job.step ?? "" })), ["key", "state", "step"], ["step", "key"])] : []),
     ...(narration === null ? [] : narrationLines(narration)),
     ...(state === null ? [] : stateLines(state, farm)),
   ];
@@ -710,8 +752,29 @@ async function openProject(given: Flags, query: string): Promise<void> {
   say(given, { opened: found.id }, `Opened ${found.name} (${found.shortId})`);
 }
 
+type Job = { key: string; short: string; kind: string; state: string; step?: string; updated_ms: number; error?: string; why?: string; given_up?: string; progress?: number; eta_s?: number };
+
+/** `edit jobs`: a line each; the key whole as long as it can be (it's what `edit jobs cancel` takes, a prefix too). */
+export function jobsTable(jobs: Job[], room = width()): string {
+  if (jobs.length === 0) return "No jobs";
+  return table(
+    jobs.map((job) => ({
+      key: job.key,
+      project: job.short,
+      state: job.state,
+      step: `${job.step ?? ""}${job.progress === undefined ? "" : ` ${Math.round(job.progress * 100)}%`}`.trim(),
+      left: job.eta_s === undefined ? "" : job.eta_s < 90 ? `${job.eta_s} s` : job.eta_s < 5400 ? `${Math.round(job.eta_s / 60)} min` : `${(job.eta_s / 3600).toFixed(1)} h`,
+      updated: ago(job.updated_ms),
+      why: job.error ?? job.why ?? job.given_up ?? "",
+    })),
+    ["key", "project", "state", "step", "left", "updated", "why"],
+    ["why", "step", "key"],
+    room,
+    ["updated", "left", "why"],
+  );
+}
+
 async function jobsCommand(given: Flags, what: string | undefined, key: string | undefined): Promise<void> {
-  type Job = { key: string; short: string; kind: string; state: string; step?: string; updated_ms: number; error?: string; why?: string; given_up?: string; progress?: number; eta_s?: number };
   const { jobs } = await api<{ jobs: Job[] }>("GET", "/api/host/jobs");
   if (what === "cancel") {
     if (key === undefined) throw new Error("usage: edit jobs cancel <key>");
@@ -721,24 +784,7 @@ async function jobsCommand(given: Flags, what: string | undefined, key: string |
     return say(given, done, `Cancelled ${done.cancelled}${cancelWords(done)}`);
   }
   if (what !== undefined) throw new Error("usage: edit jobs [cancel <key>]");
-  say(
-    given,
-    jobs,
-    jobs.length === 0
-      ? "No jobs"
-      : table(
-          jobs.map((job) => ({
-            key: job.key,
-            project: job.short,
-            state: job.state,
-            step: `${job.step ?? ""}${job.progress === undefined ? "" : ` ${Math.round(job.progress * 100)}%`}`.trim(),
-            left: job.eta_s === undefined ? "" : job.eta_s < 90 ? `${job.eta_s} s` : job.eta_s < 5400 ? `${Math.round(job.eta_s / 60)} min` : `${(job.eta_s / 3600).toFixed(1)} h`,
-            updated: ago(job.updated_ms),
-            why: job.error ?? job.why ?? job.given_up ?? "",
-          })),
-          ["key", "project", "state", "step", "left", "updated", "why"],
-        ),
-  );
+  say(given, jobs, jobsTable(jobs));
 }
 
 /** The desktop app: the same server, in this process, with a window onto it (on Linux, Chrome's). */

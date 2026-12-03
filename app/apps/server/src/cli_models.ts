@@ -4,7 +4,7 @@
 // alias with the id it resolves to, its name and the efforts it takes; Edit's default for an edit's turn; and what
 // each chat's latest turn ran on and spent. `--refresh` asks Claude Code for the list now.
 
-import { ago, api, checkFlags, flags, table, turnWords, wantHelp } from "./cli_client.ts";
+import { ago, api, checkFlags, flags, table, turnWords, wantHelp, width } from "./cli_client.ts";
 import { shortId } from "./short_id.ts";
 
 const USAGE = "usage: edit models [--refresh] [--json]";
@@ -37,6 +37,9 @@ export async function run(args: string[]): Promise<void> {
     table(
       models.rows.map((row) => ({ model: `${row.alias}${isDefault(row) ? " (default)" : ""}`, id: row.resolved === null || row.resolved === row.alias ? "" : row.resolved, name: row.name, efforts: row.efforts.join(" ") || "none" })),
       ["model", "id", "name", "efforts"],
+      ["efforts", "id", "model"],
+      width(),
+      ["name"],
     ),
     "",
     `Default for an edit's turn: ${models.default.name} (${models.default.model}), effort ${models.default.effort}; a project's own pick in the app's menu holds for it`,
@@ -51,6 +54,7 @@ export async function run(args: string[]): Promise<void> {
       table(
         models.used.slice(0, USED_MOST).map((one) => ({ project: label(one), turn: turnWords(one), when: one.ended === null ? "running" : `${ago(one.ended)} ago` })),
         ["project", "turn", "when"],
+        ["turn"],
       ),
     );
   }

@@ -22,6 +22,7 @@ import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
 import * as effects from "./effects.ts";
 import * as events from "./events.ts";
+import * as exportSteps from "./export_steps.ts";
 import { taskHere, tasksHere } from "./farm/here.ts";
 import { backendFor } from "./farm/routes.ts";
 import * as firstPrompt from "./first_prompt.ts";
@@ -412,6 +413,9 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       const stop = stalled(job, "the export");
       if (stop !== null && !(job?.state === "failed" && job.updated_ms < spec.since - RECENT_MS)) return stop;
       const row = app.exports.activity?.().find((one) => one.id === project);
+      // One held for its graphics' renders before it starts (export_steps.ts) is the newest, and isn't on the export line yet.
+      const held = exportSteps.exportNow(app, project);
+      if (held?.state === "queued" && row?.state !== "queued" && row?.state !== "running") return { state: "pending", line: `queued${held.waiting ? `: ${held.waiting}` : ""}`, data: { progress: 0 } };
       if (row !== undefined && (row.state === "queued" || row.state === "running")) {
         const left = progress.remainingMs(project, ["export"]);
         return { state: "pending", line: row.state === "queued" ? `queued${row.waiting ? `: ${row.waiting}` : ""}` : `exporting ${Math.round(row.progress * 100)}%${row.phase ? ` · ${row.phase}` : ""}${left ? ` · ${progress.about(left)} left` : ""}`, data: { progress: row.progress } };

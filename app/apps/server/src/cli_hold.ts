@@ -47,6 +47,7 @@ export async function run(args: string[]): Promise<void> {
       : table(
           held.map((one) => ({ id: shortId(one.id), name: one.name ?? "", rev: one.rev, kept: one.keeping.length > 0 ? one.keeping.join("; ") : one.confirmed ? "nothing: let go within a minute" : "a lock from before a restart: renewed or let go now" })),
           ["id", "name", "rev", "kept"],
+          ["kept", "name"],
         ),
   );
 }

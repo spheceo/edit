@@ -115,7 +115,7 @@ export function helpOf(one: Declared): string {
     type: typeOf(schema),
     what: name === "project_id" ? "The project (or --project <id>)." : (schema.description ?? ""),
   }));
-  return [`${one.name}: ${one.description}`, "", rows.length === 0 ? "No arguments." : table(rows, ["argument", "type", "what"]), "", `Example: ${exampleOf(one)}`, ...(READ_WITH[one.name] === undefined ? [] : [`To read it: ${READ_WITH[one.name]}`])].join("\n");
+  return [`${one.name}: ${one.description}`, "", rows.length === 0 ? "No arguments." : table(rows, ["argument", "type", "what"], ["what", "type"]), "", `Example: ${exampleOf(one)}`, ...(READ_WITH[one.name] === undefined ? [] : [`To read it: ${READ_WITH[one.name]}`])].join("\n");
 }
 
 const TOOL_USAGE = "usage: edit tool <name> ['<json>'] [--project <id>] [-o <file>], edit tool <name> --help, or edit tool --list";
@@ -127,7 +127,7 @@ async function tool(given: Flags): Promise<void> {
   if (given.has("list") || name === "help" || name === "list") {
     checkFlags(given, ["list"], TOOL_USAGE);
     const rows = TOOLS.map((one) => ({ name: one.name, what: firstLine(one.description) }));
-    console.log(given.json ? JSON.stringify(TOOLS.map((one) => ({ name: one.name, description: one.description })), null, 2) : `${table(rows, ["name", "what"])}\n${LIST_FOOTER}`);
+    console.log(given.json ? JSON.stringify(TOOLS.map((one) => ({ name: one.name, description: one.description })), null, 2) : `${table(rows, ["name", "what"], ["what"])}\n${LIST_FOOTER}`);
     return;
   }
   if (name === undefined) {

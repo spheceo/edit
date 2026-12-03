@@ -19,7 +19,7 @@ import * as youtube from "./youtube.ts";
 import * as youtubeSignIn from "./youtube_signin.ts";
 import * as problemReports from "./problem_reports.ts";
 import * as remoteControl from "./remote_control.ts";
-import { cloudKeyFor, deleteExport, listExports } from "./exports.ts";
+import { cloudKeyFor, deleteExport, exportCloudKey, listExports } from "./exports.ts";
 import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as localPreviews from "./local_previews.ts";
@@ -206,12 +206,14 @@ export function buildRouter(): Router<App> {
     .get("/api/projects/{id}/media/{media}/{kind}", mediaFile)
     .get("/api/projects/{id}/native-sources", (context) => nativeSources(context.app, liveOr404(context.app, context.params.id!).project))
     .get("/api/projects/{id}/frame/{frame}", framePng)
+    .post("/api/projects/{id}/frames", framesToFolder)
     .post("/api/projects/{id}/export", startExport)
     // The export as its events said it last, for a page that was away when one went (export_steps.ts `exportNow`).
     .get("/api/projects/{id}/export", ({ app, params }) => json({ export: exportSteps.exportNow(app, params.id!) }))
     .post("/api/projects/{id}/export/cancel", cancelExport)
     .post("/api/projects/{id}/export/retry", retryExport)
     .get("/api/projects/{id}/exports", projectExports)
+    .get("/api/projects/{id}/exports/cloud", exportInCloud)
     // Problem reports (problem_reports.ts): the Macs' own and the agent's, pulled by an admin.
     // Every Mac's latest report (problem_reports.latest), whether it's on or not.
     .get("/api/reports/latest", async ({ app }) => {
@@ -993,34 +995,38 @@ async function timelineFrames(context: Context, media: Model.Media): Promise<Res
  */
 const uiFrames = new Semaphore(4);
 
+/**
+ * `frames` of the edit as PNGs, as its Export draws them: a graphic whose render isn't of its code yet drawn live in
+ * it, as the agent's frames are (effect_frames.ts, #48); as ever when that can't be. At most `max` px on the long side
+ * (0: the edit's own size). Whether any graphic was drawn live (its code changes without the project's version).
+ */
+async function drawFrames(app: App, live: ReturnType<typeof liveOr404>, frames: number[], max: number): Promise<{ images: { data: Uint8Array }[]; drawnLive: boolean }> {
+  try {
+    const drawn = await uiFrames.with(() => effectFrames.render(app, live, frames, { maxSide: max, priority: "ui", encode: "png" })).catch((error: unknown) => {
+      diag.warn("effects", `${live.project.id}: frames ${frames[0]}… with their graphics drawn live: ${diag.messageOf(error)}`);
+      return null;
+    });
+    await seams.cloudMedia.restoreStills(app, live.project);
+    const images = drawn?.images ?? await withProjectAsync(
+      live.project.id,
+      live.rev,
+      () => jsonForSerde(live.project),
+      (project) =>
+        uiFrames.with(() => app.native.renderFrames({ project, frames, maxSide: max, priority: "ui", encode: "png" })),
+    );
+    return { images, drawnLive: (drawn?.images ?? null) !== null };
+  } catch (error) {
+    throw new ApiError(500, diag.messageOf(error));
+  }
+}
+
 async function framePng(context: Context): Promise<Response> {
   const { app, params } = context;
   const text = params.frame!.replace(/(\.png)+$/, "");
   if (!/^[+-]?\d+$/.test(text)) throw bad("frame must be a number");
   const frame = Number(text);
   const max = u32Query(context, "max");
-  const live = liveOr404(app, params.id!);
-  let images;
-  let drawnLive = false;
-  try {
-    // A graphic whose render isn't of its code yet drawn live in it, as the agent's frames are (effect_frames.ts, #48); as
-    // ever when that can't be.
-    const drawn = await uiFrames.with(() => effectFrames.render(app, live, [frame], { maxSide: max ?? 0, priority: "ui", encode: "png" })).catch((error: unknown) => {
-      diag.warn("effects", `${live.project.id}: frame ${frame} with its graphics drawn live: ${diag.messageOf(error)}`);
-      return null;
-    });
-    drawnLive = (drawn?.images ?? null) !== null;
-    await seams.cloudMedia.restoreStills(app, live.project);
-    images = drawn?.images ?? await withProjectAsync(
-      live.project.id,
-      live.rev,
-      () => jsonForSerde(live.project),
-      (project) =>
-        uiFrames.with(() => app.native.renderFrames({ project, frames: [frame], maxSide: max ?? 0, priority: "ui", encode: "png" })),
-    );
-  } catch (error) {
-    throw new ApiError(500, diag.messageOf(error));
-  }
+  const { images, drawnLive } = await drawFrames(app, liveOr404(app, params.id!), [frame], max ?? 0);
   const image = images[0];
   if (image === undefined) throw new ApiError(500, "the frame didn't render");
   // `v` names the project's version (its modified time): a picture of it can
@@ -1029,6 +1035,48 @@ async function framePng(context: Context): Promise<Response> {
   // Not one with a graphic drawn live: its code changes without the project's version.
   if (context.query.has("v") && !drawnLive) headers["cache-control"] = "private, max-age=86400";
   return new Response(image.data, { headers });
+}
+
+/** The most frames `framesToFolder` draws in one call: a few seconds' work, a few hundred MB at most. */
+const FRAMES_AT_ONCE = 48;
+
+/**
+ * `edit frames` (cli_make.ts): `frames` of the edit drawn in one pass (a stretch decoded once, not seeked frame by
+ * frame) and written as PNGs into `dir` on this machine, `<prefix>f<frame, 6 digits>.png`. Their paths, in order.
+ */
+async function framesToFolder(context: Context): Promise<Response> {
+  const { app, params } = context;
+  const given = await body(context);
+  const frames = given.frames;
+  if (!Array.isArray(frames) || frames.length === 0 || frames.length > FRAMES_AT_ONCE || !frames.every((one) => Number.isInteger(one) && (one as number) >= 0)) throw bad(`frames: 1 to ${FRAMES_AT_ONCE} frame numbers`);
+  const dir = expandHome(field<string>(given, "dir", "string", true));
+  const prefix = (field<string>(given, "prefix", "string") ?? "").replace(/[/\\]/gu, "-");
+  const live = liveOr404(app, params.id!);
+  await folderAccess.reachForRoute([dir]);
+  const { images } = await drawFrames(app, live, frames as number[], 0);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const files = await Promise.all(
+    images.map(async (image, at) => {
+      const file = join(dir, `${prefix}f${String(frames[at]).padStart(6, "0")}.png`);
+      await fs.promises.writeFile(file, image.data);
+      return file;
+    }),
+  );
+  return json({ files });
+}
+
+/**
+ * An export made on another machine (a farm task's result names its file there), by its file's name: its copy in the
+ * cloud, which that machine puts up once it's done (exports.ts `archiveFinished`), as a link to fetch it by and its
+ * size; 404 until it's there.
+ */
+async function exportInCloud(context: Context): Promise<Response> {
+  const name = fileName(requiredQuery(context, "name"));
+  if (name === null || name === "") throw bad("name: the export's file name");
+  const key = exportCloudKey(context.params.id!, name);
+  const there = await cloud.head(key).catch(() => null);
+  if (there === null) throw notFound(`${name} isn't in the cloud yet`);
+  return json({ url: await cloud.presign(key, "GET"), bytes: there.size });
 }
 
 async function startExport(context: Context): Promise<Response> {

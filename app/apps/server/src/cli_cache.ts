@@ -9,7 +9,7 @@
 // Kenobi, Dec 1: `edit cache clean` said "Cleaned 0 files: 0 B freed" with 48 GB cached at 98% disk, and nothing said
 // why; the person deleted 2 GB of originals by hand.
 
-import { ago, api, checkFlags, flags, resolveProject, size, table, target, wantHelp } from "./cli_client.ts";
+import { ago, api, checkFlags, flags, resolveProject, size, table, target, wantHelp, width } from "./cli_client.ts";
 import { join } from "./paths.ts";
 import { shortId } from "./short_id.ts";
 
@@ -85,10 +85,7 @@ function head(view: View): string {
   return `The cache holds ${size(view.bytes)} (${view.dir}) · ${size(view.free)} free on its disk, Edit keeps ${size(view.keepFree)} free`;
 }
 
-/** A name a table row holds: the first 36 letters. */
-const short = (name: string | null): string => (name === null ? "" : name.length > 36 ? `${name.slice(0, 35)}…` : name);
-
-export function viewText(view: View, now = Date.now()): string {
+export function viewText(view: View, now = Date.now(), room = width()): string {
   const areas = table(
     view.areas.filter((one) => one.bytes >= 1_000_000).map((one) => ({ area: one.area, size: size(one.bytes) })),
     ["area", "size"],
@@ -98,7 +95,7 @@ export function viewText(view: View, now = Date.now()): string {
       .filter((one) => one.bytes >= 1_000_000)
       .map((one) => ({
         project: one.id === "" ? "(none)" : shortId(one.id),
-        name: one.id === "" ? "no project here uses these" : short(one.name),
+        name: one.id === "" ? "no project here uses these" : (one.name ?? ""),
         size: size(one.bytes),
         copies: size(one.copies),
         state: one.state,
@@ -106,6 +103,9 @@ export function viewText(view: View, now = Date.now()): string {
         why: one.why,
       })),
     ["project", "name", "size", "copies", "state", "opened", "why"],
+    ["why", "name"],
+    room,
+    ["copies", "opened", "state"],
   );
   return `${head(view)}\n\n${areas}\n\n${projects}\n\nedit cache clean frees what's safe now · --project <id> lets one go · --older-than 7d lets go what wasn't opened here in 7 days`;
 }

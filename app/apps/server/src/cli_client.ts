@@ -17,9 +17,12 @@
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
 
 import { DEFAULT_PORT, defaultHome, endOnce, hostOn, startOnce, startService, stopService } from "./host.ts";
 import { API_TOKEN_HEADER } from "./http/host.ts";
+import { name as machineName } from "./machine.ts";
 import { join } from "./paths.ts";
 import { matchProjects, shortId } from "./short_id.ts";
 import { compiled } from "./update.ts";
@@ -233,7 +236,7 @@ let ready: { port: number; base: string } | null = null;
 export async function server(opts: { start?: boolean; quiet?: boolean } = {}): Promise<{ port: number; base: string; started: boolean }> {
   const { port } = target;
   const base = `http://127.0.0.1:${port}`;
-  if (ready !== null) return { ...ready, started: false };
+  if (ready !== null && ready.port === port) return { ...ready, started: false };
   if (await listening(port)) {
     // Edit's own mark: it runs, however long it takes to answer. Without one, an Edit of another data folder (a
     // dev server on the same port) answers its health; anything else isn't Edit.
@@ -340,36 +343,82 @@ export async function api<T>(method: string, path: string, body?: unknown, waitM
   return value as T;
 }
 
+/** A call to the running server whose body (sent or answered) is a file's bytes, not JSON: its answer's bytes and type. */
+export async function apiBytes(method: string, path: string, body?: { bytes: Uint8Array; type: string }, waitMs = 10 * 60_000): Promise<{ bytes: Uint8Array; type: string }> {
+  const { base } = await server({ start: target.start ?? method !== "GET" });
+  const response = await fetch(`${base}${path}`, {
+    method,
+    headers: apiHeaders(body === undefined ? {} : { "content-type": body.type }),
+    ...(body === undefined ? {} : { body: body.bytes }),
+    signal: AbortSignal.timeout(waitMs),
+  });
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (!response.ok) {
+    const text = new TextDecoder().decode(bytes);
+    let value: unknown = text;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      // Plain words.
+    }
+    throw new Error(said(value, `${method} ${path}: ${response.status}`));
+  }
+  return { bytes, type: (response.headers.get("content-type") ?? "").split(";")[0]!.trim() };
+}
+
 /** The terminal's width when the output goes to one; none for a pipe or a file (a script reads whole lines). */
 export function width(): number {
   return process.stdout.isTTY === true && (process.stdout.columns ?? 0) > 0 ? process.stdout.columns : Number.POSITIVE_INFINITY;
 }
 
+/** `text` in at most `most` characters, cut in the middle with "…" (its start and end kept). */
+export const clipMiddle = (text: string, most: number): string => {
+  if (text.length <= most || most <= 1) return clip(text, most);
+  const end = Math.floor((most - 1) / 2);
+  return `${text.slice(0, most - 1 - end)}…${text.slice(text.length - end)}`;
+};
+
 /** `text` in at most `most` characters, cut with "…". */
 export const clip = (text: string, most: number): string => (text.length <= most ? text : most <= 1 ? text.slice(0, Math.max(0, most)) : `${text.slice(0, most - 1)}…`);
 
+/** How narrow a column `fit` may cut is cut only once every column `drop` names is gone: a name still reads at this width. */
+const READABLE = 16;
+
 /**
- * `rows` as an aligned plain table of `columns` (each row's value under that key), headed by the columns' names.
- * `fit`: the columns that may be cut so each row is one line of the terminal (`width`), the widest first; each keeps
- * at least its name's width or 8 characters, and a cell's line breaks become spaces.
+ * `rows` as an aligned plain table of `columns` (each row's value under that key), headed by the columns' names, each
+ * row one line of the terminal (`room`, `width()`; none in a pipe: whole lines). `fit`: the columns that may be cut
+ * (with "…"), the widest first, so they end up alike: first to READABLE, then, once the columns `drop` names (the
+ * least worth keeping first) are gone, to their name's width or 8. A column `drop` names is left out when it's empty
+ * in every row, at any width. `middle`: the columns cut in the middle, not at the end, where names differ at their
+ * ends ("Siphesihle’s MacBook Air" and "… Air M4"). A cell's line breaks become spaces.
  */
-export function table(rows: Record<string, unknown>[], columns: string[], fit: string[] = [], room = width()): string {
+export function table(rows: Record<string, unknown>[], columns: string[], fit: string[] = [], room = width(), drop: string[] = [], middle: string[] = []): string {
   const cell = (value: unknown) => (value === null || value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value));
-  const flat = (value: unknown) => (fit.length === 0 ? cell(value) : cell(value).replace(/\s*\n\s*/gu, " "));
-  const lines = [columns, ...rows.map((row) => columns.map((column) => flat(row[column])))];
-  const widths = columns.map((_, at) => Math.max(...lines.map((line) => line[at]!.length)));
-  // The widest of the columns to cut is narrowed first, a character at a time, so they end up alike (ties: `fit`'s order).
-  const cut = fit.map((name) => columns.indexOf(name)).filter((at) => at >= 0);
-  for (let over = widths.reduce((sum, one) => sum + one, 0) + 2 * (columns.length - 1) - room; over > 0; over--) {
-    const widest = cut.filter((at) => widths[at]! > Math.max(8, columns[at]!.length)).sort((a, b) => widths[b]! - widths[a]!)[0];
-    if (widest === undefined) break;
-    widths[widest]! -= 1;
+  const flat = (value: unknown) => (fit.length === 0 && drop.length === 0 ? cell(value) : cell(value).replace(/\s*\n\s*/gu, " "));
+  let shown = columns.filter((column) => !drop.includes(column) || rows.some((row) => flat(row[column]) !== ""));
+  const cutTo = (names: string[], floor: (name: string) => number) => {
+    const lines = [names, ...rows.map((row) => names.map((name) => flat(row[name])))];
+    const widths = names.map((_, at) => Math.max(...lines.map((line) => line[at]!.length)));
+    const cut = fit.map((name) => names.indexOf(name)).filter((at) => at >= 0);
+    let over = widths.reduce((sum, one) => sum + one, 0) + 2 * (names.length - 1) - room;
+    for (; over > 0; over--) {
+      const widest = cut.filter((at) => widths[at]! > floor(names[at]!)).sort((a, b) => widths[b]! - widths[a]!)[0];
+      if (widest === undefined) break;
+      widths[widest]! -= 1;
+    }
+    return { lines, widths, over };
+  };
+  const least = (name: string) => Math.max(8, name.length);
+  for (const name of drop) {
+    if (cutTo(shown, (one) => Math.max(READABLE, least(one))).over <= 0) break;
+    shown = shown.filter((one) => one !== name);
   }
-  return lines.map((line) => line.map((value, at) => clip(value, widths[at]!).padEnd(widths[at]!)).join("  ").trimEnd()).join("\n");
+  const { lines, widths } = cutTo(shown, least);
+  return lines.map((line) => line.map((value, at) => (middle.includes(shown[at]!) ? clipMiddle : clip)(value, widths[at]!).padEnd(widths[at]!)).join("  ").trimEnd()).join("\n");
 }
 
 /** Flags that take a value (`--on mac`); any other takes one only as `--name=value`. */
-const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--budget", "--model", "--effort", "--kinds", "--since", "--category", "--area", "--grep", "--level", "--job", "--mac", "--effect", "--timeout", "--then", "--idle", "--poll"]);
+const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--budget", "--model", "--effort", "--kinds", "--since", "--category", "--area", "--grep", "--level", "--job", "--mac", "--effect", "--timeout", "--then", "--idle", "--poll", "--every"]);
 
 /** Global flags accepted by every `edit` command. */
 const GLOBAL_FLAGS = new Set(["--port", "--home", "--json"]);
@@ -512,4 +561,57 @@ export function cancelWords(done: { kept?: string; dropped?: string }): string {
 export function turnWords(turn: { model?: string | null; effort?: string | null; budget_usd?: number | null; spent_usd?: number | null }): string {
   const money = turn.spent_usd != null ? `$${turn.spent_usd.toFixed(2)}${turn.budget_usd != null ? ` of $${turn.budget_usd}` : ""}` : turn.budget_usd != null ? `budget $${turn.budget_usd}` : "";
   return [turn.model ?? "", turn.effort ?? "", money].filter((one) => one !== "").join(" · ");
+}
+
+/**
+ * This machine as every command names it: its own name, as the farm and teammates know it (machine.ts), never "here"
+ * in one place and its name in another. A server's "here" (a project's last change, its footage) is said so too.
+ */
+export const thisMachine = (): string => machineName();
+export const machineWords = (said: string | null | undefined): string => (said === "here" ? thisMachine() : (said ?? ""));
+
+/** The channels' names by key ("ch-6f892b77d1" → "Sam's Compilations"); none known when the cloud doesn't answer: the key is shown. */
+export async function channelNames(): Promise<Map<string, string>> {
+  const { channels } = await api<{ channels: { key: string; title: string }[] }>("GET", "/api/channels").catch(() => ({ channels: [] as { key: string; title: string }[] }));
+  return new Map(channels.map((one) => [one.key, one.title]));
+}
+
+/** Where a command puts what it makes: `--out <dir>` (made), else a fresh folder in the temp directory named for it. */
+export function outDir(given: Pick<ParsedFlags, "get">, what: string): string {
+  const asked = given.get("out") ?? given.get("o");
+  if (asked !== undefined) {
+    fs.mkdirSync(asked, { recursive: true });
+    return path.resolve(asked);
+  }
+  return fs.mkdtempSync(path.join(os.tmpdir(), `edit-${what}-`));
+}
+
+/**
+ * Live progress of a command that makes something, on stderr (stdout keeps the paths it prints): on a terminal one
+ * line redrawn, a bar, its share and what it's on; otherwise a JSON line each time that changes
+ * (`{"progress":0.42,"on":"exporting"}`), for a script or an agent to read.
+ */
+export function progress(): { say(share: number | null, on: string): void; end(): void } {
+  const tty = process.stderr.isTTY === true;
+  let last = "";
+  let drawn = false;
+  return {
+    say(share, on) {
+      const part = share === null ? null : Math.max(0, Math.min(1, share));
+      if (!tty) {
+        const line = JSON.stringify({ progress: part === null ? null : Math.round(part * 1000) / 1000, on });
+        if (line !== last) process.stderr.write(`${line}\n`);
+        last = line;
+        return;
+      }
+      const room = Math.max(20, (process.stderr.columns ?? 80) - 1);
+      const bar = part === null ? "" : `[${"#".repeat(Math.round(part * 20)).padEnd(20, "-")}] ${String(Math.round(part * 100)).padStart(3)}%  `;
+      process.stderr.write(`\r\x1b[2K${clip(`${bar}${on}`, room)}`);
+      drawn = true;
+    },
+    end() {
+      if (drawn) process.stderr.write("\r\x1b[2K");
+      drawn = false;
+    },
+  };
 }

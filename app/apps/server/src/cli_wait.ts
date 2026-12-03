@@ -129,9 +129,10 @@ export const out = { progress: (line: string): void => void process.stderr.write
 
 /**
  * Follows one wait to its end, through a server that stops and comes back (said, and whether the work carried on).
- * The query is waits.ts `specOf`'s.
+ * The query is waits.ts `specOf`'s. `hear`: each status goes to it, not to `out.progress` (a command's own bar), and
+ * the events beside them aren't said.
  */
-export async function waitOn(query: Record<string, string>, timeoutMs: number | null): Promise<Waited> {
+export async function waitOn(query: Record<string, string>, timeoutMs: number | null, hear?: (status: Outcome) => void): Promise<Waited> {
   const timer = new AbortController();
   const deadline = timeoutMs === null ? null : setTimeout(() => timer.abort(), timeoutMs);
   let pid: number | null = null;
@@ -161,6 +162,11 @@ export async function waitOn(query: Record<string, string>, timeoutMs: number | 
               return;
             }
             const status = line.status as Outcome | undefined;
+            if (status !== undefined && hear !== undefined) {
+              back = false;
+              hear(status);
+              return;
+            }
             if (status !== undefined) {
               const words = back ? `the work carried on: ${status.line}` : status.line;
               back = false;
@@ -171,7 +177,7 @@ export async function waitOn(query: Record<string, string>, timeoutMs: number | 
             const event = line.event as events.EditEvent | undefined;
             if (event !== undefined) {
               if (event.kind === "server") reason = typeof event.data?.why === "string" ? event.data.why : event.text;
-              out.progress(events.line(event));
+              if (hear === undefined) out.progress(events.line(event));
               return;
             }
             if (line.end !== undefined) {
@@ -226,7 +232,7 @@ export function thenEnv(query: Record<string, string>, name: string | null, outc
 }
 
 /** Tells the desktop how a wait ended (`--notify`). */
-function tell(what: string, name: string | null, outcome: Outcome): void {
+export function tell(what: string, name: string | null, outcome: Outcome): void {
   const of = name === null ? what : `${what} of ${name}`;
   events.notify(outcome.state === "done" ? `Edit: ${of} done` : `Edit: ${of} ${outcome.state === "none" ? "not running" : "failed"}`, outcome.line);
 }
@@ -311,7 +317,7 @@ export async function run(args: string[]): Promise<void> {
       if (what !== undefined) throw new Error(WATCHES_USAGE);
       const { watches } = await api<{ watches: Watch[] }>("GET", "/api/watches");
       const ago = (ms: number) => `${Math.max(1, Math.round((Date.now() - ms) / 60_000))} min`;
-      console.log(given.json ? JSON.stringify(watches, null, 2) : watches.length === 0 ? "No watches (edit wait … --detach --notify makes one)" : table(watches.map((one) => ({ id: one.id, watching: one.title, for: ago(one.made), now: one.line ?? "" })), ["id", "watching", "for", "now"]));
+      console.log(given.json ? JSON.stringify(watches, null, 2) : watches.length === 0 ? "No watches (edit wait … --detach --notify makes one)" : table(watches.map((one) => ({ id: one.id, watching: one.title, for: ago(one.made), now: one.line ?? "" })), ["id", "watching", "for", "now"], ["now", "watching"]));
       return;
     }
     const [what, ref] = given.rest;

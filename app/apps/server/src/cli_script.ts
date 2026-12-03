@@ -7,7 +7,7 @@
 //   edit script proposals <id|link> [accept|reject] [<pid>…]  list, accept or reject pending wording proposals
 //   edit script share <id|link> [--wait]                 publish a new version to the review link
 
-import { ago, api, checkFlags, clip, flags, resolveWriterScript, table, wantHelp, width, type WriterScriptRef } from "./cli_client.ts";
+import { ago, api, channelNames, checkFlags, clip, flags, resolveWriterScript, table, wantHelp, width, type WriterScriptRef } from "./cli_client.ts";
 import { duration, waitAndSay } from "./cli_wait.ts";
 import { shortId } from "./short_id.ts";
 
@@ -73,22 +73,23 @@ function clock(ms: number): string {
   return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}:${rem}` : `${m}:${rem}`;
 }
 
-/** Formats `edit scripts` table. */
-export function scriptsTable(scripts: readonly WriterScriptRef[], room = width()): string {
+/** `edit scripts`: a line each, its channel by name; the title, review link and full id cut first, then left out from the full id. */
+export function scriptsTable(scripts: readonly WriterScriptRef[], room = width(), channels = new Map<string, string>()): string {
   if (scripts.length === 0) return "No Writer scripts yet";
   return table(
     scripts.map((one) => ({
       short: one.short,
       id: one.id,
       title: one.title,
-      channel: one.channel ?? "",
+      channel: one.channel === null ? "" : (channels.get(one.channel) ?? one.channel),
       status: one.building ? "working" : one.sharing ? "sharing" : one.proposalsCount > 0 ? `${one.status} (${one.proposalsCount} prop.)` : one.status,
       review: one.reviewUrl ?? "",
       changed: ago(one.updatedAt),
     })),
     ["short", "title", "channel", "status", "review", "changed", "id"],
-    ["title", "review", "id"],
+    ["title", "review", "id", "channel"],
     room,
+    ["id", "changed", "review"],
   );
 }
 
@@ -164,7 +165,7 @@ export async function run(args: string[]): Promise<void> {
     checkFlags(given, [], SCRIPTS_USAGE);
     if (given.rest.length > 0) throw new Error(SCRIPTS_USAGE);
     const { scripts } = await api<{ scripts: WriterScriptRef[] }>("GET", "/api/host/writer-scripts");
-    console.log(given.json ? JSON.stringify(scripts, null, 2) : scriptsTable(scripts));
+    console.log(given.json ? JSON.stringify(scripts, null, 2) : scriptsTable(scripts, width(), await channelNames()));
     return;
   }
   if (wantHelp(given)) {

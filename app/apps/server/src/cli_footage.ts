@@ -8,7 +8,7 @@
 //   idle         what a sweep of R2 would delete: footage no machine has read in 14 days (only a report: nothing is
 //                deleted; admins only)
 
-import { api, checkFlags, flags, resolveProject, table, wantHelp } from "./cli_client.ts";
+import { api, checkFlags, flags, resolveProject, table, thisMachine, wantHelp, width } from "./cli_client.ts";
 
 const gb = (bytes: number): string => `${(Math.max(0, bytes) / 1e9).toFixed(bytes < 10e9 ? 2 : 1)} GB`;
 const ago = (at: number, now = Date.now()): string => {
@@ -16,7 +16,7 @@ const ago = (at: number, now = Date.now()): string => {
   return seconds < 90 ? `${seconds}s ago` : seconds < 5400 ? `${Math.round(seconds / 60)}m ago` : `${Math.round(seconds / 3600)}h ago`;
 };
 
-interface Pulling {
+export interface Pulling {
   total: number;
   done: number;
   files: number;
@@ -24,7 +24,7 @@ interface Pulling {
   finished: boolean;
 }
 
-interface Footage {
+export interface Footage {
   here: { bytes: number; complete: boolean };
   where: { machine: string; bytes: number; complete: boolean; lastSeen: number }[] | null;
   whereError: string | null;
@@ -53,10 +53,7 @@ export async function run(args: string[]): Promise<void> {
   const path = `/api/projects/${encodeURIComponent(project.id)}/footage`;
   if (what === "where") {
     const footage = await api<Footage>("GET", `${path}/where`);
-    const rows = (footage.where ?? []).map((one) => ({ machine: one.machine, footage: gb(one.bytes), all: one.complete ? "yes" : "no", seen: ago(one.lastSeen) }));
-    const here = `Here: ${gb(footage.here.bytes)}${footage.here.complete ? ", all of what its timeline uses" : footage.here.bytes > 0 ? ", not all of what its timeline uses" : ""}.`;
-    const elsewhere = footage.where === null ? `Other machines: not known (${footage.whereError ?? "the farm didn't answer"}).` : rows.length === 0 ? "No machine says it holds any." : table(rows, ["machine", "footage", "all", "seen"]);
-    out(footage, `${project.name}\n${here}\n${elsewhere}`);
+    out(footage, `${project.name}\n${whereText(footage)}`);
     return;
   }
   if (what === "evict") {
@@ -80,6 +77,20 @@ export async function run(args: string[]): Promise<void> {
   if (state.error !== null) process.exitCode = 1;
 }
 
+/**
+ * Which machines hold a project's footage, a line each: this machine by its own name with what it holds now (not its
+ * last heartbeat's), the others as their heartbeats said.
+ */
+export function whereText(footage: Footage, room = width(), now = Date.now()): string {
+  const name = thisMachine();
+  const here = footage.here.bytes > 0 ? [{ machine: name, footage: gb(footage.here.bytes), all: footage.here.complete ? "yes" : "no", seen: "now" }] : [];
+  const others = (footage.where ?? []).filter((one) => one.machine !== name).map((one) => ({ machine: one.machine, footage: gb(one.bytes), all: one.complete ? "yes" : "no", seen: ago(one.lastSeen, now) }));
+  const rows = [...here, ...others];
+  const unknown = footage.where === null ? [`Other machines: not known (${footage.whereError ?? "the farm didn't answer"}).`] : [];
+  if (rows.length === 0) return [...unknown, "No machine holds any."].join("\n");
+  return [table(rows, ["machine", "footage", "all", "seen"], ["machine"], room, [], ["machine"]), ...unknown].join("\n");
+}
+
 function idleText(report: Record<string, unknown>): string {
   const count = Number(report.count ?? 0);
   const bytes = Number(report.bytes ?? 0);
@@ -87,6 +98,6 @@ function idleText(report: Record<string, unknown>): string {
   const at = typeof report.at === "number" ? new Date(report.at).toISOString().slice(0, 16).replace("T", " ") : "?";
   const lines = [`R2 footage nobody has read in ${Number(report.idleDays ?? 14)} days: ${count} objects, ${gb(bytes)} (reads counted since ${since}; report of ${at} UTC). Nothing is deleted.`];
   const biggest = Array.isArray(report.biggest) ? (report.biggest as { key: string; bytes: number; lastUsed: number | null }[]) : [];
-  if (biggest.length > 0) lines.push(table(biggest.map((one) => ({ key: one.key, size: gb(one.bytes), "last read": one.lastUsed === null ? "never seen" : ago(one.lastUsed) })), ["key", "size", "last read"]));
+  if (biggest.length > 0) lines.push(table(biggest.map((one) => ({ key: one.key, size: gb(one.bytes), "last read": one.lastUsed === null ? "never seen" : ago(one.lastUsed) })), ["key", "size", "last read"], ["key"]));
   return lines.join("\n");
 }

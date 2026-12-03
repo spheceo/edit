@@ -308,13 +308,20 @@ export function routes(router: Router<App>): void {
         const found = await cloud.get(params.id!);
         if (found === null) throw notFound("This thumbnail was deleted.");
         const { thumb } = found;
-        if (thumb.render !== null) return picture(await assets.cached(app.store.cacheDir(), thumb.render.key), assets.typeOf(thumb.render.key));
+        if (thumb.render !== null) {
+          // Its kept drawing gone from the cloud: drawn again below, as one never kept.
+          const kept = await assets.cached(app.store.cacheDir(), thumb.render.key).catch((error: unknown) => {
+            if (error instanceof cloud.Missing) return null;
+            throw error;
+          });
+          if (kept !== null) return picture(kept, assets.typeOf(thumb.render.key));
+        }
         // Changed with nobody's page open to draw it (Claude's undo, another Mac): drawn here, the canvas as it is, and kept.
         if (thumb.design.layers.length === 0) throw notFound("Nothing on it yet.");
         const { bytes } = await render.draw(contextOf(app).origin, thumb.id, thumb.design);
         const key = await cloud.put(thumb.id, bytes, "image/png", "png");
         await cloud.change(thumb.id, by(), (fresh) => {
-          if (fresh.render !== null || canonical(fresh.design) !== canonical(thumb.design)) return false;
+          if ((fresh.render !== null && fresh.render.key !== thumb.render?.key) || canonical(fresh.design) !== canonical(thumb.design)) return false;
           fresh.render = { key, at: Date.now() };
         });
         return picture(bytes, "image/png", "private, no-cache");

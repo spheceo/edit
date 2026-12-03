@@ -2247,10 +2247,28 @@ export function groupAlike(issues: Args[]): Args[] {
   return out;
 }
 
+// Agent context and review repeatedly read the same word timings. Bound retained
+// transcripts by both file bytes and entry count. A replaced or edited file
+// changes its stat fingerprint before the next tool reads it.
+const transcriptCache = new Map<string, { fingerprint: string; size: number; transcript: Transcript }>();
+const transcriptBudget = 16 * 1024 * 1024;
+let transcriptBytes = 0;
+
 /** A transcript file as it reads, or null. */
 function readTranscript(path: string): Transcript | null {
   let value: unknown;
+  let fingerprint: string;
+  let size: number;
   try {
+    const stat = fs.statSync(path, { bigint: true });
+    fingerprint = [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].join("/");
+    size = Number(stat.size);
+    const prior = transcriptCache.get(path);
+    if (prior?.fingerprint === fingerprint) return prior.transcript;
+    if (prior !== undefined) {
+      transcriptBytes -= prior.size;
+      transcriptCache.delete(path);
+    }
     value = serdeParse(fs.readFileSync(path, "utf8"));
   } catch {
     return null;
@@ -2263,7 +2281,17 @@ function readTranscript(path: string): Transcript | null {
     if (!isNull(own.speaker) && typeof own.speaker !== "string") return null;
   }
   // YouTube's captions kept before Nov 11 are rough words: their ">>" turns aren't voices (kept_hearing.ts).
-  return asKept(value as Transcript);
+  const transcript = asKept(value as Transcript);
+  if (size <= transcriptBudget) {
+    for (const [key, entry] of transcriptCache) {
+      if (transcriptBytes + size <= transcriptBudget && transcriptCache.size < 128) break;
+      transcriptBytes -= entry.size;
+      transcriptCache.delete(key);
+    }
+    transcriptCache.set(path, { fingerprint, size, transcript });
+    transcriptBytes += size;
+  }
+  return transcript;
 }
 
 /** The transcripts already made for the project's media (footage only, or every file with sound: voice-overs too). */
@@ -2445,9 +2473,10 @@ export function editContext(app: App, found: Live, args: Args, preAudited?: Args
       .filter((id): id is string => typeof id === "string"),
   );
   const listedMedia = narrowed ? p.media.filter((own) => used.has(own.id)) : p.media;
+  const reused = reusedMedia(p);
   const media = listedMedia.map(
     (own) =>
-      `${own.id} ${debugKind(own)} ${fixed(own.duration, 1)}s${own.has_audio ? " sound" : ""} "${takeChars(own.name, 60)}"${cleanRow(p, own)}`,
+      `${own.id} ${debugKind(own)} ${fixed(own.duration, 1)}s${own.has_audio ? " sound" : ""} "${takeChars(own.name, 60)}"${cleanRow(reused, own)}`,
   );
   if (narrowed && listedMedia.length < p.media.length) media.push(`(${p.media.length - listedMedia.length} more media not used here)`);
   const fullAudit = (preAudited ?? audited(app, p, found.rev)) as Args & { issues: Args[] };
@@ -2557,9 +2586,9 @@ export function editContext(app: App, found: Live, args: Args, preAudited?: Args
 }
 
 /** A media row's overlay-cleaning status (`clean.ts`), when known. */
-function cleanRow(p: Project, media: Media): string {
+function cleanRow(reused: Set<string>, media: Media): string {
   if (media.cleaned_from) return ` · cleaned (from ${media.cleaned_from})`;
-  if (media.kind !== "video" || media.effect_key !== undefined || reusedMedia(p).has(media.id)) return "";
+  if (media.kind !== "video" || media.effect_key !== undefined || reused.has(media.id)) return "";
   const state = clean.readState(media.path);
   if (state === null || state.detections.length === 0) return "";
   const ids = state.detections.map((d) => d.id).join(", ");

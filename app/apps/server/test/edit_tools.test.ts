@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import { createApp, type App } from "../src/app.ts";
 import { Store } from "../src/store.ts";
 import { hooks as planHooks } from "../src/edit_plan.ts";
-import { addedClip, closeGaps, clipRow, EDITING_TOOLS, hooks, introLong, introWithoutArrest, lineSeconds, windowsUnderused, desktopsSparse, graphicsShort, registerEditingTools, resolveRefs } from "../src/edit_tools.ts";
+import { addedClip, cachedTranscripts, closeGaps, clipRow, EDITING_TOOLS, hooks, introLong, introWithoutArrest, lineSeconds, windowsUnderused, desktopsSparse, graphicsShort, registerEditingTools, resolveRefs } from "../src/edit_tools.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { unregistered } from "../src/mcp/registry.ts";
 import type { Project } from "../src/model.ts";
@@ -258,6 +258,28 @@ test("a project too big to send whole gives its clips up to the budget and says 
   expect(cut.project.clips.length).toBe(cut.clips_shown.shown);
   const after = JSON.parse(await said(app, "get_project", { start: cut.clips_shown.next_start_seconds })) as { project: Project };
   expect(after.project.clips[0]!.start).toBe(Math.round(cut.clips_shown.next_start_seconds * 30));
+});
+
+test("agent reads pick up replaced, removed and repaired transcripts", () => {
+  const { app, id, fixture } = setUp("transcript-refresh");
+  const path = fixture.dir + "/source.mp4";
+  write(path, "");
+  const project = structuredClone(projectOf(app, id));
+  project.media.push(media({ id: "m", kind: "video", name: "source", path, duration: 1, has_audio: true }));
+  const transcript = app.media.paths(path).transcript;
+  const words = (text: string) => JSON.stringify({ model: "scribe", words: [{ text, start: 0, end: 1 }] });
+  const read = () => cachedTranscripts(app, project, true).get("m")?.words[0]?.text;
+  write(transcript, words("one"));
+  expect(read()).toBe("one");
+  write(transcript + ".next", words("two"));
+  fs.renameSync(transcript + ".next", transcript);
+  expect(read()).toBe("two");
+  fs.unlinkSync(transcript);
+  expect(read()).toBeUndefined();
+  write(transcript, "{");
+  expect(read()).toBeUndefined();
+  write(transcript, words("new"));
+  expect(read()).toBe("new");
 });
 
 test("markers, the project and the edit context read back as JSON", async () => {

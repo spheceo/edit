@@ -68,26 +68,14 @@ export type Reuse = { url: string; title: string; after: number; footage?: strin
 export type MissingRecording = { id: string; title: string; error: string; tries: number; nextAt: number; asked?: boolean };
 
 export type Decision =
-  /** Asked only by an Edit from before Nov 18: an import now carries on past a recording that fails (`Script.missing`), and one stopped on this moves on by itself. */
-  | { kind: "failed_recordings"; summary: string; failed: { id: string; title: string; error: string }[]; total: number }
-  /** Asked only by an Edit from before Nov 18, when a case took at most 60 recordings and 20 hours: its limits are no longer read. */
-  | {
-      kind: "too_much";
-      summary: string;
-      files: { id: string; title: string; size: number; durationMs: number | null; audio: boolean; tooLong?: boolean }[];
-      maxFiles?: number;
-      maxMs?: number;
-    }
   | { kind: "no_speech"; summary: string; reason: "no_audio" | "no_words" };
 
 export type Choice =
   | { kind: "retry" }
-  | { kind: "skip_failed" }
   /** Footage that didn't come in (`Script.missing`): tried again now. */
   | { kind: "retry_missing" }
   /** The producer goes on without that recording (confirmed): it's left out for good, never asked about again. */
   | { kind: "skip_missing"; id: string }
-  | { kind: "select"; ids: string[] }
   | { kind: "no_transcript" }
   /** A video that failed, given another link (a Drive copy of a YouTube video that won't download): `id` the failed one's, or none for the script's own video. */
   | { kind: "replace"; id?: string; url: string }

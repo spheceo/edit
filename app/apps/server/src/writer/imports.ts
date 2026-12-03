@@ -565,33 +565,7 @@ export async function resume(app: App, data: string, id: string, choice: Choice,
       store.write(dir, script);
       return script;
     }
-    if (choice.kind === "skip_failed" && decision?.kind === "failed_recordings") {
-      if (script.sourceKind === "compilation") {
-        const videos = parts.readVideos(dir);
-        if (videos === null) throw new Error("This compilation has lost its list of videos. Retry it.");
-        for (const item of decision.failed) {
-          if (!videos.skipped.includes(item.id)) videos.skipped.push(item.id);
-          note(script, `Left out ${item.title}: ${item.error}`);
-        }
-        parts.writeVideos(dir, videos);
-      } else {
-        const manifest = parts.readManifest(dir);
-        if (manifest === null) throw new Error("This import has lost its list of recordings. Retry it.");
-        for (const item of decision.failed) {
-          if (!manifest.skipped.includes(item.id)) manifest.skipped.push(item.id);
-          note(script, `Left out ${item.title}: ${item.error}`);
-        }
-        parts.writeManifest(dir, manifest);
-      }
-    } else if (choice.kind === "select" && decision?.kind === "too_much") {
-      // Asked only by an Edit from before Nov 18, when a case had limits: Retry brings every recording in, and this the ones chosen.
-      const manifest = parts.readManifest(dir);
-      if (manifest === null) throw new Error("This import has lost its list of recordings. Retry it.");
-      const chosen = manifest.recordings.filter((recording) => choice.ids.includes(recording.id));
-      if (chosen.length === 0 || chosen.length !== choice.ids.length) throw new Error("Choose at least one recording from this folder.");
-      manifest.chosen = choice.ids;
-      parts.writeManifest(dir, manifest);
-    } else if (choice.kind === "no_transcript" && decision?.kind === "no_speech") script.noSpeech = true;
+    if (choice.kind === "no_transcript" && decision?.kind === "no_speech") script.noSpeech = true;
     else if (choice.kind === "replace") replaceSource(dir, script, choice.id ?? null, choice.url.trim());
     else if (choice.kind !== "retry") throw new Error("That answer doesn't fit what this import asked.");
     delete script.decision;

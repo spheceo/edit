@@ -268,11 +268,6 @@ interface ShareArgs {
   replace?: boolean;
   /** Said beside its export in the Exports panel ("Trying again after the update"). */
   note?: string;
-  /**
-   * A share an older build started by itself after a fix (Ready for changes): the request and the version. None is
-   * made now (Sphe, Nov 21), and one carried over from before isn't run (`resumeShareJob`).
-   */
-  fixes?: { reviewId: string | null; next: number };
   /** When the edit it shares was taken: the notes fixed before it are in the video, marked so when it's up (`markCarried`). */
   takenAt?: number;
   /** Exported first, with these settings and watermark; absent, an export already made is shared. */
@@ -389,7 +384,6 @@ export function carriedOn(home: string, projectId: string): boolean {
     // A failure weeks old is no longer what anyone waits for (Fable's last look, Nov 19).
     Date.now() - job.updated_ms < CARRY_ON_DAYS * 86_400_000 &&
     args !== undefined &&
-    args.fixes === undefined &&
     args.id !== undefined &&
     (args.export === undefined || (args.path !== undefined && args.path !== null))
   );
@@ -852,18 +846,6 @@ async function toldOf<T extends { version: number } | void>(app: App, projectId:
 export function resumeShareJob(app: App, job: jobs.Job): void {
   if (app.store.get(job.project) === null) throw new jobs.Gone("the project is gone");
   if (sharing.has(job.project)) return;
-  // An older build's share of its fixes, started by itself after a Ready for changes: not put up now that nothing is
-  // (Sphe, Nov 21: "it shouldn't just automatically publish as V2"). Its fixes are in the edit; the request on the
-  // page ends saying how they go up. Published already, it's done and carried on as one.
-  const fixes = (job.args as Partial<ShareArgs>).fixes;
-  if (fixes !== undefined && (job.args as Partial<ShareArgs>).published === undefined) {
-    jobs.end(app.store.home, job.key);
-    fs.rmSync(join(app.store.home, "jobs", `share-${job.project}.json`), { force: true });
-    wakeBehindShare(app.store.home, job.project);
-    diag.info("review", `${app.store.get(job.project)?.project.name ?? job.project}: an older build's share of its fixes (v${fixes.next}) isn't put up by itself; it goes up when someone shares it`);
-    void progress(fixes.reviewId, { state: "done", stage: FIXED_NOT_UP });
-    return;
-  }
   if (!cloud.enabled()) {
     jobs.settle(app.store.home, job.key, "failed", { error: "sharing needs Edit's cloud (sign in)", build: BUILD });
     wakeBehindShare(app.store.home, job.project);
@@ -2378,9 +2360,6 @@ export async function boxStills(home: string, projectId: string, shared: Shared 
 // is gone from the page on every build, so nothing asks a computer for
 // changes now: the feedback is pulled by asking the agent (`pullFeedback`).
 
-/** What a request an older build was fixing says on the page once its fix is done here (a stage: 120 characters at most). */
-export const FIXED_NOT_UP = "Fixed in Edit. The new version comes here once someone shares it from Edit.";
-
 /** Projects whose notes the agent is fixing here (pulled in the chat, or a fix carried over a restart). */
 const readying = new Set<string>();
 busy.register(() => (readying.size > 0 ? "a feedback fix" : sharing.size > 0 ? "a share" : null));
@@ -2413,13 +2392,6 @@ export async function checkIn(app: App): Promise<void> {
   const email = accounts.status().person as { email?: string } | null;
   // Busy is the whole Mac's: Script mode's work (Claude on a script, its imports) counts too.
   await cloud.mutation("reviews:checkIn", { machine: machine.id(), name: machine.name(), email: email?.email ?? null, busy: busyHere(app) });
-}
-
-/** How a Ready for changes an older build took is going, for its review page (`reviews:fixProgress`). Best effort. */
-async function progress(reviewId: string | null, given: { state?: "fixing" | "sharing" | "done" | "failed"; stage?: string; done?: number; total?: number; error?: string }): Promise<void> {
-  // A fix asked for in the chat (pull_feedback), the only kind this build starts, has no request on the page to report to.
-  if (reviewId === null) return;
-  await cloud.mutation("reviews:fixProgress", { machine: machine.id(), reviewId, ...given }).catch((error: unknown) => diag.warn("review", `saying how the fix is going: ${diag.messageOf(error)}`));
 }
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -2553,9 +2525,9 @@ export async function pullFeedback(app: App, projectId: string, again = false, o
     if (caller.inApp) {
       reviewGuard.reviewTurnNow(projectId);
       readying.add(projectId);
-      noteFix(home, projectId, { reviewId: null, noteIds: ids, before, at: Date.now() });
+      noteFix(home, projectId, { noteIds: ids, before, at: Date.now() });
       diag.info("review", `${live.project.name}: asked in the chat: the agent is fixing ${mine.length} review note(s)`);
-      void followFix(app, projectId, null, ids)
+      void followFix(app, projectId, ids)
         .catch((error: unknown) => diag.warn("review", `${live.project.name}: the pulled feedback: ${diag.messageOf(error)}`))
         .finally(() => {
           noteFix(home, projectId, null);
@@ -2606,8 +2578,8 @@ async function peekFeedback(app: App, projectId: string, again: boolean): Promis
   return parts.join("\n\n");
 }
 
-/** A fix under way (jobs.json kind `fix`), kept for a restart; `reviewId`: an older build's Ready for changes (one pulled in the chat: null). `before` (the edit as it began) and `reshare` aren't read any more. */
-type Taken = { reviewId: string | null; noteIds: string[]; before: string; at: number; reshare?: boolean };
+/** A fix under way (jobs.json kind `fix`), kept for a restart. `before` (the edit as it began) and `reshare` aren't read any more. */
+type Taken = { noteIds: string[]; before: string; at: number; reshare?: boolean };
 
 function noteFix(home: string, project: string, taken: Taken | null): void {
   try {
@@ -2625,9 +2597,8 @@ function noteFix(home: string, project: string, taken: Taken | null): void {
  * the agent's turn carries on by itself (its own `turn` job), and this follows
  * it to its end as the run before would have (Oct 30: one stayed at
  * "starting…" on the page after a restart), sending back the notes it leaves
- * unanswered, and shares nothing (Sphe, Nov 21), even for an older build's
- * Ready for changes, whose page then says how it goes up (`FIXED_NOT_UP`). It
- * first gives the turn a moment to carry on, so it's never taken for ended.
+ * unanswered, and shares nothing (Sphe, Nov 21). It first gives the turn a
+ * moment to carry on, so it's never taken for ended.
  */
 export function resumeFix(app: App, job: jobs.Job): void {
   const home = app.store.home;
@@ -2639,11 +2610,8 @@ export function resumeFix(app: App, job: jobs.Job): void {
   readying.add(project);
   diag.info("review", `${project}: following the feedback fix a restart cut short`);
   void pause(Math.min(30_000, followMs * 6))
-    .then(() => followFix(app, project, taken.reviewId, taken.noteIds, followMs))
-    .catch(async (error: unknown) => {
-      diag.warn("review", `${project}: the feedback fix: ${diag.messageOf(error)}`);
-      await progress(taken.reviewId, { state: "failed", error: diag.messageOf(error) });
-    })
+    .then(() => followFix(app, project, taken.noteIds, followMs))
+    .catch((error: unknown) => diag.warn("review", `${project}: the feedback fix: ${diag.messageOf(error)}`))
     .finally(() => {
       noteFix(home, project, null);
       readying.delete(project);
@@ -2693,24 +2661,15 @@ export function onLatest(home: string, project: string): Note[] {
  * (Dec 1, #28: the send-back started a $75 turn nobody asked for, on an
  * outside client's pull; Sphe: no automatic follow-ups, the team's prompts are
  * theirs). Notes that came in while it worked wait for the next pull, as any
- * do. `reviewId`: an older build's Ready for changes, carried over a restart:
- * its page is told how the fixes go up.
+ * do.
  */
-async function followFix(app: App, project: string, reviewId: string | null, noteIds: string[], every = followMs): Promise<void> {
+async function followFix(app: App, project: string, noteIds: string[], every = followMs): Promise<void> {
   const home = app.store.home;
-  const mine = noteIds.flatMap((id) => (read(home).notes[id] ? [read(home).notes[id]!] : []));
-  // Follow the turn to its end, saying how many notes are answered.
+  // Follow the turn to its end.
   const began = Date.now();
-  let said = 0;
   let quiet = 0;
   while (Date.now() - began < FIX_TURN_MS) {
     await pause(every);
-    const notes = read(home).notes;
-    const answered = mine.filter((note) => notes[note.id]?.fix !== undefined || notes[note.id]?.unfixed !== undefined).length;
-    if (answered !== said) {
-      said = answered;
-      await progress(reviewId, { stage: answered < mine.length ? `Fixing note ${answered + 1} of ${mine.length}` : "Checking the fixes", done: answered });
-    }
     // Ended when it's stopped running for two looks in a row (a queued message's turn may start between).
     quiet = turnOf(app, project).running === true ? 0 : quiet + 1;
     if (quiet >= 2) break;
@@ -2740,7 +2699,6 @@ async function followFix(app: App, project: string, reviewId: string | null, not
   const fixed = read(home).notes;
   const count = noteIds.filter((id) => fixed[id]?.fix !== undefined).length;
   diag.info("review", `${after.project.name}: the feedback fix ended (${count} of ${noteIds.length} note(s) fixed); nothing is shared until someone shares it`);
-  await progress(reviewId, { state: "done", stage: FIXED_NOT_UP });
 }
 
 // ---------------------------------------------------------------------------

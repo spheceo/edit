@@ -73,8 +73,9 @@ const REVIEW_CALLS = new Map<string, string>([
   ["reviews:reply", "mutation"], ["reviews:status", "mutation"], ["reviews:approve", "mutation"], ["reviews:note", "mutation"], ["reviews:deleteNote", "mutation"], ["reviews:setMeta", "mutation"],
   // The person sharing makes the newest export the only version, v1 (Edit's review/compress).
   ["reviews:compress", "mutation"],
-  // Ready for changes asked of a computer: it checks in (busy or not), takes or declines what's asked of it, and says how it's going.
-  ["reviews:checkIn", "mutation"], ["reviews:takeFix", "mutation"], ["reviews:declineFix", "mutation"], ["reviews:fixProgress", "mutation"], ["reviews:check", "mutation"],
+  // A computer checks in (busy or not) for accounts' Computers page. reviews:fixProgress stays while the last five
+  // nightlies include nightly-110, the last with the call in it (relay-old-clients.test.ts): it may go from nightly-116.
+  ["reviews:checkIn", "mutation"], ["reviews:check", "mutation"], ["reviews:fixProgress", "mutation"],
   // Deleting a review link for good (Sphe, Nov 1): anyone signed in who may work on the project.
   ["reviews:remove", "mutation"],
 ]);
@@ -594,8 +595,8 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     const actor = env.STAMP_CREATOR === "1" ? actorOf(found) : null;
     body.args = actor === null ? args : { ...args, actor };
   }
-  // Who set something aside on Home, noted or closed a lesson, or left a note on an edit, comes from the token too.
-  if (body.path === "edit:setLater" || body.path === "edit:noteLesson" || body.path === "edit:closeLesson" || body.path === "edit:addNote" || body.path === "edit:saveLibraryVersion" || body.path === "edit:setLibraryCurrent" || body.path === "edit:archiveLibrary" || body.path === "channels:saveChannel" || body.path === "channels:setChannel" || body.path === "channels:archiveChannel" || body.path === "channels:addPlaceholder" || body.path === "channels:linkChannel" || (body.path.startsWith("groups:") && body.path !== "groups:listGroups")) {
+  // Who set something aside on Home or left a note on an edit comes from the token too.
+  if (body.path === "edit:setLater" || body.path === "edit:addNote" || body.path === "edit:saveLibraryVersion" || body.path === "edit:setLibraryCurrent" || body.path === "edit:archiveLibrary" || body.path === "channels:saveChannel" || body.path === "channels:setChannel" || body.path === "channels:archiveChannel" || body.path === "channels:addPlaceholder" || body.path === "channels:linkChannel" || (body.path.startsWith("groups:") && body.path !== "groups:listGroups")) {
     const { actor: _sent, ...args } = (body.args ?? {}) as Record<string, unknown>;
     const actor = actorOf(found);
     body.args = actor === null ? args : { ...args, actor };

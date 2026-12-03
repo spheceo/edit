@@ -437,17 +437,10 @@ describe("relay cloud endpoints", () => {
     expect((await call("convex", { kind: "query", path: "edit:markSeen", args: { key: "edit:p1" } }, { token: SUBS, env: on })).status).toBe(403);
   });
 
-  it("the lessons inbox: who noted or closed a lesson comes from the token, never the caller", async () => {
-    const upstream = vi.fn(async () => Response.json({ status: "success", value: { id: "l1" } })); vi.stubGlobal("fetch", upstream);
-    const sent = () => JSON.parse(String((upstream.mock.calls.at(-1) as unknown as [string, RequestInit])[1].body));
-    const person = { sub: "person-t", name: "Some One", email: "someone@gmail.com", picture: "https://lh3.googleusercontent.com/a/someone=s96-c" };
-    await call("convex", { kind: "mutation", path: "edit:noteLesson", args: { lesson: "l", quote: "q", part: "intro", scope: "house", actor: { sub: "forged", name: "x" } } }, { token: NAMED });
-    expect(sent().args).toEqual({ lesson: "l", quote: "q", part: "intro", scope: "house", actor: person, token: "service-token" });
-    await call("convex", { kind: "mutation", path: "edit:closeLesson", args: { id: "l1", status: "taught", outcome: "intro.md" } }, { token: NAMED });
-    expect(sent().args).toEqual({ id: "l1", status: "taught", outcome: "intro.md", actor: person, token: "service-token" });
-    await call("convex", { kind: "query", path: "edit:listLessons", args: { all: true } }, { token: NAMED });
-    expect(sent()).toMatchObject({ path: "edit:listLessons", args: { all: true } });
-    expect((await call("convex", { kind: "query", path: "edit:noteLesson" }, { token: NAMED })).status).toBe(403);
+  it("the lessons inbox is retired (Dec 3): its calls are refused", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "success", value: null })));
+    for (const [kind, path] of [["query", "edit:listLessons"], ["mutation", "edit:noteLesson"], ["mutation", "edit:closeLesson"]])
+      expect((await call("convex", { kind, path, args: {} }, { token: NAMED })).status).toBe(403);
   });
 
   it("Edit's own notes: who left one comes from the token; a project's notes are for who may work on it", async () => {

@@ -1,13 +1,12 @@
 // A case takes all of its footage, however long (Sphe, Nov 18: for a good script every recording has to be
 // considered). Writer's limits, 60 recordings and 20 hours a case and 10 hours a recording, stopped JJ's 48-recording,
-// 23.4-hour Drive folder as "too_much"; a folder over them now comes in whole, and one an older Edit stopped carries
-// on with Retry. Drive's lengths here are what it claims (the limits were read from them); the files are short.
+// 23.4-hour Drive folder as "too_much"; a folder over them now comes in whole. Drive's lengths here are what it
+// claims (the limits were read from them); the files are short.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import { join } from "node:path";
 
-import type { Script } from "@edit/types/writer";
 
 import * as macSpeech from "../../src/mac_speech.ts";
 import { diskHooks } from "../../src/storage.ts";
@@ -17,7 +16,6 @@ import * as captionTurns from "../../src/writer/caption_turns.ts";
 import * as drive from "../../src/writer/drive.ts";
 import * as jobs from "../../src/jobs.ts";
 import * as imports from "../../src/writer/imports.ts";
-import * as parts from "../../src/writer/parts.ts";
 import * as store from "../../src/writer/store.ts";
 import { fixtureHome } from "../helpers/home.ts";
 import { MockServer } from "../mocks/server.ts";
@@ -91,64 +89,6 @@ test.skipIf(ffmpeg === null)("a Drive folder over Writer's limits (29 hours clai
 }, 120_000);
 
 /** A script as an Edit from before Nov 18 left it: stopped over a case's limits, its recordings listed, nothing come down yet. */
-function stoppedAsTooMuch(data: string): string {
-  const id = crypto.randomUUID();
-  const dir = store.scriptDir(data, id);
-  fs.mkdirSync(dir, { recursive: true });
-  const recordings = CLAIMED.map((ms, n) => ({ id: ids[n]!, name: `Recording ${n + 1}.mp4`, size: bytes[n]!.length, audio: false, claimedMs: ms, md5: null }));
-  parts.writeManifest(dir, { recordings, skipped: [] });
-  const now = Date.now();
-  const script: Script = {
-    id,
-    title: "Whole case",
-    sourceKind: "drive",
-    sourceUrl: URL_,
-    originalPath: "",
-    status: "needs_choice",
-    stage: "waiting",
-    progress: 5,
-    error: null,
-    durationMs: 0,
-    words: [],
-    clips: [],
-    overview: [],
-    parts: [],
-    notes: [],
-    kind: "interrogation",
-    revision: 1,
-    createdAt: now,
-    updatedAt: now,
-    proxyPath: null,
-    decision: {
-      kind: "too_much",
-      summary: "This folder holds more footage than one import takes. A case takes at most twenty hours of footage. Choose the recordings to bring in.",
-      files: recordings.map((one) => ({ id: one.id, title: one.name, size: one.size, durationMs: one.claimedMs, audio: false, tooLong: one.claimedMs > 10 * HOUR })),
-      maxFiles: 60,
-      maxMs: 20 * HOUR,
-    },
-  } as Script;
-  store.write(dir, script);
-  return id;
-}
-
-test.skipIf(ffmpeg === null)("an import an older Edit stopped as too much carries on whole with Retry, or with the recordings chosen", async () => {
-  const { app, cleanup } = fixtureHome("whole-case-retry");
-  try {
-    const data = store.dataDir(app.store.home);
-    const retried = await imports.resume(app, data, stoppedAsTooMuch(data), { kind: "retry" });
-    expect(retried.status).toBe("ready");
-    expect(retried.decision).toBeUndefined();
-    expect(retried.parts?.length).toBe(3);
-
-    // Two of the three chosen, the one over ten hours among them: no limit refuses it.
-    const chosen = await imports.resume(app, data, stoppedAsTooMuch(data), { kind: "select", ids: [ids[1]!, ids[2]!] });
-    expect(chosen.status).toBe("ready");
-    expect(chosen.parts?.map((part) => part.title)).toEqual(["Recording 2", "Recording 3"]);
-  } finally {
-    cleanup();
-  }
-}, 180_000);
-
 test("a case's room is counted by its length: its pieces, and the preview they're joined into or the longest recordings' stretches", () => {
   // Three recordings of 9, 11 and 9 hours: 29 h of pieces at ~450 MB an hour, and the three in stretches at once (more than the preview).
   expect(imports.previewRoom(CLAIMED.map((claimedMs) => ({ size: 1e9, claimedMs }))) / 1e9).toBeCloseTo(29 * 0.45 + 29 * 1.116, 1);

@@ -39,7 +39,6 @@ import { NewThumbnail } from "../thumbnails/new";
 import { Loader, Tile } from "./Logo";
 import { SetupCard } from "./SetupCard";
 import { StartedBy } from "./StartedBy";
-import { ChooseRecordings } from "./ChooseRecordings";
 import { StatusChips } from "./MemoryChip";
 import { UpdateButton } from "./UpdateButton";
 import { Button, ConfirmDialog, cx, Modal, ProgressRing, Pulse, spring, Switch } from "./ui";
@@ -1540,8 +1539,6 @@ export function ImportDialog({ id, writing, issues, onClose }: { id: string | nu
   const percent = done ? 100 : Math.floor(Math.max(0, Math.min(100, live ? creeping(live.id, live.percent, now, live.movedAt) : (shown?.percent ?? 0))));
   // Not moved for five minutes (and not waiting on a time of its own): said in place of a clock that kept counting.
   const still = live && live.retryAt === undefined ? stillLine(live.movedAt, now) : null;
-  // A folder an older Edit stopped as over a case's limits: its recordings to choose, all ticked, in place of the steps (nothing has come down yet).
-  const tooMuch = stopped?.decision?.kind === "too_much" ? stopped.decision : null;
   return (
     <Modal open={id !== null} onClose={onClose} width={560}>
       <div className="flex flex-col gap-5 p-6">
@@ -1551,7 +1548,7 @@ export function ImportDialog({ id, writing, issues, onClose }: { id: string | nu
             {stopped ? (
               <>
                 <StartedBy by={stopped.createdBy} size={20} className="shrink-0" />
-                {tooMuch ? "Choose the recordings to bring in." : `Stopped ${stageWords(stopped.stage)}. It waits here until it's answered.`}
+                {`Stopped ${stageWords(stopped.stage)}. It waits here until it's answered.`}
               </>
             ) : done ? (
               "The footage is in."
@@ -1560,55 +1557,49 @@ export function ImportDialog({ id, writing, issues, onClose }: { id: string | nu
             )}
           </p>
         </div>
-        {tooMuch && stopped ? (
-          <ChooseRecordings key={stopped.id} decision={tooMuch} onClose={onClose} onChoose={(ids) => answerIssue(stopped, { kind: "select", ids })} />
-        ) : (
-          <>
-            <div>
-              <div className="flex items-baseline gap-3">
-                <span className="text-[28px] font-semibold tabular">{percent}%</span>
-                <span className="truncate text-[13px] text-muted">{done ? "Ready" : stopped ? "Stopped" : shown?.detail || "Starting…"}</span>
-              </div>
-              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-raised">
-                <div className={cx("h-full rounded-full transition-[width] duration-500", stopped ? "bg-warning" : "bg-info")} style={{ width: `${percent}%` }} />
-              </div>
-            </div>
-            <ol className="flex flex-col gap-1">
-              {STEPS.map((candidate, index) => {
-                const state = index < at ? "done" : index === at ? "now" : "later";
-                return (
-                  <li key={candidate.key} className={cx("flex items-start gap-3 rounded-lg px-3 py-2", state === "now" && "bg-raised")}>
-                    <span className={cx("mt-1.5 size-2 shrink-0 rounded-full", state === "done" ? "bg-success" : state === "now" ? (stopped ? "bg-warning" : "animate-pulse bg-info") : "border border-line-strong")} />
-                    <div className="min-w-0 flex-1">
-                      <div className={cx("text-[13px] font-medium", state === "later" ? "text-muted" : "text-fg")}>{candidate.label}</div>
-                      <div className={cx("text-[12px]", state === "now" && stopped ? "whitespace-normal text-warning" : "truncate text-muted")}>{state === "now" && why ? why : state === "now" && shown?.detail ? shown.detail : candidate.hint}</div>
-                    </div>
-                    <span className="shrink-0 text-[12px] text-faint tabular">{state === "now" && !stopped && began[candidate.key] ? elapsed(now - began[candidate.key]!) : state === "done" ? "Done" : ""}</span>
-                  </li>
-                );
-              })}
-            </ol>
-            {/* One row: Close, and only what fits where it is (stopped: Replace and Retry; in: Open the script). */}
-            <div className="flex items-center gap-2">
-              <span className="mr-auto text-[12px] text-faint" title={stopped?.retryHelps === false ? NEEDS_A_FIX : undefined}>
-                {still ?? (began.start && !stopped && !done ? `Running for ${elapsed(now - began.start)}` : stopped?.retryHelps === false ? "Needs a fix in Edit before Retry." : "")}
-              </span>
-              <Button variant="ghost" onClick={onClose}>
-                Close
+        <div>
+          <div className="flex items-baseline gap-3">
+            <span className="text-[28px] font-semibold tabular">{percent}%</span>
+            <span className="truncate text-[13px] text-muted">{done ? "Ready" : stopped ? "Stopped" : shown?.detail || "Starting…"}</span>
+          </div>
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-raised">
+            <div className={cx("h-full rounded-full transition-[width] duration-500", stopped ? "bg-warning" : "bg-info")} style={{ width: `${percent}%` }} />
+          </div>
+        </div>
+        <ol className="flex flex-col gap-1">
+          {STEPS.map((candidate, index) => {
+            const state = index < at ? "done" : index === at ? "now" : "later";
+            return (
+              <li key={candidate.key} className={cx("flex items-start gap-3 rounded-lg px-3 py-2", state === "now" && "bg-raised")}>
+                <span className={cx("mt-1.5 size-2 shrink-0 rounded-full", state === "done" ? "bg-success" : state === "now" ? (stopped ? "bg-warning" : "animate-pulse bg-info") : "border border-line-strong")} />
+                <div className="min-w-0 flex-1">
+                  <div className={cx("text-[13px] font-medium", state === "later" ? "text-muted" : "text-fg")}>{candidate.label}</div>
+                  <div className={cx("text-[12px]", state === "now" && stopped ? "whitespace-normal text-warning" : "truncate text-muted")}>{state === "now" && why ? why : state === "now" && shown?.detail ? shown.detail : candidate.hint}</div>
+                </div>
+                <span className="shrink-0 text-[12px] text-faint tabular">{state === "now" && !stopped && began[candidate.key] ? elapsed(now - began[candidate.key]!) : state === "done" ? "Done" : ""}</span>
+              </li>
+            );
+          })}
+        </ol>
+        {/* One row: Close, and only what fits where it is (stopped: Replace and Retry; in: Open the script). */}
+        <div className="flex items-center gap-2">
+          <span className="mr-auto text-[12px] text-faint" title={stopped?.retryHelps === false ? NEEDS_A_FIX : undefined}>
+            {still ?? (began.start && !stopped && !done ? `Running for ${elapsed(now - began.start)}` : stopped?.retryHelps === false ? "Needs a fix in Edit before Retry." : "")}
+          </span>
+          <Button variant="ghost" onClick={onClose}>
+            Close
+          </Button>
+          {stopped ? (
+            <IssueActions issue={stopped} />
+          ) : (
+            done &&
+            id !== null && (
+              <Button variant="primary" onClick={() => navigate(`/scripts/${id}`)}>
+                Open the script
               </Button>
-              {stopped ? (
-                <IssueActions issue={stopped} />
-              ) : (
-                done &&
-                id !== null && (
-                  <Button variant="primary" onClick={() => navigate(`/scripts/${id}`)}>
-                    Open the script
-                  </Button>
-                )
-              )}
-            </div>
-          </>
-        )}
+            )
+          )}
+        </div>
       </div>
     </Modal>
   );

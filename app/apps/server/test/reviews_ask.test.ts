@@ -15,7 +15,6 @@ import * as cloud from "../src/cloud.ts";
 import * as exportSteps from "../src/export_steps.ts";
 import { timelineHash } from "../src/exports.ts";
 import * as jobs from "../src/jobs.ts";
-import * as machine from "../src/machine.ts";
 import { handlerFor } from "../src/mcp/registry.ts";
 import * as reviewGuard from "../src/review_guard.ts";
 import * as reviews from "../src/reviews.ts";
@@ -290,7 +289,7 @@ test("share_for_review by the agent follows the same rule, says which it did, an
   }
 }, 30_000);
 
-test("a fix a restart cut short is followed to its end and shares nothing; one from an older build's Ready for changes ends on the page saying so", async () => {
+test("a fix a restart cut short is followed to its end and shares nothing", async () => {
   const { app, home, cleanup } = fixtureHome("ask-resume-fix");
   const id = app.store.createAs("Judge", "courtroom", { width: 1920, height: 1080, fps: 30 }).project.id;
   const sent = panel(app);
@@ -301,8 +300,8 @@ test("a fix a restart cut short is followed to its end and shares nothing; one f
     // The agent fixed n1 before the restart; the edit changed.
     fs.writeFileSync(`${home}/reviews.json`, JSON.stringify({ cursor: 0, notes: { n1: keptNote(id, "n1", 1, { status: "done", fix: { clips: [], ranges: [], summary: "cut", at: Date.now() } }) }, shared: { [id]: shared(id, [1]) } }));
     await app.store.update(id, "test", (project) => void (project.name = "Judge, fixed"));
-    const { calls, named } = fakeCloud({ "reviews:fixProgress": () => ({ ok: true }) });
-    jobs.begin(home, "fix", id, { reviewId: "r1", noteIds: ["n1"], before, at: Date.now() }, "", "fixing");
+    const { calls } = fakeCloud({});
+    jobs.begin(home, "fix", id, { noteIds: ["n1"], before, at: Date.now() }, "", "fixing");
     reviews.resumeFix(app, jobs.get(home, jobs.keyOf("fix", id))!);
     await until(() => jobs.get(home, jobs.keyOf("fix", id)) === undefined);
     await reviews.settledForTests();
@@ -311,29 +310,6 @@ test("a fix a restart cut short is followed to its end and shares nothing; one f
     expect(jobs.list(home, "share")).toEqual([]);
     expect(calls.some((call) => call.path === "reviews:publish" || call.path.startsWith("upload"))).toBe(false);
     expect(sent).toEqual([]);
-    expect(named("reviews:fixProgress").at(-1)).toEqual({ machine: machine.id(), reviewId: "r1", state: "done", stage: reviews.FIXED_NOT_UP });
-    expect(reviews.FIXED_NOT_UP.length).toBeLessThanOrEqual(120);
-  } finally {
-    cleanup();
-  }
-});
-
-test("an older build's share of its fixes, carried over to this one, doesn't go up by itself", async () => {
-  const { app, home, cleanup } = fixtureHome("ask-resume-fix-share");
-  const id = app.store.createAs("Judge", "courtroom", { width: 1920, height: 1080, fps: 30 }).project.id;
-  panel(app);
-  let exported = 0;
-  (app as unknown as { exports: unknown }).exports = { running: () => false, runningFor: () => null, cancel: () => false, start: async () => void exported++ };
-  try {
-    fs.writeFileSync(`${home}/reviews.json`, JSON.stringify({ cursor: 0, notes: {}, shared: { [id]: shared(id, [1]) } }));
-    const { calls, named } = fakeCloud({ "reviews:fixProgress": () => ({ ok: true }) });
-    jobs.begin(home, "share", id, { id: "s1", export: { options: {} }, fixes: { reviewId: "r1", next: 2 } }, "", "waiting");
-    reviews.resumeShareJob(app, jobs.get(home, reviews.shareKey(id))!);
-    await Bun.sleep(200);
-    expect(exported).toBe(0);
-    expect(calls.some((call) => call.path === "reviews:publish" || call.path.startsWith("upload"))).toBe(false);
-    expect(jobs.get(home, reviews.shareKey(id))).toBeUndefined();
-    expect(named("reviews:fixProgress")).toEqual([{ machine: machine.id(), reviewId: "r1", state: "done", stage: reviews.FIXED_NOT_UP }]);
   } finally {
     cleanup();
   }

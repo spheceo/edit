@@ -54,41 +54,9 @@ export function schedule(id: string, at: number): void {
   durable.settle(home, key, "waiting", { step: "trying again by itself", retry_at: at, args: { waiting_on: "passing" } });
 }
 
-/**
- * Starts the tries with the server: each script here with footage missing is
- * tried when it's due, and an import an older Edit stopped on "some
- * recordings couldn't be imported" carries on as one would now (its failed
- * recordings missing, the rest of the import run).
- */
+/** Starts the tries with the server: each script here with footage missing (its row in the job table) is tried when it's due. */
 export function start(app: App, data: string): void {
   started = { app, data };
-  const older: string[] = [];
-  for (const id of store.ids(data)) {
-    let script: Script;
-    try {
-      script = store.read(store.scriptDir(data, id));
-    } catch {
-      continue;
-    }
-    // Only an import this computer ran, which keeps its preview pieces (they never sync): a teammate's script paused on
-    // its own Mac is synced here too, and carrying it on took over their import (Sphe's Linux Edit, Nov 18: two of JJ's).
-    const dir = store.scriptDir(data, id);
-    if (script.status === "needs_choice" && script.decision?.kind === "failed_recordings" && ranHere(dir)) older.push(id);
-    // Marked by an older build with its dot file: given its row now, the dot file gone.
-    else if ((script.missing ?? []).length > 0 && hasList(dir, script) && fs.existsSync(join(dir, OLD_HERE))) {
-      schedule(id, Math.min(...script.missing!.map((one) => one.nextAt)));
-      fs.rmSync(join(dir, OLD_HERE), { force: true });
-    }
-  }
-  if (older.length > 0) void carryOnOlder(app, data, older);
-}
-
-/** The dot file an older build marked "this computer ran the import" with: read once at start, then gone (the row says it now). */
-const OLD_HERE = ".missing-here";
-
-/** Whether this computer ran the script's import: its preview pieces are here (the sync leaves them out, cloud.ts). */
-function ranHere(dir: string): boolean {
-  return fs.existsSync(join(dir, "pieces"));
 }
 
 function hasList(dir: string, script: Script): boolean {
@@ -100,19 +68,6 @@ function oursToTry(id: string): boolean {
   if (started === null) return false;
   const listed = durable.get(started.app.store.home, keyOf(id));
   return listed !== undefined && durable.live(listed);
-}
-
-/** Imports an older Edit paused on failed recordings, run again: what failed is tried with the rest and, failing, missing. */
-async function carryOnOlder(app: App, data: string, ids: string[]): Promise<void> {
-  const imports = await import("./imports.ts");
-  for (const id of ids) {
-    try {
-      diag.info("writer", `${id}: its import waited on recordings that failed; it carries on without them now, and they're tried again by themselves`);
-      await imports.resume(app, data, id, { kind: "retry" }, "started");
-    } catch (error) {
-      diag.warn("writer", `${id}: the import waiting on failed recordings didn't carry on: ${diag.messageOf(error)}`);
-    }
-  }
 }
 
 /**

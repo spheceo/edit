@@ -1719,40 +1719,6 @@ interface CaseArgs {
   made?: Record<string, Kept>;
 }
 
-/**
- * At start, before the job table carries work on: an import left waiting for
- * the person only over files this build doesn't ask about (a step past its
- * time, a cut that came out wrong: `failure.kindOf` now takes them as passing)
- * waits by itself instead, woken at once, so nobody is asked about a file
- * that's there and reads. Nov 19: JJ's Scissors Attack import on nightly-89
- * asked him about MartyBlank_202604201718 ("Finding the excerpt's keyframe
- * took more than 2 min") with "I have a replacement" and "Go on without it".
- * Returns the projects woken.
- */
-export function wakeWhatPasses(home: string): string[] {
-  const woken: string[] = [];
-  for (const durable of durableJobs.list(home, "case")) {
-    if (durable.state !== "waiting" || durable.until !== "person") continue;
-    const kept = (durable.args as CaseArgs).import;
-    if (kept === undefined || !Array.isArray(kept.files)) continue;
-    const asked = kept.files.filter((file) => file.state === "failed");
-    if (asked.length === 0 || asked.some((file) => !steps.waitsByItself(failure.kindOf(file.error ?? "")))) continue;
-    const job = structuredClone(kept);
-    for (const file of job.files) {
-      if (file.state !== "failed") continue;
-      file.state = "waiting";
-      file.why = "passing";
-      delete file.retry_at;
-    }
-    delete job.error;
-    durableJobs.patch(home, durable.key, { import: job, waiting_on: "passing" });
-    durableJobs.settle(home, durable.key, "waiting", { retry_at: nowMs(), step: "trying again by itself" });
-    diag.info("script", `${durable.project}: its import waited for the person over ${asked.length === 1 ? "a file" : `${asked.length} files`} this build tries again by itself: woken`);
-    woken.push(durable.project);
-  }
-  return woken;
-}
-
 /** How often a file's bytes are written to the job table while only they change (its states are written as they change). */
 const KEEP_EVERY_MS = 1000;
 

@@ -93,8 +93,6 @@ export const EDIT_CALLS = new Map<string, string>([
   ["edit:listLater", "query"], ["edit:setLater", "mutation"], ["edit:clearLater", "mutation"],
   // Home's New and Changed: when each person last opened an edit, a script or an idea (whose marks they are comes from the token).
   ["edit:listSeen", "query"], ["edit:markSeen", "mutation"],
-  // The lessons inbox: the team's lasting feedback, noted by the agents, closed by a teaching round (who comes from the token).
-  ["edit:listLessons", "query"], ["edit:noteLesson", "mutation"], ["edit:closeLesson", "mutation"],
   // The team's own notes on an edit, left in Edit at the playhead for the agent (who left one comes from the token).
   ["edit:listNotes", "query"], ["edit:addNote", "mutation"], ["edit:editNote", "mutation"], ["edit:removeNote", "mutation"],
   ["edit:sendNotes", "mutation"], ["edit:resolveNote", "mutation"],

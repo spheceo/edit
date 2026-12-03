@@ -55,7 +55,7 @@ import * as noteFixes from "./changes.ts";
 import type { Clip, ExportOptions, Project, ScriptJob } from "./model.ts";
 import { join } from "./paths.ts";
 import { defaultExportPath } from "./server_seam.ts";
-import { clipEnd, fps as fpsOf, trackOf, footageMedia } from "./project.ts";
+import { clipEnd, clipOf, fps as fpsOf, trackOf, footageMedia } from "./project.ts";
 import { lengthsOf, oddPieces, reviewCopyProblem } from "./review_check.ts";
 import { cachedTranscripts } from "./edit_tools.ts";
 import { Semaphore } from "./semaphore.ts";
@@ -2759,7 +2759,7 @@ export function view(app: App, projectId: string): unknown {
 /** A fix's stretches on the timeline now: its clips where they are (they move with later edits), else where they were. */
 function bandsNow(project: Project, fix: NonNullable<Note["fix"]>): [number, number][] {
   const spans = fix.clips
-    .map((id) => project.clips.find((clip) => clip.id === id))
+    .map((id) => clipOf(project, id))
     .filter((clip): clip is Clip => clip !== undefined)
     .map((clip): [number, number] => [clip.start, clipEnd(clip)])
     .sort((a, b) => a[0] - b[0]);

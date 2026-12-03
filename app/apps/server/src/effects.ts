@@ -253,6 +253,29 @@ function contentOf(path: string, stat: fs.Stats): string {
   return sha256;
 }
 
+/** Startup compares many effects with their cloud copies. Stream cold files
+ * so reading and hashing a project's assets leaves the event loop available. */
+async function cloudCode(dir: string, files: ReturnType<typeof filesIn>): Promise<{ path: string; sha256: string }[]> {
+  const code = [];
+  for (const [path] of files) {
+    if (!isCode(path)) continue;
+    const full = join(dir, path);
+    const stat = await fs.promises.stat(full);
+    const known = contents.get(full);
+    if (known && known.size === stat.size && known.mtimeMs === stat.mtimeMs && known.ino === stat.ino) {
+      code.push({ path, sha256: known.sha256 });
+      continue;
+    }
+    const hash = new Bun.CryptoHasher("sha256");
+    for await (const part of fs.createReadStream(full)) hash.update(part);
+    const sha256 = hash.digest("hex");
+    if (contents.size > 20_000) contents.clear();
+    contents.set(full, { size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino, sha256 });
+    code.push({ path, sha256 });
+  }
+  return code;
+}
+
 /** An effect's code as V2's cloud lists a version's files: each by its path in the folder and its content. */
 function codeIn(dir: string): { path: string; sha256: string }[] {
   const code: { path: string; sha256: string }[] = [];
@@ -1362,9 +1385,10 @@ function clearStill(store: Store, project: string, name: string): string {
  * its place.
  */
 async function standIn(app: App, project: string): Promise<void> {
+  if (!editingHere(app, project)) return;
   const stale = needed(app.store, project).filter((effect) => effect.current !== null && !effect.fresh && typeof effect.media.effect_key === "string");
   // Only where the code was changed: a project another computer is editing keeps its renders, and its lock stays there.
-  if (stale.length === 0 || !editingHere(app, project)) return;
+  if (stale.length === 0) return;
   const paths = new Map(stale.map((effect) => [effect.name, clearStill(app.store, project, effect.name)]));
   const gone: [string, string][] = [];
   const kept = readKept(app.store.home);
@@ -2492,8 +2516,9 @@ function askedHere(app: App, project: string): void {
  * editing the project.
  */
 async function rekey(app: App, project: string): Promise<void> {
+  if (!editingHere(app, project)) return;
   const moved = new Map(needed(app.store, project).filter((effect) => effect.fresh && effect.current !== null && effect.media.effect_key !== effect.current.key).map((effect) => [effect.name, { from: effect.media.effect_key, to: effect.current!.key }]));
-  if (moved.size === 0 || !editingHere(app, project)) return;
+  if (moved.size === 0) return;
   await app.store.update(
     project,
     "effects",
@@ -3183,7 +3208,7 @@ async function bringOne(app: App, project: string, name: string, rendered: strin
   if (!fs.existsSync(join(dir, ENTRY))) return false;
   const files = filesIn(dir);
   const used = fontsUsed(app.store, project, dir);
-  const code = codeIn(dir);
+  const code = await cloudCode(dir, files);
   const here: Effect = { name, changed: 0, page: "", key: codeKey(code, frame, used), old: oldKey(files, frame, used) };
   // Asked once a session for each render and code here: the render's own code here too, as another computer may have
   // settled on newer code since that render.

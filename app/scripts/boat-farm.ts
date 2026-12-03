@@ -23,6 +23,9 @@
 //   5. Kick it (`edit machine edit-farm kick`): the head stops claiming at once, its workers go, and the provider
 //      deletes every VM of it. `setup` makes it again.
 //   6. Check the bill a day later (`boat usage <id>`), and that the bench sandbox bx_rv382w22 is untouched.
+// Tested with the CLI mocked only (test/boat.test.ts); unproven against boat itself: an env-scoped API key forking
+// (`boat api-key create --env`, else a full-sandbox key on the head), `boat` on the head's PATH, `--network allow`
+// reaching R2, and `boat push` of the head's Edit onto an older worker.
 // The head updates itself on each wake (farm/boat.ts `AFTER_RESUME`); a worker on an older build is brought to the
 // head's and the snapshot saved again from it. `setup` again (after `boat delete` of the head) when the base system
 // needs to change.

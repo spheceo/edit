@@ -1,3 +1,5 @@
+// Run on Linux and by hand only: the Check's Macs are VMs whose headless shell plays no video, so an effect reading
+// footage's pixels can't be tested there.
 import { afterAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import { join } from "node:path";

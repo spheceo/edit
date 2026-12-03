@@ -120,9 +120,11 @@ pub enum EncoderProfile {
 }
 
 /// libx264's preset for [`EncoderProfile::SwX264`]: measured on boat (Nov 30)
-/// at 42 s against `medium`'s 62 s per 60 s of 1080p, the same size. Its
-/// quality on real footage is still Sphe's to check: changing it is changing
-/// every sw chunk (it's in their key).
+/// at 42 s against `medium`'s 62 s per 60 s of 1080p, the same size. On real
+/// footage (Dec 3, 60 s of 1080p30 bodycam, two threads, at High, Balanced and
+/// Small's bitrates) it was 2.7–3.1x faster than `medium`, within 3% of its
+/// size, and 0.1–0.16 dB of its SSIM (0.9873 against 0.9877 at High): kept.
+/// Changing it is changing every sw chunk (it's in their key).
 pub const SW_X264_PRESET: &str = "veryfast";
 
 impl EncoderProfile {

@@ -23,7 +23,6 @@ The one list of work that isn't done. An item is deleted from this file when it'
   - **Thumbnails**: `edit thumbs`, `edit thumb new "<idea>" [--project <id>]`, `edit thumb <id> "<instruction>"`, `edit thumb <id> save [--out]`; the server has the routes (`/api/thumbnails`, `/{id}/chat`), the thumbnails' agent isn't among `edit tool`'s tools. As farm tasks too.
   - **The rest of the window**: import (Drive/links/files), review links and their notes, subtitles/captions, blurs, script mode, ideas; list what the window does, and give each core action a command or a clear `edit do` path, and its output a place to pull it from.
 - **Render farm's chunks (`export_farm.ts`)**:
-  - Check `sw-x264`'s `veryfast` (`export::SW_X264_PRESET`) on real footage against `medium`; it's in every shared chunk's key.
   - Prove on a Mac: a split export of a channel with a watermark matches its local export (the watermark over the story, same chunk keys); and a Share after an idle pre-render joins mostly cached chunks; a plain export's time and quality as before (`export_bench`).
 
 ## Deeper engineering (architectural / profiling)

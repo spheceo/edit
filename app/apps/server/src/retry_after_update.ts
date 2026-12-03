@@ -7,9 +7,7 @@
 // in `<home>/last-build.json`, or none was kept), it queues, in jobs.json
 // (each failed job's `retry`, set to this build):
 //   - each share someone asked for that failed after its export was made
-//     (reviews.ts `carriedOn`): carried on from its step with that export.
-//     A share an older build started by itself after a fix isn't: nothing
-//     goes up on a review link unless someone asks (Sphe, Nov 21);
+//     (reviews.ts `carriedOn`): carried on from its step with that export;
 //   - each export that failed and hasn't been exported since (a failed
 //     `export` job), but a share's: exported again with the same settings,
 //     through the normal queue.

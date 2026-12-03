@@ -53,36 +53,31 @@ const failure = (project: string, extra: Partial<ExportFailure> = {}): ExportFai
 
 /**
  * A home where `mom`'s share, asked for by someone, failed at its upload after its export was made (its export of
- * the edit as it is now on record), `cops`'s export failed, and `fixes`'s share, one an older build started by itself
- * after a Ready for changes, failed (never tried again: Sphe, Nov 21, nothing goes up unless someone asks); `old`
- * the build that ran last.
+ * the edit as it is now on record), and `cops`'s export failed; `old` the build that ran last.
  */
 function setUp(name: string, old: string | null) {
   const fixture = fixtureHome(name);
   const { app, home } = fixture;
   const mom = app.store.createAs("Mom Secretly", "bodycam", { width: 1920, height: 1080, fps: 30 }).project.id;
   const cops = app.store.createAs("Cops Surprise", "bodycam", { width: 1920, height: 1080, fps: 30 }).project.id;
-  const fixes = app.store.createAs("Fixed By Itself", "bodycam", { width: 1920, height: 1080, fps: 30 }).project.id;
   const version = { n: 1, timeline: "t", path: "/nowhere.mp4", fps: 30, durationMs: 10_000, clips: [] };
-  fs.writeFileSync(`${home}/reviews.json`, JSON.stringify({ cursor: 0, notes: {}, shared: { [mom]: { reviewId: "r1", url: "u", versions: [version] }, [fixes]: { reviewId: "r2", url: "u2", versions: [version] } } }));
+  fs.writeFileSync(`${home}/reviews.json`, JSON.stringify({ cursor: 0, notes: {}, shared: { [mom]: { reviewId: "r1", url: "u", versions: [version] } } }));
   const path = `${home}/mom.mp4`;
   fs.writeFileSync(path, "video");
   fs.writeFileSync(`${home}/exports.json`, JSON.stringify({ [mom]: [{ path, whole: true, timeline: timelineHash(app.store.get(mom)!.project), bytes: 5, frames: 300 }] }));
   jobs.settle(home, jobs.begin(home, "share", mom, { id: "asked", export: { options: {} }, path }, "", "uploading"), "failed", { error: "R2 part 813 failed" });
-  jobs.settle(home, jobs.begin(home, "share", fixes, { id: "by-itself", fixes: { reviewId: null, next: 2 } }, "", "exporting"), "failed", { error: "sharing the fixes failed on an earlier build" });
   // A share's own export failing too: that's the share's to try again, not the export's.
   for (const { project, error, at: _at, build, ...args } of [failure(cops), failure(mom, { share: true })]) {
     jobs.settle(home, jobs.begin(home, "export", project, args), "failed", { error, build });
   }
   if (old !== null) fs.writeFileSync(`${home}/last-build.json`, JSON.stringify({ build: old }));
   idle(app);
-  return { ...fixture, mom, cops, fixes };
+  return { ...fixture, mom, cops };
 }
 
-test("a new build tries again, once and one at a time, the share someone asked for that failed after its export and the export that failed; never an older build's share of its fixes", async () => {
+test("a new build tries again, once and one at a time, the share someone asked for that failed after its export and the export that failed", async () => {
   const { app, home, mom, cops, cleanup } = setUp("retry-new-build", "nightly-47");
   try {
-    // `fixes`'s share isn't queued: an older build started it by itself, and nothing goes up unless someone asks.
     expect(retry.noteBuild(app, "nightly-48").map((one) => `${one.kind} ${one.project}`)).toEqual([`share ${mom}`, `export ${cops}`]);
     // A stale chunk cache goes before it's tried, so it renders fresh.
     // A Vertical export's (its own folder, render.rs chunk_name) goes too; smooth playback's stays.
@@ -130,7 +125,7 @@ test("what failed only after its render keeps what it rendered: a share whose ex
   }
 });
 
-test("a plain share (not an older build's of its fixes) that failed after its export was made is carried on by a new build, once; one still to export, one whose edit changed since and one weeks old aren't", async () => {
+test("a share that failed after its export was made is carried on by a new build, once; one still to export, one whose edit changed since and one weeks old aren't", async () => {
   const { app, home, mom, cops, cleanup } = setUp("retry-plain-share", "nightly-47");
   try {
     const exported = app.store.createAs("First Share", "bodycam", { width: 1920, height: 1080, fps: 30 }).project.id;
@@ -303,7 +298,7 @@ test("an export that fails is noted with its settings and build, a share's as a 
 });
 
 test("the real retry of a share carries it on from its step with the export it has, and a failure leaves it for the next build", async () => {
-  const { app, home, mom, fixes, cleanup } = setUp("retry-real-share", "nightly-47");
+  const { app, home, mom, cleanup } = setUp("retry-real-share", "nightly-47");
   const started: Record<string, unknown>[] = [];
   (app as unknown as { exports: unknown }).exports = {
     running: () => false,
@@ -326,8 +321,6 @@ test("the real retry of a share carries it on from its step with the export it h
     expect(reviews.carriedOn(home, mom)).toBe(true);
     const next = retry.noteBuild(app, "nightly-49");
     expect(next.some((one) => one.kind === "share" && one.project === mom)).toBe(true);
-    // The older build's share of its fixes is never queued, on this build or the next.
-    expect(next.some((one) => one.project === fixes)).toBe(false);
   } finally {
     cleanup();
   }

@@ -12,9 +12,11 @@ import {
   parseOverrideSpec,
   parseRangeSpec,
   parseTimeSpec,
+  usedRanges,
 } from "../src/clean.ts";
 import "../src/clean_tools.ts";
 import { TOOLS } from "../src/mcp/registry.ts";
+import type { Project } from "../src/model.ts";
 import { isReal, native, useNative } from "../src/native/index.ts";
 import * as tools from "../src/tools.ts";
 
@@ -243,6 +245,62 @@ test("an AV1 file is detected and cleaned where the hardware can't decode it", a
     );
     expect(out.chunks_cleaned).toBe(1);
     expect(out.chunks_copied).toBe(1);
+  } finally {
+    useNative(prevNative);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}, 60_000);
+
+// #61: nightly-110, a 90 min source of which the timeline played 1965 s was cleaned whole (~6 h on an M1 Air).
+test("the source seconds a project plays are merged and ordered by where they first play, a cleaned copy's with them", () => {
+  const video = (id: string, media: string, start: number, duration: number, source_in: number, speed = 1) => ({ id, type: "video", media, start, duration, source_in, speed });
+  const project = {
+    settings: { fps: 30 },
+    media: [{ id: "m6" }, { id: "m6c", cleaned_from: "m6" }, { id: "other" }],
+    clips: [
+      video("a", "m6", 900, 300, 2000), // plays 2000–2010 s at 30 s on the timeline
+      video("b", "m6c", 0, 300, 40), // 40–50 s, first
+      video("c", "m6", 300, 300, 45), // 45–55 s, overlapping b's: one stretch
+      video("d", "other", 600, 300, 0),
+      video("e", "m6", 1200, 300, 3000, 2), // 20 s of source at twice the speed
+      { id: "s", type: "audio", media: "m6", start: 0, duration: 300, source_in: 500, speed: 1 },
+    ],
+  } as unknown as Project;
+  expect(usedRanges(project, "m6")).toEqual([[40, 55], [2000, 2010], [3000, 3020]]);
+  expect(usedRanges(project, "nothing")).toEqual([]);
+});
+
+test("only the chunks a project plays are cleaned, and a cleaned chunk no longer played is kept", async () => {
+  const prevNative = useNative(null);
+  const tmp = fs.mkdtempSync(nodePath.join(os.tmpdir(), "edit-clean-used-"));
+  try {
+    native();
+    if (!isReal()) return;
+    const input = nodePath.join(tmp, "sample.mp4");
+    await tools.run([
+      tools.ffmpeg(), "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=#384050:s=320x180:r=15:d=20",
+      "-vf", "drawbox=x=60:y=120:w=200:h=26:color=white@1.0:t=fill", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", input,
+    ]);
+    native().init({ home: tmp, cacheDir: nodePath.join(tmp, "cache"), ffmpeg: tools.ffmpeg(), ffprobe: tools.ffprobe(), log: () => {} });
+    const box: [number, number, number, number] = [60, 120, 260, 146];
+    const detections = [{ kind: "subs" as const, id: "subs1", hash: "a1b2", text: "TEST", bbox: box, frame: [320, 180] as [number, number], pixels: [], spans: [{ start: 0, end: 20, bbox: box }] }];
+    const workDir = nodePath.join(tmp, "work");
+    const seen: ({ done: number; total: number } | null)[] = [];
+
+    // Four 5 s chunks; only 12.5–13 s plays (with its margin, 10.5–15 s): the third chunk alone is cleaned.
+    const first = await cleanFile(input, nodePath.join(tmp, "one.mp4"), { method: "smooth", device: "cpu" }, {
+      detections, workDir, chunkSeconds: 5, used: [[12.5, 13]], onProgress: (_, chunks) => seen.push(chunks),
+    });
+    expect([first.chunks_total, first.chunks_cleaned, first.chunks_copied, first.chunks_unused]).toEqual([4, 1, 3, 3]);
+    expect(seen.at(-1)).toEqual({ done: 1, total: 1 });
+    const probe = new TextDecoder().decode(await tools.run([tools.ffprobe(), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", first.output]));
+    expect(Math.abs(Number(probe.trim()) - 20)).toBeLessThan(0.2);
+
+    // Trimmed to the start: the first chunk is cleaned, the third's clean copy kept, the other two reused as copied.
+    const second = await cleanFile(input, nodePath.join(tmp, "two.mp4"), { method: "smooth", device: "cpu" }, {
+      detections, workDir, chunkSeconds: 5, used: [[0.5, 1]],
+    });
+    expect([second.chunks_cleaned, second.chunks_reused, second.chunks_unused]).toEqual([1, 3, 2]);
   } finally {
     useNative(prevNative);
     fs.rmSync(tmp, { recursive: true, force: true });

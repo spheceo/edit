@@ -14,6 +14,12 @@
 //!   and Metal on macOS) alongside hardware decode/encode (`NVDEC`/`NVENC`,
 //!   `VideoToolbox`). Opting into `--device cpu` (or running on a headless CPU farm
 //!   node without a hardware GPU) uses pure-Rust CPU (`gemm`) + `sw-x264` chunks.
+//! - A project's footage is cleaned only where its timeline plays it (#61:
+//!   `CleanRequest::used`, the source seconds its clips play, in the order they
+//!   play): chunks outside them are copied as they are, so the cleaned file keeps
+//!   the source's clock at a fraction of the work, and the chunks played first
+//!   are cleaned first. A clip later trimmed out into footage not yet cleaned is
+//!   cleaned by the next run, every chunk already made reused.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -56,6 +62,12 @@ const STILL_FRAME_MAD: f32 = 1.2;
 /// Temporal pre-roll / post-roll frames decoded around each chunk so 7-frame inpainting and
 /// 5-frame temporal smooth fills are seamless across chunk joins.
 const CHUNK_PAD_FRAMES: usize = 6;
+/// Seconds either side of a played range still cleaned (`CleanRequest::used`): a small trim
+/// outward never shows footage that wasn't cleaned.
+const USED_MARGIN_SECONDS: f64 = 2.0;
+/// A chunk copied as it is (re-encoded, nothing removed) costs about this much of one cleaned,
+/// for progress and time left.
+const COPY_WEIGHT: f64 = 0.05;
 
 /// Result of running overlay/subtitle detection on a video file.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -83,6 +95,20 @@ pub struct CleanRequest {
     /// Optional chunk encoder profile override (e.g. `sw-x264` for farm nodes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder: Option<EncoderProfile>,
+    /// Source seconds `[from, to]` the output is played at, in the order they play. Only the
+    /// chunks overlapping one (with `USED_MARGIN_SECONDS`) are cleaned, the first played first;
+    /// the rest are copied as they are. `None` cleans every chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<Vec<[f64; 2]>>,
+}
+
+/// How far a [`clean_video`] run is: `fraction` 0–1 weighted by work, and of the chunks that
+/// need cleaning (not cached, overlapping what's played), how many are done.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct CleanProgress {
+    pub fraction: f64,
+    pub chunks_done: usize,
+    pub chunks_total: usize,
 }
 
 /// Summary returned after cleaning a video file.
@@ -99,6 +125,9 @@ pub struct CleanOutput {
     pub chunks_reused: usize,
     pub chunks_cleaned: usize,
     pub chunks_copied: usize,
+    /// Chunks with something to remove left as they are because nothing plays them (`CleanRequest::used`).
+    #[serde(default)]
+    pub chunks_unused: usize,
     /// Active compute backend used for neural inpainting (`"gpu (<adapter>)"` or `"cpu"`).
     #[serde(default)]
     pub backend: String,
@@ -472,7 +501,7 @@ fn init_gpu_inpainter(
 pub fn clean_video(
     req: &CleanRequest,
     cancel: Option<&AtomicBool>,
-    progress: impl Fn(f64) + Sync,
+    progress: impl Fn(CleanProgress) + Sync,
 ) -> Result<CleanOutput, String> {
     run_with_cancel(cancel, || clean_video_inner(req, cancel, progress))
 }
@@ -480,7 +509,7 @@ pub fn clean_video(
 fn clean_video_inner(
     req: &CleanRequest,
     cancel: Option<&AtomicBool>,
-    progress: impl Fn(f64) + Sync,
+    progress: impl Fn(CleanProgress) + Sync,
 ) -> Result<CleanOutput, String> {
     if is_cancelled(cancel) {
         return Err("cancelled".into());
@@ -496,7 +525,15 @@ fn clean_video_inner(
 
     let detections = match &req.detections {
         Some(d) => d.clone(),
-        None => detect_video_inner(&req.input, cancel, |p| progress(p * 0.25))?.detections,
+        None => {
+            detect_video_inner(&req.input, cancel, |p| {
+                progress(CleanProgress {
+                    fraction: p * 0.25,
+                    ..CleanProgress::default()
+                })
+            })?
+            .detections
+        }
     };
     let base_progress = if req.detections.is_some() { 0.0 } else { 0.25 };
 
@@ -560,28 +597,50 @@ fn clean_video_inner(
         has_work: bool,
         chunk_path: PathBuf,
         cached: bool,
+        /// Where in `req.used` it's first played (`usize::MAX` when it isn't, or there's no `used`).
+        first_played: usize,
     }
-    let planned_chunks: Vec<PlannedChunk> = chunks
+    let mut chunks_unused = 0usize;
+    let mut planned_chunks: Vec<PlannedChunk> = chunks
         .into_iter()
         .map(|(ci, f_start, f_end)| {
             let c_start = f_start as f64 / fps;
             let c_end = f_end as f64 / fps;
             let chunk_fp = plan.chunk_fingerprint(&selected, req.options.smooth, c_start, c_end);
+            let played = req.used.as_ref().map(|used| {
+                used.iter().position(|&[from, to]| {
+                    from - USED_MARGIN_SECONDS < c_end && to + USED_MARGIN_SECONDS > c_start
+                })
+            });
             let has_work = plan.chunk_has_work(&selected, c_start, c_end);
-            let key = hash_hex(&(
-                "clean-v3",
-                &source_key,
-                ci,
-                f_start,
-                f_end,
-                src_w,
-                src_h,
-                enc_profile.tag(),
-                has_work,
-                if has_work { &chunk_fp } else { "" },
-                if has_work { &model_key } else { "" },
-            ));
-            let chunk_path = req.work_dir.join(format!("chunk-{ci:04}-{key}.mp4"));
+            let path_for = |work: bool| {
+                let key = hash_hex(&(
+                    "clean-v3",
+                    &source_key,
+                    ci,
+                    f_start,
+                    f_end,
+                    src_w,
+                    src_h,
+                    enc_profile.tag(),
+                    work,
+                    if work { &chunk_fp } else { "" },
+                    if work { &model_key } else { "" },
+                ));
+                req.work_dir.join(format!("chunk-{ci:04}-{key}.mp4"))
+            };
+            let cleaned_path = path_for(has_work);
+            // Not played, but cleaned before (a clip since trimmed in): kept, so trimming back out costs nothing.
+            let unused = has_work && played == Some(None) && !cleaned_path.is_file();
+            if unused {
+                chunks_unused += 1;
+            }
+            let has_work = has_work && !unused;
+            let chunk_path = if unused {
+                path_for(false)
+            } else {
+                cleaned_path
+            };
             let cached = chunk_path.is_file();
             PlannedChunk {
                 ci,
@@ -590,9 +649,31 @@ fn clean_video_inner(
                 has_work,
                 chunk_path,
                 cached,
+                first_played: played.flatten().unwrap_or(usize::MAX),
             }
         })
         .collect();
+    // The chunks to clean first, the first played first (#61), then the copies; each by its weight.
+    planned_chunks.sort_by_key(|c| (!(c.has_work && !c.cached), c.first_played, c.ci));
+    let weight_of = |c: &PlannedChunk| {
+        if c.cached {
+            0.0
+        } else if c.has_work {
+            1.0
+        } else {
+            COPY_WEIGHT
+        }
+    };
+    let total_weight: f64 = planned_chunks.iter().map(weight_of).sum();
+    let to_clean = planned_chunks
+        .iter()
+        .filter(|c| c.has_work && !c.cached)
+        .count();
+    progress(CleanProgress {
+        fraction: base_progress,
+        chunks_done: 0,
+        chunks_total: to_clean,
+    });
 
     let any_uncached_work = planned_chunks.iter().any(|c| c.has_work && !c.cached);
     let (gpu_inpainter, backend_label) = if any_uncached_work {
@@ -670,7 +751,7 @@ fn clean_video_inner(
     }
     .min(chunks_total.max(1));
 
-    let done_count = AtomicUsize::new(0);
+    let done_weight = parking_lot::Mutex::new(0.0f64);
     let reused_count = AtomicUsize::new(0);
     let cleaned_count = AtomicUsize::new(0);
     let copied_count = AtomicUsize::new(0);
@@ -693,7 +774,8 @@ fn clean_video_inner(
             let next_idx = &next_idx;
             let results = &results;
             let first_err = &first_err;
-            let done_count = &done_count;
+            let done_weight = &done_weight;
+            let weight_of = &weight_of;
             let reused_count = &reused_count;
             let cleaned_count = &cleaned_count;
             let copied_count = &copied_count;
@@ -765,9 +847,18 @@ fn clean_video_inner(
                         match res {
                             Ok(st) => {
                                 results.lock().push((ci, chunk_path, st));
-                                let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                                let frac = done as f64 / chunks_total.max(1) as f64;
-                                progress(base_progress + (0.95 - base_progress) * frac);
+                                let mut done = done_weight.lock();
+                                *done += weight_of(pc);
+                                let frac = if total_weight > 0.0 {
+                                    *done / total_weight
+                                } else {
+                                    1.0
+                                };
+                                progress(CleanProgress {
+                                    fraction: base_progress + (0.95 - base_progress) * frac,
+                                    chunks_done: cleaned_count.load(Ordering::Relaxed),
+                                    chunks_total: to_clean,
+                                });
                             }
                             Err(err) => {
                                 let mut guard = first_err.lock();
@@ -810,7 +901,11 @@ fn clean_video_inner(
 
     concat_chunks_with_audio(&chunk_files, &req.input, &req.output, &req.work_dir, cancel)?;
     prune_stale_chunks(&req.work_dir, &chunk_files);
-    progress(1.0);
+    progress(CleanProgress {
+        fraction: 1.0,
+        chunks_done: to_clean,
+        chunks_total: to_clean,
+    });
 
     Ok(CleanOutput {
         output: req.output.clone(),
@@ -824,6 +919,7 @@ fn clean_video_inner(
         chunks_reused: reused_count.load(Ordering::Relaxed),
         chunks_cleaned: cleaned_count.load(Ordering::Relaxed),
         chunks_copied: copied_count.load(Ordering::Relaxed),
+        chunks_unused,
         backend: backend_label,
         encoder: enc_profile.profile_name().to_owned(),
     })

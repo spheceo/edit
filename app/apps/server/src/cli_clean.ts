@@ -313,13 +313,13 @@ export async function run(args: string[]): Promise<void> {
   console.error(started.key, JSON.stringify(started.options));
   let items: CleanProjectItemResult[];
   for (;;) {
-    const job = await api<{ state: string; started_ms: number; error?: string; args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[] } }>("GET", route + "/status");
+    const job = await api<{ state: string; error?: string; chunks?: { done: number; total: number; eta_s?: number }; args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[] } }>("GET", route + "/status");
     if (job.args.ticket !== started.ticket) throw new Error("clean job was replaced");
     if (job.state === "done") { items = job.args.items ?? []; break; }
     if (job.state !== "running") throw new Error(job.error ?? `clean job ${job.state}`);
-    const percent = job.args.percent ?? 0;
-    const remaining = percent > 0 ? ` · about ${Math.ceil((Date.now() - job.started_ms) * (100 - percent) / percent / 60000)} min left` : "";
-    console.error(`${started.key} · ${percent}%${remaining}`);
+    const chunks = job.chunks ? ` · ${job.chunks.done} of ${job.chunks.total} chunks` : "";
+    const remaining = job.chunks?.eta_s !== undefined ? ` · about ${Math.max(1, Math.round(job.chunks.eta_s / 60))} min left` : "";
+    console.error(`${started.key} · ${job.args.percent ?? 0}%${chunks}${remaining}`);
     await Bun.sleep(2000);
   }
   if (asJson) {
@@ -330,7 +330,7 @@ export async function run(args: string[]): Promise<void> {
     for (const item of items) {
       const s = item.stats;
       console.log(
-        `✓ ${item.name} -> ${item.cleanedMediaId} (${item.clipsUpdated} clip${item.clipsUpdated === 1 ? "" : "s"} updated | ${item.chunksTotal} chunks: ${item.chunksCleaned} cleaned, ${item.chunksReused} cached, ${item.chunksCopied} untouched | inpaint=${s.inpaint} texture=${s.texture} smooth=${s.smooth} math=${s.math} kept=${s.kept})`,
+        `✓ ${item.name} -> ${item.cleanedMediaId} (${item.clipsUpdated} clip${item.clipsUpdated === 1 ? "" : "s"} updated | ${item.chunksTotal} chunks: ${item.chunksCleaned} cleaned, ${item.chunksReused} cached, ${item.chunksCopied} untouched${item.chunksUnused ? `, ${item.chunksUnused} not played so left as they are` : ""} | inpaint=${s.inpaint} texture=${s.texture} smooth=${s.smooth} math=${s.math} kept=${s.kept})`,
       );
     }
   }

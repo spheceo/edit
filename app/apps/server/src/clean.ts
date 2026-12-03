@@ -14,6 +14,11 @@
 // box) always reads from the untouched original source (`media.cleaned_from`),
 // re-renders ONLY the single affected ~15 s chunk (~1–2 s), and stream-copy
 // joins the rest.
+//
+// A project's footage is cleaned only where its clips play it (`usedRanges`,
+// #61), the first played first; the rest of the file is copied as it is so the
+// cleaned media keeps the source's clock. The job shows chunks done of those to
+// clean and the time left (jobs.ts `chunkProgress`), in `edit jobs` and `--wait`.
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
@@ -41,7 +46,7 @@ import {
   type CleanSmoothOptions,
 } from "./native/index.ts";
 import { join } from "./paths.ts";
-import { mediaOf, reusedMedia } from "./project.ts";
+import { fps, mediaOf, reusedMedia } from "./project.ts";
 import * as tools from "./tools.ts";
 import * as trace from "./trace.ts";
 
@@ -254,7 +259,8 @@ export async function cleanFile(
     chunkSeconds?: number;
     encoder?: CleanEncoder | null;
     jobKey?: string;
-    onProgress?: (p: number) => void;
+    used?: [number, number][];
+    onProgress?: (fraction: number, chunks: { done: number; total: number } | null) => void;
   } = {},
 ): Promise<CleanOutput> {
   const cached = extra.detections ?? readState(input)?.detections ?? null;
@@ -268,9 +274,12 @@ export async function cleanFile(
       options,
       chunk_seconds: extra.chunkSeconds ?? null,
       ...(extra.encoder ? { encoder: extra.encoder } : {}),
+      ...(extra.used ? { used: extra.used } : {}),
     },
     extra.jobKey ?? null,
-    extra.onProgress ?? null,
+    extra.onProgress
+      ? (p) => (typeof p === "number" ? extra.onProgress!(p, null) : extra.onProgress!(p[0], { done: p[1], total: p[2] }))
+      : null,
   );
   writeState(input, {
     version: 2,
@@ -407,6 +416,8 @@ export interface CleanProjectItemResult {
   chunksReused: number;
   chunksCleaned: number;
   chunksCopied: number;
+  /** Chunks with something to remove that no clip plays, left as they are (#61). */
+  chunksUnused: number;
   backend?: string;
   encoder?: string;
 }
@@ -440,6 +451,32 @@ function mergeOptions(prev: CleanRemoveOptions | undefined, next: CleanProjectAr
     threads: next.threads !== undefined ? next.threads : prev.threads ?? 0,
     ...(next.device !== undefined ? { device: next.device } : prev.device !== undefined ? { device: prev.device } : {}),
   };
+}
+
+/**
+ * The source seconds of `media` (or a cleaned copy of it) the timeline's picture plays, merged and in the order they
+ * first play (#61). Empty when no clip plays it: then the whole file is cleaned, as for footage not yet cut in.
+ */
+export function usedRanges(project: Project, media: string): [number, number][] {
+  const ids = new Set([media, ...project.media.filter((one) => one.cleaned_from === media).map((one) => one.id)]);
+  const rate = fps(project);
+  const played = project.clips
+    .flatMap((clip) => (clip.type === "video" && ids.has(clip.media) ? [clip] : []))
+    .sort((a, b) => a.start - b.start)
+    .map((clip): [number, number, number] => {
+      const span = (clip.duration / rate) * Math.abs(clip.speed || 1);
+      return [clip.source_in, clip.source_in + span, clip.start];
+    });
+  // Overlapping stretches become one, kept at the earliest place either plays.
+  const merged: [number, number, number][] = [];
+  for (const one of [...played].sort((a, b) => a[0] - b[0])) {
+    const last = merged.at(-1);
+    if (last !== undefined && one[0] <= last[1]) {
+      last[1] = Math.max(last[1], one[1]);
+      last[2] = Math.min(last[2], one[2]);
+    } else merged.push([...one]);
+  }
+  return merged.sort((a, b) => a[2] - b[2]).map(([from, to]) => [from, to]);
 }
 
 export async function cleanProjectMedia(
@@ -524,7 +561,10 @@ export async function cleanProjectMedia(
       activeCleansByWorkDir.set(workDir, entry);
 
       let lastPercent = -1;
+      let lastDone = -1;
       let cleaned: CleanOutput;
+      const used = usedRanges(app.store.get(projectId)?.project ?? live.project, original.id);
+      jobs.patch(app.store.home, jobKey, { chunks_since_ms: Date.now() });
       try {
         cleaned = await trace.within(job, () =>
           cleanFile(srcPath, outPath, merged, {
@@ -533,11 +573,13 @@ export async function cleanProjectMedia(
             chunkSeconds: args.chunkSeconds,
             encoder: args.encoder,
             jobKey,
-            onProgress: (fraction) => {
+            ...(used.length > 0 ? { used } : {}),
+            onProgress: (fraction, chunks) => {
               const percent = Math.floor(100 * (i + fraction) / targets.length);
-              if (ticket && percent !== lastPercent) {
+              if (percent !== lastPercent || (chunks !== null && chunks.done !== lastDone)) {
                 lastPercent = percent;
-                jobs.patch(app.store.home, jobKey, { percent });
+                lastDone = chunks?.done ?? lastDone;
+                jobs.patch(app.store.home, jobKey, { percent, ...(chunks !== null ? { chunks_done: chunks.done, chunks_total: chunks.total } : {}) });
               }
               jobs.progressed(app.store.home, jobKey);
             },
@@ -624,6 +666,7 @@ export async function cleanProjectMedia(
         chunksReused: cleaned.chunks_reused,
         chunksCleaned: cleaned.chunks_cleaned,
         chunksCopied: cleaned.chunks_copied,
+        chunksUnused: cleaned.chunks_unused ?? 0,
         ...(cleaned.backend ? { backend: cleaned.backend } : {}),
         ...(cleaned.encoder ? { encoder: cleaned.encoder } : {}),
       });
@@ -700,7 +743,8 @@ export function routes(router: Router<App>): void {
   router.get("/api/projects/{id}/clean/status", (context) => {
     const job = jobs.get(context.app.store.home, jobs.keyOf("clean", context.params.id ?? ""));
     if (!job) throw notFound("clean job no longer available");
-    return json(job);
+    const chunks = jobs.chunkProgress(job);
+    return json({ ...job, ...(chunks ? { chunks } : {}) });
   });
   router.post("/api/projects/{id}/clean/detect", detectRoute);
   router.post("/api/projects/{id}/clean/remove", removeRoute);

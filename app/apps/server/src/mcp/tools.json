@@ -4288,7 +4288,7 @@
   },
   {
     "name": "clean_footage",
-    "description": "Remove burned-in subtitles, channel labels, and watermarks using edit-clean (authentic bodycam camera stamps like BODYCAM, AXON, timestamps, and GPS are automatically left alone). Defaults to scene-adaptive method 'auto' (pure-math un-blending for cleanly translucent logos, a1-lumen neural inpainting for solid labels, central watermarks, dark/indoor/in-car scenes, and multi-line captions, plus fast texture-preserving fill for thin bright outdoor subtitles). Subsequent calls merge targeted overrides (e.g. ranges: ['subs1@0:48-0:55=smooth'] or ['subs1@0:50-0:55=keep'] or add: [{box:[0.1,0.8,0.9,0.95], from:48, to:55, method:'smooth'}]) and only re-render the single changed chunk from the untouched original.",
+    "description": "Remove burned-in subtitles, channel labels, and watermarks using edit-clean (authentic bodycam camera stamps like BODYCAM, AXON, timestamps, and GPS are automatically left alone). Defaults to scene-adaptive method 'auto' (pure-math un-blending for cleanly translucent logos, a1-lumen neural inpainting for solid labels, central watermarks, dark/indoor/in-car scenes, and multi-line captions, plus fast texture-preserving fill for thin bright outdoor subtitles). Subsequent calls merge targeted overrides (e.g. ranges: ['subs1@0:48-0:55=smooth'] or ['subs1@0:50-0:55=keep'] or add: [{box:[0.1,0.8,0.9,0.95], from:48, to:55, method:'smooth'}]) and only re-render the single changed chunk from the untouched original. Only what the timeline plays is cleaned; after cutting in more of a footage, call it again (what's already clean is reused).",
     "inputSchema": {
       "type": "object",
       "properties": {

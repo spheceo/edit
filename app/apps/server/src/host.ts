@@ -551,6 +551,11 @@ export function status(app: App): Record<string, unknown> {
 
 /** A running row's progress and time left, where they're measured (an export's, a full-quality upload's): `edit jobs`. */
 function timeLeft(job: jobs.Job): jobs.Job & { progress?: number; eta_s?: number } {
+  if (job.kind === "clean") {
+    const chunks = jobs.chunkProgress(job);
+    if (chunks === null) return job;
+    return { ...job, step: `${job.step ?? "cleaning"} · ${chunks.done} of ${chunks.total} chunks`, progress: chunks.done / chunks.total, ...(chunks.eta_s !== undefined ? { eta_s: chunks.eta_s } : {}) };
+  }
   const work = job.kind === "export" ? "export" : job.kind === "full" ? "upload" : null;
   if (work === null || job.state !== "running") return job;
   const moving = progress.pending(job.project, [work])[0];

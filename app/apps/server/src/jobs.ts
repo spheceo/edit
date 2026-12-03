@@ -1148,3 +1148,12 @@ export function startGivenUp(home: string | null): { keys: string[]; started: Pr
   const resumers = registered.get(home);
   return { keys: revived.map((job) => job.key), started: resumers === undefined ? Promise.resolve() : startAll(home, revived, resumers) };
 }
+
+/** A chunked job's chunks done of those to do and its time left, from what it notes in its args (clean.ts `cleanProjectMedia`). */
+export function chunkProgress(job: { state: string; args: Record<string, unknown> }, now = Date.now()): { done: number; total: number; eta_s?: number } | null {
+  const { chunks_done: done, chunks_total: total, chunks_since_ms: since } = job.args as { chunks_done?: number; chunks_total?: number; chunks_since_ms?: number };
+  if (typeof done !== "number" || typeof total !== "number" || total <= 0) return null;
+  // Time left once a chunk is done here (the first ones started together, so one chunk's wait measures them all).
+  const eta = job.state === "running" && done > 0 && typeof since === "number" ? Math.round(((now - since) / done) * (total - done) / 1000) : undefined;
+  return { done, total, ...(eta !== undefined ? { eta_s: eta } : {}) };
+}

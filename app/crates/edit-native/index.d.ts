@@ -112,7 +112,7 @@ export declare function cleanCancel(jobKey: string): boolean
 export declare function cleanDetect(path: string, jobKey?: string | null, onProgress?: ((progress: number) => void) | null): Promise<any>
 
 /** Clean overlays/subtitles from a video file using cached per-chunk processing. */
-export declare function cleanVideo(request: unknown, jobKey?: string | null, onProgress?: ((progress: number) => void) | null): Promise<any>
+export declare function cleanVideo(request: unknown, jobKey?: string | null, onProgress?: ((progress: [number, number, number]) => void) | null): Promise<any>
 
 /** The cloud proxy's bitrate (bits/s) for a `width` × `height` picture. */
 export declare function cloudProxyBitrate(width: number, height: number): number

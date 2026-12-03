@@ -161,6 +161,8 @@ export interface CleanRequest {
   options: CleanRemoveOptions;
   chunk_seconds?: number | null;
   encoder?: CleanEncoder | null;
+  /** Source seconds [from, to] the output is played at, in the order they play: only those chunks are cleaned (#61). */
+  used?: [number, number][] | null;
 }
 
 export interface CleanStats {
@@ -183,6 +185,8 @@ export interface CleanOutput {
   chunks_reused: number;
   chunks_cleaned: number;
   chunks_copied: number;
+  /** Chunks with something to remove left as they are because no clip plays them (`CleanRequest::used`). */
+  chunks_unused?: number;
   backend?: string;
   encoder?: string;
 }
@@ -416,7 +420,8 @@ export interface Native {
 
   // Overlay, subtitle, and watermark detection & chunked removal (`edit-clean`)
   cleanDetect(path: string, jobKey?: string | null, onProgress?: ((progress: number) => void) | null): Promise<CleanDetectOutput>; // A
-  cleanVideo(request: CleanRequest, jobKey?: string | null, onProgress?: ((progress: number) => void) | null): Promise<CleanOutput>; // A
+  /** `onProgress` gets [fraction 0–1, chunks cleaned, chunks to clean]; a bare fraction from an addon built before #61. */
+  cleanVideo(request: CleanRequest, jobKey?: string | null, onProgress?: ((progress: [number, number, number] | number) => void) | null): Promise<CleanOutput>; // A
   cleanCancel(jobKey: string): boolean; // S
 }
 

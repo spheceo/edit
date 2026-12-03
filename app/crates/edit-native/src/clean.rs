@@ -71,14 +71,24 @@ pub async fn clean_detect(
     .await
 }
 
+/// `[fraction 0–1, chunks cleaned, chunks to clean]` as a clean goes (`CleanProgress`).
+type ChunkProgress = napi::threadsafe_function::ThreadsafeFunction<
+    Vec<f64>,
+    (),
+    Vec<f64>,
+    napi::Status,
+    false,
+    true,
+>;
+
 /// Clean overlays/subtitles from a video file using cached per-chunk processing.
 #[napi(
-    ts_args_type = "request: unknown, jobKey?: string | null, onProgress?: ((progress: number) => void) | null"
+    ts_args_type = "request: unknown, jobKey?: string | null, onProgress?: ((progress: [number, number, number]) => void) | null"
 )]
 pub async fn clean_video(
     request: serde_json::Value,
     job_key: Option<String>,
-    on_progress: Option<crate::Progress>,
+    on_progress: Option<ChunkProgress>,
 ) -> napi::Result<serde_json::Value> {
     crate::blocking("cleaning video", move || {
         let req: CleanRequest =
@@ -86,7 +96,10 @@ pub async fn clean_video(
         let guard = CancelGuard::register(job_key);
         let out = engine_clean_video(&req, Some(&guard.flag), |p| {
             if let Some(cb) = &on_progress {
-                crate::report(cb, p);
+                cb.call(
+                    vec![p.fraction, p.chunks_done as f64, p.chunks_total as f64],
+                    napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
+                );
             }
         })?;
         serde_json::to_value(&out).map_err(|e| e.to_string())

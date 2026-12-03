@@ -821,15 +821,21 @@ impl VideoReader {
         let first = self.nearest(time);
         let fps = self.source.fps;
         let time = ((first as f64 - 0.5) / fps).max(0.0);
+        // On a Linux workstation, give FFmpeg more parallelism for decoding
+        // and bicubic scaling. Keep the smaller pools during playback and
+        // on machines with fewer than eight CPUs.
+        let parallel = cfg!(target_os = "linux")
+            && !crate::util::playing()
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8);
         let mut child = crate::util::ffmpeg_command()
             .args([
                 "-hide_banner",
                 "-loglevel",
                 "error",
                 "-threads",
-                "2",
+                if parallel { "4" } else { "2" },
                 "-filter_threads",
-                "1",
+                if parallel { "4" } else { "1" },
                 "-ss",
                 &format!("{time:.6}"),
                 "-protocol_whitelist",
@@ -1067,8 +1073,17 @@ impl VideoReader {
                 return Ok(changed);
             }
         }
+        // FFmpeg already holds the requested frame on a slowed clip. The
+        // first frame of each clip still uploads, even when a reader is reused.
         #[cfg(not(target_os = "macos"))]
-        let _ = if_changed; // only the Mac's reader can tell a picture didn't change
+        if if_changed
+            && self.child.is_some()
+            && self.has_frame
+            && self.nearest(time) - (self.start * self.source.fps).round() as i64
+                == self.next_index - 1
+        {
+            return Ok(false);
+        }
         let started = Instant::now();
         self.read_ffmpeg(time)?;
         decode_stats::add(&decode_stats::FFMPEG, &decode_stats::FFMPEG_NS, started);
@@ -6916,6 +6931,18 @@ mod tests {
         }
         for (n, time) in times {
             assert_eq!(counted(on.frame_at(time).unwrap()), n, "at {time:.4} s");
+        }
+        // A slowed export repeats the picture only while the clip's previous
+        // upload is usable. A new clip at that same time must get the bytes.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut slow = reader();
+            let mut bytes = vec![0; source.bytes()];
+            assert!(slow.frame_into(0.0, &mut bytes, false).unwrap());
+            assert!(!slow.frame_into(0.01, &mut bytes, true).unwrap());
+            assert!(slow.frame_into(0.01, &mut bytes, false).unwrap());
+            assert!(slow.frame_into(0.03, &mut bytes, true).unwrap());
+            assert_eq!(counted(&bytes), 1);
         }
         // The native reader picks the same frames.
         #[cfg(target_os = "macos")]

@@ -99,7 +99,10 @@ test("pages asking for one tile at once wait on the one fetch, and a refusal is 
   slowMs = 150;
   const answers = await Promise.all([ask(tileAt("d.glb")), ask(tileAt("d.glb", "s2")), ask(tileAt("d.glb"))]);
   expect(answers.map((answer) => answer.status)).toEqual([200, 200, 200]);
-  expect(await Promise.all(answers.map((answer) => answer.text()))).toEqual(Array(3).fill("tile /v1/3dtiles/datasets/x/files/d.glb s1"));
+  // One answer for all three; whose session it carries is whichever page reached the fetch first (the disk is read asynchronously).
+  const bodies = await Promise.all(answers.map((answer) => answer.text()));
+  expect(new Set(bodies).size).toBe(1);
+  expect(bodies[0]).toMatch(/^tile \/v1\/3dtiles\/datasets\/x\/files\/d\.glb s[12]$/);
   expect(asked.get("/v1/3dtiles/datasets/x/files/d.glb")).toBe(1);
 
   slowMs = 0;

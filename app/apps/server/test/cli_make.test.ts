@@ -62,6 +62,6 @@ test("an export made here is linked into the folder; one made elsewhere is fetch
   } finally {
     (Bun as { sleep: (ms: number) => Promise<void> }).sleep = realSleep;
     Object.assign(target, was);
-    server.stop(true);
+    void server.stop(true);
   }
 });

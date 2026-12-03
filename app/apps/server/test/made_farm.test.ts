@@ -74,7 +74,7 @@ function serve(app: App): () => void {
   (app as { port: number }).port = server.port!;
   return () => {
     (app as { port: number }).port = port;
-    server.stop(true);
+    void server.stop(true);
   };
 }
 
@@ -274,7 +274,7 @@ test("a file a farm task put up is fetched by its key; only such a key is presig
     expect(fs.readFileSync(file, "utf8")).toBe("png!");
   } finally {
     Object.assign(target, was);
-    server.stop(true);
+    void server.stop(true);
   }
 
   const flags = (on?: string, anywhere = false) => ({ has: (name: string) => (name === "on" && on !== undefined) || (name === "anywhere" && anywhere), get: (name: string) => (name === "on" && on !== "" ? on : undefined) });

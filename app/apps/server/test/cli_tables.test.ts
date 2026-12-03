@@ -30,7 +30,9 @@ test("edit projects: channels by name, this machine by its name, * said, one lin
   expect(lines[0]).toMatch(/^id +name +channel +footage/u);
   expect(lines[1]).toContain("Sam's Compilations");
   expect(lines.join("\n")).not.toContain("ch-6f892b77d1");
-  expect(lines[2]).toContain(`${thisMachine()} only`);
+  // This machine's name as the table shows it: cut in the middle when it's long (CI's runners' are).
+  expect(lines[2]).toContain(thisMachine().slice(0, 8));
+  expect(lines[2]).toMatch(/ only\b/u);
   expect(lines.join("\n")).not.toMatch(/\bhere\b/u);
   expect(lines.at(-1)).toBe("* holds part of its footage");
   // Nobody editing: the column isn't there.
@@ -61,7 +63,7 @@ test("edit jobs, tasks and machines fit 80 columns", () => {
 test("edit footage where names this machine as the others do, its live figure", () => {
   const text = whereText({ here: { bytes: 6e8, complete: false }, where: [{ machine: thisMachine(), bytes: 9e9, complete: true, lastSeen: now }, { machine: "Siphesihle’s MacBook Air M4 with a long name", bytes: 1e9, complete: true, lastSeen: now - 60_000 }], whereError: null, pulling: null }, ROOM, now);
   const lines = fits(text);
-  expect(lines.filter((line) => line.startsWith(thisMachine()))).toHaveLength(1);
+  expect(lines.filter((line) => line.startsWith(thisMachine().slice(0, 8)))).toHaveLength(1);
   expect(text).toContain("0.60 GB");
   expect(text).not.toMatch(/^Here/mu);
 });

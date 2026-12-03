@@ -33,7 +33,7 @@ export const USAGE = `edit clean — detect and remove burned-in subtitles, logo
 
 USAGE
   edit clean detect <video|project> [--media <id|name>] [--force] [--json]
-  edit clean remove <video|project> [flags]
+  edit clean remove <video|project> [flags] [--wait for a project]
 
 REMOVE FLAGS
   --media <id|name>            (project) Clean only this footage item
@@ -119,6 +119,7 @@ export async function run(args: string[]): Promise<void> {
   let force = false;
   let overwrite = false;
   let reset = false;
+  let wait = false;
   let asJson = false;
   let chunkSeconds: number | undefined;
   let subsExpand: number | undefined;
@@ -141,7 +142,9 @@ export async function run(args: string[]): Promise<void> {
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "--json") {
+    if (a === "--wait") {
+      wait = true;
+    } else if (a === "--json") {
       asJson = true;
     } else if (a === "--force") {
       force = true;
@@ -207,6 +210,7 @@ export async function run(args: string[]): Promise<void> {
 
   const isLocalFile = fs.existsSync(targetArg) && fs.statSync(targetArg).isFile();
 
+  if (wait && (isLocalFile || sub !== "remove")) throw new Error("--wait is for removing overlays from a project");
   if (sub === "detect") {
     if (isLocalFile) {
       ensureStandaloneNative();
@@ -300,11 +304,24 @@ export async function run(args: string[]): Promise<void> {
     ...(chunkSeconds !== undefined ? { chunkSeconds } : {}),
     reset,
   };
-  const { items } = await api<{ items: CleanProjectItemResult[] }>(
-    "POST",
-    `/api/projects/${encodeURIComponent(project.id)}/clean/remove`,
-    body,
-  );
+  const route = `/api/projects/${encodeURIComponent(project.id)}/clean`;
+  const started = await api<{ key: string; ticket?: string; options?: unknown; items?: CleanProjectItemResult[] }>("POST", route + "/start", body);
+  if (!wait || !started.ticket) {
+    console.log(asJson ? JSON.stringify(started) : started.ticket ? `${started.key} · ${JSON.stringify(started.options)}` : "Nothing to clean.");
+    return;
+  }
+  console.error(started.key, JSON.stringify(started.options));
+  let items: CleanProjectItemResult[];
+  for (;;) {
+    const job = await api<{ state: string; started_ms: number; error?: string; args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[] } }>("GET", route + "/status");
+    if (job.args.ticket !== started.ticket) throw new Error("clean job was replaced");
+    if (job.state === "done") { items = job.args.items ?? []; break; }
+    if (job.state !== "running") throw new Error(job.error ?? `clean job ${job.state}`);
+    const percent = job.args.percent ?? 0;
+    const remaining = percent > 0 ? ` · about ${Math.ceil((Date.now() - job.started_ms) * (100 - percent) / percent / 60000)} min left` : "";
+    console.error(`${started.key} · ${percent}%${remaining}`);
+    await Bun.sleep(2000);
+  }
   if (asJson) {
     console.log(JSON.stringify(items, null, 2));
   } else if (items.length === 0) {

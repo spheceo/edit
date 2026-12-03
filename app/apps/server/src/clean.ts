@@ -447,6 +447,7 @@ export async function cleanProjectMedia(
   projectId: string,
   args: CleanProjectArgs,
   signal?: AbortSignal,
+  ticket?: string,
 ): Promise<CleanProjectItemResult[]> {
   const live = app.store.get(projectId);
   if (live === null) throw new Error("no such project");
@@ -457,7 +458,7 @@ export async function cleanProjectMedia(
     app.store.home,
     "clean",
     projectId,
-    { files: targets.length },
+    { files: targets.length, ticket },
     "",
     `cleaning ${targets.length} file${targets.length === 1 ? "" : "s"}`,
   );
@@ -488,6 +489,7 @@ export async function cleanProjectMedia(
       const srcPath = await localOriginalPath(app, original);
       const prevState = readState(srcPath);
       const merged = mergeOptions(prevState?.options, args);
+      if (ticket) jobs.patch(app.store.home, jobKey, { media: original.id, options: merged });
 
       // Ensure detections exist before deciding if there's anything to clean.
       const det = prevState?.detections
@@ -521,6 +523,7 @@ export async function cleanProjectMedia(
       const entry = { jobKey, done: donePromise };
       activeCleansByWorkDir.set(workDir, entry);
 
+      let lastPercent = -1;
       let cleaned: CleanOutput;
       try {
         cleaned = await trace.within(job, () =>
@@ -530,7 +533,12 @@ export async function cleanProjectMedia(
             chunkSeconds: args.chunkSeconds,
             encoder: args.encoder,
             jobKey,
-            onProgress: () => {
+            onProgress: (fraction) => {
+              const percent = Math.floor(100 * (i + fraction) / targets.length);
+              if (ticket && percent !== lastPercent) {
+                lastPercent = percent;
+                jobs.patch(app.store.home, jobKey, { percent });
+              }
               jobs.progressed(app.store.home, jobKey);
             },
           }),
@@ -620,7 +628,8 @@ export async function cleanProjectMedia(
         ...(cleaned.encoder ? { encoder: cleaned.encoder } : {}),
       });
     }
-    jobs.end(app.store.home, jobKey);
+    if (ticket) jobs.settle(app.store.home, jobKey, "done", { args: { items: results, percent: 100 } });
+    else jobs.end(app.store.home, jobKey);
     job.end();
     return results;
   } catch (error) {
@@ -670,6 +679,29 @@ async function removeRoute(context: RouteContext<App>): Promise<Response> {
 }
 
 export function routes(router: Router<App>): void {
+  router.post("/api/projects/{id}/clean/start", async (context) => {
+    const id = context.params.id ?? "";
+    const live = context.app.store.get(id);
+    if (!live) throw notFound("no such project");
+    const args = await readJson<CleanProjectArgs>(context);
+    const key = jobs.keyOf("clean", id);
+    if (jobs.owned(context.app.store.home, key)) throw bad("a clean is already running for this project");
+    const targets = targetProjectMedia(live.project, args.media);
+    if (!targets.length) return json({ key, items: [] });
+    const options = targets.map((m) => {
+      const path = m.cloud?.original && !fs.existsSync(m.path) ? cloudMedia.localPath(context.app.store.cacheDir(), m.cloud.original) : m.path;
+      return { media: m.id, options: mergeOptions(readState(path)?.options, args) };
+    });
+    const ticket = crypto.randomUUID();
+    // cleanProjectMedia records its terminal outcome in the jobs ledger.
+    void cleanProjectMedia(context.app, id, args, undefined, ticket).catch((error) => diag.warn("clean", diag.messageOf(error)));
+    return json({ key, ticket, options });
+  });
+  router.get("/api/projects/{id}/clean/status", (context) => {
+    const job = jobs.get(context.app.store.home, jobs.keyOf("clean", context.params.id ?? ""));
+    if (!job) throw notFound("clean job no longer available");
+    return json(job);
+  });
   router.post("/api/projects/{id}/clean/detect", detectRoute);
   router.post("/api/projects/{id}/clean/remove", removeRoute);
 }

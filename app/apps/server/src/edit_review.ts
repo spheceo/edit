@@ -133,6 +133,26 @@ function isQuote(project: Project, clip: Clip): string | null {
   return quoted ? text : null;
 }
 
+/** Audit windows use the frame-sorted timeline words. Build them only when
+ * a graphic needs checking, and visit just the speech within its window. */
+function speechWindow(project: Project, transcripts: Map<string, Transcript>) {
+  let timeline: [number, string][] | undefined;
+  const lowerBound = (words: [number, string][], frame: number) => {
+    let left = 0;
+    let right = words.length;
+    while (left < right) {
+      const middle = Math.floor((left + right) / 2);
+      if (words[middle]![0] < frame) left = middle + 1;
+      else right = middle;
+    }
+    return left;
+  };
+  return (from: number, to: number) => {
+    const words = timeline ??= spokenWords(project, transcripts);
+    return words.slice(lowerBound(words, from), lowerBound(words, to));
+  };
+}
+
 /**
  * Quote callouts away from the words that point to them: a callout whose
  * telling words (not "like", "something") are heard within 10 s of it, in the
@@ -141,7 +161,7 @@ function isQuote(project: Project, clip: Clip): string | null {
  */
 export function calloutTiming(project: Project, transcripts: Map<string, Transcript>): unknown[] {
   const fps = fpsOf(project);
-  const heard = spokenWords(project, transcripts);
+  const heard = speechWindow(project, transcripts);
   const near = toI64(round(0.5 * fps));
   const around = toI64(round(10.0 * fps));
   const issues: unknown[] = [];
@@ -153,14 +173,14 @@ export function calloutTiming(project: Project, transcripts: Map<string, Transcr
       .map(stem)
       .filter((word) => charCount(word) >= 4 && !COMMON.includes(word));
     if (telling.length === 0) continue;
-    const said = (from: number, to: number) => heard.filter(([frame, word]) => frame >= from && frame < to && telling.includes(word)).map(([frame]) => frame);
+    const said = (from: number, to: number) => heard(from, to).filter(([, word]) => telling.includes(word)).map(([frame]) => frame);
     if (said(clip.start - near, clipEnd(clip) + near).length > 0) continue;
     // The narration under it paraphrasing it shares a few of its words.
     const words = splitWhitespace(text)
       .map(stem)
       .filter((word) => charCount(word) >= 2 && !SLIGHT.includes(word));
     const shared = new Set(
-      heard.filter(([frame, word]) => frame >= clip.start - near && frame < clipEnd(clip) + near && words.includes(word)).map(([, word]) => word),
+      heard(clip.start - near, clipEnd(clip) + near).filter(([, word]) => words.includes(word)).map(([, word]) => word),
     );
     if (shared.size >= 2) continue;
     let at: number | null = null;
@@ -177,7 +197,7 @@ export function calloutTiming(project: Project, transcripts: Map<string, Transcr
     if (marker.name !== "desktop line") continue;
     const telling = tellingWords(marker.note ?? "");
     if (telling.length === 0) continue;
-    const said = heard.filter(([frame, word]) => Math.abs(frame - marker.frame) <= around && telling.some((one) => sameWord(one, word))).map(([frame]) => frame);
+    const said = heard(marker.frame - around, marker.frame + around + 1).filter(([, word]) => telling.some((one) => sameWord(one, word))).map(([frame]) => frame);
     if (said.length === 0 || said.some((frame) => Math.abs(frame - marker.frame) <= slack)) continue;
     // Where its phrase starts: the nearest of its words heard, back to the
     // first of them said within 3 s before it.
@@ -203,7 +223,7 @@ const FOLLOWS_SPEECH = ["Subtitle", "Caption", "Countdown", "Film look"];
  */
 export function textLate(project: Project, transcripts: Map<string, Transcript>): unknown[] {
   const fps = fpsOf(project);
-  const heard = spokenWords(project, transcripts);
+  const heard = speechWindow(project, transcripts);
   const recap = toI64(round(4.0 * fps));
   const grace = toI64(round(0.2 * fps));
   const lead = toI64(round(0.7 * fps));
@@ -222,9 +242,9 @@ export function textLate(project: Project, transcripts: Map<string, Transcript>)
     if (atItsStart(start)) return;
     const telling = tellingWords(text).slice(0, 3);
     if (telling.length === 0) return;
-    const said = heard.filter(([frame, word]) => frame >= start - recap && frame < until && telling.some((one) => sameWord(one, word)));
-    if (said.length === 0) return;
-    const first = said[0]![0];
+    const said = heard(start - recap, until).find(([, word]) => telling.some((one) => sameWord(one, word)));
+    if (said === undefined) return;
+    const first = said[0];
     if (first >= start - grace) return;
     if (start - first > recap) return;
     issues.push({ kind: "text_late", ...extra, start, said_at: first, start_by: Math.max(0, first - lead), text });

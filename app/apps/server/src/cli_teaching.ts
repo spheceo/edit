@@ -163,6 +163,7 @@ export interface Lesson {
   shadowed: boolean;
   changed_ms: number;
   changed_by: string | null;
+  changed_in?: { id: string; name: string } | null;
   reason: string | null;
   text: string | null;
   dormant?: boolean;
@@ -183,6 +184,7 @@ export interface Piece {
   shadowed: boolean;
   changed_ms: number;
   changed_by: string | null;
+  changed_in?: { id: string; name: string } | null;
 }
 
 export interface DraftItem {
@@ -295,11 +297,14 @@ export function taughtText(taught: Taught, project: { shortId: string; name: str
   return lines.join("\n");
 }
 
+/** Where its newest version was kept (#42): " in <project> (<id>)", or nothing (an older build's, or not kept in a chat). */
+const keptIn = (one: { changed_in?: { id: string; name: string } | null }) => (one.changed_in ? ` in ${one.changed_in.name} (${one.changed_in.id})` : "");
+
 /** One lesson (or effect) whole: where it's kept, its version and last change, the words it was kept with, its text. */
 export function lessonText(lesson: Lesson): string {
   return [
     `${lesson.name} · ${lesson.lane} lane · the ${lesson.scope}'s ${lesson.kind} · ${version(lesson)}${state(lesson) === "" ? "" : ` · ${state(lesson)}`}`,
-    `Last changed ${ago(lesson.changed_ms)} ago (${when(lesson.changed_ms)})${lesson.changed_by === null ? "" : ` by ${lesson.changed_by}`}`,
+    `Last changed ${ago(lesson.changed_ms)} ago (${when(lesson.changed_ms)})${lesson.changed_by === null ? "" : ` by ${lesson.changed_by}`}${keptIn(lesson)}`,
     ...(lesson.dormant ? ["Dormant: not loaded into agent turns (references the removed old removal system)."] : []),
     ...(lesson.obsolete_tools !== undefined && lesson.obsolete_tools.length > 0 ? [`Warning: references removed tools (${lesson.obsolete_tools.join(", ")}) — update or put away.`] : []),
     ...(lesson.note !== null ? [`Read when: ${lesson.note}`] : []),
@@ -312,7 +317,7 @@ export function lessonText(lesson: Lesson): string {
 function pieceText(piece: Piece): string {
   return [
     `${piece.name} · ${piece.lane} lane · the ${piece.scope}'s ${piece.kind} · ${version(piece)}${state(piece) === "" ? "" : ` · ${state(piece)}`}`,
-    `Last changed ${ago(piece.changed_ms)} ago (${when(piece.changed_ms)})${piece.changed_by === null ? "" : ` by ${piece.changed_by}`}`,
+    `Last changed ${ago(piece.changed_ms)} ago (${when(piece.changed_ms)})${piece.changed_by === null ? "" : ` by ${piece.changed_by}`}${keptIn(piece)}`,
     ...(piece.category !== null ? [`Category: ${piece.category}`] : []),
     ...(piece.note !== null ? [`Use when: ${piece.note}`] : []),
     ...(piece.brief !== null ? [`To change it: ${piece.brief}`] : []),

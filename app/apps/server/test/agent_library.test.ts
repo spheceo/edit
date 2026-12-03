@@ -631,6 +631,9 @@ test("what the agent remembers: a line or two each, the global skill first and n
     expect((await call(app, id, "remember", { skill: "pins", text: "x".repeat(401), reason: "Sphe" })).content[0]!.text).toContain("at most 400 characters");
     expect((await call(app, id, "remember", { skill: "global", text: "x", reason: "y" })).content[0]!.text).toContain("Edit's own");
     expect((await call(app, id, "remember", { skill: "pins", text: "Board pins are red.", reason: "Sphe: pins are red" })).content[0]!.text).toContain("Remembered as pins (version 1)");
+    // Kept with the project whose chat kept it (#42).
+    expect(mock.cloud.convex.libraryVersions.get(`skill:@${place}/pins`)?.[0]?.project).toEqual({ id, name: "HQ" });
+    expect(mock.cloud.convex.library.get(`skill:@${place}/pins`)?.project).toEqual({ id, name: "HQ" });
     // The global skill is seeded where Edit is made (the mock stands in for accounts' setGlobalSkill).
     mock.cloud.convex.library.set("skill:global", { key: "skill:global", kind: "skill", name: "global", current: 1, latest: 1, at: Date.now(), by: { name: "Edit" } });
     mock.cloud.convex.libraryVersions.set("skill:global", [{ key: "skill:global", n: 1, text: "- Keep what you remember short.", at: Date.now(), by: { name: "Edit" } }]);

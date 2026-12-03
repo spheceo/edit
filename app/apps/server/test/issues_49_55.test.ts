@@ -188,6 +188,7 @@ describe("#52 obsolete removal lesson & lessons check final project summary", ()
           reason: null,
           text: "Always call check_removal on text.",
           obsolete_tools: ["check_removal"],
+          changed_in: { id: "hxlao", name: "1986 Female Felons" },
         },
       ],
       effects: [],
@@ -199,6 +200,9 @@ describe("#52 obsolete removal lesson & lessons check final project summary", ()
     const detail = lessonText(taught.lessons[0]!);
     expect(detail).toContain("Dormant: not loaded into agent turns");
     expect(detail).toContain("teach_removal, start_removal");
+    expect(detail).not.toContain(" in ");
+    // Which project it was kept from (#42).
+    expect(lessonText(taught.lessons[1]!)).toMatch(/ago \(.*\) by Sphe in 1986 Female Felons \(hxlao\)$/mu);
   });
 
   test("projectSummaryOf and checkPrompt distinguish boxed intro captions from unboxed body subtitles and omit dormant lessons", async () => {
@@ -226,7 +230,7 @@ describe("#52 obsolete removal lesson & lessons check final project summary", ()
         channel: { key: "ch-1", title: "Cops", handle: null },
         group: null,
         lessons: [
-          { lane: "edit", name: "removal", scope: "group", kind: "memory", note: null, version: 1, latest: 1, archived: false, shadowed: false, changed_ms: 0, changed_by: null, reason: null, text: "teach_removal", key: "k1", dormant: true, obsolete_tools: ["teach_removal"] },
+          { lane: "edit", name: "removal", scope: "group", kind: "memory", note: null, version: 1, latest: 1, archived: false, shadowed: false, changed_ms: 0, changed_by: null, changed_in: null, reason: null, text: "teach_removal", key: "k1", dormant: true, obsolete_tools: ["teach_removal"] },
         ],
         effects: [],
       },

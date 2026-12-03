@@ -18,6 +18,7 @@ import * as fs from "node:fs";
 import type { Script } from "@edit/types/writer";
 
 import type { App } from "../app.ts";
+import * as agentLibrary from "../agent_library.ts";
 import * as diag from "../diag.ts";
 import * as lanes from "../lanes.ts";
 import { empty, json } from "../http/errors.ts";
@@ -54,6 +55,15 @@ export interface Session {
 }
 
 const sessions = new Map<string, Session>();
+
+/** The script's title as it is now (what a lesson kept in its turn says it came from, #42); its id when it can't be read. */
+function scriptTitle(session: Session): string {
+  try {
+    return store.read(store.scriptDir(session.data, session.id)).title || session.id;
+  } catch {
+    return session.id;
+  }
+}
 
 /** Opens a turn's tools; `close` with the token when the turn ends. */
 export function open(data: string, id: string, given: string[] | null = null): [string, string, Session] {
@@ -197,7 +207,7 @@ async function call(session: Session, name: string, args: Args, app?: App): Prom
     case "read_skill":
     case "other_channels":
       if (session.place === null) throw new Error("This script isn't a channel's, so it has no lessons to keep or read.");
-      return said(await lanes.call(name, args, session.place));
+      return said(await agentLibrary.keptFrom.run({ id: session.id, name: scriptTitle(session) }, () => lanes.call(name, args, session.place!)));
     case "use_style":
       if (session.place === null) throw new Error("This script isn't a channel's, so it has no styles.");
       return said(await useStyle(session, session.place, args));

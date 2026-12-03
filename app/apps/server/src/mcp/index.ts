@@ -6,6 +6,7 @@
 // themselves are registered by their packages (`registry.ts`).
 
 import { agentCalls } from "../store.ts";
+import * as agentLibrary from "../agent_library.ts";
 import * as reviewGuard from "../review_guard.ts";
 import type { App } from "../app.ts";
 import * as diag from "../diag.ts";
@@ -261,7 +262,10 @@ export async function call(
   const asAgent = async (): Promise<Content[]> => {
     const state = { active: true, tool: name };
     try {
-      return withPictureFiles(join(app.store.cacheDir(), TOOL_PICTURES), projectId, await callers.run(caller, () => agentCalls.run(state, () => registered.handler({ app, args, projectId, scope, caller, ...ends }))));
+      // What's kept in the library from here notes this project (#42), when it's a project here.
+      const run = () => callers.run(caller, () => agentCalls.run(state, () => registered.handler({ app, args, projectId, scope, caller, ...ends })));
+      const kept = live === null ? run() : agentLibrary.keptFrom.run({ id: projectId, name: live.project.name }, run);
+      return withPictureFiles(join(app.store.cacheDir(), TOOL_PICTURES), projectId, await kept);
     } finally {
       state.active = false;
     }

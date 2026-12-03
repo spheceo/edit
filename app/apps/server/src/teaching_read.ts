@@ -365,6 +365,8 @@ export interface Lesson {
   /** Its last change (a save, a version brought back, put away), and who made it. */
   changed_ms: number;
   changed_by: string | null;
+  /** The project (an edit or a script) its newest version was kept from (#42), when it was kept in one's chat. */
+  changed_in: agentLibrary.KeptFrom | null;
   /** The person's words its version in use was kept with. */
   reason: string | null;
   text: string | null;
@@ -390,6 +392,7 @@ export interface Piece {
   shadowed: boolean;
   changed_ms: number;
   changed_by: string | null;
+  changed_in: agentLibrary.KeptFrom | null;
   key: string;
 }
 
@@ -441,6 +444,7 @@ export async function taughtTo(channelKey: string): Promise<Omit<Taught, "draft"
       shadowed: shadowed(item),
       changed_ms: item.at,
       changed_by: item.by?.name ?? null,
+      changed_in: item.project ?? null,
       reason: read[at]?.reason ?? null,
       text,
       key: item.key,
@@ -462,6 +466,7 @@ export async function taughtTo(channelKey: string): Promise<Omit<Taught, "draft"
     shadowed: shadowed(item),
     changed_ms: item.at,
     changed_by: item.by?.name ?? null,
+    changed_in: item.project ?? null,
     key: item.key,
   }));
   const lanes = agentLibrary.LANES as readonly string[];

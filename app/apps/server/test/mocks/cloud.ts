@@ -333,8 +333,8 @@ export class ConvexMock {
   channels: Record<string, unknown>[] = [];
   /** mamagi's channel groups (groups.ts), as listGroups shows them. */
   groups: Record<string, unknown>[] = [];
-  readonly library = new Map<string, { key: string; kind: string; projectId?: string; name: string; current: number; latest: number; note?: string; brief?: string; category?: string; archived?: boolean; niches?: string[]; at: number; by: { name: string } }>();
-  readonly libraryVersions = new Map<string, { key: string; n: number; files?: unknown[]; text?: string; reason?: string; from?: unknown; source?: string; at: number; by: { name: string } }[]>();
+  readonly library = new Map<string, { key: string; kind: string; projectId?: string; name: string; current: number; latest: number; note?: string; brief?: string; category?: string; archived?: boolean; niches?: string[]; project?: { id: string; name: string }; at: number; by: { name: string } }>();
+  readonly libraryVersions = new Map<string, { key: string; n: number; files?: unknown[]; text?: string; reason?: string; from?: unknown; source?: string; project?: { id: string; name: string }; at: number; by: { name: string } }[]>();
   /** Convex's clock (leases), changeable by tests. */
   now: () => number = () => Date.now();
   private nextFile = 1;
@@ -422,8 +422,8 @@ export class ConvexMock {
     };
   }
 
-  private shownVersion(row: { key: string; n: number; files?: unknown[]; text?: string; reason?: string; from?: unknown; source?: string; at: number; by: { name: string } }, withText: boolean) {
-    return { key: row.key, n: row.n, files: row.files ?? null, ...(withText ? { text: row.text ?? null } : {}), reason: row.reason ?? null, from: row.from ?? null, source: row.source ?? null, at: row.at, by: row.by };
+  private shownVersion(row: { key: string; n: number; files?: unknown[]; text?: string; reason?: string; from?: unknown; source?: string; project?: { id: string; name: string }; at: number; by: { name: string } }, withText: boolean) {
+    return { key: row.key, n: row.n, files: row.files ?? null, ...(withText ? { text: row.text ?? null } : {}), reason: row.reason ?? null, from: row.from ?? null, source: row.source ?? null, project: row.project ?? null, at: row.at, by: row.by };
   }
 
   private run(name: string, args: Record<string, unknown>, base: string): unknown {
@@ -463,7 +463,7 @@ export class ConvexMock {
         return [...this.projects.values()].sort((a, b) => b.updatedAt - a.updatedAt).map((row) => this.card(row));
       case "listLibrary": {
         const rows = [...this.library.values()].filter((row) => (args.projectId !== undefined ? row.projectId === args.projectId : row.kind === args.kind) && (args.archived === true || row.archived !== true) && (args.projectId !== undefined || args.owned === true || !/^[a-z]+:@/.test(row.key)));
-        return rows.map((row) => ({ ...row, projectId: row.projectId ?? null, note: row.note ?? null, brief: row.brief ?? null, category: row.category ?? null, archived: row.archived === true, niches: row.niches ?? null }));
+        return rows.map((row) => ({ ...row, projectId: row.projectId ?? null, note: row.note ?? null, brief: row.brief ?? null, category: row.category ?? null, archived: row.archived === true, niches: row.niches ?? null, project: row.project ?? null }));
       }
       case "libraryVersions":
         return [...(this.libraryVersions.get(String(args.key)) ?? [])].reverse().map((row) => this.shownVersion(row, args.text === true));
@@ -479,10 +479,19 @@ export class ConvexMock {
         const item = this.library.get(key);
         if (item !== undefined && typeof args.latest === "number" && args.latest !== item.latest) throw new Fail("conflict", `${key} has a newer version (${item.latest}) than ${args.latest}.`);
         const all = this.libraryVersions.get(key) ?? [];
-        if (item !== undefined && typeof args.source === "string" && all.at(-1)?.source === args.source) return { key, n: item.latest, current: item.current, made: false };
+        const project = args.project as { id: string; name: string } | undefined;
+        const newest = all.at(-1);
+        if (item !== undefined && typeof args.source === "string" && newest?.source === args.source) {
+          // As mamagi's (#42): where the same code was kept from is noted when it had none.
+          if (project !== undefined && newest.project === undefined) {
+            newest.project = project;
+            item.project ??= project;
+          }
+          return { key, n: item.latest, current: item.current, made: false };
+        }
         const n = (item?.latest ?? 0) + 1;
         const by = { name: String((args.actor as { name?: string } | undefined)?.name ?? "Edit") };
-        all.push({ key, n, ...(args.files !== undefined ? { files: args.files as unknown[] } : {}), ...(typeof args.text === "string" ? { text: args.text } : {}), ...(typeof args.reason === "string" ? { reason: args.reason } : {}), ...(args.from !== undefined ? { from: args.from } : {}), ...(typeof args.source === "string" ? { source: args.source } : {}), at: this.now(), by });
+        all.push({ key, n, ...(args.files !== undefined ? { files: args.files as unknown[] } : {}), ...(typeof args.text === "string" ? { text: args.text } : {}), ...(typeof args.reason === "string" ? { reason: args.reason } : {}), ...(args.from !== undefined ? { from: args.from } : {}), ...(typeof args.source === "string" ? { source: args.source } : {}), ...(project !== undefined ? { project } : {}), at: this.now(), by });
         this.libraryVersions.set(key, all);
         const current = args.keep === true && item !== undefined ? item.current : n;
         const projectId = kind === "effect" ? key.slice("effect:".length, key.indexOf("/")) : undefined;
@@ -490,7 +499,7 @@ export class ConvexMock {
         // As mamagi's: a niche's own key is that niche's alone; niches as given, else as they were ([]: the house's).
         const own = /^[a-z]+:@([a-z0-9][a-z0-9-]{0,39})\//.exec(key)?.[1];
         const given = own !== undefined ? [own] : Array.isArray(args.niches) ? [...new Set(args.niches as string[])].sort() : item?.niches;
-        this.library.set(key, { key, kind, ...(projectId !== undefined ? { projectId } : {}), name: String(args.name), current, latest: n, ...kept("note"), ...kept("brief"), ...kept("category"), ...(given !== undefined && given.length > 0 ? { niches: given } : {}), at: this.now(), by });
+        this.library.set(key, { key, kind, ...(projectId !== undefined ? { projectId } : {}), name: String(args.name), current, latest: n, ...kept("note"), ...kept("brief"), ...kept("category"), ...(given !== undefined && given.length > 0 ? { niches: given } : {}), ...(project !== undefined ? { project } : {}), at: this.now(), by });
         return { key, n, current, made: true };
       }
       case "archiveLibrary": {

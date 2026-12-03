@@ -27,9 +27,13 @@
 // (edit/library/sha256/<hex>), through the relay as everything of Edit's is.
 // Nothing here happens signed out (no cloud): an effect then has only its
 // folder, and the agent the release's text.
+//
+// Each version keeps the project whose chat kept it (#42, `keptFrom`: an edit's
+// tool call or a script's turn), so `edit lessons` says where a lesson came from.
 
 import * as addons from "./addons.ts";
 import { ADDON_PREFIX } from "./addons.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -62,9 +66,25 @@ export interface Item {
   brief: string | null;
   category: string | null;
   archived: boolean;
+  /** The project its newest version was kept from (#42; absent from an older mamagi). */
+  project?: KeptFrom | null;
   at: number;
   by: { name: string } | null;
 }
+
+/** A project (an edit, or a script) a lesson or an effect is kept from. */
+export interface KeptFrom {
+  id: string;
+  name: string;
+}
+
+/** The project whose chat is keeping what's saved now (mcp/index.ts `call`, writer/turn_tools.ts): each save notes it (#42). */
+export const keptFrom = new AsyncLocalStorage<KeptFrom>();
+
+const fromHere = (): { project?: KeptFrom } => {
+  const project = keptFrom.getStore();
+  return project === undefined ? {} : { project: { id: project.id.slice(0, 80), name: project.name.slice(0, 200) } };
+};
 
 export interface Version {
   key: string;
@@ -74,6 +94,8 @@ export interface Version {
   reason: string | null;
   from: { key: string; n: number } | null;
   source: string | null;
+  /** The project it was kept from (null: not kept in a project's chat, or before Dec 3). */
+  project?: KeptFrom | null;
   at: number;
   by: { name: string } | null;
 }
@@ -289,7 +311,7 @@ async function saveFiles(key: string, name: string, files: File[], given: { reas
   const now = await version(key).catch(() => null);
   const same = (a: File[], b: File[]) => a.length === b.length && a.every((one, at) => one.path === b[at]!.path && one.sha256 === b[at]!.sha256);
   if (now !== null && now.version.files !== null && same(files, now.version.files)) return { n: now.version.n, made: false };
-  const saved = (await cloud.mutation("edit:saveLibraryVersion", { key, name, files, ...given })) as { n: number; made: boolean };
+  const saved = (await cloud.mutation("edit:saveLibraryVersion", { key, name, files, ...given, ...fromHere() })) as { n: number; made: boolean };
   // A library piece kept (not a project's own effect): what's taught is read again (teaching_gate.ts sees it at once).
   if (!key.startsWith("effect:")) forgetSkills();
   return saved;
@@ -303,7 +325,7 @@ async function saveFiles(key: string, name: string, files: File[], given: { reas
 export async function saveSkill(name: string, text: string, reason: string, note?: string, place: { key?: string; latest?: number } = {}): Promise<{ n: number }> {
   const key = place.key ?? skillKey(name);
   try {
-    return (await cloud.mutation("edit:saveLibraryVersion", { key, name, text, reason, ...(note !== undefined ? { note } : {}), ...(place.latest !== undefined ? { latest: place.latest } : {}) })) as { n: number };
+    return (await cloud.mutation("edit:saveLibraryVersion", { key, name, text, reason, ...(note !== undefined ? { note } : {}), ...(place.latest !== undefined ? { latest: place.latest } : {}), ...fromHere() })) as { n: number };
   } catch (error) {
     // Changed by someone else since it was read (Nov 16 audit: the last save won, unseen): the agent is handed it as it is now, to put its change into.
     if (!/has a newer version|conflict/iu.test(diag.messageOf(error))) throw error;

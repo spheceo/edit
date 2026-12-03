@@ -516,6 +516,12 @@ pub struct Media {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub cleaned_from: Option<String>,
+    /// Source seconds `[from, to]` a cleaned copy ([`Media::cleaned_from`]) was
+    /// cleaned in: what its clips played then, with a margin (#61); elsewhere it
+    /// is the original's picture, burned-in text and all. None: all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub cleaned_ranges: Option<Vec<[f64; 2]>>,
     /// For a narration take Edit spoke (a cut-in's voice-over): the voice that
     /// read it, so anyone can tell whether a video is in its channel's voice
     /// now (#45: a take from before a channel's voice changed looked the same

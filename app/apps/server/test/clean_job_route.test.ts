@@ -1,8 +1,12 @@
 import { expect, test } from "bun:test";
+import * as fs from "node:fs";
+import { cleanProjectMedia, cleanThrough } from "../src/clean.ts";
+import { chunkProgress } from "../src/jobs.ts";
+import * as tools from "../src/tools.ts";
 import { buildRouter } from "../src/routes.ts";
 import { respond } from "../src/http/server.ts";
 import { fixtureHome, write } from "./helpers/home.ts";
-import { media } from "./helpers/model.ts";
+import { clip, media } from "./helpers/model.ts";
 
 test("a project clean returns its key before detection ends and keeps the outcome for --wait", async () => {
   const f = fixtureHome("clean-job");
@@ -39,4 +43,57 @@ test("a project clean returns its key before detection ends and keeps the outcom
     finish();
     f.cleanup();
   }
+});
+
+// #61 review: a clean takes hours and cleans only what played as it began. A clip cut in meanwhile, past that, kept
+// what it played (no burned-in text brought back), and the footage went again for it, every clip then on the new copy.
+test("a clip cut in while its footage is cleaned stays where it was until a second pass cleans it too", async () => {
+  const f = fixtureHome("clean-pass");
+  try {
+    const id = f.store.create("Cleaning", { width: 64, height: 36, fps: 30 }).project.id;
+    const path = f.dir + "/source.mp4";
+    await tools.run([tools.ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=gray:s=64x36:r=30:d=20", "-c:v", "libx264", "-pix_fmt", "yuv420p", path]);
+    const track = f.store.get(id)!.project.tracks.find((one) => one.kind === "video")!.id;
+    await f.store.update(id, "test", (project) => {
+      project.media.push(media({ id: "m", name: "source", path, kind: "video", duration: 20, width: 64, height: 36, fps: 30 }));
+      project.clips.push(clip({ id: "a", track, start: 0, duration: 60, type: "video", media: "m", source_in: 1 }));
+    });
+    const box: [number, number, number, number] = [0, 30, 64, 36];
+    f.native.cleanDetect = async () => ({ detections: [{ kind: "subs", id: "subs1", hash: "h", text: "x", bbox: box, frame: [64, 36], pixels: [], spans: [{ start: 0, end: 20, bbox: box }] }], width: 64, height: 36, fps: 30, duration: 20 });
+    const asked: unknown[] = [];
+    f.native.cleanVideo = async (request: { input: string; output: string; used?: unknown }) => {
+      asked.push(request.used);
+      // Cut in at 15–17 s while the first pass runs.
+      if (asked.length === 1) await f.store.update(id, "test", (project) => project.clips.push(clip({ id: "x", track, start: 100, duration: 60, type: "video", media: "m", source_in: 15 })));
+      fs.copyFileSync(request.input, request.output);
+      return { output: request.output, width: 64, height: 36, fps: 30, duration: 20, detections: [], stats: { math: 0, texture: 0, smooth: 0, inpaint: 0, kept: 0 }, chunks_total: 4, chunks_reused: 0, chunks_cleaned: 1, chunks_copied: 3 };
+    };
+    const items = await cleanProjectMedia(f.app, id, { media: "m" });
+    expect(asked).toEqual([[[1, 3]], [[1, 3], [15, 17]]]);
+    expect(items.map((one) => one.clipsUpdated)).toEqual([1, 2]);
+    const project = f.store.get(id)!.project;
+    const copy = project.media.find((one) => one.id === items[1]!.cleanedMediaId)!;
+    expect(project.clips.filter((one) => one.type === "video").map((one) => (one as { media: string }).media)).toEqual([copy.id, copy.id]);
+    expect(copy.cleaned_ranges).toEqual([[0, 5], [13, 19]]);
+    expect(project.media.some((one) => one.id === items[0]!.cleanedMediaId)).toBe(false);
+    // Where the copy isn't clean, the original's subtitles are still there.
+    expect(cleanThrough(copy, 2, 3)).toBe(true);
+    expect(cleanThrough(copy, 8, 9)).toBe(false);
+  } finally {
+    f.cleanup();
+  }
+}, 60_000);
+
+test("a clean's time left counts the copies after its cleaning and starts from its first chunk, not before", () => {
+  const job = (args: Record<string, unknown>) => chunkProgress({ state: "running", args }, 100_000);
+  // Every chunk to clean is done, its copies not: not 0 time left.
+  const all = job({ fraction: 0.9, chunks_done: 179, chunks_total: 179, chunks_since_ms: 10_000, chunks_from: 0 })!;
+  expect(all.chunks).toEqual({ done: 179, total: 179 });
+  expect(all.eta_s).toBe(10);
+  // Too little done to measure a rate yet.
+  expect(job({ fraction: 0.01, chunks_since_ms: 90_000, chunks_from: 0 })!.eta_s).toBeUndefined();
+  // An addon before #61: a bare fraction, still a time left.
+  expect(job({ fraction: 0.5, chunks_since_ms: 50_000, chunks_from: 0 })!).toEqual({ fraction: 0.5, eta_s: 50 });
+  // A finished or failed clean says nothing of chunks.
+  expect(chunkProgress({ state: "failed", args: { fraction: 0.3, chunks_since_ms: 0 } })!.eta_s).toBeUndefined();
 });

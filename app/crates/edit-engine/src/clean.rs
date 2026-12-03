@@ -669,11 +669,6 @@ fn clean_video_inner(
         .iter()
         .filter(|c| c.has_work && !c.cached)
         .count();
-    progress(CleanProgress {
-        fraction: base_progress,
-        chunks_done: 0,
-        chunks_total: to_clean,
-    });
 
     let any_uncached_work = planned_chunks.iter().any(|c| c.has_work && !c.cached);
     let (gpu_inpainter, backend_label) = if any_uncached_work {
@@ -751,6 +746,12 @@ fn clean_video_inner(
     }
     .min(chunks_total.max(1));
 
+    // Chunks start now (the model, GPU and samples ready): time left is measured from here.
+    progress(CleanProgress {
+        fraction: base_progress,
+        chunks_done: 0,
+        chunks_total: to_clean,
+    });
     let done_weight = parking_lot::Mutex::new(0.0f64);
     let reused_count = AtomicUsize::new(0);
     let cleaned_count = AtomicUsize::new(0);

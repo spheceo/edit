@@ -313,12 +313,12 @@ export async function run(args: string[]): Promise<void> {
   console.error(started.key, JSON.stringify(started.options));
   let items: CleanProjectItemResult[];
   for (;;) {
-    const job = await api<{ state: string; error?: string; chunks?: { done: number; total: number; eta_s?: number }; args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[] } }>("GET", route + "/status");
+    const job = await api<{ state: string; error?: string; chunks?: { done: number; total: number }; eta_s?: number; args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[] } }>("GET", route + "/status");
     if (job.args.ticket !== started.ticket) throw new Error("clean job was replaced");
     if (job.state === "done") { items = job.args.items ?? []; break; }
     if (job.state !== "running") throw new Error(job.error ?? `clean job ${job.state}`);
     const chunks = job.chunks ? ` · ${job.chunks.done} of ${job.chunks.total} chunks` : "";
-    const remaining = job.chunks?.eta_s !== undefined ? ` · about ${Math.max(1, Math.round(job.chunks.eta_s / 60))} min left` : "";
+    const remaining = job.eta_s !== undefined ? ` · about ${Math.max(1, Math.round(job.eta_s / 60))} min left` : "";
     console.error(`${started.key} · ${job.args.percent ?? 0}%${chunks}${remaining}`);
     await Bun.sleep(2000);
   }

@@ -17,8 +17,12 @@
 //
 // A project's footage is cleaned only where its clips play it (`usedRanges`,
 // #61), the first played first; the rest of the file is copied as it is so the
-// cleaned media keeps the source's clock. The job shows chunks done of those to
-// clean and the time left (jobs.ts `chunkProgress`), in `edit jobs` and `--wait`.
+// cleaned media keeps the source's clock, and says where it's clean
+// (`Media::cleaned_ranges`, read by `cleanThrough`: captions keep off the
+// subtitles left elsewhere, the agent is told). Only clips it's clean through
+// move onto it: one cut in past it while the clean ran stays where it was and
+// the footage goes again for it. The job shows chunks done of those to clean
+// and time left (jobs.ts `chunkProgress`), in `edit jobs` and `--wait`.
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
@@ -46,7 +50,7 @@ import {
   type CleanSmoothOptions,
 } from "./native/index.ts";
 import { join } from "./paths.ts";
-import { fps, mediaOf, reusedMedia } from "./project.ts";
+import { fps, mediaOf, reusedMedia, sourceStretch } from "./project.ts";
 import * as tools from "./tools.ts";
 import * as trace from "./trace.ts";
 
@@ -453,6 +457,11 @@ function mergeOptions(prev: CleanRemoveOptions | undefined, next: CleanProjectAr
   };
 }
 
+/** Seconds either side of a played range the engine cleans too (clean.rs `USED_MARGIN_SECONDS`). */
+const USED_MARGIN = 2;
+/** Times a footage is cleaned again in one job because clips were cut in past what it cleaned while it ran. */
+const MOST_PASSES = 3;
+
 /**
  * The source seconds of `media` (or a cleaned copy of it) the timeline's picture plays, merged and in the order they
  * first play (#61). Empty when no clip plays it: then the whole file is cleaned, as for footage not yet cut in.
@@ -460,23 +469,24 @@ function mergeOptions(prev: CleanRemoveOptions | undefined, next: CleanProjectAr
 export function usedRanges(project: Project, media: string): [number, number][] {
   const ids = new Set([media, ...project.media.filter((one) => one.cleaned_from === media).map((one) => one.id)]);
   const rate = fps(project);
-  const played = project.clips
-    .flatMap((clip) => (clip.type === "video" && ids.has(clip.media) ? [clip] : []))
-    .sort((a, b) => a.start - b.start)
-    .map((clip): [number, number, number] => {
-      const span = (clip.duration / rate) * Math.abs(clip.speed || 1);
-      return [clip.source_in, clip.source_in + span, clip.start];
-    });
+  // Each clip's stretch (project.ts `sourceStretch`, as `playedStretches` maps them) with where it plays.
+  const played = project.clips.flatMap((clip): [number, number, number][] => (clip.type === "video" && ids.has(clip.media) ? [[...sourceStretch(clip, rate), clip.start]] : []));
   // Overlapping stretches become one, kept at the earliest place either plays.
   const merged: [number, number, number][] = [];
-  for (const one of [...played].sort((a, b) => a[0] - b[0])) {
+  for (const one of played.sort((x, y) => x[0] - y[0])) {
     const last = merged.at(-1);
     if (last !== undefined && one[0] <= last[1]) {
       last[1] = Math.max(last[1], one[1]);
       last[2] = Math.min(last[2], one[2]);
-    } else merged.push([...one]);
+    } else merged.push(one);
   }
-  return merged.sort((a, b) => a[2] - b[2]).map(([from, to]) => [from, to]);
+  return merged.sort((x, y) => x[2] - y[2]).map(([from, to]) => [from, to]);
+}
+
+/** Whether a cleaned copy (`Media::cleaned_from`) is clean through source seconds [from, to]: all of it unless `cleaned_ranges` says where (#61). */
+export function cleanThrough(media: Pick<Media, "cleaned_from" | "cleaned_ranges">, from: number, to: number): boolean {
+  if (!media.cleaned_from) return false;
+  return media.cleaned_ranges == null || media.cleaned_ranges.some(([a, b]) => a <= from + 0.05 && to <= b + 0.05);
 }
 
 export async function cleanProjectMedia(
@@ -520,12 +530,15 @@ export async function cleanProjectMedia(
   const isAborted = () => signal?.aborted === true;
   const results: CleanProjectItemResult[] = [];
   try {
-    for (let i = 0; i < targets.length; i++) {
+    // A footage whose clips were cut in past what its clean covered while it ran goes again (`passes`), its options as saved.
+    const queue = targets.map((media) => ({ media, args }));
+    const passes = new Map<string, number>();
+    for (let i = 0; i < queue.length; i++) {
       if (isAborted()) throw new Error("cancelled");
-      const original = targets[i]!;
+      const { media: original, args: given } = queue[i]!;
       const srcPath = await localOriginalPath(app, original);
       const prevState = readState(srcPath);
-      const merged = mergeOptions(prevState?.options, args);
+      const merged = mergeOptions(prevState?.options, given);
       if (ticket) jobs.patch(app.store.home, jobKey, { media: original.id, options: merged });
 
       // Ensure detections exist before deciding if there's anything to clean.
@@ -562,24 +575,29 @@ export async function cleanProjectMedia(
 
       let lastPercent = -1;
       let lastDone = -1;
+      let started = false;
       let cleaned: CleanOutput;
       const used = usedRanges(app.store.get(projectId)?.project ?? live.project, original.id);
-      jobs.patch(app.store.home, jobKey, { chunks_since_ms: Date.now() });
+      // This file's progress starts afresh (jobs.ts `chunkProgress`): none of the last file's counts carried over.
+      jobs.patch(app.store.home, jobKey, { fraction: undefined, chunks_done: undefined, chunks_total: undefined, chunks_since_ms: undefined, chunks_from: undefined });
       try {
         cleaned = await trace.within(job, () =>
           cleanFile(srcPath, outPath, merged, {
             detections: det.detections,
             workDir,
-            chunkSeconds: args.chunkSeconds,
-            encoder: args.encoder,
+            chunkSeconds: given.chunkSeconds,
+            encoder: given.encoder,
             jobKey,
             ...(used.length > 0 ? { used } : {}),
             onProgress: (fraction, chunks) => {
-              const percent = Math.floor(100 * (i + fraction) / targets.length);
-              if (percent !== lastPercent || (chunks !== null && chunks.done !== lastDone)) {
+              const percent = Math.floor(100 * (i + fraction) / queue.length);
+              // The engine's first word comes as its chunks start (the model and GPU ready): time left is measured from there.
+              const start = started ? {} : { chunks_since_ms: Date.now(), chunks_from: fraction };
+              started = true;
+              if (percent !== lastPercent || (chunks !== null && chunks.done !== lastDone) || "chunks_from" in start) {
                 lastPercent = percent;
                 lastDone = chunks?.done ?? lastDone;
-                jobs.patch(app.store.home, jobKey, { percent, ...(chunks !== null ? { chunks_done: chunks.done, chunks_total: chunks.total } : {}) });
+                jobs.patch(app.store.home, jobKey, { percent, fraction, ...start, ...(chunks !== null ? { chunks_done: chunks.done, chunks_total: chunks.total } : {}) });
               }
               jobs.progressed(app.store.home, jobKey);
             },
@@ -614,13 +632,19 @@ export async function cleanProjectMedia(
         throw new Error(errors[0] ?? `failed to import cleaned video ${cleaned.output}`);
       }
 
+      // Where it's clean: what played as it began, with the engine's margin (none given: all of it).
+      const cleanedIn = used.length > 0 ? used.map(([from, to]): [number, number] => [Math.max(0, from - USED_MARGIN), to + USED_MARGIN]) : null;
       let clipsUpdated = 0;
+      let notCovered = 0;
       const obsoleteFiles: string[] = [];
       await app.store.update(projectId, "clean", (project) => {
         const cleanMedia = project.media.find((m) => m.id === importedId);
         if (cleanMedia !== undefined) {
           cleanMedia.cleaned_from = original.id;
+          if (cleanedIn !== null) cleanMedia.cleaned_ranges = cleanedIn;
+          else delete cleanMedia.cleaned_ranges;
         }
+        const rate = fps(project);
         const priorCleaned = project.media.filter(
           (m) => m.cleaned_from === original.id && m.id !== importedId,
         );
@@ -628,11 +652,15 @@ export async function cleanProjectMedia(
           original.id,
           ...priorCleaned.map((m) => m.id),
         ]);
+        // Only a clip the new copy is clean through moves onto it: one cut in or trimmed out while this ran (it can take
+        // hours) stays on what it played, clean or not, and this footage goes again for it.
         for (const clip of project.clips) {
-          if (clip.type === "video" && replaceable.has(clip.media)) {
+          if (clip.type !== "video" || !replaceable.has(clip.media)) continue;
+          const [from, to] = sourceStretch(clip, rate);
+          if (cleanedIn === null || cleanedIn.some(([a, b]) => a <= from + 0.05 && to <= b + 0.05)) {
             clip.media = importedId;
             clipsUpdated += 1;
-          }
+          } else notCovered += 1;
         }
         // Drop superseded prior cleaned copies that no clip references anymore so disk stays bounded.
         const stillUsed = new Set(project.clips.flatMap((c) => ("media" in c ? [c.media] : [])));
@@ -655,6 +683,10 @@ export async function cleanProjectMedia(
         }
       }
 
+      if (notCovered > 0 && (passes.get(original.id) ?? 0) < MOST_PASSES) {
+        passes.set(original.id, (passes.get(original.id) ?? 0) + 1);
+        queue.push({ media: original, args: { chunkSeconds: given.chunkSeconds, encoder: given.encoder } });
+      }
       results.push({
         originalMediaId: original.id,
         cleanedMediaId: importedId,
@@ -743,8 +775,8 @@ export function routes(router: Router<App>): void {
   router.get("/api/projects/{id}/clean/status", (context) => {
     const job = jobs.get(context.app.store.home, jobs.keyOf("clean", context.params.id ?? ""));
     if (!job) throw notFound("clean job no longer available");
-    const chunks = jobs.chunkProgress(job);
-    return json({ ...job, ...(chunks ? { chunks } : {}) });
+    const now = jobs.chunkProgress(job);
+    return json({ ...job, ...(now?.chunks ? { chunks: now.chunks } : {}), ...(now?.eta_s !== undefined ? { eta_s: now.eta_s } : {}) });
   });
   router.post("/api/projects/{id}/clean/detect", detectRoute);
   router.post("/api/projects/{id}/clean/remove", removeRoute);

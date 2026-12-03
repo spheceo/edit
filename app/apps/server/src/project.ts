@@ -217,16 +217,22 @@ export function mediaOf(project: Project, id: string): Media | undefined {
  * (local_first_room.ts).
  */
 export function playedStretches(project: Pick<Project, "clips" | "settings">): Map<string, [number, number][]> {
-  const rate = project.settings.fps > 0 ? project.settings.fps : 30;
+  const rate = fps(project);
   const played = new Map<string, [number, number][]>();
   for (const clip of [...project.clips].sort((a, b) => a.start - b.start)) {
     if (clip.type !== "video") continue;
-    const from = clip.source_in ?? 0;
     const stretches = played.get(clip.media) ?? [];
-    stretches.push([from, from + (clip.duration / rate) * (clip.speed ?? 1)]);
+    stretches.push(sourceStretch(clip, rate));
     played.set(clip.media, stretches);
   }
   return played;
+}
+
+/** The source seconds [from, to] a clip plays at `rate` (the project's `fps`), earliest first whatever its speed's sign. */
+export function sourceStretch(clip: { source_in?: number; duration: number; speed?: number }, rate: number): [number, number] {
+  const from = clip.source_in ?? 0;
+  const to = from + (clip.duration / rate) * (clip.speed ?? 1);
+  return from <= to ? [from, to] : [to, from];
 }
 
 // Saved revisions deep-freeze their clips. Index each immutable list once so
@@ -252,7 +258,7 @@ export function duration(project: Project): number {
 }
 
 /** Frames per second: `settings.fps`, ×1000/1001 when `settings.ntsc` (edit-core `Project::fps`). */
-export function fps(project: Project): number {
+export function fps(project: Pick<Project, "settings">): number {
   const whole = Math.max(project.settings.fps, 1);
   return project.settings.ntsc === true ? (whole * 1000) / 1001 : whole;
 }

@@ -268,6 +268,9 @@ test("the source seconds a project plays are merged and ordered by where they fi
   } as unknown as Project;
   expect(usedRanges(project, "m6")).toEqual([[40, 55], [2000, 2010], [3000, 3020]]);
   expect(usedRanges(project, "nothing")).toEqual([]);
+  // At 29.97 the same 300 frames are a little longer in the source.
+  const ntsc = { ...project, settings: { fps: 30, ntsc: true } } as unknown as Project;
+  expect(usedRanges(ntsc, "other")).toEqual([[0, 10.01]]);
 });
 
 test("only the chunks a project plays are cleaned, and a cleaned chunk no longer played is kept", async () => {

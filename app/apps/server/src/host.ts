@@ -551,13 +551,20 @@ export function status(app: App): Record<string, unknown> {
 
 /** A running row's progress and time left, where they're measured (an export's, a full-quality upload's): `edit jobs`. */
 function timeLeft(job: jobs.Job): jobs.Job & { progress?: number; eta_s?: number } {
+  if (job.state !== "running") return job;
   if (job.kind === "clean") {
-    const chunks = jobs.chunkProgress(job);
-    if (chunks === null) return job;
-    return { ...job, step: `${job.step ?? "cleaning"} · ${chunks.done} of ${chunks.total} chunks`, progress: chunks.done / chunks.total, ...(chunks.eta_s !== undefined ? { eta_s: chunks.eta_s } : {}) };
+    const now = jobs.chunkProgress(job);
+    if (now === null) return job;
+    const percent = job.args.percent;
+    return {
+      ...job,
+      ...(now.chunks !== undefined ? { step: `${job.step ?? "cleaning"} · ${now.chunks.done} of ${now.chunks.total} chunks` } : {}),
+      progress: typeof percent === "number" ? percent / 100 : now.fraction,
+      ...(now.eta_s !== undefined ? { eta_s: now.eta_s } : {}),
+    };
   }
   const work = job.kind === "export" ? "export" : job.kind === "full" ? "upload" : null;
-  if (work === null || job.state !== "running") return job;
+  if (work === null) return job;
   const moving = progress.pending(job.project, [work])[0];
   const left = progress.remainingMs(job.project, [work]);
   return { ...job, ...(moving !== undefined && moving.total > 0 ? { progress: moving.done / moving.total } : {}), ...(left ? { eta_s: Math.round(left / 1000) } : {}) };

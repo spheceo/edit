@@ -1149,11 +1149,22 @@ export function startGivenUp(home: string | null): { keys: string[]; started: Pr
   return { keys: revived.map((job) => job.key), started: resumers === undefined ? Promise.resolve() : startAll(home, revived, resumers) };
 }
 
-/** A chunked job's chunks done of those to do and its time left, from what it notes in its args (clean.ts `cleanProjectMedia`). */
-export function chunkProgress(job: { state: string; args: Record<string, unknown> }, now = Date.now()): { done: number; total: number; eta_s?: number } | null {
-  const { chunks_done: done, chunks_total: total, chunks_since_ms: since } = job.args as { chunks_done?: number; chunks_total?: number; chunks_since_ms?: number };
-  if (typeof done !== "number" || typeof total !== "number" || total <= 0) return null;
-  // Time left once a chunk is done here (the first ones started together, so one chunk's wait measures them all).
-  const eta = job.state === "running" && done > 0 && typeof since === "number" ? Math.round(((now - since) / done) * (total - done) / 1000) : undefined;
-  return { done, total, ...(eta !== undefined ? { eta_s: eta } : {}) };
+/** Work a chunked job has done before its time left is measured: its first chunks run side by side and finish together, so the first alone overstates it several times. */
+const MEASURED_SHARE = 0.03;
+
+/**
+ * A chunked job's progress, from what it notes in its args (clean.ts `cleanProjectMedia`): `fraction` of its current
+ * file's work (weighted: a chunk copied as it is costs a little of one cleaned), its chunks cleaned of those to clean,
+ * and time left from the rate since its chunks started (`chunks_since_ms`, at `chunks_from`). Null before it notes any.
+ */
+export function chunkProgress(job: { state: string; args: Record<string, unknown> }, now = Date.now()): { fraction: number; chunks?: { done: number; total: number }; eta_s?: number } | null {
+  const a = job.args as { fraction?: number; chunks_done?: number; chunks_total?: number; chunks_since_ms?: number; chunks_from?: number };
+  if (typeof a.fraction !== "number") return null;
+  const moved = a.fraction - (a.chunks_from ?? 0);
+  const eta = job.state === "running" && typeof a.chunks_since_ms === "number" && moved >= MEASURED_SHARE ? Math.round(((now - a.chunks_since_ms) * Math.max(0, 1 - a.fraction)) / moved / 1000) : undefined;
+  return {
+    fraction: a.fraction,
+    ...(typeof a.chunks_done === "number" && typeof a.chunks_total === "number" && a.chunks_total > 0 ? { chunks: { done: a.chunks_done, total: a.chunks_total } } : {}),
+    ...(eta !== undefined ? { eta_s: eta } : {}),
+  };
 }

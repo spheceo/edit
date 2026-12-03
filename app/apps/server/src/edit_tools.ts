@@ -72,6 +72,7 @@ import {
   mergeClip,
   tidyTracks,
   reusedMedia,
+  sourceStretch,
   touchesPeople,
   trackLabel,
   trackOf,
@@ -2476,7 +2477,7 @@ export function editContext(app: App, found: Live, args: Args, preAudited?: Args
   const reused = reusedMedia(p);
   const media = listedMedia.map(
     (own) =>
-      `${own.id} ${debugKind(own)} ${fixed(own.duration, 1)}s${own.has_audio ? " sound" : ""} "${takeChars(own.name, 60)}"${cleanRow(reused, own)}`,
+      `${own.id} ${debugKind(own)} ${fixed(own.duration, 1)}s${own.has_audio ? " sound" : ""} "${takeChars(own.name, 60)}"${cleanRow(reused, own, p)}`,
   );
   if (narrowed && listedMedia.length < p.media.length) media.push(`(${p.media.length - listedMedia.length} more media not used here)`);
   const fullAudit = (preAudited ?? audited(app, p, found.rev)) as Args & { issues: Args[] };
@@ -2585,9 +2586,15 @@ export function editContext(app: App, found: Live, args: Args, preAudited?: Args
   return context;
 }
 
-/** A media row's overlay-cleaning status (`clean.ts`), when known. */
-function cleanRow(reused: Set<string>, media: Media): string {
-  if (media.cleaned_from) return ` · cleaned (from ${media.cleaned_from})`;
+/** A media row's overlay-cleaning status (`clean.ts`), when known: a cleaned copy's clips playing footage it didn't clean (#61) counted. */
+function cleanRow(reused: Set<string>, media: Media, project: Project): string {
+  if (media.cleaned_from) {
+    const rate = fpsOf(project);
+    const outside = project.clips.filter((clip) => clip.type === "video" && clip.media === media.id && !clean.cleanThrough(media, ...sourceStretch(clip, rate))).length;
+    return outside === 0
+      ? ` · cleaned (from ${media.cleaned_from})`
+      : ` · cleaned (from ${media.cleaned_from}) only where it played then: ${outside} clip${outside === 1 ? " plays" : "s play"} footage not cleaned (clean_footage cleans it)`;
+  }
   if (media.kind !== "video" || media.effect_key !== undefined || reused.has(media.id)) return "";
   const state = clean.readState(media.path);
   if (state === null || state.detections.length === 0) return "";

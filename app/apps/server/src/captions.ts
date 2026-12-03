@@ -605,12 +605,15 @@ export function glimpses(
 /**
  * Uncleaned subtitles detected in the footage (`clean.ts`) while a caption is
  * up (source seconds [from, to)): their band is one more thing on the picture
- * it keeps off, as it keeps off faces. Cleaned copies (`media.cleaned_from`)
- * have no obstacle.
+ * it keeps off, as it keeps off faces. A cleaned copy (`media.cleaned_from`)
+ * has none where it was cleaned (`clean.cleanThrough`); elsewhere its
+ * original's are still there (#61: only what played was cleaned).
  */
-function keepOffBurned(seen: Glimpse[], media: Media, size: [number, number], fit: Transform, frame: [number, number], from: number, to: number): void {
-  if (media.cleaned_from) return;
-  const state = clean.readState(media.path);
+function keepOffBurned(seen: Glimpse[], media: Media, all: readonly Media[], size: [number, number], fit: Transform, frame: [number, number], from: number, to: number): void {
+  if (clean.cleanThrough(media, from, to)) return;
+  const original = media.cleaned_from ? all.find((one) => one.id === media.cleaned_from) : media;
+  if (original === undefined) return;
+  const state = clean.readState(original.path);
   if (state === null) return;
   const sub = state.detections.find(
     (d) => d.kind === "subs" && d.spans.some((s) => s.end >= from && s.start <= to),
@@ -1578,7 +1581,7 @@ export async function captionSpeakers(app: App, projectId: string, from: number,
         plan.followed.length > 0
           ? followedGlimpses(seen.get(plan.path) ?? null, plan.followed, [media.width, media.height], footage.transform, [width, height], local, end - start, media.fps)
           : glimpses(seen.get(plan.path) ?? null, indexes, plan.track, [media.width, media.height], footage.transform, [width, height], local);
-      keepOffBurned(here, media, [media.width, media.height], footage.transform, [width, height], lineStart(line), lineEnd(line));
+      keepOffBurned(here, media, project.media, [media.width, media.height], footage.transform, [width, height], lineStart(line), lineEnd(line));
       const laid = layOut(text, style, [width, height], here, plan.clear);
       if (laid.under_face) underFaces += 1;
       const keyframes: Record<string, Keyframe[]> = {};
@@ -1843,7 +1846,7 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
       } else {
         glimpsed = glimpses(found ?? null, job.indexes, track, media, fit, framePx, local);
       }
-      if (source !== undefined) keepOffBurned(glimpsed, source, media, fit, framePx, span[0], span[1]);
+      if (source !== undefined) keepOffBurned(glimpsed, source, project.media, media, fit, framePx, span[0], span[1]);
     }
     if (pointed !== null) {
       // Still, under the point, clear of every face seen while it's up.

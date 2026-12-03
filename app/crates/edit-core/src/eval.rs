@@ -1325,6 +1325,7 @@ mod tests {
             stacked_alpha: false,
             cleans: None,
             cleaned_from: None,
+            cleaned_ranges: None,
             spoken_by: None,
         });
         let v1 = project.tracks[0].id.clone();

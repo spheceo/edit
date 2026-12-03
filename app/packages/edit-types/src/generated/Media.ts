@@ -70,6 +70,12 @@ cleans?: Cleans,
  */
 cleaned_from?: string, 
 /**
+ * Source seconds `[from, to]` a cleaned copy ([`Media::cleaned_from`]) was
+ * cleaned in: what its clips played then, with a margin (#61); elsewhere it
+ * is the original's picture, burned-in text and all. None: all of it.
+ */
+cleaned_ranges?: Array<[number, number]>, 
+/**
  * For a narration take Edit spoke (a cut-in's voice-over): the voice that
  * read it, so anyone can tell whether a video is in its channel's voice
  * now (#45: a take from before a channel's voice changed looked the same

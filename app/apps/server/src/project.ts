@@ -229,8 +229,19 @@ export function playedStretches(project: Pick<Project, "clips" | "settings">): M
   return played;
 }
 
+// Saved revisions deep-freeze their clips. Index each immutable list once so
+// audits that resolve thousands of clip IDs keep the server responsive.
+const frozenClips = new WeakMap<readonly Clip[], Map<string, Clip>>();
 export function clipOf(project: Project, id: string): Clip | undefined {
-  return project.clips.find((clip) => clip.id === id);
+  if (!Object.isFrozen(project.clips)) return project.clips.find((clip) => clip.id === id);
+  let index = frozenClips.get(project.clips);
+  if (!index) {
+    if (!project.clips.every(Object.isFrozen)) return project.clips.find((clip) => clip.id === id);
+    index = new Map();
+    for (const clip of project.clips) if (!index.has(clip.id)) index.set(clip.id, clip);
+    frozenClips.set(project.clips, index);
+  }
+  return index.get(id);
 }
 
 /** Last frame covered by any clip. */

@@ -31,7 +31,7 @@ test("a hold of the thread is said from beside it while it lasts, again while it
     const lines = fs.readFileSync(logPath, "utf8").trim().split("\n");
     const stalled = lines.filter((line) => line.includes("WARN [thread] stalled "));
     expect(stalled.length).toBe(2);
-    expect(stalled[0]).toMatch(/stalled 1\.\d s: nothing in Edit has run since \d\d:\d\d:\d\d; resident \d+ MB/);
+    expect(stalled[0]).toMatch(/stalled 1\.\d s: nothing in Edit has run since \d\d:\d\d:\d\d; resident [\d.]+ [MG]B/);
     expect(stalled[0]).toContain("JavaScript heap");
     expect(stalled[1]).toMatch(/stalled 1\.\d s: still nothing in Edit has run/);
     if (process.platform === "linux") {

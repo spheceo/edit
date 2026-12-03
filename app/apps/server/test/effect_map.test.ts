@@ -81,8 +81,8 @@ test("a tile is kept as long as Google's answer allows, and a second look reads 
 test("a tile past its max-age is asked again, and one Google says not to keep never is", async () => {
   await ask(tileAt("b.glb"));
   const now = Date.now();
-  expect(mapTiles.read(dir, tileAt("b.glb"), now + 14_399_000)).not.toBeNull();
-  expect(mapTiles.read(dir, tileAt("b.glb"), now + 14_401_000)).toBeNull();
+  expect(await mapTiles.read(dir, tileAt("b.glb"), now + 14_399_000)).not.toBeNull();
+  expect(await mapTiles.read(dir, tileAt("b.glb"), now + 14_401_000)).toBeNull();
   await ask(tileAt("b.glb"));
   expect(asked.get("/v1/3dtiles/datasets/x/files/b.glb")).toBe(2);
 
@@ -114,17 +114,18 @@ test("past the most kept, the least lately used tiles go first", async () => {
   const now = Date.now();
   const body = new Uint8Array(1000);
   const headers = new Headers({ "cache-control": "max-age=14400" });
-  for (let n = 0; n < 4; n++) mapTiles.keep(dir, tileAt(`${n}.glb`), headers, body, now + n);
+  for (let n = 0; n < 4; n++) await mapTiles.keep(dir, tileAt(`${n}.glb`), headers, body, now + n);
   // The first is looked at again: the second is now the one used longest ago.
-  expect(mapTiles.read(dir, tileAt("0.glb"), now + 10)).not.toBeNull();
+  expect(await mapTiles.read(dir, tileAt("0.glb"), now + 10)).not.toBeNull();
   const most = mapTiles.limits.mostBytes;
   mapTiles.limits.mostBytes = 4500;
   try {
-    mapTiles.keep(dir, tileAt("4.glb"), headers, body, now + 20);
+    await mapTiles.keep(dir, tileAt("4.glb"), headers, body, now + 20);
   } finally {
     mapTiles.limits.mostBytes = most;
   }
-  const kept = [0, 1, 2, 3, 4].filter((n) => mapTiles.read(dir, tileAt(`${n}.glb`), now + 30) !== null);
+  const kept: number[] = [];
+  for (const n of [0, 1, 2, 3, 4]) if ((await mapTiles.read(dir, tileAt(`${n}.glb`), now + 30)) !== null) kept.push(n);
   expect(kept).toContain(0);
   expect(kept).toContain(4);
   expect(kept).not.toContain(1);

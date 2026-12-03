@@ -151,7 +151,7 @@ export async function forwardTiles(request: Request, from: URL, keptIn: string |
   if (from.pathname === ROOT) return sharedRoot(request, from);
   const origin = request.headers.get("origin");
   if (keptIn !== null) {
-    const kept = mapTiles.read(keptIn, from);
+    const kept = await mapTiles.read(keptIn, from);
     if (kept !== null) {
       const headers = new Headers({ "content-type": kept.type, "cache-control": `private, max-age=${kept.left}` });
       if (kept.etag !== null) headers.set("etag", kept.etag);
@@ -163,7 +163,8 @@ export async function forwardTiles(request: Request, from: URL, keptIn: string |
     if (got === undefined) {
       got = askTile(request, from).then(async (answer) => {
         const body = new Uint8Array(await answer.arrayBuffer());
-        if (answer.status === 200) mapTiles.keep(keptIn, from, answer.headers, body);
+        // Kept before the asking ends, so a page asking again meanwhile waits on this rather than fetching it again.
+        if (answer.status === 200) await mapTiles.keep(keptIn, from, answer.headers, body);
         return { status: answer.status, headers: answer.headers, body };
       });
       const asked = got;

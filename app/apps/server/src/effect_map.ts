@@ -65,10 +65,11 @@ async function cesiumFile(app: App, path: string): Promise<string | null> {
       if (answer.status === 404) return;
       if (!answer.ok) throw new Error(`jsDelivr answered ${answer.status} for ${path}`);
       const bytes = new Uint8Array(await answer.arrayBuffer());
-      fs.mkdirSync(dirname(local), { recursive: true });
+      // Written off the server's thread: the library's big files are several MB.
+      await fs.promises.mkdir(dirname(local), { recursive: true });
       const temp = `${local}.${process.pid}.partial`;
-      fs.writeFileSync(temp, bytes);
-      fs.renameSync(temp, local);
+      await fs.promises.writeFile(temp, bytes);
+      await fs.promises.rename(temp, local);
     })().finally(() => fetching.delete(local));
     fetching.set(local, pending);
   }

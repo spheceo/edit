@@ -31,9 +31,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 
 use edit_clean::{
-    detect_text_with_options, detect_with_ignored_color, is_camera_stamp, is_corner_hud_candidate,
-    load_model_for_plan, ComputeDevice, Detection, Frame, FramePipeline, GpuInpainter, Inpainter,
-    Kind, PipelineStats, RemoveOptions, RemovePlan, Remover, TextBox, Time,
+    detect_text_with_options, detect_with_ignored_color, drop_changing_statics, is_camera_stamp,
+    is_corner_hud_candidate, load_model_for_plan, ComputeDevice, Detection, Frame, FramePipeline,
+    GpuInpainter, Inpainter, Kind, PipelineStats, RemoveOptions, RemovePlan, Remover, TextBox,
+    Time,
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +63,8 @@ const STILL_FRAME_MAD: f32 = 1.2;
 /// Temporal pre-roll / post-roll frames decoded around each chunk so 7-frame inpainting and
 /// 5-frame temporal smooth fills are seamless across chunk joins.
 const CHUNK_PAD_FRAMES: usize = 6;
+/// The most video decoded before a chunk to see the scene behind a subtitle on at its start.
+const MAX_HISTORY_SECONDS: f64 = 3.0;
 /// Seconds either side of a played range still cleaned (`CleanRequest::used`): a small trim
 /// outward never shows footage that wasn't cleaned.
 const USED_MARGIN_SECONDS: f64 = 2.0;
@@ -393,6 +396,21 @@ fn detect_video_inner(
 
     let step = 1.0 / scan_fps;
     let det_frame = (det_w as usize, det_h as usize);
+    let dropped = drop_changing_statics(&mut found, &scans, det_frame);
+    if !dropped.is_empty() {
+        crate::log::info(
+            "clean",
+            format!(
+                "{} came and went: subtitles, not a logo",
+                dropped.join(", ")
+            ),
+        );
+        let mut n = 0;
+        for d in found.iter_mut().filter(|d| d.kind == Kind::Logo) {
+            n += 1;
+            d.id = format!("logo{n}");
+        }
+    }
     let mut timed = detect_text_with_options(&scans, step, duration, det_frame, &found, &ignored);
     // Ticking camera timestamps (e.g. a bottom-left interrogation clock) blur in the median frame
     // and have empty text during fast box scans on Linux. Verify any corner-anchored persistent
@@ -729,12 +747,14 @@ fn clean_video_inner(
         &sel_refs_top,
     );
 
-    // Concurrency: in GPU mode 4 workers overlap hw decode + CPU prep + batched GPU inpaint +
-    // hw encode cleanly without blowing VRAM or hitting consumer NVDEC/NVENC session limits;
-    // in CPU mode fan out across cores to saturate `gemm`.
+    // Concurrency: with the model on every frame (`inpaint` asked for), 4 workers overlap hw
+    // decode + CPU prep + batched GPU inpaint + hw encode without blowing VRAM; otherwise (`auto`
+    // runs the model on a frame now and then) fan out across cores, within the hardware
+    // encoder's sessions.
     let workers = if req.options.threads > 0 {
         req.options.threads
-    } else if gpu_inpainter.is_some() {
+    } else if gpu_inpainter.is_some() && plan.requires_inpaint() {
+        // The model on every frame (asked for by name): what the GPU's memory takes.
         4
     } else {
         let max_auto = match enc_profile {
@@ -1026,6 +1046,9 @@ fn clean_chunk(
             cancel,
         ) {
             Ok(stats) => return Ok(stats),
+            // A cancel kills the FFmpegs first, so the read fails with a broken pipe rather than
+            // "cancelled": without this check the software retry started a new decode after it.
+            Err(_) if is_cancelled(cancel) => return Err("cancelled".into()),
             Err(err) if err == "cancelled" => return Err(err),
             Err(err) => {
                 crate::log::warn(
@@ -1092,7 +1115,13 @@ fn clean_chunk_once(
     .with_gpu_inpainter(gpu_inpainter);
 
     let target_frames = f_end.saturating_sub(f_start).max(1);
-    let pre_frames = f_start.min(CHUNK_PAD_FRAMES);
+    // Back far enough to have seen the scene behind a subtitle already on at the chunk's start
+    // (`Method::Auto` fills it with the real pixels when the shot is still).
+    let history = pipeline.history_wanted(f_start as f64 / fps, MAX_HISTORY_SECONDS);
+    let pre_frames = f_start.min(CHUNK_PAD_FRAMES.max((history * fps).ceil() as usize));
+    // The ones before the pad are only looked at, not cleaned.
+    let pad_frames = pre_frames.min(CHUNK_PAD_FRAMES);
+    let look_frames = pre_frames - pad_frames;
     let post_frames = total_frames.saturating_sub(f_end).min(CHUNK_PAD_FRAMES);
     let dec_start_frame = f_start - pre_frames;
     let dec_frames = target_frames + pre_frames + post_frames;
@@ -1149,61 +1178,106 @@ fn clean_chunk_once(
     };
     let enc_errors = stderr_tail(enc_child.child.stderr.take());
 
-    let y_len = w * h;
-    let uv_len = w * h / 2;
-    let mut y_buf = vec![0u8; y_len];
-    let mut uv_buf = vec![0u8; uv_len];
+    // Reading the decoder, cleaning and writing the encoder overlap: each on its own thread,
+    // a few frames apart, so a chunk goes at the pace of the slowest rather than all three
+    // added up (a 1080p frame is 3 MB through each pipe).
+    let (y_len, uv_len) = (w * h, w * h / 2);
     let timescale = 1000i32;
-    let mut dec_idx = 0usize;
-    let mut emitted_idx = 0usize;
+    let (frames_tx, frames_rx) = mpsc::sync_channel::<(Vec<u8>, Vec<u8>)>(4);
+    let (clean_tx, clean_rx) = mpsc::sync_channel::<Frame>(4);
+    // Written frames' buffers go back to the reader: a 3 MB frame allocated fresh for each read
+    // costs page faults that, with eight chunks at once, add up to more than the cleaning.
+    let (free_tx, free_rx) = mpsc::channel::<(Vec<u8>, Vec<u8>)>();
+    let free_back = free_tx.clone();
     let mut written = 0usize;
-    let mut ready_batch: Vec<Frame> = Vec::with_capacity(24);
+    let mut cancelled = false;
+    let wrote = std::thread::scope(|scope| {
+        scope.spawn(move || loop {
+            let (mut y, mut uv) = free_rx
+                .try_recv()
+                .unwrap_or_else(|_| (vec![0u8; y_len], vec![0u8; uv_len]));
+            if dec_out.read_exact(&mut y).is_err() || dec_out.read_exact(&mut uv).is_err() {
+                break;
+            }
+            if frames_tx.send((y, uv)).is_err() {
+                break;
+            }
+        });
+        let writer = scope.spawn(move || -> Result<(), String> {
+            for clean in clean_rx {
+                write_nv12(&mut enc_in, &clean)?;
+                let _ = free_tx.send((clean.y, clean.uv));
+            }
+            drop(enc_in);
+            Ok(())
+        });
 
-    while dec_out.read_exact(&mut y_buf).is_ok() && dec_out.read_exact(&mut uv_buf).is_ok() {
-        if is_cancelled(cancel) {
+        let mut dec_idx = 0usize;
+        let mut emitted_idx = 0usize;
+        let mut ready_batch: Vec<Frame> = Vec::with_capacity(24);
+        let mut send = |ready: &mut Vec<Frame>, emitted_idx: &mut usize| -> bool {
+            for clean in ready.drain(..) {
+                if *emitted_idx >= pad_frames && written < target_frames {
+                    if clean_tx.send(clean).is_err() {
+                        return false;
+                    }
+                    written += 1;
+                } else {
+                    let _ = free_back.send((clean.y, clean.uv));
+                }
+                *emitted_idx += 1;
+            }
+            true
+        };
+        for (y, uv) in &frames_rx {
+            if is_cancelled(cancel) {
+                cancelled = true;
+                break;
+            }
+            let t_s = (dec_start_frame + dec_idx) as f64 / fps;
+            let frame = Frame {
+                pts: Time {
+                    value: (t_s * f64::from(timescale)).round() as i64,
+                    scale: timescale,
+                },
+                w,
+                h,
+                y,
+                uv,
+            };
+            dec_idx += 1;
+            if dec_idx <= look_frames {
+                pipeline.observe(&frame);
+                let _ = free_back.send((frame.y, frame.uv));
+                continue;
+            }
+            pipeline.push_batched(frame, &mut ready_batch);
+            if !send(&mut ready_batch, &mut emitted_idx) {
+                break;
+            }
+        }
+        if !cancelled && !is_cancelled(cancel) {
+            pipeline.flush_batched(&mut ready_batch);
+            send(&mut ready_batch, &mut emitted_idx);
+        }
+        drop(send);
+        drop(clean_tx);
+        // Stop the decoder before waiting on the reader, which may sit in a full pipe.
+        if cancelled || is_cancelled(cancel) {
             dec_child.stop();
             enc_child.stop();
-            return Err("cancelled".into());
         }
-        let t_s = (dec_start_frame + dec_idx) as f64 / fps;
-        let frame = Frame {
-            pts: Time {
-                value: (t_s * f64::from(timescale)).round() as i64,
-                scale: timescale,
-            },
-            w,
-            h,
-            y: y_buf.clone(),
-            uv: uv_buf.clone(),
-        };
-        ready_batch.clear();
-        pipeline.push_batched(frame, &mut ready_batch);
-        for clean in ready_batch.drain(..) {
-            if emitted_idx >= pre_frames && written < target_frames {
-                write_nv12(&mut enc_in, &clean)?;
-                written += 1;
-            }
-            emitted_idx += 1;
-        }
-        dec_idx += 1;
-    }
-
-    if is_cancelled(cancel) {
+        drop(frames_rx);
+        writer
+            .join()
+            .unwrap_or_else(|_| Err("encoder writer panicked".into()))
+    });
+    if cancelled || is_cancelled(cancel) {
         dec_child.stop();
         enc_child.stop();
         return Err("cancelled".into());
     }
-
-    ready_batch.clear();
-    pipeline.flush_batched(&mut ready_batch);
-    for clean in ready_batch.drain(..) {
-        if emitted_idx >= pre_frames && written < target_frames {
-            write_nv12(&mut enc_in, &clean)?;
-            written += 1;
-        }
-        emitted_idx += 1;
-    }
-    drop(enc_in);
+    wrote?;
 
     let dec_status = dec_child.wait().map_err(|e| format!("decoder wait: {e}"))?;
     let enc_status = enc_child.wait().map_err(|e| format!("encoder wait: {e}"))?;
@@ -1307,6 +1381,7 @@ fn encode_untouched_chunk(
     if use_hw_decode {
         match run(true) {
             Ok(()) => return Ok(()),
+            Err(_) if is_cancelled(cancel) => return Err("cancelled".into()),
             Err(err) if err == "cancelled" => return Err(err),
             Err(_) => {}
         }
@@ -1675,11 +1750,17 @@ fn decode_nv12_seek_samples(
                     let Some(&(idx, t_s)) = times.get(pos) else {
                         break;
                     };
+                    // The keyframe at or before `t_s`, as it is: a sample needn't be exact, and an
+                    // exact seek decodes up to a few hundred frames past it for each (48 of them
+                    // were 4–5 s of a 4-minute 1080p clean, Dec 3).
                     let Ok(spawned) = crate::util::ffmpeg_command()
                         .args([
                             "-hide_banner",
                             "-loglevel",
                             "error",
+                            "-skip_frame",
+                            "nokey",
+                            "-noaccurate_seek",
                             "-ss",
                             &format!("{t_s:.3}"),
                             "-i",

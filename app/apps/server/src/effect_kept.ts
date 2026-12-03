@@ -11,6 +11,11 @@
 // says what's expected there: its kind, length and shape, never the media of
 // the project it came from, which means nothing in another; the M1 trial, Nov
 // 22: a kept effect's named `m8`). The agent can name more to keep (`also`).
+//
+// What each handed file was made from in this project (`.sources.json`: its
+// media and seconds) is this project's note too, never kept in the library: a
+// clean of that footage counts what the effect plays of it, and says the
+// effect's footage is from before the clean (clean.ts `derivedOf`, #63).
 
 import * as fs from "node:fs";
 import { basename, dirname, join, posix } from "node:path";
@@ -36,6 +41,49 @@ export type Given = Record<string, Footage>;
  * called. This project's note, never kept in the library.
  */
 export const FROM = ".from.json";
+
+/** What each file handed to an effect was made from here: its media, and the seconds of it (a frame: `from` = `to`). */
+export const SOURCES = ".sources.json";
+
+export interface Source {
+  media: string;
+  from: number;
+  to: number;
+}
+
+/** Notes that `file` of the effect in `dir` was made from `source`. */
+export function noteSource(dir: string, file: string, source: Source): void {
+  writeAtomic(join(dir, SOURCES), JSON.stringify({ ...sourcesOf(dir), [file]: source }, null, 1));
+}
+
+/** What the files handed to the effect in `dir` were made from (empty when nothing, or unreadable). */
+export function sourcesOf(dir: string): Record<string, Source> {
+  return sourcesIn(readOr(join(dir, SOURCES)));
+}
+
+/** The same read off the server's thread. */
+export async function sourcesOfAsync(dir: string): Promise<Record<string, Source>> {
+  return sourcesIn(await fs.promises.readFile(join(dir, SOURCES), "utf8").catch(() => null));
+}
+
+function readOr(path: string): string | null {
+  try {
+    return fs.readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function sourcesIn(text: string | null): Record<string, Source> {
+  if (text === null) return {};
+  try {
+    const read = JSON.parse(text) as unknown;
+    if (typeof read !== "object" || read === null || Array.isArray(read)) return {};
+    return Object.fromEntries(Object.entries(read as Record<string, Partial<Source>>).filter(([, one]) => typeof one?.media === "string" && typeof one.from === "number" && typeof one.to === "number")) as Record<string, Source>;
+  } catch {
+    return {};
+  }
+}
 
 /** Notes that the folder `dir` is library item `name`. */
 export function noteFrom(dir: string, name: string): void {
@@ -136,13 +184,13 @@ export function needed(dir: string, entry: string, also: readonly string[] = [])
       queue.push(path);
     }
   }
-  for (const path of all) if (basename(path).startsWith(".") && !path.includes("/") && path !== FROM) keep.add(path);
+  for (const path of all) if (basename(path).startsWith(".") && !path.includes("/") && path !== FROM && path !== SOURCES) keep.add(path);
   for (const one of also) {
     const path = posix.normalize(one.replace(/^\.\//u, ""));
     if (!all.includes(path)) throw new Error(`there's no ${one} in the effect's folder (also names its files as they are inside it, such as img/top.png)`);
     keep.add(path);
   }
-  const left = all.filter((path) => !keep.has(path) && path !== FROM).map((path) => ({ path, size: fs.statSync(join(dir, path)).size }));
+  const left = all.filter((path) => !keep.has(path) && path !== FROM && path !== SOURCES).map((path) => ({ path, size: fs.statSync(join(dir, path)).size }));
   return { keep: all.filter((path) => keep.has(path)), left };
 }
 
@@ -174,5 +222,11 @@ export function remove(dir: string, entry: string, paths: readonly string[]): { 
   }
   if (Object.keys(handed).length === 0) fs.rmSync(join(dir, GIVEN), { force: true });
   else writeAtomic(join(dir, GIVEN), JSON.stringify(handed, null, 1));
+  const sources = sourcesOf(dir);
+  if (gone.some((one) => sources[one.path] !== undefined)) {
+    for (const one of gone) delete sources[one.path];
+    if (Object.keys(sources).length === 0) fs.rmSync(join(dir, SOURCES), { force: true });
+    else writeAtomic(join(dir, SOURCES), JSON.stringify(sources, null, 1));
+  }
   return gone;
 }

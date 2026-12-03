@@ -1060,7 +1060,7 @@
                 "type": "array"
               },
               "scale": {
-                "description": "Base scale the push multiplies, relative to the footage filling the frame (default 1 = fills it, its own black borders cropped past; 1.6 = that much closer).",
+                "description": "Base scale the push multiplies, relative to the footage filling the frame (default 1 = fills it, its own black borders cropped past; 1.1 = that much closer, subtle; never past what the source's resolution holds, the audit's zoom_past_source).",
                 "type": "number"
               },
               "smooth": {

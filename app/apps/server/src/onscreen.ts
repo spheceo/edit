@@ -145,9 +145,11 @@ function placed(clip: VideoClip): { scale: number; y: number } {
 
 /**
  * Another channel's subtitles burned into the footage the clip plays, still
- * on the frame: lines low and centred whose words change. The fix puts the
- * band below the frame (the scale and y that do it at the top of the
- * picture) or crops it off.
+ * on the frame: lines low and centred whose words change. The fix cleans
+ * them off the ranges the edit plays (clean_footage), never a scale-up or crop
+ * past them, which costs the picture its resolution (#67: a re-upload's
+ * footage sat at 1.4× to crop out its overlays). A clip already placed or
+ * cropped past them is left alone.
  */
 function burnedSubtitles(
   project: Project,
@@ -182,16 +184,12 @@ function burnedSubtitles(
   const band = onFrame(project, clip, media, [0.2, top, 0.8, Math.min(1, top + 0.08)]);
   if (blurred(project, band, clip.start + Math.floor(clip.duration / 2))) return null;
   if (y + (top - 0.5) * mh * fit * scale >= height / 2 - 2) return null;
-  // The least scale that puts the band's top below the frame with the picture's top at the frame's.
-  const margin = top - 0.01;
-  const needed = Math.max(scale, height / (mh * fit * margin));
-  const atTop = round((mh * fit * needed - height) / 2);
   return {
     start: clip.start,
     end: clipEnd(clip),
     seconds,
     band_top: round(top * 1000) / 1000,
-    fix: `the footage has burned-in subtitles: call clean_footage (method "auto" adapts by scene exposure and detail; override any spot with ranges like "0:48-0:55=smooth" or "=keep"), or reframe/crop past them (scale ${round(needed * 1000) / 1000} with y ${atTop})`,
+    fix: `the footage has burned-in subtitles: call clean_footage (method "auto" adapts by scene exposure and detail; override any spot with ranges like "0:48-0:55=smooth" or "=keep") on the ranges this edit plays; never scale up or crop past them, which costs the picture its resolution`,
   };
 }
 

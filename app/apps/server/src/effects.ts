@@ -1508,6 +1508,8 @@ export async function give(app: App, projectId: string, name: string, mediaId: s
   if (time === null || !(time >= 0 && time <= media.duration)) throw new Error(`${mediaId} is a video: give the second of the frame to take (0 to ${media.duration.toFixed(2)})`);
   const file = `${stem}.png`;
   await native().saveStill(structuredClone(media), time, join(dir, file));
+  // Where it's from, so a clean of that footage says this frame is from before it (clean.ts `derivedOf`).
+  effectKept.noteSource(dir, file, { media: mediaId, from: time, to: time });
   return { file, width: media.width, height: media.height };
 }
 
@@ -1583,6 +1585,8 @@ export async function giveFootage(app: App, projectId: string, name: string, med
   }
   // That video's, not the effect's: left out of the library when it's kept (effect_kept.ts).
   effectKept.noteGiven(dir, { video, levels, wave }, end - start, { width: media.width, height: media.height });
+  // Where its picture is from, so a clean of that footage cleans what it plays and says it's from before it (clean.ts `derivedOf`).
+  if (video !== null) effectKept.noteSource(dir, video, { media: mediaId, from: start, to: end });
   return { video, levels, wave, key: stem, width: media.width, height: media.height, start, duration: end - start };
 }
 

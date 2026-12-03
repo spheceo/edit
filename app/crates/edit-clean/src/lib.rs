@@ -33,7 +33,8 @@ pub mod remove;
 
 pub use detect::{
     detect, detect_text, detect_text_with_options, detect_with_ignored, detect_with_ignored_color,
-    is_camera_stamp, is_corner_hud_candidate, Detection, Kind, Span, TextBox,
+    drop_changing_statics, is_camera_stamp, is_corner_hud_candidate, Detection, Kind, Span,
+    TextBox,
 };
 pub use frame::{Frame, Gray, Time};
 pub use inpaint::{Inpainter, Scratch, BUILTIN_MODELS};

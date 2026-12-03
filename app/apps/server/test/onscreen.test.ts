@@ -118,14 +118,14 @@ const SUBTITLED: Record<number, ScreenText[]> = Object.fromEntries(
 const ours = (start: number, end: number): Clip =>
   ({ id: `s${start}`, track: "v2", start, duration: end - start, color: "cyan", fade_in: 0, fade_out: 0, type: "text", name: "Subtitle · Officer", text: "Get out.", style: {}, transform: { x: 0, y: 432, scale: 1, rotation: 0 }, opacity: 1 }) as unknown as Clip;
 
-test("another channel's subtitles burned into the footage, under ours, are flagged with the scale that puts them off the frame, until they're off it", () => {
+test("another channel's subtitles burned into the footage, under ours, are flagged to be cleaned, never cropped past (#67), until they're off it", () => {
   addon(SUBTITLED, []);
   const p = project([video("c1", 0, 300, 100), ours(30, 90)]);
   const burned = (one: Project) => issues(one).issues.filter((issue) => (issue as { kind: string }).kind === "burned_subtitles");
   expect(burned(p)).toEqual([
     {
       kind: "burned_subtitles", media: "hearing.mp4", start: 0, end: 300, seconds: 10, band_top: 0.88, clips: ["c1"],
-      fix: "the footage has burned-in subtitles: call clean_footage (method \"auto\" adapts by scene exposure and detail; override any spot with ranges like \"0:48-0:55=smooth\" or \"=keep\"), or reframe/crop past them (scale 1.149 with y 81)",
+      fix: "the footage has burned-in subtitles: call clean_footage (method \"auto\" adapts by scene exposure and detail; override any spot with ranges like \"0:48-0:55=smooth\" or \"=keep\") on the ranges this edit plays; never scale up or crop past them, which costs the picture its resolution",
     },
   ]);
   // Ours left off there: theirs are the subtitles, one set.
@@ -133,7 +133,7 @@ test("another channel's subtitles burned into the footage, under ours, are flagg
   // Theirs blurred over (burned_in "cover").
   const blur = { id: "b", track: "v3", start: 0, duration: 300, color: "blue", fade_in: 0, fade_out: 0, type: "adjustment", grade: {}, blur: { radius: 35, x: 0, y: 420, width: 1400, height: 160, feather: 10, shape: "rect" }, opacity: 1 } as unknown as Clip;
   expect(burned(project([video("c1", 0, 300, 100), ours(30, 90), blur]))).toEqual([]);
-  // Placed as the fix says: off the frame.
+  // Already placed off the frame (an older edit): left alone.
   const fixed = project([{ ...video("c1", 0, 300, 100), transform: { x: 0, y: 81, scale: 1.149, rotation: 0 } } as Clip, ours(30, 90)]);
   expect(burned(fixed)).toEqual([]);
   // A finished video of ours, reused whole, has our own subtitles burned in.

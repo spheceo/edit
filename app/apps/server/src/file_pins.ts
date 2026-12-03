@@ -8,14 +8,18 @@
 // took the 7.3 GB export made ahead that the export would have copied every
 // chunk from, and it rendered all 88 again. A file pinned here stays until the
 // last export holding it lets go; whatever wanted it gone takes it later (the
-// sweep, the cleaner's next pass).
+// sweep, the cleaner's next pass). A footage clean holds its source and its
+// chunk folder the same way while it runs (clean.ts): a pinned folder holds
+// everything in it.
 
 /** Paths held, and by how many. */
 const held = new Map<string, number>();
 
-/** Whether something holds `path` now (an export reading it, or about to). */
+/** Whether something holds `path` now (an export reading it, or about to), or a folder it's in (a clean's chunk cache as it's written). */
 export function pinned(path: string): boolean {
-  return (held.get(path) ?? 0) > 0;
+  if ((held.get(path) ?? 0) > 0) return true;
+  for (const one of held.keys()) if (path.startsWith(`${one}/`)) return true;
+  return false;
 }
 
 /** Holds `paths` until the returned function is called (once; again does nothing). */

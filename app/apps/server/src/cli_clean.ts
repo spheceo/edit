@@ -4,6 +4,10 @@
 // A project's clean runs here unless `--on <machine>` or `--anywhere` sends it to
 // the farm (clean_farm.ts), as `edit export` does; `--wait` follows either the same
 // way: its share done, chunks and time left, and where it runs.
+// `--add-file <path>` (alias `--boxes`, #65) loads timed regions from a file instead of hundreds of `--add` flags (a
+// tracked moving logo was 344 of them, a ~15 KB command line an agent's shell check wouldn't run): one region per line
+// in `--add`'s syntax, blank lines and `#` comments skipped, or a JSON array of those strings or of objects in
+// clean_footage's `add` shape ({box|bbox, start|from, end|to, method, id}). An error names the file and its line.
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
@@ -24,6 +28,7 @@ import {
 import { api, resolveProject, table } from "./cli_client.ts";
 import {
   native,
+  type CleanCustomRegion,
   type CleanDetection,
   type CleanDevice,
   type CleanEncoder,
@@ -46,6 +51,8 @@ REMOVE FLAGS
   --use <sel:method>           Per-detection override (repeatable: logo:math, subs:texture)
   --range <[sel@]a-b=method>   Time-range override (repeatable: 0:48-0:55=smooth, subs1@0:50-0:55=keep)
   --add <box[@a-b][=method]>   Manual region (repeatable: 0.1,0.8,0.9,0.95@0:48-0:55=smooth)
+  --add-file <path>            Manual regions from a file (alias --boxes): one --add per line (# comments),
+                               or a JSON array of them or of {box, start, end, method} objects
   --model <name|path>          Neural model name (a1-lumen) or .aksin file path
   --subs-expand <px>           Extra outward expansion (px) on subtitle span boxes (default: auto plate)
   --smooth-expand <px>         Fill mask expansion at 540p ref (default: 3)
@@ -89,6 +96,98 @@ export function statusLine(job: CleanStatus): string {
   const remaining = job.eta_s !== undefined ? ` · about ${Math.max(1, Math.round(job.eta_s / 60))} min left` : "";
   const where = job.args.task === undefined ? "" : job.args.machine ? ` · on ${job.args.machine}` : job.args.why ? ` · ${job.args.why}` : " · waiting for a machine";
   return `${job.args.percent ?? 0}%${chunks}${remaining}${where}`;
+}
+
+/** `--add-file`'s regions: a line each in `--add`'s syntax, or a JSON array of those or of `add` objects; errors name the file and line. */
+export function regionsFromFile(file: string): CleanCustomRegion[] {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    throw new Error(`--add-file ${file}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const out: CleanCustomRegion[] = [];
+  if (text.trimStart().startsWith("[")) {
+    let items: unknown;
+    try {
+      items = JSON.parse(text);
+    } catch (error) {
+      throw new Error(`${file}: not a JSON array (${error instanceof Error ? error.message : String(error)})`);
+    }
+    if (!Array.isArray(items)) throw new Error(`${file}: not a JSON array`);
+    const lines = itemLines(text);
+    items.forEach((item, index) => {
+      try {
+        out.push(regionOf(item));
+      } catch (error) {
+        throw new Error(`${file}:${lines[index] ?? 1}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+  } else {
+    text.split(/\r?\n/u).forEach((line, index) => {
+      const spec = line.replace(/#.*$/u, "").trim();
+      if (spec === "") return;
+      try {
+        out.push(parseCustomRegionSpec(spec));
+      } catch (error) {
+        throw new Error(`${file}:${index + 1}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+  }
+  if (out.length === 0) throw new Error(`${file}: no regions in it`);
+  return out;
+}
+
+/** One region of a JSON `--add-file`: an `--add` string, or an object in clean_footage's `add` shape, checked as `--add` checks one. */
+function regionOf(item: unknown): CleanCustomRegion {
+  if (typeof item === "string") return parseCustomRegionSpec(item);
+  if (typeof item !== "object" || item === null) throw new Error(`expected an --add string or {box, start, end, method}, got ${JSON.stringify(item)}`);
+  const rec = item as Record<string, unknown>;
+  const box = rec.box ?? rec.bbox;
+  if (!Array.isArray(box)) throw new Error("needs box: [x0, y0, x1, y1]");
+  const time = (value: unknown, name: string): string | null => {
+    if (value == null) return null;
+    if (typeof value === "number" || typeof value === "string") return String(value);
+    throw new Error(`${name} is seconds or mm:ss, got ${JSON.stringify(value)}`);
+  };
+  const start = time(rec.start ?? rec.from, "start");
+  const end = time(rec.end ?? rec.to, "end");
+  if ((start === null) !== (end === null)) throw new Error("needs both start and end, or neither");
+  if (rec.method != null && typeof rec.method !== "string") throw new Error(`method is a name, got ${JSON.stringify(rec.method)}`);
+  const timed = start === null ? "" : `@${start}-${end}`;
+  const method = rec.method == null ? "" : `=${rec.method}`;
+  const region = parseCustomRegionSpec(`${box.map((n) => (typeof n === "number" || typeof n === "string" ? String(n) : "?")).join(",")}${timed}${method}`);
+  return typeof rec.id === "string" ? { ...region, id: rec.id } : region;
+}
+
+/** The line each top-level item of a JSON array starts on (1-based). */
+function itemLines(text: string): number[] {
+  const out: number[] = [];
+  let line = 1;
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  let expecting = false;
+  for (const char of text) {
+    if (char === "\n") line++;
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') quoted = false;
+      continue;
+    }
+    if (depth === 1 && expecting && !/\s/u.test(char) && char !== "]") {
+      out.push(line);
+      expecting = false;
+    }
+    if (char === '"') quoted = true;
+    else if (char === "[" || char === "{") {
+      depth++;
+      if (depth === 1) expecting = true;
+    } else if (char === "]" || char === "}") depth--;
+    else if (char === "," && depth === 1) expecting = true;
+  }
+  return out;
 }
 
 function splitComma(raw: string): string[] {
@@ -207,6 +306,8 @@ export async function run(args: string[]): Promise<void> {
       for (const part of splitComma(need(i++, a))) ranges.push(parseRangeSpec(part));
     } else if (a === "--add") {
       customRegions.push(parseCustomRegionSpec(need(i++, a)));
+    } else if (a === "--add-file" || a === "--boxes") {
+      customRegions.push(...regionsFromFile(need(i++, a)));
     } else if (a === "--subs-expand") {
       const raw = need(i++, a);
       const val = Number(raw);
@@ -370,6 +471,8 @@ export async function run(args: string[]): Promise<void> {
       console.log(
         `✓ ${item.name} -> ${item.cleanedMediaId} (${item.clipsUpdated} clip${item.clipsUpdated === 1 ? "" : "s"} updated | ${item.chunksTotal} chunks: ${item.chunksCleaned} cleaned, ${item.chunksReused} cached, ${item.chunksCopied} untouched${item.chunksUnused ? `, ${item.chunksUnused} not played so left as they are` : ""} | inpaint=${s.inpaint} texture=${s.texture} smooth=${s.smooth} math=${s.math} kept=${s.kept})`,
       );
+      // What the clean skipped or touched besides (a detection cropped out by a zoom, stills grabbed again, effects gone stale).
+      for (const note of item.notes ?? []) console.log(`  ${note}`);
     }
   }
 }

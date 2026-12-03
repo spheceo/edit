@@ -307,11 +307,32 @@ test("wide_static_teasers_and_a_bridge_room_never_close_are_flagged", () => {
   apply(p, [{ op: "fill_frame" }]);
   expect(found("teaser_wide")[0]).toMatchObject({ clips: 1, of: 1, static: 1 });
   const teaser = p.clips[0] as VideoClip;
-  teaser.keyframes = { scale: [{ frame: 0, value: 2.2, ease: "linear" }, { frame: 299, value: 2.4, ease: "linear" }] };
+  // A subtle push from fill (1.19 on this 3:2 tape) to 1.12× it is enough (#67: the channel's 1.08–1.15).
+  teaser.keyframes = { scale: [{ frame: 0, value: 1.19, ease: "linear" }, { frame: 299, value: 1.34, ease: "linear" }] };
   expect(found("teaser_wide")).toEqual([]);
-  // A bridge's room pushing 1 → 1.1: never close; a punch-in over most of it: close.
-  p.clips.push(clip({ id: "r1", name: "Cut-in 1 · B-roll: the room", track: "v2", start: 300, duration: 400, type: "video", media: "room", source_in: 20, speed: 1, keyframes: { scale: [{ frame: 0, value: 1.19 }, { frame: 399, value: 1.31 }] } }));
+  // A bridge's room pushing 1 → 1.04: never close; a subtle punch-in over most of it: close.
+  p.clips.push(clip({ id: "r1", name: "Cut-in 1 · B-roll: the room", track: "v2", start: 300, duration: 400, type: "video", media: "room", source_in: 20, speed: 1, keyframes: { scale: [{ frame: 0, value: 1.19 }, { frame: 399, value: 1.24 }] } }));
   expect(found("room_wide")[0]).toMatchObject({ bridges: ["Cut-in 1"] });
-  (p.clips.find((own) => own.id === "r1") as VideoClip).keyframes = { scale: [{ frame: 0, value: 1.6, ease: "linear" }, { frame: 399, value: 1.8, ease: "linear" }] };
+  (p.clips.find((own) => own.id === "r1") as VideoClip).keyframes = { scale: [{ frame: 0, value: 1.3, ease: "linear" }, { frame: 399, value: 1.36, ease: "linear" }] };
   expect(found("room_wide")).toEqual([]);
+  // Neither asks past the subtle range, nor for anything the tape can't hold.
+  for (const issue of [...found("teaser_wide"), ...found("room_wide")]) expect(String(issue.fix)).not.toMatch(/1\.8|2\.5/u);
+});
+
+test("footage scaled past what its resolution holds is flagged, a subtle punch-in never is (#67)", () => {
+  const p = project("zoom");
+  p.media.push(media({ id: "m7", name: "m7.mp4", path: "/footage/m7.mp4", kind: "video", duration: 600, width: 1280, height: 720 }));
+  p.media.push(media({ id: "hd", name: "hd.mp4", path: "/footage/hd.mp4", kind: "video", duration: 600, width: 1920, height: 1080 }));
+  p.media.push(media({ id: "tape", name: "tape.mp4", path: "/footage/tape.mp4", kind: "video", duration: 600, width: 720, height: 480 }));
+  // 720p in a 1080p frame: each source pixel already 1.5 of the frame's; 2 of them is ~1.33× the filled frame.
+  expect(framing.holds(p, p.media[0]!) / fill(p, p.media[0]!, null).scale).toBeCloseTo(1.33, 1);
+  expect(framing.holds(p, p.media[1]!) / fill(p, p.media[1]!, null).scale).toBeCloseTo(2, 1);
+  // A 480p tape still holds a subtle punch-in.
+  expect(framing.holds(p, p.media[2]!) / fill(p, p.media[2]!, null).scale).toBeCloseTo(1.15, 2);
+  p.clips.push(clip({ id: "deep", track: "v1", start: 0, duration: 100, type: "video", media: "m7", source_in: 0, speed: 1, keyframes: { scale: [{ frame: 0, value: 1.6, ease: "linear" }, { frame: 99, value: 2.2, ease: "linear" }] } }));
+  p.clips.push(clip({ id: "subtle", track: "v1", start: 100, duration: 100, type: "video", media: "hd", source_in: 0, speed: 1, keyframes: { scale: [{ frame: 0, value: 1, ease: "linear" }, { frame: 99, value: 1.12, ease: "linear" }] } }));
+  p.clips.push(clip({ id: "rest", track: "v1", start: 200, duration: 100, type: "video", media: "m7", source_in: 0, speed: 1, transform: { x: 0, y: 0, scale: 1.4, rotation: 0 } }));
+  const issues = kinds(p, "zoom_past_source");
+  expect(issues).toHaveLength(1);
+  expect(issues[0]).toMatchObject({ media: "m7", clips: 2, first: ["deep", "rest"], largest: 2.19, holds: 1.33 });
 });

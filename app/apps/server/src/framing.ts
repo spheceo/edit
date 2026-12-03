@@ -14,6 +14,16 @@
 //   the agent needs to learn this"); cropdetect counted the name as picture.
 // - `letterboxed`: the audit's issue for a picture on screen with black round
 //   it: it doesn't fill the frame and nothing beneath it does either.
+// - `holds` / `zoom_past_source`: the closest a footage file's resolution
+//   holds, and the audit's issue for a clip scaled past it (#67, Female
+//   Felons, Dec 2: teasers rested at 1.6–2.2× on a 1280-px source, "why are we
+//   so zoomed in?"). A source pixel may spread over at most MOST_UPSCALE of
+//   the frame's (720p holds ~1.33× the filled frame at 1080p, 1080p 2×), and
+//   a subtle punch-in (SUBTLE, the channel lesson's 1.08–1.15) is always
+//   held. The interrogation checks that ask for closer framing (`teaser_wide`,
+//   `room_wide`) ask only for that subtle range and never past `holds`, so the
+//   audit no longer pulls agents back to deep zooms a channel's lessons
+//   (`framing-fill-not-crop`) rule out.
 
 import * as fs from "node:fs";
 
@@ -489,10 +499,71 @@ export function pending(project: Project): string[] {
   return out;
 }
 
-/** A teaser closer than this (its smallest scale ÷ the filled frame's) is punched in. */
-const TEASER_CLOSE = 1.5;
+/** The most frame pixels one source pixel may spread over before the picture reads soft. */
+const MOST_UPSCALE = 2;
+/** A punch-in this close (÷ the filled frame) is subtle, held by any source: the channel lesson's 1.08–1.15. */
+const SUBTLE = 1.15;
+
+/** The closest clip scale `media`'s resolution holds in `project`'s frame (renderer scale; never under what fills it plus a subtle punch-in). */
+export function holds(project: Project, media: Media): number {
+  const { width: W, height: H } = project.settings;
+  const [w, h] = [Math.max(media.width ?? W, 1), Math.max(media.height ?? H, 1)];
+  const fit = Math.min(W / w, H / h);
+  return round(Math.max(fill(project, media).scale * SUBTLE, MOST_UPSCALE / fit) * 1000) / 1000;
+}
+
+/** A clip's largest scale (its keys', else its own). */
+function largestScale(clip: VideoClip): number {
+  const keys = clip.keyframes?.scale;
+  return keys !== undefined && keys.length > 0 ? Math.max(...keys.map((key) => key.value)) : (clip.transform.scale ?? 1);
+}
+
+/**
+ * The audit's `zoom_past_source`: footage on screen scaled closer than its
+ * resolution holds (`holds`), resting or punched in; one issue per file.
+ * Designed pictures (windows, framed cards, the Windows screen) are left out.
+ */
+export function zoomPastSourceIssues(project: Project): Record<string, unknown>[] {
+  const byMedia = new Map<string, { clips: { clip: string; start: number }[]; largest: number }>();
+  for (const clip of project.clips) {
+    if (clip.type !== "video" || (clip.frame !== undefined && clip.frame !== null) || /Desktop · /u.test(clip.name ?? "")) continue;
+    const track = trackOf(project, clip.track);
+    if (track === undefined || track.hidden) continue;
+    const media = mediaOf(project, clip.media);
+    if (media === undefined || media.kind !== "video" || seeThrough(media)) continue;
+    const largest = largestScale(clip);
+    if (largest <= holds(project, media) * 1.005) continue;
+    const own = byMedia.get(media.id) ?? { clips: [], largest: 0 };
+    own.clips.push({ clip: clip.id, start: clip.start });
+    own.largest = Math.max(own.largest, largest);
+    byMedia.set(media.id, own);
+  }
+  const out: Record<string, unknown>[] = [];
+  for (const [id, own] of byMedia) {
+    const media = mediaOf(project, id)!;
+    const filled = fill(project, media).scale;
+    const most = holds(project, media);
+    own.clips.sort((a, b) => a.start - b.start);
+    out.push({
+      kind: "zoom_past_source",
+      media: id,
+      name: media.name,
+      clips: own.clips.length,
+      first: own.clips.slice(0, 8).map((one) => one.clip),
+      start: own.clips[0]!.start,
+      largest: round((own.largest / filled) * 100) / 100,
+      holds: round((most / filled) * 100) / 100,
+      max_scale: most,
+      fix: `the ${media.width ?? "?"}×${media.height ?? "?"} source goes soft past ${round((most / filled) * 100) / 100}× the filled frame (clip scale ${most}): rest at fill and keep every punch-in and push at or under that, subtle (1.08–1.15×); clean_footage a watermark or subtitles rather than cropping past them`,
+    });
+  }
+  return out;
+}
+
+/** A teaser reaches at least this close somewhere (its largest scale ÷ the filled frame's): a subtle punch-in. */
+const TEASER_CLOSE = 1.08;
 /** The room under a narration reaches at least this close (÷ the filled frame) somewhere in each shot. */
-const ROOM_CLOSE = 1.25;
+const ROOM_CLOSE = 1.08;
 const ROOM_CLOSE_SHARE = 0.3;
 /** A bridge at least this long shows pictures of what's said this share of its time. */
 const BRIDGE_SECONDS = 8;
@@ -521,7 +592,7 @@ export function interrogationIssues(project: Project, parts: { start: number; en
   const wide: { clip: string; close: number; still: boolean }[] = [];
   for (const clip of teasers) {
     const media = mediaOf(project, clip.media)!;
-    const close = smallestScale(clip) / fill(project, media).scale;
+    const close = largestScale(clip) / fill(project, media).scale;
     const values = new Set((clip.keyframes?.scale ?? []).map((key) => round(key.value * 1000)));
     const still = values.size < 2;
     if (close < TEASER_CLOSE || still) wide.push({ clip: clip.id, close, still });
@@ -535,7 +606,7 @@ export function interrogationIssues(project: Project, parts: { start: number; en
       first: wide.slice(0, 8).map((one) => one.clip),
       closeness_median: round(closes[Math.floor(closes.length / 2)]! * 100) / 100,
       static: wide.filter((one) => one.still).length,
-      fix: "punch in close on the person questioned (1.8–2.5× the filled frame, x/y on their face, inside the picture) and move: a push across the teaser, or a harder punch-in on the line that lands",
+      fix: `rest at fill and move subtly: a slow push or a punch-in on the line that lands, ${TEASER_CLOSE}–${SUBTLE}× the filled frame, x/y on the person questioned, never past what the source holds (zoom_past_source); where the channel's lessons frame it otherwise, they win`,
     });
   }
   // The room under a narration, held wide: "we need to be more zoomed in
@@ -560,7 +631,7 @@ export function interrogationIssues(project: Project, parts: { start: number; en
     out.push({
       kind: "room_wide",
       bridges: wideRooms.map(([bridge]) => bridge),
-      fix: `the room under a narration comes closer than the tape: at least ${Math.round(ROOM_CLOSE_SHARE * 100)}% of each bridge's room time at ${ROOM_CLOSE}× the filled frame or more (punch-ins on the person questioned, a push that gets there)`,
+      fix: `the room under a narration moves in a little: at least ${Math.round(ROOM_CLOSE_SHARE * 100)}% of each bridge's room time at ${ROOM_CLOSE}× the filled frame or more (a subtle push or punch-in on the person questioned, never past what the source holds: zoom_past_source); where the channel's lessons frame it otherwise, they win`,
     });
   }
   // The first hook: the first narration after the first teaser.

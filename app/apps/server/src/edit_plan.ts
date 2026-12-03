@@ -1885,6 +1885,8 @@ export function audit(project: Project): { issues: Json[]; frames: number; clips
   issues.push(...graphics.bareStills(project));
   // Footage or a photo with black bars round it.
   issues.push(...framing.letterboxedIssues(project));
+  // Footage scaled closer than its resolution holds (#67).
+  issues.push(...framing.zoomPastSourceIssues(project));
   // A vignette snapping on or off.
   issues.push(...vignettes.issues(project));
   // An edit's subtitles off the bottom middle (moved to a face or a corner).

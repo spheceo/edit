@@ -445,10 +445,11 @@ fn compute_crop_fill_temporal(
         dst.copy_from_slice(src);
     }
 
-    // On >600p video (720p/1080p), the distance transform and low-frequency pull-push base fill
-    // carry zero high-frequency detail: running them at half resolution is 4× faster and visually
-    // identical, while full-resolution vertical texture transfer (if enabled) still runs natively.
-    let half_res = fh > 600 && pw >= 32 && ph >= 32;
+    // The distance transform and low-frequency pull-push base fill carry zero high-frequency
+    // detail: running them at half resolution is 3–4× faster and visually identical (at 480p
+    // too: 6.3 → 2.2 ms for a subtitle band, Dec 3), while full-resolution vertical texture
+    // transfer (if enabled) still runs natively.
+    let half_res = pw >= 32 && ph >= 32;
     let (inner, alpha, mut fill) = if half_res {
         let (sw, sh) = (pw / 2, ph / 2);
         let s_plane = sw * sh;
@@ -601,9 +602,12 @@ fn compute_crop_fill_temporal(
 
     // 6. Transfer real high-frequency surface texture (Option 5) at native resolution when enabled.
     if with_texture && opts.texture_strength > 0 && hf_radius > 0 {
-        let cur_yuv = extract_nv12_crop(current, (px0, py0, px1, py1));
+        let cur_y: Vec<f32> = (py0..py1)
+            .flat_map(|y| current.y[y * current.w + px0..y * current.w + px1].iter())
+            .map(|&v| v as f32 / 255.0)
+            .collect();
         apply_vertical_texture_transfer(
-            &cur_yuv,
+            &cur_y,
             &mut fill,
             &inner,
             pw,
@@ -621,12 +625,14 @@ fn compute_crop_fill_temporal(
     }
 }
 
-/// Extract soft-clamped high-frequency detail from clean pixels outside `inner` on the current
-/// frame, mirror it smoothly from immediately above & below each masked column run, and add it
-/// onto the low-frequency `low_freq` fill.
+/// Extract soft-clamped high-frequency luma detail from clean pixels outside `inner` on the
+/// current frame, mirror it smoothly from immediately above & below each masked column run, and
+/// add it onto the low-frequency `low_freq` fill. Luma only: chroma is half resolution in the
+/// source and its detail was clamped to half of luma's, too little to see, for two thirds of the
+/// cost (Dec 3).
 #[allow(clippy::too_many_arguments)]
 fn apply_vertical_texture_transfer(
-    cur_yuv: &[f32],
+    cur_y: &[f32],
     low_freq: &mut [f32],
     inner: &[bool],
     pw: usize,
@@ -636,34 +642,25 @@ fn apply_vertical_texture_transfer(
     strength_pct: u8,
 ) {
     let plane = pw * ph;
-    let mut clean_base = vec![0.0f32; 3 * plane];
-    for ch in 0..3 {
-        let base = ch * plane;
-        for i in 0..plane {
-            clean_base[base + i] = if inner[i] {
-                low_freq[base + i]
-            } else {
-                cur_yuv[base + i]
-            };
-        }
-    }
+    let clean_base: Vec<f32> = (0..plane)
+        .map(|i| if inner[i] { low_freq[i] } else { cur_y[i] })
+        .collect();
     let blurred = box_blur_3ch(&clean_base, pw, ph, hf_radius);
 
-    let clamps = [0.16f32, 0.08f32, 0.08f32]; // Y, Cb, Cr
-    let mut hf = vec![0.0f32; 3 * plane];
-    for (ch, &cl) in clamps.iter().enumerate() {
-        let base = ch * plane;
-        let inv_cl = 1.0 / cl;
-        for i in 0..plane {
-            if !inner[i] {
-                let d = clean_base[base + i] - blurred[base + i];
-                hf[base + i] = cl * (d * inv_cl).tanh();
+    const CLAMP: f32 = 0.16;
+    let hf: Vec<f32> = (0..plane)
+        .map(|i| {
+            if inner[i] {
+                0.0
+            } else {
+                CLAMP * ((clean_base[i] - blurred[i]) / CLAMP).tanh()
             }
-        }
-    }
+        })
+        .collect();
 
     let max_mirror = SmoothOptions::scale_px(26, frame_h).max(8);
-    let mut tex = vec![0.0f32; 3 * plane];
+    let min_strip = SmoothOptions::scale_px(12, frame_h).max(8);
+    let mut tex = vec![0.0f32; plane];
     for x in 0..pw {
         let mut y = 0;
         while y < ph {
@@ -677,7 +674,6 @@ fn apply_vertical_texture_transfer(
             }
             let e = y;
             let run_h = e - s;
-            let min_strip = SmoothOptions::scale_px(12, frame_h).max(8);
             let has_top = s >= min_strip;
             let has_bot = e + min_strip <= ph;
             let top_span = s.min(max_mirror).max(1);
@@ -685,50 +681,29 @@ fn apply_vertical_texture_transfer(
 
             for k in 0..run_h {
                 let row = (s + k) * pw + x;
-                if has_top && has_bot {
+                let top = || hf[(s - 1 - (k % top_span)) * pw + x];
+                let bot = || hf[(e + ((run_h - 1 - k) % bot_span)).min(ph - 1) * pw + x];
+                tex[row] = if has_top && has_bot {
                     let wt_top = (run_h - k) as f32 / (run_h + 1) as f32;
-                    let wt_bot = 1.0 - wt_top;
-                    let yt = s - 1 - (k % top_span);
-                    let yb = (e + ((run_h - 1 - k) % bot_span)).min(ph - 1);
-                    let it = yt * pw + x;
-                    let ib = yb * pw + x;
-                    for ch in 0..3 {
-                        let base = ch * plane;
-                        tex[base + row] = wt_top * hf[base + it] + wt_bot * hf[base + ib];
-                    }
+                    wt_top * top() + (1.0 - wt_top) * bot()
                 } else if has_top {
-                    let yt = s - 1 - (k % top_span);
-                    let it = yt * pw + x;
-                    for ch in 0..3 {
-                        let base = ch * plane;
-                        tex[base + row] = hf[base + it];
-                    }
+                    top()
                 } else if has_bot {
-                    let yb = (e + ((run_h - 1 - k) % bot_span)).min(ph - 1);
-                    let ib = yb * pw + x;
-                    for ch in 0..3 {
-                        let base = ch * plane;
-                        tex[base + row] = hf[base + ib];
-                    }
-                }
+                    bot()
+                } else {
+                    0.0
+                };
             }
         }
     }
 
-    let mut tex_smooth = vec![0.0f32; 3 * plane];
+    let mut tex_smooth = vec![0.0f32; plane];
     box_blur_pass(&tex, &mut tex_smooth, pw, ph, 1);
 
     let strength = (strength_pct.min(100) as f32) / 100.0;
-    for ch in 0..3 {
-        let base = ch * plane;
-        for i in 0..plane {
-            let gain = if inner[i] {
-                0.95 * strength
-            } else {
-                0.25 * strength
-            };
-            low_freq[base + i] = (low_freq[base + i] + tex_smooth[base + i] * gain).clamp(0.0, 1.0);
-        }
+    for i in 0..plane {
+        let gain = if inner[i] { 0.95 } else { 0.25 } * strength;
+        low_freq[i] = (low_freq[i] + tex_smooth[i] * gain).clamp(0.0, 1.0);
     }
 }
 
@@ -996,44 +971,49 @@ fn box_blur_3ch(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
     cur
 }
 
+/// One box blur of radius `r` over each `w × h` plane of `src` (as many as it holds), into `dst`.
+/// Both passes walk rows (the vertical one keeps a running sum per column), so they stay in cache.
 fn box_blur_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
     let plane = w * h;
+    if plane == 0 {
+        return;
+    }
     let mut mid = vec![0.0f32; plane];
-    let diam = (2 * r + 1) as f32;
-    let inv = 1.0 / diam;
+    let mut sum = vec![0.0f32; w];
+    let inv = 1.0 / (2 * r + 1) as f32;
 
-    for ch in 0..3 {
-        let base = ch * plane;
-        let s = &src[base..base + plane];
-        let d = &mut dst[base..base + plane];
-
+    for (s, d) in src.chunks_exact(plane).zip(dst.chunks_exact_mut(plane)) {
         // Horizontal running sum (edge-clamped)
         for y in 0..h {
             let row = y * w;
-            let mut sum = s[row] * (r as f32 + 1.0);
+            let mut acc = s[row] * (r as f32 + 1.0);
             for k in 1..=r {
-                sum += s[row + k.min(w - 1)];
+                acc += s[row + k.min(w - 1)];
             }
-            mid[row] = sum * inv;
+            mid[row] = acc * inv;
             for x in 1..w {
-                let add = s[row + (x + r).min(w - 1)];
-                let sub = s[row + x.saturating_sub(r + 1)];
-                sum += add - sub;
-                mid[row + x] = sum * inv;
+                acc += s[row + (x + r).min(w - 1)] - s[row + x.saturating_sub(r + 1)];
+                mid[row + x] = acc * inv;
             }
         }
-        // Vertical running sum (edge-clamped)
+        // Vertical running sum (edge-clamped), a row at a time
         for x in 0..w {
-            let mut sum = mid[x] * (r as f32 + 1.0);
-            for k in 1..=r {
-                sum += mid[k.min(h - 1) * w + x];
+            sum[x] = mid[x] * (r as f32 + 1.0);
+        }
+        for k in 1..=r {
+            let row = k.min(h - 1) * w;
+            for x in 0..w {
+                sum[x] += mid[row + x];
             }
-            d[x] = sum * inv;
-            for y in 1..h {
-                let add = mid[(y + r).min(h - 1) * w + x];
-                let sub = mid[y.saturating_sub(r + 1) * w + x];
-                sum += add - sub;
-                d[y * w + x] = sum * inv;
+        }
+        d[..w].iter_mut().zip(&sum).for_each(|(o, &v)| *o = v * inv);
+        for y in 1..h {
+            let add = (y + r).min(h - 1) * w;
+            let sub = y.saturating_sub(r + 1) * w;
+            let out = y * w;
+            for x in 0..w {
+                sum[x] += mid[add + x] - mid[sub + x];
+                d[out + x] = sum[x] * inv;
             }
         }
     }

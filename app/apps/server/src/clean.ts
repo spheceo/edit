@@ -24,6 +24,21 @@
 // the footage goes again for it. The job shows chunks done of those to clean
 // and time left (jobs.ts `chunkProgress`), in `edit jobs` and `--wait`. Asked `--on <machine>` or `--anywhere`,
 // it's cleaned on the farm instead (clean_farm.ts) and ends here as a clean here does (`adoptCleaned`).
+//
+// Only what the edit shows is cleaned (#66, clean_view.ts): a stretch a clip above wholly covers isn't played, and a
+// detection or added box no clip ever shows (cropped off by a zoom, or never on screen) is left out of that run, said
+// in its notes ("subs1: not visible in the edit (cropped by zoom), skipped"); the saved options are as asked.
+//
+// What was made from the footage counts too (#63, `derivedOf`): the stretches given to an effect (effect_footage,
+// effect_picture: the folder's `.sources.json`) and the frames grabbed as stills (named with their source: stills.ts)
+// are cleaned with what the clips play. As the clean ends, each such still is grabbed again from the cleaned copy and
+// its clips moved onto it; an effect whose footage is from before the clean, or a still with no record of its source,
+// is listed in the notes, and in the agent's media list while it stays so (`staleNote`).
+//
+// A cancel is kept here, not only told to the engine once: a run the engine hadn't registered yet (queued for a
+// worker, or starting between files) missed it and ran on with no job listed (#66's stray workers), so it's said again
+// every second until the run ends. The source and the chunk folder are pinned while it runs (file_pins.ts), and the
+// room the cleaned copy's import asks for is made first off the server's thread (storage.ts `roomFirst`).
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
@@ -31,10 +46,14 @@ import * as nodePath from "node:path";
 import type { App } from "./app.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as cloudProjects from "./cloud_projects.ts";
+import { coversOf, piecesOf, shareOf, unseen, viewsOf, WHOLE, type Rect, type View } from "./clean_view.ts";
 import * as diag from "./diag.ts";
+import * as effectKept from "./effect_kept.ts";
+import * as effects from "./effects.ts";
+import { pin } from "./file_pins.ts";
 import { ApiError, bad, json, notFound } from "./http/errors.ts";
 import { readJson, type RouteContext, type Router } from "./http/router.ts";
-import { importMade, importPaths } from "./import.ts";
+import { importMade, importPaths, proxiesBytes } from "./import.ts";
 import * as jobs from "./jobs.ts";
 import type { Media, Project } from "./model.ts";
 import type { Made } from "./seams.ts";
@@ -53,7 +72,9 @@ import {
   type CleanSmoothOptions,
 } from "./native/index.ts";
 import { join } from "./paths.ts";
-import { fps, mediaOf, reusedMedia, sourceStretch } from "./project.ts";
+import { fps, mediaOf, reusedMedia } from "./project.ts";
+import * as stills from "./stills.ts";
+import * as storage from "./storage.ts";
 import * as tools from "./tools.ts";
 import * as trace from "./trace.ts";
 
@@ -62,6 +83,8 @@ const CHUNKS_DIR = "clean-chunks";
 
 /** In-flight project clean runs keyed by chunk workDir so two runs never collide in the same chunk cache (#58). */
 const activeCleansByWorkDir = new Map<string, { jobKey: string; done: Promise<void> }>();
+/** Each run's cancel by its job's key: a cancel stops every run of the key (`edit clean remove` beside a follow-up), not only the first asked. */
+const runsByKey = new Map<string, Set<() => void>>();
 
 export interface CleanState {
   version: 2;
@@ -268,6 +291,8 @@ export async function cleanFile(
     jobKey?: string;
     used?: [number, number][];
     onProgress?: (fraction: number, chunks: { done: number; total: number } | null) => void;
+    /** The options saved for next time when the run's own differ (what the edit doesn't show left out of it). */
+    saved?: CleanRemoveOptions;
   } = {},
 ): Promise<CleanOutput> {
   const cached = extra.detections ?? readState(input)?.detections ?? null;
@@ -295,7 +320,7 @@ export async function cleanFile(
     fps: out.fps,
     duration: out.duration,
     detections: out.detections,
-    options,
+    options: extra.saved ?? options,
     lastStats: out.stats,
   });
   return out;
@@ -432,6 +457,8 @@ export interface CleanProjectItemResult {
   chunksUnused: number;
   backend?: string;
   encoder?: string;
+  /** What the clean left out as the edit doesn't show it, stills grabbed again, and what made from the footage before it is stale (#63, #66). */
+  notes?: string[];
 }
 
 function mergeOptions(prev: CleanRemoveOptions | undefined, next: CleanProjectArgs): CleanRemoveOptions {
@@ -470,15 +497,22 @@ const USED_MARGIN = 2;
 /** Times a footage is cleaned again in one job because clips were cut in past what it cleaned while it ran. */
 const MOST_PASSES = 3;
 
+/** `media` and its cleaned copies. */
+function idsOf(project: Project, media: string): Set<string> {
+  return new Set([media, ...project.media.filter((one) => one.cleaned_from === media).map((one) => one.id)]);
+}
+
 /**
- * The source seconds of `media` (or a cleaned copy of it) the timeline's picture plays, merged and in the order they
- * first play (#61). Empty when no clip plays it: then the whole file is cleaned, as for footage not yet cut in.
+ * The source seconds of `media` (or a cleaned copy of it) the timeline's picture shows, merged and in the order they
+ * first play (#61): each clip's stretch but what a clip above wholly covers (clean_view.ts), then `extra` (what was
+ * made from it: `derivedOf`). Empty when no clip plays it: then the whole file is cleaned, as for footage not yet cut in.
  */
-export function usedRanges(project: Project, media: string): [number, number][] {
-  const ids = new Set([media, ...project.media.filter((one) => one.cleaned_from === media).map((one) => one.id)]);
-  const rate = fps(project);
-  // Each clip's stretch (project.ts `sourceStretch`, as `playedStretches` maps them) with where it plays.
-  const played = project.clips.flatMap((clip): [number, number, number][] => (clip.type === "video" && ids.has(clip.media) ? [[...sourceStretch(clip, rate), clip.start]] : []));
+export function usedRanges(project: Project, media: string, extra: readonly [number, number][] = []): [number, number][] {
+  // Each piece on screen with where it plays; what was made from it after every clip.
+  const played: [number, number, number][] = [
+    ...viewsOf(project, idsOf(project, media)).pieces.map((piece): [number, number, number] => [piece.from, piece.to, piece.at]),
+    ...extra.map(([from, to]): [number, number, number] => [from, to, Number.POSITIVE_INFINITY]),
+  ];
   // Overlapping stretches become one, kept at the earliest place either plays.
   const merged: [number, number, number][] = [];
   for (const one of played.sort((x, y) => x[0] - y[0])) {
@@ -505,11 +539,13 @@ export function playedUncleaned(project: Project): string[] {
   const partly = project.media.filter((one) => one.cleaned_from);
   if (partly.length === 0) return [];
   const rate = fps(project);
+  const covers = coversOf(project);
   const out = new Set<string>();
+  // Only what shows counts: a stretch covered by a clip above is no matter until it's uncovered.
   for (const media of partly) {
-    if (project.clips.some((clip) => clip.type === "video" && clip.media === media.id && !cleanThrough(media, ...sourceStretch(clip, rate)))) out.add(media.cleaned_from!);
+    if (project.clips.some((clip) => clip.type === "video" && clip.media === media.id && piecesOf(project, clip, covers, rate).some((piece) => !cleanThrough(media, piece.from, piece.to)))) out.add(media.cleaned_from!);
     // A clip cut in from the original itself since (its clips were all moved onto the cleaned copy).
-    if (project.clips.some((clip) => clip.type === "video" && clip.media === media.cleaned_from)) out.add(media.cleaned_from!);
+    if (project.clips.some((clip) => clip.type === "video" && clip.media === media.cleaned_from && piecesOf(project, clip, covers, rate).length > 0)) out.add(media.cleaned_from!);
   }
   return [...out];
 }
@@ -568,14 +604,22 @@ export async function cleanProjectMedia(
     "",
     `cleaning ${targets.length} file${targets.length === 1 ? "" : "s"}`,
   );
+  // Kept, and told the engine again each second until this run ends (see the top).
+  let cancelled = false;
+  let nudging: ReturnType<typeof setInterval> | undefined;
+  const onAbort = () => {
+    cancelled = true;
+    native().cleanCancel(jobKey);
+    nudging ??= setInterval(() => native().cleanCancel(jobKey), 1000);
+  };
+  const runs = runsByKey.get(jobKey) ?? new Set<() => void>();
+  runsByKey.set(jobKey, runs);
+  runs.add(onAbort);
   const stopCancel = jobs.cancels((key) => {
     if (key !== jobKey) return null;
-    native().cleanCancel(jobKey);
+    for (const abort of runsByKey.get(key) ?? []) abort();
     return {};
   });
-  const onAbort = () => {
-    native().cleanCancel(jobKey);
-  };
   if (signal !== undefined) {
     if (signal.aborted) onAbort();
     else signal.addEventListener("abort", onAbort, { once: true });
@@ -586,7 +630,7 @@ export async function cleanProjectMedia(
     attrs: { files: targets.length },
   });
 
-  const isAborted = () => signal?.aborted === true;
+  const isAborted = () => cancelled || signal?.aborted === true;
   const results: CleanProjectItemResult[] = [];
   try {
     // A footage whose clips were cut in past what its clean covered while it ran goes again (`passes`), its options as saved.
@@ -607,6 +651,26 @@ export async function cleanProjectMedia(
 
       if (det.detections.length === 0 && (merged.custom_regions?.length ?? 0) === 0) {
         continue;
+      }
+
+      // What the edit shows of it, and what was made from it (see the top).
+      const now = app.store.get(projectId)?.project ?? live.project;
+      const ids = idsOf(now, original.id);
+      const derived = await derivedOf(app, projectId, now, ids);
+      const seen = viewsOf(now, ids);
+      const used = seen.clips > 0 || derived.made.length > 0 ? usedRanges(now, original.id, derived.made.map((one): [number, number] => [one.start, one.end])) : [];
+      const notes: string[] = [];
+      let run = merged;
+      if (seen.clips > 0) {
+        const views = [...seen.views, ...derived.made.map((one): View => ({ from: one.start, to: one.end, rect: WHOLE }))];
+        const size = { width: prevState?.width ?? original.width, height: prevState?.height ?? original.height };
+        run = unshown(merged, det.detections, views, size, notes);
+        if (nothingLeft(run, det.detections)) {
+          notes.push(views.length === 0 ? "nothing of it shows in the edit (every clip is covered by one above): not cleaned" : "nothing to remove shows in the edit: not cleaned");
+          for (const note of notes) diag.info("clean", `${projectId} ${original.id}: ${note}`);
+          results.push({ originalMediaId: original.id, cleanedMediaId: original.id, name: original.name, clipsUpdated: 0, detections: det.detections, stats: { math: 0, texture: 0, smooth: 0, inpaint: 0, kept: 0 }, chunksTotal: 0, chunksReused: 0, chunksCleaned: 0, chunksCopied: 0, chunksUnused: 0, notes });
+          continue;
+        }
       }
 
       const workDir = workDirFor(srcPath);
@@ -636,12 +700,13 @@ export async function cleanProjectMedia(
       let lastDone = -1;
       let started = false;
       let cleaned: CleanOutput;
-      const used = usedRanges(app.store.get(projectId)?.project ?? live.project, original.id);
+      const unpin = pin([srcPath, workDir]);
       // This file's progress starts afresh (jobs.ts `chunkProgress`): none of the last file's counts carried over.
       jobs.patch(app.store.home, jobKey, { fraction: undefined, chunks_done: undefined, chunks_total: undefined, chunks_since_ms: undefined, chunks_from: undefined });
       try {
         cleaned = await trace.within(job, () =>
-          cleanFile(srcPath, outPath, merged, {
+          cleanFile(srcPath, outPath, run, {
+            ...(run === merged ? {} : { saved: merged }),
             detections: det.detections,
             workDir,
             chunkSeconds: given.chunkSeconds,
@@ -663,6 +728,7 @@ export async function cleanProjectMedia(
           }),
         );
       } finally {
+        unpin();
         if (activeCleansByWorkDir.get(workDir) === entry) {
           activeCleansByWorkDir.delete(workDir);
         }
@@ -670,6 +736,8 @@ export async function cleanProjectMedia(
       }
 
       const { importedId, clipsUpdated, notCovered } = await adoptCleaned(app, projectId, original, { path: cleaned.output }, used, srcPath);
+      notes.push(...(await afterClean(app, projectId, original, importedId, cleaned.output, derived)));
+      for (const note of notes) diag.info("clean", `${projectId} ${original.id}: ${note}`);
 
       if (notCovered > 0 && (passes.get(original.id) ?? 0) < MOST_PASSES) {
         passes.set(original.id, (passes.get(original.id) ?? 0) + 1);
@@ -689,6 +757,7 @@ export async function cleanProjectMedia(
         chunksUnused: cleaned.chunks_unused ?? 0,
         ...(cleaned.backend ? { backend: cleaned.backend } : {}),
         ...(cleaned.encoder ? { encoder: cleaned.encoder } : {}),
+        ...(notes.length > 0 ? { notes } : {}),
       });
     }
     if (ticket) jobs.settle(app.store.home, jobKey, "done", { args: { items: results, percent: 100 } });
@@ -700,9 +769,180 @@ export async function cleanProjectMedia(
     job.fail(error);
     throw error;
   } finally {
+    clearInterval(nudging);
     if (signal !== undefined) signal.removeEventListener("abort", onAbort);
+    runs.delete(onAbort);
+    if (runs.size === 0 && runsByKey.get(jobKey) === runs) runsByKey.delete(jobKey);
     stopCancel();
   }
+}
+
+/**
+ * `options` for this run with what the edit doesn't show left out (`views`, clean_view.ts): each detection no view
+ * sees in any of its spans kept as it is, each added box no view sees dropped; said in `notes`. `size` is the source's.
+ */
+export function unshown(options: CleanRemoveOptions, detections: readonly CleanDetection[], views: readonly View[], size: { width: number; height: number }, notes: string[]): CleanRemoveOptions {
+  const why = (seen: "cropped" | "not shown") => (seen === "cropped" ? "cropped by zoom" : "not on screen where it plays");
+  const keep = new Set(options.keep ?? []);
+  const left: string[] = [];
+  for (const one of detections) {
+    if (keep.has(one.id)) continue;
+    const [w, h] = one.frame[0] > 0 && one.frame[1] > 0 ? one.frame : [size.width, size.height];
+    const share = (box: readonly number[]): Rect | null => (w > 0 && h > 0 ? [box[0]! / w, box[1]! / h, box[2]! / w, box[3]! / h] : null);
+    const spans = one.spans.length > 0 ? one.spans.map((span) => ({ box: share(span.bbox), from: span.start, to: span.end })) : [{ box: share(one.bbox), from: 0, to: Number.POSITIVE_INFINITY }];
+    // An unknown size is seen; one span seen is the whole detection seen.
+    const each = spans.map((span) => (span.box === null ? null : unseen(views, span.box, span.from, span.to)));
+    if (each.some((one) => one === null)) continue;
+    left.push(one.id);
+    notes.push(`${one.id}: not visible in the edit (${why(each.includes("cropped") ? "cropped" : "not shown")}), skipped`);
+  }
+  const regions = (options.custom_regions ?? []).filter((region, index) => {
+    const box = shareOf(region.bbox, size.width, size.height);
+    const seen = box === null ? null : unseen(views, box, region.start ?? 0, region.end ?? Number.POSITIVE_INFINITY);
+    if (seen !== null) notes.push(`${region.id ?? `custom${index + 1}`} (${region.bbox.join(",")}): not visible in the edit (${why(seen)}), skipped`);
+    return seen === null;
+  });
+  if (left.length === 0 && regions.length === (options.custom_regions ?? []).length) return options;
+  return { ...options, keep: [...keep, ...left], custom_regions: regions };
+}
+
+/** Whether `options` leave nothing of `detections` to remove and add no box. */
+function nothingLeft(options: CleanRemoveOptions, detections: readonly CleanDetection[]): boolean {
+  if ((options.custom_regions?.length ?? 0) > 0) return false;
+  const only = options.only ?? [];
+  const keep = options.keep ?? [];
+  const matches = (one: CleanDetection, selector: string) => selector === one.id || selector === one.hash || selector === one.kind;
+  return detections.every((one) => keep.some((selector) => matches(one, selector)) || (only.length > 0 && !only.some((selector) => matches(one, selector))));
+}
+
+/** Something made from a footage (or a cleaned copy of it): a still grabbed from it, or a file given to an effect. */
+export interface Derived {
+  /** The project media it is (the still, or the effect's media). */
+  media: string;
+  kind: "still" | "effect";
+  /** The footage it was made from. */
+  from: string;
+  /** The seconds of it (a frame: the same). */
+  start: number;
+  end: number;
+  /** The effect's folder and the file in it, for an effect's. */
+  effect?: string;
+  file?: string;
+  still?: stills.StillSource;
+}
+
+/**
+ * What of `project` was made from `ids` (a footage and its cleaned copies): stills by their names, effects by their
+ * folders' notes (effect_kept.ts `SOURCES`), read off the server's thread. `unknown`: stills on the timeline grabbed
+ * before their names said where from.
+ */
+export async function derivedOf(app: App, projectId: string, project: Project, ids: ReadonlySet<string>): Promise<{ made: Derived[]; unknown: Media[] }> {
+  const made: Derived[] = [];
+  const unknown: Media[] = [];
+  const played = new Set(project.clips.flatMap((clip) => ("media" in clip && typeof clip.media === "string" ? [clip.media] : [])));
+  const folders = new Map<string, string>();
+  for (const media of project.media) {
+    if (typeof media.effect === "string" && media.effect !== "") {
+      if (!folders.has(media.effect)) folders.set(media.effect, media.id);
+    } else if (media.kind === "image") {
+      const still = stills.stillSource(media.name);
+      if (still === null) continue;
+      if (still.from === null) {
+        if (played.has(media.id)) unknown.push(media);
+      } else if (ids.has(still.from)) made.push({ media: media.id, kind: "still", from: still.from, start: Math.max(0, still.time - 0.05), end: still.time + 0.05, still });
+    }
+  }
+  for (const [effect, media] of folders) {
+    const sources = await effectKept.sourcesOfAsync(join(effects.root(app.store, projectId), effect));
+    for (const [file, source] of Object.entries(sources)) {
+      if (ids.has(source.media)) made.push({ media, kind: "effect", from: source.media, start: source.from, end: source.to, effect, file });
+    }
+  }
+  return { made, unknown };
+}
+
+/** Seconds as m:ss.s. */
+function clock(seconds: number): string {
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}:${(seconds - minutes * 60).toFixed(1).padStart(4, "0")}`;
+}
+
+/**
+ * As a clean of `original` ends with its copy `cleanedId` (its file `cleanedPath` here): each still grabbed from the
+ * footage before (`derived`) grabbed again from the copy, its clips moved onto it and the old one dropped when nothing
+ * plays it; the rest that's stale said. Its notes.
+ */
+async function afterClean(app: App, projectId: string, original: Media, cleanedId: string, cleanedPath: string, derived: { made: Derived[]; unknown: Media[] }): Promise<string[]> {
+  const notes: string[] = [];
+  const now = app.store.get(projectId)?.project;
+  const copy = now === undefined ? undefined : mediaOf(now, cleanedId);
+  if (now === undefined || copy === undefined) return notes;
+  for (const one of derived.made) {
+    if (one.from === cleanedId) continue;
+    if (one.kind === "effect") {
+      const picture = one.start === one.end;
+      const as = JSON.stringify(one.file!.replace(/\.[A-Za-z0-9]+$/u, ""));
+      notes.push(`effect ${one.effect} (${one.media}): its ${one.file} is ${one.from} ${picture ? `at ${clock(one.start)}` : `${clock(one.start)}–${clock(one.end)}`} from before the clean, still showing what was removed: give it again from ${cleanedId} (${picture ? `effect_picture, time ${one.start.toFixed(2)}` : `effect_footage, start ${one.start.toFixed(2)}, end ${one.end.toFixed(2)}`}, as ${as}) and render it`);
+      continue;
+    }
+    const still = one.still!;
+    const media = mediaOf(now, one.media);
+    if (media === undefined) continue;
+    if (!cleanThrough(copy, still.time, still.time)) {
+      notes.push(`${one.media} "${media.name}": grabbed from ${one.from} before the clean, and ${cleanedId} isn't clean at ${still.time.toFixed(2)} s: clean it there, then still_frame it again`);
+      continue;
+    }
+    try {
+      const fresh = await stills.grabStill(app, projectId, fs.existsSync(cleanedPath) ? { ...copy, path: cleanedPath } : copy, still.time, still.label, still.crop, "clean");
+      let moved = 0;
+      await app.store.update(projectId, "clean", (project) => {
+        for (const clip of project.clips) {
+          if ("media" in clip && clip.media === one.media) {
+            clip.media = fresh;
+            moved += 1;
+          }
+        }
+        if (!project.clips.some((clip) => "media" in clip && clip.media === one.media)) project.media = project.media.filter((m) => m.id !== one.media);
+      });
+      notes.push(`${one.media} "${media.name}": grabbed again from the cleaned footage as ${fresh}${moved > 0 ? `, its ${moved} clip${moved === 1 ? "" : "s"} moved onto it` : ""}`);
+    } catch (error) {
+      notes.push(`${one.media} "${media.name}": grabbed from ${one.from} before the clean and couldn't be grabbed again (${diag.messageOf(error)}): still_frame it again from ${cleanedId} at ${still.time.toFixed(2)} s`);
+    }
+  }
+  for (const media of derived.unknown) {
+    const still = stills.stillSource(media.name);
+    if (still === null || still.time > original.duration + 0.5) continue;
+    notes.push(`${media.id} "${media.name}": a still on the timeline with no record of the footage it's from; if it's from ${original.id}, still_frame it again from ${cleanedId} at ${still.time.toFixed(2)} s and put it in its place`);
+  }
+  return notes;
+}
+
+/** The newest cleaned copy of what `from` is (itself or its original), when that's not `from` itself; else null. */
+function newerClean(project: Project, from: string): string | null {
+  const media = mediaOf(project, from);
+  if (media === undefined) return null;
+  const original = media.cleaned_from ?? media.id;
+  const newest = project.media.filter((one) => one.cleaned_from === original).at(-1);
+  return newest === undefined || newest.id === from ? null : newest.id;
+}
+
+/**
+ * What the agent's media list says of `media` made from footage since cleaned (edit_tools.ts `cleanRow`, #63): a still
+ * grabbed from it before, or an effect given its footage before. Empty when it's current, or the project has nothing
+ * cleaned. `effectDir`: the project's effects folder (an effect's note is read from it: a small file).
+ */
+export function staleNote(project: Project, media: Media, effectDir: string): string {
+  if (!project.media.some((one) => one.cleaned_from)) return "";
+  if (typeof media.effect !== "string" || media.effect === "") {
+    const still = media.kind === "image" ? stills.stillSource(media.name) : null;
+    const newer = still?.from ? newerClean(project, still.from) : null;
+    return newer === null ? "" : ` · grabbed from ${still!.from} before its clean: still_frame it again from ${newer} at ${still!.time.toFixed(2)} s`;
+  }
+  const stale = Object.entries(effectKept.sourcesOf(join(effectDir, media.effect))).flatMap(([file, source]) => {
+    const newer = newerClean(project, source.media);
+    return newer === null ? [] : [`${file} is ${source.media} from before its clean (give it again from ${newer})`];
+  });
+  return stale.length === 0 ? "" : ` · ${stale.join("; ")}`;
 }
 
 /**
@@ -736,6 +976,8 @@ export async function adoptCleaned(
   // Sync clean-v2.json to R2 alongside the source when cloud is enabled.
   void cloudMedia.shareAnalysis(app, projectId).catch(() => {});
 
+  // Its proxy is made as it's imported: the room for it made first, off the server's thread (storage.ts `roomFirst`).
+  await storage.roomFirst(app.store.cacheDir(), proxiesBytes([{ ...original, kind: "video" } as unknown as Parameters<typeof proxiesBytes>[0][number]]));
   // Import cleaned video into the project and swap video clips pointing to original (or prior cleaned copy).
   const [, addedIds, errors] = "path" in cleaned ? await importPaths(app, projectId, [cleaned.path], false, "clean") : await importMade(app, projectId, [cleaned.made], false, "clean");
   const importedId = addedIds[0];
@@ -756,6 +998,7 @@ export async function adoptCleaned(
       else delete cleanMedia.cleaned_ranges;
     }
     const rate = fps(project);
+    const covers = coversOf(project);
     const priorCleaned = project.media.filter(
       (m) => m.cleaned_from === original.id && m.id !== importedId,
     );
@@ -763,12 +1006,13 @@ export async function adoptCleaned(
       original.id,
       ...priorCleaned.map((m) => m.id),
     ]);
-    // Only a clip the new copy is clean through moves onto it: one cut in or trimmed out while this ran (it can take
-    // hours) stays on what it played, clean or not, and this footage goes again for it.
+    // Only a clip the new copy is clean through where it shows moves onto it: one cut in or trimmed out while this ran
+    // (it can take hours) stays on what it played, clean or not, and this footage goes again for it. A stretch a clip
+    // above covers isn't cleaned and doesn't count; uncovered later, it's found and cleaned (`playedUncleaned`).
     for (const clip of project.clips) {
       if (clip.type !== "video" || !replaceable.has(clip.media)) continue;
-      const [from, to] = sourceStretch(clip, rate);
-      if (cleanedIn === null || cleanedIn.some(([a, b]) => a <= from + 0.05 && to <= b + 0.05)) {
+      const pieces = piecesOf(project, clip, covers, rate);
+      if (cleanedIn === null || pieces.every(({ from, to }) => cleanedIn.some(([a, b]) => a <= from + 0.05 && to <= b + 0.05))) {
         clip.media = importedId;
         clipsUpdated += 1;
       } else notCovered += 1;

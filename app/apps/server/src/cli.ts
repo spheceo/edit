@@ -24,6 +24,7 @@ import { allowNotifications, keepLauncher, windowCommand } from "./linux_desktop
 import { adoptShellEnv, portTaken, runWindow, windowHelper } from "./window.ts";
 // After the server's modules (seams first): busy.ts loaded before them meets cloud_media.ts half made.
 import { ago, api, apiHeaders, cancelWords, channelNames, checkFlags, find, flags, health, machineWords, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, thisMachine, waitFor, wantHelp, width } from "./cli_client.ts";
+import { channelNamed, type Channel } from "./cli_new.ts";
 import { DEFAULT_PORT, defaultHome, disableHost, enableHost, hostOn, keepOnPath, startService } from "./host.ts";
 
 export { DEFAULT_PORT };
@@ -52,7 +53,9 @@ USAGE
                           any install, Edit.app or a lone edit binary
   edit login | logout | whoami
                           The sign-in, shared with the app
-  edit projects           id · name · channel · cloud · machines · locked by · last change
+  edit projects [--channel "<name|id>"]
+                          id · name · channel · cloud · machines · locked by · last change; --channel
+                          keeps one channel's (its name in any case, or its id)
   edit project <id|link>  One project: its footage per machine, exports, review link, jobs, and what
                           goes on: its import and questions, agent, lock holder, renders, farm tasks
   edit scripts            Writer scripts: short id · title · channel · status · review link · full id
@@ -454,7 +457,7 @@ const HOST_USAGE: Record<string, string> = {
   login: "usage: edit login [--json]",
   logout: "usage: edit logout [--json]",
   whoami: "usage: edit whoami [--json]",
-  projects: "usage: edit projects [--json]",
+  projects: 'usage: edit projects [--channel "<name|id>"] [--json]',
   project: "usage: edit project <id|link> [--json]",
   open: "usage: edit open <id|link> [--json]",
   jobs: "usage: edit jobs [cancel <key>] [--json]",
@@ -492,7 +495,7 @@ async function hostCommand(command: string, given: Flags): Promise<void> {
     console.log(usage);
     return;
   }
-  checkFlags(given, [], usage);
+  checkFlags(given, command === "projects" ? ["channel"] : [], usage);
   const [first, second] = given.rest;
   const { port, home } = target;
   switch (command) {
@@ -529,8 +532,11 @@ async function hostCommand(command: string, given: Flags): Promise<void> {
       return say(given, account, `${account.person?.email ?? "?"}${account.admin === true ? " (admin)" : ""}`);
     }
     case "projects": {
-      const [{ projects }, names] = await Promise.all([api<{ projects: Project[] }>("GET", "/api/host/projects?machines=1"), given.json ? new Map<string, string>() : channelNames()]);
-      return say(given, projects, projectsTable(projects, names));
+      const [{ projects }, channels] = await Promise.all([api<{ projects: Project[] }>("GET", "/api/host/projects?machines=1"), channelList()]);
+      const names = new Map(channels.map((one) => [one.key, one.title]));
+      const wanted = given.get("channel");
+      const shown = wanted === undefined ? projects : projectsOnChannel(projects, wanted, channels);
+      return say(given, shown.map((one) => named(one, names)), projectsTable(shown, names));
     }
     case "project":
       if (first === undefined) throw new Error("usage: edit project <id>");
@@ -555,6 +561,30 @@ interface Project {
   /** The computer its last change in the cloud was made on, or "here" (host.ts `HostProject`). */
   edited_on?: string | null;
   machines?: { machine: string; bytes: number; complete: boolean; lastSeen: number }[];
+}
+
+/** A channel's title and id together, `Female Felons (ch-7e708cb98b)`, or the id alone when its title isn't known (#64). */
+export function channelWords(key: string | null, names: Map<string, string>): string {
+  if (key === null) return "none";
+  const title = names.get(key);
+  return title === undefined ? key : `${title} (${key})`;
+}
+
+/** A project as `--json` gives it: its channel's title beside the id, so nobody matches ids to `/api/channels` by hand (#64). */
+function named<T extends { channel: string | null }>(one: T, names: Map<string, string>): T & { channel_name: string | null } {
+  return { ...one, channel_name: one.channel === null ? null : (names.get(one.channel) ?? null) };
+}
+
+/** Every channel this person is given (`/api/channels`); none when the server can't say. */
+async function channelList(): Promise<Channel[]> {
+  return api<{ channels: Channel[] }>("GET", "/api/channels").then((got) => got.channels, () => []);
+}
+
+/** `edit projects --channel <name|id>`: those on the channel it names, by title, label or handle in any case, or by id (#64). */
+export function projectsOnChannel<T extends { channel: string | null }>(projects: T[], wanted: string, channels: readonly Channel[]): T[] {
+  const byId = projects.some((one) => one.channel === wanted) && !channels.some((one) => one.key === wanted);
+  const key = byId ? wanted : channelNamed(wanted, channels).key;
+  return projects.filter((one) => one.channel === key);
 }
 
 /**
@@ -681,14 +711,14 @@ async function project(given: Flags, query: string): Promise<void> {
   const { getState, farmTasks, stateLines } = await import("./cli_project.ts");
   // Which voice spoke each cut-in's take (cli_narration.ts, #45); none for a project not here.
   const { narrationOf, narrationLines } = await import("./cli_narration.ts");
-  const [state, tasks, narration, channels] = await Promise.all([getState(found.id).catch(() => null), farmTasks(), narrationOf(found.id).catch(() => null), given.json ? new Map<string, string>() : channelNames()]);
+  const [state, tasks, narration, channels] = await Promise.all([getState(found.id).catch(() => null), farmTasks(), narrationOf(found.id).catch(() => null), channelNames()]);
   const farm = tasks.filter((task) => task.projectId === found.id);
   const one = projects.find((row) => row.id === found.id)!;
   const own = jobs.filter((job) => job.project === found.id);
-  const value = { ...one, exports, review: review?.review?.url ?? null, jobs: own, state, tasks: farm, narration };
+  const value = { ...named(one, channels), exports, review: review?.review?.url ?? null, jobs: own, state, tasks: farm, narration };
   const lines = [
     `${one.name} · ${one.short} · ${one.id}`,
-    `Channel ${one.channel === null ? "none" : (channels.get(one.channel) ?? one.channel)} · ${one.cloud ? `cloud${one.locked_by !== null ? `, being edited on ${machineWords(one.locked_by)}` : ""}` : `${thisMachine()} only`} · changed ${ago(one.modified_ms) || "?"} ago${one.edited_on == null ? "" : ` on ${machineWords(one.edited_on)}`}`,
+    `Channel ${channelWords(one.channel, channels)} · ${one.cloud ? `cloud${one.locked_by !== null ? `, being edited on ${machineWords(one.locked_by)}` : ""}` : `${thisMachine()} only`} · changed ${ago(one.modified_ms) || "?"} ago${one.edited_on == null ? "" : ` on ${machineWords(one.edited_on)}`}`,
     `Footage: ${(one.machines ?? []).map((where) => `${machineWords(where.machine)} ${size(where.bytes)}${where.complete ? "" : " (partly)"}`).join(", ") || (one.here ? thisMachine() : one.cloud ? "in the cloud, on no computer whole" : "not on any machine yet")}`,
     ...(value.review !== null ? [`Review: ${value.review}`] : []),
     ...(exports.length > 0 ? ["Exports:", table(exports.slice(0, 5).map((made) => ({ file: made.missing ? `${made.name} (gone)` : made.path, size: made.bytes === null ? "" : size(made.bytes), when: `${ago(made.finished_ms)} ago` })), ["file", "size", "when"])] : []),

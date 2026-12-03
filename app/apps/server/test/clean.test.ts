@@ -15,6 +15,7 @@ import {
   usedRanges,
 } from "../src/clean.ts";
 import "../src/clean_tools.ts";
+import { regionsFromFile } from "../src/cli_clean.ts";
 import { TOOLS } from "../src/mcp/registry.ts";
 import type { Project } from "../src/model.ts";
 import { isReal, native, useNative } from "../src/native/index.ts";
@@ -52,6 +53,35 @@ test("clean option parsers match edit-clean CLI and MCP specs", () => {
     end: 55,
     method: "smooth",
   });
+});
+
+test("edit clean remove --add-file reads regions a line each or as JSON, and names the file and line of a bad one (#65)", () => {
+  const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "edit-add-file-"));
+  try {
+    const txt = nodePath.join(dir, "boxes.txt");
+    fs.writeFileSync(txt, "# ARRESTFLIX logo, 2 s windows\n0.1,0.1,0.2,0.15@0:00-0:02\n\n0.12,0.1,0.22,0.15@0:02-0:04=smooth  # drifting right\n0.3,0.85,0.7,0.95\n");
+    expect(regionsFromFile(txt)).toEqual([
+      { bbox: [0.1, 0.1, 0.2, 0.15], start: 0, end: 2 },
+      { bbox: [0.12, 0.1, 0.22, 0.15], start: 2, end: 4, method: "smooth" },
+      { bbox: [0.3, 0.85, 0.7, 0.95] },
+    ]);
+    fs.writeFileSync(txt, "0.1,0.1,0.2,0.15@0:00-0:02\n# fine\n0.2,0.1,0.1,0.15@0:02-0:04\n");
+    expect(() => regionsFromFile(txt)).toThrow(`${txt}:3: invalid box`);
+    const json = nodePath.join(dir, "boxes.json");
+    fs.writeFileSync(json, JSON.stringify(["0.1,0.1,0.2,0.15@1-2", { box: [0.3, 0.85, 0.7, 0.95], start: "0:48", end: 55, method: "texture", id: "subs" }, { bbox: [0, 0, 0.1, 0.1] }], null, 2));
+    expect(regionsFromFile(json)).toEqual([
+      { bbox: [0.1, 0.1, 0.2, 0.15], start: 1, end: 2 },
+      { bbox: [0.3, 0.85, 0.7, 0.95], start: 48, end: 55, method: "texture", id: "subs" },
+      { bbox: [0, 0, 0.1, 0.1] },
+    ]);
+    fs.writeFileSync(json, '[\n  "0.1,0.1,0.2,0.15@1-2",\n  {"box": [0.3, 0.85, 0.7, 0.95],\n   "start": 5}\n]');
+    expect(() => regionsFromFile(json)).toThrow(`${json}:3: needs both start and end`);
+    fs.writeFileSync(txt, "# nothing yet\n\n");
+    expect(() => regionsFromFile(txt)).toThrow(`${txt}: no regions`);
+    expect(() => regionsFromFile(nodePath.join(dir, "missing.txt"))).toThrow("--add-file");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("clean_detect and clean_footage are declared in MCP tools.json", () => {

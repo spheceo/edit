@@ -26,6 +26,7 @@ import * as nodePath from "node:path";
 import type { App } from "./app.ts";
 import {
   adoptCleaned,
+  derivedOf,
   cleanFile,
   cleanPlayed,
   detectFile,
@@ -120,7 +121,12 @@ export async function sendClean(
 ): Promise<{ shortId: string; state: string; machine: string | null; why: string | null }> {
   const project = app.store.get(id)?.project;
   if (project === undefined) throw new Error("no such project");
-  const items: CleanItem[] = options.map((one) => ({ ...one, used: usedRanges(project, one.media) }));
+  // What's played of each, with what effects and stills were made from it (clean.ts `derivedOf`, #63).
+  const items: CleanItem[] = [];
+  for (const one of options) {
+    const made = (await derivedOf(app, id, project, new Set([one.media, ...project.media.filter((m) => m.cleaned_from === one.media).map((m) => m.id)]))).made;
+    items.push({ ...one, used: usedRanges(project, one.media, made.map((m): [number, number] => [m.start, m.end])) });
+  }
   const backend = backendFor.make(app);
   const made = await createTask(app, backend, { kind: "clean", project: id, ...where, clean: { items, ...(chunkSeconds === undefined ? {} : { chunkSeconds }) } });
   const key = jobs.begin(app.store.home, "clean", id, { files: items.length, ticket, task: made.taskId, short: made.shortId, items, machine: made.machine, why: made.why }, "", `on the farm (${made.shortId})`);

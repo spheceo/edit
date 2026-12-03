@@ -27,11 +27,11 @@ import * as footageLevels from "./footage_levels.ts";
 import * as framing from "./framing.ts";
 import * as tools from "./tools.ts";
 import * as clean from "./clean.ts";
+import * as stills from "./stills.ts";
 import * as onscreen from "./onscreen.ts";
 import { twoLineSubtitles } from "./one_line.ts";
 import { firstCut, pointerIssues } from "./pointers.ts";
 import * as typing from "./typing_sounds.ts";
-import { ioMessage } from "./files.ts";
 import { isBug } from "./guard.ts";
 import type { Entry } from "./agent.ts";
 import { personSaid, squash } from "./map_source.ts";
@@ -77,7 +77,7 @@ import {
   trackLabel,
   trackOf,
 } from "./project.ts";
-import { asInt, byteLength, debugInts, debugStr, debugStrings, f32Saved as f32, fixed, isAlphanumeric, jsonForSerde, round, serdeParse, signed32, takeChars, trim } from "./rust.ts";
+import { asInt, byteLength, debugInts, debugStr, debugStrings, f32Saved as f32, fixed, jsonForSerde, round, serdeParse, signed32, takeChars, trim } from "./rust.ts";
 import * as reviewGuard from "./review_guard.ts";
 import * as seams from "./seams.ts";
 import { reservedNameRefusal } from "./clean_strips.ts";
@@ -871,32 +871,16 @@ async function stillFrame({ app, args, projectId }: ToolCall): Promise<Content[]
   const media = found.project.media.find((own) => own.id === mediaId);
   if (media === undefined) throw new Error(`no media ${mediaId}`);
   if (!(time >= 0 && time <= media.duration)) throw new Error(`time must be 0 to ${fixed(media.duration, 2)} s`);
-  const name = str(args.name) ?? "still";
-  const label = takeChars(
-    [...name].map((char) => (isAlphanumeric(char) || char === " " || char === "-" ? char : "_")).join(""),
-    60,
-  );
-  const dir = app.store.uploadsDir(projectId);
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-  } catch (error) {
-    throw new Error(ioMessage(error));
-  }
-  const out = join(dir, `${trim(label)} ${fixed(time, 2)}s.png`);
-  await native().saveStill(structuredClone(media), time, out);
   // A region of the frame (a screenshot's thumbnail, avatar or post), in the media's own pixels.
   const crop = args.crop as { x?: unknown; y?: unknown; width?: unknown; height?: unknown } | undefined;
-  let saved = out;
+  let region: stills.Crop | null = null;
   if (crop !== undefined && crop !== null) {
     const [x, y, w, h] = [crop.x, crop.y, crop.width, crop.height].map((v) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v) : NaN));
     if ([x, y, w, h].some((v) => Number.isNaN(v)) || x! < 0 || y! < 0 || w! < 8 || h! < 8 || x! + w! > (media.width || Infinity) + 1 || y! + h! > (media.height || Infinity) + 1) throw new Error("crop is {x,y,width,height} in the media's own pixels, inside the frame");
-    saved = join(dir, `${trim(label)} ${fixed(time, 2)}s ${x}-${y}-${w}x${h}.png`);
-    await tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-i", out, "-vf", `crop=${w}:${h}:${x}:${y}`, saved]);
-    fs.rmSync(out, { force: true });
+    region = { x: x!, y: y!, width: w!, height: h! };
   }
-  const [, added, errors] = await importPaths(app, projectId, [saved], false, ORIGIN);
-  const still = added[0];
-  if (still === undefined) throw new Error(`couldn't import the frame: ${debugStrings(errors)}`);
+  // Named with where it's from, so a clean of that footage grabs it again from the cleaned copy (stills.ts).
+  const still = await stills.grabStill(app, projectId, media, time, stills.stillLabel(str(args.name) ?? "still"), region, ORIGIN);
   return text(`saved the frame at ${fixed(time, 2)} s as image media ${still}`);
 }
 
@@ -2151,7 +2135,7 @@ export const FIXABLE = [
   "commentary_flash", "commentary_short_card", "commentary_source_overuse", "commentary_graphics_monotony",
   "commentary_punch_overuse", "commentary_label_overuse", "commentary_sound_without_picture", "commentary_leak_overuse", "note_link_unused",
   "cut_mid_word", "bridge_unillustrated", "long_broll_shot", "broll_recut", "glimpse", "popups_together", "text_late", "silent_popup", "silent_transition", "teaser_wide", "dead_air",
-  "letterboxed", "watermarked_picture", "burned_subtitles", "picture_on_face", "name_not_introduced", "unsubtitled_speech",
+  "letterboxed", "zoom_past_source", "watermarked_picture", "burned_subtitles", "picture_on_face", "name_not_introduced", "unsubtitled_speech",
   "subtitle_unheard", "subtitle_late", "music_loud", "music_bed_long", "music_repeated", "music_change_mid_narration", "music_stops_mid_narration",
   "off_script", "script_order", "voiceover_in_footage", "footage_ahead", "room_wide", "hook_unmarked", "tape_start_unmarked", "prologue_without_map", "text_on_face", "text_under_blur",
   "vignette_snaps", "line_under_black", "punch_in_off_face", "callout_off_speech", "profile_line_off_speech", "subtitle_coloured", "actual_label_in_window", "intro_long", "intro_no_arrest", "windows_underused", "desktop_sparse",
@@ -2477,7 +2461,7 @@ export function editContext(app: App, found: Live, args: Args, preAudited?: Args
   const reused = reusedMedia(p);
   const media = listedMedia.map(
     (own) =>
-      `${own.id} ${debugKind(own)} ${fixed(own.duration, 1)}s${own.has_audio ? " sound" : ""} "${takeChars(own.name, 60)}"${cleanRow(reused, own, p)}`,
+      `${own.id} ${debugKind(own)} ${fixed(own.duration, 1)}s${own.has_audio ? " sound" : ""} "${takeChars(own.name, 60)}"${cleanRow(reused, own, p)}${clean.staleNote(p, own, effectRenders.root(app.store, p.id))}`,
   );
   if (narrowed && listedMedia.length < p.media.length) media.push(`(${p.media.length - listedMedia.length} more media not used here)`);
   const fullAudit = (preAudited ?? audited(app, p, found.rev)) as Args & { issues: Args[] };

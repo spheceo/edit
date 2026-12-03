@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::inpaint::{pushpull_fill, Inpainter, Scratch};
 #[cfg(feature = "gpu")]
 use crate::inpaint_gpu::GpuInpainter;
+use crate::remove::still::Still;
 use crate::{
     smooth_fill_region, smooth_fill_temporal, texture_fill_region, texture_fill_temporal,
     Detection, Frame, Gray, Method, RemovePlan, Remover, Result, SmoothOptions, SmoothRemover,
@@ -227,6 +228,13 @@ pub struct FramePipeline {
     in_place_history: VecDeque<(Frame, Option<Arc<Gray>>)>,
     /// Per-detection scene-adaptive state for [`Method::Auto`].
     auto_states: Vec<AutoState>,
+    /// [`Method::Auto`]'s first choice: the real scene kept from before an overlay came on, or a
+    /// fill made once and reused while the shot holds still (`remove/still.rs`).
+    still: Option<Still>,
+    /// Frames that left the window, their buffers reused for the next copies (a 1080p frame is
+    /// 3 MB: allocated fresh each time, the page faults and frees of eight chunks at once held
+    /// copying a frame to 4.5 ms, Dec 3).
+    spare: Vec<Frame>,
     /// Running counts of how many overlay fills used each method.
     stats: PipelineStats,
 }
@@ -354,6 +362,26 @@ impl FramePipeline {
             _ => vec![None; detections.len()],
         };
 
+        let still = if plan.may_use(Method::Auto) {
+            let (w, h) = frame_size;
+            let mut timed = vec![];
+            let mut statics = vec![];
+            for d in &detections {
+                if d.spans.is_empty() {
+                    if let Some((r, _)) = detection_mask_at(d, w, h, 0.0, None) {
+                        statics.push(r);
+                    }
+                } else {
+                    for s in &d.spans {
+                        timed.push((s.start, s.end, span_box(s.bbox, d.frame, w, h)));
+                    }
+                }
+            }
+            Still::new(frame_size, &timed, &statics)
+        } else {
+            None
+        };
+
         let det_count = detections.len();
         Ok(Self {
             frame_size,
@@ -376,6 +404,8 @@ impl FramePipeline {
             next_emit: 0,
             in_place_history: VecDeque::with_capacity(inpaint_r + 1),
             auto_states: vec![AutoState::default(); det_count],
+            still,
+            spare: Vec::new(),
             stats: PipelineStats::default(),
         })
     }
@@ -437,6 +467,26 @@ impl FramePipeline {
         for a in &mut self.auto_states {
             *a = AutoState::default();
         }
+        if let Some(still) = &mut self.still {
+            *still = still.emptied();
+        }
+    }
+
+    /// Look at a frame from before the stretch being cleaned without cleaning it (the history
+    /// [`history_wanted`](Self::history_wanted) asks for), in time order before the first `push`.
+    pub fn observe(&mut self, frame: &Frame) {
+        if let Some(still) = &mut self.still {
+            still.observe(frame);
+        }
+    }
+
+    /// Seconds of video before `t` this pipeline wants to see before cleaning from `t`: where an
+    /// overlay is on (or about to be) at `t`, the scene behind it was last seen before that.
+    /// Capped at `max`.
+    pub fn history_wanted(&self, t: f64, max: f64) -> f64 {
+        self.still
+            .as_ref()
+            .map_or(0.0, |s| s.history_wanted(t, max))
     }
 
     /// Push the next frame in timestamp order; returns a cleaned frame once the centered temporal
@@ -459,7 +509,9 @@ impl FramePipeline {
         let out = self.process_buffered_frame(self.next_emit);
         self.next_emit += 1;
         while self.next_emit > self.lookbehind {
-            self.window.pop_front();
+            if let Some(f) = self.window.pop_front() {
+                self.spare.push(f);
+            }
             self.window_masks.pop_front();
             self.next_emit -= 1;
         }
@@ -549,6 +601,11 @@ impl FramePipeline {
             }
         }
 
+        let original = self.still.as_ref().map(|_| frame.clone());
+        if let (Some(still), Some(f)) = (&mut self.still, &original) {
+            still.observe(f);
+        }
+
         let n = self.detections.len();
         for idx in 0..n {
             let active = is_detection_active(&self.detections[idx], t);
@@ -558,6 +615,11 @@ impl FramePipeline {
             }
             match resolved {
                 Effective::Keep => {}
+                Effective::Still => {
+                    if let (true, Some(f)) = (active, &original) {
+                        self.apply_still(idx, Around::InPlace(f), frame);
+                    }
+                }
                 Effective::MathStatic => {
                     if let Some(r) = &self.math_statics[idx] {
                         r.apply(frame);
@@ -624,10 +686,13 @@ impl FramePipeline {
     }
 
     fn process_buffered_frame(&mut self, center: usize) -> Frame {
-        let mut out = self.window[center].clone();
+        let mut out = self.copy_of(center);
         let t = out.pts.seconds();
         let n = self.detections.len();
         let win_len = self.window.len();
+        if let Some(still) = &mut self.still {
+            still.observe(&self.window[center]);
+        }
 
         for idx in 0..n {
             let active = is_detection_active(&self.detections[idx], t);
@@ -637,6 +702,11 @@ impl FramePipeline {
             }
             match resolved {
                 Effective::Keep => {}
+                Effective::Still => {
+                    if active {
+                        self.apply_still(idx, Around::Window(center), &mut out);
+                    }
+                }
                 Effective::MathStatic => {
                     if let Some(r) = &self.math_statics[idx] {
                         r.apply(&mut out);
@@ -693,10 +763,28 @@ impl FramePipeline {
         }
         let start_center = self.next_emit;
         let win_len = self.window.len();
-        let mut batch_out: Vec<Frame> = (0..count)
-            .map(|b| self.window[start_center + b].clone())
-            .collect();
+        let mut batch_out: Vec<Frame> =
+            (0..count).map(|b| self.copy_of(start_center + b)).collect();
         let n = self.detections.len();
+
+        // `Still` keeps what it saw frame by frame, so it goes through the batch in time order
+        // first; the rest below goes detection by detection.
+        if self.still.is_some() {
+            for (b, frame) in batch_out.iter_mut().enumerate() {
+                let center = start_center + b;
+                if let Some(still) = &mut self.still {
+                    still.observe(&self.window[center]);
+                }
+                let t = frame.pts.seconds();
+                for idx in 0..n {
+                    if is_detection_active(&self.detections[idx], t)
+                        && self.resolve_effective_for_frame(idx, t, frame) == Effective::Still
+                    {
+                        self.apply_still(idx, Around::Window(center), frame);
+                    }
+                }
+            }
+        }
 
         for idx in 0..n {
             let mut inpaint_indices: Vec<usize> = Vec::new();
@@ -709,7 +797,8 @@ impl FramePipeline {
                     self.record_stat(resolved);
                 }
                 match resolved {
-                    Effective::Keep => {}
+                    // Done above, in time order.
+                    Effective::Keep | Effective::Still => {}
                     Effective::MathStatic => {
                         if let Some(r) = &self.math_statics[idx] {
                             r.apply(frame);
@@ -814,7 +903,9 @@ impl FramePipeline {
 
         self.next_emit += count;
         while self.next_emit > self.lookbehind {
-            self.window.pop_front();
+            if let Some(f) = self.window.pop_front() {
+                self.spare.push(f);
+            }
             self.window_masks.pop_front();
             self.next_emit -= 1;
         }
@@ -842,12 +933,30 @@ impl FramePipeline {
         ) else {
             return;
         };
+        debug_assert_eq!(win_len, self.window.len());
+        self.fill_rect_centered(center, rect, &mask, out, with_texture);
+    }
+
+    /// Smooth or texture fill of `mask` (over `rect`) in `out`, steadied over the window's
+    /// frames around `center`.
+    fn fill_rect_centered(
+        &self,
+        center: usize,
+        rect: Rect,
+        mask: &[bool],
+        out: &mut Frame,
+        with_texture: bool,
+    ) {
+        if !mask.contains(&true) {
+            return;
+        }
+        let win_len = self.window.len();
         let r = self.smooth_opts.temporal_radius;
         if r == 0 || win_len <= 1 {
             if with_texture {
-                texture_fill_region(out, rect, &mask, self.smooth_opts);
+                texture_fill_region(out, rect, mask, self.smooth_opts);
             } else {
-                smooth_fill_region(out, rect, &mask, self.smooth_opts);
+                smooth_fill_region(out, rect, mask, self.smooth_opts);
             }
             return;
         }
@@ -860,9 +969,214 @@ impl FramePipeline {
             })
             .collect();
         if with_texture {
-            texture_fill_temporal(&neighbors, &weights, out, rect, &mask, self.smooth_opts);
+            texture_fill_temporal(&neighbors, &weights, out, rect, mask, self.smooth_opts);
         } else {
-            smooth_fill_temporal(&neighbors, &weights, out, rect, &mask, self.smooth_opts);
+            smooth_fill_temporal(&neighbors, &weights, out, rect, mask, self.smooth_opts);
+        }
+    }
+
+    /// [`Method::Auto`] on detection `idx` in `out`: the real scene where `Still` kept it and it
+    /// still fits, a fill made once where the shot holds still (the model when there's one), and
+    /// an instant fill every frame where it moves.
+    fn apply_still(&mut self, idx: usize, around: Around<'_>, out: &mut Frame) {
+        let Some(mut still) = self.still.take() else {
+            return;
+        };
+        let t = out.pts.seconds();
+        let (w, h) = still.frame_size();
+        let decided = {
+            let original = self.original(around);
+            detection_mask_at(&self.detections[idx], w, h, t, Some(original)).map(|(rect, hole)| {
+                let decision = still.decide(idx, rect, &hole, original);
+                (rect, hole, decision)
+            })
+        };
+        let Some((rect, hole, mut decision)) = decided else {
+            self.still = Some(still);
+            return;
+        };
+        if decision.needs_kept_fill() {
+            // Once, kept while the shot holds still around it.
+            // Texture where there's surface detail around a subtitle band to carry through it
+            // (the model leaves a flat box on foliage, Dec 3); the model elsewhere.
+            let mut filled = self.original(around).clone();
+            let texture = self.instant_is_texture(idx, t, around);
+            if self.inpainter.is_some() && !texture {
+                self.stats.inpaint += 1;
+                self.model_fill(idx, around, &mut filled);
+            } else {
+                self.instant_fill(idx, around, &mut filled, texture);
+            }
+            still.keep(idx, rect, &filled, self.original(around));
+            decision.kept_made();
+        }
+        if decision.needs_instant_fill() {
+            // Instant, every frame, where it moves.
+            let texture = self.instant_is_texture(idx, t, around);
+            if texture {
+                self.stats.texture += 1;
+            } else {
+                self.stats.smooth += 1;
+            }
+            match (around, still.fill_columns(rect, &decision)) {
+                // Only the strips that need it (someone moving through a subtitle).
+                (Around::Window(center), Some((x0, x1))) => {
+                    let rw = rect.2 - rect.0;
+                    let part = (x0, rect.1, x1, rect.3);
+                    let mask: Vec<bool> = (rect.1..rect.3)
+                        .flat_map(|y| {
+                            let row = (y - rect.1) * rw;
+                            hole[row + x0 - rect.0..row + x1 - rect.0].iter().copied()
+                        })
+                        .collect();
+                    self.fill_rect_centered(center, part, &mask, out, texture);
+                }
+                _ => self.instant_fill(idx, around, out, texture),
+            }
+        } else {
+            self.stats.math += 1;
+        }
+        still.paste(idx, rect, &decision, out);
+        self.still = Some(still);
+    }
+
+    /// A copy of the window's frame `j`, in a spare frame's buffers when there is one.
+    fn copy_of(&mut self, j: usize) -> Frame {
+        let src = &self.window[j];
+        match self.spare.pop() {
+            Some(mut f) if f.y.len() == src.y.len() && f.uv.len() == src.uv.len() => {
+                f.y.copy_from_slice(&src.y);
+                f.uv.copy_from_slice(&src.uv);
+                f.pts = src.pts;
+                f.w = src.w;
+                f.h = src.h;
+                f
+            }
+            _ => src.clone(),
+        }
+    }
+
+    /// The frame being cleaned, as it came in.
+    fn original<'a>(&'a self, around: Around<'a>) -> &'a Frame {
+        match around {
+            Around::Window(center) => &self.window[center],
+            Around::InPlace(f) => f,
+        }
+    }
+
+    /// Whether an instant fill of `idx` at `t` keeps the surface's texture (bright, detailed
+    /// outdoor surroundings) or is smooth (dark, plain, indoor): chosen once per subtitle and
+    /// kept, so it never flickers mid-sentence.
+    fn instant_is_texture(&mut self, idx: usize, t: f64, around: Around<'_>) -> bool {
+        let frame = match around {
+            Around::Window(center) => &self.window[center],
+            Around::InPlace(f) => f,
+        };
+        let d = &self.detections[idx];
+        let Some((rect, _)) = detection_mask_at(d, frame.w, frame.h, t, Some(frame)) else {
+            return false;
+        };
+        let rw = rect.2.saturating_sub(rect.0).max(1) as f32;
+        let rh = rect.3.saturating_sub(rect.1).max(1) as f32;
+        let edge_margin = (frame.h / 32).max(10);
+        let clear_of_edges = rect.1 > edge_margin && rect.3 + edge_margin < frame.h;
+        // Vertical texture mirroring scrambles what's behind a tall or static overlay.
+        let thin_band = !d.spans.is_empty()
+            && clear_of_edges
+            && (rw / rh) >= 2.8
+            && (rh / frame.h.max(1) as f32) <= 0.12;
+        let span = active_span_index(d, t);
+        let state = &mut self.auto_states[idx];
+        if state.locked_span == span {
+            if let Some(prev) = state.choice {
+                return prev == Effective::Texture;
+            }
+        }
+        let texture = thin_band && {
+            // Texture wherever there's surface detail around the band to carry through it
+            // (foliage, gravel, carpet: smooth leaves a soft box there), unless that detail is
+            // another line of text it would mirror in; smooth where it's flat, as good and
+            // cheaper. Low on purpose: fine foliage reads 5–7 (Dec 3).
+            let m = measure_scene_metrics(frame, rect);
+            (3.0..65.0).contains(&m.detail_p80)
+        };
+        state.locked_span = span;
+        state.choice = Some(if texture {
+            Effective::Texture
+        } else {
+            Effective::Smooth
+        });
+        state.last_switch_t = t;
+        texture
+    }
+
+    /// Smooth or texture fill of `idx` into `out`, from the frames around it.
+    fn instant_fill(&mut self, idx: usize, around: Around<'_>, out: &mut Frame, texture: bool) {
+        match around {
+            Around::Window(center) => {
+                let win_len = self.window.len();
+                let d = self.detections[idx].clone();
+                self.apply_centered_fill(center, win_len, &d, out, texture);
+            }
+            Around::InPlace(_) => {
+                let removers = if texture {
+                    &mut self.texture_removers
+                } else {
+                    &mut self.smooth_removers
+                };
+                if let Some(r) = removers[idx].as_mut() {
+                    r.apply(out);
+                }
+            }
+        }
+    }
+
+    /// The neural model's fill of `idx` into `out`, from the frames around it.
+    fn model_fill(&mut self, idx: usize, around: Around<'_>, out: &mut Frame) {
+        let Some(model) = self.inpainter.clone() else {
+            return;
+        };
+        #[cfg(feature = "gpu")]
+        let gpu = self.gpu_inpainter.clone();
+        let d = &self.detections[idx];
+        match around {
+            Around::Window(center) => {
+                let (win, masks) = (&self.window, &self.window_masks);
+                let win_len = win.len();
+                apply_inpaint_with_lookup(
+                    &model,
+                    #[cfg(feature = "gpu")]
+                    gpu.as_deref(),
+                    &mut self.scratch,
+                    d,
+                    self.frame_size,
+                    out,
+                    |off| {
+                        let j = (center as isize + off).clamp(0, (win_len - 1) as isize) as usize;
+                        (&win[j], masks[j].as_deref())
+                    },
+                );
+            }
+            Around::InPlace(_) => {
+                let hist = &self.in_place_history;
+                let len = hist.len();
+                if len == 0 {
+                    return;
+                }
+                apply_inpaint_with_lookup(
+                    &model,
+                    #[cfg(feature = "gpu")]
+                    gpu.as_deref(),
+                    &mut self.scratch,
+                    d,
+                    self.frame_size,
+                    out,
+                    |off| {
+                        let j = ((len - 1) as isize + off).clamp(0, (len - 1) as isize) as usize;
+                        (&hist[j].0, hist[j].1.as_deref())
+                    },
+                );
+            }
         }
     }
 
@@ -877,6 +1191,8 @@ impl FramePipeline {
     fn record_stat(&mut self, eff: Effective) {
         match eff {
             Effective::Keep => self.stats.kept += 1,
+            // Counted by `apply_still`, by what each frame was filled with.
+            Effective::Still => {}
             Effective::MathStatic | Effective::MathSubs => self.stats.math += 1,
             Effective::Texture => self.stats.texture += 1,
             Effective::Smooth => self.stats.smooth += 1,
@@ -910,6 +1226,17 @@ impl FramePipeline {
                 } else {
                     Effective::Texture
                 }
+            }
+            Method::Auto if self.still.is_some() => {
+                if is_static
+                    && self.math_statics[idx]
+                        .as_ref()
+                        .is_some_and(|r| r.is_clean_translucent())
+                {
+                    // Pure-math un-blending provably recovers real pixels behind this translucent mark.
+                    return Effective::MathStatic;
+                }
+                Effective::Still
             }
             Method::Auto => {
                 if is_static {
@@ -1114,9 +1441,38 @@ fn is_detection_active(d: &Detection, t: f64) -> bool {
     d.spans.is_empty() || active_span_index(d, t).is_some()
 }
 
+/// Where the frames around the one being cleaned are: the centered window (`push`), or only the
+/// past (`apply_in_place`, with the frame as it came in).
+#[derive(Clone, Copy)]
+enum Around<'a> {
+    Window(usize),
+    InPlace(&'a Frame),
+}
+
+/// A subtitle span's box at `(w, h)`, padded as [`detection_mask_at`] pads it (without the
+/// plate found per frame, which `Still` leaves room for).
+fn span_box(bbox: Rect, from: (usize, usize), w: usize, h: usize) -> Rect {
+    let b = scale_rect(bbox, from, (w, h));
+    let line = b.3.saturating_sub(b.1);
+    let pad = (line / 6).min(((8.0 * h as f64 / 540.0).round() as usize).max(2))
+        + ((2.0 * h as f64 / 540.0).round() as usize).max(1);
+    clamp_even(
+        (
+            b.0.saturating_sub(pad),
+            b.1.saturating_sub(pad),
+            (b.2 + pad).min(w),
+            (b.3 + pad).min(h),
+        ),
+        w,
+        h,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Effective {
     Keep,
+    /// [`Method::Auto`]: `remove/still.rs` first, a fill where it can't.
+    Still,
     MathStatic,
     MathSubs,
     Texture,

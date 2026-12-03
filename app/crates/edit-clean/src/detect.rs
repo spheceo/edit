@@ -1205,6 +1205,71 @@ pub fn detect_text_with_options(
     detections
 }
 
+/// Drop static detections in the lower part of the frame that are really subtitles. Captions on
+/// screen most of the time (dialogue with short gaps) leave edges at the same baseline in most
+/// sampled frames, and the median frame's blur of them reads as text, so they pass as a logo;
+/// then every subtitle box inside it is skipped as part of that logo, and the "logo" is filled on
+/// every frame, gaps too (Dec 3: a 4-minute 480p night clip, `logo2` "19OEDUEDEGN(EIETTOErNTE").
+/// A real logo is in about the same box in nearly every scan; captions are missing from some and
+/// change width from line to line. Returns the dropped ones' ids.
+pub fn drop_changing_statics(
+    statics: &mut Vec<Detection>,
+    scans: &[(f64, Vec<TextBox>)],
+    frame: (usize, usize),
+) -> Vec<String> {
+    if scans.len() < 8 {
+        return vec![];
+    }
+    let mut dropped = vec![];
+    statics.retain(|d| {
+        let b = d.bbox;
+        if (b.1 + b.3) / 2 <= frame.1 * 62 / 100 {
+            return true;
+        }
+        let mut present = 0usize;
+        let mut widths: Vec<usize> = vec![];
+        for (_, boxes) in scans {
+            let inside: Vec<&TextBox> = boxes
+                .iter()
+                .filter(|t| {
+                    let ix = t.x1.min(b.2).saturating_sub(t.x0.max(b.0));
+                    let iy = t.y1.min(b.3).saturating_sub(t.y0.max(b.1));
+                    let a = (t.x1 - t.x0).max(1) * (t.y1 - t.y0).max(1);
+                    ix * iy * 2 >= a
+                })
+                .collect();
+            if let (Some(x0), Some(x1)) = (
+                inside.iter().map(|t| t.x0).min(),
+                inside.iter().map(|t| t.x1).max(),
+            ) {
+                present += 1;
+                widths.push(x1 - x0);
+            }
+        }
+        let n = scans.len();
+        widths.sort_unstable();
+        let changing = match (widths.first(), widths.last()) {
+            (Some(&lo), Some(&hi)) => {
+                let mid = widths[widths.len() / 2].max(1);
+                // More than a quarter of the scans with a box differ by over 15% from the median width.
+                let off = widths
+                    .iter()
+                    .filter(|&&wd| wd.abs_diff(mid) * 100 > mid * 15)
+                    .count();
+                hi > lo && off * 4 > widths.len()
+            }
+            _ => false,
+        };
+        let comes_and_goes = present * 100 < n * 85;
+        let subtitle = present * 4 >= n && (changing || comes_and_goes);
+        if subtitle {
+            dropped.push(d.id.clone());
+        }
+        !subtitle
+    });
+    dropped
+}
+
 /// Merge stacked / same-line subtitle boxes within one scan frame (bottom subtitle band only),
 /// so a two-line caption becomes one tight box rather than splitting into competing spans.
 fn merge_same_frame_subtitles(
@@ -1375,6 +1440,53 @@ fn fingerprint(parts: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn tb(x0: usize, x1: usize, y0: usize, y1: usize) -> TextBox {
+        TextBox {
+            text: String::new(),
+            confidence: 1.0,
+            x0,
+            y0,
+            x1,
+            y1,
+        }
+    }
+
+    fn logo_at(id: &str, bbox: Rect) -> Detection {
+        Detection {
+            kind: Kind::Logo,
+            id: id.into(),
+            hash: String::new(),
+            text: String::new(),
+            bbox,
+            frame: (854, 480),
+            pixels: vec![1],
+            spans: vec![],
+        }
+    }
+
+    #[test]
+    fn captions_mistaken_for_a_logo_are_dropped_and_a_real_bottom_logo_kept() {
+        let mut statics = vec![
+            logo_at("logo1", (238, 404, 593, 446)),
+            logo_at("logo2", (700, 430, 830, 460)),
+        ];
+        let scans: Vec<(f64, Vec<TextBox>)> = (0..40)
+            .map(|i| {
+                let mut boxes = vec![tb(705, 825, 434, 456)];
+                // Captions: on three scans in four, a different width each line.
+                if i % 4 != 3 {
+                    let half = 60 + (i * 37) % 110;
+                    boxes.push(tb(415 - half, 415 + half, 410, 440));
+                }
+                (i as f64 * 0.5, boxes)
+            })
+            .collect();
+        let dropped = drop_changing_statics(&mut statics, &scans, (854, 480));
+        assert_eq!(dropped, vec!["logo1".to_string()]);
+        assert_eq!(statics.len(), 1);
+        assert_eq!(statics[0].id, "logo2");
+    }
+
     use super::*;
 
     #[test]

@@ -265,6 +265,24 @@ export function admit(dir: string, bytes: number, what: string, then?: string): 
   return roomLine(what, bytes + WORK_FLOOR_BYTES, has, then);
 }
 
+/**
+ * The room `admit` will ask for on the disk holding `dir` (with `bytes` to write), made first off the server's thread:
+ * for work in the background that then imports (a clean's cleaned copy, its proxy made as it's imported). Asked of
+ * `admit` with the disk short, the cleaner's pass ran on the thread and held it 3 s ("readdirSync ← answerNow", #66,
+ * seen while `edit jobs` was polled through a clean); after this, `admit` finds the room there.
+ */
+export async function roomFirst(dir: string, bytes: number): Promise<void> {
+  if (!(bytes > 0) || !Number.isFinite(freeBytes(dir))) return;
+  const free = freeBytes(dir) - claimedBytes();
+  const target = bytes + keepFreeBytes(dir);
+  if (free >= target) return;
+  try {
+    await trace.wait("room on the disk", () => diskHooks.makeRoomAsync(freeBytes(dir) + target - free), { attrs: { wanted_bytes: freeBytes(dir) + target - free } });
+  } catch {
+    // The import's own check says what's short.
+  }
+}
+
 /** The most the cleaner could free on the disk holding `dir` (ledger.ts `mayGo`); null when that isn't known. */
 function mayGoOn(dir: string): number | null {
   let disk: number;

@@ -770,6 +770,11 @@ int main(int argc, char **argv) {
   if (argc > 1 && atoi(argv[1]) > 0) width = atoi(argv[1]);
   if (argc > 2 && atoi(argv[2]) > 0) height = atoi(argv[2]);
   find_display();
+  // The page's frames come over in shared memory, not as GPU buffers: an offscreen window has no
+  // OpenGL, and WebKit drawing a GPU buffer into it asks GDK for a GL context, which aborts the
+  // helper ("GDK is not able to create a GL context", every render on mandalorian's NVIDIA
+  // Hyprland desktop, Dec 3). The page itself still draws on the GPU.
+  g_setenv("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1", FALSE);
   if (!gtk_init_check(NULL, NULL)) {
     fprintf(stderr, "edit-webkit: no display to draw on\n");
     return 1;

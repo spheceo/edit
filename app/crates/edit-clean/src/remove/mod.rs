@@ -8,6 +8,8 @@
 //! - `smooth`: instant pure-math feathered smooth fill (pull-push pyramid + temporal
 //!   stabilization) for moving/daylight scenes where view borrowing or neural inpainting isn't
 //!   wanted.
+//! - `still`: what `Method::Auto` tries first: the real scene kept from before an overlay came on,
+//!   or a fill made once and reused while the shot holds still.
 //! - `plan`: shared removal strategy types (`Method`, `SmoothOptions`, `TimeRangeOverride`,
 //!   `RemovePlan`) used identically by the SDK and CLI.
 //! - `fill`: ways to fill a hole, shared by the methods above.
@@ -16,6 +18,7 @@ mod fill;
 mod overlay;
 pub mod plan;
 pub mod smooth;
+pub(crate) mod still;
 mod subtitles;
 
 pub use overlay::Remover;

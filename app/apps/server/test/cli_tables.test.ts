@@ -3,7 +3,7 @@
 
 import { expect, test } from "bun:test";
 
-import { jobsTable, projectsTable } from "../src/cli.ts";
+import { channelWords, jobsTable, projectsOnChannel, projectsTable } from "../src/cli.ts";
 import { clipMiddle, table, thisMachine } from "../src/cli_client.ts";
 import { machinesTable, tasksTable, type Machine, type Task } from "../src/cli_farm.ts";
 import { whereText } from "../src/cli_footage.ts";
@@ -37,6 +37,22 @@ test("edit projects: channels by name, this machine by its name, * said, one lin
   expect(lines.at(-1)).toBe("* holds part of its footage");
   // Nobody editing: the column isn't there.
   expect(projectsTable([{ ...projects[1]!, machines: [] }], new Map(), ROOM)).not.toContain("editing on");
+});
+
+test("edit project names its channel with its id; edit projects --channel takes a name in any case or an id (#64)", () => {
+  const channels = [{ key: "ch-7e708cb98b", title: "Female Felons" }, { key: "ch-aa", title: "Cuffed & Caught", handle: "@cuffedandcaught" }, { key: "ch-bb", title: "Daily Interrogation" }];
+  const names = new Map(channels.map((one) => [one.key, one.title]));
+  expect(channelWords("ch-7e708cb98b", names)).toBe("Female Felons (ch-7e708cb98b)");
+  expect(channelWords("ch-gone", names)).toBe("ch-gone");
+  expect(channelWords(null, names)).toBe("none");
+  const projects = [{ id: "p1", channel: "ch-7e708cb98b" }, { id: "p2", channel: "ch-aa" }, { id: "p3", channel: "ch-bb" }, { id: "p4", channel: null }, { id: "p5", channel: "ch-old" }];
+  const ids = (wanted: string) => projectsOnChannel(projects, wanted, channels).map((one) => one.id);
+  expect(ids("female felons")).toEqual(["p1"]);
+  expect(ids("Cuffed & Caught")).toEqual(["p2"]);
+  expect(ids("ch-bb")).toEqual(["p3"]);
+  // A channel no longer listed is still found by its id.
+  expect(ids("ch-old")).toEqual(["p5"]);
+  expect(() => ids("Bodycam Weekly")).toThrow(/no channel is called Bodycam Weekly: Female Felons/u);
 });
 
 test("edit jobs, tasks and machines fit 80 columns", () => {

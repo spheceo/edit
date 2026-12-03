@@ -7,6 +7,7 @@
 import { timingSafeEqual } from "node:crypto";
 
 import { hostname } from "../app.ts";
+import { PLAYBACK_ROUTE } from "../cloud_playback.ts";
 import { empty, text } from "./errors.ts";
 
 export const API_TOKEN_HEADER = "x-edit-token";
@@ -49,7 +50,11 @@ export function checkApiAccess(request: Request, token: string | null | undefine
   if (!pathname.startsWith("/api/")) return null;
   // Intentionally public/protocol or capability-gated paths:
   if (request.method === "GET" && (pathname === "/api/health" || pathname === "/api/window/next")) return null;
-  if (strangers !== null && pathname.startsWith(strangers)) return null;
+  for (const prefix of keyedPaths) if (pathname.startsWith(prefix)) return null;
+  // Cloud footage's stream (cloud_playback.ts): a project's media keeps this address, credential-free, as its path, so
+  // ffmpeg, the engine, the native player and Chrome's renders read it with no token (Dec 3: gated, every cloud-only
+  // footage read was refused, 403). It streams only previewable R2 keys, read-only; Host and Origin are checked first.
+  if ((request.method === "GET" || request.method === "HEAD") && pathname === PLAYBACK_ROUTE) return null;
   // Sibling-loopback media reads (already validated by `checkHost` via browser Origin/Referer on loopback).
   if ((request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS") && mediaPath(pathname)) {
     const host = request.headers.get("host") ?? "";
@@ -88,6 +93,15 @@ let strangers: string | null = null;
 /** The one path a page with no origin may read from (GET): the effects' files, under a key in the path itself (effects.ts). */
 export function letStrangersRead(prefix: string): void {
   strangers = prefix;
+  keyedPaths.add(prefix);
+}
+
+/** Paths whose own address carries a secret key (the effects' files, a map shot's page): the API gate lets them by. */
+const keyedPaths = new Set<string>();
+
+/** Lets `prefix`, under which each address names its own secret key, by the API gate (an internal Chrome reads it, with no token). */
+export function keyedPath(prefix: string): void {
+  keyedPaths.add(prefix);
 }
 
 /**

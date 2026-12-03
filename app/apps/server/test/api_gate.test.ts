@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { createApp } from "../src/app.ts";
 import { apiHeaders } from "../src/cli_client.ts";
 import { mapAssets, useAssets } from "../src/http/assets.ts";
-import { API_TOKEN_HEADER, checkApiAccess, INTERNAL_API_REFUSAL, SESSION_COOKIE, sessionCookieHeader } from "../src/http/host.ts";
+import { API_TOKEN_HEADER, checkApiAccess, INTERNAL_API_REFUSAL, keyedPath, SESSION_COOKIE, sessionCookieHeader } from "../src/http/host.ts";
 import { Router } from "../src/http/router.ts";
 import { respond } from "../src/http/server.ts";
 import * as lastRun from "../src/last_run.ts";
@@ -57,6 +57,14 @@ describe("internal API gate", () => {
     expect(checkApiAccess(new Request("http://127.0.0.1:7700/"), token)).toBeNull();
     expect(checkApiAccess(new Request(`http://127.0.0.1:7700/api/writer/scripts/s1/proxy?token=${token}`), token)).toBeNull();
     expect(checkApiAccess(new Request(`http://127.0.0.1:7700/api/writer/scripts/s1/proxy?token=${token}`, { method: "HEAD" }), token)).toBeNull();
+    // Cloud footage's stream, as a project's media path names it, with no token (ffmpeg, the engine, renders): read-only.
+    expect(checkApiAccess(new Request("http://127.0.0.1:7700/api/cloud/preview?key=edit%2Fproxies%2Fv720%2Fyoutube%2Fx.mp4"), token)).toBeNull();
+    expect(checkApiAccess(new Request("http://127.0.0.1:7700/api/cloud/preview?key=edit%2Fproxies%2Fx.mp4", { method: "HEAD" }), token)).toBeNull();
+    expect(checkApiAccess(new Request("http://127.0.0.1:7700/api/cloud/preview?key=x", { method: "POST" }), token)?.status).toBe(403);
+    // A path whose address is its own key (a map shot's page, its frames posted back): Chrome has no token.
+    keyedPath("/api/maps/");
+    expect(checkApiAccess(new Request("http://127.0.0.1:7700/api/maps/k123"), token)).toBeNull();
+    expect(checkApiAccess(new Request("http://127.0.0.1:7700/api/maps/k123/frame/4", { method: "POST" }), token)).toBeNull();
     // Query token does NOT unlock non-media API routes:
     expect(checkApiAccess(new Request(`http://127.0.0.1:7700/api/projects?token=${token}`), token)?.status).toBe(403);
   });

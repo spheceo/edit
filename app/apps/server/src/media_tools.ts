@@ -20,6 +20,7 @@ import { cachedTranscripts } from "./edit_tools.ts";
 import * as footageLevels from "./footage_levels.ts";
 import { isBug } from "./guard.ts";
 import { ApiError, bad, notFound } from "./http/errors.ts";
+import { keyedPath } from "./http/host.ts";
 import { badShape, readBytes, readJson, type RouteContext, type Router } from "./http/router.ts";
 import * as library from "./library.ts";
 import * as listening from "./listen.ts";
@@ -772,6 +773,8 @@ export function routes(router: Router<App>): void {
   router.post("/api/projects/{id}/agent/stop", agentStopRoute);
   router.post("/api/projects/{id}/agent/queue/{qid}/cancel", agentQueueCancelRoute);
   router.post("/api/projects/{id}/agent/queue/{qid}/steer", agentQueueSteerRoute);
+  // A map shot's page, opened by Chrome with no API token: its own address's token is the key (Dec 3: gated, refused).
+  keyedPath("/api/maps/");
   router.get("/api/maps/{token}", mapPageRoute, { bodyLimit: MAP_LIMIT });
   router.post("/api/maps/{token}", mapShotRoute, { bodyLimit: MAP_LIMIT });
   router.post("/api/maps/{token}/frame/{index}", mapFrameRoute, { bodyLimit: MAP_LIMIT });

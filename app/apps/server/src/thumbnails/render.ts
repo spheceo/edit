@@ -202,11 +202,26 @@ async function launch(origin: string): Promise<Browser> {
   }
 }
 
+/**
+ * The headers carrying this server's API token (serve.ts; given, not imported: http/host.ts brings in app.ts, whose
+ * imports come back here while busy.ts loads): the drawing page, its fonts and pictures are this server's API.
+ */
+let tokenHeaders: Record<string, string> | null = null;
+
+export function useApiToken(headers: Record<string, string> | null): void {
+  tokenHeaders = headers;
+}
+
 async function connect(child: Browser["child"], binary: string, profile: string, origin: string): Promise<Browser> {
   // Its own connection: an older Chrome closing never forgets the one that replaced it.
   const page = await attach(child, "Drawing a thumbnail");
   const call = (method: string, params: Record<string, unknown> = {}) => page.call(method, params);
   await call("Page.enable");
+  // Every read the page makes carries the token (Dec 3: the API gate refused the page itself, so nothing drew).
+  if (tokenHeaders !== null) {
+    await call("Network.enable");
+    await call("Network.setExtraHTTPHeaders", { headers: tokenHeaders });
+  }
   await chromeFonts(binary, call);
   await call("Page.navigate", { url: `${origin}/api/thumbnails/renderer` });
   const ready = Date.now() + 15_000;

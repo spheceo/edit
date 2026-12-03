@@ -62,7 +62,7 @@ import * as notices from "./notices.ts";
 import * as effects from "./effects.ts";
 import { prepareShell } from "./chrome_devtools.ts";
 import { messageContext, registerMediaTools } from "./media_tools.ts";
-import { allowedHosts, readTailscaleWith } from "./http/host.ts";
+import { allowedHosts, API_TOKEN_HEADER, readTailscaleWith } from "./http/host.ts";
 import { encodersListed, initNative, native, quitNative } from "./native/index.ts";
 import { join } from "./paths.ts";
 import * as archive from "./archive.ts";
@@ -95,6 +95,7 @@ import * as writerMissing from "./writer/missing.ts";
 import * as writerStore from "./writer/store.ts";
 import * as ideas from "./ideas/index.ts";
 import * as thumbnails from "./thumbnails/index.ts";
+import * as thumbnailRender from "./thumbnails/render.ts";
 import * as oldCopies from "./old_copies.ts";
 import * as trace from "./trace.ts";
 import { BUILD, NIGHTLY, RELEASE } from "./version.ts";
@@ -485,6 +486,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     }),
   );
   seams.cloudMedia.configurePlayback(app);
+  thumbnailRender.useApiToken(apiToken ? { [API_TOKEN_HEADER]: apiToken } : null);
   // What happens, as one stream for `edit events` and `edit wait` (waits.ts), and the watches held here.
   waits.attach(app);
   // The places macOS is being asked about (folder_access.ts), for the page's one line while it asks.
@@ -907,6 +909,8 @@ async function resumeJobs(app: App): Promise<void> {
       void reviews.resumeFull(app.store.home, job).catch(settleBehind(app.store.home, job.key, "review", `${job.project}: its full-quality file`, () => reviews.fullGone(app.store.home, path)));
     },
     share: (job) => reviews.resumeShareJob(app, job),
+    // A clean sent to the farm (`edit clean --on/--anywhere`): its task followed again, its cleaned copies imported as it ends.
+    clean: async (job) => (await import("./clean_farm.ts")).resume(app, job),
     fix: (job) => reviews.resumeFix(app, job),
     turn: (job) => {
       if (app.agents.resumeTurn === undefined) throw new jobs.Gone("no agent panel here");

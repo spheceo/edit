@@ -32,6 +32,7 @@ import type { App } from "./app.ts";
 import { cleanCacheGently, cleanCloudPreviews } from "./cache_cleanup.ts";
 import * as cloudProjects from "./cloud_projects.ts";
 import * as diag from "./diag.ts";
+import { API_TOKEN_HEADER } from "./http/host.ts";
 import * as speeds from "./export_speeds.ts";
 import { memorySummary } from "./export_capacity.ts";
 import { useNow as memoryUse } from "./memory.ts";
@@ -364,7 +365,10 @@ export function keepLatest(app: App): void {
 export async function report(app: App, why = "Diagnostics asked for by an admin (edit remote diagnostics)."): Promise<string> {
   const log = logTail(app, 3000);
   const slow = diag.timings().slice(0, 30).map((timing) => JSON.stringify(timing));
-  const setup = await fetch(`http://127.0.0.1:${app.port}/api/setup`, { signal: AbortSignal.timeout(15_000) })
+  const setup = await fetch(`http://127.0.0.1:${app.port}/api/setup`, {
+    headers: app.apiToken ? { [API_TOKEN_HEADER]: app.apiToken } : {},
+    signal: AbortSignal.timeout(15_000),
+  })
     .then(async (answer) => ((await answer.json()) as { checks: { id: string; ok: boolean; title: string; fix: string }[] }).checks)
     .catch(() => [] as { id: string; ok: boolean; title: string; fix: string }[]);
   const began = Date.now();

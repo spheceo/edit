@@ -22,7 +22,7 @@ import * as relay from "../relay.ts";
 import { staticAsset } from "./assets.ts";
 import { compressed } from "./compress.ts";
 import { ApiError, notFound, text } from "./errors.ts";
-import { admitTailscale, checkHost, loopbackSibling, mediaPath, secure } from "./host.ts";
+import { admitTailscale, checkApiAccess, checkHost, loopbackSibling, mediaPath, secure, sessionCookieHeader } from "./host.ts";
 import { Router, serving, withPosition, type RouteContext } from "./router.ts";
 
 interface Socket {
@@ -139,6 +139,7 @@ export async function respond(
     let refused = checkHost(request, app.allowedHosts);
     if (refused !== null && (await admitTailscale(request, app.allowedHosts))) refused = checkHost(request, app.allowedHosts);
     const preflight = refused === null ? siblingPreflight(request) : null;
+    if (refused === null && preflight === null) refused = checkApiAccess(request, app.apiToken);
     if (refused !== null) {
       response = refused;
     } else if (preflight !== null) {
@@ -173,6 +174,9 @@ export async function respond(
         response = await relay.forwardTiles(request, url, mapTiles.folderOf(app.store));
       } else if (method === "GET" || method === "HEAD") {
         response = await compressed(request, staticAsset(url.pathname), url.pathname);
+        if (app.apiToken && (response.headers.get("content-type") ?? "").startsWith("text/html")) {
+          response.headers.append("set-cookie", sessionCookieHeader(app.apiToken));
+        }
       } else {
         response = new Response(null, { status: 405, headers: { allow: "GET,HEAD" } });
       }

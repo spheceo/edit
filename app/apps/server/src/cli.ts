@@ -23,7 +23,7 @@ import { run as footageCli } from "./cli_footage.ts";
 import { allowNotifications, keepLauncher, windowCommand } from "./linux_desktop.ts";
 import { adoptShellEnv, portTaken, runWindow, windowHelper } from "./window.ts";
 // After the server's modules (seams first): busy.ts loaded before them meets cloud_media.ts half made.
-import { ago, api, cancelWords, checkFlags, find, flags, health, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, waitFor, wantHelp } from "./cli_client.ts";
+import { ago, api, apiHeaders, cancelWords, checkFlags, find, flags, health, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, waitFor, wantHelp } from "./cli_client.ts";
 import { DEFAULT_PORT, defaultHome, disableHost, enableHost, hostOn, keepOnPath, startService } from "./host.ts";
 
 export { DEFAULT_PORT };
@@ -294,7 +294,7 @@ export async function main(args: string[]): Promise<void> {
       else if (action !== given) args[3] = given;
       try {
         const response = await fetch(`http://127.0.0.1:${at}/api/remote-support`, {
-          method: "POST", headers: { "content-type": "application/json" },
+          method: "POST", headers: apiHeaders({ "content-type": "application/json" }, home(), at),
           body: JSON.stringify({ action, ...(["update", "diagnostics", "resume", "history"].includes(action) ? { device: args[2] } : {}), ...(action === "resume" ? { project: args[3] } : {}) }),
           signal: AbortSignal.timeout(30000),
         });
@@ -308,7 +308,8 @@ export async function main(args: string[]): Promise<void> {
       if (args[1] === "backfill") {
         let code = 0;
         try {
-          code = await seams.cloud.backfillCli(args[2], port());
+          const at = port();
+          code = await seams.cloud.backfillCli(args[2], at, apiHeaders({}, home(), at));
         } catch (error) {
           fail(diag.messageOf(error));
         }

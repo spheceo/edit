@@ -1,8 +1,70 @@
 // Host protects against DNS rebinding; Origin also protects local APIs and
 // websockets from a malicious page making requests to an allowed localhost.
+// `checkApiAccess` gates internal `/api/*` routes behind a per-run token shared
+// only with Edit's own web UI (HttpOnly cookie) and the `edit` CLI (`X-Edit-Token`),
+// so direct `curl`/HTTP calls are turned away with guidance to use `edit` or file an issue.
+
+import { timingSafeEqual } from "node:crypto";
 
 import { hostname } from "../app.ts";
 import { empty, text } from "./errors.ts";
+
+export const API_TOKEN_HEADER = "x-edit-token";
+export const SESSION_COOKIE = "edit_session";
+export const INTERNAL_API_REFUSAL =
+  "Internal Edit API: use the `edit` CLI (`edit --help`). If a command is missing or doesn't work, file an issue instead of calling internal routes directly.";
+
+function tokenMatches(given: string | null | undefined, expected: string): boolean {
+  if (!given || given.length !== expected.length) return false;
+  try {
+    return timingSafeEqual(Buffer.from(given, "utf8"), Buffer.from(expected, "utf8"));
+  } catch {
+    return false;
+  }
+}
+
+function cookieOf(header: string | null, name: string): string | null {
+  if (!header) return null;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return null;
+}
+
+/** Set-Cookie value granting Edit's own browser pages access to `/api/*` for this server run. */
+export function sessionCookieHeader(token: string): string {
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict`;
+}
+
+/**
+ * Refuses direct callers to internal `/api/*` routes unless they present Edit's per-run token (CLI header,
+ * browser HttpOnly session cookie, or query token on local media/proxy streams). Null when allowed.
+ */
+export function checkApiAccess(request: Request, token: string | null | undefined): Response | null {
+  if (!token) return null;
+  const url = new URL(request.url);
+  const pathname = url.pathname;
+  if (!pathname.startsWith("/api/")) return null;
+  // Intentionally public/protocol or capability-gated paths:
+  if (request.method === "GET" && (pathname === "/api/health" || pathname === "/api/window/next")) return null;
+  if (strangers !== null && pathname.startsWith(strangers)) return null;
+  // Sibling-loopback media reads (already validated by `checkHost` via browser Origin/Referer on loopback).
+  if ((request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS") && mediaPath(pathname)) {
+    const host = request.headers.get("host") ?? "";
+    const origin = request.headers.get("origin");
+    const page = origin ?? refererOrigin(request.headers.get("referer"));
+    if (page !== null && loopbackSibling(page, host)) return null;
+  }
+  if (tokenMatches(request.headers.get(API_TOKEN_HEADER), token)) return null;
+  if (tokenMatches(cookieOf(request.headers.get("cookie"), SESSION_COOKIE), token)) return null;
+  // Native AVFoundation/FFmpeg local streams carry `?token=` on GET/HEAD media/proxy paths.
+  if ((request.method === "GET" || request.method === "HEAD") && (mediaPath(pathname) || /^\/api\/writer\/scripts\/[^/]+\/proxy$/u.test(pathname))) {
+    if (tokenMatches(url.searchParams.get("token"), token)) return null;
+  }
+  return Response.json({ error: INTERNAL_API_REFUSAL }, { status: 403 });
+}
 
 /** A Host header's parts, or null when it isn't an authority (`host[:port]`). */
 export function authority(value: string): { host: string; port: number | null } | null {

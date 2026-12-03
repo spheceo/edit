@@ -35,6 +35,8 @@ export interface App {
   machine: string;
   /** The port the server listens on (the agent's MCP URL, map pages). */
   port: number;
+  /** Per-run secret token gating internal `/api/*` routes from direct HTTP/curl callers (`http/host.ts`). Null in unit tests. */
+  apiToken?: string | null;
   agents: Agents;
   scripts: ScriptJobs;
   library: Library;
@@ -45,6 +47,7 @@ export interface App {
 export interface AppOptions {
   store: Store;
   port?: number;
+  apiToken?: string | null;
   allowedHosts?: string[];
   machine?: string;
   /** The services other packages make; stubs that throw "not available" (a test puts its own in). */
@@ -77,6 +80,7 @@ export function createApp(options: AppOptions): App {
     allowedHosts: options.allowedHosts ?? ["localhost", "127.0.0.1", "::1"],
     machine: options.machine ?? hostname() ?? "this machine",
     port,
+    apiToken: options.apiToken ?? null,
     agents: services.agents,
     scripts: services.scripts,
     library: services.library,

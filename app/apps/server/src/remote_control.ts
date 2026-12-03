@@ -30,6 +30,7 @@ import type { App } from "./app.ts";
 import { FROM_AFAR } from "./dev_projects.ts";
 import * as diag from "./diag.ts";
 import { json } from "./http/errors.ts";
+import { API_TOKEN_HEADER } from "./http/host.ts";
 import type { Router } from "./http/router.ts";
 import * as jobs from "./jobs.ts";
 import { join } from "./paths.ts";
@@ -162,7 +163,7 @@ export async function run(app: App, payload: string, by: string): Promise<string
       const answer = await fetch(`http://127.0.0.1:${app.port}${request.path}`, {
         method,
         // From afar: what's made is the person's here, not a test project (dev_projects.ts).
-        headers: { [FROM_AFAR]: "1", ...(request.body === undefined ? {} : { "content-type": "application/json" }) },
+        headers: { [FROM_AFAR]: "1", ...(app.apiToken ? { [API_TOKEN_HEADER]: app.apiToken } : {}), ...(request.body === undefined ? {} : { "content-type": "application/json" }) },
         ...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
         signal: AbortSignal.timeout(120_000),
       });
@@ -178,7 +179,7 @@ export async function run(app: App, payload: string, by: string): Promise<string
       const text = `${who} (from afar): ${request.prompt.trim()}`;
       const answer = await fetch(`http://127.0.0.1:${app.port}/api/projects/${encodeURIComponent(request.project)}/agent`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...(app.apiToken ? { [API_TOKEN_HEADER]: app.apiToken } : {}), "content-type": "application/json" },
         body: JSON.stringify({ text }),
         signal: AbortSignal.timeout(60_000),
       });

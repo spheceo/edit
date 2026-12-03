@@ -634,7 +634,7 @@ let saidHeld: string | null = null;
 
 /** After a resume: the head's Edit asked to update itself once it answers (it serves on its own loopback). */
 export const AFTER_RESUME =
-  "for i in $(seq 1 60); do curl -fsS http://127.0.0.1:7700/api/health >/dev/null 2>&1 && break; sleep 2; done; curl -fsS -X POST http://127.0.0.1:7700/api/update >/dev/null 2>&1 || true";
+  "for i in $(seq 1 60); do curl -fsS http://127.0.0.1:7700/api/health >/dev/null 2>&1 && break; sleep 2; done; edit update --restart >/dev/null 2>&1 || true";
 
 /** One look at the queue and the head, and what it calls for done (see the top). */
 export async function tick(home: string): Promise<Step> {

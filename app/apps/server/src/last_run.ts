@@ -9,6 +9,7 @@
 // command knows a server runs while it's too busy to answer (cli_client.ts
 // `runningMark`): its pid and port.
 
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 
@@ -17,7 +18,7 @@ import { join } from "./paths.ts";
 import { BUILD } from "./version.ts";
 import { THE_MACHINE } from "./machine.ts";
 
-type Mark = { pid: number; started: number; build: string; port?: number };
+type Mark = { pid: number; started: number; build: string; port?: number; token?: string };
 
 const MARK = "running.json";
 
@@ -70,8 +71,27 @@ export function tailBefore(path: string, count: number): string[] {
   return lines.slice(-count);
 }
 
-/** Notes this run as running, after saying in the log how the one before it ended, if it didn't quit. */
-export function begin(home: string, reports = join(os.homedir(), "Library", "Logs", "DiagnosticReports"), port?: number): void {
+/** Per-home secret token persisted in `<home>/.api-token` (0o600) so open browser tabs survive server restarts. */
+function homeApiToken(home: string): string {
+  const tokenPath = join(home, ".api-token");
+  try {
+    const existing = fs.readFileSync(tokenPath, "utf8").trim();
+    if (/^[0-9a-f]{32,128}$/u.test(existing)) return existing;
+  } catch {
+    // First start for this home.
+  }
+  const fresh = randomBytes(24).toString("hex");
+  try {
+    fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tokenPath, `${fresh}\n`, { mode: 0o600 });
+  } catch {
+    // Fall back to an in-memory token for this run.
+  }
+  return fresh;
+}
+
+/** Notes this run as running (with this home's secret token for Edit's own CLI and UI), after saying in the log how the one before it ended, if it didn't quit. */
+export function begin(home: string, reports = join(os.homedir(), "Library", "Logs", "DiagnosticReports"), port?: number): string {
   const path = join(home, "logs", MARK);
   let last: Mark | null = null;
   try {
@@ -88,13 +108,15 @@ export function begin(home: string, reports = join(os.homedir(), "Library", "Log
     const restarted = Date.now() - os.uptime() * 1000 > last.started;
     diag.error("edit", `the last run (${last.build}, started ${diag.stamp(last.started)}) stopped without quitting: ${crash ?? noReport(process.platform, restarted)}`);
   }
+  const token = homeApiToken(home);
   try {
     fs.mkdirSync(join(home, "logs"), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path, JSON.stringify({ pid: process.pid, started: Date.now(), build: BUILD, ...(port === undefined ? {} : { port }) } satisfies Mark), { mode: 0o600 });
+    fs.writeFileSync(path, JSON.stringify({ pid: process.pid, started: Date.now(), build: BUILD, ...(port === undefined ? {} : { port }), token } satisfies Mark), { mode: 0o600 });
     marked = path;
   } catch (error) {
     diag.warn("edit", `couldn't mark this run as running: ${diag.messageOf(error)}`);
   }
+  return token;
 }
 
 /**

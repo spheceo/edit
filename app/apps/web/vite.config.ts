@@ -9,6 +9,22 @@ import { join } from "node:path";
 import { defineConfig, type Plugin } from "vite";
 
 const server = process.env.EDIT_SERVER ?? "http://127.0.0.1:7700";
+const serverUrl = new URL(server);
+const serverPort = Number(serverUrl.port || (serverUrl.protocol === "https:" ? 443 : 80));
+
+/** Reads Edit's per-run API token from the running server's mark so Vite's dev proxy passes the internal API gate. */
+function readApiToken(): string | null {
+  const homes = process.env.EDIT_HOME ? [process.env.EDIT_HOME] : [join(homedir(), ".edit-dev"), join(homedir(), ".edit")];
+  for (const home of homes) {
+    try {
+      const mark = JSON.parse(readFileSync(join(home, "logs", "running.json"), "utf8")) as { token?: unknown; port?: unknown };
+      if (typeof mark.token === "string" && mark.token !== "" && (mark.port === undefined || mark.port === serverPort)) return mark.token;
+    } catch {
+      // No running mark in this home.
+    }
+  }
+  return null;
+}
 
 let lastReport = 0;
 /** Tells Edit's log (Report a problem shows it) which request the proxy lost, at most once a second. */
@@ -16,7 +32,15 @@ function reportProxyReset(request: { method?: string; url?: string }) {
   if (Date.now() - lastReport < 1000) return;
   lastReport = Date.now();
   const body = JSON.stringify({ level: "warn", message: `dev proxy: connection to Edit reset on ${request.method ?? "?"} ${request.url ?? "?"} (answered 503)` });
-  const post = createRequest(`${server}/api/diagnostics/client`, { method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) } });
+  const token = readApiToken();
+  const post = createRequest(`${server}/api/diagnostics/client`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "content-length": Buffer.byteLength(body),
+      ...(token ? { "x-edit-token": token } : {}),
+    },
+  });
   post.on("error", () => {});
   post.end(body);
 }
@@ -28,7 +52,16 @@ function reportProxyReset(request: { method?: string; url?: string }) {
  */
 const quietWhileRestarting = {
   target: server,
-  configure(proxy: { emit: (event: string, ...args: unknown[]) => boolean }) {
+  configure(proxy: {
+    emit: (event: string, ...args: unknown[]) => boolean;
+    on: (event: string, listener: (...args: unknown[]) => void) => void;
+  }) {
+    const attachToken = (proxyReq: { setHeader?: (name: string, value: string) => void }) => {
+      const token = readApiToken();
+      if (token && typeof proxyReq.setHeader === "function") proxyReq.setHeader("x-edit-token", token);
+    };
+    proxy.on("proxyReq", attachToken as (...args: unknown[]) => void);
+    proxy.on("proxyReqWs", attachToken as (...args: unknown[]) => void);
     const emit = proxy.emit.bind(proxy);
     proxy.emit = (event, ...args) => {
       const code = (args[0] as NodeJS.ErrnoException | undefined)?.code;

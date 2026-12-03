@@ -23,7 +23,7 @@
 // `--no-build` reuses the page built last time. `--serve <dir> …` is how it
 // starts the server (the page served from <dir>), not for running by hand.
 
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -93,7 +93,16 @@ async function check(): Promise<void> {
     say("server up");
 
     const api = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
-      const answer = await fetch(`${API}${path}`, { method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+      let token: string | null = null;
+      try {
+        const mark = JSON.parse(readFileSync(join(home, "logs", "running.json"), "utf8")) as { token?: unknown };
+        if (typeof mark.token === "string" && mark.token !== "") token = mark.token;
+      } catch {}
+      const answer = await fetch(`${API}${path}`, {
+        method,
+        headers: { "content-type": "application/json", ...(token ? { "x-edit-token": token } : {}) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
       const text = await answer.text();
       if (!answer.ok) throw new Error(`${method} ${path}: ${answer.status} ${text.slice(0, 400)}`);
       return JSON.parse(text) as T;

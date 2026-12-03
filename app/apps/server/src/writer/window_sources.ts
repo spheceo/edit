@@ -76,7 +76,8 @@ async function stream(app: App, data: string, id: string): Promise<CutSource | n
   if (kept === null || kept.key === "") return null;
   const known = streamed.get(kept.key);
   if (known !== undefined) return known;
-  const url = `http://127.0.0.1:${app.port}/api/writer/scripts/${id}/proxy`;
+  const tokenQuery = app.apiToken ? `?token=${encodeURIComponent(app.apiToken)}` : "";
+  const url = `http://127.0.0.1:${app.port}/api/writer/scripts/${id}/proxy${tokenQuery}`;
   const source = await hooks.probeStream(url);
   streamed.set(kept.key, source);
   return source;

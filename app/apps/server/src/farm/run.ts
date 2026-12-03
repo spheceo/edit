@@ -24,6 +24,7 @@ import type { App } from "../app.ts";
 import { takeSlot } from "../agent_slots.ts";
 import * as channels from "../channels.ts";
 import { FROM_AFAR } from "../dev_projects.ts";
+import { API_TOKEN_HEADER } from "../http/host.ts";
 import * as exportFarm from "../export_farm.ts";
 import * as speeds from "../export_speeds.ts";
 import * as exportSteps from "../export_steps.ts";
@@ -76,7 +77,7 @@ export async function local<T>(app: App, method: string, path: string, body?: un
   const answer = await fetch(`http://127.0.0.1:${app.port}${path}`, {
     method,
     // The task's span rides along: what the route starts (an export, a turn) is under it in the timings (trace.ts).
-    headers: { [FROM_AFAR]: "1", ...trace.headers(), ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    headers: { [FROM_AFAR]: "1", ...(app.apiToken ? { [API_TOKEN_HEADER]: app.apiToken } : {}), ...trace.headers(), ...(body === undefined ? {} : { "content-type": "application/json" }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal: AbortSignal.timeout(120_000),
   });

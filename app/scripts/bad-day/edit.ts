@@ -179,10 +179,23 @@ export class Edit {
     return text;
   }
 
+  private apiToken(): string | null {
+    try {
+      const mark = JSON.parse(fs.readFileSync(join(this.options.home, "logs", "running.json"), "utf8")) as { token?: unknown };
+      return typeof mark.token === "string" && mark.token !== "" ? mark.token : null;
+    } catch {
+      return null;
+    }
+  }
+
   async api<T = unknown>(method: string, path: string, body?: unknown): Promise<{ status: number; body: T; text: string }> {
+    const token = this.apiToken();
     const answer = await fetch(`${this.url}${path}`, {
       method,
-      headers: body === undefined ? {} : { "content-type": "application/json" },
+      headers: {
+        ...(token ? { "x-edit-token": token } : {}),
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(60_000),
     });

@@ -19,6 +19,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 
 import { DEFAULT_PORT, defaultHome, endOnce, hostOn, startOnce, startService, stopService } from "./host.ts";
+import { API_TOKEN_HEADER } from "./http/host.ts";
 import { join } from "./paths.ts";
 import { matchProjects, shortId } from "./short_id.ts";
 import { compiled } from "./update.ts";
@@ -104,6 +105,7 @@ export interface Mark {
   started: number;
   build: string;
   port: number | null;
+  token?: string;
 }
 
 /**
@@ -116,7 +118,13 @@ export function runningMark(home = target.home, port = target.port): Mark | null
   try {
     const value = JSON.parse(fs.readFileSync(join(home, "logs", "running.json"), "utf8")) as Partial<Mark>;
     if (typeof value.pid !== "number" || typeof value.started !== "number") return null;
-    mark = { pid: value.pid, started: value.started, build: String(value.build ?? ""), port: typeof value.port === "number" ? value.port : null };
+    mark = {
+      pid: value.pid,
+      started: value.started,
+      build: String(value.build ?? ""),
+      port: typeof value.port === "number" ? value.port : null,
+      ...(typeof value.token === "string" && value.token !== "" ? { token: value.token } : {}),
+    };
   } catch {
     return null;
   }
@@ -125,6 +133,12 @@ export function runningMark(home = target.home, port = target.port): Mark | null
   const since = startedAt(mark.pid);
   if (since !== null && since > mark.started + 5_000) return null;
   return mark;
+}
+
+/** Per-run API token headers for the running server, merged with any extra headers. */
+export function apiHeaders(extra: Record<string, string> = {}, home = target.home, port = target.port): Record<string, string> {
+  const token = runningMark(home, port)?.token;
+  return token === undefined ? { ...extra } : { [API_TOKEN_HEADER]: token, ...extra };
 }
 
 /** What runs on the target's port, as the command tells it apart. */
@@ -193,7 +207,7 @@ async function started(port: number, quiet: boolean): Promise<number | null> {
 /** Who the running server is signed in as (null: signed out), asked with the patience of a busy server; undefined: no answer. */
 export async function signedIn(waitMs = 60_000): Promise<{ person: string | null; pid: number } | null | undefined> {
   try {
-    const response = await fetch(`http://127.0.0.1:${target.port}/api/host/status`, { signal: AbortSignal.timeout(waitMs) });
+    const response = await fetch(`http://127.0.0.1:${target.port}/api/host/status`, { headers: apiHeaders(), signal: AbortSignal.timeout(waitMs) });
     if (!response.ok) return undefined;
     const now = (await response.json()) as { signed_in?: boolean; person?: string | null; pid?: number };
     return now.signed_in === true ? { person: now.person ?? null, pid: now.pid ?? 0 } : null;
@@ -251,7 +265,7 @@ export async function stopServer(graceMs = 20_000): Promise<{ stopped: boolean; 
   let pid = found.pid;
   // Asked even when busy: the ask waits its turn on the server's thread, and it quits cleanly once it gets there.
   if (found.state !== "starting") {
-    void fetch(`http://127.0.0.1:${port}/api/host/stop`, { method: "POST", signal: AbortSignal.timeout(graceMs) })
+    void fetch(`http://127.0.0.1:${port}/api/host/stop`, { method: "POST", headers: apiHeaders(), signal: AbortSignal.timeout(graceMs) })
       .then(async (response) => {
         const said = (await response.json()) as { pid?: unknown };
         if (typeof said.pid === "number") pid ??= said.pid;
@@ -311,7 +325,7 @@ export async function api<T>(method: string, path: string, body?: unknown, waitM
   const { base } = await server({ start: target.start ?? method !== "GET" });
   const response = await fetch(`${base}${path}`, {
     method,
-    headers: body === undefined ? {} : { "content-type": "application/json" },
+    headers: apiHeaders(body === undefined ? {} : { "content-type": "application/json" }),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal: AbortSignal.timeout(waitMs),
   });

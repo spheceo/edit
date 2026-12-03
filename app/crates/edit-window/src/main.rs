@@ -643,15 +643,39 @@ fn start_service(_port: u16) -> bool {
     false
 }
 
+/// Reads Edit's per-run API token from `<home>/logs/running.json`, if present for `port`.
+fn read_api_token(port: u16) -> Option<String> {
+    let home = std::env::var_os("EDIT_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".edit")))?;
+    let raw = std::fs::read_to_string(home.join("logs").join("running.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if value
+        .get("port")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|mark_port| mark_port != u64::from(port))
+    {
+        return None;
+    }
+    value
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// Asks the server on `port` to stop (`POST /api/host/stop`): Quit in host mode.
 fn ask_stop(port: u16) {
     let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
         return;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let token_header = read_api_token(port)
+        .map(|token| format!("X-Edit-Token: {token}\r\n"))
+        .unwrap_or_default();
     let _ = write!(
         stream,
-        "POST /api/host/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /api/host/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{token_header}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
     // Its answer, so the ask was read before this program goes.
     let mut answer = [0_u8; 512];

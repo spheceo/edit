@@ -139,8 +139,22 @@ async function startServer(): Promise<boolean> {
   return false;
 }
 
+function apiToken(): string | null {
+  try {
+    const mark = JSON.parse(readFileSync(join(home, "logs", "running.json"), "utf8")) as { token?: unknown };
+    return typeof mark.token === "string" && mark.token !== "" ? mark.token : null;
+  } catch {
+    return null;
+  }
+}
+
 async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const answer = await fetch(`${API}${path}`, { method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const token = apiToken();
+  const answer = await fetch(`${API}${path}`, {
+    method,
+    headers: { "content-type": "application/json", ...(token ? { "x-edit-token": token } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
   const text = await answer.text();
   if (!answer.ok) throw new Error(`${method} ${path}: ${answer.status} ${text.slice(0, 300)}`);
   return JSON.parse(text) as T;
@@ -505,7 +519,7 @@ async function homeAudit(): Promise<void> {
     return;
   }
   const audit = Bun.spawn(["bun", join(APP, "scripts/home-audit.ts")], {
-    env: { ...process.env, HOME_UI: API, HOME_API: API, HOME_WIDTHS: "1440,960", HOME_SIGN_IN: "skip", CHROME: chromePath()!, OUT: join(OUT, "home") },
+    env: { ...process.env, EDIT_HOME: home, HOME_UI: API, HOME_API: API, HOME_WIDTHS: "1440,960", HOME_SIGN_IN: "skip", CHROME: chromePath()!, OUT: join(OUT, "home") },
     stdout: "pipe",
     stderr: "pipe",
   });

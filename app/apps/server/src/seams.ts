@@ -269,7 +269,7 @@ export interface CloudSeam {
    * running Edit to backfill a cloud project and prints its answer; the exit
    * code (1 when Edit refused); a failure to reach it is thrown (exit 2).
    */
-  backfillCli(id: string | undefined, port: number): Promise<number>;
+  backfillCli(id: string | undefined, port: number, headers?: Record<string, string>): Promise<number>;
 }
 
 // cloud.ts, cloud_projects.ts and cloud_media.ts.
@@ -292,7 +292,7 @@ export const cloudProjects: CloudProjectsSeam = {
 };
 export const cloud: CloudSeam = {
   runCli: (args) => cloudModule.runCli(args),
-  backfillCli: (id, port) => cloudModule.backfillCli(id, port),
+  backfillCli: (id, port, headers) => cloudModule.backfillCli(id, port, undefined, headers),
 };
 
 // ---------------------------------------------------------------------------

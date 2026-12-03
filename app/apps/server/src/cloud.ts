@@ -2118,13 +2118,13 @@ export async function runCli(args: string[], io: CliIo = TERMINAL): Promise<void
  * cloud yet there now, and prints its answer. The exit code: 0, or 1 when
  * Edit refused; not reaching Edit is thrown (`edit: …`, exit 2).
  */
-export async function backfillCli(id: string | undefined, port: number, io: Pick<CliIo, "out" | "err"> = TERMINAL): Promise<number> {
+export async function backfillCli(id: string | undefined, port: number, io: Pick<CliIo, "out" | "err"> = TERMINAL, headers: Record<string, string> = {}): Promise<number> {
   if (id === undefined || !validId(id)) throw new Error("usage: edit cloud backfill <project id> [--port N]");
   io.err(`backfilling ${id} through the Edit on port ${port} (big files take a while)…\n`);
   let response: Response;
   let body: string;
   try {
-    response = await fetch(`http://127.0.0.1:${port}/api/projects/${id}/cloud/backfill`, { method: "POST" });
+    response = await fetch(`http://127.0.0.1:${port}/api/projects/${id}/cloud/backfill`, { method: "POST", headers });
     body = await response.text();
   } catch (error) {
     throw new Error(`couldn't reach Edit on port ${port} (is it running?): ${diag.messageOf(error)}`);

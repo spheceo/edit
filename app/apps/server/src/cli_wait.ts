@@ -10,7 +10,7 @@
 // work carried on. --notify tells the desktop how it ended, failures too; --then runs a command once it's done, with
 // EDIT_* set; --detach leaves the wait to the server (a watch), which tells the desktop, and the shell returns.
 
-import { api, checkFlags, flags, health, resolveProject, resolveWriterScript, server, table, target, wantHelp } from "./cli_client.ts";
+import { api, apiHeaders, checkFlags, flags, health, resolveProject, resolveWriterScript, server, table, target, wantHelp } from "./cli_client.ts";
 import * as events from "./events.ts";
 import type { Outcome, What } from "./waits.ts";
 
@@ -63,7 +63,7 @@ export function alive(pid: number): boolean {
  * does, the server's answer is a refusal (thrown, in its words), or `signal` aborts.
  */
 export async function ndjson(url: string, onLine: (value: Record<string, unknown>) => boolean | void, signal?: AbortSignal): Promise<"ended" | "stopped"> {
-  const response = await fetch(url, signal === undefined ? {} : { signal });
+  const response = await fetch(url, { headers: apiHeaders(), ...(signal === undefined ? {} : { signal }) });
   if (!response.ok || response.body === null) {
     const text = await response.text().catch(() => "");
     let said = text;

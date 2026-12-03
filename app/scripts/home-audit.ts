@@ -12,10 +12,27 @@
 // HOME_WIDTHS narrows the widths (scripts/acceptance.ts: 1440,960, against a
 // fresh server). Signed out, nothing is marked done: the layouts are audited as
 // they are (HOME_SIGN_IN=skip tells the page sign-in isn't needed).
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const WIDTHS = (process.env.HOME_WIDTHS ?? "1600,1440,1280,1100,960").split(",").map(Number);
 const BASE = process.env.HOME_UI ?? "https://localhost:5173";
 const API = process.env.HOME_API ?? "http://localhost:7700";
+const API_PORT = Number(new URL(API).port || 80);
+function apiHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const homes = process.env.EDIT_HOME ? [process.env.EDIT_HOME] : [join(homedir(), ".edit-dev"), join(homedir(), ".edit")];
+  for (const dir of homes) {
+    try {
+      const mark = JSON.parse(readFileSync(join(dir, "logs", "running.json"), "utf8")) as { token?: unknown; port?: unknown };
+      if (typeof mark.token === "string" && mark.token !== "" && (mark.port === undefined || mark.port === API_PORT)) {
+        return { host: "localhost:7700", "x-edit-token": mark.token, ...extra };
+      }
+    } catch {}
+  }
+  return { host: "localhost:7700", ...extra };
+}
 const OUT = process.env.OUT ?? "/tmp/home-audit";
 const PROFILE = `${OUT}/profile`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -51,13 +68,13 @@ const js = async (expression: string) => {
 };
 const size = async (width: number) => { await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false }); await sleep(400); };
 const shot = async (name: string) => { await sleep(300); const { result } = await send("Page.captureScreenshot", { format: "png" }); await Bun.write(`${OUT}/${name}.png`, Buffer.from(result.data, "base64")); };
-const post = (body: unknown) => fetch(`${API}/api/later`, { method: "POST", headers: { host: "localhost:7700", "content-type": "application/json" }, body: JSON.stringify(body) });
+const post = (body: unknown) => fetch(`${API}/api/later`, { method: "POST", headers: apiHeaders({ "content-type": "application/json" }), body: JSON.stringify(body) });
 
 // One of the signed-in person's own edits in Done (Done is the team's: never a teammate's, never one already there).
-const projects = (await (await fetch(`${API}/api/projects`, { headers: { host: "localhost:7700" } })).json()) as { projects: { id: string; name: string; subtitles?: boolean; created_by?: { sub?: string } | null }[] };
-const taken = new Set(((await (await fetch(`${API}/api/later`, { headers: { host: "localhost:7700" } })).json()) as { entries: { key: string }[] }).entries.map((e) => e.key));
-const inCloud = ((await (await fetch(`${API}/api/cloud/projects`, { headers: { host: "localhost:7700" } })).json()) as { projects?: { id: string; created_by?: { sub?: string } | null }[] }).projects ?? [];
-const me = ((await (await fetch(`${API}/api/account`, { headers: { host: "localhost:7700" } })).json()) as { person?: { sub?: string } }).person?.sub ?? "";
+const projects = (await (await fetch(`${API}/api/projects`, { headers: apiHeaders() })).json()) as { projects: { id: string; name: string; subtitles?: boolean; created_by?: { sub?: string } | null }[] };
+const taken = new Set(((await (await fetch(`${API}/api/later`, { headers: apiHeaders() })).json()) as { entries: { key: string }[] }).entries.map((e) => e.key));
+const inCloud = ((await (await fetch(`${API}/api/cloud/projects`, { headers: apiHeaders() })).json()) as { projects?: { id: string; created_by?: { sub?: string } | null }[] }).projects ?? [];
+const me = ((await (await fetch(`${API}/api/account`, { headers: apiHeaders() })).json()) as { person?: { sub?: string } }).person?.sub ?? "";
 const mine = (p: { created_by?: { sub?: string } | null }) => me !== "" && p.created_by?.sub === me;
 const edits = [...new Set([...projects.projects, ...inCloud].filter(mine).map((p) => `edit:${p.id}`))].filter((key) => !taken.has(key));
 const signedIn = me !== "";
@@ -196,7 +213,7 @@ try {
       await sleep(3000);
     }
   }
-  const left = await fetch(`${API}/api/later`, { headers: { host: "localhost:7700" } }).then((r) => r.json() as Promise<{ entries: { key: string }[] }>).catch(() => null);
+  const left = await fetch(`${API}/api/later`, { headers: apiHeaders() }).then((r) => r.json() as Promise<{ entries: { key: string }[] }>).catch(() => null);
   console.log("left in Done:", left === null ? "(the server didn't answer)" : JSON.stringify(left.entries.map((e) => e.key)));
   if (pageErrors.length) console.log("page errors:\n" + pageErrors.join("\n"));
   chrome.kill();

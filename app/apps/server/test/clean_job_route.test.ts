@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
-import { cleanProjectMedia, cleanThrough } from "../src/clean.ts";
+import { cleanProjectMedia, cleanThrough, playedUncleaned } from "../src/clean.ts";
 import { chunkProgress } from "../src/jobs.ts";
 import * as tools from "../src/tools.ts";
 import { buildRouter } from "../src/routes.ts";
@@ -96,4 +96,20 @@ test("a clean's time left counts the copies after its cleaning and starts from i
   expect(job({ fraction: 0.5, chunks_since_ms: 50_000, chunks_from: 0 })!).toEqual({ fraction: 0.5, eta_s: 50 });
   // A finished or failed clean says nothing of chunks.
   expect(chunkProgress({ state: "failed", args: { fraction: 0.3, chunks_since_ms: 0 } })!.eta_s).toBeUndefined();
+});
+
+test("footage played past where its clean covered, or cut in from its original since, is found to clean again", () => {
+  const project = {
+    settings: { fps: 30 },
+    media: [{ id: "m" }, { id: "c", cleaned_from: "m", cleaned_ranges: [[0, 12]] }, { id: "n" }, { id: "d", cleaned_from: "n" }],
+    clips: [
+      clip({ id: "a", track: "v", start: 0, duration: 60, type: "video", media: "c", source_in: 1 }),
+      clip({ id: "w", track: "v", start: 60, duration: 60, type: "video", media: "d", source_in: 500 }),
+    ],
+  } as unknown as Parameters<typeof playedUncleaned>[0];
+  expect(playedUncleaned(project)).toEqual([]);
+  project.clips.push(clip({ id: "b", track: "v", start: 120, duration: 60, type: "video", media: "c", source_in: 11 }));
+  expect(playedUncleaned(project)).toEqual(["m"]);
+  project.clips.splice(2, 1, clip({ id: "o", track: "v", start: 120, duration: 60, type: "video", media: "m", source_in: 1 }));
+  expect(playedUncleaned(project)).toEqual(["m"]);
 });

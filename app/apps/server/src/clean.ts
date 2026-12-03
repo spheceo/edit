@@ -29,6 +29,7 @@ import * as nodePath from "node:path";
 
 import type { App } from "./app.ts";
 import * as cloudMedia from "./cloud_media.ts";
+import * as cloudProjects from "./cloud_projects.ts";
 import * as diag from "./diag.ts";
 import { ApiError, bad, json, notFound } from "./http/errors.ts";
 import { readJson, type RouteContext, type Router } from "./http/router.ts";
@@ -487,6 +488,56 @@ export function usedRanges(project: Project, media: string): [number, number][] 
 export function cleanThrough(media: Pick<Media, "cleaned_from" | "cleaned_ranges">, from: number, to: number): boolean {
   if (!media.cleaned_from) return false;
   return media.cleaned_ranges == null || media.cleaned_ranges.some(([a, b]) => a <= from + 0.05 && to <= b + 0.05);
+}
+
+/** How long a project's saves settle before footage cut in past a clean is cleaned (a trim is several saves). */
+const FOLLOW_SETTLE_MS = 60_000;
+
+/** The originals whose cleaned copy a clip of `project` plays outside where it's clean (`cleanThrough`). */
+export function playedUncleaned(project: Project): string[] {
+  const partly = project.media.filter((one) => one.cleaned_from);
+  if (partly.length === 0) return [];
+  const rate = fps(project);
+  const out = new Set<string>();
+  for (const media of partly) {
+    if (project.clips.some((clip) => clip.type === "video" && clip.media === media.id && !cleanThrough(media, ...sourceStretch(clip, rate)))) out.add(media.cleaned_from!);
+    // A clip cut in from the original itself since (its clips were all moved onto the cleaned copy).
+    if (project.clips.some((clip) => clip.type === "video" && clip.media === media.cleaned_from)) out.add(media.cleaned_from!);
+  }
+  return [...out];
+}
+
+/**
+ * Footage cut in past what its clean covered, cleaned by itself (#61's follow-up): once a project's saves settle, each
+ * original whose cleaned copy a clip plays outside where it's clean is cleaned again in the background (its saved
+ * options, every chunk made reused), on the computer editing it only (cloud_projects.ts `holdsHere`), never beside a
+ * clean already running there (that one goes again for clips cut in meanwhile itself).
+ */
+export function follow(app: App): void {
+  const waiting = new Map<string, ReturnType<typeof setTimeout>>();
+  app.store.subscribe((event) => {
+    if (event.type !== "project" || typeof event.id !== "string" || event.origin === "clean" || event.origin === "cloud") return;
+    const project = event.project as Project | undefined;
+    if (project === undefined || playedUncleaned(project).length === 0) return;
+    const id = event.id;
+    clearTimeout(waiting.get(id));
+    const timer = setTimeout(() => {
+      waiting.delete(id);
+      void cleanPlayed(app, id).catch((error: unknown) => diag.warn("clean", `${id}: cleaning footage cut in since its clean: ${diag.messageOf(error)}`));
+    }, FOLLOW_SETTLE_MS);
+    timer.unref?.();
+    waiting.set(id, timer);
+  });
+}
+
+async function cleanPlayed(app: App, id: string): Promise<void> {
+  const live = app.store.get(id);
+  if (live === null || jobs.owned(app.store.home, jobs.keyOf("clean", id))) return;
+  if (!(cloudProjects.cloudOf(app)?.holdsHere(id) ?? true)) return;
+  for (const media of playedUncleaned(live.project)) {
+    diag.info("clean", `${id}: ${media}'s footage is played past where it was cleaned: cleaning it again`);
+    await cleanProjectMedia(app, id, { media }, undefined, crypto.randomUUID());
+  }
 }
 
 export async function cleanProjectMedia(

@@ -23,6 +23,7 @@ import { resumeImport } from "./drive_import.ts";
 import { createApp, hostname, type App } from "./app.ts";
 import { pauseForExports, setListening, smoothsFast } from "./broll.ts";
 import { makeRoomAsync, startCleaning } from "./cache_cleanup.ts";
+import * as clean from "./clean.ts";
 import { startBoat } from "./farm/boat.ts";
 import * as cloud from "./cloud.ts";
 import { setSmoothByDefault } from "./cutin.ts";
@@ -566,6 +567,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     // Smooth playback: the open edit rendered small in the background, out of the way of exports.
     optional("playback", () => playbackRender.start(app));
     optional("stereo pass", () => stereoPass.start(app));
+    // Footage cut in past what its clean covered (clean.ts `follow`).
+    optional("clean follow", () => clean.follow(app));
     optional("house words", () => houseWordsPass.start(app));
     // A channel's end-of-turn check (its add-on end-check): the edit's checks where a turn changed it, in the background.
     optional("end check", () => endCheck.start(app));

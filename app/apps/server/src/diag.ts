@@ -89,8 +89,18 @@ export function log(level: Level, area: string, message: string): void {
   // Problems still show in the terminal running Edit.
   if (level !== "info") console.error(`${stamp(line.at)} edit: ${line.area}: ${line.message}`);
   writeFile(line);
+  remember(line);
+}
+
+/** A line kept for the report but not written: another thread already wrote it to the log (thread_watch.ts). */
+export function remember(line: Line): void {
   if (state.lines.length >= KEEP) state.lines.shift();
   state.lines.push(line);
+}
+
+/** The log file being written, once `open`ed. */
+export function logPath(): string | null {
+  return state.file === null ? null : state.file.path;
 }
 
 export function info(area: string, message: string): void {

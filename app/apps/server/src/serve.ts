@@ -47,6 +47,7 @@ import * as outages from "./outages.ts";
 import * as relay from "./relay.ts";
 import * as storage from "./storage.ts";
 import * as thread from "./thread.ts";
+import * as threadWatch from "./thread_watch.ts";
 import * as wake from "./wake.ts";
 import type { ExportOptions, Project } from "./model.ts";
 import { listen } from "./http/server.ts";
@@ -413,6 +414,9 @@ export function start(home: string, host: string | null, port: number): { app: A
 
 function startHere(home: string, host: string | null, port: number): { app: App; servers: Server<unknown>[] } {
   diag.open(home);
+  // A hold of the thread that never ends is said from beside it, as it goes on (thread_watch.ts).
+  const logPath = diag.logPath();
+  if (logPath !== null) threadWatch.watch({ logPath });
   // Every stage's time, beside the log (trace.ts).
   trace.openFile(home);
   // The start itself a job, its steps stages (see the top).

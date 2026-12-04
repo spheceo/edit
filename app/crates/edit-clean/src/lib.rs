@@ -176,10 +176,13 @@ impl RemoveOptions {
         // Append manual custom regions as synthetic detections, boxes drawn side by side as one
         // (`merge_touching`).
         let mut methods = Vec::new();
+        let mut manual = Vec::new();
         for (d, m) in merge_touching(&self.custom_regions, frame_size) {
-            combined.push(d);
+            manual.push(d);
             methods.push(m);
         }
+        share_overlaps(&mut manual);
+        combined.extend(manual);
 
         let refs: Vec<&Detection> = combined.iter().collect();
         let mut plan = self.build_plan(&refs)?;
@@ -281,6 +284,54 @@ fn merge_touching(
         }
     }
     out
+}
+
+/// Each timed hand box also fills, while both are on, any other hand box that overlaps it:
+/// boxes on at different times (a subtitle window over a button bar, a tracked mark's next
+/// box) were filled one after the other from the frame as it came, so each one's fill was made
+/// from the other's overlay and left a flat strip where they met (Dec 4, 5z2se m9). A span of
+/// the other's box for the time they share makes each hole their union there; only direct
+/// neighbours, so tracked boxes never chain into one.
+fn share_overlaps(dets: &mut [Detection]) {
+    let own: Vec<Vec<Span>> = dets
+        .iter()
+        .map(|d| {
+            if d.spans.is_empty() {
+                vec![Span {
+                    start: 0.0,
+                    end: f64::INFINITY,
+                    bbox: d.bbox,
+                }]
+            } else {
+                d.spans.clone()
+            }
+        })
+        .collect();
+    let overlap = |a: (usize, usize, usize, usize), b: (usize, usize, usize, usize)| {
+        a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+    };
+    for (i, d) in dets.iter_mut().enumerate() {
+        if d.spans.is_empty() {
+            continue;
+        }
+        for mine in &own[i] {
+            for (j, theirs) in own.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                for o in theirs {
+                    let (start, end) = (mine.start.max(o.start), mine.end.min(o.end));
+                    if start < end && overlap(mine.bbox, o.bbox) {
+                        d.spans.push(Span {
+                            start,
+                            end,
+                            bbox: o.bbox,
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Filter `found` by `--only` and `--keep` selectors (id, hash, or kind).
@@ -413,6 +464,26 @@ mod tests {
             ..RemoveOptions::default()
         };
         assert_eq!(opts2.resolve(&[], (1920, 1080)).unwrap().0.len(), 21);
+        // A subtitle window over the button bar for part of its time: each takes the other in
+        // while both are on.
+        let opts3 = RemoveOptions {
+            custom_regions: vec![
+                region(0.26, 0.39, 21.7),
+                CustomRegion {
+                    bbox: [0.296, 0.804, 0.732, 0.913],
+                    start: Some(21.22),
+                    end: Some(23.47),
+                    method: None,
+                    id: None,
+                },
+            ],
+            ..RemoveOptions::default()
+        };
+        let d3 = opts3.resolve(&[], (1920, 1080)).unwrap().0;
+        assert_eq!(d3.len(), 2);
+        assert_eq!(d3[0].spans.len(), 2);
+        assert_eq!((d3[0].spans[1].start, d3[0].spans[1].end), (21.7, 23.47));
+        assert_eq!(d3[1].spans.len(), 2);
         assert_eq!(dets[0].spans.len(), 3);
         assert!(dets[0].manual);
         assert_eq!(dets[0].bbox.0, 499);

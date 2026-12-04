@@ -26,6 +26,7 @@ import {
   touchesPeople,
   trackLabel,
 } from "../src/project.ts";
+import { deepFreeze } from "../src/store.ts";
 
 const SETTINGS = { width: 1920, height: 1080, fps: 30 };
 
@@ -139,6 +140,30 @@ test("tidy_tracks_drops_layers_into_gaps_and_keeps_their_order", () => {
   expect(trackOf("flash")).toBe(v3);
   expect([moved, removed]).toEqual([2, 1]);
   expect(project.tracks.some((track) => track.id === v4)).toBe(false);
+});
+
+// Dec 4: JavaScriptCore's Object.isFrozen walks a frozen array's every element, and clipOf asked it on each call, so a
+// lookup per clip of a big edit held the server's thread for minutes.
+test("clip_lookups_in_a_saved_revision_ask_isfrozen_once_per_list", () => {
+  const project = newProject("p", "big", SETTINGS);
+  const track = project.tracks[0]!.id;
+  project.clips = Array.from({ length: 2000 }, (_, i) => solid(`c${i}`, track, i * 5, 5));
+  deepFreeze(project);
+  const real = Object.isFrozen;
+  let asked = 0;
+  Object.isFrozen = (value: unknown) => (asked++, real(value));
+  try {
+    for (let i = 0; i < 2000; i++) expect(clipOf(project, `c${i}`)?.start).toBe(i * 5);
+    expect(clipOf(project, "missing")).toBeUndefined();
+  } finally {
+    Object.isFrozen = real;
+  }
+  // Once for the list and once per clip, as it's indexed: never again per lookup.
+  expect(asked).toBeLessThanOrEqual(2001);
+  // A working copy (not frozen) is read as it is now.
+  const copy = structuredClone(project) as Project;
+  copy.clips[0]!.start = 999;
+  expect(clipOf(copy, "c0")?.start).toBe(999);
 });
 
 test("speaker_captions_never_take_a_label", () => {

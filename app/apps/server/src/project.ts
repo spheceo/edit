@@ -236,17 +236,20 @@ export function sourceStretch(clip: { source_in?: number; duration: number; spee
 }
 
 // Saved revisions deep-freeze their clips. Index each immutable list once so
-// audits that resolve thousands of clip IDs keep the server responsive.
+// audits that resolve thousands of clip IDs keep the server responsive. The
+// index is looked up before anything else: JavaScriptCore's `Object.isFrozen`
+// on a frozen array walks every element, so asking it on each call made a
+// lookup per clip quadratic (Dec 4, an M1 Air: holds of the server's thread of
+// 40 s to 3 min 42 s, "isFrozen ← clipOf ← flatIntoArrayWithCallback", under
+// Script mode's cloud round and the playback routes of a big edit).
 const frozenClips = new WeakMap<readonly Clip[], Map<string, Clip>>();
 export function clipOf(project: Project, id: string): Clip | undefined {
-  if (!Object.isFrozen(project.clips)) return project.clips.find((clip) => clip.id === id);
   let index = frozenClips.get(project.clips);
-  if (!index) {
-    if (!project.clips.every(Object.isFrozen)) return project.clips.find((clip) => clip.id === id);
-    index = new Map();
-    for (const clip of project.clips) if (!index.has(clip.id)) index.set(clip.id, clip);
-    frozenClips.set(project.clips, index);
-  }
+  if (index) return index.get(id);
+  if (!Object.isFrozen(project.clips) || !project.clips.every(Object.isFrozen)) return project.clips.find((clip) => clip.id === id);
+  index = new Map();
+  for (const clip of project.clips) if (!index.has(clip.id)) index.set(clip.id, clip);
+  frozenClips.set(project.clips, index);
   return index.get(id);
 }
 

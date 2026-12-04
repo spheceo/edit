@@ -259,25 +259,39 @@ export function admit(dir: string, bytes: number, what: string, then?: string): 
   // an import too big for the disk gave up the kept copies, and was refused all the same).
   const most = free() < target ? mayGoOn(dir) : null;
   if (most !== null && free() + most - bytes < WORK_FLOOR_BYTES) return roomLine(what, bytes + WORK_FLOOR_BYTES, free(), then);
-  if (free() < target) makeRoomNow(freeBytes(dir) + target - free());
+  // Fitting above the floor with the cleaner asked off the thread lately (`roomFirst`, `askForRoomAsync`), it goes on
+  // as that pass frees what it can: another pass here, on the thread, would only hold it.
+  const askedLately = Date.now() - roomAsked < ROOM_EVERY_MS && free() - bytes >= WORK_FLOOR_BYTES;
+  if (free() < target && !askedLately) makeRoomNow(freeBytes(dir) + target - free());
   const has = free();
   if (has - bytes >= WORK_FLOOR_BYTES) return null;
   return roomLine(what, bytes + WORK_FLOOR_BYTES, has, then);
 }
 
 /**
- * The room `admit` will ask for on the disk holding `dir` (with `bytes` to write), made first off the server's thread:
- * for work in the background that then imports (a clean's cleaned copy, its proxy made as it's imported). Asked of
- * `admit` with the disk short, the cleaner's pass ran on the thread and held it 3 s ("readdirSync ← answerNow", #66,
- * seen while `edit jobs` was polled through a clean); after this, `admit` finds the room there.
+ * The room `admit` will ask for on the disk holding `dir` (with `bytes` to write), asked off the server's thread: for
+ * work in the background that then imports (a clean's cleaned copy, its proxy made as it's imported). Asked of `admit`
+ * with the disk short, the cleaner's pass ran on the thread and held it 3 s ("readdirSync ← answerNow", #66, seen
+ * while `edit jobs` was polled through a clean).
+ *
+ * Waited for only when the work wouldn't fit above the writes' floor without it (the pass is what ends that wait).
+ * Work that fits goes on at once, the pass asked behind it (`askForRoomAsync`) and `admit` not running one of its own:
+ * until Dec 4 every clean on a Mac under the 15 GB Edit keeps free (an M1 Air at 12 GB) waited for a whole pass after
+ * its last chunk, queued behind the pass already running, and on a busy thread that was more than 20 minutes ("11 of
+ * 11 chunks 100%", nothing imported; its chunk cache step alone 8 min 50 s) until a restart ended it.
  */
 export async function roomFirst(dir: string, bytes: number): Promise<void> {
   if (!(bytes > 0) || !Number.isFinite(freeBytes(dir))) return;
   const free = freeBytes(dir) - claimedBytes();
   const target = bytes + keepFreeBytes(dir);
   if (free >= target) return;
+  const wanted = freeBytes(dir) + target - free;
+  if (free - bytes >= WORK_FLOOR_BYTES) {
+    void askForRoomAsync(wanted);
+    return;
+  }
   try {
-    await trace.wait("room on the disk", () => diskHooks.makeRoomAsync(freeBytes(dir) + target - free), { attrs: { wanted_bytes: freeBytes(dir) + target - free } });
+    await trace.wait("room on the disk", () => diskHooks.makeRoomAsync(wanted), { attrs: { wanted_bytes: wanted } });
   } catch {
     // The import's own check says what's short.
   }

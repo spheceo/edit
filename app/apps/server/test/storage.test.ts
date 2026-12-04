@@ -261,3 +261,37 @@ test("what each file is: originals, proxies and derived copies are Edit's to tak
   expect(classifyMedia("p1-2/My cut.mp4")).toMatchObject({ evictable: false });
   expect(classifyMedia("p1-2/smooth/Shot.mp4")).toMatchObject({ evictable: false });
 });
+
+// Dec 4, an M1 Air at 12 GB free: a clean's last chunk done, its import waited for a whole cache pass it didn't need
+// (queued behind the one running, 8 min 50 s in its chunk cache step alone), "100%" for 20 minutes until a restart.
+test("a background import that fits above the floor goes on at once, the cleaner asked behind it and not again on the thread", async () => {
+  const sync: number[] = [];
+  let release: (() => void) | null = null;
+  const gentle: number[] = [];
+  await onDisk({ free: () => 12 * GB, total: 228 * GB, makeRoom: (wanted) => (sync.push(wanted), 0) }, async () => {
+    // The pass for room never ends here: only a wait that doesn't need it can return.
+    storage.diskHooks.makeRoomAsync = (wanted) => (gentle.push(wanted), new Promise<number>((resolve) => (release = () => resolve(0))));
+    const went = await Promise.race([storage.roomFirst("/x", 0.3 * GB).then(() => "went"), Bun.sleep(200).then(() => "waited")]);
+    expect(went).toBe("went");
+    expect(gentle).toEqual([0.3 * GB + 15 * GB]);
+    // The import's own check that follows lets it go without a pass of its own on the thread.
+    expect(storage.admit("/x", 0.3 * GB, "This import")).toBeNull();
+    expect(sync).toEqual([]);
+    (release as (() => void) | null)?.();
+  });
+});
+
+test("a background import that wouldn't fit above the floor waits for the cleaner's pass, which is what ends it", async () => {
+  let free = storage.WORK_FLOOR_BYTES + 0.1 * GB;
+  let ended = false;
+  await onDisk({ free: () => free, total: 228 * GB }, async () => {
+    storage.diskHooks.makeRoomAsync = async () => {
+      await Bun.sleep(20);
+      free += 20 * GB;
+      return 20 * GB;
+    };
+    await storage.roomFirst("/x", 0.3 * GB).then(() => (ended = true));
+    expect(ended).toBe(true);
+    expect(free).toBeGreaterThan(20 * GB);
+  });
+});

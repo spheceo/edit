@@ -38,7 +38,8 @@
 // A cancel is kept here, not only told to the engine once: a run the engine hadn't registered yet (queued for a
 // worker, or starting between files) missed it and ran on with no job listed (#66's stray workers), so it's said again
 // every second until the run ends. The source and the chunk folder are pinned while it runs (file_pins.ts), and the
-// room the cleaned copy's import asks for is made first off the server's thread (storage.ts `roomFirst`).
+// room the cleaned copy's import asks for is asked off the server's thread, waited for only when the copy wouldn't fit
+// without it (storage.ts `roomFirst`: Dec 4, a clean sat at 100% for 20 minutes behind a cache pass it didn't need).
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
@@ -976,7 +977,7 @@ export async function adoptCleaned(
   // Sync clean-v2.json to R2 alongside the source when cloud is enabled.
   void cloudMedia.shareAnalysis(app, projectId).catch(() => {});
 
-  // Its proxy is made as it's imported: the room for it made first, off the server's thread (storage.ts `roomFirst`).
+  // Its proxy is made as it's imported: the room for it asked off the server's thread, waited for only when short (storage.ts `roomFirst`).
   await storage.roomFirst(app.store.cacheDir(), proxiesBytes([{ ...original, kind: "video" } as unknown as Parameters<typeof proxiesBytes>[0][number]]));
   // Import cleaned video into the project and swap video clips pointing to original (or prior cleaned copy).
   const [, addedIds, errors] = "path" in cleaned ? await importPaths(app, projectId, [cleaned.path], false, "clean") : await importMade(app, projectId, [cleaned.made], false, "clean");

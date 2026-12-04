@@ -10,7 +10,7 @@
 // SharedArrayBuffer: a few atomic stores).
 // The Worker looks every 5 s. When the beat is 60 s late, it writes one line
 // itself to the server's log (`[thread] stalled 60 s: …`), with the process's
-// resident memory, the heap at the last beat, and which threads used the
+// resident memory, the heap at its last reading (every 15 s), and which threads used the
 // processor meanwhile: on Linux each thread by name from /proc (JSC's
 // collector is `HeapHelper`, its compiler `JITWorker`, the server's own thread
 // `main`), on a Mac `ps -M`'s per-thread CPU (no names there: the main thread
@@ -47,6 +47,8 @@ const STALLED_MS = 60_000;
 const AGAIN_MS = 5 * 60_000;
 const CHECK_MS = 5_000;
 const BEAT_MS = 1_000;
+/** How often a beat also reads the heap's size (said in a stall's lines). */
+const HEAP_EVERY_MS = 15_000;
 
 let running: { stop: () => void } | null = null;
 
@@ -56,10 +58,16 @@ export function watch(options: WatchOptions): () => void {
   try {
     // [the last beat's time, the heap's size then, the longest gap between beats since the Worker last took it].
     const shared = new BigInt64Array(new SharedArrayBuffer(24));
+    // The heap's size is read every `HEAP_EVERY_MS`, not each beat: it walks the heap's blocks, and on an 8 GB M1 short
+    // of memory (pages of the heap swapped out) it was most of the JavaScript sampled in holds of seconds (Dec 4,
+    // "heapSize ← beat2", 30 to 86% of it).
+    let heapAt = Number.NEGATIVE_INFINITY;
     const beat = () => {
       const now = BigInt(Date.now());
       const gap = now - Atomics.exchange(shared, 0, now);
       if (gap > Atomics.load(shared, 2)) Atomics.store(shared, 2, gap);
+      if (Number(now) - heapAt < HEAP_EVERY_MS) return;
+      heapAt = Number(now);
       Atomics.store(shared, 1, BigInt(jsc.heapSize()));
     };
     Atomics.store(shared, 0, BigInt(Date.now()));
@@ -186,7 +194,7 @@ function watcher(stamp: (at: number) => string, human: (ms: number) => string): 
         // Not there: said without it.
       }
     }
-    return `resident ${size(process.memoryUsage.rss())}${peak}, JavaScript heap ${size(Number(Atomics.load(shared, 1)))} at its last beat`;
+    return `resident ${size(process.memoryUsage.rss())}${peak}, JavaScript heap ${size(Number(Atomics.load(shared, 1)))} at its last reading`;
   }
 
   function say(setup: Setup, level: "info" | "warn", message: string): void {

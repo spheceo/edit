@@ -1036,6 +1036,17 @@ function originalKeyOf(cache: string, home: string, path: string, downloads: Map
 /** A copy of an R2 object here (`<cache>/cloud/…`) untouched a week: let go though no project here uses it (see the top). */
 const staleCloudCopy = (cache: string, entry: Entry, now: number): boolean => entry.path.startsWith(`${join(cache, "cloud")}/`) && now - entry.at >= LET_GO_MS;
 
+/**
+ * A cleaned copy no project here uses (`<home>/media/<project>/cleaned/…`, ledger.ts `classifyMedia`): one a later
+ * clean of the same footage replaced (its project's media list dropped it, but a cloud project's copy stayed here as
+ * the original noted for its key), or one whose import failed. Edit's own render, made again by cleaning again: it goes
+ * at any pass once a day old (a clean's import reads it before any project names it), whether R2 holds it or not. One
+ * a project's media still names, by its path or by its cloud key, is that project's original, gone only once R2 holds
+ * it at its size, as any original (kenobi, Dec 4: 16 GB of them listed as going "when room is short", none ever taken).
+ */
+export const strayCleaned = (home: string, entry: Entry, now: number): boolean =>
+  entry.owners.length === 0 && entry.kind === "original" && /^[A-Za-z0-9_-]+\/cleaned\/[^/]+$/u.test(entry.path.startsWith(`${join(home, "media")}/`) ? entry.path.slice(join(home, "media").length + 1) : "") && now - entry.at >= DAY;
+
 /** HEADs asked of R2 in one pass at most (the rest wait for the next). */
 const CONFIRM_MOST = 200;
 
@@ -1121,6 +1132,8 @@ export async function confirmOriginals(
     for (const entry of group.files) {
       if (ledgerOf.tierOf(entry.kind) !== 2) continue;
       if (nobodys && !short && !staleCloudCopy(cache, entry, now)) continue;
+      // A stray cleaned copy goes without R2's word (`strayCleaned`): nothing to ask.
+      if (nobodys && strayCleaned(app.store.home, entry, now)) continue;
       if (group.state !== "done" && !nobodys && !resting && local.get(entry.path)?.source.original !== entry.path) continue;
       const key = originalKeyOf(cache, app.store.home, entry.path, downloads, surveyed.inUse);
       if (key !== null && cloud.validKey(key)) {
@@ -1496,8 +1509,9 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
     }
     // Nobody's untouched a week, the same way (see the top): only R2's copies (`<cache>/cloud/`), never a legacy preview
     // in a media folder, which may be the only copy of a project's footage whose file is on a drive not plugged in.
+    // Cleaned copies no project uses go too, at any pass (`strayCleaned`).
     for (const entry of groups.find((one) => one.state === "nobody's")?.files ?? []) {
-      if (staleCloudCopy(cache, entry, now) && (tierOf(entry) !== 2 || confirmed.has(entry.path))) yield* take(entry);
+      if (strayCleaned(app.store.home, entry, now) || (staleCloudCopy(cache, entry, now) && (tierOf(entry) !== 2 || confirmed.has(entry.path)))) yield* take(entry);
     }
     // Short of what's to be kept free: nobody's copies, the oldest first; then Script mode's copies; then the projects
     // not in work, whole, the one worked on longest ago first, each its derived copies and then its proxies.
@@ -2174,7 +2188,8 @@ export function cacheView(app: App, now = Date.now()): Promise<CacheView> {
           state: at?.state ?? (id === "" ? "nobody's" : "done"),
           last: at?.last ?? 0,
           opened: at?.opened ?? 0,
-          why: id === "" ? whyOf(undefined, undefined, now) : at === undefined ? "a project no longer here: goes at the next pass" : whyOf(at, inUse?.projects.get(id), now),
+          // Only what's Edit's to take goes (#71 follow-up: 16 GB said to go "when room is short" was never Edit's to take).
+          why: id === "" ? (one.copies === 0 ? "no project here uses these, but none are copies Edit takes (its own state, or files brought in): kept" : `${whyOf(undefined, undefined, now)}${one.copies < one.bytes ? ` (the rest isn't Edit's to take: its own state, or files brought in)` : ""}`) : at === undefined ? "a project no longer here: goes at the next pass" : whyOf(at, inUse?.projects.get(id), now),
         };
       });
       projects.sort((a, b) => b.bytes - a.bytes);

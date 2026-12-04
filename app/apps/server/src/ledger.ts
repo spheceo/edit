@@ -124,12 +124,17 @@ export function classifyCache(relative: string): Class {
   return keep("other");
 }
 
-/** What a file at `relative` under `<home>/media` is: Edit's own downloads of originals, else a project's own media (never evicted by state). */
+/** What a file at `relative` under `<home>/media` is: Edit's own downloads of originals and cleaned copies, else a project's own media (never evicted by state). */
 export function classifyMedia(relative: string): Class {
   const download = /^(?:([A-Za-z0-9_-]+)\/)?drive\/(?:youtube\/)?[A-Za-z0-9_-]{6,}\/[^/]+$/.exec(relative);
   if (download !== null && download[1] !== "drive") return { kind: "original", project: download[1] ?? null, evictable: true };
-  const [project, folder] = relative.split("/");
+  const [project, folder, ...rest] = relative.split("/");
   const id = project !== undefined && ID.test(project) ? project : null;
+  // A cleaned copy (clean.ts: `<project>/cleaned/<name> (cleaned <stamp>).mp4`): Edit's own render, whose project is
+  // whichever uses it (by its path, or as the original noted for its cloud key: cache_cleanup.ts `attribute`), not its
+  // folder's. Until Dec 4 it was "other", never taken: every re-clean's copy and a clean's that failed at import stayed
+  // for good (kenobi: 16 GB no project used, and a pass for room freed 0 B).
+  if (folder === "cleaned" && id !== null && rest.length === 1) return { kind: "original", project: null, evictable: true };
   if (folder === "effect-renders") return { kind: "effects", project: id, evictable: false };
   if (folder === "smooth") return { kind: "derived", project: id, evictable: false };
   return { kind: "other", project: id, evictable: false };

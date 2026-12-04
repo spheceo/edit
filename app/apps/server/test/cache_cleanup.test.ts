@@ -1055,3 +1055,62 @@ test("edit cache clean says which files of a let-go project stay and why, each r
     cleanup();
   }
 });
+
+test("cleaned copies no project uses go at any pass once a day old; one a project still names goes only once R2 holds it, or never when it has no cloud copy (#71 follow-up)", async () => {
+  // kenobi, Dec 4: 16 GB under "(none) no project here uses these: goes when room is short", every re-clean's copy and
+  // an 847 MB one whose import failed, and `edit cache clean` freed 0 B with the disk short (they were never Edit's to take).
+  const { store, app, cleanup } = fixtureHome("cache-stray-cleaned");
+  try {
+    const cache = store.cacheDir();
+    const day = 24 * 3600 * 1000;
+    const write = (path: string, bytes: number, ago: number) => {
+      fs.mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+      fs.writeFileSync(path, Buffer.alloc(bytes));
+      const at = (Date.now() - ago) / 1000;
+      fs.utimesSync(path, at, at);
+      return path;
+    };
+    // A done cloud project: its cleaned copy is its media's original, noted here for its cloud key.
+    const cloudy = await cloudProject(store, "cloudy", Date.now() - 20 * day);
+    const named = write(`${store.home}/media/${cloudy.id}/cleaned/clip (cleaned abc1).mp4`, 4000, 3 * day);
+    const key = "edit/originals/sha256/cleanedaaaa/clip (cleaned abc1).mp4";
+    await store.update(cloudy.id, "test", (project) => {
+      project.media.push({ id: "m2", name: "clip (cleaned abc1).mp4", path: `${cache}/cloud/originals/sha256/cleanedaaaa/x.mp4`, kind: "video", duration: 1, width: 2, height: 2, fps: 30, has_audio: true,
+        cloud: { source: "sha256:cleanedaaaa", original: key, proxy: key, size: 4000 } });
+    });
+    fs.utimesSync(`${store.home}/projects/${cloudy.id}.json`, (Date.now() - 20 * day) / 1000, (Date.now() - 20 * day) / 1000);
+    cloudMedia.writeLocalOriginals(cache, { [key]: { path: named, size: 4000, mtime_ms: Date.now() - 3 * day } });
+    // Copies the re-cleans replaced, and one whose import failed: no project names them.
+    const replaced = write(`${store.home}/media/${cloudy.id}/cleaned/clip (cleaned abc0).mp4`, 5000, 3 * day);
+    const failed = write(`${store.home}/media/p1796019210380-29410/cleaned/clip (cleaned mx8i9psy).mp4`, 6000, 2 * day);
+    // One made an hour ago (its import may be reading it) stays.
+    const fresh = write(`${store.home}/media/${cloudy.id}/cleaned/clip (cleaned abc2).mp4`, 7000, 3600 * 1000);
+    // A project only here plays its cleaned copy by its path: never Edit's to drop (no cloud copy).
+    const live = store.create("local", { width: 1920, height: 1080, fps: 30 });
+    const own = write(`${store.home}/media/${live.project.id}/cleaned/own (cleaned q1).mp4`, 3000, 30 * day);
+    await store.update(live.project.id, "test", (project) => {
+      project.media.push({ id: "m1", name: "own.mp4", path: own, kind: "video", duration: 1, width: 2, height: 2, fps: 30, has_audio: true });
+    });
+    fs.utimesSync(`${store.home}/projects/${live.project.id}.json`, (Date.now() - 30 * day) / 1000, (Date.now() - 30 * day) / 1000);
+    const view = await cacheView(app);
+    expect(view.projects.find((one) => one.id === "")).toMatchObject({ copies: 11_000 + 7000 });
+    // Plenty of room, R2 not holding the named one: the strays go, the rest stay.
+    const asked: string[] = [];
+    let done = await cleanNow(app, {}, Date.now(), async (one) => (asked.push(one), null));
+    expect([replaced, failed].map((path) => fs.existsSync(path))).toEqual([false, false]);
+    expect([named, fresh, own].map((path) => fs.existsSync(path))).toEqual([true, true, true]);
+    expect(asked).toContain(key);
+    expect(done.held.map((one) => one.why)).toContain("R2 doesn't have it: edit cloud backfill <project> puts it up");
+    // R2 holds the named one at its size: it goes, and its note with it.
+    done = await cleanNow(app, {}, Date.now(), async (one) => (one === key ? { size: 4000 } : null));
+    expect(fs.existsSync(named)).toBe(false);
+    expect(cloudMedia.readLocalOriginals(cache)[key]).toBeUndefined();
+    expect([fresh, own].map((path) => fs.existsSync(path))).toEqual([true, true]);
+    // However short the room, the project's own copy with no cloud copy stays.
+    cleanCache(app, false, Date.now(), { freeBytes: 9e12, free: 1e12 });
+    expect(fs.existsSync(own)).toBe(true);
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});

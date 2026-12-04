@@ -147,13 +147,53 @@ fn load_named(spec: &Path) -> Result<(PathBuf, Arc<Inpainter>)> {
 }
 
 /// Per-method operation counts recorded by a [`FramePipeline`] run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PipelineStats {
     pub math: usize,
     pub texture: usize,
     pub smooth: usize,
     pub inpaint: usize,
     pub kept: usize,
+    /// The same per overlay (its id), so a bad pick on one box shows without a frame-by-frame
+    /// search (#68).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub regions: std::collections::BTreeMap<String, RegionStats>,
+}
+
+/// One overlay's counts in [`PipelineStats::regions`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RegionStats {
+    pub math: usize,
+    pub texture: usize,
+    pub smooth: usize,
+    pub inpaint: usize,
+}
+
+impl PipelineStats {
+    /// Add `other`'s counts to these.
+    pub fn add(&mut self, other: &PipelineStats) {
+        self.math += other.math;
+        self.texture += other.texture;
+        self.smooth += other.smooth;
+        self.inpaint += other.inpaint;
+        self.kept += other.kept;
+        for (id, r) in &other.regions {
+            let m = self.regions.entry(id.clone()).or_default();
+            m.math += r.math;
+            m.texture += r.texture;
+            m.smooth += r.smooth;
+            m.inpaint += r.inpaint;
+        }
+    }
+}
+
+/// Which count a fill goes to.
+#[derive(Clone, Copy)]
+enum Count {
+    Math,
+    Texture,
+    Smooth,
+    Inpaint,
 }
 
 /// Lightweight local scene metrics around an overlay box, used by [`Method::Auto`] to decide
@@ -366,7 +406,9 @@ impl FramePipeline {
             let (w, h) = frame_size;
             let mut timed = vec![];
             let mut statics = vec![];
-            for d in &detections {
+            // A box drawn by hand gets no plate: what was there before its start time is often
+            // the watermark itself, which came back as a ghost (#68).
+            for d in detections.iter().filter(|d| !d.manual) {
                 if d.spans.is_empty() {
                     if let Some((r, _)) = detection_mask_at(d, w, h, 0.0, None) {
                         statics.push(r);
@@ -377,7 +419,12 @@ impl FramePipeline {
                     }
                 }
             }
-            Still::new(frame_size, &timed, &statics)
+            Still::new(
+                frame_size,
+                &timed,
+                &statics,
+                detections.iter().any(|d| d.manual),
+            )
         } else {
             None
         };
@@ -412,7 +459,7 @@ impl FramePipeline {
 
     /// Running per-method operation counts (useful for inspecting how [`Method::Auto`] routed frames).
     pub fn stats(&self) -> PipelineStats {
-        self.stats
+        self.stats.clone()
     }
 
     /// Attach a GPU compute runner for neural inpainting (when `Some`, [`push_batched`]
@@ -611,7 +658,7 @@ impl FramePipeline {
             let active = is_detection_active(&self.detections[idx], t);
             let resolved = self.resolve_effective_for_frame(idx, t, frame);
             if active {
-                self.record_stat(resolved);
+                self.record_stat(idx, resolved);
             }
             match resolved {
                 Effective::Keep => {}
@@ -698,7 +745,7 @@ impl FramePipeline {
             let active = is_detection_active(&self.detections[idx], t);
             let resolved = self.resolve_effective_for_frame(idx, t, &out);
             if active {
-                self.record_stat(resolved);
+                self.record_stat(idx, resolved);
             }
             match resolved {
                 Effective::Keep => {}
@@ -794,7 +841,7 @@ impl FramePipeline {
                 let active = is_detection_active(&self.detections[idx], t);
                 let resolved = self.resolve_effective_for_frame(idx, t, frame);
                 if active {
-                    self.record_stat(resolved);
+                    self.record_stat(idx, resolved);
                 }
                 match resolved {
                     // Done above, in time order.
@@ -954,6 +1001,9 @@ impl FramePipeline {
         // Letter by letter, a fill is made from the scene right beside each stroke; other
         // frames' pixels there are other words (yellow left in the strokes, Dec 3).
         let letters = mask_has_gaps(rect, mask);
+        // …and smooth: texture mirrors what's beside a stroke into it, and beside a stroke can
+        // be a word the detector missed (a mirrored "on the," over a camera's caption, Dec 4).
+        let with_texture = with_texture && !letters;
         let r = if letters {
             0
         } else {
@@ -1014,7 +1064,7 @@ impl FramePipeline {
             let mut filled = self.original(around).clone();
             let texture = self.instant_is_texture(idx, t, around);
             if self.inpainter.is_some() && !texture {
-                self.stats.inpaint += 1;
+                self.count(idx, Count::Inpaint);
                 self.model_fill(idx, around, &mut filled);
             } else {
                 self.instant_fill(idx, around, &mut filled, texture);
@@ -1025,11 +1075,14 @@ impl FramePipeline {
         if decision.needs_instant_fill() {
             // Instant, every frame, where it moves.
             let texture = self.instant_is_texture(idx, t, around);
-            if texture {
-                self.stats.texture += 1;
-            } else {
-                self.stats.smooth += 1;
-            }
+            self.count(
+                idx,
+                if texture {
+                    Count::Texture
+                } else {
+                    Count::Smooth
+                },
+            );
             match (around, still.fill_columns(rect, &decision)) {
                 // Only the strips that need it (someone moving through a subtitle).
                 (Around::Window(center), Some((x0, x1))) => {
@@ -1047,7 +1100,7 @@ impl FramePipeline {
                 _ => self.instant_fill(idx, around, out, texture),
             }
         } else {
-            self.stats.math += 1;
+            self.count(idx, Count::Math);
         }
         still.paste(idx, rect, &decision, out);
         self.still = Some(still);
@@ -1099,7 +1152,10 @@ impl FramePipeline {
         let edge_margin = (frame.h / 32).max(10);
         let clear_of_edges = rect.1 > edge_margin && rect.3 + edge_margin < frame.h;
         // Vertical texture mirroring scrambles what's behind a tall or static overlay.
+        // Never for a hand-drawn box: what's beside it is often more of the watermark, mirrored
+        // in ("BODY" beside BODYCAM GOAT, #68).
         let thin_band = !d.spans.is_empty()
+            && !d.manual
             && clear_of_edges
             && (rw / rh) >= 2.8
             && (rh / frame.h.max(1) as f32) <= 0.12;
@@ -1219,16 +1275,32 @@ impl FramePipeline {
         self.plan.base_method(idx) == Method::Math || self.plan.may_use(Method::Math)
     }
 
-    fn record_stat(&mut self, eff: Effective) {
+    fn record_stat(&mut self, idx: usize, eff: Effective) {
         match eff {
             Effective::Keep => self.stats.kept += 1,
             // Counted by `apply_still`, by what each frame was filled with.
             Effective::Still => {}
-            Effective::MathStatic | Effective::MathSubs => self.stats.math += 1,
-            Effective::Texture => self.stats.texture += 1,
-            Effective::Smooth => self.stats.smooth += 1,
-            Effective::Inpaint => self.stats.inpaint += 1,
+            Effective::MathStatic | Effective::MathSubs => self.count(idx, Count::Math),
+            Effective::Texture => self.count(idx, Count::Texture),
+            Effective::Smooth => self.count(idx, Count::Smooth),
+            Effective::Inpaint => self.count(idx, Count::Inpaint),
         }
+    }
+
+    fn count(&mut self, idx: usize, c: Count) {
+        let r = self
+            .stats
+            .regions
+            .entry(self.detections[idx].id.clone())
+            .or_default();
+        let (total, one) = match c {
+            Count::Math => (&mut self.stats.math, &mut r.math),
+            Count::Texture => (&mut self.stats.texture, &mut r.texture),
+            Count::Smooth => (&mut self.stats.smooth, &mut r.smooth),
+            Count::Inpaint => (&mut self.stats.inpaint, &mut r.inpaint),
+        };
+        *total += 1;
+        *one += 1;
     }
 
     fn resolve_effective_for_frame(&mut self, idx: usize, t: f64, frame: &Frame) -> Effective {
@@ -1259,7 +1331,10 @@ impl FramePipeline {
                 }
             }
             Method::Auto if self.still.is_some() => {
+                // A hand-drawn box is loose: un-blending assumes it is the mark's exact shape
+                // and left a ghost and black splotches on one (#68).
                 if is_static
+                    && !self.detections[idx].manual
                     && self.math_statics[idx]
                         .as_ref()
                         .is_some_and(|r| r.is_clean_translucent())
@@ -1270,6 +1345,13 @@ impl FramePipeline {
                 Effective::Still
             }
             Method::Auto => {
+                if self.detections[idx].manual {
+                    return if self.inpainter.is_some() {
+                        Effective::Inpaint
+                    } else {
+                        Effective::Smooth
+                    };
+                }
                 if is_static {
                     if self.math_statics[idx]
                         .as_ref()
@@ -2364,10 +2446,11 @@ fn detection_masks_at(
         // outer box edge so the dark plate border isn't left behind or smudged into the fill
         // (a few pixels more than found: a box's edge line or shadow stopped the search short and
         // was left as a thin line, Dec 3 Mac trial).
-        let mut boxed = false;
-        if let Some(f) = frame {
+        let mut boxed = d.manual;
+        if let Some(f) = frame.filter(|_| !d.manual) {
             if let Some(plate) = expand_subtitle_plate(f, b) {
-                let m = ((3.0 * h as f64 / 1080.0).round() as usize).max(2);
+                // (3 px at 1080p still left it at 480p, where that came to 2, Dec 4.)
+                let m = ((5.0 * h as f64 / 1080.0).round() as usize).max(4);
                 boxed = true;
                 padded = (
                     padded.0.min(plate.0.saturating_sub(m)),
@@ -2649,6 +2732,7 @@ mod tests {
                 end: 10.0,
                 bbox,
             }],
+            manual: false,
         };
         let sel = [&d];
         let plan = RemoveOptions::default()
@@ -2725,6 +2809,7 @@ mod tests {
                 end: 10.0,
                 bbox,
             }],
+            manual: false,
         };
         let sel = [&d];
         let plan = RemoveOptions::default()
@@ -2845,6 +2930,7 @@ mod tests {
             frame: (854, 480),
             pixels: vec![],
             spans: vec![],
+            manual: false,
         };
         let subs = Detection {
             kind: crate::Kind::Subs,
@@ -2859,6 +2945,7 @@ mod tests {
                 end: 4.0,
                 bbox: (140, 390, 500, 414),
             }],
+            manual: false,
         };
         let opts = crate::RemoveOptions {
             subs_expand: 8,
@@ -2898,6 +2985,7 @@ mod tests {
                 .flat_map(|y| (16..80).map(move |x| y * w + x))
                 .collect(),
             spans: vec![],
+            manual: false,
         };
         let opts = crate::RemoveOptions {
             method: Method::Auto,

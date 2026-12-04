@@ -171,6 +171,8 @@ export interface CleanStats {
   smooth: number;
   inpaint: number;
   kept: number;
+  /** The same per overlay id, so a bad pick on one box shows (#68). */
+  regions?: Record<string, { math: number; texture: number; smooth: number; inpaint: number }>;
 }
 
 export interface CleanOutput {

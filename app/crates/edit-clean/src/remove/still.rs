@@ -178,12 +178,14 @@ struct Kept {
 impl Still {
     /// `timed`: (start, end, box) per subtitle span; `statics`: static overlays' boxes; both in
     /// frame pixels at `(w, h)`.
+    /// `any`: there are overlays to fill even if none has a plate (only hand-drawn boxes).
     pub(crate) fn new(
         (w, h): (usize, usize),
         timed: &[(f64, f64, Rect)],
         statics: &[Rect],
+        any: bool,
     ) -> Option<Self> {
-        if w < 16 || h < 16 || (timed.is_empty() && statics.is_empty()) {
+        if w < 16 || h < 16 || !(any || !timed.is_empty() || !statics.is_empty()) {
             return None;
         }
         let ring_px = (h / 90).max(4);
@@ -897,7 +899,7 @@ mod tests {
     #[test]
     fn a_still_shot_is_filled_with_what_was_behind_the_subtitle() {
         let text = (100, 140, 220, 156);
-        let mut still = Still::new((320, 180), &[(2.0, 4.0, text)], &[]).unwrap();
+        let mut still = Still::new((320, 180), &[(2.0, 4.0, text)], &[], false).unwrap();
         let mut last = None;
         for i in 0..150 {
             let t = i as f64 / 30.0;
@@ -926,7 +928,7 @@ mod tests {
     #[test]
     fn a_strip_whose_ring_changed_asks_for_a_fill_and_a_kept_fill_is_reused() {
         let text = (100, 140, 220, 156);
-        let mut still = Still::new((320, 180), &[(1.0, 5.0, text)], &[]).unwrap();
+        let mut still = Still::new((320, 180), &[(1.0, 5.0, text)], &[], false).unwrap();
         let hole = vec![true; 120 * 16];
         for i in 0..20 {
             still.observe(&scene(i as f64 / 30.0, None));
@@ -960,7 +962,7 @@ mod tests {
     #[test]
     fn a_moving_scene_is_filled_every_frame() {
         let rect = (20, 20, 80, 40);
-        let mut still = Still::new((320, 180), &[], &[rect]).unwrap();
+        let mut still = Still::new((320, 180), &[], &[rect], false).unwrap();
         let hole = vec![true; 60 * 20];
         let mut moving_seen = false;
         for i in 0..60 {

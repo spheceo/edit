@@ -912,11 +912,7 @@ fn clean_video_inner(
     let mut total_stats = PipelineStats::default();
     let mut chunk_files = Vec::with_capacity(ordered.len());
     for (_, path, st) in ordered {
-        total_stats.math += st.math;
-        total_stats.texture += st.texture;
-        total_stats.smooth += st.smooth;
-        total_stats.inpaint += st.inpaint;
-        total_stats.kept += st.kept;
+        total_stats.add(&st);
         chunk_files.push(path);
     }
 

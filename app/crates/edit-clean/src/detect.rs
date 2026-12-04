@@ -83,6 +83,10 @@ pub struct Detection {
     /// Text that comes and goes: when and where it's on screen. Empty for static overlays.
     #[serde(default)]
     pub spans: Vec<Span>,
+    /// A box drawn by hand (`--add`), not found: its timing and shape are a person's guess, so
+    /// nothing about it is trusted the way a detected subtitle's is (#68).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
 }
 
 /// One appearance of a piece of text: on screen from `start` to `end` seconds, inside `bbox`.
@@ -595,6 +599,7 @@ pub fn detect_with_ignored_color(
             frame: (w, h),
             pixels,
             spans: vec![],
+            manual: false,
         });
     }
     Ok((detections, ignored))
@@ -1200,6 +1205,7 @@ pub fn detect_text_with_options(
             frame,
             pixels: vec![],
             spans,
+            manual: false,
         });
     }
     detections
@@ -1461,6 +1467,7 @@ mod tests {
             frame: (854, 480),
             pixels: vec![1],
             spans: vec![],
+            manual: false,
         }
     }
 

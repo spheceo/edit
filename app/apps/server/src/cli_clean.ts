@@ -34,6 +34,7 @@ import {
   type CleanEncoder,
   type CleanRemoveOptions,
   type CleanSmoothOptions,
+  type CleanStats,
 } from "./native/index.ts";
 import * as tools from "./tools.ts";
 
@@ -422,6 +423,7 @@ export async function run(args: string[]): Promise<void> {
       console.log(
         `✓ saved ${out.output} (${hw ? `${hw} | ` : ""}${out.chunks_total} chunks: ${out.chunks_cleaned} cleaned, ${out.chunks_reused} cached, ${out.chunks_copied} untouched | inpaint=${s.inpaint} texture=${s.texture} smooth=${s.smooth} math=${s.math} kept=${s.kept})`,
       );
+      for (const line of regionLines(s)) console.log(`  ${line}`);
     }
     return;
   }
@@ -471,8 +473,17 @@ export async function run(args: string[]): Promise<void> {
       console.log(
         `✓ ${item.name} -> ${item.cleanedMediaId} (${item.clipsUpdated} clip${item.clipsUpdated === 1 ? "" : "s"} updated | ${item.chunksTotal} chunks: ${item.chunksCleaned} cleaned, ${item.chunksReused} cached, ${item.chunksCopied} untouched${item.chunksUnused ? `, ${item.chunksUnused} not played so left as they are` : ""} | inpaint=${s.inpaint} texture=${s.texture} smooth=${s.smooth} math=${s.math} kept=${s.kept})`,
       );
+      for (const line of regionLines(s)) console.log(`  ${line}`);
       // What the clean skipped or touched besides (a detection cropped out by a zoom, stills grabbed again, effects gone stale).
       for (const note of item.notes ?? []) console.log(`  ${note}`);
     }
   }
+}
+
+/** One line per overlay: how its frames were filled ("logo1: inpaint=40 smooth=1200"), so a bad pick on one box shows (#68). */
+export function regionLines(s: CleanStats): string[] {
+  return Object.entries(s.regions ?? {}).map(([id, r]) => {
+    const parts = (["inpaint", "texture", "smooth", "math"] as const).filter((k) => r[k] > 0).map((k) => `${k}=${r[k]}`);
+    return `${id}: ${parts.join(" ") || "nothing filled"}`;
+  });
 }

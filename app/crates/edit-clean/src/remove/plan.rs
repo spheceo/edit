@@ -280,6 +280,7 @@ impl CustomRegion {
             frame: (fw, fh),
             pixels: vec![],
             spans,
+            manual: true,
         }
     }
 
@@ -747,6 +748,7 @@ mod tests {
             frame: (640, 360),
             pixels: vec![],
             spans: vec![],
+            manual: false,
         }
     }
 

@@ -1298,6 +1298,7 @@ mod tests {
                 end: 2.0,
                 bbox: (100, 130, 220, 150),
             }],
+            manual: false,
         };
         let mut rem = SmoothRemover::fit((w, h), &[&d], SmoothOptions::default()).unwrap();
         rem.apply(&mut f);
@@ -1330,6 +1331,7 @@ mod tests {
             frame: (w, h),
             pixels: vec![],
             spans: vec![],
+            manual: false,
         };
         let rem = SmoothRemover::fit(
             (w, h),

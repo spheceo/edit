@@ -42,7 +42,7 @@ pub use inpaint::{Inpainter, Scratch, BUILTIN_MODELS};
 pub use inpaint_gpu::GpuInpainter;
 pub use pipeline::{
     expand_subtitle_plate, load_model_for_plan, measure_scene_metrics, prefer_texture_in_auto,
-    FramePipeline, PipelineStats, SceneMetrics, DEFAULT_MODEL_NAME,
+    FramePipeline, PipelineStats, RegionStats, SceneMetrics, DEFAULT_MODEL_NAME,
 };
 pub use remove::{
     parse_custom_region, parse_override, parse_range_override, parse_time, smooth_fill_region,
@@ -247,6 +247,7 @@ mod tests {
                     bbox: (40, 120, 200, 144),
                 },
             ],
+            manual: false,
         }];
 
         let custom = parse_custom_region("0.1,0.1,0.3,0.2@48-55=smooth").unwrap();

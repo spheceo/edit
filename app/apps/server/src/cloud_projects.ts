@@ -52,7 +52,10 @@
 // turn or a script import runs on it here. It holds until the lock goes, and
 // a restart keeps it while the lock is held. A project made here is worked on
 // from the start. The editor closing on a project nobody worked on lets the
-// lock go at once, as nothing of Edit's own was started to keep it.
+// lock go at once, as nothing of Edit's own was started to keep it. An export
+// asked here with no window open (`edit export`, a review link) takes the lock
+// nobody holds, as a change would, and keeps it while it waits on its renders
+// (`askedHere`, Dec 4): never another computer's.
 //
 // Rust ran the network calls on blocking threads; here they're awaited. The
 // store's `mayWrite` is async, so the store re-checks the rev after it.
@@ -812,6 +815,26 @@ export class Cloud implements CloudHook {
     if (!worked) return;
     this.persist();
     this.nowWorked(id);
+  }
+
+  /**
+   * `asked`, and the lock taken for it when nobody holds it (Dec 4, nightly-112: `edit` making 5z2se's review link with
+   * no window open waited out key-37's render, already drawn, then was told it "goes into the edit once it's open on
+   * this computer", and only went through after `edit open`). An export asked here is someone working on it here, as a
+   * change of theirs would be: the lock is taken as a write takes it (`mayWrite`: never from another computer, newer
+   * cloud version brought down first), so the render is placed into the project and pushed like any of Edit's own work,
+   * reaching a teammate's open copy through sync and found rendered when it's opened here later. Another computer's
+   * lock, or no answer from the cloud, leaves it as `asked` does.
+   */
+  async askedHere(id: string): Promise<void> {
+    this.asked(id);
+    const entry = this.projects.get(id);
+    if (!this.on() || entry === undefined || !entry.asking || entry.lock.kind !== "unknown") return;
+    try {
+      await this.mayWrite(id);
+    } catch (error) {
+      diag.info("cloud", `${id}: an export asked here couldn't take its lock: ${diag.messageOf(error)}`);
+    }
   }
 
   /** What waited for someone to work on `id` here (an effect's render, its stand-in) may go now (`hooks.held`). */

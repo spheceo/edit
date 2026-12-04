@@ -525,8 +525,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
         (error: unknown) => diag.warn("broll", `looking for RIFE: ${diag.messageOf(error)}`),
       );
     }
-    // The cache kept by each project's state; a project with an effect rendering is in work.
-    busy.registerProjectWork((id) => effects.renderingLine(id) !== null);
+    // The cache kept by each project's state; a project with an effect rendering, or an export waiting on one, is in work.
+    busy.registerProjectWork((id) => effects.renderingLine(id) !== null || effects.waitingHere(id));
     phase("cache cleaning", () => startCleaning(app));
     // The farm's boat.dev machines, on the one machine set up to drive them (farm/boat.ts).
     startBoat(app);

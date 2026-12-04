@@ -271,6 +271,59 @@ test("a render for a cloud project this computer doesn't hold is never saved int
   }
 }, 30_000);
 
+test("an export of a cloud project nobody holds, asked with no window open, takes its lock and puts its drawn render into the edit; the lock is kept while it waits (Dec 4, nightly-112: 5z2se's review link waited on `edit open`)", async () => {
+  const { Cloud } = await import("../src/cloud_projects.ts");
+  const seams = await import("../src/seams.ts");
+  const tools = await import("../src/tools.ts");
+  const { app, cleanup } = fixtureHome("effect-render-headless-export");
+  const id = app.store.create("5z2se", { width: 320, height: 180, fps: 30 }).project.id;
+  let held = false;
+  const waitingWhenTaken: boolean[] = [];
+  const cloud = Object.assign(Object.create(Cloud.prototype) as InstanceType<typeof Cloud>, {
+    status: () => ({ cloud: true, on: true, lock: held ? "held" : "unknown" }),
+    holdsHere: () => held,
+    // The export asks here: the lock nobody holds is taken for it (cloud_projects.test.ts has the real one).
+    askedHere: async () => {
+      waitingWhenTaken.push(effects.waitingHere(id));
+      held = true;
+    },
+    mayWrite: async () => {},
+    wrote: () => {},
+    created: () => {},
+  });
+  (app.store as unknown as { cloudHook: unknown }).cloudHook = cloud;
+  const cloudCopy = { source: "sha256:ab", original: `edit/exports/${id}/effect-key-37-000000000000.mp4`, proxy: `edit/exports/${id}/effect-key-37-000000000000.mp4`, size: 1 };
+  const up = spyOn(seams.cloudMedia, "renderUp").mockImplementation(async (_app, _id, _path, probe, name) => ({ path: "/cache/cloud/exports/key-37.mp4", name, probe, cloud: cloudCopy }));
+  const placed = spyOn(seams.cloudMedia, "renderPlaced").mockImplementation(async () => {});
+  try {
+    code(app, id, "key-37", "<p>key</p>");
+    const still = join(app.store.uploadsDir(id), "key-37.png");
+    fs.mkdirSync(app.store.uploadsDir(id), { recursive: true });
+    fs.writeFileSync(still, "");
+    await app.store.update(id, "test", (project) => {
+      project.tracks.push({ id: "v9", kind: "video", name: "v9", hidden: false, muted: false, locked: false } as unknown as Project["tracks"][number]);
+      project.media.push({ id: "m1", name: "key-37", path: still, kind: "image", duration: 0.5, width: 320, height: 180, fps: 30, has_audio: false, effect: "key-37" } as Media);
+      project.clips.push({ id: "c1", type: "video", track: "v9", start: 0, duration: 15, media: "m1", source_in: 0, speed: 1 } as Project["clips"][number]);
+    });
+    // Rendered already (its video in the renders' folder), the project never opened here.
+    const key = effects.list(app.store, id).find((one) => one.name === "key-37")!.key;
+    const out = join(app.store.uploadsDir(id), "effect-renders", `key-37-${key}.mp4`);
+    fs.mkdirSync(join(app.store.uploadsDir(id), "effect-renders"), { recursive: true });
+    await tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=0.5", "-c:v", "libx264", "-pix_fmt", "yuv420p", out]);
+
+    await effects.waitForRenders(app, id, 20_000);
+    expect(app.store.get(id)!.project.media.find((one) => one.id === "m1")).toMatchObject({ path: "/cache/cloud/exports/key-37.mp4", cloud: cloudCopy, effect_key: key, kind: "video" });
+    expect(effects.notReady(app.store, app.store.get(id)!.project)).toBeNull();
+    // Kept while it waited (busy.ts `keepsLock` reads it, serve.ts), not after.
+    expect(waitingWhenTaken[0]).toBe(true);
+    expect(effects.waitingHere(id)).toBe(false);
+  } finally {
+    up.mockRestore();
+    placed.mockRestore();
+    cleanup();
+  }
+}, 30_000);
+
 test("a frame showing an effect whose render isn't of its code says so with the picture, with how far its render is; one elsewhere on the timeline isn't named (Dec 1, #31: frames silently showed case-papers' cut-ins without it for 25 minutes)", async () => {
   const { app, cleanup } = fixtureHome("effect-pending-at");
   const id = app.store.create("Woman Swears", { width: 1920, height: 1080, fps: 30 }).project.id;

@@ -2529,13 +2529,30 @@ function editingHere(app: App, project: string): boolean {
   }
 }
 
-/** Someone here waits on `project`'s graphics (an export, a look): it's worked on here from now (cloud_projects.ts `asked`). */
-function askedHere(app: App, project: string): void {
+/**
+ * Someone here waits on `project`'s graphics (an export, a look): it's worked on here from now, its lock taken when
+ * nobody holds it, so what's rendered lands in it with no window open (cloud_projects.ts `askedHere`, Dec 4).
+ */
+async function askedHere(app: App, project: string): Promise<void> {
+  let cloud: ReturnType<typeof cloudProjects.cloudOf>;
   try {
-    cloudProjects.cloudOf(app)?.asked(project);
+    cloud = cloudProjects.cloudOf(app);
   } catch {
     // No cloud here (tests): every project is this computer's.
+    return;
   }
+  await cloud?.askedHere(project);
+}
+
+/** Exports here waiting on a project's graphics, by project: each keeps a lock it took for them (`waitingHere`). */
+const exportWaits = new Map<string, number>();
+
+/**
+ * Whether an export here waits on `project`'s graphics: Edit's own work that keeps its lock while it does (serve.ts's
+ * `busy.registerProjectWork`), so a lock taken for a headless export isn't let go before its first render is under way.
+ */
+export function waitingHere(project: string): boolean {
+  return (exportWaits.get(project) ?? 0) > 0;
 }
 
 /**
@@ -4105,7 +4122,7 @@ export async function startRenders(
   const fresh = scoped.filter((one) => one.fresh).map((one) => one.name);
   const todo = scoped.filter((one) => !one.fresh);
   if (todo.length === 0) return { started: [], rendering: [], fresh, failed: [] };
-  askedHere(app, project);
+  await askedHere(app, project);
   const only = effectName === undefined ? undefined : new Set([effectName]);
   await readyToRender(app, project, only);
   const after = needed(app.store, project).filter((one) => !one.fresh && (effectName === undefined || one.name === effectName));
@@ -4336,8 +4353,15 @@ async function preparedFor(work: Promise<void>, limitMs: number, signal?: AbortS
  */
 export async function waitForRenders(app: App, project: string, limitMs: number, signal?: AbortSignal, range?: readonly [number, number] | null): Promise<void> {
   const until = Date.now() + limitMs;
-  // Asked here: the project is worked on here, so its renders may land in it (cloud_projects.ts `asked`, #43).
-  askedHere(app, project);
+  exportWaits.set(project, (exportWaits.get(project) ?? 0) + 1);
+  // Asked here: the project is worked on here, so its renders may land in it (cloud_projects.ts `asked`, #43), its lock
+  // taken for them when nobody holds it (no window open: `askedHere`).
+  try {
+    await askedHere(app, project);
+  } catch (error) {
+    leaveWait(project);
+    throw error;
+  }
   // Every render it waits on is waited on from now (render_turns.ts: it goes ahead of renders nobody waits on, another
   // project's long one giving way at its next chunk), started now if it isn't under way.
   const held: (() => void)[] = [];
@@ -4355,7 +4379,7 @@ export async function waitForRenders(app: App, project: string, limitMs: number,
     const rounds = needed(app.store, project).length + 2;
     for (let round = 0; round < rounds; round++) {
       // Asked again each round: its lock may have come since (an export asked as the project opened).
-      if (round > 0) askedHere(app, project);
+      if (round > 0) await askedHere(app, project);
       const live = app.store.get(project);
       const only = range === undefined || range === null || live === null ? undefined : graphicsIn(app.store, live.project, range);
       await trace.step("made ready", () => preparedFor(readyToRender(app, project, only), limitMs, signal), { silent: true, attrs: { round: round + 1 } });
@@ -4393,7 +4417,15 @@ export async function waitForRenders(app: App, project: string, limitMs: number,
   } finally {
     signal?.removeEventListener("abort", abortWait);
     for (const done of held) done();
+    leaveWait(project);
   }
+}
+
+/** An export's wait on `project`'s graphics ended (`exportWaits`). */
+function leaveWait(project: string): void {
+  const left = (exportWaits.get(project) ?? 1) - 1;
+  if (left > 0) exportWaits.set(project, left);
+  else exportWaits.delete(project);
 }
 
 /**
@@ -4455,7 +4487,7 @@ export async function remake(project: string, name: string, key: string, unreada
   if (current === null) throw new Error(`the ${name} effect's render isn't on this computer and its code isn't either: open the project where it was made`);
   if (!sameCode(project, name, key, current)) throw new Error(`The ${name} effect is still rendering: export again in a minute or two.`);
   // An export waits on it: it goes first, and lands in the project it's asked here for.
-  askedHere(app, project);
+  await askedHere(app, project);
   // Drawn again though its render is of its code: what it's given from the timeline (what's beneath it) is made first,
   // as it isn't for a render that's current (effect_inputs.ts `beneath`, the #43 review).
   const one = new Set([name]);

@@ -798,6 +798,49 @@ test("a finished project opened here only to look is never changed by Edit's own
   }
 });
 
+test("an export asked here with no window open takes the lock nobody holds, so its renders land in the edit and go up; never another computer's (Dec 4, nightly-112: 5z2se's review link waited on `edit open`)", async () => {
+  const { app, store, projects, cleanup } = setup("cloud-export-headless");
+  const held = spyOn(cloudHooks, "held");
+  try {
+    const finished = newProject("p44-1", "Bodycam 5z2se", SETTINGS_1080);
+    mock.cloud.convex.saveElsewhere(finished as unknown as Record<string, unknown>, "mandalorian #abcdefabcdef");
+    // Here from an earlier look, let go since: nobody holds it, no window open.
+    await open(app, "p44-1", "cli");
+    projects.closed("p44-1", "cli");
+    await runStep(app, projects, "p44-1", "Release");
+    expect(projects.projects.get("p44-1")!.lock.kind).toBe("unknown");
+    expect(projects.holdsHere("p44-1")).toBe(false);
+
+    // The export (`edit export`, a review link) asks for its graphics: the lock is taken for it, and Edit's own work may
+    // write it (a render placed), saved and pushed as any.
+    await projects.askedHere("p44-1");
+    expect(projects.projects.get("p44-1")!.lock.kind).toBe("held");
+    expect(mock.cloud.convex.locks.get("p44-1")!.holder).toBe(projects.holder());
+    expect(projects.holdsHere("p44-1")).toBe(true);
+    await store.update("p44-1", "effects", (project) => void (project.name = "Bodycam 5z2se (key-37 placed)"), undefined, { background: true });
+    expect(projects.status("p44-1")).toMatchObject({ dirty: true });
+    // Kept while that work runs (an export waiting, a render), let go after it once pushed, worked on no longer.
+    const entry = projects.projects.get("p44-1")!;
+    expect(entry.step(clock() + 10 * 60_000, false, true)).toBe("Push");
+    await runStep(app, projects, "p44-1", "Push");
+    expect(mock.cloud.convex.projects.get("p44-1")!.rev).toBe(2);
+    expect(entry.step(clock() + 10 * 60_000, false, true)).not.toBe("Release");
+    expect(entry.step(clock() + 10 * 60_000, false, false)).toBe("Release");
+    await runStep(app, projects, "p44-1", "Release");
+    expect(projects.holdsHere("p44-1")).toBe(false);
+
+    // Another computer editing it: never taken from them, and nothing of Edit's own writes it.
+    mock.cloud.convex.lockFor("p44-1", "kenobi");
+    await projects.askedHere("p44-1");
+    expect(mock.cloud.convex.locks.get("p44-1")!.holder).toBe("kenobi");
+    expect(projects.projects.get("p44-1")!.lock.kind).toBe("elsewhere");
+    expect(projects.holdsHere("p44-1")).toBe(false);
+  } finally {
+    held.mockRestore();
+    cleanup();
+  }
+});
+
 test("deleting is refused while someone else edits it or the cloud can't be reached", async () => {
   const { app, store, projects, cleanup } = setup("cloud-delete");
   try {

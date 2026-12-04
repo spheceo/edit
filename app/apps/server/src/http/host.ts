@@ -10,6 +10,9 @@ import { hostname } from "../app.ts";
 import { PLAYBACK_ROUTE } from "../cloud_playback.ts";
 import { empty, text } from "./errors.ts";
 
+/** Where `cloud_media.ts` `READER_ROUTE` answers (kept here, as importing that module would pull the cloud into the gate). */
+export const READER_PREFIX = "/api/cloud/reader/";
+
 export const API_TOKEN_HEADER = "x-edit-token";
 export const SESSION_COOKIE = "edit_session";
 export const INTERNAL_API_REFUSAL =
@@ -55,6 +58,10 @@ export function checkApiAccess(request: Request, token: string | null | undefine
   // ffmpeg, the engine, the native player and Chrome's renders read it with no token (Dec 3: gated, every cloud-only
   // footage read was refused, 403). It streams only previewable R2 keys, read-only; Host and Origin are checked first.
   if ((request.method === "GET" || request.method === "HEAD") && pathname === PLAYBACK_ROUTE) return null;
+  // Cloud footage FFmpeg reads for an import's cuts (cloud_media.ts `readerFor`): each address names a file by a hash
+  // keyed with this run's own secret, so it answers only addresses Edit gave out (Dec 4, JJ: gated since nightly-115,
+  // every import of cloud-only footage failed "couldn't read the footage in the cloud", 403).
+  if ((request.method === "GET" || request.method === "HEAD") && pathname.startsWith(READER_PREFIX)) return null;
   // Sibling-loopback media reads (already validated by `checkHost` via browser Origin/Referer on loopback).
   if ((request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS") && mediaPath(pathname)) {
     const host = request.headers.get("host") ?? "";

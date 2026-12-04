@@ -6,7 +6,8 @@ import * as path from "node:path";
 import { createApp } from "../src/app.ts";
 import { apiHeaders } from "../src/cli_client.ts";
 import { mapAssets, useAssets } from "../src/http/assets.ts";
-import { API_TOKEN_HEADER, checkApiAccess, INTERNAL_API_REFUSAL, keyedPath, SESSION_COOKIE, sessionCookieHeader } from "../src/http/host.ts";
+import { READER_ROUTE, readerRoutes } from "../src/cloud_media.ts";
+import { API_TOKEN_HEADER, checkApiAccess, INTERNAL_API_REFUSAL, keyedPath, READER_PREFIX, SESSION_COOKIE, sessionCookieHeader } from "../src/http/host.ts";
 import { Router } from "../src/http/router.ts";
 import { respond } from "../src/http/server.ts";
 import * as lastRun from "../src/last_run.ts";
@@ -61,6 +62,10 @@ describe("internal API gate", () => {
     expect(checkApiAccess(new Request("http://127.0.0.1:7700/api/cloud/preview?key=edit%2Fproxies%2Fv720%2Fyoutube%2Fx.mp4"), token)).toBeNull();
     expect(checkApiAccess(new Request("http://127.0.0.1:7700/api/cloud/preview?key=edit%2Fproxies%2Fx.mp4", { method: "HEAD" }), token)).toBeNull();
     expect(checkApiAccess(new Request("http://127.0.0.1:7700/api/cloud/preview?key=x", { method: "POST" }), token)?.status).toBe(403);
+    // The import's cloud footage reader, FFmpeg's reads by a keyed address: read-only, no token.
+    expect(checkApiAccess(new Request("http://127.0.0.1:7700/api/cloud/reader/a4de5714062a8e60bee5a3b7e11e8d89/Coach%20%5BU_O07kqpFq4%5D.mp4?from=1&to=2"), token)).toBeNull();
+    expect(checkApiAccess(new Request("http://127.0.0.1:7700/api/cloud/reader/a4de/x.mp4", { method: "POST" }), token)?.status).toBe(403);
+    expect(READER_ROUTE.startsWith(READER_PREFIX)).toBe(true);
     // A path whose address is its own key (a map shot's page, its frames posted back): Chrome has no token.
     keyedPath("/api/maps/");
     expect(checkApiAccess(new Request("http://127.0.0.1:7700/api/maps/k123"), token)).toBeNull();
@@ -97,6 +102,16 @@ describe("internal API gate", () => {
       null,
     );
     expect(viaHeader?.status).toBe(200);
+  });
+
+  test("FFmpeg's read of an import's cloud footage gets past the gate to the reader itself (no token)", async () => {
+    const home = tempHome();
+    const app = createApp({ store: Store.open(home), apiToken: token });
+    const router = new Router<typeof app>();
+    readerRoutes(router);
+    // An address the reader never gave: the reader's own 404, not the gate's 403 (Dec 4, JJ's imports on nightly-117).
+    const read = await respond(app, router, new Request("http://127.0.0.1:7700/api/cloud/reader/a4de5714062a8e60bee5a3b7e11e8d89/Coach.mp4", { headers: { host: "127.0.0.1:7700", range: "bytes=0-" } }), null);
+    expect(read?.status).toBe(404);
   });
 
   test("lastRun.begin persists token across restarts and cli_client apiHeaders reads it", () => {

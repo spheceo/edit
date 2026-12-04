@@ -1330,6 +1330,16 @@ impl FramePipeline {
                     Effective::Texture
                 }
             }
+            // A hand-drawn box is filled by the model (smooth without one), never from a scene
+            // kept from before it came on: boxes tracking a moving watermark are back to back,
+            // so what was kept still had the mark in it, a ghost (Dec 4, 5z2se m9).
+            Method::Auto if self.detections[idx].manual => {
+                if self.inpainter.is_some() {
+                    Effective::Inpaint
+                } else {
+                    Effective::Smooth
+                }
+            }
             Method::Auto if self.still.is_some() => {
                 // A hand-drawn box is loose: un-blending assumes it is the mark's exact shape
                 // and left a ghost and black splotches on one (#68).
@@ -1345,13 +1355,6 @@ impl FramePipeline {
                 Effective::Still
             }
             Method::Auto => {
-                if self.detections[idx].manual {
-                    return if self.inpainter.is_some() {
-                        Effective::Inpaint
-                    } else {
-                        Effective::Smooth
-                    };
-                }
                 if is_static {
                     if self.math_statics[idx]
                         .as_ref()

@@ -221,11 +221,20 @@ fn merge_touching(
     let mergeable = |i: usize, j: usize| {
         let (ri, rj) = (&regions[i], &regions[j]);
         let ((s0, e0), (s1, e1)) = (time(&dets[i]), time(&dets[j]));
+        // On together, for most of the longer one's time: boxes tracking a moving mark second by
+        // second, or one beside a long subtitle window, aren't one overlay, and chaining them
+        // made one detection of a whole video's boxes that was then mostly skipped (Dec 4,
+        // nightly-113, 5z2se m9's ~1,400 tracked watermark boxes). A whole-video box is never
+        // joined.
+        let both = e0.min(e1) - s0.max(s1);
+        let longer = (e0 - s0).max(e1 - s1);
         ri.id.is_none()
             && rj.id.is_none()
             && ri.method == rj.method
-            && s0 < e1
-            && s1 < e0
+            && !dets[i].spans.is_empty()
+            && !dets[j].spans.is_empty()
+            && longer.is_finite()
+            && both >= 0.8 * longer
             && near(&dets[i], &dets[j])
     };
     // Union-find over the boxes, a group joined through any pair.
@@ -256,16 +265,6 @@ fn merge_touching(
             }
             Some(k) => {
                 let into = &mut out[k].0;
-                // A whole-video box joined to a timed one: both as spans.
-                if into.spans.is_empty() {
-                    let b = into.bbox;
-                    into.spans.push(Span {
-                        start: 0.0,
-                        end: f64::INFINITY,
-                        bbox: b,
-                    });
-                    into.kind = Kind::Subs;
-                }
                 let (start, end) = time(d);
                 into.spans.push(Span {
                     start,
@@ -392,6 +391,28 @@ mod tests {
         };
         let (dets, plan) = opts.resolve(&[], (1920, 1080)).unwrap();
         assert_eq!(dets.len(), 2);
+        // A watermark tracked second by second, under a long subtitle window: none joined.
+        let mut tracked: Vec<CustomRegion> = (0..20)
+            .map(|k| CustomRegion {
+                bbox: [0.21, 0.545, 0.43, 0.787],
+                start: Some(15.0 + k as f64),
+                end: Some(16.04 + k as f64),
+                method: None,
+                id: None,
+            })
+            .collect();
+        tracked.push(CustomRegion {
+            bbox: [0.2, 0.8, 0.8, 0.9],
+            start: Some(15.0),
+            end: Some(19.0),
+            method: None,
+            id: None,
+        });
+        let opts2 = RemoveOptions {
+            custom_regions: tracked,
+            ..RemoveOptions::default()
+        };
+        assert_eq!(opts2.resolve(&[], (1920, 1080)).unwrap().0.len(), 21);
         assert_eq!(dets[0].spans.len(), 3);
         assert!(dets[0].manual);
         assert_eq!(dets[0].bbox.0, 499);

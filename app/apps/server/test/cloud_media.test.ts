@@ -613,7 +613,7 @@ test("the backfill puts what Edit made in the cloud, says what it did, and waits
     await expect(cloudMedia.backfill(app, id)).rejects.toThrow("this project is only on this machine, not in the cloud: POST /api/projects/{id}/cloud/upload puts it there first");
     testCloud(fixture.home, [[id, null]]).attach(store);
     const done = await cloudMedia.backfill(app, id);
-    expect(done).toEqual({ analysis_shared: 0, failed: [], missing: [], skipped: ["map.mp4 (a map still rendering)"], uploaded: [{ media: "m1", name: "smooth.mp4" }] });
+    expect(done).toEqual({ analysis_shared: 0, failed: [], missing: [], originals: { differs: [], going_up: [], held: [], unknown: [] }, skipped: ["map.mp4 (a map still rendering)"], uploaded: [{ media: "m1", name: "smooth.mp4" }] });
     const saved = store.get(id)!.project.media[0]!;
     // A short render is its own proxy.
     expect(playbackKey(saved.path)).toBe(saved.cloud!.original);
@@ -622,6 +622,50 @@ test("the backfill puts what Edit made in the cloud, says what it did, and waits
     // Nothing left to do.
     expect((await cloudMedia.backfill(app, id)).uploaded).toEqual([]);
     await expect(cloudMedia.backfill(app, "p0-0")).rejects.toThrow("no such project");
+  } finally {
+    cleanup();
+  }
+});
+
+test("a person's backfill asks R2 about each original here: held ones are told to the cleaner, missing ones go up again, another size at the key stays as it is (#71)", async () => {
+  // An M1 Air, Dec 4: `edit cloud backfill` answered nothing missing (it looked only at media with no cloud key) while
+  // the cleaner kept a finished project's originals for good.
+  const fixture = home("cloud-backfill-originals");
+  const { store, app, cleanup } = fixture;
+  try {
+    const cache = store.cacheDir();
+    const id = store.create("Done", SETTINGS).project.id;
+    const keys = { held: "edit/originals/drive/heldFile0001/held.mp4", lost: "edit/originals/drive/lostFile0001/lost.mp4", other: "edit/originals/youtube/otherVid001/other.mp4" };
+    const here: Record<string, string> = {};
+    for (const [name, key] of Object.entries(keys)) {
+      here[name] = cloudMedia.localPath(cache, key);
+      fs.mkdirSync(here[name]!.slice(0, here[name]!.lastIndexOf("/")), { recursive: true });
+      fs.writeFileSync(here[name]!, `${name} original bytes`);
+    }
+    mock.cloud.put(keys.held, "held original bytes");
+    mock.cloud.put(keys.other, "another download of the same video");
+    mock.cloud.objects.delete(keys.lost);
+    await store.update(id, "test", (project) => {
+      project.media.push(
+        media("m1", "/nowhere/held.mp4", { name: "held.mp4", cloud: { source: "drive:heldFile0001", original: keys.held, proxy: "edit/proxies/drive/heldFile0001.mp4", size: 19 } }),
+        media("m2", "/nowhere/lost.mp4", { name: "lost.mp4", cloud: { source: "drive:lostFile0001", original: keys.lost, proxy: "edit/proxies/drive/lostFile0001.mp4", size: 19 } }),
+        media("m3", "/nowhere/other.mp4", { name: "other.mp4", cloud: { source: "youtube:otherVid001", original: keys.other, proxy: "edit/proxies/youtube/otherVid001.mp4", size: 20 } }),
+      );
+    });
+    testCloud(fixture.home, [[id, null]]).attach(store);
+    const done = await cloudMedia.backfill(app, id);
+    expect(done.originals).toEqual({ held: ["held.mp4"], going_up: ["lost.mp4"], differs: ["other.mp4"], unknown: [] });
+    // The lost one goes up from its copy here; the other size at its key is never sent over.
+    await cloudMedia.uploaded(here.lost!);
+    expect(mock.cloud.text(keys.lost)).toBe("lost original bytes");
+    expect(mock.cloud.text(keys.other)).toBe("another download of the same video");
+    // The cleaner was told what R2 said of each.
+    const { r2Answers } = await import("../src/cache_cleanup.ts");
+    expect(r2Answers.get(here.held!)).toMatchObject({ said: "held", key: keys.held, backfill: true });
+    expect(r2Answers.get(here.other!)).toMatchObject({ said: "differs", r2: 34 });
+    // The backfill after every push doesn't ask (a HEAD each); a project whose footage isn't to be in the cloud isn't asked.
+    cloudMedia.setNoFootage(fixture.home, id, true);
+    expect((await cloudMedia.backfill(app, id)).originals).toBeUndefined();
   } finally {
     cleanup();
   }

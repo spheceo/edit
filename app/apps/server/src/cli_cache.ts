@@ -33,6 +33,23 @@ interface View {
   projects: Held[];
 }
 
+/** Files of a let-go project that stayed for one reason (cache_cleanup.ts `HeldFiles`). */
+interface HeldFiles {
+  why: string;
+  files: number;
+  bytes: number;
+  examples: string[];
+}
+
+/** What a clean did, as the server answers it. */
+interface Cleaned {
+  files: number;
+  bytes: number;
+  kept: string | null;
+  held?: HeldFiles[];
+  view: View;
+}
+
 export const USAGE = "use edit cache, or edit cache clean [--project <id>] [--older-than 7d]";
 
 /** `7d`, `36h`, `90m` (a bare number is days) as milliseconds; null when it isn't one. */
@@ -74,7 +91,7 @@ export async function run(args: string[]): Promise<void> {
   const olderThanMs = older === undefined ? undefined : duration(older);
   if (olderThanMs === null) throw new Error(`--older-than takes a time like 7d, 36h or 90m, not "${older}"`);
   const project = query === undefined ? undefined : await resolveProject(query);
-  const done = await api<{ files: number; bytes: number; kept: string | null; view: View }>("POST", "/api/host/cache/clean", {
+  const done = await api<Cleaned>("POST", "/api/host/cache/clean", {
     ...(project === undefined ? {} : { project: project.id }),
     ...(olderThanMs === undefined ? {} : { older_than_ms: olderThanMs }),
   });
@@ -125,13 +142,29 @@ export function keptText(view: View): string[] {
     .map(([why, kept]) => `  ${size(kept.bytes).padEnd(8)} ${why}${kept.projects > 0 ? ` (${kept.projects} project${kept.projects === 1 ? "" : "s"})` : ""}`);
 }
 
-export function cleanText(done: { files: number; bytes: number; kept: string | null; view: View }, project: string | null): string {
-  const freed = `${project === null ? "Cleaned" : `${project}: let go of`} ${done.files} file${done.files === 1 ? "" : "s"}: ${size(done.bytes)} freed${done.kept === null ? "" : `; ${done.kept}`}`;
+/**
+ * What of the projects let go stayed, by why, each with a file or two to look at (#71): what an agent acts on (a
+ * backfill for originals R2 lacks, the export to finish) instead of one line naming every reason there might be.
+ */
+export function heldText(held: HeldFiles[]): string[] {
+  if (held.length === 0) return [];
+  const lines = ["What of the projects let go stays, and why:"];
+  for (const one of held) {
+    lines.push(`  ${String(one.files).padStart(4)} file${one.files === 1 ? " " : "s"} ${size(one.bytes).padEnd(8)} ${one.why}`);
+    for (const path of one.examples) lines.push(`         ${path}`);
+  }
+  return lines;
+}
+
+export function cleanText(done: Cleaned, project: string | null): string {
+  const freed = `${project === null ? "Cleaned" : `${project}: let go of`} ${done.files} file${done.files === 1 ? "" : "s"}: ${size(done.bytes)} freed${done.kept === null || (done.held?.length ?? 0) > 0 ? "" : `; ${done.kept}`}`;
+  const held = heldText(done.held ?? []);
   const view = done.view;
   const room = `${size(view.free)} free on the cache's disk, Edit keeps ${size(view.keepFree)} free`;
   const leftoverDone = view.projects.filter((one) => one.state === "done" && one.copies >= 1_000_000);
   if (view.free >= view.keepFree) {
-    if (leftoverDone.length === 0) return `${freed} · ${room}${done.bytes === 0 ? ": nothing needed to go, and projects in work keep their copies while there's room" : ""}`;
+    if (leftoverDone.length === 0 && held.length === 0) return `${freed} · ${room}${done.bytes === 0 ? ": nothing needed to go, and projects in work keep their copies while there's room" : ""}`;
+    if (held.length > 0) return [`${freed} · ${room}`, ...held].join("\n");
     // Done projects that survived a pass (#49): explain why they stayed (originals R2 hasn't confirmed yet, recent writes, uploads or pins).
     const heldBytes = leftoverDone.reduce((sum, one) => sum + one.copies, 0);
     return [
@@ -140,7 +173,7 @@ export function cleanText(done: { files: number; bytes: number; kept: string | n
     ].join("\n");
   }
   const kept = keptText(view);
-  const lines = [`${freed} · ${room}`];
+  const lines = [`${freed} · ${room}`, ...held];
   if (kept.length > 0) lines.push("What's still here, and why:", ...kept);
   lines.push("edit cache shows each project · edit cache clean --project <id> lets one go now · --older-than 2d lets go what wasn't opened here in 2 days");
   return lines.join("\n");

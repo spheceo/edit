@@ -40,7 +40,9 @@
 //   keeps its footage until the disk is under the hard floor, as before.
 // - Done on Home, or idle 7 days: its local footage goes at each pass, room
 //   needed or not, its originals only once R2 has said it holds them at their
-//   size (`confirmOriginals`), never a file from someone's disk (only Edit's
+//   size (`confirmOriginals`: 200 asked a pass, those asked longest ago first,
+//   so originals R2 never confirms can't hold the rest back, #71), never a
+//   file from someone's disk (only Edit's
 //   own copies are ever taken: ledger.ts `evictable`). Opened again, it comes
 //   back as any cloud footage does (footage_ready.ts: "Getting the footage
 //   ready", with its progress).
@@ -51,7 +53,9 @@
 //   doesn't keep every export's footage until its disk is short.
 // - Let go by hand (`edit footage evict <id>`: `evictProject`): as a done
 //   project's, at once, its copies of the last hours too; never while it's open
-//   or has work running, its originals only once R2 holds them.
+//   or has work running, its originals only once R2 holds them. What stays of a
+//   let-go project is said by why, with a file or two (`HeldFiles`, #71), so an
+//   agent knows to back it up (`edit cloud backfill`), or to wait for an export.
 // - Script mode's copies of its recordings (writer/streamed.ts, Nov 21): kept
 //   so Start the edit cuts from them; for room only, after nobody's copies and
 //   before any project's (first of all when work asks for room and they alone
@@ -386,6 +390,8 @@ export interface Limits {
   evict?: ReadonlySet<string>;
   /** `edit cache clean --older-than`: a project not opened here this long (never opened: not saved) is let go as a done one. */
   letGoMs?: number;
+  /** Filled with why each file of a let-go project stays, by path (`edit cache clean`, #71). */
+  why?: Map<string, string>;
 }
 
 export interface CleanReport {
@@ -395,6 +401,8 @@ export interface CleanReport {
   removed: string[];
   /** Bytes freed by kind (the ledger's: original, proxy, pieces…; previews, script copies, exports), for the pass's timings. */
   kinds?: Record<string, number>;
+  /** What of the projects let go stayed, by why (asked for with `Limits.why`: `edit cache clean`). */
+  held?: HeldFiles[];
 }
 
 /** `bytes` freed of `kind`, counted in `report.kinds`. */
@@ -600,6 +608,7 @@ function* used(app: App, pending: Set<string> | null): Steps<Used | null> {
   const projects = new Map<string, UsedProject>();
   const keyProjects = new Map<string, Set<string>>();
   const pathProjects = new Map<string, Set<string>>();
+  const originalOf = new Map<string, string>();
   const home = app.store.home;
   const goingUp = new Set(uploadsNow().flatMap((one) => [one.file, one.originalKey, ...(one.proxy === null ? [] : [one.proxy])]));
   const notUp = (one: unknown) => typeof one === "string" && (pending === null || pending.has(one) || goingUp.has(one) || uploadingNow(one));
@@ -631,6 +640,7 @@ function* used(app: App, pending: Set<string> | null): Steps<Used | null> {
         if (typeof cloudMedia.source === "string") {
           const token = sourceToken(cloudMedia.source);
           if (token !== null) project.tokens.add(token);
+          if (token !== null && typeof cloudMedia.original === "string" && cloud.validKey(cloudMedia.original)) originalOf.set(token, cloudMedia.original);
         }
         // Not in R2 yet: its upload pending or under way (the only copy may be here).
         if (typeof cloudMedia.original !== "string" || notUp(cloudMedia.original) || notUp(cloudMedia.proxy) || notUp(item.path)) project.unconfirmed = true;
@@ -660,7 +670,7 @@ function* used(app: App, pending: Set<string> | null): Steps<Used | null> {
   }
   projectMedia.prune();
   localProjects = new Set([...projects].flatMap(([id, project]) => (project.local.length > 0 ? [id] : [])));
-  return { paths, keys, saved, missing, projects, keyProjects, pathProjects };
+  return { paths, keys, saved, missing, projects, keyProjects, pathProjects, originalOf };
 }
 
 interface UsedProject {
@@ -686,6 +696,8 @@ interface Used {
   keyProjects: Map<string, Set<string>>;
   /** The projects using each media path. */
   pathProjects: Map<string, Set<string>>;
+  /** Each source's original key in R2, by its place (`drive/<id>`), from the projects' media. */
+  originalOf: Map<string, string>;
 }
 
 /** Folders under `edit/` whose keys name a source's place next (`edit/<folder>/<place>…`); a sound copy's is its original's key again. */
@@ -716,6 +728,19 @@ export function ownerToken(key: string): string | null {
   rest = rest.replace(/^v\d+\//, "");
   const match = /^(drive|youtube|sha256)\/([A-Za-z0-9_-]+)/.exec(rest);
   return match === null ? null : `${match[1]}/${match[2]}`;
+}
+
+/**
+ * The source a Drive or YouTube download of Edit's in the media is of, by its folder
+ * (`<home>/media/[<project>/]drive/[youtube/]<id>/<file>`, ledger.ts `classifyMedia`), as `drive/<id>` or
+ * `youtube/<id>`: what names its original in R2 when the download was never noted as one (an older build's, or a
+ * note lost), so it's still asked of R2 and found whose it is (#71).
+ */
+export function downloadToken(home: string, path: string): string | null {
+  const mediaDir = `${join(home, "media")}/`;
+  if (!path.startsWith(mediaDir)) return null;
+  const match = /^(?:[A-Za-z0-9_-]+\/)?drive\/(youtube\/)?([A-Za-z0-9_-]{6,})\/[^/]+$/u.exec(path.slice(mediaDir.length));
+  return match === null ? null : `${match[1] === undefined ? "drive" : "youtube"}/${match[2]}`;
 }
 
 /** A registry source's place (`drive:<id>#<range>` → `drive/<id>`). */
@@ -824,7 +849,7 @@ function* attribute(entries: Entry[], cache: string, home: string, inUse: Used):
     } else if (entry.path.startsWith(mediaDir)) {
       add(inUse.pathProjects.get(entry.path));
       const key = downloads.get(entry.path);
-      const token = key === undefined ? null : ownerToken(key);
+      const token = key === undefined ? downloadToken(home, entry.path) : ownerToken(key);
       if (token !== null) add(byToken.get(token));
     } else {
       const folder = /^([0-9a-f]{16})\//.exec(entry.path.slice(cache.length + 1))?.[1];
@@ -857,7 +882,7 @@ interface Survey {
  * never one that's pinned, on its way up, written lately, half-written, a block folder's note, a script's original,
  * or not Edit's own copy.
  */
-function* survey(app: App, entries: Entry[], now: number, done: Set<string>, known?: Used | null, evict: ReadonlySet<string> = new Set(), letGoMs?: number): Steps<Survey> {
+function* survey(app: App, entries: Entry[], now: number, done: Set<string>, known?: Used | null, evict: ReadonlySet<string> = new Set(), letGoMs?: number, why?: Map<string, string>): Steps<Survey> {
   const cache = app.store.cacheDir();
   const home = app.store.home;
   const pending = pendingUploads(home);
@@ -880,15 +905,38 @@ function* survey(app: App, entries: Entry[], now: number, done: Set<string>, kno
   // Script mode's copies go by its own word alone (`cleanCache`'s step for them), never with a project's.
   const scriptCopies = `${ledgerOf.scriptsOf(home)}/`;
   const groups = new Map<string, Group>();
+  // Why a let-go project's file stays, for `edit cache clean` to say (#71): only of files every project using is let go.
+  const letGoAll = (entry: Entry) => entry.owners.length > 0 && entry.owners.every((id) => evict.has(id) || (standing.get(id)?.state ?? "done") === "done");
+  const stays = (entry: Entry, reason: string) => {
+    if (why !== undefined && letGoAll(entry)) why.set(entry.path, reason);
+  };
   for (const entry of entries) {
     yield BREATH;
-    if (!entry.evictable || ledgerOf.tierOf(entry.kind) === null || entry.path.startsWith(scriptCopies)) continue;
+    if (!entry.evictable || ledgerOf.tierOf(entry.kind) === null) continue;
+    if (entry.path.startsWith(scriptCopies)) {
+      stays(entry, "Script mode's copy of a recording: goes for room once R2 holds it");
+      continue;
+    }
     const name = entry.path.slice(entry.path.lastIndexOf("/") + 1);
     if (PARTIAL.test(name) || (name === "meta.json" && entry.path.includes("/cloud/blocks/"))) continue;
     // Written lately stays, but a project let go by hand gives up even its newest copies (it isn't in work: `evictProject`).
     const letGo = entry.owners.length > 0 && entry.owners.every((id) => evict.has(id));
-    if ((now - entry.at < freshFor(entry) && !letGo) || pinned(entry.path) || scripts.has(entry.path)) continue;
-    if (pending === null || pending.has(entry.path) || uploadingNow(entry.path)) continue;
+    if (now - entry.at < freshFor(entry) && !letGo) {
+      stays(entry, "written in the last hours (it may be uploading or playing): goes at a later pass");
+      continue;
+    }
+    if (pinned(entry.path)) {
+      stays(entry, "an export or an upload is reading it: goes once it's done");
+      continue;
+    }
+    if (scripts.has(entry.path)) {
+      stays(entry, "a script plays from it");
+      continue;
+    }
+    if (pending === null || pending.has(entry.path) || uploadingNow(entry.path)) {
+      stays(entry, pending === null ? "the upload table (jobs.json) won't read, so any file may be the only copy" : "its upload hasn't landed in R2 yet");
+      continue;
+    }
     let group: Group;
     if (entry.owners.length === 0) {
       group = groups.get("") ?? { id: "", state: "nobody's", last: Number.NEGATIVE_INFINITY, opened: 0, active: false, files: [] };
@@ -906,6 +954,15 @@ function* survey(app: App, entries: Entry[], now: number, done: Set<string>, kno
       groups.set(key, group);
     }
     group.files.push(entry);
+  }
+  // Why what a let-go project shares with one not let go stays (`edit cache clean`, #71).
+  if (why !== undefined) {
+    for (const group of groups.values()) {
+      if (group.state === "done" || group.state === "nobody's") continue;
+      for (const entry of group.files) {
+        if (entry.owners.some((id) => evict.has(id) || standing.get(id)?.state === "done")) why.set(entry.path, `another project not let go uses it too (${group.id}, ${group.state === "work" ? "in work" : "idle"})`);
+      }
+    }
   }
   return { inUse, groups: [...groups.values()] };
 }
@@ -963,11 +1020,17 @@ const heldInR2 = new Map<string, number>();
 /** Free space under which the hourly pass asks R2 about local-first originals and keeps their used stretches ready to let them go. */
 export const LOCAL_SOON_BYTES = 10_000_000_000;
 
-/** R2's own key for an original here: a cache copy's (`<cache>/cloud/<key less edit/>`), or a Drive download's (cloud_media `localOriginal`). */
-function originalKeyOf(cache: string, path: string, downloads: Map<string, string>): string | null {
+/**
+ * R2's own key for an original here: a cache copy's (`<cache>/cloud/<key less edit/>`), a Drive download's (cloud_media
+ * `localOriginal`), else, for a download never noted as one, its source's original as the projects name it.
+ */
+function originalKeyOf(cache: string, home: string, path: string, downloads: Map<string, string>, inUse: Used | null): string | null {
   const cloudDir = `${join(cache, "cloud")}/`;
   if (path.startsWith(`${cloudDir}originals/`)) return `edit/${path.slice(cloudDir.length)}`;
-  return downloads.get(path) ?? null;
+  const noted = downloads.get(path);
+  if (noted !== undefined) return noted;
+  const token = downloadToken(home, path);
+  return token === null ? null : (inUse?.originalOf.get(token) ?? null);
 }
 
 /** A copy of an R2 object here (`<cache>/cloud/…`) untouched a week: let go though no project here uses it (see the top). */
@@ -975,6 +1038,53 @@ const staleCloudCopy = (cache: string, entry: Entry, now: number): boolean => en
 
 /** HEADs asked of R2 in one pass at most (the rest wait for the next). */
 const CONFIRM_MOST = 200;
+
+/**
+ * What R2 last said of each original here a pass (or a backfill) asked about, by path (#71): `held` at its size,
+ * `missing`, `differs` (another size at its key), `failed` (no answer), `no key` (nothing here names its key). A pass
+ * asks the ones asked longest ago first (never asked: first of all; a project let go by hand: before those), so a few
+ * hundred R2 never confirms (another Mac's download of the same video at its key, an upload lost) can't keep the rest
+ * from ever being asked: until Dec 4 the same first 200 were asked each pass, and a done project's originals past them
+ * stayed for good (an M1 Air, 5 GB free: 18 GB of done projects kept, and `edit cache clean` freed 0 B). Only what a
+ * pass is told now lets a file go: an answer kept here only orders the asks and says why a file stayed.
+ */
+export interface R2Answer {
+  said: "held" | "missing" | "differs" | "failed" | "no key";
+  key: string | null;
+  /** Its size here, and R2's (when it holds another). */
+  bytes: number;
+  r2?: number;
+  at: number;
+  /** Said to a backfill (`noteR2Answer`), not yet asked by a pass. */
+  backfill?: boolean;
+}
+
+export const r2Answers = new Map<string, R2Answer>();
+
+/** An answer about `path` a backfill had of R2 (cloud_media `backfill`): asked first at the next pass when held. */
+export function noteR2Answer(path: string, answer: Omit<R2Answer, "backfill">): void {
+  r2Answers.set(path, { ...answer, backfill: true });
+}
+
+/** Why an original R2 hasn't said it holds stays, in a line a person or an agent acts on (`Held`). */
+function originalWhy(path: string): string {
+  const answer = r2Answers.get(path);
+  switch (answer?.said) {
+    case "missing":
+      return "R2 doesn't have it: edit cloud backfill <project> puts it up";
+    case "differs":
+      return "R2 holds another file at its key (another size): kept, as it may be the only copy of this one";
+    case "failed":
+      return "R2 didn't answer when asked: asked again at the next pass";
+    case "no key":
+      return "nothing here says its key in R2: kept, as it may be the only copy";
+    case "held":
+      // Held when asked, but not by the pass that would have let it go (changed since, or not asked this time).
+      return "R2 wasn't asked about it this pass: asked at the next";
+    default:
+      return "R2 wasn't asked about it yet (a pass asks 200 at a time): asked at the next pass";
+  }
+}
 
 /**
  * The originals here of projects let go (done on Home, or idle a week) and of nobody's that R2 says it holds at their
@@ -1012,25 +1122,42 @@ export async function confirmOriginals(
       if (ledgerOf.tierOf(entry.kind) !== 2) continue;
       if (nobodys && !short && !staleCloudCopy(cache, entry, now)) continue;
       if (group.state !== "done" && !nobodys && !resting && local.get(entry.path)?.source.original !== entry.path) continue;
-      const key = originalKeyOf(cache, entry.path, downloads);
+      const key = originalKeyOf(cache, app.store.home, entry.path, downloads, surveyed.inUse);
       if (key !== null && cloud.validKey(key)) {
         asks.push([entry, key]);
         if (local.has(entry.path)) asked.add(entry.path);
-      }
+      } else r2Answers.set(entry.path, { said: "no key", key: null, bytes: entry.bytes, at: now });
     }
   }
+  // A project let go by hand first, then what R2 said it holds (a backfill's word), then the rest by when they were
+  // last asked, never asked first (see `r2Answers`).
+  const order = ([entry]: [Entry, string]): [number, number] => {
+    const answer = r2Answers.get(entry.path);
+    const rank = entry.owners.some((id) => evict.has(id)) ? 0 : answer?.backfill === true && answer.said === "held" ? 1 : 2;
+    return [rank, answer?.at ?? 0];
+  };
+  const ranked = asks.map((ask) => ({ ask, by: order(ask) })).sort((a, b) => a.by[0] - b.by[0] || a.by[1] - b.by[1]);
   const slots = new Semaphore(3);
-  await Promise.all(asks.slice(0, CONFIRM_MOST).map(([entry, key]) => slots.with(async () => {
+  await Promise.all(ranked.slice(0, CONFIRM_MOST).map(({ ask: [entry, key] }) => slots.with(async () => {
     try {
       const there = await head(key);
+      const at = Date.now();
       if (there !== null && there.size === entry.bytes && entry.bytes > 0) {
         confirmed.add(entry.path);
+        r2Answers.set(entry.path, { said: "held", key, bytes: entry.bytes, at });
         if (asked.has(entry.path)) heldInR2.set(entry.path, entry.bytes);
-      } else if (asked.has(entry.path)) heldInR2.delete(entry.path);
+      } else {
+        r2Answers.set(entry.path, there === null ? { said: "missing", key, bytes: entry.bytes, at } : { said: "differs", key, bytes: entry.bytes, r2: there.size, at });
+        if (asked.has(entry.path)) heldInR2.delete(entry.path);
+      }
     } catch {
       // Not known: it stays.
+      r2Answers.set(entry.path, { said: "failed", key, bytes: entry.bytes, at: Date.now() });
     }
   })));
+  // Answers about files no longer here are forgotten.
+  const here = new Set(entries.map((entry) => entry.path));
+  for (const path of r2Answers.keys()) if (!here.has(path)) r2Answers.delete(path);
   return confirmed;
 }
 
@@ -1077,7 +1204,11 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
     // An export reading it, or about to (its footage, an effect's render, the last export it copies its chunks from:
     // file_pins.ts): left for the next pass. A gentle pass takes a file seconds after it chose it, so an upload
     // started on it meanwhile keeps it too.
-    if (pinned(path) || gone.has(path) || (gentle && uploadingNow(path))) return;
+    if (gone.has(path)) return;
+    if (pinned(path) || (gentle && uploadingNow(path))) {
+      limits.why?.set(path, "an export or an upload is reading it: goes once it's done");
+      return;
+    }
     // Gone since the ledger counted it (another pass, the export that made it): nothing to take.
     const stat = yield* statOf(path);
     if (stat === null) {
@@ -1088,10 +1219,14 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
     const kind = ledger.get(path)?.kind ?? "other";
     if (!dryRun) {
       // Asked once more right before it goes (the size of a big folder is a walk of it, breaths and all).
-      if (pinned(path)) return;
+      if (pinned(path)) {
+        limits.why?.set(path, "an export or an upload is reading it: goes once it's done");
+        return;
+      }
       const error = yield* rmOf(path, true);
       if (error !== null) {
         diag.warn("cache", `couldn't remove ${path}: ${diag.messageOf(error)}`);
+        limits.why?.set(path, `couldn't be removed: ${diag.messageOf(error)}`);
         return;
       }
       ledger.forget(path);
@@ -1267,7 +1402,7 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
   // By project state (see the top).
   if (inUse === null) scriptCopies();
   else {
-    const { groups } = yield* survey(app, entries, now, done, inUse, limits.evict, limits.letGoMs);
+    const { groups } = yield* survey(app, entries, now, done, inUse, limits.evict, limits.letGoMs, limits.why);
     const take = function* (entry: Entry): Steps<void> {
       const before = report.files;
       yield* remove(entry.path);
@@ -1354,7 +1489,10 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
     };
     // Let go (done on Home, or idle a week, or deleted): all of its copies at each pass, its originals once R2 has them.
     for (const group of groups.filter((one) => one.state === "done")) {
-      for (const entry of group.files) if (tierOf(entry) !== 2 || confirmed.has(entry.path)) yield* take(entry);
+      for (const entry of group.files) {
+        if (tierOf(entry) !== 2 || confirmed.has(entry.path)) yield* take(entry);
+        else limits.why?.set(entry.path, originalWhy(entry.path));
+      }
     }
     // Nobody's untouched a week, the same way (see the top): only R2's copies (`<cache>/cloud/`), never a legacy preview
     // in a media folder, which may be the only copy of a project's footage whose file is on a drive not plugged in.
@@ -1805,7 +1943,7 @@ function* oldRemoval(cache: string, home: string): Steps<{ bytes: number; files:
  * R2, then the cache cleaned to keep what Edit keeps free (`head`: tests stand in for R2). All of it gently (see the
  * top), after any pass for room already running.
  */
-export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Promise<{ size: number } | null>, letGoMs?: number): Promise<CleanReport> {
+export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Promise<{ size: number } | null>, letGoMs?: number, why?: Map<string, string>): Promise<CleanReport> {
   return inLane(async () => {
     const cache = app.store.cacheDir();
     // The farm's chunk cache to its budget (export_farm.ts: nothing over what Edit keeps free), before the ledger is counted.
@@ -1828,7 +1966,9 @@ export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Pr
     // Each said as it starts (thread.ts): until Nov 21 the next two kept the server's thread 3 to 4.4 s each hour on a
     // home of 14,000 cached files; now each gives it back every few milliseconds.
     thread.note("the hourly cache clean (the cache)");
-    const report = await trace.step("the cache", () => cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed, ...(letGoMs === undefined ? {} : { letGoMs }) }, done));
+    const report = await trace.step("the cache", () => cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed, ...(letGoMs === undefined ? {} : { letGoMs }), ...(why === undefined ? {} : { why }) }, done));
+    // What of the projects let go stayed, and why (`edit cache clean`, #71).
+    if (why !== undefined) report.held = await gently(heldOf(entries, why, (entry) => entry.owners.length > 0 && why.has(entry.path)));
     thread.note("the hourly cache clean (old exports)");
     const old = await trace.step("old exports", () => cleanExports(app, false, now));
     const removal = await trace.step("the old removal's leftovers", () => gently(oldRemoval(cache, app.store.home)));
@@ -1851,6 +1991,43 @@ export interface Evicted {
   freed: number;
   files: number;
   kept: string | null;
+  /** What stayed, by why, the most first (#71). */
+  held: HeldFiles[];
+}
+
+/** Files of a let-go project that stayed for one reason: how many, their bytes, and a few of them to look at. */
+export interface HeldFiles {
+  why: string;
+  files: number;
+  bytes: number;
+  examples: string[];
+}
+
+/** Why it stays, when the pass said nothing of it. */
+const NOT_SAID = "kept by the pass for a reason it didn't say (see edit log grep=cache)";
+
+/**
+ * The footage of `entries` that `owns` and that stayed (still in the ledger: a pass forgets each file it takes), by why
+ * (`Limits.why`), the most bytes first, each with two example paths.
+ */
+function* heldOf(entries: Entry[], why: Map<string, string>, owns: (entry: Entry) => boolean): Steps<HeldFiles[]> {
+  const out = new Map<string, HeldFiles>();
+  for (const entry of entries) {
+    yield BREATH;
+    if (!entry.evictable || !FOOTAGE.has(entry.kind) || !owns(entry) || ledger.get(entry.path) === undefined) continue;
+    const reason = why.get(entry.path) ?? NOT_SAID;
+    const one = out.get(reason) ?? { why: reason, files: 0, bytes: 0, examples: [] };
+    one.files += 1;
+    one.bytes += entry.bytes;
+    if (one.examples.length < 2) one.examples.push(entry.path);
+    out.set(reason, one);
+  }
+  return [...out.values()].sort((a, b) => b.bytes - a.bytes || b.files - a.files);
+}
+
+/** `held` in a line: "40 R2 doesn't have it…; 15 an export is reading it…". */
+export function heldLine(held: HeldFiles[]): string {
+  return held.map((one) => `${one.files} ${one.why}`).join("; ");
 }
 
 /**
@@ -1861,7 +2038,7 @@ export interface Evicted {
 export function evictProject(app: App, id: string, now = Date.now(), head?: (key: string) => Promise<{ size: number } | null>): Promise<Evicted> {
   return inLane(async () => {
     if (busy.workingNow(app)(id) || now - (openedTimes(app.store.home)[id] ?? 0) < OPEN_NOW) {
-      return { freed: 0, files: 0, kept: "it's open here or has work running; close it, or let the work finish, then try again" };
+      return { freed: 0, files: 0, kept: "it's open here or has work running; close it, or let the work finish, then try again", held: [] };
     }
     const cache = app.store.cacheDir();
     thread.note("a project's footage let go by hand");
@@ -1870,28 +2047,27 @@ export function evictProject(app: App, id: string, now = Date.now(), head?: (key
     const evict = new Set([id]);
     const done = new Set([...doneLately, id]);
     const confirmed = await confirmOriginals(app, entries, done, now, head, evict);
-    await cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed, evict }, done);
+    const why = new Map<string, string>();
+    await cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed, evict, why }, done);
     // Its own footage that went (the pass may take others' let-go copies beside it, as the hourly pass would).
     const breathe = thread.breather();
     let freed = 0;
     let files = 0;
-    let left = 0;
     for (const entry of entries) {
       await breathe();
       if (!entry.owners.includes(id) || !entry.evictable || !FOOTAGE.has(entry.kind)) continue;
       // The pass forgets each file it takes from the ledger (it was handed the ledger's own entries).
-      if (ledger.get(entry.path) !== undefined) left += 1;
-      else {
+      if (ledger.get(entry.path) === undefined) {
         freed += entry.bytes;
         files += 1;
       }
     }
-    diag.info("cache", `${id}: its footage let go by hand, ${(freed / 1e9).toFixed(2)} GB${left > 0 ? `; ${left} files kept` : ""}`);
-    return {
-      freed,
-      files,
-      kept: left > 0 ? `${left} of its files stay: originals R2 hasn't said it holds yet, uploads not landed, or files an export is reading` : null,
-    };
+    // What stayed, and why (#71: "55 of its files stay: originals R2 hasn't said it holds yet, uploads not landed, or
+    // files an export is reading" named no file and no one reason, and an agent had nothing to act on).
+    const held = await gently(heldOf(entries, why, (entry) => entry.owners.includes(id)));
+    const left = held.reduce((sum, one) => sum + one.files, 0);
+    diag.info("cache", `${id}: its footage let go by hand, ${(freed / 1e9).toFixed(2)} GB${left > 0 ? `; ${left} files kept: ${heldLine(held)}` : ""}`);
+    return { freed, files, kept: left > 0 ? `${left} of its files stay: ${heldLine(held)}` : null, held };
   });
 }
 
@@ -2021,22 +2197,25 @@ export interface CleanAsk {
 }
 
 /** `edit cache clean`: the pass (or one project let go), and the cache as it's left, so the person reads why what stayed stayed. */
-export async function cleanNow(app: App, ask: CleanAsk = {}, now = Date.now(), head?: (key: string) => Promise<{ size: number } | null>): Promise<{ files: number; bytes: number; kept: string | null; view: CacheView }> {
+export async function cleanNow(app: App, ask: CleanAsk = {}, now = Date.now(), head?: (key: string) => Promise<{ size: number } | null>): Promise<{ files: number; bytes: number; kept: string | null; held: HeldFiles[]; view: CacheView }> {
   let files = 0;
   let bytes = 0;
   let kept: string | null = null;
+  let held: HeldFiles[] = [];
   if (ask.project !== undefined) {
     const done = await evictProject(app, ask.project, now, head);
     files = done.files;
     bytes = done.freed;
     kept = done.kept;
+    held = done.held;
   } else {
-    const report = await cleanPass(app, now, head, ask.olderThanMs);
+    const report = await cleanPass(app, now, head, ask.olderThanMs, new Map());
     files = report.files;
     bytes = report.bytes;
+    held = report.held ?? [];
   }
   diag.info("cache", `cleaned by hand${ask.project === undefined ? "" : ` (${ask.project})`}${ask.olderThanMs === undefined ? "" : ` (not opened in ${Math.round(ask.olderThanMs / 3_600_000)} h)`}: ${(bytes / 1e9).toFixed(2)} GB in ${files} files`);
-  return { files, bytes, kept, view: await cacheView(app, now) };
+  return { files, bytes, kept, held, view: await cacheView(app, now) };
 }
 
 /** Process memory (RSS and V8/JSC heap) in MB, logged alongside the hourly cache summary. */

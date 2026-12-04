@@ -9,6 +9,7 @@
 //                deleted; admins only)
 
 import { api, checkFlags, flags, resolveProject, table, thisMachine, wantHelp, width } from "./cli_client.ts";
+import { heldText } from "./cli_cache.ts";
 
 const gb = (bytes: number): string => `${(Math.max(0, bytes) / 1e9).toFixed(bytes < 10e9 ? 2 : 1)} GB`;
 const ago = (at: number, now = Date.now()): string => {
@@ -57,8 +58,9 @@ export async function run(args: string[]): Promise<void> {
     return;
   }
   if (what === "evict") {
-    const done = await api<{ freed: number; files: number; kept: string | null }>("POST", `${path}/evict`);
-    out(done, `${project.name}: ${done.files > 0 ? `let go of ${gb(done.freed)} (${done.files} files)` : "nothing let go"}${done.kept === null ? "." : `; ${done.kept}.`}`);
+    const done = await api<{ freed: number; files: number; kept: string | null; held?: Parameters<typeof heldText>[0] }>("POST", `${path}/evict`);
+    const held = heldText(done.held ?? []);
+    out(done, [`${project.name}: ${done.files > 0 ? `let go of ${gb(done.freed)} (${done.files} files)` : "nothing let go"}${done.kept === null || held.length > 0 ? "." : `; ${done.kept}.`}`, ...held].join("\n"));
     return;
   }
   let state = await api<Pulling>("POST", `${path}/pull`);

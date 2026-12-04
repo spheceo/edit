@@ -4190,7 +4190,73 @@ async function backfillTimed(app: App, id: string, retryFailed: boolean, job: tr
   job.set({ uploaded: uploaded.length, failed: failed.length });
   if (failed.length > 0) diag.info("cloud", `${id}: backfill put ${uploaded.length} media in the cloud, ${failed.length} failed (${job.id})`);
   const shared = await shareAnalysis(app, id);
-  return { analysis_shared: shared, failed, missing, skipped, uploaded };
+  // A person's backfill asks R2 about the originals here too (#71); the one after every push doesn't (a HEAD each).
+  const originals = retryFailed && !noFootage(app.store.home).has(id) ? await trace.step("originals asked of R2", () => checkOriginals(app, id)) : undefined;
+  return { analysis_shared: shared, failed, missing, skipped, uploaded, ...(originals === undefined ? {} : { originals }) };
+}
+
+/**
+ * Each original of project `id` with a copy here, asked of R2 (`edit cloud backfill`, #71): a backfill looked only at
+ * media with no cloud key, so a project whose originals had keys but whose uploads never landed (a job lost, an older
+ * build's) answered "nothing missing" while the cleaner kept those copies for good, and nothing said why. Now each is
+ * `held` (R2 has it at its size: told to the cleaner, which asks it first at its next pass and lets it go then),
+ * `going_up` (R2 hasn't it: put up from here, as an import's upload, behind the backfill's answer), `differs` (R2 holds
+ * another size at its key: another Mac's download of the same video; kept here, never sent over it) or `unknown` (R2
+ * didn't answer). Its names, each list.
+ */
+async function checkOriginals(app: App, id: string): Promise<{ held: string[]; going_up: string[]; differs: string[]; unknown: string[] }> {
+  const out = { held: [] as string[], going_up: [] as string[], differs: [] as string[], unknown: [] as string[] };
+  const live = app.store.get(id);
+  if (live === null) return out;
+  const cache = app.store.cacheDir();
+  const goingUpNow = new Set(uploadsNow().filter((one) => one.uploadOriginal).map((one) => one.originalKey));
+  const seen = new Set<string>();
+  const asks: { media: Media; key: string; source: string; path: string; size: number }[] = [];
+  for (const media of live.project.media) {
+    const key = media.cloud?.original;
+    const source = media.cloud?.source;
+    if (typeof key !== "string" || typeof source !== "string" || !cloud.validKey(key) || seen.has(key) || goingUpNow.has(key)) continue;
+    seen.add(key);
+    const atKey = localPath(cache, key);
+    const path = isFile(atKey) ? atKey : localOriginal(cache, key);
+    if (path === null || uploadingNow(path)) continue;
+    let size = 0;
+    try {
+      size = (await fs.promises.stat(path)).size;
+    } catch {
+      continue;
+    }
+    if (size > 0) asks.push({ media, key, source, path, size });
+  }
+  const cleanup = await import("./cache_cleanup.ts");
+  const slots = new Semaphore(3);
+  await Promise.all(asks.map((one) => slots.with(async () => {
+    let there: { size: number } | null;
+    try {
+      there = await cloud.head(one.key);
+    } catch (error) {
+      out.unknown.push(one.media.name);
+      diag.warn("cloud", `${id}: couldn't ask R2 about ${one.key}: ${diag.messageOf(error)}`);
+      return;
+    }
+    const at = Date.now();
+    if (there !== null && there.size === one.size) {
+      out.held.push(one.media.name);
+      cleanup.noteR2Answer(one.path, { said: "held", key: one.key, bytes: one.size, at });
+    } else if (there !== null) {
+      out.differs.push(one.media.name);
+      cleanup.noteR2Answer(one.path, { said: "differs", key: one.key, bytes: one.size, r2: there.size, at });
+    } else {
+      // Not in R2 at all: sent from this copy, as its import would have (its upload asks R2 again first).
+      out.going_up.push(one.media.name);
+      cleanup.noteR2Answer(one.path, { said: "missing", key: one.key, bytes: one.size, at });
+      uploadLater(app.store.home, { file: one.path, source: one.source, size: one.size, duration: one.media.duration, originalKey: one.key, uploadOriginal: true, proxy: null, local: null, name: one.media.name });
+    }
+  })));
+  if (out.going_up.length + out.differs.length + out.unknown.length > 0) {
+    diag.info("cloud", `${id}: backfill asked R2 about ${asks.length} originals here: ${out.held.length} held, ${out.going_up.length} put up again, ${out.differs.length} another size at their key, ${out.unknown.length} unanswered`);
+  }
+  return out;
 }
 
 /** Media of `project` that aren't on this machine and have no cloud copy: only the machine that made them has them. */

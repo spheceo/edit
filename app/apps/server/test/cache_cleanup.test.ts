@@ -923,3 +923,135 @@ test("a pass clears what the old removal kept for itself (gone Dec 2); its clean
     cleanup();
   }
 });
+
+/** A done project (not opened in a month) with `count` cloud originals here, 1 KB each, written 20 days ago: their keys and paths. */
+async function doneWithOriginals(store: ReturnType<typeof fixtureHome>["store"], name: string, count: number): Promise<{ id: string; keys: string[]; paths: string[] }> {
+  const cache = store.cacheDir();
+  const old = (Date.now() - 20 * 24 * 3600 * 1000) / 1000;
+  const live = store.create(name, { width: 1920, height: 1080, fps: 30 });
+  const project = structuredClone(live.project);
+  const keys: string[] = [];
+  const paths: string[] = [];
+  project.media = Array.from({ length: count }, (_, n) => {
+    const source = `${name}File${String(n).padStart(4, "0")}`;
+    const key = `edit/originals/drive/${source}/${name}-${n}.mp4`;
+    const path = `${cache}/cloud/${key.slice("edit/".length)}`;
+    fs.mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+    fs.writeFileSync(path, Buffer.alloc(1000));
+    fs.utimesSync(path, old, old);
+    keys.push(key);
+    paths.push(path);
+    return { id: `m${n}`, name: `${name}-${n}.mp4`, path: `/nowhere/${name}-${n}.mp4`, kind: "video" as const, duration: 1, width: 2, height: 2, fps: 30, has_audio: true,
+      cloud: { source: `drive:${source}`, original: key, proxy: `edit/proxies/drive/${source}.mp4`, size: 1000 } };
+  });
+  await store.replace(project.id, null, project, "test");
+  const at = (Date.now() - 30 * 24 * 3600 * 1000) / 1000;
+  fs.utimesSync(`${store.home}/projects/${project.id}.json`, at, at);
+  return { id: project.id, keys, paths };
+}
+
+test("originals R2 never confirms can't keep the rest from being asked: each pass asks those asked longest ago first, a project let go by hand first of all (#71)", async () => {
+  // An M1 Air, Dec 4: 18 GB of done projects kept and `edit cache clean` freed 0 B. Each pass asked R2 about the same
+  // first 200 originals; once those R2 would hold had gone, what was left at the front (another size at their key, or
+  // not in R2) was asked again every pass, and every original past them stayed for good.
+  const { store, app, cleanup } = fixtureHome("cache-confirm-rotation");
+  try {
+    const stuck = await doneWithOriginals(store, "stuck", 230);
+    const finished = await doneWithOriginals(store, "fin", 3);
+    const never = new Set<string>();
+    // R2 holds the finished project's at their size; the stuck project's are another size (another Mac's download).
+    const head = (asked: string[]) => async (key: string) => {
+      asked.push(key);
+      return key.includes("/stuckFile") ? (never.add(key), { size: 999 }) : { size: 1000 };
+    };
+    const first: string[] = [];
+    await cleanPass(app, Date.now(), head(first));
+    expect(first).toHaveLength(200);
+    const second: string[] = [];
+    await cleanPass(app, Date.now(), head(second));
+    // The 33 the first pass didn't reach are asked first now, then the oldest asked.
+    const unasked = [...stuck.keys, ...finished.keys].filter((key) => !first.includes(key));
+    expect(unasked).toHaveLength(33);
+    expect(new Set(second.slice(0, 33))).toEqual(new Set(unasked));
+    // By the second pass at the latest the finished project's originals are gone; the stuck ones all stay.
+    expect(finished.paths.map((path) => fs.existsSync(path))).toEqual([false, false, false]);
+    expect(stuck.paths.every((path) => fs.existsSync(path))).toBe(true);
+    // Let go by hand: its originals asked first, whatever else waits.
+    const late = await doneWithOriginals(store, "late", 2);
+    const third: string[] = [];
+    const done = await cleanNow(app, { project: late.id }, Date.now(), head(third));
+    expect(third.slice(0, 2).sort()).toEqual([...late.keys].sort());
+    expect(late.paths.map((path) => fs.existsSync(path))).toEqual([false, false]);
+    expect(done.bytes).toBe(2000);
+    expect(done.kept).toBeNull();
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});
+
+test("a Drive download of a done project never noted as its original is still asked of R2 by its source, and found whose it is (#71)", async () => {
+  const { store, app, cleanup } = fixtureHome("cache-unnoted-download");
+  try {
+    const old = (Date.now() - 20 * 24 * 3600 * 1000) / 1000;
+    const { id, keys } = await doneWithOriginals(store, "dl", 1);
+    // Its original came down to the media folder (an older build's download), and no note says which key it is.
+    const download = `${store.home}/media/${id}/drive/dlFile0000/dl-0.mp4`;
+    fs.mkdirSync(download.slice(0, download.lastIndexOf("/")), { recursive: true });
+    fs.writeFileSync(download, Buffer.alloc(1500));
+    fs.utimesSync(download, old, old);
+    const asked: string[] = [];
+    // R2 hasn't it: it stays, and says so.
+    let done = await cleanNow(app, { project: id }, Date.now(), async (key) => (asked.push(key), null));
+    expect(asked).toContain(keys[0]!);
+    expect(fs.existsSync(download)).toBe(true);
+    expect(done.held.map((one) => one.why)).toContain("R2 doesn't have it: edit cloud backfill <project> puts it up");
+    // R2 holds it at its size: it goes.
+    done = await cleanNow(app, { project: id }, Date.now(), async () => ({ size: 1500 }));
+    expect(fs.existsSync(download)).toBe(false);
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});
+
+test("edit cache clean says which files of a let-go project stay and why, each reason with a file or two to look at (#71)", async () => {
+  // "55 of its files stay: originals R2 hasn't said it holds yet, uploads not landed, or files an export is reading"
+  // named no file and no one reason: an agent working headless had nothing to act on.
+  const { store, app, cleanup } = fixtureHome("cache-held-why");
+  const { pin } = await import("../src/file_pins.ts");
+  let release = () => {};
+  try {
+    const { id, keys, paths } = await doneWithOriginals(store, "why", 5);
+    // 0 and 1: not in R2; 2: another size there; 3: an export reads it; 4: R2 holds it.
+    release = pin([paths[3]!]);
+    const head = async (key: string) => (key === keys[0] || key === keys[1] ? null : key === keys[2] ? { size: 10 } : { size: 1000 });
+    const done = await cleanNow(app, { project: id }, Date.now(), head);
+    expect(paths.map((path) => fs.existsSync(path))).toEqual([true, true, true, true, false]);
+    // The most first (ties in no set order).
+    expect(done.held[0]).toMatchObject({ why: "R2 doesn't have it: edit cloud backfill <project> puts it up", files: 2, bytes: 2000 });
+    expect([...done.held[0]!.examples].sort()).toEqual([paths[0]!, paths[1]!]);
+    expect(done.held.slice(1).map((one) => [one.why, one.files, one.bytes, one.examples]).sort()).toEqual([
+      ["R2 holds another file at its key (another size): kept, as it may be the only copy of this one", 1, 1000, [paths[2]!]],
+      ["an export or an upload is reading it: goes once it's done", 1, 1000, [paths[3]!]],
+    ]);
+    expect(done.kept).toMatch(/^4 of its files stay: 2 R2 doesn't have it: edit cloud backfill <project> puts it up; 1 /u);
+    const { cleanText } = await import("../src/cli_cache.ts");
+    const said = cleanText(done, "why");
+    expect(said).toContain("What of the projects let go stays, and why:");
+    expect(said).toMatch(/ {3}2 files 2\.0 KB +R2 doesn't have it/u);
+    expect(said).toContain(`         ${paths[2]}`);
+    // The pass (no project named) says the same of every project let go.
+    release();
+    const pass = await cleanNow(app, {}, Date.now(), head);
+    expect(paths[3] !== undefined && fs.existsSync(paths[3])).toBe(false);
+    expect(pass.held.map((one) => [one.why, one.files])).toEqual([
+      ["R2 doesn't have it: edit cloud backfill <project> puts it up", 2],
+      ["R2 holds another file at its key (another size): kept, as it may be the only copy of this one", 1],
+    ]);
+  } finally {
+    release();
+    forget(store.home);
+    cleanup();
+  }
+});

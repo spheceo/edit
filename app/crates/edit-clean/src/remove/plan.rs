@@ -10,8 +10,10 @@ use std::str::FromStr;
 
 /// The removal code's version, in every chunk's fingerprint: bump it when what a chunk's frames come
 /// out as changes, so chunks cleaned by older code are cleaned again (Dec 2: a fix to where logos
-/// are removed was never seen, the old chunks reused as they were).
-pub const CHUNK_VERSION: u32 = 6;
+/// are removed was never seen, the old chunks reused as they were). 7 (Dec 4): Dec 3–4's fills
+/// (letters, kept scenes, hand boxes) went out without it, and pieces nightly-113 had left
+/// untouched came back in nightly-115's cleans (5z2se m9, 260 s).
+pub const CHUNK_VERSION: u32 = 7;
 
 use serde::{Deserialize, Serialize};
 

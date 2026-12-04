@@ -41,6 +41,7 @@ import { registerEditingTools } from "./edit_tools.ts";
 import { archiveGoing, archiveJob, dropLeftSnapshot, ExportRegistry, room as exportRoom, resumeSnapshot, type ExportRecord, type StartExtra } from "./exports.ts";
 import * as encoder from "./encoder.ts";
 import * as hostMode from "./host.ts";
+import * as drives from "./drives.ts";
 import * as jobs from "./jobs.ts";
 import * as missingMediaTries from "./missing_media.ts";
 import * as outages from "./outages.ts";
@@ -874,6 +875,8 @@ async function resumeJobs(app: App): Promise<void> {
     if (live === null) throw new jobs.Gone("the project is gone");
     return live.project;
   };
+  // External drives asked first, so a job carried on knows which answer (one hung froze every start: drives.ts, #74).
+  await drives.warm();
   // Awaited for the start's timings (each resumer has a minute at most to start: jobs.ts `started`).
   await jobs.resume(app.store.home, {
     case: (job) => {

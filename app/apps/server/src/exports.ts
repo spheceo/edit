@@ -33,6 +33,7 @@ import { subtitleVideo } from "./drive.ts";
 import { catchBugsAsync } from "./guard.ts";
 import type { ExportOptions, Media, Plan, Project } from "./model.ts";
 import { native, withProject } from "./native/index.ts";
+import * as drives from "./drives.ts";
 import { canonical, extension, fileName, homePath, isFile, join, parent } from "./paths.ts";
 import { duration } from "./project.ts";
 import { fixed, jsonForSerde } from "./rust.ts";
@@ -271,7 +272,7 @@ export function holdExport(path: string): () => void {
     reading.delete(path);
     // Archived while it was read: gone now, as it would have been then (the
     // kept copies filled the disk and card 1's export failed, Oct 29).
-    if (archivedMeanwhile.delete(path)) fs.rmSync(path, { force: true });
+    if (archivedMeanwhile.delete(path) && drives.answering(path)) fs.rmSync(path, { force: true });
   };
 }
 
@@ -561,6 +562,8 @@ export function resetAbandoned(): void {
 
 /** Free space where `path` is (bytes); 0 when it can't be told. */
 function freeBytes(path: string): number {
+  // A drive not answering: taken as roomy, so nothing on it goes for room (drives.ts).
+  if (!drives.answering(path)) return Number.MAX_SAFE_INTEGER;
   try {
     const found = fs.statfsSync(parent(path) ?? ".");
     return Number(found.bavail) * Number(found.bsize);
@@ -629,6 +632,7 @@ function letGoHere(output: string, room: (path: string) => number, wanted?: () =
     archivedMeanwhile.add(output);
     return true;
   }
+  if (!drives.answering(output)) return false;
   try { fs.rmSync(output, { force: true }); } catch { return false; }
   return !fs.existsSync(output);
 }
@@ -648,6 +652,11 @@ export type Archived = "up" | "stopped" | "not up" | "behind";
  */
 export async function archiveFinished(home: string, id: string, output: string, key: string, record: ExportRecord, signal?: AbortSignal): Promise<Archived> {
   watchBehind(home);
+  // Its drive asked first: one not answering would take the thread with the first look at the file (#74). Put off.
+  if (!(await drives.settled(output))) {
+    diag.warn("export", `${id}: ${output}'s drive isn't answering: its archive waits`);
+    return "not up";
+  }
   // Its row, found by its file (a share's export has its own: `ExportRegistry.run`); none in some tests.
   const row = archiveRow(home, id, output);
   const rowKey = row?.key ?? jobs.keyOf("archive", id);
@@ -797,7 +806,7 @@ function readsObject(path: string, object: string): boolean {
  * only while what's read is that very original: its object's URL, or a file here of its size. A proxy, a stand-in
  * still or a file changed in place is never taken for it.
  */
-export function contentOf(media: Media, sizeOf: (path: string) => number | null = (path) => fs.statSync(path, { throwIfNoEntry: false })?.size ?? null): string | null {
+export function contentOf(media: Media, sizeOf: (path: string) => number | null = (path) => (drives.answering(path) ? fs.statSync(path, { throwIfNoEntry: false })?.size ?? null : null)): string | null {
   const picture = `${media.width}x${media.height}`;
   const known = pictureContent(media);
   if (known !== null) return known;
@@ -866,7 +875,7 @@ export async function restorePrevious(cache: string, home: string, project: stri
   } catch {
     return null;
   }
-  if (fs.existsSync(output)) return null;
+  if (!drives.answering(output) || fs.existsSync(output)) return null;
   const key = cloudKeyFor(home, output);
   if (key === null) return null;
   try {
@@ -1137,12 +1146,12 @@ export class ExportBar {
  * until there's room again. Bytes freed.
  */
 export function dropKept(home: string, except: string, free: (path: string) => number = freeBytes): number {
-  if (free(except) > KEEP_WHEN_FREE) return 0;
+  if (!drives.answering(except) || free(except) > KEEP_WHEN_FREE) return 0;
   const records = Object.values(readRecords(home));
   const newest = new Set(records.map((own) => own.reduce<ExportRecord | null>((best, one) => (best === null || one.finished_ms >= best.finished_ms ? one : best), null)?.path).filter((path) => path !== undefined));
   const droppable = (record: ExportRecord): number | null => {
     // Nor one another export copies its unchanged chunks out of (`holdFiles`: the last export, held as its render goes).
-    if (record.cloudKey === undefined || record.path === except || reading.has(record.path) || filePins.pinned(record.path) || !fs.existsSync(record.path)) return null;
+    if (record.cloudKey === undefined || record.path === except || reading.has(record.path) || filePins.pinned(record.path) || !drives.answering(record.path) || !fs.existsSync(record.path)) return null;
     const size = fs.statSync(record.path).size;
     return record.bytes !== null && size !== record.bytes ? null : size;
   };
@@ -1154,7 +1163,7 @@ export function dropKept(home: string, except: string, free: (path: string) => n
     fs.rmSync(record.path, { force: true });
     freed += size;
   }
-  const disk = (path: string): number => { try { return fs.statSync(path).dev; } catch { return -1; } };
+  const disk = (path: string): number => { if (!drives.answering(path)) return -2; try { return fs.statSync(path).dev; } catch { return -1; } };
   const here = disk(parent(except) ?? ".");
   const others = records.flat().filter((record) => newest.has(record.path) && disk(record.path) === here).sort((a, b) => a.finished_ms - b.finished_ms);
   for (const record of others) {
@@ -1177,11 +1186,12 @@ export function dropKept(home: string, except: string, free: (path: string) => n
 export function dropArchived(home: string, dir: string, wanted: number, free: () => number): number {
   if (free() >= wanted) return 0;
   const here = deviceOf(dir);
+  if (here === -1) return 0;
   const sending = new Set(jobs.list(home, "full").filter((job) => jobs.live(job)).map((job) => job.args.path));
   let freed = 0;
   for (const record of Object.values(readRecords(home)).flat().sort((a, b) => a.finished_ms - b.finished_ms)) {
     if (free() >= wanted) break;
-    if (record.cloudKey === undefined || reading.has(record.path) || filePins.pinned(record.path) || sending.has(record.path) || deviceOf(record.path) !== here) continue;
+    if (record.cloudKey === undefined || reading.has(record.path) || filePins.pinned(record.path) || sending.has(record.path) || !drives.answering(record.path) || deviceOf(record.path) !== here) continue;
     let size: number;
     try {
       size = fs.statSync(record.path).size;
@@ -1344,7 +1354,7 @@ function writeRecords(home: string, records: Record<string, ExportRecord[]>): vo
 export function listExports(home: string, id: string): (ExportRecord & { missing: boolean })[] {
   return [...(readRecords(home)[id] ?? [])]
     .reverse()
-    .map((record) => ({ ...record, missing: !fs.existsSync(record.path) && record.cloudKey === undefined }));
+    .map((record) => ({ ...record, missing: drives.answering(record.path) && !fs.existsSync(record.path) && record.cloudKey === undefined }));
 }
 
 function remember(home: string, id: string, record: ExportRecord): void {
@@ -1520,6 +1530,7 @@ export function deleteExport(home: string, id: string, path: string): void {
   const records = readRecords(home);
   const own = records[id] ?? [];
   if (!own.some((record) => record.path === path)) throw new Error("not one of this project's exports");
+  if (!drives.answering(path)) throw new Error(`${path}: its drive isn't answering; unplug it and plug it back in, then try again`);
   try {
     fs.rmSync(path, { force: true });
   } catch (error) {
@@ -2678,6 +2689,7 @@ export function roomFor(bytes: number | ExportSizes, cacheDir: string, outputDir
 }
 
 function freeAt(path: string): number {
+  if (!drives.answering(path)) return Number.MAX_SAFE_INTEGER;
   try {
     const stats = fs.statfsSync(path);
     return stats.bavail * stats.bsize;
@@ -2687,6 +2699,7 @@ function freeAt(path: string): number {
 }
 
 function deviceOf(path: string): number {
+  if (!drives.answering(path)) return -1;
   try {
     return fs.statSync(path).dev;
   } catch {

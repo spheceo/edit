@@ -30,6 +30,7 @@ import * as channels from "./channels.ts";
 import * as cloud from "./cloud.ts";
 import * as accounts from "./accounts.ts";
 import * as diag from "./diag.ts";
+import * as drives from "./drives.ts";
 import * as events from "./events.ts";
 import * as encoder from "./encoder.ts";
 import * as failure from "./failure.ts";
@@ -534,7 +535,10 @@ export async function restoreArchived(
   fetch: (key: string, dest: string, signal?: AbortSignal) => Promise<void> = (key, dest, signal) => cloud.download(key, dest, undefined, signal),
   signal?: AbortSignal,
 ): Promise<void> {
-  if (fs.existsSync(record.path) || record.cloudKey === undefined) return;
+  if (record.cloudKey === undefined) return;
+  // Its drive not answering, the first look at it would take the thread (drives.ts, #74).
+  if (!(await drives.settled(record.path))) throw new Error(`${record.path}: its drive isn't answering`);
+  if (fs.existsSync(record.path)) return;
   await fetch(record.cloudKey, record.path, signal);
   const size = fs.existsSync(record.path) ? fs.statSync(record.path).size : -1;
   if (record.bytes !== null && size !== record.bytes) {
@@ -1077,7 +1081,7 @@ async function exportStep(app: App, projectId: string, args: ShareArgs): Promise
 /** Whether `key` on R2 already holds `file` (same size): a step a restart cut short after its upload landed. */
 async function alreadyUp(key: string, file: string): Promise<boolean> {
   const head = await cloud.head(key).catch(() => null);
-  return head !== null && fs.existsSync(file) && head.size === fs.statSync(file).size;
+  return head !== null && (await drives.settled(file)) && fs.existsSync(file) && head.size === fs.statSync(file).size;
 }
 
 /** The version this share (`id`) already published, when the restart came between Repack taking it and this Mac noting it. */
@@ -1161,6 +1165,7 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       const copying = Date.now();
       sharing.set(projectId, "making the review copy");
       jobs.step(home, key, "review copy", { checked: false, uploaded: false });
+      if (!(await drives.settled(chosen.path))) throw new Error(`${chosen.path}: its drive isn't answering; unplug it and plug it back in`);
       if (!fs.existsSync(chosen.path)) {
         sharing.set(projectId, "fetching the export back from the cloud");
         // Stopped by the share's Cancel (Nov 21, audit E7: a multi-GB fetch ran to its end first); what came stays as
@@ -1541,7 +1546,7 @@ const PIECES_AT_ONCE = new Semaphore(2);
  */
 export async function reviewCopyFromChunks(cache: string, project: string, source: string, dest: string, run: ShareRun = plainRun, signal?: AbortSignal, tell?: (share: number) => void): Promise<boolean> {
   const last = lastChunks(cache, project);
-  if (last === null || last.output !== source || !fs.existsSync(source) || fs.statSync(source).size !== last.size) return false;
+  if (last === null || last.output !== source || !(await drives.settled(source)) || !fs.existsSync(source) || fs.statSync(source).size !== last.size) return false;
   const dir = join(chunkFolder(cache, project), "review");
   fs.mkdirSync(dir, { recursive: true });
   const pieceOf = (key: string) => join(dir, `${key}.mp4`);
@@ -1705,6 +1710,7 @@ function shareRun(projectId: string, seconds: number): ShareRun {
       return await bounded(what, shareTools.ms(seconds), (limit) => {
         if (output === undefined) return tools.run(command, { signal: AbortSignal.any([limit, signal]) });
         const size = () => {
+          if (!drives.answering(output)) return 0;
           try {
             return fs.statSync(output).size;
           } catch {
@@ -2096,7 +2102,7 @@ export async function removeLink(app: App, projectId: string): Promise<{ removed
   // it hears the link is gone: exports.ts `repointHeld`) unless one of the same size is there already.
   await rescueVersions(projectId, shared, new Set(heldUnder(home, projectId, prefix).map((record) => record.path)));
   const held = heldUnder(home, projectId, prefix);
-  const away = held.filter((record) => !fs.existsSync(record.path));
+  const away = held.filter((record) => drives.answering(record.path) && !fs.existsSync(record.path));
   if (away.length > 0) {
     const names = away.map((record) => `"${record.name}"`).join(", ");
     throw new Error(`This link is the only copy in the cloud of the export ${names}, which isn't on this computer any more. Delete that export first if it isn't needed, then delete the link.`);

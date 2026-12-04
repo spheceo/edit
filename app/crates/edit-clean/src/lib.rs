@@ -173,21 +173,115 @@ impl RemoveOptions {
         }
         let base_count = combined.len();
 
-        // Append manual custom regions as synthetic detections.
-        for (i, region) in self.custom_regions.iter().enumerate() {
-            combined.push(region.to_detection(i + 1, frame_size));
+        // Append manual custom regions as synthetic detections, boxes drawn side by side as one
+        // (`merge_touching`).
+        let mut methods = Vec::new();
+        for (d, m) in merge_touching(&self.custom_regions, frame_size) {
+            combined.push(d);
+            methods.push(m);
         }
 
         let refs: Vec<&Detection> = combined.iter().collect();
         let mut plan = self.build_plan(&refs)?;
         // Apply each custom region's explicit method (if specified).
-        for (i, region) in self.custom_regions.iter().enumerate() {
-            if let Some(m) = region.method {
+        for (i, m) in methods.into_iter().enumerate() {
+            if let Some(m) = m {
                 plan.set_detection(base_count + i, m);
             }
         }
         Ok((combined, plan))
     }
+}
+
+/// Hand-drawn boxes as detections, those that touch or nearly touch while both are on (and
+/// share a method, and weren't named) as one: each box was filled alone, so the box beside it,
+/// still showing its overlay, was part of what its fill was made from, and a YouTube
+/// Like/Share/Subscribe bar drawn as one box per button came out a flat grey strip with the
+/// next button's red in it, whatever the method (Dec 4, 5z2se m9). One detection with a span
+/// per box fills their union, the scene between them kept.
+fn merge_touching(
+    regions: &[CustomRegion],
+    frame_size: (usize, usize),
+) -> Vec<(Detection, Option<Method>)> {
+    let gap = (frame_size.1.max(2) as f64 * 0.04).round() as usize;
+    let dets: Vec<Detection> = regions
+        .iter()
+        .enumerate()
+        .map(|(i, r)| r.to_detection(i + 1, frame_size))
+        .collect();
+    let time = |d: &Detection| {
+        d.spans
+            .first()
+            .map_or((0.0, f64::INFINITY), |s| (s.start, s.end))
+    };
+    let near = |a: &Detection, b: &Detection| {
+        let (a, b) = (a.bbox, b.bbox);
+        a.0 <= b.2 + gap && b.0 <= a.2 + gap && a.1 <= b.3 + gap && b.1 <= a.3 + gap
+    };
+    let mergeable = |i: usize, j: usize| {
+        let (ri, rj) = (&regions[i], &regions[j]);
+        let ((s0, e0), (s1, e1)) = (time(&dets[i]), time(&dets[j]));
+        ri.id.is_none()
+            && rj.id.is_none()
+            && ri.method == rj.method
+            && s0 < e1
+            && s1 < e0
+            && near(&dets[i], &dets[j])
+    };
+    // Union-find over the boxes, a group joined through any pair.
+    let mut group: Vec<usize> = (0..dets.len()).collect();
+    fn root(g: &mut [usize], mut i: usize) -> usize {
+        while g[i] != i {
+            g[i] = g[g[i]];
+            i = g[i];
+        }
+        i
+    }
+    for i in 0..dets.len() {
+        for j in i + 1..dets.len() {
+            if mergeable(i, j) {
+                let (a, b) = (root(&mut group, i), root(&mut group, j));
+                group[b.max(a)] = a.min(b);
+            }
+        }
+    }
+    let mut out: Vec<(Detection, Option<Method>)> = Vec::new();
+    let mut at: Vec<Option<usize>> = vec![None; dets.len()];
+    for (i, d) in dets.iter().enumerate() {
+        let r = root(&mut group, i);
+        match at[r] {
+            None => {
+                at[r] = Some(out.len());
+                out.push((d.clone(), regions[i].method));
+            }
+            Some(k) => {
+                let into = &mut out[k].0;
+                // A whole-video box joined to a timed one: both as spans.
+                if into.spans.is_empty() {
+                    let b = into.bbox;
+                    into.spans.push(Span {
+                        start: 0.0,
+                        end: f64::INFINITY,
+                        bbox: b,
+                    });
+                    into.kind = Kind::Subs;
+                }
+                let (start, end) = time(d);
+                into.spans.push(Span {
+                    start,
+                    end,
+                    bbox: d.bbox,
+                });
+                into.bbox = (
+                    into.bbox.0.min(d.bbox.0),
+                    into.bbox.1.min(d.bbox.1),
+                    into.bbox.2.max(d.bbox.2),
+                    into.bbox.3.max(d.bbox.3),
+                );
+            }
+        }
+    }
+    out
 }
 
 /// Filter `found` by `--only` and `--keep` selectors (id, hash, or kind).
@@ -276,5 +370,33 @@ mod tests {
         assert_eq!(plan_b.method_at(1, &dets_b[1], 50.0), Method::Smooth);
         assert!(!plan_a.chunk_has_work(&dets_a, 20.0, 35.0));
         assert!(plan_a.chunk_has_work(&dets_a, 0.0, 15.0));
+    }
+    #[test]
+    fn boxes_drawn_side_by_side_are_filled_as_one() {
+        let region = |x0: f64, x1: f64, start: f64| CustomRegion {
+            bbox: [x0, 0.765, x1, 0.85],
+            start: Some(start),
+            end: Some(start + 4.5),
+            method: None,
+            id: None,
+        };
+        // Like / Share / Subscribe, one box each, and a box elsewhere at another time.
+        let opts = RemoveOptions {
+            custom_regions: vec![
+                region(0.26, 0.39, 21.7),
+                region(0.395, 0.52, 21.7),
+                region(0.53, 0.69, 21.7),
+                region(0.26, 0.39, 40.0),
+            ],
+            ..RemoveOptions::default()
+        };
+        let (dets, plan) = opts.resolve(&[], (1920, 1080)).unwrap();
+        assert_eq!(dets.len(), 2);
+        assert_eq!(dets[0].spans.len(), 3);
+        assert!(dets[0].manual);
+        assert_eq!(dets[0].bbox.0, 499);
+        assert_eq!(dets[0].bbox.2, 1325);
+        assert_eq!(dets[1].spans.len(), 1);
+        assert_eq!(plan.method_at(0, &dets[0], 22.0), Method::Auto);
     }
 }

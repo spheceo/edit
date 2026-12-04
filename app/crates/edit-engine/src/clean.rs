@@ -20,6 +20,13 @@
 //!   the source's clock at a fraction of the work, and the chunks played first
 //!   are cleaned first. A clip later trimmed out into footage not yet cleaned is
 //!   cleaned by the next run, every chunk already made reused.
+//! - A chunk is named by what it was made from and how (#72): the source (`CleanRequest::source_id`,
+//!   what it is rather than which copy, so a cloud original fetched again keeps its chunks), its
+//!   frames, size and encoder, the fingerprint of what's removed in it (`CHUNK_VERSION` included)
+//!   and the model; its name starts `chunk-v<CHUNK_VERSION>-`, and chunks of another version go as
+//!   a run starts. A run cut off keeps every chunk it finished (each written beside and renamed
+//!   into place), and the next run with the same request reuses them. Pruning chunks no longer
+//!   asked for waits for a run's end.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -103,6 +110,12 @@ pub struct CleanRequest {
     /// the rest are copied as they are. `None` cleans every chunk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used: Option<Vec<[f64; 2]>>,
+    /// What the source is, whichever copy of it is read (a cloud original's registry key,
+    /// `sha256:<hex>` or `drive:<id>`): its chunks are named by it, so a copy fetched again
+    /// (another modification time) reuses them. `None` names them by the file's
+    /// [`media_key`](crate::media::media_key) (its path, size and modification time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
 }
 
 /// How far a [`clean_video`] run is: `fraction` 0–1 weighted by work, and of the chunks that
@@ -602,7 +615,12 @@ fn clean_video_inner(
         chunks.push((0, 0, total_frames));
     }
     let chunks_total = chunks.len();
-    let source_key = crate::media::media_key(&req.input);
+    let source_key = req
+        .source_id
+        .clone()
+        .unwrap_or_else(|| crate::media::media_key(&req.input));
+    // Chunks older removal code made can never be reused: they go now, not at a run's end.
+    prune_other_versions(&req.work_dir);
     let enc_profile = pick_encoder(req.encoder, req.options.device)?;
     let use_hw_decode = req.options.device != ComputeDevice::Cpu && hw_decodes(&req.input);
 
@@ -645,7 +663,8 @@ fn clean_video_inner(
                     if work { &chunk_fp } else { "" },
                     if work { &model_key } else { "" },
                 ));
-                req.work_dir.join(format!("chunk-{ci:04}-{key}.mp4"))
+                req.work_dir
+                    .join(format!("{}{ci:04}-{key}.mp4", chunk_prefix()))
             };
             let cleaned_path = path_for(has_work);
             // Not played, but cleaned before (a clip since trimmed in): kept, so trimming back out costs nothing.
@@ -1385,6 +1404,32 @@ fn encode_untouched_chunk(
     run(false)
 }
 
+/// What this build's chunk names start with: `chunk-v<CHUNK_VERSION>-`.
+fn chunk_prefix() -> String {
+    format!("chunk-v{}-", edit_clean::remove::plan::CHUNK_VERSION)
+}
+
+/// Removes the finished chunks in `work_dir` that another removal code version made (and the
+/// unversioned ones from before chunk names said it): this build never reads them. Chunks of
+/// this version stay, whatever options made them, for the next run that asks for them again.
+fn prune_other_versions(work_dir: &Path) {
+    let ours = chunk_prefix();
+    let Ok(entries) = std::fs::read_dir(work_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with("chunk-")
+            && s.ends_with(".mp4")
+            && !s.ends_with(".tmp.mp4")
+            && !s.starts_with(&ours)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Remove superseded `chunk-*.mp4` files from `work_dir` while preserving the active run's chunks
 /// for instant re-clean tweaks. Temp files written by another live process are left untouched.
 fn prune_stale_chunks(work_dir: &Path, keep: &[PathBuf]) {
@@ -2078,5 +2123,119 @@ mod tests {
     fn cpu_device_picks_sw_x264_by_default() {
         let enc = pick_encoder(None, ComputeDevice::Cpu).unwrap();
         assert_eq!(enc.profile_name(), "sw-x264");
+    }
+
+    /// A 12 s 128x72 clip at 10 fps: three 4 s chunks.
+    fn small_clip(path: &Path) {
+        let made = crate::util::ffmpeg_command()
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc=size=128x72:rate=10:duration=12")
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    fn request(
+        input: &Path,
+        work: &Path,
+        out: &str,
+        x1: f64,
+        source_id: Option<&str>,
+    ) -> CleanRequest {
+        CleanRequest {
+            input: input.to_path_buf(),
+            output: work.parent().unwrap().join(out),
+            work_dir: work.to_path_buf(),
+            detections: Some(Vec::new()),
+            options: RemoveOptions {
+                method: edit_clean::Method::Smooth,
+                custom_regions: vec![edit_clean::CustomRegion {
+                    bbox: [0.1, 0.7, x1, 0.9],
+                    start: None,
+                    end: None,
+                    method: Some(edit_clean::Method::Smooth),
+                    id: None,
+                }],
+                threads: 1,
+                device: ComputeDevice::Cpu,
+                ..RemoveOptions::default()
+            },
+            chunk_seconds: Some(4.0),
+            encoder: Some(EncoderProfile::SwX264),
+            used: None,
+            source_id: source_id.map(str::to_owned),
+        }
+    }
+
+    /// The finished chunks in `work`.
+    fn chunks_in(work: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(work)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("chunk-") && n.ends_with(".mp4"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    // #72: a clean cut off part-way (a restart, an update) keeps the chunks it finished, and the
+    // same clean run again reuses them, also from a copy of the source fetched again (another
+    // modification time) when the source is named by what it is. Other options or another removal
+    // code version never reuse them.
+    #[test]
+    fn a_clean_cut_off_reuses_its_finished_chunks_and_only_valid_ones() {
+        let dir = std::env::temp_dir().join(format!("edit-clean-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("source.mp4");
+        small_clip(&input);
+        let work = dir.join("chunks");
+        let id = Some("sha256:abc");
+
+        // Cut off once its first chunk is made.
+        let cancel = AtomicBool::new(false);
+        let cut = clean_video(
+            &request(&input, &work, "a.mp4", 0.5, id),
+            Some(&cancel),
+            |p| {
+                if p.chunks_done >= 1 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert_eq!(cut.unwrap_err(), "cancelled");
+        let kept = chunks_in(&work);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let prefix = format!("chunk-v{}-", edit_clean::remove::plan::CHUNK_VERSION);
+        assert!(kept[0].starts_with(&prefix), "{kept:?}");
+
+        // A chunk an older removal code made, and one from before chunk names said their version.
+        std::fs::write(work.join("chunk-v1-0000-0123456789abcdef.mp4"), b"old").unwrap();
+        std::fs::write(work.join("chunk-0001-0123456789abcdef.mp4"), b"old").unwrap();
+
+        // The source fetched again: another file, another modification time, the same footage.
+        let again = dir.join("fetched-again.mp4");
+        std::fs::copy(&input, &again).unwrap();
+        let resumed = clean_video(&request(&again, &work, "b.mp4", 0.5, id), None, |_| {}).unwrap();
+        assert_eq!((resumed.chunks_reused, resumed.chunks_cleaned), (1, 2));
+        assert!(chunks_in(&work).iter().all(|n| n.starts_with(&prefix)));
+        assert_eq!(chunks_in(&work).len(), 3);
+
+        // Run again as it is: every chunk reused.
+        let same = clean_video(&request(&again, &work, "c.mp4", 0.5, id), None, |_| {}).unwrap();
+        assert_eq!((same.chunks_reused, same.chunks_cleaned), (3, 0));
+
+        // Another box: nothing reused.
+        let other = clean_video(&request(&again, &work, "d.mp4", 0.6, id), None, |_| {}).unwrap();
+        assert_eq!((other.chunks_reused, other.chunks_cleaned), (0, 3));
+
+        // Named by the file alone (no source id), a copy is another source: nothing reused.
+        let unnamed =
+            clean_video(&request(&input, &work, "e.mp4", 0.6, None), None, |_| {}).unwrap();
+        assert_eq!(unnamed.chunks_reused, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,7 +9,11 @@
 //
 // Each footage source keeps its cached detections and active removal options in
 // `<mediaCache>/clean-v2.json` (shared in `edit/analysis/` on R2) and its
-// per-chunk MP4 cache in `<mediaCache>/clean-chunks/`. Re-cleaning with a
+// per-chunk MP4 cache in `<cache>/clean-chunks/<source>/`, named by what the
+// footage is (`chunkDirOf`, #72: by its media folder, the file's path and
+// modification time, a copy fetched again after the cache let it go found none
+// of them; footage only here keeps them in `<mediaCache>/clean-chunks/`).
+// Re-cleaning with a
 // targeted range tweak (e.g. `subs1@0:48-0:55=smooth`, `=keep`, or a custom
 // box) always reads from the untouched original source (`media.cleaned_from`),
 // re-renders ONLY the single affected ~15 s chunk (~1–2 s), and stream-copy
@@ -35,12 +39,19 @@
 // its clips moved onto it; an effect whose footage is from before the clean, or a still with no record of its source,
 // is listed in the notes, and in the agent's media list while it stays so (`staleNote`).
 //
+// A clean cut off by a restart or an update carries on by itself (#72, `resumeHere`): its job row keeps what it was
+// asked, each footage's options as first worked out and the footage finished, so it goes on under the same ticket
+// (`edit clean --wait` waits through the restart) and the engine reuses every chunk it finished. Its chunks are kept
+// through cache passes (cache_cleanup.ts), and it's refused as it starts when it won't fit (`roomForClean`), not at
+// its import an hour on.
+//
 // A cancel is kept here, not only told to the engine once: a run the engine hadn't registered yet (queued for a
 // worker, or starting between files) missed it and ran on with no job listed (#66's stray workers), so it's said again
 // every second until the run ends. The source and the chunk folder are pinned while it runs (file_pins.ts), and the
 // room the cleaned copy's import asks for is asked off the server's thread, waited for only when the copy wouldn't fit
 // without it (storage.ts `roomFirst`: Dec 4, a clean sat at 100% for 20 minutes behind a cache pass it didn't need).
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 
@@ -215,6 +226,23 @@ function statePath(sourcePath: string): string | null {
   return dir === null ? null : join(dir, STATE_FILE);
 }
 
+/**
+ * Where a project footage's chunks are kept, and what names them (#72): a cloud source by what it is
+ * (`cloud.source`, `sha256:<hex>` or `drive:<id>`), in `<cache>/clean-chunks/<its hash>/`, so a copy of the original
+ * fetched again (the cache let it go, a new modification time and so a new media key) finds the chunks a clean cut off
+ * before it made. Footage only here keeps them in its media folder, named by its file (`workDirFor`).
+ */
+export function chunkDirOf(app: App, media: Pick<Media, "cloud">, sourcePath: string): { workDir: string; sourceId?: string } {
+  const source = media.cloud?.source;
+  if (typeof source === "string" && source !== "") return { workDir: join(app.store.cacheDir(), CHUNKS_DIR, sourceFolder(source)), sourceId: source };
+  return { workDir: workDirFor(sourcePath) };
+}
+
+/** A source's chunk folder name: 16 hex of its id's SHA-256. */
+export function sourceFolder(source: string): string {
+  return createHash("sha256").update(source).digest("hex").slice(0, 16);
+}
+
 export function workDirFor(sourcePath: string, fallbackBeside?: string): string {
   const dir = isReal() ? tools.mediaCache(sourcePath) : null;
   if (dir !== null) return join(dir, CHUNKS_DIR);
@@ -287,6 +315,8 @@ export async function cleanFile(
   extra: {
     detections?: CleanDetection[] | null;
     workDir?: string;
+    /** What the source is, whichever copy is read (`chunkDirOf`): its chunks are named by it. */
+    sourceId?: string;
     chunkSeconds?: number;
     encoder?: CleanEncoder | null;
     jobKey?: string;
@@ -308,6 +338,7 @@ export async function cleanFile(
       chunk_seconds: extra.chunkSeconds ?? null,
       ...(extra.encoder ? { encoder: extra.encoder } : {}),
       ...(extra.used ? { used: extra.used } : {}),
+      ...(extra.sourceId ? { source_id: extra.sourceId } : {}),
     },
     extra.jobKey ?? null,
     extra.onProgress
@@ -585,23 +616,160 @@ export async function cleanPlayed(app: App, id: string): Promise<void> {
   }
 }
 
+/**
+ * What a clean of one footage writes that's counted before it starts (#72): its cleaned copy (the source's size: every
+ * chunk not cleaned is copied into it as it is), the proxy made as it's imported, and the chunks still to clean: the
+ * played share of the source (`used`, with the engine's margin either side; all of it when the whole is cleaned) less
+ * what this build's chunks already hold. The chunks of the stretches copied as they are aren't counted: re-encoded,
+ * their size isn't known before they're made, and the cleaner's pass asked for the rest makes room as they come.
+ */
+export function cleanNeed(sizeBytes: number, durationS: number, used: readonly (readonly [number, number])[], heldBytes: number, proxyBytes: number): number {
+  let share = 1;
+  if (used.length > 0 && durationS > 0) {
+    const spans = used.map(([from, to]): [number, number] => [Math.max(0, from - USED_MARGIN), Math.min(durationS, to + USED_MARGIN)]).sort((a, b) => a[0] - b[0]);
+    let played = 0;
+    let reach = 0;
+    for (const [from, to] of spans) {
+      const start = Math.max(from, reach);
+      if (to > start) played += to - start;
+      reach = Math.max(reach, to);
+    }
+    share = Math.min(1, played / durationS);
+  }
+  return sizeBytes + Math.max(0, proxyBytes) + Math.max(0, sizeBytes * share - heldBytes);
+}
+
+/** Null when `need` bytes fit on the disk holding `dir` above the floor writes keep, else the line refusing the clean. */
+export function cleanRefusal(dir: string, need: number): string | null {
+  if (storage.spare(dir, need, storage.WORK_FLOOR_BYTES) >= 0) return null;
+  return storage.roomLine("This clean", need + storage.WORK_FLOOR_BYTES, storage.freeBytes(dir) - storage.claimedBytes(), "clean again");
+}
+
+/**
+ * The bytes of this build's finished chunks in `workDir`: the files named with the newest chunk version there
+ * (`chunk-v<N>-…`; the engine removes the others as it starts), off the server's thread.
+ */
+async function heldChunks(workDir: string): Promise<number> {
+  let names: string[];
+  try {
+    names = await fs.promises.readdir(workDir);
+  } catch {
+    return 0;
+  }
+  const versionOf = (name: string) => Number(/^chunk-v(\d+)-.*\.mp4$/u.exec(name)?.[1] ?? Number.NaN);
+  const newest = Math.max(-1, ...names.map(versionOf).filter(Number.isFinite));
+  let held = 0;
+  for (const name of names) {
+    if (versionOf(name) !== newest || name.endsWith(".tmp.mp4")) continue;
+    held += await fs.promises.stat(join(workDir, name)).then((stat) => stat.size, () => 0);
+  }
+  return held;
+}
+
+/**
+ * The room a clean of `srcPath` writes (`cleanNeed`), asked before it starts (storage.ts `roomFirst`: waited for only
+ * when short); short even then, under the floor writes keep, it's refused in one line with the numbers.
+ */
+async function roomForClean(app: App, original: Media, srcPath: string, workDir: string, used: readonly (readonly [number, number])[]): Promise<void> {
+  const size = await fs.promises.stat(srcPath).then((stat) => stat.size, () => null);
+  if (size === null) return;
+  const need = cleanNeed(size, original.duration ?? 0, used, await heldChunks(workDir), proxiesBytes([{ ...original, kind: "video" } as unknown as Parameters<typeof proxiesBytes>[0][number]]));
+  const dir = app.store.cacheDir();
+  await storage.roomFirst(dir, need);
+  const refused = cleanRefusal(dir, need);
+  if (refused !== null) throw new Error(refused);
+}
+
+/**
+ * Holds a clean's chunk folder while it runs (#72): pinned against every cache pass (the one its own room may ask
+ * for, too), and marked used now, so a run that only reuses chunks made a week ago counts as a clean writing there
+ * (cache_cleanup.ts keeps a folder a week after that). What it returns lets it go.
+ */
+export async function holdChunks(paths: string[], workDir: string): Promise<() => void> {
+  const unpin = pin([...paths, workDir]);
+  await fs.promises.mkdir(workDir, { recursive: true });
+  const now = new Date();
+  await fs.promises.utimes(workDir, now, now).catch(() => {});
+  return unpin;
+}
+
+/** What a clean cut off by a restart carries on with (`resumeHere`): each footage's options as it first worked them out, and the footage it finished. */
+export interface Carried {
+  plan: Record<string, CleanRemoveOptions>;
+  items: CleanProjectItemResult[];
+  /** The footage done with, every pass of it (one cut in past its clean meanwhile goes again: `passes`). */
+  done: string[];
+  /** How many more passes each footage has had (`MOST_PASSES`), and those still to go. */
+  passes: Record<string, number>;
+  again: string[];
+}
+
+/**
+ * A clean here cut off by a restart (an update, a crash), carried on by the one job resumer (serve.ts, through
+ * clean_farm.ts `resume`): one decision, made here (#72). One started with a ticket (`/clean/start`: `edit clean`, and
+ * footage cut in since its clean) goes on in the background as it was asked, under the same job and ticket, so
+ * `edit clean --wait` follows it on: each footage with the options it first worked out (`plan`: `--reset` or merged
+ * with what was saved, never merged twice), the footage it finished kept, and every chunk the engine finished reused
+ * (they stay in the source's chunk folder, `chunkDirOf`). One without a ticket (the agent's tool, whose call ended with
+ * the restart) is crossed off: the agent asks again if it still wants it, its chunks reused all the same.
+ */
+export function resumeHere(app: App, job: jobs.Job): void {
+  const live = app.store.get(job.project);
+  if (live === null) throw new jobs.Gone("the project is gone");
+  const { ticket, request, plan, items, done, passes, again } = job.args;
+  if (typeof ticket !== "string" || request === null || typeof request !== "object") {
+    throw new jobs.Gone("its caller (the agent's tool, or an Edit before Dec 4) ended with the restart; asked again, it reuses every chunk it made");
+  }
+  const asked = request as CleanProjectArgs;
+  // What it cleans, decided here: footage since removed, or no clip playing any, leaves nothing to carry on.
+  let targets: Media[];
+  try {
+    targets = targetProjectMedia(live.project, asked.media);
+  } catch (error) {
+    throw new jobs.Gone(`its footage is gone (${diag.messageOf(error)})`);
+  }
+  if (targets.length === 0) throw new jobs.Gone("no clip plays footage it would clean any more");
+  const strings = (value: unknown) => (Array.isArray(value) ? value.filter((one): one is string => typeof one === "string") : []);
+  const carried: Carried = {
+    plan: plan !== null && typeof plan === "object" ? (plan as Carried["plan"]) : {},
+    items: Array.isArray(items) ? (items as CleanProjectItemResult[]) : [],
+    done: strings(done),
+    passes: passes !== null && typeof passes === "object" ? (passes as Carried["passes"]) : {},
+    again: strings(again),
+  };
+  const key = job.key;
+  void cleanProjectMedia(app, job.project, asked, undefined, ticket, carried).catch((error: unknown) => {
+    diag.warn("clean", `${job.project}: carrying on its clean: ${diag.messageOf(error)}`);
+    // Ended before its run took the row over: never left running under its ticket, `--wait` polling it for good.
+    const row = jobs.get(app.store.home, key);
+    if (row !== undefined && jobs.live(row) && row.args.ticket === ticket) jobs.settle(app.store.home, key, "failed", { error: diag.messageOf(error) });
+  });
+}
+
 export async function cleanProjectMedia(
   app: App,
   projectId: string,
   args: CleanProjectArgs,
   signal?: AbortSignal,
   ticket?: string,
+  carried?: Carried,
 ): Promise<CleanProjectItemResult[]> {
   const live = app.store.get(projectId);
   if (live === null) throw new Error("no such project");
   const targets = targetProjectMedia(live.project, args.media);
   if (targets.length === 0) return [];
 
+  // What a restart needs to carry it on (`resumeHere`), kept with a ticket: the request, each footage's options as
+  // first worked out, and the footage finished.
+  const plan: Carried["plan"] = { ...carried?.plan };
+  const done: string[] = [...(carried?.done ?? [])];
+  const passes = new Map<string, number>(Object.entries(carried?.passes ?? {}));
+  const again: string[] = [...(carried?.again ?? [])];
   const jobKey = jobs.begin(
     app.store.home,
     "clean",
     projectId,
-    { files: targets.length, ticket },
+    { files: targets.length, ticket, ...(ticket ? { request: args, plan, items: carried?.items ?? [], done, passes: Object.fromEntries(passes), again } : {}) },
     "",
     `cleaning ${targets.length} file${targets.length === 1 ? "" : "s"}`,
   );
@@ -632,18 +800,28 @@ export async function cleanProjectMedia(
   });
 
   const isAborted = () => cancelled || signal?.aborted === true;
-  const results: CleanProjectItemResult[] = [];
+  const results: CleanProjectItemResult[] = [...(carried?.items ?? [])];
   try {
     // A footage whose clips were cut in past what its clean covered while it ran goes again (`passes`), its options as saved.
-    const queue = targets.map((media) => ({ media, args }));
-    const passes = new Map<string, number>();
+    // Carried on after a restart: the footage done with stays done, a pass still to go goes (its options as saved).
+    const queue = [
+      ...targets.filter((media) => !done.includes(media.id) && !again.includes(media.id)).map((media) => ({ media, args })),
+      ...targets.filter((media) => again.includes(media.id)).map((media) => ({ media, args: { chunkSeconds: args.chunkSeconds, encoder: args.encoder } as CleanProjectArgs })),
+    ];
+    // Its share done counts every footage it was asked, the ones done before a restart too.
+    const before = done.length;
+    const finish = (id: string) => {
+      if (!done.includes(id)) done.push(id);
+      if (ticket) jobs.patch(app.store.home, jobKey, { done });
+    };
     for (let i = 0; i < queue.length; i++) {
       if (isAborted()) throw new Error("cancelled");
       const { media: original, args: given } = queue[i]!;
       const srcPath = await localOriginalPath(app, original);
       const prevState = readState(srcPath);
-      const merged = mergeOptions(prevState?.options, given);
-      if (ticket) jobs.patch(app.store.home, jobKey, { media: original.id, options: merged });
+      const merged = plan[original.id] ?? mergeOptions(prevState?.options, given);
+      plan[original.id] = merged;
+      if (ticket) jobs.patch(app.store.home, jobKey, { media: original.id, plan });
 
       // Ensure detections exist before deciding if there's anything to clean.
       const det = prevState?.detections
@@ -651,6 +829,7 @@ export async function cleanProjectMedia(
         : await detectFile(srcPath, { jobKey });
 
       if (det.detections.length === 0 && (merged.custom_regions?.length ?? 0) === 0) {
+        finish(original.id);
         continue;
       }
 
@@ -670,11 +849,12 @@ export async function cleanProjectMedia(
           notes.push(views.length === 0 ? "nothing of it shows in the edit (every clip is covered by one above): not cleaned" : "nothing to remove shows in the edit: not cleaned");
           for (const note of notes) diag.info("clean", `${projectId} ${original.id}: ${note}`);
           results.push({ originalMediaId: original.id, cleanedMediaId: original.id, name: original.name, clipsUpdated: 0, detections: det.detections, stats: { math: 0, texture: 0, smooth: 0, inpaint: 0, kept: 0 }, chunksTotal: 0, chunksReused: 0, chunksCleaned: 0, chunksCopied: 0, chunksUnused: 0, notes });
+          finish(original.id);
           continue;
         }
       }
 
-      const workDir = workDirFor(srcPath);
+      const { workDir, sourceId } = chunkDirOf(app, original, srcPath);
       // If a previous run (active or just cancelled) still holds this chunk cache, cancel it and
       // wait for its FFmpeg workers to finish exiting before touching the directory (#58).
       const prev = activeCleansByWorkDir.get(workDir);
@@ -684,11 +864,20 @@ export async function cleanProjectMedia(
         if (isAborted()) throw new Error("cancelled");
       }
 
-      fs.mkdirSync(workDir, { recursive: true });
+      // Held from here, before the room it asks for (a cache pass) and through the run (`holdChunks`).
+      const unpin = await holdChunks([srcPath], workDir);
       const outDir = join(app.store.uploadsDir(projectId), "cleaned");
       fs.mkdirSync(outDir, { recursive: true });
       const stem = nodePath.parse(original.name).name.replaceAll("/", "-");
       const outPath = join(outDir, `${stem} (cleaned ${Date.now().toString(36)}).mp4`);
+
+      // Refused now when it won't fit, not after its chunks (Dec 4: a clean ran 40 minutes and failed its import for room).
+      try {
+        await roomForClean(app, original, srcPath, workDir, used);
+      } catch (error) {
+        unpin();
+        throw error;
+      }
 
       let releaseWorkDir: () => void = () => {};
       const donePromise = new Promise<void>((resolve) => {
@@ -701,7 +890,6 @@ export async function cleanProjectMedia(
       let lastDone = -1;
       let started = false;
       let cleaned: CleanOutput;
-      const unpin = pin([srcPath, workDir]);
       // This file's progress starts afresh (jobs.ts `chunkProgress`): none of the last file's counts carried over.
       jobs.patch(app.store.home, jobKey, { fraction: undefined, chunks_done: undefined, chunks_total: undefined, chunks_since_ms: undefined, chunks_from: undefined });
       try {
@@ -710,12 +898,13 @@ export async function cleanProjectMedia(
             ...(run === merged ? {} : { saved: merged }),
             detections: det.detections,
             workDir,
+            ...(sourceId === undefined ? {} : { sourceId }),
             chunkSeconds: given.chunkSeconds,
             encoder: given.encoder,
             jobKey,
             ...(used.length > 0 ? { used } : {}),
             onProgress: (fraction, chunks) => {
-              const percent = Math.floor(100 * (i + fraction) / queue.length);
+              const percent = Math.floor(100 * (before + i + fraction) / (before + queue.length));
               // The engine's first word comes as its chunks start (the model and GPU ready): time left is measured from there.
               const start = started ? {} : { chunks_since_ms: Date.now(), chunks_from: fraction };
               started = true;
@@ -740,8 +929,11 @@ export async function cleanProjectMedia(
       notes.push(...(await afterClean(app, projectId, original, importedId, cleaned.output, derived)));
       for (const note of notes) diag.info("clean", `${projectId} ${original.id}: ${note}`);
 
+      const left = again.indexOf(original.id);
+      if (left >= 0) again.splice(left, 1);
       if (notCovered > 0 && (passes.get(original.id) ?? 0) < MOST_PASSES) {
         passes.set(original.id, (passes.get(original.id) ?? 0) + 1);
+        again.push(original.id);
         queue.push({ media: original, args: { chunkSeconds: given.chunkSeconds, encoder: given.encoder } });
       }
       results.push({
@@ -760,6 +952,8 @@ export async function cleanProjectMedia(
         ...(cleaned.encoder ? { encoder: cleaned.encoder } : {}),
         ...(notes.length > 0 ? { notes } : {}),
       });
+      if (ticket) jobs.patch(app.store.home, jobKey, { items: results, passes: Object.fromEntries(passes), again });
+      if (!again.includes(original.id)) finish(original.id);
     }
     if (ticket) jobs.settle(app.store.home, jobKey, "done", { args: { items: results, percent: 100 } });
     else jobs.end(app.store.home, jobKey);

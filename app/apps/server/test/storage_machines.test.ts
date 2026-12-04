@@ -314,3 +314,34 @@ test("on the team's machines: the pages an effect's render draws in, by cores an
   }
   console.log(lines.join("\n"));
 });
+
+test("on the team's Macs: whether a clean goes or is refused as it starts, how long its chunks stay, and how long --wait waits out a restart", async () => {
+  const { cleanNeed, cleanRefusal } = await import("../src/clean.ts");
+  const { CLEAN_CHUNKS_KEEP_MS } = await import("../src/cache_cleanup.ts");
+  const { RESTART_WAIT_MS } = await import("../src/cli_clean.ts");
+  // An hour-long 40 GB bodycam with 5 minutes played; a 12 GB two-hour compilation cleaned where it plays (an hour); 5z2se's whole 4 GB source.
+  const CLEANS = [
+    { what: "40 GB hour, 5 min played", need: cleanNeed(40 * GB, 3600, [[600, 900]], 0, 0) },
+    { what: "12 GB 2 h, an hour played", need: cleanNeed(12 * GB, 7200, [[0, 3600]], 0, 0) },
+    { what: "4 GB whole", need: cleanNeed(4 * GB, 1035, [], 0, 0) },
+  ];
+  // More free room never refuses what less let go.
+  for (const { need } of CLEANS) {
+    for (const disk of DISKS) {
+      let before = false;
+      for (let free = 0; free <= Math.min(disk, 150 * GB); free += GB) {
+        onDisk(disk, free);
+        const now = cleanRefusal("/d", need) === null;
+        expect(before && !now).toBe(false);
+        before = now;
+      }
+    }
+  }
+  const lines: string[] = [];
+  for (const mac of MACS) {
+    onDisk(mac.disk, mac.free);
+    const said = CLEANS.map(({ what, need }) => `${what} needs ${(need / GB).toFixed(1)} GB, ${cleanRefusal("/d", need) === null ? "goes" : "refused"}`);
+    lines.push(`${mac.who} (${mac.free / GB} GB free): ${said.join("; ")}; its chunks kept ${CLEAN_CHUNKS_KEEP_MS / (24 * 3600_000)} days after a clean last used them; --wait waits ${RESTART_WAIT_MS / 60_000} min for Edit to come back`);
+  }
+  console.log(lines.join("\n"));
+});

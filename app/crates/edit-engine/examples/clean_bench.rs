@@ -70,6 +70,7 @@ fn main() {
         chunk_seconds: None,
         encoder: None,
         used: None,
+        source_id: None,
     };
     let t = Instant::now();
     let out = clean_video(&req, None, |_| {}).unwrap();

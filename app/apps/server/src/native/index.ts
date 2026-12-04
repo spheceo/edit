@@ -163,6 +163,8 @@ export interface CleanRequest {
   encoder?: CleanEncoder | null;
   /** Source seconds [from, to] the output is played at, in the order they play: only those chunks are cleaned (#61). */
   used?: [number, number][] | null;
+  /** What the source is, whichever copy is read (clean.ts `chunkDirOf`): chunks are named by it, not the file's media key (#72). */
+  source_id?: string | null;
 }
 
 export interface CleanStats {

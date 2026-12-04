@@ -25,7 +25,7 @@ import {
   type CleanProjectItemResult,
   type ProjectDetectSummary,
 } from "./clean.ts";
-import { api, resolveProject, table } from "./cli_client.ts";
+import { Answered, api, resolveProject, table } from "./cli_client.ts";
 import {
   native,
   type CleanCustomRegion,
@@ -72,6 +72,45 @@ REMOVE FLAGS
   -o, --output <file>          (standalone file) Output path (default: <video>.clean.mp4)
   -y, --yes                    (standalone file) Overwrite existing output
   --json                       Print JSON output`;
+
+/** How long `--wait` waits on an Edit that restarted under it (an update takes well under a minute). */
+export const RESTART_WAIT_MS = 10 * 60_000;
+
+/**
+ * `--wait`: the project's clean job followed by its ticket to its end, its items. Edit restarting under it (an update:
+ * #72) carries the clean on under the same ticket, so the wait goes on through it: a connection that fails or a 5xx
+ * (the old server shutting down, the new one starting) is waited out until Edit answers again or `RESTART_WAIT_MS`
+ * passes without an answer; an answer of 4xx from a running Edit (the job gone, the project gone) ends it.
+ */
+export async function followClean(
+  status: () => Promise<CleanStatus>,
+  started: { key: string; ticket?: string },
+  said: (job: CleanStatus) => void,
+  pause: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms),
+  now: () => number = Date.now,
+): Promise<CleanProjectItemResult[]> {
+  let away: number | null = null;
+  for (;;) {
+    let job: CleanStatus;
+    try {
+      job = await status();
+      away = null;
+    } catch (error) {
+      if (error instanceof Answered && error.status < 500) throw error;
+      away ??= now();
+      if (now() - away > RESTART_WAIT_MS) throw new Error(`Edit hasn't answered for ${Math.round(RESTART_WAIT_MS / 60_000)} minutes: edit jobs shows the clean once it's back`);
+      console.error(`${started.key} · Edit is restarting; the clean carries on once it's back`);
+      await pause(2000);
+      continue;
+    }
+    if (job.args.ticket !== started.ticket) throw new Error("clean job was replaced");
+    if (job.state === "done") return job.args.items ?? [];
+    // A farm clean whose task can't be followed now (signed out, Convex down) waits, and is followed again by itself.
+    if (job.state !== "running" && job.state !== "waiting") throw new Error(job.error ?? `clean job ${job.state}`);
+    said(job);
+    await pause(2000);
+  }
+}
 
 /** `/clean/start`'s answer: its job, its ticket, the options each footage is cleaned with, and its farm task when sent there. */
 type StartAnswer = { key: string; ticket?: string; options?: unknown; items?: CleanProjectItemResult[]; task?: { shortId: string; state: string; machine: string | null; why: string | null } };
@@ -453,16 +492,7 @@ export async function run(args: string[]): Promise<void> {
     return;
   }
   console.error(startedLine(started));
-  let items: CleanProjectItemResult[];
-  for (;;) {
-    const job = await api<CleanStatus>("GET", route + "/status");
-    if (job.args.ticket !== started.ticket) throw new Error("clean job was replaced");
-    if (job.state === "done") { items = job.args.items ?? []; break; }
-    // A farm clean whose task can't be followed now (signed out, Convex down) waits, and is followed again by itself.
-    if (job.state !== "running" && job.state !== "waiting") throw new Error(job.error ?? `clean job ${job.state}`);
-    console.error(`${started.key} · ${statusLine(job)}`);
-    await Bun.sleep(2000);
-  }
+  const items = await followClean(() => api<CleanStatus>("GET", route + "/status"), started, (job) => console.error(`${started.key} · ${statusLine(job)}`));
   if (asJson) {
     console.log(JSON.stringify(items, null, 2));
   } else if (items.length === 0) {

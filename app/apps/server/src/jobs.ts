@@ -161,7 +161,64 @@ export function freeze(on = true): void {
   frozen = on;
 }
 
+// ---------------------------------------------------------------- held while live
+//
+// What other modules hold for a row only while it's still to do (a share's graphics kept waited on between its tries,
+// effects.ts `keepWaitedOn`, #73): let go of in one place, at the first write of the table that finds the row ended
+// any way (done, failed, given up, crossed off, gone) or another run's in its place (a new start). Every write of the
+// table goes through `write`, so no path that ends a row can leave one held until Edit restarts.
+
+const liveHolds = new Map<string, Map<string, { started: number; release: () => void }>>();
+
+/**
+ * Holds `release` for row `key` while that row is live: called once it ends or is replaced, or at once when it's
+ * already neither listed nor live. `what` names the hold: holding it again replaces the one before (which is let go
+ * of). The function returned lets go of it now.
+ */
+export function whileLive(home: string | null, key: string, what: string, release: () => void): () => void {
+  const job = home === null ? undefined : read(home).find((one) => one.key === key);
+  if (home === null || job === undefined || !live(job)) {
+    release();
+    return () => {};
+  }
+  let mine = liveHolds.get(home);
+  if (mine === undefined) liveHolds.set(home, (mine = new Map()));
+  const at = `${key}\0${what}`;
+  const before = mine.get(at);
+  const hold = { started: job.started_ms, release };
+  mine.set(at, hold);
+  if (before !== undefined) letGoOf(before);
+  return () => {
+    if (liveHolds.get(home)?.get(at) !== hold) return;
+    liveHolds.get(home)!.delete(at);
+    letGoOf(hold);
+  };
+}
+
+function letGoOf(hold: { release: () => void }): void {
+  try {
+    hold.release();
+  } catch (error) {
+    diag.warn("jobs", `letting go of what a row held: ${diag.messageOf(error)}`);
+  }
+}
+
+/** The holds on rows `jobs` (the table as written) shows ended, or replaced by another run: let go of. */
+function endHolds(home: string, jobs: Job[]): void {
+  const mine = liveHolds.get(home);
+  if (mine === undefined || mine.size === 0) return;
+  for (const [at, hold] of [...mine]) {
+    const key = at.slice(0, at.indexOf("\0"));
+    const job = jobs.find((one) => one.key === key);
+    if (job !== undefined && live(job) && job.started_ms === hold.started) continue;
+    mine.delete(at);
+    letGoOf(hold);
+  }
+}
+
 function write(home: string, jobs: Job[]): void {
+  // Before the freeze's early out: what a row held is this run's memory, let go of however the table is kept.
+  endHolds(home, jobs);
   if (frozen) return;
   const now = nowMs();
   // Failed exports and shares stay until they're done again (a new build retries them); other ended jobs go after a while.
@@ -1044,9 +1101,9 @@ function startAll(home: string, list: Job[], resumers: Resumers, why: "restart" 
   const one = (job: Job) => {
     const run = resumers[job.kind];
     if (run === undefined) return Effect.void;
-    return Effect.logInfo(`starting ${job.key} again${job.step ? ` from ${job.step}` : ""} (${why === "restart" ? "cut short by a restart" : "its wait is over"})`).pipe(
-      Effect.andThen(Effect.promise(() => started(home, job, run))),
-    );
+    // Said once its resumer has decided (#72: "starting clean:… again" then, 6 ms on, "not starting clean:… again").
+    const say = () => diag.info("jobs", `starting ${job.key} again${job.step ? ` from ${job.step}` : ""} (${why === "restart" ? "cut short by a restart" : "its wait is over"})`);
+    return Effect.promise(() => started(home, job, run, say));
   };
   const alone = (job: Job) => job.crashy === true || job.attempts >= IN_A_ROW;
   return runPromise(
@@ -1060,13 +1117,15 @@ function startAll(home: string, list: Job[], resumers: Resumers, why: "restart" 
 /**
  * Runs one resumer; still starting after `RESUME_MS`, it's left to it and the next goes on, its failure, however
  * late, settled all the same (Nov 20: one past the minute that then failed left its row "running" for the run).
+ * `say` tells it's started again, once the resumer has decided to (one that finds its work `Gone` says only that).
  */
-async function started(home: string, job: Job, run: (job: Job) => Promise<void> | void): Promise<void> {
+async function started(home: string, job: Job, run: (job: Job) => Promise<void> | void, say: () => void = () => {}): Promise<void> {
   const going = (async () => run(job))();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<"late">((resolve) => (timer = setTimeout(() => resolve("late"), RESUME_MS.value)));
   const outcome = await Promise.race([going.then(() => "done" as const, (error: unknown) => ({ error })), late]);
   clearTimeout(timer);
+  if (outcome === "done" || outcome === "late" || !(goneOf(outcome.error) instanceof Gone)) say();
   if (outcome === "done") return;
   if (outcome === "late") {
     diag.warn("jobs", `${job.key} is still starting after ${Math.round(RESUME_MS.value / 1000)} s; the others go on`);
@@ -1076,10 +1135,15 @@ async function started(home: string, job: Job, run: (job: Job) => Promise<void> 
   failedToStart(home, job, outcome.error);
 }
 
+/** `error`, or the cause it carries (a resumer's `Gone` wrapped on the way out). */
+function goneOf(error: unknown): unknown {
+  return error instanceof Error && !(error instanceof Gone) && (error as { cause?: unknown }).cause !== undefined ? (error as { cause?: unknown }).cause : error;
+}
+
 /** A resumer failed: crossed off when what it needs is `Gone`, else it waits by what it is (a turn is kept for the next start). */
 function failedToStart(home: string, job: Job, error: unknown): void {
   try {
-    const cause = error instanceof Error && !(error instanceof Gone) && (error as { cause?: unknown }).cause !== undefined ? (error as { cause?: unknown }).cause : error;
+    const cause = goneOf(error);
     if (cause instanceof Gone) {
       end(home, job.key);
       diag.info("jobs", `not starting ${job.key} again: ${cause.message}`);

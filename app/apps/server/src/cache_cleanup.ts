@@ -62,6 +62,10 @@
 //   make it: `makeRoom`), oldest-unused first, each once R2 has said it holds
 //   it and never while it's cut from (`ledger.scriptCopies`).
 //
+// - A clean's chunks (`clean-chunks/`, #72): what a clean cut off by a restart
+//   carries on from; never taken by a project's state nor for room, never while
+//   a clean holds them, gone a week after a clean last wrote there.
+//
 // The disk is kept with what Edit keeps free on it (storage.ts
 // `keepFreeBytes`: 15 GB); only with it under the
 // cache's hard floor does a project in work give up copies, never one open in
@@ -375,6 +379,8 @@ const DOWNLOADED = 3 * DAY;
 export const IN_WORK_MS = 3 * DAY;
 /** A project not worked on here for this long is let go as a done one is: its footage too, its originals once R2 has them. */
 export const LET_GO_MS = 7 * DAY;
+/** A clean's chunk folder goes this long after a clean last wrote or reused it (clean.ts `holdChunks`, #72). */
+export const CLEAN_CHUNKS_KEEP_MS = 7 * DAY;
 /** With the disk under the cache's hard floor, only a project open this lately (or with work running) keeps its copies. */
 const OPEN_NOW = 10 * 60 * 1000;
 
@@ -1349,6 +1355,17 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
       if ((yield* ageOf(path, now)) >= DOWNLOADED) yield* remove(path);
     }
   }
+  // A clean's chunks (clean.ts `chunkDirOf`, `<cache>/clean-chunks/<source>/`, #72): what a clean cut off by a
+  // restart or an update carries on from, and what a tweak re-cleans one chunk against, so never taken by a project's
+  // state nor for room (the ledger keeps them as Edit's own: `classifyCache`), never while a clean holds them (pinned),
+  // and gone a week after a clean last wrote there. Chunks an older removal code made go as the next clean of that
+  // source starts (the engine's `prune_other_versions`).
+  const cleanChunks = join(cache, "clean-chunks");
+  for (const name of yield* namesIn(cleanChunks)) {
+    yield BREATH;
+    const path = join(cleanChunks, name);
+    if ((yield* ageOf(path, now)) >= CLEAN_CHUNKS_KEEP_MS) yield* remove(path);
+  }
   for (const name of names) {
     if (!/^[0-9a-f]{16}$/.test(name)) continue;
     yield BREATH;
@@ -1361,7 +1378,9 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
     for (const entry of entries) {
       const path = join(dir, entry);
       if ((yield* ageOf(path, now)) < (PARTIAL.test(entry) ? DAY : RECENT)) continue;
-      if (PARTIAL.test(entry) || (unused && REBUILT.test(entry))) {
+      // A clean's chunks named by the file (footage only here: clean.ts `workDirFor`), and those of cloud footage
+      // from before they were named by their source: a week after a clean last wrote there, used or not.
+      if (PARTIAL.test(entry) || (unused && REBUILT.test(entry)) || (entry === "clean-chunks" && (yield* ageOf(path, now)) >= CLEAN_CHUNKS_KEEP_MS)) {
         yield* remove(path);
         touched = true;
       }

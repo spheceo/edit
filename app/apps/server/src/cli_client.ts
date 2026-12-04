@@ -339,8 +339,18 @@ export async function api<T>(method: string, path: string, body?: unknown, waitM
   } catch {
     value = text;
   }
-  if (!response.ok) throw new Error(said(value, `${method} ${path}: ${response.status}`));
+  if (!response.ok) throw new Answered(said(value, `${method} ${path}: ${response.status}`), response.status);
   return value as T;
+}
+
+/** The server answered a call (`api`) with an error, `status` its HTTP status: unlike a connection that failed, an answer. */
+export class Answered extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
 }
 
 /** A call to the running server whose body (sent or answered) is a file's bytes, not JSON: its answer's bytes and type. */

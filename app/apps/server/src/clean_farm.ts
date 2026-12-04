@@ -32,9 +32,11 @@ import {
   detectFile,
   localOriginalPath,
   readState,
+  holdChunks,
+  resumeHere,
   statePathOf,
   usedRanges,
-  workDirFor,
+  chunkDirOf,
   writeState,
   type CleanProjectItemResult,
 } from "./clean.ts";
@@ -134,9 +136,9 @@ export async function sendClean(
   return { shortId: made.shortId, state: made.state, machine: made.machine, why: made.why };
 }
 
-/** serve.ts's resumer: a farm clean followed again after a restart; one here (no task) isn't started again by itself. */
+/** serve.ts's resumer: a farm clean followed again after a restart; one here carried on as clean.ts `resumeHere` decides. */
 export function resume(app: App, job: jobs.Job): void {
-  if (typeof job.args.task !== "string") throw new jobs.Gone("a clean here that a restart cut short starts again with `edit clean`");
+  if (typeof job.args.task !== "string") return resumeHere(app, job);
   if (app.store.get(job.project) === null) throw new jobs.Gone("the project is gone");
   follow(app, backendFor.make(app), job.key);
 }
@@ -306,10 +308,13 @@ export async function cleanOnFarm(app: App, task: Claimed, io: TaskIo): Promise<
       const used = item.used ?? usedRanges(project, original.id);
       const name = `${nodePath.parse(original.name).name.replaceAll("/", "-")} (cleaned ${Date.now().toString(36)}).mp4`;
       const outPath = join(scratch(app), `${task.shortId}-${name}`);
+      // Its chunk folder held through the run as a clean here holds it (clean.ts `holdChunks`, #72).
+      const chunks = chunkDirOf(app, original, src);
+      const unhold = await holdChunks([src], chunks.workDir);
       try {
         const cleaned = await cleanFile(src, outPath, item.options, {
           detections,
-          workDir: workDirFor(src),
+          ...chunks,
           ...(args.chunkSeconds === undefined ? {} : { chunkSeconds: args.chunkSeconds }),
           encoder: "sw-x264",
           jobKey,
@@ -338,6 +343,7 @@ export async function cleanOnFarm(app: App, task: Claimed, io: TaskIo): Promise<
           ...(cleaned.encoder ? { encoder: cleaned.encoder } : {}),
         });
       } finally {
+        unhold();
         // Up (or failed): R2 has it, and the chunks made stay in the chunk cache for the next try.
         fs.rmSync(outPath, { force: true });
       }

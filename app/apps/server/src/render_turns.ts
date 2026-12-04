@@ -33,6 +33,13 @@ export interface Asking {
   stale: () => boolean;
   /** Someone is working on its project here now (its editor open, the agent on it): ahead of idle projects' renders. */
   active?: () => boolean;
+  /**
+   * When this render first asked, kept across the turns it gives way between (renderNow's): among its project's
+   * renders of the same standing, the one asked first goes on first. Without it a render that gave way asked again as
+   * the newest, and the next turn went to its sibling, so an export's big graphics took turns and none finished
+   * (#73, Dec 4: nggty's court-e and court-h, every five minutes, beside another project's long-waiting renders).
+   */
+  order?: number;
 }
 
 /** A render's turn with the slot. */
@@ -75,6 +82,8 @@ export class Turns {
   private held: Held | null = null;
   /** Each project's last turn, by count: the lowest went longest ago. */
   private readonly served = new Map<string, number>();
+  /** When each project last held the slot (its turn's end, or its start while it holds): how long a project went without. */
+  private readonly heldAt = new Map<string, number>();
   private count = 0;
 
   constructor(
@@ -104,15 +113,24 @@ export class Turns {
    */
   private tier(waiter: Waiter, now: number): number {
     if (waiter.asking.urgent()) return 0;
-    return this.standing(waiter.asking, now - waiter.since);
+    return this.standing(waiter.asking, now - waiter.since, now);
   }
 
-  /** A render's tier but for being waited on now: starved (as good as waited on), worked on here, old, or the rest. */
-  private standing(asking: Asking, waited: number): number {
+  /**
+   * A render's tier but for being waited on now: starved (as good as waited on), worked on here, old, or the rest.
+   * Starved and old go by how long its project went without the slot, not each render's own wait: a project's backlog
+   * of renders all asked an hour ago counted each as starved in turn, so it took every other turn from an export's
+   * graphics for as long as the backlog lasted (#73: half the slot, the export's wait nearly doubled), and within a
+   * project the render that had just given way ranked below its siblings that hadn't started, so they took turns. Now
+   * a project starved gets one turn, its next counting as starved only once the project has gone without for as long
+   * again, and its own renders rank alike, the one asked first (`order`) going on first.
+   */
+  private standing(asking: Asking, waited: number, now: number): number {
+    const without = Math.min(waited, now - (this.heldAt.get(asking.project) ?? Number.NEGATIVE_INFINITY));
     // Long enough and it counts as waited on all the same: nobody's render waits for ever behind another's export.
-    if (waited >= this.hooks.ageMs * STARVED_AGES) return 0;
+    if (without >= this.hooks.ageMs * STARVED_AGES) return 0;
     if (asking.active?.() === true) return 1;
-    return waited >= this.hooks.ageMs ? 2 : 3;
+    return without >= this.hooks.ageMs ? 2 : 3;
   }
 
   private dropStale(): void {
@@ -135,7 +153,7 @@ export class Turns {
     let found: Waiter | null = null;
     let rank: [number, number, number] = [0, 0, 0];
     for (const waiter of among) {
-      const mine: [number, number, number] = [this.tier(waiter, now), this.served.get(waiter.asking.project) ?? -1, waiter.since];
+      const mine: [number, number, number] = [this.tier(waiter, now), this.served.get(waiter.asking.project) ?? -1, waiter.asking.order ?? waiter.since];
       if (found === null || mine[0] < rank[0] || (mine[0] === rank[0] && (mine[1] < rank[1] || (mine[1] === rank[1] && mine[2] < rank[2])))) {
         found = waiter;
         rank = mine;
@@ -153,10 +171,11 @@ export class Turns {
     this.line.splice(this.line.indexOf(waiter), 1);
     const waited = now - waiter.since;
     // What it holds the slot as besides being waited on now: one given the slot while waited on keeps an old one's standing.
-    const base = Math.min(this.standing(waiter.asking, waited), waiter.asking.urgent() ? 2 : 3);
+    const base = Math.min(this.standing(waiter.asking, waited, now), waiter.asking.urgent() ? 2 : 3);
     const held: Held = { asking: waiter.asking, at: now, base };
     this.held = held;
     this.served.set(waiter.asking.project, ++this.count);
+    this.heldAt.set(waiter.asking.project, now);
     let released = false;
     waiter.grant({
       waited: now - waiter.since,
@@ -164,6 +183,7 @@ export class Turns {
       release: () => {
         if (released) return;
         released = true;
+        this.heldAt.set(held.asking.project, this.hooks.now());
         if (this.held === held) this.held = null;
         this.next();
       },

@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as nodePath from "node:path";
 
 import * as cloud from "../src/cloud.ts";
+import * as effects from "../src/effects.ts";
 import * as encoder from "../src/encoder.ts";
 import * as jobs from "../src/jobs.ts";
 import * as remote from "../src/remote_actions.ts";
@@ -559,3 +560,37 @@ test("a review copy made from the export's chunks says how far each piece being 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// #73: a share's graphics still being made ready to render past its wait (effects.ts `preparedFor`: "Its graphics are
+// still rendering") stopped the share as "Sharing stopped", where one still rendering waits by itself; and the
+// graphics a waiting share kept waited on stayed so until Edit restarted when its row ended some other way.
+test("a share whose graphics are still being made ready waits by itself, its graphics kept waited on until its row ends", async () => {
+  const { app, home, id, cleanup } = await exported("share-graphics-ready");
+  fakeCloud();
+  const released: string[] = [];
+  let kept = 0;
+  spies.push(
+    spyOn(seams.broll, "waitForMaps").mockImplementation(async () => {
+      throw new Error("Its graphics are still rendering: export again in a minute or two.");
+    }),
+    spyOn(effects, "keepWaitedOn").mockImplementation(() => {
+      kept += 1;
+      return () => released.push(`hold ${kept}`);
+    }),
+  );
+  try {
+    const shared = reviews.exportAndShare(app, id, {});
+    expect(await within(shared, 5_000)).toBe("Its graphics are still rendering: export again in a minute or two.");
+    await expect(shared).rejects.toBeInstanceOf(reviews.ShareWaits);
+    const job = jobs.get(home, jobs.keyOf("share", id))!;
+    expect(job.state).toBe("waiting");
+    expect(job.step).toBe("Waiting for its graphics to render. The link comes by itself.");
+    expect(kept).toBe(1);
+    expect(released).toEqual([]);
+    // Its row crossed off any way (here as a restart's leftover is, or a cancel from elsewhere): let go of at once.
+    jobs.end(home, jobs.keyOf("share", id));
+    expect(released).toEqual(["hold 1"]);
+  } finally {
+    cleanup();
+  }
+}, 30_000);

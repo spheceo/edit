@@ -33,6 +33,7 @@ import { FROM_AFAR } from "../dev_projects.ts";
 import { API_TOKEN_HEADER } from "../http/host.ts";
 import * as exportFarm from "../export_farm.ts";
 import * as speeds from "../export_speeds.ts";
+import * as effects from "../effects.ts";
 import * as exportSteps from "../export_steps.ts";
 import * as seams from "../seams.ts";
 import { shortId } from "../short_id.ts";
@@ -440,7 +441,10 @@ async function reviewTask(app: App, task: Claimed, io: TaskIo): Promise<unknown>
       if (share === null || share.started < began) continue;
       const exporting = exportSteps.exportNow(app, id) as ExportRow | null;
       shown = shareProgress(exporting, share, shown);
-      io.progress(shown, view.sharing ?? share.state);
+      // Before its export: which graphics it waits on and where each is, said with the share's own line (#73).
+      const graphics = exporting?.state === "running" || !(await import("../reviews.ts")).beforeExport(app.store.home, id) ? null : effects.graphicsWait(app, id);
+      const pending = graphics !== null && graphics.graphics.some((one) => one.state !== "done") ? graphics : null;
+      io.progress(shown, `${view.sharing ?? share.state}${pending === null ? "" : ` · ${effects.graphicsWaitLine(pending)}`}`);
       if (share.state === "done") return { url: share.url ?? view.review?.url ?? null, version: share.version ?? null };
       if (share.state === "failed") throw new Error(share.error ?? "The share failed.");
     }

@@ -319,6 +319,13 @@ function shareJob(home: string, projectId: string): jobs.Job | undefined {
   return jobs.get(home, shareKey(projectId));
 }
 
+/** Whether a share of the project is still before its export's file (it may wait on graphics then): its job going, its export not made yet. */
+export function beforeExport(home: string, projectId: string): boolean {
+  const job = shareJob(home, projectId);
+  const args = job?.args as Partial<ShareArgs> | undefined;
+  return job !== undefined && jobs.live(job) && args?.export !== undefined && args.path === undefined;
+}
+
 /** Whether a share of the project is under way: running here, or cut short by a restart and about to carry on. */
 function shareGoing(home: string, projectId: string): boolean {
   if (sharing.has(projectId)) return true;
@@ -486,6 +493,7 @@ function dropShare(projectId: string): void {
 /** Stops a share, and this project's export when one is running. */
 export function cancelShare(app: App, projectId: string): boolean {
   const home = app.store.home;
+  effects.stopKeeping(projectId);
   const here = sharing.has(projectId);
   const listed = shareGoing(home, projectId);
   const exporting = (app.exports.runningFor?.(projectId) ?? null) !== null;
@@ -812,12 +820,13 @@ function waitsOn(error: unknown, exporting: boolean): boolean {
 const UNKNOWN_WAIT = "Sharing ran into a problem Edit didn't recognise: it tries again by itself. The link comes once it's through.";
 
 /**
- * Its graphics still rendering after the share's 20 minutes (effects.ts `waitForRenders`), or behind another
- * project's (Nov 20): they finish by themselves, so the share waits and goes on, never "Sharing stopped" with
+ * Its graphics still rendering after the share's 20 minutes (effects.ts `waitForRenders`), behind another
+ * project's (Nov 20), or still being made ready to render past it (effects.ts `preparedFor`: "Its graphics are still
+ * rendering", which stopped the share as "Sharing stopped" until #73): they finish by themselves, so the share waits and goes on, never "Sharing stopped" with
  * "export again in a minute or two" for the person to do by hand. failure.ts reads none of these words as passing.
  */
 function stillRendering(error: unknown): boolean {
-  return /effect is (still rendering|waiting behind)|map view is still rendering/iu.test(diag.messageOf(error));
+  return /effect is (still rendering|waiting behind)|map view is still rendering|graphics are still rendering/iu.test(diag.messageOf(error));
 }
 
 /** A share that met trouble that passes: it waits in the job table and goes on by itself (nothing to tell the person). */
@@ -936,6 +945,7 @@ async function runShareTimed(app: App, projectId: string): Promise<{ url: string
   const first = argsOf(home, projectId);
   sharing.set(projectId, shareJob(home, projectId)?.step ?? "sharing");
   let exporting = false;
+  let keptWaiting = false;
   try {
     if (first.export !== undefined && first.path === undefined) {
       exporting = true;
@@ -971,6 +981,12 @@ async function runShareTimed(app: App, projectId: string): Promise<{ url: string
       // or for what nothing recognises its next try.
       const own = error instanceof failure.StoodStill || error instanceof failure.StepTimedOut ? `${message.charAt(0).toUpperCase()}${message.slice(1).replace(/\.?$/u, ".")} The link comes by itself.` : null;
       const rendering = stillRendering(error);
+      // Its graphics stay waited on until its next try (effects.ts `keepWaitedOn`, #73): ahead of other renders meanwhile,
+      // and let go of the moment its row ends any way (jobs.ts `whileLive`).
+      if (rendering) {
+        keptWaiting = true;
+        jobs.whileLive(home, key, "graphics waited on", effects.keepWaitedOn(app, projectId));
+      }
       const line = rendering ? "Waiting for its graphics to render. The link comes by itself." : own ?? (known === null ? UNKNOWN_WAIT : kind === "passing" ? "Waiting for the connection. The link comes by itself." : `${failure.waitLine(kind, error, null)} The link comes by itself.`);
       const at = jobs.wait(home, key, error, line);
       // The same failure nothing recognises four times in a row: its row is failed as Edit's to fix (jobs.ts
@@ -985,6 +1001,8 @@ async function runShareTimed(app: App, projectId: string): Promise<{ url: string
     if (cancelled) throw new Error(message === "the export was cancelled" ? message : "the share was cancelled");
     throw error;
   } finally {
+    // Ended any way but waiting for its graphics: nothing keeps them waited on for it now.
+    if (!keptWaiting || shareJob(home, projectId)?.state !== "waiting") effects.stopKeeping(projectId);
     sharing.delete(projectId);
     speeds.uploadEnds(projectId);
     dropShare(projectId);

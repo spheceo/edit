@@ -387,6 +387,17 @@ export function checkFeedback(app: App, spec: Spec, now = Date.now()): Outcome {
   };
 }
 
+/** What an export or share of `project` still waits on of its graphics (effects.ts `graphicsWait`), or null when nothing. */
+function pendingGraphics(app: App, project: string): effects.GraphicsWait | null {
+  try {
+    const wait = effects.graphicsWait(app, project);
+    return wait !== null && wait.graphics.some((one) => one.state !== "done") ? wait : null;
+  } catch {
+    // Effects not here (tests' apps without them): said as before.
+    return null;
+  }
+}
+
 /** Where what's waited on stands now. */
 export async function check(app: App, spec: Spec): Promise<Outcome> {
   const home = app.store.home;
@@ -415,7 +426,11 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       const row = app.exports.activity?.().find((one) => one.id === project);
       // One held for its graphics' renders before it starts (export_steps.ts) is the newest, and isn't on the export line yet.
       const held = exportSteps.exportNow(app, project);
-      if (held?.state === "queued" && row?.state !== "queued" && row?.state !== "running") return { state: "pending", line: `queued${held.waiting ? `: ${held.waiting}` : ""}`, data: { progress: 0 } };
+      if (held?.state === "queued" && row?.state !== "queued" && row?.state !== "running") {
+        // Its graphics, each with where it is and why, and a time left only from their own measured pace (#73).
+        const graphics = pendingGraphics(app, project);
+        return { state: "pending", line: graphics !== null ? `queued: ${effects.graphicsWaitLine(graphics)}` : `queued${held.waiting ? `: ${held.waiting}` : ""}`, data: { progress: 0, ...(graphics === null ? {} : { graphics: graphics.graphics, eta_s: graphics.eta_s }) } };
+      }
       if (row !== undefined && (row.state === "queued" || row.state === "running")) {
         const left = progress.remainingMs(project, ["export"]);
         return { state: "pending", line: row.state === "queued" ? `queued${row.waiting ? `: ${row.waiting}` : ""}` : `exporting ${Math.round(row.progress * 100)}%${row.phase ? ` · ${row.phase}` : ""}${left ? ` · ${progress.about(left)} left` : ""}`, data: { progress: row.progress } };
@@ -432,7 +447,12 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       const job = jobs.get(home, reviews.shareKey(project));
       const stop = stalled(job, "the share");
       if (stop !== null && !(job?.state === "failed" && job.updated_ms < spec.since - RECENT_MS)) return stop;
-      if (job !== undefined && jobs.live(job)) return { state: "pending", line: reviews.shareNow(home, project).line ?? `sharing: ${job.step ?? job.state}` };
+      if (job !== undefined && jobs.live(job)) {
+        const line = reviews.shareNow(home, project).line ?? `sharing: ${job.step ?? job.state}`;
+        // Before its export: the graphics it waits on, each with where it is and why (#73: "0%" for over an hour said none of it).
+        const graphics = !reviews.beforeExport(home, project) || app.exports.runningFor?.(project) != null ? null : pendingGraphics(app, project);
+        return graphics === null ? { state: "pending", line } : { state: "pending", line: `${line} · ${effects.graphicsWaitLine(graphics)}`, data: { graphics: graphics.graphics, eta_s: graphics.eta_s } };
+      }
       if (job?.state === "done" && job.updated_ms >= spec.since - RECENT_MS) {
         const shared = reviews.read(home).shared[project];
         const version = shared?.versions.at(-1)?.n;

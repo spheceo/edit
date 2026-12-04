@@ -287,6 +287,9 @@ function codeIn(dir: string): { path: string; sha256: string }[] {
   return code;
 }
 
+/** `codeKey`'s answers, by what's asked of it beside the runtime. */
+const codeKeys = new Map<string, string>();
+
 /**
  * The version of an effect's code: its files (each by name and content, so
  * the same code fetched onto another computer, with times of its own, is the
@@ -296,7 +299,16 @@ function codeIn(dir: string): { path: string; sha256: string }[] {
  * when there are some.
  */
 function codeKey(code: { path: string; sha256: string }[], frame: { width: number; height: number; fps: number }, used = ""): string {
-  return fingerprint([RUNTIME, KEYED, "content", ...(used === "" ? [] : [used]), `${frame.width}x${frame.height}@${frame.fps}`, ...code.map((file) => `${file.path} ${file.sha256}`)]);
+  const rest = ["content", ...(used === "" ? [] : [used]), `${frame.width}x${frame.height}@${frame.fps}`, ...code.map((file) => `${file.path} ${file.sha256}`)];
+  // Kept for the process, by everything but the runtime and faces (the same for its life): each listing asked it of
+  // every effect, hashing the whole runtime each time on the server's thread (TODO.md, Dec 4 nggty).
+  const asked = rest.join("\0");
+  const known = codeKeys.get(asked);
+  if (known !== undefined) return known;
+  const key = fingerprint([RUNTIME, KEYED, ...rest]);
+  if (codeKeys.size >= 4096) codeKeys.clear();
+  codeKeys.set(asked, key);
+  return key;
 }
 
 /**
@@ -2068,6 +2080,8 @@ interface Render {
   /** Its time with the slot and its time waiting for it (ms), across its turns. */
   spent: number;
   queued: number;
+  /** Why it gave its last turn up and when (cleared as its next begins): said while it waits (`graphicsWait`, `edit jobs`). */
+  gaveWay?: { at: number; to: string };
   /** Frames it drew itself across its turns (not found drawn), for its speed. */
   made: number;
   /** Explicitly cancelled via `cancelRender`. */
@@ -2329,6 +2343,8 @@ export const turnHooks: TurnHooks = { sliceMs: 5 * 60_000, ageMs: 5 * 60_000, no
 const turns = new Turns(turnHooks, () => new Outdated());
 /** Effects someone waits on now (an export, a tool), by `project/name`, and how many wait: their renders go first. */
 const waitedFor = new Map<string, number>();
+/** Renders asked for so far: each one's place among its project's (`order`). */
+let asks = 0;
 
 /** Someone waits on effect `name`'s render until the answer is called. */
 function waitOn(project: string, name: string): () => void {
@@ -2609,6 +2625,8 @@ export function renderNow(app: App, project: string, name: string): Promise<void
   }
   if (failure !== undefined) return Promise.reject(new Error(failure.told));
   const render: Render = { project, title: live.project.name, name, key, drawn: 0, frames: 0, done: Promise.resolve(), spent: 0, queued: 0, made: 0 };
+  // Its place among its project's renders, kept across the turns it gives way between (render_turns.ts `order`, #73).
+  const order = ++asks;
   const since = Date.now();
   // Its job in the timings (trace.ts), under what waits on it now (an export's wait, a tool call's), if anything; its
   // key is the one `edit jobs` lists it by.
@@ -2648,7 +2666,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
         "the render slot",
         async () => {
           try {
-            return await turns.take({ project, urgent, stale, active });
+            return await turns.take({ project, urgent, stale, active, order });
           } finally {
             slotWaits.delete(behind);
             const ids = [...behind];
@@ -2662,6 +2680,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
         throw new Cancelled();
       }
       holding = render;
+      render.gaveWay = undefined;
       for (const waiting of slotWaits) waiting.add(job.id);
       render.queued += mine.waited;
       const began = Date.now();
@@ -2679,6 +2698,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
       }
       if (!gaveWay) break;
       const forOwn = [...renders.values()].some((other) => other !== render && other.project === project && waitedFor.has(`${project}/${other.name}`));
+      render.gaveWay = { at: Date.now(), to: forOwn ? "one of its project's an export waits on" : "another project's render" };
       diag.info("effects", `${project}: ${name}'s render gives way to ${forOwn ? "one an export waits on" : "another project's"} at ${render.drawn} of ${render.frames} frames, ${seconds(render.spent)} drawn so far`);
     }
     if (render.cancelled) throw new Cancelled();
@@ -4233,7 +4253,9 @@ export interface Progress {
 
 function progressOf(home: string, render: Render): Progress {
   const ahead = holding;
-  const state = underWay(render) ? "rendering" : ahead !== null ? (ahead.project === render.project ? `waiting behind the ${ahead.name} effect's render` : `waiting behind ${ahead.title}'s render`) : "queued";
+  const behind = ahead !== null ? (ahead.project === render.project ? `waiting behind the ${ahead.name} effect's render` : `waiting behind ${ahead.title}'s render`) : "queued";
+  // One that gave its turn up says so (its chunks kept, it goes on from them): two renders taking turns read as stuck (#73).
+  const state = underWay(render) ? "rendering" : render.gaveWay !== undefined ? `gave way to ${render.gaveWay.to}, ${behind}` : behind;
   const out: Progress = { effect: render.name, state };
   if (render.frames > 0) {
     out.drawn = render.drawn;
@@ -4419,6 +4441,134 @@ export async function waitForRenders(app: App, project: string, limitMs: number,
     for (const done of held) done();
     leaveWait(project);
   }
+}
+
+/** Graphics kept waited on between a share's tries, by project (`keepWaitedOn`): what lets them go. */
+const between = new Map<string, () => void>();
+
+/**
+ * A share that waits by itself for its graphics between its tries (reviews.ts: its 20-minute wait ended with them
+ * still rendering, its next try 1 to 30 minutes on) keeps them waited on meanwhile, so they stay ahead of renders
+ * nobody waits on. Let go of at once they used to be: for the gap, another project's backlog or the edit open beside
+ * it took the slot, and the share's graphics went at a fraction of it (#73, Dec 4: nggty's review sat at 0% from
+ * 13:29 to past 14:44). Ends with `stopKeeping` or the function returned: reviews.ts ties that to the share's row
+ * (jobs.ts `whileLive`: its row ending any way, or replaced), and to its next try ending any way but waiting on them
+ * again; a restart forgets it.
+ */
+export function keepWaitedOn(app: App, project: string): () => void {
+  stopKeeping(project);
+  const names = waitedOn.get(project) ?? needed(app.store, project).filter((effect) => !effect.fresh).map((effect) => effect.name);
+  if (names.length === 0) return () => {};
+  const held = names.map((name) => waitOn(project, name));
+  const release = () => {
+    for (const done of held) done();
+  };
+  between.set(project, release);
+  // This hold let go of, never one kept for the project since.
+  return () => {
+    if (between.get(project) !== release) return;
+    between.delete(project);
+    release();
+  };
+}
+
+/** What `keepWaitedOn` held for `project` let go of (nothing held: nothing). */
+export function stopKeeping(project: string): void {
+  between.get(project)?.();
+  between.delete(project);
+}
+
+/** One graphic an export or share waits on, as `edit export --wait`, `edit wait review` and `edit jobs` say it (#73). */
+export interface Prerequisite {
+  name: string;
+  /** rendering: holds the slot; gave way: had it and let it go at a chunk's end, its chunks kept; queued: never had it yet; held back: starts once what's beneath it lands. */
+  state: "done" | "rendering" | "gave way" | "queued" | "held back" | "failed" | "not started";
+  /** Why it isn't drawing now, in a few words (null while it draws or is done). */
+  why: string | null;
+  drawn: number;
+  frames: number;
+  /** Its own frames a second across its turns here, once it has drawn some; null before. */
+  fps: number | null;
+  /** Whether someone waits on it now (an export's or a share's wait, or one kept between a share's tries). */
+  waited: boolean;
+}
+
+/** What an export of `project` waits on before it starts: its graphics, each with where it is and why. */
+export interface GraphicsWait {
+  graphics: Prerequisite[];
+  /** Seconds left, only from these renders' own measured rates, and only while the slot is theirs alone; else null. */
+  eta_s: number | null;
+}
+
+/**
+ * The graphics an export or share of `project` waits on (`noteWait`) and where each is, or null when it waits on none.
+ * No time is guessed: the whole's time left is said only when every graphic still to draw has drawn at its own measured
+ * pace here and no other project's render shares the slot (the time a render waits for its turn can't be measured
+ * ahead).
+ */
+export function graphicsWait(app: App, project: string, now = Date.now()): GraphicsWait | null {
+  const names = waitedOn.get(project);
+  if (names === undefined || names.length === 0) return null;
+  const effects = needed(app.store, project);
+  const live = app.store.get(project);
+  const fps = live === null ? 30 : rateOf(live.project);
+  const graphics: Prerequisite[] = [];
+  for (const name of names) {
+    const effect = effects.find((one) => one.name === name);
+    if (effect === undefined) continue;
+    const render = effect.current === null ? undefined : renders.get(id(project, name, effect.current.key));
+    const frames = render !== undefined && render.frames > 0 ? render.frames : Math.max(1, Math.ceil(effect.media.duration * fps - 1e-6));
+    const waited = waitedFor.has(`${project}/${name}`);
+    const base = { name, frames, waited };
+    if (effect.fresh) {
+      graphics.push({ ...base, state: "done", why: null, drawn: frames, fps: null });
+      continue;
+    }
+    if (render === undefined) {
+      const failure = effect.current === null ? undefined : failureOf(id(project, name, effect.current.key));
+      if (failure !== undefined) graphics.push({ ...base, state: "failed", why: failure.said, drawn: 0, fps: null });
+      else if (effect.current === null) graphics.push({ ...base, state: "failed", why: "made on another computer and never rendered there", drawn: 0, fps: null });
+      else {
+        const below = live === null ? [] : graphicsBelow(live.project, name).filter((other) => names.includes(other) && effects.find((one) => one.name === other)?.fresh === false);
+        graphics.push(drawsBeneath(app.store, project, name) && below.length > 0 ? { ...base, state: "held back", why: `drawn over ${below.join(", ")}: starts once ${below.length === 1 ? "it lands" : "they land"}`, drawn: 0, fps: null } : { ...base, state: "not started", why: "starts with the export's next look at its graphics", drawn: 0, fps: null });
+      }
+      continue;
+    }
+    let made = render.made;
+    let spent = render.spent;
+    if (render === holding && render.began !== undefined && render.from !== undefined) {
+      made += Math.max(0, render.drawn - render.from);
+      spent += now - render.began;
+    }
+    const own = made >= 10 && spent >= 2_000 ? Math.round((made / (spent / 1000)) * 10) / 10 : null;
+    const drawn = Math.min(render.drawn, frames);
+    if (underWay(render)) {
+      graphics.push({ ...base, state: "rendering", why: null, drawn, fps: own });
+      continue;
+    }
+    const ahead = holding === null ? null : holding.project === project ? `the ${holding.name} effect's render` : `${holding.title}'s render`;
+    if (render.gaveWay !== undefined) {
+      graphics.push({ ...base, state: "gave way", why: `gave way ${minutesOf((now - render.gaveWay.at) / 1000)} ago to ${render.gaveWay.to}${ahead === null ? "" : `; ${ahead} draws now`}; goes on from frame ${drawn}`, drawn, fps: own });
+      continue;
+    }
+    graphics.push({ ...base, state: "queued", why: ahead === null ? "next for the render slot" : `waiting behind ${ahead}`, drawn, fps: own });
+  }
+  if (graphics.length === 0) return null;
+  const left = graphics.filter((one) => one.state !== "done");
+  const others = [...renders.values()].some((render) => render.project !== project);
+  const measured = left.length > 0 && left.every((one) => one.fps !== null && one.fps > 0 && one.state !== "failed" && one.waited);
+  const eta_s = left.length === 0 ? 0 : measured && !others ? Math.round(left.reduce((sum, one) => sum + (one.frames - one.drawn) / one.fps!, 0)) : null;
+  return { graphics, eta_s };
+}
+
+/** `graphicsWait` in a line for the CLI and the agent: "waiting on 3 graphics (1 done): court-e rendering 2747/2925 at 1.9 fps; …". */
+export function graphicsWaitLine(wait: GraphicsWait): string {
+  const done = wait.graphics.filter((one) => one.state === "done").length;
+  const each = wait.graphics
+    .filter((one) => one.state !== "done")
+    .map((one) => `${one.name} ${one.state} ${one.drawn}/${one.frames}${one.fps === null ? "" : ` at ${one.fps} fps`}${one.why === null ? "" : ` (${one.why})`}`);
+  const left = wait.eta_s === null || wait.eta_s === 0 ? "" : ` · about ${minutesOf(wait.eta_s)} left`;
+  return `waiting on ${wait.graphics.length} graphic${wait.graphics.length === 1 ? "" : "s"}${done > 0 ? ` (${done} done)` : ""}: ${each.join("; ")}${left}`;
 }
 
 /** An export's wait on `project`'s graphics ended (`exportWaits`). */

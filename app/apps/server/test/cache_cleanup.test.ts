@@ -1056,7 +1056,7 @@ test("edit cache clean says which files of a let-go project stay and why, each r
   }
 });
 
-test("cleaned copies no project uses go at any pass once a day old; one a project still names goes only once R2 holds it, or never when it has no cloud copy (#71 follow-up)", async () => {
+test("cleaned copies no project uses go at any pass once two hours old; one a project still names goes only once R2 holds it, or never when it has no cloud copy (#71 follow-up)", async () => {
   // kenobi, Dec 4: 16 GB under "(none) no project here uses these: goes when room is short", every re-clean's copy and
   // an 847 MB one whose import failed, and `edit cache clean` freed 0 B with the disk short (they were never Edit's to take).
   const { store, app, cleanup } = fixtureHome("cache-stray-cleaned");

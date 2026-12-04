@@ -1040,12 +1040,13 @@ const staleCloudCopy = (cache: string, entry: Entry, now: number): boolean => en
  * A cleaned copy no project here uses (`<home>/media/<project>/cleaned/…`, ledger.ts `classifyMedia`): one a later
  * clean of the same footage replaced (its project's media list dropped it, but a cloud project's copy stayed here as
  * the original noted for its key), or one whose import failed. Edit's own render, made again by cleaning again: it goes
- * at any pass once a day old (a clean's import reads it before any project names it), whether R2 holds it or not. One
+ * at any pass once two hours old (a clean's import reads it within minutes, before any project names it; a day kept
+ * the morning's replaced re-cleans while the review waited for room), whether R2 holds it or not. One
  * a project's media still names, by its path or by its cloud key, is that project's original, gone only once R2 holds
  * it at its size, as any original (kenobi, Dec 4: 16 GB of them listed as going "when room is short", none ever taken).
  */
 export const strayCleaned = (home: string, entry: Entry, now: number): boolean =>
-  entry.owners.length === 0 && entry.kind === "original" && /^[A-Za-z0-9_-]+\/cleaned\/[^/]+$/u.test(entry.path.startsWith(`${join(home, "media")}/`) ? entry.path.slice(join(home, "media").length + 1) : "") && now - entry.at >= DAY;
+  entry.owners.length === 0 && entry.kind === "original" && /^[A-Za-z0-9_-]+\/cleaned\/[^/]+$/u.test(entry.path.startsWith(`${join(home, "media")}/`) ? entry.path.slice(join(home, "media").length + 1) : "") && now - entry.at >= 2 * 3600 * 1000;
 
 /** HEADs asked of R2 in one pass at most (the rest wait for the next). */
 const CONFIRM_MOST = 200;

@@ -7,7 +7,7 @@
 //   edit script proposals <id|link> [accept|reject] [<pid>…]  list, accept or reject pending wording proposals
 //   edit script share <id|link> [--wait]                 publish a new version to the review link
 
-import { ago, api, channelNames, checkFlags, clip, flags, resolveWriterScript, table, wantHelp, width, type WriterScriptRef } from "./cli_client.ts";
+import { ago, api, channelNames, channelWords, checkFlags, clip, flags, resolveWriterScript, table, wantHelp, width, type WriterScriptRef } from "./cli_client.ts";
 import { duration, waitAndSay } from "./cli_wait.ts";
 import { shortId } from "./short_id.ts";
 
@@ -108,11 +108,12 @@ export function proposalsText(script: ScriptDetail, short = shortId(script.id)):
 }
 
 /** Formats `edit script <id>` summary. */
-export function scriptDetailText(script: ScriptDetail, build: BuildInfo | null, ref: WriterScriptRef): string {
+export function scriptDetailText(script: ScriptDetail, build: BuildInfo | null, ref: WriterScriptRef, channels = new Map<string, string>()): string {
   const short = shortId(script.id);
   const lines = [
     `${script.title} · ${short} · ${script.id}`,
-    `Channel ${script.channel ?? "none"} · status ${script.status}${script.stage ? ` (${script.stage})` : ""} · rev ${script.revision}`,
+    // Its channel by name with its id (#64), as edit project says it.
+    `Channel ${channelWords(script.channel, channels)} · status ${script.status}${script.stage ? ` (${script.stage})` : ""} · rev ${script.revision}`,
   ];
   if (script.review) lines.push(`Review: ${script.review.url} (v${script.review.version})`);
   else lines.push("Review: not shared yet (edit script share)");
@@ -269,5 +270,5 @@ export async function run(args: string[]): Promise<void> {
     api<ScriptDetail>("GET", `/api/writer/scripts/${encodeURIComponent(found.id)}`),
     api<BuildInfo | null>("GET", `/api/writer/scripts/${encodeURIComponent(found.id)}/build`).catch(() => null),
   ]);
-  console.log(given.json ? JSON.stringify({ ...detail, build, editProject: found.editProject }, null, 2) : scriptDetailText(detail, build, found));
+  console.log(given.json ? JSON.stringify({ ...detail, build, editProject: found.editProject }, null, 2) : scriptDetailText(detail, build, found, await channelNames()));
 }

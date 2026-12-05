@@ -23,7 +23,7 @@ import { run as footageCli } from "./cli_footage.ts";
 import { allowNotifications, keepLauncher, windowCommand } from "./linux_desktop.ts";
 import { adoptShellEnv, portTaken, runWindow, windowHelper } from "./window.ts";
 // After the server's modules (seams first): busy.ts loaded before them meets cloud_media.ts half made.
-import { ago, api, apiHeaders, cancelWords, channelNames, checkFlags, find, flags, health, machineWords, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, thisMachine, waitFor, wantHelp, width } from "./cli_client.ts";
+import { ago, api, apiHeaders, cancelWords, channelNames, channelWords, checkFlags, find, flags, health, machineWords, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, thisMachine, waitFor, wantHelp, width } from "./cli_client.ts";
 import { channelNamed, type Channel } from "./cli_new.ts";
 import { DEFAULT_PORT, defaultHome, disableHost, enableHost, hostOn, keepOnPath, staleUnit, startService, startedWords, type Started } from "./host.ts";
 
@@ -567,12 +567,7 @@ interface Project {
   machines?: { machine: string; bytes: number; complete: boolean; lastSeen: number }[];
 }
 
-/** A channel's title and id together, `Female Felons (ch-7e708cb98b)`, or the id alone when its title isn't known (#64). */
-export function channelWords(key: string | null, names: Map<string, string>): string {
-  if (key === null) return "none";
-  const title = names.get(key);
-  return title === undefined ? key : `${title} (${key})`;
-}
+export { channelWords };
 
 /** A project as `--json` gives it: its channel's title beside the id, so nobody matches ids to `/api/channels` by hand (#64). */
 function named<T extends { channel: string | null }>(one: T, names: Map<string, string>): T & { channel_name: string | null } {

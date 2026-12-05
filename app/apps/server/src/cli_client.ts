@@ -581,6 +581,13 @@ export const thisMachine = (): string => machineName();
 export const machineWords = (said: string | null | undefined): string => (said === "here" ? thisMachine() : (said ?? ""));
 
 /** The channels' names by key ("ch-6f892b77d1" → "Sam's Compilations"); none known when the cloud doesn't answer: the key is shown. */
+/** A channel's title and id together, `Female Felons (ch-7e708cb98b)`, or the id alone when its title isn't known (#64). */
+export function channelWords(key: string | null | undefined, names: Map<string, string>): string {
+  if (key === null || key === undefined) return "none";
+  const title = names.get(key);
+  return title === undefined ? key : `${title} (${key})`;
+}
+
 export async function channelNames(): Promise<Map<string, string>> {
   const { channels } = await api<{ channels: { key: string; title: string }[] }>("GET", "/api/channels").catch(() => ({ channels: [] as { key: string; title: string }[] }));
   return new Map(channels.map((one) => [one.key, one.title]));

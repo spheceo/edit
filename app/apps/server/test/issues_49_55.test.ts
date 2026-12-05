@@ -384,6 +384,8 @@ describe("#50 & #54 Writer script resolution, outline, formatting, and wait scri
     expect(scriptsTable(listed, 140)).toContain("Savannah Flight Case");
     expect(proposalsText({ id: sid, title: "Savannah Flight Case", status: "ready", revision: 3, proposals: [{ id: "prop-1", cutIn: "n1", before: "Old", after: "New" }] })).toContain(`edit script proposals ${shortId(sid)} accept`);
     expect(scriptDetailText({ id: sid, title: "Savannah Flight Case", status: "ready", revision: 3, review: { url: link, version: 2 } }, null, listed[0]!)).toContain("Review: https://feedback.spheceo.com/r/6p27OW2iKptKO0o9jjy3-A (v2)");
+    // Its channel by name with its id (#64).
+    expect(scriptDetailText({ id: sid, title: "Savannah Flight Case", channel: "ch-7e708cb98b", status: "ready", revision: 3 }, null, listed[0]!, new Map([["ch-7e708cb98b", "Female Felons"]]))).toContain("Channel Female Felons (ch-7e708cb98b) · status ready");
   });
 
   test("wait script reports running and completed build status", async () => {

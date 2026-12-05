@@ -282,6 +282,7 @@ fn detect_video_inner(
     let static_frames: parking_lot::Mutex<Vec<Frame>> =
         parking_lot::Mutex::new(Vec::with_capacity(STATIC_SAMPLES));
     let scan_err: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+    let corner_reads = CornerReads::default();
 
     let active_decoders = crate::util::decoders();
     // Stream sampled NV12 frames from FFmpeg while worker threads scan text boxes in parallel.
@@ -292,6 +293,7 @@ fn detect_video_inner(
             let scan_results = &scan_results;
             let scan_err = &scan_err;
             let progress = &progress;
+            let corner_reads = &corner_reads;
             let active_decoders = active_decoders.clone();
             scope.spawn(move || {
                 crate::util::with_decoders(active_decoders, || {
@@ -304,7 +306,13 @@ fn detect_video_inner(
                             break;
                         };
                         match ocr_nv12_boxes(&frame, scan_w, scan_h) {
-                            Ok(boxes) => {
+                            Ok(mut boxes) => {
+                                corner_reads.name(
+                                    &frame,
+                                    &mut boxes,
+                                    det_w as usize,
+                                    det_h as usize,
+                                );
                                 scan_results
                                     .lock()
                                     .push((i, frame.pts.seconds(), Some(boxes)));
@@ -2110,6 +2118,71 @@ fn is_corner_camera_timestamp(
         || boxes
             .iter()
             .any(|b| is_camera_stamp(&b.text, d.bbox, det_frame))
+}
+
+/// What the corner boxes of the timed scans say. The scans find boxes without reading them on
+/// Linux (fast), so a camera's label in a corner ("CAM 3", on for one case of a compilation and
+/// gone with it) came and went like a caption and was removed (#92, Dec 5, case 2 of czs45).
+/// Corner boxes are read once per place and `CORNER_READ_SECONDS`, then the stamp check sees
+/// their words as it does on a Mac (Vision reads every box).
+#[derive(Default)]
+struct CornerReads {
+    /// (box rounded to 16 px, when read, what it said).
+    seen: parking_lot::Mutex<Vec<(Rect4, f64, String)>>,
+}
+
+type Rect4 = (usize, usize, usize, usize);
+
+/// Seconds a corner box's reading stands for the same place.
+const CORNER_READ_SECONDS: f64 = 20.0;
+
+impl CornerReads {
+    fn name(&self, frame: &Frame, boxes: &mut [TextBox], w: usize, h: usize) {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let t = frame.pts.seconds();
+        for b in boxes.iter_mut() {
+            let r = (b.x0, b.y0, b.x1, b.y1);
+            if !b.text.is_empty() || !is_corner_hud_candidate(r, (w, h)) {
+                continue;
+            }
+            let key = (r.0 / 16, r.1 / 16, r.2 / 16, r.3 / 16);
+            let known = self
+                .seen
+                .lock()
+                .iter()
+                .find(|(k, at, _)| *k == key && (t - at).abs() < CORNER_READ_SECONDS)
+                .map(|(_, _, text)| text.clone());
+            let text = match known {
+                Some(text) => text,
+                None => {
+                    let pad = 4;
+                    let (x0, y0) = (r.0.saturating_sub(pad), r.1.saturating_sub(pad));
+                    let (x1, y1) = ((r.2 + pad).min(frame.w), (r.3 + pad).min(frame.h));
+                    if x1 <= x0 + 8 || y1 <= y0 + 8 {
+                        continue;
+                    }
+                    let bgra = nv12_crop_to_bgra(frame, x0, y0, x1, y1);
+                    let text = ocr_bgra(&bgra, (x1 - x0) as u32, (y1 - y0) as u32)
+                        .map(|found| {
+                            found
+                                .iter()
+                                .map(|f| f.text.trim())
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default();
+                    let mut seen = self.seen.lock();
+                    seen.retain(|(_, at, _)| (t - at).abs() < CORNER_READ_SECONDS * 4.0);
+                    seen.push((key, t, text.clone()));
+                    text
+                }
+            };
+            b.text = text;
+        }
+    }
 }
 
 /// Fast text-box detection for timed subtitle scans (skips character recognition on Linux,

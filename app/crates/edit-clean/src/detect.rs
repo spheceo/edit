@@ -400,6 +400,43 @@ fn has_gps_coords(s: &str) -> bool {
     hits >= 1
 }
 
+/// Which of `boxes` (one frame's, or the median's) are a camera's stamp: a line
+/// [`is_camera_stamp`] knows, and every line stacked on one in the same corner, left or right
+/// aligned with it. A bodycam's corner block is a timestamp, a unit code and the officer's name,
+/// and the name says nothing a stamp's line does, so it was taken for a watermark and faded
+/// (#92, Dec 5). Only lines in a HUD corner join, so a creator's caption under a corner clock
+/// never does.
+pub fn camera_stamp_lines(boxes: &[TextBox], frame: (usize, usize)) -> Vec<bool> {
+    let rect = |b: &TextBox| (b.x0, b.y0, b.x1, b.y1);
+    let mut stamp: Vec<bool> = boxes
+        .iter()
+        .map(|b| is_camera_stamp(&b.text, rect(b), frame))
+        .collect();
+    let stacked = |a: Rect, b: Rect| {
+        let line = (a.3 - a.1).max(b.3 - b.1).max(4);
+        let gap = b.1.saturating_sub(a.3).max(a.1.saturating_sub(b.3));
+        let aligned = a.0.abs_diff(b.0) <= line
+            || a.2.abs_diff(b.2) <= line
+            || a.2.min(b.2).saturating_sub(a.0.max(b.0)) * 2 >= (a.2 - a.0).min(b.2 - b.0);
+        gap * 5 <= line * 6 && aligned
+    };
+    loop {
+        let mut grew = false;
+        for i in 0..boxes.len() {
+            if stamp[i] || !is_corner_hud_candidate(rect(&boxes[i]), frame) {
+                continue;
+            }
+            if (0..boxes.len()).any(|j| stamp[j] && stacked(rect(&boxes[j]), rect(&boxes[i]))) {
+                stamp[i] = true;
+                grew = true;
+            }
+        }
+        if !grew {
+            return stamp;
+        }
+    }
+}
+
 /// Find static overlays in frames sampled across a video, filtering authentic bodycam camera stamps.
 pub fn detect(
     frames: &[Frame],
@@ -438,10 +475,11 @@ pub fn detect_with_ignored_color(
     let mut ignored: Vec<Rect> = Vec::new();
     let mut raw_candidates: Vec<(Rect, String, Vec<bool>)> = Vec::new();
     let sub_band_top = h * 78 / 100;
+    let stamps = camera_stamp_lines(&boxes, (w, h));
 
-    for b in boxes {
+    for (b, stamp) in boxes.into_iter().zip(stamps) {
         let bb = (b.x0, b.y0, b.x1, b.y1);
-        if is_camera_stamp(&b.text, bb, (w, h)) {
+        if stamp {
             let pad = 2usize;
             ignored.push((
                 b.x0.saturating_sub(pad),
@@ -532,6 +570,10 @@ pub fn detect_with_ignored_color(
     for (bb, mask) in
         detect_static_chromatic_marks(frames, &median, &persistent, &existing_boxes, &ignored)
     {
+        raw_candidates.push((bb, String::new(), mask));
+    }
+    let existing_boxes: Vec<Rect> = raw_candidates.iter().map(|(r, _, _)| *r).collect();
+    for (bb, mask) in detect_static_faint_marks(frames, &existing_boxes, &ignored) {
         raw_candidates.push((bb, String::new(), mask));
     }
 
@@ -988,6 +1030,182 @@ fn detect_static_chromatic_marks(
     out
 }
 
+/// Faint and see-through marks OCR never read (#69: BODYCAM GOAT, the large NYDETECTIVE,
+/// the faint Midwest Patrol, Dec 4), found by how their edges hold. An overlay's edge points the
+/// same way in every frame, whatever is behind it (a white mark is brighter than the scene on
+/// its inside edge, frame after frame), while the moving scene's edges point every way and
+/// average out (the watermark's "median of gradients" of Dekel et al., CVPR 2017). So: pixels
+/// whose gradient summed over the samples keeps most of its size, a clear edge on average, in
+/// a box of text's size and density, around which the scene changes and its own edges don't
+/// hold. A shot that doesn't move holds everywhere and gives nothing (OCR is all there is
+/// then), and a hood or dashboard is a long line, not text.
+fn detect_static_faint_marks(
+    frames: &[Frame],
+    existing: &[Rect],
+    ignored: &[Rect],
+) -> Vec<(Rect, Vec<bool>)> {
+    let (w, h, n) = (frames[0].w, frames[0].h, frames.len());
+    if n < 8 || w < 32 || h < 32 {
+        return Vec::new();
+    }
+    // Per pixel: summed signed gradient, summed gradient size, and the luma's spread over time.
+    let mut sx = vec![0i32; w * h];
+    let mut sy = vec![0i32; w * h];
+    let mut mag = vec![0u32; w * h];
+    let mut sum = vec![0u32; w * h];
+    let mut sq = vec![0u64; w * h];
+    for f in frames {
+        if f.y.len() < w * h {
+            return Vec::new();
+        }
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let i = y * w + x;
+                let gx = i32::from(f.y[i + 1]) - i32::from(f.y[i - 1]);
+                let gy = i32::from(f.y[i + w]) - i32::from(f.y[i - w]);
+                sx[i] += gx;
+                sy[i] += gy;
+                mag[i] += gx.unsigned_abs() + gy.unsigned_abs();
+            }
+        }
+        for (i, &v) in f.y.iter().enumerate().take(w * h) {
+            sum[i] += u32::from(v);
+            sq[i] += u64::from(v) * u64::from(v);
+        }
+    }
+    let nf = n as f32;
+    // A held edge: its average gradient at least `EDGE` (the size of a faint mark's edge, ~a
+    // third of EDGE_MIN), and at least `HOLD` of its size kept when summed.
+    const EDGE: f32 = 8.0;
+    const HOLD: f32 = 0.55;
+    let held: Vec<bool> = (0..w * h)
+        .map(|i| {
+            let kept = (sx[i].unsigned_abs() + sy[i].unsigned_abs()) as f32;
+            kept / nf >= EDGE && kept >= HOLD * mag[i] as f32
+        })
+        .collect();
+    // An edgy pixel whose edge doesn't hold: the scene moving.
+    let moving_edge = |i: usize| {
+        let kept = (sx[i].unsigned_abs() + sy[i].unsigned_abs()) as f32;
+        mag[i] as f32 / nf >= EDGE * 2.0 && kept < 0.3 * mag[i] as f32
+    };
+    let spread = |i: usize| {
+        let m = sum[i] as f32 / nf;
+        (sq[i] as f32 / nf - m * m).max(0.0).sqrt()
+    };
+
+    // Strokes of a mark bridged into words (a gap ~a letter's width at 540p).
+    let bridge = ((h as f32 / 540.0) * 6.0).round().max(3.0) as usize;
+    let joined = grow(&held, w, h, bridge);
+    let mut seen = vec![false; w * h];
+    let mut out = Vec::new();
+    let frame_area = (w * h) as f64;
+    for start in 0..w * h {
+        if !joined[start] || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut stack = vec![start];
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        let mut px = Vec::new();
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+            if held[i] {
+                px.push(i);
+            }
+            for j in [
+                (x > 0).then(|| i - 1),
+                (x + 1 < w).then(|| i + 1),
+                (y > 0).then(|| i - w),
+                (y + 1 < h).then(|| i + w),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if joined[j] && !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        // Back from the bridging to the strokes' own extent.
+        let (bx0, by0) = ((x0 + bridge).min(w), (y0 + bridge).min(h));
+        let (bx1, by1) = (x1.saturating_sub(bridge), y1.saturating_sub(bridge));
+        if bx1 <= bx0 || by1 <= by0 {
+            continue;
+        }
+        let bb: Rect = (bx0, by0, bx1, by1);
+        let (bw, bh) = (bx1 - bx0, by1 - by0);
+        let area = (bw * bh) as f64;
+        // Text's size and shape: not a speck, not a line across the frame, not half of it.
+        if bw < (w / 40).max(12)
+            || bh < (h / 45).max(8)
+            || bw > w * 45 / 100
+            || bh > h * 30 / 100
+            || area > frame_area * 0.12
+            || (px.len() as f64) < area * 0.06
+        {
+            continue;
+        }
+        let covered = |r: Rect, share: f64| {
+            let ix = bb.2.min(r.2).saturating_sub(bb.0.max(r.0));
+            let iy = bb.3.min(r.3).saturating_sub(bb.1.max(r.1));
+            (ix * iy) as f64 >= share * area
+        };
+        if existing.iter().any(|&r| covered(r, 0.35)) || ignored.iter().any(|&r| covered(r, 0.2)) {
+            continue;
+        }
+        // Around it: the scene must change, and its own edges mostly not hold.
+        let ring = (bh / 2).max(8);
+        let (rx0, ry0) = (bb.0.saturating_sub(ring), bb.1.saturating_sub(ring));
+        let (rx1, ry1) = ((bb.2 + ring).min(w), (bb.3 + ring).min(h));
+        let (mut ring_px, mut ring_spread, mut ring_held, mut ring_moving) =
+            (0usize, 0f32, 0usize, 0usize);
+        for y in (ry0..ry1).step_by(2) {
+            for x in (rx0..rx1).step_by(2) {
+                if (bb.0..bb.2).contains(&x) && (bb.1..bb.3).contains(&y) {
+                    continue;
+                }
+                let i = y * w + x;
+                ring_px += 1;
+                ring_spread += spread(i);
+                if held[i] {
+                    ring_held += 1;
+                }
+                if moving_edge(i) {
+                    ring_moving += 1;
+                }
+            }
+        }
+        if ring_px == 0
+            || ring_spread / (ring_px as f32) < 12.0
+            || ring_moving * 2 < ring_held * 5
+            || ring_held * 10 > ring_px
+        {
+            continue;
+        }
+        let mut raw = vec![false; w * h];
+        for &i in &px {
+            raw[i] = true;
+        }
+        let mut mask = grow(&raw, w, h, MASK_GROW);
+        let fill_area = (
+            bb.0.saturating_sub(MASK_GROW + 2),
+            bb.1.saturating_sub(MASK_GROW + 2),
+            (bb.2 + MASK_GROW + 2).min(w),
+            (bb.3 + MASK_GROW + 2).min(h),
+        );
+        fill_holes(&mut mask, w, fill_area);
+        let final_bb = mask_bounds(&mask, w, h).unwrap_or(bb);
+        out.push((final_bb, mask));
+    }
+    out
+}
+
 fn mask_bounds(mask: &[bool], w: usize, h: usize) -> Option<Rect> {
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
     for y in 0..h {
@@ -1016,7 +1234,7 @@ const TRANSIENT_SHARE: f64 = 0.55;
 
 /// Find text that comes and goes, from text boxes found in frames scanned through the video
 /// (`scans`: time in seconds, boxes found then). `statics` are skipped. `step` is the time
-/// between scans; spans are widened by half of it each side, so nothing is cut short.
+/// between scans; spans are widened by all of it each side, so nothing is cut short.
 pub fn detect_text(
     scans: &[(f64, Vec<TextBox>)],
     step: f64,
@@ -1069,11 +1287,12 @@ pub fn detect_text_with_options(
     let mut spans: Vec<(Span, usize)> = vec![];
     for (t, boxes) in scans {
         let mut frame_rects: Vec<Rect> = Vec::with_capacity(boxes.len());
-        for b in boxes {
+        let stamps = camera_stamp_lines(boxes, frame);
+        for (b, stamp) in boxes.iter().zip(stamps) {
             let bb = (b.x0, b.y0, b.x1, b.y1);
             if statics.iter().any(|d| mostly_inside(bb, d.bbox, 0.45))
                 || ignored.iter().any(|&r| mostly_inside(bb, r, 0.40))
-                || (!b.text.is_empty() && is_camera_stamp(&b.text, bb, frame))
+                || stamp
             {
                 continue;
             }
@@ -1121,9 +1340,14 @@ pub fn detect_text_with_options(
     } else {
         f64::INFINITY
     };
+    // Text first seen at one scan came on after the scan before it, and last seen at one went off
+    // before the next: anywhere in a whole step either side. Half a step each side (as until Dec
+    // 5) let a caption show through for up to half a step at each change, 1–2 frames at 2 fps and
+    // ~10 at 1 fps (#92: czs45's flashes at 0:10.2, 0:11.2, 0:14.77, case 1 at 14:40, 30:00). The
+    // fill reaches a frame or two with no text, which shows nothing; a missed frame shows the text.
     let widen = |mut s: Span| {
-        s.start = (s.start - safe_step / 2.0).max(0.0);
-        s.end = (s.end + safe_step / 2.0).min(max_end);
+        s.start = (s.start - safe_step).max(0.0);
+        s.end = (s.end + safe_step).min(max_end);
         s
     };
     // Keep spans that come and go, OR bottom-band subtitles (which can stay on screen almost
@@ -1138,26 +1362,47 @@ pub fn detect_text_with_options(
         *n >= min_req
     });
 
-    // 2. Group spans whose boxes overlap into one detection each, merging groups that grow
-    //    into each other.
+    // 2. Group spans into detections: one for a line of subtitles, one for each other piece of
+    //    text. A span joins a group when it sits on the same line as one of the group's spans
+    //    (`same_line`), not when it touches the box around them all: grown that way, one group
+    //    took in everything it came to touch, subtitles, a logo, a hoodie, name bars and a
+    //    judge's nameplate as one `text1` of 445 spans, so keeping the scene's text meant
+    //    dropping the subtitles with it (#69, nggty m6, 5z2se m7).
+    let same_line = |a: Rect, b: Rect| {
+        if !overlaps(a, b) {
+            return false;
+        }
+        let (ah, bh) = (a.3 - a.1, b.3 - b.1);
+        let rows = a.3.min(b.3).saturating_sub(a.1.max(b.1));
+        if rows * 2 < ah.min(bh) {
+            return false;
+        }
+        // Lines of one subtitle are centred on the same place whatever their width; anything
+        // else is the same text only when they're mostly the same box.
+        let (acx, bcx) = ((a.0 + a.2) / 2, (b.0 + b.2) / 2);
+        let centred = acx.abs_diff(bcx) * 100 <= frame.0.max(1) * 8;
+        let shared = area((a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3)));
+        centred || shared >= 0.5 * area(a).min(area(b))
+    };
     let mut groups: Vec<(Rect, Vec<Span>)> = vec![];
     for (s, _) in long {
         let s = widen(s);
-        match groups.iter().position(|(area, _)| overlaps(*area, s.bbox)) {
-            Some(g) => {
-                groups[g].0 = union(groups[g].0, s.bbox);
-                groups[g].1.push(s);
-            }
+        let joins: Vec<usize> = (0..groups.len())
+            .filter(|&g| groups[g].1.iter().any(|o| same_line(o.bbox, s.bbox)))
+            .collect();
+        match joins.split_first() {
             None => groups.push((s.bbox, vec![s])),
+            Some((&first, rest)) => {
+                // Spans it bridges are one detection from now on.
+                for &g in rest.iter().rev() {
+                    let (area, spans) = groups.swap_remove(g);
+                    groups[first].0 = union(groups[first].0, area);
+                    groups[first].1.extend(spans);
+                }
+                groups[first].0 = union(groups[first].0, s.bbox);
+                groups[first].1.push(s);
+            }
         }
-    }
-    while let Some((a, b)) = (0..groups.len())
-        .flat_map(|a| (a + 1..groups.len()).map(move |b| (a, b)))
-        .find(|&(a, b)| overlaps(groups[a].0, groups[b].0))
-    {
-        let (area, spans) = groups.swap_remove(b);
-        groups[a].0 = union(groups[a].0, area);
-        groups[a].1.extend(spans);
     }
     // A brief blip inside or vertically adjacent to an established subtitle group is that
     // subtitle too (e.g. a quick 1-second 3rd line), not background texture.
@@ -1169,8 +1414,10 @@ pub fn detect_text_with_options(
             s.bbox.2,
             (s.bbox.3 + sub_pad).min(frame.1),
         );
-        if let Some(g) = groups.iter_mut().find(|(area, _)| {
-            overlaps(*area, s.bbox) || (is_bottom_sub(s.bbox) && overlaps(*area, expanded))
+        if let Some(g) = groups.iter_mut().find(|(_, spans)| {
+            spans.iter().any(|o| {
+                same_line(o.bbox, s.bbox) || (is_bottom_sub(s.bbox) && overlaps(o.bbox, expanded))
+            })
         }) {
             g.0 = union(g.0, s.bbox);
             g.1.push(widen(s));
@@ -1183,7 +1430,18 @@ pub fn detect_text_with_options(
 
     let mut detections: Vec<Detection> = vec![];
     for (area, spans) in groups {
-        let kind = if (area.1 + area.3) / 2 > frame.1 * 2 / 3 {
+        // Subtitles: the low band, or a line that keeps coming back centred across the frame
+        // wherever it sits (captions placed mid-frame); anything else is text in the scene, a
+        // name bar or a sign, kept apart so it can be kept (#69).
+        let mut offsets: Vec<usize> = spans
+            .iter()
+            .map(|s| ((s.bbox.0 + s.bbox.2) / 2).abs_diff(frame.0 / 2))
+            .collect();
+        offsets.sort_unstable();
+        let offset = offsets[offsets.len() / 2];
+        let centred_line = spans.len() >= 3 && offset * 100 <= frame.0 * 6;
+        let low_band = (area.1 + area.3) / 2 > frame.1 * 2 / 3 && offset * 100 <= frame.0 * 20;
+        let kind = if low_band || centred_line {
             Kind::Subs
         } else {
             Kind::Text
@@ -1233,8 +1491,21 @@ pub fn drop_changing_statics(
             return true;
         }
         let mut present = 0usize;
+        let mut own_box = 0usize;
         let mut widths: Vec<usize> = vec![];
         for (_, boxes) in scans {
+            // Its own box, found again as it is: a logo the subtitles pass over or sit beside
+            // has that in nearly every scan, whatever else is found in it (BODYCAM GOAT, bottom
+            // centre, was dropped as subtitles and never removed, #69).
+            if boxes.iter().any(|t| {
+                let ix = t.x1.min(b.2).saturating_sub(t.x0.max(b.0));
+                let iy = t.y1.min(b.3).saturating_sub(t.y0.max(b.1));
+                let inter = ix * iy;
+                let union = (t.x1 - t.x0) * (t.y1 - t.y0) + (b.2 - b.0) * (b.3 - b.1) - inter;
+                inter * 10 >= union * 6
+            }) {
+                own_box += 1;
+            }
             let inside: Vec<&TextBox> = boxes
                 .iter()
                 .filter(|t| {
@@ -1267,7 +1538,8 @@ pub fn drop_changing_statics(
             _ => false,
         };
         let comes_and_goes = present * 100 < n * 85;
-        let subtitle = present * 4 >= n && (changing || comes_and_goes);
+        let stays = own_box * 10 >= n * 9;
+        let subtitle = !stays && present * 4 >= n && (changing || comes_and_goes);
         if subtitle {
             dropped.push(d.id.clone());
         }
@@ -1303,8 +1575,18 @@ fn merge_same_frame_subtitles(
                 let dy = b.1.saturating_sub(a.3).max(a.1.saturating_sub(b.3));
                 let horiz_overlap = a.2.min(b.2).saturating_sub(a.0.max(b.0));
                 let vert_overlap = a.3.min(b.3).saturating_sub(a.1.max(b.1));
-                let same_line = vert_overlap > 0 && dx <= max_hgap;
-                let stacked = (horiz_overlap > 0 || dx <= max_hgap) && dy <= max_vgap;
+                let (ah, bh) = (a.3 - a.1, b.3 - b.1);
+                let (aw, bw) = (a.2 - a.0, b.2 - b.0);
+                // Words of one line: side by side, as tall as each other, a word's gap apart.
+                // Lines of one caption: one above the other, centred together or mostly over
+                // each other. A name bar or a sign beside the caption's row is neither (it was
+                // made one with the caption here, and with every line after it, #69).
+                let same_line = vert_overlap * 2 >= ah.min(bh)
+                    && horiz_overlap == 0
+                    && dx <= max_hgap.min(ah.max(bh) * 3 / 2)
+                    && ah.max(bh) * 5 <= ah.min(bh) * 8;
+                let centred = ((a.0 + a.2) / 2).abs_diff((b.0 + b.2) / 2) * 100 <= frame.0 * 8;
+                let stacked = (centred || horiz_overlap * 2 >= aw.min(bw)) && dy <= max_vgap;
                 if same_line || stacked {
                     let combined = union(a, b);
                     if ignored.iter().any(|&r| overlaps(r, combined)) {

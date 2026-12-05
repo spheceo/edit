@@ -472,3 +472,33 @@ test("a share's upload time counts the page's details and the publish after it, 
     cleanup();
   }
 });
+
+// Dec 4, #73: nggty's review read 0% from 13:29 past 14:44 while court-e and court-h drew thousands of frames: between
+// its tries the share's step ("Waiting for its graphics to render…") was read as the video's stage, every graphic done.
+test("a share waiting between its tries for its graphics shows the graphics it waits on, not the video at 0%", async () => {
+  const jobs = await import("../src/jobs.ts");
+  const reviews = await import("../src/reviews.ts");
+  const { app, home, id, cleanup } = await project();
+  try {
+    speeds.noteGraphic(home, false, 300, 10);
+    speeds.noteGraphic(home, true, 60, 10);
+    speeds.noteExport(home, 1800, 180);
+    // Its try noted what it waits on (reviews.ts, before its wait for them), then put itself off.
+    effects.noteWait(app, id);
+    const key = jobs.begin(home, "share", id, {}, "", "exporting");
+    jobs.wait(home, key, "Its graphics are still rendering: export again in a minute or two.", reviews.GRAPHICS_WAIT);
+    expect(jobs.get(home, key)).toMatchObject({ state: "waiting", step: reviews.GRAPHICS_WAIT });
+    const given = steps.stepsOf(app, id, undefined, 2_000_000)!;
+    expect(given.steps.map((one) => [one.kind, one.state])).toEqual([
+      ["graphic", "current"],
+      ["graphic", "waiting"],
+      ["video", "waiting"],
+      ["copy", "waiting"],
+      ["upload", "waiting"],
+    ]);
+    // Their times are in what's left: the graphics' two and ten seconds before the video's three minutes.
+    expect(given.steps.slice(0, 3).map((one) => one.left_s)).toEqual([2, 10, 180]);
+  } finally {
+    cleanup();
+  }
+});

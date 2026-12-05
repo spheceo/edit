@@ -913,6 +913,25 @@ export function wakePassing(home: string, why: string): string[] {
   return keys;
 }
 
+/**
+ * Job `key`, waiting for its next try, is tried now: what it waited on is there. Dec 5, #73: a share waiting between
+ * its tries for its graphics (its next try 1 to 30 minutes on) slept on after its last graphic landed. False when it
+ * isn't waiting for a later try.
+ */
+export function wakeNow(home: string, key: string, why: string): boolean {
+  const now = nowMs();
+  const woke = change(home, (jobs) => {
+    const job = jobs.find((one) => one.key === key);
+    if (job === undefined || job.state !== "waiting" || job.retry_at === undefined || job.retry_at <= now) return false;
+    job.retry_at = now;
+    return true;
+  });
+  if (!woke) return false;
+  diag.info("jobs", `${key}: ${why}; tried again now`);
+  void wake(home).catch((error: unknown) => diag.warn("jobs", `waking waiting jobs: ${diag.messageOf(error)}`));
+  return true;
+}
+
 /** What a job was last woken by (`wakePassing`), and when, by data folder. */
 const lastWoken = new Map<string, Map<string, { signal: string; at: number }>>();
 

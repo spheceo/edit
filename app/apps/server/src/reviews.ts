@@ -836,6 +836,32 @@ const UNKNOWN_WAIT = "Sharing ran into a problem Edit didn't recognise: it tries
  * rendering", which stopped the share as "Sharing stopped" until #73): they finish by themselves, so the share waits and goes on, never "Sharing stopped" with
  * "export again in a minute or two" for the person to do by hand. failure.ts reads none of these words as passing.
  */
+/** Whether every graphic on `projectId`'s timeline is rendered from its code as it is. */
+function allDrawn(app: App, projectId: string): boolean {
+  try {
+    return effects.needed(app.store, projectId).every((one) => one.fresh);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A share waiting between its tries for its graphics goes on the moment its last one lands, not at its next try (1 to
+ * 30 minutes on: #73). Ends with the function returned (its row ending any way: jobs.ts `whileLive`).
+ */
+function wakeWhenDrawn(app: App, key: string, projectId: string): () => void {
+  return events.subscribe((event) => {
+    if (event.kind !== "render" || event.project?.id !== projectId || event.data?.done !== true) return;
+    if (allDrawn(app, projectId)) jobs.wakeNow(app.store.home, key, "its graphics are rendered");
+  });
+}
+
+/**
+ * A share's step while it waits between its tries for its graphics (#73): its steps count it as their first stage, the
+ * graphics' (export_steps.ts `shareStage`).
+ */
+export const GRAPHICS_WAIT = "Waiting for its graphics to render. The link comes by itself.";
+
 function stillRendering(error: unknown): boolean {
   return /effect is (still rendering|waiting behind)|map view is still rendering|graphics are still rendering/iu.test(diag.messageOf(error));
 }
@@ -997,9 +1023,12 @@ async function runShareTimed(app: App, projectId: string): Promise<{ url: string
       if (rendering) {
         keptWaiting = true;
         jobs.whileLive(home, key, "graphics waited on", effects.keepWaitedOn(app, projectId));
+        jobs.whileLive(home, key, "graphics landing", wakeWhenDrawn(app, key, projectId));
       }
-      const line = rendering ? "Waiting for its graphics to render. The link comes by itself." : own ?? (known === null ? UNKNOWN_WAIT : kind === "passing" ? "Waiting for the connection. The link comes by itself." : `${failure.waitLine(kind, error, null)} The link comes by itself.`);
+      const line = rendering ? GRAPHICS_WAIT : own ?? (known === null ? UNKNOWN_WAIT : kind === "passing" ? "Waiting for the connection. The link comes by itself." : `${failure.waitLine(kind, error, null)} The link comes by itself.`);
       const at = jobs.wait(home, key, error, line);
+      // Its last graphic landed while it was being put off: on at once.
+      if (rendering && allDrawn(app, projectId)) jobs.wakeNow(home, key, "its graphics are rendered");
       // The same failure nothing recognises four times in a row: its row is failed as Edit's to fix (jobs.ts
       // `postpone`), and the share stops, said as "Sharing stopped" with Retry, rather than waiting for good.
       if (shareJob(home, projectId)?.state === "failed") {

@@ -264,7 +264,10 @@ export function clockOf(seconds: number): string {
 
 /** Where the share is, by its line (reviews.ts `sharing`) and else its listed step: 1 the graphics, 2 the video, 3 the review copy, 4 the upload. */
 function shareStage(line: string, step: string | null): number {
-  if (line === "waiting for map shots") return 1;
+  // Between its tries, waiting for its graphics: still the graphics, each with its frames and time. Read as the video's
+  // stage it showed every graphic done and the video at 0% (#73, Dec 4: nggty's review at 0% from 13:29 past 14:44,
+  // while court-e and court-h drew thousands of frames).
+  if (line === "waiting for map shots" || line === reviews.GRAPHICS_WAIT) return 1;
   // "review copy", "copy check": the job's own step, which is the line until the share says more (carried on after a restart).
   if (/^(making the review copy|checking the review copy|fetching the export back|review copy$|copy check$)/.test(line)) return 3;
   if (/^(uploading|describing it|publishing|making it v1)/.test(line)) return 4;

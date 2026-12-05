@@ -594,3 +594,37 @@ test("a share whose graphics are still being made ready waits by itself, its gra
     cleanup();
   }
 }, 30_000);
+
+// Dec 5, #73: a share put off for its graphics tried again 1 to 30 minutes on, however soon its last graphic landed.
+test("a share waiting for its graphics goes on the moment the last of them lands, not at its next try", async () => {
+  const events = await import("../src/events.ts");
+  const { app, home, id, cleanup } = await exported("share-graphics-land");
+  fakeCloud();
+  let drawn = false;
+  const stillToDraw = [{ name: "court-h", media: {} as never, current: null, fresh: false }];
+  spies.push(
+    spyOn(seams.broll, "waitForMaps").mockImplementation(async () => {
+      throw new Error("The court-h effect is still rendering (4,243 of 6,045 frames): export again in a minute or two.");
+    }),
+    spyOn(effects, "keepWaitedOn").mockImplementation(() => () => {}),
+    spyOn(effects, "needed").mockImplementation(() => (drawn ? [] : stillToDraw)),
+  );
+  try {
+    const shared = reviews.exportAndShare(app, id, {});
+    await expect(shared).rejects.toBeInstanceOf(reviews.ShareWaits);
+    const key = jobs.keyOf("share", id);
+    const put = jobs.get(home, key)!;
+    expect(put.state).toBe("waiting");
+    expect(put.retry_at!).toBeGreaterThan(Date.now() + 10_000);
+    // Another graphic's render lands, this one still drawing: it stays put off.
+    events.publish("render", "titles rendered (60 frames)", { project: id, data: { effect: "titles", done: true } });
+    expect(jobs.get(home, key)!.retry_at!).toBe(put.retry_at!);
+    // Its last one lands: due now.
+    drawn = true;
+    events.publish("render", "court-h rendered (6045 frames)", { project: id, data: { effect: "court-h", done: true } });
+    expect(jobs.get(home, key)!.retry_at!).toBeLessThanOrEqual(Date.now());
+  } finally {
+    jobs.end(home, jobs.keyOf("share", id));
+    cleanup();
+  }
+}, 30_000);

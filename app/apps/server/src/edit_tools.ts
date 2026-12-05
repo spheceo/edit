@@ -31,6 +31,7 @@ import * as clean from "./clean.ts";
 import * as stills from "./stills.ts";
 import * as onscreen from "./onscreen.ts";
 import { twoLineSubtitles } from "./one_line.ts";
+import { blurSizeIssues } from "./blur_size.ts";
 import { firstCut, pointerIssues } from "./pointers.ts";
 import * as typing from "./typing_sounds.ts";
 import { isBug } from "./guard.ts";
@@ -2172,6 +2173,7 @@ export function audited(app: App, project: Project, rev: number | null): Args {
     ...risersOffCut(project),
     ...(typing.typingSoundsOff(project) as Json[]),
     ...(pointerIssues(project) as Json[]),
+    ...(blurSizeIssues(project) as unknown as Json[]),
     ...introUncaptioned(project, teasers),
     // The house rule (one_line.ts): what's left over from before it, or couldn't be split.
     ...twoLineSubtitles(project).map((one) => ({ kind: "subtitle_two_lines", clip: one.id, start: one.start, text: one.text, lines: 1, fix: "split it into one-line cues at a natural break (any edit to its text splits it itself), or shorten it" })),
@@ -2320,6 +2322,7 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
       () => risersOffCut(project),
       () => typing.typingSoundsOff(project) as Json[],
       () => pointerIssues(project) as Json[],
+      () => blurSizeIssues(project) as unknown as Json[],
       () => introUncaptioned(project, teasers),
       () => twoLineSubtitles(project).map((one) => ({ kind: "subtitle_two_lines", clip: one.id, start: one.start, text: one.text, lines: 1, fix: "split it into one-line cues at a natural break (any edit to its text splits it itself), or shorten it" })),
     ]);
@@ -2367,7 +2370,7 @@ export const FIXABLE = [
   "subtitle_unheard", "subtitle_late", "music_loud", "music_bed_long", "music_repeated", "music_change_mid_narration", "music_stops_mid_narration",
   "off_script", "script_order", "voiceover_in_footage", "footage_ahead", "room_wide", "hook_unmarked", "tape_start_unmarked", "prologue_without_map", "text_on_face", "text_under_blur", "text_off_frame",
   "vignette_snaps", "transition_off_lesson", "line_under_black", "punch_in_off_face", "callout_off_speech", "profile_line_off_speech", "subtitle_coloured", "actual_label_in_window", "intro_long", "intro_no_arrest", "windows_underused", "desktop_sparse",
-  "blur_off_shot", "sfx_long", "sfx_late_hit", "sfx_several_hits", "riser_off_cut", "sfx_loud", "typing_sound_off", "subtitle_two_lines", "pointer_off_target", "graphic_short", "text_short", "viewer_over_cut",
+  "blur_off_shot", "blur_too_big", "blur_heavy", "sfx_long", "sfx_late_hit", "sfx_several_hits", "riser_off_cut", "sfx_loud", "typing_sound_off", "subtitle_two_lines", "pointer_off_target", "graphic_short", "text_short", "viewer_over_cut",
   "intro_uncaptioned", "short_length", "short_unfilled", "short_subject_off", "short_unsubtitled", "short_no_music", "short_music_stops",
   "face_overused", "countdown_late", "end_new_picture", "stacked_copies", "pause_jump", "voice_mismatch",
 ];

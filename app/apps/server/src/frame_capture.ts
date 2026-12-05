@@ -143,9 +143,13 @@ export async function capture(spec: Spec, say: (line: Record<string, unknown>) =
       } catch (error) {
         const said = error instanceof Error ? error.message : String(error);
         if (gone || !/timed out/.test(said)) throw error;
-        const errors = await evaluate<string[]>("[...window.__edit.errors]", 5_000).catch(() => [] as string[]);
-        if (errors.length === 0) throw error;
-        throw new Error(`its page's seek(${time.toFixed(2)}) never finished in ${spec.seekMs / 1000} s, after it said: ${errors.map(firstLines).join("; ")}`);
+        // Its page doesn't answer either: its code running on, or Chrome stuck (the computer's, tried again). One that
+        // answers waits on something that never comes: its code's (effects.ts `seekNeverFinished`, #93).
+        const errors = await evaluate<string[]>("[...window.__edit.errors]", 5_000).catch(() => null);
+        if (errors === null) throw error;
+        const head = `its page's seek(${time.toFixed(2)}) never finished in ${spec.seekMs / 1000} s`;
+        if (errors.length > 0) throw new Error(`${head}, after it said: ${errors.map(firstLines).join("; ")}`);
+        throw new Error(`${head}, though the page answered: it waits on something that never comes (a video that never loads or seeks, a picture or font whose load it awaits and whose error it never hears, a Promise nothing resolves). Give every wait in seek(t) a time limit`);
       }
       if (drawn?.error !== undefined) throw new Error(`its page threw at ${time.toFixed(2)} s: ${firstLines(drawn.error)}`);
       const sought = performance.now();

@@ -1037,10 +1037,23 @@ async function seekIn(page: devtools.Page, time: number): Promise<{ error?: stri
     return await page.evaluate<{ error?: string; spent?: number }>(`window.__edit.seek(${time})`, waits.seekMs);
   } catch (error) {
     if (page.closed || !/timed out/.test(diag.messageOf(error))) throw error;
-    const errors = await page.evaluate<string[]>("[...window.__edit.errors]", 5_000).catch(() => [] as string[]);
-    if (errors.length === 0) throw error;
-    throw new Error(`its page's seek(${time.toFixed(2)}) never finished in ${waits.seekMs / 1000} s, after it said: ${errors.map(firstLines).join("; ")}`);
+    const errors = await page.evaluate<string[]>("[...window.__edit.errors]", 5_000).catch(() => null);
+    // Its page doesn't answer either: its code running on without a break, or Chrome stuck (the computer's, tried again).
+    if (errors === null) throw error;
+    throw new Error(seekNeverFinished(time, waits.seekMs, errors.map(firstLines)));
   }
+}
+
+/**
+ * What's said of a seek that never finished in a page that still answers: its code's, waiting on something that never
+ * comes. Dec 5, #93: czs45's key-27 waited on its background video for good; with nothing said, its timeout was taken
+ * for the computer's moment and tried again every half hour without end, the agent never told (it found and fixed it
+ * itself). The same words as frame_capture.ts's, which draws a render's frames in a process of its own.
+ */
+export function seekNeverFinished(time: number, seekMs: number, said: string[]): string {
+  const head = `its page's seek(${time.toFixed(2)}) never finished in ${seekMs / 1000} s`;
+  if (said.length > 0) return `${head}, after it said: ${said.join("; ")}`;
+  return `${head}, though the page answered: it waits on something that never comes (a video that never loads or seeks, a picture or font whose load it awaits and whose error it never hears, a Promise nothing resolves). Give every wait in seek(t) a time limit`;
 }
 /** The share of the time its main thread runs that counts as working: an idle page's is a fraction of a percent, one drawing nearly all of it. */
 const WORKING_SHARE = 0.02;
@@ -3522,7 +3535,15 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
           const chromes = renderPages.chromes(map);
           for (let at = 0; at < pages; at++) {
             checkStop();
-            opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true, shared: true, webkit: !chromeOnly }));
+            try {
+              opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true, shared: true, webkit: !chromeOnly }));
+            } catch (error) {
+              // One page at least: the render goes on with those that opened, its frames kept (#93: a second Chrome that
+              // didn't start failed the whole try).
+              if (opened.length === 0) throw error;
+              diag.warn("effects", `${id}: ${name}'s render goes on in ${opened.length} of ${pages} pages: ${diag.messageOf(error)}`);
+              break;
+            }
             // WebKit let a page down and it came back as Chrome's: no more pages than Chrome's own count.
             if (opened.length >= chromes && opened.some((page) => !webkit.isWebKit(page))) break;
           }

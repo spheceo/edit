@@ -496,6 +496,22 @@ export async function open(opening: Opening): Promise<Page> {
       }
     }
   }
+  // A Chrome that didn't start goes, and another is started, once: Dec 4, #93, on a busy 32-core machine Chrome's first
+  // answers timed out (Target.getTargets, Target.attachToTarget) three times in five minutes, and each failed its
+  // render's try outright.
+  try {
+    return await chromeStarts.open(opening);
+  } catch (error) {
+    if (!/Chrome didn't start|Chrome has no page/u.test(diag.messageOf(error))) throw error;
+    diag.warn("chrome", `${diag.messageOf(error)} Starting another.`);
+    return chromeStarts.open(opening);
+  }
+}
+
+/** How a Chrome is started and its page reached (a seam: tests make a start fail). */
+export const chromeStarts = { open: (opening: Opening): Promise<Page> => openChrome(opening) };
+
+async function openChrome(opening: Opening): Promise<Page> {
   await sweepOrphans(opening.profile);
   if (opening.gpu === true && drawing.gpu) await gpuChecked();
   const profile = fs.mkdtempSync(join(os.tmpdir(), opening.profile));
@@ -590,7 +606,9 @@ async function firstPage(connection: Client, what: string): Promise<{ session: s
     });
     const target = (listed.targetInfos as { type: string; targetId: string }[] | undefined)?.find((one) => one.type === "page");
     if (target !== undefined) {
-      const attached = await connection.call("Target.attachToTarget", { targetId: target.targetId, flatten: true }, null, 15_000);
+      const attached = await connection.call("Target.attachToTarget", { targetId: target.targetId, flatten: true }, null, 15_000).catch((error: unknown) => {
+        throw new Error(`${what}: Chrome didn't start (${diag.messageOf(error)}).`);
+      });
       return { session: String(attached.sessionId), targetId: target.targetId };
     }
     if (Date.now() >= until) throw new Error(`${what}: Chrome has no page.`);

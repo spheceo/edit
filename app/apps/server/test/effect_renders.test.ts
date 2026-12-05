@@ -1032,3 +1032,50 @@ test.skipIf(chrome === null)("a render that comes out with nothing on any frame 
     cleanup();
   }
 }, 240_000);
+
+// Dec 4, #93: on a busy 32-core machine Chrome's first answers timed out three times in five minutes, and each failed
+// its render's try; czs45's key-27 waited on its video for good, its timeout taken for the computer's and tried again
+// every half hour, the agent never told.
+test.skipIf(chrome === null)("a Chrome that didn't start is started again, a render goes on in the pages that opened, and a seek that never finishes in a page that answers is the code's", async () => {
+  const { app, cleanup, id } = hq("effects-render-starts");
+  const router = buildRouter();
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
+  const realStart = devtools.chromeStarts.open;
+  const open = devtools.open;
+  let starts = 0;
+  let opens = 0;
+  // The first Chrome of each render doesn't answer; the render's second page doesn't open at all.
+  devtools.chromeStarts.open = (opening) => {
+    if (opening.what === "Rendering an effect" && starts++ % 3 === 0) return Promise.reject(new Error("Rendering an effect: Chrome didn't start (Chrome Target.getTargets timed out)."));
+    return realStart(opening);
+  };
+  const spy = spyOn(devtools, "open").mockImplementation(((opening: Parameters<typeof devtools.open>[0]) => {
+    if (opening.what === "Rendering an effect" && opens++ % 2 === 1) return Promise.reject(new Error("Rendering an effect: Chrome didn't start (Chrome Target.attachToTarget timed out)."));
+    return open(opening);
+  }) as typeof devtools.open);
+  const seekMs = effects.waits.seekMs;
+  try {
+    app.port = server.port!;
+    const dir = write(app, id, "keys", { "scene.html": GOOD });
+    const added = await effects.add(app, id, "keys");
+    await app.store.update(id, "test", (project) => {
+      project.tracks.push({ id: "t1", kind: "video", name: "V1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
+      project.clips.push({ id: "c1", type: "video", track: "t1", start: 0, duration: 60, media: added.media, source_in: 0 } as unknown as (typeof project.clips)[number]);
+    });
+    await seams.broll.waitForMaps(app, id, 90_000);
+    expect(app.store.get(id)!.project.media.find((one) => one.id === added.media)!.effect_key).toBe(effects.list(app.store, id)[0]!.key);
+    expect(starts).toBeGreaterThanOrEqual(2);
+    // Its seek waits on a video that never comes: told to the agent as its code's, never tried again as the computer's.
+    effects.waits.seekMs = 2_000;
+    fs.writeFileSync(join(dir, "scene.html"), GOOD.replace("window.seek = (t) => {", "window.seek = (t) => { if (t > 1) return new Promise(() => {});"));
+    await expect(seams.broll.waitForMaps(app, id, 90_000)).rejects.toThrow("The keys effect didn't render: ask the agent to fix the keys effect.");
+    const told = await messageContext(app, id, null, true);
+    expect(told).toContain("never finished in 2 s, though the page answered: it waits on something that never comes");
+  } finally {
+    effects.waits.seekMs = seekMs;
+    devtools.chromeStarts.open = realStart;
+    spy.mockRestore();
+    await server.stop(true);
+    cleanup();
+  }
+}, 240_000);

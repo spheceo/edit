@@ -7,7 +7,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { flags, table } from "../src/cli_client.ts";
-import { disableHost, enableHost, endOnce, envFileText, hostHooks, hostOn, keepOnPath, passedEnv, pathLine, plistText, service, startOnce, startService, stopService, unitText } from "../src/host.ts";
+import { hostLine } from "../src/cli.ts";
+import { disableHost, enableHost, endOnce, envFileText, hostHooks, hostOn, keepOnPath, passedEnv, pathLine, plistText, service, staleUnit, startedBy, startedWords, startOnce, startService, stopService, unitOf, unitText } from "../src/host.ts";
 import { idOfLink, matchProjects, shortId } from "../src/short_id.ts";
 
 const saved = { ...hostHooks };
@@ -152,6 +153,64 @@ test("Linux's host mode is a systemd user unit, enabled now and lingering; a ref
   hostHooks.platform = () => "darwin";
   hostHooks.run = (command) => (command[1] === "bootstrap" ? { code: 5, out: "Bootstrap failed: 5: Input/output error" } : { code: 0, out: "" });
   expect(() => enableHost(edit, 7700)).toThrow("Bootstrap failed: 5");
+});
+
+test("Linux: a disabled unit of host mode's name isn't host mode: never started, said, replaced by host on, removed by host off (#99)", () => {
+  hostHooks.platform = () => "linux";
+  const edit = path.join(home, ".edit");
+  const one = service(edit)!;
+  // systemctl stood in for as it acts: enable links the unit into default.target.wants, disable unlinks it.
+  const wants = path.join(path.dirname(one.file), "default.target.wants", "edit.service");
+  hostHooks.run = (command) => {
+    ran.push(command);
+    if (command[2] === "enable") {
+      fs.mkdirSync(path.dirname(wants), { recursive: true });
+      fs.symlinkSync(one.file, wants);
+    }
+    if (command[2] === "disable") fs.rmSync(wants, { force: true });
+    return { code: 0, out: "" };
+  };
+  // Left from testing (mandalorian, Dec 5): a unit file there, never enabled, pointing at a build long gone.
+  fs.mkdirSync(path.dirname(one.file), { recursive: true });
+  fs.writeFileSync(one.file, unitText(["/gone/edit", "serve"], "/l"));
+  expect(hostOn(edit)).toBe(false);
+  expect(staleUnit(edit)).toBe(one.file);
+  // `edit start` doesn't start it: it starts a one-off unit of its own instead (cli_client.ts).
+  expect(startService(edit)).toBe(false);
+  expect(ran).toEqual([]);
+  expect(hostLine({ host: false, window: false, started: { how: "unit", unit: "edit-serve.service" }, stale_unit: staleUnit(edit) })).toBe(
+    `Host mode off · edit serve under edit-serve.service, not host mode's service · no window · ${one.file} isn't enabled, so it isn't host mode (edit host on replaces it, edit host off removes it)`,
+  );
+  // Host on writes it afresh (this build's program) and enables it.
+  enableHost(edit, 7700);
+  expect(fs.readFileSync(one.file, "utf8")).not.toContain("/gone/edit");
+  expect(hostOn(edit)).toBe(true);
+  expect(staleUnit(edit)).toBeNull();
+  disableHost(edit);
+  expect(hostOn(edit)).toBe(false);
+  expect(fs.existsSync(one.file)).toBe(false);
+});
+
+test("how the server running now was started, from its arguments and the unit or launchd job it runs in (#99)", () => {
+  hostHooks.platform = () => "linux";
+  const edit = path.join(home, ".edit");
+  const cg = (unit: string) => () => `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}\n`;
+  expect(unitOf("0::/user.slice/user-1000.slice/user@1000.service/app.slice/edit-once.service\n")).toBe("edit-once.service");
+  expect(unitOf("0::/user.slice/user-1000.slice/session-2.scope")).toBeNull();
+  expect(unitOf("0::/user.slice/user-1000.slice/user@1000.service")).toBeNull();
+  expect(startedBy(edit, ["bun", "edit", "serve", "--service"], {}, cg("edit.service"))).toEqual({ how: "service", unit: "edit.service" });
+  expect(startedBy(edit, ["bun", "edit", "serve"], {}, cg("edit-once.service"))).toEqual({ how: "start", unit: "edit-once.service" });
+  expect(startedBy(edit, ["bun", "edit", "serve"], {}, cg("edit-serve.service"))).toEqual({ how: "unit", unit: "edit-serve.service" });
+  expect(startedBy(edit, ["bun", "edit", "serve"], {}, () => "0::/user.slice/user-1000.slice/session-2.scope")).toEqual({ how: "serve", unit: null });
+  expect(startedBy(edit, ["bun", "edit", "app"], {}, () => "0::/user.slice/user-1000.slice/session-2.scope")).toEqual({ how: "app", unit: null });
+  // No /proc (not Linux after all): a terminal's.
+  expect(startedBy(edit, ["bun", "edit", "serve"], {}, () => { throw new Error("ENOENT"); })).toEqual({ how: "serve", unit: null });
+  hostHooks.platform = () => "darwin";
+  expect(startedBy(edit, ["bun", "edit", "serve"], { XPC_SERVICE_NAME: "com.spheceo.edit.server.once" })).toEqual({ how: "start", unit: "com.spheceo.edit.server.once" });
+  expect(startedBy(edit, ["bun", "edit", "serve"], { XPC_SERVICE_NAME: "application.com.mitchellh.ghostty.1234" })).toEqual({ how: "serve", unit: null });
+  expect(startedBy(edit, ["bun", "edit", "serve"], { XPC_SERVICE_NAME: "com.spheceo.edit.prod" })).toEqual({ how: "unit", unit: "com.spheceo.edit.prod" });
+  expect(startedWords({ how: "start", unit: "edit-once.service" })).toBe("started by edit start (edit-once.service)");
+  expect(hostLine({ host: true, window: true, started: { how: "service", unit: "edit.service" } })).toBe("Host mode on · serving as its login service (edit.service) · window open");
 });
 
 test("the service files quote what they must", () => {

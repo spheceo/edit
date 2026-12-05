@@ -25,7 +25,7 @@ import { adoptShellEnv, portTaken, runWindow, windowHelper } from "./window.ts";
 // After the server's modules (seams first): busy.ts loaded before them meets cloud_media.ts half made.
 import { ago, api, apiHeaders, cancelWords, channelNames, checkFlags, find, flags, health, machineWords, resolveProject, server, signedIn, signInLine, size, stopServer, table, target, thisMachine, waitFor, wantHelp, width } from "./cli_client.ts";
 import { channelNamed, type Channel } from "./cli_new.ts";
-import { DEFAULT_PORT, defaultHome, disableHost, enableHost, hostOn, keepOnPath, startService } from "./host.ts";
+import { DEFAULT_PORT, defaultHome, disableHost, enableHost, hostOn, keepOnPath, staleUnit, startService, startedWords, type Started } from "./host.ts";
 
 export { DEFAULT_PORT };
 
@@ -50,7 +50,8 @@ USAGE
                           how much of it was waiting
   edit host on | off      Background mode: Edit serves from login and after a reboot, and keeps
                           serving with its window closed (Quit, edit stop or host off stop it);
-                          any install, Edit.app or a lone edit binary
+                          any install, Edit.app or a lone edit binary. On Linux it's an enabled
+                          systemd user unit with lingering (a stale one of its name is replaced)
   edit login | logout | whoami
                           The sign-in, shared with the app
   edit projects [--channel "<name|id>"]
@@ -636,12 +637,13 @@ async function status(given: Flags): Promise<void> {
     pid: number; build: string; machine: string; up_ms: number; host: boolean; service: boolean; window: boolean; signed_in: boolean;
     person: string | null; admin: boolean; sign_in_problem?: string | null; sign_in_renewal?: string | null; running: string[]; jobs: number; rss: number; memory: unknown;
     cache?: import("./cli_cache.ts").CacheNow | null;
+    started?: Started; stale_unit?: string | null;
   }>("GET", "/api/host/status");
   const signedOutLine = `NOT SIGNED IN: cloud work (footage, cleaning, renders, exports) is blocked until edit login${now.sign_in_problem ? ` (${now.sign_in_problem})` : ""}`;
   const lines = [
     `Edit ${now.build} on ${now.machine} · :${port} · pid ${now.pid} · up ${ago(Date.now() - now.up_ms)}`,
     now.signed_in ? `Signed in as ${whoamiLine(now.person ?? "?", now.admin, now.sign_in_renewal ?? null)}` : signedOutLine,
-    `Host mode ${now.host ? "on" : "off"}${now.window ? " · window open" : " · no window"}`,
+    hostLine(now),
     now.running.length > 0 ? `Running: ${now.running.join("; ")}` : found.health.busy.length > 0 ? `Busy: ${found.health.busy.join("; ")}` : "Nothing running",
     ...(now.jobs > 0 ? [`${now.jobs} job${now.jobs === 1 ? "" : "s"} to do (edit jobs)`] : []),
     memoryLine(now.rss, now.memory),
@@ -651,6 +653,16 @@ async function status(given: Flags): Promise<void> {
   const { inFlightLines } = await import("./cli_project.ts");
   const flight = await inFlightLines().catch(() => ({ projects: [], lines: [] as string[] }));
   say(given, { serving: true, answering: true, port, ...now, projects: flight.projects }, [...lines, ...flight.lines].join("\n"));
+}
+
+/**
+ * `edit status`'s host mode line: on or off, how the server running now was started, its window (#99: it said "Host
+ * mode on · no window" of an `edit serve` under a unit of its own), and a stale unit file host mode would replace.
+ */
+export function hostLine(now: { host: boolean; window: boolean; started?: Started; stale_unit?: string | null }): string {
+  const how = now.started === undefined ? "" : ` · ${startedWords(now.started)}`;
+  const stale = now.stale_unit == null ? "" : ` · ${now.stale_unit} isn't enabled, so it isn't host mode (edit host on replaces it, edit host off removes it)`;
+  return `Host mode ${now.host ? "on" : "off"}${how}${now.window ? " · window open" : " · no window"}${stale}`;
 }
 
 async function hostMode(given: Flags, what: string | undefined): Promise<void> {
@@ -666,7 +678,12 @@ async function hostMode(given: Flags, what: string | undefined): Promise<void> {
     return say(given, { host: true, note }, words.join("\n"));
   }
   if (what === "off") {
-    if (!hostOn(home)) return say(given, { host: false }, "Host mode is off");
+    if (!hostOn(home)) {
+      // A unit file of host mode's name that isn't enabled (#99): nothing starts it, and it goes now.
+      const stale = staleUnit(home);
+      if (stale !== null) disableHost(home);
+      return say(given, { host: false, removed: stale }, stale === null ? "Host mode is off" : `Host mode is off; removed ${stale}, which wasn't enabled`);
+    }
     // The service's server really stops (its window closes with it); a window's own server is left as it is.
     if ((await health()) !== null) {
       const now = await api<{ service?: boolean }>("GET", "/api/host/status");

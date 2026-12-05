@@ -94,10 +94,87 @@ export function service(home: string): Service | null {
   return null;
 }
 
-/** Whether host mode is on for `home`. */
+/**
+ * Whether host mode is on for `home`: its service file there and, on Linux, enabled (`systemctl enable`'s link in
+ * `default.target.wants`). Dec 5, #99: a disabled `edit.service` left from testing on mandalorian read as host mode
+ * on, so `edit start` started that stale unit and `edit status` said "Host mode on" of an `edit serve`. A unit file
+ * that isn't enabled is `staleUnit`'s: `edit host on` writes over it, `edit host off` removes it, nothing starts it.
+ */
 export function hostOn(home: string): boolean {
   const one = service(home);
-  return one !== null && fs.existsSync(one.file);
+  if (one === null || !fs.existsSync(one.file)) return false;
+  return one.kind !== "systemd" || enabled(one);
+}
+
+/** systemd's link enabling `one` (WantedBy=default.target), there or dangling. */
+function enabled(one: Service): boolean {
+  try {
+    fs.lstatSync(join(parent(one.file)!, "default.target.wants", `${one.name}.service`));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A unit file of host mode's name that isn't enabled, so not host mode (#99): its path, or null. */
+export function staleUnit(home: string): string | null {
+  const one = service(home);
+  return one !== null && one.kind === "systemd" && fs.existsSync(one.file) && !enabled(one) ? one.file : null;
+}
+
+/** How the server running now was started, for `edit status` (#99): it said "Host mode on" of an `edit serve`. */
+export interface Started {
+  /** service: host mode's login service; start: `edit start` (or a command that started one); app: inside `edit app`; serve: `edit serve` in a terminal; unit: `edit serve` under a service manager's unit of someone else's. */
+  how: "service" | "start" | "app" | "serve" | "unit";
+  /** The unit or launchd job it runs as, when there is one. */
+  unit: string | null;
+}
+
+/** The systemd unit a process runs in, from its `/proc/<pid>/cgroup` text (none in a terminal's scope). */
+export function unitOf(cgroup: string): string | null {
+  const segments = cgroup.trim().split("\n").at(-1)?.split("/") ?? [];
+  const last = segments.at(-1) ?? "";
+  return last.endsWith(".service") && !/^user@\d+\.service$/u.test(last) ? last : null;
+}
+
+/** How the server in this process was started (`Started`): from its arguments, and the unit or launchd job it runs as. */
+export function startedBy(home: string, argv: readonly string[] = process.argv, env: Record<string, string | undefined> = process.env, cgroup: () => string = () => fs.readFileSync("/proc/self/cgroup", "utf8")): Started {
+  const platform = hostHooks.platform();
+  let unit: string | null = null;
+  if (platform === "linux") {
+    try {
+      unit = unitOf(cgroup());
+    } catch {
+      unit = null;
+    }
+  } else if (platform === "darwin") {
+    // launchd's label for a job it started; a terminal app's own ("application.…") or none ("0") isn't one.
+    const label = env.XPC_SERVICE_NAME;
+    unit = label !== undefined && label !== "" && label !== "0" && !label.startsWith("application.") ? label : null;
+  }
+  const args = argv.slice(2);
+  if (args.includes("--service")) return { how: "service", unit: unit ?? service(home)?.name ?? null };
+  const once = onceName(home);
+  if (once !== null && (unit === once || unit === `${once}.service`)) return { how: "start", unit };
+  if (args[0] === "app") return { how: "app", unit };
+  return unit !== null ? { how: "unit", unit } : { how: "serve", unit: null };
+}
+
+/** `Started` in words: "started by edit start (edit-once.service)". */
+export function startedWords(started: Started): string {
+  const unit = started.unit === null ? "" : ` (${started.unit})`;
+  switch (started.how) {
+    case "service":
+      return `serving as its login service${unit}`;
+    case "start":
+      return `started by edit start${unit}`;
+    case "app":
+      return "inside Edit's window (edit app)";
+    case "serve":
+      return "edit serve in a terminal";
+    case "unit":
+      return `edit serve under ${started.unit}, not host mode's service`;
+  }
 }
 
 /** The program and arguments the service runs: this `edit` (a dev run: Bun and its script), serving `home` on `port`. */
@@ -224,7 +301,8 @@ export function disableHost(home: string): void {
  */
 export function startService(home: string): boolean {
   const one = service(home);
-  if (one === null || !fs.existsSync(one.file)) return false;
+  // Only host mode's own: a stale unit of its name is never started (#99).
+  if (one === null || !hostOn(home)) return false;
   if (one.kind === "launchd") {
     const domain = `gui/${hostHooks.uid()}`;
     return hostHooks.run(["launchctl", "kickstart", `${domain}/${one.name}`]).code === 0 || hostHooks.run(["launchctl", "bootstrap", domain, one.file]).code === 0;
@@ -266,7 +344,7 @@ export function restartService(home: string, pid?: number | null): boolean {
   }
   if (platform === "linux") {
     const one = service(home);
-    if (one !== null && fs.existsSync(one.file)) {
+    if (one !== null && hostOn(home)) {
       return hostHooks.run(["systemctl", "--user", "restart", `${one.name}.service`]).code === 0;
     }
   }
@@ -512,6 +590,8 @@ export async function projects(app: App, machines: boolean): Promise<HostProject
   return out;
 }
 
+let startedHere: Started | null = null;
+
 /** What `edit status` shows of the server. */
 export function status(app: App): Record<string, unknown> {
   const account = accounts.status() as { signed_in?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean; problem?: string | null; renewal?: { words: string } | null };
@@ -539,6 +619,9 @@ export function status(app: App): Record<string, unknown> {
     host: hostOn(app.store.home),
     // Started by the login service (`edit serve --service`), not a window or a terminal.
     service: process.argv.includes("--service"),
+    // How, in full (#99), worked out once: it doesn't change while this server runs.
+    started: (startedHere ??= startedBy(app.store.home)),
+    stale_unit: staleUnit(app.store.home),
     window: windowFocus.attached(),
     bundle,
     signed_in: account.signed_in === true,

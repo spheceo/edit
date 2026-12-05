@@ -16,6 +16,8 @@ The one list of work that isn't done. An item is deleted from this file when it'
 
 ## Deeper engineering (architectural / profiling)
 
+- **Move off Convex to Cloudflare D1 + Durable Objects**: the plan, starting with cutting `edit.libraryVersion`'s calls, is in `../D1_REWRITE.md`.
+
 - **Moving-logo tracking in `edit clean` (#65)**: `--add-file`/`--boxes` landed (`cli_clean.ts`); still to do: one box at one time tracked by template match through fades, edges and bounces into timed boxes, and `detect` splitting a moving logo out of its whole-frame `text` selectors.
 - **`edit clean` leftovers from the nightly-111 Mac trial (Dec 4, real crash/trooper/interrogation clips)**: re-check on the Mac that the box-edge line (interrogation 210 s, 290 s) and the mirrored word on the PTZ caption (trooper 200 s) are gone (Dec 4 fix: wider plate margin, letters filled smooth only); a faint jagged streak where yellow text crossed a car (crash 58 s); detection still takes a poster on a wall as text (crash 106 s, "3 Ninjas") and misses one dark-box CCTV line (trooper ~199–201 s), and partly erases the camera's own captions and signs. Inside the letters on moving shots the fill is still a soft blur (the model per frame is too slow on an M1).
 - **Clean leftovers on the Mac (Dec 4, nggty)**: a clean that fails at import leaves its output in `media/<project>/cleaned/` (847 MB duplicate there from 07:30).

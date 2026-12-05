@@ -318,7 +318,16 @@ function codeKey(code: { path: string; sha256: string }[], frame: { width: numbe
  * drawn again for the change of key alone.
  */
 function oldKey(files: [string, number, number][], frame: { width: number; height: number; fps: number }, used = ""): string {
-  return fingerprint([RUNTIME, KEYED, ...(used === "" ? [] : [used]), `${frame.width}x${frame.height}@${frame.fps}`, ...files.map(([path, size, changed]) => `${path} ${size} ${changed}`)]);
+  const rest = [...(used === "" ? [] : [used]), `${frame.width}x${frame.height}@${frame.fps}`, ...files.map(([path, size, changed]) => `${path} ${size} ${changed}`)];
+  // Kept as `codeKey`'s are (Dec 5, #78): every listing still hashed the whole runtime for each effect's old key,
+  // "round ← siphash ← fingerprint" in the holds of two agent turns.
+  const asked = `old\0${rest.join("\0")}`;
+  const known = codeKeys.get(asked);
+  if (known !== undefined) return known;
+  const key = fingerprint([RUNTIME, KEYED, ...rest]);
+  if (codeKeys.size >= 4096) codeKeys.clear();
+  codeKeys.set(asked, key);
+  return key;
 }
 
 /** An effect's folder's version (`codeKey`) now. */

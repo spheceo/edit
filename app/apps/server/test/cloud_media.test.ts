@@ -1417,6 +1417,23 @@ test("a file is hashed once: imported again unchanged, it isn't read; changed, i
     }
     fs.writeFileSync(file, "other footage");
     expect(await cloudMedia.sha256File(file)).toBe(new Bun.CryptoHasher("sha256").update("other footage").digest("hex"));
+    // The kept hashes are read from their file once, not again for every file asked (#78: "parse ← readHashes" in a
+    // 17.1 s hold of a review): asked of a hundred files, the file isn't read; and a restart reads what was kept.
+    const reads = spyOn(fs, "readFileSync");
+    try {
+      for (let i = 0; i < 100; i++) expect(await cloudMedia.sha256File(file)).toBe(new Bun.CryptoHasher("sha256").update("other footage").digest("hex"));
+      expect(reads.mock.calls.filter(([path]) => String(path).endsWith("hashes.json")).length).toBe(0);
+    } finally {
+      reads.mockRestore();
+    }
+    cloudMedia.keepHashesIn(`${dir}/hashes.json`);
+    const reopened = spyOn(fs.promises, "open");
+    try {
+      expect(await cloudMedia.sha256File(file)).toBe(new Bun.CryptoHasher("sha256").update("other footage").digest("hex"));
+      expect(reopened).not.toHaveBeenCalled();
+    } finally {
+      reopened.mockRestore();
+    }
   } finally {
     cloudMedia.keepHashesIn(null);
     cleanup();

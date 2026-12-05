@@ -870,13 +870,24 @@ let hashFile: string | null = null;
 const HASHES_KEPT = 2000;
 type Hashed = { size: number; mtimeMs: number; ctimeMs: number; ino: number; hex: string; at: number };
 
+/**
+ * The hashes kept, read from their file once and kept here after (Dec 5, #78: the file, up to 2,000 entries, was read
+ * and parsed again for every file a review or an import asked the hash of, "parse ← readHashes" in a 17.1 s hold of
+ * GET /api/projects/{id}/review). Only this server writes it.
+ */
+let hashesRead: { file: string; all: Record<string, Hashed> } | null = null;
 function readHashes(): Record<string, Hashed> {
   if (hashFile === null) return {};
+  if (hashesRead?.file === hashFile) return hashesRead.all;
+  let all: Record<string, Hashed> = {};
   try {
-    return JSON.parse(fs.readFileSync(hashFile, "utf8")) as Record<string, Hashed>;
+    const read = JSON.parse(fs.readFileSync(hashFile, "utf8")) as unknown;
+    if (read !== null && typeof read === "object" && !Array.isArray(read)) all = read as Record<string, Hashed>;
   } catch {
-    return {};
+    // None kept yet, or unreadable: made again as files are hashed.
   }
+  hashesRead = { file: hashFile, all };
+  return all;
 }
 
 function rememberedHash(path: string, stat: fs.Stats): string | null {
@@ -888,9 +899,10 @@ function rememberHash(path: string, stat: fs.Stats, hex: string): void {
   if (hashFile === null) return;
   const all = readHashes();
   all[path] = { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino, hex, at: Date.now() };
-  const kept = Object.entries(all).sort((a, b) => b[1].at - a[1].at).slice(0, HASHES_KEPT);
+  const kept = Object.fromEntries(Object.entries(all).sort((a, b) => b[1].at - a[1].at).slice(0, HASHES_KEPT));
+  hashesRead = { file: hashFile, all: kept };
   try {
-    writeAtomic(hashFile, JSON.stringify(Object.fromEntries(kept)));
+    writeAtomic(hashFile, JSON.stringify(kept));
   } catch (error) {
     diag.warn("cloud", `keeping the hash of ${path}: ${ioMessage(error)}`);
   }
@@ -899,6 +911,7 @@ function rememberHash(path: string, stat: fs.Stats, hex: string): void {
 /** Where hashes are kept (null: nowhere, every file read again). */
 export function keepHashesIn(file: string | null): void {
   hashFile = file;
+  hashesRead = null;
 }
 
 function sizeOf(path: string): number {

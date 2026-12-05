@@ -272,7 +272,7 @@ export function holdExport(path: string): () => void {
     reading.delete(path);
     // Archived while it was read: gone now, as it would have been then (the
     // kept copies filled the disk and card 1's export failed, Oct 29).
-    if (archivedMeanwhile.delete(path) && drives.answering(path)) fs.rmSync(path, { force: true });
+    if (archivedMeanwhile.delete(path)) void drives.remove(path);
   };
 }
 
@@ -613,11 +613,11 @@ export async function archiveExportFile(
   } catch { return false; }
   // Stopped for a newer export of this file: that one is written here now, and goes up itself.
   if (signal?.aborted) return false;
-  return letGoHere(output, room, wanted, unshared);
+  return await letGoHere(output, room, wanted, unshared);
 }
 
 /** An export now in the cloud: kept here while the disk has room or something still reads it, else deleted. Whether that went as it should. */
-function letGoHere(output: string, room: (path: string) => number, wanted?: () => boolean, unshared = false): boolean {
+async function letGoHere(output: string, room: (path: string) => number, wanted?: () => boolean, unshared = false): Promise<boolean> {
   // Archived; while the disk keeps its room it stays here too: it's the project's newest.
   if (room(output) > KEEP_NEWEST_FREE) return true;
   // Not on a review yet, it stays however short the disk is: a share comes after nearly every export, and it fetched
@@ -632,9 +632,8 @@ function letGoHere(output: string, room: (path: string) => number, wanted?: () =
     archivedMeanwhile.add(output);
     return true;
   }
-  if (!drives.answering(output)) return false;
-  try { fs.rmSync(output, { force: true }); } catch { return false; }
-  return !fs.existsSync(output);
+  // Off the thread on an external drive, with a deadline: one can answer a look and hang a delete (drives.ts, #74).
+  return await drives.remove(output);
 }
 
 /**
@@ -696,7 +695,7 @@ export async function archiveFinished(home: string, id: string, output: string, 
     if (forShare) {
       dropKept(home, output);
       const there = await exportCloud.head(held).catch(() => null);
-      if (there !== null && there.size === size) letGoHere(output, freeBytes, wanted);
+      if (there !== null && there.size === size) await letGoHere(output, freeBytes, wanted);
     }
     return "up";
   }
@@ -1160,17 +1159,20 @@ export function dropKept(home: string, except: string, free: (path: string) => n
     if (newest.has(record.path)) continue;
     const size = droppable(record);
     if (size === null) continue;
-    fs.rmSync(record.path, { force: true });
+    void drives.remove(record.path);
     freed += size;
   }
   const disk = (path: string): number => { if (!drives.answering(path)) return -2; try { return fs.statSync(path).dev; } catch { return -1; } };
   const here = disk(parent(except) ?? ".");
   const others = records.flat().filter((record) => newest.has(record.path) && disk(record.path) === here).sort((a, b) => a.finished_ms - b.finished_ms);
+  // What's freed counts as it's asked for: a delete on an external drive comes back after this (drives.ts `remove`).
+  let going = 0;
   for (const record of others) {
-    if (free(except) >= KEEP_NEWEST_FREE) break;
+    if (free(except) + going >= KEEP_NEWEST_FREE) break;
     const size = droppable(record);
     if (size === null) continue;
-    fs.rmSync(record.path, { force: true });
+    if (drives.driveOf(record.path) !== null) going += size;
+    void drives.remove(record.path);
     freed += size;
   }
   if (freed > 0) diag.info("export", `freed ${(freed / 1e9).toFixed(1)} GB: exports already in the cloud, kept here while there was room`);
@@ -1189,8 +1191,10 @@ export function dropArchived(home: string, dir: string, wanted: number, free: ()
   if (here === -1) return 0;
   const sending = new Set(jobs.list(home, "full").filter((job) => jobs.live(job)).map((job) => job.args.path));
   let freed = 0;
+  // Deletes on an external drive come back after this (drives.ts `remove`): what they free counts as asked for.
+  let going = 0;
   for (const record of Object.values(readRecords(home)).flat().sort((a, b) => a.finished_ms - b.finished_ms)) {
-    if (free() >= wanted) break;
+    if (free() + going >= wanted) break;
     if (record.cloudKey === undefined || reading.has(record.path) || filePins.pinned(record.path) || sending.has(record.path) || !drives.answering(record.path) || deviceOf(record.path) !== here) continue;
     let size: number;
     try {
@@ -1199,7 +1203,8 @@ export function dropArchived(home: string, dir: string, wanted: number, free: ()
       continue;
     }
     if (record.bytes !== null && size !== record.bytes) continue;
-    fs.rmSync(record.path, { force: true });
+    if (drives.driveOf(record.path) !== null) going += size;
+    void drives.remove(record.path);
     freed += size;
   }
   if (freed > 0) diag.info("export", `freed ${(freed / 1e9).toFixed(1)} GB for room asked: exports already in the cloud, kept here`);
@@ -1531,10 +1536,14 @@ export function deleteExport(home: string, id: string, path: string): void {
   const own = records[id] ?? [];
   if (!own.some((record) => record.path === path)) throw new Error("not one of this project's exports");
   if (!drives.answering(path)) throw new Error(`${path}: its drive isn't answering; unplug it and plug it back in, then try again`);
-  try {
-    fs.rmSync(path, { force: true });
-  } catch (error) {
-    throw new Error(`${path}: ${ioMessage(error)}`);
+  // On an external drive the delete goes off the thread (drives.ts `remove`, #74); one that doesn't come back is said there.
+  if (drives.driveOf(path) !== null) void drives.remove(path);
+  else {
+    try {
+      fs.rmSync(path, { force: true });
+    } catch (error) {
+      throw new Error(`${path}: ${ioMessage(error)}`);
+    }
   }
   records[id] = own.filter((record) => record.path !== path);
   writeRecords(home, records);

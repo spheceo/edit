@@ -542,7 +542,7 @@ export async function restoreArchived(
   await fetch(record.cloudKey, record.path, signal);
   const size = fs.existsSync(record.path) ? fs.statSync(record.path).size : -1;
   if (record.bytes !== null && size !== record.bytes) {
-    fs.rmSync(record.path, { force: true });
+    await drives.remove(record.path);
     throw new Error(`the archived export came back ${size} bytes, not ${record.bytes}`);
   }
 }

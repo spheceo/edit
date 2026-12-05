@@ -16,6 +16,16 @@
 //
 // Everything else (the Mac's own disk, the home folder, /tmp) is always taken
 // as answering: it's what Edit runs from.
+//
+// A drive can answer a look and still hang a delete (Dec 5, #74 again on
+// nightly-118: macOS remounted kenobi's stuck USB drive, and a stat of its
+// root and of the file came back while listings and `unlink` hung; the archive
+// that found its export "in the cloud already" deleted it on the thread, and
+// Edit froze for 16+ min). So nothing on an external drive is deleted on the
+// thread: `remove` sends the delete to the disk pool and gives it
+// `removal.ms`; one not back by then leaves the drive taken as not answering
+// (`stuck`) until it comes back, whatever a look at its root says, and one
+// delete at a time goes to a drive, so a hung one keeps one pool thread.
 
 import * as fs from "node:fs";
 
@@ -37,7 +47,10 @@ export function driveOf(path: string): string | null {
   return null;
 }
 
-type State = { ok: boolean; at: number; asking: Promise<boolean> | null; looking: boolean };
+/** How long a delete on an external drive is given before the drive is taken as not answering (`ms` changed by tests only). */
+export const removal = { ms: 10_000 };
+
+type State = { ok: boolean; at: number; asking: Promise<boolean> | null; looking: boolean; stuck: boolean; removing: Promise<unknown> };
 const drives = new Map<string, State>();
 
 /** For tests: how a drive's look at its root goes (the real one by default). */
@@ -46,10 +59,21 @@ export function lookWith(fn: ((root: string) => Promise<unknown>) | null): void 
   look = fn ?? ((root) => fs.promises.stat(root));
   drives.clear();
 }
+/** For tests: how a delete on an external drive goes (the real one, off the thread, by default). */
+let unlink: (path: string) => Promise<unknown> = (path) => fs.promises.rm(path, { force: true });
+export function removeWith(fn: ((path: string) => Promise<unknown>) | null): void {
+  unlink = fn ?? ((path) => fs.promises.rm(path, { force: true }));
+  drives.clear();
+}
+
+function stateOf(root: string): State {
+  const state = drives.get(root) ?? { ok: false, at: 0, asking: null, looking: false, stuck: false, removing: Promise.resolve() };
+  drives.set(root, state);
+  return state;
+}
 
 function ask(root: string): Promise<boolean> {
-  const state = drives.get(root) ?? { ok: false, at: 0, asking: null, looking: false };
-  drives.set(root, state);
+  const state = stateOf(root);
   if (state.asking !== null) return state.asking;
   // One look at a drive at a time, however long it's stuck: each stuck one keeps a thread of the pool the disk calls
   // share, so a hung drive asked every few seconds would take them all. Still stuck, the drive still isn't answering.
@@ -82,7 +106,7 @@ export function answering(path: string): boolean {
   const state = drives.get(root);
   const age = state === undefined ? Infinity : performance.now() - state.at;
   if (age > FRESH_MS) void ask(root);
-  return state !== undefined && state.ok && age <= STALE_MS;
+  return state !== undefined && state.ok && !state.stuck && age <= STALE_MS;
 }
 
 /** Whether `path`'s drive answers, asking it now when what's known is old (at most `probe.ms`, or what a stuck look takes). */
@@ -90,8 +114,56 @@ export async function settled(path: string): Promise<boolean> {
   const root = driveOf(path);
   if (root === null) return true;
   const state = drives.get(root);
+  if (state?.stuck === true) return false;
   if (state !== undefined && state.asking === null && performance.now() - state.at <= FRESH_MS) return state.ok;
-  return ask(root);
+  return (await ask(root)) && drives.get(root)?.stuck !== true;
+}
+
+/**
+ * Deletes the file at `path` without ever holding the thread on a drive that hangs. Whether it's gone: on the
+ * computer's own disk it's deleted at once (synchronously: what Edit runs from); on an external drive, only one that
+ * answers is asked, and the delete goes off the thread, one at a time per drive, given `removal.ms`. A delete not back
+ * by then is taken as not done and leaves its drive not answering (`stuck`) until it comes back.
+ */
+export async function remove(path: string): Promise<boolean> {
+  const root = driveOf(path);
+  if (root === null) {
+    try {
+      fs.rmSync(path, { force: true });
+    } catch {
+      return false;
+    }
+    return !fs.existsSync(path);
+  }
+  if (!(await settled(path))) return false;
+  const state = stateOf(root);
+  // Behind the drive's last delete (one at a time; each ends within `removal.ms` of its turn, stuck or not), and not
+  // tried while that one is stuck.
+  const going = state.removing.then(async () => {
+    if (state.stuck) return false;
+    const sent = unlink(path).then(() => true, (error: unknown) => {
+      say("warn", `deleting ${path}: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<"late">((resolve) => {
+      timer = setTimeout(() => resolve("late"), removal.ms);
+    });
+    const went = await Promise.race([sent, late]);
+    clearTimeout(timer);
+    if (went !== "late") return went;
+    state.stuck = true;
+    say("warn", `${root} didn't finish deleting ${path} within ${removal.ms >= 1000 ? `${Math.round(removal.ms / 1000)} s` : `${removal.ms} ms`}: its files are left alone until it does`);
+    // Back at last: the drive is asked again as any other.
+    void sent.then(() => {
+      state.stuck = false;
+      state.at = 0;
+      say("info", `${root} finished deleting ${path}`);
+    });
+    return false;
+  });
+  state.removing = going.catch(() => false);
+  return going;
 }
 
 /** Every external drive mounted now, asked once (at start, so the first `answering` knows): a stuck one at most `probe.ms`. */

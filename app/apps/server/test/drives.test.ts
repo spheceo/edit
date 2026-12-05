@@ -8,7 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import * as drives from "../src/drives.ts";
-import { archiveFinished, archiveJob, dropArchived, dropKept, exportCloud, listExports, type ExportRecord } from "../src/exports.ts";
+import { archiveExportFile, archiveFinished, archiveJob, dropArchived, dropKept, exportCloud, listExports, type ExportRecord } from "../src/exports.ts";
 import * as jobs from "../src/jobs.ts";
 
 const spies: { mockRestore(): void }[] = [];
@@ -85,5 +85,70 @@ test("an archive carried on at start whose drive hangs waits instead of freezing
     expect(looked).toEqual([]);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a drive that answers a look but hangs a delete never holds the thread: the delete is given its time, the drive is left alone until it comes back, and no second one is sent (#74 on nightly-118)", async () => {
+  // kenobi's remounted drive: a stat of its root answered, `unlink` hung.
+  drives.lookWith(async () => ({}));
+  let unlinks = 0;
+  let back: (() => void) | null = null;
+  drives.removeWith(() => {
+    unlinks += 1;
+    return new Promise<void>((resolve) => {
+      back = resolve;
+    });
+  });
+  drives.removal.ms = 50;
+  try {
+    const file = "/Volumes/External/Edit/Out.mp4";
+    expect(await drives.settled(file)).toBe(true);
+    // The thread runs on while the delete hangs: a timer set now fires before the delete is given up on.
+    let ticked = false;
+    setTimeout(() => (ticked = true), 0);
+    expect(await drives.remove(file)).toBe(false);
+    expect(ticked).toBe(true);
+    // Taken as not answering, whatever a look at its root says, and nothing more is sent to it.
+    expect(drives.answering(file)).toBe(false);
+    expect(await drives.settled(file)).toBe(false);
+    expect(await drives.remove("/Volumes/External/Edit/Other.mp4")).toBe(false);
+    expect(unlinks).toBe(1);
+    // The delete comes back at last: the drive answers again, and deletes go.
+    back!();
+    await Bun.sleep(0);
+    expect(await drives.settled(file)).toBe(true);
+    drives.removeWith(async () => undefined);
+    expect(await drives.remove(file)).toBe(true);
+  } finally {
+    drives.removeWith(null);
+    drives.removal.ms = 10_000;
+  }
+});
+
+test("an export in the cloud already whose drive hangs its delete is let go of off the thread: the archive ends, Edit answers meanwhile (#74 on nightly-118)", async () => {
+  drives.lookWith(async () => ({}));
+  drives.removeWith(() => new Promise(() => {}));
+  drives.removal.ms = 50;
+  const output = "/Volumes/External/Edit/Case.mp4";
+  const real = fs.statSync;
+  spies.push(spyOn(fs, "statSync").mockImplementation(((...args: Parameters<typeof fs.statSync>) => (String(args[0]) === output ? { size: 50 } : real(...args))) as never));
+  const synchronous: string[] = [];
+  for (const name of ["rmSync", "unlinkSync"] as const) {
+    const own = fs[name] as (...args: unknown[]) => unknown;
+    spies.push(spyOn(fs, name).mockImplementation(((...args: unknown[]) => {
+      if (String(args[0]).startsWith("/Volumes/External")) synchronous.push(`${name} ${String(args[0])}`);
+      return own(...args);
+    }) as never));
+  }
+  try {
+    const io = { ...exportCloud, head: async () => ({ size: 50 }), upload: async () => undefined } as typeof exportCloud;
+    await drives.settled(output);
+    // Up already (carried on after a restart), the disk short: its local copy is let go of, and that delete hangs.
+    expect(await archiveExportFile(output, "edit/exports/p1/Case.mp4", io, () => 0, undefined, true)).toBe(false);
+    expect(synchronous).toEqual([]);
+    expect(drives.answering(output)).toBe(false);
+  } finally {
+    drives.removeWith(null);
+    drives.removal.ms = 10_000;
   }
 });

@@ -35,6 +35,7 @@ import { bad, json } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
 import * as jobs from "./jobs.ts";
 import { byArea } from "./ledger.ts";
+import * as memory from "./memory.ts";
 import { memoryRecord } from "./memory_record.ts";
 import { join, parent } from "./paths.ts";
 import * as progress from "./progress.ts";
@@ -549,7 +550,7 @@ export function status(app: App): Record<string, unknown> {
     running,
     jobs: jobs.list(app.store.home).filter(jobs.live).length,
     memory: record,
-    rss: process.memoryUsage().rss,
+    rss: memory.usageNow().rss,
     cache: cacheNow(app),
   };
 }

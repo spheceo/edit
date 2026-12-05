@@ -18,6 +18,7 @@
 //
 //   GET /api/memory   { low: false } | { low: true, critical, app: { name, bytes } | null }
 
+import * as jsc from "bun:jsc";
 import * as fs from "node:fs";
 import * as os from "node:os";
 
@@ -270,7 +271,11 @@ export async function letGo(why: LetGoWhy): Promise<string[]> {
   return went;
 }
 
-/** What a process of Edit's is, by its command line: what the memory record and a report count it as. */
+/**
+ * What a process of Edit's is, by its command line: what the memory record and a report count it as. One of no kind
+ * here is its program's own name (a shell's is "shell"): until Dec 5 it was "other", and a Linux machine nearly out
+ * of memory said "other ×31 10.0 GB" of what Edit had started, which named nothing (#94).
+ */
 export function processKind(command: string): string {
   const program = command.trim().split(/\s+/u)[0] ?? "";
   const name = program.slice(program.lastIndexOf("/") + 1);
@@ -280,7 +285,30 @@ export function processKind(command: string): string {
   if (/webkit/iu.test(name)) return "WebKit";
   if (/^(Edit|edit-window)$/u.test(name)) return "window";
   if (/^python/iu.test(name)) return "Python";
-  return "other";
+  if (/^-?(sh|bash|zsh|dash|fish)$/u.test(name)) return "shell";
+  // A login shell's "-bash", a program in brackets (a kernel thread's, never Edit's), an interpreter's version.
+  const own = name.replace(/^[-[(]+|[\])]+$/gu, "").slice(0, 32);
+  return own === "" ? "other" : own;
+}
+
+/**
+ * The server's own resident memory and its JavaScript heap now, never throwing: Bun's `process.memoryUsage()` can fail
+ * ("Failed to get memory usage", #94: on a Linux server with 1,343 tasks, and the memory record stopped there). Then
+ * the heap is JavaScriptCore's own count and the resident memory `fallbackRss` (`ps`'s, when the caller has it), else 0.
+ */
+export function usageNow(fallbackRss = 0): { rss: number; heapUsed: number; external: number } {
+  try {
+    const usage = process.memoryUsage();
+    return { rss: usage.rss, heapUsed: usage.heapUsed, external: usage.external };
+  } catch {
+    let heap = 0;
+    try {
+      heap = jsc.heapStats().heapSize;
+    } catch {
+      // Left at 0.
+    }
+    return { rss: fallbackRss, heapUsed: heap, external: 0 };
+  }
 }
 
 /**

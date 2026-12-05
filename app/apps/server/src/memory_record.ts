@@ -91,7 +91,12 @@ export const hooks = {
   processes: () => memory.output(process.platform === "darwin" ? ["ps", "-axo", "pid=,ppid=,rss=,command="] : ["ps", "-eo", "pid=,ppid=,rss=,args="]),
   now: () => Date.now(),
   pid: () => process.pid,
-  usage: () => process.memoryUsage(),
+  usage: (fallbackRss?: number) => memory.usageNow(fallbackRss),
+  /**
+   * How many files the server holds open (Linux; null elsewhere, or when even that can't be read): Bun's "Failed to get
+   * memory usage" (#94) is most likely its read of /proc failing with none left to open.
+   */
+  openFiles: async (): Promise<number | null> => (process.platform === "linux" ? fs.promises.readdir("/proc/self/fd").then((names) => names.length, () => null) : null),
 };
 
 /** `ps`'s rows (pid, ppid, RSS in KB, command line). */
@@ -123,6 +128,19 @@ export function partsOf(children: Row[]): Part[] {
     kinds.set(kind, one);
   }
   return [...kinds.values()].sort((a, b) => b.bytes - a.bytes);
+}
+
+/** Children of under this much a kind are said together at the end of the line (a `ps`, a `caffeinate`). */
+const SMALL_PART = 50 * MB;
+
+/** The children's part of the "nearly out" line: ", Chrome ×12 4.1 GB, node ×6 3.2 GB, and 9 more 0.1 GB" ("" for none). */
+export function partsLine(parts: Part[]): string {
+  const big = parts.filter((one) => one.bytes >= SMALL_PART);
+  const small = parts.filter((one) => one.bytes < SMALL_PART);
+  const said = big.map((one) => `${one.kind}${one.count > 1 ? ` ×${one.count}` : ""} ${(one.bytes / GB).toFixed(1)} GB`);
+  const count = small.reduce((sum, one) => sum + one.count, 0);
+  if (count > 0) said.push(`${big.length === 0 ? "" : "and "}${count} more ${(small.reduce((sum, one) => sum + one.bytes, 0) / GB).toFixed(1)} GB`);
+  return said.length === 0 ? "" : `, ${said.join(", ")}`;
 }
 
 /** An estimate after a run that took `peak` at most: up to it at once, down 30% of the way a run. */
@@ -187,7 +205,7 @@ async function onSample(room: headroom.Headroom, now: number): Promise<void> {
     const rows = parseProcesses(await hooks.processes()).filter((row) => !/^(\/bin\/)?ps\s+-/u.test(row.command));
     const server = hooks.pid();
     const tree = treeOf(rows, server);
-    const usage = hooks.usage();
+    const usage = hooks.usage(tree[0]?.pid === server ? tree[0].bytes : 0);
     for (const tracker of trackers) tracker.peak = Math.max(tracker.peak, use(tracker, rows, usage.rss));
     if (minuteDue) {
       minuteAt = now;
@@ -231,7 +249,7 @@ async function append(minute: Minute): Promise<void> {
   await fs.promises.appendFile(file, `${JSON.stringify(minute)}\n`);
 }
 
-async function writeSnapshot(room: headroom.Headroom, rows: Row[], tree: Row[], usage: NodeJS.MemoryUsage, now: number): Promise<void> {
+async function writeSnapshot(room: headroom.Headroom, rows: Row[], tree: Row[], usage: ReturnType<typeof hooks.usage>, now: number): Promise<void> {
   const folder = dir();
   if (folder === null) return;
   await fs.promises.mkdir(folder, { recursive: true });
@@ -240,7 +258,7 @@ async function writeSnapshot(room: headroom.Headroom, rows: Row[], tree: Row[], 
     at: new Date(now).toISOString(),
     headroom: room,
     isolation: isolate.isolation(),
-    server: { pid: hooks.pid(), rss: usage.rss, heap: usage.heapUsed, external: usage.external },
+    server: { pid: hooks.pid(), rss: usage.rss, heap: usage.heapUsed, external: usage.external, open_files: await hooks.openFiles() },
     edit: tree.map((row) => ({ pid: row.pid, kind: memory.processKind(row.command), bytes: row.bytes, command: row.command.slice(0, 300) })),
     biggest: rows
       .filter((row) => !mine.has(row.pid))
@@ -253,10 +271,9 @@ async function writeSnapshot(room: headroom.Headroom, rows: Row[], tree: Row[], 
   snapshot = file;
   const kept = (await fs.promises.readdir(folder)).filter((name) => /^tight-.*\.json$/u.test(name)).sort();
   for (const old of kept.slice(0, Math.max(0, kept.length - SNAPSHOTS_KEPT))) await fs.promises.rm(join(folder, old), { force: true });
-  const parts = partsOf(tree.slice(1));
   diag.warn(
     "memory",
-    `memory is nearly out (${(room.memory.availableBytes / GB).toFixed(1)} GB available): Edit holds ${(usage.rss / GB).toFixed(1)} GB in its server${parts.length === 0 ? "" : `, ${parts.map((one) => `${one.kind}${one.count > 1 ? ` ×${one.count}` : ""} ${(one.bytes / GB).toFixed(1)} GB`).join(", ")}`}; the biggest on the machine: ${taken.biggest.slice(0, 3).map((one) => `${one.command.split(/\s+/u)[0]!.split("/").at(-1)} ${(one.bytes / GB).toFixed(1)} GB`).join(", ")} (${file})`,
+    `memory is nearly out (${(room.memory.availableBytes / GB).toFixed(1)} GB available): Edit holds ${(usage.rss / GB).toFixed(1)} GB in its server${partsLine(partsOf(tree.slice(1)))}; the biggest on the machine: ${taken.biggest.slice(0, 3).map((one) => `${one.command.split(/\s+/u)[0]!.split("/").at(-1)} ${(one.bytes / GB).toFixed(1)} GB`).join(", ")} (${file})`,
   );
 }
 

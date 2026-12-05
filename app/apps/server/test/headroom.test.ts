@@ -105,7 +105,37 @@ test("memory: a Mac's and Linux's readings, and the level from them", () => {
   expect(memory.processKind("/opt/edit/venv/bin/python script.py")).toBe("Python");
   expect(memory.processKind("/usr/bin/ffmpeg -i x")).toBe("FFmpeg");
   expect(memory.processKind("claude --output-format stream-json")).toBe("Claude Code");
-  expect(memory.processKind("/usr/bin/caffeinate -i")).toBe("other");
+  // One of no kind here is named by its program (#94: "other ×31 10.0 GB" named nothing).
+  expect(memory.processKind("/usr/bin/caffeinate -i")).toBe("caffeinate");
+  expect(memory.processKind("/home/sphe/.edit/bin/yt-dlp --no-warnings -f bv")).toBe("yt-dlp");
+  expect(memory.processKind("/bin/bash -c edit status")).toBe("shell");
+  expect(memory.processKind("-bash")).toBe("shell");
+  expect(memory.processKind("")).toBe("other");
+  expect(record.partsLine([])).toBe("");
+  expect(
+    record.partsLine([
+      { kind: "Chrome", count: 12, bytes: 4.1 * GB },
+      { kind: "node", count: 6, bytes: 3.2 * GB },
+      { kind: "shell", count: 9, bytes: 40 * 1024 ** 2 },
+      { kind: "ps", count: 1, bytes: 2 * 1024 ** 2 },
+    ]),
+  ).toBe(", Chrome ×12 4.1 GB, node ×6 3.2 GB, and 10 more 0.0 GB");
+});
+
+test("the server's memory is read even when Bun can't say it (#94: \"Failed to get memory usage\")", () => {
+  const usage = process.memoryUsage;
+  try {
+    process.memoryUsage = (() => {
+      throw new Error("Failed to get memory usage");
+    }) as unknown as typeof process.memoryUsage;
+    const read = memory.usageNow(614400 * 1024);
+    expect(read.rss).toBe(614400 * 1024);
+    expect(read.heapUsed).toBeGreaterThan(0);
+    expect(memory.usageNow().rss).toBe(0);
+  } finally {
+    process.memoryUsage = usage;
+  }
+  expect(memory.usageNow().rss).toBeGreaterThan(0);
 });
 
 /** A Linux machine as headroom.ts reads it: loginctl's answer, /proc and /sys, `now` and the load set by the test. */
@@ -306,8 +336,10 @@ test("the record: a line a minute of what Edit's processes hold, a snapshot when
     now += record.MINUTE_MS;
     await take(0.5 * GB);
     const snapshot = record.memoryRecord().snapshot!;
-    const taken = JSON.parse(fs.readFileSync(snapshot, "utf8")) as { edit: { kind: string }[]; biggest: { command: string }[] };
-    expect(taken.edit.map((one) => one.kind)).toEqual(["other", "Chrome", "Chrome", "FFmpeg"]);
+    const taken = JSON.parse(fs.readFileSync(snapshot, "utf8")) as { edit: { kind: string }[]; biggest: { command: string }[]; server: { open_files: number | null } };
+    // How many files the server holds open, where that's read (Linux): what's left of them when Bun can't read its memory.
+    if (process.platform === "linux") expect(taken.server.open_files).toBeGreaterThan(0);
+    expect(taken.edit.map((one) => one.kind)).toEqual(["edit", "Chrome", "Chrome", "FFmpeg"]);
     expect(taken.biggest[0]!.command).toContain("slack");
     // Turned over past its size: two files at most.
     fs.writeFileSync(join(home, "memory", "record.jsonl"), "x".repeat(record.RECORD_BYTES));
@@ -315,6 +347,11 @@ test("the record: a line a minute of what Edit's processes hold, a snapshot when
     await take();
     expect(fs.existsSync(join(home, "memory", "record.1.jsonl"))).toBe(true);
     expect(lines().length).toBe(1);
+    // The server's own memory unread (Bun's "Failed to get memory usage", #94): its `ps` row says it, and the record goes on.
+    record.hooks.usage = (fallback = 0) => ({ rss: fallback, heapUsed: 0, external: 0 });
+    now += record.MINUTE_MS;
+    await take();
+    expect(record.memoryRecord().now!.server).toBe(614400 * 1024);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

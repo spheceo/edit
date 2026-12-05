@@ -293,7 +293,7 @@ async function read(): Promise<void> {
   };
   if (before !== null && before.memory.level !== level) {
     diag.info("headroom", `memory ${level} (${gb(memoryNow.availableBytes)} available of ${gb(memoryNow.totalBytes)})`);
-    events.publish("machine", `memory ${level}: ${gb(memoryNow.availableBytes)} free of ${gb(memoryNow.totalBytes)} (server ${gb(process.memoryUsage().rss)})`, { severity: level === "ok" ? "info" : "warn", data: { memory: level, available: memoryNow.availableBytes } });
+    events.publish("machine", `memory ${level}: ${gb(memoryNow.availableBytes)} free of ${gb(memoryNow.totalBytes)} (server ${gb(memory.usageNow().rss)})`, { severity: level === "ok" ? "info" : "warn", data: { memory: level, available: memoryNow.availableBytes } });
   }
   for (const listen of [...sampled]) {
     try {

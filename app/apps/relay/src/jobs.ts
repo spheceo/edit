@@ -20,7 +20,7 @@
  * (bytes so far: R2's list of the parts uploaded).
  */
 
-import { BadRequest, escapeXml, isObject, needKey, objectUrl, r2Fetch, unescapeXml, Upstream, xmlValue, type R2 } from "./cloud";
+import { BadRequest, escapeXml, isObject, needKey, objectUrl, r2Fetch, unescapeXml, Upstream, withoutToken, xmlValue, type R2 } from "./cloud";
 
 // The Workers runtime's modules (no @cloudflare/workers-types here).
 // @ts-ignore: resolved by wrangler
@@ -220,7 +220,7 @@ async function register(env: JobsEnv, params: DriveParams, size: number): Promis
     }),
   });
   const value = (await answer.json().catch(() => null)) as { status?: string; errorMessage?: string } | null;
-  if (value?.status !== "success") throw new Error(`Convex: ${value?.errorMessage ?? answer.status}`);
+  if (value?.status !== "success") throw new Error(withoutToken(`Convex: ${value?.errorMessage ?? answer.status}`, env));
 }
 
 function r2Of(env: JobsEnv): R2 {

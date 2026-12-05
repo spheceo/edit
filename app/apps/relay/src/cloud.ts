@@ -82,6 +82,17 @@ const REVIEW_CALLS = new Map<string, string>([
 /** The reviews calls only someone signed in makes (Sphe, Nov 6: "anyone signed in should be able to share for review"). */
 const REVIEW_SHARE_CALLS = new Set(["reviews:remove"]);
 const mayShareReviews = (found: Caller) => isAdmin(found) || found.kind === "person";
+/**
+ * Convex's answer as the relay passes it on or logs it, without the relay's own token. Convex refuses an argument a
+ * function doesn't take by quoting every argument back ("ArgumentValidationError: Object contains extra field … Object:
+ * {…, token: "…"}"), the service token among them (found Dec 6, recording relay-old-clients' fixtures from a real
+ * deployment): passed on as it came, anyone signed in could read the token off a refusal.
+ */
+export function withoutToken(text: string, env: { CONVEX_SERVICE_TOKEN?: string }): string {
+  const token = env.CONVEX_SERVICE_TOKEN;
+  return token === undefined || token === "" ? text : text.split(token).join("[the relay's token]");
+}
+
 /** Whether Edit may call Convex function `path` as `kind` through `/v1/cloud/convex` (an older build's calls are checked against it: relay-old-clients.test.ts). */
 export const callable = (path: string, kind: string) =>
   EDIT_CALLS.get(path) === kind || (REVIEWS_PATH.test(path) && REVIEW_CALLS.get(path) === kind) || (WRITER_READS.has(path) && kind === "query");
@@ -611,7 +622,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   } catch (error) {
     return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
   }
-  const text = await answer.text();
+  const text = withoutToken(await answer.text(), env);
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

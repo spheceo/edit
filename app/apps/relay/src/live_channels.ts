@@ -14,7 +14,7 @@
 // service token), so dev's teaching follows its channels.
 
 import type { Caller } from "./auth";
-import { actorOf, isObject, type CloudEnv } from "./cloud";
+import { actorOf, isObject, withoutToken, type CloudEnv } from "./cloud";
 
 export interface LiveChannelsEnv {
   /** The dev relay: the live relay's address, which holds the one channel list. */
@@ -112,7 +112,7 @@ async function followHere(env: CloudEnv, follow: Record<string, unknown>, found:
       body: JSON.stringify({ path: "groups:followLibrary", args: { ...follow, ...(actor === null ? {} : { actor }), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
     });
     const parsed = (await answer.json().catch(() => null)) as { status?: string; value?: unknown; errorMessage?: string } | null;
-    console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), status: parsed?.status ?? answer.status, ...(parsed?.status === "success" ? { done: parsed.value } : { error: String(parsed?.errorMessage ?? "").slice(0, 300) }) }));
+    console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), status: parsed?.status ?? answer.status, ...(parsed?.status === "success" ? { done: parsed.value } : { error: withoutToken(String(parsed?.errorMessage ?? ""), env).slice(0, 300) }) }));
   } catch (error) {
     console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), error: error instanceof Error ? error.message : String(error) }));
   }

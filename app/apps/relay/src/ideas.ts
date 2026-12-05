@@ -28,7 +28,7 @@
 // Research's own token) and the YouTube key never leave the relay.
 
 import { forbiddenOf, withCaller, type Caller } from "./auth";
-import { actorOf, convexPaused, isObject, PAUSED_MESSAGE, r2Config, r2Fetch, Upstream, type CloudEnv } from "./cloud";
+import { actorOf, convexPaused, isObject, PAUSED_MESSAGE, r2Config, r2Fetch, Upstream, withoutToken, type CloudEnv } from "./cloud";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
 import { channelsLive } from "./live_channels";
 
@@ -260,7 +260,7 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
   } catch (error) {
     return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
   }
-  const text = await answer.text();
+  const text = withoutToken(await answer.text(), env);
   try {
     const parsed: unknown = JSON.parse(text);
     const forbidden = forbiddenOf(parsed);

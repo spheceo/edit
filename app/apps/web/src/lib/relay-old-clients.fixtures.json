@@ -1,0 +1,323 @@
+{
+  "about": "Convex's answers recorded Dec 6 2026 from the dev deployment (determined-heron-867) over its HTTP API, the relay's token written <service token>; what an older build gets from today's relay for each (relay-old-clients.test.ts).",
+  "cases": [
+    {
+      "name": "a query's value",
+      "door": "/v1/cloud/convex",
+      "sent": {
+        "kind": "query",
+        "path": "edit:libraryVersion",
+        "args": {
+          "key": "skill:fixture-none"
+        }
+      },
+      "upstream": {
+        "status": 200,
+        "body": {
+          "status": "success",
+          "value": null
+        }
+      },
+      "client": {
+        "status": 200,
+        "body": {
+          "status": "success",
+          "value": null
+        }
+      }
+    },
+    {
+      "name": "a refusal with its code (a stale save): an older build reads errorData.code",
+      "door": "/v1/cloud/writer/convex",
+      "sent": {
+        "kind": "mutation",
+        "path": "writer:commitScript",
+        "args": {
+          "scriptId": "fixture-never-saved",
+          "baseRev": 7,
+          "title": "x",
+          "bodyKey": "writer/scripts/fixture-never-saved/script.json",
+          "bodySize": 1,
+          "files": [],
+          "summary": {},
+          "holder": "Fixture"
+        }
+      },
+      "upstream": {
+        "status": 200,
+        "body": {
+          "status": "error",
+          "errorMessage": "[Request ID: 55fdcd57838ed5e9] Server Error\nUncaught ConvexError: {\"code\":\"conflict\",\"message\":\"This script was saved elsewhere since rev 7; it is now at rev 0.\",\"rev\":0}\n    at fail (../../convex/writer.ts:63:44)\n    at handler (../../convex/writer.ts:231:8)\n    at async handler (../../convex/logged.ts:90:15)\n",
+          "errorData": {
+            "code": "conflict",
+            "message": "This script was saved elsewhere since rev 7; it is now at rev 0.",
+            "rev": 0
+          },
+          "logLines": [
+            "[WARN] 'refused (conflict): This script was saved elsewhere since rev 7; it is now at rev 0. | scriptId=fixture-never-saved baseRev=7 holder=Fixture'"
+          ]
+        }
+      },
+      "client": {
+        "status": 200,
+        "body": {
+          "status": "error",
+          "errorMessage": "[Request ID: 55fdcd57838ed5e9] Server Error\nUncaught ConvexError: {\"code\":\"conflict\",\"message\":\"This script was saved elsewhere since rev 7; it is now at rev 0.\",\"rev\":0}\n    at fail (../../convex/writer.ts:63:44)\n    at handler (../../convex/writer.ts:231:8)\n    at async handler (../../convex/logged.ts:90:15)",
+          "errorData": {
+            "code": "conflict",
+            "message": "This script was saved elsewhere since rev 7; it is now at rev 0.",
+            "rev": 0
+          }
+        }
+      },
+      "keyOn": "\"conflict\""
+    },
+    {
+      "name": "a caller refused: a 403 with Convex's words",
+      "door": "/v1/cloud/convex",
+      "sent": {
+        "kind": "query",
+        "path": "edit:libraryVersion",
+        "args": {
+          "key": "skill:@fixture-channel--edit/pins"
+        }
+      },
+      "upstream": {
+        "status": 200,
+        "body": {
+          "status": "error",
+          "errorMessage": "[Request ID: 7ffe9fda93406e83] Server Error\nUncaught ConvexError: {\"code\":\"forbidden\",\"message\":\"This channel's teaching isn't available to your account: an admin can give you the channel at accounts.spheceo.com.\"}\n    at forbidden (../../convex/access.ts:65:86)\n    at needPlace (../convex/edit.ts:894:0)\n    at async needLibraryRead (../convex/edit.ts:911:0)\n    at async handler (../convex/edit.ts:1026:4)\n    at async handler (../../convex/logged.ts:90:15)\n",
+          "errorData": {
+            "code": "forbidden",
+            "message": "This channel's teaching isn't available to your account: an admin can give you the channel at accounts.spheceo.com."
+          },
+          "logLines": [
+            "[WARN] 'refused (forbidden): This channel\\'s teaching isn\\'t available to your account: an admin can give you the channel at accounts.spheceo.com. | key=skill:@fixture-channel--edit/pins'"
+          ]
+        }
+      },
+      "client": {
+        "status": 403,
+        "body": {
+          "error": "This channel's teaching isn't available to your account: an admin can give you the channel at accounts.spheceo.com."
+        }
+      }
+    },
+    {
+      "name": "a function an older Convex doesn't have (recorded for another name, this one put in): the build falls back",
+      "door": "/v1/cloud/convex",
+      "sent": {
+        "kind": "query",
+        "path": "edit:libraryVersionsSince",
+        "args": {
+          "key": "skill:fixture-none",
+          "after": 0
+        }
+      },
+      "upstream": {
+        "status": 200,
+        "body": {
+          "status": "error",
+          "errorMessage": "[Request ID: da384b81b7eec7b8] Server Error\nCould not find public function for 'edit:libraryVersionsSince'.\n"
+        }
+      },
+      "client": {
+        "status": 200,
+        "body": {
+          "status": "error",
+          "errorMessage": "[Request ID: da384b81b7eec7b8] Server Error\nCould not find public function for 'edit:libraryVersionsSince'."
+        }
+      },
+      "keyOn": "Could not find public function"
+    },
+    {
+      "name": "Script mode's changes on an older Convex (recorded for another name, this one put in): the whole list instead",
+      "door": "/v1/cloud/writer/convex",
+      "sent": {
+        "kind": "query",
+        "path": "writer:scriptChanges",
+        "args": {
+          "since": 1
+        }
+      },
+      "upstream": {
+        "status": 200,
+        "body": {
+          "status": "error",
+          "errorMessage": "[Request ID: da384b81b7eec7b8] Server Error\nCould not find public function for 'writer:scriptChanges'.\n"
+        }
+      },
+      "client": {
+        "status": 200,
+        "body": {
+          "status": "error",
+          "errorMessage": "[Request ID: da384b81b7eec7b8] Server Error\nCould not find public function for 'writer:scriptChanges'."
+        }
+      }
+    },
+    {
+      "name": "an argument Convex doesn't take: refused with every argument quoted back, never the relay's token",
+      "door": "/v1/cloud/convex",
+      "sent": {
+        "kind": "query",
+        "path": "edit:libraryVersions",
+        "args": {
+          "key": "skill:fixture-none",
+          "after": 1
+        }
+      },
+      "upstream": {
+        "status": 200,
+        "body": {
+          "status": "error",
+          "errorMessage": "[Request ID: eb401e96e00d0b48] Server Error\nArgumentValidationError: Object contains extra field `after` that is not in the validator.\n\nObject: {after: 1.0, key: \"skill:fixture-none\", token: \"<service token>\"}\nValidator: v.object({caller: v.optional(v.object({admin: v.boolean(), perms: v.array(v.string()), sub: v.string()})), key: v.string(), text: v.optional(v.boolean()), token: v.string()})\n\n"
+        }
+      },
+      "client": {
+        "status": 200,
+        "body": {
+          "status": "error",
+          "errorMessage": "[Request ID: eb401e96e00d0b48] Server Error\nArgumentValidationError: Object contains extra field `after` that is not in the validator.\n\nObject: {after: 1.0, key: \"skill:fixture-none\", token: \"[the relay's token]\"}\nValidator: v.object({caller: v.optional(v.object({admin: v.boolean(), perms: v.array(v.string()), sub: v.string()})), key: v.string(), text: v.optional(v.boolean()), token: v.string()})"
+        }
+      }
+    },
+    {
+      "name": "Script mode's changes since a cursor",
+      "door": "/v1/cloud/writer/convex",
+      "sent": {
+        "kind": "query",
+        "path": "writer:scriptChanges",
+        "args": {
+          "since": 1796513761372
+        }
+      },
+      "upstream": {
+        "status": 200,
+        "body": {
+          "status": "success",
+          "value": {
+            "cursor": 1796510163737,
+            "full": false,
+            "scripts": []
+          }
+        }
+      },
+      "client": {
+        "status": 200,
+        "body": {
+          "status": "success",
+          "value": {
+            "cursor": 1796510163737,
+            "full": false,
+            "scripts": []
+          }
+        }
+      }
+    },
+    {
+      "name": "an item's versions past the newest held",
+      "door": "/v1/cloud/convex",
+      "sent": {
+        "kind": "query",
+        "path": "edit:libraryVersionsSince",
+        "args": {
+          "key": "skill:fixture-none",
+          "after": 0
+        }
+      },
+      "upstream": {
+        "status": 200,
+        "body": {
+          "status": "success",
+          "value": []
+        }
+      },
+      "client": {
+        "status": 200,
+        "body": {
+          "status": "success",
+          "value": []
+        }
+      }
+    },
+    {
+      "name": "a request Convex itself refuses: a relay error with Convex's status",
+      "door": "/v1/cloud/convex",
+      "sent": {
+        "kind": "query",
+        "path": "edit:libraryVersion",
+        "args": {
+          "key": "skill:fixture-none"
+        }
+      },
+      "upstream": {
+        "status": 400,
+        "body": {
+          "code": "BadJsonBody",
+          "message": "Failed to parse the request body as JSON: expected ident at line 1 column 2"
+        }
+      },
+      "client": {
+        "status": 400,
+        "body": {
+          "error": "Convex: BadJsonBody: Failed to parse the request body as JSON: expected ident at line 1 column 2"
+        }
+      }
+    },
+    {
+      "name": "Convex unreachable: a 502 an older build waits out",
+      "door": "/v1/cloud/convex",
+      "sent": {
+        "kind": "query",
+        "path": "edit:libraryVersion",
+        "args": {
+          "key": "skill:fixture-none"
+        }
+      },
+      "upstream": "unreachable",
+      "client": {
+        "status": 502,
+        "body": {
+          "error": "Convex: fetch failed"
+        }
+      }
+    },
+    {
+      "name": "the cloud moving (CONVEX_PAUSED): every call waits as if offline",
+      "door": "/v1/cloud/convex",
+      "paused": true,
+      "sent": {
+        "kind": "mutation",
+        "path": "edit:commitProject",
+        "args": {
+          "projectId": "fixture"
+        }
+      },
+      "upstream": null,
+      "client": {
+        "status": 503,
+        "body": {
+          "error": "Edit's cloud is moving to its new home: a few minutes. Your work is kept on this Mac and saved when it's back."
+        }
+      },
+      "keyOn": "cloud is moving to its new home"
+    },
+    {
+      "name": "a function Edit doesn't call: refused before Convex",
+      "door": "/v1/cloud/convex",
+      "sent": {
+        "kind": "query",
+        "path": "edit:fixtureNoSuchFunction",
+        "args": {}
+      },
+      "upstream": null,
+      "client": {
+        "status": 403,
+        "body": {
+          "error": "Only the edit: and reviews: functions Edit calls, and Writer's script reads, can be called."
+        }
+      },
+      "keyOn": "Only the edit:"
+    }
+  ]
+}

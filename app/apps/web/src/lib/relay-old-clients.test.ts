@@ -6,6 +6,13 @@
 // behind it), still allow (b), and still let a teammate write (c). Check's TS leg runs this, and a nightly ships only
 // past a green Check (release.yml `checked`). Its checkout is shallow, with no tags: the tags are fetched here, or the
 // check is skipped with why.
+//
+// What they get back, not just whether a route is there (Dec 6, the Convex move's step 0): Convex's real answers,
+// recorded from the dev deployment (relay-old-clients.fixtures.json: a value, a refusal with its code, a caller
+// refused, a function or an argument a deployment doesn't have, a request Convex itself refuses) and the relay's own
+// failures (Convex unreachable, the cloud moving, a function Edit doesn't call), each with what an older build reads
+// from today's relay: the same status and body, never the relay's token (a refused argument came back with it), and
+// the words those builds key on (`keyOn`) still in their source.
 
 import { execFileSync } from "node:child_process";
 
@@ -18,6 +25,7 @@ import { callable } from "../../../relay/src/cloud";
 import { ideaCallable } from "../../../relay/src/ideas";
 import relay, { type Env } from "../../../relay/src/index";
 import { WRITER_FUNCTIONS } from "../../../relay/src/writer_cloud";
+import fixtures from "./relay-old-clients.fixtures.json";
 
 /** How many nightlies back are checked. */
 const BACK = 5;
@@ -204,6 +212,69 @@ describe("the last nightlies against today's relay", () => {
       // The comb found something: an empty build would pass everything.
       expect(wanted.length, `${tag}'s relay routes`).toBeGreaterThan(10);
       expect(calls.length, `${tag}'s cloud functions`).toBeGreaterThan(20);
+    }
+    expect(problems).toEqual([]);
+  }, 120_000);
+});
+
+/** One recorded answer (relay-old-clients.fixtures.json): what a build sent, Convex's answer (none: the relay answers itself), and what the build gets. */
+type Fixture = {
+  name: string;
+  door: string;
+  sent: Record<string, unknown>;
+  upstream: { status: number; body: unknown } | "unreachable" | null;
+  client: { status: number; body: unknown };
+  paused?: boolean;
+  keyOn?: string;
+};
+const recorded = fixtures.cases as Fixture[];
+
+describe("what older builds get back: Convex's real answers and the relay's failures", () => {
+  it("today's relay turns each into what older builds read, and never passes its own token on", async () => {
+    useKeys(createLocalJWKSet({ keys: [jwk] }));
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const bearer = await token();
+    const secret = env.CONVEX_SERVICE_TOKEN!;
+    for (const one of recorded) {
+      let asked = 0;
+      vi.stubGlobal("fetch", async () => {
+        asked++;
+        if (one.upstream === "unreachable") throw new TypeError("fetch failed");
+        if (one.upstream === null) return new Response("nothing behind the relay should be asked", { status: 599 });
+        // As Convex sent it: the relay's own token where it was quoted back.
+        const text = JSON.stringify(one.upstream.body).split("<service token>").join(secret);
+        return new Response(text, { status: one.upstream.status, headers: { "content-type": "application/json" } });
+      });
+      const body = JSON.stringify(one.sent);
+      const answer = await relay.fetch(
+        new Request(`https://relay.test${one.door}`, { method: "POST", headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json", "content-length": String(body.length) }, body }),
+        { ...env, ...(one.paused === true ? { CONVEX_PAUSED: "1" } : {}) } as Env,
+      );
+      const text = await answer.text();
+      expect(text, one.name).not.toContain(secret);
+      expect({ status: answer.status, body: JSON.parse(text) as unknown }, one.name).toEqual(one.client);
+      if (one.upstream === null) expect(asked, one.name).toBe(0);
+      if (one.keyOn !== undefined) expect(text, one.name).toContain(one.keyOn);
+    }
+    // The recording itself: real answers, each kind of failure there.
+    expect(recorded.filter((one) => one.upstream !== null && one.upstream !== "unreachable").length).toBeGreaterThanOrEqual(8);
+  });
+
+  it("the last nightlies still key on the words today's relay answers with", (context) => {
+    const found = nightlies();
+    if ("why" in found) {
+      console.warn(`SKIPPED: older builds' words weren't checked: ${found.why}`);
+      context.skip();
+      return;
+    }
+    const keyed = recorded.filter((one) => one.keyOn !== undefined);
+    expect(keyed.length).toBeGreaterThan(0);
+    const problems: string[] = [];
+    for (const tag of found.tags) {
+      const source = sources(tag)
+        .map((one) => one.text)
+        .join("\n");
+      for (const one of keyed) if (!source.includes(one.keyOn!)) problems.push(`${tag} never looks for ${one.keyOn} (${one.name})`);
     }
     expect(problems).toEqual([]);
   }, 120_000);

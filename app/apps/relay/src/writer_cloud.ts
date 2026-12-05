@@ -23,7 +23,7 @@
  */
 import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
-import { BadRequest, convexPaused, escapeXml, isObject, objectUrl, r2Config, r2Fetch, Upstream, unescapeXml, xmlValue, type CloudEnv, type R2 } from "./cloud";
+import { BadRequest, convexPaused, escapeXml, isObject, objectUrl, r2Config, r2Fetch, Upstream, unescapeXml, withoutToken, xmlValue, type CloudEnv, type R2 } from "./cloud";
 
 const HOUR = 3600;
 const MAX_DELETE = 40;
@@ -456,7 +456,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   } catch (error) {
     return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
   }
-  const text = await answer.text();
+  const text = withoutToken(await answer.text(), env);
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

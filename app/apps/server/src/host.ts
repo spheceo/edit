@@ -511,7 +511,7 @@ export async function projects(app: App, machines: boolean): Promise<HostProject
 
 /** What `edit status` shows of the server. */
 export function status(app: App): Record<string, unknown> {
-  const account = accounts.status() as { signed_in?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean; problem?: string | null };
+  const account = accounts.status() as { signed_in?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean; problem?: string | null; renewal?: { words: string } | null };
   let running: string[] = [];
   try {
     running = busy.runningNow(app);
@@ -542,6 +542,8 @@ export function status(app: App): Record<string, unknown> {
     person: account.person?.email ?? null,
     admin: account.admin === true,
     sign_in_problem: account.problem ?? null,
+    // Signed in, but renewing it keeps failing: said beside "Signed in as …" (accounts.ts `renewalTrouble`, #86).
+    sign_in_renewal: account.renewal?.words ?? null,
     running,
     jobs: jobs.list(app.store.home).filter(jobs.live).length,
     memory: record,

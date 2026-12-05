@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { Duration, Effect, Schedule } from "effect";
 
 import * as accounts from "../src/accounts.ts";
+import { whoamiLine } from "../src/cli.ts";
+import { cloudWaits } from "../src/mcp/index.ts";
 import * as keychain from "../src/keychain.ts";
 import * as machine from "../src/machine.ts";
 import type { App } from "../src/app.ts";
@@ -744,6 +746,13 @@ test("while a renewal fails, every caller waits for its retry: one ask of the si
     // Calls held meanwhile say it's the sign-in, and why, not only that the relay couldn't be reached.
     expect(accounts.renewalWords()).toBe("Edit's sign-in couldn't be renewed (the accounts site answered 500 (server_error))");
     expect(accounts.hasSession()).toBe(true);
+    // Still signed in, and said to be stuck where a person or the agent looks (#86: `edit whoami` said only "Signed in
+    // as …", and share_for_review only "still working in the background", for half an hour of failed calls).
+    expect(accounts.status().renewal).toMatchObject({ why: "the accounts site answered 500 (server_error)", waits: true });
+    const words = accounts.renewalTrouble()!.words;
+    expect(words).toStartWith("the sign-in can't be renewed (the accounts site answered 500 (server_error)): cloud work waits for it; asked again in ");
+    expect(whoamiLine("someone@gmail.com", false, words)).toBe(`someone@gmail.com · but ${words}`);
+    expect(cloudWaits()).toStartWith("; its cloud work is waiting on Edit's sign-in, which can't be renewed now (the accounts site answered 500 (server_error); asked again in ");
     // Every upload part and poll asks for the token, Convex's client asks for a renewal: none goes before the retry.
     for (let i = 0; i < 20; i++) expect(accounts.accessToken()).toBeNull();
     const waiting = Array.from({ length: 5 }, () => accounts.renew());
@@ -759,6 +768,9 @@ test("while a renewal fails, every caller waits for its retry: one ask of the si
     expect((await accounts.finish(app, new URLSearchParams({ code: "code-held", state: begun.searchParams.get("state")! }))).ok).toBe(true);
     await Promise.all(waiting);
     expect(accounts.renewalUnderWay()).toBe(false);
+    expect(accounts.status().renewal).toBeNull();
+    expect(cloudWaits()).toBe("");
+    expect(whoamiLine("someone@gmail.com", true, null)).toBe("someone@gmail.com (admin)");
     expect(seen.slice(from).filter((one) => one.path === "/app/token").length).toBe(2);
   } finally {
     delete process.env.EDIT_TRIALS;

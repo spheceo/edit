@@ -3,6 +3,7 @@
 import { expect, test } from "bun:test";
 
 import { longTiming, once, text } from "../src/mcp/index.ts";
+import * as outages from "../src/outages.ts";
 
 test("a long tool asked twice runs once; past the wait it says it's still working, and the next call collects the result", async () => {
   const before = { ...longTiming };
@@ -33,6 +34,23 @@ test("a long tool asked twice runs once; past the wait it says it's still workin
     expect(runs).toBe(2);
   } finally {
     Object.assign(longTiming, before);
+  }
+});
+
+test("a share still working while Edit's relay can't be reached says its upload waits on it, not only that it's still working (#86)", async () => {
+  const before = { ...longTiming };
+  try {
+    for (let i = 0; i < outages.timing.failures; i++) outages.failed("relay", "it didn't answer within 15 s");
+    longTiming.answerAfterMs = 20;
+    let finish: () => void = () => {};
+    const work = () => new Promise<ReturnType<typeof text>>((resolve) => (finish = () => resolve(text("shared"))));
+    const said = await once("p|share_for_review|{}", "share_for_review", work);
+    expect(said[0]!.type === "text" && said[0]!.text).toContain("still working in the background");
+    expect(said[0]!.type === "text" && said[0]!.text).toContain("its cloud work is waiting on Edit's relay, which can't be reached now, and goes on by itself once it answers");
+    finish();
+  } finally {
+    Object.assign(longTiming, before);
+    outages.forgetForTests();
   }
 });
 

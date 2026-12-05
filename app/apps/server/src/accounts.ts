@@ -188,6 +188,8 @@ export function status(): Record<string, unknown> {
         ? null
         : { user_code: state.device.userCode, verification_uri: state.device.uri, verification_uri_complete: state.device.complete, expires_in: Math.max(0, Math.round((state.device.expires - Date.now()) / 1000)) },
     problem: state.problem,
+    // Still signed in, but the token can't be renewed: said by `edit whoami`/`edit status` and the share's answer (#86).
+    renewal: renewalTrouble(),
     accounts: accountsUrl(),
     // Tests and local relays (EDIT_RELAY_TOKEN) work without signing in.
     required: (process.env.EDIT_RELAY_TOKEN ?? "") === "",
@@ -600,6 +602,24 @@ const attempted: Array<() => void> = [];
 /** Why the sign-in can't be had right now, as calls held for it say: the failed renewal's reason, or that it's under way. */
 export function renewalWords(): string {
   return lapsed && state.problem !== null ? `Edit's sign-in couldn't be renewed (${state.problem.replace(/^Couldn't renew the sign-in: /u, "")})` : "the sign-in is being renewed";
+}
+
+/**
+ * While the sign-in is kept but renewing it keeps failing (the accounts site's 500s on Dec 5, #86: every cloud call
+ * failed for half an hour while `edit whoami` still said "Signed in as …"): why, when it's asked again, and whether
+ * cloud work waits on it now (the token held has run out) or still goes on the one held. Null otherwise.
+ */
+export function renewalTrouble(): { why: string; retry_in_s: number; waits: boolean; words: string } | null {
+  if (!state.kept || !lapsed || state.problem === null) return null;
+  const why = state.problem.replace(/^Couldn't renew the sign-in: /u, "");
+  const retryIn = Math.max(0, Math.round((retryAt - Date.now()) / 1000));
+  const left = tokenLeftMs();
+  const waits = left === 0;
+  const again = retryIn > 0 ? `asked again in ${retryIn} s` : "being asked again now";
+  const words = waits
+    ? `the sign-in can't be renewed (${why}): cloud work waits for it; ${again}`
+    : `the sign-in can't be renewed (${why}); ${again}; cloud work goes on until the one held runs out in ${Math.max(1, Math.round(left / 60_000))} min`;
+  return { why, retry_in_s: retryIn, waits, words };
 }
 
 export function renewalUnderWay(): boolean {

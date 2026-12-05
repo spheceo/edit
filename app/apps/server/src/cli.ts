@@ -524,12 +524,12 @@ async function hostCommand(command: string, given: Flags): Promise<void> {
       return say(given, after, "Signed out");
     }
     case "whoami": {
-      const account = await api<{ signed_in?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean; perms?: string[] }>("GET", "/api/account");
+      const account = await api<{ signed_in?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean; perms?: string[]; renewal?: { words: string } | null }>("GET", "/api/account");
       if (account.signed_in !== true) {
         say(given, account, "Not signed in (edit login)");
         process.exit(1);
       }
-      return say(given, account, `${account.person?.email ?? "?"}${account.admin === true ? " (admin)" : ""}`);
+      return say(given, account, whoamiLine(account.person?.email ?? "?", account.admin === true, account.renewal?.words ?? null));
     }
     case "projects": {
       const [{ projects }, channels] = await Promise.all([api<{ projects: Project[] }>("GET", "/api/host/projects?machines=1"), channelList()]);
@@ -614,6 +614,14 @@ export function projectsTable(projects: Project[], channels: Map<string, string>
   return partly && listed.includes("*") ? `${listed}\n* holds part of its footage` : listed;
 }
 
+/**
+ * Who's signed in, as `edit whoami` and `edit status` say it, and, while renewing the sign-in keeps failing, that it
+ * can't be renewed and why (Dec 5, #86: "Signed in as …" while every cloud call failed for half an hour).
+ */
+export function whoamiLine(email: string, admin: boolean, renewal: string | null): string {
+  return `${email}${admin ? " (admin)" : ""}${renewal === null ? "" : ` · but ${renewal}`}`;
+}
+
 async function status(given: Flags): Promise<void> {
   const { port, home } = target;
   const host = hostOn(home);
@@ -626,12 +634,12 @@ async function status(given: Flags): Promise<void> {
   }
   const now = await api<{
     pid: number; build: string; machine: string; up_ms: number; host: boolean; service: boolean; window: boolean; signed_in: boolean;
-    person: string | null; admin: boolean; sign_in_problem?: string | null; running: string[]; jobs: number; rss: number; memory: unknown;
+    person: string | null; admin: boolean; sign_in_problem?: string | null; sign_in_renewal?: string | null; running: string[]; jobs: number; rss: number; memory: unknown;
   }>("GET", "/api/host/status");
   const signedOutLine = `NOT SIGNED IN: cloud work (footage, cleaning, renders, exports) is blocked until edit login${now.sign_in_problem ? ` (${now.sign_in_problem})` : ""}`;
   const lines = [
     `Edit ${now.build} on ${now.machine} · :${port} · pid ${now.pid} · up ${ago(Date.now() - now.up_ms)}`,
-    now.signed_in ? `Signed in as ${now.person ?? "?"}${now.admin ? " (admin)" : ""}` : signedOutLine,
+    now.signed_in ? `Signed in as ${whoamiLine(now.person ?? "?", now.admin, now.sign_in_renewal ?? null)}` : signedOutLine,
     `Host mode ${now.host ? "on" : "off"}${now.window ? " · window open" : " · no window"}`,
     now.running.length > 0 ? `Running: ${now.running.join("; ")}` : found.health.busy.length > 0 ? `Busy: ${found.health.busy.join("; ")}` : "Nothing running",
     ...(now.jobs > 0 ? [`${now.jobs} job${now.jobs === 1 ? "" : "s"} to do (edit jobs)`] : []),

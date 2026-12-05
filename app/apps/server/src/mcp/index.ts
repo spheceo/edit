@@ -9,7 +9,9 @@ import { agentCalls } from "../store.ts";
 import * as agentLibrary from "../agent_library.ts";
 import * as reviewGuard from "../review_guard.ts";
 import type { App } from "../app.ts";
+import * as accounts from "../accounts.ts";
 import * as diag from "../diag.ts";
+import * as outages from "../outages.ts";
 import * as trace from "../trace.ts";
 import { extensionOf, keepPicture, pruneToolPictures, TOOL_PICTURES } from "../chat_pictures.ts";
 import * as otherProjects from "../other_projects.ts";
@@ -325,6 +327,19 @@ function sweepFlights(): void {
   }
 }
 
+/**
+ * What a run still going in the background waits on in the cloud, said with "still working" (Dec 5, #86: a share's
+ * upload stalled half an hour behind a sign-in the accounts site couldn't renew, and the agent heard only "still
+ * working in the background"): the sign-in, or the relay or R2 being unreachable. Empty when nothing's in the way.
+ */
+export function cloudWaits(): string {
+  const signIn = accounts.renewalTrouble();
+  if (signIn?.waits === true) return `; its cloud work is waiting on Edit's sign-in, which can't be renewed now (${signIn.why}; asked again in ${signIn.retry_in_s} s), and goes on by itself once it is`;
+  const out = (["relay", "r2"] as const).filter(outages.down).map((one) => (one === "relay" ? "Edit's relay" : "R2"));
+  if (out.length > 0) return `; its cloud work is waiting on ${out.join(" and ")}, which can't be reached now, and goes on by itself once it answers`;
+  return "";
+}
+
 export async function once(key: string, name: string, work: () => Promise<Content[]>): Promise<Content[]> {
   sweepFlights();
   let flight = flights.get(key);
@@ -363,7 +378,7 @@ export async function once(key: string, name: string, work: () => Promise<Conten
     if (answer !== null) return answer;
     const seconds = Math.round((Date.now() - own.started) / 1000);
     const meanwhile = name === "import_link" ? `. ${linkMeanwhile}` : name === "import_broll" ? ". search_broll {queries:[]} lists completed ranges as they arrive; inspect those or existing source footage and compose the current chapter while the rest download (YouTube takes one to four minutes a video), then wait {for: [\"import\"]} rather than giving up on them" : "";
-    return [{ type: "text", text: `${name} is still working in the background (${seconds} s so far): call ${name} again with the same arguments in a minute or two; it answers with this run's result and never runs it twice${meanwhile}` }];
+    return [{ type: "text", text: `${name} is still working in the background (${seconds} s so far)${cloudWaits()}: call ${name} again with the same arguments in a minute or two; it answers with this run's result and never runs it twice${meanwhile}` }];
   } finally {
     if (timer !== null) clearTimeout(timer);
     own.waiting -= 1;

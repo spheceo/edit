@@ -77,6 +77,7 @@ import {
   touchesPeople,
   trackLabel,
   trackOf,
+  trackLevel,
 } from "./project.ts";
 import { asInt, byteLength, debugInts, debugStr, debugStrings, f32Saved as f32, fixed, jsonForSerde, round, serdeParse, signed32, takeChars, trim } from "./rust.ts";
 import { APART_IN_TIME } from "./people.ts";
@@ -1741,7 +1742,7 @@ export const readingSeconds = (words: number): number => Math.max(QUOTE_HOLD, 1.
  */
 export function textsShort(project: Project): Json[] {
   const fps = project.settings.fps;
-  const level = (track: string) => project.tracks.findIndex((own) => own.id === track);
+  const level = (track: string) => trackLevel(project, track);
   const base = project.tracks.find((track) => track.kind === "video")?.id ?? null;
   const out: Json[] = [];
   for (const clip of project.clips) {
@@ -2052,12 +2053,78 @@ export function audited(app: App, project: Project, rev: number | null): Args {
  * Same audit as `audited`, yielding the server's event loop (`thread.breather()`) between
  * expensive stages so preview frames, tile proxies and HTTP requests stay responsive during
  * end-of-turn and per-change checks.
+ *
+ * Kept a while per revision (Dec 5, #78): the agent's get_edit_context and review_edit and the end-of-turn check
+ * each ran it whole again on the same revision, seconds apart, on edits of thousands of clips. An audit of a live
+ * revision (`rev` given) is the same one for the same project object and the same transcripts (`cachedTranscripts`
+ * gives a file's same object until it changes) for `AUDIT_KEPT_MS`, or `AUDIT_PENDING_MS` while files are still
+ * being read for it (their results come in without a new revision); asked while it runs, it's the same run. A copy
+ * not saved (`rev` null: a plan's own check) is audited each time.
  */
 export async function auditedGently(app: App, project: Project, rev: number | null): Promise<Args> {
-  const breathe = thread.breather();
-  const audit = editPlan.audit(project) as Args & { issues: Json[] };
-  await breathe();
+  if (rev === null) return auditNow(app, project, null, cachedTranscripts(app, project, false));
   const heard = cachedTranscripts(app, project, false);
+  const kept = audits.get(project.id);
+  const now = auditHooks.now();
+  if (kept !== undefined && kept.project === project && kept.rev === rev && sameTranscripts(kept.heard, heard) && (kept.done === null || now - kept.done < kept.keepMs)) {
+    return copyAudit(await kept.audit);
+  }
+  const entry: KeptAudit = { project, rev, heard, audit: auditNow(app, project, rev, heard), done: null, keepMs: AUDIT_KEPT_MS };
+  audits.set(project.id, entry);
+  try {
+    const audit = await entry.audit;
+    entry.done = auditHooks.now();
+    const pending = ["footage_level_pending", "censor_check_pending", "picture_check_pending"].some((key) => audit[key] !== undefined);
+    if (pending) entry.keepMs = AUDIT_PENDING_MS;
+    return copyAudit(audit);
+  } catch (error) {
+    if (audits.get(project.id) === entry) audits.delete(project.id);
+    throw error;
+  }
+}
+
+/** How long an audit of a revision is kept (`auditedGently`), and while files it needs are still being read. */
+export const AUDIT_KEPT_MS = 30_000;
+export const AUDIT_PENDING_MS = 5_000;
+/** The clock audits are kept by (tests move it), and how many have run (tests count them). */
+export const auditHooks = { now: () => performance.now(), runs: 0 };
+
+interface KeptAudit {
+  project: Project;
+  rev: number;
+  heard: Map<string, Transcript>;
+  audit: Promise<Args>;
+  /** When it finished (null while it runs). */
+  done: number | null;
+  keepMs: number;
+}
+/** The last audit of each project's live revision. */
+const audits = new Map<string, KeptAudit>();
+
+function sameTranscripts(a: Map<string, Transcript>, b: Map<string, Transcript>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [id, transcript] of a) if (b.get(id) !== transcript) return false;
+  return true;
+}
+
+/** A kept audit as each caller's own: its fields and its list of issues (the issues themselves are shared, read only). */
+function copyAudit(audit: Args): Args {
+  return { ...audit, ...(Array.isArray(audit.issues) ? { issues: [...(audit.issues as Json[])] } : {}) };
+}
+
+async function auditNow(app: App, project: Project, rev: number | null, heard: Map<string, Transcript>): Promise<Args> {
+  auditHooks.runs += 1;
+  const breathe = thread.breather();
+  // Each check is a stage of its own: one that takes long on a big edit holds the thread for itself alone.
+  const all = async (checks: (() => Json[])[]): Promise<Json[]> => {
+    const out: Json[] = [];
+    for (const check of checks) {
+      out.push(...check());
+      await breathe();
+    }
+    return out;
+  };
+  const audit = editPlan.audit(project) as Args & { issues: Json[] };
   await breathe();
   const onProject = <T>(work: (input: ProjectInput) => T): T =>
     rev === null ? work({ json: jsonForSerde(project) }) : withProject(project.id, rev, () => jsonForSerde(project), work);
@@ -2067,57 +2134,55 @@ export async function auditedGently(app: App, project: Project, rev: number | nu
   const teasers = parts.filter((part) => part.kind === "intro").map((part): [number, number] => [part.start, part.end]);
   let extra: Json[];
   if (addons.has(project, "essay-checks")) {
-    extra = [
-      ...(unusedNoteLinks(app, project) as Json[]),
-      ...hooks.offScript(project, heard),
-      ...hooks.cutMidWord(project, heard),
-      ...hooks.narrationCutOff(project, heard),
-      ...soundEffectsLong(project),
-      ...soundEffectsLateHit(project),
-      ...soundEffectsSeveralHits(project),
-    ];
+    extra = await all([
+      () => unusedNoteLinks(app, project) as Json[],
+      () => hooks.offScript(project, heard),
+      () => hooks.cutMidWord(project, heard),
+      () => hooks.narrationCutOff(project, heard),
+      () => soundEffectsLong(project),
+      () => soundEffectsLateHit(project),
+      () => soundEffectsSeveralHits(project),
+    ]);
   } else {
-    const speech = [
-      ...hooks.calloutTiming(project, heard),
-      ...hooks.offScript(project, heard),
-      ...hooks.narrationInFootage(project, heard),
-      ...hooks.footageAhead(project, Math.max(0, ...parts.filter((part) => part.kind === "intro").map((part) => part.end))),
-      ...hooks.textNotSaid(project, heard),
-      ...hooks.textLate(project, heard),
-      ...hooks.unsubtitledSpeech(project, heard),
-      ...hooks.cutMidWord(project, heard),
-      ...hooks.narrationCutOff(project, heard),
-      ...hooks.deadAir(project, heard, teasers),
-    ];
-    await breathe();
-    const layout = [
-      ...(framing.interrogationIssues(project, parts, (at) => editPlan.cutSounds(project, at)) as Json[]),
-      ...seams.faces.punchInsOffFace(project, teasers),
-      ...introLong(project, teasers),
-      ...introWithoutArrest(project, heard, teasers),
-      ...windowsUnderused(project),
-      ...desktopsSparse(project),
-      ...graphicsShort(project, sections.outro ?? null),
-      ...textsShort(project),
-      ...viewersOverCuts(project),
-      ...soundEffectsLong(project),
-      ...soundEffectsLateHit(project),
-      ...soundEffectsSeveralHits(project),
-      ...risersOffCut(project),
-      ...(typing.typingSoundsOff(project) as Json[]),
-      ...(pointerIssues(project) as Json[]),
-      ...introUncaptioned(project, teasers),
-      ...twoLineSubtitles(project).map((one) => ({ kind: "subtitle_two_lines", clip: one.id, start: one.start, text: one.text, lines: 1, fix: "split it into one-line cues at a natural break (any edit to its text splits it itself), or shorten it" })),
-    ];
-    extra = [...speech, ...layout];
+    extra = await all([
+      () => hooks.calloutTiming(project, heard),
+      () => hooks.offScript(project, heard),
+      () => hooks.narrationInFootage(project, heard),
+      () => hooks.footageAhead(project, Math.max(0, ...parts.filter((part) => part.kind === "intro").map((part) => part.end))),
+      () => hooks.textNotSaid(project, heard),
+      () => hooks.textLate(project, heard),
+      () => hooks.unsubtitledSpeech(project, heard),
+      () => hooks.cutMidWord(project, heard),
+      () => hooks.narrationCutOff(project, heard),
+      () => hooks.deadAir(project, heard, teasers),
+      () => framing.interrogationIssues(project, parts, (at) => editPlan.cutSounds(project, at)) as Json[],
+      () => seams.faces.punchInsOffFace(project, teasers),
+      () => introLong(project, teasers),
+      () => introWithoutArrest(project, heard, teasers),
+      () => windowsUnderused(project),
+      () => desktopsSparse(project),
+      () => graphicsShort(project, sections.outro ?? null),
+      () => textsShort(project),
+      () => viewersOverCuts(project),
+      () => soundEffectsLong(project),
+      () => soundEffectsLateHit(project),
+      () => soundEffectsSeveralHits(project),
+      () => risersOffCut(project),
+      () => typing.typingSoundsOff(project) as Json[],
+      () => pointerIssues(project) as Json[],
+      () => introUncaptioned(project, teasers),
+      () => twoLineSubtitles(project).map((one) => ({ kind: "subtitle_two_lines", clip: one.id, start: one.start, text: one.text, lines: 1, fix: "split it into one-line cues at a natural break (any edit to its text splits it itself), or shorten it" })),
+    ]);
   }
   await breathe();
   const { issues: censored, pending } = onProject((input) => native().censorIssues(input, true));
   await breathe();
   const picture = onscreen.issues(project);
+  await breathe();
   const borders = framing.pending(project);
   await breathe();
   const levels = footageLevels.issues(app, project);
+  await breathe();
   audit.issues = editPlan.sortIssues([
     ...audit.issues,
     ...extra,

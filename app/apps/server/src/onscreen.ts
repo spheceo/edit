@@ -13,7 +13,7 @@ import * as addons from "./addons.ts";
 import * as diag from "./diag.ts";
 import { Semaphore } from "./semaphore.ts";
 import type { Clip, Media, Project } from "./model.ts";
-import { native, isReal } from "./native/index.ts";
+import { native, isReal, type ScreenText } from "./native/index.ts";
 import { clipEnd, fps as fpsOf, mediaOf, reusedMedia, trackOf } from "./project.ts";
 import { compareStrings, round } from "./rust.ts";
 import * as seats from "./seats.ts";
@@ -121,14 +121,24 @@ function onFrame(project: Project, clip: VideoClip, media: Media, [x0, y0, x1, y
   return [round(cx), round(cy), round((x1 - x0) * mw * fit), round((y1 - y0) * mh * fit)];
 }
 
-/** Whether a rect blur over the frame covers `box` (centre x, y, size) at `frame`. */
-function blurred(project: Project, box: [number, number, number, number], frame: number): boolean {
-  const [x, y, w, h] = box;
-  return project.clips.some((clip) => {
-    if (clip.type !== "adjustment" || trackOf(project, clip.track)?.hidden === true) return false;
-    if (clip.start > frame || clipEnd(clip) <= frame) return false;
+/** The rect blurs over the frame (adjustments of radius 15 or more on tracks shown), found once an audit. */
+function blursOf(project: Project): VideoBlur[] {
+  const out: VideoBlur[] = [];
+  for (const clip of project.clips) {
+    if (clip.type !== "adjustment" || trackOf(project, clip.track)?.hidden === true) continue;
     const blur = clip.blur;
-    if (blur === undefined || blur === null || (blur.radius ?? 0) < 15) return false;
+    if (blur === undefined || blur === null || (blur.radius ?? 0) < 15) continue;
+    out.push({ start: clip.start, end: clipEnd(clip), blur });
+  }
+  return out;
+}
+type VideoBlur = { start: number; end: number; blur: NonNullable<Extract<Clip, { type: "adjustment" }>["blur"]> };
+
+/** Whether a rect blur over the frame covers `box` (centre x, y, size) at `frame`. */
+function blurred(blurs: readonly VideoBlur[], box: [number, number, number, number], frame: number): boolean {
+  const [x, y, w, h] = box;
+  return blurs.some(({ start, end, blur }) => {
+    if (start > frame || end <= frame) return false;
     // A blur with no box blurs the whole frame.
     if (blur.width === undefined || blur.width === null || blur.width <= 0) return true;
     return Math.abs(x - (blur.x ?? 0)) + w / 2 <= blur.width / 2 + 8 && Math.abs(y - (blur.y ?? 0)) + h / 2 <= (blur.height ?? 0) / 2 + 8;
@@ -153,6 +163,7 @@ function placed(clip: VideoClip): { scale: number; y: number } {
  */
 function burnedSubtitles(
   project: Project,
+  blurs: readonly VideoBlur[],
   clip: VideoClip,
   media: Media,
   text: Record<number, { t: string; b: [number, number, number, number] }[]>,
@@ -182,7 +193,7 @@ function burnedSubtitles(
   // Cropped off, or below the frame where the clip sits, or blurred over (add_subtitles burned_in "cover").
   if ((clip.crop?.bottom ?? 0) >= 1 - top) return null;
   const band = onFrame(project, clip, media, [0.2, top, 0.8, Math.min(1, top + 0.08)]);
-  if (blurred(project, band, clip.start + Math.floor(clip.duration / 2))) return null;
+  if (blurred(blurs, band, clip.start + Math.floor(clip.duration / 2))) return null;
   if (y + (top - 0.5) * mh * fit * scale >= height / 2 - 2) return null;
   return {
     start: clip.start,
@@ -199,6 +210,21 @@ function burnedSubtitles(
  */
 export function issues(project: Project): { issues: unknown[]; pending: string[] } {
   const fps = fpsOf(project);
+  // Each file's caches read once (Dec 5, #78): they were read again for every clip playing it, a file read and its
+  // JSON parsed on the server's thread each time ("screenTextCached ← issues ← auditedGently": 85 to 94% of holds of
+  // 7 to 8 s on edits of thousands of clips), and every blur on the timeline walked for each second checked.
+  const texts = new Map<string, Record<number, ScreenText[]>>();
+  const textOf = (media: Media) => {
+    let text = texts.get(media.path);
+    if (text === undefined) texts.set(media.path, (text = native().screenTextCached(media.path) ?? {}));
+    return text;
+  };
+  const cutsKnown = new Map<string, number[] | null>();
+  const cutsOf = (media: Media) => {
+    if (!cutsKnown.has(media.path)) cutsKnown.set(media.path, seats.cachedCuts(media.path));
+    return cutsKnown.get(media.path)!;
+  };
+  const blurs = blursOf(project);
   const out: unknown[] = [];
   const pending = new Set<string>();
   const clips = footageClips(project);
@@ -212,9 +238,9 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
     wanted.set(media.id, entry);
   }
   for (const { media, seconds, broll } of wanted.values()) {
-    const text = native().screenTextCached(media.path) ?? {};
+    const text = textOf(media);
     const missing = [...seconds].filter((second) => !Object.hasOwn(text, second)).sort((a, b) => a - b);
-    const cuts = broll ? seats.cachedCuts(media.path) : [];
+    const cuts = broll ? cutsOf(media) : [];
     if ((missing.length > 0 || cuts === null) && !couldNotRead(media)) {
       pending.add(media.name);
       warm(media, missing, cuts === null);
@@ -229,7 +255,7 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
   for (const [clip, media] of clips) {
     const [from, to] = played(project, clip);
     // Calls to action, as stretches of timeline frames with the box to blur.
-    const text = native().screenTextCached(media.path) ?? {};
+    const text = textOf(media);
     type Run = { start: number; end: number; box: [number, number, number, number]; text: string };
     let open: Run | null = null as Run | null;
     const close = () => {
@@ -244,7 +270,7 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
         continue;
       }
       const box = onFrame(project, clip, media, seen.b);
-      if (blurred(project, box, frame)) {
+      if (blurred(blurs, box, frame)) {
         close();
         continue;
       }
@@ -268,7 +294,7 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
     // Two sets at once only while ours are up over it (left off there, theirs are the subtitles), and not where
     // theirs are blurred (burned_subtitles.ts `cover`).
     const oursUp = subtitles.some((one) => one.start < clipEnd(clip) && clip.start < clipEnd(one));
-    const burned = ours.has(media.id) || page || !oursUp ? null : burnedSubtitles(project, clip, media, text, from, to);
+    const burned = ours.has(media.id) || page || !oursUp ? null : burnedSubtitles(project, blurs, clip, media, text, from, to);
     if (burned !== null) {
       const seen = subtitled.get(media.id);
       if (seen === undefined) subtitled.set(media.id, { kind: "burned_subtitles", media: media.name, ...burned, clips: [clip.id] });
@@ -280,7 +306,7 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
     }
     // A B-roll shot is one picture: none of its footage's cuts inside it.
     if (!/B-roll/u.test(clip.name ?? "")) continue;
-    for (const cut of seats.lone(seats.cachedCuts(media.path) ?? [])) {
+    for (const cut of seats.lone(cutsOf(media) ?? [])) {
       if (cut <= from + EDGE || cut >= to - EDGE) continue;
       out.push({ kind: "broll_crosses_cut", clip: clip.id, at: clip.start + Math.round(((cut - from) / clip.speed) * fps), cut_seconds: cut });
       break;
@@ -288,7 +314,7 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
   }
   out.push(...subtitled.values());
   // A fixed camera held, not cut up: a courtroom's hearing, an interrogation's room (Nov 8).
-  if (addons.has(project, "held-broll")) out.push(...recuts(project, clips));
+  if (addons.has(project, "held-broll")) out.push(...recuts(project, clips, cutsOf));
   return { issues: out, pending: [...pending].sort() };
 }
 
@@ -298,7 +324,7 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
  * cut only changes the framing. A file whose cuts aren't read yet is pending
  * (issues lists it) and skipped here.
  */
-function recuts(project: Project, clips: [VideoClip, Media][]): unknown[] {
+function recuts(project: Project, clips: [VideoClip, Media][], cutsOf: (media: Media) => number[] | null): unknown[] {
   const fps = fpsOf(project);
   const shots = clips.filter(([clip]) => /B-roll/u.test(clip.name ?? "")).sort(([a], [b]) => a.start - b.start || compareStrings(a.id, b.id));
   const out: unknown[] = [];
@@ -309,7 +335,7 @@ function recuts(project: Project, clips: [VideoClip, Media][]): unknown[] {
     if (after.media !== before.media || after.start <= before.start || after.start > clipEnd(before) + 1) continue;
     const shortest = Math.min(after.start - before.start, after.duration) / fps;
     if (shortest >= RECUT) continue;
-    const cuts = seats.cachedCuts(media.path);
+    const cuts = cutsOf(media);
     if (cuts === null) continue;
     const [a0, a1] = played(project, before);
     const [b0, b1] = played(project, after);

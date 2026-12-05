@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import { createApp, type App } from "../src/app.ts";
 import { Store } from "../src/store.ts";
 import { hooks as planHooks } from "../src/edit_plan.ts";
-import { addedClip, cachedTranscripts, closeGaps, clipRow, EDITING_TOOLS, hooks, introLong, introWithoutArrest, lineSeconds, windowsUnderused, desktopsSparse, graphicsShort, registerEditingTools, resolveRefs } from "../src/edit_tools.ts";
+import { addedClip, AUDIT_KEPT_MS, AUDIT_PENDING_MS, auditedGently, auditHooks, cachedTranscripts, closeGaps, clipRow, EDITING_TOOLS, hooks, introLong, introWithoutArrest, lineSeconds, windowsUnderused, desktopsSparse, graphicsShort, registerEditingTools, resolveRefs } from "../src/edit_tools.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { unregistered } from "../src/mcp/registry.ts";
 import type { Project } from "../src/model.ts";
@@ -1018,3 +1018,57 @@ test("floorFrameTime maps any timestamp in frame k to frame k (never k+1)", asyn
   expect(String((sparse[0] as Record<string, unknown>).fix)).not.toContain("cover_cut_in");
 });
 
+
+// #78: get_edit_context, review_edit and the end-of-turn check each ran the whole audit again on the same revision,
+// seconds apart, holding the server's thread for seconds each on an edit of thousands of clips.
+test("the audit of a revision is run once while it holds, and again for a new revision, new words or a copy", async () => {
+  const { app, id, fixture } = setUp("audit-kept");
+  const clock = auditHooks.now;
+  let now = 1_000_000;
+  auditHooks.now = () => now;
+  try {
+    const path = fixture.dir + "/source.mp4";
+    write(path, "");
+    await byHand(app, id, (project) => {
+      project.media.push(media({ id: "m", kind: "video", name: "source", path, duration: 1, has_audio: true }));
+    });
+    const transcript = app.media.paths(path).transcript;
+    write(transcript, JSON.stringify({ model: "scribe", words: [{ text: "one", start: 0, end: 1 }] }));
+    const runs = () => auditHooks.runs;
+    const live = () => app.store.get(id)!;
+    const start = runs();
+    // Asked at once by two (the end check and a tool): one run.
+    const [a, b] = await Promise.all([auditedGently(app, live().project, live().rev), auditedGently(app, live().project, live().rev)]);
+    expect(runs() - start).toBe(1);
+    expect(a).toEqual(b);
+    expect(a).not.toBe(b);
+    // Asked again a while later: the same.
+    now += AUDIT_KEPT_MS - 1;
+    await auditedGently(app, live().project, live().rev);
+    expect(runs() - start).toBe(1);
+    // Kept long enough: run again.
+    now += 2;
+    await auditedGently(app, live().project, live().rev);
+    expect(runs() - start).toBe(2);
+    // A new revision: run again.
+    await byHand(app, id, (project) => {
+      project.name = "renamed";
+    });
+    await auditedGently(app, live().project, live().rev);
+    expect(runs() - start).toBe(3);
+    // New words heard, same revision: run again.
+    write(transcript + ".next", JSON.stringify({ model: "scribe", words: [{ text: "two", start: 0, end: 1 }] }));
+    fs.renameSync(transcript + ".next", transcript);
+    await auditedGently(app, live().project, live().rev);
+    expect(runs() - start).toBe(4);
+    await auditedGently(app, live().project, live().rev);
+    expect(runs() - start).toBe(4);
+    // A copy not saved (a plan's own check): each time.
+    await auditedGently(app, live().project, null);
+    await auditedGently(app, live().project, null);
+    expect(runs() - start).toBe(6);
+    expect(AUDIT_PENDING_MS).toBeLessThan(AUDIT_KEPT_MS);
+  } finally {
+    auditHooks.now = clock;
+  }
+});

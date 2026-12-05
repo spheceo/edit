@@ -172,3 +172,23 @@ test("a file whose picture can't be read isn't waited on as still being read (No
     resetFailures();
   }
 });
+
+// #78: "screenTextCached ← issues ← auditedGently", 85 to 94% of holds of 7 to 8 s: each clip read its file's caches
+// again (a file read and its JSON parsed on the server's thread). Each file's are read once an audit now.
+test("an edit cut into hundreds of clips of one file reads that file's caches once", () => {
+  addon(SUBSCRIBED, []);
+  let reads = 0;
+  const raw = createStub() as unknown as Record<string, unknown>;
+  raw.stub = false;
+  raw.mediaCache = () => fs.mkdtempSync(join(os.tmpdir(), "edit-onscreen-"));
+  raw.screenTextCached = () => (reads++, SUBSCRIBED);
+  useNative(wrap(raw as unknown as Native));
+  const clips = Array.from({ length: 300 }, (_, i) => video(`c${i}`, i * 2, 2, 200 + (i % 20), 1, "Cut-in 1 · B-roll: shot"));
+  const blurs = Array.from({ length: 500 }, (_, i) => ({ id: `b${i}`, track: "v2", start: i, duration: 1, color: "blue", fade_in: 0, fade_out: 0, type: "adjustment", blur: { radius: 40, x: 5000, y: 5000, width: 10, height: 10, feather: 10, shape: "rect" }, opacity: 1 }) as unknown as Clip);
+  const p = project([...clips, ...blurs]);
+  p.tracks.push({ ...p.tracks[0]!, id: "v2" });
+  const found = issues(p);
+  expect(reads).toBe(1);
+  // The same calls to action found as one clip of it would.
+  expect(found.issues.filter((one) => (one as { kind: string }).kind === "source_cta").length).toBeGreaterThan(0);
+});

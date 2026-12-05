@@ -489,6 +489,33 @@ export function unsubtitledSpeech(project: Project, transcripts: Map<string, Tra
     }));
 }
 
+/** Each transcript's words by their middles, earliest first: [middle, index], made once a transcript (it's kept as one object until it changes). */
+const middles = new WeakMap<Transcript, Float64Array[]>();
+
+/**
+ * The indexes of `transcript`'s words whose middle is in [from, to), in the transcript's order: found by search, not
+ * by a walk of every word for each clip (Dec 5, #78: an edit of thousands of cuts walked a long tape's every word for
+ * each of them).
+ */
+function wordsAmid(transcript: Transcript, from: number, to: number): number[] {
+  let sorted = middles.get(transcript);
+  if (sorted === undefined) {
+    const order = transcript.words.map((word, index) => [(word.start + word.end) / 2.0, index] as const).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    sorted = [Float64Array.from(order, ([middle]) => middle), Float64Array.from(order, ([, index]) => index)];
+    middles.set(transcript, sorted);
+  }
+  const [at, index] = sorted as [Float64Array, Float64Array];
+  let [low, high] = [0, at.length];
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (at[middle]! < from) low = middle + 1;
+    else high = middle;
+  }
+  const out: number[] = [];
+  for (let k = low; k < at.length && at[k]! < to; k++) out.push(index[k]!);
+  return out.sort((a, b) => a - b);
+}
+
 /** Every word heard on the timeline from the footage's own sound: its frame (its middle's, or its start's) and stem. */
 function heardWords(project: Project, transcripts: Map<string, Transcript>, at: "middle" | "start" = "middle"): [number, string][] {
   const fps = fpsOf(project);
@@ -499,14 +526,45 @@ function heardWords(project: Project, transcripts: Map<string, Transcript>, at: 
     const transcript = transcripts.get(clip.media);
     if (transcript === undefined) continue;
     const to = clip.source_in + (clip.duration / fps) * clip.speed;
-    for (const word of transcript.words) {
+    for (const index of wordsAmid(transcript, clip.source_in, to)) {
+      const word = transcript.words[index]!;
       const middle = (word.start + word.end) / 2.0;
-      if (middle < clip.source_in || middle >= to) continue;
       const time = at === "middle" ? middle : Math.max(word.start, clip.source_in);
       heard.push([clip.start + toI64(round(((time - clip.source_in) / clip.speed) * fps)), stem(word.text)]);
     }
   }
   return heard.sort((a, b) => a[0] - b[0]);
+}
+
+/** The first of `sorted` (by frame or start, earliest first) at or after `frame`. */
+function firstAt(sorted: readonly ([number, ...unknown[]] | { start: number })[], frame: number): number {
+  let [low, high] = [0, sorted.length];
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    const one = sorted[middle]!;
+    if ((Array.isArray(one) ? one[0] : one.start) < frame) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+/** Whether a time is inside any of `spans` ([from, to)), asked many times: the spans joined once, then a search a question. */
+function spansCover(spans: [number, number][]): (at: number) => boolean {
+  const joined: [number, number][] = [];
+  for (const [from, to] of [...spans].filter(([from, to]) => to > from).sort((a, b) => a[0] - b[0])) {
+    const last = joined.at(-1);
+    if (last !== undefined && from <= last[1]) last[1] = Math.max(last[1], to);
+    else joined.push([from, to]);
+  }
+  return (at) => {
+    let [low, high] = [0, joined.length];
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (joined[middle]![0] <= at) low = middle + 1;
+      else high = middle;
+    }
+    return low > 0 && at < joined[low - 1]![1];
+  };
 }
 
 /**
@@ -517,6 +575,8 @@ function heardWords(project: Project, transcripts: Map<string, Transcript>, at: 
  * second of it; starred words aren't counted).
  */
 export function textNotSaid(project: Project, transcripts: Map<string, Transcript>): unknown[] {
+  // Each line looks only at the words and lines near it, found by search in lists sorted once (Dec 5, #78: it filtered
+  // every word heard and every line for each line, "filter ← textNotSaid ← auditedGently" in holds of up to 47 s).
   const fps = fpsOf(project);
   const heard = heardWords(project, transcripts);
   const begun = heardWords(project, transcripts, "start");
@@ -535,12 +595,15 @@ export function textNotSaid(project: Project, transcripts: Map<string, Transcrip
       trackOf(project, clip.track)?.muted !== true &&
       footageMedia(project, clip)?.kind === "video",
   );
-  const reused = reusedSpans(project);
+  const heardAt = spansCover([...sound.map((audio): [number, number] => [audio.start, clipEnd(audio)]), ...reusedSpans(project)]);
   const lines = project.clips.filter((clip) => clip.type === "text" && /^(Caption|Subtitle)/u.test(clip.name ?? ""));
+  // Lines by when they start, and the longest, for the lines up beside each one.
+  const byStart = [...lines].sort((a, b) => a.start - b.start);
+  const longest = Math.max(0, ...lines.map((line) => line.duration));
   for (const clip of lines) {
     if (clip.type !== "text") continue;
     const middle = clip.start + clip.duration / 2;
-    if (!sound.some((audio) => audio.start <= middle && clipEnd(audio) > middle) && !reused.some(([from, to]) => from <= middle && to > middle)) {
+    if (!heardAt(middle)) {
       issues.push({ kind: "subtitle_unheard", clip: clip.id, start: clip.start, text: clip.text, fix: "delete it: no footage sound plays under it (B-roll under a narration is silent; subtitles are for what's heard)" });
       continue;
     }
@@ -558,7 +621,7 @@ export function textNotSaid(project: Project, transcripts: Map<string, Transcrip
       // (the Bookkeeper's "Office manager?" and its answer a second later) is
       // late only if the nearest is.
       let said: number | null = null;
-      for (let index = 0; index + 1 < begun.length; index++) {
+      for (let index = firstAt(begun, clip.start - second); index + 1 < begun.length; index++) {
         const [frame, word] = begun[index]!;
         if (frame < clip.start - second) continue;
         if (frame > clip.start + second) break;
@@ -569,14 +632,15 @@ export function textNotSaid(project: Project, transcripts: Map<string, Transcrip
       }
     }
     if (shown.length < 3) continue;
-    const near = heard.filter(([frame]) => frame >= clip.start - second && frame < clipEnd(clip) + second).map(([, word]) => word);
+    const near = heard.slice(firstAt(heard, clip.start - second), firstAt(heard, clipEnd(clip) + second)).map(([, word]) => word);
     if (near.length === 0) continue;
     const unheard = shown.filter((word) => !near.includes(word)).length;
-    const under = heard.filter(([frame]) => frame >= clip.start + edge && frame < clipEnd(clip) - edge).map(([, word]) => word);
+    const under = heard.slice(firstAt(heard, clip.start + edge), firstAt(heard, clipEnd(clip) - edge)).map(([, word]) => word);
     // People talking over each other: the other's words are on the line
     // stacked with this one, not missing from it ("No. Absolutely not." under
     // the detective's "That was never in your mind whatsoever.").
-    const alongside = lines
+    const alongside = byStart
+      .slice(firstAt(byStart, clip.start - longest), firstAt(byStart, clipEnd(clip)))
       .filter((other) => other !== clip && other.start < clipEnd(clip) && clipEnd(other) > clip.start)
       .flatMap((other) => (other.type === "text" ? splitWhitespace(other.text).map(stem) : []));
     const unshown = under.filter((word) => !shown.includes(word) && !alongside.includes(word)).length;

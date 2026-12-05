@@ -407,3 +407,31 @@ test("a horror title's words on the voice land where the voice says them, in ord
   expect(wordFrames(["ONE", "WORD", "SAID"], [[10, "one"], [40, "said"]], 0, 100)).toEqual([10, 25, 40]);
   expect(wordFrames(["NOT", "HERE"], [[10, "else"]], 0, 100)).toBeNull();
 });
+
+// #78: "filter ← textNotSaid ← auditedGently" in holds of up to 47 s. Each line filtered every word heard and every
+// line, and each cut walked its tape's every word. A 40-minute edit cut every 2 s with a line every 2 s: measured on
+// mandalorian (Dec 5) 270 ms before, 34 ms now, the same 400 lines found.
+test("text not said on a long edit of thousands of cuts and lines takes a moment", () => {
+  const p = newProject("p", "footage", SETTINGS);
+  const minutes = 40;
+  p.media.push({ id: "m", name: "tape", path: "/t.mp4", kind: "video", duration: minutes * 60, width: 1920, height: 1080, fps: 30, has_audio: true });
+  const v1 = p.tracks.find((track) => track.kind === "video")!.id;
+  const a1 = p.tracks.find((track) => track.kind === "audio")!.id;
+  const [v2, v3] = [addTrack(p, "video"), addTrack(p, "video")];
+  const vocabulary = ["come", "on", "baby", "start", "us", "a", "medic", "right", "now", "in", "the", "backyard", "sir", "get", "out"];
+  const said = Array.from({ length: Math.floor((minutes * 60) / 0.3) }, (_, i): [string, number, number] => [vocabulary[(i * 7) % vocabulary.length]!, i * 0.3, i * 0.3 + 0.25]);
+  for (let second = 0; second < minutes * 60; second += 2) {
+    p.clips.push({ id: `v${second}`, track: v1, start: second * 30, duration: 60, color: "blue", fade_in: 0, fade_out: 0, type: "video", media: "m", source_in: second, speed: 1, transform: { x: 0, y: 0, scale: 1, rotation: 0 }, opacity: 1 } as Clip);
+    p.clips.push(sound(`a${second}`, a1, "m", second * 30, 60, { source_in: second }));
+    const at = Math.floor(second / 0.3);
+    // Every third line has a word nobody says.
+    const text = said.slice(at, at + 5).map(([word], k) => (k === 2 && second % 6 === 0 ? "zebra" : word)).join(" ");
+    p.clips.push({ ...words(`t${second}`, second % 4 === 0 ? v2 : v3, text, second * 30, 75), name: "Subtitle · Officer" });
+  }
+  const heard = new Map([["m", bodycam(said)]]);
+  const started = performance.now();
+  const issues = textNotSaid(p, heard) as Record<string, unknown>[];
+  expect(performance.now() - started).toBeLessThan(150);
+  expect(issues.length).toBe(400);
+  expect(new Set(issues.map((issue) => issue.kind))).toEqual(new Set(["text_not_said"]));
+});

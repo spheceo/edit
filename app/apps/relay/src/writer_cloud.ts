@@ -39,6 +39,8 @@ const CONVEX_KINDS = new Set(["query", "mutation", "action"]);
  */
 export const WRITER_FUNCTIONS: Record<string, string> = {
   "writer:listScripts": "read",
+  // What changed since a cursor (Dec 6): newer builds ask this, falling back to listScripts where Convex hasn't it yet.
+  "writer:scriptChanges": "read",
   "writer:getScript": "read",
   "writer:commitScript": "script",
   "writer:deleteScript": "script",
@@ -475,7 +477,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
 
 /**
  * What a read gives back, left to what the caller may see: the scripts list
- * without other kinds' scripts, a script of another kind refused, and the
+ * (and what changed of it) without other kinds' scripts, a script of another kind refused, and the
  * script reviews' lists (`reviews:open`, `reviews:changes`) without other
  * kinds' reviews and notes. An admin sees everything. Also Edit's route's
  * (cloud.ts: the handoff's script reads).
@@ -483,6 +485,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
 export async function readable(path: string, value: unknown, env: CloudEnv, found: Caller): Promise<unknown> {
   if (grantsOf(found).admin) return value;
   if (path === "writer:listScripts") return Array.isArray(value) ? value.filter((row) => isObject(row) && mayReadScript(row.summary ?? {}, found)) : value;
+  if (path === "writer:scriptChanges") return isObject(value) && Array.isArray(value.scripts) ? { ...value, scripts: value.scripts.filter((row) => isObject(row) && mayReadScript(row.summary ?? {}, found)) } : value;
   if (path === "writer:getScript") return isObject(value) && !mayReadScript(value.summary ?? {}, found) ? json(403, { error: SCRIPT_UNAVAILABLE }) : value;
   if (env.CONVEX_CALLER !== "1" && (path === "reviews:open" || path === "reviews:changes")) {
     const rows = await convexValue(env, "query", "writer:listScripts", {});

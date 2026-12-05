@@ -20,6 +20,12 @@ const reads: string[] = [];
 const failing = new Map<string, number>();
 /** What the next listing answers, when a script was saved again between the listing and the pull: the rows as they were. */
 let listedBefore: Record<string, unknown>[] | null = null;
+/** Whether the cloud answers `writer:scriptChanges` (an older relay or Convex doesn't), and when each row last changed. */
+let changesKnown = false;
+const changedAt = new Map<string, number>();
+let clock = 0;
+/** What each listing call asked: the function and its args. */
+const listings: { path: string; since?: number }[] = [];
 let server: ReturnType<typeof Bun.serve>;
 let env: Record<string, string | undefined>;
 
@@ -50,6 +56,14 @@ beforeAll(() => {
         for (const key of body.keys) objects.delete(key);
         return Response.json({});
       }
+      if (body.path === "writer:scriptChanges" && changesKnown) {
+        listings.push({ path: body.path, since: body.args.since });
+        // Every row that's changed since: a row set by a test without a stamp counts as changed at the start.
+        const since = typeof body.args.since === "number" ? body.args.since : null;
+        const changed = [...rows.values()].filter((row) => since === null || (changedAt.get(String(row.scriptId)) ?? 0) > since);
+        return Response.json({ status: "success", value: { full: since === null, cursor: ++clock, scripts: changed } });
+      }
+      if (body.path === "writer:listScripts") listings.push({ path: body.path });
       if (body.path === "writer:listScripts") {
         const value = listedBefore ?? [...rows.values()];
         listedBefore = null;
@@ -64,6 +78,7 @@ beforeAll(() => {
         const kept = new Set([args.bodyKey, ...(args.files as { key: string }[]).map((file) => file.key)]);
         const stale = [row?.bodyKey, ...((row?.files as { key: string }[] | undefined) ?? []).map((file) => file.key)].filter((key): key is string => typeof key === "string" && !kept.has(key));
         rows.set(args.scriptId, { ...args, scriptId: args.scriptId, rev: rev + 1 });
+        changedAt.set(args.scriptId, ++clock);
         return Response.json({ status: "success", value: { rev: rev + 1, stale } });
       }
       return Response.json({ status: "error", errorData: { message: `no ${body.path}` } });
@@ -84,6 +99,10 @@ afterAll(async () => {
 
 beforeEach(() => {
   listedBefore = null;
+  changesKnown = false;
+  changedAt.clear();
+  listings.length = 0;
+  cloud.resetListingForTests();
   rows.clear();
   objects.clear();
   failing.clear();
@@ -455,6 +474,57 @@ test("a script asked for by link comes down before the rest of the pull", async 
     expect(bodies[0]).toBe(`writer/scripts/${ids[2]}/body/1.json`);
     expect(new Set(store.ids(data))).toEqual(new Set(ids));
     expect(bodies.filter((key) => key.includes(ids[2]!))).toHaveLength(1);
+  } finally {
+    fs.rmSync(data, { recursive: true, force: true });
+  }
+});
+
+// Dec 6, the Convex move's step 0: every pull on every Mac asked for every script's row, files and summary.
+test("a pull asks only what changed since the last one, a delete coming as its tombstone; the whole list where the cloud doesn't know how", async () => {
+  changesKnown = true;
+  const data = fs.mkdtempSync(join(os.tmpdir(), "edit-cloud-sync-"));
+  const ids = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"];
+  for (const id of ids) {
+    const bodyKey = `writer/scripts/${id}/body/1.json`;
+    objects.set(bodyKey, new TextEncoder().encode(JSON.stringify({ ...script({ title: `Script ${id[0]}` }), id })));
+    rows.set(id, { scriptId: id, title: `Script ${id[0]}`, rev: 1, bodyKey, files: [], updatedAt: 1, updatedBy: "Mathias’s MacBook Pro" });
+  }
+  try {
+    await cloud.syncOnceForTests(data);
+    expect(new Set(store.ids(data))).toEqual(new Set(ids));
+    expect(cloud.liveInCloud()).toEqual(new Set(ids));
+    // Nothing changed: the cloud sends nothing, and both are still known to be there.
+    await cloud.syncOnceForTests(data);
+    expect(cloud.liveInCloud()).toEqual(new Set(ids));
+    // Deleted on another Mac: its row comes back with deletedAt, and it goes here.
+    rows.set(ids[0]!, { ...rows.get(ids[0]!)!, deletedAt: 5, files: [] });
+    changedAt.set(ids[0]!, ++clock);
+    await cloud.syncOnceForTests(data);
+    expect(store.ids(data)).toEqual([ids[1]!]);
+    expect(cloud.liveInCloud()).toEqual(new Set([ids[1]!]));
+    expect(cloud.pullsForTests).toEqual(["full", "changes", "changes"]);
+    expect(listings.map((one) => one.path)).toEqual(["writer:scriptChanges", "writer:scriptChanges", "writer:scriptChanges"]);
+    expect(listings[0]!.since).toBeUndefined();
+    expect(listings[2]!.since).toBeGreaterThan(listings[1]!.since!);
+
+    // Another data folder (as for another person or relay): the whole list again, never this one's rows.
+    const other = fs.mkdtempSync(join(os.tmpdir(), "edit-cloud-sync-"));
+    try {
+      await cloud.syncOnceForTests(other);
+      expect(cloud.pullsForTests.at(-1)).toBe("full");
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+
+    // An older relay or Convex: the whole list, as before, and the changes not asked again every round.
+    cloud.resetListingForTests();
+    changesKnown = false;
+    listings.length = 0;
+    await cloud.syncOnceForTests(data);
+    await cloud.syncOnceForTests(data);
+    expect(cloud.pullsForTests).toEqual(["list", "list"]);
+    expect(listings.map((one) => one.path)).toEqual(["writer:listScripts", "writer:listScripts"]);
+    expect(store.ids(data)).toEqual([ids[1]!]);
   } finally {
     fs.rmSync(data, { recursive: true, force: true });
   }

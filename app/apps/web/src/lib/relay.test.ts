@@ -234,6 +234,7 @@ describe("relay cloud endpoints", () => {
     const upstream = vi.fn(async (_url: string, init?: RequestInit) => {
       const sent = JSON.parse(String(init?.body ?? "{}")) as { path: string; args: Record<string, unknown> };
       if (sent.path === "writer:listScripts") return Response.json({ status: "success", value: Object.values(scripts) });
+      if (sent.path === "writer:scriptChanges") return Response.json({ status: "success", value: { full: false, cursor: 5, scripts: Object.values(scripts) } });
       if (sent.path === "writer:getScript") return Response.json({ status: "success", value: scripts[String(sent.args.scriptId)] ?? null });
       if (sent.path === "reviews:open") return Response.json({ status: "success", value: ["i1", "c1", "f1", "gone"].map((sourceId) => ({ sourceId, reviewId: `r-${sourceId}` })) });
       if (sent.path === "reviews:changes") return Response.json({ status: "success", value: { notes: [{ sourceId: "i1", id: "n1" }, { sourceId: "c1", id: "n2" }], cursor: 9 } });
@@ -246,6 +247,9 @@ describe("relay cloud endpoints", () => {
     expect(await listed("convex", EDITOR)).toEqual(["f1"]);
     expect(await listed("convex", SUBS)).toEqual([]);
     expect(await listed("convex", ADMIN)).toEqual(["i1", "c1", "f1"]);
+    // What changed since a cursor (Dec 6), the same way: only their kind's, the cursor kept.
+    const changed = (await (await call("writer/convex", { kind: "query", path: "writer:scriptChanges", args: { since: 1 } }, { token: WRITER })).json()) as { value: { cursor: number; scripts: { scriptId: string }[] } };
+    expect([changed.value.cursor, changed.value.scripts.map((row) => row.scriptId)]).toEqual([5, ["i1"]]);
     expect((await call("writer/convex", { kind: "query", path: "writer:getScript", args: { scriptId: "c1" } }, { token: WRITER })).status).toBe(403);
     expect((await call("convex", { kind: "query", path: "writer:getScript", args: { scriptId: "i1" } }, { token: EDITOR })).status).toBe(403);
     expect((await call("convex", { kind: "query", path: "writer:getScript", args: { scriptId: "f1" } }, { token: EDITOR })).status).toBe(200);

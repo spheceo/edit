@@ -1178,3 +1178,11 @@ test("a turn Edit starts itself after the person's (the end-of-turn check's fix)
     home.cleanup();
   }
 });
+
+test("an inherited Claude token pasted with the terminal's line breaks reaches Claude Code whole", () => {
+  const env = claude.environment({ CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-abc\ndef \r\n", ANTHROPIC_API_KEY: " sk-ant-api03-xyz\n", HOME: "/home/a b" });
+  expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe("sk-ant-oat01-abcdef");
+  expect(env.ANTHROPIC_API_KEY).toBe("sk-ant-api03-xyz");
+  expect(env.HOME).toBe("/home/a b");
+  expect(env.DISABLE_AUTOUPDATER).toBe("1");
+});

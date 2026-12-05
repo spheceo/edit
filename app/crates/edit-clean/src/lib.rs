@@ -234,6 +234,7 @@ fn merge_touching(
         ri.id.is_none()
             && rj.id.is_none()
             && ri.method == rj.method
+            && ri.subs == rj.subs
             && !dets[i].spans.is_empty()
             && !dets[j].spans.is_empty()
             && longer.is_finite()
@@ -429,6 +430,7 @@ mod tests {
             end: Some(start + 4.5),
             method: None,
             id: None,
+            subs: false,
         };
         // Like / Share / Subscribe, one box each, and a box elsewhere at another time.
         let opts = RemoveOptions {
@@ -450,6 +452,7 @@ mod tests {
                 end: Some(16.04 + k as f64),
                 method: None,
                 id: None,
+                subs: false,
             })
             .collect();
         tracked.push(CustomRegion {
@@ -458,6 +461,7 @@ mod tests {
             end: Some(19.0),
             method: None,
             id: None,
+            subs: false,
         });
         let opts2 = RemoveOptions {
             custom_regions: tracked,
@@ -475,6 +479,7 @@ mod tests {
                     end: Some(23.47),
                     method: None,
                     id: None,
+                    subs: false,
                 },
             ],
             ..RemoveOptions::default()
@@ -490,5 +495,42 @@ mod tests {
         assert_eq!(dets[0].bbox.2, 1325);
         assert_eq!(dets[1].spans.len(), 1);
         assert_eq!(plan.method_at(0, &dets[0], 22.0), Method::Auto);
+    }
+
+    /// A hand box marked as subtitles (#70) is filled as found subtitles are, letter by letter:
+    /// not a `manual` box, a timed span even over the whole video, never joined to a plain box,
+    /// and never the same chunk as the plain box it was.
+    #[test]
+    fn a_box_marked_as_subtitles_is_filled_as_found_ones() {
+        let plain = remove::plan::parse_custom_region("0.2,0.8,0.8,0.9@1:02-1:05").unwrap();
+        let subs = remove::plan::parse_custom_region("0.2,0.8,0.8,0.9@1:02-1:05=subs").unwrap();
+        assert!(subs.subs && subs.method.is_none() && !plain.subs);
+        let whole = remove::plan::parse_custom_region("0.2,0.8,0.8,0.9=SUBS").unwrap();
+        let opts = RemoveOptions {
+            custom_regions: vec![plain.clone(), subs.clone(), whole],
+            ..RemoveOptions::default()
+        };
+        let (dets, plan) = opts.resolve(&[], (1920, 1080)).unwrap();
+        assert_eq!(dets.len(), 3);
+        assert!(dets[0].manual && !dets[1].manual && !dets[2].manual);
+        assert_eq!(dets[1].kind, Kind::Subs);
+        // Its own span over the whole video (the others' boxes join it while they're on: `share_overlaps`).
+        assert!(dets[2].spans[0].start == 0.0 && dets[2].spans[0].end.is_infinite());
+        let plain_only = RemoveOptions {
+            custom_regions: vec![plain],
+            ..RemoveOptions::default()
+        };
+        let subs_only = RemoveOptions {
+            custom_regions: vec![subs],
+            ..RemoveOptions::default()
+        };
+        let (pd, pp) = plain_only.resolve(&[], (1920, 1080)).unwrap();
+        let (sd, sp) = subs_only.resolve(&[], (1920, 1080)).unwrap();
+        let smooth = SmoothOptions::default();
+        assert_ne!(
+            pp.chunk_fingerprint(&pd, smooth, 60.0, 75.0),
+            sp.chunk_fingerprint(&sd, smooth, 60.0, 75.0)
+        );
+        assert!(plan.chunk_has_work(&dets, 60.0, 75.0));
     }
 }

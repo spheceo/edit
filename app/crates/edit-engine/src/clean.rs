@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use edit_clean::{
     detect_text_with_options, detect_with_ignored_color, drop_changing_statics, is_camera_stamp,
@@ -796,134 +797,89 @@ fn clean_video_inner(
     let cleaned_count = AtomicUsize::new(0);
     let copied_count = AtomicUsize::new(0);
 
-    let next_idx = AtomicUsize::new(0);
     let results: parking_lot::Mutex<Vec<(usize, PathBuf, PipelineStats)>> =
         parking_lot::Mutex::new(Vec::with_capacity(chunks_total));
-    let first_err: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
-    let active_decoders = crate::util::decoders();
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let planned_chunks = &planned_chunks;
-            let selected = &selected;
-            let plan = &plan;
-            let sample_frames = Arc::clone(&sample_frames);
-            let math_statics = &math_statics;
-            let inpainter = inpainter.clone();
-            let gpu_inpainter = gpu_inpainter.clone();
-            let next_idx = &next_idx;
-            let results = &results;
-            let first_err = &first_err;
-            let done_weight = &done_weight;
-            let weight_of = &weight_of;
-            let reused_count = &reused_count;
-            let cleaned_count = &cleaned_count;
-            let copied_count = &copied_count;
-            let progress = &progress;
-            let active_decoders = active_decoders.clone();
-
-            scope.spawn(move || {
-                crate::util::with_decoders(active_decoders, || {
-                    let _kill_on_panic = crate::util::KillOnPanic::new();
-                    if let Err(err) = crate::util::catch("cleaning video", || loop {
-                        if is_cancelled(cancel) || first_err.lock().is_some() {
-                            break;
-                        }
-                        let pos = next_idx.fetch_add(1, Ordering::Relaxed);
-                        let Some(pc) = planned_chunks.get(pos) else {
-                            break;
-                        };
-                        let (ci, f_start, f_end) = (pc.ci, pc.f_start, pc.f_end);
-                        let chunk_path = pc.chunk_path.clone();
-
-                        let res = if pc.cached {
-                            reused_count.fetch_add(1, Ordering::Relaxed);
-                            Ok(PipelineStats::default())
-                        } else if !pc.has_work {
-                            let r = encode_untouched_chunk(
-                                &req.input,
-                                &chunk_path,
-                                f_start,
-                                f_end - f_start,
-                                src_w,
-                                src_h,
-                                exact_src_size,
-                                fps,
-                                enc_profile,
-                                use_hw_decode,
-                                cancel,
-                            );
-                            if r.is_ok() {
-                                copied_count.fetch_add(1, Ordering::Relaxed);
-                            }
-                            r.map(|()| PipelineStats::default())
-                        } else {
-                            let r = clean_chunk(
-                                &req.input,
-                                &chunk_path,
-                                f_start,
-                                f_end,
-                                total_frames,
-                                (src_w as usize, src_h as usize),
-                                exact_src_size,
-                                fps,
-                                &sample_frames,
-                                math_statics,
-                                selected,
-                                plan,
-                                req.options.smooth,
-                                inpainter.clone(),
-                                gpu_inpainter.clone(),
-                                enc_profile,
-                                use_hw_decode,
-                                cancel,
-                            );
-                            if r.is_ok() {
-                                cleaned_count.fetch_add(1, Ordering::Relaxed);
-                            }
-                            r
-                        };
-
-                        match res {
-                            Ok(st) => {
-                                results.lock().push((ci, chunk_path, st));
-                                let mut done = done_weight.lock();
-                                *done += weight_of(pc);
-                                let frac = if total_weight > 0.0 {
-                                    *done / total_weight
-                                } else {
-                                    1.0
-                                };
-                                progress(CleanProgress {
-                                    fraction: base_progress + (0.95 - base_progress) * frac,
-                                    chunks_done: cleaned_count.load(Ordering::Relaxed),
-                                    chunks_total: to_clean,
-                                });
-                            }
-                            Err(err) => {
-                                let mut guard = first_err.lock();
-                                if guard.is_none() {
-                                    *guard = Some(err);
-                                }
-                                break;
-                            }
-                        }
-                    }) {
-                        let mut guard = first_err.lock();
-                        if guard.is_none() {
-                            *guard = Some(err);
-                        }
-                    }
-                });
+    run_chunks(
+        planned_chunks.len(),
+        workers,
+        cancel,
+        &ENCODER_BACKOFF,
+        |pos| {
+            let pc = planned_chunks
+                .get(pos)
+                .ok_or_else(|| format!("no chunk {pos}"))?;
+            let (ci, f_start, f_end) = (pc.ci, pc.f_start, pc.f_end);
+            let chunk_path = pc.chunk_path.clone();
+            let st = if pc.cached {
+                reused_count.fetch_add(1, Ordering::Relaxed);
+                PipelineStats::default()
+            } else if !pc.has_work {
+                encode_untouched_chunk(
+                    &req.input,
+                    &chunk_path,
+                    f_start,
+                    f_end - f_start,
+                    src_w,
+                    src_h,
+                    exact_src_size,
+                    fps,
+                    enc_profile,
+                    use_hw_decode,
+                    cancel,
+                )?;
+                copied_count.fetch_add(1, Ordering::Relaxed);
+                PipelineStats::default()
+            } else {
+                let st = clean_chunk(
+                    &req.input,
+                    &chunk_path,
+                    f_start,
+                    f_end,
+                    total_frames,
+                    (src_w as usize, src_h as usize),
+                    exact_src_size,
+                    fps,
+                    &sample_frames,
+                    &math_statics,
+                    &selected,
+                    &plan,
+                    req.options.smooth,
+                    inpainter.clone(),
+                    gpu_inpainter.clone(),
+                    enc_profile,
+                    use_hw_decode,
+                    cancel,
+                )?;
+                cleaned_count.fetch_add(1, Ordering::Relaxed);
+                st
+            };
+            results.lock().push((ci, chunk_path, st));
+            let mut done = done_weight.lock();
+            *done += weight_of(pc);
+            let frac = if total_weight > 0.0 {
+                *done / total_weight
+            } else {
+                1.0
+            };
+            progress(CleanProgress {
+                fraction: base_progress + (0.95 - base_progress) * frac,
+                chunks_done: cleaned_count.load(Ordering::Relaxed),
+                chunks_total: to_clean,
             });
+            Ok(())
+        },
+    )
+    .map_err(|err| {
+        if err == "cancelled" {
+            err
+        } else {
+            let kept = cleaned_count.load(Ordering::Relaxed) + copied_count.load(Ordering::Relaxed);
+            format!("{err} ({kept} chunks made this run are kept: cleaning it again reuses them)")
         }
-    });
-
+    })?;
     if is_cancelled(cancel) {
         return Err("cancelled".into());
-    }
-    if let Some(err) = first_err.into_inner() {
-        return Err(err);
     }
 
     let mut ordered = results.into_inner();
@@ -959,6 +915,158 @@ fn clean_video_inner(
         backend: backend_label,
         encoder: enc_profile.profile_name().to_owned(),
     })
+}
+
+/// The waits before a chunk whose encoder failed is tried again (#75, #90): one try more than
+/// waits, about 2.8 minutes in all before the clean fails.
+const ENCODER_BACKOFF: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(60),
+];
+/// A failed encoder lowers how many chunks encode at once to what was still encoding then; this
+/// long without another failure and each chunk finished raises it by one again, up to the workers.
+const ENCODER_CALM: Duration = Duration::from_secs(30);
+
+/// Whether a chunk failed in its encoder (or the single FFmpeg of an untouched chunk), which
+/// another try may get past: the hardware encoder is shared with effect renders and exports.
+/// A full disk is the disk's, never retried.
+fn encoder_failed(err: &str) -> bool {
+    let encoder = err.starts_with("ffmpeg encode failed")
+        || err.starts_with("untouched chunk encode")
+        || err.starts_with("failed to spawn ffmpeg encoder");
+    encoder && !err.contains("No space left on device") && !err.contains("Disk quota exceeded")
+}
+
+/// What [`run_chunks`]' workers share: the chunks not started, those to try again (with how many
+/// tries they've had and when they're due), and how many encode at once.
+struct ChunkSlots {
+    next: usize,
+    again: Vec<(usize, usize, Instant)>,
+    open: usize,
+    cap: usize,
+    refused_at: Option<Instant>,
+    failed: Option<String>,
+}
+
+/// Runs `work` on chunks `0..count` across `workers` threads (#75, #90). A chunk that fails in its
+/// encoder (Dec 4, an RTX 4060 shared with effect renders: NVENC's "OpenEncodeSessionEx failed:
+/// incompatible client key", its sessions all taken, or CUDA out of memory; a broken pipe was the
+/// same encoder gone) is tried again after the next of `backoff`'s waits, and how many chunks
+/// encode at once drops to what was still encoding, rising again once the encoder has been calm
+/// (`ENCODER_CALM`). Before, the first such failure ended the clean, 24 minutes in. Out of tries,
+/// or any other failure, it ends with that error; every chunk finished stays in the work dir.
+fn run_chunks(
+    count: usize,
+    workers: usize,
+    cancel: Option<&AtomicBool>,
+    backoff: &[Duration],
+    work: impl Fn(usize) -> Result<(), String> + Sync,
+) -> Result<(), String> {
+    let workers = workers.clamp(1, count.max(1));
+    let slots = parking_lot::Mutex::new(ChunkSlots {
+        next: 0,
+        again: Vec::new(),
+        open: 0,
+        cap: workers,
+        refused_at: None,
+        failed: None,
+    });
+    let changed = parking_lot::Condvar::new();
+    let fail = |err: String| {
+        slots.lock().failed.get_or_insert(err);
+        changed.notify_all();
+    };
+    // The next chunk and its tries so far; None when there's nothing left for this worker. Its wait
+    // ends when a chunk finishes or fails (`changed`), a try again falls due, or every 250 ms to see
+    // a cancel.
+    let take = || -> Option<(usize, usize)> {
+        let mut s = slots.lock();
+        loop {
+            if is_cancelled(cancel) || s.failed.is_some() {
+                return None;
+            }
+            let now = Instant::now();
+            if s.open < s.cap {
+                if s.next < count {
+                    s.next += 1;
+                    s.open += 1;
+                    return Some((s.next - 1, 0));
+                }
+                if let Some(i) = s.again.iter().position(|a| a.2 <= now) {
+                    let (pos, tries, _) = s.again.swap_remove(i);
+                    s.open += 1;
+                    return Some((pos, tries));
+                }
+            }
+            if s.next >= count && s.again.is_empty() {
+                return None;
+            }
+            let due = s.again.iter().map(|a| a.2).min();
+            let wait = due.map_or(Duration::from_millis(250), |due| {
+                due.saturating_duration_since(now)
+                    .clamp(Duration::from_millis(1), Duration::from_millis(250))
+            });
+            changed.wait_for(&mut s, wait);
+        }
+    };
+    let active_decoders = crate::util::decoders();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (take, fail, work, slots, changed) = (&take, &fail, &work, &slots, &changed);
+            let active_decoders = active_decoders.clone();
+            scope.spawn(move || {
+                crate::util::with_decoders(active_decoders, || {
+                    let _kill_on_panic = crate::util::KillOnPanic::new();
+                    let ran = crate::util::catch("cleaning video", || {
+                        while let Some((pos, tries)) = take() {
+                            let res = work(pos);
+                            let mut s = slots.lock();
+                            s.open -= 1;
+                            match res {
+                                Ok(()) => {
+                                    let calm = s.refused_at.is_none_or(|at| at.elapsed() >= ENCODER_CALM);
+                                    if calm && s.cap < workers {
+                                        s.cap += 1;
+                                    }
+                                }
+                                Err(_) if is_cancelled(cancel) => {}
+                                Err(err) if encoder_failed(&err) && tries < backoff.len() => {
+                                    let wait = backoff.get(tries).copied().unwrap_or_default();
+                                    s.cap = s.open.max(1);
+                                    s.refused_at = Some(Instant::now());
+                                    s.again.push((pos, tries + 1, Instant::now() + wait));
+                                    crate::log::warn(
+                                        "clean",
+                                        format!(
+                                            "chunk {pos}'s encoder failed ({err}): tried again in {} s, {} chunks encoding at once meanwhile",
+                                            wait.as_secs(),
+                                            s.cap
+                                        ),
+                                    );
+                                }
+                                Err(err) => {
+                                    let tried = if tries > 0 { format!(" (tried {} times)", tries + 1) } else { String::new() };
+                                    s.failed.get_or_insert(format!("{err}{tried}"));
+                                }
+                            }
+                            drop(s);
+                            changed.notify_all();
+                        }
+                    });
+                    if let Err(err) = ran {
+                        fail(err);
+                    }
+                });
+            });
+        }
+    });
+    if is_cancelled(cancel) {
+        return Err("cancelled".into());
+    }
+    slots.into_inner().failed.map_or(Ok(()), Err)
 }
 
 /// Hardware decode args for `clean_chunk` when enabled (empty on software-only or CPU mode).
@@ -1292,7 +1400,17 @@ fn clean_chunk_once(
         enc_child.stop();
         return Err("cancelled".into());
     }
-    wrote?;
+    if let Err(write_err) = wrote {
+        // The encoder went away under the frames (it never opened: NVENC's sessions all taken, or
+        // the GPU out of memory, #75/#90): its own words, not only "Broken pipe".
+        dec_child.stop();
+        let _ = enc_child.wait();
+        let said = enc_errors.join().unwrap_or_default();
+        return Err(format!(
+            "ffmpeg encode failed for chunk frames {f_start}..{f_end}: {} ({write_err})",
+            crate::util::ffmpeg_said(&said).unwrap_or_else(|| "no details".into())
+        ));
+    }
 
     let dec_status = dec_child.wait().map_err(|e| format!("decoder wait: {e}"))?;
     let enc_status = enc_child.wait().map_err(|e| format!("encoder wait: {e}"))?;
@@ -2157,6 +2275,7 @@ mod tests {
                     end: None,
                     method: Some(edit_clean::Method::Smooth),
                     id: None,
+                    subs: false,
                 }],
                 threads: 1,
                 device: ComputeDevice::Cpu,
@@ -2237,5 +2356,70 @@ mod tests {
             clean_video(&request(&input, &work, "e.mp4", 0.6, None), None, |_| {}).unwrap();
         assert_eq!(unnamed.chunks_reused, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A GPU with two encoder sessions free (Dec 4: effect renders held the rest): eight workers
+    /// settle to two and every chunk is made, where the first refusal used to end the clean (#75).
+    #[test]
+    fn chunks_whose_encoder_is_refused_go_again_with_fewer_at_once() {
+        let open = AtomicUsize::new(0);
+        let made = parking_lot::Mutex::new(Vec::new());
+        let refused = AtomicUsize::new(0);
+        let backoff = [Duration::from_millis(5); 5];
+        run_chunks(40, 8, None, &backoff, |pos| {
+            let now = open.fetch_add(1, Ordering::SeqCst) + 1;
+            std::thread::sleep(Duration::from_millis(3));
+            open.fetch_sub(1, Ordering::SeqCst);
+            if now > 2 {
+                refused.fetch_add(1, Ordering::SeqCst);
+                return Err("ffmpeg encode failed for chunk frames 0..10: OpenEncodeSessionEx failed: incompatible client key (21) (write nv12 frame to encoder: Broken pipe (os error 32))".into());
+            }
+            made.lock().push(pos);
+            Ok(())
+        })
+        .unwrap();
+        let mut made = made.into_inner();
+        made.sort_unstable();
+        assert_eq!(made, (0..40).collect::<Vec<_>>());
+        assert!(refused.load(Ordering::SeqCst) > 0);
+    }
+
+    /// An encoder that never opens: tried once more per wait, then the clean fails saying so.
+    #[test]
+    fn an_encoder_that_never_opens_fails_after_its_tries() {
+        let tries = AtomicUsize::new(0);
+        let backoff = [Duration::from_millis(1); 3];
+        let err = run_chunks(4, 2, None, &backoff, |pos| {
+            if pos == 2 {
+                tries.fetch_add(1, Ordering::SeqCst);
+                return Err("untouched chunk encode failed: No capable devices found".into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(tries.load(Ordering::SeqCst), 4);
+        assert!(
+            err.contains("No capable devices found") && err.contains("tried 4 times"),
+            "{err}"
+        );
+    }
+
+    /// Anything but the encoder (a decode, a full disk) ends the run at once, as before.
+    #[test]
+    fn other_failures_are_not_tried_again() {
+        let tries = AtomicUsize::new(0);
+        let backoff = [Duration::from_millis(1); 5];
+        let err = run_chunks(3, 1, None, &backoff, |_| {
+            tries.fetch_add(1, Ordering::SeqCst);
+            Err("ffmpeg encode failed for chunk frames 0..10: No space left on device".into())
+        })
+        .unwrap_err();
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+        assert!(!err.contains("tried"), "{err}");
+        let err = run_chunks(3, 1, None, &backoff, |_| {
+            Err("ffmpeg decode failed for chunk frames 0..10".into())
+        })
+        .unwrap_err();
+        assert!(err.starts_with("ffmpeg decode failed"), "{err}");
     }
 }

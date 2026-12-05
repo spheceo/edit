@@ -2998,6 +2998,7 @@ mod tests {
                 end: Some(50.0),
                 method: None,
                 id: None,
+                subs: false,
             }],
             ..Default::default()
         };

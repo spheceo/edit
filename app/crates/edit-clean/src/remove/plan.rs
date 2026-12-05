@@ -234,6 +234,12 @@ pub struct CustomRegion {
     /// Optional custom id (`custom1`, `custom2`, … if omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Burned-in subtitles inside the box (`=subs`, `{kind: "subs"}`; #70): its letters are found
+    /// in it and filled one by one, with the plate and kept scenes a detected subtitle span gets.
+    /// Detection misses about half of some tapes' subtitles (5z2se, nggty), and a plain hand box
+    /// over them left a soft blurred band.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subs: bool,
 }
 
 impl CustomRegion {
@@ -258,6 +264,12 @@ impl CustomRegion {
         };
         let bbox = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
         let spans = match (self.start, self.end) {
+            // Subtitles are a timed span even over the whole video: that's what's filled letter by letter.
+            (None, None) if self.subs => vec![Span {
+                start: 0.0,
+                end: f64::INFINITY,
+                bbox,
+            }],
             (None, None) => vec![],
             (s, e) => vec![Span {
                 start: s.unwrap_or(0.0).max(0.0),
@@ -276,13 +288,15 @@ impl CustomRegion {
                 Kind::Subs
             },
             id,
-            hash: format!("c{ordinal:03x}"),
+            // Its own hash prefix, so a box marked as subtitles is never a chunk made before it was.
+            hash: format!("{}{ordinal:03x}", if self.subs { 's' } else { 'c' }),
             text: String::new(),
             bbox,
             frame: (fw, fh),
             pixels: vec![],
             spans,
-            manual: true,
+            // Marked as subtitles, it's filled as found ones are; otherwise nothing about it is trusted (#68).
+            manual: !self.subs,
         }
     }
 
@@ -303,18 +317,24 @@ impl CustomRegion {
             },
         );
         format!(
-            "{:.4},{:.4},{:.4},{:.4}@{s}-{e}={m}",
-            self.bbox[0], self.bbox[1], self.bbox[2], self.bbox[3]
+            "{:.4},{:.4},{:.4},{:.4}@{s}-{e}={m}{}",
+            self.bbox[0],
+            self.bbox[1],
+            self.bbox[2],
+            self.bbox[3],
+            if self.subs { ",subs" } else { "" }
         )
     }
 }
 
-/// Parse a custom region spec: `x0,y0,x1,y1[@<start>-<end>][=<method>]`
-/// (e.g. `100,800,600,900@0:48-0:55=smooth` or `0.1,0.8,0.9,0.95=inpaint`).
+/// Parse a custom region spec: `x0,y0,x1,y1[@<start>-<end>][=<method>|=subs]`
+/// (e.g. `100,800,600,900@0:48-0:55=smooth`, `0.1,0.8,0.9,0.95=inpaint`, or `…@1:02-1:05=subs`
+/// for subtitles filled letter by letter, #70).
 pub fn parse_custom_region(raw: &str) -> std::result::Result<CustomRegion, String> {
-    let (lhs, method) = match raw.rsplit_once('=') {
-        Some((l, m)) => (l.trim(), Some(m.parse::<Method>()?)),
-        None => (raw.trim(), None),
+    let (lhs, method, subs) = match raw.rsplit_once('=') {
+        Some((l, m)) if m.trim().eq_ignore_ascii_case("subs") => (l.trim(), None, true),
+        Some((l, m)) => (l.trim(), Some(m.parse::<Method>()?), false),
+        None => (raw.trim(), None, false),
     };
     let (coords_str, start, end) = match lhs.split_once('@') {
         Some((c, span)) => {
@@ -357,6 +377,7 @@ pub fn parse_custom_region(raw: &str) -> std::result::Result<CustomRegion, Strin
         end,
         method,
         id: None,
+        subs,
     })
 }
 

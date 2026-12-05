@@ -343,6 +343,26 @@ export class ShareRefused extends Error {
 
 const PREVIEW_GOING_UP = "Its preview is still going up to the cloud. Share it again once it's there.";
 
+/** A refusal while the preview isn't in the cloud: its line goes once the sync has it up (`shareState`). */
+class PreviewNotUp extends ShareRefused {}
+
+/** Where the preview is on its way up from here, in a few words (#88: "still going up" said nothing of whether it was). */
+export function previewLine(state: cloud.FootageState, now = Date.now()): string {
+  const mb = (bytes: number) => `${Math.max(1, Math.round(bytes / 1e6)).toLocaleString("en-US")} MB`;
+  switch (state.state) {
+    case "none":
+      return "not queued to go up from here";
+    case "queued":
+      return state.ahead === 0 ? `queued to go up next (${mb(state.total)})` : `queued to go up behind ${state.ahead} other file${state.ahead === 1 ? "" : "s"} (${mb(state.total)})`;
+    case "sending":
+      return `going up: ${mb(state.done)} of ${mb(state.total)}`;
+    case "retrying":
+      return `going up again in ${Math.max(1, Math.round((state.at - now) / 1000))} s (${state.why})`;
+    case "up":
+      return "up; the sync names it next";
+  }
+}
+
 /** The review page plays the preview from the cloud, so sharing waits until that preview is verified there. */
 async function previewInCloud(data: string, id: string, dir: string, script: Script): Promise<void> {
   if (script.commentary) return;
@@ -355,8 +375,8 @@ async function previewInCloud(data: string, id: string, dir: string, script: Scr
       throw new Error(`Couldn't verify its preview in the cloud (${diag.messageOf(error)}). Check the connection, then share again.`);
     }
     // The cloud's can be an earlier preview while this Mac's new one goes up beside the words (writer/cloud.ts footageFirst).
-    if (found !== kept.size || !cloud.sameAsHere(data, id, "proxy.mp4")) throw new ShareRefused(PREVIEW_GOING_UP);
-  } else if (isFile(store.proxyPath(dir))) throw new ShareRefused(PREVIEW_GOING_UP);
+    if (found !== kept.size || !cloud.sameAsHere(data, id, "proxy.mp4")) throw new PreviewNotUp(PREVIEW_GOING_UP);
+  } else if (isFile(store.proxyPath(dir))) throw new PreviewNotUp(PREVIEW_GOING_UP);
 }
 
 /** A commentary's paragraphs get the ids notes anchor to; refused when there's nothing to share. */
@@ -397,24 +417,32 @@ export const previewWait = { everyMs: 5_000, graceMs: 60_000, mostMs: 3 * 60 * 6
 /**
  * `previewInCloud`, waited for while the preview is still going up from this computer: the share's first step, and it
  * carries on by itself once the preview is there (Nov 22: it was refused, "Share it again once it's there", and the
- * person had to come back and press it again). Refused as before when nothing is putting it up, or after
- * `previewWait.mostMs`; the share's Cancel ends the wait.
+ * person had to come back and press it again). A preview no sync round has queued yet is queued now (Dec 5, #88: two
+ * shares gave up after 60 s while their previews waited for a round, and went up minutes later), and the wait says
+ * where it is: queued, how much is up, or waiting to try again and why. Refused when nothing will put it up, or after
+ * `previewWait.mostMs`, saying which; the share's Cancel ends the wait.
  */
 async function previewUp(data: string, id: string, dir: string, script: Script, signal?: AbortSignal): Promise<void> {
   const began = Date.now();
+  let said = "";
   for (;;) {
     try {
       await previewInCloud(data, id, dir, script);
       return;
     } catch (error) {
-      if (!(error instanceof ShareRefused) || error.message !== PREVIEW_GOING_UP) throw error;
+      if (!(error instanceof PreviewNotUp)) throw error;
       const waited = Date.now() - began;
-      if (waited > previewWait.mostMs || (!cloud.footageGoing(data, id, "proxy.mp4") && waited >= previewWait.graceMs)) throw error;
+      const going = cloud.footageGoing(data, id, "proxy.mp4") || cloud.sendNow(data, id, "proxy.mp4");
+      const where = previewLine(cloud.footageState(data, id, "proxy.mp4"));
+      if (waited > previewWait.mostMs || (!going && waited >= previewWait.graceMs)) {
+        throw new PreviewNotUp(going ? `Its preview is still going up to the cloud (${where}). Share it again once it's there.` : `Its preview isn't in the cloud yet and isn't queued to go up from here. Share it again once it's there.`);
+      }
       const step = sharing.get(id)?.steps.find((one) => one.kind === "check");
-      if (step !== undefined && step.waits !== true) {
-        step.waits = true;
-        mark(id, "waiting for its preview to go up");
-        diag.info("writer", `${jobs.named(id, script.title)}: its preview is still going up to the cloud; the share waits for it`);
+      if (step !== undefined) step.waits = true;
+      if (where !== said) {
+        if (said === "") diag.info("writer", `${jobs.named(id, script.title)}: its preview isn't in the cloud yet (${where}); the share waits for it`);
+        said = where;
+        mark(id, `waiting for its preview: ${where}`);
       }
       cloud.syncSoon();
       await new Promise<void>((resolve) => {
@@ -646,7 +674,7 @@ export function startShare(app: App, data: string, id: string): Promise<Script> 
       }
       if (error instanceof ShareRefused) {
         shareFailed.set(id, { error: error.message, at: Date.now(), why: "refused" });
-        if (error.message === PREVIEW_GOING_UP) waitingPreview.set(id, data);
+        if (error instanceof PreviewNotUp) waitingPreview.set(id, data);
         throw error;
       }
       const step = sharing.get(id)?.steps.find((one) => one.state === "current")?.kind;

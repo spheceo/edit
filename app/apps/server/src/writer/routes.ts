@@ -70,6 +70,8 @@ export function detail(data: string, script: Script): Script {
   if (archived !== null) out.archive = archived;
   // Made on another Mac whose preview is still going up after its words (writer/cloud.ts footageFirst): said, not played as a broken file.
   if (out.proxyPath === null && script.status === "ready" && !script.commentary && archived === null && cloud.revOf(data, script.id) !== null && cloud.fileKey(data, script.id, "proxy.mp4") === null) out.footageComing = true;
+  // This Mac's preview the cloud doesn't have yet: where it is on its way up (#88: a share waited on it, and nothing said whether it was going).
+  if (out.proxyPath !== null && !script.commentary && archived === null && !cloud.sameAsHere(data, script.id, "proxy.mp4")) out.previewUp = reviews.previewLine(cloud.footageState(data, script.id, "proxy.mp4"));
   return Object.assign(out, reviews.shareState(script.id));
 }
 

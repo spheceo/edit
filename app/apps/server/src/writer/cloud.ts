@@ -905,10 +905,11 @@ const nameOf = (slot: string): [string, string] => [slot.slice(0, slot.indexOf("
 /** What goes up beside the rounds rather than in one: footage, and any file big enough to hold a round up. */
 const goesBeside = (name: string, size: number): boolean => storage.isFootage(name) || size >= editCloud.timing.resumableFrom;
 
-/** Waits after a failure, by slot. */
-const footageWait = new Map<string, { until: number; wait: number }>();
-/** The slot going up now. */
+/** Waits after a failure, by slot, and why (said by `footageState`). */
+const footageWait = new Map<string, { until: number; wait: number; why?: string }>();
+/** The slot going up now, and how far. */
 let footageNow: string | null = null;
+let footageSent: { done: number; total: number } | null = null;
 let footageLane: Promise<void> | null = null;
 
 /** Footage still to go up from here: how many files. */
@@ -1015,25 +1016,27 @@ async function footageOne(data: string, slot: string, entry: Sending): Promise<v
   const failed = (problem: string, temporary: boolean) => {
     const first = temporary ? BACKOFF_FIRST : BACKOFF_FIRST * 4;
     const wait = Math.min(footageWait.has(slot) ? footageWait.get(slot)!.wait * 2 : first, temporary ? 600_000 : BACKOFF_MAX);
-    footageWait.set(slot, { until: Date.now() + wait, wait });
+    footageWait.set(slot, { until: Date.now() + wait, wait, why: problem });
     diag.warn("writer", `${jobs.named(id, "")}: ${name} didn't get to the cloud (${problem}); trying again in ${Math.round(wait / 1000)} s, from the parts already up`);
   };
   // Someone else's (another computer holds its lock): its footage waits with its words.
   const allowed = await locks.mayPush(id, lockHolder).catch(() => false);
   if (!allowed) {
-    footageWait.set(slot, { until: Date.now() + BACKOFF_FIRST, wait: BACKOFF_FIRST });
+    footageWait.set(slot, { until: Date.now() + BACKOFF_FIRST, wait: BACKOFF_FIRST, why: "another computer is working on this script" });
     return;
   }
   footageNow = slot;
+  footageSent = { done: 0, total: entry.size };
   const began = Date.now();
   try {
-    await upload(id, name, file.path, entry.key, undefined, true);
+    await upload(id, name, file.path, entry.key, (done, total) => (footageSent = { done, total }), true);
   } catch (error) {
     const problem = error instanceof Problem ? error : new Problem(diag.messageOf(error));
     if (footageOf(data)[slot] === entry) failed(problem.message, problem.temporary);
     return;
   } finally {
     footageNow = null;
+    footageSent = null;
   }
   const after = fileNow(data, slot);
   // Let go while it went up, or changed under it: what went up isn't this file.
@@ -1066,6 +1069,54 @@ function footageCommitted(data: string, id: string, files: Record<string, Kept>)
 /** Whether a script's file (`name`, its preview) is on its way up from here: queued in the footage lane, going, or waiting to try again. */
 export function footageGoing(data: string, id: string, name: string): boolean {
   return footageOf(data)[slotOf(id, name)] !== undefined;
+}
+
+/**
+ * Queues one of a script's footage files (its preview) to go up now, without waiting for a round to reach the script
+ * (Dec 5, #88: two Writer shares gave up after 60 s on "still going up" while no round had queued the previews yet;
+ * they went up minutes later, and the team restarted Edit thinking they never would). The round that later commits the
+ * script finds it queued or up and names it (`footageFirst`), as for any footage. False when nothing will send it:
+ * no cloud, no such file, or the cloud has this one already.
+ */
+export function sendNow(data: string, id: string, name: string): boolean {
+  if (!relay.cloudEnabled() || !store.idOk(id) || archive.archived(data, id)) return false;
+  const slot = slotOf(id, name);
+  const file = fileNow(data, slot);
+  if (file === null) return false;
+  const previous = ledgerNow(data).scripts[id]?.files[name];
+  if (previous !== undefined && previous.key !== "" && previous.size === file.size && previous.mtime === file.mtime) return false;
+  const slots = footageOf(data);
+  const entry = slots[slot];
+  if (entry !== undefined && (entry.size !== file.size || entry.mtime !== file.mtime) && slot !== footageNow) retire(data, slot);
+  if (slots[slot] === undefined) {
+    slots[slot] = { key: `${PREFIX}/${id}/files/u-${crypto.randomUUID().replaceAll("-", "").slice(0, 10)}/${name}`, size: file.size, mtime: file.mtime, done: false };
+    saveFootage(data);
+  }
+  sendFootage(data);
+  return true;
+}
+
+/** Where a script's footage file is on its way up from here, for a share's wait and `edit script <id>`. */
+export type FootageState =
+  | { state: "none" }
+  | { state: "queued"; total: number; ahead: number }
+  | { state: "sending"; done: number; total: number }
+  | { state: "retrying"; total: number; at: number; why: string }
+  | { state: "up"; total: number };
+
+export function footageState(data: string, id: string, name: string): FootageState {
+  const slot = slotOf(id, name);
+  const slots = footageOf(data);
+  const entry = slots[slot];
+  if (entry === undefined) return { state: "none" };
+  if (entry.done) return { state: "up", total: entry.size };
+  if (footageNow === slot) return { state: "sending", done: footageSent?.done ?? 0, total: footageSent?.total ?? entry.size };
+  const waiting = footageWait.get(slot);
+  if (waiting !== undefined && waiting.until > Date.now()) return { state: "retrying", total: entry.size, at: waiting.until, why: waiting.why ?? "it didn't get through" };
+  // The lane takes the first file ready in order: those before it that aren't waiting, and the one going now.
+  const keys = Object.keys(slots).filter((one) => !slots[one]!.done);
+  const before = keys.slice(0, keys.indexOf(slot)).filter((one) => one !== footageNow && (footageWait.get(one)?.until ?? 0) <= Date.now()).length;
+  return { state: "queued", total: entry.size, ahead: before + (footageNow !== null ? 1 : 0) };
 }
 
 /** The footage lane's run to its end (tests: a round queues it, this sends it). */

@@ -16,7 +16,7 @@ import * as realCloud from "../../src/writer/cloud.ts";
 const PREVIEW = 1_000;
 /** The review copy's upload, held until the test lets it go, hearing bytes as the test says them. */
 let upload: { report: (done: number, total: number) => void; finish: () => void; fail: (error: Error) => void; aborted: boolean } | null = null;
-const standIn = { on: false, previewUp: true, going: false };
+const standIn: { on: boolean; previewUp: boolean; going: boolean; queueable: boolean; state: realCloud.FootageState } = { on: false, previewUp: true, going: false, queueable: false, state: { state: "none" } };
 const real = { ...realCloud };
 // The real one whenever this test isn't running: the mock is the whole run's.
 void mock.module("../../src/writer/cloud.ts", () => ({
@@ -25,6 +25,16 @@ void mock.module("../../src/writer/cloud.ts", () => ({
   sameAsHere: (data: string, id: string, name: string) => (standIn.on ? standIn.previewUp : real.sameAsHere(data, id, name)),
   // The sync's footage lane: whether it's putting the preview up.
   footageGoing: (data: string, id: string, name: string) => (standIn.on ? standIn.going : real.footageGoing(data, id, name)),
+  // Queued by the share itself when no round has (#88), and where it is on its way.
+  sendNow: (data: string, id: string, name: string) => {
+    if (!standIn.on) return real.sendNow(data, id, name);
+    if (standIn.queueable) {
+      standIn.going = true;
+      if (standIn.state.state === "none") standIn.state = { state: "queued", total: 480e6, ahead: 0 };
+    }
+    return standIn.queueable;
+  },
+  footageState: (data: string, id: string, name: string) => (standIn.on ? standIn.state : real.footageState(data, id, name)),
   // The kept preview is there; the review link has none yet.
   head: async (key: string) => (standIn.on ? (key.endsWith("/proxy.mp4") ? PREVIEW : null) : real.head(key)),
   putBytes: async (key: string, bytes: Uint8Array | string, type?: string) => (standIn.on ? undefined : real.putBytes(key, bytes, type)),
@@ -235,11 +245,11 @@ test("a share refused before it starts says only why, as a refusal, and the line
   const grace = reviews.previewWait.graceMs;
   reviews.previewWait.graceMs = 0;
   try {
-    await expect(reviews.startShare({} as App, data, id)).rejects.toThrow("still going up to the cloud");
+    await expect(reviews.startShare({} as App, data, id)).rejects.toThrow("isn't queued to go up from here");
     const said = reviews.shareState(id).shareFailed;
     expect(said?.why).toBe("refused");
     expect(said?.step).toBeUndefined();
-    expect(said?.error).toBe("Its preview is still going up to the cloud. Share it again once it's there.");
+    expect(said?.error).toBe("Its preview isn't in the cloud yet and isn't queued to go up from here. Share it again once it's there.");
     // The sync puts it up: nothing says to wait any more.
     standIn.previewUp = true;
     expect(reviews.shareState(id).shareFailed).toBeUndefined();
@@ -263,7 +273,7 @@ test("a share asked for while its preview still goes up waits for it as its firs
     const going = reviews.startShare({} as App, data, id);
     await Bun.sleep(80);
     const waiting = reviews.shareState(id).sharing!;
-    expect(waiting.stage).toBe("waiting for its preview to go up");
+    expect(waiting.stage).toBe("waiting for its preview: not queued to go up from here");
     expect(waiting.steps?.[0]).toMatchObject({ kind: "check", state: "current", waits: true });
     expect(reviews.shareState(id).shareFailed).toBeUndefined();
     // It's up: the share goes on to send the script and the footage, by itself.
@@ -277,6 +287,48 @@ test("a share asked for while its preview still goes up waits for it as its firs
     standIn.on = false;
     standIn.previewUp = true;
     standIn.going = false;
+    upload = null;
+  }
+});
+
+// Dec 5, #88: two shares gave up after exactly 60 s ("still going up") while no sync round had queued their previews
+// yet; they went up minutes later, and nothing had said whether they were going at all.
+test("a share whose preview no round has queued yet queues it itself, waits past the minute, and says where it is", async () => {
+  const id = "7a001eed-86e7-471f-b0c0-3fcc4009a008";
+  script(id);
+  standIn.on = true;
+  standIn.previewUp = false;
+  standIn.going = false;
+  standIn.queueable = true;
+  standIn.state = { state: "none" };
+  const every = reviews.previewWait.everyMs;
+  const grace = reviews.previewWait.graceMs;
+  reviews.previewWait.everyMs = 20;
+  reviews.previewWait.graceMs = 0;
+  try {
+    const going = reviews.startShare({} as App, data, id);
+    await Bun.sleep(80);
+    expect(reviews.shareState(id).shareFailed).toBeUndefined();
+    expect(reviews.shareState(id).sharing!.stage).toBe("waiting for its preview: queued to go up next (480 MB)");
+    standIn.state = { state: "sending", done: 120e6, total: 480e6 };
+    await Bun.sleep(80);
+    expect(reviews.shareState(id).sharing!.stage).toBe("waiting for its preview: going up: 120 MB of 480 MB");
+    standIn.state = { state: "retrying", total: 480e6, at: Date.now() + 30_000, why: "the line dropped" };
+    await Bun.sleep(80);
+    expect(reviews.shareState(id).sharing!.stage).toMatch(/^waiting for its preview: going up again in (29|30) s \(the line dropped\)$/u);
+    // It's up and named: the share goes on by itself.
+    standIn.previewUp = true;
+    for (let tries = 0; upload === null && tries < 200; tries++) await Bun.sleep(10);
+    upload!.finish();
+    expect((await going).review?.version).toBe(1);
+  } finally {
+    reviews.previewWait.everyMs = every;
+    reviews.previewWait.graceMs = grace;
+    standIn.on = false;
+    standIn.previewUp = true;
+    standIn.going = false;
+    standIn.queueable = false;
+    standIn.state = { state: "none" };
     upload = null;
   }
 });

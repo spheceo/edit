@@ -36,7 +36,8 @@ interface ScriptDetail {
   proposals?: Proposal[];
   clips?: { id: string; kind?: string; narration?: string }[];
   edit?: { project: string } | null;
-  sharing?: string | null;
+  sharing?: { stage?: string } | null;
+  previewUp?: string;
 }
 
 interface BuildInfo {
@@ -116,7 +117,8 @@ export function scriptDetailText(script: ScriptDetail, build: BuildInfo | null, 
   if (script.review) lines.push(`Review: ${script.review.url} (v${script.review.version})`);
   else lines.push("Review: not shared yet (edit script share)");
   if (ref.editProject) lines.push(`Edit project: ${ref.editProject.name} (${ref.editProject.short} · ${ref.editProject.id})`);
-  if (script.sharing) lines.push(`Sharing: ${script.sharing}`);
+  if (script.sharing) lines.push(`Sharing: ${script.sharing.stage ?? "under way"}`);
+  if (script.previewUp !== undefined) lines.push(`Preview: not in the cloud yet, ${script.previewUp}`);
   if (build?.running) lines.push(`Working: ${build.stage || "running"}`);
   else if (build?.error) lines.push(`Last run failed: ${build.error}`);
   else if (build?.report) lines.push(`Last report: ${build.report.replace(/\s+/gu, " ").slice(0, 240)}`);

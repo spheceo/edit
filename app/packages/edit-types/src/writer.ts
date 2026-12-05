@@ -175,6 +175,8 @@ export type Script = {
   proxyPath: string | null;
   /** Made on another Mac whose preview hasn't reached the cloud yet (its words go first): the server's, never saved. */
   footageComing?: boolean;
+  /** This Mac's preview not in the cloud yet: where it is on its way up ("queued to go up next (480 MB)", "going up: 120 MB of 480 MB"); the server's, never saved. */
+  previewUp?: string;
 };
 
 /**

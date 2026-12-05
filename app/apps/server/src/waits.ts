@@ -530,7 +530,8 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       }
       const share = writerReviews.shareState(scriptId);
       if (share.sharing) {
-        return { state: "pending", line: `sharing ${loaded.title}: ${String(share.sharing)}` };
+        // Its stage, as the dialog says it ("waiting for its preview: going up: 120 MB of 480 MB", #88); it read "[object Object]".
+        return { state: "pending", line: `sharing ${loaded.title}: ${share.sharing.stage ?? "under way"}` };
       }
       const job = writerJobs.status(data, scriptId);
       if (job?.running === true) {

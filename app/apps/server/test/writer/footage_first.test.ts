@@ -293,3 +293,33 @@ test("an upload R2 no longer has begins again cleanly, and one whose file change
   // The revision before's preview is the cloud's to delete (its commit's stale list), and was.
   expect(objects.has(first)).toBe(false);
 });
+
+// Dec 5, #88: a share asked for before any round had queued the preview gave up after a minute; it now queues it at
+// once, and says where it is.
+test("a preview no round has queued yet is sent at once when asked, says where it is, and the next round names it", { timeout: 20_000 }, async () => {
+  const a = mac();
+  const preview = made(a, ID, "Cuffed at the Gas Station", 6);
+  expect(cloud.footageState(a, ID, "proxy.mp4")).toEqual({ state: "none" });
+  let open!: () => void;
+  gate = new Promise<void>((resolve) => (open = resolve));
+  expect(cloud.sendNow(a, ID, "proxy.mp4")).toBe(true);
+  expect(cloud.footageGoing(a, ID, "proxy.mp4")).toBe(true);
+  // Going up, held on the line: how much is up of how much.
+  for (let tries = 0; cloud.footageState(a, ID, "proxy.mp4").state !== "sending" && tries < 200; tries++) await Bun.sleep(5);
+  expect(cloud.footageState(a, ID, "proxy.mp4")).toMatchObject({ state: "sending", total: preview.length });
+  // Asked again meanwhile: the same upload, not a second.
+  expect(cloud.sendNow(a, ID, "proxy.mp4")).toBe(true);
+  open();
+  gate = null;
+  await cloud.footageForTests(a);
+  expect(cloud.footageState(a, ID, "proxy.mp4")).toEqual({ state: "up", total: preview.length });
+  // The round commits the script with the preview already up: named, nothing sent twice.
+  await cloud.syncOnceForTests(a);
+  const key = named(ID, "proxy.mp4");
+  expect(key).toBeDefined();
+  expect(Buffer.from(objects.get(key!)!).equals(Buffer.from(preview))).toBe(true);
+  expect(new Set(partsTaken.map((one) => one.key)).size).toBe(1);
+  expect(cloud.sameAsHere(a, ID, "proxy.mp4")).toBe(true);
+  expect(cloud.sendNow(a, ID, "proxy.mp4")).toBe(false);
+  expect(cloud.footageState(a, ID, "proxy.mp4")).toEqual({ state: "none" });
+});

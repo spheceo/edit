@@ -14,6 +14,9 @@ The one list of work that isn't done. An item is deleted from this file when it'
 - **Render farm's chunks (`export_farm.ts`)**:
   - Prove on a Mac: a split export of a channel with a watermark matches its local export (the watermark over the story, same chunk keys); and a Share after an idle pre-render joins mostly cached chunks; a plain export's time and quality as before (`export_bench`).
 
+- **A review replaced in place, on the page (#81)**: Edit now sends `replacedAt` in the version's meta (`reviews.ts`); the feedback page (`feedback/src/client/app.tsx`, `src/worker/media.ts`) should say "Updated <time>" from `version.meta.replacedAt` and add `&u=<replacedAt>` to the video, poster and preview URLs so a browser holding the old video fetches the new one. Ask Sphe whether a re-share after notes given off the page should add the next version instead.
+- **The cache on a busy Mac (#71, #95)**: on kenobi, find why done projects freed 0 B after a backfill found nothing missing (`edit cache` now says when another project in work keeps their copies, and counts export chunks); `edit cache clean` timing out while renders run (a 48-min pass); and whether a cache that grows past what's left free should be cleaned sooner than the 15 GB floor (`edit status` warns now; no budget, per the Nov 19 rules-of-scale call).
+
 ## Deeper engineering (architectural / profiling)
 
 - **Move off Convex to Cloudflare D1 + Durable Objects**: the plan, starting with cutting `edit.libraryVersion`'s calls, is in `../D1_REWRITE.md`.

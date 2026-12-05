@@ -182,6 +182,32 @@ export function rootsOf(home: string, cache: string): Root[] {
   ];
 }
 
+/** Where a file here is, in a word a person reads: `cloud/proxies`, `export-chunks`, `previews`, `media`, `script copies`. */
+export function areaOf(cache: string, home: string, path: string): string {
+  if (path.startsWith(`${cache}/`)) {
+    const [top, second] = path.slice(cache.length + 1).split("/");
+    if (top === "cloud" && second !== undefined && path.slice(cache.length + 1).includes("/", "cloud/".length)) return `cloud/${second}`;
+    if (top !== undefined && /^[0-9a-f]{16}$/u.test(top)) return "previews";
+    return top ?? "cache";
+  }
+  if (path.startsWith(`${scriptsOf(home)}/`)) return "script copies";
+  if (path.startsWith(`${join(home, "media")}/`)) return "media";
+  return "other";
+}
+
+/** Bytes by area (`areaOf`) of `entries`, each file once however many names it has, the biggest first. */
+export function byArea(entries: Iterable<Entry>, cache: string, home: string): { area: string; bytes: number }[] {
+  const areas = new Map<string, number>();
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (seen.has(entry.file)) continue;
+    seen.add(entry.file);
+    const area = areaOf(cache, home, entry.path);
+    areas.set(area, (areas.get(area) ?? 0) + entry.bytes);
+  }
+  return [...areas].map(([area, bytes]) => ({ area, bytes })).sort((a, b) => b.bytes - a.bytes);
+}
+
 /**
  * Script mode's word on its copies (writer/streamed.ts sets it): with the disk `short()` of what's wanted, the copies
  * the cloud holds and nothing cuts from, given up oldest-unused first until it isn't, each told to `took` (its folder

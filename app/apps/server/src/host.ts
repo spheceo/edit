@@ -34,10 +34,12 @@ import { footageWhere } from "./footage_map.ts";
 import { bad, json } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
 import * as jobs from "./jobs.ts";
+import { byArea } from "./ledger.ts";
 import { memoryRecord } from "./memory_record.ts";
 import { join, parent } from "./paths.ts";
 import * as progress from "./progress.ts";
 import { shortId } from "./short_id.ts";
+import { diskHooks as storageDisk, keepFreeBytes, ledger } from "./storage.ts";
 import { appBundle, compiled } from "./update.ts";
 import { BUILD } from "./version.ts";
 import { closeWindow } from "./window.ts";
@@ -548,7 +550,20 @@ export function status(app: App): Record<string, unknown> {
     jobs: jobs.list(app.store.home).filter(jobs.live).length,
     memory: record,
     rss: process.memoryUsage().rss,
+    cache: cacheNow(app),
   };
+}
+
+/**
+ * What Edit holds on this computer (the ledger, kept up between the cleaner's passes) and the room on its disk, for
+ * `edit status` (Dec 5, #95: a Linux Edit's cache grew to 200 GB in a day and a half, free space 447 → 186 GB, and
+ * nothing said so). Null until the ledger is first counted, a minute after the start.
+ */
+function cacheNow(app: App): { bytes: number; free: number; keep_free: number; areas: { area: string; bytes: number }[] } | null {
+  const cache = app.store.cacheDir();
+  if (!ledger.covers(cache)) return null;
+  const areas = byArea(ledger.all(), cache, app.store.home);
+  return { bytes: areas.reduce((sum, one) => sum + one.bytes, 0), free: storageDisk.free(cache), keep_free: keepFreeBytes(cache), areas: areas.slice(0, 3) };
 }
 
 /** A running row's progress and time left, where they're measured (an export's, a full-quality upload's): `edit jobs`. */

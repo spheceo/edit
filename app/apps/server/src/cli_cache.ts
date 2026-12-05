@@ -156,6 +156,27 @@ export function heldText(held: HeldFiles[]): string[] {
   return lines;
 }
 
+/** What `edit status` is told of the cache (host.ts `cacheNow`). */
+export interface CacheNow {
+  bytes: number;
+  free: number;
+  keep_free: number;
+  areas: { area: string; bytes: number }[];
+}
+
+/**
+ * `edit status`'s line on what Edit holds here and the room left (#95: a cache grew to 200 GB in a day and a half,
+ * free space 447 → 186 GB, and nothing said so), said as a warning once Edit holds more than is left free on its disk,
+ * or the disk is short of what Edit keeps free: then where to look, and what frees it.
+ */
+export function cacheStatusLine(cache: CacheNow): string {
+  const areas = cache.areas.filter((one) => one.bytes >= 1e9).map((one) => `${one.area} ${size(one.bytes)}`);
+  const held = `Edit holds ${size(cache.bytes)} here${areas.length > 0 ? ` (${areas.join(", ")})` : ""} · ${size(cache.free)} free on its disk`;
+  if (cache.free < cache.keep_free) return `CACHE: ${held}, short of the ${size(cache.keep_free)} Edit keeps free: edit cache says what each project keeps and why; edit cache clean frees what's safe now`;
+  if (cache.bytes > cache.free) return `CACHE: ${held}, more than is left free: edit cache says what each project keeps and why; edit cache clean frees what's safe now`;
+  return held;
+}
+
 export function cleanText(done: Cleaned, project: string | null): string {
   const freed = `${project === null ? "Cleaned" : `${project}: let go of`} ${done.files} file${done.files === 1 ? "" : "s"}: ${size(done.bytes)} freed${done.kept === null || (done.held?.length ?? 0) > 0 ? "" : `; ${done.kept}`}`;
   const held = heldText(done.held ?? []);

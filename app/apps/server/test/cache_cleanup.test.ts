@@ -879,8 +879,9 @@ test("edit cache says what the cache holds by area and by project, each project'
     expect([duration("7d"), duration("36h"), duration("90m"), duration("2"), duration("soon")]).toEqual([7 * day, 36 * 3600_000, 90 * 60_000, 2 * day, null]);
     // One project let go by hand.
     const one = await cleanNow(app, { project: lately.id }, Date.now(), async () => null);
-    // Its footage (the proxy's blocks) counted as let go; its sound copy goes with it.
-    expect(one.bytes).toBe(1000);
+    // Its proxy's blocks and its sound copy, both counted as let go (#71: only its footage was counted, and a done
+    // project whose copies were mostly what its exports left read "0 B freed").
+    expect(one.bytes).toBe(2000);
     expect(lately.here()).toEqual({ sound: false, block: false, original: true });
   } finally {
     forget(store.home);
@@ -1113,4 +1114,68 @@ test("cleaned copies no project uses go at any pass once two hours old; one a pr
     forget(store.home);
     cleanup();
   }
+});
+
+test("a project let go by hand counts every copy of it that went, its exports' chunks too, and says why any stayed (#71)", async () => {
+  // kenobi, Dec 5: `edit cache clean --project` freed "0 B–3 MB" on done projects listed at 1.3–2 GB each.
+  const { store, app, cleanup } = fixtureHome("cache-evict-counts");
+  try {
+    const { id, paths } = await doneWithOriginals(store, "counted", 1);
+    const cache = store.cacheDir();
+    const old = (Date.now() - 20 * 24 * 3600 * 1000) / 1000;
+    const chunk = `${cache}/export-chunks/${id}/chunk-0001.mp4`;
+    fs.mkdirSync(chunk.slice(0, chunk.lastIndexOf("/")), { recursive: true });
+    fs.writeFileSync(chunk, Buffer.alloc(4000));
+    fs.utimesSync(chunk, old, old);
+    const done = await cleanNow(app, { project: id }, Date.now(), async () => ({ size: 1000 }));
+    expect(fs.existsSync(chunk)).toBe(false);
+    expect(paths.map((path) => fs.existsSync(path))).toEqual([false]);
+    expect(done.bytes).toBe(5000);
+    expect(done.files).toBe(2);
+    expect(done.kept).toBeNull();
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});
+
+test("edit cache says when a done project's copies stay with another project still in work, rather than that they go at the next pass (#71)", async () => {
+  const { store, app, cleanup } = fixtureHome("cache-view-shared");
+  try {
+    const day = 24 * 3600 * 1000;
+    // Two projects cut from the same Drive file: one done (a month untouched), one opened yesterday.
+    const done = await cloudProject(store, "same", null);
+    const live = store.create("again", { width: 1920, height: 1080, fps: 30 });
+    const project = structuredClone(live.project);
+    project.media = structuredClone(store.get(done.id)!.project.media);
+    await store.replace(project.id, null, project, "test");
+    markOpened(store.home, project.id, Date.now() - day);
+    const view = await cacheView(app);
+    const of = (id: string) => view.projects.find((one) => one.id === id)!;
+    expect(of(done.id).state).toBe("done");
+    expect(of(done.id).why).toMatch(/goes at the next pass.*; 0\.0 GB of it another project here still uses \(again, in work\): it stays with that one$/u);
+    // And a pass keeps them, as it said.
+    await cleanNow(app, {}, Date.now(), async () => null);
+    expect(done.here()).toEqual({ sound: true, block: true, original: true });
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});
+
+test("edit status says what Edit holds here, and warns with what to run once it's more than is left free (#95)", async () => {
+  const { cacheStatusLine } = await import("../src/cli_cache.ts");
+  const areas = [{ area: "cloud", bytes: 115e9 }, { area: "excerpts", bytes: 39e9 }, { area: "proxies", bytes: 2e8 }];
+  const calm = cacheStatusLine({ bytes: 30e9, free: 400e9, keep_free: 15e9, areas });
+  expect(calm).toStartWith("Edit holds");
+  expect(calm).toContain("cloud");
+  expect(calm).not.toContain("proxies");
+  expect(calm).not.toContain("edit cache clean");
+  const grown = cacheStatusLine({ bytes: 200e9, free: 186e9, keep_free: 15e9, areas });
+  expect(grown).toStartWith("CACHE:");
+  expect(grown).toContain("more than is left free");
+  expect(grown).toContain("edit cache clean");
+  const short = cacheStatusLine({ bytes: 20e9, free: 9e9, keep_free: 15e9, areas });
+  expect(short).toContain("short of the");
+  expect(short).toContain("edit cache clean");
 });

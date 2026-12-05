@@ -118,7 +118,7 @@ test("a clean here with nothing to carry it on (the agent's, an older Edit's) is
   }
 });
 
-test("a clean's chunks stay through cache passes, for room too, while they may be carried on; a week untouched they go", () => {
+test("a clean's chunks stay through cache passes, for room too, while a clean may carry on from them; a week untouched they go", () => {
   const f = fixtureHome("clean-chunks-cache");
   try {
     const cache = f.app.store.cacheDir();
@@ -133,12 +133,22 @@ test("a clean's chunks stay through cache passes, for room too, while they may b
     // An interrupted clean's, written 3 days ago; one nobody wrote to in 8.
     fs.utimesSync(workDir, now - 3 * day, now - 3 * day);
     fs.utimesSync(old, now - 8 * day, now - 8 * day);
-    // The disk short: a pass for room.
+    // The disk short, with a clean cut off by a restart still to carry on: a pass for room keeps its chunks.
     const free = spyOn(storage.diskHooks, "free").mockImplementation(() => 1);
     restore.push(() => free.mockRestore());
+    const key = leftRunning(f, "p1", { media: "m" });
     cleanCache(f.app, false, Date.now(), { freeBytes: 100e9, free: 1 });
     expect(fs.existsSync(`${workDir}/chunk-v7-0000-0123456789abcdef.mp4`)).toBe(true);
     expect(fs.existsSync(old)).toBe(false);
+    // Room still short and no clean on the table (Dec 5, #71: a day of re-cleans left 3.7 GB of chunks while a review
+    // waited for room): they go, the one written longest ago first; with room enough they'd have stayed.
+    jobs.end(f.home, key);
+    write(`${workDir}/chunk-v7-0001-0123456789abcdef.mp4`, "x".repeat(1000));
+    fs.utimesSync(workDir, now - 3 * day, now - 3 * day);
+    cleanCache(f.app, false, Date.now(), { freeBytes: 0, free: 1e12 });
+    expect(fs.existsSync(workDir)).toBe(true);
+    cleanCache(f.app, false, Date.now(), { freeBytes: 100e9, free: 1 });
+    expect(fs.existsSync(workDir)).toBe(false);
   } finally {
     f.cleanup();
   }

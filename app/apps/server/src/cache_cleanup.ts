@@ -63,8 +63,9 @@
 //   it and never while it's cut from (`ledger.scriptCopies`).
 //
 // - A clean's chunks (`clean-chunks/`, #72): what a clean cut off by a restart
-//   carries on from; never taken by a project's state nor for room, never while
-//   a clean holds them, gone a week after a clean last wrote there.
+//   carries on from; never taken by a project's state, never while a clean
+//   holds them, gone a week after a clean last wrote there, and for room (after
+//   nobody's copies) only once no clean is running or waiting to carry on (#71).
 //
 // The disk is kept with what Edit keeps free on it (storage.ts
 // `keepFreeBytes`: 15 GB); only with it under the
@@ -575,6 +576,16 @@ function pendingUploads(home: string): Set<string> | null {
     if (fs.existsSync(join(home, "jobs.json"))) return null;
   }
   return pending;
+}
+
+/** Whether a clean is running or waiting to carry on here (jobs.json): its chunks are what it carries on from. Unreadable: taken as one. */
+function cleanOnTable(home: string): boolean {
+  try {
+    const listed = JSON.parse(fs.readFileSync(join(home, "jobs.json"), "utf8")) as { kind?: string; state?: string }[];
+    return listed.some((job) => job.kind === "clean" && (job.state === "running" || job.state === "queued" || job.state === "waiting"));
+  } catch {
+    return fs.existsSync(join(home, "jobs.json"));
+  }
 }
 
 /** Bytes under `path`, each file once however many hard links it has (a proxy and its preview are one file). */
@@ -1357,8 +1368,8 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
   }
   // A clean's chunks (clean.ts `chunkDirOf`, `<cache>/clean-chunks/<source>/`, #72): what a clean cut off by a
   // restart or an update carries on from, and what a tweak re-cleans one chunk against, so never taken by a project's
-  // state nor for room (the ledger keeps them as Edit's own: `classifyCache`), never while a clean holds them (pinned),
-  // and gone a week after a clean last wrote there. Chunks an older removal code made go as the next clean of that
+  // state (the ledger keeps them as Edit's own: `classifyCache`), never while a clean holds them (pinned), gone a week
+  // after a clean last wrote there, and for room only once no clean is on the table (below). Chunks an older removal code made go as the next clean of that
   // source starts (the engine's `prune_other_versions`).
   const cleanChunks = join(cache, "clean-chunks");
   for (const name of yield* namesIn(cleanChunks)) {
@@ -1540,6 +1551,24 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
       for (const entry of [...(nobody?.files ?? [])].sort((a, b) => a.at - b.at)) {
         if (short() <= 0) break;
         if (tierOf(entry) !== 2 || confirmed.has(entry.path)) yield* take(entry);
+      }
+    }
+    // A clean's chunks, for room (Dec 5, #71: kenobi's day of re-cleans left 3.7 GB of them while a review export
+    // waited for room, and nothing could free them): what a clean cut off carries on from, so only once no clean is
+    // running or waiting to carry on here (the job table), never a folder a clean holds (pinned) nor one a clean used in
+    // the last hours (a tweak cleans again against it), the one written longest ago first. A clean asked again makes
+    // its chunks again.
+    if (short() > 0 && !cleanOnTable(app.store.home)) {
+      const folders: { path: string; at: number }[] = [];
+      for (const name of yield* namesIn(cleanChunks)) {
+        const stat = yield* statOf(join(cleanChunks, name));
+        if (stat?.isDirectory() === true && now - stat.mtimeMs >= COPY_RECENT) folders.push({ path: join(cleanChunks, name), at: stat.mtimeMs });
+      }
+      for (const folder of folders.sort((a, b) => a.at - b.at)) {
+        if (short() <= 0) break;
+        const before = report.bytes;
+        yield* remove(folder.path);
+        if (report.bytes > before) diag.info("cache", `gave up a clean's chunks for room (${((report.bytes - before) / 1e9).toFixed(2)} GB, ${folder.path}): no clean is running or waiting to carry on; a clean asked again makes them again`);
       }
     }
     scriptCopies();
@@ -2017,8 +2046,13 @@ export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Pr
   });
 }
 
-/** The ledger's kinds that are a project's footage. */
-const FOOTAGE: ReadonlySet<ledgerOf.Kind> = new Set<ledgerOf.Kind>(["original", "proxy", "pieces", "excerpts"]);
+/**
+ * A project's copies the cleaner may take: every evictable kind with a tier (its footage, and what its exports and
+ * renders left: chunks, smooth playback's and review copies, effects' renders). Until Dec 5 only its footage was counted
+ * and explained (#71: `edit cache clean --project` said "0 B–3 MB freed" on done projects listed at 1.3–2 GB, the rest
+ * neither counted as freed nor said as kept).
+ */
+const isCopy = (entry: Entry): boolean => entry.evictable && ledgerOf.tierOf(entry.kind) !== null;
 
 /** What `evictProject` did: the bytes of the project's footage that went, and why some stayed (null: none did). */
 export interface Evicted {
@@ -2041,14 +2075,14 @@ export interface HeldFiles {
 const NOT_SAID = "kept by the pass for a reason it didn't say (see edit log grep=cache)";
 
 /**
- * The footage of `entries` that `owns` and that stayed (still in the ledger: a pass forgets each file it takes), by why
+ * The copies of `entries` that `owns` and that stayed (still in the ledger: a pass forgets each file it takes), by why
  * (`Limits.why`), the most bytes first, each with two example paths.
  */
 function* heldOf(entries: Entry[], why: Map<string, string>, owns: (entry: Entry) => boolean): Steps<HeldFiles[]> {
   const out = new Map<string, HeldFiles>();
   for (const entry of entries) {
     yield BREATH;
-    if (!entry.evictable || !FOOTAGE.has(entry.kind) || !owns(entry) || ledger.get(entry.path) === undefined) continue;
+    if (!isCopy(entry) || !owns(entry) || ledger.get(entry.path) === undefined) continue;
     const reason = why.get(entry.path) ?? NOT_SAID;
     const one = out.get(reason) ?? { why: reason, files: 0, bytes: 0, examples: [] };
     one.files += 1;
@@ -2083,13 +2117,13 @@ export function evictProject(app: App, id: string, now = Date.now(), head?: (key
     const confirmed = await confirmOriginals(app, entries, done, now, head, evict);
     const why = new Map<string, string>();
     await cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed, evict, why }, done);
-    // Its own footage that went (the pass may take others' let-go copies beside it, as the hourly pass would).
+    // Its own copies that went (the pass may take others' let-go copies beside it, as the hourly pass would).
     const breathe = thread.breather();
     let freed = 0;
     let files = 0;
     for (const entry of entries) {
       await breathe();
-      if (!entry.owners.includes(id) || !entry.evictable || !FOOTAGE.has(entry.kind)) continue;
+      if (!entry.owners.includes(id) || !isCopy(entry)) continue;
       // The pass forgets each file it takes from the ledger (it was handed the ledger's own entries).
       if (ledger.get(entry.path) === undefined) {
         freed += entry.bytes;
@@ -2135,18 +2169,8 @@ export interface CacheView {
   projects: Held[];
 }
 
-/** Where a file here is, in a word a person reads: `cloud/proxies`, `export-chunks`, `previews`, `media`, `script copies`. */
-export function areaOf(cache: string, home: string, path: string): string {
-  if (path.startsWith(`${cache}/`)) {
-    const [top, second] = path.slice(cache.length + 1).split("/");
-    if (top === "cloud" && second !== undefined && path.slice(cache.length + 1).includes("/", "cloud/".length)) return `cloud/${second}`;
-    if (top !== undefined && /^[0-9a-f]{16}$/u.test(top)) return "previews";
-    return top ?? "cache";
-  }
-  if (path.startsWith(`${ledgerOf.scriptsOf(home)}/`)) return "script copies";
-  if (path.startsWith(`${join(home, "media")}/`)) return "media";
-  return "other";
-}
+/** Where a file here is, in a word a person reads (ledger.ts). */
+export const areaOf = ledgerOf.areaOf;
 
 /** What keeps a project's copies here, or when they go (the rules at the top, in a line). */
 function whyOf(standing: Standing | undefined, project: UsedProject | undefined, now: number): string {
@@ -2179,6 +2203,13 @@ export function cacheView(app: App, now = Date.now()): Promise<CacheView> {
       const standing = inUse === null ? new Map<string, Standing>() : standings(app, inUse, doneLately, now);
       const areas = new Map<string, number>();
       const owned = new Map<string, { bytes: number; copies: number }>();
+      // A let-go project's copies another project here still keeps (in work or idle): they stay with that one (`survey`),
+      // so the listing says so rather than "goes at the next pass" (#71, kenobi Dec 5: every done project listed at
+      // 1.3–2 GB freed 0 B, each told "another project not let go uses it too" only once it was cleaned).
+      const sharedKept = new Map<string, { bytes: number; with: Set<string> }>();
+      // A clean's chunks (no project's): they go for room once no clean is on the table (`cleanSteps`).
+      const chunksDir = `${join(cache, "clean-chunks")}/`;
+      let cleanChunkBytes = 0;
       const seen = new Set<string>();
       let bytes = 0;
       for (const entry of entries) {
@@ -2186,6 +2217,7 @@ export function cacheView(app: App, now = Date.now()): Promise<CacheView> {
         if (!seen.has(entry.file)) {
           seen.add(entry.file);
           bytes += entry.bytes;
+          if (entry.path.startsWith(chunksDir)) cleanChunkBytes += entry.bytes;
           const area = areaOf(cache, home, entry.path);
           areas.set(area, (areas.get(area) ?? 0) + entry.bytes);
         }
@@ -2195,10 +2227,24 @@ export function cacheView(app: App, now = Date.now()): Promise<CacheView> {
           seen.add(key);
           const one = owned.get(owner) ?? { bytes: 0, copies: 0 };
           one.bytes += entry.bytes;
-          if (entry.evictable && ledgerOf.tierOf(entry.kind) !== null) one.copies += entry.bytes;
+          if (isCopy(entry)) one.copies += entry.bytes;
           owned.set(owner, one);
+          const kept = isCopy(entry) && owner !== "" && (standing.get(owner)?.state ?? "done") === "done" ? entry.owners.filter((other) => other !== owner && (standing.get(other)?.state ?? "done") !== "done") : [];
+          if (kept.length > 0) {
+            const shared = sharedKept.get(owner) ?? { bytes: 0, with: new Set<string>() };
+            shared.bytes += entry.bytes;
+            for (const other of kept) shared.with.add(other);
+            sharedKept.set(owner, shared);
+          }
         }
       }
+      /** "; 1.4 GB of it another project here still uses (2wlkd, in work): it stays with that one". */
+      const sharedWhy = (id: string): string => {
+        const shared = sharedKept.get(id);
+        if (shared === undefined) return "";
+        const others = [...shared.with].slice(0, 3).map((other) => `${names.get(other) ?? other}, ${standing.get(other)?.state === "idle" ? "idle" : "in work"}`);
+        return `; ${(shared.bytes / 1e9).toFixed(1)} GB of it ${shared.with.size === 1 ? "another project here still uses" : `${shared.with.size} projects here still use`} (${others.join("; ")}${shared.with.size > 3 ? "; …" : ""}): it stays with ${shared.with.size === 1 ? "that one" : "them"}`;
+      };
       const projects: Held[] = [...owned].map(([id, one]) => {
         const at = id === "" ? undefined : standing.get(id);
         return {
@@ -2209,7 +2255,7 @@ export function cacheView(app: App, now = Date.now()): Promise<CacheView> {
           last: at?.last ?? 0,
           opened: at?.opened ?? 0,
           // Only what's Edit's to take goes (#71 follow-up: 16 GB said to go "when room is short" was never Edit's to take).
-          why: id === "" ? (one.copies === 0 ? "no project here uses these, but none are copies Edit takes (its own state, or files brought in): kept" : `${whyOf(undefined, undefined, now)}${one.copies < one.bytes ? ` (the rest isn't Edit's to take: its own state, or files brought in)` : ""}`) : at === undefined ? "a project no longer here: goes at the next pass" : whyOf(at, inUse?.projects.get(id), now),
+          why: id === "" ? `${one.copies === 0 ? "no project here uses these, but none are copies Edit takes (its own state, or files brought in): kept" : `${whyOf(undefined, undefined, now)}${one.copies < one.bytes ? ` (the rest isn't Edit's to take: its own state, or files brought in)` : ""}`}${cleanChunkBytes >= 1e8 ? `; ${(cleanChunkBytes / 1e9).toFixed(1)} GB of it a clean's chunks: they go when room is short and no clean is running or waiting to carry on` : ""}` : `${at === undefined ? "a project no longer here: goes at the next pass" : whyOf(at, inUse?.projects.get(id), now)}${sharedWhy(id)}`,
         };
       });
       projects.sort((a, b) => b.bytes - a.bytes);

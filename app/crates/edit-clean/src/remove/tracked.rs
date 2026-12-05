@@ -1,0 +1,560 @@
+//! A see-through watermark that moves (#80, Dec 5): a translucent police-cap logo, ~17% × 20% of
+//! the frame, wandering over the whole of 5z2se's m9 for 37 minutes, boxed by hand second by
+//! second. Every fill left a patch the size of the logo (the model a dark smear, smooth a soft
+//! block, texture a tiled pattern) and `=math` did nothing on a hand box. The picture is still
+//! there under a see-through mark, so it can be taken back exactly as for a static logo
+//! (`overlay.rs`): `seen = (1 - a) * real + a * colour`, undone per pixel.
+//!
+//! Learning `a` (the mark's opacity, per pixel of the mark) and its colour needs the mark at the
+//! same place in many frames with different scenes behind it. A moving mark gives exactly that:
+//! cropped where it is in each sampled frame, every crop has the mark at the same spot over a
+//! different piece of scene. Across the crops, a pixel the mark covers varies `(1 - a)` times as
+//! much as the scene does (`a = 1 - spread / scene spread`), and its average sits `a` of the way
+//! from the scene's average to the mark's colour; both estimates are combined. The hand boxes
+//! are loose (a second of drift, ±10 px), so the crops are lined up on the mark itself first:
+//! each is moved to where its fine detail best matches the mark's shape as learned so far, and
+//! the shape learned again, a few rounds.
+//!
+//! In each frame the mark is found inside its box the same way, and undone where it's found.
+//! A frame where the mark isn't clearly there (faded, off its box) is left alone: undoing a mark
+//! that isn't there would darken the scene in its shape. A mark that's nearly opaque (`OPAQUE`),
+//! or a fit that doesn't take it out of the crops it learned from, isn't `confident`: the
+//! pipeline fills those with the model as before.
+
+use crate::{Frame, Gray};
+
+type Rect = (usize, usize, usize, usize);
+
+/// Fewest crops to learn a mark from.
+const MIN_CROPS: usize = 10;
+/// Opacity above which a pixel is filled rather than undone (as `overlay.rs`).
+const MAX_ALPHA: f32 = 0.85;
+/// A mark whose most opaque tenth reaches this is solid, not see-through.
+const OPAQUE: f32 = 0.8;
+/// Opacity below this is the scene, not the mark (what a pixel's spread varies by on its own).
+const FLOOR: f32 = 0.08;
+/// Radius of the blur whose difference is a crop's fine detail (what's lined up on).
+const DETAIL_R: usize = 3;
+/// How well a frame's detail must match the mark's to count as the mark being there, against
+/// how well it matched in the crops it was learned from.
+const PRESENT: f32 = 0.35;
+
+/// A learned moving mark.
+pub struct TrackedMark {
+    /// Template size, luma px (the hand boxes' usual size).
+    tw: usize,
+    th: usize,
+    /// Opacity per template pixel.
+    alpha: Vec<f32>,
+    /// The mark's colour (Y, Cb, Cr).
+    colour: [f32; 3],
+    /// Template pixels with fine detail to line up on: (dx, dy, weight).
+    detail: Vec<(usize, usize, f32)>,
+    /// Typical match of a lined-up crop, for `PRESENT`.
+    typical_match: f32,
+    /// Learned well enough to undo: see-through, and taken out of its own crops.
+    pub confident: bool,
+}
+
+impl TrackedMark {
+    /// Learn a mark from `frames` (sampled across the video) and the hand boxes it was in:
+    /// `(start, end, box)` in these frames' pixels. `None` when too few frames fall in a box.
+    pub fn fit(frames: &[Frame], boxes: &[(f64, f64, Rect)]) -> Option<TrackedMark> {
+        let first = frames.first()?;
+        let (w, h) = (first.w, first.h);
+        if boxes.is_empty() {
+            return None;
+        }
+        // The mark's size: the tightest boxes' (a box drawn round a second of drift is wider).
+        let mut ws: Vec<usize> = boxes.iter().map(|b| b.2 .2 - b.2 .0).collect();
+        let mut hs: Vec<usize> = boxes.iter().map(|b| b.2 .3 - b.2 .1).collect();
+        ws.sort_unstable();
+        hs.sort_unstable();
+        let (tw, th) = (ws[ws.len() / 10], hs[hs.len() / 10]);
+        if tw < 12 || th < 12 {
+            return None;
+        }
+        let base = search_base(tw, th);
+        // Crops of each sampled frame in a box: (frame, where the mark would be were it
+        // centred in its box, how far off it may be).
+        let mut crops: Vec<(&Frame, (isize, isize), usize)> = vec![];
+        for f in frames {
+            let t = f.pts.seconds();
+            if let Some(b) = boxes.iter().find(|b| t >= b.0 && t < b.1) {
+                crops.push((f, centred(b.2, tw, th), slack(b.2, tw, th) + base));
+            }
+        }
+        if crops.len() < MIN_CROPS {
+            return None;
+        }
+        let mut mark = TrackedMark {
+            tw,
+            th,
+            alpha: vec![0.0; tw * th],
+            colour: [235.0, 128.0, 128.0],
+            detail: vec![],
+            typical_match: 0.0,
+            confident: false,
+        };
+        // First from the tight boxes alone (their mark is about where its box is), then every
+        // crop lined up on what that learned, and again.
+        let tight: Vec<(&Frame, (isize, isize))> = crops
+            .iter()
+            .filter(|c| c.2 <= base + tw.min(th) / 8)
+            .map(|c| (c.0, c.1))
+            .collect();
+        let mut lined: Vec<(&Frame, (isize, isize))> = if tight.len() >= MIN_CROPS {
+            tight
+        } else {
+            crops.iter().map(|c| (c.0, c.1)).collect()
+        };
+        for _ in 0..4 {
+            mark.learn(&lined, w, h);
+            lined = crops
+                .iter()
+                .map(|c| (c.0, mark.locate(c.0, c.1, c.2).map_or(c.1, |(o, _)| o)))
+                .collect();
+        }
+        mark.learn(&lined, w, h);
+        // How well lined-up crops match, and whether undoing takes the mark out of them.
+        let mut matches = vec![];
+        let (mut before, mut after) = (0f64, 0f64);
+        for &(f, o) in &lined {
+            let seen = mark.score(&detail_of(f), w, o);
+            matches.push(seen);
+            let mut g = f.clone();
+            mark.undo(&mut g, o);
+            before += f64::from(seen.max(0.0));
+            after += f64::from(mark.score(&detail_of(&g), w, o).max(0.0));
+        }
+        matches.sort_by(f32::total_cmp);
+        mark.typical_match = matches[matches.len() / 2];
+        let mut sorted = mark.alpha.clone();
+        sorted.sort_by(f32::total_cmp);
+        let p90 = sorted[sorted.len() * 9 / 10];
+        let p99 = sorted[sorted.len() * 99 / 100];
+        mark.confident = mark.typical_match > 0.0
+            && p99 >= 0.12
+            && p90 < OPAQUE
+            && before > 0.0
+            && after < before * 0.35;
+        Some(mark)
+    }
+
+    /// Learn opacity and colour from the crops at `offsets`.
+    fn learn(&mut self, crops: &[(&Frame, (isize, isize))], w: usize, h: usize) {
+        let (tw, th) = (self.tw, self.th);
+        let n = crops.len() as f32;
+        let mut sum = vec![0f32; tw * th];
+        let mut sq = vec![0f32; tw * th];
+        let mut cnt = vec![0f32; tw * th];
+        let mut csum = vec![[0f32; 2]; tw * th];
+        for &(f, (ox, oy)) in crops {
+            for ty in 0..th {
+                let y = oy + ty as isize;
+                if y < 0 || y >= h as isize {
+                    continue;
+                }
+                for tx in 0..tw {
+                    let x = ox + tx as isize;
+                    if x < 0 || x >= w as isize {
+                        continue;
+                    }
+                    let (x, y) = (x as usize, y as usize);
+                    let v = f32::from(f.y[y * w + x]);
+                    let j = ty * tw + tx;
+                    sum[j] += v;
+                    sq[j] += v * v;
+                    cnt[j] += 1.0;
+                    let c = (y / 2) * w + (x & !1);
+                    csum[j][0] += f32::from(f.uv[c]);
+                    csum[j][1] += f32::from(f.uv[c + 1]);
+                }
+            }
+        }
+        let mean: Vec<f32> = (0..tw * th).map(|j| sum[j] / cnt[j].max(1.0)).collect();
+        let spread: Vec<f32> = (0..tw * th)
+            .map(|j| {
+                (sq[j] / cnt[j].max(1.0) - mean[j] * mean[j])
+                    .max(0.0)
+                    .sqrt()
+            })
+            .collect();
+        // The scene's own spread and average: the pixels that vary most are the mark-free ones.
+        let mut by_spread: Vec<usize> = (0..tw * th).filter(|&j| cnt[j] >= n * 0.8).collect();
+        if by_spread.len() < 16 {
+            return;
+        }
+        by_spread.sort_by(|&a, &b| spread[b].total_cmp(&spread[a]));
+        let top = &by_spread[..(by_spread.len() / 5).max(8)];
+        let scene_spread = top.iter().map(|&j| spread[j]).sum::<f32>() / top.len() as f32;
+        let scene_mean = top.iter().map(|&j| mean[j]).sum::<f32>() / top.len() as f32;
+        let scene_uv = [0, 1].map(|c| {
+            top.iter()
+                .map(|&j| csum[j][c] / cnt[j].max(1.0))
+                .sum::<f32>()
+                / top.len() as f32
+        });
+        if scene_spread < 4.0 {
+            return;
+        }
+        let by_spread_alpha: Vec<f32> = spread
+            .iter()
+            .map(|&s| (1.0 - s / scene_spread).clamp(0.0, 0.95))
+            .collect();
+        // The scene's average behind each pixel: its mark-free neighbours' (a static mark's
+        // pixels each have their own scene behind them; one level for all left a third of a
+        // see-through box on, Dec 5).
+        let free: Vec<bool> = by_spread_alpha.iter().map(|&a| a < 0.15).collect();
+        let reach = (tw.min(th) / 6).max(6);
+        let near_y = local_avg(&mean, &free, tw, th, reach, scene_mean);
+        let near_u = local_avg(
+            &(0..tw * th)
+                .map(|j| csum[j][0] / cnt[j].max(1.0))
+                .collect::<Vec<_>>(),
+            &free,
+            tw,
+            th,
+            reach,
+            scene_uv[0],
+        );
+        let near_v = local_avg(
+            &(0..tw * th)
+                .map(|j| csum[j][1] / cnt[j].max(1.0))
+                .collect::<Vec<_>>(),
+            &free,
+            tw,
+            th,
+            reach,
+            scene_uv[1],
+        );
+        // The mark's colour: where it's clearly on, what its averages point to.
+        let colour_of = |avg: &dyn Fn(usize) -> f32, scene: &[f32]| {
+            let mut c: Vec<f32> = (0..tw * th)
+                .filter(|&j| by_spread_alpha[j] >= 0.3)
+                .map(|j| {
+                    let a = by_spread_alpha[j];
+                    (avg(j) - (1.0 - a) * scene[j]) / a
+                })
+                .collect();
+            if c.len() < 8 {
+                return None;
+            }
+            c.sort_by(f32::total_cmp);
+            Some(c[c.len() / 2].clamp(0.0, 255.0))
+        };
+        let colour_y = colour_of(&|j| mean[j], &near_y).unwrap_or(self.colour[0]);
+        let colour_u = colour_of(&|j| csum[j][0] / cnt[j].max(1.0), &near_u).unwrap_or(128.0);
+        let colour_v = colour_of(&|j| csum[j][1] / cnt[j].max(1.0), &near_v).unwrap_or(128.0);
+        self.colour = [colour_y, colour_u, colour_v];
+        // From the averages too, weighted by how sure each is (the average's error is the
+        // scene's spread over √n; the spread's ~1/√(2n) of itself).
+        let alpha: Vec<f32> = (0..tw * th)
+            .map(|j| {
+                let a_spread = by_spread_alpha[j];
+                let gap = colour_y - near_y[j];
+                if gap.abs() < 20.0 {
+                    return a_spread;
+                }
+                let a_mean = ((mean[j] - near_y[j]) / gap).clamp(0.0, 0.95);
+                let var_mean = (scene_spread / gap).powi(2) / n;
+                let var_spread = 1.0 / (2.0 * n);
+                (a_mean / var_mean + a_spread / var_spread) / (1.0 / var_mean + 1.0 / var_spread)
+            })
+            .collect();
+        // Settle the speckle: a pixel's opacity is its 3×3 median, and the scene's own wobble
+        // (`FLOOR`) is no mark.
+        let mut settled = vec![0f32; tw * th];
+        for ty in 0..th {
+            for tx in 0..tw {
+                let mut v = [0f32; 9];
+                let mut k = 0;
+                for dy in [-1isize, 0, 1] {
+                    for dx in [-1isize, 0, 1] {
+                        let (x, y) = (
+                            (tx as isize + dx).clamp(0, tw as isize - 1) as usize,
+                            (ty as isize + dy).clamp(0, th as isize - 1) as usize,
+                        );
+                        v[k] = alpha[y * tw + x];
+                        k += 1;
+                    }
+                }
+                v.sort_by(f32::total_cmp);
+                settled[ty * tw + tx] = if v[4] < FLOOR { 0.0 } else { v[4] };
+            }
+        }
+        self.alpha = settled;
+        // Its fine detail, to line frames up on.
+        let g = Gray {
+            w: tw,
+            h: th,
+            px: self.alpha.iter().map(|&a| (a * 255.0) as u8).collect(),
+        };
+        let d = detail_gray(&g);
+        let mut mags: Vec<f32> = d.iter().map(|v| v.abs()).collect();
+        mags.sort_by(f32::total_cmp);
+        let cut = mags[mags.len() * 4 / 5].max(2.0);
+        self.detail = (0..tw * th)
+            .filter(|&j| d[j].abs() >= cut)
+            .map(|j| (j % tw, j / tw, d[j]))
+            .collect();
+    }
+
+    /// How well `detail` (a frame's, `w` wide) matches the mark's with its top-left at `o`:
+    /// normalised correlation over the mark's detailed pixels.
+    fn score(&self, detail: &[f32], w: usize, o: (isize, isize)) -> f32 {
+        let h = detail.len() / w.max(1);
+        let (mut sxy, mut sxx, mut syy) = (0f32, 0f32, 0f32);
+        for &(tx, ty, v) in &self.detail {
+            let (x, y) = (o.0 + tx as isize, o.1 + ty as isize);
+            if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
+                continue;
+            }
+            let f = detail[y as usize * w + x as usize];
+            sxy += f * v;
+            sxx += f * f;
+            syy += v * v;
+        }
+        if sxx <= 0.0 || syy <= 0.0 {
+            return 0.0;
+        }
+        sxy / (sxx * syy).sqrt()
+    }
+
+    /// Where the mark is in `f` within `search` of top-left `at`, and how well it matches.
+    fn locate(
+        &self,
+        f: &Frame,
+        at: (isize, isize),
+        search: usize,
+    ) -> Option<((isize, isize), f32)> {
+        if self.detail.is_empty() {
+            return None;
+        }
+        // Only the part of the frame searched, for its detail.
+        let s = search as isize;
+        let (x0, y0) = (
+            (at.0 - s - DETAIL_R as isize * 2).max(0),
+            (at.1 - s - DETAIL_R as isize * 2).max(0),
+        );
+        let x1 = (at.0 + self.tw as isize + s + DETAIL_R as isize * 2).min(f.w as isize);
+        let y1 = (at.1 + self.th as isize + s + DETAIL_R as isize * 2).min(f.h as isize);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let (cw, ch) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let mut g = Gray {
+            w: cw,
+            h: ch,
+            px: vec![0; cw * ch],
+        };
+        for y in 0..ch {
+            let row = (y0 as usize + y) * f.w + x0 as usize;
+            g.px[y * cw..(y + 1) * cw].copy_from_slice(&f.y[row..row + cw]);
+        }
+        let d = detail_gray(&g);
+        let mut best = ((at.0, at.1), f32::MIN);
+        // Every other place first, then around the best.
+        for dy in (-s..=s).step_by(2) {
+            for dx in (-s..=s).step_by(2) {
+                let o = (at.0 + dx - x0, at.1 + dy - y0);
+                let sc = self.score(&d, cw, o);
+                if sc > best.1 {
+                    best = ((at.0 + dx, at.1 + dy), sc);
+                }
+            }
+        }
+        let c = best.0;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let o = (c.0 + dx - x0, c.1 + dy - y0);
+                let sc = self.score(&d, cw, o);
+                if sc > best.1 {
+                    best = ((c.0 + dx, c.1 + dy), sc);
+                }
+            }
+        }
+        Some(best)
+    }
+
+    /// Undo the mark in `f` with its top-left at `o`.
+    fn undo(&self, f: &mut Frame, o: (isize, isize)) {
+        let (w, h) = (f.w, f.h);
+        let [cy, cu, cv] = self.colour;
+        for ty in 0..self.th {
+            let y = o.1 + ty as isize;
+            if y < 0 || y >= h as isize {
+                continue;
+            }
+            for tx in 0..self.tw {
+                let x = o.0 + tx as isize;
+                if x < 0 || x >= w as isize {
+                    continue;
+                }
+                let a = self.alpha[ty * self.tw + tx].min(MAX_ALPHA);
+                if a <= 0.0 {
+                    continue;
+                }
+                let i = y as usize * w + x as usize;
+                f.y[i] = ((f32::from(f.y[i]) - a * cy) / (1.0 - a))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+        // Chroma at half size: each pair's opacity is its 2×2 luma pixels' average.
+        for ty in (0..self.th).step_by(2) {
+            let y = o.1 + ty as isize;
+            if y < 0 || y + 1 >= h as isize || y % 2 != 0 {
+                continue;
+            }
+            for tx in (0..self.tw).step_by(2) {
+                let x = o.0 + tx as isize;
+                if x < 0 || x + 1 >= w as isize || x % 2 != 0 {
+                    continue;
+                }
+                let at = |dx: usize, dy: usize| {
+                    let (ax, ay) = ((tx + dx).min(self.tw - 1), (ty + dy).min(self.th - 1));
+                    self.alpha[ay * self.tw + ax]
+                };
+                let a = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.0).min(MAX_ALPHA);
+                if a <= 0.0 {
+                    continue;
+                }
+                let c = (y as usize / 2) * w + x as usize;
+                f.uv[c] = ((f32::from(f.uv[c]) - a * cu) / (1.0 - a))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                f.uv[c + 1] = ((f32::from(f.uv[c + 1]) - a * cv) / (1.0 - a))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    /// What was learned, for logs: size, colour, opacity at its most opaque, whether undone.
+    pub fn describe(&self) -> String {
+        let mut a = self.alpha.clone();
+        a.sort_by(f32::total_cmp);
+        let on = a.iter().filter(|&&v| v > 0.0).count();
+        format!(
+            "{}x{} mark, colour Y{:.0} Cb{:.0} Cr{:.0}, opacity p90 {:.2} p99 {:.2} over {} px, match {:.2}, {}",
+            self.tw,
+            self.th,
+            self.colour[0],
+            self.colour[1],
+            self.colour[2],
+            a[a.len() * 9 / 10],
+            a[a.len() * 99 / 100],
+            on,
+            self.typical_match,
+            if self.confident { "undone" } else { "filled" }
+        )
+    }
+
+    /// Take the mark out of `f`, looked for around its hand box `bbox`. False (and `f` left as
+    /// it is) when the mark isn't clearly there.
+    pub fn apply(&self, f: &mut Frame, bbox: Rect) -> bool {
+        let base = search_base(self.tw, self.th);
+        let search = slack(bbox, self.tw, self.th) + base;
+        let Some((o, sc)) = self.locate(f, centred(bbox, self.tw, self.th), search) else {
+            return false;
+        };
+        if sc < PRESENT * self.typical_match {
+            return false;
+        }
+        self.undo(f, o);
+        true
+    }
+}
+
+/// The average of `values` over the `keep` pixels within `r` of each pixel (`or` where none are).
+fn local_avg(values: &[f32], keep: &[bool], w: usize, h: usize, r: usize, or: f32) -> Vec<f32> {
+    let mut sum = vec![0f64; (w + 1) * (h + 1)];
+    let mut cnt = vec![0u32; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let (mut rs, mut rc) = (0f64, 0u32);
+        for x in 0..w {
+            if keep[y * w + x] {
+                rs += f64::from(values[y * w + x]);
+                rc += 1;
+            }
+            let i = (y + 1) * (w + 1) + x + 1;
+            sum[i] = sum[i - (w + 1)] + rs;
+            cnt[i] = cnt[i - (w + 1)] + rc;
+        }
+    }
+    (0..w * h)
+        .map(|j| {
+            let (x, y) = (j % w, j / w);
+            let (xa, ya, xb, yb) = (
+                x.saturating_sub(r),
+                y.saturating_sub(r),
+                (x + r + 1).min(w),
+                (y + r + 1).min(h),
+            );
+            let at = |xx: usize, yy: usize| yy * (w + 1) + xx;
+            let s = sum[at(xb, yb)] + sum[at(xa, ya)] - sum[at(xb, ya)] - sum[at(xa, yb)];
+            let c = cnt[at(xb, yb)] + cnt[at(xa, ya)] - cnt[at(xb, ya)] - cnt[at(xa, yb)];
+            if c == 0 {
+                or
+            } else {
+                (s / f64::from(c)) as f32
+            }
+        })
+        .collect()
+}
+
+/// How far past its box's slack a mark is looked for: the template is the tightest boxes', a
+/// little larger than the mark, so the slack alone falls short of a box's edge.
+fn search_base(tw: usize, th: usize) -> usize {
+    ((tw.min(th) as f32 * 0.25).round() as usize).clamp(6, 40)
+}
+
+/// Top-left of a `tw`×`th` mark centred in box `b`.
+fn centred(b: Rect, tw: usize, th: usize) -> (isize, isize) {
+    (
+        (b.0 + b.2) as isize / 2 - tw as isize / 2,
+        (b.1 + b.3) as isize / 2 - th as isize / 2,
+    )
+}
+
+/// How far a `tw`×`th` mark may sit off the centre of box `b`.
+fn slack(b: Rect, tw: usize, th: usize) -> usize {
+    ((b.2 - b.0).saturating_sub(tw) / 2).max((b.3 - b.1).saturating_sub(th) / 2)
+}
+
+/// A frame's fine luma detail: each pixel less the average around it.
+fn detail_of(f: &Frame) -> Vec<f32> {
+    detail_gray(&Gray {
+        w: f.w,
+        h: f.h,
+        px: f.y.clone(),
+    })
+}
+
+fn detail_gray(g: &Gray) -> Vec<f32> {
+    let (w, h) = (g.w, g.h);
+    let r = DETAIL_R;
+    // Box blur through an integral image.
+    let mut integral = vec![0u32; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let mut row = 0u32;
+        for x in 0..w {
+            row += u32::from(g.px[y * w + x]);
+            integral[(y + 1) * (w + 1) + x + 1] = integral[y * (w + 1) + x + 1] + row;
+        }
+    }
+    let mut out = vec![0f32; w * h];
+    for y in 0..h {
+        let (ya, yb) = (y.saturating_sub(r), (y + r + 1).min(h));
+        for x in 0..w {
+            let (xa, xb) = (x.saturating_sub(r), (x + r + 1).min(w));
+            let s = integral[yb * (w + 1) + xb] + integral[ya * (w + 1) + xa]
+                - integral[ya * (w + 1) + xb]
+                - integral[yb * (w + 1) + xa];
+            let n = ((yb - ya) * (xb - xa)) as f32;
+            out[y * w + x] = f32::from(g.px[y * w + x]) - s as f32 / n;
+        }
+    }
+    out
+}

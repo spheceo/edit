@@ -48,7 +48,7 @@ pub use remove::{
     parse_custom_region, parse_override, parse_range_override, parse_time, smooth_fill_region,
     smooth_fill_temporal, texture_fill_region, texture_fill_temporal, ComputeDevice, CustomRegion,
     Method, RemovePlan, Remover, SmoothOptions, SmoothQueue, SmoothRemover, Subtitles,
-    TimeRangeOverride,
+    TimeRangeOverride, TrackedMark,
 };
 
 use std::path::PathBuf;

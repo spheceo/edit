@@ -406,7 +406,6 @@ fn a_faint_static_watermark_is_found_without_ocr() {
 // ---- removal ---------------------------------------------------------------------------------
 
 /// Mean absolute luma error of `got` against `want` inside `r`.
-#[allow(dead_code)]
 fn luma_err(got: &Frame, want: &Frame, r: Rect) -> f64 {
     let mut s = 0.0;
     for y in r.1..r.3 {
@@ -443,38 +442,240 @@ fn manual(
 }
 
 /// #68: auto filled hand-drawn boxes with math or texture and left a ghost, black splotches and a
-/// mirrored word; the summary said which method went where.
+/// mirrored word; the summary said which method went where. Now a see-through mark under a hand
+/// box is learned from the frames and undone only when that takes it out of them; an opaque one
+/// is filled (smooth without the model); texture never mirrors in what's beside a hand box.
 #[test]
-fn auto_never_mirrors_or_unblends_a_hand_drawn_box_and_says_what_it_did() {
+fn auto_on_a_hand_drawn_box_undoes_a_see_through_mark_and_fills_an_opaque_one() {
     let (w, h) = (320, 180);
-    let clean: Vec<Frame> = (0..30)
+    let clean: Vec<Frame> = (0..45)
         .map(|k| moving_scene(w, h, k as f64 / 10.0))
         .collect();
-    let (frames, mark) = watermarked(w, h, (60, 140), 0.45, &clean);
-    let opts = RemoveOptions {
-        custom_regions: vec![manual(
-            [
-                (mark.0 - 4) as f64,
-                (mark.1 - 4) as f64,
-                (mark.2 + 4) as f64,
-                (mark.3 + 4) as f64,
-            ],
-            0.0,
-            3.0,
-            None,
-        )],
-        ..RemoveOptions::default()
+    for (alpha, undone) in [(0.45, true), (1.0, false)] {
+        let (frames, mark) = watermarked(w, h, (60, 140), alpha, &clean);
+        let opts = RemoveOptions {
+            custom_regions: vec![manual(
+                [
+                    (mark.0 - 6) as f64,
+                    (mark.1 - 6) as f64,
+                    (mark.2 + 6) as f64,
+                    (mark.3 + 6) as f64,
+                ],
+                0.0,
+                4.5,
+                None,
+            )],
+            ..RemoveOptions::default()
+        };
+        let (dets, plan) = opts.resolve(&[], (w, h)).unwrap();
+        let refs: Vec<&Detection> = dets.iter().collect();
+        let mut p =
+            FramePipeline::new((w, h), &frames, &refs, plan, SmoothOptions::default(), None)
+                .unwrap();
+        let out = run(&mut p, &frames);
+        let stats = p.stats();
+        let region = stats.regions.get("custom1").copied().unwrap_or_default();
+        assert_eq!(stats.texture, 0, "{stats:?}");
+        if undone {
+            assert!(
+                region.math > 0 && region.smooth == 0,
+                "alpha {alpha}: {stats:?}"
+            );
+            let err = out
+                .iter()
+                .zip(&clean)
+                .map(|(o, c)| luma_err(o, c, mark))
+                .sum::<f64>()
+                / out.len() as f64;
+            let before = frames
+                .iter()
+                .zip(&clean)
+                .map(|(f, c)| luma_err(f, c, mark))
+                .sum::<f64>()
+                / out.len() as f64;
+            // Against the same box filled smooth.
+            let mut opts = opts.clone();
+            opts.custom_regions[0].method = Some(Method::Smooth);
+            let (dets, plan) = opts.resolve(&[], (w, h)).unwrap();
+            let refs: Vec<&Detection> = dets.iter().collect();
+            let mut p =
+                FramePipeline::new((w, h), &frames, &refs, plan, SmoothOptions::default(), None)
+                    .unwrap();
+            let smooth = run(&mut p, &frames)
+                .iter()
+                .zip(&clean)
+                .map(|(o, c)| luma_err(o, c, mark))
+                .sum::<f64>()
+                / out.len() as f64;
+            eprintln!("alpha {alpha}: before {before:.1}, undone {err:.1}, smooth {smooth:.1}");
+            assert!(
+                err < before * 0.3 && err < smooth * 0.4,
+                "alpha {alpha}: {err:.1} left of {before:.1}, smooth {smooth:.1}"
+            );
+        } else {
+            assert!(
+                region.math == 0 && region.smooth > 0,
+                "alpha {alpha}: {stats:?}"
+            );
+        }
+    }
+}
+
+/// A mark `m` (`mw` wide) moved so its top-left is at (x, y), as a frame-sized mask.
+fn shifted(
+    m: &[bool],
+    mw: usize,
+    mh: usize,
+    (w, h): (usize, usize),
+    x: usize,
+    y: usize,
+) -> Vec<bool> {
+    let mut out = vec![false; w * h];
+    for my in 0..mh {
+        for mx in 0..mw {
+            if m[my * mw + mx] && x + mx < w && y + my < h {
+                out[(y + my) * w + x + mx] = true;
+            }
+        }
+    }
+    out
+}
+
+/// Mean absolute luma error over the pixels of `mask`.
+fn err_on(got: &Frame, want: &Frame, mask: &[bool]) -> f64 {
+    let (mut s, mut n) = (0.0, 0usize);
+    for (i, &on) in mask.iter().enumerate() {
+        if on {
+            s += (f64::from(got.y[i]) - f64::from(want.y[i])).abs();
+            n += 1;
+        }
+    }
+    s / n.max(1) as f64
+}
+
+/// #80: a see-through logo wandering over the whole video, boxed by hand second by second:
+/// every fill left a patch the size of the logo, and `=math` on a hand box did nothing.
+#[test]
+fn a_moving_see_through_watermark_is_undone_not_smudged() {
+    let (w, h) = (480, 270);
+    let fps = 15.0;
+    let n = 150;
+    // The mark: two lines of letters, ~20% × 17% of the frame, white at 35%.
+    let (mw, mh) = (100, 46);
+    let mut m = letters(mw, mh, 2, 2, 4, 4, 11).0;
+    let second = letters(mw, mh, 14, 32, 3, 2, 12).0;
+    for (a, b) in m.iter_mut().zip(second) {
+        *a |= b;
+    }
+    let at = |k: usize| {
+        let t = k as f64 / fps;
+        let x = 60.0 + 280.0 * (0.5 + 0.5 * (t * 0.5).sin());
+        let y = 40.0 + 150.0 * (0.5 + 0.5 * (t * 0.37 + 1.0).cos());
+        (x as usize, y as usize)
     };
-    let (dets, plan) = opts.resolve(&[], (w, h)).unwrap();
-    let refs: Vec<&Detection> = dets.iter().collect();
-    let mut p =
-        FramePipeline::new((w, h), &frames, &refs, plan, SmoothOptions::default(), None).unwrap();
-    let _ = run(&mut p, &frames);
-    let stats = p.stats();
-    assert_eq!((stats.math, stats.texture), (0, 0), "{stats:?}");
+    let clean: Vec<Frame> = (0..n).map(|k| moving_scene(w, h, k as f64 / fps)).collect();
+    let marks: Vec<Vec<bool>> = (0..n)
+        .map(|k| shifted(&m, mw, mh, (w, h), at(k).0, at(k).1))
+        .collect();
+    let frames: Vec<Frame> = clean
+        .iter()
+        .zip(&marks)
+        .map(|(f, mk)| {
+            let mut f = f.clone();
+            draw(&mut f, mk, (235, 128, 128), 0.35);
+            f
+        })
+        .collect();
+    // Hand boxes, one a second, around where it went that second, a little loose and off.
+    let boxes = |method: Method| -> Vec<edit_clean::CustomRegion> {
+        (0..10)
+            .map(|sec| {
+                let ks = sec * 15..(sec + 1) * 15;
+                let x0 = ks.clone().map(|k| at(k).0).min().unwrap();
+                let y0 = ks.clone().map(|k| at(k).1).min().unwrap();
+                let x1 = ks.clone().map(|k| at(k).0 + mw).max().unwrap();
+                let y1 = ks.map(|k| at(k).1 + mh).max().unwrap();
+                let j = |v: usize, s: u64| {
+                    (v as f64 + (hash(sec as u64 * 7 + s) % 13) as f64 - 6.0).clamp(0.0, 479.0)
+                };
+                manual(
+                    [
+                        j(x0.saturating_sub(4), 1),
+                        j(y0.saturating_sub(4), 2),
+                        j(x1 + 4, 3),
+                        j(y1 + 4, 4).min(269.0),
+                    ],
+                    sec as f64,
+                    sec as f64 + 1.0,
+                    Some(method),
+                )
+            })
+            .collect()
+    };
+    let samples: Vec<Frame> = frames.iter().step_by(3).cloned().collect();
+    let mut errs = vec![];
+    for method in [Method::Smooth, Method::Math] {
+        let opts = RemoveOptions {
+            custom_regions: boxes(method),
+            ..RemoveOptions::default()
+        };
+        let (dets, plan) = opts.resolve(&[], (w, h)).unwrap();
+        let refs: Vec<&Detection> = dets.iter().collect();
+        let mut p = FramePipeline::new(
+            (w, h),
+            &samples,
+            &refs,
+            plan,
+            SmoothOptions::default(),
+            None,
+        )
+        .unwrap();
+        let out = run(&mut p, &frames);
+        assert_eq!(out.len(), n);
+        // Over the mark's own pixels, and over the patch around it a fill would touch.
+        let on_mark = out
+            .iter()
+            .zip(&clean)
+            .zip(&marks)
+            .map(|((o, c), mk)| err_on(o, c, mk))
+            .sum::<f64>()
+            / n as f64;
+        let around = out
+            .iter()
+            .zip(&clean)
+            .enumerate()
+            .map(|(k, (o, c))| {
+                let (x, y) = at(k);
+                luma_err(o, c, (x, y, (x + mw).min(w), (y + mh).min(h)))
+            })
+            .sum::<f64>()
+            / n as f64;
+        errs.push((method, on_mark, around, p.stats()));
+    }
+    let before = frames
+        .iter()
+        .zip(&clean)
+        .zip(&marks)
+        .map(|((f, c), mk)| err_on(f, c, mk))
+        .sum::<f64>()
+        / n as f64;
+    let (smooth, math) = (&errs[0], &errs[1]);
+    eprintln!("on the mark: before {before:.1}, smooth {:.1}, math {:.1}; its box: smooth {:.1}, math {:.1}", smooth.1, math.1, smooth.2, math.2);
     assert!(
-        stats.regions.get("custom1").is_some_and(|r| r.smooth > 0),
-        "{stats:?}"
+        math.3.math > 0 && math.3.smooth == 0,
+        "math undid it: {:?}",
+        math.3
+    );
+    assert!(
+        math.1 < before * 0.25,
+        "math left the mark: {:.1} of {before:.1}",
+        math.1
+    );
+    assert!(
+        math.2 < smooth.2 * 0.4,
+        "math's patch {:.1} against smooth's {:.1}",
+        math.2,
+        smooth.2
     );
 }
 

@@ -12,6 +12,7 @@
 //!   or a fill made once and reused while the shot holds still.
 //! - `plan`: shared removal strategy types (`Method`, `SmoothOptions`, `TimeRangeOverride`,
 //!   `RemovePlan`) used identically by the SDK and CLI.
+//! - `tracked`: a see-through mark that moves, under hand boxes: learned across them and undone.
 //! - `fill`: ways to fill a hole, shared by the methods above.
 
 mod fill;
@@ -20,6 +21,7 @@ pub mod plan;
 pub mod smooth;
 pub(crate) mod still;
 mod subtitles;
+mod tracked;
 
 pub use overlay::Remover;
 pub use plan::{
@@ -31,3 +33,4 @@ pub use smooth::{
     SmoothQueue, SmoothRemover,
 };
 pub use subtitles::Subtitles;
+pub use tracked::TrackedMark;

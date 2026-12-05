@@ -744,7 +744,11 @@ fn clean_video_inner(
                     && !d.pixels.is_empty()
                     && matches!(m, edit_clean::Method::Auto | edit_clean::Method::Math);
                 let sub_math = !d.spans.is_empty() && m == edit_clean::Method::Math;
-                static_math || sub_math
+                // A moving mark under hand boxes is learned from the samples (#80).
+                let hand_mark = d.manual
+                    && !d.spans.is_empty()
+                    && matches!(m, edit_clean::Method::Auto | edit_clean::Method::Math);
+                static_math || sub_math || hand_mark
             })
         })
     });
@@ -774,6 +778,28 @@ fn clean_video_inner(
         &sample_frames,
         &sel_refs_top,
     );
+    // …and the moving see-through marks under hand boxes, once (`remove/tracked.rs`).
+    let tracked = FramePipeline::fit_tracked_marks(
+        (src_w as usize, src_h as usize),
+        &sample_frames,
+        &sel_refs_top,
+        &plan,
+    );
+    {
+        let mut said: Vec<*const edit_clean::TrackedMark> = vec![];
+        for (d, mark) in selected.iter().zip(&tracked) {
+            if let Some(mark) = mark {
+                if !said.contains(&Arc::as_ptr(mark)) {
+                    said.push(Arc::as_ptr(mark));
+                    crate::log::info(
+                        "clean",
+                        format!("hand boxes from {}: {}", d.id, mark.describe()),
+                    );
+                }
+            }
+        }
+    }
+    let tracked = &tracked;
 
     // Concurrency: with the model on every frame (`inpaint` asked for), 4 workers overlap hw
     // decode + CPU prep + batched GPU inpaint + hw encode without blowing VRAM; otherwise (`auto`
@@ -850,6 +876,7 @@ fn clean_video_inner(
                     fps,
                     &sample_frames,
                     &math_statics,
+                    tracked,
                     &selected,
                     &plan,
                     req.options.smooth,
@@ -1144,6 +1171,7 @@ fn clean_chunk(
     fps: f64,
     sample_frames: &[Frame],
     math_statics: &[Option<Arc<Remover>>],
+    tracked: &[Option<Arc<edit_clean::TrackedMark>>],
     selected: &[Detection],
     plan: &RemovePlan,
     smooth_opts: edit_clean::SmoothOptions,
@@ -1167,6 +1195,7 @@ fn clean_chunk(
             fps,
             sample_frames,
             math_statics,
+            tracked,
             selected,
             plan,
             smooth_opts,
@@ -1200,6 +1229,7 @@ fn clean_chunk(
         fps,
         sample_frames,
         math_statics,
+        tracked,
         selected,
         plan,
         smooth_opts,
@@ -1223,6 +1253,7 @@ fn clean_chunk_once(
     fps: f64,
     sample_frames: &[Frame],
     math_statics: &[Option<Arc<Remover>>],
+    tracked: &[Option<Arc<edit_clean::TrackedMark>>],
     selected: &[Detection],
     plan: &RemovePlan,
     smooth_opts: edit_clean::SmoothOptions,
@@ -1243,7 +1274,8 @@ fn clean_chunk_once(
         math_statics.to_vec(),
     )
     .map_err(|e| e.to_string())?
-    .with_gpu_inpainter(gpu_inpainter);
+    .with_gpu_inpainter(gpu_inpainter)
+    .with_tracked_marks(tracked.to_vec());
 
     let target_frames = f_end.saturating_sub(f_start).max(1);
     // Back far enough to have seen the scene behind a subtitle already on at the chunk's start

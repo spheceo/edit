@@ -15,6 +15,7 @@ use crate::inpaint::{pushpull_fill, Inpainter, Scratch};
 #[cfg(feature = "gpu")]
 use crate::inpaint_gpu::GpuInpainter;
 use crate::remove::still::{is_cut_between, Still};
+use crate::remove::TrackedMark;
 use crate::{
     smooth_fill_region, smooth_fill_temporal, texture_fill_region, texture_fill_temporal,
     Detection, Frame, Gray, Method, RemovePlan, Remover, Result, SmoothOptions, SmoothRemover,
@@ -146,6 +147,9 @@ fn load_named(spec: &Path) -> Result<(PathBuf, Arc<Inpainter>)> {
     }
 }
 
+/// A hand box: (start, end, box).
+type HandBox = (f64, f64, Rect);
+
 /// Per-method operation counts recorded by a [`FramePipeline`] run.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PipelineStats {
@@ -241,6 +245,13 @@ pub struct FramePipeline {
     math_statics: Vec<Option<Arc<Remover>>>,
     /// Per-detection static-camera subtitle remover (`Some` for timed detections when sample frames exist).
     math_subtitles: Vec<Option<Subtitles>>,
+    /// Per hand-boxed detection, the moving see-through mark learned across its boxes
+    /// (`remove/tracked.rs`), shared by the boxes of one mark.
+    tracked: Vec<Option<Arc<TrackedMark>>>,
+    /// Per mark (by its first detection), its boxes in time order: (start, end, detection), so
+    /// a frame between two boxes is undone once (both were on there, `SPAN_MARGIN` either side,
+    /// and undoing it twice left the mark dark at every box's change).
+    tracked_boxes: HashMap<usize, Vec<(f64, f64, usize)>>,
     /// Per-detection pure smooth remover (reused for causal in-place `Method::Smooth`).
     smooth_removers: Vec<Option<SmoothRemover>>,
     /// Per-detection texture-preserving remover (reused for causal in-place `Method::Texture`).
@@ -303,6 +314,113 @@ impl FramePipeline {
             .collect()
     }
 
+    /// Learn the moving see-through marks under hand boxes once for a video (#80): boxes of
+    /// about one size, filled `math` or `auto`, are taken as one mark followed through the
+    /// video. Each such detection gets its mark (`None` for the rest).
+    pub fn fit_tracked_marks(
+        frame_size: (usize, usize),
+        sample_frames: &[Frame],
+        selected: &[&Detection],
+        plan: &RemovePlan,
+    ) -> Vec<Option<Arc<TrackedMark>>> {
+        let mut out = vec![None; selected.len()];
+        if sample_frames.is_empty() {
+            return out;
+        }
+        // Hand boxes one after another, near each other, are one mark followed through the
+        // video (a box a second, as drawn for 5z2se m9); boxes on together are different marks.
+        // (members, their boxes (start, end, box)).
+        let mut marks: Vec<(Vec<usize>, Vec<HandBox>)> = vec![];
+        let follows = |a: &(f64, f64, Rect), b: &(f64, f64, Rect)| {
+            let together = a.1.min(b.1) - a.0.max(b.0);
+            let gap = a.0.max(b.0) - a.1.min(b.1);
+            let shorter = (a.1 - a.0).min(b.1 - b.0);
+            let (ra, rb) = (a.2, b.2);
+            let reach = (ra.2 - ra.0)
+                .max(rb.2 - rb.0)
+                .max(ra.3 - ra.1)
+                .max(rb.3 - rb.1);
+            let near = ra.0 <= rb.2 + reach
+                && rb.0 <= ra.2 + reach
+                && ra.1 <= rb.3 + reach
+                && rb.1 <= ra.3 + reach;
+            gap <= 1.0 && together <= 0.5 * shorter && near
+        };
+        for (idx, d) in selected.iter().enumerate() {
+            if !d.manual || d.spans.is_empty() {
+                continue;
+            }
+            let d = d.at_size(frame_size);
+            let own = d.spans[0];
+            let wanted =
+                plan.method_at(idx, &d, (own.start + own.end.min(own.start + 3600.0)) * 0.5);
+            if !matches!(wanted, Method::Math | Method::Auto) {
+                continue;
+            }
+            // Its own boxes, not the overlapping ones `share_overlaps` lent it.
+            let own_w = own.bbox.2 - own.bbox.0;
+            let boxes: Vec<(f64, f64, Rect)> = d
+                .spans
+                .iter()
+                .filter(|s| (s.bbox.2 - s.bbox.0).abs_diff(own_w) * 5 <= own_w)
+                .map(|s| (s.start, s.end, s.bbox))
+                .collect();
+            let joins: Vec<usize> = (0..marks.len())
+                .filter(|&m| {
+                    marks[m]
+                        .1
+                        .iter()
+                        .any(|a| boxes.iter().any(|b| follows(a, b)))
+                })
+                .collect();
+            match joins.split_first() {
+                None => marks.push((vec![idx], boxes)),
+                Some((&first, rest)) => {
+                    for &m in rest.iter().rev() {
+                        let (members, more) = marks.swap_remove(m);
+                        marks[first].0.extend(members);
+                        marks[first].1.extend(more);
+                    }
+                    marks[first].0.push(idx);
+                    marks[first].1.extend(boxes);
+                }
+            }
+        }
+        for (members, boxes) in marks {
+            if let Some(mark) = TrackedMark::fit(sample_frames, &boxes).map(Arc::new) {
+                for idx in members {
+                    out[idx] = Some(Arc::clone(&mark));
+                }
+            }
+        }
+        out
+    }
+
+    /// Use moving marks learned once for the video ([`Self::fit_tracked_marks`]).
+    pub fn with_tracked_marks(mut self, tracked: Vec<Option<Arc<TrackedMark>>>) -> Self {
+        if tracked.len() != self.detections.len() {
+            return self;
+        }
+        self.tracked_boxes.clear();
+        for (idx, mark) in tracked.iter().enumerate() {
+            let Some(mark) = mark else { continue };
+            let first = (0..idx)
+                .find(|&j| tracked[j].as_ref().is_some_and(|m| Arc::ptr_eq(m, mark)))
+                .unwrap_or(idx);
+            if let Some(own) = self.detections[idx].spans.first() {
+                self.tracked_boxes
+                    .entry(first)
+                    .or_default()
+                    .push((own.start, own.end, idx));
+            }
+        }
+        for boxes in self.tracked_boxes.values_mut() {
+            boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        self.tracked = tracked;
+        self
+    }
+
     /// Construct a pipeline for `selected` detections and `plan`.
     ///
     /// `sample_frames` are used to fit pure-math [`Remover`] and [`Subtitles`] (may be empty if
@@ -316,7 +434,8 @@ impl FramePipeline {
         inpainter: Option<Arc<Inpainter>>,
     ) -> Result<Self> {
         let math_statics = Self::fit_static_removers(frame_size, sample_frames, selected);
-        Self::new_with_statics(
+        let tracked = Self::fit_tracked_marks(frame_size, sample_frames, selected, &plan);
+        Ok(Self::new_with_statics(
             frame_size,
             sample_frames,
             selected,
@@ -324,7 +443,8 @@ impl FramePipeline {
             smooth_opts,
             inpainter,
             math_statics,
-        )
+        )?
+        .with_tracked_marks(tracked))
     }
 
     /// Construct a pipeline reusing pre-fitted static [`Remover`]s across parallel chunks.
@@ -437,6 +557,8 @@ impl FramePipeline {
             smooth_opts,
             math_statics,
             math_subtitles,
+            tracked: vec![None; det_count],
+            tracked_boxes: HashMap::new(),
             smooth_removers,
             texture_removers,
             inpainter,
@@ -677,6 +799,7 @@ impl FramePipeline {
                         s.apply(frame);
                     }
                 }
+                Effective::Tracked => self.apply_tracked(idx, t, frame),
                 Effective::Texture | Effective::Smooth if mask.is_some() => {
                     // Mask-limited fill (the causal removers only know whole boxes).
                     let d = self.detections[idx].clone();
@@ -764,6 +887,7 @@ impl FramePipeline {
                         s.apply(&mut out);
                     }
                 }
+                Effective::Tracked => self.apply_tracked(idx, t, &mut out),
                 Effective::Texture => {
                     let d = self.detections[idx].clone();
                     self.apply_centered_fill(center, win_len, &d, &mut out, true);
@@ -856,6 +980,7 @@ impl FramePipeline {
                             s.apply(frame);
                         }
                     }
+                    Effective::Tracked => self.apply_tracked(idx, t, frame),
                     Effective::Texture => {
                         let d = self.detections[idx].clone();
                         self.apply_centered_fill(center, win_len, &d, frame, true);
@@ -1267,6 +1392,40 @@ impl FramePipeline {
         }
     }
 
+    /// Undo detection `idx`'s moving mark in `frame` at `t`, looked for around its own box then:
+    /// by the box on at `t`, or (between boxes) the first one within `SPAN_MARGIN`, once.
+    fn apply_tracked(&self, idx: usize, t: f64, frame: &mut Frame) {
+        let (Some(mark), d) = (&self.tracked[idx], &self.detections[idx]) else {
+            return;
+        };
+        let first = (0..=idx)
+            .find(|&j| {
+                self.tracked[j]
+                    .as_ref()
+                    .is_some_and(|m| Arc::ptr_eq(m, mark))
+            })
+            .unwrap_or(idx);
+        let owner = self.tracked_boxes.get(&first).and_then(|boxes| {
+            let on = boxes.partition_point(|b| b.0 <= t);
+            boxes[..on]
+                .iter()
+                .rev()
+                .find(|b| t < b.1)
+                .or_else(|| {
+                    boxes
+                        .iter()
+                        .find(|b| b.0 - SPAN_MARGIN <= t && t <= b.1 + SPAN_MARGIN)
+                })
+                .map(|b| b.2)
+        });
+        if owner != Some(idx) {
+            return;
+        }
+        if let Some(own) = d.spans.first() {
+            mark.apply(frame, span_box(own.bbox, d.frame, frame.w, frame.h));
+        }
+    }
+
     fn detection_may_use_math_subtitles(&self, idx: usize) -> bool {
         let d = &self.detections[idx];
         if d.spans.is_empty() {
@@ -1280,7 +1439,9 @@ impl FramePipeline {
             Effective::Keep => self.stats.kept += 1,
             // Counted by `apply_still`, by what each frame was filled with.
             Effective::Still => {}
-            Effective::MathStatic | Effective::MathSubs => self.count(idx, Count::Math),
+            Effective::MathStatic | Effective::MathSubs | Effective::Tracked => {
+                self.count(idx, Count::Math)
+            }
             Effective::Texture => self.count(idx, Count::Texture),
             Effective::Smooth => self.count(idx, Count::Smooth),
             Effective::Inpaint => self.count(idx, Count::Inpaint),
@@ -1306,10 +1467,23 @@ impl FramePipeline {
     fn resolve_effective_for_frame(&mut self, idx: usize, t: f64, frame: &Frame) -> Effective {
         let is_static = self.detections[idx].spans.is_empty();
         let wanted = self.plan.method_at(idx, &self.detections[idx], t);
+        let manual = self.detections[idx].manual;
+        let tracked = self.tracked[idx].as_ref().is_some_and(|m| m.confident);
         match wanted {
             Method::Keep => Effective::Keep,
             Method::Texture => Effective::Texture,
             Method::Smooth => Effective::Smooth,
+            // `math` on a hand box: its moving mark undone where one was learned; the model
+            // (smooth without one) where not. Math meant for a detected logo's exact pixels or a
+            // still camera's subtitles did nothing on a loose box (#80), or mirrored it (texture).
+            Method::Math | Method::Auto if manual && tracked => Effective::Tracked,
+            Method::Math if manual => {
+                if self.inpainter.is_some() {
+                    Effective::Inpaint
+                } else {
+                    Effective::Smooth
+                }
+            }
             Method::Inpaint => {
                 if self.inpainter.is_some() {
                     Effective::Inpaint
@@ -1591,6 +1765,8 @@ enum Effective {
     Still,
     MathStatic,
     MathSubs,
+    /// A moving see-through mark under hand boxes, undone (`remove/tracked.rs`).
+    Tracked,
     Texture,
     Smooth,
     Inpaint,

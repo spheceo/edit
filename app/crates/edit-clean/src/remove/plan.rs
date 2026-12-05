@@ -12,8 +12,9 @@ use std::str::FromStr;
 /// out as changes, so chunks cleaned by older code are cleaned again (Dec 2: a fix to where logos
 /// are removed was never seen, the old chunks reused as they were). 7 (Dec 4): Dec 3–4's fills
 /// (letters, kept scenes, hand boxes) went out without it, and pieces nightly-113 had left
-/// untouched came back in nightly-115's cleans (5z2se m9, 260 s).
-pub const CHUNK_VERSION: u32 = 7;
+/// untouched came back in nightly-115's cleans (5z2se m9, 260 s). 8 (Dec 5): hand boxes over a
+/// see-through mark are undone (`remove/tracked.rs`), `math` on a hand box is no longer a no-op.
+pub const CHUNK_VERSION: u32 = 8;
 
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +29,9 @@ pub enum Method {
     /// [`Method::Texture`] for bright high-detail outdoor scenes or giant tall captions.
     #[default]
     Auto,
-    /// Pure-math un-blending (for see-through logos) and before/after view alignment + patch fill
-    /// (for static-camera subtitles). Uses no neural model.
+    /// Pure-math un-blending (for see-through logos, and a see-through mark that moves under hand
+    /// boxes, learned across them) and before/after view alignment + patch fill (for
+    /// static-camera subtitles). Uses no neural model.
     Math,
     /// Instant pure-math texture-preserving fill: smooth low-frequency pull-push color stabilized
     /// across frames + real high-frequency surface texture mirrored from clean pixels immediately

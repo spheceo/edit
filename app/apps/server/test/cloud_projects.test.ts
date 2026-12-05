@@ -211,6 +211,37 @@ test("a_busy_entry_waits_and_cloud_off_says_so", () => {
   expect(entry.status(true).sync).toBe("synced");
 });
 
+// Dec 4, #96: two projects held, their exports uploading; `uploadUrl` and `renewLock` both timed out at 15 s, and the
+// renewals waited out the pushes' backoff (up to a minute) while the two-minute lease ran down.
+test("a_held_lock_is_renewed_on_its_own_short_retry_never_behind_a_failed_push_and_said_once_the_lease_is_at_risk", () => {
+  const t0 = 1_000_000;
+  const entry = new Entry({ rev: 3, dirty: true, token: "t" });
+  entry.renewedAt = t0;
+  // A push failed twice: the pushes back off.
+  entry.unreachable(at(t0, 5));
+  entry.unreachable(at(t0, 10));
+  expect(entry.retryAt).toBe(at(t0, 20));
+  expect(entry.step(at(t0, 15))).toBeNull();
+  // The renewal is due at 30 s: it goes, the pushes' backoff or not.
+  entry.retryAt = at(t0, 70);
+  expect(entry.step(at(t0, 30))).toBe("Renew");
+  // It fails (the relay didn't answer): tried again 5 s on, still not behind the pushes.
+  expect(entry.renewFailed(at(t0, 55), "it didn't answer within 25 s")).toBeNull();
+  expect(entry.step(at(t0, 57))).toBeNull();
+  expect(entry.step(at(t0, 60))).toBe("Renew");
+  // Failing again with the lease at risk: said, and `edit hold` says for how long.
+  expect(entry.renewFailed(at(t0, 85), "it didn't answer within 25 s")).toBe("its lock hasn't been renewed for 85 s (it didn't answer within 25 s): its lease runs out in 35 s unless a renewal gets through, and then another computer could take it");
+  expect(entry.unrenewedFor(at(t0, 85))).toBe(85_000);
+  expect(entry.step(at(t0, 90))).toBe("Renew");
+  // Said once, not at every failure after.
+  expect(entry.renewFailed(at(t0, 92), "it didn't answer within 25 s")).toBeNull();
+  // Renewed: all clear.
+  entry.renewedAt = at(t0, 95);
+  entry.succeeded();
+  expect(entry.unrenewedFor(at(t0, 96))).toBeNull();
+  expect(entry.step(at(t0, 100))).toBe("Push");
+});
+
 test("a_long_push_or_pull_keeps_the_lease_alive_beside_it", () => {
   const t0 = 1_000_000;
   const entry = new Entry({ rev: 3, dirty: true, token: "t" });
@@ -821,7 +852,7 @@ test("an export asked here with no window open takes the lock nobody holds, so i
     expect(projects.status("p44-1")).toMatchObject({ dirty: true });
     // Kept while that work runs (an export waiting, a render), let go after it once pushed, worked on no longer.
     const entry = projects.projects.get("p44-1")!;
-    expect(entry.step(clock() + 10 * 60_000, false, true)).toBe("Push");
+    expect(entry.step(clock() + 10_000, false, true)).toBe("Push");
     await runStep(app, projects, "p44-1", "Push");
     expect(mock.cloud.convex.projects.get("p44-1")!.rev).toBe(2);
     expect(entry.step(clock() + 10 * 60_000, false, true)).not.toBe("Release");

@@ -23,7 +23,12 @@ import { join } from "./paths.ts";
  * - A held lock is renewed every RENEW_EVERY; Convex's lease (LEASE, Repack's
  *   convex/edit.ts) outlasts two missed renewals with a QUICK call each, so a
  *   blip never loses it, and a take-over elsewhere is heard within one renewal
- *   (an agent turn here stops then, cloud_projects `lost`).
+ *   (an agent turn here stops then, cloud_projects `lost`). A renewal is given
+ *   RENEW_CALL, longer than other calls, and one that fails is tried again
+ *   RENEW_RETRY on, never behind a failed push's backoff (Dec 4, #96: with two
+ *   projects held and their exports uploading, `uploadUrl` and `renewLock`
+ *   both timed out at 15 s, and the renewals waited out the pushes' backoff);
+ *   the lease still outlasts two renewals that each took all of RENEW_CALL.
  * - Quitting gives the cloud QUIT_BUDGET (serve.ts) before Edit exits, inside
  *   the window's WINDOW_KILL (crates/edit-window); each call on the way out
  *   may take QUIT_CALL, so one call fits; what doesn't finish is pushed by the
@@ -37,6 +42,10 @@ export const TIMING = {
   RENEW_EVERY: 30_000,
   LEASE: 120_000,
   QUICK: 15_000,
+  /** How long a lock renewal may take: longer than other calls, so a slow relay under a line full of uploads still renews it. */
+  RENEW_CALL: 25_000,
+  /** A failed renewal is tried again this soon (its own wait: a failed push's backoff never holds it). */
+  RENEW_RETRY: 5_000,
   /** How long a body upload may take. */
   SLOW: 180_000,
   QUIT_BUDGET: 5_000,
@@ -57,6 +66,9 @@ export function timingProblems(t: Timing = TIMING): string[] {
   if (t.VIEWER_TTL <= 2 * t.HEARTBEAT) out.push("an editor must be able to miss a heartbeat: VIEWER_TTL > 2 × HEARTBEAT");
   if (t.VIEWER_TTL - 2 * t.HEARTBEAT < t.QUICK / 2) out.push("a late heartbeat needs slack: VIEWER_TTL − 2 × HEARTBEAT ≥ QUICK / 2");
   if (2 * (t.RENEW_EVERY + t.QUICK) >= t.LEASE) out.push("the lease must outlast two failed renewals: 2 × (RENEW_EVERY + QUICK) < LEASE");
+  if (2 * (t.RENEW_EVERY + t.RENEW_CALL) >= t.LEASE) out.push("the lease must outlast two renewals that took all their time: 2 × (RENEW_EVERY + RENEW_CALL) < LEASE");
+  if (t.RENEW_CALL < t.QUICK) out.push("a renewal has at least a quick call's time: RENEW_CALL ≥ QUICK");
+  if (t.RENEW_EVERY + 2 * (t.RENEW_CALL + t.RENEW_RETRY) >= t.LEASE) out.push("a renewal due is tried three times inside the lease: RENEW_EVERY + 2 × (RENEW_CALL + RENEW_RETRY) < LEASE");
   if (t.RENEW_EVERY > t.HEARTBEAT) out.push("a take-over must be heard within a heartbeat: RENEW_EVERY ≤ HEARTBEAT");
   if (t.QUIT_CALL >= t.QUIT_BUDGET) out.push("one call must fit in the quit budget: QUIT_CALL < QUIT_BUDGET");
   if (t.QUIT_BUDGET >= t.WINDOW_KILL) out.push("the quit budget must end before the window kills Edit: QUIT_BUDGET < WINDOW_KILL");

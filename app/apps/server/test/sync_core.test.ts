@@ -29,6 +29,10 @@ test("the sync timings keep their relations, and a broken one is said", () => {
   expect(timingProblems()).toEqual([]);
   expect(timingProblems({ ...TIMING, QUIT_CALL: 15_000 })).toEqual(["one call must fit in the quit budget: QUIT_CALL < QUIT_BUDGET"]);
   expect(timingProblems({ ...TIMING, RENEW_EVERY: 45_000 })).toContain("a take-over must be heard within a heartbeat: RENEW_EVERY ≤ HEARTBEAT");
+  // A renewal's longer time still fits the lease twice, and a due one three tries (#96).
+  expect(timingProblems({ ...TIMING, RENEW_CALL: 31_000 })).toContain("the lease must outlast two renewals that took all their time: 2 × (RENEW_EVERY + RENEW_CALL) < LEASE");
+  expect(timingProblems({ ...TIMING, RENEW_RETRY: 30_000 })).toContain("a renewal due is tried three times inside the lease: RENEW_EVERY + 2 × (RENEW_CALL + RENEW_RETRY) < LEASE");
+  expect(timingProblems({ ...TIMING, RENEW_CALL: 10_000 })).toContain("a renewal has at least a quick call's time: RENEW_CALL ≥ QUICK");
   expect(timingProblems({ ...TIMING, VIEWER_TTL: 60_000 })).toContain("an editor must be able to miss a heartbeat: VIEWER_TTL > 2 × HEARTBEAT");
   // The editor's heartbeat is the one these are set against.
   const editor = fs.readFileSync(new URL("../../web/src/components/Editor.tsx", import.meta.url), "utf8");

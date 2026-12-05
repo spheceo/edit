@@ -96,12 +96,14 @@ import { afterLost, type Attempt, bodyHash, displayName, holderFor, isOwnSave, k
 
 export { afterLost, isOwnSave, nextAttempt } from "./sync_core.ts";
 
-const { DEBOUNCE, RENEW_EVERY, VIEWER_TTL, LINGER, CHECK_EVERY } = TIMING;
+const { DEBOUNCE, RENEW_EVERY, RENEW_RETRY, LEASE, VIEWER_TTL, LINGER, CHECK_EVERY } = TIMING;
 /** Retries after a failure wait 5 s, 10 s, 20 s… up to this. */
 export const BACKOFF_MAX = 60_000;
 /** Seconds a lock or status call may take; bodies get longer. */
 const QUICK = TIMING.QUICK / 1000;
 const SLOW = TIMING.SLOW / 1000;
+/** Seconds a lock renewal may take (sync_core.ts `RENEW_CALL`). */
+const RENEW_CALL = TIMING.RENEW_CALL / 1000;
 
 export const SETTINGS = "cloud.json";
 export const STATE_DIR = "cloud";
@@ -231,6 +233,9 @@ export class Entry {
   checkedAt: number | null = null;
   retryAt: number | null = null;
   failures = 0;
+  /** A failed renewal's own next try, and the renewals failed in a row (#96: never behind a failed push's `retryAt`). */
+  renewRetryAt: number | null = null;
+  renewFailures = 0;
   offline = false;
   /** Whether this machine's own lock just lapsed (`forgetLock`) and hasn't been taken by anyone else since. */
   lapsed = false;
@@ -301,19 +306,24 @@ export class Entry {
    * SMART Cops from mandalorian, which was exporting it, with nobody on kenobi working on it).
    */
   step(now: number, working = false, keeping = false): Step | null {
-    if (this.busy !== null || (this.retryAt !== null && now < this.retryAt)) return null;
-    if (this.wantPull) return "Pull";
-    if (this.wantMedia) return "Media";
+    if (this.busy !== null) return null;
     const watched = this.watched(now);
     const presence = { watched, working: working || (keeping && this.lock.kind === "held"), lingering: this.lingering(now), closing: this.closing };
+    // Nobody here any more (closed, the heartbeat gone, nothing running): let go.
+    const lettingGo = this.lock.kind === "held" && !this.saved.dirty && !keepsLock(presence);
+    // A held lock's renewal goes first, and never waits out a failed push's backoff (Dec 4, #96: with two projects held
+    // and their exports uploading, `uploadUrl` timed out and the renewals waited behind the pushes' retries while the
+    // two-minute lease ran down). It has its own short retry (`renewRetryAt`).
+    if (this.lock.kind === "held" && !lettingGo && this.renewDue(now)) return "Renew";
+    if (this.retryAt !== null && now < this.retryAt) return null;
+    if (this.wantPull) return "Pull";
+    if (this.wantMedia) return "Media";
     switch (this.lock.kind) {
       case "held": {
         const settled = this.closing || this.changedAt === null || since(now, this.changedAt) >= DEBOUNCE;
         if (this.saved.dirty && settled) return "Push";
-        // Nobody here any more (closed, the heartbeat gone, nothing running): let go.
-        if (!this.saved.dirty && !keepsLock(presence)) return "Release";
-        const renew = this.renewedAt === null || since(now, this.renewedAt) >= RENEW_EVERY;
-        return renew ? "Renew" : null;
+        if (lettingGo) return "Release";
+        return null;
       }
       // Open here, worked on here, or changes waiting: take it. Someone
       // else's is only looked at (`elsewhere`); a write asks for itself
@@ -345,6 +355,33 @@ export class Entry {
     if (this.renewedAt === null) return "its lock isn't confirmed since Edit started";
     // Open here only to look (Dec 2, #43): nobody has changed it here, so nothing of Edit's own changes it either.
     return this.worked || working ? null : "it's only open here: nobody has changed it on this computer";
+  }
+
+  /** Whether the held lock is due a renewal: every RENEW_EVERY, and a failed one again at its own `renewRetryAt`. */
+  renewDue(now: number): boolean {
+    if (this.renewRetryAt !== null && now < this.renewRetryAt) return false;
+    return this.renewedAt === null || since(now, this.renewedAt) >= RENEW_EVERY;
+  }
+
+  /**
+   * A renewal couldn't reach the cloud: tried again RENEW_RETRY on, whatever the pushes' backoff. The second in a row is
+   * said (#96), with what failed and how long the lease has left: once it runs out another computer could take it.
+   */
+  renewFailed(now: number, why: string): string | null {
+    this.offline = true;
+    this.renewFailures += 1;
+    this.renewRetryAt = now + RENEW_RETRY;
+    // Said at the second in a row (one is a blip), once until a renewal goes.
+    const unrenewed = this.unrenewedFor(now);
+    if (unrenewed === null || this.renewFailures !== 2) return null;
+    const left = Math.max(LEASE - unrenewed, 0);
+    return `its lock hasn't been renewed for ${Math.round(unrenewed / 1000)} s (${why}): ${left > 0 ? `its lease runs out in ${Math.round(left / 1000)} s` : "its lease has run out"} unless a renewal gets through, and then another computer could take it`;
+  }
+
+  /** How long the held lock has gone unrenewed while its renewals fail (ms), or null while they go. */
+  unrenewedFor(now: number): number | null {
+    if (this.lock.kind !== "held" || this.renewFailures === 0 || this.renewedAt === null) return null;
+    return since(now, this.renewedAt);
   }
 
   /**
@@ -433,6 +470,8 @@ export class Entry {
     this.offline = false;
     this.failures = 0;
     this.retryAt = null;
+    this.renewFailures = 0;
+    this.renewRetryAt = null;
     // A refused sign-in is over once a call works again (Marc's Mac, Nov 18: "Sign in to Edit" kept under Needs
     // attention after a renewal, while he was signed in); other errors stay until what failed is done.
     if (this.note !== null && signInRefused(this.note.message)) this.note = null;
@@ -1066,7 +1105,7 @@ export const remote = {
   },
 
   async renew(id: string, token: string): Promise<Renewed> {
-    const answer = await cloud.convexCall("mutation", "edit:renewLock", { projectId: id, lockToken: token }, QUICK);
+    const answer = await cloud.convexCall("mutation", "edit:renewLock", { projectId: id, lockToken: token }, RENEW_CALL);
     if (field(answer, "renewed") === true) return { yes: true };
     const until = asU64(field(answer, "until"));
     const live = until !== null && until > nowMs();
@@ -1379,6 +1418,9 @@ async function failure(app: App, cloudProjects: Cloud, id: string, given: unknow
     case "conflict":
       return conflict(app, cloudProjects, id);
     case "error":
+      // The person reads it plainly (cloud.ts `readable`); the log keeps what Convex said, its request id with it, which
+      // Convex's logs are searched by (Dec 4, #96: only "Edit's cloud had a problem" was left to go on).
+      if (given.said.trim() !== decision.message) diag.warn("cloud", `${id}: Convex said: ${takeChars(diag.scrub(given.said), 300)}`);
       throw new Error(decision.message);
   }
 }
@@ -1653,6 +1695,12 @@ async function renew(app: App, cloudProjects: Cloud, id: string): Promise<void> 
   try {
     renewed = await remote.renew(id, token);
   } catch (error) {
+    // Couldn't reach the cloud: tried again on its own short wait, never the pushes' backoff (#96).
+    if (error instanceof ConvexFailure && error.kind === "unreachable") {
+      const risk = cloudProjects.with(id, (entry) => entry.renewFailed(now(), error.message)) ?? null;
+      if (risk !== null) diag.warn("cloud", `${id}: ${risk}`);
+      return;
+    }
     return failure(app, cloudProjects, id, error);
   }
   if ("yes" in renewed) {
@@ -1709,6 +1757,8 @@ export interface HeldHere {
   confirmed: boolean;
   /** What keeps the lock here: the editor open, an agent turn or import, Edit's own work, changes not pushed yet. */
   keeping: string[];
+  /** While its renewals fail: how long it has gone unrenewed (s), of its two-minute lease (#96). */
+  unrenewed_s?: number;
 }
 
 /**
@@ -1728,7 +1778,8 @@ export function heldHere(app: App): HeldHere[] {
     if (keepingHere(app, id)) keeping.push("Edit's own work here (an effect's render)");
     if (entry.saved.dirty) keeping.push("changes not pushed yet");
     else if (entry.lingering(at)) keeping.push("a change just made here");
-    out.push({ id, name: app.store.get(id)?.project.name ?? null, rev: entry.saved.rev, confirmed: entry.renewedAt !== null, keeping });
+    const unrenewed = entry.unrenewedFor(at);
+    out.push({ id, name: app.store.get(id)?.project.name ?? null, rev: entry.saved.rev, confirmed: entry.renewedAt !== null, keeping, ...(unrenewed === null ? {} : { unrenewed_s: Math.round(unrenewed / 1000) }) });
   }
   return out;
 }

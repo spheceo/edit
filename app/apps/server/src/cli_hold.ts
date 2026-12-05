@@ -19,6 +19,12 @@ interface Held {
   rev: number;
   confirmed: boolean;
   keeping: string[];
+  /** Its renewals failing: how long it has gone unrenewed (s) of its two-minute lease (#96). */
+  unrenewed_s?: number;
+}
+
+function keptWords(one: Held): string {
+  return one.keeping.length > 0 ? one.keeping.join("; ") : one.confirmed ? "nothing: let go within a minute" : "a lock from before a restart: renewed or let go now";
 }
 
 export async function run(args: string[]): Promise<void> {
@@ -45,7 +51,7 @@ export async function run(args: string[]): Promise<void> {
     held.length === 0
       ? "This machine holds no cloud project"
       : table(
-          held.map((one) => ({ id: shortId(one.id), name: one.name ?? "", rev: one.rev, kept: one.keeping.length > 0 ? one.keeping.join("; ") : one.confirmed ? "nothing: let go within a minute" : "a lock from before a restart: renewed or let go now" })),
+          held.map((one) => ({ id: shortId(one.id), name: one.name ?? "", rev: one.rev, kept: `${keptWords(one)}${one.unrenewed_s === undefined ? "" : ` · NOT RENEWED for ${one.unrenewed_s} s of its 120 s lease (the cloud isn't answering)`}` })),
           ["id", "name", "rev", "kept"],
           ["kept", "name"],
         ),

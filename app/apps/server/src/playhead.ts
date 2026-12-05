@@ -7,7 +7,7 @@
 
 import type { Clip, Project } from "./model.ts";
 import { native } from "./native/index.ts";
-import { clipEnd, fps as fpsOf, mediaOf } from "./project.ts";
+import { clipEnd, fps as fpsOf, mediaOf, trackLevel } from "./project.ts";
 import { jsonForSerde } from "./rust.ts";
 import type { Transcript } from "./transcribe.ts";
 
@@ -20,7 +20,7 @@ const clock = (seconds: number): string => `${Math.floor(seconds / 60)}:${(secon
 
 /** One clip in a line: id, track, kind and name, where it is and what it plays. */
 function line(project: Project, clip: Clip, fps: number): string {
-  const track = project.tracks.findIndex((one) => one.id === clip.track);
+  const track = trackLevel(project, clip.track);
   const kind = project.tracks[track]?.kind === "audio" ? "a" : "v";
   const what: string[] = [`${clip.id} ${kind}${project.tracks.filter((one, index) => index <= track && one.kind === project.tracks[track]?.kind).length} ${clip.type}`];
   if (clip.name) what.push(`"${clip.name}"`);

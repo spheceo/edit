@@ -204,11 +204,18 @@ export function subtitlesTrack(project: Project): string {
 }
 
 export function trackOf(project: Project, id: string): Track | undefined {
-  return project.tracks.find((track) => track.id === id);
+  const at = indexIn(project.tracks, id);
+  return at < 0 ? undefined : project.tracks[at];
 }
 
 export function mediaOf(project: Project, id: string): Media | undefined {
-  return project.media.find((media) => media.id === id);
+  const at = indexIn(project.media, id);
+  return at < 0 ? undefined : project.media[at];
+}
+
+/** Where track `id` is in the stack (0: the bottom), -1 when it isn't there: `project.tracks.findIndex` by id, kept. */
+export function trackLevel(project: Project, id: string): number {
+  return indexIn(project.tracks, id);
 }
 
 /**
@@ -235,22 +242,39 @@ export function sourceStretch(clip: { source_in?: number; duration: number; spee
   return from <= to ? [from, to] : [to, from];
 }
 
-// Saved revisions deep-freeze their clips. Index each immutable list once so
-// audits that resolve thousands of clip IDs keep the server responsive. The
-// index is looked up before anything else: JavaScriptCore's `Object.isFrozen`
-// on a frozen array walks every element, so asking it on each call made a
-// lookup per clip quadratic (Dec 4, an M1 Air: holds of the server's thread of
-// 40 s to 3 min 42 s, "isFrozen ← clipOf ← flatIntoArrayWithCallback", under
-// Script mode's cloud round and the playback routes of a big edit).
-const frozenClips = new WeakMap<readonly Clip[], Map<string, Clip>>();
+// Lookups by id (clips, tracks, media), kept per list. Saved revisions'
+// lists are frozen and shared between revisions (store.ts `frozenOver`); a
+// copy being changed isn't, so what's kept is only a guess checked on every
+// use: the place an id was last seen, taken when the item there still has
+// that id (ids are unique, so that's `findIndex`'s answer), else looked for
+// again. Never JavaScriptCore's `Object.isFrozen` on the list: on a frozen
+// array it walks every element, which made a lookup per clip quadratic (Dec
+// 4, an M1 Air: holds of 40 s to 3 min 42 s, "isFrozen ← clipOf"). Until Dec
+// 5 only a frozen list was indexed, and the audits' and tools' own helpers
+// (`level`, `index`: `tracks.findIndex` inside a walk of every clip) went
+// through every track for every clip (#78: "findIndex ← level ← find" holding
+// the thread 13.4 s for a POST /mcp on a 1,700-blur edit).
+const places = new WeakMap<readonly { id: string }[], { at: Map<string, number>; frozen: boolean }>();
+export function indexIn(list: readonly { id: string }[], id: string): number {
+  let index = places.get(list);
+  if (index === undefined) {
+    // Asked once a list (one walk, as indexing it is): a frozen list's index is the whole truth, a miss included.
+    index = { at: new Map(), frozen: Object.isFrozen(list) };
+    for (let at = list.length - 1; at >= 0; at--) index.at.set(list[at]!.id, at);
+    places.set(list, index);
+  }
+  const guess = index.at.get(id);
+  if (guess !== undefined && list[guess]?.id === id) return guess;
+  if (index.frozen && guess === undefined) return -1;
+  const at = list.findIndex((item) => item.id === id);
+  if (at >= 0) index.at.set(id, at);
+  else index.at.delete(id);
+  return at;
+}
+
 export function clipOf(project: Project, id: string): Clip | undefined {
-  let index = frozenClips.get(project.clips);
-  if (index) return index.get(id);
-  if (!Object.isFrozen(project.clips) || !project.clips.every(Object.isFrozen)) return project.clips.find((clip) => clip.id === id);
-  index = new Map();
-  for (const clip of project.clips) if (!index.has(clip.id)) index.set(clip.id, clip);
-  frozenClips.set(project.clips, index);
-  return index.get(id);
+  const at = indexIn(project.clips, id);
+  return at < 0 ? undefined : project.clips[at];
 }
 
 /** Last frame covered by any clip. */
@@ -610,9 +634,24 @@ export function ease(kind: Ease, t: number): number {
  * whole span, so nothing floats above a gap; clips that overlap in time keep
  * their order. The first track of each kind (the footage) is left as it is.
  * Then drops tracks left empty. Returns [clips moved, tracks removed].
+ *
+ * Each clip is checked against the clips on the track below alone, kept by
+ * track as they move (Dec 5, #78: it walked every clip of the project for
+ * each clip it tried, and looked each up by id from the start of the list,
+ * for every pair of tracks and again each pass: "some ← tidyTracks ←
+ * applyWith" in a hold of 18.6 s for one agent plan on a 1,700-blur edit).
+ * The same clips move to the same tracks as before.
  */
 export function tidyTracks(project: Project): [number, number] {
   let moved = 0;
+  const onTrack = new Map<string, Clip[]>();
+  // Each track's clips are tried in the project's order, as they always were (of two that overlap, the first moves).
+  const order = new Map<Clip, number>(project.clips.map((clip, at) => [clip, at]));
+  for (const clip of project.clips) {
+    const list = onTrack.get(clip.track);
+    if (list === undefined) onTrack.set(clip.track, [clip]);
+    else list.push(clip);
+  }
   for (;;) {
     let changed = false;
     for (const kind of ["video", "audio"] as const) {
@@ -626,21 +665,25 @@ export function tidyTracks(project: Project): [number, number] {
         const [below, belowLocked, belowState] = tracks[index]!;
         const [here, hereLocked, hereState] = tracks[index + 1]!;
         if (belowLocked || hereLocked || belowState !== hereState) continue;
-        const ids = project.clips.filter((clip) => clip.track === here).map((clip) => clip.id);
-        for (const id of ids) {
-          const clip = clipOf(project, id);
-          if (clip === undefined) continue;
+        const from = onTrack.get(here);
+        if (from === undefined || from.length === 0) continue;
+        let into = onTrack.get(below);
+        if (into === undefined) onTrack.set(below, (into = []));
+        const stayed: Clip[] = [];
+        from.sort((a, b) => order.get(a)! - order.get(b)!);
+        for (const clip of from) {
           const start = clip.start;
           const end = clipEnd(clip);
-          const free = !project.clips.some(
-            (other) => other.track === below && other.start < end && start < clipEnd(other),
-          );
-          if (free) {
-            clip.track = below;
-            moved += 1;
-            changed = true;
+          if (into.some((other) => other.start < end && start < clipEnd(other))) {
+            stayed.push(clip);
+            continue;
           }
+          clip.track = below;
+          into.push(clip);
+          moved += 1;
+          changed = true;
         }
+        onTrack.set(here, stayed);
       }
     }
     if (!changed) break;

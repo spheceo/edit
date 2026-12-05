@@ -33,7 +33,7 @@ import { clipFrom } from "./clips.ts";
 import type { Clip, Media, Project } from "./model.ts";
 import { isReal } from "./native/index.ts";
 import { join } from "./paths.ts";
-import { clipEnd, freshId, mediaOf, trackOf } from "./project.ts";
+import { clipEnd, freshId, mediaOf, trackOf, trackLevel } from "./project.ts";
 import { round } from "./rust.ts";
 import * as tools from "./tools.ts";
 
@@ -271,7 +271,7 @@ function blackSolid(clip: Clip): boolean {
  */
 export function letterboxed(project: Project): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
-  const level = (track: string) => project.tracks.findIndex((own) => own.id === track);
+  const level = (track: string) => trackLevel(project, track);
   const shown = (clip: Clip) => {
     const track = trackOf(project, clip.track);
     return track !== undefined && !track.hidden;
@@ -415,7 +415,7 @@ export function blurBars(project: Project, args: Record<string, unknown>): Recor
     return media !== undefined && media.kind === "video" && leavesBars(project, media);
   });
   if (chosen.length === 0) return { plates: 0, clips: [] };
-  const under = Math.min(...chosen.map((clip) => project.tracks.findIndex((track) => track.id === clip.track)));
+  const under = Math.min(...chosen.map((clip) => trackLevel(project, clip.track)));
   const plateTrack = freshId(project, "v");
   const blurTrack = freshId(project, "v");
   const track = (id: string) => ({ id, kind: "video" as const, hidden: false, muted: false, locked: false });
@@ -685,7 +685,7 @@ export function interrogationIssues(project: Project, parts: { start: number; en
     if (!mapped) out.push({ kind: "prologue_without_map", start: part.start, end: part.end, fix: "map_view of the case's place (tone dark, the building glowing or a dot) with date_title (position bottom) and place_label: the intro skill's THE MAP" });
   }
   // Bridges (every narration from the first hook on).
-  const level = (track: string) => project.tracks.findIndex((own) => own.id === track);
+  const level = (track: string) => trackLevel(project, track);
   const picture = (clip: Clip): boolean => {
     const track = trackOf(project, clip.track);
     if (track === undefined || track.hidden) return false;

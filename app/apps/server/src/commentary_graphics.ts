@@ -3,7 +3,7 @@
 import { clipFrom } from "./clips.ts";
 import type { Project } from "./model.ts";
 import { native } from "./native/index.ts";
-import { addTrack, clipEnd, freshId, mediaOf } from "./project.ts";
+import { addTrack, clipEnd, freshId, mediaOf, trackLevel } from "./project.ts";
 import * as horror from "./horror_graphics.ts";
 import { GRADE as HORROR_GRADE, LOOK_NAME as HORROR_LOOK } from "./horror_look.ts";
 
@@ -522,7 +522,7 @@ export function icon(p: Project, a: Args): Args {
 export function slide(p: Project, a: Args): Args {
   const at = a.at; const h = p.settings.height;
   if (typeof at !== "number" || !Number.isInteger(at)) throw new Error("commentary_slide needs at: the cut's frame");
-  const index = (track: string) => p.tracks.findIndex((one) => one.id === track);
+  const index = (track: string) => trackLevel(p, track);
   const incoming = p.clips.filter((c) => c.type === "video" && c.start === at).sort((x, y) => index(y.track) - index(x.track))[0];
   if (incoming === undefined || incoming.type !== "video") throw new Error(`no picture starts at frame ${at} to slide in`);
   const frames = Math.min(number(a, "frames", 14), Math.floor(incoming.duration / 2));

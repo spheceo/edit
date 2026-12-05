@@ -29,7 +29,7 @@ import { iconFile, rgbaPng } from "./horror_graphics.ts";
 import { houseMedia } from "./import.ts";
 import type { AudioClip, Media, Project, VideoClip } from "./model.ts";
 import { join } from "./paths.ts";
-import { freshId } from "./project.ts";
+import { freshId, trackLevel } from "./project.ts";
 import type * as seams from "./seams.ts";
 import * as tools from "./tools.ts";
 
@@ -249,7 +249,7 @@ export function fillReels(project: Project): void {
   // One pair of tracks under each track holding reels: the copy, then the blur over it.
   const pairs = new Map<string, [string, string]>();
   for (const track of [...new Set(reels.map((r) => r.track))]) {
-    const at = project.tracks.findIndex((t) => t.id === track);
+    const at = trackLevel(project, track);
     const copy = { id: fresh("v"), kind: "video" as const, hidden: false, muted: false, locked: false };
     const blur = { id: fresh("v"), kind: "video" as const, hidden: false, muted: false, locked: false };
     project.tracks.splice(at, 0, copy, blur);

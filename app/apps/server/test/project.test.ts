@@ -25,6 +25,8 @@ import {
   tidyTracks,
   touchesPeople,
   trackLabel,
+  trackLevel,
+  trackOf,
 } from "../src/project.ts";
 import { deepFreeze } from "../src/store.ts";
 
@@ -164,6 +166,98 @@ test("clip_lookups_in_a_saved_revision_ask_isfrozen_once_per_list", () => {
   const copy = structuredClone(project) as Project;
   copy.clips[0]!.start = 999;
   expect(clipOf(copy, "c0")?.start).toBe(999);
+});
+
+// Dec 5 (#78): a working copy's lookups by id were a walk of the list each, and the audits' track levels a walk of the
+// tracks for every clip. They're kept now, and every answer is still the list's as it is.
+test("lookups_by_id_follow_a_working_copy_as_it_changes", () => {
+  const p = newProject("p", "t", SETTINGS);
+  p.tracks = [];
+  const [v1, v2, v3] = [0, 1, 2].map(() => addTrack(p, "video")) as [string, string, string];
+  p.clips = [solid("a", v1, 0, 5), solid("b", v2, 0, 5), solid("c", v3, 0, 5)];
+  expect([clipOf(p, "a")?.id, clipOf(p, "c")?.id, clipOf(p, "x")]).toEqual(["a", "c", undefined]);
+  expect([trackLevel(p, v1), trackLevel(p, v3), trackLevel(p, "nope")]).toEqual([0, 2, -1]);
+  // Moved, removed, added, renamed: each read as the list is now.
+  p.clips.unshift(solid("x", v1, 9, 1));
+  expect(clipOf(p, "a")).toBe(p.clips[1]);
+  expect(clipOf(p, "x")).toBe(p.clips[0]);
+  p.clips.splice(1, 1);
+  expect(clipOf(p, "a")).toBeUndefined();
+  p.clips[0]!.id = "y";
+  expect([clipOf(p, "x"), clipOf(p, "y")?.start]).toEqual([undefined, 9]);
+  p.tracks.reverse();
+  expect([trackLevel(p, v1), trackLevel(p, v3)]).toEqual([2, 0]);
+  expect(trackOf(p, v2)?.id).toBe(v2);
+  p.tracks = p.tracks.filter((track) => track.id !== v2);
+  expect([trackLevel(p, v2), trackLevel(p, v1), trackOf(p, v2)]).toEqual([-1, 1, undefined]);
+  // A saved revision's (frozen) lists: a miss is a miss at once.
+  const saved = deepFreeze(structuredClone(p) as Project);
+  expect([clipOf(saved, "y")?.start, clipOf(saved, "a"), trackLevel(saved, v3)]).toEqual([9, undefined, 0]);
+});
+
+/** tidyTracks as it was before Dec 5: every clip of the project walked for each clip tried, and each looked up by id from the start. */
+function tidyTracksBefore(project: Project): [number, number] {
+  let moved = 0;
+  for (;;) {
+    let changed = false;
+    for (const kind of ["video", "audio"] as const) {
+      const tracks = project.tracks.filter((track) => track.kind === kind && track.subtitles !== true).map((track) => [track.id, track.locked, `${track.hidden === true}/${track.muted === true}`] as const);
+      for (let index = 1; index + 1 < tracks.length; index++) {
+        const [below, belowLocked, belowState] = tracks[index]!;
+        const [here, hereLocked, hereState] = tracks[index + 1]!;
+        if (belowLocked || hereLocked || belowState !== hereState) continue;
+        for (const id of project.clips.filter((one) => one.track === here).map((one) => one.id)) {
+          const clip = project.clips.find((one) => one.id === id)!;
+          const [start, end] = [clip.start, clipEnd(clip)];
+          if (!project.clips.some((other) => other.track === below && other.start < end && start < clipEnd(other))) {
+            clip.track = below;
+            moved += 1;
+            changed = true;
+          }
+        }
+      }
+    }
+    if (!changed) break;
+  }
+  const before = project.tracks.length;
+  const firsts = (["video", "audio"] as const).map((kind) => project.tracks.find((track) => track.kind === kind)?.id).filter((id): id is string => id !== undefined);
+  const used = new Set(project.clips.map((clip) => clip.track));
+  project.tracks = project.tracks.filter((track) => firsts.includes(track.id) || used.has(track.id) || track.subtitles === true);
+  return [moved, before - project.tracks.length];
+}
+
+/** A messy edit: `clips` layers over `tracks` video tracks (some hidden, one locked), placed at random. */
+function layered(seed: number, clips: number, tracks: number): Project {
+  let state = seed;
+  const random = () => ((state = (state * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+  const p = newProject("p", "t", SETTINGS);
+  p.tracks = [];
+  const ids = Array.from({ length: tracks }, () => addTrack(p, "video"));
+  addTrack(p, "audio");
+  for (const track of p.tracks) {
+    if (random() < 0.1) track.hidden = true;
+    if (random() < 0.05) track.locked = true;
+  }
+  p.clips = Array.from({ length: clips }, (_, i) => solid(`c${i}`, ids[Math.floor(random() * tracks)]!, Math.floor(random() * clips * 3), 1 + Math.floor(random() * 60)));
+  return p;
+}
+
+test("tidy_tracks_moves_the_same_clips_as_before_on_messy_edits", () => {
+  for (let seed = 1; seed <= 40; seed++) {
+    const ours = layered(seed, 30 + seed * 5, 3 + (seed % 9));
+    const theirs = structuredClone(ours) as Project;
+    expect(tidyTracks(ours)).toEqual(tidyTracksBefore(theirs));
+    expect(ours).toEqual(theirs);
+  }
+});
+
+// #78: "some ← tidyTracks ← applyWith" held the server's thread 18.6 s for one plan on a 1,700-blur edit.
+test("tidy_tracks_on_thousands_of_layers_takes_a_moment", () => {
+  const p = layered(7, 6000, 1000);
+  const started = performance.now();
+  tidyTracks(p);
+  // Measured on mandalorian (Dec 5): 2.0 s before (`tidyTracksBefore`), 10 ms now.
+  expect(performance.now() - started).toBeLessThan(500);
 });
 
 test("speaker_captions_never_take_a_label", () => {

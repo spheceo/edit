@@ -22,7 +22,7 @@
 // frames as clean of their subtitles too.
 
 import type { Clip, Keyframe, Media, Project, Track, VideoClip } from "./model.ts";
-import { clipEnd, fps as fpsOf, freshId, sample, trackOf } from "./project.ts";
+import { clipEnd, fps as fpsOf, freshId, sample, trackOf, trackLevel } from "./project.ts";
 
 /** Every overlay laid here is named so, its footage clip's id after it (a watermark's strips: `WATERMARK_NAME`). */
 export const NAME = "Subtitles removed";
@@ -204,8 +204,8 @@ function isOverlayLane(project: Project, track: Track): boolean {
 
 /** Whether `lane` sits in the contiguous pure-overlay stack directly above `owner`'s track (including `lane` itself). */
 function laneAbove(project: Project, owner: string, lane: string): boolean {
-  const at = project.tracks.findIndex((track) => track.id === owner);
-  const there = project.tracks.findIndex((track) => track.id === lane);
+  const at = trackLevel(project, owner);
+  const there = trackLevel(project, lane);
   if (at < 0 || there <= at) return false;
   // Every lane from just above the footage up through `lane` itself must be a dedicated overlay lane:
   // an overlay on a mixed track (e.g. one that also holds cut-ins or covers) or above a tracked blur
@@ -223,7 +223,7 @@ const isWatermarkOverlay = (clip: Clip | Wanted): boolean => (clip.name ?? "").s
  * meets and a watermark overlay below every text overlay it meets.
  */
 function laneFor(project: Project, track: string, watermark: boolean, start: number, end: number): string {
-  const at = project.tracks.findIndex((one) => one.id === track);
+  const at = trackLevel(project, track);
   // The overlay lanes right above the footage's, bottom first.
   const stack: Track[] = [];
   for (const lane of project.tracks.slice(at + 1)) {

@@ -24,7 +24,7 @@ import * as diag from "./diag.ts";
 import type { Clip, Project, TextStyle, Transform } from "./model.ts";
 import { native, type Box } from "./native/index.ts";
 import { components } from "./paths.ts";
-import { CAPTION_PREFIX, clipContains, clipEnd, clipOf, fps as fpsOf, mediaOf, sample } from "./project.ts";
+import { CAPTION_PREFIX, clipContains, clipEnd, clipOf, fps as fpsOf, mediaOf, sample, trackLevel } from "./project.ts";
 import { f32, round, toI64 } from "./rust.ts";
 import { boxSize } from "./subtitles.ts";
 
@@ -263,8 +263,9 @@ interface Line {
 /** The footage under frame `at`: the topmost visible video clip of a video file. */
 export function pictureAt(project: Project, at: number): Clip | null {
   const level = (track: string) => {
-    const index = project.tracks.findIndex((own) => own.id === track && !own.hidden && own.subtitles !== true);
-    return index < 0 ? null : index;
+    const index = trackLevel(project, track);
+    const own = project.tracks[index];
+    return own === undefined || own.hidden || own.subtitles === true ? null : index;
   };
   let best: [number, Clip] | null = null;
   for (const clip of project.clips) {
@@ -677,7 +678,10 @@ const NEAR_FACE = 120;
 export function picturesOnFaces(project: Project): unknown[] {
   const fps = fpsOf(project);
   const { width, height } = project.settings;
-  const level = (track: string) => project.tracks.findIndex((own) => own.id === track && !own.hidden);
+  const level = (track: string) => {
+    const index = trackLevel(project, track);
+    return project.tracks[index]?.hidden ? -1 : index;
+  };
   const designed = (name: string) => name === "File Viewer" || /^Photo inset · /u.test(name);
   const keyAt = (clip: Clip, param: string, local: number, base: number) => {
     const keys = clip.keyframes?.[param];

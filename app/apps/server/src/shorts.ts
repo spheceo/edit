@@ -19,7 +19,7 @@ import { ORIGIN } from "./mcp/index.ts";
 import { registerTool, text } from "./mcp/registry.ts";
 import type { Clip, Project } from "./model.ts";
 import { join } from "./paths.ts";
-import { clipEnd, duration as durationOf, footageMedia, fps as fpsOf, mediaOf, trackOf } from "./project.ts";
+import { clipEnd, duration as durationOf, footageMedia, fps as fpsOf, mediaOf, trackOf, trackLevel } from "./project.ts";
 import { f32 } from "./rust.ts";
 import * as seams from "./seams.ts";
 import * as faces from "./faces.ts";
@@ -94,7 +94,7 @@ function visibleClips(project: Project): Clip[] {
 
 /** A picture on a lower track covers the frame through this clip's middle (the blurred plate behind blur_bars). */
 function fillBehind(project: Project, clip: Clip): boolean {
-  const level = (id: string) => project.tracks.findIndex((track) => track.id === id);
+  const level = (id: string) => trackLevel(project, id);
   const own = level(clip.track);
   const mid = clip.start + Math.floor(clip.duration / 2);
   return project.clips.some(
@@ -107,7 +107,7 @@ function fillBehind(project: Project, clip: Clip): boolean {
  * from the shot itself) covers the clip's middle on a track above it: the clip shows filled.
  */
 function barsOver(project: Project, clip: Clip): boolean {
-  const level = (id: string) => project.tracks.findIndex((track) => track.id === id);
+  const level = (id: string) => trackLevel(project, id);
   const mid = clip.start + Math.floor(clip.duration / 2);
   return project.clips.some((other) => level(other.track) > level(clip.track) && other.start <= mid && mid < clipEnd(other) && shows(project, other, ["shorts-blur-bars"]));
 }

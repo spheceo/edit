@@ -41,6 +41,7 @@ import {
   touchesPeople,
   trackLabel,
   trackOf,
+  trackLevel,
 } from "./project.ts";
 import { isBug } from "./guard.ts";
 import { asInt, compareStrings, f32Saved as f32, idiv, jsonForSerde, round, trim } from "./rust.ts";
@@ -785,7 +786,7 @@ function dissolve(project: Project, args: Args): Json {
   const at = int(args.at);
   if (at === null) throw new Error("a dissolve needs at (the cut's frame)");
   const fps = fpsOf(project);
-  const index = (track: string) => project.tracks.findIndex((one) => one.id === track);
+  const index = (track: string) => trackLevel(project, track);
   const incoming = project.clips.filter((clip) => clip.type === "video" && clip.start === at && trackOf(project, clip.track)?.hidden !== true)
     .sort((a, b) => index(b.track) - index(a.track))[0];
   if (incoming === undefined || incoming.type !== "video") throw new Error(`no shot starts at frame ${at} to dissolve into`);
@@ -1626,7 +1627,7 @@ export function audit(project: Project): { issues: Json[]; frames: number; clips
     }
   }
   // A narration card with nothing over it is a black screen with words.
-  const level = (track: string) => project.tracks.findIndex((own) => own.id === track);
+  const level = (track: string) => trackLevel(project, track);
   if (project.script !== undefined && project.script !== null) {
     let number = 0;
     for (const block of project.script.blocks) {
@@ -1858,7 +1859,7 @@ export function audit(project: Project): { issues: Json[]; frames: number; clips
     if (pause.type !== "video" || pause.name !== "Pause" || !visible(pause.track)) continue;
     const before = project.clips
       .filter((clip): clip is Extract<Clip, { type: "video" }> => clip.type === "video" && clip !== pause && clip.media === pause.media && visible(clip.track) && Math.abs(clipEnd(clip) - pause.start) <= 1 && clip.name !== "Pause")
-      .sort((a, b) => project.tracks.findIndex((track) => track.id === b.track) - project.tracks.findIndex((track) => track.id === a.track))[0];
+      .sort((a, b) => trackLevel(project, b.track) - trackLevel(project, a.track))[0];
     if (before === undefined) continue;
     const from = framingAt(before, before.duration - 1).scale;
     const to = framingAt(pause, 0).scale;

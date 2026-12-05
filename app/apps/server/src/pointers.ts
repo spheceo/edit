@@ -10,7 +10,7 @@
 
 import { fillsFrame, stillRect } from "./frames_fill.ts";
 import type { Clip, Project } from "./model.ts";
-import { clipEnd, trackOf } from "./project.ts";
+import { clipEnd, trackOf, trackLevel } from "./project.ts";
 
 /** A shot shorter than this (frames, ~0.5 s) is a dissolve's frames or a flash, not a shot. */
 const MIN_SHOT = 15;
@@ -28,7 +28,7 @@ export function isPointer(clip: Clip): boolean {
  * when it stays on one shot (or there's no picture under it).
  */
 export function firstCut(project: Project, clip: Clip): number | null {
-  const index = (track: string) => project.tracks.findIndex((one) => one.id === track);
+  const index = (track: string) => trackLevel(project, track);
   const mine = index(clip.track);
   const fps = project.settings.fps;
   const under = project.clips.filter(

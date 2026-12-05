@@ -16,7 +16,7 @@
 import * as fs from "node:fs";
 import { clipFrom } from "./clips.ts";
 import type { Clip, Project } from "./model.ts";
-import { addTrack, CAPTION_PREFIX, clipEnd, clipOf, fps as fpsOf, freshId, mediaOf, trackOf } from "./project.ts";
+import { addTrack, CAPTION_PREFIX, clipEnd, clipOf, fps as fpsOf, freshId, mediaOf, trackOf, trackLevel } from "./project.ts";
 import { withExtension } from "./paths.ts";
 import { charCount, display, idiv, round, serdeParse, trim } from "./rust.ts";
 import { THIS_MACHINE } from "./machine.ts";
@@ -462,7 +462,7 @@ export function card(
  * gradient (the outro's charges, a quote's layout) or a blur.
  */
 function designedOver(project: Project, clip: Clip): boolean {
-  const level = (track: string) => project.tracks.findIndex((own) => own.id === track);
+  const level = (track: string) => trackLevel(project, track);
   const own = level(clip.track);
   return project.clips.some((other) => {
     if (other.id === clip.id || !(level(other.track) > own)) return false;

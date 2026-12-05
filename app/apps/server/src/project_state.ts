@@ -39,6 +39,7 @@ import * as teachingGate from "./teaching_gate.ts";
 import { breather } from "./thread.ts";
 import { turnStatus, workingLine } from "./turn_status.ts";
 import * as writerBlocks from "./writer/blocks.ts";
+import * as writerCloud from "./writer/cloud.ts";
 import * as writerJobs from "./writer/jobs.ts";
 import * as writerPlan from "./writer/plan.ts";
 import * as writerRevise from "./writer/revise.ts";
@@ -347,8 +348,43 @@ export async function listWriterScripts(app: App): Promise<WriterScriptRow[]> {
   return rows.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-/** Resolves a Writer script by review link, full UUID, short id, unique prefix (3+), or title match (#50, #54). */
+/**
+ * Resolves a Writer script by review link, full UUID, short id, unique prefix (3+), or title match (#50, #54). One
+ * the cloud has and this Edit doesn't yet (its first pull still going) is asked of the cloud and brought down first.
+ */
 export async function resolveWriterScript(app: App, ref: string): Promise<WriterScriptRow | null> {
+  const here = await resolveWriterScriptHere(app, ref);
+  if (here !== null || !cloud.enabled()) return here;
+  const id = await writerScriptInCloud(ref.trim());
+  if (id === null) return null;
+  if (!(await writerCloud.bringFirst(writerStore.dataDir(app.store.home), id))) throw new ApiError(503, "That script is in the cloud but didn't come down to this computer within 2 minutes: try again shortly.");
+  return (await listWriterScripts(app)).find((row) => row.id === id) ?? null;
+}
+
+/** The id of the cloud's script `ref` names (its review link, id, or a title only it has), else null. */
+async function writerScriptInCloud(ref: string): Promise<string | null> {
+  const code = reviewCode(ref);
+  if (code !== null) {
+    const open = await writerCloud.convex("query", "reviews:open", {});
+    const rows = open.ok && Array.isArray(open.value) ? (open.value as { sourceId?: unknown; url?: unknown }[]) : [];
+    const row = rows.find((one) => typeof one.url === "string" && reviewCode(one.url) === code);
+    return typeof row?.sourceId === "string" ? row.sourceId : null;
+  }
+  const listed = await writerCloud.convex("query", "writer:listScripts", {});
+  const rows = (listed.ok && Array.isArray(listed.value) ? (listed.value as { scriptId?: unknown; title?: unknown; deletedAt?: unknown }[]) : [])
+    .filter((row) => row.deletedAt == null && typeof row.scriptId === "string")
+    .map((row) => ({ id: String(row.scriptId), title: typeof row.title === "string" ? row.title : "" }));
+  const low = ref.toLowerCase();
+  const exact = rows.filter((row) => row.id.toLowerCase() === low || shortId(row.id).toLowerCase() === low || row.title.trim().toLowerCase() === low);
+  if (exact.length === 1) return exact[0]!.id;
+  if (exact.length > 1 || low.length < 3) return null;
+  const prefix = rows.filter((row) => row.id.toLowerCase().startsWith(low) || shortId(row.id).toLowerCase().startsWith(low));
+  if (prefix.length > 0) return prefix.length === 1 ? prefix[0]!.id : null;
+  const title = rows.filter((row) => row.title.toLowerCase().includes(low));
+  return title.length === 1 ? title[0]!.id : null;
+}
+
+async function resolveWriterScriptHere(app: App, ref: string): Promise<WriterScriptRow | null> {
   const query = ref.trim();
   if (query === "") return null;
   const rows = await listWriterScripts(app);

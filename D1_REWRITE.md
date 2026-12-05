@@ -3,7 +3,10 @@
 The plan for moving Edit's backend off Convex (prod `unique-shrimp-228` in team `alt/mamagi`, dev
 `determined-heron-867`) onto Cloudflare D1 and Durable Objects, with no interruption to the team's work. Delete this
 file when the move is done. Edit paths are relative to `app/`; Convex paths are in the accounts repo
-(`spheceo/accounts`, `convex/`).
+(`spheceo/accounts`, `convex/`); the feedback site is `spheceo/feedback`.
+
+Reviewed by GPT 6.2 Astra on Dec 5 against the code in edit, accounts and feedback; its findings are folded in below
+(the review's "production blockers" are the sections marked **Must**).
 
 ## Why
 
@@ -16,247 +19,265 @@ file when the move is done. Edit paths are relative to `app/`; Convex paths are 
   not cut off (unless we opt into a spending limit, which pauses services, so we leave it off). Budget alerts only email.
 - **Cost:** at today's load (~4M calls, ~200K writes a month, under 1 GB), Workers Paid ($5, already on: the relay has
   Durable Objects and Workflows) covers D1 and the Durable Objects almost entirely: about **$5–10 a month**.
-- **One provider:** the relay, the accounts site and R2 already run on Cloudflare. Removing Convex removes a failure
-  domain instead of adding one, and drops a hop from the relay to Convex in eu-west-1.
+- **One provider:** the relay, the accounts site, the feedback site and R2 already run on Cloudflare. Removing Convex
+  removes a failure domain instead of adding one.
 
 ## The goals
 
-1. **No interruption.** Nobody stops working for the move, and nobody has to sign in again. The only visible moment is
-   a pause of seconds to a minute at the switch, which Edit already rides out as a network blip.
-2. **Every Edit moves at once**, whatever nightly it runs. A Mac that hasn't updated must never write somewhere a Mac
-   that has can't see.
-3. **Every step can go back** until Convex is turned off.
-4. **Dev first, always.** Nothing touches prod until it has run on dev (`edit-relay-dev`, `~/.edit-dev`, the trial
-   server) and on two Macs.
+1. **No lost work, no sign-in again.** The only visible moment is the switch itself: a minute or two in which saves
+   wait and a few one-shot actions (adding a note, publishing a review) say "try again in a minute". It's done at a
+   quiet hour.
+2. **Every writer moves at once**, whatever build it runs: every Edit, the CLI, the relay's own jobs, Convex's crons,
+   the feedback site's pages. Nothing can write to Convex after the switch.
+3. **Every step can go back**, and the way back is proven with data created after the switch before we rely on it.
+4. **Dev first, then a rehearsal environment, then prod.**
 
 ## What's in Convex today
 
-From the Dec 5 inventory of `convex/`:
-
 - **~38 tables:** 11 for accounts, 3 for the farm, ~24 for the rest. ~180 functions (54 queries, 115 mutations, 2
   actions, 12 internal), ~11,500 lines. No search or vector indexes, no components, no HTTP actions.
-- **Callers:**
-  - **The accounts Worker** (`src/store.ts`, `ConvexHttpClient`, `accounts:*` only).
-  - **The Edit relay**, by function name: `/v1/cloud/convex` (`apps/relay/src/cloud.ts`), `/v1/cloud/writer/convex`
-    (`writer_cloud.ts`), `/v1/ideas/convex` (`ideas.ts`), plus `live_channels.ts` and `jobs.ts`. Plain `fetch` to
-    Convex's `/api/{query,mutation,action}` with a service token and a `caller` built from the verified JWT. Each route
-    checks the function against an allowlist, and `relay-old-clients.test.ts` keeps older builds' calls working. Almost
-    every Edit call goes this way.
-  - **The Edit server directly**, over Convex's WebSocket: only `farm/convex.ts` (prod URL hard-coded) and
-    `remote_support.ts` (URL from the relay's `/v1/cloud/support-config`).
-  - **Outside this repo:** Repack's server, the feedback site (`reviewPage`, with `ctx.auth`), the Writer desktop app
-    and its writer-relay. Not inventoried yet.
-- **Live subscriptions (only three):** `editFarm:mine` (tasks pushed to a machine), `editFarm:task` (a parent export
-  watching its chunks), `editSupport:pending` (remote-support commands pushed to a Mac). Everything else is
-  request/response, much of it polled: reviews and scripts every 120 s, locks every 30 s, archive every 300 s.
-- **Convex-specific features:** `ctx.storage` for project bodies (`editProjects.body`); `paginate` (`accounts:auditLog`,
-  `edit:sweepUploads`); `ctx.scheduler.runAfter(0)` (`sweepUploads`); a `"use node"` action (`footageSweep.ts`); crons
-  `edit:sweepUploads` (daily 02:15 UTC) and `editFarm:sweep` (every minute); `ctx.auth` with `customJwt` (edit, writer,
-  feedback) in `editSupport`, `editFarm` and `reviewStore`.
-- **Mutations that rely on serializable transactions:** project and script locks (`acquireLock`, `renewLock`,
-  `releaseLock`); `commitProject` (lease, `baseRev`/`rev`, stored body swap); `baseRev` checks on
-  `writer:commitScript`, `ideas:commit`, `thumbnails:commit`, `saveLibraryVersion` (`n = latest + 1`); the review
-  counter `reviewSeq` (`reviewStore.nextSeq`, one hot row per app); review `claim`/`release`; farm `claim` (task +
-  machine together, so two machines never take one task), `renew`, `heartbeat`/`finish`/`release` (re-place an
-  owner's tasks), `split` (up to 1000 rows), `end` (cascades); support `claim`/`finish`; accounts `refresh` (rotation +
-  reuse detection), `pollDevice`, `checkDevice`, `exchangeCode`, `signOutEverywhere`.
-- **Data:** small. 6,680 documents on Oct 30 (editMedia 5,919, reviewNotes 330, …) plus newer tables. Large fields:
-  ideas/thumbnails `body` and review `meta` up to 512 KB, summaries up to 64 KB, `writerScripts.files` up to 5,000
-  entries, farm task `args` up to 64 KB. Footage is all on R2 already.
+- **Every writer** (Astra: the switch has to fence all of these, not just the relay routes):
+  - The accounts Worker (`src/store.ts`, `ConvexHttpClient`, `accounts:*`).
+  - The Edit relay, by function name: `/v1/cloud/convex` (`apps/relay/src/cloud.ts`), `/v1/cloud/writer/convex`
+    (`writer_cloud.ts`), `/v1/ideas/convex` (`ideas.ts`), `live_channels.ts`; its Drive workflow registers media
+    directly (`jobs.ts:209`); its crons call `cleanup:due`/`settle` and `footage:sweep`; its cleanup consumer deletes
+    R2 objects before settling the row (`cloud.ts:752`).
+  - The Edit server directly over Convex's WebSocket: `farm/convex.ts` (prod URL hard-coded, `:54`) and
+    `remote_support.ts` (only accepts a `.convex.cloud` endpoint, `:158`).
+  - The operator CLI `scripts/remote.ts` (`:104`), its own connection.
+  - Convex's own crons: `edit:sweepUploads` (daily) and `editFarm:sweep` (every minute) (`convex/crons.ts:5`).
+  - The feedback site: its Worker, and its **browser pages subscribe directly** to `reviewPage:page` and
+    `reviewPage:version` (`feedback/src/client/app.tsx:105`, `:193`). So reviewers have live updates today.
+  - Repack's server, the Writer desktop app and its writer-relay: **not on this machine; not inventoried.**
+- **Live subscriptions:** `editFarm:mine`, `editFarm:task`, `editSupport:pending` (Edit) and `reviewPage:page`,
+  `reviewPage:version` (feedback browsers). Everything else is request/response, much of it polled.
+- **Convex-specific features:** `ctx.storage` for project bodies; `paginate`; `ctx.scheduler.runAfter(0)`; a
+  `"use node"` action (`footageSweep.ts`); crons; `ctx.auth` with `customJwt` (edit, writer, feedback).
+- **Data:** small. 6,680 documents on Oct 30 plus newer tables; large fields up to 512 KB; footage is on R2.
+- **Precedent:** the Oct 30 move from Repack's deployment to mamagi (`accounts/docs/mamagi.md`,
+  `scripts/mamagi-copy.ts`) — it preserved table numbers, `_creationTime`, file metadata and raw number types (a JSON
+  round-trip broke an import), and took a minute to drain plus 2–4 minutes to copy. Reuse its lessons.
 
 ## The design
 
-### Who owns what
+### One store per environment, with transaction boundaries where Convex had them
 
-- **The accounts site owns accounts.** Its own D1 database (`accounts`, `accounts-dev`), bound to the accounts Worker:
-  people, requests, permissions, apps, codes, sessions, kicked, devices, machines, audit. Kept apart so a mistake in
-  Edit's data can never sign anyone out.
-- **The relay owns everything else.** One D1 database per environment (`edit`, `edit-dev`) bound to the relay, plus the
-  Durable Objects below. The new backend code lives in `apps/relay/src/db/` (one file per area, replacing the matching
-  `convex/*.ts`), so Edit's data and the code that serves it are in this repo.
-- **The other apps call the relay**, not a database: the feedback site, Repack and Writer desktop move to relay
-  routes for the tables they share (reviews above all).
+Astra found operations that commit across what the first draft split apart: a farm claim checks `projectBusy` across
+**all owners** while writing the task and the machine (`editFarm.ts:319`); a machine changing owner requeues its old
+owner's work (`:297`); short IDs are unique across the farm (`:580`); a machine kick updates the farm, ends account
+sessions, disables support and fails commands (`:840`); creating a channel grants its creator access in the same
+transaction (`channels.ts:412`), and token issuance reads live channel rows (`accounts.ts:295`). So:
 
-### D1: the tables
+- **One D1 database per environment** (`edit`, `edit-dev`) for everything, accounts included, bound to both the relay
+  and the accounts Worker (same Cloudflare account; to confirm). Accounts tables stay in it so grants, channels and
+  sessions stay in one transaction.
+- **One `Machines` Durable Object per environment** for the farm and remote support together: machines, tasks, task
+  logs, support devices and commands in its own SQLite, so claim (with the cross-owner `projectBusy` check), split,
+  cascade, owner transfer, lease expiry and command claim/finish are single-threaded transactions as in Convex. It
+  reuses `editFarmPlace.ts`'s placement function. Its alarm replaces `editFarm:sweep`, armed after import and re-armed
+  while work remains. Split per owner only if a benchmark says one object can't keep up.
+- **A machine kick** writes one authoritative **denial record** (in D1, read by `Machines`, the accounts Worker and the
+  relay), then completes its effects durably (sessions ended, support disabled, commands failed), retried until done.
+- Review machine check-ins (`reviews.ts:1229`, which write account data) and channel grants get an explicit owner in
+  the schema.
 
-- Convex tables map to SQL tables one to one at first (same names in snake_case, same fields), so the copy and the
-  comparison are mechanical. Indexes become SQL indexes. `any` fields become JSON text columns. Reshaping comes later,
-  if at all.
-- **IDs:** every row keeps its Convex `_id` as its primary key (text), and new rows get IDs of the same shape, so any ID
-  a client or URL already holds still works after the switch. References between tables stay as these IDs.
-- **Typed access:** Drizzle ORM for the schema and queries (typed rows, generated migrations), applied with
-  `wrangler d1 migrations`. Large JSON fields are validated on the way in, as the Convex validators do now.
-- **Read-modify-write without interactive transactions:** each becomes one conditional statement or one `batch()`
-  (a batch is a transaction). D1 runs one query at a time per database, so a single statement is never interleaved.
-  - Locks: `INSERT … ON CONFLICT (key) DO UPDATE SET holder = ?, token = ?, until = ? WHERE locks.until < ? OR
-    locks.holder = ?`, then check the changed-row count. Renew and release are `UPDATE … WHERE key = ? AND token = ?`.
-  - Revision-checked saves (`commitProject`, `commitScript`, `ideas:commit`, `thumbnails:commit`): `UPDATE … SET
-    rev = rev + 1, … WHERE id = ? AND rev = ? AND EXISTS (SELECT 1 FROM locks WHERE key = ? AND token = ? AND
-    until > ?)`. Zero changed rows means a conflict or a lost lease, as today.
-  - The review counter: a `batch()` of `UPDATE review_seq SET n = n + 1 WHERE app = ?` and an `INSERT` of the note
-    taking `(SELECT n FROM review_seq WHERE app = ?)`.
-  - `saveLibraryVersion`: a `batch()` inserting version `latest + 1` with a unique `(key, n)` index, so a racing save
-    fails instead of overwriting.
-- **Project bodies** leave Convex file storage for R2 (`edit/projects/<id>/body/<rev>`), written before the commit
-  that points at them; the old body is deleted after the commit, through the existing `cleanup` queue.
+### D1: tables, IDs and access
 
-### Durable Objects
+- Convex tables map to SQL tables one to one at first (same fields, JSON text for `any`), so the copy and comparison
+  are mechanical. Drizzle ORM for typed schema and queries; `wrangler d1 migrations` to apply them.
+- **IDs: every public identifier is preserved on its own terms**, not by "IDs of the same shape":
+  - a person's ID is the JWT `sub` (`tokens.ts:69`), kept as is;
+  - review note IDs are Convex `_id`s exposed to clients and feedback URLs (`feedback/src/worker/index.ts:332`): kept
+    as the row key, and new ones generated in a format that can't collide with Convex's;
+  - shared review links use their own random token (`reviewStore.ts:42`); farm task IDs and short IDs
+    (`editFarmSchema.ts:79`) and media sources (`edit.ts:363`) are application IDs; review R2 keys use project or
+    script IDs (`server/src/reviews.ts:1158`): each kept;
+  - other `_id`s that never leave the backend are kept as row keys for the copy and the diff only.
+  A test lists every identifier a client can hold and checks each survives the copy and works after it.
+- **Access:** `convex/access.ts`'s checks move to `apps/relay/src/db/access.ts`, run against the caller the relay
+  already verifies (`apps/relay/src/auth.ts`). `ctx.auth` and the `customJwt` providers go away.
 
-- **`Farm`, one per owner:** machines, the task queue and placement in its own SQLite, so `claim`, `renew`, `split`,
-  `end` and the placement after `heartbeat`/`finish`/`release` stay single-threaded transactions as in Convex. Its
-  alarm replaces the `editFarm:sweep` cron. Task logs stay in its SQLite, purged after 30 days.
-- **`Support`, one per device:** remote-support commands, pushed to the device, replacing `editSupport:pending`
-  (and Writer's support the same way).
-- **`Live`, one for the team** (sharded per owner if it ever needs to be): the change feed described next.
+### Each write's real contract, not one generic pattern
+
+Every mutation is ported with its exact semantics, create and update specified separately, keyed by its public ID,
+with the same return values and typed outcomes (`locked`, `conflict`, `missing_body`, …). A zero-row conditional
+update is a successful statement, so anything after it in a `batch()` is guarded on it too. The ones Astra checked:
+
+- **`acquireLock`** (`edit.ts:297`): force and same-holder reacquisition; a fresh token each time; `until == now`
+  counts as expired; `openedAt` updated even when refused.
+- **`renewLock`**: accepts an expired lease with the matching token until a successor takes it. **`releaseLock`**:
+  deletes only the matching token.
+- **`commitProject`** (`edit.ts:204`): an existing project needs a live matching token; a first project at base zero
+  can be created without one when nobody holds a live lock.
+- **`writer:commitScript`** sends **no lock token** (`writer/cloud.ts:1644`): `writer-<id>` locks are advisory; the
+  save is by base revision only. **`ideas:commit`**, **`thumbnails:commit`**: by base revision only.
+- **The review counter and parent counts** (`reviewStore.ts:160`, `:324`): sequence initialisation, `openCount`,
+  `noteCount`, approval with `retireOthers`.
+- **`saveLibraryVersion`** (`edit.ts:1056`): optional `latest` precondition, duplicate `source`, separate `current` and
+  `latest` pointers (a proposal moves `latest`, not `current`).
+
+### Project bodies
+
+The installed upload protocol stays: `edit:uploadUrl` with `{}`, POST the bytes, get JSON with `storageId`, commit
+with that ID and `baseRev` (`cloud_projects.ts:1108`).
+
+- The relay gets a **compatible POST upload endpoint** that stores each upload as an **immutable object under an opaque
+  ID** (`edit/projects/<id>/uploads/<opaque>`), never under the revision: two saves racing from one revision can't
+  overwrite each other's bytes.
+- The commit attaches the object to the winning revision atomically, after checking ownership, stored size, lease and
+  base revision. Unreferenced objects are deleted after a grace period.
+- **Reads of `edit/projects/` go only through the project's authorised download path**: the generic R2 read route
+  doesn't check that prefix today (`relay/src/cloud.ts:224`, `authz.ts:216`); that's fixed before any body moves.
+- Existing `_storage` bytes are copied and hash-checked, like `mamagi-copy.ts:130`. An upload URL or `storageId`
+  issued by Convex before the switch and committed after it is accepted for a short window by mapping it to its
+  copied object.
+- Acceptance: two competing uploads, then the winning revision downloaded by an old build.
 
 ### Live updates
 
-Convex works out by itself which clients need an update. Here, each write says what it changed:
+Kept narrow for the move; broadened afterwards.
 
-- Every Edit server keeps **one WebSocket to the relay**, which hands it to the `Live` object (hibernating, so idle
-  sockets cost nothing). The socket carries the person's verified token, renewed like any call.
-- The Edit server **subscribes to topics:** `project:<id>`, `script:<id>`, `reviews:<app>`, `library`, `channels`,
-  `farm:<owner>`, `support:<device>`.
-- After any write commits, the relay posts the topics it touched to `Live`, which sends **"changed: <topic>"** to the
-  subscribers. The Edit server then re-reads through the relay as it does now. Only notices are pushed, never data, so
-  permissions stay where they are (in the read).
-- **Polling stays as the floor**, slowed down (5 min instead of 30–120 s), so a dropped socket or a missed notice
-  costs at most one interval, never correctness.
-- The farm and support objects push on the same socket: their task and command updates replace the three Convex
-  subscriptions.
-- What gets better: review notes, a teammate's change to a shared project, new teaching and script changes arrive in
-  about a second instead of up to two minutes, and most polling calls disappear.
+- **During the move, nothing that polls today changes.** No team-wide feed yet.
+- **What has to push** (the five subscriptions above) moves to WebSockets on Durable Objects:
+  - Edit's farm and support: one socket from each Edit server to `Machines` through the relay.
+  - Feedback pages: a socket to a small `Review` object per review.
+- Every subscription **reads authoritative state immediately on subscribe, reconnect, wake and token change**, then
+  takes pushes. Fallback reads are bounded by the real deadline: a support command can expire in a minute
+  (`editSupport.ts:267`), the farm renews every 30 s (`farm/worker.ts:23`), a parent export waits on its children
+  (`farm/run.ts:313`). Topics are authorised on subscribe and on token renewal, and sockets close on revocation
+  (`relay/src/auth.ts:208`).
+- Tests: a committed write whose notice is lost; a connection that stays open through the loss.
+- **After the move:** the team-wide "changed: <topic>" feed for projects, reviews, scripts and teaching, so those
+  arrive in a second and polling slows down.
 
-### Sign-in
+## How we switch
 
-Unchanged at the accounts site. The relay already verifies the accounts JWT (`apps/relay/src/auth.ts`) and builds the
-`caller` that `convex/access.ts` checks; the same checks move into `apps/relay/src/db/access.ts`. The Durable Objects
-are reached only through the relay, which passes them the verified caller. `ctx.auth` and the three `customJwt`
-providers go away.
+### Before the switch: everything through one boundary
 
-## How we switch without interrupting anyone
+1. **A preparatory nightly** in which Edit's farm, remote support and the CLI make **all** their calls through the
+   relay (HTTP plus the relay's WebSocket), while Convex is still the store behind it. The relay forwards to Convex and
+   pushes updates (a Durable Object holding the Convex subscription, or polling Convex every couple of seconds).
+2. The relay's Drive workflow, cleanup consumer and crons call one backend module, not Convex directly.
+3. The feedback site's pages and Worker go through relay routes (or the same backend module) for reviews.
+4. Repack, Writer desktop and writer-relay are inventoried and moved the same way. **Until they are, there is no
+   switch.**
 
-The switch happens **in the relay**, not in a nightly: every Edit build reaches Convex through the relay by function
-name, so when the relay changes where a function is answered, every Mac moves at the same moment, updated or not.
+After this, every writer reaches Convex through code we can switch, and every Edit build that matters is one that does.
 
-### The backend switch
+### Proving the new backend
 
-- Each relay route answers a function in one of three modes:
-  - **`convex`**: forwarded to Convex, as today.
-  - **`shadow`**: forwarded to Convex, whose answer is returned; the same call then runs against D1 in
-    `ctx.waitUntil`, and for queries the two answers are compared. Mismatches are logged and counted per function,
-    never shown to anyone.
-  - **`d1`**: answered from D1 and the Durable Objects only.
-- The mode is kept in a small `Switch` Durable Object, read by the relay with a few seconds' cache, so a flip needs no
-  deploy and takes effect everywhere within seconds. It is one mode for the whole backend in prod (dev may mix per
-  area while building), because the tables reference each other.
-- The accounts Worker gets the same three modes for `accounts:*`.
+Astra: reloading D1 from an export and diffing it tests the loader, not the code, and comparing live calls at
+different moments gives false mismatches (fresh lock tokens, review link tokens, later calls using the primary's
+values). So proof comes in three separate parts:
 
-### Shadowing prod
+- **The loader:** one consistent Convex snapshot (with `_storage` bytes), loaded into D1 and R2, diffed field by field
+  and hash by hash. Must be empty.
+- **Behaviour:** two isolated stores seeded once from the same snapshot (a disposable Convex deployment and a D1
+  database), the same **ordered** scenarios replayed against both with a **controlled clock and generated values**,
+  then responses, typed errors, final rows and intended external effects (R2 writes and deletes, revocations)
+  compared **before** any reload. Scenarios include conflicts, retries, denials, deletes, a lost commit response, two
+  Macs on one project, the farm's split/claim/cascade, and recorded real call sequences from prod (requests only,
+  replayed in the isolated stores).
+- **Prod reads only:** in prod, the relay may run **side-effect-free queries** against a D1 copy as of a known
+  snapshot and compare. **Never shadowed in prod:** any mutation, cleanup, storage operations, farm and support
+  dispatch, and every accounts lifecycle call. `accounts:refresh` is tested only in a disposable store with the same
+  hashes (the Worker derives the next secret deterministically, `src/app.ts:292`) on both sides of the 60-second grace,
+  with revocations sent to an isolated sink: replaying the real handler could delete a session and publish an app-wide
+  cutoff for that person (`src/revoked.ts:86`).
 
-- **Writes:** in `shadow`, the D1 side only proves the code runs the same mutation without errors. Its data isn't
-  trusted, because a shadow write can fail or race independently.
-- **Data:** a **diff job** (a relay cron every few hours) exports Convex (`npx convex export`, or a paginated
-  internal query per table), compares it with D1 by `_id`, field by field, and reports differences per table. Before
-  a diff, D1 is reloaded from the same export, so the diff tests the code, not drift.
-- **Exit test:** a week of prod traffic with zero query mismatches and zero unexplained diffs, on every function
-  that's called at least once in that week. Functions nobody called get a recorded call replayed on dev.
+**A rehearsal environment of its own**: today a dev farm claim is refused (`editFarm.ts:326`) and dev's channel
+changes go to prod (`relay/src/live_channels.ts`), so dev can't rehearse a switch. The rehearsal gets its own relay,
+accounts Worker, Convex deployment, D1, `Machines` and farm, loaded from a prod snapshot, with channel forwarding off.
 
-### The switch itself
+### The switch
 
-1. Announce nothing: it should be invisible.
-2. The `Switch` goes to **`frozen`**: writes answer **503 with `Retry-After: 30`**, which Edit already treats as
-   temporary and retries (locks keep their time; reads keep coming from Convex).
-3. Export Convex, load D1 from the export (one script, idempotent; the data is small), run the diff once: it must be
-   empty.
-4. Flip to **`d1`**. Writes resume against D1, and the Edit servers' retries go through.
-5. Watch the relay logs and the error counts for an hour.
-
-Rehearsed at least twice on dev with Macs working on dev projects during it, including the way back.
+1. **Pre-copy** the bulk data and all `_storage` bytes the day before; at the switch, copy only what changed.
+2. **Fence at the source:** a Convex deploy adds a `frozen` flag that every Convex mutation checks first and refuses
+   with the existing migration answer (which `cloud_projects.ts:441` already recognises and backs off on). Then stop
+   Convex's crons and the relay's cleanup consumer, **drain** calls already admitted, and record the last write
+   included. Reads keep coming from Convex meanwhile.
+3. **Per-operation behaviour during the freeze** (Astra: a blanket 503 assumption is wrong):
+   - queries: answered by Convex as usual;
+   - project and script saves: refused with the migration answer, which the sync loop backs off on (up to 60 s) and
+     retries; dirty work stays on the Mac;
+   - lock renewals: refused; **leases are preserved with their tokens**, and every lease live at the fence gets its
+     time extended at the thaw by the freeze's length plus a margin, so nobody's project is taken because of the
+     switch (`writer-<id>` leases too);
+   - the farm: drained before the fence (no new placements for a few minutes), or its leases preserved and extended
+     the same way;
+   - one-shot actions (`edit:addNote` throws before recording success, `edit_notes.ts:119`; publishing a review):
+     say "Edit's cloud is updating, try again in a minute". Accepted as the visible part; done at a quiet hour.
+4. Copy the delta, diff (must be empty), flip the relay and the accounts Worker to D1, and thaw with the lease
+   extension.
+5. **Convex stays frozen for good.** An old Mac waking after the switch, the old CLI, anything that still reaches
+   Convex directly gets a harmless refusal, never a write nobody sees. Rehearsed explicitly.
+6. A two-Mac rehearsal, timed, with a late lock renewal, an interactive note and a lost commit response, twice in the
+   rehearsal environment before prod.
 
 ### The way back
 
-- For a week after the switch, the relay **mirrors every D1 write back to Convex** in `ctx.waitUntil` (best effort,
-  logged), so Convex stays close to current.
-- Flipping back is the switch in reverse: freeze, export D1, `npx convex import --replace` per table, diff, flip to
-  `convex`. Rehearsed on dev too.
-- After the week, mirroring stops, Convex is exported once more for the archive, and the deployments are turned off.
+Astra: a best-effort mirror back to Convex can't reproduce generated IDs, lock tokens, session rotations or storage
+attachments, and `waitUntil` work can be cancelled. So:
 
-### The parts that need an update
-
-The farm and remote support talk to Convex directly from the Edit app, so they need a nightly:
-
-1. A nightly where `farm/convex.ts` and `remote_support.ts` use the relay's WebSocket when the relay says the backend
-   is `d1`, and Convex otherwise. It ships **before** the switch.
-2. The switch happens once every Mac reports that nightly (the relay sees each build's version). A Mac still on an
-   older build after the switch keeps working for everything else and simply drops out of the farm and remote support
-   until it updates.
+- Every committed D1 write also appends to an **ordered change log** in the same `batch()` (deletes included), and
+  `Machines` and R2 body attachments log the same way. Body bytes are kept until the way back is retired.
+- A tested **reverse loader** turns the change log (or a full coordinated export of D1, `Machines` and the body
+  objects) into a Convex import, preserving IDs, `_creationTime` and number types like `mamagi-copy.ts`.
+- **Proof:** restore into a disposable Convex deployment and use, through an installed build, the **same** post-switch
+  session token, review link, note ID and project revision.
+- Until that proof passes, the only way back is to before the first D1 write. After it passes, Convex stays frozen
+  but restorable for two weeks, then is exported for the archive and turned off.
 
 ## The order of work
 
-Each step lands on dev, then prod, without changing what prod does until the switch.
+0. **Stop wasting Convex calls** (a normal nightly, compatible with every installed build):
+   - [ ] **The agent's teaching cache.** `agent_library.ts` `refreshSkills` calls `edit.libraryVersion` once per skill
+     on every turn start, project open, channel page, lane refresh and teaching-gate wait, at most every 30 s per Edit
+     (~1000 calls a minute on Dec 5; 2.6M of 3.8M). `libraryVersion` serves the item's **`current`** version
+     (`edit.ts:1008`), and a saved version never changes. Cache each item's text keyed by environment, key and
+     `current`, scoped to the list the person is currently allowed to read; drop it when the key is reused or the
+     library is reset (`edit.ts:1191`). Only ask when `current` isn't held. The same cache for `effects.ts`,
+     `teaching_read.ts`, `lanes.ts` and `fetchInto`, and `libraryVersions` asks only past the newest held.
+   - [ ] **Writer's list:** keep the full `writer:listScripts` answer for older builds (they rebuild their set from it
+     and read `files` and `summary`); add a separate changes-since call with tombstones and a full resync for new
+     builds.
+   - [ ] **Reviews:** keep `reviews:open` polling until there's a review-level change cursor (approval and deletion
+     don't move the note sequence, `reviews.ts:2318`).
+   - [ ] **The farm** calls `setAuth` again after each renewed sign-in (Dec 5: "Edit sign-in required" until restart).
+   - [ ] `relay-old-clients.test.ts` gets real response and failure fixtures from old builds, not just route names.
+1. **Inventory and boundary:** Repack, Writer desktop and writer-relay inventoried; the preparatory nightly (farm,
+   support, CLI through the relay); the relay's jobs, crons and cleanup through one backend module; the feedback site
+   through the relay.
+2. **Foundations:** the D1 schema, the snapshot loader and its diff, the scenario runner with a controlled clock, the
+   rehearsal environment, the body upload endpoint with its authorisation fix.
+3. **Port every function** with its real contract, area by area, each passing the scenarios against Convex and D1:
+   library → channels and groups → Later/Seen, notes, media, sizes, cleanup → reviews → ideas, thumbnails → Writer →
+   projects, locks and bodies → `Machines` (farm and support) → accounts.
+4. **The pushes:** `Machines` and `Review` sockets, authorised, with the reconnect reads and deadline-bound fallbacks.
+5. **Prod read-only comparison** for a week; the change log and the reverse loader; the way-back proof.
+6. **Rehearse the switch and the way back** twice, two Macs, timed.
+7. **Switch prod** at a quiet hour.
+8. **Two weeks later:** archive Convex, turn it off, delete `convex/`, the Convex forwarding and clients, their env
+   vars, and this file. Then the team-wide live feed.
 
-0. **Stop wasting Convex calls** (a normal nightly, before anything else, so Convex can't shut us off mid-move):
-   - [ ] The agent's teaching: `agent_library.ts` `refreshSkills` lists the skills (with each item's `latest`), then
-     calls `edit.libraryVersion` once per skill on every turn start, project open, channel page, lane refresh and
-     teaching-gate wait, at most every 30 s per Edit: ~1000 calls a minute on Dec 5, 2.6M of 3.8M calls. A saved
-     version never changes, so keep each skill's text on the Mac keyed by `(key, n)` and only ask for versions not
-     held. The same cache serves `effects.ts`, `teaching_read.ts`, `lanes.ts` and `fetchInto`.
-   - [ ] `edit.libraryVersions` (119K): the same cache; only ask for versions past the newest held.
-   - [ ] `writer.listScripts` (91K): only scripts changed since the last pull, without `files`/`summary` in the list.
-   - [ ] Reviews (`changes`/`open`, 79K each): `open` only when `changes` says something moved.
-   - [ ] The farm's `ConvexClient` calls `setAuth` again after each renewed sign-in, so it never stays without a
-     token after an outage (Dec 5: "Edit sign-in required" on every farm call until Edit restarted).
-1. **Foundations:** D1 databases (`edit`, `edit-dev`, `accounts`, `accounts-dev`); the Drizzle schema for all tables;
-   the export → D1 loader; the diff job; the `Switch` object and the three modes on every relay route and in the
-   accounts Worker. All modes `convex`.
-2. **Port every function** to `apps/relay/src/db/` (and the accounts repo's own `db/`), area by area, each with tests
-   in `vitest-pool-workers` that run the same calls against Convex dev and D1 and compare:
-   library → channels and groups → Later/Seen, notes, media, project sizes, cleanup → reviews → ideas, thumbnails →
-   Writer scripts → projects and locks (bodies to R2) → support → farm → accounts.
-3. **Live updates:** the `Live`, `Farm` and `Support` objects, the relay WebSocket, the Edit server's client for it, and
-   topics posted after each write. Ships in a nightly that still uses Convex (step 6 of the switch above).
-4. **The other apps:** the feedback site, Repack and Writer desktop move to relay routes. Each still reaches Convex
-   behind them until the switch.
-5. **Shadow on dev, then prod.** Fix until the exit test passes.
-6. **Rehearse the switch and the way back on dev**, twice, with Macs working.
-7. **Switch prod.** Then a week of mirroring back.
-8. **Turn Convex off:** stop mirroring, export for the archive, delete `convex/`, the relay's Convex forwarding, the
-   Convex clients and their env vars, and this file.
-
-**Estimate:** about two weeks for steps 1–3 and 5–7 in this repo and the accounts repo, plus step 4 once we have those
-repos, plus the shadow week. Step 0 ships first, in days.
+**Estimate:** step 0 in days. Steps 1–7 about 4–6 weeks of careful work, longer if Repack or Writer desktop hold
+surprises. The first draft's 2–3 weeks left out the fencing, the real contracts, the rehearsal environment and the
+proven way back.
 
 ## Edit's rules this has to keep
 
-- **Every wait names what ends it** (`census.test.ts`, `remote_actions.ts` `selfCheck`): the WebSocket's reconnect,
-  the frozen 503's retry, the diff job.
-- **Never block the server's single thread** (`thread.ts`): the new socket client is async like the rest.
-- **Dev and prod stay separate:** separate D1 databases and objects per environment, as the relay is split now.
-- **Few env vars:** the database and object bindings live in `wrangler.toml`; the switch's mode lives in the `Switch`
-  object, not in a variable.
-- **`just bad-day`** gets cases for the socket dropping, the relay frozen, and a write landing during the switch.
-
-## Risks
-
-- **No reactive queries.** We write the change feed; a topic left out of a write means a stale view until the next
-  poll. Mitigation: each write function declares its topics next to it, and a test checks every mutation declares
-  some.
-- **D1 runs one query at a time per database** (~1,000/s at 1 ms each) and caps at 10 GB. Fine once step 0 is done;
-  heavy reads can be cached in the relay or served from a Durable Object.
-- **Shadow writes can disagree** for reasons that aren't bugs (timing, `Date.now()`); the diff job reloads D1 before
-  comparing and ignores time fields within a tolerance.
-- **The other apps' repos** aren't on mandalorian yet; until they are, step 4 is unknown work.
-- **Ours to run:** forward-only migrations, 7-day Worker logs, D1 Time Travel restores overwrite in place (so the
-  archive export matters).
-- **Cloudflare outages** take D1 and Durable Objects down together (D1 is built on them), but the relay and R2 already
-  go down with them, so this adds no new way for Edit to fail.
+- **Every wait names what ends it** (`census.test.ts`, `remote_actions.ts` `selfCheck`): the sockets' reconnects, the
+  freeze's backoff, the alarms.
+- **Never block the server's single thread** (`thread.ts`).
+- **Dev and prod stay separate:** separate D1 databases, objects and rehearsal environment.
+- **Few env vars:** bindings in `wrangler.toml`; the switch's state in a Durable Object, not a variable.
+- **`just bad-day`** gets cases for a socket dropping, the freeze, a write during the switch and an old Mac waking
+  after it.
 
 ## Open questions
 
-- [ ] Which Convex `_id`s reach clients and URLs (farm task ids, review note ids, media ids): kept as primary keys
-  either way, but each should be known.
-- [ ] How the feedback site, Repack, Writer desktop and writer-relay call Convex; their repos are needed here.
-- [ ] Whether one `Farm` object per owner holds when an owner runs many machines (heartbeats × machines per second).
-- [ ] Whether `projectBusy` and the placement's reads (up to 300 rows) fit a Durable Object's CPU per request.
-- [ ] Confirm in the Convex dashboard which plan each team is on, and where the $20 limit actually applies.
+- [ ] How Repack, Writer desktop and writer-relay call Convex (not on mandalorian).
+- [ ] Whether the relay and the accounts Worker are in the same Cloudflare account (to share one D1 database).
+- [ ] How the preparatory nightly's relay pushes farm and support updates while Convex is still the store.
+- [ ] Whether one `Machines` object keeps up with every machine's heartbeats and a 1000-chunk split (benchmark).
+- [ ] Confirm in the Convex dashboard which plan each team is on, and where the $20 limit applies.

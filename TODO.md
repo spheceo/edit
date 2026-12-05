@@ -2,6 +2,13 @@
 
 The one list of work that isn't done. An item is deleted from this file when it's done. Paths are relative to `app/`.
 
+## The in-app agent
+
+- **B-roll that opens on a glimpse of another scene (#103)**: a cut-in whose source has a scene cut a few frames in shows a flash of the wrong shot. The scene finder samples 2 frames a second, too coarse to see it; `cover_cut_in` should trim to the first cut inside the shot's first ~0.5 s (a per-frame difference over just that stretch, natively) and the audit say any left.
+- **Captions still off on czs45/zegcy (#101)**: a speaker's caption colour switching mid-scene (the line's speaker from diarisation flips, `captions.ts` colours by it: hold a speaker through a scene unless the faces say otherwise); words under a mute dropped or moved in the subtitles ("well-rent lot", starred words shifting: check the transcript's word times around a bleep against the audio); a caption pointed at a face after a push-in (`placeCaptions` maps faces on the source frame, ignoring the clip's scale/x/y keys).
+- **Child and face covers (#102)**: there's no child detector (YuNet gives face boxes only, no age), so nothing checks that every child is covered or that no adult's face is. Wanted: an age/size-aware detector run on the cut's frames natively, an audit `child_uncovered` / `adult_covered`, a blur's purpose kept on the clip (`child`, `face`, `logo`, `label`) so a watermark blur is never taken for a child's cover, the source's own censor boxes (flat grey/black, blocky polygons) found as covers to swap for a tracked blur in one step, and the tracker's lost stretches saved on the clip and flagged by the audit (today they're only in the tool's answer; it slid onto a face at case 3's HUNCHO mark and lost the translucent UNPOPULAR one).
+- **Trello cards on the shared Raw Channels board (#104)**: a card says its channel by its board (the channel's ideas board) or a label naming a channel; cards on the shared board with neither still need a channel picked. Once the relay is deployed with `board` (the next nightly), check a pasted Daily Interrogation card picks it.
+
 ## Real-Mac & live checks (no code)
 
 - **Footage local while a project is in work (`local_first.ts`)**: verify by hand on a Mac (lid close/restart mid-copy or mid-upload, second Mac opening the project, Wi-Fi off, filled test volume, footage with close keyframes, 720p copy during play, lighter agent-look reader limits on M1); then widen `takesLocalMedia` to every new project and retire the old page-player / pieced-proxy layers (`playback_render.ts`, `playback_stream.ts`, `scrub.ts`, `cloud_blocks.ts`, `export_excerpts.ts`, `native_preview.ts` `joined/` and `native2/`).

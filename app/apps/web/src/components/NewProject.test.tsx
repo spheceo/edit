@@ -348,6 +348,25 @@ describe("NewProject auto-start after import", () => {
     expect(mocks.importCompilation).toHaveBeenCalledWith("Case One", ["https://youtu.be/vid1", "https://youtu.be/vid2"], false, undefined, undefined, "ch-test");
   });
 
+  it("picks a pasted Trello card's channel when none is picked yet (#104)", async () => {
+    mocks.trelloCard.mockResolvedValue({ name: "Teacher Lies to Detectives", lines: ["https://youtu.be/abc123"], channel: "ch-test" });
+    mocks.checkVideos.mockResolvedValue([{ url: "https://youtu.be/abc123", title: "Teacher Interview", durationMs: 600_000, reuse: false, problem: null, warning: null }]);
+    await renderDialog({ work: "script" });
+    await act(async () => {
+      setInputValue(document.querySelector("textarea")!, "https://trello.com/c/e2ILZPKP/12-teacher");
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(550);
+    });
+    await flush();
+    await flush();
+    await act(async () => {
+      findButton("Write the script").click();
+    });
+    await flush();
+    expect(mocks.importYoutube).toHaveBeenCalledWith("https://youtu.be/abc123", undefined, "Teacher Lies to Detectives", undefined, "", "ch-test");
+  });
+
   it("does not show the auto-start switch for commentary scripts", async () => {
     const onClose = vi.fn();
     await renderDialog({ work: "script", onClose });

@@ -2143,6 +2143,9 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
           if (TRELLO.test(line)) {
             const card = await writer.trelloCard(line.match(LINK)?.[0] ?? line);
             if (alive && !typedTitle.current && card.name) setTitle(card.name);
+            // The card's channel, when Edit can tell it and none is picked yet (#104).
+            const cardChannel = card.channel ?? null;
+            if (alive && cardChannel !== null && useChannels.getState().channels?.some((one) => one.key === cardChannel)) setChannelKey((was) => was ?? cardChannel);
             lines.push(...card.lines);
           } else lines.push(line);
         }

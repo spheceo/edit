@@ -308,8 +308,61 @@ function stillOn(chat: Chat, generation: number): boolean {
 }
 
 /** The first words of a turn that starts a new Claude Code conversation because the last one can't go on (its session gone, or refused). */
-const SESSION_GONE =
-  "(Edit, automatically) The earlier conversation couldn't be picked up again, so this is a new one: get_edit_context shows what's already done. My message:";
+const SESSION_GONE = "(Edit, automatically) The earlier conversation couldn't be picked up again, so this is a new one: get_edit_context shows what's already done.";
+
+/** The most of the earlier chat a new conversation is told (characters), so a recap never makes one too long itself. */
+const RECAP_CHARS = 6000;
+/** The most of any one message in it (characters). */
+const RECAP_MESSAGE_CHARS = 600;
+
+/**
+ * What was said before the turn now starting (Dec 5, #104): on Dec 4 at 18:07
+ * two projects' agents lost their Claude Code conversations ("Claude Code no
+ * longer has the conversation; starting a new one") and started again with
+ * the timeline alone, reading history and measuring watermarks again; a
+ * project opened on another Mac does the same on its first turn there, since
+ * that Mac's Claude Code never had the conversation. Edit keeps the chat, so
+ * the new conversation is told it: the person's messages and the agent's
+ * answers, the tools it ran between them, newest kept first up to RECAP_CHARS.
+ * Empty when there was nothing before.
+ */
+export function recapOf(entries: readonly Entry[]): string {
+  let current = entries.length;
+  while (current > 0 && entries[current - 1]!.kind !== "user") current--;
+  const before = entries.slice(0, Math.max(current - 1, 0));
+  const lines: string[] = [];
+  let tools = new Map<string, number>();
+  const ran = () => {
+    if (tools.size > 0) lines.push(`(you ran ${[...tools].map(([name, times]) => (times > 1 ? `${name} ×${times}` : name)).join(", ")})`);
+    tools = new Map();
+  };
+  for (const one of before) {
+    if (one.kind === "tool" && one.tool !== undefined) tools.set(one.tool, (tools.get(one.tool) ?? 0) + 1);
+    if ((one.kind !== "user" && one.kind !== "assistant") || one.text.trim() === "") continue;
+    ran();
+    const text = one.text.replace(/\s+/gu, " ").trim();
+    const said = charCount(text) > RECAP_MESSAGE_CHARS ? `${takeChars(text, RECAP_MESSAGE_CHARS)}…` : text;
+    lines.push(`${one.kind === "assistant" ? "You" : one.by === "edit" ? "Edit" : "Me"}: ${said}`);
+  }
+  ran();
+  const kept: string[] = [];
+  let used = 0;
+  for (const line of lines.toReversed()) {
+    if (used + charCount(line) > RECAP_CHARS) {
+      kept.push("(earlier turns left out)");
+      break;
+    }
+    kept.push(line);
+    used += charCount(line) + 1;
+  }
+  return kept.toReversed().join("\n");
+}
+
+/** A new conversation's first message: why it's new, what was said before (`recapOf`), then the person's message. */
+export function freshPrompt(entries: readonly Entry[], text: string): string {
+  const recap = recapOf(entries);
+  return recap === "" ? `${SESSION_GONE} My message:\n\n${text}` : `${SESSION_GONE} What was said before, oldest first:\n\n${recap}\n\nMy message:\n\n${text}`;
+}
 
 /**
  * A resumed conversation Claude refuses before its first model call: too long
@@ -1295,7 +1348,7 @@ export class Agents implements seams.AgentPanel {
         ? null
         : () => {
             const { resume: _gone, ...rest } = options;
-            return this.runClaude(project, generation, `${SESSION_GONE}\n\n${text}`, rest, 0, given);
+            return this.runClaude(project, generation, freshPrompt(this.withChat(project).entries, text), rest, 0, given);
           };
     void this.followClaude(project, generation, new ClaudeTurn(nowMs(), this.turnSpans.get(project) ?? null), running, fresh, text, again);
     const after = this.withChat(project);

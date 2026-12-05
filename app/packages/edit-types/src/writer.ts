@@ -576,6 +576,8 @@ export type TrelloCard = {
   reuses: number;
   problem: string | null;
   scripted: boolean;
+  /** The channel the card is for (its board's, or the one a label names); null when that can't be told. */
+  channel?: string | null;
 };
 /** A producer's brief as Writer read it (brief.rs): each link labelled by the line that names it. */
 export type BriefRole = "hearing" | "supporting" | "background" | "article";

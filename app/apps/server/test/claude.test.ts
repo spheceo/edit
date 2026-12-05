@@ -11,7 +11,7 @@ import { join } from "node:path";
 import * as jobs from "../src/jobs.ts";
 import * as localPreviews from "../src/local_previews.ts";
 
-import { agentHooks, Agents, editToolsFailed, readChat, STALL_MS, stuckConversation, timing, TURN_LOST, type Queued } from "../src/agent.ts";
+import { agentHooks, Agents, editToolsFailed, readChat, recapOf, STALL_MS, stuckConversation, timing, TURN_LOST, type Queued } from "../src/agent.ts";
 import * as claude from "../src/claude.ts";
 import * as modelChoice from "../src/model_choice.ts";
 import * as planLimit from "../src/plan_limit.ts";
@@ -616,6 +616,47 @@ test("a session claude code no longer has is started again as a new conversation
   } finally {
     home.cleanup();
   }
+});
+
+test("a new conversation started for a lost one is told what was said before (#104)", async () => {
+  const { home, project, agents, asked, queries } = claudeProject("claude-recap");
+  try {
+    const chat = agents.withChat(project);
+    chat.provider = "claude";
+    chat.thread = "session-gone";
+    const at = { at: 1, updated: 1 };
+    chat.entries.push(
+      { id: "u1", kind: "user", text: "Edit this one for Daily Interrogation", ...at },
+      { id: "t1", kind: "tool", text: "", tool: "watch_footage", status: "done", ...at },
+      { id: "t2", kind: "tool", text: "", tool: "clean_watermark", status: "done", ...at },
+      { id: "t3", kind: "tool", text: "", tool: "clean_watermark", status: "done", ...at },
+      { id: "th", kind: "thinking", text: "hmm", ...at },
+      { id: "a1", kind: "assistant", text: "Cleaned the  watermark\nat top right; the intro is next.", ...at },
+    );
+    await agents.send(project, "And the outro", null, null);
+    queries[0]!.push({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["No conversation found with session ID: session-gone"], usage: {} });
+    queries[0]!.end();
+    await settle();
+    expect(asked[1]!.options.resume).toBeUndefined();
+    expect(asked[1]!.prompt).toBe(
+      "(Edit, automatically) The earlier conversation couldn't be picked up again, so this is a new one: get_edit_context shows what's already done. What was said before, oldest first:\n\n" +
+        "Me: Edit this one for Daily Interrogation\n(you ran watch_footage, clean_watermark ×2)\nYou: Cleaned the watermark at top right; the intro is next.\n\nMy message:\n\nAnd the outro",
+    );
+  } finally {
+    home.cleanup();
+  }
+});
+
+test("a recap keeps the newest of a long chat and says the rest was left out", () => {
+  const entries = Array.from({ length: 40 }, (_, i) => ({ id: `e${i}`, kind: i % 2 === 0 ? "user" : "assistant", text: `${i} ${"word ".repeat(200)}`, at: i, updated: i }));
+  entries.push({ id: "now", kind: "user", text: "the message now", at: 99, updated: 99 });
+  const recap = recapOf(entries);
+  expect(recap.length).toBeLessThanOrEqual(6000 + 40);
+  expect(recap).toStartWith("(earlier turns left out)\n");
+  expect(recap).toContain("You: 39 word");
+  expect(recap).not.toContain("the message now");
+  expect(recap.split("\n").every((line) => line.length <= 606)).toBe(true);
+  expect(recapOf([{ id: "now", kind: "user", text: "first", at: 1, updated: 1 }])).toBe("");
 });
 
 test("a chat saved mid-tool reads back with that tool stopped", () => {

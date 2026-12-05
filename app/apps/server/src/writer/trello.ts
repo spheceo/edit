@@ -9,7 +9,14 @@
 // line by line. A compilation's case may be a YouTube video, a Drive video,
 // or a Google Doc of a script the channel already made, which is a reused
 // case (`imports.linesFor`).
+//
+// A card says its channel (Dec 5, #104: cards e2ILZPKP and rKfGXw1s said
+// nothing of being Daily Interrogation's, and the agent had to ask): the
+// channel whose Trello board (its ideas board, set once on the channel) the
+// card is on, or else the one channel a label of the card names. The New
+// script dialog picks it when nothing's picked yet.
 
+import { knownChannels } from "../channels.ts";
 import * as relay from "../relay.ts";
 import { decode } from "../research.ts";
 import * as drive from "./drive.ts";
@@ -37,6 +44,8 @@ export interface Card {
   problem: string | null;
   /** A script with the card's title already exists. */
   scripted: boolean;
+  /** The channel the card is for (`channelOfCard`), null when that can't be told. */
+  channel: string | null;
 }
 
 export interface Cards {
@@ -93,6 +102,7 @@ export function pastedCard(value: Raw, id: string, link: string, titles: string[
     videos,
     reuses: links.length - videos,
     problem: null,
+    channel: channelOfCard(value.board, strings(value.labels)),
   };
   if (videos === 1) found.footage = links.find((one) => !one.reuse)?.url ?? null;
   if (videos === 0) found.problem = "No YouTube or Drive video on the card.";
@@ -166,6 +176,16 @@ export function cardId(link: string): string | null {
   return id.length >= 6 && id.length <= 32 ? id : null;
 }
 
+/** The key of the one channel a card is for: whose board it's on, or else whose title one of its labels is; null for none or several. */
+export function channelOfCard(board: unknown, labels: readonly string[]): string | null {
+  const live = knownChannels().filter((one) => one.archived !== true);
+  const only = (found: typeof live) => (found.length === 1 ? found[0]!.key : null);
+  const onBoard = typeof board === "string" && board !== "" ? live.filter((one) => one.trello?.boardId === board) : [];
+  if (onBoard.length > 0) return only(onBoard);
+  const named = new Set(labels.map((label) => label.trim().toLowerCase()));
+  return only(live.filter((one) => named.has(one.title.trim().toLowerCase())));
+}
+
 export function parse(given: Raw, compilation: boolean, titles: string[]): Card | null {
   if (typeof given.name !== "string") return null;
   const name = clip(given.name.trim(), 180);
@@ -173,7 +193,7 @@ export function parse(given: Raw, compilation: boolean, titles: string[]): Card 
   if (!compilation && labels.some((label) => label.trim().toLowerCase() === SKIP_LABEL)) return null;
   const desc = text(given.desc);
   const attachments = ["attachmentLabels", "attachments"].flatMap((field) => strings(given[field]));
-  const found: Card = { id: text(given.id), scripted: titles.includes(name.toLowerCase()), name, url: text(given.url), labels, activity: typeof given.activity === "string" ? given.activity : null, kind: compilation ? "compilation" : "case", footage: null, article: null, lines: [], videos: 0, reuses: 0, problem: null };
+  const found: Card = { id: text(given.id), scripted: titles.includes(name.toLowerCase()), name, url: text(given.url), labels, activity: typeof given.activity === "string" ? given.activity : null, kind: compilation ? "compilation" : "case", footage: null, article: null, lines: [], videos: 0, reuses: 0, problem: null, channel: channelOfCard(given.board, labels) };
   if (compilation) {
     const links = cardLinks(desc, attachments);
     found.videos = links.filter((one) => !one.reuse).length;

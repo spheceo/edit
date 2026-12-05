@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 
+import { useChannelsForTests, type Channel } from "../../src/channels.ts";
 import { compilationLines } from "../../src/writer/imports.ts";
-import { cardId, cardLinks, caseLinks, compilationLinks, line, linksIn, parse, pastedCard } from "../../src/writer/trello.ts";
+import { cardId, cardLinks, caseLinks, channelOfCard, compilationLinks, line, linksIn, parse, pastedCard } from "../../src/writer/trello.ts";
 
 test("numbered cases and the canonical round trip keep shared recordings and time hints", () => {
   const found = compilationLinks("Case 1: [A](https://youtu.be/aaaaaaaaaaa?t=10)\nCase 2: https://youtu.be/aaaaaaaaaaa?t=120\nCase 3: https://youtu.be/aaaaaaaaaaa?t=120");
@@ -139,4 +140,22 @@ test("a card that names one video twice lists it once; the same video from anoth
 test("a start written t=63, t=63s or t=1m3s is one start", () => {
   const card = cardLinks("Case 1: https://www.youtube.com/watch?v=aaaaaaaaaaa&t=63\nCase 2: https://www.youtube.com/watch?v=aaaaaaaaaaa&t=63s\nCase 3: https://youtu.be/aaaaaaaaaaa?t=1m3s\nCase 4: https://youtu.be/bbbbbbbbbbb&t=83s", []);
   expect(card.map(line)).toEqual(["https://www.youtube.com/watch?v=aaaaaaaaaaa&t=63", "https://youtu.be/bbbbbbbbbbb&t=83s"]);
+});
+
+afterEach(() => useChannelsForTests([]));
+
+test("a card says its channel: the one whose board it's on, or else the one a label names (#104)", () => {
+  const board = (key: string, title: string, boardId: string | null) => ({ key, title, trello: boardId === null ? null : { boardId, name: title, url: "", lanes: [] } }) as unknown as Channel;
+  useChannelsForTests([board("di", "Daily Interrogation", "6abfd240d4c0d819f0645800"), board("bc", "Bodycam Daily", null), board("old", "Old One", "dead00000000000000000000")]);
+  const card = { name: "Predator Teacher", desc: "Case 1: https://youtu.be/aaaaaaaaaaa\nCase 2: https://youtu.be/bbbbbbbbbbb", board: "6abfd240d4c0d819f0645800", labels: [] };
+  expect(pastedCard(card, "e2ILZPKP", "https://trello.com/c/e2ILZPKP", []).channel).toBe("di");
+  expect(parse(card, true, [])!.channel).toBe("di");
+  // A shared board (Raw Channels): the label that names a channel.
+  expect(channelOfCard("69eb0000000000000000000a", ["urgent", "bodycam daily"])).toBe("bc");
+  // Nothing to go on, or a relay that doesn't send the board yet: none.
+  expect(channelOfCard(undefined, ["urgent"])).toBeNull();
+  expect(pastedCard({ ...card, board: undefined }, "e2ILZPKP", "https://trello.com/c/e2ILZPKP", []).channel).toBeNull();
+  // Two channels on one board: the label decides nothing; none rather than a guess.
+  useChannelsForTests([board("a", "A", "6abfd240d4c0d819f0645800"), board("b", "B", "6abfd240d4c0d819f0645800")]);
+  expect(channelOfCard("6abfd240d4c0d819f0645800", ["A"])).toBeNull();
 });

@@ -2120,15 +2120,21 @@
     "name": "read_transcript"
   },
   {
-    "description": "Transcribe a media item's speech (word timings). Costs money and runs once per file; check get_project's media first. Poll read_transcript afterwards.",
+    "description": "Transcribe a media item's speech (word timings) with Scribe, its voices named. A file with no transcript yet starts (poll read_transcript). A file whose words are only rough free ones (YouTube's captions, Apple's, or none) has Scribe hear start–end SECONDS (default all of it) now, replacing the rough words there; what Scribe heard before is never paid for twice. Costs money: give start/end for a stretch when you need only that.",
     "inputSchema": {
       "properties": {
+        "end": {
+          "type": "number"
+        },
         "media_id": {
           "type": "string"
         },
         "project_id": {
           "description": "Defaults to the project open in the UI.",
           "type": "string"
+        },
+        "start": {
+          "type": "number"
         }
       },
       "required": [

@@ -307,7 +307,7 @@ function withPictureFiles(root: string, projectId: string, content: Content[]): 
  * repeat joins the run in progress, a run past `answerAfterMs` answers that
  * it's still working, and the result waits for the next call to collect it.
  */
-const LONG = new Set(["caption_speakers", "mute_house_words", "add_subtitles", "repack_subtitles", "import_broll", "import_link", "share_for_review"]);
+const LONG = new Set(["caption_speakers", "mute_house_words", "transcribe", "add_subtitles", "repack_subtitles", "import_broll", "import_link", "share_for_review"]);
 
 /** What the agent does while a pasted link comes in (links.ts): the person hears how it's going, in a line each time. */
 const linkMeanwhile =

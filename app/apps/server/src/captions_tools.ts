@@ -13,6 +13,7 @@ import * as captions from "./captions.ts";
 import * as diag from "./diag.ts";
 import * as footageSearch from "./footage_search.ts";
 import { isBug } from "./guard.ts";
+import * as log from "./hearing_log.ts";
 import { ApiError, bad, notFound } from "./http/errors.ts";
 import { badShape, readJson, type RouteContext, type Router } from "./http/router.ts";
 import { registerTool, text } from "./mcp/registry.ts";
@@ -21,7 +22,9 @@ import { duration as durationOf, fps as fpsOf, isSoundEffect, mediaOf } from "./
 import { display, round, toI64 } from "./rust.ts";
 import * as seams from "./seams.ts";
 import type { Under } from "./seams.ts";
+import { readKept } from "./kept_hearing.ts";
 import { compareKeys, stableStringify } from "./stable.ts";
+import { hearsAll } from "./transcribe.ts";
 import * as voicesOf from "./voices.ts";
 import * as watch from "./watch.ts";
 
@@ -100,7 +103,15 @@ registerTool("media_transcript", async ({ app, args, projectId }) => {
   return text(await seams.broll.mediaTranscript(app, media, from, to, words));
 });
 
-registerTool("transcribe", ({ app, args, projectId }) => {
+/**
+ * The agent asking to transcribe has Scribe hear the file (Dec 5, #100). A file whose words are only the free first
+ * pass (YouTube's captions, Apple's recogniser, or none: first_hearing.ts) used to answer "ready" and change
+ * nothing: k2irl's 48-minute interrogation tape had only YouTube's captions ("typhoon", one voice for everyone, the
+ * suspect's quiet answers dropped), and the agent stopped before its subtitles. Now what's asked (`start`–`end`,
+ * else all of it) is heard by Scribe where it hasn't been, with the case's names, its voices named, the rough words
+ * replaced there (media.ts `refine`, so nothing heard before is paid for twice); a file Scribe heard whole says so.
+ */
+registerTool("transcribe", async ({ app, args, projectId }) => {
   const project = liveProject(app, projectId);
   const mediaId = args.media_id;
   if (typeof mediaId !== "string") throw new Error("media_id is required");
@@ -108,7 +119,20 @@ registerTool("transcribe", ({ app, args, projectId }) => {
   if (media === undefined) throw new Error(`no media ${mediaId}`);
   if (isSoundEffect(media)) throw new Error(`${media.name} is a sound effect; there's nothing said to transcribe`);
   const status = app.media.transcribe(media.path, media.has_audio);
-  return text(`transcript for ${media.name}: ${JSON.stringify(status.transcript)}`);
+  if (status.transcript !== "ready") return text(`transcript for ${media.name}: ${JSON.stringify(status.transcript)}`);
+  const kept = readKept(app.media.paths(media.path).transcript);
+  if (kept === null) return text(`transcript for ${media.name}: "ready"`);
+  const from = Math.max(0, number(args.start) ?? 0);
+  const to = Math.min(number(args.end) ?? Number.MAX_VALUE, media.duration > 0 ? media.duration : Number.MAX_VALUE);
+  const asked: [number, number] = [from, to === Number.MAX_VALUE ? from + 24 * 3600 : to];
+  const where = number(args.start) === null && number(args.end) === null ? "all of it" : `${display(from)}–${display(asked[1])}s`;
+  if (kept.heard === undefined) return text(`transcript for ${media.name}: "ready", Scribe heard all of it already (${kept.model}); read it with media_transcript`);
+  if (hearsAll(kept, [asked])) return text(`transcript for ${media.name}: "ready", Scribe heard ${where} already; read it with media_transcript`);
+  const rough = kept.rough ?? kept.model;
+  const names = await seams.research.caseNames(app, project);
+  if (!(await app.media.refine(media.path, [asked], names))) return text(`transcript for ${media.name}: "ready", nothing of ${where} left for Scribe to hear`);
+  await (await import("./speakers.ts")).nameNow(app, media.path).catch((error: unknown) => diag.warn("speakers", `${media.name}: naming the voices Scribe heard: ${diag.messageOf(error)}`));
+  return text(`transcript for ${media.name}: "ready", Scribe heard ${where}, replacing ${rough === log.NO_WORDS ? "no words" : `${rough}'s rough words`} there; read it with media_transcript`);
 });
 
 registerTool("caption_speakers", async ({ app, args, projectId }) => {

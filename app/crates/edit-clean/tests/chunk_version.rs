@@ -15,7 +15,7 @@ use std::path::Path;
 use edit_clean::remove::plan::CHUNK_VERSION;
 
 /// The version and the removal code it was pinned with.
-const PINNED: (u32, &str) = (8, "0ff7f11403a54d49");
+const PINNED: (u32, &str) = (8, "74837f66705fbcd9");
 
 /// What makes a chunk's frames: every source of edit-clean but detection, and the engine's chunk
 /// making (`clean_chunk` onwards in its clean.rs; detection and planning come before it).

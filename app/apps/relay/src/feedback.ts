@@ -22,6 +22,7 @@
 // subscription while Convex is the store; the relay's writes once it isn't.
 
 import { ConvexClient } from "convex/browser";
+import { withoutToken } from "./backend/convex";
 import { makeFunctionReference } from "convex/server";
 import { decodeJwt } from "jose";
 
@@ -153,10 +154,11 @@ async function call(request: Request, env: FeedbackEnv, route: string): Promise<
   }
   if (isObject(parsed) && parsed.status === "success") return json(200, { status: "success", value: parsed.value ?? null });
   if (isObject(parsed) && parsed.status === "error") {
-    return json(200, { status: "error", errorMessage: String(parsed.errorMessage ?? "unknown error").trim(), ...(parsed.errorData !== undefined ? { errorData: parsed.errorData } : {}) });
+    // Without the service token: Convex quotes every argument back when it refuses one (backend/convex.ts `withoutToken`).
+    return json(200, { status: "error", errorMessage: withoutToken(String(parsed.errorMessage ?? "unknown error").trim(), env), ...(parsed.errorData !== undefined ? { errorData: parsed.errorData } : {}) });
   }
   const message = isObject(parsed) && parsed.code ? `${String(parsed.code)}: ${String(parsed.message ?? "")}` : text.slice(0, 500) || `HTTP ${answer.status}`;
-  return json(answer.ok ? 502 : answer.status, { error: `Convex: ${message}` });
+  return json(answer.ok ? 502 : answer.status, { error: withoutToken(`Convex: ${message}`, env) });
 }
 
 async function live(request: Request, url: URL, env: FeedbackEnv, route: string): Promise<Response> {
@@ -378,7 +380,7 @@ export function convexSource(url: string, token: string): Source {
   const client = new ConvexClient(url, { unsavedChangesWarning: false });
   return {
     watch(name, args, value, failed) {
-      return client.onUpdate(makeFunctionReference<"query">(`reviewPage:${name}`), { ...args, token }, value, (error) => failed(error.message));
+      return client.onUpdate(makeFunctionReference<"query">(`reviewPage:${name}`), { ...args, token }, value, (error) => failed(withoutToken(error.message, { CONVEX_SERVICE_TOKEN: token })));
     },
     close() {
       void client.close();

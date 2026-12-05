@@ -103,6 +103,17 @@ test("Convex's refusal comes back in its own shape, its data intact; anything el
   expect((await send(callOf({ name: "page", args: { link: "L" } }), env({ CONVEX_PAUSED: "1" }))).status).toBe(503);
 });
 
+// Convex refuses an argument a function doesn't take by quoting every argument back, the relay's token among them
+// (relay-old-clients.test.ts): never passed on to the site, which shows its errors to reviewers.
+test("Convex's refusal never carries the relay's token on", async () => {
+  convex((body) => Response.json({ status: "error", errorMessage: `ArgumentValidationError: Object contains extra field \`x\` that is not in the validator.\nObject: {link: "L", token: "${String(body.args.token)}", x: 1}` }, { status: 400 }));
+  const said = JSON.stringify(await (await send(callOf({ name: "page", args: { link: "L", x: 1 } }))).json());
+  expect(said).toContain("[the relay's token]");
+  expect(said).not.toContain(SERVICE);
+  convex((body) => new Response(`upstream said ${String(body.args.token)}`, { status: 502 }));
+  expect(JSON.stringify(await (await send(callOf({ name: "page", args: { link: "L" } }))).json())).not.toContain(SERVICE);
+});
+
 test("a live socket is the site's and a signed-in reviewer's, handed to the link's own object with who they are", async () => {
   const seen: { name: string; headers: Headers }[] = [];
   const REVIEWS = {

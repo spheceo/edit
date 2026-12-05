@@ -544,9 +544,11 @@ pub fn make_light(source: &Path, paths: &CachePaths, probe: &Probe) -> Result<()
 
 /// A preview's or proxy's encoder off the Mac's native paths: NVENC where an
 /// NVIDIA card answers (imports several times faster than libx264 on the CPU,
-/// Nov 7), else libx264 at `veryfast`; at `crf` (NVENC's constant quality a
+/// Nov 7), else libx264 at `superfast`; at `crf` (NVENC's constant quality a
 /// step higher, for the same look), or at `rate` when one is given, never past
-/// `ceiling`. The caller sets the GOP and no B-frames.
+/// `ceiling`. The caller sets the GOP and no B-frames. `superfast`, not
+/// `veryfast` (Dec 5, a 4-core cloud machine with no GPU, 1080p60 bodycam): a
+/// proxy 1.45x faster at SSIM 0.987 against 0.990; exports read the originals.
 fn preview_encoder(crf: &str, rate: Option<&str>, ceiling: &str, buffer: &str) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| args.extend(items.iter().map(|item| (*item).to_owned()));
@@ -569,7 +571,7 @@ fn preview_encoder(crf: &str, rate: Option<&str>, ceiling: &str, buffer: &str) -
             }
         }
     } else {
-        push(&["-c:v", "libx264", "-preset", "veryfast"]);
+        push(&["-c:v", "libx264", "-preset", "superfast"]);
         match rate {
             Some(rate) => push(&["-b:v", rate]),
             None => push(&["-crf", crf]),

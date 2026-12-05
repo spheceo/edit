@@ -176,9 +176,9 @@ export function hardwareH264(): string[] | null {
  */
 export const seekable = (fps: number): string[] => ["-g", String(Math.max(1, Math.round(fps / 2))), "-bf", "0"];
 
-/** As `hardwareH264`, else libx264 at `veryfast`. */
+/** As `hardwareH264`, else libx264 at `superfast` (what plays and scrubs, never an export: media.rs `preview_encoder`). */
 export function h264(): string[] {
-  return hardwareH264() ?? ["-c:v", "libx264", "-preset", "veryfast"];
+  return hardwareH264() ?? ["-c:v", "libx264", "-preset", "superfast"];
 }
 
 /** Decoding on the video hardware, frames handed back in memory (the filters are FFmpeg's): `-hwaccel …`, or none. */

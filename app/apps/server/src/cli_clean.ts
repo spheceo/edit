@@ -75,6 +75,13 @@ REMOVE FLAGS
   -y, --yes                    (standalone file) Overwrite existing output
   --json                       Print JSON output`;
 
+/**
+ * How long `edit clean detect <project>` waits for the server's answer: detection runs in the call and ends with its
+ * detections (Dec 5, #69: 7–13 min a project on an M1, and the CLI gave up first, at `api`'s 10 min, then 5). The
+ * server keeps what it found either way, so a run after a give-up answers at once.
+ */
+const DETECT_MS = 2 * 3600_000;
+
 /** How long `--wait` waits on an Edit that restarted under it (an update takes well under a minute). */
 export const RESTART_WAIT_MS = 10 * 60_000;
 
@@ -414,6 +421,7 @@ export async function run(args: string[]): Promise<void> {
       "POST",
       `/api/projects/${encodeURIComponent(project.id)}/clean/detect`,
       { ...(media !== undefined ? { media } : {}), force },
+      DETECT_MS,
     );
     if (asJson) {
       console.log(JSON.stringify(items, null, 2));

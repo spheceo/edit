@@ -548,7 +548,7 @@ test("track_region, transcribe, find_in_footage and the routes answer", async ()
         "the box at 99.00s isn't on the footage tracked (f plays 0.00–30.00s); give boxes on that clip",
       );
     }
-    expect((await call(app, "transcribe", { project_id: id, media_id: "m" })).text).toBe('transcript for bodycam: "ready"');
+    expect((await call(app, "transcribe", { project_id: id, media_id: "m" })).text).toBe('transcript for bodycam: "ready", Scribe heard all of it already (scribe_v2); read it with media_transcript');
     expect((await call(app, "transcribe", { project_id: id, media_id: "x" })).text).toBe("no media x");
     const found = await call(app, "find_in_footage", { project_id: id, phrases: ["stop moving"] });
     expect(JSON.parse(found.text)).toEqual({

@@ -119,6 +119,8 @@ export const liveForTests = (ids: ReadonlySet<string> | null): void => {
 };
 
 let pullNow = true;
+/** Scripts asked for by link or name before a pull reached them (`bringFirst`): pulled ahead of the rest. */
+const wanted = new Set<string>();
 /** Scripts whose push the cloud refused: when to try again, how long it waited last, and what it said. */
 const backoff = new Map<string, { until: number; wait: number }>();
 const refusals = new Map<string, string>();
@@ -129,6 +131,22 @@ export const refused = (id: string): string | null => refusals.get(id) ?? null;
 /** Syncs on the next tick rather than waiting for the next pull. */
 export function syncSoon(): void {
   pullNow = true;
+}
+
+/**
+ * Brings script `id` down ahead of the rest of the pull, and says once it's here: a fresh Edit's first pull takes the
+ * team's scripts one at a time (Dec 5, a Linux Edit: about one every 20 s), and a review link or name asked for in
+ * the meantime found nothing. Ends when the script is here, or after `waitMs` (false).
+ */
+export async function bringFirst(data: string, id: string, waitMs = 120_000): Promise<boolean> {
+  const here = () => isFile(join(store.scriptDir(data, id), "script.json"));
+  if (here()) return true;
+  wanted.add(id);
+  syncSoon();
+  const until = Date.now() + waitMs;
+  while (!here() && Date.now() < until) await Bun.sleep(500);
+  wanted.delete(id);
+  return here();
 }
 
 /** Every script waiting after a refusal is tried again on the next tick (remote support's unstick): how many were. */
@@ -1112,8 +1130,17 @@ async function round(data: string, pull: boolean): Promise<number> {
     live = new Set(listedLive.map((row) => String(row.scriptId)));
     // Archived from Repack's page, or asked back: archive.ts acts on it.
     archive.keepStates(data, rows);
-    for (const row of rows) {
+    const byId = new Map(rows.map((row) => [String(row.scriptId), row]));
+    const pulled = new Set<string>();
+    const queue = [...rows];
+    for (;;) {
+      // One asked for meanwhile (`bringFirst`) goes before the next in the list.
+      const asked = [...wanted].find((one) => !pulled.has(one) && byId.has(one));
+      const row = asked !== undefined ? byId.get(asked) : queue.shift();
+      if (row === undefined) break;
       const id = String(row.scriptId);
+      if (pulled.has(id)) continue;
+      pulled.add(id);
       if (gone.includes(id)) continue;
       // Saved only when this row changed what the ledger holds (Nov 20, Sphe's Linux Edit: the whole ledger, 3.9 MB
       // by then, was written and synced to disk after every row of the cloud's list, changed or not, hundreds of

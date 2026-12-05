@@ -14,6 +14,8 @@ const ID = "4a001eed-86e7-471f-b0c0-3fcc4009a771";
 // A relay and R2 in one: Convex's writer functions over the rows here, and presigned addresses that are this server's /r2/.
 const rows = new Map<string, Record<string, unknown>>();
 const objects = new Map<string, Uint8Array>();
+/** Every R2 key read, in order. */
+const reads: string[] = [];
 /** Keys whose next GETs fail with a 500, so many times each. */
 const failing = new Map<string, number>();
 /** What the next listing answers, when a script was saved again between the listing and the pull: the rows as they were. */
@@ -33,6 +35,7 @@ beforeAll(() => {
           objects.set(key, new Uint8Array(await request.arrayBuffer()));
           return new Response("");
         }
+        reads.push(key);
         const fails = failing.get(key) ?? 0;
         if (fails > 0) {
           failing.set(key, fails - 1);
@@ -84,6 +87,7 @@ beforeEach(() => {
   rows.clear();
   objects.clear();
   failing.clear();
+  reads.length = 0;
 });
 
 const script = (change: Partial<Script>): Script =>
@@ -428,6 +432,29 @@ test("a round in which nothing changed doesn't write the ledger, and never keeps
     expect(`${after.ino}:${after.mtimeNs}`).toBe(`${before.ino}:${before.mtimeNs}`);
     // And everything else in Edit had its turn throughout: no stretch of the round kept the thread a quarter second.
     expect(longest).toBeLessThan(250);
+  } finally {
+    fs.rmSync(data, { recursive: true, force: true });
+  }
+});
+
+// Dec 5, a fresh Linux Edit: its first pull brought the team's scripts down one at a time, about one every 20 s, and a
+// review link asked for meanwhile found nothing until the pull happened to reach it.
+test("a script asked for by link comes down before the rest of the pull", async () => {
+  const data = fs.mkdtempSync(join(os.tmpdir(), "edit-cloud-sync-"));
+  const ids = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"];
+  for (const id of ids) {
+    const bodyKey = `writer/scripts/${id}/body/1.json`;
+    objects.set(bodyKey, new TextEncoder().encode(JSON.stringify({ ...script({ title: `Script ${id[0]}` }), id })));
+    rows.set(id, { scriptId: id, title: `Script ${id[0]}`, rev: 1, bodyKey, files: [], updatedBy: "Mathias’s MacBook Pro" });
+  }
+  try {
+    const asked = cloud.bringFirst(data, ids[2]!, 10_000);
+    await cloud.syncOnceForTests(data);
+    expect(await asked).toBe(true);
+    const bodies = reads.filter((key) => key.includes("/body/"));
+    expect(bodies[0]).toBe(`writer/scripts/${ids[2]}/body/1.json`);
+    expect(new Set(store.ids(data))).toEqual(new Set(ids));
+    expect(bodies.filter((key) => key.includes(ids[2]!))).toHaveLength(1);
   } finally {
     fs.rmSync(data, { recursive: true, force: true });
   }

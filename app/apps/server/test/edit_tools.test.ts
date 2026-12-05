@@ -783,6 +783,32 @@ test("a cut-in is covered in one call, its card gone and its voice-over on A1", 
   );
 });
 
+test("cover_cut_in refuses a shot the story hasn't reached yet, and places one it has (#103)", async () => {
+  // Where the intro ends is the engine's (sections): on the real addon only.
+  const addon = findAddon();
+  if (addon === null) return;
+  const { app, id, fixture } = setUp("tools-cutin-ahead");
+  const before = useNative(wrap(require(addon) as Native));
+  try {
+  await fixture.store.update(id, "test", (project) => {
+    project.media.push({ id: "m1", name: "b.mp4", path: "/x/b.mp4", kind: "video", duration: 600, width: 1920, height: 1080, fps: 30, has_audio: true });
+    project.clips.push(clip({ id: "card", track: "v1", start: 300, duration: 300, type: "solid", fill: [0, 0, 0, 1] }));
+    // Case 2's footage (200–260 s of b.mp4) plays at 100 s, with its sound.
+    project.clips.push(clip({ id: "case2", track: "v1", start: 3000, duration: 1800, type: "video", media: "m1", source_in: 200 }));
+    project.clips.push(clip({ id: "case2-sound", track: project.tracks.find((own) => own.kind === "audio")!.id, start: 3000, duration: 1800, type: "audio", media: "m1", source_in: 200 }));
+    project.script = { blocks: [{ kind: "narration", text: "The building.", clip: "card" }, { kind: "footage", label: "Case 2", url: "", file: "case2", clip: "case2", media: "m1", start: 200, end: 260 }] } as unknown as Project["script"];
+  });
+  expect(await refused(app, "cover_cut_in", { cut_in: 1, shots: [{ media: "m1", source_in: 10 }, { media: "m1", source_in: 210, at: 15 }] })).toBe(
+    "shot 2 (shot 2) shows Case 2, which only plays at 1:40: a cut-in shows what the video has reached (an earlier moment, a photo, a graphic), never what's still to come. Nothing placed",
+  );
+  expect(projectOf(app, id).clips.some((own) => own.name?.startsWith("Cut-in 1 · B-roll:"))).toBe(false);
+  await said(app, "cover_cut_in", { cut_in: 1, shots: [{ media: "m1", source_in: 10 }, { media: "m1", source_in: 100, at: 15 }] });
+  expect(projectOf(app, id).clips.filter((own) => own.name?.startsWith("Cut-in 1 · B-roll:")).length).toBe(2);
+  } finally {
+    useNative(before);
+  }
+});
+
 test("export starts through the exports with the default path, and says a subtitled video goes to Drive", async () => {
   const { app, id } = setUp("tools-export");
   const started: unknown[] = [];

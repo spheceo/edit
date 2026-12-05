@@ -19,6 +19,7 @@ import { unusedNoteLinks } from "./note_links.ts";
 import { FRAME_SCALE, frameKey as screenFrameKey } from "./desktop_screen.ts";
 import * as diag from "./diag.ts";
 import * as houseEffects from "./house_effects.ts";
+import * as transitions from "./transitions.ts";
 import * as effectRenders from "./effects.ts";
 import * as uploads from "./uploads.ts";
 import { footageLabel, unansweredFiles } from "./script.ts";
@@ -1750,22 +1751,30 @@ export function introLong(project: Project, teasers: [number, number][]): Json[]
   return [{ kind: "intro_long", start, end, teaser_seconds: Math.round(seconds), at_most: LONGEST_INTRO, fix: "keep ~30 s of the strongest emotional moments, mostly the suspect, ending on the arrest: cut calm lines, small talk and third parties from the teasers (remove_time)" }];
 }
 
-/** A bodycam edit has at least one Windows screen per this many cut-ins. */
+/** A bodycam edit has at least one Windows screen per this many cut-ins (the channel's `every`, else this). */
 const CUT_INS_PER_SCREEN = 6;
+
+/** An effect of the agent's own that is a Windows screen, by its name (`desktop-case1`, `windows-desktop-2`). */
+const DESKTOP_EFFECT = /(^|[-_])(desktop|windows)([-_]|$)/iu;
 
 /**
  * Too few Windows screens in a bodycam edit (`windows_underused`: the team
  * wants them used more: "better at utilizing these notepads", "have more
- * images pop up"); windows_overused is the other side.
+ * images pop up"); windows_overused is the other side. A channel whose
+ * lessons ask for a desktop once or twice a video sets `least` (Dec 5, #103:
+ * czs45 had none, its cut-ins too few for one in six to ask); a screen is
+ * V1's `Desktop · ` clips, the library's v1-windows-desktop, or a desktop
+ * effect of the agent's own.
  */
 export function windowsUnderused(project: Project): Json[] {
   if (!addons.has(project, "windows-screens")) return [];
   const cutIns = (project.script?.blocks ?? []).filter((block) => block.kind === "narration").length;
-  const wanted = Math.floor(cutIns / CUT_INS_PER_SCREEN);
-  // On a channel a screen is a clip of v1-windows-desktop (V1's desktop as an effect, its windows inside it).
+  const every = addons.setting(project, "windows-screens", "every") ?? CUT_INS_PER_SCREEN;
+  const wanted = Math.max(Math.floor(cutIns / every), addons.setting(project, "windows-screens", "least") ?? 0);
+  // On a channel a screen is a clip of v1-windows-desktop (V1's desktop as an effect, its windows inside it), or the agent's own desktop.
   const screens =
     new Set(project.clips.map((clip) => /^(.*?)Desktop · /u.exec(clip.name ?? "")?.[1]).filter((prefix): prefix is string => prefix !== undefined)).size +
-    project.clips.filter((clip) => houseEffects.shows(project, clip, ["windows-desktop"])).length;
+    project.clips.filter((clip) => houseEffects.shows(project, clip, ["windows-desktop"]) || DESKTOP_EFFECT.test(houseEffects.effectOf(project, clip) ?? "")).length;
   if (wanted === 0 || screens >= wanted) return [];
   const fix = houseEffects.onChannel(project)
     ? "make a cut-in whose narration lists findings or several people a Windows screen (v1-windows-desktop over it): Photo Viewers of who and what's named, a Notepad of the facts"
@@ -2089,6 +2098,25 @@ function introUncaptioned(project: Project, teasers: [number, number][]): Json[]
   });
 }
 
+/** An effect's page as last read, by its file's time: the audit reads each graphic's code once a change, not each audit. */
+const pages = new Map<string, { mtime: number; text: string }>();
+
+/** Effect `name`'s scene.html in the project's effects folder, or null when it isn't on this computer (a few kB, read once a version). */
+export function effectPage(app: App, project: string, name: string): string | null {
+  try {
+    const file = join(effectRenders.folder(app.store, project, name), "scene.html");
+    const mtime = fs.statSync(file).mtimeMs;
+    const known = pages.get(file);
+    if (known?.mtime === mtime) return known.text;
+    const text = fs.readFileSync(file, "utf8").slice(0, 400_000);
+    if (pages.size > 500) pages.clear();
+    pages.set(file, { mtime, text });
+    return text;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The plan's mechanical audit, plus what it needs the media cache for: B-roll
  * that's mostly pixelated or blurred (files not read yet start reading and
@@ -2143,12 +2171,14 @@ export function audited(app: App, project: Project, rev: number | null): Args {
     ...twoLineSubtitles(project).map((one) => ({ kind: "subtitle_two_lines", clip: one.id, start: one.start, text: one.text, lines: 1, fix: "split it into one-line cues at a natural break (any edit to its text splits it itself), or shorten it" })),
   ];
   const { issues: censored, pending } = onProject((input) => native().censorIssues(input, true));
+  const lessons = transitions.offLesson(project, (effect) => effectPage(app, project.id, effect)) as Json[];
   const picture = onscreen.issues(project);
   const borders = framing.pending(project);
   const levels = footageLevels.issues(app, project);
   audit.issues = editPlan.sortIssues([
     ...audit.issues,
     ...extra,
+    ...lessons,
     ...censored,
     ...(picture.issues as Json[]),
     ...(levels.issues as Json[]),
@@ -2291,6 +2321,8 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   await breathe();
   const { issues: censored, pending } = onProject((input) => native().censorIssues(input, true));
   await breathe();
+  const lessons = transitions.offLesson(project, (effect) => effectPage(app, project.id, effect)) as Json[];
+  await breathe();
   const picture = onscreen.issues(project);
   await breathe();
   const borders = framing.pending(project);
@@ -2300,6 +2332,7 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   audit.issues = editPlan.sortIssues([
     ...audit.issues,
     ...extra,
+    ...lessons,
     ...censored,
     ...(picture.issues as Json[]),
     ...(levels.issues as Json[]),
@@ -2327,7 +2360,7 @@ export const FIXABLE = [
   "letterboxed", "zoom_past_source", "watermarked_picture", "burned_subtitles", "picture_on_face", "name_not_introduced", "unsubtitled_speech",
   "subtitle_unheard", "subtitle_late", "music_loud", "music_bed_long", "music_repeated", "music_change_mid_narration", "music_stops_mid_narration",
   "off_script", "script_order", "voiceover_in_footage", "footage_ahead", "room_wide", "hook_unmarked", "tape_start_unmarked", "prologue_without_map", "text_on_face", "text_under_blur",
-  "vignette_snaps", "line_under_black", "punch_in_off_face", "callout_off_speech", "profile_line_off_speech", "subtitle_coloured", "actual_label_in_window", "intro_long", "intro_no_arrest", "windows_underused", "desktop_sparse",
+  "vignette_snaps", "transition_off_lesson", "line_under_black", "punch_in_off_face", "callout_off_speech", "profile_line_off_speech", "subtitle_coloured", "actual_label_in_window", "intro_long", "intro_no_arrest", "windows_underused", "desktop_sparse",
   "blur_off_shot", "sfx_long", "sfx_late_hit", "sfx_several_hits", "riser_off_cut", "sfx_loud", "typing_sound_off", "subtitle_two_lines", "pointer_off_target", "graphic_short", "text_short", "viewer_over_cut",
   "intro_uncaptioned", "short_length", "short_unfilled", "short_subject_off", "short_unsubtitled", "short_no_music", "short_music_stops",
   "face_overused", "countdown_late", "end_new_picture", "stacked_copies", "pause_jump", "voice_mismatch",

@@ -10,6 +10,7 @@ import * as screen from "./desktop_screen.ts";
 import * as horrorGraphics from "./horror_graphics.ts";
 import * as framing from "./framing.ts";
 import * as vignettes from "./vignettes.ts";
+import * as transitions from "./transitions.ts";
 import * as looks from "./looks.ts";
 import * as faces from "./faces.ts";
 import * as graphics from "./graphics.ts";
@@ -236,6 +237,8 @@ export function applyWith(project: Project, operations: Json[], assets: Assets):
     project,
     project.clips.filter((clip) => clip.type === "adjustment" && adjusted.get(clip.id) !== stableStringify(clip)).map((clip) => clip.id),
   );
+  // No vignette the plan laid or changed snaps on or off (vignettes.ts).
+  vignettes.easeChanged(project, new Set(project.clips.filter((clip) => clip.type === "adjustment" && adjusted.get(clip.id) !== stableStringify(clip)).map((clip) => clip.id)));
   // No words under a blur, whatever the plan added where.
   liftTextOverBlurs(project);
   // Typing sounds play exactly while their lines type (a desktop rebuilt moves its lines).
@@ -687,9 +690,14 @@ export function setKeyframes(clip: Clip, keyframes: Record<string, Keyframe[]>):
  * the audit's repetitive_transitions leaves them alone.
  */
 function transition(project: Project, args: Args): Json {
-  if (str(args.kind) === "dissolve") return dissolve(project, args);
   const kind = str(args.kind);
   if (kind === null) throw new Error("transition needs kind: drop, flash, red_flash, dip, open, light_leak, burn or dissolve");
+  // The channel's own kinds only, once its lessons set them (transitions.ts): the first pass can't go in on another.
+  const kinds = transitions.allowed(project);
+  if (kinds.length > 0 && kind !== "open" && !(kinds as string[]).includes(kind)) {
+    throw new Error(`this channel's transitions are ${kinds.join(", ")} (its lesson, the transitions add-on): use ${kinds.length > 1 ? "one of those" : kinds[0]}, not ${kind}`);
+  }
+  if (kind === "dissolve") return dissolve(project, args);
   const at = int(args.at);
   const cut = () => {
     if (at === null) throw new Error(`a ${kind} needs at (the cut's frame)`);
@@ -1658,9 +1666,10 @@ export function audit(project: Project): { issues: Json[]; frames: number; clips
   }
   // The same transitions over and over (an edit went drop in, dip out on
   // every one of fourteen cut-ins): a run of four alike, or of eight
-  // alternating between two, reads as a template.
+  // alternating between two, reads as a template. Not on a channel whose
+  // lessons set its transitions: the same one every time is its lesson (#103).
   const cuts: [number, string][] = [];
-  for (const clip of project.clips) {
+  for (const clip of transitions.allowed(project).length > 0 ? [] : project.clips) {
     const name = clip.name;
     if (typeof name !== "string") continue;
     let kind: string | null = null;

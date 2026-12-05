@@ -3,7 +3,10 @@
 // or off: the user, Oct 21, on both interrogation edits: "it just abruptly
 // cuts out the vignette and then one minute the vignette is there, the other
 // it's not". Where no other vignette carries on across its edge, the edge
-// fades (`vignette_snaps`; op ease_vignettes fades them all).
+// fades (`vignette_snaps`; op ease_vignettes fades them all). Since Dec 5
+// (#103: 82 snapping in zegcy and czs45's first edits, though the audit said
+// so after every plan) a plan fades every vignette it adds or changes by
+// itself (`easeChanged`, edit_plan.ts applyWith): the first pass can't leave one.
 
 import type { AdjustmentClip, Project } from "./model.ts";
 import { clipEnd, duration as durationOf, trackOf } from "./project.ts";
@@ -64,6 +67,21 @@ export function issues(project: Project): Record<string, unknown>[] {
       fix: "op ease_vignettes fades each in or out (12 frames, a quarter of a short clip) where no other vignette carries on, and removes a vignette laid twice",
     },
   ];
+}
+
+/** The plan's own rule: every snapping edge of the vignettes in `ids` (added or changed by it) fades. How many. */
+export function easeChanged(project: Project, ids: ReadonlySet<string>): number {
+  let eased = 0;
+  for (const edge of snaps(project)) {
+    if (!ids.has(edge.clip)) continue;
+    const clip = project.clips.find((one) => one.id === edge.clip) as AdjustmentClip | undefined;
+    if (clip === undefined) continue;
+    const frames = Math.max(2, Math.min(FADE, Math.floor(clip.duration / 4)));
+    if (edge.side === "in") clip.fade_in = frames;
+    else clip.fade_out = frames;
+    eased += 1;
+  }
+  return eased;
 }
 
 /** Op ease_vignettes: fades every snapping edge (or those in start..end). */

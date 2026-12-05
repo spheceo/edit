@@ -82,7 +82,8 @@ export type Name =
   | "end-check"
   | "short-form"
   | "court-script"
-  | "essay-script";
+  | "essay-script"
+  | "transitions";
 
 /** Which projects an add-on holds on: a long (16:9) one, a Short (taller than wide), or either. */
 export type Form = "long" | "short" | "any";
@@ -138,12 +139,23 @@ export interface BuiltIn {
 /** The settings each add-on takes, for `setting`'s types. */
 export interface Settings {
   "courtroom-text": { smallest: number };
+  "interrogation-structure": { punch_in: number; room_share: number };
+  "windows-screens": { least: number; every: number };
+  transitions: { kinds: string[] };
   "muted-words": { list: "commentary" | "horror"; words: string[] };
   "short-form": { forms: "short" | "both" };
   "essay-script": { scripts: "commentary" | "both" };
 }
 
 const words = (value: unknown) => Array.isArray(value) && value.every((one) => typeof one === "string" && one.trim() !== "");
+const between = (low: number, high: number, whole = false) => (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= low && value <= high && (!whole || Number.isInteger(value));
+
+/**
+ * The transitions a channel's lessons can hold its cut-ins to (`transitions`' `kinds`): the house ops' kinds, and what
+ * the agent's own graphics are named or coded as (edit_tools.ts `transitionKind`). Dec 5, #103: a channel's lesson
+ * said light leaks with a riser, and its first edits went in on 43 glitch joins, flashes and shutters.
+ */
+export const TRANSITION_KINDS = ["light_leak", "burn", "flash", "red_flash", "dip", "drop", "dissolve", "shutter", "glitch", "whip"] as const;
 
 export const CATALOGUE: Record<Name, BuiltIn> = {
   // edit_tools.ts introLong, introWithoutArrest.
@@ -153,11 +165,16 @@ export const CATALOGUE: Record<Name, BuiltIn> = {
     lane: "edit", trigger: "change", does: { reports: true }, form: "long", settings: {},
     styles: ["bodycam"],
   },
-  // edit_tools.ts windowsUnderused, desktopsSparse: they count V1's `Desktop · …` clips.
+  // edit_tools.ts windowsUnderused, desktopsSparse: they count V1's `Desktop · …` clips. `least`: a channel whose lesson
+  // asks for a desktop once or twice a video whatever its cut-ins (Dec 5, #103: czs45 had none).
   "windows-screens": {
     title: "Windows screen checks",
-    description: "Says when the cut-ins have too few Windows screens (one for every six), or a screen has fewer than three windows on it.",
-    lane: "edit", trigger: "change", does: { reports: true }, form: "long", settings: {},
+    description: "Says when the cut-ins have too few Windows screens (one for every six, or at least the channel's least), or a screen has fewer than three windows on it.",
+    lane: "edit", trigger: "change", does: { reports: true }, form: "long",
+    settings: {
+      least: { default: 0, words: "the fewest Windows screens a video has whatever its cut-ins (a whole number from 0 to 10)", check: between(0, 10, true) },
+      every: { default: 6, words: "one Windows screen for every this many cut-ins (a whole number from 1 to 50)", check: between(1, 50, true) },
+    },
     styles: ["bodycam"],
   },
   // edit_tools.ts introUncaptioned.
@@ -181,11 +198,17 @@ export const CATALOGUE: Record<Name, BuiltIn> = {
     lane: "edit", trigger: "change", does: { reports: true }, form: "long", settings: {},
     styles: ["interrogation"],
   },
-  // edit_plan.ts audit (the tape's start, the end), framing.ts interrogationIssues.
+  // edit_plan.ts audit (the tape's start, the end), framing.ts interrogationIssues. Its closeness is the channel's to
+  // set (#67, Dec 2: the checks asked 1.8–2.5× where the channel's lesson `framing-fill-not-crop` said fill and subtle
+  // punch-ins, and the agent followed the check): `punch_in` 1 asks for no punch-in at all.
   "interrogation-structure": {
     title: "Interrogation structure checks",
     description: "Says when the tape's start isn't felt (a riser, a hit, the music cut), the countdown is late, the video ends on a new picture after the last page, the teasers or the room are held too wide, the first hook comes in unmarked, the person questioned isn't introduced by name, or a bridge shows only the room.",
-    lane: "edit", trigger: "change", does: { reports: true }, form: "long", settings: {},
+    lane: "edit", trigger: "change", does: { reports: true }, form: "long",
+    settings: {
+      punch_in: { default: 1.08, words: "how close the teasers and the room under a narration reach somewhere, times the filled frame (1 to 1.5; 1 asks for no punch-in)", check: between(1, 1.5) },
+      room_share: { default: 0.3, words: "the share of each bridge's room time that close (0 to 1; 0 asks for none)", check: between(0, 1) },
+    },
     styles: ["interrogation"],
   },
   // edit_plan.ts audit (small_text, subtitle_coloured), people.ts oneColourPerPerson (keeps them white).
@@ -294,6 +317,15 @@ export const CATALOGUE: Record<Name, BuiltIn> = {
     lane: "script", trigger: "made", does: { shapes: true }, form: "any",
     settings: { scripts: { default: "commentary", words: '"commentary" (every script is a commentary) or "both" (New script offers a footage script or a commentary)', check: (value) => value === "commentary" || value === "both" } },
     styles: ["commentary"],
+  },
+  // edit_plan.ts transition (refuses another kind), edit_tools.ts transitionsOffLesson, edit_plan.ts audit (no
+  // repetitive_transitions: the same one each time is the lesson). Off until a channel sets its kinds (Dec 5, #103).
+  transitions: {
+    title: "The channel's transitions",
+    description: "Cut-ins go in and out only on the channel's own transitions: another kind (a glitch, a flash, a shutter) is refused when it's placed and said when it's in a graphic, and the same one every time is never asked to be varied.",
+    lane: "edit", trigger: "change", does: { reports: true }, form: "any",
+    settings: { kinds: { default: [], words: `the kinds this channel uses, a list of ${TRANSITION_KINDS.join(", ")} (empty: any)`, check: (value) => Array.isArray(value) && value.every((one) => (TRANSITION_KINDS as readonly unknown[]).includes(one)) } },
+    styles: [],
   },
 };
 

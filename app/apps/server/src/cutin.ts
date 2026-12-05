@@ -12,7 +12,9 @@ import * as screen from "./desktop_screen.ts";
 import * as framing from "./framing.ts";
 import type { Project } from "./model.ts";
 import { addTrack, clipEnd, clipOf, fps as fpsOf, freshId, mediaOf } from "./project.ts";
-import { display, fixed, round } from "./rust.ts";
+import { isReal, native } from "./native/index.ts";
+import { display, fixed, jsonForSerde, round } from "./rust.ts";
+import * as seams from "./seams.ts";
 import { NARRATION_ROOM } from "./voiceover.ts";
 import { field, optional, readStruct, required, SerdeError, type Struct } from "./serde.ts";
 
@@ -187,6 +189,9 @@ export function setSmoothByDefault(on: boolean): void {
   smoothByDefault = on;
 }
 
+/** Seconds as m:ss. */
+const clock = (seconds: number): string => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+
 /** Frames two B-roll shots of different moments dissolve over. */
 const DISSOLVE = 12;
 
@@ -217,6 +222,11 @@ export function cover(project: Project, given: Record<string, unknown>, art: scr
   const fps = fpsOf(project);
   const cut = findCutIn(project, args.cut_in);
   const prefix = `Cut-in ${cut.number} · `;
+  // Where the intro ends, read before its card goes (the engine's parts: on its stub, in tests, nothing is checked).
+  const introEnd =
+    isReal() && (project.script?.blocks ?? []).some((block) => block.kind === "footage")
+      ? Math.max(0, ...native().sections({ json: jsonForSerde(project) }).parts.filter((part) => part.kind === "intro").map((part) => part.end))
+      : null;
 
   // Where each shot starts and ends, butted across the whole cut-in.
   const frame = (seconds: number) => Math.trunc(round(seconds * fps));
@@ -305,7 +315,10 @@ export function cover(project: Project, given: Record<string, unknown>, art: scr
   const isPicture = args.shots.map((shot) => horror && shot.desktop === null && shot.media !== null && mediaOf(project, shot.media)?.kind === "image");
   const isScreen = args.shots.map((shot, index) => !isPicture[index] && (shot.desktop !== null || (shot.media !== null && mediaOf(project, shot.media)?.kind === "image")));
   // The B-roll look over the footage shots (never over a desktop, which keeps
-  // its colour): one adjustment per run of footage, fading where a desktop follows or ends.
+  // its colour): one adjustment per run of footage, fading in and out at every
+  // edge, the cut-in's own too. Its vignette snapped on and off at each cut-in's
+  // start and end (Dec 5, #103: 82 vignettes in zegcy and czs45's first edits,
+  // the team's "it just abruptly cuts out the vignette" from Oct 21 again).
   let look: string | null = null;
   // Horror's analog look is Edit's, over the whole video (commentary_look): no second grade per cut-in.
   if (args.look && project.style !== "horror") {
@@ -331,8 +344,8 @@ export function cover(project: Project, given: Record<string, unknown>, art: scr
           name: `${prefix}B-roll look`,
           type: "adjustment",
           grade: { exposure: 0, contrast: 0, saturation: -0.6, temperature: 0, vignette: 0.3 },
-          fade_in: index > 0 ? Math.min(fade, to - from) : 0,
-          fade_out: last < spans.length - 1 ? Math.min(fade, to - from) : 0,
+          fade_in: Math.min(fade, Math.floor((to - from) / 4)),
+          fade_out: Math.min(fade, Math.floor((to - from) / 4)),
           opacity: 1,
         }),
       );
@@ -446,6 +459,22 @@ export function cover(project: Project, given: Record<string, unknown>, art: scr
       source: [shot.source_in, shot.source_in + needs],
     });
   });
+
+  // Never a moment the story hasn't reached (the audit's footage_ahead, said
+  // here so the first pass can't place one): zegcy's first edit had 20+ such
+  // shots, 18 re-picked by hand (Dec 5, #103; the team, She Left Him: "it is a
+  // complete no-go to show this footage right here, as this is something that
+  // appears later in the video"). The intro's own cut-ins tease on purpose.
+  const shotOf = new Map(placed.flatMap((one, index) => (typeof one.clip === "string" ? [[one.clip, index] as const] : [])));
+  if (shotOf.size > 0 && introEnd !== null) {
+    if (cut.start >= introEnd) {
+      const ahead = (seams.editReview.footageAhead(project, introEnd) as { clip: string; shows: string; which_plays_at_seconds: number }[]).filter((one) => shotOf.has(one.clip));
+      if (ahead.length > 0) {
+        const said = ahead.map((one) => `shot ${shotOf.get(one.clip)! + 1} (${placed[shotOf.get(one.clip)!]!.name}) shows ${one.shows}, which only plays at ${clock(one.which_plays_at_seconds)}`);
+        throw new Error(`${said.join("; ")}: a cut-in shows what the video has reached (an earlier moment, a photo, a graphic), never what's still to come. Nothing placed`);
+      }
+    }
+  }
 
   // The vertical drop into the cut-in, straddling the cut above everything.
   let dropped: string | null = null;

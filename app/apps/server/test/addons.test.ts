@@ -406,7 +406,7 @@ describe("form filtering", () => {
     const by = (form: addons.Form) => addons.NAMES.filter((name) => addons.CATALOGUE[name].form === form);
     expect(by("short")).toEqual(["short-form"]);
     expect(by("long")).toEqual(["bodycam-intro", "windows-screens", "intro-captions", "held-broll", "interrogation-music", "interrogation-structure", "courtroom-text", "essay-checks", "case-research"]);
-    expect(by("any")).toEqual(["horror-look", "no-competitor-footage", "post-details", "reverb-out", "youtube-excerpts", "muted-words", "end-check", "court-script", "essay-script"]);
+    expect(by("any")).toEqual(["horror-look", "no-competitor-footage", "post-details", "reverb-out", "youtube-excerpts", "muted-words", "end-check", "court-script", "essay-script", "transitions"]);
     for (const name of addons.NAMES) {
       const form = addons.CATALOGUE[name].form;
       expect([name, addons.fits(form, v1("bodycam", WIDE)), addons.fits(form, v1("bodycam", TALL))]).toEqual([name, form !== "short", form !== "long"]);

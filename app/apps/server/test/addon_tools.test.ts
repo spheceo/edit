@@ -267,7 +267,7 @@ describe("addons", () => {
       expect(line("muted-words")).toContain("On here (set for the group), with list horror; words none.");
       expect(line("muted-words")).toContain("Runs when your turn ends.");
       expect(line("bodycam-intro")).toContain("Off here (set for this channel only).");
-      expect(line("windows-screens")).toContain("On here (Edit's default for this channel).");
+      expect(line("windows-screens")).toContain("On here (Edit's default for this channel), with least 0; every 6.");
       expect(line("horror-look")).toContain("Off here (Edit's default for this channel).");
       expect(line("short-form")).toContain("Runs when a project is made in this channel; gives you reframe.");
       expect(line("short-form")).toContain('Takes forms: "short" (every project is a Short) or "both"');
@@ -276,7 +276,7 @@ describe("addons", () => {
       agentLibrary.useSkillsForTests([...LESSONS, item(edit("solo"), "short-form", true)]);
       const shorts = (await call(app, await made(app, "solo"), "addons", {})).text.split("\n");
       const short = (name: string) => shorts.find((row) => row.startsWith(`- ${name} `))!;
-      expect(short("windows-screens")).toContain("Never runs here: it's for long videos, and this channel makes only Shorts.");
+      expect(short("windows-screens")).toContain("Never runs here: it's for long videos, and this channel makes only Shorts, with least 0; every 6.");
       expect(short("windows-screens")).not.toContain("On here");
       expect(short("short-form")).toContain("On here (set for this channel)");
       agentLibrary.useSkillsForTests([...LESSONS, item(edit("grp"), "muted-words", true, { list: "horror" }), item(edit("alpha"), "bodycam-intro", false)]);

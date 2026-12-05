@@ -2091,6 +2091,18 @@ THE TOOLS do the edit itself, as in any of the team's edits: footage in and cut 
 THE LIBRARY holds the team's effects and sounds: look there (library) before making one from nothing, and bring one in with use_from_library. Making a new effect of your own (no reference to copy), first read how the team's saved ones are made, the nearest in kind (library with name: its code), for inspiration: how they build a look, move a camera, time words to sound; take what fits and make it new (Sphe, Nov 13). A reference the person gives to recreate frame by frame is the brief and wins over anything in the library. An effect's settled versions are kept by themselves: effect_versions and restore_effect undo a change to its code; edit_history and undo_changes take back any change to the edit, yours, the person's or Edit's. A minor's face is never shown.`;
 
 /**
+ * A lesson Edit can hold every edit to, set where Edit reads it as well as
+ * kept (Dec 5, #67 and #103): zegcy and czs45's first edits broke lessons the
+ * channel already had (glitch joins against light leaks, no desktop where
+ * one or two a video were asked for, deep zooms against "rest at fill"), each
+ * caught only on a later round, because a lesson's words reach an agent only
+ * when it reads them. Set on the add-on, the tools refuse and the audit flags
+ * against it on every edit, the first pass included.
+ */
+const CHECKED_RULE =
+  "A lesson Edit can check by itself is also set with set_addon in the same turn, so every edit is held to it from the first pass: the channel's transitions (transitions kinds), how close it frames teasers and the room (interrogation-structure punch_in, room_share), the fewest Windows screens a video has (windows-screens least). Say so in the same line.";
+
+/**
  * The edit agent's: short, so its context stays clear (Sphe, Nov 11:
  * "we do not want to cloud the context of the agents"). Who it is and what
  * it works with, how an effect and a sound work (VIDEO_INSTRUCTIONS), and its
@@ -2108,7 +2120,7 @@ function editInstructions(project: Pick<Project, "name" | "style" | "settings" |
     channel === null
       ? "This project isn't a channel's, so nothing is kept from the person's feedback: don't offer to keep it."
       : agentLibrary.teacher()
-        ? `${keepRule("video", "keep it with remember", true, channels.groupOf(project.channel!) !== null)} ${DRAFT_RULE}`
+        ? `${keepRule("video", "keep it with remember", true, channels.groupOf(project.channel!) !== null)} ${CHECKED_RULE} ${DRAFT_RULE}`
         : "This person isn't a teacher, so nothing is kept from their feedback: don't offer to keep it.";
   const places = channels.placesOfProject(project);
   const known = agentLibrary.memories(places);

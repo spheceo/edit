@@ -23,7 +23,11 @@
 //   held. The interrogation checks that ask for closer framing (`teaser_wide`,
 //   `room_wide`) ask only for that subtle range and never past `holds`, so the
 //   audit no longer pulls agents back to deep zooms a channel's lessons
-//   (`framing-fill-not-crop`) rule out.
+//   (`framing-fill-not-crop`) rule out. How close, and how much of the room,
+//   is the channel's to set (Dec 5, the rest of #67: the checks read their
+//   thresholds from the channel, `interrogation-structure`'s `punch_in` and
+//   `room_share`, so a lesson that says "rest at fill" is set once and the
+//   audit stops asking against it).
 
 import * as fs from "node:fs";
 
@@ -560,10 +564,12 @@ export function zoomPastSourceIssues(project: Project): Record<string, unknown>[
   return out;
 }
 
-/** A teaser reaches at least this close somewhere (its largest scale ÷ the filled frame's): a subtle punch-in. */
+/**
+ * A teaser and the room under a narration reach at least this close somewhere (the largest scale ÷ the filled
+ * frame's): a subtle punch-in, unless the channel sets its own (`interrogation-structure` `punch_in`; 1 asks for none).
+ */
 const TEASER_CLOSE = 1.08;
-/** The room under a narration reaches at least this close (÷ the filled frame) somewhere in each shot. */
-const ROOM_CLOSE = 1.08;
+/** The share of each bridge's room time that close, unless the channel sets its own (`room_share`; 0 asks for none). */
 const ROOM_CLOSE_SHARE = 0.3;
 /** A bridge at least this long shows pictures of what's said this share of its time. */
 const BRIDGE_SECONDS = 8;
@@ -584,18 +590,22 @@ export function interrogationIssues(project: Project, parts: { start: number; en
   const fps = project.settings.fps;
   const base = project.tracks.find((track) => track.kind === "video")?.id;
   const intro = parts.filter((part) => part.kind === "intro");
+  // How close the channel asks for (its lessons, set once on the add-on): never past SUBTLE, never past the source.
+  const close = Math.min(addons.setting(project, "interrogation-structure", "punch_in") ?? TEASER_CLOSE, SUBTLE);
+  const share = addons.setting(project, "interrogation-structure", "room_share") ?? ROOM_CLOSE_SHARE;
   // Teasers.
   const teasers = project.clips.filter(
     (clip): clip is VideoClip =>
       clip.type === "video" && clip.track === base && mediaOf(project, clip.media)?.kind === "video" && intro.some((part) => clip.start >= part.start && clip.start < part.end),
   );
   const wide: { clip: string; close: number; still: boolean }[] = [];
-  for (const clip of teasers) {
+  // At 1 the channel rests at fill: no teaser is too wide, nor too still.
+  for (const clip of close > 1 ? teasers : []) {
     const media = mediaOf(project, clip.media)!;
-    const close = largestScale(clip) / fill(project, media).scale;
+    const reach = largestScale(clip) / fill(project, media).scale;
     const values = new Set((clip.keyframes?.scale ?? []).map((key) => round(key.value * 1000)));
     const still = values.size < 2;
-    if (close < TEASER_CLOSE || still) wide.push({ clip: clip.id, close, still });
+    if (reach < close - 0.001 || still) wide.push({ clip: clip.id, close: reach, still });
   }
   if (wide.length > 0) {
     const closes = wide.map((one) => one.close).sort((a, b) => a - b);
@@ -606,32 +616,32 @@ export function interrogationIssues(project: Project, parts: { start: number; en
       first: wide.slice(0, 8).map((one) => one.clip),
       closeness_median: round(closes[Math.floor(closes.length / 2)]! * 100) / 100,
       static: wide.filter((one) => one.still).length,
-      fix: `rest at fill and move subtly: a slow push or a punch-in on the line that lands, ${TEASER_CLOSE}–${SUBTLE}× the filled frame, x/y on the person questioned, never past what the source holds (zoom_past_source); where the channel's lessons frame it otherwise, they win`,
+      fix: `rest at fill and move subtly: a slow push or a punch-in on the line that lands, ${close}–${SUBTLE}× the filled frame, x/y on the person questioned, never past what the source holds (zoom_past_source); where the channel's lessons frame it otherwise they win, and are set once so this stops asking (set_addon interrogation-structure punch_in, room_share)`,
     });
   }
   // The room under a narration, held wide: "we need to be more zoomed in
   // here" (on the prologue's room). Per bridge (its shots share one push):
-  // at least ROOM_CLOSE_SHARE of its room time closer than ROOM_CLOSE.
+  // at least the channel's share of its room time as close as it asks.
   const rooms = new Map<string, { close: number; total: number; first: string }>();
-  for (const clip of project.clips) {
+  for (const clip of close > 1 && share > 0 ? project.clips : []) {
     if (clip.type !== "video" || clip.track === base || !(clip.name ?? "").includes("B-roll:")) continue;
     const media = mediaOf(project, clip.media);
     if (media === undefined || media.kind !== "video") continue;
     const bridge = /^(Cut-in \d+)/u.exec(clip.name ?? "")?.[1] ?? clip.id;
     const own = rooms.get(bridge) ?? { close: 0, total: 0, first: clip.id };
-    const want = ROOM_CLOSE * fill(project, media).scale;
+    const want = (close - 0.001) * fill(project, media).scale;
     for (let frame = 0; frame < clip.duration; frame += 3) {
       own.total += 1;
       if (at(clip.keyframes?.scale, frame, clip.transform.scale ?? 1) >= want) own.close += 1;
     }
     rooms.set(bridge, own);
   }
-  const wideRooms = [...rooms.entries()].filter(([, own]) => own.total > 0 && own.close / own.total < ROOM_CLOSE_SHARE);
+  const wideRooms = [...rooms.entries()].filter(([, own]) => own.total > 0 && own.close / own.total < share);
   if (wideRooms.length > 0) {
     out.push({
       kind: "room_wide",
       bridges: wideRooms.map(([bridge]) => bridge),
-      fix: `the room under a narration moves in a little: at least ${Math.round(ROOM_CLOSE_SHARE * 100)}% of each bridge's room time at ${ROOM_CLOSE}× the filled frame or more (a subtle push or punch-in on the person questioned, never past what the source holds: zoom_past_source); where the channel's lessons frame it otherwise, they win`,
+      fix: `the room under a narration moves in a little: at least ${Math.round(share * 100)}% of each bridge's room time at ${close}× the filled frame or more (a subtle push or punch-in on the person questioned, never past what the source holds: zoom_past_source); where the channel's lessons frame it otherwise they win, and are set once so this stops asking (set_addon interrogation-structure punch_in, room_share)`,
     });
   }
   // The first hook: the first narration after the first teaser.

@@ -92,6 +92,7 @@ import { agentView, isSubtitled, revisionConflict, UpdateError, type Live, type 
 import * as patches from "./patch.ts";
 import * as framePicks from "./frame_picks.ts";
 import * as frameCompare from "./frame_compare.ts";
+import * as jobs from "./jobs.ts";
 import * as progress from "./progress.ts";
 import * as thread from "./thread.ts";
 import { asKept } from "./kept_hearing.ts";
@@ -198,16 +199,39 @@ function background(projectId: string): { background?: string } {
 }
 
 const WORK: readonly progress.Work[] = ["smooth", "map", "watch", "export", "import", "link"];
+/** Work the wait tool waits on that keeps its own state, not progress.ts's: effects' renders under way, footage being cleaned (#98). */
+const ALSO = ["render", "clean"] as const;
+type Also = (typeof ALSO)[number];
+
+/** A project's removal of burned-in text under way (its `clean:` job, clean.ts) in words with how far it's got, or null. */
+function cleaningLine(app: App, projectId: string): string | null {
+  const row = jobs.get(app.store.home, jobs.keyOf("clean", projectId));
+  if (row === undefined || !jobs.live(row)) return null;
+  const now = jobs.chunkProgress(row);
+  const share = typeof row.args.percent === "number" ? row.args.percent / 100 : now?.fraction;
+  return `removing burned-in text${row.step ? ` (${row.step})` : ""}${share === undefined ? "" : ` ${Math.round(share * 100)}%`}${now?.eta_s === undefined ? "" : `, ${progress.about(now.eta_s * 1000)} left`}`;
+}
 
 /**
  * Waits once for background work (smoothing, map shots, the watcher, an
  * export) for as long as it says it has left, instead of the agent reading
- * the project again and again to see (Sphe's Nov 2 list, item 4).
+ * the project again and again to see (Sphe's Nov 2 list, item 4). Effects'
+ * renders under way and removal of burned-in text are waited on too (Dec 4,
+ * #98: "Edit doesn't let me wait on renders, the removal or the scan, so I'll
+ * pick this up from your next message", and the turn ended needing a nudge).
  */
 async function waitTool({ app, args, projectId }: ToolCall): Promise<Content[]> {
   live(app, projectId);
-  const given = Array.isArray(args.for) ? args.for.filter((kind): kind is progress.Work => typeof kind === "string" && WORK.includes(kind as progress.Work)) : [];
-  const kinds = given.length === 0 ? WORK : given;
+  const named = Array.isArray(args.for) ? args.for.filter((kind): kind is string => typeof kind === "string") : [];
+  const given = named.filter((kind): kind is progress.Work => WORK.includes(kind as progress.Work));
+  const also = named.filter((kind): kind is Also => (ALSO as readonly string[]).includes(kind));
+  const kinds = named.length === 0 ? WORK : given;
+  const others: readonly Also[] = named.length === 0 ? ALSO : also;
+  // Each looked at again while the wait runs only when it was under way as it began: the removal's state is a read of the job table.
+  const rendersOn = others.includes("render") && effectRenders.renderingLine(projectId) !== null;
+  const cleanOn = others.includes("clean") && cleaningLine(app, projectId) !== null;
+  const rendering = () => (rendersOn ? effectRenders.renderingLine(projectId) : null);
+  const cleaning = () => (cleanOn ? cleaningLine(app, projectId) : null);
   // An export the registry holds that progress never heard of (one carried on after a restart, Nov 8: the agent was told
   // nothing was running, then "this project already has an export running" every time it asked for one): waited on too.
   const exporting = () => {
@@ -219,9 +243,13 @@ async function waitTool({ app, args, projectId }: ToolCall): Promise<Content[]> 
       return false;
     }
   };
-  const before = progress.summary(projectId, kinds) ?? (exporting() ? "the export into its file" : null);
+  const running = () => [progress.summary(projectId, kinds) ?? (exporting() ? "the export into its file" : null), rendering(), cleaning()].filter((one): one is string => one !== null).join("; ") || null;
+  const busy = () => exporting() || rendering() !== null || cleaning() !== null;
+  const before = running();
   if (before === null) return text("nothing of that is running: go on");
-  const estimate = progress.remainingMs(projectId, kinds) ?? 0;
+  // A removal measures its own pace (jobs.ts chunkProgress); an effect's render says none yet, so its wait is the longest one.
+  const cleanLeft = cleanOn ? jobs.chunkProgress(jobs.get(app.store.home, jobs.keyOf("clean", projectId)) ?? { state: "", args: {} })?.eta_s : undefined;
+  const estimate = rendering() !== null ? 0 : Math.max(progress.remainingMs(projectId, kinds) ?? 0, (cleanLeft ?? 0) * 1000);
   // A link coming in is waited on a minute at most, so the person hears how far it is in between (progress.LINK_WAIT).
   const linking = progress.linking(projectId, kinds);
   // Nothing measured yet (a script's footage before its first file is in): the longest one wait, never five seconds at a time.
@@ -229,10 +257,10 @@ async function waitTool({ app, args, projectId }: ToolCall): Promise<Content[]> 
   const most = clamp(linking ? Math.min(asked, progress.LINK_WAIT_S) : asked, 1, 300);
   const started = progress.timing.now();
   // Its turn's agent slot lent meanwhile (agent_slots.ts, #48).
-  const done = await whileWaiting(projectId, () => progress.waitFor(projectId, kinds, most * 1000, exporting), kinds.join(", ") || "its work");
+  const done = await whileWaiting(projectId, () => progress.waitFor(projectId, kinds, most * 1000, busy), [...kinds, ...others].join(", ") || "its work");
   const waited = `${Math.round((progress.timing.now() - started) / 1000)} s`;
   if (done) return text(`done (waited ${waited}; it was ${before})`);
-  const still = progress.summary(projectId, kinds) ?? (exporting() ? before : null);
+  const still = running();
   if (progress.linking(projectId, kinds)) return text(`still running after ${waited}: ${still ?? before}. ${progress.LINK_WAIT}`);
   return text(`still running after ${waited}: ${still ?? before}. Go on with other work, or wait once more for that long.`);
 }

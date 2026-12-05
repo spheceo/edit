@@ -12,6 +12,7 @@ import type { Project } from "../src/model.ts";
 import type { Transcript } from "../src/transcribe.ts";
 import { findAddon, native, useNative, wrap, type Native } from "../src/native/index.ts";
 import { clipOf, newProject } from "../src/project.ts";
+import * as jobs from "../src/jobs.ts";
 import * as progress from "../src/progress.ts";
 import { fixtureHome, write, type Fixture } from "./helpers/home.ts";
 import { clip, media } from "./helpers/model.ts";
@@ -908,6 +909,22 @@ test("wait waits once for background work and says what's left", async () => {
   progress.begin("watch", id, "watch");
   expect(await said(app, "review_edit", {})).toContain('"background":"the watcher: done in about');
   progress.end("watch", id, "watch", false);
+});
+
+test("wait waits on the removal of burned-in text too, asked for or by default (#98)", async () => {
+  // Dec 4: "Edit doesn't let me wait on renders, the removal or the scan, so I'll pick this up from your next message".
+  const { app, id, fixture } = setUp("wait-clean");
+  const key = jobs.begin(fixture.home, "clean", id, { fraction: 0.4, percent: 40 }, "", "removing");
+  setTimeout(() => jobs.end(fixture.home, key), 300);
+  expect(await said(app, "wait", { for: ["clean"], at_most: 5 })).toMatch(/^done \(waited [01] s; it was removing burned-in text \(removing\) 40%\)$/u);
+  // Not asked for by name: waited on all the same.
+  jobs.begin(fixture.home, "clean", id, { fraction: 0.5, percent: 50 }, "", "removing");
+  setTimeout(() => jobs.settle(fixture.home, key, "failed", { error: "stopped" }), 300);
+  expect(await said(app, "wait", { at_most: 5 })).toMatch(/^done \(waited [01] s; it was removing burned-in text \(removing\) 50%\)$/u);
+  // Only what was asked for: a removal isn't a map shot.
+  jobs.begin(fixture.home, "clean", id, { fraction: 0.5 }, "", "removing");
+  expect(await said(app, "wait", { for: ["map"] })).toBe("nothing of that is running: go on");
+  jobs.end(fixture.home, key);
 });
 
 test("a link is waited on a minute at a time, the person told how far it is, and its time never guessed", async () => {

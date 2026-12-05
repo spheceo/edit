@@ -1,7 +1,10 @@
 // `edit wait` and `edit watches` (#38): the command waits so nobody writes a polling loop.
 //
-//   edit wait <render|export|review|full|task|agent|notes|idle|import> [<project|task>] [--effect <name>] [--timeout 2h]
+//   edit wait <render|export|review|full|task|agent|notes|idle|import|clean> [<project|task>] [--effect <name>] [--timeout 2h]
 //             [--notify] [--then '<cmd>'] [--detach] [--json]
+//   edit wait <key|task id>   what `edit jobs` lists by its key (a prefix too), or the task id `edit export` and `edit do`
+//             answered (#98, Dec 4: `edit export --review` answered a task id nothing waited on, so an agent polled
+//             `edit jobs` in a loop and stopped early twice on old rows); `edit wait export|review|agent <task id>` too
 //   edit watches [rm <id>]
 //
 // It follows the server's `/api/wait` (waits.ts): one line on stdout once it's done (exit 0); at once, with the reason,
@@ -14,9 +17,32 @@ import { api, apiHeaders, checkFlags, flags, health, resolveProject, resolveWrit
 import * as events from "./events.ts";
 import type { Outcome, What } from "./waits.ts";
 
-const WHATS: readonly What[] = ["render", "export", "review", "full", "task", "agent", "notes", "feedback", "idle", "import", "script"];
+const WHATS: readonly What[] = ["render", "export", "review", "full", "task", "agent", "notes", "feedback", "idle", "import", "script", "clean", "job"];
 
-export const USAGE = `usage: edit wait <render|export|review|full|task|agent|notes|feedback|idle|import|script> [<project|script|task>] [--effect <name>] [--idle 30m] [--open] [--since 2h] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach] [--json]`;
+export const USAGE = `usage: edit wait <render|export|review|full|task|agent|notes|feedback|idle|import|script|clean> [<project|script|task>] | edit wait <job key|task id> [--effect <name>] [--idle 30m] [--open] [--since 2h] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach] [--json]`;
+
+/**
+ * The wait for a row `edit jobs` lists, by its key: those with a wait of their own by it (an export, a share, its
+ * full-quality upload, a removal, an effect's render), the rest as a job (waits.ts "job").
+ */
+export function keyQuery(key: string): Record<string, string> {
+  const [kind = "", project = "", ...parts] = key.split(":");
+  const part = parts.join(":");
+  if (kind === "export" && part === "") return { what: "export", project };
+  if (kind === "share" && part === "") return { what: "review", project };
+  if (kind === "full") return { what: "full", project };
+  if (kind === "clean" && part === "") return { what: "clean", project };
+  if (kind === "effect" && part !== "") return { what: "render", project, effect: part };
+  return { what: "job", job: key };
+}
+
+/** The key of `edit jobs` that `ref` names, whole or as the start of only one; null when none does. */
+export function jobKeyOf(ref: string, keys: readonly string[]): string | null {
+  if (keys.includes(ref)) return ref;
+  const found = keys.filter((key) => key.startsWith(ref));
+  if (found.length > 1) throw new Error(`"${ref}" matches ${found.join(", ")}`);
+  return found[0] ?? null;
+}
 export const WATCHES_USAGE = "usage: edit watches [rm <id>] [--json]";
 
 /** Exit codes: done, failed or stalled, nothing to wait on, the server gone, timed out. */
@@ -263,8 +289,9 @@ async function queryOf(
   opts: { effect?: string; idleMs?: number; open?: boolean; since?: number },
 ): Promise<{ query: Record<string, string>; name: string | null }> {
   if (what === "idle") return { query: { what }, name: null };
-  if (ref === undefined) throw new Error(`name the ${what === "task" ? "task" : what === "script" ? "script" : "project"}: ${USAGE}`);
+  if (ref === undefined) throw new Error(`name the ${what === "task" ? "task" : what === "script" ? "script" : what === "job" ? "job" : "project"}: ${USAGE}`);
   if (what === "task") return { query: { what, task: ref }, name: null };
+  if (what === "job") return { query: keyQuery(ref), name: ref };
   if (what === "script") {
     const found = await resolveWriterScript(ref);
     return { query: { what, script: found.id }, name: found.title };
@@ -282,7 +309,12 @@ async function queryOf(
       return { query: { what, script: writer.id, ...extra }, name: writer.title };
     }
   }
-  const found = await resolveProject(ref);
+  // The task id `edit export` or `edit do` answered stands for its project's export, share or turn.
+  const found = await resolveProject(ref).catch((error: unknown) => {
+    if ((what === "export" || what === "review" || what === "agent") && /^no project matches/u.test((error as Error).message)) return null;
+    throw error;
+  });
+  if (found === null) return { query: { what: "task", task: ref }, name: null };
   return { query: { what, project: found.id, ...extra }, name: found.name };
 }
 
@@ -320,8 +352,15 @@ export async function run(args: string[]): Promise<void> {
       console.log(given.json ? JSON.stringify(watches, null, 2) : watches.length === 0 ? "No watches (edit wait … --detach --notify makes one)" : table(watches.map((one) => ({ id: one.id, watching: one.title, for: ago(one.made), now: one.line ?? "" })), ["id", "watching", "for", "now"], ["now", "watching"]));
       return;
     }
-    const [what, ref] = given.rest;
-    if (what === undefined || !(WHATS as readonly string[]).includes(what)) throw new Error(USAGE);
+    let [what, ref] = given.rest;
+    if (what === undefined) throw new Error(USAGE);
+    // `edit wait <key|task id>`: a row edit jobs lists, else a task.
+    if (!(WHATS as readonly string[]).includes(what)) {
+      if (ref !== undefined) throw new Error(USAGE);
+      const { jobs } = await api<{ jobs: { key: string }[] }>("GET", "/api/host/jobs");
+      const key = jobKeyOf(what, jobs.map((one) => one.key));
+      [what, ref] = key === null ? ["task", what] : ["job", key];
+    }
     const effect = given.get("effect");
     if (effect !== undefined && what !== "render") throw new Error("--effect goes with edit wait render");
     const idleText = given.get("idle");

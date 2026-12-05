@@ -8,7 +8,7 @@ import * as path from "node:path";
 
 import type { App } from "../src/app.ts";
 import { target } from "../src/cli_client.ts";
-import { duration, EXIT, joined, out, thenEnv, timing as waitTiming, waitOn } from "../src/cli_wait.ts";
+import { duration, EXIT, jobKeyOf, joined, keyQuery, out, thenEnv, timing as waitTiming, waitOn } from "../src/cli_wait.ts";
 import * as events from "../src/events.ts";
 import { backendFor } from "../src/farm/routes.ts";
 import { Router } from "../src/http/router.ts";
@@ -120,6 +120,45 @@ test("edit wait export: a failed export from before the wait isn't this one's, a
   expect(await waits.check(appWith(), { what: "export", project: "p1", since: later })).toMatchObject({ state: "none" });
   // One that failed as the wait began is still its outcome.
   expect(await waits.check(appWith(), { what: "export", project: "p1", since: Date.now() })).toMatchObject({ state: "failed", line: "the export failed: yesterday's disk was full" });
+});
+
+test("edit wait clean and edit wait <job key>: a removal, and any row edit jobs lists, to its end (#98)", async () => {
+  const app = appWith();
+  const since = Date.now();
+  expect(await waits.check(app, { what: "clean", project: "p1", since })).toMatchObject({ state: "none" });
+  const key = jobs.begin(home, "clean", "p1", { fraction: 0.4, chunks_done: 4, chunks_total: 10 }, "", "cleaning");
+  expect(await waits.check(app, { what: "clean", project: "p1", since })).toMatchObject({ state: "pending", line: "removing: cleaning 40%, 4 of 10 chunks", data: { job: key, progress: 0.4 } });
+  jobs.settle(home, key, "failed", { error: "the GPU went away" });
+  expect(await waits.check(app, { what: "clean", project: "p1", since })).toMatchObject({ state: "failed", line: "the removal failed: the GPU went away" });
+  // Ended well with nothing kept to show (its row crossed off): done, not "nothing to wait on".
+  jobs.begin(home, "clean", "p1", {}, "", "cleaning");
+  jobs.end(home, key);
+  expect(await waits.check(app, { what: "clean", project: "p1", since })).toEqual({ state: "done", line: "the removal is done" });
+  // A row of any other kind, by its key: under way, then crossed off; cancelled from edit jobs is said as such.
+  const footage = jobs.begin(home, "footage", "p1", {}, "drive", "downloading “Raid”");
+  expect(await waits.check(app, { what: "job", job: footage, since })).toMatchObject({ state: "pending", line: `${footage}: downloading “Raid”` });
+  jobs.end(home, footage);
+  expect(await waits.check(app, { what: "job", job: footage, since })).toMatchObject({ state: "done" });
+  jobs.begin(home, "footage", "p1", {}, "drive");
+  jobs.cancelled(footage);
+  jobs.end(home, footage);
+  expect(await waits.check(app, { what: "job", job: footage, since })).toEqual({ state: "failed", line: `${footage} was cancelled` });
+  expect(await waits.check(app, { what: "job", job: "footage:p9", since })).toMatchObject({ state: "none", line: "no job footage:p9 (edit jobs lists them)" });
+  expect(() => waits.specOf({ what: "job" })).toThrow("Name the job");
+});
+
+test("edit wait <key>: a key edit jobs lists goes to its own wait, a prefix of one too (#98)", () => {
+  expect(keyQuery("export:p1-2")).toEqual({ what: "export", project: "p1-2" });
+  expect(keyQuery("share:p1-2")).toEqual({ what: "review", project: "p1-2" });
+  expect(keyQuery("full:p1-2:3")).toEqual({ what: "full", project: "p1-2" });
+  expect(keyQuery("clean:p1-2")).toEqual({ what: "clean", project: "p1-2" });
+  expect(keyQuery("effect:p1-2:Lower Third")).toEqual({ what: "render", project: "p1-2", effect: "Lower Third" });
+  expect(keyQuery("footage:p1-2:drive")).toEqual({ what: "job", job: "footage:p1-2:drive" });
+  const keys = ["export:p1-2", "share:p1-2", "share:p1-3"];
+  expect(jobKeyOf("export", keys)).toBe("export:p1-2");
+  expect(jobKeyOf("share:p1-3", keys)).toBe("share:p1-3");
+  expect(jobKeyOf("r7gms", keys)).toBeNull();
+  expect(() => jobKeyOf("share", keys)).toThrow('"share" matches share:p1-2, share:p1-3');
 });
 
 test("edit wait agent: waits while the farm hasn't answered, and a turn from before the wait isn't the one waited on", async () => {

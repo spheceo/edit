@@ -1,7 +1,8 @@
 // The server's side of `edit events` and `edit wait` (#38): nobody polls Edit to learn that something is done.
 //
 //   GET  /api/events?project=&since=&follow=1   the events kept (events.ts), then each as it comes: NDJSON
-//   GET  /api/wait?what=&project=&task=&effect=&since=   (what: render, export, review, full, task, agent, notes, idle, import)
+//   GET  /api/wait?what=&project=&task=&job=&effect=&since=   (what: render, export, review, full, task, agent, notes, idle,
+//                                               import, clean, job: any row edit jobs lists, by its key)
 //                                               one thing waited on: its state as it changes, the warnings and
 //                                               errors on its project, then one `end` line (done, failed or none)
 //   GET  /api/watches · POST /api/watches · DELETE /api/watches/{id}
@@ -43,7 +44,7 @@ import * as writerJobs from "./writer/jobs.ts";
 import * as writerReviews from "./writer/reviews.ts";
 import * as writerStore from "./writer/store.ts";
 
-export const WHATS = ["render", "export", "review", "full", "task", "agent", "notes", "feedback", "idle", "import", "script"] as const;
+export const WHATS = ["render", "export", "review", "full", "task", "agent", "notes", "feedback", "idle", "import", "script", "clean", "job"] as const;
 export type What = (typeof WHATS)[number];
 
 /** Default quiet period for `edit wait feedback` (30 minutes of no new reviewer comments/replies). */
@@ -55,6 +56,8 @@ export interface Spec {
   /** Writer script id, for `what: "script"` or Writer script review waits (`notes` / `feedback`). */
   script?: string;
   task?: string;
+  /** A row `edit jobs` lists, by its key (`what: "job"`). */
+  job?: string;
   effect?: string;
   /** Quiet period (ms) after the last reviewer comment/reply before `notes`/`feedback` completes (0 = immediate). */
   idleMs?: number;
@@ -248,6 +251,21 @@ function stalled(job: jobs.Job | undefined, what: string): Outcome | null {
   if (job.state === "failed") return { state: "failed", line: `${what} failed: ${job.error ?? "?"}`, data: { job: job.key } };
   if (job.state === "running" && Date.now() - job.updated_ms > jobs.STILL_MS.value) return { state: "failed", line: `${what} has stalled: nothing moved for ${Math.round((Date.now() - job.updated_ms) / 60_000)} min${job.step ? ` (at ${job.step})` : ""}`, data: { job: job.key } };
   return null;
+}
+
+/** A live job row in words: where it is, how far, and its time left at its own measured pace (jobs.ts chunkProgress). */
+function jobLine(job: jobs.Job, what: string): string {
+  const now = jobs.chunkProgress(job);
+  const share = typeof job.args.percent === "number" ? job.args.percent / 100 : now?.fraction;
+  const chunks = now?.chunks === undefined ? "" : `, ${now.chunks.done} of ${now.chunks.total} chunks`;
+  return `${what}: ${job.state === "queued" ? "queued" : (job.step ?? job.state)}${share === undefined ? "" : ` ${Math.round(share * 100)}%`}${chunks}${now?.eta_s === undefined ? "" : ` · ${progress.about(now.eta_s * 1000)} left`}`;
+}
+
+/** A live job row's progress and seconds left, where it measures them. */
+function jobProgress(job: jobs.Job): { progress?: number; eta_s?: number } {
+  const now = jobs.chunkProgress(job);
+  const share = typeof job.args.percent === "number" ? job.args.percent / 100 : now?.fraction;
+  return { ...(share === undefined ? {} : { progress: share }), ...(now?.eta_s === undefined ? {} : { eta_s: now.eta_s }) };
 }
 
 /** A review's versions as the cloud has them, looked at once in 15 s per project. */
@@ -572,6 +590,36 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       if (job.state === "failed") return { state: "failed", line: job.line };
       return { state: "pending", line: job.line, ...(job.total > 0 ? { data: { progress: job.done / job.total } } : {}) };
     }
+    case "clean": {
+      // A project's removal of burned-in text, logos and watermarks (clean.ts, its `clean:` row), here or on the farm (#98).
+      const job = jobs.get(home, jobs.keyOf("clean", project));
+      const off = job === undefined ? jobs.crossedOffLately(jobs.keyOf("clean", project)) : undefined;
+      if (off !== undefined && off.at >= spec.since - RECENT_MS) return off.cancelled ? { state: "failed", line: "the removal was cancelled" } : { state: "done", line: "the removal is done" };
+      if (job === undefined || (!jobs.live(job) && job.updated_ms < spec.since - RECENT_MS)) return { state: "none", line: "no removal of it is running or just ended (edit clean remove starts one)" };
+      if (job.state === "done") return { state: "done", line: `the removal is done${job.step ? `: ${job.step}` : ""}`, data: { job: job.key } };
+      if (job.state === "given_up") return { state: "failed", line: `the removal was given up: ${job.given_up ?? "?"}`, data: { job: job.key } };
+      const stop = stalled(job, "the removal");
+      if (stop !== null) return stop;
+      return { state: "pending", line: jobLine(job, "removing"), data: { job: job.key, ...jobProgress(job) } };
+    }
+    case "job": {
+      // Any row edit jobs lists, by its key: those with a wait of their own (an export, a share, a removal) are sent
+      // there by the command (cli_wait.ts), the rest are waited on here.
+      const key = spec.job ?? "";
+      const job = jobs.get(home, key);
+      if (job !== undefined) {
+        if (job.state === "done") return { state: "done", line: `${key} done${job.step ? `: ${job.step}` : ""}`, data: { job: key } };
+        if (job.state === "given_up") return { state: "failed", line: `${key} was given up: ${job.given_up ?? "?"}`, data: { job: key } };
+        const stop = stalled(job, key);
+        if (stop !== null) return stop;
+        return { state: "pending", line: jobLine(job, key), data: { job: key, ...jobProgress(job) } };
+      }
+      const shown = jobs.shownNow().find((one) => one.key === key);
+      if (shown !== undefined) return { state: "pending", line: `${key}: ${shown.why ?? shown.step ?? shown.state}${shown.eta_s === undefined ? "" : ` · ${progress.about(shown.eta_s * 1000)} left`}`, data: { job: key } };
+      const off = jobs.crossedOffLately(key);
+      if (off !== undefined) return off.cancelled ? { state: "failed", line: `${key} was cancelled` } : { state: "done", line: `${key} ended: crossed off the list as it finished`, data: { job: key } };
+      return { state: "none", line: `no job ${key} (edit jobs lists them)` };
+    }
     case "idle": {
       let running: string[] = [];
       try {
@@ -592,11 +640,13 @@ export function specOf(given: Record<string, unknown>): Spec {
   const project = text("project");
   const script = text("script");
   const task = text("task");
+  const job = text("job");
   if (what === "task" && task === undefined) throw bad("Name the task.");
+  if (what === "job" && job === undefined) throw bad("Name the job (its key, as edit jobs lists it).");
   if (what === "script" && script === undefined && project === undefined) throw bad("Name the script.");
   if (what === "notes" || what === "feedback") {
     if (project === undefined && script === undefined) throw bad("Name the project or Writer script.");
-  } else if (what !== "task" && what !== "idle" && what !== "script" && project === undefined) {
+  } else if (what !== "task" && what !== "job" && what !== "idle" && what !== "script" && project === undefined) {
     throw bad("Name the project.");
   }
   const since = Number(given.since);
@@ -608,6 +658,7 @@ export function specOf(given: Record<string, unknown>): Spec {
     ...(project === undefined ? {} : { project }),
     ...(script === undefined ? {} : { script }),
     ...(task === undefined ? {} : { task }),
+    ...(job === undefined ? {} : { job }),
     ...(text("effect") === undefined ? {} : { effect: text("effect")! }),
     ...(idleNum !== undefined && Number.isFinite(idleNum) && idleNum >= 0 ? { idleMs: idleNum } : {}),
     ...(open ? { open: true } : {}),
@@ -640,6 +691,7 @@ export async function checked(app: App, spec: Spec, since: { at: number | null }
 function wakes(event: events.EditEvent, spec: Spec): boolean {
   if (spec.what === "idle") return true;
   if (spec.what === "task") return event.kind === "task" && (event.data?.task === spec.task || event.data?.short === spec.task);
+  if (spec.what === "job") return event.project?.id === (spec.job ?? "").split(":")[1];
   return event.project?.id === spec.project;
 }
 
@@ -811,7 +863,7 @@ function watchTitle(app: App, spec: Spec): string {
             }
           })()
         : null;
-  return spec.what === "task" ? `task ${spec.task ?? ""}` : spec.what === "idle" ? "this machine going idle" : `${spec.what}${spec.effect ? ` (${spec.effect})` : ""} of ${name ?? "?"}`;
+  return spec.what === "task" ? `task ${spec.task ?? ""}` : spec.what === "job" ? `job ${spec.job ?? ""}` : spec.what === "idle" ? "this machine going idle" : `${spec.what}${spec.effect ? ` (${spec.effect})` : ""} of ${name ?? "?"}`;
 }
 
 const looking = new Set<string>();

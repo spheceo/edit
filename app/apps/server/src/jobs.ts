@@ -303,9 +303,31 @@ export function begin(home: string | null, kind: Kind, project: string, args: Re
   return key;
 }
 
+/**
+ * Rows crossed off lately (`end`), by key: when, and whether `edit jobs cancel` was why, so a wait on a row that's
+ * gone says how it ended (waits.ts "job", #98: an export's row ending well leaves nothing behind to read). Kept an hour.
+ */
+const crossedOff = new Map<string, { at: number; cancelled: boolean }>();
+const CROSSED_OFF_MS = 3_600_000;
+const cancelling = new Set<string>();
+
+/** `edit jobs cancel` is ending `key`: its crossing off is said as a cancel. */
+export function cancelled(key: string): void {
+  cancelling.add(key);
+}
+
+/** How `key` was crossed off within the last hour, or undefined. */
+export function crossedOffLately(key: string, now = nowMs()): { at: number; cancelled: boolean } | undefined {
+  const off = crossedOff.get(key);
+  return off !== undefined && now - off.at < CROSSED_OFF_MS ? off : undefined;
+}
+
 /** Crosses a job off: it ended (done with nothing to show, or cancelled). */
 export function end(home: string | null, key: string): void {
   if (home === null) return;
+  const now = nowMs();
+  for (const [one, off] of crossedOff) if (now - off.at >= CROSSED_OFF_MS) crossedOff.delete(one);
+  crossedOff.set(key, { at: now, cancelled: cancelling.delete(key) });
   disown(home, key);
   change(home, (jobs) => {
     const at = jobs.findIndex((job) => job.key === key);

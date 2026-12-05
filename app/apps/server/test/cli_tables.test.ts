@@ -3,7 +3,7 @@
 
 import { expect, test } from "bun:test";
 
-import { channelWords, jobsTable, projectsOnChannel, projectsTable } from "../src/cli.ts";
+import { channelWords, jobsTable, projectsOnChannel, projectsTable, shownJobs } from "../src/cli.ts";
 import { clipMiddle, table, thisMachine } from "../src/cli_client.ts";
 import { machinesTable, tasksTable, type Machine, type Task } from "../src/cli_farm.ts";
 import { whereText } from "../src/cli_footage.ts";
@@ -74,6 +74,25 @@ test("edit jobs, tasks and machines fit 80 columns", () => {
   // Two machines whose names differ at their ends stay told apart.
   expect(shown).toContain("Air M4");
   expect(clipMiddle("Siphesihle’s MacBook Air M4", 12)).toBe("Siphes…ir M4");
+});
+
+test("edit jobs: each time says what it is, and what ended earlier waits for --all (#98)", () => {
+  // Dec 4: an export's "6% · 17 min" was read as its time left; old done and failed rows stopped a polling loop early.
+  const rows = [
+    { key: "export:p1", short: "zegcy", kind: "export", state: "running", step: "rendering", progress: 0.06, eta_s: 1020, updated_ms: now - 19 * 60_000 },
+    { key: "clean:p1", short: "zegcy", kind: "clean", state: "failed", error: "stopped", updated_ms: now - 3 * 3_600_000 },
+    { key: "share:p2", short: "czs45", kind: "share", state: "done", step: "published", updated_ms: now - 2 * 60_000 },
+  ];
+  const { shown, hidden } = shownJobs(rows, false, now);
+  expect(shown.map((one) => one.key)).toEqual(["export:p1", "share:p2"]);
+  expect(hidden).toBe(1);
+  expect(shownJobs(rows, true, now).shown).toHaveLength(3);
+  const lines = fits(jobsTable(shown, ROOM, hidden));
+  expect(lines[0]).toMatch(/\bleft\b.*\bchanged\b/u);
+  expect(lines[1]).toContain("17 min left");
+  expect(lines[1]).toContain("19m ago");
+  expect(lines.at(-1)).toBe("1 that ended earlier: edit jobs --all");
+  expect(jobsTable([], ROOM, 2)).toBe("No jobs under way (2 that ended earlier: edit jobs --all)");
 });
 
 test("edit footage where names this machine as the others do, its live figure", () => {

@@ -707,6 +707,8 @@ export function routes(router: Router<App>): void {
       // An export running stops now; any registered cancel handler (e.g. `clean:<project>` killing
       // its edit-ffmpeg workers, #58) runs before the job row is cleared.
       if (job.kind === "export") context.app.exports.cancel(job.project);
+      // A wait on it (edit wait <key>) says it was cancelled, not that it ended well.
+      jobs.cancelled(job.key);
       const done = jobs.cancelShown(context.app, job.key);
       jobs.end(home, job.key);
       diag.info("jobs", `${job.key} cancelled from the edit command${done?.kept === undefined ? "" : `: ${done.kept}`}`);

@@ -122,13 +122,13 @@ USAGE
   edit clean detect|remove <video|project> [--method auto|texture|smooth|math|inpaint|keep] [--range a-b=method] [--add box@a-b=method]
                           Detect and remove burned-in subtitles, logos, and watermarks (on a standalone
                           file or a project's footage; run \`edit clean --help\` for all flags)
-  edit jobs [cancel <key>]
-                          This machine's durable work, with progress and time left; any key it lists
-                          cancels, saying what was kept
+  edit jobs [--all] [cancel <key>]
+                          This machine's work under way and just ended, with progress and time left
+                          (--all: what ended earlier too); any key it lists cancels, saying what was kept
   edit events [-f] [--project <id>] [--since 30m]
                           What's happening: renders, exports, shares, uploads, tasks, the agent, notes,
                           locks, sign-in, memory, the server (the last 10 minutes; -f: live)
-  edit wait render|export|review|full|agent|notes|feedback|import|script <id|link> | task <id> | idle
+  edit wait render|export|review|full|agent|notes|feedback|import|script|clean <id|link> | <job key|task id> | idle
                           Blocks until it's done: one line, exit 0. At once if it fails or stalls (1),
                           nothing to wait on (2), Edit stops (3), --timeout 2h (4). --effect <name>
                           (render), --idle 30m (feedback/notes: wait for quiet after the last comment;
@@ -462,7 +462,7 @@ const HOST_USAGE: Record<string, string> = {
   projects: 'usage: edit projects [--channel "<name|id>"] [--json]',
   project: "usage: edit project <id|link> [--json]",
   open: "usage: edit open <id|link> [--json]",
-  jobs: "usage: edit jobs [cancel <key>] [--json]",
+  jobs: "usage: edit jobs [--all] [cancel <key>] [--json]",
 };
 
 /** Formats `edit status`'s memory record into one readable line; full JSON stays under `--json` (#49). */
@@ -497,7 +497,7 @@ async function hostCommand(command: string, given: Flags): Promise<void> {
     console.log(usage);
     return;
   }
-  checkFlags(given, command === "projects" ? ["channel"] : [], usage);
+  checkFlags(given, command === "projects" ? ["channel"] : command === "jobs" ? ["all"] : [], usage);
   const [first, second] = given.rest;
   const { port, home } = target;
   switch (command) {
@@ -547,7 +547,7 @@ async function hostCommand(command: string, given: Flags): Promise<void> {
       if (first === undefined) throw new Error("usage: edit open <id|link>");
       return openProject(given, first);
     case "jobs":
-      return jobsCommand(given, first, second);
+      return jobsCommand(given, first, second, given.has("all"));
   }
 }
 
@@ -814,27 +814,49 @@ async function openProject(given: Flags, query: string): Promise<void> {
 
 type Job = { key: string; short: string; kind: string; state: string; step?: string; updated_ms: number; error?: string; why?: string; given_up?: string; progress?: number; eta_s?: number };
 
-/** `edit jobs`: a line each; the key whole as long as it can be (it's what `edit jobs cancel` takes, a prefix too). */
-export function jobsTable(jobs: Job[], room = width()): string {
-  if (jobs.length === 0) return "No jobs";
-  return table(
+/** Seconds as people read a time left: "40 s", "17 min", "1.5 h". */
+const lasting = (seconds: number): string => (seconds < 90 ? `${seconds} s` : seconds < 5400 ? `${Math.round(seconds / 60)} min` : `${(seconds / 3600).toFixed(1)} h`);
+
+/** An ended job (done, failed, given up) shows for this long after its last change; then only under --all (#98). */
+export const JOBS_ENDED_SHOWN_MS = 10 * 60_000;
+
+/**
+ * The jobs `edit jobs` shows: those under way, and those that ended in the last ten minutes; every one with --all.
+ * Dec 4, #98: a three-hour-old failed clean and an earlier share's "done" stayed listed, and an agent's polling loop
+ * read them as the export it waited on and stopped early, twice.
+ */
+export function shownJobs<T extends { state: string; updated_ms: number }>(jobs: readonly T[], all: boolean, now = Date.now()): { shown: T[]; hidden: number } {
+  const shown = all ? [...jobs] : jobs.filter((job) => ["queued", "running", "waiting"].includes(job.state) || now - job.updated_ms < JOBS_ENDED_SHOWN_MS);
+  return { shown, hidden: jobs.length - shown.length };
+}
+
+/**
+ * `edit jobs`: a line each; the key whole as long as it can be (it's what `edit jobs cancel` and `edit wait` take, a
+ * prefix too). Each time says what it is in its own cell, "17 min left" and "19m ago" (its last change), so a line
+ * read on its own isn't taken the wrong way (#98: an export's elapsed time was read as its time left, more than once).
+ */
+export function jobsTable(jobs: Job[], room = width(), hidden = 0): string {
+  const more = hidden === 0 ? "" : `${hidden} that ended earlier: edit jobs --all`;
+  if (jobs.length === 0) return hidden === 0 ? "No jobs" : `No jobs under way (${more})`;
+  const listed = table(
     jobs.map((job) => ({
       key: job.key,
       project: job.short,
       state: job.state,
       step: `${job.step ?? ""}${job.progress === undefined ? "" : ` ${Math.round(job.progress * 100)}%`}`.trim(),
-      left: job.eta_s === undefined ? "" : job.eta_s < 90 ? `${job.eta_s} s` : job.eta_s < 5400 ? `${Math.round(job.eta_s / 60)} min` : `${(job.eta_s / 3600).toFixed(1)} h`,
-      updated: ago(job.updated_ms),
+      left: job.eta_s === undefined ? "" : `${lasting(job.eta_s)} left`,
+      changed: job.updated_ms > 0 ? `${ago(job.updated_ms)} ago` : "",
       why: job.error ?? job.why ?? job.given_up ?? "",
     })),
-    ["key", "project", "state", "step", "left", "updated", "why"],
+    ["key", "project", "state", "step", "left", "changed", "why"],
     ["why", "step", "key"],
     room,
-    ["updated", "left", "why"],
+    ["changed", "left", "why"],
   );
+  return hidden === 0 ? listed : `${listed}\n${more}`;
 }
 
-async function jobsCommand(given: Flags, what: string | undefined, key: string | undefined): Promise<void> {
+async function jobsCommand(given: Flags, what: string | undefined, key: string | undefined, all = false): Promise<void> {
   const { jobs } = await api<{ jobs: Job[] }>("GET", "/api/host/jobs");
   if (what === "cancel") {
     if (key === undefined) throw new Error("usage: edit jobs cancel <key>");
@@ -843,8 +865,9 @@ async function jobsCommand(given: Flags, what: string | undefined, key: string |
     const done = await api<{ cancelled: string; kept?: string; dropped?: string }>("POST", "/api/host/jobs/cancel", { key: matches[0] });
     return say(given, done, `Cancelled ${done.cancelled}${cancelWords(done)}`);
   }
-  if (what !== undefined) throw new Error("usage: edit jobs [cancel <key>]");
-  say(given, jobs, jobsTable(jobs));
+  if (what !== undefined) throw new Error("usage: edit jobs [--all] [cancel <key>]");
+  const { shown, hidden } = shownJobs(jobs, all);
+  say(given, shown, jobsTable(shown, width(), hidden));
 }
 
 /** The desktop app: the same server, in this process, with a window onto it (on Linux, Chrome's). */

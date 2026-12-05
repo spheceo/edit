@@ -165,8 +165,18 @@ name = "MACHINES"
 class_name = "Machines"
 
 [[migrations]]
-tag = "v6-machines"
+tag = "v7-machines"
 new_sqlite_classes = ["Machines"]
+
+# The review site's live pages (feedback.ts): one object per review link, holding its open sockets and the store's
+# subscription they share. Nothing is kept in its storage.
+[[durable_objects.bindings]]
+name = "REVIEWS"
+class_name = "Review"
+
+[[migrations]]
+tag = "v8-review-pages"
+new_sqlite_classes = ["Review"]
 
 # ── dev: edit-relay-dev (Oct 31) ──────────────────────────────────────────
 # What `just dev` and agents call (EDIT_RELAY_URL), with Infisical dev's
@@ -260,6 +270,10 @@ class_name = "TranscriptionBudget"
 [[env.dev.durable_objects.bindings]]
 name = "MACHINES"
 class_name = "Machines"
+
+[[env.dev.durable_objects.bindings]]
+name = "REVIEWS"
+class_name = "Review"
 
 [[env.dev.workflows]]
 name = "edit-drive-to-r2-dev"

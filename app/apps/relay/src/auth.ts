@@ -191,7 +191,7 @@ async function readCutOffs(env: AuthEnv): Promise<void> {
  * the relay refuses it within a minute of the cut-off, not when the token
  * runs out an hour later (the user, Oct 30: a lost laptop's sign-in).
  */
-async function cutOff(env: AuthEnv, sub: string, issuedAt: number, audience: string): Promise<boolean> {
+export async function cutOff(env: AuthEnv, sub: string, issuedAt: number, audience: string): Promise<boolean> {
   // Never read at all here: this request reads them (it can't go on without). Old: one request reads, the others use what's held.
   const now = Date.now();
   if (cutOffs === null || (now - cutOffs.read > CUT_OFFS_EVERY_MS && now - readingSince > READ_MS)) {

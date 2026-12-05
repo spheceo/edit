@@ -13,10 +13,12 @@ import { diarizeJobs, diarizeOn, voicesOf, type DiarizeEnv } from "./diarize_job
 import { google, mayUseDrive } from "./google";
 import { holdsAnyChannel } from "./authz";
 import { machinesRoute, type MachinesEnv } from "./machines";
+import { feedback, type FeedbackEnv } from "./feedback";
 import { ISOLATE_DAILY_SECONDS_PER_CLIENT, ISOLATE_DAILY_SECONDS_TOTAL, ISOLATE_MAX_BYTES, ISOLATE_MAX_SECONDS, ISOLATE_MIN_SECONDS, wavSeconds } from "./isolate";
 
 export { DriveToR2 } from "./jobs";
 export { Machines } from "./machines";
+export { Review } from "./feedback";
 
 declare const FixedLengthStream:{ new(size: number): { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } };
 
@@ -48,6 +50,8 @@ declare const FixedLengthStream:{ new(size: number): { readable: ReadableStream<
  *                          channel's Trello board (ideas.ts), with an `ideas.*` capability
  *   POST /v1/openart/mcp   the team's OpenArt account's MCP server, for thumbnails (openart.ts),
  *                          with an `ideas.*` capability
+ *   POST /v1/feedback/call, GET /v1/feedback/live  the review site's reviews and their live updates
+ *                          (feedback.ts), for its Worker only
  *   GET  /health
  *
  * Spend is bounded three ways: a burst limit per IP, a daily byte quota per
@@ -56,7 +60,7 @@ declare const FixedLengthStream:{ new(size: number): { readable: ReadableStream<
  * Worker never buffers or parses either (keeps CPU tiny on any plan).
  */
 
-export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv, MachinesEnv {
+export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv, MachinesEnv, FeedbackEnv {
   /** The team's Browser Use account (kept for later use; nothing in Edit uses it right now). */
   BROWSER_USE_API_KEY?: string;
   /** Transcription and the existing house voice. */
@@ -95,8 +99,8 @@ export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv,
   MAX_UPLOAD_BYTES: string;
 }
 
-/** The footage sweep's daily slot (wrangler.toml `crons`, both relays). */
-export const FOOTAGE_SWEEP = "15 3 * * *";
+/** The footage sweep's daily slot (wrangler.toml `crons`, both relays). Not exported: workerd takes every export of the entry as a handler, and `wrangler dev` refused a string. */
+const FOOTAGE_SWEEP = "15 3 * * *";
 
 const SCRIBE = "https://api.elevenlabs.io/v1/speech-to-text";
 const MODEL = "scribe_v3";
@@ -146,6 +150,8 @@ export default {
     if (url.pathname.startsWith("/v1/cloud/")) return cloud(request, url, env, ctx);
     // The farm and remote support, as the person asking (machines.ts): calls, and the socket their live answers come on.
     if (url.pathname.startsWith("/v1/machines/")) return machinesRoute(request, url, env);
+    // The review site's reviews: its Worker's calls and its pages' live sockets (feedback.ts), with its service token.
+    if (url.pathname.startsWith("/v1/feedback/")) return feedback(request, url, env);
     // The team's Google Drive, with its sign-in kept here (google.ts): only the calls Edit makes.
     if (url.pathname.startsWith("/v1/google/")) return google(request, url, env);
     // Proxies by signed URL, cached at the edge (media.ts): no sign-in on each read, the URL is the grant.

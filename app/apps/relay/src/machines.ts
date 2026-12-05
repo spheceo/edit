@@ -138,6 +138,23 @@ export interface HubDeps {
 export const RECHECK_MS = 60_000;
 /** How long a fresh token the store asked for is waited for, after which the store is told there's none. */
 export const TOKEN_WAIT_MS = 20_000;
+/**
+ * A token the Edit sent on its own (renewed before it ran out) with at least this long left is handed to the store
+ * when it asks for a fresh one, without asking the Edit again: Convex's client asks before each token runs out, and
+ * asking the Edit then would renew its sign-in twice for every once it needs to.
+ */
+export const FRESH_LEFT_MS = 90_000;
+
+/** When a JWT runs out (ms), or null when it can't be read. */
+export function expiresAt(token: string): number | null {
+  try {
+    const part = token.split(".")[1] ?? "";
+    const claims = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/"))) as { exp?: unknown };
+    return typeof claims.exp === "number" ? claims.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
 /** Watches one connection may hold (an Edit holds three or four). */
 const MAX_WATCHES = 32;
 const MAX_MESSAGE = 64_000;
@@ -152,6 +169,8 @@ export interface Connection {
   socket: LineSocket;
   sub: string;
   token: string;
+  /** The token last handed to the store (null: none yet). */
+  given: string | null;
   session: Session | null;
   watches: Map<string, Watch>;
   checkedAt: number;
@@ -169,7 +188,7 @@ export class Hub {
   }
 
   open(socket: LineSocket, sub: string, token: string): Connection {
-    const connection: Connection = { socket, sub, token, session: null, watches: new Map(), checkedAt: this.now(), waiting: [], closed: false };
+    const connection: Connection = { socket, sub, token, given: null, session: null, watches: new Map(), checkedAt: this.now(), waiting: [], closed: false };
     this.connections.add(connection);
     return connection;
   }
@@ -205,18 +224,23 @@ export class Hub {
 
   private session(connection: Connection): Session {
     connection.session ??= this.deps.session({
-      token: () => connection.token,
-      // Ends when the Edit sends a token (`auth`), the connection closes, or TOKEN_WAIT_MS go by.
-      fresh: () =>
-        new Promise<string | null>((resolve) => {
+      token: () => (connection.given = connection.token),
+      // A newer token the Edit sent meanwhile, with FRESH_LEFT_MS or more left, at once; else the Edit is asked. Ends
+      // when the Edit sends a token (`auth`), the connection closes, or TOKEN_WAIT_MS go by.
+      fresh: () => {
+        const held = connection.token;
+        if (held !== connection.given && (expiresAt(held) ?? 0) - this.now() >= FRESH_LEFT_MS) return Promise.resolve((connection.given = held));
+        return new Promise<string | null>((resolve) => {
           if (connection.closed) return resolve(null);
           const timer = setTimeout(() => resolve(null), this.deps.tokenWaitMs ?? TOKEN_WAIT_MS);
           connection.waiting.push((token) => {
             clearTimeout(timer);
+            if (token !== null) connection.given = token;
             resolve(token);
           });
           this.send(connection, { t: "need-token" });
-        }),
+        });
+      },
     });
     return connection.session;
   }

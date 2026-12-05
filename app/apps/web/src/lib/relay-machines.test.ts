@@ -6,7 +6,7 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type JWK } from
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { KeysUnread, readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import type { Session, SessionAuth } from "../../../relay/src/backend";
-import { CALLS, Hub, RECHECK_MS, type LineSocket } from "../../../relay/src/machines";
+import { CALLS, FRESH_LEFT_MS, Hub, RECHECK_MS, type LineSocket } from "../../../relay/src/machines";
 import relay, { type Env } from "../../../relay/src/index";
 
 const ISSUER = "https://accounts.example.test";
@@ -248,5 +248,38 @@ describe("the Machines hub", () => {
     await hub.message(connection, JSON.stringify({ t: "auth", token: "t2" }));
     expect(await fresh).toBe("t2");
     expect(await store.auth().fresh()).toBeNull();
+  });
+
+  // Dec 6, the dev relay: Convex's client asked for a fresh token every ~300 ms, each one a renewal at the accounts
+  // site, until it answered 429. A token the Edit renewed on its own is handed over without asking it again.
+  it("hands the store a newer token the Edit sent on its own without asking for another; the one the store has, or one about to run out, is asked for", async () => {
+    const store = fakeStore();
+    let now = Date.now();
+    const hub = new Hub({ session: (auth) => store.session(auth), verify: async () => "person-1", tokenWaitMs: 30, now: () => now });
+    const { socket, sent } = fakeSocket();
+    const first = await token();
+    const connection = hub.open(socket, "person-1", first);
+    await hub.message(connection, JSON.stringify({ t: "sub", id: "w", area: "farm", name: "mine", args: {} }));
+    // The store signs in with the token held, then asks for a fresh one: it has that one, so the Edit is asked.
+    expect(store.auth().token()).toBe(first);
+    const asked = store.auth().fresh();
+    expect(sent.filter((one) => one.t === "need-token")).toHaveLength(1);
+    const second = await token({ n: 2 });
+    await hub.message(connection, JSON.stringify({ t: "auth", token: second }));
+    expect(await asked).toBe(second);
+    // The Edit renews on its own and sends it: the store's next ask takes it at once.
+    const third = await token({ n: 3 });
+    await hub.message(connection, JSON.stringify({ t: "auth", token: third }));
+    expect(await store.auth().fresh()).toBe(third);
+    expect(sent.filter((one) => one.t === "need-token")).toHaveLength(1);
+    // Asked again with nothing newer: the Edit is asked (no answer within the wait: none).
+    expect(await store.auth().fresh()).toBeNull();
+    expect(sent.filter((one) => one.t === "need-token")).toHaveLength(2);
+    // A newer one about to run out isn't handed over: the Edit is asked.
+    const fourth = await token({ n: 4 });
+    await hub.message(connection, JSON.stringify({ t: "auth", token: fourth }));
+    now += 3600_000 - FRESH_LEFT_MS + 1_000;
+    expect(await store.auth().fresh()).toBeNull();
+    expect(sent.filter((one) => one.t === "need-token")).toHaveLength(3);
   });
 });

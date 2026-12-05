@@ -37,7 +37,7 @@ export interface Session {
   watch(area: Area, name: string, args: Record<string, unknown>, onValue: (value: unknown) => void, onError: (message: string) => void): () => void;
   /** Whether its line to the store is up and signed in (a session with nothing watched always is). */
   healthy(): boolean;
-  /** A renewed token for the same person: the store is signed in again with it, and every watch is read again. */
+  /** A renewed token for the same person: a store that gave its sign-in up is signed in again with it; one that holds it takes it when it next asks (`SessionAuth.fresh`). */
   renewed(token: string): void;
   close(): void;
 }

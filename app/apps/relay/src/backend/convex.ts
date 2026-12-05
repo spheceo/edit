@@ -147,31 +147,42 @@ export function convexBackend(env: ConvexEnv): Backend {
 /**
  * One Edit's live reads on Convex's own client: one sync WebSocket from the relay's `Machines` object to Convex per
  * Edit connection, signed in with that Edit's token. Convex re-runs a query when what it read changes and pushes the
- * new answer, as it did to the Mac itself before; a renewed token signs the client in again. When Convex asks for a
- * fresh token (the one held ran out), the Edit is asked for one over its socket (`auth.fresh`).
+ * new answer, as it did to the Mac itself before. Convex asks for a token itself before the one it holds runs out
+ * (`auth.fresh`: a newer one the Edit sent, or the Edit is asked over its socket).
+ *
+ * `initialAuthTokenReuse`: without it Convex's client asks for a fresh token as soon as it's signed in with the one
+ * held, and signing in again on each token the Edit sends made that a loop (Dec 6, the dev relay: a fresh token asked
+ * for every ~300 ms, each one a renewal at the accounts site, until it answered 429). So a renewed token is only
+ * given again when Convex gave the sign-in up (Dec 5: it never asks again after that); one Convex holds is left alone,
+ * and Convex takes the newer token from `auth` when it next asks.
  */
-class ConvexSession implements Session {
+export class ConvexSession implements Session {
   private client: ConvexClient | null = null;
   private authed = false;
+  private gaveUp = false;
   private watching = 0;
 
   constructor(
     private readonly base: string,
     private readonly auth: SessionAuth,
+    /** Convex's client (tests stand one in). */
+    private readonly make: (base: string, options: ConstructorParameters<typeof ConvexClient>[1]) => ConvexClient = (url, options) => new ConvexClient(url, options),
   ) {}
 
   private signIn(client: ConvexClient): void {
+    this.gaveUp = false;
     client.setAuth(
       async ({ forceRefreshToken }) => (forceRefreshToken ? await this.auth.fresh() : this.auth.token()),
       (authenticated) => {
         this.authed = authenticated;
+        this.gaveUp = !authenticated;
       },
     );
   }
 
   private connected(): ConvexClient {
     if (this.client === null) {
-      this.client = new ConvexClient(this.base, { unsavedChangesWarning: false });
+      this.client = this.make(this.base, { unsavedChangesWarning: false, initialAuthTokenReuse: true });
       this.signIn(this.client);
     }
     return this.client;
@@ -210,9 +221,9 @@ class ConvexSession implements Session {
   }
 
   renewed(_token: string): void {
-    // The fetcher reads the token held (`auth.token`), which the connection has just replaced: signing in again makes
-    // Convex take it now, not when the old one runs out.
-    if (this.client !== null) this.signIn(this.client);
+    // Only a sign-in Convex gave up is given again (the fetcher reads the token held, which the connection has just
+    // replaced); one it holds takes the newer token when it next asks.
+    if (this.client !== null && this.gaveUp) this.signIn(this.client);
   }
 
   close(): void {

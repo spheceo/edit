@@ -1915,10 +1915,28 @@ export function starText(text: string, neglect: boolean, extra: readonly string[
   return star(text, found.filter((suggestion) => !spared.includes(suggestion.term)));
 }
 
+/** Letters and digits only, lower-cased: how a title and a text on screen are compared. */
+const bare = (text: string): string => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+
+/**
+ * Whether `text` is the video's own title (`title`, the project's name) as a
+ * title card shows it: all of it, or most of it (a card can leave a word off).
+ * Never starred: the title is what the video is called on YouTube, not
+ * something said in it (Dec 5, #101: czs45's card read "COPS WENT BERSERK ON
+ * A****** PARENTS"). A line of a subtitle that only shares a few words with
+ * the title is starred as ever.
+ */
+export function isVideoTitle(title: string, text: string): boolean {
+  const [whole, shown] = [bare(title), bare(text)];
+  if (whole.length < 12 || shown.length === 0) return false;
+  return shown.includes(whole) || (whole.includes(shown) && shown.length >= whole.length * 0.7);
+}
+
 /**
  * Stars out the house words in every text clip on screen between `from`
  * and `to` (timeline frames): subtitles, speaker captions, callouts,
- * quotes, charges, labels. How many changed.
+ * quotes, charges, labels; never the video's own title (`isVideoTitle`).
+ * How many changed.
  */
 export function starOnScreen(
   project: Project,
@@ -1931,7 +1949,7 @@ export function starOnScreen(
   const fps = fpsOf(project);
   let changed = 0;
   for (const clip of project.clips) {
-    if (clip.start >= to || clipEnd(clip) <= from || clip.type !== "text") continue;
+    if (clip.start >= to || clipEnd(clip) <= from || clip.type !== "text" || isVideoTitle(project.name, clip.text)) continue;
     // A word kept unmuted where it's said stays readable on screen then too.
     const [fromMs, toMs] = [(clip.start / fps) * 1000.0 - 500.0, (clipEnd(clip) / fps) * 1000.0 + 500.0];
     const spared = kept.filter((one) => one.timeline_ms[0] < toMs && one.timeline_ms[1] > fromMs).map((one) => one.term);

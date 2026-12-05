@@ -29,7 +29,7 @@ import { copyFile, ioMessage, nextFileId, nowMs, writeAtomic } from "./files.ts"
 import type { Clip, DriveFile, Media, Project, ProjectSummary, Settings, Style } from "./model.ts";
 import { native, type Prepared } from "./native/index.ts";
 import { canonical, extension, fileStem, join } from "./paths.ts";
-import { duration, footageMedia, newProject } from "./project.ts";
+import { duration, enforceAboveBlurs, footageMedia, newProject } from "./project.ts";
 import { asSerdeRead, jsonForSerde, unchangingJson } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
 import * as patches from "./patch.ts";
@@ -727,9 +727,10 @@ export class Store {
     // The agent's clips never take a name kept for the cleaned strips (they'd be taken away): before Edit lays its own.
     const reserved = agentMakes(origin, options.restore) ? reservedNameRefusal(current.project, project) : null;
     if (reserved !== null) throw new Error(reserved);
-    // The house rules: no subtitle takes two lines (one_line.ts), and what points at someone ends with their shot (pointers.ts).
+    // The house rules: no subtitle takes two lines (one_line.ts), what points at someone ends with their shot (pointers.ts), and nothing of ours is under a blur (project.ts).
     enforceOneLine(current.project, project);
     enforcePointers(current.project, project);
+    enforceAboveBlurs(current.project, project);
     const refused = refusalOf(current.project, project);
     if (refused !== null) throw new Error(refused);
     // Made from what the caller read (an agent tool): refused when it changes what changed since, by hand or by another tool.
@@ -837,12 +838,13 @@ export class Store {
    */
   async commit(id: string, rev: number, given: Project, origin: string): Promise<Live> {
     const before = this.projects.get(id);
-    // The house rules: no subtitle takes two lines (one_line.ts), and what points at someone ends with their shot (pointers.ts).
+    // The house rules: no subtitle takes two lines (one_line.ts), what points at someone ends with their shot (pointers.ts), and nothing of ours is under a blur (project.ts).
     const project = Object.isFrozen(given) ? (structuredClone(given) as Project) : given;
     // The agent's clips never take a name kept for the cleaned strips (they'd be taken away): read before Edit lays its own.
     const reserved = agentMakes(origin) ? reservedNameRefusal(before?.project ?? null, project) : null;
     enforceOneLine(before?.project ?? null, project);
     enforcePointers(before?.project ?? null, project);
+    enforceAboveBlurs(before?.project ?? null, project);
     this.enforceRoom(before?.project ?? null, project);
     // Invalid before refused: a bad save says what's wrong with it first.
     const prepared = this.prepare(id, project);

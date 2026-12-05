@@ -85,21 +85,36 @@ export function addTrack(project: Project, kind: TrackKind): string {
  * under the subtitles"; Mom & Teen's child-privacy blur sat above the intro's
  * captions): every text on screen while a blur on a higher track is up moves
  * onto a track of text just above the highest such blur (one free for its
- * span, else a new one there); a subtitles track moves up whole. Returns how
- * many texts moved.
+ * span, else a new one there); a subtitles track moves up whole. Nor is a
+ * graphic of the agent's (a coded effect: a title card, a key line) under a
+ * box blur, which covers something burned into the footage (Dec 5, #101:
+ * czs45's UNPOPULAR watermark blurs sat over its title card and key-line
+ * graphics and smeared them): it goes onto a track of its own just above the
+ * highest one, keeping its place against everything over that (a graphic
+ * with footage over it is a backdrop, and stays). A face's
+ * blur (an ellipse) may sit over a graphic: it hides a face in it. The store
+ * lays this on every save (`enforceAboveBlurs`), since a blur comes from
+ * many places (a plan, track_region, the cleaner, a person). Returns how many
+ * clips moved.
  */
 export function liftTextOverBlurs(project: Project): number {
-  const at = (id: string) => project.tracks.findIndex((track) => track.id === id);
-  const shown = (id: string) => project.tracks[at(id)]?.hidden !== true;
-  const blurs = project.clips.filter(
-    (clip) => clip.type === "adjustment" && (clip.blur?.radius ?? 0) > 0 && (clip.opacity ?? 1) > 0 && shown(clip.track),
-  );
+  const blurs = project.clips.filter((clip): clip is Extract<Clip, { type: "adjustment" }> => clip.type === "adjustment" && (clip.blur?.radius ?? 0) > 0 && (clip.opacity ?? 1) > 0);
   if (blurs.length === 0) return 0;
+  let order = new Map(project.tracks.map((track, index) => [track.id, index]));
+  const at = (id: string) => order.get(id) ?? -1;
+  const reindex = () => (order = new Map(project.tracks.map((track, index) => [track.id, index])));
+  const shown = (id: string) => project.tracks[at(id)]?.hidden !== true;
+  const shownBlurs = blurs.filter((blur) => shown(blur.track));
+  if (shownBlurs.length === 0) return 0;
   const overlaps = (a: Clip, b: Clip) => a.start < clipEnd(b) && b.start < clipEnd(a);
+  const graphic = (clip: Clip) => clip.type === "video" && typeof mediaOf(project, clip.media)?.effect === "string";
   let moved = 0;
   for (const text of project.clips) {
-    if (text.type !== "text" || !shown(text.track)) continue;
-    const over = blurs.filter((blur) => at(blur.track) > at(text.track) && overlaps(blur, text));
+    const isText = text.type === "text";
+    if ((!isText && !graphic(text)) || !shown(text.track)) continue;
+    // A graphic with footage over it is a backdrop (a reel's ground, a frame around an inset): it stays under.
+    if (!isText && project.clips.some((other) => other.type === "video" && !graphic(other) && at(other.track) > at(text.track) && overlaps(other, text))) continue;
+    const over = shownBlurs.filter((blur) => at(blur.track) > at(text.track) && overlaps(blur, text) && (isText || blur.blur?.shape === "rect"));
     if (over.length === 0) continue;
     const top = Math.max(...over.map((blur) => at(blur.track)));
     const own = project.tracks[at(text.track)]!;
@@ -107,24 +122,54 @@ export function liftTextOverBlurs(project: Project): number {
       // The subtitles stay on their track, which goes above the blur.
       project.tracks.splice(at(own.id), 1);
       project.tracks.splice(top, 0, own);
+      reindex();
       moved += 1;
       continue;
     }
-    const free = project.tracks.slice(top + 1).find(
-      (track) =>
-        track.kind === "video" &&
-        track.subtitles !== true &&
-        project.clips.every((clip) => clip.track !== track.id || (clip.type === "text" && !overlaps(clip, text))),
-    );
+    const fits = (track: Track) =>
+      track.kind === "video" &&
+      track.subtitles !== true &&
+      project.clips.every((clip) => clip.track !== track.id || (isText ? clip.type === "text" && !overlaps(clip, text) : !overlaps(clip, text)));
+    // Words take the first track of words free above it; a graphic only the one right above, so nothing over it changes.
+    const free = isText ? project.tracks.slice(top + 1).find(fits) : project.tracks[top + 1] !== undefined && fits(project.tracks[top + 1]!) ? project.tracks[top + 1] : undefined;
     let target = free?.id;
     if (target === undefined) {
       target = freshId(project, "v");
       project.tracks.splice(top + 1, 0, { id: target, kind: "video", hidden: false, muted: false, locked: false });
+      reindex();
     }
     text.track = target;
     moved += 1;
   }
   return moved;
+}
+
+/**
+ * The store's rule on every save: nothing of ours under a blur
+ * (`liftTextOverBlurs`), whoever laid the blur or the words. Only when a blur,
+ * a text or a graphic is new or changed since `before` (null: always), so a
+ * save that touched none of them costs nothing.
+ */
+export function enforceAboveBlurs(before: Project | null, after: Project): number {
+  if (!after.clips.some((clip) => clip.type === "adjustment" && (clip.blur?.radius ?? 0) > 0)) return 0;
+  if (before !== null) {
+    const was = new Map(before.clips.map((clip) => [clip.id, clip]));
+    const tracks = (project: Project) => project.tracks.map((track) => `${track.id}/${track.hidden === true}`).join(",");
+    const relevant = (clip: Clip) => clip.type === "text" || clip.type === "adjustment" || clip.type === "video";
+    const changed =
+      tracks(before) !== tracks(after) ||
+      after.clips.some((clip) => relevant(clip) && was.get(clip.id) !== clip && !sameSpan(was.get(clip.id), clip)) ||
+      before.clips.length !== after.clips.length;
+    if (!changed) return 0;
+  }
+  return liftTextOverBlurs(after);
+}
+
+/** Whether a clip sits where it did (track, time, blur), for `enforceAboveBlurs`' cheap look. */
+function sameSpan(was: Clip | undefined, now: Clip): boolean {
+  if (was === undefined) return false;
+  const blur = (clip: Clip) => (clip.type === "adjustment" ? JSON.stringify(clip.blur ?? null) : "");
+  return was.track === now.track && was.start === now.start && was.duration === now.duration && blur(was) === blur(now) && (was as { opacity?: number }).opacity === (now as { opacity?: number }).opacity;
 }
 
 const MOVES = ["x", "y", "scale", "rotation", "shake"];

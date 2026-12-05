@@ -22,7 +22,7 @@ import { splitWhitespace } from "./rust.ts";
 import { agentPanel, type Kept } from "./seams.ts";
 import * as seams from "./seams.ts";
 import type { Store } from "./store.ts";
-import { houseWords, mutedWords, starOnScreen, suggestions } from "./subtitles.ts";
+import { houseWords, isVideoTitle, mutedWords, starOnScreen, suggestions } from "./subtitles.ts";
 
 /** Who the pass's saves are from: Edit's own work, never the agent's or a person's. */
 export const ORIGIN = "house-words";
@@ -166,10 +166,11 @@ export function shownWords(code: string): string[] {
   return [...literals, ...page.split("\n")].map((one) => one.trim()).filter((one) => one !== "");
 }
 
-/** The house words a coded text shows unstarred (each once): what `starText` would star. */
-export function unstarredIn(code: string, extra: readonly string[] = []): string[] {
+/** The house words a coded text shows unstarred (each once): what `starText` would star; never in the video's own `title`. */
+export function unstarredIn(code: string, extra: readonly string[] = [], title = ""): string[] {
   const found = new Set<string>();
   for (const piece of shownWords(code)) {
+    if (isVideoTitle(title, piece)) continue;
     const words = splitWhitespace(piece).map((text, index) => ({ text, start_ms: index * 100.0, end_ms: index * 100.0 + 50.0, speaker: null }));
     for (const one of suggestions(words, false, -Number.MAX_VALUE, Number.MAX_VALUE, extra)) found.add(one.term);
   }
@@ -202,7 +203,7 @@ export function effectLine(store: Store, projectId: string, name: string): strin
       else if (entry.isFile() && CODE.test(entry.name)) {
         try {
           if (fs.statSync(join(dir, inside)).size > LARGEST_CODE) continue;
-          const found = unstarredIn(fs.readFileSync(join(dir, inside), "utf8"), extra);
+          const found = unstarredIn(fs.readFileSync(join(dir, inside), "utf8"), extra, live.project.name);
           if (found.length === 0) continue;
           for (const term of found) terms.add(term);
           files.push(inside);
@@ -214,5 +215,5 @@ export function effectLine(store: Store, projectId: string, name: string): strin
   };
   walk("");
   if (terms.size === 0) return null;
-  return `HOUSE WORDS UNSTARRED in its words on screen (${files.join(", ")}): ${[...terms].map((term) => `"${term}"`).join(", ")}. Words your graphics show are starred as every text on screen is (k*ll, f***): star them in its code, unless the person asked for them as written.`;
+  return `HOUSE WORDS UNSTARRED in its words on screen (${files.join(", ")}): ${[...terms].map((term) => `"${term}"`).join(", ")}. Words your graphics show are starred as every text on screen is (k*ll, f***): star them in its code, unless the person asked for them as written (the video's own title never is).`;
 }

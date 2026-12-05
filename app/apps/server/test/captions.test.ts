@@ -474,6 +474,30 @@ test("caption_speakers asks Claude who speaks and lays the intro's captions out 
     expect(side.each[1]).toEqual({ clip: captions[1]!.id, text: "Okay.", under_face: false, why: "the left side asked for" });
     expect(caption(1).transform.x).toBe(-480);
     expect(caption(0).transform.x).toBe(x);
+    // The footage read and nobody in the shot (#101, zegcy 0:14–0:24: captions beside an officer who was off screen):
+    // a point, a side or a caption left by itself goes bottom middle, never beside nobody.
+    const { native: current, useNative } = await import("../src/native/index.ts");
+    const real = current();
+    const was = useNative({ ...real, facesDetect: async () => ({}) } as Native);
+    try {
+      const empty = JSON.parse((await call(app, "place_captions", { project_id: id, under: { [captions[0]!.id]: [1480, 510], [captions[1]!.id]: "left" } })).text) as { each: Record<string, unknown>[] };
+      expect(empty.each.map((one) => [one.under_face, one.why])).toEqual([
+        [false, "the point given: nobody there in the shot, so bottom middle"],
+        [false, "the left side asked for: nobody there in the shot, so bottom middle"],
+      ]);
+      for (const n of [0, 1]) expect([caption(n).transform.x, caption(n).transform.y]).toEqual([0, f32(388.8)]);
+      // Unnamed, sitting beside nobody: bottom middle too (it was only kept where it was with nothing read under it).
+      await store.update(id, "test", (p) => {
+        const own = p.clips.find((clip): clip is TextClip => clip.id === captions[1]!.id)!;
+        own.transform.x = 600;
+        own.transform.y = -200;
+      });
+      const alone = JSON.parse((await call(app, "place_captions", { project_id: id, under: { [captions[0]!.id]: "bottom" } })).text) as { each: Record<string, unknown>[] };
+      expect(alone.each[1]).toMatchObject({ under_face: false, why: "no face beside it" });
+      expect([caption(1).transform.x, caption(1).transform.y]).toEqual([0, f32(388.8)]);
+    } finally {
+      useNative(was);
+    }
     // The in-video look (Sphe, Nov 18): Gabarito in each speaker's colour, no box, kept on the project for later runs.
     expect((await call(app, "caption_speakers", { project_id: id, look: "boxed" })).text).toContain('look is "house"');
     const colourOf = (who: string) => store.get(id)!.project.clips.find((clip): clip is TextClip => clip.type === "text" && clip.name === `Caption · ${who}`)!.style.color;
@@ -575,6 +599,12 @@ test("subtitles spell the case's names as the case does", () => {
   // Words that aren't one letter off, or are names already, stay.
   expect(spelledAsTheCase("Tabitha said Then they left", ["Tabitha Frank", "Thea"])).toBe("Tabitha said Then they left");
   expect(spelledAsTheCase("Officer Sinclair", [])).toBe("Officer Sinclair");
+  // #101: "Officer" is one letter off the case's "Office" and was turned into it; ranks and offices are never corrected.
+  const czs45 = ["Officer Hale", "Harris County Sheriff's Office", "Corneliuz Shand"];
+  expect(spelledAsTheCase("then Officer Hale walks in", czs45)).toBe("then Officer Hale walks in");
+  expect(spelledAsTheCase("back at the Sheriff's Office later", czs45)).toBe("back at the Sheriff's Office later");
+  expect(spelledAsTheCase("and Office Hale said no", czs45)).toBe("and Officer Hale said no");
+  expect(spelledAsTheCase("with Cornelius again", czs45)).toBe("with Corneliuz again");
 });
 
 

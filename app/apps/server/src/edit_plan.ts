@@ -11,6 +11,7 @@ import * as horrorGraphics from "./horror_graphics.ts";
 import * as framing from "./framing.ts";
 import * as vignettes from "./vignettes.ts";
 import * as transitions from "./transitions.ts";
+import { textOffFrame } from "./text_frame.ts";
 import * as looks from "./looks.ts";
 import * as faces from "./faces.ts";
 import * as graphics from "./graphics.ts";
@@ -680,7 +681,9 @@ export function setKeyframes(clip: Clip, keyframes: Record<string, Keyframe[]>):
  * there; tidy_tracks packs them down afterwards.
  * - drop: the vertical slam, an adjustment 6 frames straddling the cut.
  * - flash: white, 6 frames centred on the cut, fading out (with a shutter).
- * - dip: to black and straight back, `frames` long (12) centred on the cut.
+ * - dip: to nearly black and straight back, `frames` long (12) centred on the
+ *   cut. Never all the way (DIP_DEEPEST): one frame of pure black reads as a
+ *   dropped frame (Dec 5, #101: czs45's dip into its date title at 1:08).
  * - open: the reverse dip that opens the video, black fading out over ~0.5 s.
  * - light_leak: warm light sweeping across and burning to white on the cut,
  *   16 frames straddling it (the courtroom's flash).
@@ -689,6 +692,9 @@ export function setKeyframes(clip: Clip, keyframes: Record<string, Keyframe[]>):
  * The last two are a style's one transition, used on every bridge on purpose:
  * the audit's repetitive_transitions leaves them alone.
  */
+/** How dark a dip gets at its middle: the picture still faintly there, so it never reads as a dropped frame. */
+export const DIP_DEEPEST = 0.92;
+
 function transition(project: Project, args: Args): Json {
   const kind = str(args.kind);
   if (kind === null) throw new Error("transition needs kind: drop, flash, red_flash, dip, open, light_leak, burn or dissolve");
@@ -741,7 +747,7 @@ function transition(project: Project, args: Args): Json {
         cut() - idiv(frames, 2),
         frames,
         { type: "solid", fill: [0, 0, 0, 1] },
-        [key(0, 0, "in_out"), key(idiv(frames, 2), 1, "in_out"), key(frames - 1, 0, "linear")],
+        [key(0, 0, "in_out"), key(idiv(frames, 2), DIP_DEEPEST, "in_out"), key(frames - 1, 0, "linear")],
       ];
       break;
     }
@@ -1930,6 +1936,8 @@ export function audit(project: Project): { issues: Json[]; frames: number; clips
     );
     if (over !== undefined) issues.push({ kind: "text_under_blur", clip: text.id, blur: over.id, start: Math.max(text.start, over.start) });
   }
+  // Words that leave the frame anywhere in their motion (text_frame.ts).
+  issues.push(...textOffFrame(project));
   // An edit taller than it needs: plans pack their tracks down, but tools
   // that add their own can still pile them up (69 in an interrogation intro).
   // Only past what the edit needs: the most clips ever on screen at once (an

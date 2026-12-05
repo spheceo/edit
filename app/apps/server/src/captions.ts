@@ -993,14 +993,23 @@ export function uncrammed(spans: [number, number][], texts: string[], doubtful: 
 export function spelledAsTheCase(text: string, names: readonly string[]): string {
   const known = [...new Set(names.flatMap((name) => name.split(/[\s,.]+/u)).filter((word) => /^\p{Lu}[\p{L}'’-]{3,}$/u.test(word)))];
   if (known.length === 0) return text;
-  return text.replace(/\b\p{Lu}[\p{L}'’-]{3,}\b/gu, (word, at: number) => {
+  // "Office Hale" for "Officer Hale" (Dec 5, #101: czs45's subtitles): with "Harris County Sheriff's Office" among the
+  // case's names, "Officer" was one letter off "Office" and got turned into it. Ranks and offices are words of their own,
+  // never misspellings of each other, so they're never corrected to or from; and a rank goes before a name where an
+  // office never does, so "Office Hale" (the transcriber's slip) becomes "Officer Hale".
+  const ranked = text.replace(/\bOffice(?= (\p{Lu}[\p{L}'’-]+))/gu, (word, name: string) => (known.includes(name) ? "Officer" : word));
+  return ranked.replace(/\b\p{Lu}[\p{L}'’-]{3,}\b/gu, (word, at: number) => {
     // A capital that starts a sentence says nothing ("Then" isn't "Thea"); a short word is too often another word.
-    const before = text.slice(0, at).trimEnd();
+    const before = ranked.slice(0, at).trimEnd();
     if (known.includes(word) || word.length < 5 || before === "" || /[.!?…"“]$/u.test(before)) return word;
-    const near = known.find((name) => name[0] === word[0] && oneOff(word.toLowerCase(), name.toLowerCase()));
+    if (RANKS.test(word)) return word;
+    const near = known.find((name) => name[0] === word[0] && !RANKS.test(name) && oneOff(word.toLowerCase(), name.toLowerCase()));
     return near ?? word;
   });
 }
+
+/** Ranks, offices and the words around them: never someone's misspelt name. */
+const RANKS = /^(officers?|offices?|deputy|deputies|sergeant|sargent|trooper|detective|sheriff'?s?|department|police|station|county|captain|lieutenant|corporal|chief|marshal|warden|agent|agency|patrol)$/iu;
 
 /** Whether `a` and `b` differ by one letter changed, added or dropped. */
 function oneOff(a: string, b: string): boolean {
@@ -1830,7 +1839,16 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
       why = asked.kind === "at" ? "the point given" : asked.kind === "side" ? `the ${asked.side} side asked for` : "no footage analysed under it";
     }
     if (track.length > 0) pointed = null;
-    const placed = asked.kind === "at" || asked.kind === "side";
+    // A point or a side asked for where the footage was read and nobody is
+    // there: the speaker isn't in the shot, so the line goes bottom middle,
+    // never beside nobody (Dec 5, #101, zegcy 0:14–0:24: "we dont have a clear
+    // subject for the yellow text so maybe we just have it in the bottom middle").
+    const nobody = found !== undefined && track.length === 0 && (asked.kind === "at" || asked.kind === "side");
+    if (nobody) {
+      pointed = null;
+      why = `${why}: nobody there in the shot, so bottom middle`;
+    }
+    const placed = !nobody && (asked.kind === "at" || asked.kind === "side");
     let clear = faces.clearlyVisible(track, job.indexes.length);
     let glimpsed: Glimpse[] = [];
     if (job.footage !== null) {
@@ -1853,8 +1871,8 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
       glimpsed = glimpsed.length === 0 ? [{ frame: 0, faces: [], speaker: pointed }] : glimpsed.map((one) => ({ ...one, speaker: pointed }));
     }
     let laid: Laid;
-    if (asked.kind === "side" && track.length === 0) {
-      // Nobody found on that side: low on it, where that person sits.
+    if (asked.kind === "side" && track.length === 0 && !nobody) {
+      // No footage read under it: low on that side, where that person sits.
       const [w] = captionSize(job.text, job.style);
       const margin = frame[1] * 0.04;
       const x = (asked.side === "left" ? -1 : 1) * frame[0] * SIDE;
@@ -1870,8 +1888,9 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
       if (track.length > 0 && !clear && !placed) why = "the face isn't clearly visible through the line";
       else if ((clear || placed) && !laid.under_face) why = "no room under the face without covering one";
     }
-    // Unnamed, with nobody found to sit under and on no face: no better than where it is (it may sit by someone the detector can't see).
-    if (!named && track.length === 0 && !onFace && !laid.under_face) {
+    // Unnamed, with no footage read under it: no better than where it is. With the footage read and nobody beside it, it
+    // sat beside nobody: bottom middle (#101).
+    if (!named && track.length === 0 && !onFace && !laid.under_face && found === undefined) {
       report.push({ clip: job.id, text: job.text, kept: true, why: `kept where it was (${why})` });
       continue;
     }

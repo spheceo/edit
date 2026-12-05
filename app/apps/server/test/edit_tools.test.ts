@@ -257,6 +257,20 @@ test("adding, changing and removing clips answer", async () => {
   expect(await said(app, "tidy_tracks")).toBe("moved 0 clip(s) down, removed 2 empty track(s)");
 });
 
+// Dec 5, #77: given no track, a parented blur went onto the lowest free track (V2), under the B-roll it was for.
+test("add_clip with a parent and no track lands just above the parent's track", async () => {
+  const { app, id } = setUp("tools-parented-blur");
+  await app.store.update(id, "test", (project) => {
+    project.media.push(media({ id: "m9", name: "tape", path: "/nowhere/tape.mp4", kind: "video", duration: 12, width: 1920, height: 1080, fps: 30 }));
+    const v3 = project.tracks.filter((track) => track.kind === "video")[2]!.id;
+    project.clips.push(clip({ id: "roll", type: "video", track: v3, start: 0, duration: 120, media: "m9" }));
+  });
+  const added = (await said(app, "add_clip", { clip: { type: "adjustment", start: 10, duration: 30, parent: "roll", blur: { radius: 20, x: 0, y: 0, width: 300, height: 120 } } })).replace(/^added clip (\S+).*$/u, "$1");
+  const project = projectOf(app, id);
+  const order = project.tracks.map((track) => track.id);
+  expect(order.indexOf(clipOf(project, added)!.track)).toBe(order.indexOf(clipOf(project, "roll")!.track) + 1);
+});
+
 test("deleting a card can close the gap it leaves and drop it from the script", async () => {
   const { app, id, fixture } = setUp("tools-gap");
   await fixture.store.update(id, "test", (project) => {

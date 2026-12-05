@@ -1069,3 +1069,32 @@ test("horror's desktop shows what the story's people saw: a page in Internet Exp
   expect(() => needs([{ ...op, windows: [{ app: "dialog", lines: [] }] }], p)).not.toThrow();
   expect(() => applyWith(project("plan"), [{ op: "desktop", start: 0, end: 300, windows: [{ app: "dialog", lines: ["a", "b", "c"] }] }], { shutter: null, screen: { wallpaper: "wall", frames } })).toThrow(/1 or 2 lines/);
 });
+
+// Dec 5, #77: every plan packed the whole edit down, so the B-roll the agent had just read on one track was on another
+// by its next call, and blurs aimed at that track landed on key lines; a parented blur given no track went onto V2,
+// under the B-roll it was for.
+test("a_plan_moves_only_what_it_placed_and_a_parented_blur_lands_just_above_its_shot", () => {
+  const p = project("plan");
+  p.media.push(media({ id: "m1", name: "footage", path: "/f.mp4", kind: "video", duration: 600, width: 1920, height: 1080, has_audio: false }));
+  const [v1, v2, v3] = p.tracks.filter((track) => track.kind === "video").map((track) => track.id) as [string, string, string];
+  // The footage on V1, a title on V2 early on, the B-roll on V3 later, over a stretch of V2 that's empty: as read.
+  p.clips.push(
+    clip({ id: "story", type: "video", track: v1, start: 0, duration: 300, media: "m1" }),
+    clip({ id: "title", type: "solid", track: v2, start: 0, duration: 30, fill: [0, 0, 0, 1] }),
+    clip({ id: "roll", type: "video", track: v3, start: 100, duration: 90, media: "m1" }),
+  );
+  // A plan about something else leaves the B-roll on the track the agent read it on (it used to pack it down onto V2).
+  apply(p, [{ op: "add", clip: { type: "solid", track: "new", start: 400, duration: 10, fill: [1, 1, 1, 1], name: "Elsewhere" } }]);
+  expect(clipNamed(p, "Elsewhere").track).toBe(v2);
+  expect(p.clips.find((one) => one.id === "roll")!.track).toBe(v3);
+  // A blur parented to the B-roll, given no track: just above V3 (a new track there, the next one being taken), not V2.
+  p.clips.push(clip({ id: "text", type: "solid", track: "v9", start: 100, duration: 90, fill: [1, 1, 1, 1] }));
+  p.tracks.push({ id: "v9", kind: "video", hidden: false, muted: false, locked: false });
+  apply(p, [{ op: "add", clip: { type: "adjustment", start: 110, duration: 40, parent: "roll", name: "Blur", blur: { radius: 30, x: 0, y: 0, width: 200, height: 100 } } }]);
+  const order = p.tracks.map((track) => track.id);
+  const blur = clipNamed(p, "Blur").track;
+  expect(order.indexOf(blur)).toBe(order.indexOf(v3) + 1);
+  expect(order.indexOf(blur)).toBeLessThan(order.indexOf("v9"));
+  expect(p.clips.find((one) => one.id === "roll")!.track).toBe(v3);
+  valid(p);
+});

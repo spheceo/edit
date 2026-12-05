@@ -38,6 +38,7 @@ import {
   mergeClip,
   separateOverlaps,
   tidyTracks,
+  trackAbove,
   touchesPeople,
   trackLabel,
   trackOf,
@@ -242,7 +243,8 @@ export function applyWith(project: Project, operations: Json[], assets: Assets):
   // Every graphic op puts its layers on new tracks above everything; packed
   // down here, a plan never leaves the edit taller than what's on screen at
   // once needs (the interrogation intro's plans left 69 video tracks where 9 do).
-  tidyTracks(project);
+  // Only what the plan placed moves (#77): the rest stays on the track the agent read it on.
+  tidyTracks(project, (clip) => placed.get(clip.id) !== `${clip.track}/${clip.start}/${clip.duration}`);
   const invalid = native().projectValidate(jsonForSerde(project));
   if (invalid !== null) throw new Error(`final plan is invalid: ${invalid}${/ overlap on track /u.test(invalid) ? everyOverlap(project) : ""}; nothing saved`);
   const short = runsOut(project, played);
@@ -384,7 +386,10 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
       if (length === null) throw new Error("clip.duration is required (frames)");
       const end = start + length;
       const track = str(fields.track);
+      const parent = kind === "video" && typeof fields.parent === "string" ? clipOf(project, fields.parent) : undefined;
       if (track === "new") fields.track = addTrack(project, kind);
+      // Laid over a shot (a blur bound to it): just above that shot, wherever it is (#77).
+      else if (track === null && parent !== undefined && parent.type === "video") fields.track = trackAbove(project, parent, start, end);
       else if (track === null) fields.track = freeTrack(project, kind, start, end);
       project.clips.push(clipOrSay(fields, "clip: "));
       return id;

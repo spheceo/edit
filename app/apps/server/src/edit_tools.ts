@@ -72,6 +72,7 @@ import {
   insertTime,
   mergeClip,
   tidyTracks,
+  trackAbove,
   reusedMedia,
   sourceStretch,
   asksColour,
@@ -661,7 +662,9 @@ async function addClip({ app, args, projectId }: ToolCall): Promise<Content[]> {
       fields.track = addTrack(project, kind);
     } else if (track === null) {
       const start = number("start", 0);
-      fields.track = freeTrack(project, kind, start, start + number("duration", 1));
+      const parent = kind === "video" && typeof fields.parent === "string" ? project.clips.find((clip) => clip.id === fields.parent) : undefined;
+      // Laid over a shot (a blur bound to it): just above that shot, wherever it is, not the lowest free track (#77).
+      fields.track = parent !== undefined && parent.type === "video" ? trackAbove(project, parent, start, start + number("duration", 1)) : freeTrack(project, kind, start, start + number("duration", 1));
     }
     project.clips.push(serde("clip: ", () => clipFrom(fields)));
     return [id, bindBlurs(project, [id]).length > 0] as const;

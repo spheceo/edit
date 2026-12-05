@@ -641,8 +641,13 @@ export function ease(kind: Ease, t: number): number {
  * for every pair of tracks and again each pass: "some ← tidyTracks ←
  * applyWith" in a hold of 18.6 s for one agent plan on a 1,700-blur edit).
  * The same clips move to the same tracks as before.
+ * `only`: just those clips move (a plan's tidy: what it placed). Dec 5, #77: every plan packed the whole edit down, so
+ * a track the agent had just read held other clips by its next call (zegcy: the B-roll went from one track to another
+ * between saves, blurs aimed at its track landed on key lines, "the track ids I aimed at now hold key lines and name
+ * tags"), and the agent re-read the tracks before every batch. What the agent didn't touch now stays on its track;
+ * only an explicit tidy_tracks packs everything.
  */
-export function tidyTracks(project: Project): [number, number] {
+export function tidyTracks(project: Project, only?: (clip: Clip) => boolean): [number, number] {
   let moved = 0;
   const onTrack = new Map<string, Clip[]>();
   // Each track's clips are tried in the project's order, as they always were (of two that overlap, the first moves).
@@ -672,6 +677,10 @@ export function tidyTracks(project: Project): [number, number] {
         const stayed: Clip[] = [];
         from.sort((a, b) => order.get(a)! - order.get(b)!);
         for (const clip of from) {
+          if (only !== undefined && !only(clip)) {
+            stayed.push(clip);
+            continue;
+          }
           const start = clip.start;
           const end = clipEnd(clip);
           if (into.some((other) => other.start < end && start < clipEnd(other))) {
@@ -697,6 +706,29 @@ export function tidyTracks(project: Project): [number, number] {
     (track) => firsts.includes(track.id) || used.has(track.id) || track.subtitles === true,
   );
   return [moved, before - project.tracks.length];
+}
+
+/**
+ * The track for a clip laid over `parent` (a blur bound to its shot) given no track of its own: the next video track
+ * above the parent's when it's free for `start`-`end` and isn't the subtitles', else a new one put in just above the
+ * parent's. Dec 5, #77: given no track, a parented blur went on the lowest free track, V2, under the B-roll it was
+ * for; now it sits right over its shot, under whatever was over that shot (text, graphics), wherever the shot is.
+ */
+export function trackAbove(project: Project, parent: Clip, start: number, end: number): string {
+  const at = project.tracks.findIndex((track) => track.id === parent.track);
+  let next = -1;
+  for (let index = at + 1; index < project.tracks.length; index++) {
+    if (project.tracks[index]!.kind === "video") {
+      next = index;
+      break;
+    }
+  }
+  const above = next < 0 ? undefined : project.tracks[next]!;
+  if (above !== undefined && above.subtitles !== true && above.locked !== true && !project.clips.some((clip) => clip.track === above.id && clip.start < end && start < clipEnd(clip))) return above.id;
+  const id = freshId(project, "v");
+  const own = project.tracks[at]!;
+  project.tracks.splice(at + 1, 0, { id, kind: "video", hidden: own.hidden, muted: own.muted, locked: false });
+  return id;
 }
 
 /**

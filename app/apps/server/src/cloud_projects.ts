@@ -1925,7 +1925,6 @@ export async function open(app: App, id: string, client: string): Promise<Record
   return cloudProjects.status(id);
 }
 
-/** A project only in the cloud, brought to this machine. */
 /** A project only the cloud has, brought here as opening it does, without opening it (dev_projects.ts marks it then). */
 export async function fetchHere(app: App, id: string): Promise<void> {
   const cloudProjects = cloudOf(app);
@@ -2005,6 +2004,26 @@ export function madeOn(app: App, id: string): string | null {
     .then((meta) => madeOnKnown.set(id, madeOnName(meta?.updatedBy ?? null)))
     .catch(() => madeOnKnown.delete(id));
   return null;
+}
+
+/**
+ * `edit take <id>` (#89), the counterpart of `edit release`: a cloud project brought to this machine as opening it
+ * does (its footage is asked for beside it, footage_map.ts `pull`), and who's editing it now. Its lock isn't taken:
+ * held, it would go again at once with nobody working on it here (`Entry.step`); the first change made here takes it,
+ * and one held by another machine is said, with Take over in the editor to take it from them.
+ */
+export async function takeHere(app: App, id: string): Promise<{ brought: boolean; cloud: boolean; holder: string | null }> {
+  const cloudProjects = cloudOf(app);
+  const here = app.store.get(id) !== null;
+  if (cloudProjects === null || !cloudProjects.on()) {
+    if (here) return { brought: false, cloud: false, holder: null };
+    throw new Error("this Edit isn't signed in, so a cloud project can't be brought here (edit login)");
+  }
+  if (here && !cloudProjects.isCloud(id)) return { brought: false, cloud: false, holder: null };
+  await fetchHere(app, id);
+  const meta = await remote.get(id);
+  const holder = meta?.holder ?? null;
+  return { brought: !here, cloud: true, holder: holder === null || holder === cloudProjects.holder() ? null : displayName(holder) };
 }
 
 /** Takes the lock from whoever has it and shows their latest version. */
@@ -2232,6 +2251,7 @@ export function routes(router: Router<App>): void {
   router.post("/api/projects/{id}/cloud/backfill", async ({ app, params }) => sorted(await refusing(400, () => cloudMedia.backfill(app, params.id ?? ""))));
   router.get("/api/cloud/held", ({ app }) => sorted({ held: heldHere(app) }));
   router.post("/api/projects/{id}/cloud/release", async ({ app, params }) => sorted(await refusing(409, () => releaseHere(app, params.id ?? ""))));
+  router.post("/api/projects/{id}/cloud/take", async ({ app, params }) => sorted(await refusing(409, () => takeHere(app, params.id ?? ""))));
 }
 
 /** `work`'s answer, or its failure as `{error}` with `status` (a bug stays a 500). */

@@ -229,6 +229,23 @@ export function targetProject(scope: string | null, asked: string | null, tool: 
   return named;
 }
 
+/**
+ * A cloud project a call names that isn't on this machine yet, brought here first as opening it does (its body now,
+ * its footage behind it), never its lock: the first change made here takes that, as in the editor. Dec 4, #89:
+ * `edit sheet zegcy 0 3300` on a cloud project never opened here answered only "No project", and the agent's
+ * get_edit_context and read_skill failed eight times with "no project p1796389727581-8121"; opening it in the web
+ * page was the only way to bring it here. An id the cloud doesn't have either is left to `resolve` to say.
+ */
+async function bringHere(app: App, id: string): Promise<void> {
+  try {
+    await (await import("../seams.ts")).cloudProjects.fetch(app, id);
+  } catch (error) {
+    const said = diag.messageOf(error);
+    if (said === "no such project") return;
+    throw new Error(`project ${id} is in the cloud but couldn't be brought to this machine: ${said} (edit take ${id} tries again)`, { cause: error });
+  }
+}
+
 /** Runs tool `name`: the shared preamble (which project), then its package's handler. */
 export async function call(
   app: App,
@@ -249,7 +266,9 @@ export async function call(
     throw new Error(refused);
   }
   if (registered?.noProject === true) return registered.handler({ app, args, projectId: "", scope, caller, ...ends });
-  const projectId = app.store.resolve(targetProject(scope, asked, name));
+  const named = targetProject(scope, asked, name);
+  if (named !== null && named !== "" && app.store.get(named) === null) await bringHere(app, named);
+  const projectId = app.store.resolve(named);
   if (registered === undefined) {
     if (TOOLS.some((tool) => tool.name === name)) throw new Error(`${name} is not available`);
     throw new Error(`unknown tool ${name}`);

@@ -55,6 +55,7 @@ import { basename, dirname, resolve as resolvePath } from "node:path";
 
 import { listExports } from "./exports.ts";
 import { expandHome, isFile, join } from "./paths.ts";
+import { shortId } from "./short_id.ts";
 import {
   addTrack,
   bindBlurs,
@@ -1172,6 +1173,42 @@ async function effectsShown(app: App, projectId: string, frames: readonly number
   return effectRenders.pendingLine(effectRenders.pendingAt(app, projectId, frames));
 }
 
+/** How long a look (render_frame, contact_sheet) reads footage that isn't on this machine from the cloud before it says so (#89). */
+export const lookTiming = { awayMs: 60_000 };
+
+/** The footage under `frames` that isn't on this machine: neither its file nor a whole copy of its preview here. */
+export function footageAway(cache: string, project: Project, frames: readonly number[]): Media[] {
+  const ids = new Set<string>();
+  for (const clip of project.clips) {
+    if (clip.type === "video" && frames.some((frame) => clip.start <= frame && frame < clipEnd(clip))) ids.add(clip.media);
+  }
+  return project.media.filter((media) => ids.has(media.id) && media.kind === "video" && !isFile(media.path) && !isFile(localPreviews.pathOf(cache, media)));
+}
+
+/**
+ * A look at `frames`: as it comes when their footage is here; read from the cloud when it isn't, for `lookTiming`
+ * at most, then said plainly with how to bring it here (the drawing goes on behind, warming what it read). Dec 4,
+ * #89: `edit sheet` on a cloud project whose 88 originals were still coming down waited until its ten minutes ran out.
+ */
+export async function lookAt<T>(cache: string, project: Project, frames: readonly number[], work: () => Promise<T>): Promise<T> {
+  const away = footageAway(cache, project, frames);
+  if (away.length === 0) return work();
+  const running = work();
+  running.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const names = away.slice(0, 3).map((media) => `“${media.name}”`).join(", ") + (away.length > 3 ? ` and ${away.length - 3} more` : "");
+      reject(new Error(`the footage there (${names}) isn't on this machine yet, and reading it from the cloud took over ${Math.round(lookTiming.awayMs / 1000)} s: edit footage pull ${shortId(project.id)} --wait brings it here, then look again`));
+    }, lookTiming.awayMs);
+  });
+  try {
+    return await Promise.race([running, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function renderFrame({ app, args, projectId }: ToolCall): Promise<Content[]> {
   const fps = fpsOf(live(app, projectId).project);
   const given = int(args.frame);
@@ -1181,8 +1218,10 @@ async function renderFrame({ app, args, projectId }: ToolCall): Promise<Content[
   // Asked to, their renders are waited for first; an effect whose render still isn't of its code is drawn live (#48).
   if (args.wait_for_effects === true) await effectsShown(app, projectId, [frame], true);
   const asked = { maxSide: max, priority: "agent", encode: "agent" } as const;
-  const drawn = await effectFrames.render(app, live(app, projectId), [frame], asked);
-  const images = drawn?.images ?? (await onLiveAsync(app, live(app, projectId), (project) => native().renderFrames({ project, frames: [frame], ...asked })));
+  const { drawn, images } = await lookAt(app.store.cacheDir(), live(app, projectId).project, [frame], async () => {
+    const drawn = await effectFrames.render(app, live(app, projectId), [frame], asked);
+    return { drawn, images: drawn?.images ?? (await onLiveAsync(app, live(app, projectId), (project) => native().renderFrames({ project, frames: [frame], ...asked }))) };
+  });
   const rendered = images[0];
   if (rendered === undefined) throw new Error("nothing was rendered");
   const said = effectFrames.note(drawn?.shown);
@@ -1214,8 +1253,10 @@ async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content
   // Asked to, their renders are waited for first; an effect whose render still isn't of its code is drawn live (#48).
   if (args.wait_for_effects === true) await effectsShown(app, projectId, frames, true);
   const asked = { maxSide: native().SHEET_CELL, priority: "agent", encode: "agent", sheet: sheetSpec(args, frames.map((frame) => frame / fps)) } as const;
-  const drawn = await effectFrames.render(app, live(app, projectId), frames, asked);
-  const sheet = drawn?.images ?? (await onLiveAsync(app, live(app, projectId), (project) => native().renderFrames({ project, frames, ...asked })));
+  const { drawn, sheet } = await lookAt(app.store.cacheDir(), live(app, projectId).project, frames, async () => {
+    const drawn = await effectFrames.render(app, live(app, projectId), frames, asked);
+    return { drawn, sheet: drawn?.images ?? (await onLiveAsync(app, live(app, projectId), (project) => native().renderFrames({ project, frames, ...asked }))) };
+  });
   const rendered = sheet[0];
   if (rendered === undefined) throw new Error("nothing was rendered");
   const times = frames.map((frame) => `${fixed(frame / fps, 2)}s`);

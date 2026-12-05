@@ -398,7 +398,13 @@ export function routes(router: Router<App>): void {
       }
       return json({ here: held, where, whereError, pulling: pullState(id) });
     })
-    .post("/api/projects/{id}/footage/pull", async ({ app, params }) => json(pull(app, params.id ?? "")))
+    // A cloud project not on this machine yet is brought here first, as opening it does (#89: "No such project here"
+    // until it was opened in the web page).
+    .post("/api/projects/{id}/footage/pull", async ({ app, params }) => {
+      const id = params.id ?? "";
+      if (app.store.get(id) === null) await (await import("./seams.ts")).cloudProjects.fetch(app, id).catch((error: unknown) => diag.warn("cloud", `bringing ${id} here for its footage: ${diag.messageOf(error)}`));
+      return json(pull(app, id));
+    })
     .post("/api/projects/{id}/footage/evict", async ({ app, params }) => {
       const answer = await evictProject(app, params.id ?? "");
       heldCache = null;

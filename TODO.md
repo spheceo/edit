@@ -20,6 +20,7 @@ The one list of work that isn't done. An item is deleted from this file when it'
 ## Deeper engineering (architectural / profiling)
 
 - **Move off Convex to Cloudflare D1 + Durable Objects**: the plan, starting with cutting `edit.libraryVersion`'s calls, is in `../D1_REWRITE.md`.
+- **Prove #89 on a Mac or mandalorian with real cloud footage**: `edit sheet <id> 0 3300 -n 12` on a cloud project never opened here (it's brought here, no "No project"), then again while `edit take <id> --wait` brings 2 GB down: it should answer within `lookTiming.awayMs` (60 s, `edit_tools.ts`) naming the footage, not hang; tune the bound from what a cold 12-frame sheet over the cloud really takes.
 - **Waits left after #98**: a project's scan for burned-in text (`clean detect`, `detectProjectMedia`) keeps no job row, so neither the agent's `wait` nor `edit wait` follows it; give it one (`clean:<project>:detect`) and both pick it up. A share row's "Waiting for its graphics to render" says no count or time in `edit jobs` (its wait does, `effects.graphicsWaitLine`; the render ETAs of #73/#93 feed both).
 
 - **Moving-logo tracking in `edit clean` (#65)**: `--add-file`/`--boxes` landed (`cli_clean.ts`); still to do: one box at one time tracked by template match through fades, edges and bounces into timed boxes, and `detect` splitting a moving logo out of its whole-frame `text` selectors.

@@ -138,6 +138,8 @@ USAGE
   edit watches [rm <id>]  The waits left to the server
   edit hold               The cloud projects this machine holds the lock of, and what keeps each here
   edit release <id>       Push its changes and let go of its lock here
+  edit take <id> [--wait] A cloud project brought here, with its footage (--wait: until it's down), and
+                          who's editing it; its lock comes with the first change made here
   edit cache              What the cache holds, by area and by project, and why each project's copies are here
   edit cache clean [--project <id>] [--older-than 7d]
                           Free what's safe now (and say why the rest stays); one project's copies; or
@@ -415,7 +417,7 @@ export async function main(args: string[]): Promise<void> {
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
     case "logs": case "timeline": case "timings": await (await import("./cli_trace.ts")).run(args); return;
     case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
-    case "hold": case "release": try { await (await import("./cli_hold.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "hold": case "release": case "take": try { await (await import("./cli_hold.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     case "models": try { await (await import("./cli_models.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "render": try { await renderCommand(flags(args.slice(1))); } catch (error) { fail(diag.messageOf(error)); } return;
     case "scripts": case "script": try { await (await import("./cli_script.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
@@ -447,7 +449,7 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   if (command === "thumbs" || command === "ideas") return false;
   // `edit thumb <id>`, `edit idea <id>` and a thumbnail's `save` read; a new one and a message ask Claude.
   if (command === "thumb" || command === "idea") return rest[0] === "new" || (rest[1] !== undefined && !["save", "stop"].includes(rest[1]) && !rest[1].startsWith("-"));
-  if (["start", "login", "open", "export", "do", "on", "frame", "sheet", "frames", "clip", "import", "new", "stills", "render"].includes(command)) return true;
+  if (["start", "login", "open", "export", "do", "on", "frame", "sheet", "frames", "clip", "import", "new", "stills", "render", "take"].includes(command)) return true;
   return null;
 }
 

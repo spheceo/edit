@@ -66,8 +66,9 @@ USAGE
   edit script revise <id|link> "<request>" [--wait]
   edit script proposals <id|link> [accept|reject] [<pid>…]
   edit script share <id|link> [--wait]
-  edit render <id|link> [--effect <name>] [--wait]
+  edit render <id|link> [--effect <name>] [--force] [--wait]
                           Start (or re-queue) unrendered timeline effects for a project
+                          (--force: draw them again here even when their render is current)
   edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify]
                           A project from each script (Doc, Trello card, Drive, YouTube, Writer script
                           or Writer review link), its import started: id · short id · name at once.
@@ -754,7 +755,7 @@ async function project(given: Flags, query: string): Promise<void> {
   say(given, value, lines.join("\n"));
 }
 
-const RENDER_USAGE = "usage: edit render <project|link> [--effect <name>] [--wait] [--timeout 2h] [--notify] [--json]";
+const RENDER_USAGE = "usage: edit render <project|link> [--effect <name>] [--force] [--wait] [--timeout 2h] [--notify] [--json]";
 
 /** Starts (or re-queues) unrendered timeline effects for a project (#53). */
 async function renderCommand(given: Flags): Promise<void> {
@@ -762,7 +763,7 @@ async function renderCommand(given: Flags): Promise<void> {
     console.log(RENDER_USAGE);
     return;
   }
-  checkFlags(given, ["effect", "wait", "timeout", "notify"], RENDER_USAGE);
+  checkFlags(given, ["effect", "force", "wait", "timeout", "notify"], RENDER_USAGE);
   const [query] = given.rest;
   if (query === undefined || given.rest.length > 1) throw new Error(RENDER_USAGE);
   const effect = given.get("effect");
@@ -770,7 +771,8 @@ async function renderCommand(given: Flags): Promise<void> {
   const done = await api<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[] }>(
     "POST",
     `/api/projects/${encodeURIComponent(found.id)}/effects/render`,
-    effect === undefined ? {} : { name: effect },
+    // --force: drawn again from its code here even when its render is current (#87: one that came out empty).
+    { ...(effect === undefined ? {} : { name: effect }), ...(given.has("force") ? { force: true } : {}) },
   );
   if (!given.has("wait")) {
     const parts: string[] = [];

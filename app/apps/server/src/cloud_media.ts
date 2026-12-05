@@ -3955,11 +3955,14 @@ export function uploadMade(cache: string, path: string, probe: Probe, name: stri
  * replaced twice over): its own preview whatever its size, and this
  * computer's copy of it is the render itself, linked into the cache.
  */
-export async function uploadRender(cache: string, project: string, path: string, probe: Probe, name: string): Promise<Made> {
+export async function uploadRender(cache: string, project: string, path: string, probe: Probe, name: string, again = false): Promise<Made> {
   const key = effectCloud.keyOf(project, path.slice(path.lastIndexOf("/") + 1));
   const size = sizeOf(path);
   const hex = await sha256File(path);
-  if (!(await cloud.has(key))) await cloud.uploadFile(path, key);
+  // Drawn again under the same key (#87: the copy there was empty, and every computer kept bringing it down): it
+  // replaces the one there, and this computer's copy of that.
+  if (again) fs.rmSync(effectCloud.cachePath(cache, key), { force: true });
+  if (again || !(await cloud.has(key))) await cloud.uploadFile(path, key);
   effectCloud.linkInto(path, cache, key);
   const made = previewPath(cache, key);
   // Its thumbnails and levels, made from the file, read under its new address.
@@ -3973,9 +3976,9 @@ export async function uploadRender(cache: string, project: string, path: string,
  * #35: kenobi placed SMART Cops' zoom join as its own file, dropping its cloud copy, and mandalorian's export of it
  * had to be repaired by hand). Null for a project only here (or with cloud off): its own file is saved.
  */
-export async function renderUp(app: App, id: string, path: string, probe: Probe, name: string): Promise<Made | null> {
+export async function renderUp(app: App, id: string, path: string, probe: Probe, name: string, again = false): Promise<Made | null> {
   if (!cloudProject(app, id)) return null;
-  return trace.timed("cloud", "cloud: render up", "render up", path, () => uploadRender(app.store.cacheDir(), id, path, probe, name));
+  return trace.timed("cloud", "cloud: render up", "render up", path, () => uploadRender(app.store.cacheDir(), id, path, probe, name, again));
 }
 
 /**

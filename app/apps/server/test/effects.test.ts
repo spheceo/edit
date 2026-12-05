@@ -203,6 +203,38 @@ test("an effect's key is its code's content: the same files with other times (fe
   }
 });
 
+// Dec 5, #87: title-card asked for Special Elite outside scene.html, which was all the key read, so fetch_font changed
+// nothing: its render, drawn with a fallback serif, stayed "current".
+test("a font named anywhere in an effect's code, in any case, is in its key; one named in its page keys it as before", () => {
+  const { app, cleanup, id } = hq("effects-font-key");
+  try {
+    write(app, id, "card", { "scene.html": GOOD, "title.js": "ctx.font = '120px special elite';" });
+    write(app, id, "bar", { "scene.html": GOOD.replace("sans-serif", "Caveat") });
+    const keyOf = (name: string) => effects.list(app.store, id).find((one) => one.name === name)!.key;
+    const [card, bar] = [keyOf("card"), keyOf("bar")];
+    const font = (family: string, slug: string) => {
+      const dir = join(fonts.projectDir(app.store, id), slug);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(join(dir, `${slug}-400.ttf`), "font");
+      fs.writeFileSync(join(dir, "font.json"), JSON.stringify({ family, faces: [{ weight: 400, style: "normal", file: `${slug}-400.ttf` }], source: "Google Fonts" }));
+    };
+    font("Special Elite", "special-elite");
+    // Fetched: the card, which names it in its script, is a new version; the bar isn't.
+    expect(keyOf("card")).not.toBe(card);
+    expect(keyOf("bar")).toBe(bar);
+    // Named in the page alone, the key is what it always was (scene.html's text, as `usedBy` reads it).
+    font("Caveat", "caveat");
+    const sha = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+    const faces = effects.FONTS.filter((one) => one.later !== true).map((one) => `@font-face { font-family: "${one.family}"; font-weight: ${one.weight}; src: url(edit-fonts/${one.file}); }`).join("\n");
+    const page = GOOD.replace("sans-serif", "Caveat");
+    const used = fonts.usedBy(fonts.fontsFor(app.store, id), page);
+    expect(used).toStartWith("Caveat:");
+    expect(keyOf("bar")).toBe(fingerprint([runtimeText as unknown as string, faces, "content", used, "1920x1080@30", `scene.html ${sha(page)}`]));
+  } finally {
+    cleanup();
+  }
+});
+
 test("a render saved under the key from before Nov 16 (the files' times) is taken as its code's: its key written anew, nothing drawn again", async () => {
   const { app, cleanup, id } = hq("effects-old-key");
   try {

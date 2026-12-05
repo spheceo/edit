@@ -956,3 +956,79 @@ test.skipIf(chrome === null)("a render drawn in one page and in two is the same 
     for (const video of videos) fs.rmSync(video, { force: true });
   }
 }, 240_000);
+
+/** A stacked render's video of `seconds` at 1920×1080: nothing drawn, or (`drawn`) a box painted for its first half second. */
+function stackedVideo(path: string, seconds: number, drawn = false): void {
+  fs.mkdirSync(join(path, ".."), { recursive: true });
+  const box = drawn ? ",drawbox=x=100:y=1180:w=200:h=100:color=white:t=fill:enable='lt(t,0.5)'" : "";
+  const made = Bun.spawnSync(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", `color=c=black:s=1920x2160:d=${seconds}:r=30`, "-vf", `format=rgb24${box},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p`, "-c:v", "libx264", "-g", "15", "-bf", "0", path]);
+  if (made.exitCode !== 0) throw new Error(made.stderr.toString());
+}
+
+// Dec 5, #87: desk-c1's render after effect_picture was 15.9 s of nothing where look_at_effect drew it whole; it went up
+// to the cloud, the desktop vanished from the timeline, and the renders after brought the same empty copy back.
+test("a render's video that shows nothing is told by its alpha, a picture painted for a moment between keyframes too", async () => {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), "edit-sees-nothing-"));
+  try {
+    stackedVideo(join(dir, "clear.mp4"), 2);
+    stackedVideo(join(dir, "drawn.mp4"), 2, true);
+    expect(await effects.seesNothing(join(dir, "clear.mp4"))).toBe(true);
+    expect(await effects.seesNothing(join(dir, "drawn.mp4"))).toBe(false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const NOTHING = `<!doctype html>
+<html><body style="margin:0;overflow:hidden">
+<div id="photo" style="position:absolute;left:0;top:0;width:960px;height:1080px;background:#ff0000;display:none"></div>
+<script>
+window.duration = 1;
+window.ready = Promise.resolve();
+window.seek = () => {};
+</script></body></html>`;
+
+test.skipIf(chrome === null)("a render that comes out with nothing on any frame is never placed or sent up: the agent is told; one found made that shows nothing is drawn again; --force draws a current one again", async () => {
+  const { app, cleanup, id } = hq("effects-render-empty");
+  const router = buildRouter();
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
+  const up = spyOn(seams.cloudMedia, "renderUp");
+  try {
+    app.port = server.port!;
+    const dir = write(app, id, "desk", { "scene.html": NOTHING });
+    const added = await effects.add(app, id, "desk");
+    const mediaOf = () => app.store.get(id)!.project.media.find((one) => one.id === added.media)!;
+    await app.store.update(id, "test", (project) => {
+      project.tracks.push({ id: "t1", kind: "video", name: "V1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
+      project.clips.push({ id: "c1", type: "video", track: "t1", start: 0, duration: 30, media: added.media, source_in: 0 } as unknown as (typeof project.clips)[number]);
+    });
+    await expect(seams.broll.waitForMaps(app, id, 90_000)).rejects.toThrow("The desk effect didn't render: ask the agent to fix the desk effect.");
+    expect(mediaOf().kind).toBe("image");
+    expect(up).not.toHaveBeenCalled();
+    const told = await messageContext(app, id, null, true);
+    expect(told).toContain("its render came out fully transparent, nothing drawn on any of its 30 frames");
+    // Its picture shown (as effect_picture's new photo would be): a render of it that showed nothing, found made already
+    // (brought down from the cloud as the empty copy was), is drawn again here, and what's placed shows the picture.
+    fs.writeFileSync(join(dir, "scene.html"), NOTHING.replace(";display:none", ""));
+    const key = effects.list(app.store, id)[0]!.key;
+    const found = join(app.store.uploadsDir(id), "effect-renders", `desk-${key}.mp4`);
+    stackedVideo(found, 1);
+    await seams.broll.waitForMaps(app, id, 90_000);
+    expect(mediaOf().effect_key).toBe(key);
+    expect(mediaOf().stacked_alpha).toBe(true);
+    expect(await effects.seesNothing(mediaOf().path)).toBe(false);
+    // Current, and drawn again all the same when forced: not current while it's drawn, then current again, a new video.
+    const before = fs.statSync(mediaOf().path).ino;
+    const started = await effects.startRenders(app, id, "desk", { retryFailed: true, force: true });
+    expect(started.started).toEqual(["desk"]);
+    expect(effects.renderStates(app, id)[0]!.fresh).toBe(false);
+    await seams.broll.waitForMaps(app, id, 90_000);
+    expect(effects.renderStates(app, id)[0]!.fresh).toBe(true);
+    expect(fs.statSync(mediaOf().path).ino).not.toBe(before);
+    expect(await effects.seesNothing(mediaOf().path)).toBe(false);
+  } finally {
+    up.mockRestore();
+    await server.stop(true);
+    cleanup();
+  }
+}, 240_000);

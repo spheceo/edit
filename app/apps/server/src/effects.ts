@@ -352,15 +352,47 @@ export function codeNow(store: Store, project: string, name: string, whole = tru
   }
 }
 
-/** The fonts beyond Edit's own an effect's page names (fonts.ts), for its key: one changed or added re-renders only what uses it. */
+/** The files of an effect's folder that can name a font: its page, scripts, styles and drawings. */
+const NAMES_FONTS = /\.(html?|m?js|css|svg)$/iu;
+/** A file bigger than this is data (a tracked path, sound levels), never read for the fonts it names. */
+const NAMES_MOST_BYTES = 2 * 2 ** 20;
+/** Each code file's text in lower case, kept while its size, time and inode stay the same: a folder's key is read on every save. */
+const texts = new Map<string, { size: number; mtimeMs: number; ino: number; lower: string }>();
+
+/** A code file's text in lower case (`stat` its own), read again only when it changed. */
+function lowerTextOf(path: string, stat: fs.Stats): string {
+  const known = texts.get(path);
+  if (known !== undefined && known.size === stat.size && known.mtimeMs === stat.mtimeMs && known.ino === stat.ino) return known.lower;
+  const lower = fs.readFileSync(path, "utf8").toLowerCase();
+  if (texts.size > 5_000) texts.clear();
+  texts.set(path, { size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino, lower });
+  return lower;
+}
+
+/**
+ * The fonts beyond Edit's own an effect's code names (fonts.ts), for its key: one changed or added re-renders only what
+ * uses it. Named anywhere in its code (its page, a script or style beside it), in any case. Dec 5, #87: title-card
+ * asked for Special Elite from code outside scene.html, which was all this read, so fetch_font changed nothing in its
+ * key: it kept playing its render drawn with a fallback serif, and `edit render` called that current. What scene.html
+ * names alone gives the same key as before, so nothing else renders again.
+ */
 function fontsUsed(store: Store, project: string, dir: string): string {
-  let code = "";
+  const all = fonts.fontsFor(store, project);
+  if (all.length === 0) return "";
+  const named = new Set<string>();
   try {
-    code = fs.readFileSync(join(dir, ENTRY), "utf8");
+    for (const [path] of filesIn(dir)) {
+      if (!isCode(path) || !NAMES_FONTS.test(path)) continue;
+      const full = join(dir, path);
+      const stat = fs.statSync(full);
+      if (stat.size > NAMES_MOST_BYTES) continue;
+      const lower = lowerTextOf(full, stat);
+      for (const font of all) if (lower.includes(font.family.toLowerCase())) named.add(font.family);
+    }
   } catch {
-    return "";
+    // A folder being written: read again on its next key.
   }
-  return fonts.usedBy(fonts.fontsFor(store, project), code);
+  return fonts.keyOf(all.filter((font) => named.has(font.family)));
 }
 
 /** The project's effects: every folder with a page in it, by name. */
@@ -706,13 +738,15 @@ export function routes(router: Router<App>): void {
       const why = app.store.unavailable(project);
       if (why !== null) throw new ApiError(403, why);
       let name: string | undefined;
+      let force = false;
       try {
-        const body = (await request.json()) as { name?: unknown } | null;
+        const body = (await request.json()) as { name?: unknown; force?: unknown } | null;
         if (typeof body?.name === "string" && body.name !== "") name = body.name;
+        force = body?.force === true;
       } catch {
         // Empty or non-JSON body starts all unrendered effects for this project.
       }
-      return json(await startRenders(app, project, name));
+      return json(await startRenders(app, project, name, { retryFailed: true, force }));
     })
     .get("/api/effects/{key}/{id}/{name}/{a}", file)
     .get("/api/effects/{key}/{id}/{name}/{a}/{b}", file)
@@ -2044,6 +2078,40 @@ class Cancelled extends Error {}
 /** A render stopped after exceeding `waits.renderMostMs` of active drawing time. */
 class RenderLimit extends Error {}
 
+/** A render found made already (here, in the cache, in the cloud) that shows nothing: drawn again here (`seesNothing`). */
+class FoundEmpty extends Error {}
+
+/**
+ * Renders drawn again under the same code's key, by `id`: forced (`edit render --effect … --force`), or the video found
+ * for it showed nothing. Neither brought from the cache or the cloud, nor taken as current until drawn (`needed`), and
+ * put up in place of the copy there. Forgotten once placed.
+ */
+const redrawing = new Set<string>();
+
+/** The most a stacked render's alpha (its lower half, video range: 16 is clear, 235 opaque) is when nothing was drawn. */
+export const CLEAR_ALPHA_LUMA = 18;
+
+/**
+ * Whether a render's video shows nothing at all: stacked (see-through) and its alpha clear on every frame. Its keyframes
+ * first (one every half second, decoded alone), every frame only when they're all clear. Dec 5, #87: desk-c1's render
+ * after effect_picture was 15.9 s of nothing (93 KB) where look_at_effect drew it whole; it went up to the cloud, the
+ * desktop vanished from the timeline, and the next renders brought the same empty copy back down.
+ */
+export async function seesNothing(path: string): Promise<boolean> {
+  const brightest = async (keyframes: boolean): Promise<number | null> => {
+    const said = new TextDecoder().decode(
+      await tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", ...(keyframes ? ["-skip_frame", "nokey"] : []), "-i", path, "-vf", "crop=iw:ih/2:0:ih/2,signalstats,metadata=print:key=lavfi.signalstats.YMAX:file=-", "-f", "null", "-"], { background: true }),
+    );
+    let most: number | null = null;
+    for (const match of said.matchAll(/YMAX=(\d+)/gu)) most = Math.max(most ?? 0, Number(match[1]));
+    return most;
+  };
+  const keys = await brightest(true);
+  if (keys === null || keys > CLEAR_ALPHA_LUMA) return false;
+  const all = await brightest(false);
+  return all !== null && all <= CLEAR_ALPHA_LUMA;
+}
+
 /** Waits for an effect's code to stay the same for `SETTLE_MS` (at most ten minutes of changes). */
 async function settled(app: App, project: string, name: string): Promise<void> {
   const until = Date.now() + 10 * 60_000;
@@ -2102,6 +2170,8 @@ interface Render {
   /** Its pages are this Mac's WebKit (webkit_page.ts); `chrome`: it failed there, so it's drawn in Chrome from then on. */
   webkit?: boolean;
   chrome?: boolean;
+  /** Its video was drawn and joined by this render (not found made already, here, in the cache or in the cloud). */
+  drew?: boolean;
   /** Immediately stops active capture processes and Chromes for this render. */
   abort?: () => void;
   /** Its job in the timings (trace.ts): `edit timeline effect:<project>:<name>`. */
@@ -2498,7 +2568,7 @@ export function needed(store: Store, project: string): { name: string; media: Me
     const media = live.project.media.find((one) => one.effect === name)!;
     const current = effects.find((one) => one.name === name) ?? null;
     // Made on another computer: whatever it rendered there is what there is.
-    const fresh = current === null ? media.effect_key !== undefined && media.effect_key !== null : sameCode(project, name, media.effect_key, current);
+    const fresh = current === null ? media.effect_key !== undefined && media.effect_key !== null : sameCode(project, name, media.effect_key, current) && !redrawing.has(id(project, name, current.key));
     out.push({ name, media, current, fresh });
   }
   return out;
@@ -2728,6 +2798,8 @@ export function renderNow(app: App, project: string, name: string): Promise<void
     .catch((error: unknown) => {
       if (render.cancelled) throw new Cancelled();
       if (error instanceof Outdated || error instanceof Cancelled || error instanceof RenderLimit || error instanceof NotHeldHere) throw error;
+      // What was found made showed nothing: drawn here this time (`redrawing`), once.
+      if (error instanceof FoundEmpty) return once();
       // WebKit is the faster way, never the only one: whatever stopped it there, the render is drawn in Chrome, which
       // the agent's looks are too, so what it's told about a page is Chrome's (the frames WebKit drew are kept).
       if (render.webkit === true && webkitFailures.has(error as object)) {
@@ -2881,8 +2953,9 @@ async function drawIn(app: App, render: Render, turn: Turn): Promise<boolean> {
   const out = join(dir, `${name}-${key}.mp4`);
   const frames = join(dir, `${name}-${key}.frames`);
   // Drawn before and kept in the cache since it went up (effect_cloud.ts): that file again, not drawn again.
-  if (!fs.existsSync(out) && effectCloud.bringBack(app.store.cacheDir(), project, `${name}-${key}.mp4`, out)) render.span?.set({ from: "this computer's cache" });
-  if (fs.existsSync(out)) return false;
+  if (!redrawing.has(id(project, name, key)) && !fs.existsSync(out) && effectCloud.bringBack(app.store.cacheDir(), project, `${name}-${key}.mp4`, out)) render.span?.set({ from: "this computer's cache" });
+  // Drawn again (`redrawing`): the new video takes the old one's place as it's joined.
+  if (fs.existsSync(out) && !redrawing.has(id(project, name, key))) return false;
   return drawAndJoin(app, render, live.project, dir, frames, out, turn);
 }
 
@@ -2893,6 +2966,12 @@ async function drawIn(app: App, render: Render, turn: Turn): Promise<boolean> {
 async function fetchMade(app: App, render: Render): Promise<boolean> {
   const { project, name, key } = render;
   const out = join(rendersDir(app.store, project), `${name}-${key}.mp4`);
+  // Drawn again (forced, or what was found showed nothing): never the copy here, in the cache or in the cloud.
+  if (redrawing.has(id(project, name, key))) {
+    trace.attrs({ found: false, redrawn: true });
+    render.span?.set({ from: "drawn" });
+    return false;
+  }
   // Where it was found (its job's `from`): here already, this computer's cache, the cloud, or nowhere (drawn).
   if (fs.existsSync(out)) render.span?.set({ from: "here" });
   else if (effectCloud.bringBack(app.store.cacheDir(), project, `${name}-${key}.mp4`, out)) render.span?.set({ from: "this computer's cache" });
@@ -2927,6 +3006,22 @@ async function place(app: App, render: Render): Promise<void> {
   if (probe.kind !== "video" || !(probe.duration > 0)) throw new Error("its render isn't a video Edit can read");
   // A stacked render is twice as tall as the frame is for its width (whatever size it was kept at).
   const stacked = probe.width > 0 && Math.abs(probe.height / probe.width - (2 * frame.height) / frame.width) < 0.01;
+  // Nothing on any frame (#87): never placed, never up to the cloud. One found made is drawn again here; one WebKit drew
+  // is drawn in Chrome, as the agent's looks are; one Chrome drew is the code's, and the agent is told.
+  if (stacked && (await stage("checked for a picture", () => seesNothing(out), { silent: true }))) {
+    // Left where it is, drawn over (`drawIn`): it may be what plays now.
+    redrawing.add(id(project, name, key));
+    if (render.drew !== true) {
+      diag.warn("effects", `${project}: ${name}'s render found made already shows nothing on any frame; drawing it again here`);
+      throw new FoundEmpty(`${name}'s render found made already shows nothing`);
+    }
+    if (render.webkit === true) {
+      const error = new Error(`WebKit drew ${name}'s render with nothing on any frame`);
+      webkitFailures.add(error);
+      throw error;
+    }
+    throw new Error(`its render came out fully transparent, nothing drawn on any of its ${render.frames} frames, though its page loaded and seeked: check that seek(t) draws every moment once what it shows (pictures, fonts, video) has loaded, with look_at_effect`);
+  }
   // Put in once nobody's watching: swapped in under a play, the page playing it live gave way to a video still opening,
   // a blink in the picture (Sphe, Nov 17: the agent's work goes on "as if it's not even happening").
   // A wait in its timeline only when a play held it up (nearly always none).
@@ -2939,7 +3034,7 @@ async function place(app: App, render: Render): Promise<void> {
     stage(
       "upload",
       async () => {
-        const up = await seams.cloudMedia.renderUp(app, project, out, probe, name);
+        const up = await seams.cloudMedia.renderUp(app, project, out, probe, name, redrawing.has(id(project, name, key)));
         trace.attrs(up?.cloud == null ? { up: false } : { bytes: up.cloud.size ?? 0 });
         return up;
       },
@@ -2993,6 +3088,7 @@ async function place(app: App, render: Render): Promise<void> {
     undefined,
     { background: true },
   ), { silent: true });
+  redrawing.delete(id(project, name, key));
   if (!placed) return;
   const kept = readKept(app.store.home);
   const mine = kept[project];
@@ -3702,6 +3798,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       const encoder = software ? "libx264" : (encoderHooks.hardware()?.[1] ?? "libx264");
       await stage("join", () => tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-an", "-movflags", "+faststart", partial]), { silent: true, attrs: { chunks: count, bytes: chunkBytes } });
       fs.renameSync(partial, out);
+      render.drew = true;
       render.span?.set({ encoder, bytes: chunkBytes, ...(stacked ? { stacked } : {}) });
     } catch (error) {
       fs.rmSync(partial, { force: true });
@@ -4147,11 +4244,24 @@ export async function startRenders(
   app: App,
   project: string,
   effectName?: string,
-  opts: { retryFailed?: boolean } = { retryFailed: true },
+  opts: { retryFailed?: boolean; force?: boolean } = { retryFailed: true },
 ): Promise<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[] }> {
-  const all = needed(app.store, project);
-  const scoped = effectName === undefined ? all : all.filter((one) => one.name === effectName);
+  const inScope = () => needed(app.store, project).filter((one) => effectName === undefined || one.name === effectName);
+  let scoped = inScope();
   if (effectName !== undefined && scoped.length === 0) throw new ApiError(400, `the ${effectName} effect isn't on the timeline`);
+  // Forced (#87: a render that came out wrong was "current", with no way to draw it again but a change to its code):
+  // drawn again here from its code, whatever is made of it here, in the cache or in the cloud, and put up in place of
+  // the copy there. What plays now plays on until the new one is placed.
+  if (opts.force === true) {
+    await askedHere(app, project);
+    if (!editingHere(app, project)) throw new ApiError(409, "this project is being edited on another computer: render it there");
+    for (const one of scoped) {
+      if (one.current === null || renders.has(id(project, one.name, one.current.key))) continue;
+      redrawing.add(id(project, one.name, one.current.key));
+      failed.delete(id(project, one.name, one.current.key));
+    }
+    scoped = inScope();
+  }
   const fresh = scoped.filter((one) => one.fresh).map((one) => one.name);
   const todo = scoped.filter((one) => !one.fresh);
   if (todo.length === 0) return { started: [], rendering: [], fresh, failed: [] };

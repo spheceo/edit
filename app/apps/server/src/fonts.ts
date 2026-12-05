@@ -272,10 +272,18 @@ export function fileOf(store: Store, project: string, slug: string, file: string
   return font === undefined || face === undefined ? null : join(font.dir, face.file);
 }
 
-/** What of these fonts a page's code names (by family), for its render's key: a new font re-renders only what uses it. */
+/**
+ * What of these fonts a page's code names (by family, in any case, as CSS reads one), for its render's key: a new font
+ * re-renders only what uses it.
+ */
 export function usedBy(fonts: Font[], code: string): string {
+  const lower = code.toLowerCase();
+  return keyOf(fonts.filter((font) => lower.includes(font.family.toLowerCase())));
+}
+
+/** These fonts as a render's key has them: each family with its files and their sizes. */
+export function keyOf(fonts: Font[]): string {
   return fonts
-    .filter((font) => code.includes(font.family))
     .map((font) => `${font.family}:${font.faces.map((face) => `${face.file}@${(() => { try { return fs.statSync(join(font.dir, face.file)).size; } catch { return 0; } })()}`).join(",")}`)
     .join(";");
 }

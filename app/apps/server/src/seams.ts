@@ -190,8 +190,11 @@ export interface CloudMediaSeam {
   configurePlayback(app: App): void;
   /** Starts a backfill of cloud project `id` in the background. */
   backfillSoon(app: App, id: string): void;
-  /** An effect's render up in the cloud before it's placed in cloud project `id` (null: a project only here). */
-  renderUp(app: App, id: string, path: string, probe: Probe, name: string): Promise<Made | null>;
+  /**
+   * An effect's render up in the cloud before it's placed in cloud project `id` (null: a project only here). `again`:
+   * drawn again under the same code's key (forced, or the copy there came out empty), so it replaces the one there.
+   */
+  renderUp(app: App, id: string, path: string, probe: Probe, name: string, again?: boolean): Promise<Made | null>;
   /** The render placed: its own file let go once the cache has it, and its older renders gone from the cloud. */
   renderPlaced(app: App, id: string, render: string, path: string, made: Made): Promise<void>;
   /** Where `media`'s full-quality picture is read from here: its original on this machine, else R2's, else its own file. */

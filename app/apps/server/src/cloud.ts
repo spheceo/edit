@@ -774,12 +774,15 @@ async function slot(inFlight: Set<Promise<void>>, most: () => number): Promise<v
 let requestsOut = 0;
 /** When the last request in flight ended (0: one is in flight, or none yet). */
 let emptyAt = 0;
-let meter: { opened: number; from: number | null; bytes: number; partMs: number; at: number } | null = null;
+let meter: { opened: number; from: number | null; bytes: number; partMs: number; at: number; byCount: number[] } | null = null;
 
 /** Counts the time since the meter last moved at the requests in flight through it. */
 function advance(now: number): void {
   if (meter === null) return;
-  if (meter.from !== null) meter.partMs += requestsOut * (now - meter.at);
+  if (meter.from !== null) {
+    meter.partMs += requestsOut * (now - meter.at);
+    meter.byCount[requestsOut] = (meter.byCount[requestsOut] ?? 0) + (now - meter.at);
+  }
   meter.at = now;
 }
 
@@ -789,7 +792,7 @@ function sendStarted(): void {
   advance(now);
   requestsOut += 1;
   emptyAt = 0;
-  meter ??= { opened: now, from: null, bytes: 0, partMs: 0, at: now };
+  meter ??= { opened: now, from: null, bytes: 0, partMs: 0, at: now, byCount: [] };
 }
 
 function sendEnded(): void {
@@ -805,7 +808,7 @@ function pulled(bytes: number, paced: boolean): void {
   }
   const now = performance.now();
   if (meter === null) {
-    meter = { opened: now, from: null, bytes: 0, partMs: 0, at: now };
+    meter = { opened: now, from: null, bytes: 0, partMs: 0, at: now, byCount: [] };
     return;
   }
   advance(now);
@@ -817,8 +820,8 @@ function pulled(bytes: number, paced: boolean): void {
   meter.bytes += bytes;
   const ms = now - meter.from;
   if (ms < pace.spanMs || meter.bytes < pace.spanBytes) return;
-  measured(meter.partMs / ms, (meter.bytes * 8 * 1000) / ms);
-  meter = { opened: meter.opened, from: now, bytes: 0, partMs: 0, at: now };
+  measured(meter.partMs / ms, (meter.bytes * 8 * 1000) / ms, steady(meter.byCount, ms));
+  meter = { opened: meter.opened, from: now, bytes: 0, partMs: 0, at: now, byCount: [] };
 }
 
 /**
@@ -827,8 +830,15 @@ function pulled(bytes: number, paced: boolean): void {
  * not the line (R2's pace per connection, as on Sphe's Mac on Nov 7). That count is then kept for `forgetMs`, the
  * line's speed staying as the more measured it, so a line like that is never stepped down below today's eight and
  * made slower. A full line goes about as fast with fewer, and is stepped down.
+ *
+ * A window that isn't `steady` (the parts going changed under it) says nothing either way and is let go: the eight a
+ * file's first parts send ending one after another while the next waited its turn read as 5.6 parts at 56% of the
+ * line, the shape of a line held by each connection, and a measured 10 Mbit/s line went back to eight at once (Dec 5,
+ * a busy CI Mac, PR #82: upload_pace.test.ts saw five). A request still in flight past its last byte (its answer to
+ * come) counts as going but carries nothing, so a count winding down reads slower than the line is.
  */
-function measured(parts: number, bps: number): void {
+function measured(parts: number, bps: number, even: boolean): void {
+  if (!even) return;
   const now = performance.now();
   line.windows = line.windows.filter((seen) => now - seen.at < pace.forgetMs);
   let fuller: { parts: number; bps: number } | null = null;
@@ -849,6 +859,16 @@ function measured(parts: number, bps: number): void {
     const going = parts.toFixed(1);
     diag.info("cloud", `the line out measures ${(bps / 1e6).toFixed(1)} Mbit/s with ${going} parts going: uploads send ${partsNow(false)} at once, ${partsNow(true)} for one nobody waits for${fuller === null ? "" : ` (fewer went slower: the line isn't full at ${Math.round(fuller.parts)})`}`);
   }
+}
+
+/** Whether a window's time (`byCount[n]`: its ms with n requests in flight, `ms` in all) was nearly all (80%) within one of its usual count. */
+function steady(byCount: number[], ms: number): boolean {
+  let usual = 0;
+  byCount.forEach((spent, n) => {
+    if (spent > (byCount[usual] ?? 0)) usual = n;
+  });
+  const near = (byCount[usual - 1] ?? 0) + (byCount[usual] ?? 0) + (byCount[usual + 1] ?? 0);
+  return near >= 0.8 * ms;
 }
 
 /** A paced request's turn: every paced byte is spaced out at `bitsPerSecond`, all paced requests together. */

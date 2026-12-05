@@ -99,11 +99,14 @@ test("a render whose engine reports progress for longer than the still time is n
 
 test("an export's cloud copy going up for longer than the still time is never listed as still while its bytes move", async () => {
   const t = fixtureHome("archive-beats");
+  // Its own still time, twice the others': its beats come from a loop of timers, which CI's Mac once held for longer
+  // than 600 ms (Dec 5, PR #82's Check: the row read as still mid-upload). Its upload still lasts over twice as long.
+  jobs.STILL_MS.value = 1200;
   const output = `${t.dir}/up.mp4`;
   fs.writeFileSync(output, "x".repeat(50));
   const head = spyOn(exportCloud, "head").mockResolvedValue({ size: 50 });
   const upload = spyOn(exportCloud, "upload").mockImplementation(async (_path, _key, _signal, moving) => {
-    for (let n = 0; n < 60; n++) {
+    for (let n = 0; n < 75; n++) {
       moving?.();
       await Bun.sleep(40);
     }

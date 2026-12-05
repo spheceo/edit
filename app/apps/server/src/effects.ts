@@ -418,7 +418,11 @@ export function watch(store: Store, project: string): void {
   try {
     fs.mkdirSync(dir, { recursive: true });
     let soon: ReturnType<typeof setTimeout> | null = null;
-    const watcher = fs.watch(dir, { recursive: true }, () => {
+    const watcher = fs.watch(dir, { recursive: true }, (_event, file) => {
+      // A fetch's folder beside an effect's (agent_library.ts `getFiles`) is no change to it: only its swap into place
+      // is. Heard, a fetch that failed started a render pass, which fetched again (Dec 5, a dev edit whose library files
+      // were gone: 16,000 failed downloads in a few minutes).
+      if (typeof file === "string" && /\.(incoming|outgoing)-/.test(file.split(/[\\/]/)[0] ?? "")) return;
       // A save is several events (the write, the rename into place): one message for them all.
       if (soon !== null) return;
       soon = setTimeout(() => {

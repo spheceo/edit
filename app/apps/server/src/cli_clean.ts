@@ -7,7 +7,8 @@
 // `--add-file <path>` (alias `--boxes`, #65) loads timed regions from a file instead of hundreds of `--add` flags (a
 // tracked moving logo was 344 of them, a ~15 KB command line an agent's shell check wouldn't run): one region per line
 // in `--add`'s syntax, blank lines and `#` comments skipped, or a JSON array of those strings or of objects in
-// clean_footage's `add` shape ({box|bbox, start|from, end|to, method, id}). An error names the file and its line.
+// clean_footage's `add` shape ({box|bbox, start|from, end|to, method, id, kind}; kind "subs" or `=subs`: subtitles,
+// filled letter by letter, #70). An error names the file and its line.
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
@@ -51,7 +52,8 @@ REMOVE FLAGS
   --method <mode>              auto (scene-adaptive), texture, smooth, math, inpaint, keep (default: auto)
   --use <sel:method>           Per-detection override (repeatable: logo:math, subs:texture)
   --range <[sel@]a-b=method>   Time-range override (repeatable: 0:48-0:55=smooth, subs1@0:50-0:55=keep)
-  --add <box[@a-b][=method]>   Manual region (repeatable: 0.1,0.8,0.9,0.95@0:48-0:55=smooth)
+  --add <box[@a-b][=method]>   Manual region (repeatable: 0.1,0.8,0.9,0.95@0:48-0:55=smooth);
+                               =subs for subtitles in it, filled letter by letter (0.1,0.8,0.9,0.95@1:02-1:05=subs)
   --add-file <path>            Manual regions from a file (alias --boxes): one --add per line (# comments),
                                or a JSON array of them or of {box, start, end, method} objects
   --model <name|path>          Neural model name (a1-lumen) or .aksin file path
@@ -194,8 +196,10 @@ function regionOf(item: unknown): CleanCustomRegion {
   const end = time(rec.end ?? rec.to, "end");
   if ((start === null) !== (end === null)) throw new Error("needs both start and end, or neither");
   if (rec.method != null && typeof rec.method !== "string") throw new Error(`method is a name, got ${JSON.stringify(rec.method)}`);
+  if (rec.kind != null && rec.kind !== "subs") throw new Error(`kind is "subs" or left out, got ${JSON.stringify(rec.kind)}`);
+  if (rec.kind === "subs" && rec.method != null) throw new Error('kind "subs" fills its letters as found subtitles are: no method with it');
   const timed = start === null ? "" : `@${start}-${end}`;
-  const method = rec.method == null ? "" : `=${rec.method}`;
+  const method = rec.kind === "subs" ? "=subs" : rec.method == null ? "" : `=${rec.method}`;
   const region = parseCustomRegionSpec(`${box.map((n) => (typeof n === "number" || typeof n === "string" ? String(n) : "?")).join(",")}${timed}${method}`);
   return typeof rec.id === "string" ? { ...region, id: rec.id } : region;
 }

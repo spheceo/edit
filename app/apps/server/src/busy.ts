@@ -67,7 +67,7 @@ export function workingNow(app: App): (id: string) => boolean {
 }
 
 /** What shows on an edit's page as running (progress.ts), in a word each. */
-const PROGRESS_WORDS: Record<progress.Work, string> = { smooth: "smoothing", map: "a map shot", watch: "a watch", export: "an export", import: "a footage import", link: "footage coming in", upload: "a review's full-quality upload" };
+const PROGRESS_WORDS: Record<progress.Work, string> = { smooth: "smoothing", map: "a map shot", watch: "a watch", export: "an export", import: "a footage import", link: "footage coming in", upload: "a review's full-quality upload", clean: "footage cleaning" };
 
 /**
  * `workingFor` in words: each thing running for edit `id` now, or waiting in the job table for its next try, so a

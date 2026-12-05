@@ -26,6 +26,7 @@ import * as nodePath from "node:path";
 import type { App } from "./app.ts";
 import {
   adoptCleaned,
+  movedNotes,
   derivedOf,
   cleanFile,
   cleanPlayed,
@@ -254,6 +255,7 @@ export async function adoptFarmClean(app: App, key: string, result: string | nul
       chunksUnused: one.chunksUnused,
       ...(one.backend ? { backend: one.backend } : {}),
       ...(one.encoder ? { encoder: one.encoder } : {}),
+      ...(adopted.moved.length + adopted.stayed.length > 0 ? { notes: movedNotes(original.id, adopted.importedId, adopted.moved, adopted.stayed) } : {}),
     });
   }
   jobs.settle(home, key, "done", { args: { items: results, percent: 100 } });

@@ -13,8 +13,11 @@ export const timing = {
   sleep: (ms: number) => Bun.sleep(ms),
 };
 
-/** `upload`: a review's full-quality file going up (reviews.ts `fullBehind`), its time said only once measured. */
-export type Work = "smooth" | "map" | "watch" | "export" | "import" | "link" | "upload";
+/**
+ * `upload`: a review's full-quality file going up (reviews.ts `fullBehind`), its time said only once measured.
+ * `clean`: footage being cleaned (clean.ts `cleanProjectMedia`, #90), its share done as the engine says it.
+ */
+export type Work = "smooth" | "map" | "watch" | "export" | "import" | "link" | "upload" | "clean";
 
 /**
  * How long each takes here before it has measured progress of its own, from
@@ -23,7 +26,7 @@ export type Work = "smooth" | "map" | "watch" | "export" | "import" | "link" | "
  * 50 s to 2 min 21 s, a few at once. Each finished job moves its kind's
  * figure toward what it took.
  */
-const typical: Record<Work, number> = { smooth: 190_000, map: 300_000, watch: 130_000, export: 600_000, import: 240_000, link: 600_000, upload: 0 };
+const typical: Record<Work, number> = { smooth: 190_000, map: 300_000, watch: 130_000, export: 600_000, import: 240_000, link: 600_000, upload: 0, clean: 600_000 };
 
 /**
  * A pasted link has no usual length (19 s or three hours): its time is said
@@ -122,7 +125,7 @@ function left(entry: Entry, now: number): number {
 }
 
 /** What's still running for a project, of these kinds (all by default). */
-export function pending(project: string, kinds: readonly Work[] = ["smooth", "map", "watch", "export", "import", "link"]): Entry[] {
+export function pending(project: string, kinds: readonly Work[] = ["smooth", "map", "watch", "export", "import", "link", "clean"]): Entry[] {
   return [...running.values()].filter((entry) => entry.project === project && kinds.includes(entry.kind));
 }
 
@@ -181,6 +184,7 @@ export function summary(project: string, kinds?: readonly Work[]): string | null
       return [...imports.flatMap((entry) => (entry.say === undefined ? [] : [entry.say])), ...(plain === 0 ? [] : [plain === 1 ? "a B-roll import downloading" : `${plain} B-roll imports downloading`])];
     })(),
     ...mine.filter((entry) => entry.kind === "link").map((entry) => `a link ${entry.say ?? "downloading"}`),
+    ...mine.filter((entry) => entry.kind === "clean").map((entry) => `footage cleaning (${Math.round(entry.done * 100)}%)`),
   ];
   return `${parts.join(", ")}${when}`;
 }
@@ -222,7 +226,7 @@ export async function waitFor(project: string, kinds: readonly Work[], limitMs: 
 /** For tests: forget everything running and the measured figures. */
 export function reset(): void {
   running.clear();
-  Object.assign(typical, { smooth: 190_000, map: 300_000, watch: 130_000, export: 600_000, import: 240_000, link: 600_000, upload: 0 });
+  Object.assign(typical, { smooth: 190_000, map: 300_000, watch: 130_000, export: 600_000, import: 240_000, link: 600_000, upload: 0, clean: 600_000 });
 }
 
 /** Stores whose exports are followed already. */

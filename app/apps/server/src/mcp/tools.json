@@ -2780,7 +2780,7 @@
     "inputSchema": {
       "properties": {
         "for": {
-          "description": "Which: smooth, map, watch, export, import (B-roll), link (a link from import_link), render (effects' renders under way), clean (removal of burned-in text, logos, watermarks) (default all).",
+          "description": "Which: smooth, map, watch, export, import (B-roll), link (a link from import_link), render (effects' renders under way), clean (clean_footage or any removal of burned-in text, logos, watermarks; a clean_footage run's results come with its end) (default all).",
           "items": {
             "enum": [
               "smooth",
@@ -4296,7 +4296,7 @@
   },
   {
     "name": "clean_footage",
-    "description": "Remove burned-in subtitles, channel labels, and watermarks using edit-clean (authentic bodycam camera stamps like BODYCAM, AXON, timestamps, and GPS are automatically left alone). Defaults to scene-adaptive method 'auto' (pure-math un-blending for cleanly translucent logos, a1-lumen neural inpainting for solid labels, central watermarks, dark/indoor/in-car scenes, and multi-line captions, plus fast texture-preserving fill for thin bright outdoor subtitles). Subsequent calls merge targeted overrides (e.g. ranges: ['subs1@0:48-0:55=smooth'] or ['subs1@0:50-0:55=keep'] or add: [{box:[0.1,0.8,0.9,0.95], from:48, to:55, method:'smooth'}]) and only re-render the single changed chunk from the untouched original. Only what the timeline plays is cleaned; after cutting in more of a footage, call it again (what's already clean is reused).",
+    "description": "Remove burned-in subtitles, channel labels, and watermarks using edit-clean (authentic bodycam camera stamps like BODYCAM, AXON, timestamps, and GPS are automatically left alone). Defaults to scene-adaptive method 'auto' (pure-math un-blending for cleanly translucent logos, a1-lumen neural inpainting for solid labels, central watermarks, dark/indoor/in-car scenes, and multi-line captions, plus fast texture-preserving fill for thin bright outdoor subtitles). Subsequent calls merge targeted overrides (e.g. ranges: ['subs1@0:48-0:55=smooth'] or ['subs1@0:50-0:55=keep'] or add: [{box:[0.1,0.8,0.9,0.95], from:48, to:55, method:'smooth'}]) and only re-render the single changed chunk from the untouched original. Only what the timeline plays is cleaned; after cutting in more of a footage, call it again (what's already clean is reused). A short clean answers with its results; a long one answers with the job it runs as (carried on through a restart): wait {for: ['clean']} gives its results as it ends. Calling it again while one runs joins it when the ask is the same, else replaces it (its finished chunks reused).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4350,7 +4350,7 @@
         },
         "add": {
           "type": "array",
-          "description": "Manual regions the detector missed: string 'x0,y0,x1,y1[@start-end][=method]' or object {box:[x0,y0,x1,y1], from?, to?, method?}. Values <= 1.0 are normalized frame shares.",
+          "description": "Manual regions the detector missed: string 'x0,y0,x1,y1[@start-end][=method]' or object {box:[x0,y0,x1,y1], from?, to?, method?, kind?}. Values <= 1.0 are normalized frame shares. Subtitles the detector missed: kind 'subs' (or '=subs' in the string) finds the letters in the box and fills them one by one, as for detected subtitles, instead of filling the whole box.",
           "items": {
             "type": [
               "string",
@@ -4392,7 +4392,7 @@
         },
         "reset": {
           "type": "boolean",
-          "description": "Replace previously saved overrides/ranges/add regions instead of merging."
+          "description": "Replace previously saved overrides/ranges/add regions instead of merging (what's asked is saved as the clean starts, so a later call merges with it even if this one is cut off)."
         }
       },
       "required": []

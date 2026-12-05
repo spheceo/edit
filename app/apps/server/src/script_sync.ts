@@ -44,7 +44,7 @@ import * as diag from "./diag.ts";
 import * as framing from "./framing.ts";
 import type { Clip, Project, ScriptBlock } from "./model.ts";
 import { join } from "./paths.ts";
-import { clipEnd, clipOf, cutTime, fps as fpsOf, freshId, insertTime, mediaOf } from "./project.ts";
+import { clipEnd, clipOf, cutTime, footageIds, fps as fpsOf, freshId, insertTime, mediaOf } from "./project.ts";
 import { addCutIn } from "./script.ts";
 import * as voiceover from "./voiceover.ts";
 import { isCutIn } from "./writer/blocks.ts";
@@ -115,9 +115,11 @@ function run(project: Project, block: ScriptBlock): Played[] {
   }
   if (!block.media) return [];
   const kind = mediaOf(project, block.media)?.kind === "audio" ? "audio" : "video";
+  const footageOf = footageIds(project);
   return project.clips
-    // Sound with its music taken out (or a word brought back) is still the block's file (music_removed.ts).
-    .filter((clip): clip is Played => clip.type === kind && soundSourceId(project, clip.media) === block.media && !others.has(clip.id))
+    // Sound with its music taken out (or a word brought back) is still the block's file (music_removed.ts), as
+    // footage with its subtitles cleaned out is (clean.ts, #91).
+    .filter((clip): clip is Played => clip.type === kind && footageOf(soundSourceId(project, clip.media)) === footageOf(block.media!) && !others.has(clip.id))
     .filter((clip) => {
       const [from, to] = fileSpan(project, block, clip);
       return to > block.start - 0.5 && from < block.end + 0.5;

@@ -440,6 +440,15 @@ export function goneWithoutName(block: ScriptBlock): string | null {
   return note === undefined ? null : note.slice(GONE_WITHOUT_NOTE.length);
 }
 
+/**
+ * Each media's footage: a cleaned copy's original (`Media::cleaned_from`), else itself. A clip playing the cleaned
+ * copy plays its original's script range (#91: after a clean, the audit called those ranges "clip gone").
+ */
+export function footageIds(project: Project): (id: string) => string {
+  const of = new Map(project.media.flatMap((one) => (one.cleaned_from ? [[one.id, one.cleaned_from] as const] : [])));
+  return (id) => of.get(id) ?? id;
+}
+
 /** The media of the finished videos a script reuses, whole or a case of them (their subtitles and mutes are burned in). */
 export function reusedMedia(project: Project): Set<string> {
   const out = new Set<string>();

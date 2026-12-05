@@ -6,9 +6,15 @@
 // - `clean_footage` runs or updates chunked cleaning (`method: auto` by default,
 //   plus targeted `ranges` like `subs1@0:48-0:55=smooth` or `=keep`, per-detection
 //   `overrides`, and manual `add` regions). Only the changed ~15 s chunk re-renders.
+//
+// `clean_footage` starts the clean in the background (clean.ts `startClean`, #90) and answers with its results if it
+// ends within `QUICK_MS` (a tweak that reuses every chunk but one takes seconds); otherwise with the job it runs as and
+// how far it is, and `wait {for: ["clean"]}` follows it to its results. Before, the call held the whole clean: past
+// the 15 minutes a tool call has it was cut off, and the agent's next call cancelled the one before it, so a long
+// clean never landed (czs45, Dec 4-5, four times running). A box can be marked as subtitles (`kind: "subs"`, or
+// `=subs` in the string form, #70) to have its letters filled one by one, as a detected subtitle span is.
 
 import {
-  cleanProjectMedia,
   detectProjectMedia,
   parseCleanDevice,
   parseCleanEncoder,
@@ -16,9 +22,13 @@ import {
   parseCustomRegionSpec,
   parseOverrideSpec,
   parseRangeSpec,
+  startClean,
   type CleanProjectArgs,
 } from "./clean.ts";
+import * as diag from "./diag.ts";
+import * as jobs from "./jobs.ts";
 import { registerTool, text } from "./mcp/registry.ts";
+import * as progress from "./progress.ts";
 import type { CleanCustomRegion, CleanMethod, CleanRangeOverride, CleanSmoothOptions } from "./native/index.ts";
 
 function stringList(v: unknown): string[] | undefined {
@@ -78,13 +88,15 @@ function parseAddRegions(v: unknown): CleanCustomRegion[] | undefined {
       }
       const start = typeof rec.from === "number" ? rec.from : typeof rec.start === "number" ? rec.start : null;
       const end = typeof rec.to === "number" ? rec.to : typeof rec.end === "number" ? rec.end : null;
-      const method = typeof rec.method === "string" ? parseCleanMethod(rec.method) : null;
+      const method = typeof rec.method === "string" && rec.method.toLowerCase() !== "subs" ? parseCleanMethod(rec.method) : null;
+      const subs = rec.kind === "subs" || rec.subs === true || (typeof rec.method === "string" && rec.method.toLowerCase() === "subs");
       out.push({
         bbox: [box[0] as number, box[1] as number, box[2] as number, box[3] as number],
         ...(start !== null ? { start } : {}),
         ...(end !== null ? { end } : {}),
         ...(method !== null ? { method } : {}),
         ...(typeof rec.id === "string" ? { id: rec.id } : {}),
+        ...(subs ? { subs: true } : {}),
       });
     }
   }
@@ -130,6 +142,32 @@ registerTool("clean_footage", async ({ app, args, projectId }) => {
     reset: args.reset === true,
     chunkSeconds: typeof args.chunk_seconds === "number" ? args.chunk_seconds : undefined,
   };
-  const items = await cleanProjectMedia(app, projectId, req);
-  return text(JSON.stringify({ items }, null, 2));
+  const started = await startClean(app, projectId, req);
+  const said = started.joined ? "the same clean was already running: joined it" : started.replaced ? "replaced the clean that was running (its finished chunks are reused)" : null;
+  // Waits for the clean to end, or `QUICK_MS`, whichever comes first.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const ended = await Promise.race([
+    started.run.then(
+      (items) => ({ items }),
+      (error: unknown) => ({ error: diag.messageOf(error) }),
+    ),
+    new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), cleanTiming.quickMs))),
+  ]);
+  clearTimeout(timer);
+  if (ended !== null && "error" in ended) throw new Error(ended.error);
+  if (ended !== null) return text(JSON.stringify({ ...(said === null ? {} : { note: said }), items: ended.items }, null, 2));
+  return text(JSON.stringify({ running: started.key, ...(said === null ? {} : { note: said }), now: runningLine(app.store.home, started.key), next: 'It runs in the background, carried on through a restart. Go on with other work; wait {for: ["clean"]} gives its results (cleaned media, notes) when it ends.' }, null, 2));
 });
+
+/** How long clean_footage waits for a clean to end before answering with its job (tests shorten it). */
+export const cleanTiming = { quickMs: 60_000 };
+
+/** A running clean in a line: its share done, chunks and time left (jobs.ts `chunkProgress`). */
+function runningLine(home: string, key: string): string {
+  const job = jobs.get(home, key);
+  const now = job === undefined ? null : jobs.chunkProgress(job);
+  const chunks = now?.chunks ? `, ${now.chunks.done} of ${now.chunks.total} chunks cleaned` : "";
+  const left = now?.eta_s !== undefined ? `, ${progress.about(now.eta_s * 1000)} left` : "";
+  const percent = typeof job?.args.percent === "number" ? job.args.percent : Math.round((now?.fraction ?? 0) * 100);
+  return `${job?.step ?? "cleaning"}: ${percent}%${chunks}${left}`;
+}

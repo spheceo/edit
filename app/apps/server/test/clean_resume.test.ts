@@ -100,7 +100,7 @@ test("a clean here cut off by a restart carries on under its ticket, with the op
   }
 }, 30_000);
 
-test("a clean here with nothing to carry it on (the agent's, an older Edit's) is crossed off with one line, never 'starting again' too", async () => {
+test("a clean here with nothing to carry it on (a /clean/remove request's, an older Edit's) is crossed off with one line, never 'starting again' too", async () => {
   const f = fixtureHome("clean-resume-gone");
   try {
     const id = await project(f, f.dir + "/source.mp4");

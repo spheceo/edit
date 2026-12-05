@@ -201,9 +201,13 @@ function background(projectId: string): { background?: string } {
   return said === "" ? {} : { background: said };
 }
 
-const WORK: readonly progress.Work[] = ["smooth", "map", "watch", "export", "import", "link"];
-/** Work the wait tool waits on that keeps its own state, not progress.ts's: effects' renders under way, footage being cleaned (#98). */
-const ALSO = ["render", "clean"] as const;
+const WORK: readonly progress.Work[] = ["smooth", "map", "watch", "export", "import", "link", "clean"];
+/**
+ * Work the wait tool waits on that keeps its own state, not progress.ts's: effects' renders under way (#98). A clean
+ * clean_footage started is progress.ts's `clean` (#90); one it didn't (`edit clean`, a clean carried on after a
+ * restart) is read from its job row (`cleaningLine`).
+ */
+const ALSO = ["render"] as const;
 type Also = (typeof ALSO)[number];
 
 /** A project's removal of burned-in text under way (its `clean:` job, clean.ts) in words with how far it's got, or null. */
@@ -232,7 +236,7 @@ async function waitTool({ app, args, projectId }: ToolCall): Promise<Content[]> 
   const others: readonly Also[] = named.length === 0 ? ALSO : also;
   // Each looked at again while the wait runs only when it was under way as it began: the removal's state is a read of the job table.
   const rendersOn = others.includes("render") && effectRenders.renderingLine(projectId) !== null;
-  const cleanOn = others.includes("clean") && cleaningLine(app, projectId) !== null;
+  const cleanOn = kinds.includes("clean") && progress.summary(projectId, ["clean"]) === null && cleaningLine(app, projectId) !== null;
   const rendering = () => (rendersOn ? effectRenders.renderingLine(projectId) : null);
   const cleaning = () => (cleanOn ? cleaningLine(app, projectId) : null);
   // An export the registry holds that progress never heard of (one carried on after a restart, Nov 8: the agent was told
@@ -262,7 +266,9 @@ async function waitTool({ app, args, projectId }: ToolCall): Promise<Content[]> 
   // Its turn's agent slot lent meanwhile (agent_slots.ts, #48).
   const done = await whileWaiting(projectId, () => progress.waitFor(projectId, kinds, most * 1000, busy), [...kinds, ...others].join(", ") || "its work");
   const waited = `${Math.round((progress.timing.now() - started) / 1000)} s`;
-  if (done) return text(`done (waited ${waited}; it was ${before})`);
+  // A clean's results come with its end (clean_footage answers with its job when it runs long, #90).
+  const cleaned = kinds.includes("clean") && before.includes("footage cleaning") ? clean.cleanOutcome(app.store.home, projectId) : null;
+  if (done) return text(`done (waited ${waited}; it was ${before})${cleaned === null ? "" : `; ${cleaned}`}`);
   const still = running();
   if (progress.linking(projectId, kinds)) return text(`still running after ${waited}: ${still ?? before}. ${progress.LINK_WAIT}`);
   return text(`still running after ${waited}: ${still ?? before}. Go on with other work, or wait once more for that long.`);

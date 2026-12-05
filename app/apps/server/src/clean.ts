@@ -36,14 +36,28 @@
 // What was made from the footage counts too (#63, `derivedOf`): the stretches given to an effect (effect_footage,
 // effect_picture: the folder's `.sources.json`) and the frames grabbed as stills (named with their source: stills.ts)
 // are cleaned with what the clips play. As the clean ends, each such still is grabbed again from the cleaned copy and
-// its clips moved onto it; an effect whose footage is from before the clean, or a still with no record of its source,
-// is listed in the notes, and in the agent's media list while it stays so (`staleNote`).
+// its clips moved onto it, and each effect's footage or frame is given to it again from the copy under its own name
+// (Dec 5: it was only listed, for the agent to give again by hand), which renders it again; one the copy isn't clean
+// through, or a still with no record of its source, is listed in the notes, and in the agent's media list while it
+// stays so (`staleNote`).
 //
 // A clean cut off by a restart or an update carries on by itself (#72, `resumeHere`): its job row keeps what it was
 // asked, each footage's options as first worked out and the footage finished, so it goes on under the same ticket
 // (`edit clean --wait` waits through the restart) and the engine reuses every chunk it finished. Its chunks are kept
 // through cache passes (cache_cleanup.ts), and it's refused as it starts when it won't fit (`roomForClean`), not at
 // its import an hour on.
+//
+// The agent's clean runs as a job too (#90, `startClean`): clean_footage answers at once when it runs long, `wait`
+// follows it (progress.ts "clean") to its results (`cleanOutcome`), and a restart carries it on. Dec 4-5, czs45: the
+// tool call held the whole clean, was cut off at 15 minutes, and the agent's next call cancelled the one before it, four
+// times running; the reset it asked for was never saved (options were saved only as a run ended), so a later call merged
+// with the pass it meant to undo and reused all 202 of that pass's chunks. What's asked is saved as a run starts now, a
+// run writes only its own job row (`args.run`: a replaced run had settled its successor's "failed: cancelled"), and a
+// cancel says its cause.
+//
+// A clip a clean moved onto a cleaned copy and put back on the original since stays there (#91, `putBack`): no later
+// clean moves it, the follow-up doesn't clean for it, and the clean's notes say what it moved and what it left. The
+// script's checks count a cleaned copy as its original (project.ts `footageIds`).
 //
 // A cancel is kept here, not only told to the engine once: a run the engine hadn't registered yet (queued for a
 // worker, or starting between files) missed it and ran on with no job listed (#66's stray workers), so it's said again
@@ -84,7 +98,9 @@ import {
   type CleanSmoothOptions,
 } from "./native/index.ts";
 import { join } from "./paths.ts";
+import * as progress from "./progress.ts";
 import { fps, mediaOf, reusedMedia } from "./project.ts";
+import { stableStringify } from "./stable.ts";
 import * as stills from "./stills.ts";
 import * as storage from "./storage.ts";
 import * as tools from "./tools.ts";
@@ -97,6 +113,10 @@ const CHUNKS_DIR = "clean-chunks";
 const activeCleansByWorkDir = new Map<string, { jobKey: string; done: Promise<void> }>();
 /** Each run's cancel by its job's key: a cancel stops every run of the key (`edit clean remove` beside a follow-up), not only the first asked. */
 const runsByKey = new Map<string, Set<() => void>>();
+/** Each run's end by its job's key, for a newer ask to wait on before it starts (`startClean`). */
+const endsByKey = new Map<string, Set<Promise<unknown>>>();
+/** Why a run was cancelled, by its run id, when it wasn't a person's Stop (said in its job row, #90). */
+const causes = new Map<string, string>();
 
 export interface CleanState {
   version: 2;
@@ -188,9 +208,12 @@ export function parseRangeSpec(raw: string): CleanRangeOverride {
 export function parseCustomRegionSpec(raw: string): CleanCustomRegion {
   let lhs = raw.trim();
   let method: CleanMethod | null = null;
+  // `=subs`: subtitles in the box, their letters filled one by one (#70; edit-clean `parse_custom_region`).
+  let subs = false;
   const eq = lhs.lastIndexOf("=");
   if (eq >= 0) {
-    method = parseCleanMethod(lhs.slice(eq + 1));
+    if (lhs.slice(eq + 1).trim().toLowerCase() === "subs") subs = true;
+    else method = parseCleanMethod(lhs.slice(eq + 1));
     lhs = lhs.slice(0, eq).trim();
   }
   let start: number | null = null;
@@ -207,13 +230,14 @@ export function parseCustomRegionSpec(raw: string): CleanCustomRegion {
   }
   const nums = lhs.split(",").map((p) => Number(p.trim()));
   if (nums.length !== 4 || nums.some((n) => !Number.isFinite(n)) || nums[2]! <= nums[0]! || nums[3]! <= nums[1]!) {
-    throw new Error(`invalid box '${raw}' (expected x0,y0,x1,y1[@start-end][=method])`);
+    throw new Error(`invalid box '${raw}' (expected x0,y0,x1,y1[@start-end][=method|=subs])`);
   }
   return {
     bbox: [nums[0]!, nums[1]!, nums[2]!, nums[3]!],
     ...(start !== null ? { start } : {}),
     ...(end !== null ? { end } : {}),
     ...(method !== null ? { method } : {}),
+    ...(subs ? { subs } : {}),
   };
 }
 
@@ -524,6 +548,58 @@ function mergeOptions(prev: CleanRemoveOptions | undefined, next: CleanProjectAr
   };
 }
 
+/** Saves `asked` as the footage's options in its clean state (when it has one: detected), unless they're saved already. */
+function saveAsked(srcPath: string, asked: CleanRemoveOptions): void {
+  const state = readState(srcPath);
+  if (state === null || stableStringify(state.options ?? null) === stableStringify(asked)) return;
+  writeState(srcPath, { ...state, options: asked });
+}
+
+/** The agent's clean runs started here, by job key: what each was asked (as JSON) and what it comes to. */
+const agentRuns = new Map<string, { request: string; run: Promise<CleanProjectItemResult[]> }>();
+
+/**
+ * The agent's clean of a project (clean_footage, #90), started in the background under a ticket, so it isn't tied to
+ * the tool call (one that outlived the call's 15 minutes was cut off, and the next call cancelled the one before it,
+ * four times running on czs45), `wait {for: ["clean"]}` follows it, and a restart carries it on (`resumeHere`). The
+ * same ask while it runs joins it; another replaces it (its row says so, its chunks kept for this one to reuse), once
+ * its engine has stopped. A clean the farm runs for the project isn't replaced from here: it's said instead.
+ */
+export async function startClean(app: App, projectId: string, args: CleanProjectArgs): Promise<{ key: string; run: Promise<CleanProjectItemResult[]>; joined: boolean; replaced: boolean }> {
+  const key = jobs.keyOf("clean", projectId);
+  const request = stableStringify(args);
+  const going = agentRuns.get(key);
+  if (going !== undefined && going.request === request) return { key, run: going.run, joined: true, replaced: false };
+  let replaced = false;
+  const home = app.store.home;
+  if (jobs.owned(home, key) || (runsByKey.get(key)?.size ?? 0) > 0) {
+    if ((runsByKey.get(key)?.size ?? 0) === 0) throw new Error("a clean of this project is running on another machine: wait {for: [\"clean\"]} for it, or stop it in Edit first");
+    const row = jobs.get(home, key);
+    if (typeof row?.args.run === "string") causes.set(row.args.run, "replaced by a newer clean_footage call (its finished chunks kept)");
+    for (const abort of runsByKey.get(key) ?? []) abort();
+    // Ends as each of those runs ends: its engine stops at the next frame and its workers exit.
+    await Promise.allSettled([...(endsByKey.get(key) ?? [])]);
+    replaced = true;
+  }
+  const run = cleanProjectMedia(app, projectId, args, undefined, crypto.randomUUID());
+  const entry = { request, run };
+  agentRuns.set(key, entry);
+  void run.then(
+    () => agentRuns.get(key) === entry && agentRuns.delete(key),
+    () => agentRuns.get(key) === entry && agentRuns.delete(key),
+  );
+  return { key, run, joined: false, replaced };
+}
+
+/** What `wait` says of a project's clean as it ends (edit_tools.ts `waitTool`): its results, or why it failed. */
+export function cleanOutcome(home: string, projectId: string): string | null {
+  const job = jobs.get(home, jobs.keyOf("clean", projectId));
+  if (job === undefined || jobs.live(job)) return null;
+  if (job.state === "failed") return `the clean failed: ${job.error ?? "no reason given"}`;
+  const items = Array.isArray(job.args.items) ? (job.args.items as CleanProjectItemResult[]) : [];
+  return `the clean: ${JSON.stringify(items.map(({ originalMediaId, cleanedMediaId, name, clipsUpdated, chunksReused, chunksCleaned, notes }) => ({ originalMediaId, cleanedMediaId, name, clipsUpdated, chunksReused, chunksCleaned, ...(notes ? { notes } : {}) })))}`;
+}
+
 /** Seconds either side of a played range the engine cleans too (clean.rs `USED_MARGIN_SECONDS`). */
 const USED_MARGIN = 2;
 /** Times a footage is cleaned again in one job because clips were cut in past what it cleaned while it ran. */
@@ -566,6 +642,16 @@ export function cleanThrough(media: Pick<Media, "cleaned_from" | "cleaned_ranges
 /** How long a project's saves settle before footage cut in past a clean is cleaned (a trim is several saves). */
 const FOLLOW_SETTLE_MS = 60_000;
 
+/**
+ * The clips of `original` a clean once moved onto a cleaned copy of it (`Media::moved_clips`), on the original again:
+ * put back there on purpose (#91: czs45's 1:41-1:57, back on the original as its cleaned copy had stale patches, was
+ * moved onto a copy again by the next clean that landed, the patches back under the agent's tight blurs).
+ */
+export function putBack(project: Project, original: string): Set<string> {
+  const moved = new Set(project.media.flatMap((one) => (one.cleaned_from === original ? (one.moved_clips ?? []) : [])));
+  return new Set(project.clips.filter((clip) => clip.type === "video" && clip.media === original && moved.has(clip.id)).map((clip) => clip.id));
+}
+
 /** The originals whose cleaned copy a clip of `project` plays outside where it's clean (`cleanThrough`). */
 export function playedUncleaned(project: Project): string[] {
   const partly = project.media.filter((one) => one.cleaned_from);
@@ -576,8 +662,10 @@ export function playedUncleaned(project: Project): string[] {
   // Only what shows counts: a stretch covered by a clip above is no matter until it's uncovered.
   for (const media of partly) {
     if (project.clips.some((clip) => clip.type === "video" && clip.media === media.id && piecesOf(project, clip, covers, rate).some((piece) => !cleanThrough(media, piece.from, piece.to)))) out.add(media.cleaned_from!);
-    // A clip cut in from the original itself since (its clips were all moved onto the cleaned copy).
-    if (project.clips.some((clip) => clip.type === "video" && clip.media === media.cleaned_from && piecesOf(project, clip, covers, rate).length > 0)) out.add(media.cleaned_from!);
+    // A clip cut in from the original itself since (its clips were all moved onto the cleaned copy); one a clean moved
+    // onto a copy before and put back on the original since stays there on purpose (#91).
+    const back = putBack(project, media.cleaned_from!);
+    if (project.clips.some((clip) => clip.type === "video" && clip.media === media.cleaned_from && !back.has(clip.id) && piecesOf(project, clip, covers, rate).length > 0)) out.add(media.cleaned_from!);
   }
   return [...out];
 }
@@ -710,15 +798,15 @@ export interface Carried {
  * footage cut in since its clean) goes on in the background as it was asked, under the same job and ticket, so
  * `edit clean --wait` follows it on: each footage with the options it first worked out (`plan`: `--reset` or merged
  * with what was saved, never merged twice), the footage it finished kept, and every chunk the engine finished reused
- * (they stay in the source's chunk folder, `chunkDirOf`). One without a ticket (the agent's tool, whose call ended with
- * the restart) is crossed off: the agent asks again if it still wants it, its chunks reused all the same.
+ * (they stay in the source's chunk folder, `chunkDirOf`); the agent's (`startClean`) has one too. One without a ticket
+ * (a `/clean/remove` request, whose call ended with the restart) is crossed off, its chunks reused when asked again.
  */
 export function resumeHere(app: App, job: jobs.Job): void {
   const live = app.store.get(job.project);
   if (live === null) throw new jobs.Gone("the project is gone");
   const { ticket, request, plan, items, done, passes, again } = job.args;
   if (typeof ticket !== "string" || request === null || typeof request !== "object") {
-    throw new jobs.Gone("its caller (the agent's tool, or an Edit before Dec 4) ended with the restart; asked again, it reuses every chunk it made");
+    throw new jobs.Gone("its caller (`/clean/remove`'s request, or an Edit before Dec 5) ended with the restart; asked again, it reuses every chunk it made");
   }
   const asked = request as CleanProjectArgs;
   // What it cleans, decided here: footage since removed, or no clip playing any, leaves nothing to carry on.
@@ -765,14 +853,30 @@ export async function cleanProjectMedia(
   const done: string[] = [...(carried?.done ?? [])];
   const passes = new Map<string, number>(Object.entries(carried?.passes ?? {}));
   const again: string[] = [...(carried?.again ?? [])];
+  // This run's own id in its row: only the run whose row it is writes to it (a run replaced by a newer one under the
+  // same key ended by settling the newer one's row "failed: cancelled", #90).
+  const runId = ticket ?? crypto.randomUUID();
   const jobKey = jobs.begin(
     app.store.home,
     "clean",
     projectId,
-    { files: targets.length, ticket, ...(ticket ? { request: args, plan, items: carried?.items ?? [], done, passes: Object.fromEntries(passes), again } : {}) },
+    { files: targets.length, ticket, run: runId, ...(ticket ? { request: args, plan, items: carried?.items ?? [], done, passes: Object.fromEntries(passes), again } : {}) },
     "",
     `cleaning ${targets.length} file${targets.length === 1 ? "" : "s"}`,
   );
+  const mine = () => jobs.get(app.store.home, jobKey)?.args.run === runId;
+  const note = (fields: Record<string, unknown>) => {
+    if (mine()) jobs.patch(app.store.home, jobKey, fields);
+  };
+  // Followed by the agent's `wait` (progress.ts), its share done as the engine says it.
+  progress.begin("clean", projectId, runId, 1);
+  let ending: () => void = () => {};
+  const ended = new Promise<void>((resolve) => {
+    ending = resolve;
+  });
+  const ends = endsByKey.get(jobKey) ?? new Set<Promise<unknown>>();
+  endsByKey.set(jobKey, ends);
+  ends.add(ended);
   // Kept, and told the engine again each second until this run ends (see the top).
   let cancelled = false;
   let nudging: ReturnType<typeof setInterval> | undefined;
@@ -812,7 +916,7 @@ export async function cleanProjectMedia(
     const before = done.length;
     const finish = (id: string) => {
       if (!done.includes(id)) done.push(id);
-      if (ticket) jobs.patch(app.store.home, jobKey, { done });
+      if (ticket) note({ done });
     };
     for (let i = 0; i < queue.length; i++) {
       if (isAborted()) throw new Error("cancelled");
@@ -821,12 +925,15 @@ export async function cleanProjectMedia(
       const prevState = readState(srcPath);
       const merged = plan[original.id] ?? mergeOptions(prevState?.options, given);
       plan[original.id] = merged;
-      if (ticket) jobs.patch(app.store.home, jobKey, { media: original.id, plan });
+      if (ticket) note({ media: original.id, plan });
 
       // Ensure detections exist before deciding if there's anything to clean.
       const det = prevState?.detections
         ? { detections: prevState.detections }
         : await detectFile(srcPath, { jobKey });
+      // What's asked is saved as it starts, not only as it ends (#90): a reset cut off by a cancel or a timeout left
+      // the options of the pass before it saved, and the next call merged with those, every chunk of that pass reused.
+      saveAsked(srcPath, merged);
 
       if (det.detections.length === 0 && (merged.custom_regions?.length ?? 0) === 0) {
         finish(original.id);
@@ -891,7 +998,7 @@ export async function cleanProjectMedia(
       let started = false;
       let cleaned: CleanOutput;
       // This file's progress starts afresh (jobs.ts `chunkProgress`): none of the last file's counts carried over.
-      jobs.patch(app.store.home, jobKey, { fraction: undefined, chunks_done: undefined, chunks_total: undefined, chunks_since_ms: undefined, chunks_from: undefined });
+      note({ fraction: undefined, chunks_done: undefined, chunks_total: undefined, chunks_since_ms: undefined, chunks_from: undefined });
       try {
         cleaned = await trace.within(job, () =>
           cleanFile(srcPath, outPath, run, {
@@ -905,15 +1012,16 @@ export async function cleanProjectMedia(
             ...(used.length > 0 ? { used } : {}),
             onProgress: (fraction, chunks) => {
               const percent = Math.floor(100 * (before + i + fraction) / (before + queue.length));
+              progress.step("clean", projectId, runId, (before + i + fraction) / (before + queue.length), 1);
               // The engine's first word comes as its chunks start (the model and GPU ready): time left is measured from there.
               const start = started ? {} : { chunks_since_ms: Date.now(), chunks_from: fraction };
               started = true;
               if (percent !== lastPercent || (chunks !== null && chunks.done !== lastDone) || "chunks_from" in start) {
                 lastPercent = percent;
                 lastDone = chunks?.done ?? lastDone;
-                jobs.patch(app.store.home, jobKey, { percent, fraction, ...start, ...(chunks !== null ? { chunks_done: chunks.done, chunks_total: chunks.total } : {}) });
+                note({ percent, fraction, ...start, ...(chunks !== null ? { chunks_done: chunks.done, chunks_total: chunks.total } : {}) });
               }
-              jobs.progressed(app.store.home, jobKey);
+              if (mine()) jobs.progressed(app.store.home, jobKey);
             },
           }),
         );
@@ -925,7 +1033,14 @@ export async function cleanProjectMedia(
         releaseWorkDir();
       }
 
-      const { importedId, clipsUpdated, notCovered } = await adoptCleaned(app, projectId, original, { path: cleaned.output }, used, srcPath);
+      // A copy that didn't go in is no one's: gone with the failure, not left in `cleaned/` (Dec 4, nggty: 847 MB).
+      const adopted = await adoptCleaned(app, projectId, original, { path: cleaned.output }, used, srcPath).catch(async (error: unknown) => {
+        const held = app.store.get(projectId)?.project.media.some((one) => one.path === cleaned.output) ?? false;
+        if (!held) await fs.promises.rm(cleaned.output, { force: true });
+        throw error;
+      });
+      const { importedId, clipsUpdated, notCovered, moved, stayed } = adopted;
+      notes.push(...movedNotes(original.id, importedId, moved, stayed));
       notes.push(...(await afterClean(app, projectId, original, importedId, cleaned.output, derived)));
       for (const note of notes) diag.info("clean", `${projectId} ${original.id}: ${note}`);
 
@@ -952,18 +1067,29 @@ export async function cleanProjectMedia(
         ...(cleaned.encoder ? { encoder: cleaned.encoder } : {}),
         ...(notes.length > 0 ? { notes } : {}),
       });
-      if (ticket) jobs.patch(app.store.home, jobKey, { items: results, passes: Object.fromEntries(passes), again });
+      if (ticket) note({ items: results, passes: Object.fromEntries(passes), again });
       if (!again.includes(original.id)) finish(original.id);
     }
-    if (ticket) jobs.settle(app.store.home, jobKey, "done", { args: { items: results, percent: 100 } });
-    else jobs.end(app.store.home, jobKey);
+    if (mine()) {
+      if (ticket) jobs.settle(app.store.home, jobKey, "done", { args: { items: results, percent: 100 } });
+      else jobs.end(app.store.home, jobKey);
+    }
     job.end();
+    progress.end("clean", projectId, runId);
     return results;
   } catch (error) {
-    jobs.settle(app.store.home, jobKey, "failed", { error: diag.messageOf(error) });
+    // A cancel says why (a newer ask, or a person's Stop), never a bare "cancelled" (#90).
+    const said = diag.messageOf(error);
+    const why = said === "cancelled" || isAborted() ? `cancelled: ${causes.get(runId) ?? "stopped"}` : said;
+    if (mine()) jobs.settle(app.store.home, jobKey, "failed", { error: why });
     job.fail(error);
-    throw error;
+    progress.end("clean", projectId, runId, false);
+    throw why === said ? error : new Error(why);
   } finally {
+    causes.delete(runId);
+    ends.delete(ended);
+    if (ends.size === 0 && endsByKey.get(jobKey) === ends) endsByKey.delete(jobKey);
+    ending();
     clearInterval(nudging);
     if (signal !== undefined) signal.removeEventListener("abort", onAbort);
     runs.delete(onAbort);
@@ -1076,8 +1202,21 @@ async function afterClean(app: App, projectId: string, original: Media, cleanedI
     if (one.from === cleanedId) continue;
     if (one.kind === "effect") {
       const picture = one.start === one.end;
-      const as = JSON.stringify(one.file!.replace(/\.[A-Za-z0-9]+$/u, ""));
-      notes.push(`effect ${one.effect} (${one.media}): its ${one.file} is ${one.from} ${picture ? `at ${clock(one.start)}` : `${clock(one.start)}–${clock(one.end)}`} from before the clean, still showing what was removed: give it again from ${cleanedId} (${picture ? `effect_picture, time ${one.start.toFixed(2)}` : `effect_footage, start ${one.start.toFixed(2)}, end ${one.end.toFixed(2)}`}, as ${as}) and render it`);
+      const stem = one.file!.replace(/\.[A-Za-z0-9]+$/u, "");
+      const where = picture ? `at ${clock(one.start)}` : `${clock(one.start)}–${clock(one.end)}`;
+      // Given again from the cleaned copy, under its own name (#63: a desktop graphic's player kept the logo and the
+      // tape's subtitles into the review); its folder changing renders the effect again (effects.ts `watch`).
+      if (cleanThrough(copy, one.start, one.end)) {
+        try {
+          if (picture) await effects.give(app, projectId, one.effect!, cleanedId, one.start, stem);
+          else await effects.giveFootage(app, projectId, one.effect!, cleanedId, one.start, one.end, stem);
+          notes.push(`effect ${one.effect} (${one.media}): its ${one.file} (${one.from} ${where}) given again from the cleaned ${cleanedId}; it renders again by itself`);
+          continue;
+        } catch (error) {
+          notes.push(`effect ${one.effect} (${one.media}): its ${one.file} couldn't be given again from ${cleanedId} (${diag.messageOf(error)})`);
+        }
+      }
+      notes.push(`effect ${one.effect} (${one.media}): its ${one.file} is ${one.from} ${where} from before the clean, still showing what was removed: give it again from ${cleanedId} (${picture ? `effect_picture, time ${one.start.toFixed(2)}` : `effect_footage, start ${one.start.toFixed(2)}, end ${one.end.toFixed(2)}`}, as ${JSON.stringify(stem)}) and render it`);
       continue;
     }
     const still = one.still!;
@@ -1153,7 +1292,7 @@ export async function adoptCleaned(
   cleaned: { path: string } | { made: Made },
   used: [number, number][],
   transcriptOf: string,
-): Promise<{ importedId: string; clipsUpdated: number; notCovered: number }> {
+): Promise<{ importedId: string; clipsUpdated: number; notCovered: number; moved: string[]; stayed: string[] }> {
   const outDir = join(app.store.uploadsDir(projectId), "cleaned");
   const cleanedPath = "path" in cleaned ? cleaned.path : cleaned.made.path;
   // Preserve the original's cached transcript/peaks on the cleaned copy (clock is identical).
@@ -1184,6 +1323,8 @@ export async function adoptCleaned(
   const cleanedIn = used.length > 0 ? used.map(([from, to]): [number, number] => [Math.max(0, from - USED_MARGIN), to + USED_MARGIN]) : null;
   let clipsUpdated = 0;
   let notCovered = 0;
+  const moved: string[] = [];
+  let stayed: string[] = [];
   const obsoleteFiles: string[] = [];
   await app.store.update(projectId, "clean", (project) => {
     const cleanMedia = project.media.find((m) => m.id === importedId);
@@ -1201,16 +1342,25 @@ export async function adoptCleaned(
       original.id,
       ...priorCleaned.map((m) => m.id),
     ]);
+    // A clip put back on the original after a clean moved it off stays on it (#91), and is said.
+    const back = putBack(project, original.id);
+    stayed = [...back];
     // Only a clip the new copy is clean through where it shows moves onto it: one cut in or trimmed out while this ran
     // (it can take hours) stays on what it played, clean or not, and this footage goes again for it. A stretch a clip
     // above covers isn't cleaned and doesn't count; uncovered later, it's found and cleaned (`playedUncleaned`).
     for (const clip of project.clips) {
-      if (clip.type !== "video" || !replaceable.has(clip.media)) continue;
+      if (clip.type !== "video" || !replaceable.has(clip.media) || back.has(clip.id)) continue;
       const pieces = piecesOf(project, clip, covers, rate);
       if (cleanedIn === null || pieces.every(({ from, to }) => cleanedIn.some(([a, b]) => a <= from + 0.05 && to <= b + 0.05))) {
         clip.media = importedId;
         clipsUpdated += 1;
+        moved.push(clip.id);
       } else notCovered += 1;
+    }
+    // What it moved, with what earlier copies did: a clip of them on the original again was put back on purpose.
+    if (cleanMedia !== undefined) {
+      const all = [...new Set([...priorCleaned.flatMap((m) => m.moved_clips ?? []), ...moved])].filter((id) => project.clips.some((clip) => clip.id === id));
+      if (all.length > 0) cleanMedia.moved_clips = all;
     }
     // Drop superseded prior cleaned copies that no clip references anymore so disk stays bounded.
     const stillUsed = new Set(project.clips.flatMap((c) => ("media" in c ? [c.media] : [])));
@@ -1232,7 +1382,16 @@ export async function adoptCleaned(
       // Best-effort cleanup of superseded cleaned file.
     }
   }
-  return { importedId, clipsUpdated, notCovered };
+  return { importedId, clipsUpdated, notCovered, moved, stayed };
+}
+
+/** What a clean says of the clips it moved and those it left on the original (#91). */
+export function movedNotes(original: string, copy: string, moved: readonly string[], stayed: readonly string[]): string[] {
+  const list = (ids: readonly string[]) => (ids.length <= 12 ? ids.join(", ") : `${ids.slice(0, 12).join(", ")} and ${ids.length - 12} more`);
+  return [
+    ...(moved.length > 0 ? [`moved onto ${copy}: ${list(moved)}`] : []),
+    ...(stayed.length > 0 ? [`left on ${original} as they were put back on it after an earlier clean: ${list(stayed)} (point them at ${copy} for the cleaned picture)`] : []),
+  ];
 }
 
 // ---------------------------------------------------------------------------

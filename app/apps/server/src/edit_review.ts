@@ -5,7 +5,7 @@
 
 import * as addons from "./addons.ts";
 import type { Clip, Project } from "./model.ts";
-import { clipEnd, duration as durationOf, footageMedia, fps as fpsOf, reusedSpans, trackOf } from "./project.ts";
+import { clipEnd, duration as durationOf, footageIds, footageMedia, fps as fpsOf, reusedSpans, trackOf } from "./project.ts";
 import { byteLength, charCount, chars, isAlphanumeric, round, splitWhitespace, toI64, trim } from "./rust.ts";
 import * as seams from "./seams.ts";
 import { soundSourceId } from "./music_removed.ts";
@@ -663,6 +663,7 @@ export function textNotSaid(project: Project, transcripts: Map<string, Transcrip
 export function offScript(project: Project, transcripts: Map<string, Transcript>): unknown[] {
   const fps = fpsOf(project);
   const base = project.tracks.find((track) => track.kind === "video")?.id;
+  const footageOf = footageIds(project);
   const issues: unknown[] = [];
   for (const block of project.script?.blocks ?? []) {
     if (block.kind !== "footage" || block.media == null) continue;
@@ -678,7 +679,7 @@ export function offScript(project: Project, transcripts: Map<string, Transcript>
     // where the last left off: the same moment played elsewhere doesn't count.
     // A recording without picture (a 911 call) plays as sound on any track.
     const call = project.media.find((media) => media.id === block.media)?.kind === "audio";
-    const footage = project.clips.filter((clip) => (clip.type === "audio" ? call && soundSourceId(project, clip.media) === block.media : clip.type === "video" && !call && clip.track === base && clip.media === block.media));
+    const footage = project.clips.filter((clip) => (clip.type === "audio" ? call && soundSourceId(project, clip.media) === block.media : clip.type === "video" && !call && clip.track === base && footageOf(clip.media) === footageOf(block.media!)));
     const span = (clip: Clip): [number, number] => {
       const from = clip.type === "video" || clip.type === "audio" ? clip.source_in : 0;
       const speed = clip.type === "video" || clip.type === "audio" ? clip.speed : 1;
@@ -752,6 +753,7 @@ export function offScript(project: Project, transcripts: Map<string, Transcript>
 export function scriptOrder(project: Project): unknown[] {
   const fps = fpsOf(project);
   const base = project.tracks.find((track) => track.kind === "video")?.id;
+  const footageOf = footageIds(project);
   // Each range's starts on the timeline, in the script's order.
   const ranges: { label: string; starts: number[] }[] = [];
   for (const block of project.script?.blocks ?? []) {
@@ -759,7 +761,7 @@ export function scriptOrder(project: Project): unknown[] {
     const offset = block.media_start ?? 0;
     const [from, to] = (block.cut ?? [block.start, block.end]).map((second) => second - offset) as [number, number];
     const starts = project.clips
-      .filter((clip) => clip.type === "video" && clip.track === base && clip.media === block.media && clip.source_in < to - 0.1 && clip.source_in + (clip.duration / fps) * clip.speed > from + 0.1)
+      .filter((clip) => clip.type === "video" && clip.track === base && footageOf(clip.media) === footageOf(block.media!) && clip.source_in < to - 0.1 && clip.source_in + (clip.duration / fps) * clip.speed > from + 0.1)
       .map((clip) => clip.start)
       .sort((a, b) => a - b);
     if (starts.length > 0) ranges.push({ label: block.label, starts });
@@ -877,20 +879,21 @@ export function footageAhead(project: Project, introEnd: number): unknown[] {
   const fps = fpsOf(project);
   const base = project.tracks.find((track) => track.kind === "video")?.id;
   const span = (clip: Clip): [number, number] => (clip.type === "video" ? [clip.source_in, clip.source_in + (clip.duration / fps) * clip.speed] : [0, 0]);
+  const footageOf = footageIds(project);
   // Where each script range first plays: its footage on the main track with its sound.
   const ranges = (project.script?.blocks ?? []).flatMap((block) => {
     if (block.kind !== "footage" || block.media == null) return [];
     const offset = block.media_start ?? 0;
     const [from, to] = (block.cut ?? [block.start, block.end]).map((second) => second - offset) as [number, number];
-    const plays = project.clips.filter((clip) => clip.type === "video" && clip.track === base && clip.media === block.media && span(clip)[0] < to - 0.1 && span(clip)[1] > from + 0.1 && project.clips.some((sound) => sound.type === "audio" && sound.media === clip.media && sound.start < clipEnd(clip) && clipEnd(sound) > clip.start && sound.volume_db > -30));
-    return plays.length === 0 ? [] : [{ label: block.label, media: block.media, from, to, at: Math.min(...plays.map((clip) => clip.start)) }];
+    const plays = project.clips.filter((clip) => clip.type === "video" && clip.track === base && footageOf(clip.media) === footageOf(block.media!) && span(clip)[0] < to - 0.1 && span(clip)[1] > from + 0.1 && project.clips.some((sound) => sound.type === "audio" && footageOf(sound.media) === footageOf(clip.media) && sound.start < clipEnd(clip) && clipEnd(sound) > clip.start && sound.volume_db > -30));
+    return plays.length === 0 ? [] : [{ label: block.label, media: footageOf(block.media), from, to, at: Math.min(...plays.map((clip) => clip.start)) }];
   });
   const issues: unknown[] = [];
   for (const clip of project.clips) {
     if (clip.type !== "video" || clip.start < introEnd) continue;
     const [from, to] = span(clip);
     // Every range that has this moment (a recap can be in two): the first to play decides.
-    const showing = ranges.filter((range) => range.media === clip.media && Math.min(range.to, to) - Math.max(range.from, from) > 0.5).sort((a, b) => a.at - b.at);
+    const showing = ranges.filter((range) => range.media === footageOf(clip.media) && Math.min(range.to, to) - Math.max(range.from, from) > 0.5).sort((a, b) => a.at - b.at);
     const later = showing[0];
     if (later === undefined || later.at <= clipEnd(clip) + 45 * fps) continue;
     issues.push({ kind: "footage_ahead", clip: clip.id, at: clip.start, shows: later.label, which_plays_at_seconds: round((later.at / fps) * 10) / 10, fix: "show what the video has reached instead (an earlier moment, a photo, a graphic): this footage only plays later" });

@@ -137,6 +137,8 @@ export interface CleanCustomRegion {
   end?: number | null;
   method?: CleanMethod | null;
   id?: string | null;
+  /** Subtitles inside the box: its letters filled one by one, as a detected subtitle span's (#70). */
+  subs?: boolean;
 }
 
 export interface CleanRemoveOptions {

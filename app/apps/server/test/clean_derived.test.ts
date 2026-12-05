@@ -1,5 +1,6 @@
 // A project clean cleans only what the edit shows and what was made from the footage, grabs its stills again from
-// the cleaned copy, says what else is stale (#63, #66), and a cancel the engine missed is said to it again (#66).
+// the cleaned copy, gives its effects their footage again from it, says what else is stale (#63, #66), and a cancel
+// the engine missed is said to it again (#66).
 
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
@@ -73,11 +74,15 @@ test("a clean leaves out what the zoom crops off, cleans what effects and stills
     expect(project.media.some((one) => one.id === "s")).toBe(false);
     expect(item!.notes).toEqual([
       "subs1: not visible in the edit (cropped by zoom), skipped",
+      `moved onto ${item!.cleanedMediaId}: a`,
       `s "freeze 5.00s from m.png": grabbed again from the cleaned footage as ${fresh.id}, its 1 clip moved onto it`,
-      `effect desk (e): its footage.mp4 is m 0:12.0–0:15.0 from before the clean, still showing what was removed: give it again from ${item!.cleanedMediaId} (effect_footage, start 12.00, end 15.00, as "footage") and render it`,
+      `effect desk (e): its footage.mp4 (m 0:12.0–0:15.0) given again from the cleaned ${item!.cleanedMediaId}; it renders again by itself`,
     ]);
-    // The agent's media list says so while it stays so.
-    expect(staleNote(project, project.media.find((one) => one.id === "e")!, effects.root(f.store, id))).toBe(` · footage.mp4 is m from before its clean (give it again from ${item!.cleanedMediaId})`);
+    // The effect's footage is the cleaned copy's now, under its own name, and nothing is stale.
+    const sources = JSON.parse(fs.readFileSync(join(effects.root(f.store, id), "desk", ".sources.json"), "utf8"));
+    expect(sources["footage.mp4"]).toEqual({ media: item!.cleanedMediaId, from: 12, to: 15 });
+    expect(fs.existsSync(join(effects.root(f.store, id), "desk", "footage.mp4"))).toBe(true);
+    expect(staleNote(project, project.media.find((one) => one.id === "e")!, effects.root(f.store, id))).toBe("");
     expect(staleNote(project, fresh, effects.root(f.store, id))).toBe("");
   } finally {
     f.cleanup();

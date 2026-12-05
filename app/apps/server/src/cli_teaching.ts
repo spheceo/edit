@@ -4,11 +4,13 @@
 // started its renders and kept its lock, #43). The server's side is teaching_read.ts; these only read, so none starts
 // an Edit (cli.ts `startsServer`):
 //
-//   chat <id|link> [--user] [--teaching] [--since 7d]
+//   chat <id|link> [--user] [--teaching] [--since 7d] [--last | -n N]
 //                         its agent's conversation, from the cloud's copy when the project isn't here (never opened,
 //                         never locked): the person's and the agent's words, the tool calls between counted; --user the
 //                         person's alone; --teaching every remember, save_to_library, draft_teaching, teach_drafted and
-//                         put-away call (those inside a batch too), with what it answered and the person's words kept
+//                         put-away call (those inside a batch too), with what it answered and the person's words kept;
+//                         --last the agent's latest message alone, whole; -n the last N messages (#97: every check of
+//                         how a turn ended dumped the whole history)
 //   lessons <channel|project> [<name>]
 //                         the channel's lessons (lane, version, last change and who, the channel's own or its group's),
 //                         effects and sounds (put-away ones too) and, for a project, its pending teaching draft with
@@ -25,7 +27,7 @@ import { duration } from "./cli_wait.ts";
 
 type Flags = ReturnType<typeof flags>;
 
-const CHAT_USAGE = "usage: edit chat <project|link> [--user] [--teaching] [--since 7d] [--json]";
+const CHAT_USAGE = "usage: edit chat <project|link> [--user] [--teaching] [--since 7d] [--last | -n N] [--json]";
 const LESSONS_USAGE = "usage: edit lessons <channel|project> [<name>] [--json] | edit lessons check <project> [--since 7d] [--json]";
 const CHANNEL_USAGE = "usage: edit channel <name|key> [--json]";
 
@@ -38,7 +40,7 @@ export async function run(args: string[]): Promise<void> {
     return;
   }
   if (command === "chat") {
-    checkFlags(given, ["user", "teaching", "since"], CHAT_USAGE);
+    checkFlags(given, ["user", "teaching", "since", "last", "n"], CHAT_USAGE);
     return chat(given);
   }
   if (command === "lessons") {
@@ -101,6 +103,18 @@ interface ChatAnswer {
 
 const WHO = { person: "Person", agent: "Agent", edit: "Edit" } as const;
 
+/**
+ * The messages `--last` and `-n` keep (#97): the agent's latest message alone, or the last `n`; all of them without
+ * either.
+ */
+export function lastOf<T extends { who: string }>(messages: readonly T[], last: boolean, n: number | null): T[] {
+  if (last) {
+    const latest = messages.findLast((one) => one.who === "agent");
+    return latest === undefined ? [] : [latest];
+  }
+  return n === null ? [...messages] : messages.slice(Math.max(0, messages.length - n));
+}
+
 /** The conversation, a message a paragraph: on a terminal the agent's answers cut to a line, the person's whole. */
 export function talkText(messages: readonly Said[], room = width()): string {
   return messages
@@ -128,18 +142,25 @@ export function callsText(calls: readonly Call[], room = width()): string {
 
 async function chat(given: Flags): Promise<void> {
   const [query] = given.rest;
-  if (query === undefined) throw new Error("usage: edit chat <id|link> [--user] [--teaching] [--since 7d]");
+  if (query === undefined) throw new Error(CHAT_USAGE);
+  const last = given.has("last");
+  const count = given.get("n");
+  if (count !== undefined && !/^[1-9]\d*$/u.test(count)) throw new Error("-n is how many of the last messages: a number");
+  if (last && (count !== undefined || given.has("user"))) throw new Error("--last is the agent's latest message: it goes without -n and --user");
   const found = await resolveProject(query);
   const since = sinceOf(given);
   const views = [...(given.has("user") ? ["user"] : []), ...(given.has("teaching") ? ["teaching"] : [])];
   const view = views.length === 0 ? "talk" : views.join(",");
-  const answer = await api<ChatAnswer>("GET", `/api/host/projects/${encodeURIComponent(found.id)}/chat?view=${view}${since > 0 ? `&since=${since}` : ""}`);
+  const asked = await api<ChatAnswer>("GET", `/api/host/projects/${encodeURIComponent(found.id)}/chat?view=${view}${since > 0 ? `&since=${since}` : ""}`);
+  const answer = asked.messages === undefined ? asked : { ...asked, messages: lastOf(asked.messages, last, count === undefined ? null : Number(count)) };
   print(given, answer, () => {
     const from = answer.from === "cloud" ? "the cloud's copy (not on this machine)" : "this machine";
     const lines = [`${answer.project.name} · ${answer.project.short} · its agent's chat from ${from}${answer.saved_ms === null ? "" : `, saved ${ago(answer.saved_ms)} ago`}`];
     if (answer.messages !== undefined) {
       const person = answer.messages.filter((one) => one.who === "person").length;
-      lines.push(answer.messages.length === 0 ? "No messages" : `${person} from the person${view === "talk" ? `, ${answer.messages.length - person} others` : ""}`, "", talkText(answer.messages));
+      // --last is read whole, wherever it's printed: it's the answer being checked.
+      if (last) lines.push("", answer.messages.length === 0 ? "No message from its agent" : talkText(answer.messages, Number.POSITIVE_INFINITY));
+      else lines.push(answer.messages.length === 0 ? "No messages" : `${person} from the person${view === "talk" ? `, ${answer.messages.length - person} others` : ""}${count === undefined ? "" : ` (the last ${answer.messages.length})`}`, "", talkText(answer.messages));
     }
     if (answer.calls !== undefined) {
       if (answer.messages !== undefined) lines.push("");

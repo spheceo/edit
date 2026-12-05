@@ -15,7 +15,7 @@ import { Agents, readChat as agentChat } from "../src/agent.ts";
 import * as channels from "../src/channels.ts";
 import { startsServer } from "../src/cli.ts";
 import { table } from "../src/cli_client.ts";
-import { callsText, channelText, checkText, matchChannel, talkText, taughtText, type Call, type Taught } from "../src/cli_teaching.ts";
+import { callsText, channelText, checkText, lastOf, matchChannel, talkText, taughtText, type Call, type Taught } from "../src/cli_teaching.ts";
 import * as claude from "../src/claude.ts";
 import * as cloud from "../src/cloud.ts";
 import { Cloud } from "../src/cloud_projects.ts";
@@ -196,6 +196,48 @@ test("a chat is read without opening its project: this machine's, the cloud's ne
   } finally {
     cleanup();
   }
+});
+
+test("a chat held here with no turn running is read only when nothing kept is newer: never half an answer the turn went on from (#97)", async () => {
+  const { app, store, home, cleanup } = fixtureHome("teaching-held", { machine: "this-mac" });
+  new Cloud(home, "this-mac").attach(store);
+  try {
+    accounts.signedInForTests(["edit.bodycam"]);
+    const id = store.create("zegcy", SIZE).project.id;
+    // Held in memory here since 20:38, mid-answer; the turn went on and its full report was kept at 20:52.
+    const at = (hh: number, mm: number) => Date.UTC(2026, 11, 4, hh, mm);
+    const half = { id: "a1", kind: "assistant", text: 'Item 4 is done: "AND THE…" now shows at 0:', at: at(20, 38), updated: at(20, 38) };
+    const held = { running: false, entries: [{ id: "u1", kind: "user", text: "Fix the four notes.", at: at(20, 30), updated: at(20, 30) }, half] };
+    const agents = app.agents as unknown as { chatLoaded: (project: string) => boolean; turn: (project: string) => typeof held };
+    agents.chatLoaded = (project) => project === id;
+    agents.turn = () => held;
+    const report = "All four notes are fixed: the title, the blur at 2:10, the music under the interview, and the end card.";
+    fs.writeFileSync(store.chatPath(id), chatFile([{ kind: "user", text: "Fix the four notes.", at: at(20, 30) }, { kind: "assistant", text: report, at: at(20, 38) }], at(20, 52)));
+    let read = await ask(app, "GET", `/api/host/projects/${id}/chat?view=talk`);
+    expect(read.body).toMatchObject({ from: "here", saved_ms: at(20, 52) });
+    expect((read.body.messages as { text: string }[]).at(-1)!.text).toBe(report);
+    // A turn running here: the chat as it is now, the answer still being written included.
+    held.running = true;
+    read = await ask(app, "GET", `/api/host/projects/${id}/chat?view=talk`);
+    expect((read.body.messages as { text: string }[]).at(-1)!.text).toBe(half.text);
+    // Idle again, and what's held is the newest (kept copies older): the held one.
+    held.running = false;
+    half.updated = at(21, 0);
+    read = await ask(app, "GET", `/api/host/projects/${id}/chat?view=talk`);
+    expect(read.body).toMatchObject({ from: "here", saved_ms: at(21, 0) });
+    expect((read.body.messages as { text: string }[]).at(-1)!.text).toBe(half.text);
+  } finally {
+    cleanup();
+  }
+});
+
+test("edit chat --last is the agent's latest message, -n the last N (#97)", () => {
+  const messages = [{ at: 1, who: "person", text: "a" }, { at: 2, who: "agent", text: "b" }, { at: 3, who: "person", text: "c" }] as const;
+  expect(lastOf(messages, true, null)).toEqual([messages[1]]);
+  expect(lastOf(messages, false, 2)).toEqual([messages[1], messages[2]]);
+  expect(lastOf(messages, false, 9)).toEqual([...messages]);
+  expect(lastOf(messages, false, null)).toEqual([...messages]);
+  expect(lastOf([messages[0]], true, null)).toEqual([]);
 });
 
 const FELONS = {

@@ -82,10 +82,11 @@ USAGE
                           Mark a note fixed (what changed), left open (why), or a question answered
   edit stills <id> <time> [<time> …] [--out <dir>]
                           Frames as they export, at full size, for approval: 14, 0:14, 1:02.5, 300f
-  edit chat <id|link> [--user] [--teaching] [--since 7d]
+  edit chat <id|link> [--user] [--teaching] [--since 7d] [--last | -n N]
                           Its agent's conversation, read only: from the cloud when it isn't here, never
                           opened or locked. --user: the person's words; --teaching: every remember, save,
-                          draft, teach and put-away call (in batches too), its answer and the words kept
+                          draft, teach and put-away call (in batches too), its answer and the words kept;
+                          --last: its agent's latest message, whole; -n: the last N messages
   edit lessons <channel|project> [<name>]
                           What a channel is taught: lessons (version, last change, channel or group),
                           effects and sounds (put away too), and a project's pending draft with what was

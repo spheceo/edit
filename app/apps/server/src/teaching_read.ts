@@ -306,11 +306,19 @@ export function chatSavedAt(text: string): number {
 export async function readChat(app: App, id: string): Promise<{ project: HostProject; from: From; saved_ms: number | null; entries: ChatEntry[] }> {
   const project = await projectRow(app, id);
   const agents = app.agents as AgentPanel;
-  // Held by this machine's agent (a turn may be under way): as it is now.
-  if (agents.chatLoaded?.(id) === true && agents.turn !== undefined) {
-    return { project, from: "here", saved_ms: Date.now(), entries: [...(agents.turn(id).entries as readonly ChatEntry[])] };
-  }
+  // A turn under way here: the chat as it is now, the answer still being written included.
+  const loaded = agents.chatLoaded?.(id) === true && agents.turn !== undefined ? agents.turn(id) : null;
+  if (loaded?.running === true) return { project, from: "here", saved_ms: Date.now(), entries: [...(loaded.entries as readonly ChatEntry[])] };
+  // Otherwise the newest copy, the one held in memory here only when nothing kept is newer. Dec 4, #97: `edit chat
+  // zegcy` at 22:10 ended on "Agent: Item 4 is done: "AND THE…" now shows at 0:", half an answer from 20:38, with no
+  // turn running; the chat held here was read as it was then, while the turn had gone on and its full report was in
+  // the newer copy kept since (which `--json --since 1d` read once the held one was let go).
   const found = await newer(app, app.store.chatPath(id), chatKey(id), chatSavedAt, id);
+  if (loaded !== null) {
+    const held = loaded.entries as readonly (ChatEntry & { updated?: number })[];
+    const heldAt = held.reduce((latest, one) => Math.max(latest, one.updated ?? one.at), 0);
+    if (found === null || chatSavedAt(found.text) < heldAt) return { project, from: "here", saved_ms: heldAt || null, entries: [...held] };
+  }
   if (found === null && project.here) throw notFound(`${project.name}'s agent hasn't been asked anything yet`);
   if (found === null) {
     const signedOut = !cloud.enabled() ? " (this machine isn't signed in, so the cloud's copy wasn't asked for: edit login)" : "";

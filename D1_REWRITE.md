@@ -231,20 +231,24 @@ attachments, and `waitUntil` work can be cancelled. So:
 ## The order of work
 
 0. **Stop wasting Convex calls** (a normal nightly, compatible with every installed build):
-   - [ ] **The agent's teaching cache.** `agent_library.ts` `refreshSkills` calls `edit.libraryVersion` once per skill
+   - [x] **The agent's teaching cache.** `agent_library.ts` `refreshSkills` calls `edit.libraryVersion` once per skill
      on every turn start, project open, channel page, lane refresh and teaching-gate wait, at most every 30 s per Edit
      (~1000 calls a minute on Dec 5; 2.6M of 3.8M). `libraryVersion` serves the item's **`current`** version
      (`edit.ts:1008`), and a saved version never changes. Cache each item's text keyed by environment, key and
      `current`, scoped to the list the person is currently allowed to read; drop it when the key is reused or the
      library is reset (`edit.ts:1191`). Only ask when `current` isn't held. The same cache for `effects.ts`,
      `teaching_read.ts`, `lanes.ts` and `fetchInto`, and `libraryVersions` asks only past the newest held.
-   - [ ] **Writer's list:** keep the full `writer:listScripts` answer for older builds (they rebuild their set from it
+   - [x] **Writer's list:** keep the full `writer:listScripts` answer for older builds (they rebuild their set from it
      and read `files` and `summary`); add a separate changes-since call with tombstones and a full resync for new
      builds.
-   - [ ] **Reviews:** keep `reviews:open` polling until there's a review-level change cursor (approval and deletion
+   - [x] **Reviews:** keep `reviews:open` polling until there's a review-level change cursor (approval and deletion
      don't move the note sequence, `reviews.ts:2318`).
-   - [ ] **The farm** calls `setAuth` again after each renewed sign-in (Dec 5: "Edit sign-in required" until restart).
-   - [ ] `relay-old-clients.test.ts` gets real response and failure fixtures from old builds, not just route names.
+   - [x] **The farm** calls `setAuth` again after each renewed sign-in (Dec 5: "Edit sign-in required" until restart).
+   - [x] `relay-old-clients.test.ts` gets real response and failure fixtures from old builds, not just route names.
+   - [ ] Deploy accounts' Convex to prod (`writer:scriptChanges` with its `changedAt` stamps, `edit:libraryVersionsSince`;
+     on dev since Dec 6): until then new builds fall back to the whole lists. Recording the fixtures found Convex
+     quotes a refused argument back with the relay's token; the relay now writes it out, so consider rotating
+     `CONVEX_SERVICE_TOKEN` once that nightly's relay is live.
 1. **Inventory and boundary:** Repack, Writer desktop and writer-relay inventoried; the preparatory nightly (farm,
    support, CLI through the relay); the relay's jobs, crons and cleanup through one backend module; the feedback site
    through the relay.

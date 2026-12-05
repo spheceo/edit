@@ -47,11 +47,19 @@ export const CHECK_MS = 20_000;
 
 // A verified browser login may replace a stale inherited token for Edit's
 // children only. Never change the user's shell or read their credentials.
+// An inherited token loses its whitespace on the way to them: `claude
+// setup-token` wraps its token at the terminal's width, so a pasted one
+// (a cloud machine's environment variable) carried a line break Claude
+// rejects as "Invalid auth token".
+const CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"];
 let storedLogin = false;
 export function useStoredLogin(value: boolean): void { storedLogin = value; }
 export function environment(from: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...from, DISABLE_AUTOUPDATER: "1" };
-  if (storedLogin) for (const key of ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]) delete env[key];
+  for (const key of CREDENTIALS) {
+    if (storedLogin) delete env[key];
+    else if (env[key] !== undefined) env[key] = env[key].replace(/\s+/gu, "");
+  }
   return env;
 }
 

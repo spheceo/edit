@@ -378,8 +378,10 @@ async function writerScriptInCloud(ref: string): Promise<string | null> {
   const exact = rows.filter((row) => row.id.toLowerCase() === low || shortId(row.id).toLowerCase() === low || row.title.trim().toLowerCase() === low);
   if (exact.length === 1) return exact[0]!.id;
   if (exact.length > 1 || low.length < 3) return null;
-  const partial = rows.filter((row) => row.id.toLowerCase().startsWith(low) || row.title.toLowerCase().includes(low));
-  return partial.length === 1 ? partial[0]!.id : null;
+  const prefix = rows.filter((row) => row.id.toLowerCase().startsWith(low) || shortId(row.id).toLowerCase().startsWith(low));
+  if (prefix.length > 0) return prefix.length === 1 ? prefix[0]!.id : null;
+  const title = rows.filter((row) => row.title.toLowerCase().includes(low));
+  return title.length === 1 ? title[0]!.id : null;
 }
 
 async function resolveWriterScriptHere(app: App, ref: string): Promise<WriterScriptRow | null> {

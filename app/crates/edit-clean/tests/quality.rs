@@ -679,7 +679,124 @@ fn a_moving_see_through_watermark_is_undone_not_smudged() {
     );
 }
 
-#[allow(dead_code)]
 fn span(start: f64, end: f64, bbox: Rect) -> Span {
     Span { start, end, bbox }
+}
+
+/// Mean absolute chroma error (Cb + Cr) of `got` against `want` over the chroma pairs of `r`.
+fn chroma_err(got: &Frame, want: &Frame, r: Rect) -> f64 {
+    let (mut s, mut n) = (0.0, 0usize);
+    for cy in r.1 / 2..r.3 / 2 {
+        for cx in r.0 / 2..r.2 / 2 {
+            let c = cy * got.w + cx * 2;
+            s += (f64::from(got.uv[c]) - f64::from(want.uv[c])).abs()
+                + (f64::from(got.uv[c + 1]) - f64::from(want.uv[c + 1])).abs();
+            n += 1;
+        }
+    }
+    s / n.max(1) as f64
+}
+
+/// #92: magenta, pink and purple captions left a coloured smear where they were. A caption with
+/// a soft glow, its box found short of its letters (as the luma-only scan found coloured ones,
+/// fixed in the engine's `nv12_scaled_bgra`): the fill leaves no more colour than for white.
+#[test]
+fn a_coloured_caption_leaves_no_tint() {
+    let (w, h) = (960, 540);
+    let n = 30;
+    let clean: Vec<Frame> = (0..n)
+        .map(|k| moving_scene(w, h, k as f64 / 15.0))
+        .collect();
+    let (core, bb) = letters(w, h, 250, 420, 14, 4, 21);
+    // A glow fading from half to nothing over 8 px round the letters.
+    let mut glow = vec![0f32; w * h];
+    for (i, &on) in core.iter().enumerate() {
+        if on {
+            let (x, y) = (i % w, i / w);
+            for yy in y.saturating_sub(8)..(y + 9).min(h) {
+                for xx in x.saturating_sub(8)..(x + 9).min(w) {
+                    let d =
+                        ((xx as f32 - x as f32).powi(2) + (yy as f32 - y as f32).powi(2)).sqrt();
+                    let a = (0.5 * (1.0 - d / 9.0)).max(0.0);
+                    let j = yy * w + xx;
+                    glow[j] = glow[j].max(a);
+                }
+            }
+        }
+    }
+    let caption = (bb.0 - 10, bb.1 - 10, bb.2 + 10, bb.3 + 10);
+    const SHORT: usize = 8;
+    let det = Detection {
+        kind: Kind::Subs,
+        id: "subs1".into(),
+        hash: "0".into(),
+        text: String::new(),
+        bbox: (bb.0 + SHORT, bb.1 + 2, bb.2 - SHORT, bb.3 - 2),
+        frame: (w, h),
+        pixels: vec![],
+        spans: vec![span(
+            0.0,
+            2.0,
+            (bb.0 + SHORT, bb.1 + 2, bb.2 - SHORT, bb.3 - 2),
+        )],
+        manual: false,
+    };
+    let mut results = vec![];
+    for (name, colour) in [
+        ("white", (235u8, 128u8, 128u8)),
+        ("magenta", (106, 200, 220)),
+        ("purple", (70, 190, 170)),
+    ] {
+        let frames: Vec<Frame> = clean
+            .iter()
+            .map(|f| {
+                let mut f = f.clone();
+                for (i, &a) in glow.iter().enumerate() {
+                    if a > 0.0 {
+                        let (x, y) = (i % w, i / w);
+                        f.y[i] = (f32::from(f.y[i]) * (1.0 - a) + f32::from(colour.0) * a) as u8;
+                        if x % 2 == 0 && y % 2 == 0 {
+                            let c = (y / 2) * w + x;
+                            f.uv[c] =
+                                (f32::from(f.uv[c]) * (1.0 - a) + f32::from(colour.1) * a) as u8;
+                            f.uv[c + 1] = (f32::from(f.uv[c + 1]) * (1.0 - a)
+                                + f32::from(colour.2) * a)
+                                as u8;
+                        }
+                    }
+                }
+                draw(&mut f, &core, colour, 1.0);
+                f
+            })
+            .collect();
+        let refs = [&det];
+        let plan = RemoveOptions::default().build_plan(&refs).unwrap();
+        let mut p =
+            FramePipeline::new((w, h), &[], &refs, plan, SmoothOptions::default(), None).unwrap();
+        let out = run(&mut p, &frames);
+        let tint = out
+            .iter()
+            .zip(&clean)
+            .map(|(o, c)| chroma_err(o, c, caption))
+            .sum::<f64>()
+            / n as f64;
+        let before = frames
+            .iter()
+            .zip(&clean)
+            .map(|(o, c)| chroma_err(o, c, caption))
+            .sum::<f64>()
+            / n as f64;
+        let luma = out
+            .iter()
+            .zip(&clean)
+            .map(|(o, c)| luma_err(o, c, caption))
+            .sum::<f64>()
+            / n as f64;
+        eprintln!("{name}: chroma before {before:.1} after {tint:.1}; luma after {luma:.1}");
+        results.push((tint, luma));
+    }
+    // A coloured caption leaves no more colour than a white one does.
+    for r in &results[1..] {
+        assert!(r.0 <= results[0].0 * 1.3 + 0.5, "{results:?}");
+    }
 }

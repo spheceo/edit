@@ -2217,26 +2217,43 @@ impl CornerReads {
     }
 }
 
-/// Fast text-box detection for timed subtitle scans (skips character recognition on Linux,
-/// uses fast Vision mode on macOS), mapped back to `frame`'s pixel coordinates.
-fn ocr_nv12_boxes(frame: &Frame, scan_w: usize, scan_h: usize) -> Result<Vec<TextBox>, String> {
+/// `frame` at `scan_w`×`scan_h` in colour, for the text finder. It was given the luma alone,
+/// where a purple or magenta caption over a mid-toned scene is the scene's grey: such captions
+/// were found in some frames and not others, short of their letters, and what was left was
+/// pulled into the fill as a coloured smear (#92, Dec 5: czs45 1:43, 1:50, zegcy 1:00–1:20).
+fn nv12_scaled_bgra(frame: &Frame, scan_w: usize, scan_h: usize) -> Vec<u8> {
+    let (w, h) = (frame.w, frame.h);
+    let has_uv = frame.uv.len() >= w * (h / 2);
     let mut bgra = Vec::with_capacity(scan_w * scan_h * 4);
-    if (scan_w, scan_h) == (frame.w, frame.h) {
-        for &y in &frame.y {
-            bgra.extend_from_slice(&[y, y, y, 255]);
-        }
-    } else {
-        for sy in 0..scan_h {
-            let fy = (sy * frame.h / scan_h).min(frame.h - 1);
-            let row = fy * frame.w;
-            for sx in 0..scan_w {
-                let fx = (sx * frame.w / scan_w).min(frame.w - 1);
-                let y = frame.y.get(row + fx).copied().unwrap_or(0);
-                bgra.extend_from_slice(&[y, y, y, 255]);
-            }
+    for sy in 0..scan_h {
+        let fy = (sy * h / scan_h.max(1)).min(h.saturating_sub(1));
+        for sx in 0..scan_w {
+            let fx = (sx * w / scan_w.max(1)).min(w.saturating_sub(1));
+            let yv = f32::from(frame.y.get(fy * w + fx).copied().unwrap_or(0));
+            let (cb, cr) = if has_uv {
+                let c = (fy / 2) * w + (fx & !1);
+                (
+                    f32::from(frame.uv.get(c).copied().unwrap_or(128)) - 128.0,
+                    f32::from(frame.uv.get(c + 1).copied().unwrap_or(128)) - 128.0,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let r = (yv + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+            let g = (yv - 0.344_136 * cb - 0.714_136 * cr)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let b = (yv + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+            bgra.extend_from_slice(&[b, g, r, 255]);
         }
     }
+    bgra
+}
 
+/// Fast text-box detection for timed subtitle scans/// Fast text-box detection for timed subtitle scans (skips character recognition on Linux,
+/// uses fast Vision mode on macOS), mapped back to `frame`'s pixel coordinates.
+fn ocr_nv12_boxes(frame: &Frame, scan_w: usize, scan_h: usize) -> Result<Vec<TextBox>, String> {
+    let bgra = nv12_scaled_bgra(frame, scan_w, scan_h);
     let (fw, fh) = (frame.w as f32, frame.h as f32);
     let mut out = Vec::new();
     #[cfg(target_os = "macos")]
@@ -2327,6 +2344,57 @@ fn hash_hex<T: Hash>(val: &T) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A purple caption whose brightness is the scene's (#92): the text finder sees it only in
+    /// colour.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_timed_scan_finds_a_caption_as_bright_as_the_scene_behind_it() {
+        let (w, h) = (640usize, 360usize);
+        let bytes = edit_render::text::bundled_font_bytes("GeistMono-SemiBold.ttf").unwrap();
+        let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).unwrap();
+        // A grey scene with some texture, luma ~110; the caption purple at luma ~110.
+        let mut f = Frame {
+            w,
+            h,
+            y: (0..w * h).map(|i| 104 + ((i * 7919) % 13) as u8).collect(),
+            uv: vec![128; w * h / 2],
+            pts: Time { value: 0, scale: 1 },
+        };
+        let (x0, base) = (110usize, 300usize);
+        let mut pen = x0 as f32;
+        for ch in "IS THIS HOUSE OKAY".chars() {
+            let (m, cov) = font.rasterize(ch, 30.0);
+            let left = (pen + m.xmin as f32).round() as usize;
+            let top = base - m.height - m.ymin.max(0) as usize;
+            for gy in 0..m.height {
+                for gx in 0..m.width {
+                    let a = f32::from(cov[gy * m.width + gx]) / 255.0;
+                    let (x, y) = (left + gx, top + gy);
+                    if a <= 0.0 || x >= w || y >= h {
+                        continue;
+                    }
+                    let c = (y / 2) * w + (x & !1);
+                    f.uv[c] = (128.0 * (1.0 - a) + 196.0 * a) as u8;
+                    f.uv[c + 1] = (128.0 * (1.0 - a) + 200.0 * a) as u8;
+                }
+            }
+            pen += m.advance_width;
+        }
+        let covers = |boxes: &[TextBox]| {
+            boxes
+                .iter()
+                .any(|b| b.x0 <= x0 + 20 && b.x1 >= pen as usize - 20 && b.y1 > 280 && b.y0 < 300)
+        };
+        let gray: Vec<u8> = f.y.iter().flat_map(|&v| [v, v, v, 255]).collect();
+        let luma_only = crate::text_model::boxes(&gray, w as u32, h as u32).unwrap();
+        assert!(
+            luma_only.is_empty(),
+            "the luma alone shows the caption: {luma_only:?}"
+        );
+        let found = super::ocr_nv12_boxes(&f, w, h).unwrap();
+        assert!(covers(&found), "{found:?}");
+    }
+
     use super::*;
 
     #[test]

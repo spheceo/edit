@@ -149,7 +149,7 @@ export function mayIdeas(found: Caller): boolean {
 export const NO_IDEAS = "Your account can't work on ideas yet: an admin can give you Interrogation or bodycam ideas at accounts.spheceo.com.";
 
 /** The ideas functions Edit calls, each as its kind. */
-const IDEA_FUNCTIONS = new Map([
+export const IDEA_FUNCTIONS = new Map([
   ["ideas:list", "query"],
   ["ideas:get", "query"],
   ["ideas:commit", "mutation"],

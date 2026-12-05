@@ -1,0 +1,195 @@
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { bodyKey } from "../../apps/relay/src/db/bodies";
+import type { D1, D1Statement } from "../../apps/relay/src/db/d1";
+import { decode } from "../../apps/relay/src/db/ids";
+import { local, type R2Like } from "../../apps/relay/src/db/local";
+import { insertOf, lineDifferences, lineOf, rowOf, SCHEMA, type Sql } from "../../apps/relay/src/db/rows";
+import { exportOf, readSnapshot, sha256, type Environment, type Snapshot } from "./snapshot";
+
+/**
+ * The loader and its diff (D1_REWRITE.md, "Proving the new backend: the
+ * loader"): one consistent Convex snapshot into D1, the Machines object's
+ * tables and R2, then compared field by field and hash by hash. The diff must
+ * be empty.
+ *
+ *   bun scripts/d1/load.ts --from dev --persist-to ~/.edit-mig-d1       # export dev (read only), load, diff
+ *   bun scripts/d1/load.ts --snapshot <unzipped export> [--persist-to <dir>]
+ *
+ * Into a local D1 and R2 (Miniflare, as `wrangler --local`: see
+ * apps/relay/src/db/local.ts); with no --persist-to, a fresh one under the
+ * system's temp dir, gone at the end.
+ *
+ * What's kept as exported (accounts' mamagi-copy.ts lessons): every `_id` and
+ * `_creationTime`; each table's number (`_tables`, and `_storage`'s from its
+ * ids), so new ids are of the same table and the way back imports under the
+ * same numbers; each field's text as written, so `6.0` stays a float64 and an
+ * int64 stays one. Each stored file's bytes go to R2 under an opaque,
+ * immutable key (`edit/projects/uploads/<storage id>`, bodies.ts), checked
+ * against the snapshot's SHA-256 and size before its row is written. Every
+ * row the loader writes is in the change log too (the triggers), so the log
+ * alone rebuilds the database (reverse.ts).
+ *
+ * It loads only into empty tables: the switch's delta copy is a later step.
+ */
+
+export type Target = { db: D1; machines: D1; r2: R2Like };
+
+/** Statements per batch, and about how many bytes of values (D1 takes a row up to 2 MB). */
+const BATCH_ROWS = 200;
+const BATCH_BYTES = 4_000_000;
+
+async function batched(db: D1, statements: { statement: D1Statement; bytes: number }[]): Promise<void> {
+  let group: D1Statement[] = [];
+  let bytes = 0;
+  for (const item of statements) {
+    if (group.length > 0 && (group.length >= BATCH_ROWS || bytes + item.bytes > BATCH_BYTES)) {
+      await db.batch(group);
+      group = [];
+      bytes = 0;
+    }
+    group.push(item.statement);
+    bytes += item.bytes;
+  }
+  if (group.length > 0) await db.batch(group);
+}
+
+const sizeOf = (values: Sql[]) => values.reduce<number>((sum, value) => sum + (typeof value === "string" ? value.length : 8), 0);
+
+export async function load(snapshot: Snapshot, target: Target): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  // Only into empty tables.
+  for (const [name, table] of Object.entries(SCHEMA.tables)) {
+    const db = table.home === "machines" ? target.machines : target.db;
+    const found = await db.prepare(`SELECT count(*) AS n FROM "${name}"`).first<{ n: number }>();
+    if ((found?.n ?? 0) > 0) throw new Error(`${name} already has rows: the loader fills only an empty database.`);
+  }
+
+  // Every document checked first: nothing is written if one wouldn't come back the same.
+  const unfit: string[] = [];
+  const rows = new Map<string, Record<string, Sql>[]>();
+  for (const [name, lines] of snapshot.tables) {
+    rows.set(name, lines.map((line) => {
+      const { row, problems } = rowOf(name, line);
+      for (const problem of problems) unfit.push(`${name} ${String(row._id)} ${problem}`);
+      return row;
+    }));
+  }
+  const files = snapshot.files.map((file) => {
+    const { row, problems } = rowOf("_storage", file.line);
+    for (const problem of problems) unfit.push(`_storage ${file.id} ${problem}`);
+    return { ...file, row: { ...row, key: bodyKey(file.id) } };
+  });
+  if (unfit.length > 0) throw new Error(`${unfit.length} values wouldn't come back the same; nothing loaded:\n  ${unfit.slice(0, 40).join("\n  ")}`);
+
+  // Table numbers: the snapshot's, and `_storage`'s from its files' ids.
+  const numbers: { statement: D1Statement; bytes: number }[] = snapshot.numbers.map((line) => {
+    const doc = JSON.parse(line) as { name: string; id: number };
+    return { statement: target.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, ?)').bind(doc.name, doc.id, line), bytes: line.length };
+  });
+  const storageTable = files.length > 0 ? decode(files[0].id)?.table : undefined;
+  if (storageTable !== undefined) numbers.push({ statement: target.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind("_storage", storageTable), bytes: 16 });
+  await batched(target.db, numbers);
+  counts._tables = numbers.length;
+
+  // Each file's bytes to R2, checked, before its row.
+  for (const file of files) {
+    const bytes = readFileSync(file.blob);
+    const doc = JSON.parse(file.line) as { sha256: string; size: number; contentType?: string };
+    const hash = await sha256(bytes);
+    if (hash !== doc.sha256 || bytes.length !== doc.size) throw new Error(`Stored file ${file.id}: its bytes aren't what the snapshot says (sha256 or size).`);
+    await target.r2.put(bodyKey(file.id), bytes, { sha256: Buffer.from(hash, "base64").toString("hex"), ...(doc.contentType === undefined ? {} : { httpMetadata: { contentType: doc.contentType } }) });
+  }
+  await batched(target.db, files.map((file) => {
+    const { sql, values } = insertOf("_storage", file.row);
+    return { statement: target.db.prepare(sql).bind(...values), bytes: sizeOf(values) };
+  }));
+  counts._storage = files.length;
+
+  for (const [name, list] of rows) {
+    const db = SCHEMA.tables[name].home === "machines" ? target.machines : target.db;
+    await batched(db, list.map((row) => {
+      const { sql, values } = insertOf(name, row);
+      return { statement: db.prepare(sql).bind(...values), bytes: sizeOf(values) };
+    }));
+    counts[name] = list.length;
+  }
+  return counts;
+}
+
+/**
+ * Every difference between the snapshot and what's loaded: rows missing or
+ * extra, each field (number types and exact values included), the table
+ * numbers, and each stored file's bytes on R2 (SHA-256 and size against the
+ * snapshot's, and against the snapshot's own bytes). Empty: the same.
+ */
+export async function diff(snapshot: Snapshot, target: Target): Promise<string[]> {
+  const out: string[] = [];
+  const compare = async (name: string, lines: string[], db: D1) => {
+    const ours = new Map(((await db.prepare(`SELECT * FROM "${name}"`).all()).results ?? []).map((row) => [String(row._id), row]));
+    for (const line of lines) {
+      const id = (JSON.parse(line) as { _id: string })._id;
+      const row = ours.get(id);
+      if (row === undefined) {
+        out.push(`${name} ${id}: not loaded`);
+        continue;
+      }
+      ours.delete(id);
+      for (const difference of lineDifferences(line, lineOf(name, row))) out.push(`${name} ${id} ${difference}`);
+    }
+    for (const id of ours.keys()) out.push(`${name} ${id}: loaded, not in the snapshot`);
+  };
+  for (const [name, lines] of snapshot.tables) await compare(name, lines, SCHEMA.tables[name].home === "machines" ? target.machines : target.db);
+  await compare("_storage", snapshot.files.map((file) => file.line), target.db);
+
+  const numbers = new Map(((await target.db.prepare('SELECT * FROM "_tables"').all<{ name: string; number: number; raw: string | null }>()).results ?? []).map((row) => [row.name, row]));
+  for (const line of snapshot.numbers) {
+    const doc = JSON.parse(line) as { name: string; id: number };
+    const kept = numbers.get(doc.name);
+    if (kept === undefined || kept.number !== doc.id || kept.raw !== line) out.push(`_tables ${doc.name}: ${kept === undefined ? "not loaded" : `${kept.number}, the snapshot's ${doc.id}`}`);
+  }
+
+  for (const file of snapshot.files) {
+    const doc = JSON.parse(file.line) as { sha256: string; size: number };
+    const object = await target.r2.get(bodyKey(file.id));
+    if (object === null) {
+      out.push(`_storage ${file.id}: no object on R2`);
+      continue;
+    }
+    const bytes = await object.arrayBuffer();
+    const [onR2, inSnapshot] = await Promise.all([sha256(bytes), sha256(readFileSync(file.blob))]);
+    if (onR2 !== doc.sha256 || inSnapshot !== doc.sha256 || bytes.byteLength !== doc.size) out.push(`_storage ${file.id}: R2's bytes differ (sha256 ${onR2}, size ${bytes.byteLength}; the snapshot's ${doc.sha256}, ${doc.size})`);
+  }
+  return out;
+}
+
+const option = (name: string) => {
+  const at = process.argv.indexOf(name);
+  return at >= 0 ? process.argv[at + 1] : undefined;
+};
+
+if (import.meta.main) {
+  const from = option("--from") as Environment | undefined;
+  const given = option("--snapshot");
+  const persist = option("--persist-to");
+  if ((from === undefined) === (given === undefined)) throw new Error("Say --from dev|prod (exported now, read only) or --snapshot <unzipped export>.");
+  const work = mkdtempSync(join(tmpdir(), "edit-d1-load-"));
+  const started = Date.now();
+  const snapshot = from !== undefined ? exportOf(from, work) : readSnapshot(given as string);
+  console.log(`Snapshot: ${snapshot.dir} (${[...snapshot.tables.values()].reduce((sum, lines) => sum + lines.length, 0)} documents, ${snapshot.files.length} files).`);
+  const target = await local(persist === undefined ? {} : { persistTo: persist });
+  try {
+    const counts = await load(snapshot, target);
+    console.log(`Loaded in ${((Date.now() - started) / 1000).toFixed(1)} s: ${Object.entries(counts).filter(([, n]) => n > 0).map(([name, n]) => `${name} ${n}`).join(", ")}.`);
+    const differences = await diff(snapshot, target);
+    if (differences.length > 0) {
+      console.error(`The diff isn't empty (${differences.length}):\n  ${differences.slice(0, 60).join("\n  ")}`);
+      process.exitCode = 1;
+    } else console.log("Diff: empty (every row field by field, every table number, every file by SHA-256 and size).");
+    if (persist !== undefined) console.log(`Kept in ${persist} (wrangler … --local --persist-to ${persist}).`);
+  } finally {
+    await target.dispose();
+  }
+}

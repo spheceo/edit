@@ -202,6 +202,23 @@ export const WRITABLE = [
   REPORTS, IDEAS, THUMBNAILS, CHANNELS,
 ];
 
+/**
+ * Project bodies (db/bodies.ts, D1_REWRITE.md "Project bodies"): each
+ * project's JSON, every revision, under `edit/projects/`. Read only through
+ * the project's own authorised path (`edit:getProject`'s `bodyUrl`, after its
+ * access check), never by key through the generic R2 routes, admins included:
+ * those checked no project for this prefix (`projectOfKey` names none), so
+ * anyone signed in could have presigned a read of any project's body by its
+ * key. Nor written, listed, copied or deleted there: bodies are immutable and
+ * only the upload endpoint and the sweep touch them (Dec 6).
+ */
+export const PROJECT_BODIES = "edit/projects/";
+
+/** Why the generic R2 routes refuse `key` (or a listing prefix) as a project body's (null: they don't). A wider listing leaves bodies out. */
+export function bodyRefused(key: string): string | null {
+  return key.startsWith(PROJECT_BODIES) ? "A project's file is read only by opening the project in Edit." : null;
+}
+
 /** What a non-admin may list: the analysis beside a source (cloud_media's fetchAnalysisOf). */
 export const LISTABLE = "edit/analysis/";
 

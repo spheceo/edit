@@ -1,0 +1,7343 @@
+{
+ "source": "accounts dd07f95: convex/schema.ts",
+ "tables": {
+  "accountApps": {
+   "home": "d1",
+   "fields": {
+    "app": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "name": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "manifest": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": false
+    },
+    "source": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "fetchedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "triedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "lastError": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "migratedAt": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "app",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "name",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "manifest",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "source",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "fetchedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "triedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "lastError",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "migratedAt",
+     "kind": "real",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_app",
+     "fields": [
+      "app"
+     ]
+    }
+   ]
+  },
+  "accountAudit": {
+   "home": "d1",
+   "fields": {
+    "at": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "by": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "id",
+        "tableName": "accountPeople"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "byEmail": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "action": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "personId": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "id",
+        "tableName": "accountPeople"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "email": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "detail": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "at",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "by",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "byEmail",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "action",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "personId",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "email",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "detail",
+     "kind": "json",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_at",
+     "fields": [
+      "at"
+     ]
+    },
+    {
+     "name": "by_person",
+     "fields": [
+      "personId",
+      "at"
+     ]
+    }
+   ]
+  },
+  "accountCodes": {
+   "home": "d1",
+   "fields": {
+    "hash": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "personId": {
+     "fieldType": {
+      "type": "id",
+      "tableName": "accountPeople"
+     },
+     "optional": false
+    },
+    "app": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "redirectUri": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "challenge": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "expiresAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "hash",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "personId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "app",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "redirectUri",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "challenge",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "expiresAt",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_hash",
+     "fields": [
+      "hash"
+     ]
+    },
+    {
+     "name": "by_expiresAt",
+     "fields": [
+      "expiresAt"
+     ]
+    }
+   ]
+  },
+  "accountDevices": {
+   "home": "d1",
+   "fields": {
+    "deviceHash": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "userCode": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "app": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "label": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "status": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "personId": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "id",
+        "tableName": "accountPeople"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "interval": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "lastPolledAt": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "createdAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "expiresAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "deviceHash",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "userCode",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "app",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "label",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "status",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "personId",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "interval",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "lastPolledAt",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "createdAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "expiresAt",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_deviceHash",
+     "fields": [
+      "deviceHash"
+     ]
+    },
+    {
+     "name": "by_userCode",
+     "fields": [
+      "userCode"
+     ]
+    },
+    {
+     "name": "by_expiresAt",
+     "fields": [
+      "expiresAt"
+     ]
+    }
+   ]
+  },
+  "accountFixer": {
+   "home": "d1",
+   "fields": {
+    "machine": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "name": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "setBy": {
+     "fieldType": {
+      "type": "id",
+      "tableName": "accountPeople"
+     },
+     "optional": false
+    },
+    "setAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "machine",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "name",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "setBy",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "setAt",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": []
+  },
+  "accountKicked": {
+   "home": "d1",
+   "fields": {
+    "machine": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "app": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "by": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "at": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "machine",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "app",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "by",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "at",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_machine",
+     "fields": [
+      "machine",
+      "app"
+     ]
+    }
+   ]
+  },
+  "accountMachines": {
+   "home": "d1",
+   "fields": {
+    "machine": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "app": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "name": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "email": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "working": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "object",
+        "value": {
+         "title": {
+          "fieldType": {
+           "type": "string"
+          },
+          "optional": false
+         },
+         "stage": {
+          "fieldType": {
+           "type": "string"
+          },
+          "optional": false
+         }
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "busy": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": true
+    },
+    "firstSeenAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "lastSeenAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "machine",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "app",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "name",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "email",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "working",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "busy",
+     "kind": "boolean",
+     "nullable": true
+    },
+    {
+     "name": "firstSeenAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "lastSeenAt",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_machine",
+     "fields": [
+      "machine",
+      "app"
+     ]
+    },
+    {
+     "name": "by_lastSeenAt",
+     "fields": [
+      "lastSeenAt"
+     ]
+    }
+   ]
+  },
+  "accountPeople": {
+   "home": "d1",
+   "fields": {
+    "email": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "emailKey": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "name": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "image": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "googleSub": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "perms": {
+     "fieldType": {
+      "type": "array",
+      "value": {
+       "type": "string"
+      }
+     },
+     "optional": false
+    },
+    "epoch": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "addedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "addedBy": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "id",
+        "tableName": "accountPeople"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "lastSignInAt": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "apps": {
+     "fieldType": {
+      "type": "record",
+      "keys": {
+       "type": "string"
+      },
+      "values": {
+       "fieldType": {
+        "type": "number"
+       },
+       "optional": false
+      }
+     },
+     "optional": false
+    },
+    "deviceMisses": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "count": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "since": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "lockedUntil": {
+        "fieldType": {
+         "type": "union",
+         "value": [
+          {
+           "type": "number"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "email",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "emailKey",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "name",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "image",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "googleSub",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "perms",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "epoch",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "addedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "addedBy",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "lastSignInAt",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "apps",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "deviceMisses",
+     "kind": "json",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_emailKey",
+     "fields": [
+      "emailKey"
+     ]
+    },
+    {
+     "name": "by_addedAt",
+     "fields": [
+      "addedAt"
+     ]
+    }
+   ]
+  },
+  "accountPermissions": {
+   "home": "d1",
+   "fields": {
+    "app": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "feature": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "label": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "addedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "app",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "feature",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "label",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "addedAt",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_app",
+     "fields": [
+      "app",
+      "feature"
+     ]
+    }
+   ]
+  },
+  "accountRequests": {
+   "home": "d1",
+   "fields": {
+    "email": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "emailKey": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "name": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "image": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "firstAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "lastAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "tries": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "email",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "emailKey",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "name",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "image",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "firstAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "lastAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "tries",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_emailKey",
+     "fields": [
+      "emailKey"
+     ]
+    },
+    {
+     "name": "by_lastAt",
+     "fields": [
+      "lastAt"
+     ]
+    }
+   ]
+  },
+  "accountSessions": {
+   "home": "d1",
+   "fields": {
+    "key": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "secretHash": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "previousHash": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "rotatedAt": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "personId": {
+     "fieldType": {
+      "type": "id",
+      "tableName": "accountPeople"
+     },
+     "optional": false
+    },
+    "app": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "label": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "createdAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "lastUsedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "expiresAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "refreshes": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "machine": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "key",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "secretHash",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "previousHash",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "rotatedAt",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "personId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "app",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "label",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "createdAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "lastUsedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "expiresAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "refreshes",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "machine",
+     "kind": "text",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_key",
+     "fields": [
+      "key"
+     ]
+    },
+    {
+     "name": "by_person",
+     "fields": [
+      "personId",
+      "app"
+     ]
+    },
+    {
+     "name": "by_expiresAt",
+     "fields": [
+      "expiresAt"
+     ]
+    },
+    {
+     "name": "by_machine",
+     "fields": [
+      "machine"
+     ]
+    }
+   ]
+  },
+  "channelGroups": {
+   "home": "d1",
+   "fields": {
+    "key": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "lanes": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "ideas": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "thumbnails": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "script": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "edit": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": true
+    },
+    "archived": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": true
+    },
+    "at": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "by": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "key",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "lanes",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "archived",
+     "kind": "boolean",
+     "nullable": true
+    },
+    {
+     "name": "at",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "by",
+     "kind": "json",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_key",
+     "fields": [
+      "key"
+     ]
+    }
+   ]
+  },
+  "channels": {
+   "home": "d1",
+   "fields": {
+    "key": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "youtubeId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "handle": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "title": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "description": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "avatar": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "banner": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "uploads": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "subscribers": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "videos": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "views": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "country": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "publishedAt": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "label": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "fetchedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "narration": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "object",
+        "value": {
+         "kind": {
+          "fieldType": {
+           "type": "literal",
+           "value": "voice"
+          },
+          "optional": false
+         },
+         "id": {
+          "fieldType": {
+           "type": "string"
+          },
+          "optional": false
+         },
+         "name": {
+          "fieldType": {
+           "type": "string"
+          },
+          "optional": false
+         }
+        }
+       },
+       {
+        "type": "object",
+        "value": {
+         "kind": {
+          "fieldType": {
+           "type": "literal",
+           "value": "recorded"
+          },
+          "optional": false
+         }
+        }
+       }
+      ]
+     },
+     "optional": true
+    },
+    "style": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "bodycam"
+       },
+       {
+        "type": "literal",
+        "value": "interrogation"
+       },
+       {
+        "type": "literal",
+        "value": "courtroom"
+       },
+       {
+        "type": "literal",
+        "value": "commentary"
+       },
+       {
+        "type": "literal",
+        "value": "horror"
+       },
+       {
+        "type": "literal",
+        "value": "shorts"
+       }
+      ]
+     },
+     "optional": true
+    },
+    "compilation": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": true
+    },
+    "watermark": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "watermarkUpload": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sha256": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "ext": {
+        "fieldType": {
+         "type": "union",
+         "value": [
+          {
+           "type": "literal",
+           "value": "png"
+          },
+          {
+           "type": "literal",
+           "value": "jpg"
+          },
+          {
+           "type": "literal",
+           "value": "webp"
+          }
+         ]
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "watermarkLook": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "opacity": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "size": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "speed": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "motion": {
+        "fieldType": {
+         "type": "boolean"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "trello": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "boardId": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "url": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "lanes": {
+        "fieldType": {
+         "type": "array",
+         "value": {
+          "type": "object",
+          "value": {
+           "id": {
+            "fieldType": {
+             "type": "string"
+            },
+            "optional": false
+           },
+           "name": {
+            "fieldType": {
+             "type": "string"
+            },
+            "optional": false
+           }
+          }
+         }
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "competitors": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "lanes": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "ideas": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "thumbnails": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "script": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "edit": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": true
+    },
+    "archived": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": true
+    },
+    "group": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "addedBy": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": false
+    },
+    "at": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "by": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "key",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "youtubeId",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "handle",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "title",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "description",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "avatar",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "banner",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "uploads",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "subscribers",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "videos",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "views",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "country",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "publishedAt",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "label",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "fetchedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "narration",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "style",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "compilation",
+     "kind": "boolean",
+     "nullable": true
+    },
+    {
+     "name": "watermark",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "watermarkUpload",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "watermarkLook",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "trello",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "competitors",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "lanes",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "archived",
+     "kind": "boolean",
+     "nullable": true
+    },
+    {
+     "name": "group",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "addedBy",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "at",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "by",
+     "kind": "json",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_key",
+     "fields": [
+      "key"
+     ]
+    },
+    {
+     "name": "by_youtube",
+     "fields": [
+      "youtubeId"
+     ]
+    }
+   ]
+  },
+  "cleanup": {
+   "home": "d1",
+   "fields": {
+    "kind": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "target": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "attempts": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "lastError": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "nextAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "createdAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "kind",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "target",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "attempts",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "lastError",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "nextAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "createdAt",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_target",
+     "fields": [
+      "kind",
+      "target"
+     ]
+    },
+    {
+     "name": "by_nextAt",
+     "fields": [
+      "nextAt"
+     ]
+    }
+   ]
+  },
+  "editLater": {
+   "home": "d1",
+   "fields": {
+    "key": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "until": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "done": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": true
+    },
+    "at": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "by": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "key",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "until",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "done",
+     "kind": "boolean",
+     "nullable": true
+    },
+    {
+     "name": "at",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "by",
+     "kind": "json",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_key",
+     "fields": [
+      "key"
+     ]
+    }
+   ]
+  },
+  "editLessons": {
+   "home": "d1",
+   "fields": {
+    "lesson": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "quote": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "from": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "part": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "style": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "scope": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "house"
+       },
+       {
+        "type": "literal",
+        "value": "style"
+       },
+       {
+        "type": "literal",
+        "value": "person"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "source": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "kind": {
+        "fieldType": {
+         "type": "union",
+         "value": [
+          {
+           "type": "literal",
+           "value": "edit"
+          },
+          {
+           "type": "literal",
+           "value": "script"
+          },
+          {
+           "type": "literal",
+           "value": "idea"
+          }
+         ]
+        },
+        "optional": false
+       },
+       "id": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "status": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "open"
+       },
+       {
+        "type": "literal",
+        "value": "taught"
+       },
+       {
+        "type": "literal",
+        "value": "dropped"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "outcome": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "at": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "by": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": false
+    },
+    "closedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "closedBy": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "lesson",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "quote",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "from",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "part",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "style",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "scope",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "source",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "status",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "outcome",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "at",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "by",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "closedAt",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "closedBy",
+     "kind": "json",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_status",
+     "fields": [
+      "status",
+      "at"
+     ]
+    }
+   ]
+  },
+  "editLibrary": {
+   "home": "d1",
+   "fields": {
+    "key": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "kind": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "effect"
+       },
+       {
+        "type": "literal",
+        "value": "template"
+       },
+       {
+        "type": "literal",
+        "value": "sound"
+       },
+       {
+        "type": "literal",
+        "value": "skill"
+       },
+       {
+        "type": "literal",
+        "value": "font"
+       },
+       {
+        "type": "literal",
+        "value": "niche"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "projectId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "name": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "current": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "latest": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "note": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "brief": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "category": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "archived": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": true
+    },
+    "niches": {
+     "fieldType": {
+      "type": "array",
+      "value": {
+       "type": "string"
+      }
+     },
+     "optional": true
+    },
+    "project": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "id": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "at": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "by": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "key",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "kind",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "projectId",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "name",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "current",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "latest",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "note",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "brief",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "category",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "archived",
+     "kind": "boolean",
+     "nullable": true
+    },
+    {
+     "name": "niches",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "project",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "at",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "by",
+     "kind": "json",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_key",
+     "fields": [
+      "key"
+     ]
+    },
+    {
+     "name": "by_kind",
+     "fields": [
+      "kind",
+      "name"
+     ]
+    },
+    {
+     "name": "by_project",
+     "fields": [
+      "projectId"
+     ]
+    }
+   ]
+  },
+  "editLibraryVersions": {
+   "home": "d1",
+   "fields": {
+    "key": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "n": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "files": {
+     "fieldType": {
+      "type": "array",
+      "value": {
+       "type": "object",
+       "value": {
+        "path": {
+         "fieldType": {
+          "type": "string"
+         },
+         "optional": false
+        },
+        "sha256": {
+         "fieldType": {
+          "type": "string"
+         },
+         "optional": false
+        },
+        "size": {
+         "fieldType": {
+          "type": "number"
+         },
+         "optional": false
+        }
+       }
+      }
+     },
+     "optional": true
+    },
+    "text": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "reason": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "from": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "key": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "n": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "source": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "project": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "id": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "at": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "by": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "key",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "n",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "files",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "text",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "reason",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "from",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "source",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "project",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "at",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "by",
+     "kind": "json",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_key_n",
+     "fields": [
+      "key",
+      "n"
+     ]
+    }
+   ]
+  },
+  "editLocks": {
+   "home": "d1",
+   "fields": {
+    "projectId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "holder": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "token": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "until": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "projectId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "holder",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "token",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "until",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_project",
+     "fields": [
+      "projectId"
+     ]
+    }
+   ]
+  },
+  "editMachines": {
+   "home": "machines",
+   "fields": {
+    "machineId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "owner": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "ownerName": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "label": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "name": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "env": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "prod"
+       },
+       {
+        "type": "literal",
+        "value": "dev"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "build": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "platform": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "cores": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "memoryBytes": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "slots": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "gpu": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "encoders": {
+     "fieldType": {
+      "type": "array",
+      "value": {
+       "type": "string"
+      }
+     },
+     "optional": false
+    },
+    "kind": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "own"
+       },
+       {
+        "type": "literal",
+        "value": "boat"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "claude": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": false
+    },
+    "supportDevice": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "status": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "up"
+       },
+       {
+        "type": "literal",
+        "value": "draining"
+       },
+       {
+        "type": "literal",
+        "value": "kicked"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "lastSeen": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "headroom": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "idleSeconds": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "userActive": {
+        "fieldType": {
+         "type": "boolean"
+        },
+        "optional": false
+       },
+       "load": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "trend": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "availableBytes": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "totalBytes": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "memory": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "power": {
+        "fieldType": {
+         "type": "union",
+         "value": [
+          {
+           "type": "literal",
+           "value": "mains"
+          },
+          {
+           "type": "literal",
+           "value": "battery"
+          },
+          {
+           "type": "literal",
+           "value": "unknown"
+          }
+         ]
+        },
+        "optional": false
+       },
+       "small": {
+        "fieldType": {
+         "type": "boolean"
+        },
+        "optional": false
+       },
+       "heavy": {
+        "fieldType": {
+         "type": "boolean"
+        },
+        "optional": false
+       },
+       "why": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": true
+    },
+    "speeds": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "exportSpv": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": true
+       },
+       "chunkSpv": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": true
+       },
+       "downloadBps": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": false
+    },
+    "footage": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "totalBytes": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "projects": {
+        "fieldType": {
+         "type": "array",
+         "value": {
+          "type": "object",
+          "value": {
+           "id": {
+            "fieldType": {
+             "type": "string"
+            },
+            "optional": false
+           },
+           "bytes": {
+            "fieldType": {
+             "type": "number"
+            },
+            "optional": false
+           },
+           "complete": {
+            "fieldType": {
+             "type": "boolean"
+            },
+            "optional": false
+           }
+          }
+         }
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": false
+    },
+    "running": {
+     "fieldType": {
+      "type": "array",
+      "value": {
+       "type": "string"
+      }
+     },
+     "optional": false
+    },
+    "kickedBy": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "kickedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "machineId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "owner",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "ownerName",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "label",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "name",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "env",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "build",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "platform",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "cores",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "memoryBytes",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "slots",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "gpu",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "encoders",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "kind",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "claude",
+     "kind": "boolean",
+     "nullable": false
+    },
+    {
+     "name": "supportDevice",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "status",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "lastSeen",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "headroom",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "speeds",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "footage",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "running",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "kickedBy",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "kickedAt",
+     "kind": "real",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_machine",
+     "fields": [
+      "machineId"
+     ]
+    },
+    {
+     "name": "by_owner",
+     "fields": [
+      "owner"
+     ]
+    }
+   ]
+  },
+  "editMedia": {
+   "home": "d1",
+   "fields": {
+    "source": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "name": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "originalKey": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "originalReady": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": false
+    },
+    "proxyKey": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "proxyReady": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": false
+    },
+    "size": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "duration": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "createdAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "updatedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "source",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "name",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "originalKey",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "originalReady",
+     "kind": "boolean",
+     "nullable": false
+    },
+    {
+     "name": "proxyKey",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "proxyReady",
+     "kind": "boolean",
+     "nullable": false
+    },
+    {
+     "name": "size",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "duration",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "createdAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "updatedAt",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_source",
+     "fields": [
+      "source"
+     ]
+    }
+   ]
+  },
+  "editNotes": {
+   "home": "d1",
+   "fields": {
+    "projectId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "text": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "frame": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "endFrame": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "fps": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "clipId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "source": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "sourceMs": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "box": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "x": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "y": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "w": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "h": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "status": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "queued"
+       },
+       {
+        "type": "literal",
+        "value": "sent"
+       },
+       {
+        "type": "literal",
+        "value": "done"
+       },
+       {
+        "type": "literal",
+        "value": "left"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "fix": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "summary": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "clips": {
+        "fieldType": {
+         "type": "array",
+         "value": {
+          "type": "string"
+         }
+        },
+        "optional": false
+       },
+       "ranges": {
+        "fieldType": {
+         "type": "array",
+         "value": {
+          "type": "array",
+          "value": {
+           "type": "number"
+          }
+         }
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "reason": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "at": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "updatedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "by": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "projectId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "text",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "frame",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "endFrame",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "fps",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "clipId",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "source",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "sourceMs",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "box",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "status",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "fix",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "reason",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "at",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "updatedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "by",
+     "kind": "json",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_project",
+     "fields": [
+      "projectId",
+      "at"
+     ]
+    }
+   ]
+  },
+  "editProjects": {
+   "home": "d1",
+   "fields": {
+    "projectId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "name": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "rev": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "body": {
+     "fieldType": {
+      "type": "id",
+      "tableName": "_storage"
+     },
+     "optional": false
+    },
+    "bodySize": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "updatedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "updatedBy": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "summary": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": false
+    },
+    "archived": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "at": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "by": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "freedBytes": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "restore": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "at": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "by": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "createdBy": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": true
+    },
+    "openedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "footageCleared": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "at": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "media": {
+        "fieldType": {
+         "type": "array",
+         "value": {
+          "type": "object",
+          "value": {
+           "id": {
+            "fieldType": {
+             "type": "string"
+            },
+            "optional": false
+           },
+           "name": {
+            "fieldType": {
+             "type": "string"
+            },
+            "optional": false
+           },
+           "key": {
+            "fieldType": {
+             "type": "string"
+            },
+            "optional": false
+           },
+           "size": {
+            "fieldType": {
+             "type": "number"
+            },
+            "optional": false
+           },
+           "source": {
+            "fieldType": {
+             "type": "object",
+             "value": {
+              "kind": {
+               "fieldType": {
+                "type": "string"
+               },
+               "optional": false
+              },
+              "id": {
+               "fieldType": {
+                "type": "string"
+               },
+               "optional": false
+              },
+              "url": {
+               "fieldType": {
+                "type": "string"
+               },
+               "optional": true
+              }
+             }
+            },
+            "optional": false
+           }
+          }
+         }
+        },
+        "optional": false
+       },
+       "targets": {
+        "fieldType": {
+         "type": "array",
+         "value": {
+          "type": "string"
+         }
+        },
+        "optional": false
+       },
+       "freedBytes": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "projectId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "name",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "rev",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "body",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "bodySize",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "updatedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "updatedBy",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "summary",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "archived",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "restore",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "createdBy",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "openedAt",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "footageCleared",
+     "kind": "json",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_project",
+     "fields": [
+      "projectId"
+     ]
+    },
+    {
+     "name": "by_updated",
+     "fields": [
+      "updatedAt"
+     ]
+    },
+    {
+     "name": "by_body",
+     "fields": [
+      "body"
+     ]
+    }
+   ]
+  },
+  "editSeen": {
+   "home": "d1",
+   "fields": {
+    "sub": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "key": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "at": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "sub",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "key",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "at",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_sub_key",
+     "fields": [
+      "sub",
+      "key"
+     ]
+    },
+    {
+     "name": "by_sub_at",
+     "fields": [
+      "sub",
+      "at"
+     ]
+    }
+   ]
+  },
+  "editSupportCommands": {
+   "home": "machines",
+   "fields": {
+    "commandId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "deviceId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "owner": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "operator": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "kind": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "update"
+       },
+       {
+        "type": "literal",
+        "value": "diagnostics"
+       },
+       {
+        "type": "literal",
+        "value": "resume"
+       },
+       {
+        "type": "literal",
+        "value": "run"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "projectId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "payload": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "operatorName": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "state": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "pending"
+       },
+       {
+        "type": "literal",
+        "value": "claimed"
+       },
+       {
+        "type": "literal",
+        "value": "complete"
+       },
+       {
+        "type": "literal",
+        "value": "failed"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "createdAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "expiresAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "detail": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "commandId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "deviceId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "owner",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "operator",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "kind",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "projectId",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "payload",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "operatorName",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "state",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "createdAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "expiresAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "detail",
+     "kind": "text",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_device_state_expiry",
+     "fields": [
+      "deviceId",
+      "state",
+      "expiresAt"
+     ]
+    },
+    {
+     "name": "by_device",
+     "fields": [
+      "deviceId"
+     ]
+    },
+    {
+     "name": "by_command",
+     "fields": [
+      "commandId"
+     ]
+    }
+   ]
+  },
+  "editSupportDevices": {
+   "home": "machines",
+   "fields": {
+    "deviceId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "owner": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "label": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "enabled": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": false
+    },
+    "build": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "updatedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "kicked": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "deviceId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "owner",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "label",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "enabled",
+     "kind": "boolean",
+     "nullable": false
+    },
+    {
+     "name": "build",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "updatedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "kicked",
+     "kind": "boolean",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_device",
+     "fields": [
+      "deviceId"
+     ]
+    },
+    {
+     "name": "by_owner",
+     "fields": [
+      "owner"
+     ]
+    }
+   ]
+  },
+  "editTaskLogs": {
+   "home": "machines",
+   "fields": {
+    "taskId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "at": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "machine": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "line": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "taskId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "at",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "machine",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "line",
+     "kind": "text",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_task",
+     "fields": [
+      "taskId",
+      "at"
+     ]
+    }
+   ]
+  },
+  "editTasks": {
+   "home": "machines",
+   "fields": {
+    "taskId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "shortId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "owner": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "ownerName": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "kind": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "agent"
+       },
+       {
+        "type": "literal",
+        "value": "export"
+       },
+       {
+        "type": "literal",
+        "value": "export-chunk"
+       },
+       {
+        "type": "literal",
+        "value": "review"
+       },
+       {
+        "type": "literal",
+        "value": "clean"
+       },
+       {
+        "type": "literal",
+        "value": "frames"
+       },
+       {
+        "type": "literal",
+        "value": "clip"
+       },
+       {
+        "type": "literal",
+        "value": "thumb"
+       },
+       {
+        "type": "literal",
+        "value": "command"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "projectId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "projectName": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "what": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "args": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "parent": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "chunkKey": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "state": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "queued"
+       },
+       {
+        "type": "literal",
+        "value": "placed"
+       },
+       {
+        "type": "literal",
+        "value": "running"
+       },
+       {
+        "type": "literal",
+        "value": "done"
+       },
+       {
+        "type": "literal",
+        "value": "failed"
+       },
+       {
+        "type": "literal",
+        "value": "cancelled"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "machine": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "pinned": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "split": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": true
+    },
+    "leaseUntil": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "attempts": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "tried": {
+     "fieldType": {
+      "type": "array",
+      "value": {
+       "type": "string"
+      }
+     },
+     "optional": false
+    },
+    "build": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "encoder": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "needs": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "small"
+       },
+       {
+        "type": "literal",
+        "value": "heavy"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "estimates": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "seconds": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "memoryBytes": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "footageBytes": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": false
+    },
+    "progress": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "step": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "why": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "result": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "error": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "createdAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "startedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "endedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "updatedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "taskId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "shortId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "owner",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "ownerName",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "kind",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "projectId",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "projectName",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "what",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "args",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "parent",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "chunkKey",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "state",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "machine",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "pinned",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "split",
+     "kind": "boolean",
+     "nullable": true
+    },
+    {
+     "name": "leaseUntil",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "attempts",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "tried",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "build",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "encoder",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "needs",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "estimates",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "progress",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "step",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "why",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "result",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "error",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "createdAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "startedAt",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "endedAt",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "updatedAt",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_task",
+     "fields": [
+      "taskId"
+     ]
+    },
+    {
+     "name": "by_short",
+     "fields": [
+      "shortId"
+     ]
+    },
+    {
+     "name": "by_owner_state",
+     "fields": [
+      "owner",
+      "state"
+     ]
+    },
+    {
+     "name": "by_machine_state",
+     "fields": [
+      "machine",
+      "state"
+     ]
+    },
+    {
+     "name": "by_parent",
+     "fields": [
+      "parent"
+     ]
+    },
+    {
+     "name": "by_project_state",
+     "fields": [
+      "projectId",
+      "state"
+     ]
+    },
+    {
+     "name": "by_state_lease",
+     "fields": [
+      "state",
+      "leaseUntil"
+     ]
+    },
+    {
+     "name": "by_owner_created",
+     "fields": [
+      "owner",
+      "createdAt"
+     ]
+    },
+    {
+     "name": "by_created",
+     "fields": [
+      "createdAt"
+     ]
+    },
+    {
+     "name": "by_ended",
+     "fields": [
+      "endedAt"
+     ]
+    }
+   ]
+  },
+  "ideas": {
+   "home": "d1",
+   "fields": {
+    "ideaId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "workspace": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "rev": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "body": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": false
+    },
+    "summary": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": false
+    },
+    "updatedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "updatedBy": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "deletedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "createdBy": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "ideaId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "workspace",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "rev",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "body",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "summary",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "updatedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "updatedBy",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "deletedAt",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "createdBy",
+     "kind": "json",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_idea",
+     "fields": [
+      "ideaId"
+     ]
+    },
+    {
+     "name": "by_updated",
+     "fields": [
+      "updatedAt"
+     ]
+    }
+   ]
+  },
+  "projectSizes": {
+   "home": "d1",
+   "fields": {
+    "app": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "projectId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "bytes": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "frees": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "computedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "app",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "projectId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "bytes",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "frees",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "computedAt",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_project",
+     "fields": [
+      "app",
+      "projectId"
+     ]
+    }
+   ]
+  },
+  "reviewNotes": {
+   "home": "d1",
+   "fields": {
+    "reviewId": {
+     "fieldType": {
+      "type": "id",
+      "tableName": "reviews"
+     },
+     "optional": false
+    },
+    "app": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "sourceId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "version": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "parentId": {
+     "fieldType": {
+      "type": "id",
+      "tableName": "reviewNotes"
+     },
+     "optional": true
+    },
+    "anchor": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": true
+    },
+    "text": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "author": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "guest": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "person": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "image": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "fromApp": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": false
+    },
+    "status": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "doneInVersion": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "changedRanges": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": true
+    },
+    "fixSummary": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "attempt": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "by": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "at": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "deletedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "intent": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "scope": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "box": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "x": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "y": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "w": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "h": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "suggestion": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "replacement": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "outcome": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "context": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "before": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "after": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "group": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "action": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "general": {
+     "fieldType": {
+      "type": "boolean"
+     },
+     "optional": true
+    },
+    "pin": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "clipId": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "source": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "sourceMs": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "sourceEndMs": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": true
+       },
+       "words": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "confirmed": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "by": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "at": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "notFixed": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "by": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "at": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "version": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "statusReport": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "state": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "reason": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "details": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "version": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "at": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "attemptAt": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": true
+    },
+    "statusHistory": {
+     "fieldType": {
+      "type": "array",
+      "value": {
+       "type": "object",
+       "value": {
+        "state": {
+         "fieldType": {
+          "type": "string"
+         },
+         "optional": false
+        },
+        "reason": {
+         "fieldType": {
+          "type": "string"
+         },
+         "optional": false
+        },
+        "details": {
+         "fieldType": {
+          "type": "string"
+         },
+         "optional": false
+        },
+        "version": {
+         "fieldType": {
+          "type": "number"
+         },
+         "optional": false
+        },
+        "at": {
+         "fieldType": {
+          "type": "number"
+         },
+         "optional": false
+        },
+        "attemptAt": {
+         "fieldType": {
+          "type": "number"
+         },
+         "optional": true
+        }
+       }
+      }
+     },
+     "optional": true
+    },
+    "seq": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "createdAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "updatedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "reviewId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "app",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "sourceId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "version",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "parentId",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "anchor",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "text",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "author",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "guest",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "person",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "image",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "fromApp",
+     "kind": "boolean",
+     "nullable": false
+    },
+    {
+     "name": "status",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "doneInVersion",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "changedRanges",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "fixSummary",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "attempt",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "deletedAt",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "intent",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "scope",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "box",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "suggestion",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "replacement",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "outcome",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "context",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "group",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "action",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "general",
+     "kind": "boolean",
+     "nullable": true
+    },
+    {
+     "name": "pin",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "confirmed",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "notFixed",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "statusReport",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "statusHistory",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "seq",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "createdAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "updatedAt",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_review",
+     "fields": [
+      "reviewId",
+      "createdAt"
+     ]
+    },
+    {
+     "name": "by_app_seq",
+     "fields": [
+      "app",
+      "seq"
+     ]
+    },
+    {
+     "name": "by_app_updated",
+     "fields": [
+      "app",
+      "updatedAt"
+     ]
+    },
+    {
+     "name": "by_guest",
+     "fields": [
+      "guest",
+      "createdAt"
+     ]
+    },
+    {
+     "name": "by_person",
+     "fields": [
+      "person",
+      "createdAt"
+     ]
+    }
+   ]
+  },
+  "reviewSeq": {
+   "home": "d1",
+   "fields": {
+    "app": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "seq": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "app",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "seq",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_app",
+     "fields": [
+      "app"
+     ]
+    }
+   ]
+  },
+  "reviewVersions": {
+   "home": "d1",
+   "fields": {
+    "reviewId": {
+     "fieldType": {
+      "type": "id",
+      "tableName": "reviews"
+     },
+     "optional": false
+    },
+    "n": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "kind": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "key": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "posterKey": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "sourceRev": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "meta": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": false
+    },
+    "createdBy": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "createdAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "deletedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "sizeBytes": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "reviewId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "n",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "kind",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "key",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "posterKey",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "sourceRev",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "meta",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "createdBy",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "createdAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "deletedAt",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "sizeBytes",
+     "kind": "real",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_review",
+     "fields": [
+      "reviewId",
+      "n"
+     ]
+    }
+   ]
+  },
+  "reviews": {
+   "home": "d1",
+   "fields": {
+    "app": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "sourceId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "title": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "token": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "access": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "currentVersion": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "approved": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "version": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "by": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "at": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "openCount": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "noteCount": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "createdBy": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "createdAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "updatedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "fix": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "state": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "by": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "guest": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "person": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "requestedAt": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "version": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "machine": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "machineName": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "offeredAt": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": true
+       },
+       "failedSharing": {
+        "fieldType": {
+         "type": "boolean"
+        },
+        "optional": true
+       },
+       "reshare": {
+        "fieldType": {
+         "type": "boolean"
+        },
+        "optional": true
+       },
+       "takenAt": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": true
+       },
+       "stage": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "done": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": true
+       },
+       "total": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": true
+       },
+       "newVersion": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": true
+       },
+       "error": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "updatedAt": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "app",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "sourceId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "title",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "token",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "access",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "currentVersion",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "approved",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "openCount",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "noteCount",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "createdBy",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "createdAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "updatedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "fix",
+     "kind": "json",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_token",
+     "fields": [
+      "token"
+     ]
+    },
+    {
+     "name": "by_source",
+     "fields": [
+      "app",
+      "sourceId"
+     ]
+    },
+    {
+     "name": "by_app_updated",
+     "fields": [
+      "app",
+      "updatedAt"
+     ]
+    },
+    {
+     "name": "by_updated",
+     "fields": [
+      "updatedAt"
+     ]
+    }
+   ]
+  },
+  "thumbnailAssets": {
+   "home": "d1",
+   "fields": {
+    "assetId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "body": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": false
+    },
+    "updatedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "updatedBy": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "deletedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "assetId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "body",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "updatedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "updatedBy",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "deletedAt",
+     "kind": "real",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_asset",
+     "fields": [
+      "assetId"
+     ]
+    }
+   ]
+  },
+  "thumbnails": {
+   "home": "d1",
+   "fields": {
+    "thumbId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "workspace": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "rev": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "body": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": false
+    },
+    "summary": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": false
+    },
+    "updatedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "updatedBy": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "deletedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "createdBy": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "thumbId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "workspace",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "rev",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "body",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "summary",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "updatedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "updatedBy",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "deletedAt",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "createdBy",
+     "kind": "json",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_thumb",
+     "fields": [
+      "thumbId"
+     ]
+    },
+    {
+     "name": "by_updated",
+     "fields": [
+      "updatedAt"
+     ]
+    }
+   ]
+  },
+  "writerScripts": {
+   "home": "d1",
+   "fields": {
+    "scriptId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "title": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "rev": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "bodyKey": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "bodySize": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "files": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": false
+    },
+    "summary": {
+     "fieldType": {
+      "type": "any"
+     },
+     "optional": false
+    },
+    "updatedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "updatedBy": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "deletedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    },
+    "handoff": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "at": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "by": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "rev": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "archived": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "at": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "by": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "freedBytes": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "restore": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "at": {
+        "fieldType": {
+         "type": "number"
+        },
+        "optional": false
+       },
+       "by": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": true
+    },
+    "createdBy": {
+     "fieldType": {
+      "type": "object",
+      "value": {
+       "sub": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "name": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": false
+       },
+       "email": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       },
+       "picture": {
+        "fieldType": {
+         "type": "string"
+        },
+        "optional": true
+       }
+      }
+     },
+     "optional": true
+    },
+    "changedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "scriptId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "title",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "rev",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "bodyKey",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "bodySize",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "files",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "summary",
+     "kind": "json",
+     "nullable": false
+    },
+    {
+     "name": "updatedAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "updatedBy",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "deletedAt",
+     "kind": "real",
+     "nullable": true
+    },
+    {
+     "name": "handoff",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "archived",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "restore",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "createdBy",
+     "kind": "json",
+     "nullable": true
+    },
+    {
+     "name": "changedAt",
+     "kind": "real",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_script",
+     "fields": [
+      "scriptId"
+     ]
+    },
+    {
+     "name": "by_updated",
+     "fields": [
+      "updatedAt"
+     ]
+    },
+    {
+     "name": "by_changed",
+     "fields": [
+      "changedAt"
+     ]
+    }
+   ]
+  },
+  "writerSupportCommands": {
+   "home": "d1",
+   "fields": {
+    "commandId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "deviceId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "owner": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "operator": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "kind": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "diagnostics"
+       },
+       {
+        "type": "literal",
+        "value": "resume"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "scriptId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "state": {
+     "fieldType": {
+      "type": "union",
+      "value": [
+       {
+        "type": "literal",
+        "value": "pending"
+       },
+       {
+        "type": "literal",
+        "value": "claimed"
+       },
+       {
+        "type": "literal",
+        "value": "complete"
+       },
+       {
+        "type": "literal",
+        "value": "failed"
+       }
+      ]
+     },
+     "optional": false
+    },
+    "createdAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "expiresAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    },
+    "detail": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    }
+   },
+   "columns": [
+    {
+     "name": "commandId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "deviceId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "owner",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "operator",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "kind",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "scriptId",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "state",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "createdAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "expiresAt",
+     "kind": "real",
+     "nullable": false
+    },
+    {
+     "name": "detail",
+     "kind": "text",
+     "nullable": true
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_device_state_expiry",
+     "fields": [
+      "deviceId",
+      "state",
+      "expiresAt"
+     ]
+    },
+    {
+     "name": "by_device",
+     "fields": [
+      "deviceId"
+     ]
+    },
+    {
+     "name": "by_command",
+     "fields": [
+      "commandId"
+     ]
+    }
+   ]
+  },
+  "writerSupportDevices": {
+   "home": "d1",
+   "fields": {
+    "deviceId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "owner": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "label": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "build": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "updatedAt": {
+     "fieldType": {
+      "type": "number"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "deviceId",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "owner",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "label",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "build",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "updatedAt",
+     "kind": "real",
+     "nullable": false
+    }
+   ],
+   "extra": [],
+   "indexes": [
+    {
+     "name": "by_device",
+     "fields": [
+      "deviceId"
+     ]
+    },
+    {
+     "name": "by_owner",
+     "fields": [
+      "owner"
+     ]
+    }
+   ]
+  },
+  "_storage": {
+   "home": "d1",
+   "fields": {
+    "sha256": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    },
+    "size": {
+     "fieldType": {
+      "type": "bigint"
+     },
+     "optional": false
+    },
+    "contentType": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
+    "internalId": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": false
+    }
+   },
+   "columns": [
+    {
+     "name": "sha256",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "size",
+     "kind": "integer",
+     "nullable": false
+    },
+    {
+     "name": "contentType",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "internalId",
+     "kind": "text",
+     "nullable": false
+    }
+   ],
+   "extra": [
+    {
+     "name": "key",
+     "kind": "text",
+     "nullable": false
+    },
+    {
+     "name": "uploadedBy",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "projectId",
+     "kind": "text",
+     "nullable": true
+    },
+    {
+     "name": "attachedAt",
+     "kind": "real",
+     "nullable": true
+    }
+   ],
+   "indexes": [
+    {
+     "name": "by_key",
+     "fields": [
+      "key"
+     ]
+    },
+    {
+     "name": "by_project",
+     "fields": [
+      "projectId"
+     ]
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,12 @@
+// Every Convex function the relay forwards or calls itself (cloud.ts, writer_cloud.ts, ideas.ts, its crons and the
+// channel follow-up): what D1 must have a port of before the backend may be "d1" (backend.ts). Kept out of the
+// Worker's entry (index.ts): workerd takes every export of the entry as a handler.
+
+import { EDIT_CALLS } from "../authz";
+import { REVIEW_CALLS, WRITER_READS } from "../cloud";
+import { IDEA_FUNCTIONS } from "../ideas";
+import { WRITER_FUNCTIONS } from "../writer_cloud";
+
+export function forwardedFunctions(): string[] {
+  return [...new Set([...EDIT_CALLS.keys(), ...REVIEW_CALLS.keys(), ...WRITER_READS, ...Object.keys(WRITER_FUNCTIONS), ...IDEA_FUNCTIONS.keys(), "cleanup:due", "cleanup:settle", "footage:sweep", "groups:followLibrary"])].sort();
+}

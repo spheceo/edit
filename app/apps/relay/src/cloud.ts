@@ -27,7 +27,7 @@
  *   /v1/cloud/writer/…              Script mode's scripts, their reviews and lessons, under Writer's rules (writer_cloud.ts)
  */
 import { allow, burstKey, forbiddenOf, withCaller, type AuthEnv, type Caller, type Permission } from "./auth";
-import { channelRefused, EDIT_CALLS, grantedTo, ideaRefused, isAdmin, LISTABLE, maxExpires, mayWork, PROJECT_WRITES, projectOfKey, reportRefused, shapeOf, UNAVAILABLE, WRITABLE } from "./authz";
+import { bodyRefused, channelRefused, EDIT_CALLS, grantedTo, ideaRefused, isAdmin, LISTABLE, maxExpires, mayWork, PROJECT_BODIES, PROJECT_WRITES, projectOfKey, reportRefused, shapeOf, UNAVAILABLE, WRITABLE } from "./authz";
 import { mayUseDrive, NO_DRIVE } from "./google";
 import { cancelJob, driveJob, jobStatus, type JobsEnv } from "./jobs";
 import { readable as scriptReadable, scriptKeyRefused, writerCloud } from "./writer_cloud";
@@ -36,8 +36,17 @@ import { channelCall, channelsLive, liveChannels, type LiveChannelsEnv } from ".
 import { lastIdleReport, makeIdleReport, noteRead, r2Lister } from "./footage_use";
 import { backendOf, StoreUnreachable } from "./backend";
 import { withoutToken } from "./backend/convex";
+import { backendState, type BackendNamespace } from "./db/backend";
+import { receiveUpload, UPLOAD_ROUTE, type BodyStore } from "./db/bodies";
+import type { D1 } from "./db/d1";
+import type { PortCtx } from "./db/port-kit";
+import { answerOf } from "./db/ports";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
+  /** The environment's D1 database (D1_REWRITE.md): bound, dormant, until the backend state is "d1". */
+  DB?: D1;
+  /** The backend state's Durable Object (db/backend.ts): convex, frozen or d1. */
+  BACKEND?: BackendNamespace;
   R2_ACCOUNT_ID?: string;
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
@@ -67,9 +76,9 @@ const MAX_BODY = 8 * 1024 * 1024;
 const CONVEX_KINDS = new Set(["query", "mutation", "action"]);
 /** Repack's reviews (always as Edit) and Writer's scripts, read only (the handoff). */
 const REVIEWS_PATH = /^reviews:[A-Za-z_][A-Za-z0-9_]*$/;
-const WRITER_READS = new Set(["writer:listScripts", "writer:getScript"]);
+export const WRITER_READS = new Set(["writer:listScripts", "writer:getScript"]);
 /** The reviews functions Edit calls, each as its kind (the audit, Oct 23: any reviews:* went through with the service token). */
-const REVIEW_CALLS = new Map<string, string>([
+export const REVIEW_CALLS = new Map<string, string>([
   ["reviews:changes", "query"], ["reviews:get", "query"], ["reviews:open", "query"],
   ["reviews:publish", "mutation"], ["reviews:claim", "mutation"], ["reviews:release", "mutation"], ["reviews:resolve", "mutation"],
   ["reviews:reply", "mutation"], ["reviews:status", "mutation"], ["reviews:approve", "mutation"], ["reviews:note", "mutation"], ["reviews:deleteNote", "mutation"], ["reviews:setMeta", "mutation"],
@@ -106,6 +115,13 @@ export async function cloud(request: Request, url: URL, env: CloudEnv & AuthEnv,
   }
   // Retired Nov 4 (the security audit): the team's Google token no longer leaves the relay.
   if (url.pathname === "/v1/cloud/google/token") return json(410, { error: "This Edit is out of date: update it (Edit → Update) to use Google Drive." });
+  // A project's JSON POSTed to the upload URL `edit:uploadUrl` gave (db/bodies.ts): the URL is the grant, as Convex's was.
+  // Only D1 gives such URLs: while the backend is Convex there's no such route (one given before a freeze still lands).
+  if (url.pathname.startsWith(UPLOAD_ROUTE)) {
+    const r2 = r2Config(env);
+    if (env.DB === undefined || r2 === null || (await backendState(env)) === "convex") return json(404, { error: "not found" });
+    return receiveUpload(request, url, env.DB, bodyStore(r2), { now: () => Date.now(), random: (length) => crypto.getRandomValues(new Uint8Array(length)) });
+  }
   const permission = permissionOf(url.pathname.slice("/v1/cloud/".length));
   if (permission === null) return json(404, { error: "not found" });
   const found = await allow(request, env, permission, url.pathname.slice("/v1/".length));
@@ -128,7 +144,7 @@ export async function cloud(request: Request, url: URL, env: CloudEnv & AuthEnv,
     if (!env.CONVEX_URL || !env.CONVEX_URL.startsWith("https://")) return json(503, { error: "Remote support is not configured." });
     return json(200, { url: env.CONVEX_URL });
   }
-  if (route === "convex") return convex(body, env, found);
+  if (route === "convex") return convex(body, env, found, url.origin);
   if (route.startsWith("jobs/")) {
     const r2 = r2Config(env);
     if (!r2) return json(503, { error: "Cloud storage is not configured on the relay yet." });
@@ -227,7 +243,7 @@ interface Access {
  */
 async function mayTouch(access: Access, op: "read" | "write", key: string): Promise<void> {
   if (op === "write" && !isAdmin(access.found) && !WRITABLE.some((prefix) => key.startsWith(prefix))) throw new Forbidden("Edit doesn't write there.");
-  const refused = (op === "read" ? reportRefused(access.found, key) : null) ?? ideaRefused(access.found, key) ?? channelRefused(access.found, op, key);
+  const refused = bodyRefused(key) ?? (op === "read" ? reportRefused(access.found, key) : null) ?? ideaRefused(access.found, key) ?? channelRefused(access.found, op, key);
   if (refused !== null) throw new Forbidden(refused);
   const project = projectOfKey(key);
   if (project !== null) await mayOpen(access, project);
@@ -390,6 +406,9 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
   async delete(body, r2, access) {
     if (!Array.isArray(body.keys) || body.keys.length > MAX_DELETE) throw new BadRequest(`keys must list at most ${MAX_DELETE} keys.`);
     const keys = body.keys.map(needKey);
+    // Project bodies are immutable: only the upload endpoint and its sweep remove them (authz.ts PROJECT_BODIES).
+    const immutable = keys.map(bodyRefused).find((refused) => refused !== null);
+    if (immutable !== undefined && immutable !== null) throw new Forbidden(immutable);
     // Footage is shared by every project using it: only an admin deletes from the cloud. A deleted review
     // link's own files are the exception: whoever may share reviews deletes them once Repack's review is gone
     // (Nov 1: a non-admin's delete left them for a cleanup that never runs on dev).
@@ -407,6 +426,8 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
 
   async list(body, r2, access) {
     if (!validPrefix(body.prefix)) throw new BadRequest("prefix must start with edit/.");
+    const refused = bodyRefused(body.prefix);
+    if (refused !== null) throw new Forbidden(refused);
     if (!isAdmin(access.found) && !body.prefix.startsWith(LISTABLE) && !(await deletedReviewFiles(access, [body.prefix]))) throw new Forbidden(`Only ${LISTABLE} can be listed.`);
     const query: Record<string, string> = { "list-type": "2", prefix: body.prefix, "max-keys": "1000" };
     if (body.cursor !== undefined) {
@@ -417,7 +438,7 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
     const objects = [...text.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)].map(([, item]) => ({
       key: unescapeXml(xmlValue(item, "Key") ?? ""),
       size: Number(xmlValue(item, "Size") ?? 0),
-    })).filter((object) => object.key.startsWith("edit/"));
+    })).filter((object) => object.key.startsWith("edit/") && !object.key.startsWith(PROJECT_BODIES));
     const truncated = xmlValue(text, "IsTruncated") === "true";
     const cursor = truncated ? unescapeXml(xmlValue(text, "NextContinuationToken") ?? "") || undefined : undefined;
     return json(200, { objects, cursor });
@@ -457,7 +478,7 @@ export function objectUrl(r2: R2, method: string, key: string, query: Record<str
 }
 
 /** One S3 call from the relay itself, through a minute-long presigned URL (`signed`: headers signed into it and sent). */
-export async function r2Fetch(r2: R2, method: string, key: string, query: Record<string, string>, options: { body?: string; headers?: Record<string, string>; allow404?: boolean; signed?: Record<string, string> } = {}) {
+export async function r2Fetch(r2: R2, method: string, key: string, query: Record<string, string>, options: { body?: string | Uint8Array<ArrayBuffer>; headers?: Record<string, string>; allow404?: boolean; signed?: Record<string, string> } = {}) {
   const answer = await fetch(await objectUrl(r2, method, key, query, 60, options.signed), { method, body: options.body, headers: { ...options.headers, ...options.signed } });
   if (answer.ok || (options.allow404 && answer.status === 404)) return answer;
   const text = method === "HEAD" ? "" : await answer.text();
@@ -554,7 +575,20 @@ export function actorOf(found: Caller): Record<string, string> | null {
   return actor;
 }
 
-async function convex(body: Record<string, unknown>, env: CloudEnv, found: Caller): Promise<Response> {
+/** Project bodies on R2 through the relay's S3 credentials (db/bodies.ts). */
+export const bodyStore = (r2: R2): BodyStore => ({
+  async put(key, bytes, contentType) {
+    await r2Fetch(r2, "PUT", key, {}, { body: bytes, headers: contentType === null ? {} : { "content-type": contentType } });
+  },
+  async delete(keys) {
+    await Promise.all(keys.map((key) => r2Fetch(r2, "DELETE", key, {}, { allow404: true })));
+  },
+});
+
+/** A port's context live: D1, the clock, crypto, and where this relay is reached. */
+const portCtx = (db: D1, origin: string): PortCtx => ({ db, origin, now: () => Date.now(), random: (length) => crypto.getRandomValues(new Uint8Array(length)) });
+
+async function convex(body: Record<string, unknown>, env: CloudEnv, found: Caller, origin: string): Promise<Response> {
   const kind = body.kind;
   if (typeof kind !== "string" || !CONVEX_KINDS.has(kind)) return json(400, { error: "kind must be query, mutation or action." });
   if (typeof body.path !== "string" || !callable(body.path, kind)) {
@@ -605,15 +639,25 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     const actor = actorOf(found);
     body.args = actor === null ? args : { ...args, actor };
   }
+  // The backend state (db/backend.ts): Convex as always; while frozen, writes wait as when the database moved; on
+  // D1, the function's port answers in Convex's own shape, and everything below treats it as Convex's answer.
+  const backend = await backendState(env);
+  if (backend === "frozen" && kind !== "query") return json(503, { error: PAUSED_MESSAGE });
   let answer: Response;
-  try {
-    answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/${kind}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: body.path, args: { ...withCaller(env, found, body.path, (body.args ?? {}) as Record<string, unknown>), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-    });
-  } catch (error) {
-    return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
+  if (backend === "d1") {
+    if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
+    // A port always knows who's asking (Convex learned it only with CONVEX_CALLER).
+    answer = json(200, await answerOf(body.path, kind, portCtx(env.DB, origin), withCaller({ CONVEX_CALLER: "1" }, found, body.path, (body.args ?? {}) as Record<string, unknown>)));
+  } else {
+    try {
+      answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/${kind}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: body.path, args: { ...withCaller(env, found, body.path, (body.args ?? {}) as Record<string, unknown>), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
+      });
+    } catch (error) {
+      return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
+    }
   }
   const text = withoutToken(await answer.text(), env);
   let parsed: unknown;

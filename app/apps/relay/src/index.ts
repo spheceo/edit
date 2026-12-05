@@ -11,14 +11,18 @@ import { fromOtherRelay, openartReady, openartRoute, openartToken, type OpenArtE
 import { MAX_JOB_BYTES, transcribeJobs, type JobsEnv } from "./transcribe_jobs";
 import { diarizeJobs, diarizeOn, voicesOf, type DiarizeEnv } from "./diarize_jobs";
 import { google, mayUseDrive } from "./google";
-import { holdsAnyChannel } from "./authz";
+import { holdsAnyChannel, isAdmin } from "./authz";
 import { machinesRoute, type MachinesEnv } from "./machines";
 import { feedback, type FeedbackEnv } from "./feedback";
+import { backendRoute } from "./db/backend";
+import { forwardedFunctions } from "./db/forwarded";
+import { missingPorts } from "./db/ports";
 import { ISOLATE_DAILY_SECONDS_PER_CLIENT, ISOLATE_DAILY_SECONDS_TOTAL, ISOLATE_MAX_BYTES, ISOLATE_MAX_SECONDS, ISOLATE_MIN_SECONDS, wavSeconds } from "./isolate";
 
 export { DriveToR2 } from "./jobs";
 export { Machines } from "./machines";
 export { Review } from "./feedback";
+export { Backend } from "./db/backend";
 
 declare const FixedLengthStream:{ new(size: number): { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } };
 
@@ -147,6 +151,13 @@ export default {
       return new Response(JSON.stringify(manifest()), { headers: { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*", "cache-control": "public, max-age=3600" } });
     }
     if (url.pathname === "/health") return json(200, { ok: true, transcription: Boolean(mainKey(env)), jobs: Boolean(mainKey(env) && env.ELEVENLABS_WEBHOOK_ID && env.R2_BUCKET), diarize: diarizeOn(env), voices: voicesOf(env), speech: Boolean(speechKey(env) || (extraVoiceIds(env).size && env.ELEVENLABS_VOICES_KEY)), maps: Boolean(env.GOOGLE_MAPS_KEY), cloud: Boolean(env.R2_BUCKET && env.CONVEX_URL), google: Boolean(env.GOOGLE_DOCS_REFRESH_TOKEN), proxy: Boolean(env.PROXY_URL), trello: Boolean(env.TRELLO_API_KEY && env.TRELLO_TOKEN), youtube: Boolean(env.YOUTUBE_API_KEY), openart: openartReady(env) });
+    // Which store answers Edit's cloud (db/backend.ts): read or flipped by an admin, the switch's one call.
+    if (url.pathname === "/v1/admin/backend") {
+      const found = await allow(request, env, "use", "admin/backend");
+      if (found instanceof Response) return found;
+      if (!isAdmin(found) || found.kind !== "person") return json(403, { error: "Only an admin reads or flips the backend." });
+      return backendRoute(request, env, found.sub, missingPorts(forwardedFunctions()));
+    }
     if (url.pathname.startsWith("/v1/cloud/")) return cloud(request, url, env, ctx);
     // The farm and remote support, as the person asking (machines.ts): calls, and the socket their live answers come on.
     if (url.pathname.startsWith("/v1/machines/")) return machinesRoute(request, url, env);

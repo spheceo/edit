@@ -158,6 +158,28 @@ new_sqlite_classes = ["RemoverPods"]
 tag = "v5-local-removal"
 deleted_classes = ["RemoverPods"]
 
+# ── Moving off Convex (D1_REWRITE.md): all dormant until the switch ─────────
+# The backend state (src/db/backend.ts): convex, frozen or d1, one object per environment, read and flipped by an
+# admin at /v1/admin/backend. Absent or unread, it's convex: nothing changes until someone flips it.
+[[durable_objects.bindings]]
+name = "BACKEND"
+class_name = "Backend"
+
+[[migrations]]
+tag = "v6-backend"
+new_sqlite_classes = ["Backend"]
+
+# The live relay's D1 database, `edit` (one per environment, shared with the accounts Worker on this account). Bound,
+# unused until the backend state is d1 (cloud.ts). Its id is given, never left for wrangler to make: the release
+# token (release.yml) deploys a Worker bound to an existing D1 but can't use D1's API to make one, which would stop
+# the nightly's deploy (Dec 6: proved on the rehearsal relay). Its tables come with the switch's rehearsed steps
+# (`npx wrangler d1 migrations apply DB --remote`), signed in with `wrangler login`.
+[[d1_databases]]
+binding = "DB"
+database_name = "edit"
+database_id = "4cf80689-e2c6-405a-9742-7b9c181e4173"
+migrations_dir = "src/db/migrations"
+
 # The farm and remote support (src/machines.ts): one object per environment holding every Edit's socket and, while
 # Convex is the store, Convex's subscriptions behind them. SQLite-backed: after the switch it keeps the farm's tables.
 [[durable_objects.bindings]]
@@ -268,6 +290,17 @@ name = "BUDGET"
 class_name = "TranscriptionBudget"
 
 [[env.dev.durable_objects.bindings]]
+name = "BACKEND"
+class_name = "Backend"
+
+# Dev's D1, `edit-dev` (D1_REWRITE.md), its tables applied (`npx wrangler d1 migrations apply DB --remote --env dev`).
+[[env.dev.d1_databases]]
+binding = "DB"
+database_name = "edit-dev"
+database_id = "d5c4efa3-4ce0-4d9b-8fac-e08433547033"
+migrations_dir = "src/db/migrations"
+
+[[env.dev.durable_objects.bindings]]
 name = "MACHINES"
 class_name = "Machines"
 
@@ -279,3 +312,101 @@ class_name = "Review"
 name = "edit-drive-to-r2-dev"
 binding = "DRIVE_TO_R2"
 class_name = "DriveToR2"
+
+# ── rehearsal: edit-relay-rehearsal (D1_REWRITE.md, "A rehearsal environment of its own") ──
+# The switch and the way back are rehearsed here, twice, before prod: its own relay, D1 (`edit-rehearsal`), backend
+# state, Machines and farm, loaded from a prod snapshot, with channel forwarding off (no CHANNELS_UPSTREAM or
+# LIVE_RELAY: dev's channel changes go to prod, a rehearsal's never may). No routes and no crons until a rehearsal
+# needs them. Its secrets (its own Convex deployment and R2) are pushed like dev's. Deploy:
+# `npx wrangler deploy --env rehearsal` (the release token deploys it too, Dec 6; its D1's tables are applied).
+[env.rehearsal]
+name = "edit-relay-rehearsal"
+workers_dev = true
+preview_urls = false
+routes = []
+
+[env.rehearsal.triggers]
+crons = []
+
+[env.rehearsal.vars]
+MEDIA_HOST = ""  # no edge cache of its own (media.ts): proxies straight from R2
+VOICES = "scribe"
+DIARIZE = "off"
+CONVEX_CALLER = "1"
+ELEVENLABS_VOICES_IDS = "vVj9i7yXuhHiV9JHF0kj,QWUeV5PUhJjaGUhu0cKp"
+ACCOUNTS_ISSUER = "https://accounts.spheceo.com"
+OPEN_MAPS = "0"
+STAMP_CREATOR = "1"
+DAILY_BYTES_PER_IP = "3240000000"
+DAILY_BYTES_TOTAL = "6480000000"
+DAILY_REHEAR_BYTES = "720000000"
+MAX_UPLOAD_BYTES = "45000000"
+DAILY_MAP_SESSIONS_PER_IP = "200"
+DAILY_MAP_SESSIONS_TOTAL = "600"
+DAILY_LOOKUPS_PER_IP = "1000"
+DAILY_LOOKUPS_TOTAL = "3000"
+MAX_SPEECH_CHARS = "5000"
+DAILY_SPEECH_CHARS_PER_IP = "300000"
+DAILY_SPEECH_CHARS_TOTAL = "1000000"
+
+[[env.rehearsal.ratelimits]]
+name = "BURST"
+namespace_id = "9701"
+[env.rehearsal.ratelimits.simple]
+limit = 4
+period = 60
+
+[[env.rehearsal.ratelimits]]
+name = "CLOUD_BURST"
+namespace_id = "9710"
+[env.rehearsal.ratelimits.simple]
+limit = 1200
+period = 60
+
+[[env.rehearsal.ratelimits]]
+name = "TRANSCRIBE_BURST"
+namespace_id = "9703"
+[env.rehearsal.ratelimits.simple]
+limit = 60
+period = 60
+
+[[env.rehearsal.ratelimits]]
+name = "SPEECH_BURST"
+namespace_id = "9702"
+[env.rehearsal.ratelimits.simple]
+limit = 30
+period = 60
+
+[[env.rehearsal.ratelimits]]
+name = "DOCS_BURST"
+namespace_id = "9711"
+[env.rehearsal.ratelimits.simple]
+limit = 20
+period = 60
+
+[[env.rehearsal.durable_objects.bindings]]
+name = "BUDGET"
+class_name = "TranscriptionBudget"
+
+[[env.rehearsal.durable_objects.bindings]]
+name = "BACKEND"
+class_name = "Backend"
+
+[[env.rehearsal.durable_objects.bindings]]
+name = "MACHINES"
+class_name = "Machines"
+
+[[env.rehearsal.durable_objects.bindings]]
+name = "REVIEWS"
+class_name = "Review"
+
+[[env.rehearsal.workflows]]
+name = "edit-drive-to-r2-rehearsal"
+binding = "DRIVE_TO_R2"
+class_name = "DriveToR2"
+
+[[env.rehearsal.d1_databases]]
+binding = "DB"
+database_name = "edit-rehearsal"
+database_id = "0bf8d1af-b9f3-43f7-b397-321d3c4fb61d"
+migrations_dir = "src/db/migrations"

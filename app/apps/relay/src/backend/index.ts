@@ -1,0 +1,78 @@
+// The relay's one door to the store behind Edit's cloud (D1_REWRITE.md, "Before the switch: everything through one
+// boundary", items 1 and 2). What reaches the store from the relay's own work goes through here, never to Convex
+// directly: the Drive workflow's registration (jobs.ts), the cleanup consumer and the footage sweep (cloud.ts, run by
+// the crons in index.ts), the project and review checks behind the cloud's routes (cloud.ts), and every call and live
+// read of the farm and remote support (machines.ts).
+//
+// Convex is the only implementation for now (convex.ts) and stays the store until the switch. The switch chooses here
+// (`backendOf`), from the backend state its Durable Object holds, never from an env var; nothing else in the relay
+// knows which store answers. The interface is narrow on purpose: each method is one thing the relay needs, with the
+// store's answer in a shape that doesn't name the store.
+//
+// Still outside this door (their own forwarding, ported area by area in the plan's step 3): `/v1/cloud/convex`'s
+// generic forwarding (cloud.ts `convex`), Script mode's (writer_cloud.ts), ideas (ideas.ts) and the channel list's
+// follow-up (live_channels.ts).
+
+import { convexBackend, type ConvexEnv } from "./convex";
+
+/** The two areas the relay's `Machines` object carries (machines.ts): the farm, and remote support. */
+export type Area = "farm" | "support";
+export type Kind = "query" | "mutation";
+
+/** A store function's answer, as Edit's cloud calls have always had it (`/v1/cloud/convex`'s shape). */
+export type Answer = { status: "success"; value: unknown } | { status: "error"; errorMessage: string; errorData?: unknown };
+
+/** The store couldn't be reached, or answered with something that isn't an answer (the caller says 502). */
+export class StoreUnreachable extends Error {}
+
+/** How a live read signs in: the token held now, and a fresh one when the store asks for it (null: none came). */
+export interface SessionAuth {
+  token(): string;
+  fresh(): Promise<string | null>;
+}
+
+/** One Edit's live reads (one connection to `Machines`), signed in as that Edit's person. */
+export interface Session {
+  /** `onValue` with each answer of `area`'s query `name` until stopped; `onError` once if the query fails (the watch has ended). */
+  watch(area: Area, name: string, args: Record<string, unknown>, onValue: (value: unknown) => void, onError: (message: string) => void): () => void;
+  /** Whether its line to the store is up and signed in (a session with nothing watched always is). */
+  healthy(): boolean;
+  /** A renewed token for the same person: the store is signed in again with it, and every watch is read again. */
+  renewed(token: string): void;
+  close(): void;
+}
+
+export interface CleanupRow {
+  id: string;
+  target: string;
+}
+
+export interface Backend {
+  /** One of the farm's or remote support's functions, as the person whose token this is (the store checks them itself). Throws `StoreUnreachable`. */
+  machines(area: Area, kind: Kind, name: string, args: Record<string, unknown>, token: string): Promise<Answer>;
+  /** A connection's live reads (machines.ts). */
+  session(auth: SessionAuth): Session;
+  /** A project's card (with its summary and who started it), or null when it isn't in the cloud. Throws `StoreUnreachable`. */
+  project(projectId: string): Promise<Record<string, unknown> | null>;
+  /** Edit's review of a project, or null when there's none. Throws `StoreUnreachable`. */
+  review(projectId: string): Promise<unknown>;
+  /** Every project's card, as the relay itself (null: the store didn't answer). */
+  projects(): Promise<unknown[] | null>;
+  /** The cleanup queue's due rows under `prefix` (null: the store didn't answer, or isn't set up for it). */
+  cleanupsDue(limit: number, prefix: string): Promise<CleanupRow[] | null>;
+  /** A cleanup row done (`error` null) or tried and failed (kept due, tried again later). */
+  settleCleanup(id: string, error: string | null): Promise<void>;
+  /** Writer's scripts with their files, as the relay itself (null: the store didn't answer). */
+  scripts(): Promise<unknown[] | null>;
+  /** The daily footage sweep, given what Writer's live scripts keep; its report (undefined: it didn't answer). */
+  sweepFootage(writerShared: { scriptId: string; text: string }[]): Promise<unknown>;
+  /** A Drive file copied to R2 by a cloud job, registered as its original (Edit's media registry). Throws on failure. */
+  registerDriveCopy(media: { source: string; name: string; originalKey: string; size: number }): Promise<void>;
+}
+
+export type BackendEnv = ConvexEnv;
+
+/** The store this relay talks to, or null when none is set up (a relay under `wrangler dev` with no secrets). */
+export function backendOf(env: BackendEnv): Backend | null {
+  return env.CONVEX_URL ? convexBackend(env) : null;
+}

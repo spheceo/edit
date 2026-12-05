@@ -23,7 +23,7 @@ import { join } from "../paths.ts";
 import * as relay from "../relay.ts";
 import { BUILD } from "../version.ts";
 import { boatHere, clusterHere } from "./boat.ts";
-import { convex } from "./convex.ts";
+import { farm } from "./backend.ts";
 import { demandWanted, noteDemand, type Demand } from "./demand.ts";
 import { diskWhy } from "./disk.ts";
 import { execute } from "./run.ts";
@@ -145,7 +145,7 @@ export async function beatArgs(app: App): Promise<Record<string, unknown>> {
 /** Starts the farm's worker on a prod Edit (serve.ts); a dev or trial one takes no farm work. */
 export function start(app: App): void {
   if (worker !== null || !farmRuns()) return;
-  const backend = convex(app.store.home);
+  const backend = farm(app.store.home);
   const machineId = machine.id();
   const made = new Worker({
     backend,

@@ -277,9 +277,9 @@ export const machinesHook = {
   list: async (home: string): Promise<MachineRow[]> => {
     // One read serves a whole `edit projects` listing (a project each asks), for 10 s.
     if (listed !== null && Date.now() - listed.at < 10_000) return listed.rows;
-    const { convex } = await import("./farm/convex.ts");
+    const { farm } = await import("./farm/backend.ts");
     type Row = { machineId: string; name: string; kind?: "own" | "boat"; status?: string; lastSeen: number; footage?: { totalBytes: number; projects: { id: string; bytes: number; complete: boolean }[] } | null; running?: { shortId: string }[] };
-    const rows = await convex(home).query<Row[]>("machines", {});
+    const rows = await farm(home).query<Row[]>("machines", {});
     const out = rows.map((row) => ({
       machineId: row.machineId,
       label: row.name,

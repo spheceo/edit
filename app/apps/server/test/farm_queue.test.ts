@@ -9,7 +9,7 @@ import { diskWhy, resetDisk, roomForTask } from "../src/farm/disk.ts";
 import { about, ordinal, placeLine, places, type QueueMachine, type QueueTask } from "../src/farm/queue.ts";
 import { withPlaces } from "../src/farm/routes.ts";
 import { turnArgs } from "../src/farm/run.ts";
-import type { Backend } from "../src/farm/convex.ts";
+import type { Backend } from "../src/farm/backend.ts";
 import { writeAtomic } from "../src/files.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { clip, media } from "./helpers/model.ts";

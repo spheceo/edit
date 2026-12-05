@@ -5,17 +5,18 @@
 // is turned back on, and another account's device gets a new identity. (The
 // day it was written, the team's Macs looked unreachable only because the
 // `edit remote` CLI asked the dev server on :7700, so dev's list; prod's had
-// them all.) Commands arrive over Convex's live query
-// as this Edit's signed-in person, never the relay key.
+// them all.) Commands arrive as this Edit's signed-in person, never the relay
+// key, through this Edit's relay (machines_line.ts: its calls, and the live
+// answers on the socket to its `Machines` object), never from Convex itself
+// (D1_REWRITE.md: everything through one boundary).
 import * as fs from "node:fs";
 import { join } from "node:path";
-import { ConvexClient } from "convex/browser";
-import { makeFunctionReference } from "convex/server";
 import type { App } from "./app.ts";
 import * as accounts from "./accounts.ts";
 import * as diag from "./diag.ts";
 import { writeAtomic } from "./files.ts";
 import { ApiError, bad, json } from "./http/errors.ts";
+import { support as supportLine, type SupportLine } from "./machines_line.ts";
 import { readJson, type RouteContext, type Router } from "./http/router.ts";
 import * as relay from "./relay.ts";
 import * as planUse from "./plan_use.ts";
@@ -25,16 +26,13 @@ import { installUpdate } from "./routes.ts";
 import { BUILD } from "./version.ts";
 import { THE_MACHINE } from "./machine.ts";
 
-const query = (name: string) => makeFunctionReference<"query">(`editSupport:${name}`);
-const mutation = (name: string) => makeFunctionReference<"mutation">(`editSupport:${name}`);
 /** This Mac's device; `enabled` is false only before anyone signed in here (older builds also saved a disable, now turned back on). */
 type Settings = { device: string; enabled: boolean; owner?: string; pendingDisable?: boolean; enrolling?: boolean };
 type Pending = { commandId: string; deviceId: string; expiresAt: number; kind: actions.Kind; projectId?: string; payload?: string; operatorName?: string };
 type Outcome = { state: "complete" | "failed"; detail: string };
 type Intent = { commandId: string; device: string; expected: string; outcome?: Outcome };
-const clients = new WeakMap<App, ConvexClient>();
+const clients = new WeakMap<App, SupportLine>();
 const subscriptions = new WeakMap<App, () => void>();
-const starting = new WeakMap<App, Promise<ConvexClient>>();
 const handling = new WeakSet<App>();
 const activeUpdates = new WeakMap<App, string>();
 const monitors = new WeakMap<App, ReturnType<typeof setInterval>>();
@@ -54,9 +52,7 @@ function close(app: App): void {
   generations.set(app, generation(app) + 1);
   subscriptions.get(app)?.(); subscriptions.delete(app);
   deliveries.delete(app);
-  const c = clients.get(app);
   clients.delete(app); connectionOwners.delete(app);
-  if (c) void c.close().catch(error => diag.warn("remote", diag.messageOf(error)));
 }
 
 function observe(app: App) {
@@ -67,14 +63,6 @@ function observe(app: App) {
     if (!accounts.creator() || (owner && accounts.creator()?.sub !== owner)) close(app);
     if (accounts.creator()) start(app);
   });
-}
-
-/** Convex must be able to force a fresh token, even while the cached one is valid. */
-export function authTokenFetcher(home: string, session: Pick<typeof accounts, "accessToken" | "renew"> = accounts) {
-  return async ({ forceRefreshToken }: { forceRefreshToken: boolean }) => {
-    if (forceRefreshToken || !session.accessToken()) await session.renew(home);
-    return session.accessToken();
-  };
 }
 
 function settingsPath(app: App) { return join(app.store.home, "remote-support.json"); }
@@ -116,10 +104,10 @@ export function prepareEnrollment(app: App, owner: string | null): Settings {
  * one turned off is turned back on, and one another account holds gets a new
  * identity for this person.
  */
-export async function registerAutomatically(app: App, c: ConvexClient, isCurrent: () => boolean): Promise<void> {
+export async function registerAutomatically(app: App, c: Pick<SupportLine, "mutation">, isCurrent: () => boolean): Promise<void> {
   const owner = accounts.creator()?.sub ?? settings(app).owner ?? null;
   let value = prepareEnrollment(app, owner);
-  const register = () => rpc(c.mutation(mutation("register"), { deviceId: value.device, label: app.machine, build: BUILD, enabled: true }));
+  const register = () => rpc(c.mutation("register", { deviceId: value.device, label: app.machine, build: BUILD, enabled: true }));
   try {
     await register();
   } catch (error) {
@@ -139,58 +127,32 @@ async function rpc<T>(work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([work, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("No acknowledgement from Convex. The request may have arrived; inspect its history before sending another.")), 25_000);
+      timer = setTimeout(() => reject(new Error("No acknowledgement from the cloud. The request may have arrived; inspect its history before sending another.")), 25_000);
     })]);
   } finally { if (timer) clearTimeout(timer); }
 }
 
 
-async function client(app: App): Promise<ConvexClient> {
+/** This Edit's line to remote support, as the person signed in now (no network until it's used). */
+async function client(app: App): Promise<SupportLine> {
   observe(app);
   const existing = clients.get(app); if (existing) return existing;
-  const flight = starting.get(app); if (flight) return flight;
-  const make = (async () => {
-    if (!accounts.accessToken()) await accounts.renew(app.store.home);
-    if (!accounts.accessToken()) throw new Error("Sign in to Edit first.");
-    const owner = accounts.creator()?.sub;
-    if (!owner) throw new Error("Sign in to Edit first.");
-    const version = generation(app);
-    const config = await relay.json<{ url: string }>("POST", "/v1/cloud/support-config", {}, "remote support", 30);
-    const url = new URL(config.url);
-    if (url.protocol !== "https:" || !url.hostname.endsWith(".convex.cloud") || url.username || url.password || url.port || url.pathname !== "/" || url.search || url.hash) throw new Error("Invalid Convex support endpoint.");
-    const connection = new ConvexClient(url.origin, { initialAuthTokenReuse: true });
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error("Remote support authentication timed out.")), 20_000);
-        let was = false;
-        connection.setAuth(authTokenFetcher(app.store.home), authenticated => {
-          if (authenticated) { was = true; clearTimeout(timeout); resolve(); return; }
-          // Convex gives up a sign-in it couldn't renew (a relay outage as the token turned) and never asks again: this
-          // connection would stay signed out for good, its watch for commands with it, so it's made again (Nov 22).
-          if (was && clients.get(app) === connection && !handling.has(app) && !activeUpdates.has(app)) {
-            diag.warn("remote", "the connection for commands lost its sign-in; made again in a minute");
-            close(app);
-            retry(app);
-          }
-        });
-      });
-    } catch (error) { await connection.close(); throw error; }
-    if (generation(app) !== version || accounts.creator()?.sub !== owner) {
-      await connection.close(); throw new Error("The remote support session changed.");
-    }
-    connectionOwners.set(app, owner);
-    clients.set(app, connection); return connection;
-  })();
-  starting.set(app, make);
-  try { return await make; } finally { starting.delete(app); }
+  if (!accounts.accessToken()) await accounts.renew(app.store.home);
+  if (!accounts.accessToken()) throw new Error("Sign in to Edit first.");
+  const owner = accounts.creator()?.sub;
+  if (!owner) throw new Error("Sign in to Edit first.");
+  const made = supportLine(relay.url(), app.store.home);
+  connectionOwners.set(app, owner);
+  clients.set(app, made);
+  return made;
 }
 
-async function finish(app: App, c: ConvexClient, intent: Intent, state: "complete" | "failed", detail: string) {
+async function finish(app: App, c: SupportLine, intent: Intent, state: "complete" | "failed", detail: string) {
   // Persist the outcome before its acknowledgement can be lost. A later boot
   // must report this result, never infer success from an unrelated upgrade.
   journal(app, { ...intent, outcome: { state, detail } });
   try {
-    await rpc(c.mutation(mutation("finish"), { deviceId: intent.device, commandId: intent.commandId, state, detail, build: BUILD }));
+    await rpc(c.mutation("finish", { deviceId: intent.device, commandId: intent.commandId, state, detail, build: BUILD }));
   } catch (error) { retry(app); throw error; }
   const receipts = new RemoteCommandReceipts(app.store.home, intent.device);
   if (receipts.read(intent.commandId)?.state === "claimed") receipts.finish(intent.commandId, state, detail);
@@ -202,7 +164,7 @@ async function finish(app: App, c: ConvexClient, intent: Intent, state: "complet
   drain(app, c);
 }
 
-export async function recover(app: App, c: ConvexClient, currentBuild = BUILD) {
+export async function recover(app: App, c: SupportLine, currentBuild = BUILD) {
   let intent: Intent | null = null;
   try { intent = JSON.parse(fs.readFileSync(intentPath(app), "utf8")) as Intent; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -214,7 +176,7 @@ export async function recover(app: App, c: ConvexClient, currentBuild = BUILD) {
   }
   // Older receivers claimed in the cloud before saving anything locally.
   // Surface those interrupted requests instead of leaving them stuck forever.
-  const claimed = await rpc(c.query(query("claimed"), { deviceId: settings(app).device })) as Pending[];
+  const claimed = await rpc(c.query<Pending[]>("claimed", { deviceId: settings(app).device }));
   for (const item of claimed) {
     await finish(app, c, { commandId: item.commandId, device: item.deviceId, expected: "" }, "failed", "The previous process ended before confirming this update. Nothing was replayed.");
   }
@@ -225,11 +187,11 @@ export async function recover(app: App, c: ConvexClient, currentBuild = BUILD) {
  * and reported at once. Nothing restarts, so no journal: the receipt keeps it
  * from running twice.
  */
-async function executeAction(app: App, c: ConvexClient, item: Pending, ownsSession: () => boolean) {
+async function executeAction(app: App, c: SupportLine, item: Pending, ownsSession: () => boolean) {
   const setting = settings(app);
   if (!ownsSession() || !setting.enabled || setting.device !== item.deviceId || item.expiresAt <= Date.now()) return;
   const receipts = new RemoteCommandReceipts(app.store.home, setting.device);
-  if (!(await rpc(c.mutation(mutation("claim"), { deviceId: setting.device, commandId: item.commandId })))) return;
+  if (!(await rpc(c.mutation<boolean>("claim", { deviceId: setting.device, commandId: item.commandId })))) return;
   let state: "complete" | "failed" = "complete";
   let detail: string;
   try {
@@ -244,11 +206,11 @@ async function executeAction(app: App, c: ConvexClient, item: Pending, ownsSessi
     state = "failed";
     detail = diag.messageOf(error);
   }
-  await rpc(c.mutation(mutation("finish"), { deviceId: setting.device, commandId: item.commandId, state, detail, build: BUILD }));
+  await rpc(c.mutation("finish", { deviceId: setting.device, commandId: item.commandId, state, detail, build: BUILD }));
   if (receipts.read(item.commandId)?.state === "claimed") receipts.finish(item.commandId, state, detail);
 }
 
-export async function execute(app: App, c: ConvexClient, item: Pending, ownsSession = () => authorized(app)) {
+export async function execute(app: App, c: SupportLine, item: Pending, ownsSession = () => authorized(app)) {
   if (item.kind !== "update") {
     if (handling.has(app)) return;
     handling.add(app);
@@ -261,10 +223,10 @@ export async function execute(app: App, c: ConvexClient, item: Pending, ownsSess
     const setting = settings(app);
     if (!ownsSession() || !setting.enabled || setting.device !== item.deviceId || item.expiresAt <= Date.now()) return;
     let intent: Intent = { commandId: item.commandId, device: setting.device, expected: "" };
-    // Save before asking Convex to claim: even a lost claim acknowledgement
+    // Save before asking the cloud to claim: even a lost claim acknowledgement
     // leaves enough information to fail the command safely on the next boot.
     journal(app, intent);
-    if (!(await rpc(c.mutation(mutation("claim"), { deviceId: setting.device, commandId: item.commandId })))) {
+    if (!(await rpc(c.mutation<boolean>("claim", { deviceId: setting.device, commandId: item.commandId })))) {
       fs.rmSync(intentPath(app), { force: true }); return;
     }
     const receipts = new RemoteCommandReceipts(app.store.home, setting.device);
@@ -331,15 +293,16 @@ async function connectOnce(app: App) {
 
 /**
  * The live watch for this Mac's commands. An error ends it (`onLost`) and it's
- * made again: Convex keeps a query's error as its answer and never asks again
- * on its own, so one Server Error left the Mac deaf for good while it went on
- * reporting (JJ's, Nov 22: two errors at 12:28 as its sign-in was renewed in a
- * relay outage, and no command taken for hours after; Nov 10's nightly-70 Macs
- * the same).
+ * made again: the store keeps a query's error as its answer and never asks
+ * again on its own, so one Server Error left the Mac deaf for good while it
+ * went on reporting (JJ's, Nov 22: two errors at 12:28 as its sign-in was
+ * renewed in a relay outage, and no command taken for hours after; Nov 10's
+ * nightly-70 Macs the same). A socket that drops doesn't end it: the line
+ * reads it meanwhile and connects again (machines_line.ts).
  */
-export function watch(c: Pick<ConvexClient, "onUpdate">, device: string, onItems: (items: Pending[]) => void, onLost: () => void): () => void {
+export function watch(c: Pick<SupportLine, "watch">, device: string, onItems: (items: Pending[]) => void, onLost: () => void): () => void {
   let lost = false;
-  const stop = c.onUpdate(query("pending"), { deviceId: device, kinds: [...actions.KINDS] }, (items: Pending[]) => {
+  const stop = c.watch<Pending[]>("pending", { deviceId: device, kinds: [...actions.KINDS] }, (items) => {
     if (!lost) onItems(items);
   }, (error) => {
     if (lost) return;
@@ -355,8 +318,8 @@ export function watch(c: Pick<ConvexClient, "onUpdate">, device: string, onItems
 }
 
 /** Retain delivered commands during an auth refresh or another in-flight
- * callback. Token renewal need not cause Convex to send identical data again. */
-function drain(app: App, c: ConvexClient) {
+ * callback. Token renewal need not cause the store to send identical data again. */
+function drain(app: App, c: SupportLine) {
   if (!authorized(app) || handling.has(app) || activeUpdates.has(app) || fs.existsSync(intentPath(app))) return;
   const items = deliveries.get(app);
   const item = items?.shift();
@@ -440,16 +403,16 @@ export function routes(router: Router<App>) {
         await connect(app);
         return json(settings(app));
       }
-      if (action === "devices") return json(await rpc(c.query(query("devices"), {})));
+      if (action === "devices") return json(await rpc(c.query("devices", {})));
       if ((action === "update" || action === "history") && typeof given.device === "string") {
-        if (action === "history") return json(await rpc(c.query(query("history"), { deviceId: given.device })));
+        if (action === "history") return json(await rpc(c.query("history", { deviceId: given.device })));
         const commandId = crypto.randomUUID();
-        await rpc(c.mutation(mutation("requestUpdate"), { deviceId: given.device, commandId }));
+        await rpc(c.mutation("requestUpdate", { deviceId: given.device, commandId }));
         return json({ commandId });
       }
       if ((action === "diagnostics" || action === "resume") && typeof given.device === "string") {
         const commandId = crypto.randomUUID();
-        await rpc(c.mutation(mutation("requestAction"), { deviceId: given.device, commandId, kind: action, ...(action === "resume" ? { projectId: given.project } : {}) }));
+        await rpc(c.mutation("requestAction", { deviceId: given.device, commandId, kind: action, ...(action === "resume" ? { projectId: given.project } : {}) }));
         return json({ commandId });
       }
       throw new Error("Choose enable, devices, update, diagnostics, resume or history.");

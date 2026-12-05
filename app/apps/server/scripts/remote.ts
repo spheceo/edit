@@ -1,6 +1,7 @@
 // Reaching the team's Macs from this one (Sphe, Nov 4: "give yourself as MUCH
 // control and info as needed to be able to diagnose issues that come up on
-// other people's Macs"): straight to the team's Convex and relay, as the
+// other people's Macs"): through the team's relay (its remote support calls,
+// `/v1/machines/call`: machines_line.ts; never Convex itself), as the
 // admin signed in to a data folder here (`--home`, ~/.edit-dev by default),
 // with no Edit running. A Mac is named as its report names it (a part of
 // "mathiass-macbook-pro" will do). Questions are read-only (remote_ask.ts);
@@ -49,13 +50,11 @@ if (process.argv.includes("--dev")) {
 // from accounts.ts, reviews.ts ran before busy.ts had finished and the script died on start (Nov 11, "Cannot access
 // 'others' before initialization").
 await import("../src/cli.ts");
-const { ConvexClient } = await import("convex/browser");
-const { makeFunctionReference } = await import("convex/server");
 const accounts = await import("../src/accounts.ts");
 const cloud = await import("../src/cloud.ts");
 const problemReports = await import("../src/problem_reports.ts");
 const relay = await import("../src/relay.ts");
-const { authTokenFetcher } = await import("../src/remote_support.ts");
+const machines = await import("../src/machines_line.ts");
 const { encodeAsk } = await import("../src/remote_ask.ts");
 const { duration, parse } = await import("../src/remote_ask.ts");
 const lastRun = await import("../src/last_run.ts");
@@ -97,34 +96,17 @@ const status = accounts.status() as { signed_in?: boolean; admin?: boolean; pers
 if (status.signed_in !== true) fail(`nobody is signed in to ${home}: sign in to Edit there (or give --home)`);
 if (status.admin !== true) fail(`${status.person?.email ?? "this sign-in"} isn't an admin`);
 
-const query = (name: string) => makeFunctionReference<"query">(`editSupport:${name}`);
-const mutation = (name: string) => makeFunctionReference<"mutation">(`editSupport:${name}`);
-
-let client: InstanceType<typeof ConvexClient> | null = null;
-async function convex(): Promise<InstanceType<typeof ConvexClient>> {
-  if (client !== null) return client;
-  // The relay now and then doesn't answer one call (Nov 4, dev's: a 30 s hang, then fine): asked again.
-  let config: { url: string } | null = null;
-  for (let tries = 1; config === null; tries++) {
+// The relay now and then doesn't answer one call (Nov 4, dev's: a 30 s hang, then fine): a call that couldn't reach it is asked again.
+async function asked<T>(kind: "query" | "mutation", name: string, args: Record<string, unknown>): Promise<T> {
+  for (let tries = 1; ; tries++) {
     try {
-      config = await relay.json<{ url: string }>("POST", "/v1/cloud/support-config", {}, "remote support", 15);
+      return await machines.call<T>(relay.url(), "support", kind, name, args, 15_000);
     } catch (error) {
-      if (tries >= 3) throw error;
+      // A mutation that may have arrived isn't sent twice; nor is anything the store itself refused.
+      if (tries >= 3 || kind === "mutation" || error instanceof machines.StoreSaid) throw error;
       console.error(`remote: the relay didn't answer (${error instanceof Error ? error.message : String(error)}); asking again`);
     }
   }
-  const c = new ConvexClient(new URL(config.url).origin, { initialAuthTokenReuse: true });
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("Convex didn't take the sign-in in 20 s")), 20_000);
-    c.setAuth(authTokenFetcher(home), (authenticated) => {
-      if (authenticated) {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
-  });
-  client = c;
-  return c;
 }
 
 interface Device {
@@ -151,10 +133,10 @@ const ago = (iso: string | number) => {
 };
 
 async function devices(): Promise<Device[]> {
-  return ((await (await convex()).query(query("devices"), {})) as Device[]).sort((a, b) => b.updatedAt - a.updatedAt);
+  return (await asked<Device[]>("query", "devices", {})).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-/** The Mac `name` names as its reports are kept (`logs`, `crashes`): the one whose latest report's name is it or has it, needing no Convex. */
+/** The Mac `name` names as its reports are kept (`logs`, `crashes`): the one whose latest report's name is it or has it, needing no remote support call. */
 async function sentFrom(name: string | undefined): Promise<string> {
   if (name === undefined) fail("name a Mac (latest lists them)");
   const macs = (await cloud.list("edit/reports/latest/")).map((one) => one.key.slice("edit/reports/latest/".length).replace(/\.txt$/u, ""));
@@ -179,15 +161,14 @@ async function find(name: string | undefined): Promise<Device> {
 
 /** Sends a command and waits for its outcome; the outcome's words. A `run`'s target is its request (remote_control.ts). */
 async function send(device: Device, kind: "update" | "diagnostics" | "resume" | "run", target?: string): Promise<string> {
-  const c = await convex();
   const commandId = crypto.randomUUID();
-  if (kind === "update") await c.mutation(mutation("requestUpdate"), { deviceId: device.deviceId, commandId });
-  else if (kind === "run") await c.mutation(mutation("requestRun"), { deviceId: device.deviceId, commandId, payload: target ?? "{}", minutes: runMinutes });
-  else await c.mutation(mutation("requestAction"), { deviceId: device.deviceId, commandId, kind, ...(target ? { projectId: target } : {}) });
+  if (kind === "update") await asked("mutation", "requestUpdate", { deviceId: device.deviceId, commandId });
+  else if (kind === "run") await asked("mutation", "requestRun", { deviceId: device.deviceId, commandId, payload: target ?? "{}", minutes: runMinutes });
+  else await asked("mutation", "requestAction", { deviceId: device.deviceId, commandId, kind, ...(target ? { projectId: target } : {}) });
   const began = Date.now();
   let last = "";
   while (Date.now() - began < waitSeconds * 1000) {
-    const history = (await c.query(query("history"), { deviceId: device.deviceId })) as { commandId: string; state: string; detail?: string }[];
+    const history = await asked<{ commandId: string; state: string; detail?: string }[]>("query", "history", { deviceId: device.deviceId });
     const ours = history.find((one) => one.commandId === commandId);
     if (ours !== undefined && ours.state !== last) {
       last = ours.state;
@@ -316,7 +297,7 @@ try {
     }
     case "history": {
       const device = await find(rest[0]);
-      const history = (await (await convex()).query(query("history"), { deviceId: device.deviceId })) as { commandId: string; kind: string; projectId?: string; state: string; detail?: string; createdAt: number }[];
+      const history = await asked<{ commandId: string; kind: string; projectId?: string; state: string; detail?: string; createdAt: number }[]>("query", "history", { deviceId: device.deviceId });
       for (const one of history) console.log(`${new Date(one.createdAt).toISOString()} ${one.kind}${one.projectId ? ` ${one.projectId.slice(0, 40)}` : ""} · ${one.state}${one.detail ? ` · ${one.detail.slice(0, 200)}` : ""}`);
       break;
     }
@@ -365,5 +346,4 @@ try {
 } catch (error) {
   fail(error instanceof Error ? error.message : String(error));
 }
-await (client as InstanceType<typeof ConvexClient> | null)?.close();
 process.exit(0);

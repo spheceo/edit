@@ -22,7 +22,7 @@ import { requireLocalCli } from "../remote_support.ts";
 import * as seams from "../seams.ts";
 import { shortId } from "../short_id.ts";
 import { BUILD } from "../version.ts";
-import { type Backend, convex, support } from "./convex.ts";
+import { type Backend, farm, support } from "./backend.ts";
 import { cancelHere, linesHere, runHere, taskHere, tasksHere } from "./here.ts";
 import { devEdit } from "./index.ts";
 import { exportEstimates } from "./plan.ts";
@@ -38,7 +38,7 @@ const ON_POLL_MS = 2_000;
 const TURN_S = 300;
 
 /** Tests put in their own. */
-export const backendFor = { make: (app: App): Backend => convex(app.store.home) };
+export const backendFor = { make: (app: App): Backend => farm(app.store.home) };
 
 const failed = (error: unknown) => (error instanceof ApiError ? error : bad(diag.messageOf(error)));
 
@@ -56,7 +56,8 @@ type Created = { taskId: string; shortId: string; state: string; machine: string
 /** Why the farm can't take a task, from its error: its functions not in Convex yet, nobody signed in. Null: another failure. */
 export function farmAbsent(error: unknown): string | null {
   const said = diag.messageOf(error);
-  if (/Could not find public function/iu.test(said)) return "the farm isn't set up yet";
+  // Its functions not in the store, or a relay from before the farm went through it (machines_line.ts: "it needs deploying").
+  if (/Could not find public function|it needs deploying/iu.test(said)) return "the farm isn't set up yet";
   if (/Sign in to Edit/iu.test(said)) return "nobody is signed in to the farm";
   return null;
 }

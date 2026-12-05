@@ -9,7 +9,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 
 import { where } from "../src/cli_farm.ts";
-import { type Backend, type Line, renewed, signIn } from "../src/farm/convex.ts";
+import type { Backend } from "../src/farm/backend.ts";
 import { demandWanted, noteDemand, queueDemand } from "../src/farm/demand.ts";
 import { beatArgs, devEdit, farmRuns, kindHere } from "../src/farm/index.ts";
 import { type PoolMachine, shouldSplit, splitSeconds } from "../src/farm/plan.ts";
@@ -521,26 +521,3 @@ test("a farm review task's percent is its export's while it renders, 85% once it
   expect(shareProgress(null, { state: "done", step: "published" }, 0.85)).toBe(1);
 });
 
-// Dec 5: accounts couldn't reach Convex, Convex gave the farm's sign-in up, and the farm said "Edit sign-in required"
-// until Edit restarted, long after the sign-in itself was renewed.
-test("a sign-in Convex gave up is given again once it's renewed; one Convex holds is left alone", () => {
-  const given: ((authenticated: boolean) => void)[] = [];
-  const line: Line = { c: { setAuth: (_fetch: unknown, onChange?: (authenticated: boolean) => void) => void given.push(onChange!) } as unknown as Line["c"], owner: "person", signedIn: false };
-  const token = async () => "token";
-  let first = 0;
-  signIn(line, token, () => first++);
-  given[0]!(true);
-  expect([line.signedIn, first, given.length]).toEqual([true, 1, 1]);
-  // Renewed while Convex holds it: Convex renews it itself.
-  expect(renewed(line, token)).toBe(false);
-  expect(given.length).toBe(1);
-  // Convex couldn't renew it (accounts down) and gave it up: the next renewed sign-in is given again, once.
-  given[0]!(false);
-  expect(line.signedIn).toBe(false);
-  expect(renewed(line, token)).toBe(true);
-  expect(given.length).toBe(2);
-  given[1]!(true);
-  expect(line.signedIn).toBe(true);
-  expect(renewed(line, token)).toBe(false);
-  expect(renewed(null, token)).toBe(false);
-});

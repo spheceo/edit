@@ -17,7 +17,7 @@
 // until someone signs in again.
 
 import * as diag from "../diag.ts";
-import type { Backend } from "./convex.ts";
+import type { Backend } from "./backend.ts";
 
 /** How often this machine says it's up, with its headroom. */
 export const BEAT_MS = 15_000;

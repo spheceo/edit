@@ -34,6 +34,8 @@ import { readable as scriptReadable, scriptKeyRefused, writerCloud } from "./wri
 import { mediaUrl, type MediaEnv } from "./media";
 import { channelCall, channelsLive, liveChannels, type LiveChannelsEnv } from "./live_channels";
 import { lastIdleReport, makeIdleReport, noteRead, r2Lister } from "./footage_use";
+import { backendOf, StoreUnreachable } from "./backend";
+import { withoutToken } from "./backend/convex";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
   R2_ACCOUNT_ID?: string;
@@ -82,16 +84,7 @@ const REVIEW_CALLS = new Map<string, string>([
 /** The reviews calls only someone signed in makes (Sphe, Nov 6: "anyone signed in should be able to share for review"). */
 const REVIEW_SHARE_CALLS = new Set(["reviews:remove"]);
 const mayShareReviews = (found: Caller) => isAdmin(found) || found.kind === "person";
-/**
- * Convex's answer as the relay passes it on or logs it, without the relay's own token. Convex refuses an argument a
- * function doesn't take by quoting every argument back ("ArgumentValidationError: Object contains extra field … Object:
- * {…, token: "…"}"), the service token among them (found Dec 6, recording relay-old-clients' fixtures from a real
- * deployment): passed on as it came, anyone signed in could read the token off a refusal.
- */
-export function withoutToken(text: string, env: { CONVEX_SERVICE_TOKEN?: string }): string {
-  const token = env.CONVEX_SERVICE_TOKEN;
-  return token === undefined || token === "" ? text : text.split(token).join("[the relay's token]");
-}
+export { withoutToken } from "./backend/convex";
 
 /** Whether Edit may call Convex function `path` as `kind` through `/v1/cloud/convex` (an older build's calls are checked against it: relay-old-clients.test.ts). */
 export const callable = (path: string, kind: string) =>
@@ -641,8 +634,8 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     // With CONVEX_CALLER=1, Convex's reviews:open and reviews:changes already filter by caller (`onlyTheirs`),
     // so skipping the relay's fallback edit:listProjects scan avoids a full table read on every review poll.
     if (given !== null && env.CONVEX_CALLER !== "1" && (body.path === "reviews:open" || body.path === "reviews:changes")) {
-      const cards = await convexValueOf(env, "query", "edit:listProjects", {});
-      if (!Array.isArray(cards)) return json(502, { error: "Convex couldn't list the projects to see whose reviews these are; Edit asks again." });
+      const cards = (await backendOf(env)?.projects()) ?? null;
+      if (cards === null) return json(502, { error: "Convex couldn't list the projects to see whose reviews these are; Edit asks again." });
       const shapes = new Map(cards.filter(isObject).map((card) => [String(card.projectId ?? ""), card.summary ?? {}]));
       // A review whose project isn't in the cloud (local, or deleted since) stays, as a project not in the cloud is anyone's (mayOpen).
       const seen = (item: unknown) => !isObject(item) || typeof item.sourceId !== "string" || !shapes.has(item.sourceId) || mayWork(shapeOf(shapes.get(item.sourceId)), given);
@@ -706,36 +699,20 @@ async function ownExports(access: Access, keys: string[]): Promise<boolean> {
   return true;
 }
 
-/** Repack's review of a project (`reviews:get`, as Edit), or null when there's none. */
+/** Edit's review of a project (`reviews:get`, as Edit, through the backend), or null when there's none. */
 async function reviewOf(env: CloudEnv, projectId: string): Promise<unknown> {
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) throw new Upstream("Convex is not configured on the relay yet.");
-  let parsed: unknown;
-  try {
-    const answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/query`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: "reviews:get", args: { app: "edit", sourceId: projectId, token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-    });
-    parsed = await answer.json();
-  } catch (error) {
-    throw new Upstream(`Convex: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  if (!isObject(parsed) || parsed.status !== "success") throw new Upstream("Convex couldn't say whether that review is still there.");
-  return parsed.value ?? null;
+  const backend = backendOf(env);
+  if (backend === null || !env.CONVEX_SERVICE_TOKEN) throw new Upstream("Convex is not configured on the relay yet.");
+  return storeAnswer(() => backend.review(projectId));
 }
 
-/** One Convex call's value as the relay itself (undefined when it failed). */
-async function convexValueOf(env: CloudEnv, kind: string, path: string, args: Record<string, unknown>): Promise<unknown> {
+/** The backend's answer, its `StoreUnreachable` as this file's `Upstream` (502). */
+async function storeAnswer<T>(work: () => Promise<T>): Promise<T> {
   try {
-    const answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/${kind}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path, args: { ...args, token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-    });
-    const parsed: unknown = await answer.json();
-    return isObject(parsed) && parsed.status === "success" ? (parsed.value ?? null) : undefined;
-  } catch {
-    return undefined;
+    return await work();
+  } catch (error) {
+    if (error instanceof StoreUnreachable) throw new Upstream(error.message);
+    throw error;
   }
 }
 
@@ -755,14 +732,15 @@ const RUN_DELETES = 500;
  */
 export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; failed: number }> {
   const r2 = r2Config(env);
-  if (!r2 || !env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) return { deleted: 0, failed: 0 };
+  const backend = backendOf(env);
+  if (!r2 || backend === null || !env.CONVEX_SERVICE_TOKEN) return { deleted: 0, failed: 0 };
   let deleted = 0;
   let failed = 0;
   // A few pages a run, so a long queue empties over a few runs and a run stays short.
   for (let page = 0; page < 4 && deleted < RUN_DELETES; page++) {
-    const due = await convexValueOf(env, "query", "cleanup:due", { limit: 50, prefix: "edit/" });
-    if (!Array.isArray(due) || due.length === 0) break;
-    for (const row of due as { id: string; target: string }[]) {
+    const due = await backend.cleanupsDue(50, "edit/");
+    if (due === null || due.length === 0) break;
+    for (const row of due) {
       if (deleted >= RUN_DELETES) break;
       let error: string | null = null;
       try {
@@ -784,7 +762,7 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
         error = thrown instanceof Error ? thrown.message : String(thrown);
         failed += 1;
       }
-      await convexValueOf(env, "mutation", "cleanup:settle", { id: row.id, error });
+      await backend.settleCleanup(row.id, error);
     }
     if (due.length < 50) break;
   }
@@ -800,9 +778,10 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
  */
 export async function sweepFootage(env: CloudEnv): Promise<unknown> {
   const r2 = r2Config(env);
-  if (!r2 || !env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) return null;
-  const scripts = await convexValueOf(env, "query", "writer:listScripts", {});
-  if (!Array.isArray(scripts)) throw new Error("Writer's scripts couldn't be listed");
+  const backend = backendOf(env);
+  if (!r2 || backend === null || !env.CONVEX_SERVICE_TOKEN) return null;
+  const scripts = await backend.scripts();
+  if (scripts === null) throw new Error("Writer's scripts couldn't be listed");
   const writerShared: { scriptId: string; text: string }[] = [];
   for (const script of scripts as { scriptId?: unknown; deletedAt?: unknown; files?: unknown }[]) {
     if (script.deletedAt !== null && script.deletedAt !== undefined) continue;
@@ -811,27 +790,16 @@ export async function sweepFootage(env: CloudEnv): Promise<unknown> {
       writerShared.push({ scriptId: String(script.scriptId), text: (await (await r2Fetch(r2, "GET", file.key, {})).text()).slice(0, 200_000) });
     }
   }
-  const answer = await convexValueOf(env, "action", "footage:sweep", { writerShared });
+  const answer = await backend.sweepFootage(writerShared);
   if (answer === undefined) throw new Error("mamagi's footage:sweep didn't answer");
   return answer;
 }
 
-/** A project's Convex card (`edit:getProject`, with its summary), or null when it isn't in the cloud. */
+/** A project's card (`edit:getProject`, with its summary, through the backend), or null when it isn't in the cloud. */
 async function projectRow(env: CloudEnv, projectId: string): Promise<Record<string, unknown> | null> {
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) throw new Upstream("Convex is not configured on the relay yet.");
-  let parsed: unknown;
-  try {
-    const answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/query`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: "edit:getProject", args: { projectId, token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-    });
-    parsed = await answer.json();
-  } catch (error) {
-    throw new Upstream(`Convex: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  if (!isObject(parsed) || parsed.status !== "success") throw new Upstream("Convex couldn't say whose project that is.");
-  return isObject(parsed.value) ? parsed.value : null;
+  const backend = backendOf(env);
+  if (backend === null || !env.CONVEX_SERVICE_TOKEN) throw new Upstream("Convex is not configured on the relay yet.");
+  return storeAnswer(() => backend.project(projectId));
 }
 
 export function isObject(value: unknown): value is Record<string, unknown> {

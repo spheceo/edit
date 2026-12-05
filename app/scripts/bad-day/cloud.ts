@@ -21,6 +21,9 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import { join } from "node:path";
 
+import type { Server } from "bun";
+
+import { MachinesStandIn, supportModel } from "../../apps/server/test/helpers/machines_relay.ts";
 import { MockServer } from "../../apps/server/test/mocks/server.ts";
 import type { Clip } from "./footage.ts";
 
@@ -118,7 +121,14 @@ export class Cloud {
   readonly reviews = new Map<string, { reviewId: string; url: string; versions: { n: number; deleted: boolean; key: string; meta: Record<string, unknown> | null; at: number }[] }>();
   /** Every `reviews:publish` answered, in order. */
   readonly published: { at: number; project: string; version: number; key: string }[] = [];
-  private server: ReturnType<typeof Bun.serve> | null = null;
+  /**
+   * The relay's farm and remote support (`/v1/machines/*`: its calls, and the socket to its `Machines` object), on the
+   * relay's own hub with remote support's store under it (apps/server/test/helpers/machines_relay.ts). Its socket
+   * passes through the line like every other connection, so a case breaks it the same way.
+   */
+  readonly machines = new MachinesStandIn();
+  readonly support = supportModel(this.machines);
+  private server: Server<unknown> | null = null;
   private objectsDir: string;
   /** The MP3 a voice is answered with. */
   speech = "";
@@ -133,6 +143,11 @@ export class Cloud {
     Object.defineProperty(this.mock.cloud, "objects", { value: new DiskObjects(this.objectsDir) });
     // Presigned URLs and Convex's storage point at the line, never at the mock's own port.
     Object.defineProperty(this.mock, "url", { get: () => this.base });
+    // A socket's sign-in is one issued here and not run out, as the relay's check is.
+    this.machines.verify = (token) => {
+      const issued = this.issued.get(token);
+      return issued !== undefined && Date.now() < issued.expires ? issued.sub : null;
+    };
   }
 
   /** The front server's port (the line forwards here). */
@@ -142,8 +157,9 @@ export class Cloud {
       hostname: "127.0.0.1",
       idleTimeout: 0,
       maxRequestBodySize: 1024 ** 3,
-      fetch: (request) => this.answer(request),
-    });
+      fetch: async (request, server) => (await this.answer(request, server as Server<never>)) as Response,
+      websocket: this.machines.websocket,
+    }) as Server<unknown>;
     return this.server.port!;
   }
 
@@ -398,11 +414,17 @@ export class Cloud {
     return Date.now() >= issued.expires ? "expired" : "good";
   }
 
-  private async answer(given: Request): Promise<Response> {
+  private async answer(given: Request, server: Server<never>): Promise<Response | undefined> {
     const url = new URL(given.url);
     const path = url.pathname;
     const entry: Seen = { at: Date.now(), method: given.method, path, auth: this.authOf(given, path), status: 0, bytes: 0 };
     this.seen.push(entry);
+    // The socket to the relay's `Machines` (a signed-in person's, as the relay's): upgraded here, on the request itself.
+    if (path === "/v1/machines/socket") {
+      const upgraded = entry.auth === "good" ? await this.machines.fetch(given, server) : Response.json({ error: "Sign in to Edit." }, { status: 401 });
+      entry.status = upgraded === undefined ? 101 : (upgraded?.status ?? 404);
+      return upgraded ?? Response.json({ error: "not found" }, { status: 404 });
+    }
     // The body read once: a case may look at it (a file cut off), then whoever answers reads it.
     const raw = given.method === "GET" || given.method === "HEAD" ? undefined : new Uint8Array(await given.arrayBuffer());
     const request = new Request(given.url, { method: given.method, headers: given.headers, body: raw });
@@ -421,6 +443,8 @@ export class Cloud {
       } else if (path === "/v1/speech" && this.speech !== "") {
         // A voice: two seconds of silence, a real MP3 (the tests' mock answers four bytes).
         answered = { response: new Response(Bun.file(this.speech), { headers: { "content-type": "audio/mpeg" } }), bytes: () => 0 };
+      } else if (path === "/v1/machines/call") {
+        answered = { response: (await this.machines.fetch(request, server)) ?? Response.json({ error: "not found" }, { status: 404 }), bytes: () => 0 };
       } else if (path === "/health") {
         answered = { response: Response.json({ ok: true }), bytes: () => 0 };
       } else if (path.startsWith("/v1/cloud/writer/")) {

@@ -40,7 +40,7 @@ import { shortId } from "../short_id.ts";
 import { turnStatus, workingLine } from "../turn_status.ts";
 import { BUILD } from "../version.ts";
 import { clusterHere } from "./boat.ts";
-import type { Backend } from "./convex.ts";
+import type { Backend } from "./backend.ts";
 import { roomForTask } from "./disk.ts";
 import * as trace from "../trace.ts";
 import { CHUNK_MEMORY, clock, type PoolMachine, shouldSplit } from "./plan.ts";

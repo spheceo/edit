@@ -4,6 +4,7 @@
   "type": "module",
   "dependencies": {
     "@edit/types": "workspace:*",
+    "convex": "^1.46.0",
     "jose": "^6.2.13"
   },
   "scripts": {

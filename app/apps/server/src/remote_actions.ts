@@ -41,6 +41,7 @@ import * as planUse from "./plan_use.ts";
 import * as editTime from "./edit_time.ts";
 import * as logShip from "./log_ship.ts";
 import * as logRead from "./log_read.ts";
+import * as machinesLine from "./machines_line.ts";
 import * as outages from "./outages.ts";
 import { join } from "./paths.ts";
 import * as storage from "./storage.ts";
@@ -141,6 +142,8 @@ export function selfCheck(app: App): string[] {
   }
   // Running and nothing noted for 15 minutes (Nov 20): said here and once in the log as it crosses the line; it stops nothing.
   for (const job of jobs.still(app.store.home)) out.push(`${jobs.stillLine(job)}.`);
+  // The farm's and remote support's live line down for minutes: what it watches is read meanwhile (machines_line.ts).
+  out.push(...machinesLine.report());
   return out;
 }
 

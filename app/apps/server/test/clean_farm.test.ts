@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 
 import { chunksOf, cleanOnFarm, farmCleanHooks, timing, type FarmCleaned } from "../src/clean_farm.ts";
 import { run as cleanCli, startedLine, statusLine } from "../src/cli_clean.ts";
-import type { Backend } from "../src/farm/convex.ts";
+import type { Backend } from "../src/farm/backend.ts";
 import { backendFor } from "../src/farm/routes.ts";
 import type { Claimed, TaskIo } from "../src/farm/worker.ts";
 import { respond } from "../src/http/server.ts";

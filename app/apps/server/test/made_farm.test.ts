@@ -14,7 +14,7 @@ import type { App } from "../src/app.ts";
 import * as cloud from "../src/cloud.ts";
 import { target } from "../src/cli_client.ts";
 import { bringMade, farmOf, frameName, run as makeCli } from "../src/cli_make.ts";
-import type { Backend } from "../src/farm/convex.ts";
+import type { Backend } from "../src/farm/backend.ts";
 import { createTask, routes as farmRoutes } from "../src/farm/routes.ts";
 import type { Claimed, TaskIo } from "../src/farm/worker.ts";
 import { respond } from "../src/http/server.ts";

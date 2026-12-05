@@ -11,6 +11,7 @@ import { change7Cases } from "./change7.ts";
 import { coldCases } from "./cold.ts";
 import { cutCases } from "./cuts.ts";
 import { handoffCases } from "./handoff.ts";
+import { machinesCases } from "./machines.ts";
 
 export type Verdict = "pass" | "fail" | "stub";
 
@@ -141,4 +142,4 @@ function answering(one: Case): Case {
   };
 }
 
-export const cases: Case[] = [...scriptCases, ...cutCases, ...change7Cases, ...coldCases, ...handoffCases].map(answering);
+export const cases: Case[] = [...scriptCases, ...cutCases, ...change7Cases, ...coldCases, ...handoffCases, ...machinesCases].map(answering);

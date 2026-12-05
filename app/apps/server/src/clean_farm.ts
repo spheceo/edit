@@ -43,7 +43,7 @@ import {
 } from "./clean.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
-import type { Backend } from "./farm/convex.ts";
+import type { Backend } from "./farm/backend.ts";
 import { askedFor, backendFor, createTask } from "./farm/routes.ts";
 import { Final, type Claimed, type TaskIo } from "./farm/worker.ts";
 import * as jobs from "./jobs.ts";

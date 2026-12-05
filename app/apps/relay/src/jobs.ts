@@ -12,7 +12,7 @@
  * id is the file, the key and that version, so asking again for the same
  * copy finds the same job, and a changed file is a new one. When the upload
  * is complete and its size checked, the job records the original in Edit's
- * registry (Convex `edit:putMedia`, as Edit does), so any machine finds it.
+ * registry (`edit:putMedia`, as Edit does, through the relay's backend), so any machine finds it.
  * A job that fails or is cancelled aborts its upload: nothing half-written
  * stays in R2.
  *
@@ -20,7 +20,8 @@
  * (bytes so far: R2's list of the parts uploaded).
  */
 
-import { BadRequest, escapeXml, isObject, needKey, objectUrl, r2Fetch, unescapeXml, Upstream, withoutToken, xmlValue, type R2 } from "./cloud";
+import { backendOf } from "./backend";
+import { BadRequest, escapeXml, isObject, needKey, objectUrl, r2Fetch, unescapeXml, Upstream, xmlValue, type R2 } from "./cloud";
 
 // The Workers runtime's modules (no @cloudflare/workers-types here).
 // @ts-ignore: resolved by wrangler
@@ -204,23 +205,12 @@ async function existingSize(r2: R2, key: string): Promise<number | null> {
   return head.status === 200 ? Number(head.headers.get("content-length")) : null;
 }
 
-// --- Convex: the registry, as Edit writes it --------------------------------------------
+// --- The registry, as Edit writes it (through the backend: backend/index.ts) ------------------
 
 async function register(env: JobsEnv, params: DriveParams, size: number): Promise<void> {
   // A test copy (edit/test/…) never names a Drive file's original.
-  // While the database moves, a copy isn't registered (Edit registers footage again when it's next used).
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN || params.key.startsWith("edit/test/") || env.CONVEX_PAUSED === "1") return;
-  const answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/mutation`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      path: "edit:putMedia",
-      args: { source: `drive:${params.file}`, name: params.name, originalKey: params.key, size, originalReady: true, token: env.CONVEX_SERVICE_TOKEN },
-      format: "json",
-    }),
-  });
-  const value = (await answer.json().catch(() => null)) as { status?: string; errorMessage?: string } | null;
-  if (value?.status !== "success") throw new Error(withoutToken(`Convex: ${value?.errorMessage ?? answer.status}`, env));
+  if (params.key.startsWith("edit/test/")) return;
+  await backendOf(env)?.registerDriveCopy({ source: `drive:${params.file}`, name: params.name, originalKey: params.key, size });
 }
 
 function r2Of(env: JobsEnv): R2 {

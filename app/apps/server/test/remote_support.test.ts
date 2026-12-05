@@ -2,10 +2,9 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import { join } from "node:path";
-import type { ConvexClient } from "convex/browser";
-import { getFunctionName } from "convex/server";
 import type { App } from "../src/app.ts";
-import { authTokenFetcher, execute, prepareEnrollment, recover, registerAutomatically, routes, watch } from "../src/remote_support.ts";
+import type { SupportLine } from "../src/machines_line.ts";
+import { execute, prepareEnrollment, recover, registerAutomatically, routes, watch } from "../src/remote_support.ts";
 import { Router } from "../src/http/router.ts";
 import { listen, respond } from "../src/http/server.ts";
 import { RemoteCommandReceipts } from "../src/remote_commands.ts";
@@ -25,9 +24,9 @@ function fixture(running = false) {
     install: async (canRestart?: () => boolean) => { if (cloud.refuseInstall) throw new Error("Cannot install update"); cloud.canRestart = canRestart; installs++; return {}; },
   } } as unknown as App;
   const c = {
-    mutation: async (ref: Parameters<typeof getFunctionName>[0], args: Record<string, unknown>) => {
+    mutation: async (name: string, args: Record<string, unknown>) => {
       calls.push(args);
-      if (getFunctionName(ref).endsWith(":claim")) {
+      if (name === "claim") {
         if (cloud.state !== "pending") return false;
         cloud.state = "claimed";
         if (cloud.waitForClaim) await cloud.waitForClaim;
@@ -38,7 +37,7 @@ function fixture(running = false) {
       cloud.state = String(args.state);
     },
     query: async () => cloud.state === "claimed" ? [item()] : [],
-  } as unknown as ConvexClient;
+  } as unknown as SupportLine;
   let signedIn = true;
   const send = (command: Parameters<typeof execute>[2] = item()) => execute(app, c, command, () => signedIn);
   return { home, app, c, calls, cloud, send, signOut: () => { signedIn = false; }, installs: () => installs,
@@ -62,11 +61,11 @@ test(`every signed-in start registers ${THIS_MACHINE}, on; signed out writes not
     expect(fs.statSync(path).mode & 0o777).toBe(0o600);
     expect(prepareEnrollment(f.app, "owner")).toEqual(first);
     const calls: unknown[] = [];
-    const c = { mutation: async (ref: Parameters<typeof getFunctionName>[0], args: unknown) => {
-      expect(getFunctionName(ref)).toBe("editSupport:register");
+    const c = { mutation: async (name: string, args: unknown) => {
+      expect(name).toBe("register");
       calls.push(args);
       return { enabled: true };
-    } } as unknown as ConvexClient;
+    } } as unknown as SupportLine;
     await registerAutomatically(f.app, c, () => true);
     await registerAutomatically(f.app, c, () => true);
     // Every start, the same device: a cloud that lost it (the move to mamagi) has it again.
@@ -98,12 +97,12 @@ test("a device another account holds in the cloud gets a new identity; a lost ac
     fs.writeFileSync(path, JSON.stringify({ device: "device1", owner: "owner", enabled: true }));
     const sent: string[] = [];
     let answer: "another" | "lost" | "ok" = "another";
-    const c = { mutation: async (_ref: unknown, args: { deviceId: string }) => {
+    const c = { mutation: async (_name: string, args: { deviceId: string }) => {
       sent.push(args.deviceId);
       if (answer === "another") { answer = "ok"; throw new Error("Device belongs to another account."); }
       if (answer === "lost") throw new Error("Registration acknowledgement lost");
       return { enabled: true };
-    } } as unknown as ConvexClient;
+    } } as unknown as SupportLine;
     await registerAutomatically(f.app, c, () => true);
     expect(sent[0]).toBe("device1");
     expect(sent[1]).not.toBe("device1");
@@ -227,19 +226,6 @@ for (const revoke of ["sign out"] as const) {
   });
 }
 
-test("Convex can force token renewal before the cached access token expires", async () => {
-  let token = "cached";
-  let refreshes = 0;
-  const fetchToken = authTokenFetcher("test-home", {
-    accessToken: () => token,
-    renew: async () => { refreshes++; token = "fresh"; },
-  });
-  expect(await fetchToken({ forceRefreshToken: false })).toBe("cached");
-  expect(refreshes).toBe(0);
-  expect(await fetchToken({ forceRefreshToken: true })).toBe("fresh");
-  expect(refreshes).toBe(1);
-});
-
 test("the operator API refuses tailnet peers, proxies, browsers and unknown peers", async () => {
   const f = fixture();
   f.app.allowedHosts = ["127.0.0.1"];
@@ -302,16 +288,16 @@ test("an error ends the watch for commands and says so, so it's made again: one 
   let onError: ((error: Error) => void) | null = null;
   let onItems: ((items: unknown[]) => void) | null = null;
   let stopped = 0;
-  const c = { onUpdate: (_ref: unknown, _args: unknown, items: (items: unknown[]) => void, error: (error: Error) => void) => {
+  const c = { watch: (_name: string, _args: unknown, items: (items: unknown[]) => void, error: (error: Error) => void) => {
     onItems = items; onError = error;
     return () => { stopped++; };
-  } } as unknown as Pick<ConvexClient, "onUpdate">;
+  } } as unknown as Pick<SupportLine, "watch">;
   const got: unknown[][] = [];
   let lost = 0;
   watch(c, "device1", (items) => got.push(items), () => lost++);
   onItems!([item()]);
   expect(got.length).toBe(1);
-  onError!(new Error("[CONVEX Q(editSupport:pending)] Server Error"));
+  onError!(new Error("Server Error"));
   expect(lost).toBe(1);
   expect(stopped).toBe(1);
   // Once: a second error or a late answer on the dead watch does nothing.

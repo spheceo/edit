@@ -158,6 +158,16 @@ new_sqlite_classes = ["RemoverPods"]
 tag = "v5-local-removal"
 deleted_classes = ["RemoverPods"]
 
+# The farm and remote support (src/machines.ts): one object per environment holding every Edit's socket and, while
+# Convex is the store, Convex's subscriptions behind them. SQLite-backed: after the switch it keeps the farm's tables.
+[[durable_objects.bindings]]
+name = "MACHINES"
+class_name = "Machines"
+
+[[migrations]]
+tag = "v6-machines"
+new_sqlite_classes = ["Machines"]
+
 # ── dev: edit-relay-dev (Oct 31) ──────────────────────────────────────────
 # What `just dev` and agents call (EDIT_RELAY_URL), with Infisical dev's
 # secrets (`bun scripts/push-secrets.ts --yes`) and dev's own Convex and R2. Deploy: `npx wrangler deploy --env dev`.
@@ -246,6 +256,10 @@ service = "edit-relay"
 [[env.dev.durable_objects.bindings]]
 name = "BUDGET"
 class_name = "TranscriptionBudget"
+
+[[env.dev.durable_objects.bindings]]
+name = "MACHINES"
+class_name = "Machines"
 
 [[env.dev.workflows]]
 name = "edit-drive-to-r2-dev"

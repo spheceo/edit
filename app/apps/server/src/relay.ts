@@ -311,8 +311,8 @@ export function call(method: string, route: string, body: unknown, out: string, 
 
 export const SERVICE = "Edit's relay";
 
-/** One request to the relay; any status is answered. */
-export const ask = Effect.fn("relay.ask")(function* (method: string, route: string, body: unknown, timeoutMs: number) {
+/** One request to the relay (`base`: another relay than this Edit's, as the farm's is always the live one); any status is answered. */
+export const ask = Effect.fn("relay.ask")(function* (method: string, route: string, body: unknown, timeoutMs: number, base: string = url()) {
   const began = Date.now();
   for (let again = false, unchecked = 0; ; ) {
     // A sign-in being restored or renewed is waited for, never asked without (accounts.tokenWhenReady).
@@ -326,7 +326,7 @@ export const ask = Effect.fn("relay.ask")(function* (method: string, route: stri
       headers["content-type"] = "application/json";
       payload = JSON.stringify(body);
     }
-    const answer = yield* service.request(SERVICE, `${url()}${route}`, { method, headers, ...(payload === undefined ? {} : { body: payload }) }, timeoutMs).pipe(
+    const answer = yield* service.request(SERVICE, `${base}${route}`, { method, headers, ...(payload === undefined ? {} : { body: payload }) }, timeoutMs).pipe(
       Effect.mapError((error) =>
         error._tag === "ServiceUnreachable"
           ? new service.ServiceUnreachable({ service: SERVICE, message: `${UNREACHABLE}: ${error.message.replace(/^could not reach Edit's relay: /, "")}` })

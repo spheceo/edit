@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import * as fs from "node:fs";
 
 import { createApp, type App } from "../src/app.ts";
-import { Store } from "../src/store.ts";
+import { agentCalls, Store } from "../src/store.ts";
 import { hooks as planHooks } from "../src/edit_plan.ts";
 import { addedClip, AUDIT_KEPT_MS, AUDIT_PENDING_MS, auditedGently, auditHooks, cachedTranscripts, closeGaps, clipRow, EDITING_TOOLS, hooks, introLong, introWithoutArrest, lineSeconds, windowsUnderused, desktopsSparse, graphicsShort, registerEditingTools, resolveRefs } from "../src/edit_tools.ts";
 import { dispatch } from "../src/mcp/index.ts";
@@ -479,6 +479,48 @@ test("a plan on a revision the agent was shown still saves over background media
   expect(added).toMatchObject({ rev: again.rev + 2, saved: true });
   expect(projectOf(app, id).clips.length).toBe(2);
   expect(projectOf(app, id).clips[0]!.duration).toBe(20);
+});
+
+// Dec 5, #76: between a plan's read and its save (its pictures made, the edit audited: seconds), effect renders landing
+// every few seconds saved the project, and the save at the read's revision lost every time ("the background saves keep
+// winning the race"); a render landing inside one of the agent's own calls counted as the agent's and pushed the
+// revision it planned on out of what it was shown.
+test("a plan saves over Edit's own saves landing while it's made, and a background save inside an agent call isn't the agent's", async () => {
+  const { app, id } = setUp("tools-plan-race");
+  await app.store.update(id, "test", (project) => {
+    project.media.push(media({ id: "m1", name: "a.mp4", path: "/tmp/edit-test-a.mp4", kind: "video", duration: 10 }));
+  });
+  const shown = JSON.parse(await said(app, "get_edit_context")) as { rev: number };
+  const store = app.store;
+  const replace = store.replace.bind(store);
+  let landed = 0;
+  // Three renders land just as the plan saves, each one at the moment it would have saved.
+  store.replace = async (...args: Parameters<typeof store.replace>) => {
+    if (landed < 3) {
+      landed += 1;
+      await store.update(id, "effects", (project) => void (project.media[0]!.path = `/tmp/edit-test-render-${landed}.mp4`), undefined, { background: true });
+    }
+    return replace(...args);
+  };
+  try {
+    const operations = [{ op: "add", clip: { type: "solid", track: "v1", start: 0, duration: 30, fill: [0, 0, 0, 1] } }];
+    const done = JSON.parse(await said(app, "apply_edit_plan", { base_rev: shown.rev, operations })) as Record<string, unknown>;
+    expect(done).toMatchObject({ rev: shown.rev + 4, saved: true });
+  } finally {
+    store.replace = replace;
+  }
+  expect(projectOf(app, id).media[0]!.path).toBe("/tmp/edit-test-render-3.mp4");
+  expect(projectOf(app, id).clips.length).toBe(1);
+  // What the agent was shown takes the renders along: its next plan, on the plan's revision, goes on.
+  const after = store.get(id)!.rev;
+  const more = [{ op: "add", clip: { type: "solid", track: "v1", start: 60, duration: 30, fill: [1, 1, 1, 1] } }];
+  // A render landing inside one of its calls (as a render it waits on would) is Edit's, not the agent's.
+  await agentCalls.run({ active: true, tool: "export" }, () => store.update(id, "effects", (project) => void (project.media[0]!.path = "/tmp/edit-test-render-4.mp4"), undefined, { background: true }));
+  await agentCalls.run({ active: true, tool: "export" }, () => store.update(id, "effects", (project) => void (project.media[0]!.path = "/tmp/edit-test-render-5.mp4"), undefined, { background: true }));
+  await agentCalls.run({ active: true, tool: "export" }, () => store.update(id, "effects", (project) => void (project.media[0]!.path = "/tmp/edit-test-render-6.mp4"), undefined, { background: true }));
+  const next = JSON.parse(await said(app, "apply_edit_plan", { base_rev: after, operations: more })) as Record<string, unknown>;
+  expect(next).toMatchObject({ rev: after + 4, saved: true });
+  expect(projectOf(app, id).clips.length).toBe(2);
 });
 
 // Nov 8 audit (2d): every tool but apply_edit_plan wrote with no revision

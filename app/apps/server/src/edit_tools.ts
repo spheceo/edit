@@ -486,10 +486,10 @@ async function applyEditPlan({ app, args, projectId }: ToolCall): Promise<Conten
     saved = { rev: current.rev, project };
   } else {
     try {
-      const landed = await app.store.replace(projectId, current.rev, project, ORIGIN);
+      const { landed, on, knows } = await savePlan(app, projectId, { rev: current.rev, project: before ?? project }, unread, project, base);
       saved = landed;
       try {
-        showAgent(unread === null || before === null ? landed : { rev: landed.rev, project: patches.apply(unread, patches.diff(before, landed.project)) });
+        showAgent(knows === on ? landed : { rev: landed.rev, project: patches.apply(knows, patches.diff(on, landed.project)) });
       } catch (error) {
         // The plan is saved; it only doesn't fit over what the agent read (tracks or clips reordered by hand since):
         // never a failed plan for a saved one, which the agent would send again.
@@ -528,6 +528,48 @@ async function applyEditPlan({ app, args, projectId }: ToolCall): Promise<Conten
   };
   const input: ProjectInput = dryRun ? { json: jsonForSerde(saved.project) } : { ref: { id: projectId, rev: saved.rev } };
   return withReview(app, saved.project, input, frames, report);
+}
+
+/** How many times a plan's save goes on over Edit's own saves landing while it's made, before it's said as a conflict. */
+export const PLAN_SAVE_TRIES = 8;
+
+/**
+ * A plan's save, made on `read` (the project as it was when the plan was applied to it): when another save landed in
+ * between, the plan goes on the newer version as long as it changes nothing that one changed, again as often as one
+ * lands, up to `PLAN_SAVE_TRIES`. Dec 5, #76: a plan is applied, its pictures made and the edit audited between its read
+ * and its save, seconds in which effect renders and removal pieces landing every few seconds saved the project, so the
+ * save at the read's revision lost ("the background saves keep winning the race") and the agents placed their blurs
+ * with batched add_clip instead. Answers the save, the project it went on (`on`) and what the agent knows of that one
+ * (`knows`: Edit's own work it takes along as `agentView.background` does; a person's change stays unread, from
+ * `unread`, what it read when a person had changed things before the plan).
+ */
+async function savePlan(app: App, projectId: string, read: { rev: number; project: Project }, unread: Project | null, planned: Project, base: number): Promise<{ landed: Live; on: Project; knows: Project }> {
+  let on = read;
+  let project = planned;
+  let knows = unread ?? read.project;
+  for (let tries = 1; ; tries++) {
+    try {
+      return { landed: await app.store.replace(projectId, on.rev, project, ORIGIN), on: on.project, knows };
+    } catch (error) {
+      if (!(error instanceof UpdateError) || error.kind !== "conflict" || tries >= PLAN_SAVE_TRIES) throw error;
+      const now = app.store.get(projectId);
+      if (now === null) throw error;
+      const between = patches.diff(on.project, now.project);
+      const mine = patches.diff(on.project, project);
+      const background = onlyMediaChanged(on.project, now.project) || onlySoundChanged(on.project, now.project);
+      const clash = background ? [] : patches.overlap(between, mine);
+      if (clash.length > 0) throw new Error(revisionConflict(base, now.rev, clash));
+      // Its own copy: what's saved is held frozen, and saving lays the house rules on it in place.
+      const next = structuredClone(patches.apply(now.project, mine)) as Project;
+      // Ids handed out on both sides: the next is past either's.
+      next.next_id = Math.max(now.project.next_id, project.next_id);
+      // Edit's own work, the agent takes along; anything else it hasn't read stays unread.
+      if (background) knows = knows === on.project ? now.project : patches.apply(knows, between);
+      diag.info("agent", `${projectId}: the plan on rev ${base} goes on rev ${now.rev}, saved meanwhile (${background ? "only media files or sounds" : "nothing it changes"})`);
+      on = now;
+      project = next;
+    }
+  }
 }
 
 /** Each clip's place and contents, to see what a plan changed. */

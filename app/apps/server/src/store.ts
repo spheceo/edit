@@ -734,7 +734,11 @@ export class Store {
     if (refused !== null) throw new Error(refused);
     // Made from what the caller read (an agent tool): refused when it changes what changed since, by hand or by another tool.
     const call = agentCalls.getStore();
-    const agents = call?.active === true;
+    // Edit's own work is never the agent's, even begun inside one of its calls (a render it waits on, landing): counted
+    // as its own, each was checked against what it read and pushed the revision it planned on out of what it was shown,
+    // and its next plan was a "revision conflict" it had to read the whole edit again for (#76, Dec 5: "the revision
+    // jumped from 6 to 12").
+    const agents = call?.active === true && options.background !== true;
     // The agent's subtitles never go over ones burned into the footage (burned_subtitles.ts).
     const over = agents ? (agentRules.subtitlesOver?.(current.project, project) ?? null) : null;
     if (over !== null) throw new Error(over);

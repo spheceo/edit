@@ -370,6 +370,7 @@ mod tests {
             cleans: None,
             cleaned_from: None,
             cleaned_ranges: None,
+            moved_clips: None,
             spoken_by: None,
         });
         let (v1, v2, a1) = (

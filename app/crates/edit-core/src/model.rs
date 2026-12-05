@@ -522,6 +522,12 @@ pub struct Media {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub cleaned_ranges: Option<Vec<[f64; 2]>>,
+    /// For a cleaned copy: the clips a clean moved onto it, or onto an earlier
+    /// copy of the same original (#91). One of them on the original again was
+    /// put back there on purpose, and no clean moves it off it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub moved_clips: Option<Vec<String>>,
     /// For a narration take Edit spoke (a cut-in's voice-over): the voice that
     /// read it, so anyone can tell whether a video is in its channel's voice
     /// now (#45: a take from before a channel's voice changed looked the same

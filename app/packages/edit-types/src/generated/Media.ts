@@ -76,6 +76,12 @@ cleaned_from?: string,
  */
 cleaned_ranges?: Array<[number, number]>, 
 /**
+ * For a cleaned copy: the clips a clean moved onto it, or onto an earlier
+ * copy of the same original (#91). One of them on the original again was
+ * put back there on purpose, and no clean moves it off it again.
+ */
+moved_clips?: Array<string>, 
+/**
  * For a narration take Edit spoke (a cut-in's voice-over): the voice that
  * read it, so anyone can tell whether a video is in its channel's voice
  * now (#45: a take from before a channel's voice changed looked the same

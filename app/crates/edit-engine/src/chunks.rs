@@ -870,6 +870,7 @@ mod tests {
                 cleans: None,
                 cleaned_from: None,
                 cleaned_ranges: None,
+                moved_clips: None,
                 spoken_by: None,
             });
             let (v1, v2) = (project.tracks[0].id.clone(), project.tracks[1].id.clone());
@@ -957,6 +958,7 @@ mod tests {
                     cleans: None,
                     cleaned_from: None,
                     cleaned_ranges: None,
+                    moved_clips: None,
                     spoken_by: None,
                 });
             }
@@ -1101,8 +1103,8 @@ mod tests {
     /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
-    const RENDER_SOURCE_SEEN: &str = "5bcf58b5d9244209";
-    const SOUND_SOURCE_SEEN: &str = "aa6a17141d99527c";
+    const RENDER_SOURCE_SEEN: &str = "863e614a8eacacc6";
+    const SOUND_SOURCE_SEEN: &str = "c40ff7f14210db2a";
 
     #[test]
     fn the_render_version_is_looked_at_when_the_render_code_changes() {

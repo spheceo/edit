@@ -401,6 +401,7 @@ export async function send(app: App, voiceId: string, id: string, targets?: stri
   if (added.length === 0) throw new Error(`Couldn't import the takes: ${whyNot(errors)}`);
   try {
     const report = await diag.timeAsync("voice", "voice: place in a project", () => place(app, id, [...added], targets ? new Set(targets) : undefined, expected));
+    if (errors.length === 0) voiced(app, id);
     return { media: added, report };
   } finally {
     // After placing, so the script's cut-ins that play them have them too; kept on the media even when placing failed.
@@ -409,6 +410,25 @@ export async function send(app: App, voiceId: string, id: string, targets?: stri
       diag.warn("voice", `${id}: the takes' voices weren't kept: ${diag.messageOf(error)}`);
     });
   }
+}
+
+/**
+ * Every take came in and was placed: a line the project's import kept that its voice-over failed, or waits (for the
+ * cloud, for credit), is said done, so no banner outlives what it was about (Dec 5: "The voice-over couldn't be made"
+ * stayed on a project's screen two hours after the cloud was back, and after its cut-ins were voiced another way).
+ */
+export function voiced(app: App, id: string): void {
+  const line = app.scripts.get(id)?.after?.find((one) => one.step === "voiceover");
+  if (line === undefined || (line.state !== "failed" && line.state !== "waiting")) return;
+  app.scripts.set(app, id, (job) => {
+    job.after = (job.after ?? []).map((one) => (one.step === "voiceover" ? { step: "voiceover", state: "done" } : one));
+    // Its import waited only on this: done now (the job table's wake finds nothing left: script.ts `carryOn`).
+    if (job.state === "waiting" && job.error === line.note) {
+      job.state = "done";
+      delete job.error;
+      delete job.retry_at;
+    }
+  });
 }
 
 /**

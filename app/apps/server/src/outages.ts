@@ -22,6 +22,7 @@
 // `background`: they're tried as always, failures said as always, and their
 // answers count towards the health like any.
 
+import * as accounts from "./accounts.ts";
 import * as diag from "./diag.ts";
 import * as events from "./events.ts";
 import { isTemporary } from "./effect/service.ts";
@@ -193,6 +194,45 @@ export async function background<T>(to: Destination | readonly Destination[], ru
       health.probeAt = timing.now() + jittered(health.wait);
     });
   }
+}
+
+/**
+ * Whether Edit's cloud is visibly out now: the sign-in can't be had (being renewed, or a renewal failing: accounts.ts),
+ * or the relay or R2 is in an outage. Work that failed for a passing reason then waits for it (`cloudBack`) rather
+ * than trying again into it (Dec 5: a voice-over's 36 takes all failed at once while the sign-in couldn't be renewed).
+ */
+export function cloudOut(): boolean {
+  return accounts.renewalUnderWay() || down("relay") || down("r2");
+}
+
+/** How often `cloudBack` looks again by itself, beside being told (a renewal that works says nothing to a token still held). */
+export const backLook = { everyMs: 15_000 };
+
+/**
+ * Waits until Edit's cloud is back (`cloudOut` false), at most `boundMs`: woken as the relay or R2 answers again
+ * (`onBack`) or the sign-in changes, else it looks every `backLook.everyMs`. Whether it's back.
+ */
+export async function cloudBack(boundMs: number): Promise<boolean> {
+  const until = timing.now() + boundMs;
+  while (cloudOut()) {
+    const left = until - timing.now();
+    if (left <= 0) return false;
+    await new Promise<void>((resolve) => {
+      let offBack = (): void => undefined;
+      let offSession = (): void => undefined;
+      const done = (): void => {
+        clearTimeout(timer);
+        offBack();
+        offSession();
+        resolve();
+      };
+      // Ended by whichever comes first: the cloud said back, a sign-in change, the next look, or the bound.
+      const timer = setTimeout(done, Math.min(left, backLook.everyMs));
+      offBack = onBack(done);
+      offSession = accounts.onSessionChange(done);
+    });
+  }
+  return true;
 }
 
 /** Tests: every destination answering, nothing counted. */

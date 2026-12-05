@@ -48,6 +48,8 @@ import { finishCase, pendingCase } from "./case_insertion.ts";
 import * as durableJobs from "./jobs.ts";
 import * as progress from "./progress.ts";
 import * as failure from "./failure.ts";
+import * as accounts from "./accounts.ts";
+import * as outages from "./outages.ts";
 import * as steps from "./import_steps.ts";
 import * as keyframeIndex from "./keyframe_index.ts";
 import * as localFirst from "./local_first.ts";
@@ -3334,6 +3336,8 @@ async function followOn(app: App, id: string, inserting: string | null, recut: b
   // the takes already spoken are kept (voiceover.ts `generateMissing`).
   say("voiceover", "running");
   let credit: { at: number; line: string } | null = null;
+  // Its cloud gone for now (the sign-in, the relay, R2): the voice-over waits for it in the job table instead.
+  let cloudWait: { at: number; line: string } | null = null;
   // One voice-over at a time: past its half hour the next try waits on the one still running rather than starting a
   // second beside it (Nov 20: `bounded` can't stop the voice service's calls, so a second paid voice-over began next to
   // the first). It's let go once it ends either way.
@@ -3363,6 +3367,23 @@ async function followOn(app: App, id: string, inserting: string | null, recut: b
         break;
       }
       const wait = timing.retryWaits[attempt];
+      // Trouble in the cloud that passes waits for it, however long, never "failed" (Dec 5, 13:00–13:28 UTC: the
+      // accounts site's 500s; all 36 takes "couldn't go to the cloud: … the sign-in is being renewed", tried three
+      // times in six minutes, then failed, the banner still on the project two hours after the cloud was back, until
+      // a person noticed). While the cloud is visibly out it waits at once, else after the quick tries here: in the
+      // job table on failure.ts's passing schedule (each wait at most `PASSING_EVERY_MS`), woken the moment the relay
+      // or R2 answers or the sign-in is back (serve.ts `wakePassing`), and carried on with the cut-ins still unvoiced.
+      // Signed out altogether, it waits for a sign-in the same way.
+      const kind = failure.surely(error);
+      if (inserting === null && (kind === "signin" || (kind === "passing" && (wait === undefined || outages.cloudOut())))) {
+        const tries = voiceTries.get(id) ?? 0;
+        voiceTries.set(id, tries + 1);
+        const at = failure.nextTry(kind, tries, nowMs(), error)!;
+        cloudWait = { at, line: cloudWaits(kind, error, at) };
+        diag.warn("script", `${title}: ${said} (the edit is laid out; the voice-over waits for the cloud and is tried again by ${new Date(at).toLocaleString()} at the latest)`);
+        say("voiceover", "waiting", cloudWait.line);
+        break;
+      }
       if (wait === undefined || /used up|allowance|budget|quota/i.test(diag.messageOf(error))) {
         diag.warn("script", `${title}: ${said} (the edit is laid out; Make the voice-over again from the agent)`);
         say("voiceover", "failed", said);
@@ -3372,18 +3393,20 @@ async function followOn(app: App, id: string, inserting: string | null, recut: b
       await timing.sleep(wait);
     }
   }
+  if (cloudWait === null) voiceTries.delete(id);
+  const waits = credit ?? cloudWait;
   app.scripts.set(app, id, (job) => {
-    if (credit !== null) {
+    if (waits !== null) {
       job.state = "waiting";
-      job.error = credit.line;
-      job.retry_at = credit.at;
+      job.error = waits.line;
+      job.retry_at = waits.at;
       return;
     }
     job.state = "done";
     delete job.error;
     delete job.retry_at;
   });
-  if (credit === null) diag.info("script", `${title}: import done in ${diag.human(timing.now() - began)}`);
+  if (waits === null) diag.info("script", `${title}: import done in ${diag.human(timing.now() - began)}`);
   // A new edit starts with the case's research, so the articles and images
   // are waiting by the time the editing gets to them, when it has the add-on
   // (`case-research`: a case's kinds of video, never an essay or a Short, which
@@ -3408,7 +3431,22 @@ async function followOn(app: App, id: string, inserting: string | null, recut: b
     app.scripts.finish(id, { state: "waiting", step: "waiting for voice credit", retry_at: credit.at, on: "voice" });
     return;
   }
+  if (cloudWait !== null) {
+    app.scripts.finish(id, { state: "waiting", step: "waiting for the cloud", retry_at: cloudWait.at, on: "passing" });
+    return;
+  }
   app.scripts.finish(id, { state: "done" });
+}
+
+/** A voice-over's waits for the cloud so far in this run, by project: failure.ts's passing schedule counts them. */
+const voiceTries = new Map<string, number>();
+
+/** The voice-over's line while it waits for the cloud (the person's and the agent's): what it waits on, and when it's tried again at the latest. */
+function cloudWaits(kind: "passing" | "signin", error: unknown, at: number): string {
+  const clock = new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (kind === "signin") return "The voice-over waits for someone to sign in to Edit: it carries on by itself once they do.";
+  if (accounts.renewalUnderWay()) return `The voice-over waits for Edit's sign-in to be renewed: it carries on by itself once it is (by ${clock} at the latest).`;
+  return failure.waitLine("passing", error, at).replace(/^Waiting for the connection/u, "The voice-over waits for the connection");
 }
 
 /** ElevenLabs out of credit, or the day's voice allowance used up: what waits for it rather than failing. */

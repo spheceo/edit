@@ -10,6 +10,7 @@ import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
 import * as trace from "./trace.ts";
 import { NeedsPerson, NoRoom, surely } from "./failure.ts";
+import * as outages from "./outages.ts";
 import * as folderAccess from "./folder_access.ts";
 import * as media from "./media.ts";
 import type { Clip, ClipColor, Media, Project } from "./model.ts";
@@ -32,6 +33,14 @@ export const hooks = {
   /** A local-first project's video (local_first.ts `importFile`). */
   importHere: (home: string, cache: string, path: string, probe: media.Probe, name: string): Promise<seams.Made> => localFirst.importFile(home, cache, path, probe, name),
 };
+
+/**
+ * How long one import waits for Edit's cloud to come back when a file can't reach it, before that file is said to have
+ * failed (Dec 5, 13:00–13:28 UTC, the accounts site's 500s: a voice-over's 36 takes all failed in the same second,
+ * "couldn't go to the cloud: … the sign-in is being renewed", and the voice-over gave up). Under the agent's wait for a
+ * tool call (~5 min); an import's own job waits longer in the job table (script.ts `followOn`). Tests change `ms`.
+ */
+export const cloudWait = { ms: 4 * 60_000 };
 
 /**
  * A file that couldn't come in: the path it was given as, what stopped it (the error itself, so its kind is known:
@@ -175,6 +184,8 @@ async function importNow(app: App, id: string, paths: string[], place: boolean, 
   const items: seams.Made[] = [];
   // Footage local while the project is in work (local_first.ts): chosen at its first import, its videos kept here.
   const local = cloudEnabled() && probed.some(([, probe]) => probe.kind === "video") && (await localFirst.settle(app, id));
+  // Whether this import has waited for the cloud yet (`cloudWait`), and whether it came back: one wait an import.
+  let cloudWaited: boolean | null = null;
   for (const [path, probe] of probed) {
     const name = nameOf(path);
     if (!cloudEnabled()) {
@@ -191,14 +202,26 @@ async function importNow(app: App, id: string, paths: string[], place: boolean, 
     }
     // Cloud mode: the original goes to R2 and footage is edited from its
     // proxy (`cloud_media`); the file on disk is left as it is.
+    const send = () => trace.timed("cloud", "cloud: import", "import", path, () => hooks.importLocal(app.store.cacheDir(), path, probe, name));
     try {
-      items.push(
-        await trace.timed("cloud", "cloud: import", "import", path, () =>
-          hooks.importLocal(app.store.cacheDir(), path, probe, name),
-        ),
-      );
+      items.push(await send());
     } catch (error) {
-      fail(givenAs.get(path) ?? path, error, `${name} couldn't go to the cloud: ${diag.messageOf(error)}`);
+      // The cloud out for now (the sign-in, the relay, R2): waited for once, at most `cloudWait.ms`, then tried again;
+      // the files after it go once it's back, or fail at once if it didn't come back in that time.
+      let last = error;
+      if (cloudWaited === null && surely(error) === "passing" && outages.cloudOut()) {
+        diag.warn("import", `${name} couldn't go to the cloud (${diag.messageOf(error)}): waiting up to ${diag.human(cloudWait.ms)} for it to come back`);
+        cloudWaited = await trace.wait("the cloud to come back", () => outages.cloudBack(cloudWait.ms));
+        if (cloudWaited) {
+          try {
+            items.push(await send());
+            continue;
+          } catch (again) {
+            last = again;
+          }
+        }
+      }
+      fail(givenAs.get(path) ?? path, last, `${name} couldn't go to the cloud: ${diag.messageOf(last)}`);
     }
   }
   const [rev, added] = await addMedia(app, id, items, errors, place, origin);

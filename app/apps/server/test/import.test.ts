@@ -2,7 +2,8 @@ import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 
 import * as fs from "node:fs";
 
-import { footageRate, hooks, houseMedia, importMade, importPaths, placeAtEnd } from "../src/import.ts";
+import { cloudWait, footageRate, hooks, houseMedia, importMade, importPaths, placeAtEnd } from "../src/import.ts";
+import * as outages from "../src/outages.ts";
 import type { Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
 import * as storage from "../src/storage.ts";
@@ -109,6 +110,59 @@ test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode the file goes up
     expect(app.media.status(`${dir}/proxy-of-ok.mp4`).transcript).toBe("pending");
   } finally {
     hooks.importLocal = before;
+    if (token === undefined) delete process.env.EDIT_RELAY_TOKEN;
+    else process.env.EDIT_RELAY_TOKEN = token;
+    cleanup();
+  }
+});
+
+// Dec 5, 13:00–13:28 UTC: the accounts site's 500s. A voice-over's 36 takes failed in the same second, "couldn't go to
+// the cloud: could not reach Edit's relay: the sign-in is being renewed", and the voice-over gave up.
+test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode files that can't reach the cloud while it's out wait for it once, bounded, and go once it's back", async () => {
+  const { dir, app, store, cleanup } = fixtureHome("import-cloud-back");
+  const before = { importLocal: hooks.importLocal, wait: cloudWait.ms, look: outages.backLook.everyMs };
+  const token = process.env.EDIT_RELAY_TOKEN;
+  try {
+    process.env.EDIT_RELAY_TOKEN = "cloud-token";
+    const takes = [1, 2, 3].map((n) => `${dir}/take-${n}.mp4`);
+    for (const take of takes) makeClip(take, false);
+    for (let i = 0; i < outages.timing.failures; i++) outages.failed("relay", "it didn't answer within 15 s");
+    let out = true;
+    let tries = 0;
+    hooks.importLocal = async (_cache, _path, probe, name) => {
+      tries += 1;
+      if (out) throw new Error("could not reach Edit's relay: the sign-in is being renewed");
+      return { path: `${dir}/proxy-of-${name}`, name, probe, cloud: { source: `sha256:${name}`, original: `edit/originals/sha256/${name}`, size: 10 } };
+    };
+    // The relay comes back a moment into the wait: woken by it, not by the wait's next look.
+    outages.backLook.everyMs = 60_000;
+    setTimeout(() => {
+      out = false;
+      outages.answered("relay");
+    }, 50);
+    const id = store.create("p", { width: 1920, height: 1080, fps: 30 }).project.id;
+    const [, added, errors] = await importPaths(app, id, takes, false, "voice");
+    expect(errors).toEqual([]);
+    expect(added.length).toBe(3);
+    expect(tries).toBe(4);
+    // Out for longer than the wait: one wait an import, then each file says why it didn't go, none waiting again.
+    for (let i = 0; i < outages.timing.failures; i++) outages.failed("relay", "it didn't answer within 15 s");
+    out = true;
+    tries = 0;
+    cloudWait.ms = 30;
+    outages.backLook.everyMs = 10;
+    const second = store.create("q", { width: 1920, height: 1080, fps: 30 }).project.id;
+    const began = performance.now();
+    const [, none, said] = await importPaths(app, second, takes, false, "voice");
+    expect(none).toEqual([]);
+    expect(said).toEqual(takes.map((take) => `${take.split("/").at(-1)} couldn't go to the cloud: could not reach Edit's relay: the sign-in is being renewed`));
+    expect(tries).toBe(3);
+    expect(performance.now() - began).toBeLessThan(5_000);
+  } finally {
+    hooks.importLocal = before.importLocal;
+    cloudWait.ms = before.wait;
+    outages.backLook.everyMs = before.look;
+    outages.forgetForTests();
     if (token === undefined) delete process.env.EDIT_RELAY_TOKEN;
     else process.env.EDIT_RELAY_TOKEN = token;
     cleanup();

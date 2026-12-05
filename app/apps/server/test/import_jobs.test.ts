@@ -13,6 +13,7 @@ import * as steps from "../src/import_steps.ts";
 import * as jobs from "../src/jobs.ts";
 import * as missingMedia from "../src/missing_media.ts";
 import * as notices from "../src/notices.ts";
+import * as outages from "../src/outages.ts";
 import * as progress from "../src/progress.ts";
 import { Processor } from "../src/media.ts";
 import type { MediaStatus, Probe, ScriptJob } from "../src/model.ts";
@@ -20,6 +21,7 @@ import * as relay from "../src/relay.ts";
 import { waitingByItself } from "../src/remote_actions.ts";
 import { carryOn, copiesHere, Jobs, keyframeBefore, replaceFootage, skipFootage, start, timing } from "../src/script.ts";
 import * as seams from "../src/seams.ts";
+import { voiced } from "../src/voiceover.ts";
 import type { Excerpt } from "../src/seams.ts";
 import { fixtureHome, type Fixture } from "./helpers/home.ts";
 
@@ -378,21 +380,70 @@ test("the transcription plan out of credit: the import waits, said once in Needs
   }
 });
 
-test("a voice-over that fails leaves the import done, laid out, with the voice-over's own line failed", async () => {
+test("a voice-over that fails for a reason that isn't surely passing leaves the import done, laid out, with the voice-over's own line failed; voiced since, the line is done", async () => {
   const scripts = new Jobs();
   const fixture = fixtureHome("import-voice", { services: { scripts } });
   try {
     const id = await twoFiles(fixture);
     cloudFootage(SOUNDLESS);
     timing.retryWaits = [];
-    mocked(spyOn(seams.voiceover, "generate").mockRejectedValue(new Error("the voice service didn't answer")));
+    mocked(spyOn(seams.voiceover, "generate").mockRejectedValue(new Error("No lines have a chosen take yet.")));
     await start(fixture.app, id, false);
     const job = await settled(scripts, id);
     expect(job.state).toBe("done");
     expect(job.error).toBeUndefined();
-    expect(job.after).toEqual([{ step: "voiceover", state: "failed", note: "The voice-over couldn't be made: the voice service didn't answer" }]);
+    expect(job.after).toEqual([{ step: "voiceover", state: "failed", note: "The voice-over couldn't be made: No lines have a chosen take yet." }]);
     expect(fixture.store.get(id)!.project.clips.length).toBeGreaterThan(0);
+    // Its takes placed another way since (the agent's place_voiceovers): the banner's line goes with what it was about.
+    voiced(fixture.app, id);
+    expect(scripts.get(id)!.after).toEqual([{ step: "voiceover", state: "done" }]);
   } finally {
+    fixture.cleanup();
+  }
+});
+
+// Dec 5, 13:00–13:28 UTC: the accounts site's 500s. All 36 takes "couldn't go to the cloud: could not reach Edit's
+// relay: the sign-in is being renewed", tried three times in six minutes, then "The voice-over couldn't be made" on the
+// project's screen for two hours after the cloud was back, until a person noticed.
+test("a voice-over whose takes can't reach the cloud waits for it in the job table, never failed, and carries on once it's back", async () => {
+  const scripts = new Jobs();
+  const fixture = fixtureHome("import-voice-cloud", { services: { scripts } });
+  try {
+    const id = await twoFiles(fixture);
+    cloudFootage(SOUNDLESS);
+    // The quick tries in this run would be minutes apart: none is spent while the relay is visibly out.
+    timing.retryWaits = [60_000, 5 * 60_000];
+    let slept = 0;
+    timing.sleep = async () => void (slept += 1);
+    for (let i = 0; i < outages.timing.failures; i++) outages.failed("relay", "the sign-in is being renewed");
+    const voice = mocked(
+      spyOn(seams.voiceover, "generate")
+        .mockRejectedValueOnce(new Error("Couldn't import the takes: could not reach Edit's relay: the sign-in is being renewed"))
+        .mockResolvedValue({}),
+    );
+    await start(fixture.app, id, false);
+    const job = await settled(scripts, id);
+    expect(slept).toBe(0);
+    expect(voice).toHaveBeenCalledTimes(1);
+    expect(job.state).toBe("waiting");
+    expect(job.error).toStartWith("The voice-over waits for the connection: Edit tries again by itself at");
+    // Due again within the passing schedule's first wait, and nothing for the banner (it shows failed lines only).
+    expect(job.retry_at).toBeLessThanOrEqual(Date.now() + failure.PASSING_WAITS.value[0]! + 1_000);
+    expect(job.after?.find((line) => line.step === "voiceover")).toMatchObject({ state: "waiting" });
+    expect(job.after?.some((line) => line.state === "failed")).toBe(false);
+    expect(caseJob(fixture.home, id)).toMatchObject({ state: "waiting", step: "waiting for the cloud", args: { waiting_on: "passing" } });
+    // The relay answers again: the job table wakes what waits on passing trouble at once (serve.ts), and the voice-over goes.
+    outages.answered("relay");
+    jobs.useResumers(fixture.home, { case: (one) => void carryOn(fixture.app, one.project) });
+    expect(jobs.wakePassing(fixture.home, "Edit's relay answers again")).toEqual([jobs.keyOf("case", id)]);
+    await jobs.wake(fixture.home, ["case"]);
+    const done = await settled(scripts, id);
+    expect(done.state).toBe("done");
+    expect(done.error).toBeUndefined();
+    expect(done.after?.find((line) => line.step === "voiceover")).toEqual({ step: "voiceover", state: "done" });
+    expect(voice).toHaveBeenCalledTimes(2);
+  } finally {
+    outages.forgetForTests();
     fixture.cleanup();
   }
 });

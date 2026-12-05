@@ -30,7 +30,7 @@ import type { Clip, DriveFile, Media, Project, ProjectSummary, Settings, Style }
 import { native, type Prepared } from "./native/index.ts";
 import { canonical, extension, fileStem, join } from "./paths.ts";
 import { duration, footageMedia, newProject } from "./project.ts";
-import { asSerdeRead, jsonForSerde } from "./rust.ts";
+import { asSerdeRead, jsonForSerde, unchangingJson } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
 import * as patches from "./patch.ts";
 
@@ -429,7 +429,7 @@ export class Store {
     if (read === null || "problem" in read) return read;
     const project = read.project;
     this.resolveMedia?.(project);
-    const live: Live = { rev: this.revOnDisk(id, read.text), project: deepFreeze(project) };
+    const live: Live = { rev: this.revOnDisk(id, read.text), project: unchanging(deepFreeze(project)) };
     this.projects.set(id, live);
     this.summaries.delete(id);
     return live;
@@ -880,7 +880,7 @@ export class Store {
       throw new UpdateError("invalid", ioMessage(error));
     }
     native().projectKeep(prepared.token, rev + 1);
-    const live: Live = { rev: rev + 1, project: deepFreeze(JSON.parse(prepared.json) as Project) };
+    const live: Live = { rev: rev + 1, project: unchanging(frozenOver(current.project, JSON.parse(prepared.json) as Project)) };
     this.projects.set(id, live);
     const event: Event = { type: "project", id, rev: live.rev, origin, project: live.project };
     // What it was before, for connections that take patches (http/server.ts); not sent as it is.
@@ -902,7 +902,7 @@ export class Store {
       throw new Error(ioMessage(error));
     }
     native().projectKeep(prepared.token, rev);
-    return { rev, project: deepFreeze(JSON.parse(prepared.json) as Project) };
+    return { rev, project: unchanging(deepFreeze(JSON.parse(prepared.json) as Project)) };
   }
 
   /**
@@ -1079,6 +1079,12 @@ export function validId(id: string): boolean {
   return id.length > 0 && id.length <= 64 && /^[A-Za-z0-9_-]+$/.test(id);
 }
 
+/** A saved revision: never changed again, so what it's written as for the addon is made once (rust.ts `unchangingJson`). */
+function unchanging<T extends object>(project: T): T {
+  unchangingJson(project);
+  return project;
+}
+
 /** Freezes `value` and everything in it (live projects are shared by every reader). */
 export function deepFreeze<T>(value: T): T {
   if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
@@ -1086,6 +1092,67 @@ export function deepFreeze<T>(value: T): T {
     for (const member of Object.values(value)) deepFreeze(member);
   }
   return value;
+}
+
+/**
+ * A revision saved over `was`, deep-frozen, with every part of it equal to `was`'s (by value, keys in the same order)
+ * taken as `was`'s own object: an unchanged clip, list or setting is the same object in both revisions.
+ *
+ * Until Dec 5 each save parsed the whole project afresh (#78, #94): every clip of the new revision was a new object,
+ * so everything comparing two revisions compared every clip by its JSON (patch.ts `same`, "stringify ← same ← filter"
+ * in the holds of two agent turns on 1,700- and 1,000-blur edits: each save diffed for its change, its undo, the agent's
+ * view and every open page), every index kept by a list (project.ts `clipOf`) was made again, and each revision held
+ * (the agent's view, the change before, an open page's) was a whole copy, the garbage collector's share of the holds
+ * growing with them ("JavaScript ran for only 1.5 s of it"). Now a diff of a one-clip change compares one clip. One walk
+ * of the new revision, as `deepFreeze` was. The project itself is always a new object (its revision is new).
+ */
+export function frozenOver<T extends object>(was: T, now: T): T {
+  const kept = reuse(was, now) as T;
+  return kept === was ? Object.freeze({ ...was }) : kept;
+}
+
+function reuse(was: unknown, now: unknown): unknown {
+  // Object.is, not ===: a -0 the engine saved stays -0 (rust.ts `jsonForSerde` keeps it for serde).
+  if (Object.is(was, now)) return was;
+  if (typeof now !== "object" || now === null) return now;
+  if (typeof was !== "object" || was === null || Array.isArray(was) !== Array.isArray(now)) return deepFreeze(now);
+  if (Array.isArray(now)) {
+    const old = was as unknown[];
+    // A list of things with ids is matched by id (a clip added before the rest moves them all along), else by place.
+    let byId: Map<string, unknown> | null = null;
+    if (old.length > 0 && typeof (old[0] as { id?: unknown } | null)?.id === "string") {
+      byId = new Map();
+      for (const item of old) {
+        const id = (item as { id?: unknown } | null)?.id;
+        if (typeof id === "string") byId.set(id, item);
+      }
+    }
+    let same = old.length === now.length;
+    for (let index = 0; index < now.length; index++) {
+      const item = now[index];
+      const id = byId === null ? undefined : (item as { id?: unknown } | null)?.id;
+      const kept = reuse(typeof id === "string" ? byId!.get(id) : old[index], item);
+      now[index] = kept;
+      if (kept !== old[index]) same = false;
+    }
+    return same ? old : Object.freeze(now);
+  }
+  const old = was as Record<string, unknown>;
+  const fresh = now as Record<string, unknown>;
+  const keys = Object.keys(fresh);
+  const oldKeys = Object.keys(old);
+  let same = keys.length === oldKeys.length;
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index]!;
+    if (oldKeys[index] !== key) same = false;
+    const before = Object.hasOwn(old, key) ? old[key] : undefined;
+    const kept = reuse(before, fresh[key]);
+    // JSON.parse makes "__proto__" an own key, which assigning to would instead set the prototype of.
+    if (key === "__proto__") Object.defineProperty(fresh, key, { value: kept, writable: true, enumerable: true, configurable: true });
+    else fresh[key] = kept;
+    if (kept !== before) same = false;
+  }
+  return same ? old : Object.freeze(fresh);
 }
 
 /** How a subtitle's clip name starts ("Subtitle · <who>"). */

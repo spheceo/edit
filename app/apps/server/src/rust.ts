@@ -428,8 +428,30 @@ const NUMBER_CHAR = /[0-9.eE+-]/;
  * take as 0.
  */
 export function jsonForSerde(value: unknown): string {
+  if (typeof value === "object" && value !== null && unchanging.has(value)) {
+    let json = jsonOf.get(value);
+    if (json === undefined) jsonOf.set(value, (json = serdeJson(value)));
+    return json;
+  }
+  return serdeJson(value);
+}
+
+function serdeJson(value: unknown): string {
   if (!hasNegativeZero(value)) return JSON.stringify(value);
   return JSON.stringify(value, (_key, item: unknown) => (Object.is(item, -0) ? NEGATIVE_ZERO : item)).replaceAll(NEGATIVE_ZERO_JSON, "-0");
+}
+
+/**
+ * Values never changed again (a saved revision of a project, deep-frozen: store.ts), whose JSON is made once and kept
+ * while they are (Dec 5, #26): the native checks of a live revision (its sections, an export's plan, a review's
+ * parts) each wrote the whole project out again, 1 to 2 MB of it on the server's thread, on edits of thousands of clips.
+ */
+const unchanging = new WeakSet<object>();
+const jsonOf = new WeakMap<object, string>();
+
+/** `value` (deep-frozen) is never changed again: its `jsonForSerde` is made once. */
+export function unchangingJson(value: object): void {
+  unchanging.add(value);
 }
 
 const NEGATIVE_ZERO = "\u0000-0\u0000";

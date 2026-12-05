@@ -1,9 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import * as fs from "node:fs";
 
 import type { Project } from "../src/model.ts";
-import { Store, UpdateError, isSubtitled, type CloudHook } from "../src/store.ts";
+import { Store, UpdateError, deepFreeze, frozenOver, isSubtitled, type CloudHook } from "../src/store.ts";
+import { jsonForSerde } from "../src/rust.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
 const SETTINGS = { width: 1920, height: 1080, fps: 30 };
@@ -395,6 +396,84 @@ test("a project's note is kept through a save, listed, and gone once cleared", a
     await store.replace(id, saved.rev, cleared as Project, "test");
     expect(store.get(id)!.project.note).toBeUndefined();
     expect(store.list().find((entry) => entry.id === id)!.note).toBeUndefined();
+  } finally {
+    cleanup();
+  }
+});
+
+// Dec 5 (#78, #94): each save made every clip a new object, so each diff of two revisions compared all of them by their
+// JSON and each revision held was a whole copy. A save now keeps what didn't change as the revision before's own.
+test("a save keeps what it didn't change as the revision before's own objects", async () => {
+  const { store, cleanup } = fixtureHome("store-shared");
+  try {
+    const made = store.create("big", SETTINGS);
+    const id = made.project.id;
+    const track = made.project.tracks.find((one) => one.kind === "video")!.id;
+    const first = await store.update(id, "test", (project) => {
+      for (let i = 0; i < 3000; i++) project.clips.push({ id: `c${i}`, track, start: i * 10, duration: 5, color: "blue", fade_in: 0, fade_out: 0, type: "solid", fill: [0, 0, 0, 1], opacity: 1 } as Project["clips"][number]);
+    });
+    const [before] = first;
+    const [after] = await store.update(id, "test", (project) => {
+      project.clips[1500]!.start = 15001;
+    });
+    const [old, now] = [before.project, after.project];
+    expect(now).not.toBe(old);
+    expect(Object.isFrozen(now) && Object.isFrozen(now.clips) && Object.isFrozen(now.clips[1500])).toBe(true);
+    // What changed is new; everything else is the revision before's, the lists it didn't touch included.
+    expect(now.clips).not.toBe(old.clips);
+    expect(now.clips[1500]).not.toBe(old.clips[1500]);
+    expect(now.clips[1500]!.start).toBe(15001);
+    expect(now.clips.filter((clip, at) => clip === old.clips[at]).length).toBe(2999);
+    expect(now.tracks).toBe(old.tracks);
+    expect(now.settings).toBe(old.settings);
+    // And it's exactly what was saved.
+    expect(JSON.stringify(now)).toBe(fs.readFileSync(`${store.home}/projects/${id}.json`, "utf8"));
+    // A change of nothing still makes a project of its own (its revision's), its lists shared.
+    const [same] = await store.update(id, "test", () => {});
+    expect(same.project).not.toBe(now);
+    expect(same.project.clips).toBe(now.clips);
+  } finally {
+    cleanup();
+  }
+});
+
+test("frozenOver shares by value and key order, keeps -0, and never shares what differs", () => {
+  const was = deepFreeze({ a: [{ id: "x", v: 1 }, { id: "y", v: [1, 2] }], b: { c: 0, d: "t" }, e: [1, 2, 3] });
+  const now = frozenOver(was, JSON.parse('{"a":[{"id":"y","v":[1,2]},{"id":"x","v":1},{"id":"z","v":2}],"b":{"d":"t","c":-0},"e":[1,2,3]}'));
+  expect(now.a[0]).toBe(was.a[1]);
+  expect(now.a[1]).toBe(was.a[0]);
+  expect(Object.isFrozen(now.a[2])).toBe(true);
+  // Keys in another order (or -0 for 0) aren't the same object: what's saved is what's kept.
+  expect(now.b).not.toBe(was.b);
+  expect(Object.is(now.b.c, -0)).toBe(true);
+  expect(Object.keys(now.b)).toEqual(["d", "c"]);
+  expect(now.e).toBe(was.e);
+  const proto = frozenOver(deepFreeze({ m: {} as Record<string, unknown> }), JSON.parse('{"m":{"__proto__":{"k":1}}}'));
+  expect(Object.getPrototypeOf(proto.m)).toBe(Object.prototype);
+  expect(Object.hasOwn(proto.m, "__proto__")).toBe(true);
+});
+
+// #26: the native checks of a live revision each wrote the whole project out again on the server's thread.
+test("a saved revision is written out for the addon once", async () => {
+  const { store, cleanup } = fixtureHome("store-json-once");
+  try {
+    const made = store.create("json", SETTINGS);
+    const [live] = await store.update(made.project.id, "test", (project) => {
+      project.name = "once";
+    });
+    const first = jsonForSerde(live.project);
+    expect(jsonForSerde(live.project)).toBe(first);
+    const stringify = spyOn(JSON, "stringify");
+    try {
+      for (let i = 0; i < 10; i++) jsonForSerde(live.project);
+      expect(stringify).not.toHaveBeenCalled();
+    } finally {
+      stringify.mockRestore();
+    }
+    // A copy (to change) is written out as it is now.
+    const copy = structuredClone(live.project) as Project;
+    copy.name = "changed";
+    expect(jsonForSerde(copy)).toContain('"name":"changed"');
   } finally {
     cleanup();
   }

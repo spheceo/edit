@@ -99,7 +99,7 @@ export const EDIT_CALLS = new Map<string, string>([
   // Edit V2's cloud (the library): a project's coded effects, the templates and the agent's skills, each a list of
   // versions with one in use (who saved one comes from the token; mamagi refuses a project's to who can't open it,
   // and a template's or a skill's to who isn't a teacher).
-  ["edit:listLibrary", "query"], ["edit:libraryVersions", "query"], ["edit:libraryVersion", "query"],
+  ["edit:listLibrary", "query"], ["edit:libraryVersions", "query"], ["edit:libraryVersionsSince", "query"], ["edit:libraryVersion", "query"],
   ["edit:saveLibraryVersion", "mutation"], ["edit:setLibraryCurrent", "mutation"], ["edit:archiveLibrary", "mutation"],
   // Channels (mamagi's channels.ts): the team's YouTube channels and their lanes (who changed one comes from the token;
   // mamagi refuses a change to anyone but a teacher).

@@ -335,6 +335,8 @@ export class ConvexMock {
   groups: Record<string, unknown>[] = [];
   readonly library = new Map<string, { key: string; kind: string; projectId?: string; name: string; current: number; latest: number; note?: string; brief?: string; category?: string; archived?: boolean; niches?: string[]; project?: { id: string; name: string }; at: number; by: { name: string } }>();
   readonly libraryVersions = new Map<string, { key: string; n: number; files?: unknown[]; text?: string; reason?: string; from?: unknown; source?: string; project?: { id: string; name: string }; at: number; by: { name: string } }[]>();
+  /** An older mamagi, without libraryVersionsSince. */
+  libraryAfterUnknown = false;
   /** Convex's clock (leases), changeable by tests. */
   now: () => number = () => Date.now();
   private nextFile = 1;
@@ -466,7 +468,13 @@ export class ConvexMock {
         return rows.map((row) => ({ ...row, projectId: row.projectId ?? null, note: row.note ?? null, brief: row.brief ?? null, category: row.category ?? null, archived: row.archived === true, niches: row.niches ?? null, project: row.project ?? null }));
       }
       case "libraryVersions":
-        return [...(this.libraryVersions.get(String(args.key)) ?? [])].reverse().map((row) => this.shownVersion(row, args.text === true));
+      case "libraryVersionsSince":
+        // libraryVersionsSince (Dec 6): only those past `after`; an older mamagi hasn't it.
+        if (name === "libraryVersionsSince" && this.libraryAfterUnknown) throw new Error("Could not find public function for 'edit:libraryVersionsSince'.");
+        return [...(this.libraryVersions.get(String(args.key)) ?? [])]
+          .filter((row) => name === "libraryVersions" || row.n > Number(args.after))
+          .reverse()
+          .map((row) => this.shownVersion(row, args.text === true));
       case "libraryVersion": {
         const item = this.library.get(String(args.key));
         if (item === undefined) return null;
@@ -507,6 +515,7 @@ export class ConvexMock {
         if (item === undefined) throw new Fail("invalid", `no ${String(args.key)}.`);
         if (args.archived === true) item.archived = true;
         else delete item.archived;
+        item.at = this.now();
         return { key: item.key, archived: args.archived === true };
       }
       case "setLibraryCurrent": {
@@ -514,6 +523,7 @@ export class ConvexMock {
         if (item === undefined) throw new Fail("invalid", `no ${String(args.key)}.`);
         if (!(this.libraryVersions.get(item.key) ?? []).some((one) => one.n === args.n)) throw new Fail("invalid", `${item.key} has no version ${String(args.n)}.`);
         item.current = Number(args.n);
+        item.at = this.now();
         return { key: item.key, current: item.current };
       }
       case "listLater":

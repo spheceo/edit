@@ -187,10 +187,12 @@ export async function call(turn: Turn, thumb: Thumbnail, name: string, args: Arg
     case "use_graphic": {
       const wanted = typeof args.name === "string" ? args.name.trim() : "";
       if (!NAME.test(wanted)) throw new Error("name is one the graphics tool lists.");
-      const key = (await taughtGraphics(turn.place)).find((one) => one.name === wanted)?.key ?? agentLibrary.ownKey("template", placesOf(turn.place)[0]!, wanted);
+      const taught = (await taughtGraphics(turn.place)).find((one) => one.name === wanted);
+      const key = taught?.key ?? agentLibrary.ownKey("template", placesOf(turn.place)[0]!, wanted);
       const dir = join(turn.folder, `graphic-${wanted}`);
       fs.rmSync(dir, { recursive: true, force: true });
-      const version = await agentLibrary.fetchInto(key, null, dir);
+      // The version in use as just listed: held once read (agent_library.ts "What's held").
+      const version = await agentLibrary.fetchInto(key, taught?.current ?? null, dir);
       if (version === null) throw new Error(`There's no graphic ${wanted}: graphics lists them.`);
       const code = fs.readFileSync(join(dir, CODE), "utf8");
       const kept = JSON.parse(fs.readFileSync(join(dir, SIZE), "utf8")) as { width?: number; height?: number };

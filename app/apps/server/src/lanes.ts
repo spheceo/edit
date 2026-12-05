@@ -505,10 +505,10 @@ export async function otherChannelsOutcome(mine: string, lane: agentLibrary.Lane
   // One of this channel's that is theirs as it is there (copied from their current version and unchanged here since,
   // or a lesson in the same words) is the one asked for, never held back: a graphic or sound brought before included (CodeRabbit on #10).
   const sameAs = async (own: agentLibrary.Item, theirs: agentLibrary.Item) => {
-    const mineNow = (await agentLibrary.version(own.key))?.version;
+    const mineNow = (await agentLibrary.current(own)) ?? undefined;
     if (mineNow === undefined) return false;
     if (mineNow.from?.key === theirs.key && mineNow.from.n === theirs.current) return true;
-    return own.kind === "skill" && mineNow.text === (await agentLibrary.version(theirs.key))?.version.text;
+    return own.kind === "skill" && mineNow.text === (await agentLibrary.current(theirs))?.text;
   };
   const alreadyHere: string[] = [];
   const brought: string[] = [];
@@ -535,7 +535,7 @@ export async function otherChannelsOutcome(mine: string, lane: agentLibrary.Lane
       continue;
     }
     // An add-on is never checked against the lessons: it's no lesson.
-    const text = item.kind === "skill" && !agentLibrary.isAddon(item.name) ? (await agentLibrary.version(item.key))?.version.text : undefined;
+    const text = item.kind === "skill" && !agentLibrary.isAddon(item.name) ? (await agentLibrary.current(item))?.text : undefined;
     if (typeof text === "string" && !settled) {
       const found = await teachingConflicts.conflicts(item.name, text, here);
       if (found === null) unchecked.push(item.name);

@@ -50,6 +50,7 @@ afterAll(() => {
 afterEach(() => {
   accounts.resetForTests();
   agentLibrary.useSkillsForTests([]);
+  agentLibrary.forgetHeldForTests();
 });
 
 function hq(name: string) {
@@ -1344,5 +1345,89 @@ test("a watermark uploaded on a channel's page goes to Edit's cloud under the ch
   } finally {
     mock.cloud.convex.channels = [];
     cleanup();
+  }
+});
+
+// Dec 5: refreshSkills asked edit:libraryVersion once a skill at every turn's start, project open and channel page, at
+// most every 30 s on every Edit: 2.6M of Convex's 3.8M calls that month.
+test("what's taught is asked for once: a skill's words only when its version in use isn't held, and again when its numbers start over", async () => {
+  agentLibrary.forgetHeldForTests();
+  const library = mock.cloud.convex;
+  const asked = () => mock.calls("/v1/cloud/convex").filter((one) => one.json<{ path: string }>().path === "edit:libraryVersion").length;
+  const put = (name: string, texts: string[], current: number, at: number) => {
+    const key = `skill:${name}`;
+    library.libraryVersions.set(key, texts.map((text, n) => ({ key, n: n + 1, text, at, by: { name: "Sphe" } })));
+    library.library.set(key, { key, kind: "skill", name, current, latest: texts.length, at, by: { name: "Sphe" } });
+  };
+  const read = async () => {
+    agentLibrary.forgetSkills();
+    await agentLibrary.refreshSkills();
+    return [agentLibrary.skillText("skill:held-a"), agentLibrary.skillText("skill:held-b")];
+  };
+  put("held-a", ["A one", "A two"], 2, 1_000);
+  put("held-b", ["B one"], 1, 1_000);
+  try {
+    const before = asked();
+    expect(await read()).toEqual(["A two", "B one"]);
+    const first = asked() - before;
+    expect(first).toBeGreaterThanOrEqual(2);
+    // Read again and again: the lists are asked, never the words again.
+    for (let round = 0; round < 3; round++) expect(await read()).toEqual(["A two", "B one"]);
+    expect(asked() - before).toBe(first);
+    // A teacher's new version: only it is asked for.
+    put("held-a", ["A one", "A two", "A three"], 3, 2_000);
+    expect(await read()).toEqual(["A three", "B one"]);
+    expect(asked() - before).toBe(first + 1);
+    // Brought back to version 2: the version in use, whatever was held.
+    library.library.get("skill:held-a")!.current = 2;
+    library.library.get("skill:held-a")!.at = 3_000;
+    expect(await read()).toEqual(["A two", "B one"]);
+    // The library emptied where Edit is made and the key saved again: version 1 is other words now.
+    put("held-b", ["B anew"], 1, 4_000);
+    expect(await read()).toEqual(["A two", "B anew"]);
+    // No longer in the person's list (put away, or not theirs to read): not taught, and not held.
+    library.library.get("skill:held-b")!.archived = true;
+    expect(await read()).toEqual(["A two", null]);
+  } finally {
+    library.library.delete("skill:held-a");
+    library.library.delete("skill:held-b");
+  }
+});
+
+test("an item's versions: only those past the newest held are asked for; from an older mamagi, the whole list", async () => {
+  agentLibrary.forgetHeldForTests();
+  const library = mock.cloud.convex;
+  const key = agentLibrary.effectKey("held-project", "board");
+  const files = [{ path: "scene.html", sha256: "a".repeat(64), size: 1 }];
+  const add = (n: number) => {
+    library.libraryVersions.set(key, [...(library.libraryVersions.get(key) ?? []), { key, n, files, source: `k${n}`, at: n, by: { name: "Sphe" } }]);
+    library.library.set(key, { key, kind: "effect", projectId: "held-project", name: "board", current: n, latest: n, at: n, by: { name: "Sphe" } });
+  };
+  const sent = () =>
+    mock
+      .calls("/v1/cloud/convex")
+      .map((one) => one.json<{ path: string; args: { after?: number } }>())
+      .filter((one) => one.path === "edit:libraryVersions" || one.path === "edit:libraryVersionsSince")
+      .map((one) => one.args.after ?? "all");
+  add(1);
+  add(2);
+  const before = sent().length;
+  const numbers = async () => (await agentLibrary.versions(key)).map((one) => one.n);
+  try {
+    expect(await numbers()).toEqual([2, 1]);
+    add(3);
+    expect(await numbers()).toEqual([3, 2, 1]);
+    expect(await numbers()).toEqual([3, 2, 1]);
+    expect(sent().slice(before)).toEqual(["all", 2, 3]);
+    // An older mamagi or relay hasn't libraryVersionsSince: the whole list, and it isn't asked again for a while.
+    library.libraryAfterUnknown = true;
+    add(4);
+    expect(await numbers()).toEqual([4, 3, 2, 1]);
+    expect(await numbers()).toEqual([4, 3, 2, 1]);
+    expect(sent().slice(before + 3)).toEqual([3, "all", "all"]);
+  } finally {
+    library.libraryAfterUnknown = false;
+    library.library.delete(key);
+    library.libraryVersions.delete(key);
   }
 });

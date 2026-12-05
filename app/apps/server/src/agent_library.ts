@@ -30,6 +30,9 @@
 //
 // Each version keeps the project whose chat kept it (#42, `keptFrom`: an edit's
 // tool call or a script's turn), so `edit lessons` says where a lesson came from.
+//
+// What's been read is held (Dec 6, "What's held" below): a saved version never
+// changes, so the cloud is asked only for what isn't held.
 
 import * as addons from "./addons.ts";
 import { ADDON_PREFIX } from "./addons.ts";
@@ -128,7 +131,9 @@ const fileKey = (sha256: string) => `edit/library/sha256/${sha256}`;
 /** One kind's items; those put away only with `archived`. */
 export async function list(kind: Exclude<Kind, "effect">, archived = false): Promise<Item[]> {
   // owned: the channel lanes' own items too (mamagi hands older Edits the house's alone).
-  return (await cloud.query("edit:listLibrary", { kind, owned: true, ...(archived ? { archived: true } : {}) })) as Item[];
+  const items = (await cloud.query("edit:listLibrary", { kind, owned: true, ...(archived ? { archived: true } : {}) })) as Item[];
+  listed(kind, items);
+  return items;
 }
 
 /** Puts an item away (out of every list unless asked for, its versions kept), or back. */
@@ -142,13 +147,39 @@ export async function archive(key: string, archived: boolean): Promise<void> {
   } else putAway.delete(key);
 }
 
+/** An item's versions, newest first (with a skill's words when `text`): only those past the newest held are asked for. */
 export async function versions(key: string, text = false): Promise<Version[]> {
-  return (await cloud.query("edit:libraryVersions", { key, ...(text ? { text: true } : {}) })) as Version[];
+  const had = heldListing(key, text);
+  const newest = had?.[0]?.n;
+  if (had !== null && newest !== undefined && Date.now() >= sinceUnknownUntil) {
+    try {
+      const more = (await cloud.query("edit:libraryVersionsSince", { key, after: newest, ...(text ? { text: true } : {}) })) as Version[];
+      return holdListing(key, text, [...more.filter((one) => one.n > newest), ...had]);
+    } catch (error) {
+      // An older mamagi or relay hasn't it: the whole list, and it's asked again later.
+      if (!/Could not find public function|Only the edit:/iu.test(diag.messageOf(error))) throw error;
+      sinceUnknownUntil = Date.now() + SINCE_AGAIN_MS;
+    }
+  }
+  return holdListing(key, text, (await cloud.query("edit:libraryVersions", { key, ...(text ? { text: true } : {}) })) as Version[]);
 }
 
-/** A version (`n`, else the one in use) and its item; null when the item has none. */
+/** A version (`n`, else the one in use) and its item, asked of the cloud; null when the item has none. */
 export async function version(key: string, n: number | null = null): Promise<{ item: Item; version: Version } | null> {
-  return (await cloud.query("edit:libraryVersion", { key, ...(n === null ? {} : { n }) })) as { item: Item; version: Version } | null;
+  const found = (await cloud.query("edit:libraryVersion", { key, ...(n === null ? {} : { n }) })) as { item: Item; version: Version } | null;
+  if (found !== null) hold(found.item, found.version);
+  return found;
+}
+
+/** Version `n` of an item: the one held, else asked for (and held); null when there's none. */
+async function versionNumbered(key: string, n: number): Promise<Version | null> {
+  return heldVersion(key, n) ?? (await version(key, n))?.version ?? null;
+}
+
+/** The version in use of an item just listed (its `current`): held, else asked for once. */
+export async function current(item: Item): Promise<Version | null> {
+  seen(item);
+  return versionNumbered(item.key, item.current);
 }
 
 export async function setCurrent(key: string, n: number): Promise<void> {
@@ -360,15 +391,110 @@ export async function copyItem(from: Item, toKey: string, reason: string): Promi
  * before the swap, once its files are here) says `dir` is no longer as it was asked for.
  */
 export async function fetchInto(key: string, n: number | null, dir: string, still?: () => boolean): Promise<Version | null> {
-  const found = await version(key, n);
-  if (found === null || found.version.files === null) return null;
-  return (await getFiles(found.version.files, dir, still)) ? found.version : null;
+  const found = n === null ? ((await version(key))?.version ?? null) : await versionNumbered(key, n);
+  if (found === null || found.files === null) return null;
+  return (await getFiles(found.files, dir, still)) ? found : null;
 }
 
 /** `fetchInto` of a version already read (`versions`, `version`): its files put in `dir`, nothing asked of the cloud again. */
 export async function fetchVersion(given: Version, dir: string, still?: () => boolean): Promise<Version | null> {
   if (given.files === null) return null;
   return (await getFiles(given.files, dir, still)) ? given : null;
+}
+
+// ---------------------------------------------------------------- what's held (Dec 6)
+//
+// Dec 5: `refreshSkills` asked edit:libraryVersion once for every skill at every turn's start, project opened, channel
+// page, lane refresh and teaching gate, at most every 30 s on every Edit: about 1000 calls a minute, 2.6M of Convex's
+// 3.8M that month, the month Convex turned mamagi off for the free plan's limits. A saved version never changes, so an
+// item's key and number name its words and files for good, in one environment (the relay) for one person (what they
+// may read): what's been read is held, and only what isn't is asked for. Held only while the item is in the person's
+// lists: an item a list leaves out (put away, or no longer theirs to read) has what's held of it dropped.
+//
+// Two things reuse a number: the library emptied where Edit is made (convex/edit.ts `clearLibrary`) and a key saved
+// again after it. So an item seen with an older newest version than it had, or with the same newest version but
+// changed (`at`: brought back to another version, or emptied and saved again), has what's held of it dropped; and
+// nothing is held past HELD_MS, so whatever no list showed is read again within the hour.
+
+/** How long a version is held before it's asked for again however it looks. */
+const HELD_MS = 60 * 60_000;
+/** Past this many items held, everything held is dropped (it's read again as it's needed). */
+const HELD_MOST = 5_000;
+/** How long after an older mamagi or relay hadn't `edit:libraryVersionsSince` it's asked again. */
+const SINCE_AGAIN_MS = 30 * 60_000;
+let sinceUnknownUntil = 0;
+
+interface Held {
+  kind: string;
+  /** The item's newest version and last change, as last seen. */
+  latest: number;
+  at: number;
+  versions: Map<number, { version: Version; heldAt: number }>;
+  /** Its versions as `versions` last gave them (newest first), with or without a skill's words. */
+  listing: { versions: Version[]; text: boolean; heldAt: number } | null;
+}
+
+const held = new Map<string, Held>();
+/** Whose what's held is: the relay and the person signed in (what they may read). */
+const whose = (): string => `${relay.url()}\n${accounts.creator()?.sub ?? ""}`;
+const heldId = (key: string): string => `${whose()}\n${key}`;
+
+/** An item as the cloud just showed it: what's held of it, dropped first when its numbers may have been used again. */
+function seen(item: Item): Held {
+  const id = heldId(item.key);
+  const had = held.get(id);
+  if (had !== undefined && item.latest >= had.latest && (item.latest > had.latest || item.at === had.at || had.at === 0)) {
+    had.latest = item.latest;
+    had.at = item.at;
+    return had;
+  }
+  if (held.size >= HELD_MOST) held.clear();
+  const fresh: Held = { kind: item.kind, latest: item.latest, at: item.at, versions: new Map(), listing: null };
+  held.set(id, fresh);
+  return fresh;
+}
+
+/** A version the cloud just gave, with its item, held. Only a whole one: a skill's with its words. */
+function hold(item: Item, version: Version): void {
+  if (version.files === null && typeof version.text !== "string") return;
+  seen(item).versions.set(version.n, { version, heldAt: Date.now() });
+}
+
+function heldVersion(key: string, n: number): Version | null {
+  const found = held.get(heldId(key))?.versions.get(n);
+  return found !== undefined && Date.now() - found.heldAt < HELD_MS ? found.version : null;
+}
+
+function heldListing(key: string, text: boolean): Version[] | null {
+  const listing = held.get(heldId(key))?.listing;
+  return listing != null && (listing.text || !text) && Date.now() - listing.heldAt < HELD_MS ? listing.versions : null;
+}
+
+/** An item's versions as just asked for, held (with the item's, when it was seen: an effect's are never listed). */
+function holdListing(key: string, text: boolean, given: Version[]): Version[] {
+  const id = heldId(key);
+  const had = held.get(id) ?? { kind: key.slice(0, key.indexOf(":")), latest: given[0]?.n ?? 0, at: 0, versions: new Map(), listing: null };
+  // Numbers that started again (the library emptied, the key saved again): nothing from before is kept.
+  if ((given[0]?.n ?? 0) < had.latest) had.versions.clear();
+  had.latest = Math.max(had.latest, given[0]?.n ?? 0);
+  had.listing = { versions: given, text, heldAt: Date.now() };
+  if (held.size >= HELD_MOST) held.clear();
+  held.set(id, had);
+  return given;
+}
+
+/** A kind's list as just read: what's held of that kind and not in it is dropped (put away, or no longer the person's to read). */
+function listed(kind: string, items: Item[]): void {
+  const prefix = heldId("");
+  const there = new Set(items.map((item) => heldId(item.key)));
+  for (const [id, one] of held) if (one.kind === kind && id.startsWith(prefix) && !there.has(id)) held.delete(id);
+  for (const item of items) seen(item);
+}
+
+/** Tests: nothing held, and `libraryVersionsSince` asked again. */
+export function forgetHeldForTests(): void {
+  held.clear();
+  sinceUnknownUntil = 0;
 }
 
 // ---------------------------------------------------------------- channels' lanes (Nov 14, channels.ts)
@@ -555,7 +681,8 @@ export async function refreshSkills(): Promise<void> {
         const asked = skillsChanged;
         const [items, templates, sounds] = await Promise.all([list("skill"), list("template"), list("sound")]);
         // Each skill's text at once: a turn waits on this.
-        const read = await Promise.all(items.map(async (item) => ({ item, text: (await version(item.key))?.version.text })));
+        // Only what isn't held is asked for: a version's words never change (Dec 5: one call a skill, every 30 s, every Edit).
+        const read = await Promise.all(items.map(async (item) => ({ item, text: (await current(item))?.text })));
         const next: Skill[] = [];
         for (const { item, text } of read) {
           const gone = putAway.get(item.key);
@@ -563,14 +690,14 @@ export async function refreshSkills(): Promise<void> {
           if (typeof text === "string" && text.trim() !== "") next.push({ name: item.name, text: text.trim(), ...(item.note ? { note: item.note } : {}), key: item.key, latest: item.latest });
         }
         // Something saved or put away while this read was out: it's never shown (what was there stays, a put-away already out of it), and it's read again (CodeRabbit on #11). A first read made stale leaves what's taught unknown (`teachingKnown`), never taken from it.
-        const current = asked === skillsChanged;
-        if (current) {
+        const unchanged = asked === skillsChanged;
+        if (unchanged) {
           pieces = [...templates, ...sounds].map(({ key, name }) => ({ key, name }));
           asRead(next.sort((a, b) => Number(b.name === GLOBAL) - Number(a.name === GLOBAL) || a.name.localeCompare(b.name)));
           skillsRead = true;
         }
-        if (current || tries === 3) {
-          readAt = current ? Date.now() : 0;
+        if (unchanged || tries === 3) {
+          readAt = unchanged ? Date.now() : 0;
           break;
         }
       }

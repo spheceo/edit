@@ -395,7 +395,7 @@ async function library({ app, args, projectId }: ToolCall): Promise<Content[]> {
     if (found === undefined) throw new Error(`no ${kind === "template" ? "effect" : "sound"} ${name} in the library this project can use (library lists them)`);
     const dir = fs.mkdtempSync(join(app.store.cacheDir(), "library-read-"));
     try {
-      const version = await agentLibrary.fetchInto(found.key, null, join(dir, "item"));
+      const version = await agentLibrary.fetchInto(found.key, found.current, join(dir, "item"));
       const entry = join(dir, "item", kind === "template" ? effects.ENTRY : effects.SOUND_ENTRY);
       const code = version !== null && fs.existsSync(entry) ? fs.readFileSync(entry, "utf8") : "";
       const files = (version?.files ?? []).map((file) => file.path).filter((path) => path !== effects.ENTRY && path !== effects.SOUND_ENTRY);
@@ -442,7 +442,7 @@ async function useFromLibrary({ app, args, projectId }: ToolCall): Promise<Conte
   const found = agentLibrary.forPlace(await agentLibrary.list(kind), here).find((one) => one.name === name);
   // Only this channel's (or its group's): another channel's comes in by other_channels' bring.
   if (found === undefined) throw new Error(`no ${kind === "template" ? "effect" : "sound"} ${name} in this channel's edit style (library lists them)`);
-  const from = await agentLibrary.fetchInto(found.key, n, into);
+  const from = await agentLibrary.fetchInto(found.key, n ?? found.current, into);
   if (from === null) throw new Error(`no ${kind === "template" ? "effect" : "sound"} ${name}${n === null ? "" : ` version ${n}`} in the library`);
   effectKept.noteFrom(into, name);
   // Footage its own project handed it isn't kept (effect_kept.ts): this project gives its own, by the same name.

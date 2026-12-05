@@ -435,7 +435,7 @@ export async function taughtTo(channelKey: string): Promise<Omit<Taught, "draft"
   const own = new Set([...skills!, ...templates!, ...sounds!].filter((item) => mine(item) && scope(item) === "channel" && !item.archived).map((item) => `${item.kind} ${laneOfItem(item)} ${item.name}`));
   const shadowed = (item: agentLibrary.Item) => scope(item) === "group" && own.has(`${item.kind} ${laneOfItem(item)} ${item.name}`);
   const ownSkills = skills!.filter(mine);
-  const read = await agentLibrary.eachAtOnce(ownSkills, async (item) => (await agentLibrary.version(item.key).catch(() => null))?.version ?? null);
+  const read = await agentLibrary.eachAtOnce(ownSkills, async (item) => (await agentLibrary.current(item).catch(() => null)) ?? null);
   const lessons = ownSkills.map((item, at): Lesson => {
     const text = read[at]?.text ?? null;
     const obsolete = text === null ? [] : agentLibrary.obsoleteToolsIn(text);

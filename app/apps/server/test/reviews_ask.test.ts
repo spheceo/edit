@@ -19,6 +19,7 @@ import { handlerFor } from "../src/mcp/registry.ts";
 import * as reviewGuard from "../src/review_guard.ts";
 import * as reviews from "../src/reviews.ts";
 import * as tools from "../src/tools.ts";
+import * as waits from "../src/waits.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
 const spies: { mockRestore(): void }[] = [];
@@ -212,7 +213,7 @@ test("a share of an edit unchanged since the latest version, which has notes: pr
 test("with no notes on the latest version, a share replaces it, and the fixes it carries are marked as in it", async () => {
   // Notes on v1, fixed; v2 went up after with no one's notes on it.
   const { app, home, id, cleanup } = await exported("ask-share-replace", [1, 2], { n1: fixedNotes(1).n1 });
-  const { named } = fakeCloud();
+  const { named } = fakeCloud({ "reviews:changes": () => ({ notes: [], cursor: 1, more: false }), "reviews:open": () => [{ sourceId: id, reviewId: "r1", approved: null }] });
   try {
     expect(reviews.nextShare(home, id)).toEqual({ version: 2, replace: true });
     expect(await reviews.share(app, id, null, reviews.nextShare(home, id).replace)).toEqual({ url: "https://review.test/r1", version: 2 });
@@ -225,6 +226,11 @@ test("with no notes on the latest version, a share replaces it, and the fixes it
     const told = named("reviews:setMeta").filter((one) => typeof (one.meta as { durationMs?: unknown }).durationMs === "number");
     expect(told).toHaveLength(1);
     expect(told[0]).toMatchObject({ sourceId: id, version: 2, meta: { fps: expect.any(Number), durationMs: expect.any(Number), timeline: expect.anything() } });
+    // When it was gone over, for the page to say and to ask for its video by (#81: the page still said v1, the same
+    // URL, and the reviewer took it for the cut they'd seen); and the share's end says it replaced v2 in place.
+    expect((told[0]!.meta as { replacedAt?: unknown }).replacedAt).toBeGreaterThan(Date.now() - 60_000);
+    expect(reviews.read(home).shared[id]!.versions.find((one) => one.n === 2)!.replacedAt).toBe((told[0]!.meta as { replacedAt: number }).replacedAt);
+    expect(await waits.check(app, { what: "review", project: id, since: Date.now() })).toMatchObject({ state: "done", line: expect.stringContaining("v2 replaced in place"), data: { version: 2, replaced: true } });
   } finally {
     cleanup();
   }
@@ -247,6 +253,26 @@ test("a note left on the latest version while its replace was on its way: it goe
   }
 }, 30_000);
 
+test("notes that can't be heard before a replace: it goes up as the next version, never over one a reviewer may have noted", async () => {
+  // Dec 5, #81: re-shares after a reviewer's feedback went over v1 in place, and the page still said v1.
+  const { app, home, id, cleanup } = await exported("ask-share-unheard", [1], {});
+  const { named } = fakeCloud({
+    "reviews:changes": () => {
+      throw new Error("The operation timed out.");
+    },
+    "reviews:publish": () => ({ reviewId: "r1", url: "https://review.test/r1", version: 2 }),
+  });
+  try {
+    expect(reviews.nextShare(home, id)).toEqual({ version: 1, replace: true });
+    expect(await reviews.share(app, id, null, true)).toEqual({ url: "https://review.test/r1", version: 2 });
+    expect(named("reviews:publish")).toHaveLength(1);
+    expect(named("reviews:setMeta").filter((one) => (one.meta as { replacedAt?: unknown }).replacedAt !== undefined)).toEqual([]);
+    expect(await waits.check(app, { what: "review", project: id, since: Date.now() })).toMatchObject({ state: "done", line: expect.stringContaining("v2 a new version") });
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
 test("share_for_review by the agent follows the same rule, says which it did, and is on the Exports list while it runs", async () => {
   const { app, home, id, path, cleanup } = await exported("ask-agent-share", [1], {});
   let release = () => {};
@@ -262,7 +288,7 @@ test("share_for_review by the agent follows the same rule, says which it did, an
       return output;
     },
   };
-  const { named } = fakeCloud({ "reviews:publish": () => ({ reviewId: "r1", url: "https://review.test/r1", version: 2 }) });
+  const { named } = fakeCloud({ "reviews:changes": () => ({ notes: [], cursor: 1, more: false }), "reviews:open": () => [{ sourceId: id, reviewId: "r1", approved: null }], "reviews:publish": () => ({ reviewId: "r1", url: "https://review.test/r1", version: 2 }) });
   const tool = handlerFor("share_for_review")!.handler;
   const said = async () => ((await tool({ app, args: {}, projectId: id, scope: null })) as { text: string }[])[0]!.text;
   try {

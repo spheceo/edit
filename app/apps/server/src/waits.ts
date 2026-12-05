@@ -455,8 +455,11 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       }
       if (job?.state === "done" && job.updated_ms >= spec.since - RECENT_MS) {
         const shared = reviews.read(home).shared[project];
-        const version = shared?.versions.at(-1)?.n;
-        return { state: "done", line: `${shared?.url ?? "on the link"}${version === undefined ? "" : ` v${version}`}`, data: { url: shared?.url ?? null, version: version ?? null } };
+        // Which it did, said (#81): a new version, or the latest gone over in place (no notes on it), its number kept.
+        const published = (job.args as { published?: { version?: number; replaced?: true; unchanged?: true } }).published;
+        const version = published?.version ?? shared?.versions.at(-1)?.n;
+        const said = reviews.shareSaid(published?.replaced === true ? { replace: true } : published?.unchanged === true ? { unchanged: true } : undefined);
+        return { state: "done", line: `${shared?.url ?? "on the link"}${version === undefined ? "" : ` v${version} ${said}`}`, data: { url: shared?.url ?? null, version: version ?? null, said, ...(published?.replaced === true ? { replaced: true } : {}) } };
       }
       return farmUnheard() ? { state: "pending", line: "looking at the farm's tasks" } : { state: "none", line: "no share of it is running or just ended (edit export --review starts one)" };
     }

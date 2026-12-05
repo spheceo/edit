@@ -136,6 +136,8 @@ export interface Version {
   durationMs: number;
   /** The export's picture clips: [id, start, duration] (frames). */
   clips: [string, number, number][];
+  /** When a share last went over it in place (ms), its number kept; absent: as first shared. */
+  replacedAt?: number;
 }
 
 export interface Shared {
@@ -282,8 +284,8 @@ interface ShareArgs {
   /** They're up on R2. */
   uploaded?: boolean;
   /** Published as this version. */
-  /** `unchanged`: the edit was as the latest version's, so the cloud handed that version back (its files are this video's now). */
-  published?: { version: number; url: string; unchanged?: true };
+  /** `unchanged`: the edit was as the latest version's, so the cloud handed that version back (its files are this video's now). `replaced`: it went over the latest version in place. */
+  published?: { version: number; url: string; unchanged?: true; replaced?: true };
 }
 
 /** How a project's share stands, for the UI: running (its step), done (published), or failed (why). */
@@ -376,6 +378,11 @@ export function shareNow(home: string, projectId: string, editNow?: string): { l
       target,
     },
   };
+}
+
+/** Which a share did, said beside its version in `edit export --review`'s end (#81: "v1" read the same before and after a replace). */
+export function shareSaid(target: { replace?: boolean; unchanged?: true } | undefined): string {
+  return target?.replace === true ? "replaced in place (it had no notes, so the same number with a new video)" : target?.unchanged === true ? "again (the edit hasn't changed)" : "a new version";
 }
 
 /**
@@ -1108,12 +1115,17 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
   // A version is gone over only while no one has a note on it: the rule is asked again here, with the notes heard
   // now, before anything goes up over it (the share may have been asked for an hour ago, its label read from what Edit
   // had heard then). A note on it since: this goes up as the next version instead (Sphe, Nov 21).
+  // Notes that can't be heard (the cloud timing out) can't say no one has one: it goes up as the next version then,
+  // never over one a reviewer may have written on (Dec 5, #81: five re-shares after feedback each went over v1).
   if (replace && args.uploaded !== true) {
-    await poll(app).catch((error: unknown) => diag.warn("review", `${live.project.name}: hearing the notes before replacing a version: ${diag.messageOf(error)}`));
-    if (!nextShare(home, projectId).replace) {
+    const unheard = await poll(app).then(
+      () => null,
+      (error: unknown) => diag.messageOf(error),
+    );
+    if (unheard !== null || !nextShare(home, projectId).replace) {
       replace = false;
       jobs.step(home, key, shareJob(home, projectId)?.step ?? "review copy", { replace: false });
-      diag.info("review", `${live.project.name}: a note came in on the latest version, so this goes up as the next one instead of replacing it`);
+      diag.info("review", unheard !== null ? `${live.project.name}: the notes couldn't be heard before replacing a version (${unheard}), so this goes up as the next one` : `${live.project.name}: a note came in on the latest version, so this goes up as the next one instead of replacing it`);
     }
   }
   const latest = replace ? newestVersion(home, projectId) : null;
@@ -1243,7 +1255,7 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
     const durationMs = Math.round((chosen.frames / fps) * 1000);
     // Published: noted done in the same write that lists its full-quality upload (the export itself, for the page's
     // Download button, which goes up after the version and is named in it once it's up: fullBehind).
-    const published = (version: number, url: string, taken: number, unchanged = false): { url: string; version: number } => {
+    const published = (version: number, url: string, taken: number, unchanged = false, replaced = false): { url: string; version: number } => {
       // How long the page's details and the publish took here, for the next share's time left.
       speeds.notePublish(home, seconds, (Date.now() - describing) / 1000);
       fs.rmSync(copy, { force: true });
@@ -1251,9 +1263,9 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
         home,
         key,
         { kind: "full", project: projectId, args: { name: live.project.name, path: chosen.path, key: fullKey, version }, part: fullKey, step: "uploading" },
-        { state: "done", step: "published", args: { published: { version, url, ...(unchanged ? { unchanged: true } : {}) } } },
+        { state: "done", step: "published", args: { published: { version, url, ...(unchanged ? { unchanged: true } : {}), ...(replaced ? { replaced: true } : {}) } } },
       );
-      events.publish("review", `v${version} is on the link: ${url}`, { project: projectId, data: { url, version } });
+      events.publish("review", replaced ? `v${version} is replaced on the link: ${url}` : `v${version} is on the link: ${url}`, { project: projectId, data: { url, version, ...(replaced ? { replaced: true } : {}) } });
       void fullBehind(home, projectId, live.project.name, chosen.path, fullKey, version);
       // The notes whose fixes this version carries read as fixed on the review now, whoever asked for the share.
       markCarried(app, projectId, version, taken);
@@ -1261,19 +1273,23 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
     };
     if (latest !== null) {
       const shared = read(home).shared[projectId]!;
+      // When it was gone over (`replacedAt`), in its meta: the page says the version was updated then and asks for its
+      // video by it, and a reviewer can tell it isn't the cut they saw (#81). Its number and link stay: the rule is
+      // Sphe's, a version with no notes on it is replaced.
+      const replacedAt = Date.now();
       update(home, (state) => {
         const one = state.shared[projectId]?.versions.find((version) => version.n === latest.n);
-        if (one !== undefined) Object.assign(one, { path: chosen.path, clips, fps, durationMs, made: madeOf });
+        if (one !== undefined) Object.assign(one, { path: chosen.path, clips, fps, durationMs, made: madeOf, replacedAt });
       });
       // The page's details of the version are this video's now: its length, its clips under each moment, its words and
       // chapters (Nov 22, a MacBook Air: a replace sent the new video and left the old one's details, so the page showed
       // the old length and chapters and pinned new notes to the wrong footage; since Oct 23, and a replace is what a
       // share is whenever no one has commented). A failure here fails the share, which carries on from this step.
       sharing.set(projectId, "publishing");
-      await cloud.mutation("reviews:setMeta", { sourceId: projectId, version: latest.n, meta: { fps, durationMs, timeline, share: args.id, ...extra } });
+      await cloud.mutation("reviews:setMeta", { sourceId: projectId, version: latest.n, meta: { fps, durationMs, timeline, share: args.id, replacedAt, ...extra } });
       haltShare(projectId);
-      diag.info("review", `${live.project.name}: v${latest.n} replaced with ${chosen.name} at ${shared.url}`);
-      return published(latest.n, shared.url, carries);
+      diag.info("review", `${live.project.name}: v${latest.n} replaced in place with ${chosen.name} at ${shared.url} (no notes on it: same number, a new video)`);
+      return published(latest.n, shared.url, carries, false, true);
     }
     const before = resumed ? await publishedBefore(projectId, args.id) : null;
     sharing.set(projectId, "publishing");

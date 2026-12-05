@@ -406,7 +406,7 @@ function freshRow(app: App, id: string, since: number): boolean {
 
 // ---------------------------------------------------------------- review links
 
-type ReviewView = { sharing: string | null; share: { state: string; step?: string | null; started: number; url?: string; version?: number; error?: string } | null; review: { url: string } | null };
+type ReviewView = { sharing: string | null; share: { state: string; step?: string | null; started: number; url?: string; version?: number; error?: string; target?: { replace?: boolean; unchanged?: true } } | null; review: { url: string } | null };
 
 /** A share's steps after its export: its review copy, the copy's check, the upload, the link. */
 const AFTER_EXPORT = new Set(["review copy", "copy check", "uploading", "publishing", "published"]);
@@ -445,7 +445,7 @@ async function reviewTask(app: App, task: Claimed, io: TaskIo): Promise<unknown>
       const graphics = exporting?.state === "running" || !(await import("../reviews.ts")).beforeExport(app.store.home, id) ? null : effects.graphicsWait(app, id);
       const pending = graphics !== null && graphics.graphics.some((one) => one.state !== "done") ? graphics : null;
       io.progress(shown, `${view.sharing ?? share.state}${pending === null ? "" : ` · ${effects.graphicsWaitLine(pending)}`}`);
-      if (share.state === "done") return { url: share.url ?? view.review?.url ?? null, version: share.version ?? null };
+      if (share.state === "done") return { url: share.url ?? view.review?.url ?? null, version: share.version ?? null, said: (await import("../reviews.ts")).shareSaid(share.target), ...(share.target?.replace === true ? { replaced: true } : {}) };
       if (share.state === "failed") throw new Error(share.error ?? "The share failed.");
     }
   } finally {

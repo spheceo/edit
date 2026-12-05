@@ -365,7 +365,7 @@ function signInUnchecked(answer: service.Answer): boolean {
 }
 
 /** A call that waits on the sign-in's renewal: temporary, as a relay out of reach is, so it's tried again and nothing says "Sign in". */
-const renewing = () => Effect.fail(new service.ServiceUnreachable({ service: SERVICE, message: `${UNREACHABLE}: the sign-in is being renewed` }));
+const renewing = () => Effect.fail(new service.ServiceUnreachable({ service: SERVICE, message: `${UNREACHABLE}: ${accounts.renewalWords()}` }));
 
 /** `ask` with a JSON answer checked against `schema` (anything, by default). */
 export const askJson = <S extends Schema.Top = typeof Schema.Unknown>(method: string, route: string, body: unknown, feature: string, timeoutMs: number, schema?: S) =>

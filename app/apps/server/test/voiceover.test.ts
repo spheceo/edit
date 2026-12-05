@@ -383,3 +383,11 @@ test("a take is heard whole, first and when heard again, wherever its project ke
   expect(heardWhole).toBe(true);
   expect(words.map((word) => word.text)).toEqual(["On", "March", "police", "arrived"]);
 });
+
+test("takes refused for one reason say it once, without every take's name (Dec 5: 36 takes filled the banner over the player)", async () => {
+  const { whyNot } = await import("../src/voiceover.ts");
+  const why = "could not reach Edit's relay: Edit's sign-in couldn't be renewed (the accounts site answered 500 (server_error))";
+  const errors = Array.from({ length: 36 }, (_, i) => `Long Title (voice-over) - Cut-in ${i + 1}.mp3 couldn't go to the cloud: ${why}`);
+  expect(whyNot(errors)).toBe(why);
+  expect(whyNot(["a.mp3 couldn't go to the cloud: one", "b.mp3: not audio"])).toBe("one; b.mp3: not audio");
+});

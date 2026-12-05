@@ -18,7 +18,7 @@ import type { Clip, Media, Project, ScriptBlock, SpokenBy } from "./model.ts";
 import { native } from "./native/index.ts";
 import { addTrack, clipEnd, clipMedia, clipOf, cutTime, footageMedia, fps as fpsOf, freshId, insertTime, isSoundEffect, marksCut, mediaOf, trackOf } from "./project.ts";
 import { fileName, join } from "./paths.ts";
-import { debugStrings, f32Saved, isAlphanumeric, isWhitespace, jsonForSerde, round, splitWhitespace, toI64, trim } from "./rust.ts";
+import { f32Saved, isAlphanumeric, isWhitespace, jsonForSerde, round, splitWhitespace, toI64, trim } from "./rust.ts";
 import * as seams from "./seams.ts";
 import * as takeVoice from "./take_voice.ts";
 import { caseNarration } from "./case_insertion.ts";
@@ -367,6 +367,15 @@ export async function generateCase(app: App, id: string, request: string): Promi
 }
 
 /**
+ * Why takes didn't come in, each reason once: 36 takes refused for one reason are one line, not 36 with every
+ * take's long name (Dec 5: a voice-over's banner covered the whole player while Edit's sign-in couldn't renew).
+ */
+export function whyNot(errors: readonly string[]): string {
+  const reasons = [...new Set(errors.map((error) => error.replace(/^.*? couldn't go to the cloud: /su, "")))];
+  return reasons.length === 0 ? "nothing came in" : reasons.join("; ");
+}
+
+/**
  * Puts a voice-over's chosen takes into video project `id` and lays them on its
  * cut-ins (matched by their words, as with any recorded voice-over).
  */
@@ -389,7 +398,7 @@ export async function send(app: App, voiceId: string, id: string, targets?: stri
     throw new Error(ioMessage(error));
   }
   const [, added, errors] = await importPaths(app, id, paths, false, "voice");
-  if (added.length === 0) throw new Error(`Couldn't import the takes: ${debugStrings(errors)}`);
+  if (added.length === 0) throw new Error(`Couldn't import the takes: ${whyNot(errors)}`);
   try {
     const report = await diag.timeAsync("voice", "voice: place in a project", () => place(app, id, [...added], targets ? new Set(targets) : undefined, expected));
     return { media: added, report };
@@ -507,7 +516,7 @@ export async function revoice(app: App, id: string, cutIn: number, text: string 
   }
   const [, added, errors] = await importPaths(app, id, [file], false, "voice");
   const mediaId = added[0];
-  if (mediaId === undefined) throw new Error(`Couldn't import the take: ${debugStrings(errors)}`);
+  if (mediaId === undefined) throw new Error(`Couldn't import the take: ${whyNot(errors)}`);
   const fps = fpsOf(live.project);
   const [saved, report] = await app.store.update(id, "agent", (project) => {
     const clip = clipOf(project, placed.id);

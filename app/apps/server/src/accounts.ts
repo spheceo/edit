@@ -505,6 +505,8 @@ const renewer = Effect.gen(function* () {
   // When to renew without being asked: the token's due time, or a retry's; null, only when asked.
   let due: number | null = null;
   let home: string | null = null;
+  // Asks held while a failed renewal's retry is due: answered by that retry, never by one of their own.
+  let held: Request[] = [];
   for (;;) {
     const before = yield* Clock.currentTimeMillis;
     const asked: readonly Request[] = yield* Effect.raceFirst(
@@ -516,12 +518,26 @@ const renewer = Effect.gen(function* () {
     // Only told of a new token (a sign-in, or the renewal just made): no request, its due time noted.
     if (home === null || (asked.length > 0 && asked.every((request) => request.done === null))) {
       due = state.access === null ? null : Math.max(state.expires - EARLY_MS, now + 5_000);
+      if (state.access !== null && now < state.expires) {
+        // A new token came in (a sign-in): whatever waited on the failed renewal has one now.
+        lapsed = false;
+        for (const request of held) if (request.done !== null) Deferred.doneUnsafe(request.done, Exit.void);
+        held = [];
+      }
+      continue;
+    }
+    // A renewal failed and its retry isn't due yet: asks wait for it. Each caller asking at once (every upload part,
+    // every poll through `accessToken`) sent ~30 renewals a minute from each Edit during the accounts site's 500s on
+    // Dec 5, and the site's per-minute limit then refused them all with 429s too.
+    if (lapsed && now < retryAt) {
+      held.push(...asked);
       continue;
     }
     renewing = true;
     const exit = yield* Effect.exit(attempt(home));
     renewing = false;
-    const answered = [...asked, ...(yield* Queue.clear(requests))];
+    const answered = [...held, ...asked, ...(yield* Queue.clear(requests))];
+    held = [];
     if (Exit.isSuccess(exit)) {
       lapsed = false;
       retry = yield* Schedule.toStep(renewalRetries);
@@ -552,6 +568,7 @@ const renewer = Effect.gen(function* () {
         );
         yield* Effect.logWarning(`renewing the sign-in: ${error.message}; trying again in ${Math.round(wait / 1000)} s`);
         due = now + wait;
+        retryAt = due;
       }
     }
     for (const request of answered) if (request.done !== null) Deferred.doneUnsafe(request.done, Exit.void);
@@ -563,6 +580,13 @@ const renewer = Effect.gen(function* () {
 let renewing = false;
 /** The last renewal failed for a reason that passes (offline, the site slow or down) and none has worked since. */
 let lapsed = false;
+/** While `lapsed`: when the failed renewal is tried again; asks before it wait for it. */
+let retryAt = 0;
+
+/** Tests: the failed renewal's retry is due now, so the next ask goes at once. */
+export function retryNowForTests(): void {
+  retryAt = 0;
+}
 /** Told once the renewer's next attempt is answered, however it went. */
 const attempted: Array<() => void> = [];
 
@@ -573,6 +597,11 @@ const attempted: Array<() => void> = [];
  * moment's, not the person signed out: the relay says it as a call that
  * couldn't go (relay.ts `ask`), never as a project's error or a stopped sync.
  */
+/** Why the sign-in can't be had right now, as calls held for it say: the failed renewal's reason, or that it's under way. */
+export function renewalWords(): string {
+  return lapsed && state.problem !== null ? `Edit's sign-in couldn't be renewed (${state.problem.replace(/^Couldn't renew the sign-in: /u, "")})` : "the sign-in is being renewed";
+}
+
 export function renewalUnderWay(): boolean {
   if (!state.kept) return false;
   return renewing || lapsed || state.access === null || Date.now() >= state.expires - RENEW_BEFORE_MS;
@@ -984,6 +1013,7 @@ export function resetForTests(): void {
   restoring = false;
   renewing = false;
   lapsed = false;
+  retryAt = 0;
   lastRefused = 0;
   attempted.splice(0);
   if (running !== null) runtime.runFork(Fiber.interrupt(running));

@@ -240,7 +240,7 @@ export class Library implements seams.Library {
       // (JJ's Script import, hourly from Nov 18 19:52, each try beside the renewal as his Mac woke).
       const token = await relay.token();
       if (token !== null) return token;
-      if (accounts.hasSession()) throw new Error(`${relay.UNREACHABLE}: the sign-in is being renewed`);
+      if (accounts.hasSession()) throw new Error(`${relay.UNREACHABLE}: ${accounts.renewalWords()}`);
       // No sign-in kept at all: a wait of its own (failure.ts `signin`), woken the moment someone signs in.
       throw new SignedOut("The sound library and Google Drive need you signed in to Edit.");
     }

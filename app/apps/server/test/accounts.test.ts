@@ -112,6 +112,7 @@ beforeAll(() => {
         if (body.refresh_token === "slow-token-aaaaaaaa") return Bun.sleep(1500).then(() => Response.json({ error: "too late" }));
         if (body.refresh_token === "odd-token-aaaaaaaa") return Response.json({ hello: "there" });
         if (body.refresh_token === "down-token-aaaaaaaa") return new Response("<html>502 Bad Gateway</html>", { status: 502 });
+        if (body.refresh_token === "broken-token-aaaaaaaa") return Response.json({ error: "server_error" }, { status: 500 });
 
         refreshes += 1;
         return Response.json({ access_token: jwt({ perms: ["use"], email: "someone@gmail.com", n: refreshes }), token_type: "Bearer", expires_in: 3600, refresh_token: `refresh-${refreshes + 1}-aaaaaaaa`, user: { email: "someone@gmail.com", name: "Someone", image: null } });
@@ -334,6 +335,7 @@ test("renews with the kept refresh token and keeps the rotated one; a refused on
   expect(Object.values(kept())).toEqual(["busy-token-aaaaaaaa"]);
   // Refused: signed out, the token forgotten, the shared token back for the relay.
   fs.writeFileSync(join(dir, "keychain.json"), JSON.stringify(Object.fromEntries(Object.keys(kept()).map((key) => [key, "dead-token-aaaaaaaa"]))));
+  accounts.retryNowForTests();
   await accounts.renew(app.store.home);
   expect(accounts.status()).toMatchObject({ signed_in: false, problem: "Signed out elsewhere." });
   expect(Object.values(kept())).toEqual([]);
@@ -612,6 +614,7 @@ test("the accounts site's bad days keep the sign-in: too slow, a 200 with no tok
       ["down-token-aaaaaaaa", "502"],
     ] as const) {
       fs.writeFileSync(join(dir, "keychain.json"), JSON.stringify(Object.fromEntries(keep.map((key) => [key, token]))));
+      accounts.retryNowForTests();
       await accounts.renew(app.store.home);
       expect([token, accounts.status().signed_in]).toEqual([token, true]);
       expect(String(accounts.status().problem)).toContain(said);
@@ -724,6 +727,40 @@ test("a call while the renewal is still failing after the wait doesn't go: it co
     accounts.ACCOUNTS_MS.value = before.accounts;
     accounts.TOKEN_WAIT_MS.value = before.wait;
     relayBack();
+    delete process.env.EDIT_TRIALS;
+  }
+});
+
+test("while a renewal fails, every caller waits for its retry: one ask of the site, not one per call (Dec 5: ~30 a minute from each Edit through the site's 500s, then its 429s)", async () => {
+  await keychain.set(app.store.home, "wake-token-aaaaaaaa");
+  process.env.EDIT_TRIALS = "1";
+  try {
+    await accounts.start(app);
+    await keychain.set(app.store.home, "broken-token-aaaaaaaa");
+    accounts.expireForTests();
+    const from = seen.length;
+    await accounts.renew();
+    expect(String(accounts.status().problem)).toContain("500");
+    // Calls held meanwhile say it's the sign-in, and why, not only that the relay couldn't be reached.
+    expect(accounts.renewalWords()).toBe("Edit's sign-in couldn't be renewed (the accounts site answered 500 (server_error))");
+    expect(accounts.hasSession()).toBe(true);
+    // Every upload part and poll asks for the token, Convex's client asks for a renewal: none goes before the retry.
+    for (let i = 0; i < 20; i++) expect(accounts.accessToken()).toBeNull();
+    const waiting = Array.from({ length: 5 }, () => accounts.renew());
+    let answered = 0;
+    for (const one of waiting) void one.then(() => (answered += 1));
+    await Bun.sleep(300);
+    expect(seen.slice(from).filter((one) => one.path === "/app/token").length).toBe(1);
+    expect(answered).toBe(0);
+    expect(accounts.renewalUnderWay()).toBe(true);
+    // A sign-in meanwhile answers them: there's a token now.
+    const begun = new URL(accounts.begin(app));
+    challenges.set("code-held", begun.searchParams.get("code_challenge")!);
+    expect((await accounts.finish(app, new URLSearchParams({ code: "code-held", state: begun.searchParams.get("state")! }))).ok).toBe(true);
+    await Promise.all(waiting);
+    expect(accounts.renewalUnderWay()).toBe(false);
+    expect(seen.slice(from).filter((one) => one.path === "/app/token").length).toBe(2);
+  } finally {
     delete process.env.EDIT_TRIALS;
   }
 });

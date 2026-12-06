@@ -300,6 +300,49 @@ function probeFile(): string {
 }
 
 /**
+ * Claims the machine's one `nvidia-smi` (the `probe` file, created only if absent, so two Edits asking at once can't
+ * both start one), else false: another's is alive, and past `timing.probeMs` that marks the card down. A file whose
+ * process is gone is cleared and claimed again. A folder that can't be written asks anyway, unnoted.
+ */
+function claimProbe(now: number): boolean {
+  for (let tries = 0; tries < 3; tries++) {
+    try {
+      fs.mkdirSync(hooks.dir, { recursive: true });
+      const fd = fs.openSync(probeFile(), "wx");
+      try {
+        fs.writeSync(fd, `${process.pid} ${now}`);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return true;
+    }
+    let text: string;
+    try {
+      text = fs.readFileSync(probeFile(), "utf8");
+    } catch {
+      continue; // Gone as it was read: claimed again.
+    }
+    const [pid, started] = text.trim().split(" ").map(Number);
+    // One naming this process is left over (its asks are one at a time, `asking`), so it's cleared like a gone one's.
+    if (pid !== undefined && started !== undefined && Number.isFinite(pid) && Number.isFinite(started) && pid !== process.pid && hooks.alive(pid)) {
+      if (now - started > timing.probeMs) markDown(started, `nvidia-smi (pid ${pid}) hasn't answered since ${clock(started)}`);
+      return false;
+    }
+    dropProbe(text);
+  }
+  return false;
+}
+
+/** The probe file, only while it still says `prefix` (a newer claim is left alone). */
+function dropProbe(prefix: string): void {
+  try {
+    if (fs.readFileSync(probeFile(), "utf8").startsWith(prefix)) fs.rmSync(probeFile(), { force: true });
+  } catch {}
+}
+
+/**
  * `nvidia-smi` with `args`, its output; null when it can't be asked now (no NVIDIA, no nvidia-smi, the card down, or
  * another Edit asking this moment). One at a time on the machine, `timing.probeMs` at most: one that doesn't answer in time
  * marks the card down and is left (killed, never waited on); its file keeps every other Edit from starting another
@@ -317,36 +360,26 @@ async function askOnce(args: string[]): Promise<string | null> {
   const program = hooks.smi();
   if (program === null) return null;
   const now = hooks.now();
-  // One already running on the machine: answered soon, or hung since it started.
-  try {
-    const [pid, started] = fs.readFileSync(probeFile(), "utf8").trim().split(" ").map(Number);
-    if (pid !== undefined && started !== undefined && Number.isFinite(started) && hooks.alive(pid)) {
-      if (now - started > timing.probeMs) markDown(started, `nvidia-smi (pid ${pid}) hasn't answered since ${clock(started)}`);
-      return null;
-    }
-    fs.rmSync(probeFile(), { force: true });
-  } catch {
-    // None running.
-  }
+  // The machine's one ask, claimed before anything starts: another Edit's, answered soon or hung since it started.
+  if (!claimProbe(now)) return null;
   // Down and nothing left running that says so: asked again, to see whether it came back.
   let child: ReturnType<typeof Bun.spawn>;
   try {
     child = Bun.spawn([program, ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   } catch (error) {
     diag.warn("gpu", `nvidia-smi: ${diag.messageOf(error)}`);
+    dropProbe(`${process.pid} `);
     return null;
   }
+  // Still ours (claimed above): it now names the child, whose life is the claim's.
   try {
-    fs.mkdirSync(hooks.dir, { recursive: true });
     fs.writeFileSync(probeFile(), `${child.pid} ${now}`);
   } catch {
     // Unnoted: this one's hang is still caught here.
   }
   // Its file goes when it ends, whenever that is: a hung one's stays, and keeps the machine from asking again.
   void child.exited.then(() => {
-    try {
-      if (fs.readFileSync(probeFile(), "utf8").startsWith(`${child.pid} `)) fs.rmSync(probeFile(), { force: true });
-    } catch {}
+    dropProbe(`${child.pid} `);
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const ended = new Promise<"late">((resolve) => {

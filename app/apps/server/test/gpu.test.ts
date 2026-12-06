@@ -144,6 +144,37 @@ test("asked twice at once in one Edit: one nvidia-smi", async () => {
   expect(asked.runs()).toBe(1);
 });
 
+test("asked at once by several Edits on the machine: one nvidia-smi, and its claim held until it ends", async () => {
+  // Each run notes whether another was running beside it.
+  const running = join(dir, "running");
+  const overlaps = join(dir, "overlaps");
+  const asked = smi(`[ -e '${running}' ] && echo x >> '${overlaps}'; touch '${running}'; sleep 0.5; rm '${running}'; echo 9`);
+  const script = join(dir, "ask.ts");
+  fs.writeFileSync(
+    script,
+    `import * as gpu from ${JSON.stringify(join(import.meta.dir, "../src/gpu.ts"))};
+Object.assign(gpu.hooks, { dir: ${JSON.stringify(dir)}, platform: "linux", nvidia: () => true, smi: () => ${JSON.stringify(join(dir, "nvidia-smi"))}, bootId: () => "this-boot" });
+await Bun.sleep(Number(process.argv[2]) - Date.now());
+console.log(JSON.stringify(await gpu.ask(["-q"])));
+process.exit(0);
+`,
+  );
+  const at = Date.now() + 1_500;
+  const edits = Array.from({ length: 6 }, () => Bun.spawn([process.execPath, script, String(at)], { stdout: "pipe", stderr: "inherit" }));
+  children.push(...edits);
+  const answers = await Promise.all(edits.map(async (edit) => (await new Response(edit.stdout).text()).trim()));
+  // Never two at once (an Edit that starts late, after one ended, may ask again): each answer is its own run.
+  expect(fs.existsSync(overlaps)).toBe(false);
+  const answered = answers.filter((one) => one === JSON.stringify("9\n")).length;
+  expect(answered).toBeGreaterThanOrEqual(1);
+  expect(answered + answers.filter((one) => one === "null").length).toBe(6);
+  expect(asked.runs()).toBe(answered);
+  // Its file went with it: the next ask runs.
+  expect(fs.existsSync(join(dir, "probe"))).toBe(false);
+  expect(await gpu.ask(["-q"])).toBe("9\n");
+  expect(asked.runs()).toBe(answered + 1);
+});
+
 test("an nvidia-smi that says the driver can't be reached marks it down with its words", async () => {
   smi("echo 'Failed to initialize NVML: Driver/library version mismatch' >&2; exit 18");
   expect(await gpu.ask(["-q"])).toBeNull();

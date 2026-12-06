@@ -12,7 +12,7 @@ import { MAX_JOB_BYTES, transcribeJobs, type JobsEnv } from "./transcribe_jobs";
 import { diarizeJobs, diarizeOn, voicesOf, type DiarizeEnv } from "./diarize_jobs";
 import { google, mayUseDrive } from "./google";
 import { holdsAnyChannel, isAdmin } from "./authz";
-import { machinesRoute, type MachinesEnv } from "./machines";
+import { machinesRoute, machinesSqlRoute, type MachinesEnv } from "./machines";
 import { feedback, type FeedbackEnv } from "./feedback";
 import { backendRoute, backendState } from "./db/backend";
 import { forwardedFunctions } from "./db/forwarded";
@@ -46,6 +46,8 @@ declare const FixedLengthStream:{ new(size: number): { readable: ReadableStream<
  *                          with the cloud token only (see cloud.ts)
  *   POST /v1/machines/call, GET /v1/machines/socket  the farm and remote support: calls, and live answers on a
  *                          WebSocket to the `Machines` Durable Object (machines.ts)
+ *   POST /v1/admin/machines/sql  that object's SQLite for an admin: the switch's loader and the way back
+ *                          (db/machines/remote.ts); writes only while the backend state isn't d1
  *   GET|POST|PATCH /v1/google/www.googleapis.com/…  the Drive calls Edit makes, with the team's
  *                          sign-in kept here (google.ts)
  *   GET /v1/channels/resolve  a link read into its YouTube channel (channels.ts), signed in
@@ -180,6 +182,12 @@ export default {
       if (typeof body?.path !== "string" || !INTERNAL_PORTS.has(body.path) || typeof args !== "object" || args === null || Array.isArray(args)) return json(400, { error: `Send {path, args}, path one of ${[...INTERNAL_PORTS.keys()].join(", ")}.` });
       console.log(JSON.stringify({ run: body.path, by: found.sub }));
       return json(200, await answerOf(body.path, "mutation", portCtx(env.DB, url.origin), args as Record<string, unknown>, { internal: true }));
+    }
+    // The Machines object's SQLite, for the switch's loader and the way back (db/machines/remote.ts): admins only.
+    if (url.pathname === "/v1/admin/machines/sql") {
+      const found = await allow(request, env, "use", "admin/machines/sql");
+      if (found instanceof Response) return found;
+      return machinesSqlRoute(request, env, found.kind === "person" && isAdmin(found));
     }
     if (url.pathname.startsWith("/v1/cloud/")) return cloud(request, url, env, ctx);
     // The farm and remote support, as the person asking (machines.ts): calls, and the socket their live answers come on.

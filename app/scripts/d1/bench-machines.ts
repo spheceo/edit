@@ -2,10 +2,16 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { STATE_MS } from "../../apps/relay/src/db/backend";
 import type { D1 } from "../../apps/relay/src/db/d1";
-import { migrate, MIGRATIONS, relayInWorkerd } from "../../apps/relay/src/db/local";
+import { encode } from "../../apps/relay/src/db/ids";
+import { local, migrate, MIGRATIONS, relayInWorkerd } from "../../apps/relay/src/db/local";
+import { machinesD1, type SqlAnswer } from "../../apps/relay/src/db/machines/remote";
 import { SCHEMA } from "../../apps/relay/src/db/rows";
+import { diff, load } from "./load";
+import { compare, fromLog } from "./reverse";
 import { beat, chunk, JJ, SPHE, task } from "./scenarios/_machines";
+import type { Snapshot } from "./snapshot";
 
 /**
  * The real `Machines` object in workerd (Miniflare), on its own SQLite with the relay's D1 beside it: its tables made
@@ -13,7 +19,10 @@ import { beat, chunk, JJ, SPHE, task } from "./scenarios/_machines";
  * D1, a kick's denial record written to D1 with nothing left to finish, and the benchmark D1_REWRITE.md asks for
  * ("whether one `Machines` object keeps up with every machine's heartbeats and a 1000-chunk split"): every machine's
  * heartbeat, one after another and all at once, and a 1000-chunk split with the claims, renewals and finishes that
- * follow it, each timed. Exit 1 when a check fails.
+ * follow it, each timed, first alone and then with every Edit's socket watching (each machine's work and support
+ * commands, and the export's chunks), as the object runs in use. Then the switch's loader into the object through its
+ * SQL route (db/machines/remote.ts), diffed, and the way back read from the object's change log; writes refused once
+ * the backend state is d1. Exit 1 when a check fails.
  *
  *   bun scripts/d1/bench-machines.ts [machines=60] [rounds=10]
  */
@@ -110,6 +119,35 @@ try {
   check(chunkCount === 1000, `editFarm:task reads the export with its ${chunkCount} chunks: ${view.ms.toFixed(1)} ms`);
   const mine = await timed(() => call(JJ, "editFarm:mine", { machineId: "mac-2" }, "query"));
   console.log(`editFarm:mine with 1000 chunks waiting: ${mine.ms.toFixed(1)} ms`);
+
+  // Every Edit's socket, as in use: each machine watches its work (mine) and its support commands (pending), and the
+  // machine running the export watches its chunks (task). Every committed write reads each watch again, so the
+  // timings from here on carry that cost.
+  const token = (who: Who) => `x.${Buffer.from(JSON.stringify(who)).toString("base64url")}.y`;
+  let pushes = 0;
+  const sockets: { close(): void }[] = [];
+  const open = async (watches: { area: string; name: string; args: Record<string, unknown> }[]) => {
+    const response = await stub.fetch("https://machines/socket", { headers: { upgrade: "websocket", "x-edit-sub": JJ.sub, "x-edit-token": token(JJ), "x-edit-backend": "d1" } });
+    const socket = (response as unknown as { webSocket: { accept(): void; send(text: string): void; close(): void; addEventListener(type: "message", fn: (event: { data: unknown }) => void): void } | null }).webSocket;
+    if (socket === null) throw new Error(`no socket: ${response.status}`);
+    socket.accept();
+    let first = 0;
+    const answered = new Promise<void>((resolve) =>
+      socket.addEventListener("message", (event) => {
+        // Not parsed: this process's own time on 300 KB answers would count against the object's.
+        if (!String(event.data).startsWith('{"t":"value"')) return;
+        pushes++;
+        if (++first === watches.length) resolve();
+      }),
+    );
+    watches.forEach((watch, i) => socket.send(JSON.stringify({ t: "sub", id: `w${i}`, ...watch })));
+    sockets.push(socket);
+    await answered;
+  };
+  for (const [i, id] of machineIds.entries()) await open([{ area: "farm", name: "mine", args: { machineId: id } }, { area: "support", name: "pending", args: { deviceId: `dev-${i + 1}`, kinds: ["update", "diagnostics", "resume", "run"] } }]);
+  await open([{ area: "farm", name: "task", args: { task: "task-1" } }]);
+  check(pushes === machineIds.length * 2 + 1, `${sockets.length} sockets open, ${machineIds.length * 2 + 1} watches answered at once`);
+  pushes = 0;
   const beatsBusy: number[] = [];
   for (const id of machineIds) beatsBusy.push((await timed(() => call(JJ, "editFarm:heartbeat", beat(id)))).ms);
   console.log(`heartbeats with 1000 chunks waiting: ${stats(beatsBusy)}`);
@@ -129,6 +167,15 @@ try {
   check(finished > 0, `${finished} chunks claimed and finished by the other machines`);
   const cancel = await timed(() => call(JJ, "editFarm:cancel", { task: "task-1" }));
   check(cancel.value.status === "success", `cancelling the export ends its chunks left in one transaction: ${cancel.ms.toFixed(1)} ms`);
+  const busyBursts: number[] = [];
+  for (let round = 0; round < 3; round++) {
+    const at = performance.now();
+    await Promise.all(machineIds.map((id) => call(JJ, "editFarm:heartbeat", beat(id))));
+    busyBursts.push(performance.now() - at);
+  }
+  console.log(`with every socket watching: all ${MACHINES} heartbeats at once, the whole round ${stats(busyBursts)}; ${pushes} answers pushed in all`);
+  check(Math.max(...busyBursts) < HEARTBEAT_MS / 10, `with every socket watching, every machine's heartbeats take under a tenth of the ${HEARTBEAT_MS / 1000} s between them`);
+  for (const socket of sockets) socket.close();
 
   // A kick: the denial record in D1, the machine's own effects in the object, nothing left to finish.
   const kick = await call(SPHE, "editFarm:machine", { machine: "mac-3", action: "kick" });
@@ -148,6 +195,51 @@ try {
   await call(SPHE, "editSupport:requestAction", { deviceId: "dev-1", commandId: "cmd-1", kind: "diagnostics" });
   const pending = await call(JJ, "editSupport:pending", { deviceId: "dev-1", kinds: ["diagnostics"] }, "query");
   check(Array.isArray(pending.value) && pending.value.length === 1, "remote support: the command is pending for its device");
+
+  // The switch's loader into a fresh object through its SQL route, diffed, and the way back from its change log.
+  const loading = ns.get(ns.idFromName("machines-load"));
+  const send = async (statements: unknown[]) => {
+    const response = await loading.fetch("https://machines/sql", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ statements }) });
+    const body = (await response.json()) as { answers?: SqlAnswer[]; error?: string };
+    if (!response.ok || body.answers === undefined) throw new Error(`${response.status} ${body.error ?? ""}`);
+    return body.answers;
+  };
+  const number = (name: string) => 10_001 + names.indexOf(name);
+  let n = 0;
+  // As Convex exports a document: every number a float64, so a whole one is written `6.0`.
+  const exported = (value: unknown): string =>
+    typeof value === "number" ? (Number.isInteger(value) ? `${value}.0` : String(value)) : Array.isArray(value) ? `[${value.map(exported).join(",")}]` : value !== null && typeof value === "object" ? `{${Object.entries(value).filter(([, item]) => item !== undefined).map(([key, item]) => `${JSON.stringify(key)}:${exported(item)}`).join(",")}}` : JSON.stringify(value);
+  const doc = (table: string, fields: Record<string, unknown>) => exported({ _id: encode(number(table), Uint8Array.from({ length: 16 }, (_, i) => (n * 7 + i) & 0xff)), _creationTime: 1_800_000_000_000 + n++ + 0.5, ...fields });
+  const snapshot: Snapshot = {
+    numbers: names.filter((name) => name !== "_storage").map((name) => JSON.stringify({ name, id: number(name) })),
+    files: [],
+    tables: new Map([
+      ["editMachines", [doc("editMachines", { ...beat("mac-9"), owner: "person-jj", ownerName: "JJ", status: "up", running: ["task-9"], lastSeen: 1_800_000_000_000, speeds: { exportSpv: 0.05 } })]],
+      ["editTasks", [doc("editTasks", { ...task(9), owner: "person-jj", state: "running", machine: "mac-9", leaseUntil: 1_800_000_090_000, attempts: 1, tried: ["mac-8"], needs: "heavy", createdAt: 1_800_000_000_000, updatedAt: 1_800_000_000_000.25, progress: 0.5 })]],
+      ["editTaskLogs", [doc("editTaskLogs", { taskId: "task-9", at: 1_800_000_000_001, machine: "mac-9", line: "started" })]],
+      ["editSupportDevices", [doc("editSupportDevices", { deviceId: "dev-9", owner: "person-jj", label: "JJ's Mac", build: "nightly-120", enabled: true, updatedAt: 1_800_000_000_000, kicked: false })]],
+      ["editSupportCommands", [doc("editSupportCommands", { commandId: "cmd-9", deviceId: "dev-9", owner: "person-jj", operator: "person-sphe", kind: "run", payload: "{}", state: "pending", createdAt: 1_800_000_000_000, expiresAt: 1_800_000_600_000 })]],
+    ]),
+  };
+  const fresh = await local();
+  try {
+    const target = { db: fresh.db, machines: machinesD1(send), r2: fresh.r2 };
+    const counts = await load(snapshot, target);
+    check(counts.editTasks === 1 && counts.editSupportCommands === 1, `the loader filled the object through its SQL route (${JSON.stringify(counts)})`);
+    const differences = await diff(snapshot, target);
+    check(differences.length === 0, `the object's rows are the snapshot's, field by field${differences.length > 0 ? `: ${differences.slice(0, 5).join("; ")}` : ""}`);
+    const back = await compare(snapshot, await fromLog(target));
+    check(back.length === 0, `the way back from the object's change log is the snapshot${back.length > 0 ? `: ${back.slice(0, 5).join("; ")}` : ""}`);
+    const backend = (await mf.getDurableObjectNamespace("BACKEND")).get((await mf.getDurableObjectNamespace("BACKEND")).idFromName("backend"));
+    for (const [from, to] of [["convex", "frozen"], ["frozen", "d1"]]) await backend.fetch("https://backend/flip", { method: "POST", body: JSON.stringify({ from, to, by: "bench", at: 1, missing: [] }) });
+    // Each isolate reads the state at most every STATE_MS: the flip has taken effect everywhere after it (settledAt).
+    await Bun.sleep(STATE_MS + 100);
+    const refused = await loading.fetch("https://machines/sql", { method: "POST", body: JSON.stringify({ statements: [{ sql: 'DELETE FROM "editTaskLogs"', params: [] }] }) });
+    const read = await target.machines.prepare('SELECT COUNT(*) AS n FROM "editTaskLogs"').first<{ n: number }>();
+    check(refused.status === 409 && read?.n === 1, `on d1 the object's SQL route reads (${read?.n} log line) but refuses writes (${refused.status})`);
+  } finally {
+    await fresh.dispose();
+  }
 
   // A different backend state closes nothing it shouldn't and refuses calls again.
   const frozen = await stub.fetch("https://machines/call", { method: "POST", headers: { "x-edit-backend": "frozen", "x-edit-caller": JSON.stringify(JJ) }, body: "{}" });

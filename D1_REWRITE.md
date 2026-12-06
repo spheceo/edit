@@ -285,7 +285,12 @@ proven way back.
 - [ ] How the preparatory nightly's relay pushes farm and support updates while Convex is still the store.
 - [x] Whether one `Machines` object keeps up with every machine's heartbeats and a 1000-chunk split (benchmark).
   It does (`bun scripts/d1/bench-machines.ts`, the object in local workerd): a heartbeat ~0.7 ms, 60 machines' at
-  once ~40–70 ms a round of the 15 s between them, ~9 ms each with 1000 chunks waiting; the split in one transaction
-  ~235 ms, a chunk claim ~1.5 ms, a chunk finish ~67 ms while ~800 wait (it places the owner's queue again, as
-  Convex does), cancelling the rest ~185 ms. Watch the finish if exports grow past 1000 chunks.
+  once ~35–55 ms a round of the 15 s between them, ~8 ms each with 1000 chunks waiting; the split in one transaction
+  ~220 ms, a chunk claim ~1.5 ms, a chunk finish ~75 ms while ~800 wait (it places the owner's queue again, as
+  Convex does), cancelling the rest ~190–250 ms. With every Edit's socket open (each machine's work and support
+  commands, and the export's chunks) a round of 60 heartbeats is ~40–70 ms, once the object reads a watch again only
+  when a commit wrote within what it read and a burst's commits once (reading every watch after every write made it
+  ~2 s); a chunk's claim and finish then take ~120 ms together at the caller, the export's ~300 KB answer pushed after
+  each, so 60 machines' ~3 chunks a second use under half the object. Watch the finish and that answer if exports
+  grow past 1000 chunks.
 - [ ] Confirm in the Convex dashboard which plan each team is on, and where the $20 limit applies.

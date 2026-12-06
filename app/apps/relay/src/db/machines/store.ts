@@ -3,7 +3,7 @@ import { stringify } from "../cjson";
 import type { D1, D1Statement } from "../d1";
 import { ArgsError, newRowId, type PortCtx } from "../port-kit";
 import { SCHEMA } from "../rows";
-import { creationClock, Docs } from "./docs";
+import { creationClock, Docs, touches, type ReadKey, type Written } from "./docs";
 import { FARM, kicked, unkicked } from "./farm";
 import { Deferred, Refusal, type Denial, type MachinePort, type MachinesCtx, type Who } from "./kit";
 import { migrateMachines, type MachinesSql } from "./sql";
@@ -24,12 +24,27 @@ import { checkArgs } from "./values";
  *   the intent, which the alarm finishes (`reconcile`) until it's done.
  * - The alarm (`alarm`) is editFarm:sweep's minute: leases run out, month-old tasks removed, kicks finished. It's
  *   asked for again while there's work it may have to do (`wantsAlarm`).
- * - A live read (`session`) answers at once from the store and again after every committed write that changes its
- *   answer, as Convex's subscriptions did; who's reading is the connection's current token's person.
+ * - A live read (`session`) answers at once from the store and again after a committed write that changes its
+ *   answer, as Convex's subscriptions did; who's reading is the connection's current token's person. As Convex, it's
+ *   read again only when a commit wrote a row within what it read last (docs.ts `tracked`, `touches`), and the
+ *   commits of a burst (every machine's heartbeat at once) are read for once, PUSH_MS after the first, or longer
+ *   after a costly read (an export's 1000 chunks, `READ_ROWS_PER_MS`) so reading never takes most of the object's
+ *   time: with every Edit's watches on one object, reading each after every write made a round of 60 heartbeats take
+ *   ~2 s, not ~50 ms (scripts/d1/bench-machines.ts).
  * - Every write's change-log entry comes from the tables' triggers, in the write's own transaction.
  */
 
 export const ALARM_MS = 60_000;
+/** A commit's live reads are read again this long after it, with those of any commit made meanwhile. */
+export const PUSH_MS = 50;
+/**
+ * Rows a flush of the live reads reads in a millisecond, at half of what the object managed in workerd on mandalorian
+ * (~80): the next flush waits at least as long as the last one's rows would take at this rate, so reading takes at
+ * most about a third of the object's time (its clock can't time a read: it stands still until the next I/O).
+ */
+const READ_ROWS_PER_MS = 40;
+/** However costly the last flush, the next is at most this long after a commit. */
+const PUSH_MAX_MS = 1_000;
 /** A kick's sign-ins are ended again until none is left (one made between the read and the batch). */
 const KICK_PASSES = 3;
 const LIST_LIMIT = 1_000;
@@ -48,9 +63,24 @@ export type StoreDeps = {
   ids?: (length: number) => Uint8Array;
   /** `_creationTime` for new rows (one clock for D1's and the object's, as Convex has one). */
   created?: () => number;
+  /** How long after a commit its live reads are read again (PUSH_MS); 0: at once, before the call answers (tests). */
+  pushMs?: number;
 };
 
-type Listener = { area: Area; name: string; args: Record<string, unknown>; who: () => Who | null; last: string | null; onValue: (value: unknown) => void; onError: (message: string) => void; ended: boolean };
+type Listener = {
+  area: Area;
+  name: string;
+  args: Record<string, unknown>;
+  who: () => Who | null;
+  last: string | null;
+  /** What its last read read (null: not read yet). */
+  reads: ReadKey[] | null;
+  /** A commit wrote within what it read: read again at the next flush. */
+  dirty: boolean;
+  onValue: (value: unknown) => void;
+  onError: (message: string) => void;
+  ended: boolean;
+};
 
 export class MachinesStore {
   readonly db: Docs;
@@ -59,6 +89,9 @@ export class MachinesStore {
   private readonly created: () => number;
   private readonly listeners = new Set<Listener>();
   private queue: Promise<unknown> = Promise.resolve();
+  private flushing: ReturnType<typeof setTimeout> | null = null;
+  /** Rows the last flush read. */
+  private lastFlushRows = 0;
 
   constructor(
     readonly sql: MachinesSql,
@@ -82,10 +115,11 @@ export class MachinesStore {
    */
   async numbers(): Promise<void> {
     const d1 = this.deps.d1;
-    if (d1 === undefined || this.sql.all('SELECT 1 FROM "_tables" LIMIT 1').length > 0) return;
+    const held = new Set(this.sql.all('SELECT "name" FROM "_tables"').map((row) => String(row.name)));
     const names = Object.entries(SCHEMA.tables)
-      .filter(([, table]) => table.home === "machines")
+      .filter(([name, table]) => table.home === "machines" && !held.has(name))
       .map(([name]) => name);
+    if (d1 === undefined || names.length === 0) return;
     const rows = (await d1.prepare(`SELECT "name", "number" FROM "_tables" WHERE "name" IN (${names.map(() => "?").join(", ")})`).bind(...names).all<{ name: string; number: number }>()).results ?? [];
     this.sql.transaction(() => {
       for (const row of rows) this.sql.run('INSERT OR IGNORE INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)', row.name, row.number);
@@ -94,6 +128,17 @@ export class MachinesStore {
 
   private ctx(): MachinesCtx {
     return { db: this.db, now: this.now };
+  }
+
+  /** `fn` as one transaction; the rows it wrote are kept for the live reads only when it commits. */
+  private commit<T>(fn: () => T): T {
+    const mark = this.db.written.length;
+    try {
+      return this.sql.transaction(fn);
+    } catch (error) {
+      this.db.written.length = mark;
+      throw error;
+    }
   }
 
   /** One at a time, in the order asked (a kick's D1 step awaits; nothing else may run meanwhile). */
@@ -120,7 +165,7 @@ export class MachinesStore {
 
   /** A mutation: one transaction, or a kick's three steps; every watch is told after each commit. */
   private async mutate(port: MachinePort, who: Who | null, args: Record<string, unknown>): Promise<unknown> {
-    const value = this.sql.transaction(() => {
+    const value = this.commit(() => {
       const out = port.run(this.ctx(), who, args);
       if (out instanceof Deferred) this.sql.run('INSERT OR REPLACE INTO "_kicks" ("machineId", "action", "by", "at", "tries", "lastError") VALUES (?, ?, ?, ?, 0, NULL)', out.denial.machineId, out.denial.action, out.denial.by, out.denial.at);
       return out;
@@ -135,7 +180,7 @@ export class MachinesStore {
       this.sql.run('UPDATE "_kicks" SET "tries" = "tries" + 1, "lastError" = ? WHERE "machineId" = ?', String(error instanceof Error ? error.message : error).slice(0, 500), value.denial.machineId);
       throw new DenialPending(`Edit's cloud couldn't record that ${value.denial.action} just now: it finishes on its own within a minute.`);
     }
-    const done = this.sql.transaction(() => {
+    const done = this.commit(() => {
       const out = value.complete(this.ctx());
       this.sql.run('DELETE FROM "_kicks" WHERE "machineId" = ?', value.denial.machineId);
       return out;
@@ -170,9 +215,11 @@ export class MachinesStore {
         const person = await d1.prepare('SELECT "_id", "email" FROM "accountPeople" WHERE "_id" = ?').bind(session.personId).first<{ _id: string; email: string }>();
         statements.push(d1.prepare('DELETE FROM "accountSessions" WHERE "_id" = ?').bind(session._id));
         const id = await newRowId(ctx, "accountAudit");
+        // Only for a sign-in this batch ended: one signed out (or ended by another pass) since it was read gets none.
+        // `changes()` is the DELETE's own count, not its change-log trigger's.
         statements.push(
           d1
-            .prepare('INSERT INTO "accountAudit" ("_id", "_creationTime", "at", "by", "byEmail", "action", "personId", "email", "detail") VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)')
+            .prepare('INSERT INTO "accountAudit" ("_id", "_creationTime", "at", "by", "byEmail", "action", "personId", "email", "detail") SELECT ?, ?, ?, NULL, ?, ?, ?, ?, ? WHERE changes() > 0')
             .bind(id, this.created(), this.now(), `kick by ${denial.by}`, "sessions.kicked", person?._id ?? null, person?.email ?? null, stringify({ app: APP, machine: denial.machineId, label: session.label })),
         );
       }
@@ -192,7 +239,7 @@ export class MachinesStore {
           this.sql.run('UPDATE "_kicks" SET "tries" = "tries" + 1, "lastError" = ? WHERE "machineId" = ?', String(error instanceof Error ? error.message : error).slice(0, 500), denial.machineId);
           continue;
         }
-        this.sql.transaction(() => {
+        this.commit(() => {
           const m = this.db.unique("editMachines", "by_machine", [denial.machineId]);
           if (m !== null && denial.action === "kick" && m.status !== "kicked") kicked(this.ctx(), m._id, denial.by, denial.at);
           if (m !== null && denial.action === "unkick" && m.status === "kicked") unkicked(this.ctx(), m._id, denial.at);
@@ -208,7 +255,7 @@ export class MachinesStore {
   /** editFarm:sweep, as the alarm runs it each minute, then any kick left half done. */
   async alarm(): Promise<{ expired: number; removed: number }> {
     const swept = await this.serial(() => {
-      const out = this.sql.transaction(() => FARM.sweep!.run(this.ctx(), null, {})) as { expired: number; removed: number };
+      const out = this.commit(() => FARM.sweep!.run(this.ctx(), null, {})) as { expired: number; removed: number };
       this.changed();
       return out;
     });
@@ -227,17 +274,20 @@ export class MachinesStore {
   session(auth: SessionAuth): Session {
     const mine = new Set<Listener>();
     const who = () => whoOfToken(auth.token());
+    const drop = (listener: Listener) => {
+      listener.ended = true;
+      mine.delete(listener);
+      this.listeners.delete(listener);
+      this.db.watching = this.listeners.size > 0;
+    };
     return {
       watch: (area, name, args, onValue, onError) => {
-        const listener: Listener = { area, name, args, who, last: null, onValue, onError, ended: false };
+        const listener: Listener = { area, name, args, who, last: null, reads: null, dirty: true, onValue, onError, ended: false };
         mine.add(listener);
         this.listeners.add(listener);
+        this.db.watching = true;
         queueMicrotask(() => this.read(listener));
-        return () => {
-          listener.ended = true;
-          mine.delete(listener);
-          this.listeners.delete(listener);
-        };
+        return () => drop(listener);
       },
       healthy: () => true,
       renewed: () => {
@@ -245,28 +295,52 @@ export class MachinesStore {
         for (const listener of mine) this.read(listener);
       },
       close: () => {
-        for (const listener of mine) {
-          listener.ended = true;
-          this.listeners.delete(listener);
-        }
-        mine.clear();
+        for (const listener of [...mine]) drop(listener);
       },
     };
   }
 
-  /** Every watch read again after a committed write: those whose answer changed hear it. */
+  /** After a commit: the live reads it could have changed are read again (at once, or with the burst's, PUSH_MS on). */
   changed(): void {
-    for (const listener of [...this.listeners]) this.read(listener);
+    const written = this.db.written;
+    this.db.written = [];
+    if (written.length > 0) {
+      const byTable = new Map<string, Written[]>();
+      for (const one of written) byTable.set(one.table, [...(byTable.get(one.table) ?? []), one]);
+      for (const listener of this.listeners) {
+        if (listener.dirty) continue;
+        listener.dirty = listener.reads === null || listener.reads.some((read) => (byTable.get(read.table) ?? []).some((one) => touches(read, one)));
+      }
+    }
+    const least = this.deps.pushMs ?? PUSH_MS;
+    if (least <= 0) return this.flush();
+    if (this.flushing !== null) return;
+    // Counted from when this commit's call is over: the object's clock stood still while it ran, so a timer set now
+    // would be due already after a long one (a chunk's finish places ~1000 tasks again).
+    const wait = Math.min(PUSH_MAX_MS, Math.max(least, this.lastFlushRows / READ_ROWS_PER_MS));
+    this.flushing = setTimeout(() => (this.flushing = setTimeout(() => this.flush(), wait)), 0);
+  }
+
+  /** Every live read a commit marked, read again: those whose answer changed hear it. */
+  private flush(): void {
+    if (this.flushing !== null) clearTimeout(this.flushing);
+    this.flushing = null;
+    const before = this.db.rowsRead;
+    for (const listener of [...this.listeners]) if (listener.dirty) this.read(listener);
+    this.lastFlushRows = this.db.rowsRead - before;
   }
 
   private read(listener: Listener): void {
     if (listener.ended) return;
+    listener.dirty = false;
     const port = PORTS[listener.area]?.[listener.name];
     if (port === undefined || port.kind !== "query") return this.fail(listener, `Could not find public function for '${listener.name}'.`);
     let value: unknown;
     try {
       checkArgs(port.args, listener.args);
-      value = port.run(this.ctx(), listener.who(), listener.args) ?? null;
+      const run = this.db.tracked(() => port.run(this.ctx(), listener.who(), listener.args));
+      listener.reads = run.reads;
+      value = run.value ?? null;
     } catch (error) {
       const answer = answerOf(error, `${listener.area}:${listener.name}`);
       return this.fail(listener, answer.status === "error" ? answer.errorMessage : "Server Error");
@@ -281,6 +355,7 @@ export class MachinesStore {
     // A query's error ends its watch, as Convex's did: its owner makes it again.
     listener.ended = true;
     this.listeners.delete(listener);
+    this.db.watching = this.listeners.size > 0;
     listener.onError(message);
   }
 }
@@ -298,7 +373,8 @@ function answerOf(error: unknown, path: string): Answer {
 export function whoOfToken(token: string): Who | null {
   try {
     const part = token.split(".")[1] ?? "";
-    const claims = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/"))) as Record<string, unknown>;
+    const bytes = Uint8Array.from(atob(part.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
+    const claims = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
     if (typeof claims.sub !== "string" || claims.sub === "") return null;
     return whoOf({ sub: claims.sub, admin: claims.admin === true, perms: Array.isArray(claims.perms) ? claims.perms.filter((one): one is string => typeof one === "string") : [], name: typeof claims.name === "string" && claims.name !== "" ? claims.name : undefined });
   } catch {

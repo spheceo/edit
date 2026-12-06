@@ -16,6 +16,11 @@ import type { MachinesSql, SqlValue } from "./sql";
  *   Convex's do (undefined is below every number);
  * - `_creationTime` is the clock's now, or a thousandth of a millisecond after the last one made when that's not
  *   earlier (as Convex and convex-test keep them apart within a millisecond).
+ *
+ * What a live read depends on is kept as Convex keeps a query's read set (`tracked`): each index read as its table
+ * and the leading fields it named equal (a range or a whole-table read as the table alone), each `get` as its `_id`.
+ * Every row written while `watching` is kept as it was and as it is (`written`), so the store (store.ts) reads again
+ * only the live reads a commit could have changed, not every one after every write.
  */
 
 export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
@@ -40,8 +45,35 @@ const sqlOf = (column: Column, value: unknown): SqlValue => {
   return value as SqlValue;
 };
 
+/** One read of a live query: rows of `table` whose `fields` equal `values` (no fields: any row of it). */
+export type ReadKey = { table: string; fields: string[]; values: SqlValue[] };
+/** One row written: as it was (null: inserted) and as it is (null: deleted), as SQLite holds it. */
+export type Written = { table: string; before: Record<string, SqlValue> | null; after: Record<string, SqlValue> | null };
+
+/** Whether `written` could change what `read` read (a row on either side of the write within the read). */
+export function touches(read: ReadKey, written: Written): boolean {
+  if (read.table !== written.table) return false;
+  const within = (row: Record<string, SqlValue> | null) => row !== null && read.fields.every((field, i) => (row[field] ?? null) === read.values[i]);
+  return within(written.before) || within(written.after);
+}
+
+/** An index's equal value as SQLite compares it (null: absent; a value that isn't a column's: undefined, read as any). */
+const keyOf = (value: unknown): SqlValue | undefined => {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "string" || typeof value === "number") return value;
+  return undefined;
+};
+
 export class Docs {
   private readonly numbers = new Map<string, number>();
+  /** The reads of the live query running now (null: none is). */
+  private reads: ReadKey[] | null = null;
+  /** Rows the live queries read (what a flush of them cost, store.ts). */
+  rowsRead = 0;
+  /** Rows written since the store last took them, while anything is watched. */
+  watching = false;
+  written: Written[] = [];
 
   constructor(
     readonly sql: MachinesSql,
@@ -82,7 +114,32 @@ export class Docs {
     return new Map(columnsOf(tableOf(table)).map((column) => [column.name, column]));
   }
 
+  /** `fn`, a live query, run with what it reads kept. */
+  tracked<T>(fn: () => T): { value: T; reads: ReadKey[] } {
+    const outer = this.reads;
+    const reads: ReadKey[] = [];
+    this.reads = reads;
+    try {
+      return { value: fn(), reads };
+    } finally {
+      this.reads = outer;
+    }
+  }
+
+  private read(table: string, fields: string[], values: unknown[]): void {
+    if (this.reads === null) return;
+    const keys = values.map(keyOf);
+    const known = keys.findIndex((key) => key === undefined);
+    const upTo = known === -1 ? keys.length : known;
+    this.reads.push({ table, fields: fields.slice(0, upTo), values: keys.slice(0, upTo) as SqlValue[] });
+  }
+
+  private rowAt(table: string, id: string): Record<string, SqlValue> | null {
+    return (this.sql.all(`SELECT * FROM "${table}" WHERE "_id" = ?`, id)[0] as Record<string, SqlValue> | undefined) ?? null;
+  }
+
   get(table: string, id: string): Doc | null {
+    this.read(table, ["_id"], [id]);
     const row = this.sql.all(`SELECT * FROM "${table}" WHERE "_id" = ?`, id)[0];
     return row === undefined ? null : this.docOf(table, row);
   }
@@ -94,6 +151,7 @@ export class Docs {
     const where: string[] = [];
     const values: SqlValue[] = [];
     const eq = read.eq ?? [];
+    this.read(table, fields, eq);
     eq.forEach((value, i) => {
       if (value === undefined || value === null) where.push(`"${fields[i]}" IS NULL`);
       else {
@@ -127,6 +185,7 @@ export class Docs {
     const order = [...fields, "_creationTime", "_id"].map((field) => `"${field}" ${direction}`).join(", ");
     const limit = read.take === undefined ? "" : ` LIMIT ${Math.max(0, Math.floor(read.take))}`;
     const rows = this.sql.all(`SELECT * FROM "${table}"${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ${order}${limit}`, ...values);
+    if (this.reads !== null) this.rowsRead += rows.length;
     return rows.map((row) => this.docOf(table, row));
   }
 
@@ -140,6 +199,7 @@ export class Docs {
   /** The whole table in creation order (`ctx.db.query(table).take(n)`). */
   all(table: string, take: number, order: "asc" | "desc" = "asc"): Doc[] {
     const direction = order === "desc" ? "DESC" : "ASC";
+    this.read(table, [], []);
     return this.sql.all(`SELECT * FROM "${table}" ORDER BY "_creationTime" ${direction}, "_id" ${direction} LIMIT ${Math.floor(take)}`).map((row) => this.docOf(table, row));
   }
 
@@ -156,6 +216,7 @@ export class Docs {
       values.push(sqlOf(column, value));
     }
     this.sql.run(`INSERT INTO "${table}" (${names.map((name) => `"${name}"`).join(", ")}) VALUES (${names.map(() => "?").join(", ")})`, ...values);
+    if (this.watching) this.written.push({ table, before: null, after: Object.fromEntries(names.map((name, i) => [name, values[i] ?? null])) });
     return id;
   }
 
@@ -171,10 +232,18 @@ export class Docs {
       values.push(sqlOf(column, value));
     }
     if (sets.length === 0) return;
+    const before = this.watching ? this.rowAt(table, id) : null;
     this.sql.run(`UPDATE "${table}" SET ${sets.join(", ")} WHERE "_id" = ?`, ...values, id);
+    if (before !== null) {
+      const after = { ...before };
+      sets.forEach((set, i) => (after[set.slice(1, set.indexOf('"', 1))] = values[i] ?? null));
+      this.written.push({ table, before, after });
+    }
   }
 
   delete(table: string, id: string): void {
+    const before = this.watching ? this.rowAt(table, id) : null;
+    if (before !== null) this.written.push({ table, before, after: null });
     this.sql.run(`DELETE FROM "${table}" WHERE "_id" = ?`, id);
   }
 }

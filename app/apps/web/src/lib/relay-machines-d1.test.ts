@@ -18,7 +18,7 @@ import { encode } from "../../../relay/src/db/ids";
 import { local, type Local } from "../../../relay/src/db/local";
 import { creationClock } from "../../../relay/src/db/machines/docs";
 import { localSql } from "../../../relay/src/db/machines/local-sql";
-import { MACHINE_FUNCTIONS, MachinesStore, whoOf } from "../../../relay/src/db/machines/store";
+import { MACHINE_FUNCTIONS, MachinesStore, whoOf, whoOfToken } from "../../../relay/src/db/machines/store";
 import { missingPorts } from "../../../relay/src/db/ports";
 import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
 import { CALLS } from "../../../relay/src/machines";
@@ -82,7 +82,7 @@ async function world(d1: Local, db: D1 = d1.db) {
   await seed("accountSessions", session("s1", "mac-1"));
   await seed("accountSessions", session("s2", "mac-2"));
   const sql = await localSql();
-  const store = new MachinesStore(sql, { d1: db, now: () => clock, ids, created });
+  const store = new MachinesStore(sql, { d1: db, now: () => clock, ids, created, pushMs: 0 });
   store.migrate();
   await store.numbers();
   await store.call("farm", "mutation", "heartbeat", beat("mac-1"), JJ);
@@ -186,11 +186,42 @@ describe("a kick on D1", () => {
   });
 });
 
+describe("a kick's sign-ins", () => {
+  it("get an audit line only when the kick ended them: one signed out between the read and the batch gets none", async () => {
+    const d1 = await local();
+    try {
+      let signOut = true;
+      const db = new Proxy(d1.db, {
+        get(target, key) {
+          if (key !== "batch") return Reflect.get(target, key) as unknown;
+          return async (statements: Parameters<D1["batch"]>[0]) => {
+            if (signOut) {
+              signOut = false;
+              await target.prepare('DELETE FROM "accountSessions" WHERE "key" = ?').bind("s1").run();
+            }
+            return target.batch(statements);
+          };
+        },
+      });
+      const { store, sql, tick } = await world(d1, db);
+      tick();
+      expect(await store.call("farm", "mutation", "machine", { machine: "mac-1", action: "kick" }, SPHE)).toMatchObject({ status: "success" });
+      const rows = await after(d1, sql);
+      expect(rows.kicked).toHaveLength(1);
+      expect(rows.sessions).toEqual(["s2"]);
+      expect(rows.audit).toEqual([]);
+      sql.close();
+    } finally {
+      await d1.dispose();
+    }
+  }, 60_000);
+});
+
 describe("the Machines store's live reads", () => {
   it("answer at once, again after each write that changes the answer, and end on a query's error", async () => {
     const sql = await localSql();
     let clock = START;
-    const store = new MachinesStore(sql, { now: () => clock });
+    const store = new MachinesStore(sql, { now: () => clock, pushMs: 0 });
     store.migrate();
     sql.run('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL), (?, ?, NULL)', "editMachines", 10_001, "editTasks", 10_002);
     const token = `x.${btoa(JSON.stringify({ sub: "person-jj", admin: false, perms: ["use"], name: "JJ" })).replace(/=+$/, "")}.y`;
@@ -218,14 +249,83 @@ describe("the Machines store's live reads", () => {
   });
 });
 
+describe("the Machines store's live reads, read again only when a commit could change them", () => {
+  const token = (claims: { sub: string; admin: boolean; perms: string[]; name?: string }) => `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.y`;
+  const JJ_TOKEN = token({ sub: JJ.subject, admin: false, perms: JJ.perms, name: "JJ" });
+  const fresh = async (pushMs: number) => {
+    const sql = await localSql();
+    let clock = START;
+    const store = new MachinesStore(sql, { now: () => clock, pushMs });
+    store.migrate();
+    sql.run('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL), (?, ?, NULL), (?, ?, NULL)', "editMachines", 10_001, "editTasks", 10_002, "editTaskLogs", 10_003);
+    return { sql, store, tick: () => (clock += 1000) };
+  };
+
+  it("a task that leaves a machine's work is heard by that machine's watch (the row as it was), and another machine's heartbeat isn't read for it", async () => {
+    const { sql, store, tick } = await fresh(0);
+    await store.call("farm", "mutation", "heartbeat", beat("mac-1"), JJ);
+    await store.call("farm", "mutation", "heartbeat", beat("mac-2"), JJ);
+    await store.call("farm", "mutation", "create", task(1), JJ);
+    const session = store.session({ token: () => JJ_TOKEN } as never);
+    const one: unknown[] = [];
+    session.watch("farm", "mine", { machineId: "mac-1" }, (value) => one.push(value), (message) => one.push(message));
+    await Promise.resolve();
+    expect(one).toEqual([[expect.objectContaining({ taskId: "task-1", state: "placed" })]]);
+    // mac-2's heartbeat writes nothing mac-1's watch read: its query isn't made again.
+    const made: string[] = [];
+    const all = sql.all.bind(sql);
+    sql.all = (query, ...values) => (made.push(`${query} ${values.join(",")}`), all(query, ...values));
+    tick();
+    await store.call("farm", "mutation", "heartbeat", { ...beat("mac-2"), build: "nightly-121" }, JJ);
+    expect(made.filter((query) => query.includes('"editMachines"') && query.endsWith(" mac-1"))).toEqual([]);
+    // Cancelled: only the row as it was is within mac-1's placed work, so mac-1's watch hears it's gone.
+    tick();
+    await store.call("farm", "mutation", "cancel", { task: "task-1" }, JJ);
+    expect(one.at(-1)).toEqual([]);
+    session.close();
+    sql.close();
+  });
+
+  it("a burst of commits is read for once, PUSH_MS after the first", async () => {
+    vi.useFakeTimers();
+    try {
+      const { sql, store, tick } = await fresh(50);
+      await store.call("farm", "mutation", "heartbeat", beat("mac-1"), JJ);
+      const session = store.session({ token: () => JJ_TOKEN } as never);
+      const heard: unknown[] = [];
+      session.watch("farm", "tasks", {}, (value) => heard.push(value), () => {});
+      await Promise.resolve();
+      expect(heard).toEqual([[]]);
+      for (const n of [1, 2, 3]) {
+        tick();
+        await store.call("farm", "mutation", "create", task(n), JJ);
+      }
+      expect(heard).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(heard).toHaveLength(2);
+      expect(heard[1]).toHaveLength(3);
+      session.close();
+      sql.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("read a name that isn't ASCII from the token as the accounts site wrote it", () => {
+    expect(whoOfToken(token({ sub: "person-z", admin: false, perms: ["use"], name: "Zoë Ndlovu ✓" }))?.name).toBe("Zoë Ndlovu ✓");
+  });
+});
+
 describe("/v1/machines/call by backend state", () => {
   const ISSUER = "https://accounts.spheceo.com";
   let PERSON = "";
+  let NOT_ADMIN = "";
   beforeAll(async () => {
     const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
     useKeys(createLocalJWKSet({ keys: [{ ...(await exportJWK(publicKey)), kid: "t1", alg: "RS256" }] }));
     readCutOffsWith(async () => Response.json({ at: Date.now(), revoked: [] }));
     PERSON = await new SignJWT({ perms: ["use"], admin: true, name: "Sphe" }).setProtectedHeader({ alg: "RS256", kid: "t1" }).setIssuer(ISSUER).setAudience("edit").setSubject("person-sphe").setIssuedAt().setExpirationTime("1h").sign(privateKey);
+    NOT_ADMIN = await new SignJWT({ perms: ["use"], admin: false, name: "JJ" }).setProtectedHeader({ alg: "RS256", kid: "t1" }).setIssuer(ISSUER).setAudience("edit").setSubject("person-jj").setIssuedAt().setExpirationTime("1h").sign(privateKey);
   });
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -277,6 +377,19 @@ describe("/v1/machines/call by backend state", () => {
     expect(told[0]!.headers.get("x-edit-backend")).toBe("d1");
     expect(JSON.parse(told[0]!.headers.get("x-edit-caller")!)).toEqual({ sub: "person-sphe", admin: true, perms: ["use"], name: "Sphe" });
     expect(await told[0]!.json()).toEqual({ area: "farm", kind: "mutation", name: "heartbeat", args: {} });
+  });
+
+  it("hands the object's SQL (the loader and the way back) to an admin only, as the statements sent", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    const { env, told } = await withState("frozen");
+    const sql = (token: string) => relay.fetch(new Request("https://relay/v1/admin/machines/sql", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ statements: [{ sql: 'SELECT 1 AS "one"', params: [] }] }) }), env);
+    expect((await sql(NOT_ADMIN)).status).toBe(403);
+    expect(told).toHaveLength(0);
+    expect((await sql(PERSON)).status).toBe(200);
+    expect(told).toHaveLength(1);
+    expect(new URL(told[0]!.url).pathname).toBe("/sql");
+    expect(told[0]!.headers.get("x-edit-backend")).toBeNull();
+    expect(await told[0]!.json()).toEqual({ statements: [{ sql: 'SELECT 1 AS "one"', params: [] }] });
   });
 });
 

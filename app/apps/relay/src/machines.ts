@@ -8,6 +8,8 @@
 //   GET  /v1/machines/socket  a WebSocket to the `Machines` Durable Object (one per environment), which pushes the
 //                             answers of the queries an Edit watches (its farm work, a parent export's chunks, its
 //                             remote-support commands)
+//   POST /v1/admin/machines/sql  the object's SQLite for an admin (db/machines/remote.ts): the switch's loader fills
+//                             it and the way back reads it; writes only while the backend state isn't d1
 //
 // How the pushes come while Convex is still the store (the plan's open question): `Machines` holds Convex's own
 // subscription, one Convex client per Edit connection, signed in with that Edit's token. Not polling: a poll every
@@ -38,7 +40,8 @@ import { allow, burstKey, caller, KeysUnread, type AuthEnv, type Caller } from "
 import { backendOf, StoreUnreachable, type Area, type BackendEnv, type Kind, type Session, type SessionAuth } from "./backend";
 import { backendState, PAUSED_MESSAGE, type BackendNamespace, type BackendState } from "./db/backend";
 import type { D1 } from "./db/d1";
-import { objectSql, type ObjectStorage } from "./db/machines/sql";
+import type { SqlAnswer, SqlCall } from "./db/machines/remote";
+import { objectSql, type ObjectStorage, type SqlValue } from "./db/machines/sql";
 import { ALARM_MS, MachinesStore, whoOf } from "./db/machines/store";
 
 declare const WebSocketPair: { new (): { 0: WorkerSocket; 1: WorkerSocket } };
@@ -132,6 +135,15 @@ export async function machinesRoute(request: Request, url: URL, env: MachinesEnv
     if (error instanceof StoreUnreachable) return json(502, { error: error.message });
     throw error;
   }
+}
+
+/** `POST /v1/admin/machines/sql`: the Machines object's SQLite for an admin (db/machines/remote.ts), the switch's loader and the way back. */
+export async function machinesSqlRoute(request: Request, env: MachinesEnv, admin: boolean): Promise<Response> {
+  if (!admin) return json(403, { error: "Only an admin reads or loads the Machines object." });
+  if (request.method !== "POST") return json(405, { error: "POST {statements: [{sql, params}]}." });
+  if (env.MACHINES === undefined) return json(503, { error: "This relay has no Machines object." });
+  const machines = env.MACHINES.get(env.MACHINES.idFromName("machines"));
+  return machines.fetch(new Request("https://machines/sql", { method: "POST", headers: { "content-type": "application/json" }, body: await request.text() }));
 }
 
 /** The verified person as `Machines` takes them (never what the Edit sent): its ports read who's asking from this. */
@@ -248,6 +260,16 @@ export class Hub {
     }
   }
 
+  /** A watch's last answer, as `{t: "value", id, seq, value}`. */
+  private sendValue(connection: Connection, id: string, watch: Watch): void {
+    if (connection.closed) return;
+    try {
+      connection.socket.send(`{"t":"value","id":${JSON.stringify(id)},"seq":${watch.seq},"value":${watch.last}}`);
+    } catch {
+      this.closed(connection);
+    }
+  }
+
   private session(connection: Connection): Session {
     connection.session ??= this.deps.session({
       token: () => (connection.given = connection.token),
@@ -315,8 +337,9 @@ export class Hub {
           (value) => {
             if (connection.watches.get(id) !== watch) return;
             watch.seq += 1;
+            // Made into text once (an export's answer with its 1000 chunks is ~300 KB), kept for a resend and sent.
             watch.last = JSON.stringify(value ?? null);
-            this.send(connection, { t: "value", id, seq: watch.seq, value: value ?? null });
+            this.sendValue(connection, id, watch);
           },
           (said) => {
             if (connection.watches.get(id) !== watch) return;
@@ -335,7 +358,7 @@ export class Hub {
       case "resend": {
         const watch = id === null ? undefined : connection.watches.get(id);
         if (watch === undefined || watch.last === null) return;
-        if (!connection.closed) connection.socket.send(`{"t":"value","id":${JSON.stringify(id)},"seq":${watch.seq},"value":${watch.last}}`);
+        this.sendValue(connection, id!, watch);
         return;
       }
       case "auth": {
@@ -438,9 +461,16 @@ export class Machines {
   }
 
   async alarm(): Promise<void> {
-    // Only while the farm is the object's own: before the switch (and once told it's not), Convex's cron sweeps.
-    if (this.mode !== null && this.mode !== "d1") return;
-    if (this.store === null && this.mode === null) {
+    // Only while the farm is the object's own: before the switch, while frozen and after the way back, Convex's cron
+    // sweeps (or nothing may write). Asked of the backend state itself, not what a request last said: the object may
+    // have been started again by the alarm alone, or told by a relay that hadn't yet read a flip.
+    const state = await backendState(this.env);
+    if (state !== "d1") {
+      // Frozen: the switch is under way (the loader just filled the object), so it's asked again for the minute after.
+      if (state === "frozen") await this.state.storage.setAlarm(Date.now() + ALARM_MS);
+      return;
+    }
+    if (this.store === null) {
       const made = this.state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'editTasks'").toArray();
       if (made.length === 0) return;
     }
@@ -451,6 +481,8 @@ export class Machines {
 
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
+    // The admin's SQL (the loader and the way back) says nothing of the state, and changes no one's socket.
+    if (path === "/sql") return this.sql(request);
     this.told(request);
     if (path === "/call") return this.call(request);
     const sub = request.headers.get("x-edit-sub") ?? "";
@@ -476,6 +508,45 @@ export class Machines {
     server.addEventListener("close", () => this.hub.closed(connection));
     server.addEventListener("error", () => this.hub.closed(connection));
     return new Response(null, { status: 101, webSocket: client } as ResponseInit);
+  }
+
+  /**
+   * The object's SQLite for the switch's loader and the way back (db/machines/remote.ts, through
+   * /v1/admin/machines/sql): `{statements: [{sql, params}]}` run in one transaction, each one's rows and changes back.
+   * Reads at any time; anything else only while its data isn't live (the backend state isn't d1), and then the sweep's
+   * alarm is asked for, so it runs from the minute the state is d1.
+   */
+  private async sql(request: Request): Promise<Response> {
+    let statements: SqlCall[];
+    try {
+      const body = (await request.json()) as { statements?: unknown };
+      if (!Array.isArray(body.statements) || body.statements.length === 0) throw new Error("no statements");
+      statements = body.statements.map((one: unknown) => {
+        const { sql, params } = (one ?? {}) as { sql?: unknown; params?: unknown };
+        if (typeof sql !== "string" || !Array.isArray(params) || !params.every((value) => value === null || typeof value === "string" || typeof value === "number")) throw new Error("bad statement");
+        return { sql, params: params as SqlValue[] };
+      });
+    } catch {
+      return json(400, { error: "Send {statements: [{sql, params}]}." });
+    }
+    const writes = statements.some((one) => !/^\s*SELECT\b/i.test(one.sql));
+    if (writes && (await backendState(this.env)) === "d1") return json(409, { error: "The farm runs on this object now: only its own functions write it." });
+    const store = this.ours();
+    let answers: SqlAnswer[];
+    try {
+      answers = this.state.storage.transactionSync(() =>
+        statements.map((one) => {
+          const results = this.state.storage.sql.exec(one.sql, ...one.params).toArray() as Record<string, unknown>[];
+          // The statement's own rows, as D1 counts them (not its change-log trigger's).
+          const changes = /^\s*SELECT\b/i.test(one.sql) ? 0 : Number((this.state.storage.sql.exec("SELECT changes() AS n").toArray()[0] as { n?: number } | undefined)?.n ?? 0);
+          return { results, meta: { changes } };
+        }),
+      );
+    } catch (error) {
+      return json(400, { error: error instanceof Error ? error.message : String(error) });
+    }
+    if (writes && store.wantsAlarm() && (await this.state.storage.getAlarm()) === null) await this.state.storage.setAlarm(Date.now() + ALARM_MS);
+    return json(200, { answers });
   }
 
   /** One function on the object's own store (d1 only), as the person the relay verified (`x-edit-caller`). */

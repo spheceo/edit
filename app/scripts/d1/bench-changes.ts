@@ -11,7 +11,7 @@ import { local } from "../../apps/relay/src/db/local";
 
 const SHAPE: [string, number][] = [
   ["_storage", 178], ["accountAudit", 66], ["accountMachines", 300], ["accountPermissions", 13], ["accountSessions", 110], ["channels", 13], ["editLater", 96],
-  ["editLessons", 105], ["editLibrary", 1794], ["editLibraryVersions", 6114], ["editLocks", 190], ["editMedia", 21240], ["editNotes", 11], ["editProjects", 174],
+  ["editLibrary", 1794], ["editLibraryVersions", 6114], ["editLocks", 190], ["editMedia", 21240], ["editNotes", 11], ["editProjects", 174],
   ["editSeen", 160], ["ideas", 76], ["projectSizes", 288], ["reviewNotes", 1216], ["reviewVersions", 193], ["reviews", 89], ["thumbnails", 7], ["writerScripts", 535],
   ["accountDevices", 24], ["accountPeople", 10],
 ];

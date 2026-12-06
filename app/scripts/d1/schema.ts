@@ -31,8 +31,12 @@ import { DB, needAccounts, RELAY } from "./paths";
 /** The `Machines` Durable Object's tables: the farm and Edit's remote support, one single-threaded store. */
 export const MACHINES = new Set(["editMachines", "editTasks", "editTaskLogs", "editSupportDevices", "editSupportCommands"]);
 
-/** Convex's own tables, never D1's: the switch's fence (accounts' convex/fence.ts), which a snapshot may carry. */
-export const CONVEX_ONLY = new Set(["fence"]);
+/**
+ * Convex's tables that are never D1's, which a snapshot may carry and the loader reads past: the switch's fence
+ * (accounts' convex/fence.ts), and the lessons inbox (`editLessons`, retired Dec 3: nothing read or wrote it; Sphe,
+ * Dec 6: "remove", migration 0004 drops it and its change-log entries).
+ */
+export const CONVEX_ONLY = new Set(["fence", "editLessons"]);
 
 type Shape = { type: string; value?: unknown; tableName?: string; keys?: Shape; values?: unknown };
 type Field = { fieldType: Shape; optional: boolean };

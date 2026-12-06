@@ -106,15 +106,21 @@ export function callerOf(args: Record<string, unknown>): PortCaller | undefined 
 
 const tableNumbers = new WeakMap<D1, Map<string, number>>();
 
-/** A new Convex id in `table` (ids.ts), its number from `_tables` (the loader's copy of Convex's). */
+/** A table's Convex number from `_tables` (the loader's copy of Convex's), read once per database; null when it has none. */
+export async function tableNumber(db: D1, table: string): Promise<number | null> {
+  let numbers = tableNumbers.get(db);
+  if (numbers === undefined) tableNumbers.set(db, (numbers = new Map()));
+  const known = numbers.get(table);
+  if (known !== undefined) return known;
+  const row = await db.prepare('SELECT "number" FROM "_tables" WHERE "name" = ?').bind(table).first<{ number: number }>();
+  if (row === null) return null;
+  numbers.set(table, row.number);
+  return row.number;
+}
+
+/** A new Convex id in `table` (ids.ts), its number from `_tables`. */
 export async function newRowId(ctx: PortCtx, table: string): Promise<string> {
-  let numbers = tableNumbers.get(ctx.db);
-  if (numbers === undefined) tableNumbers.set(ctx.db, (numbers = new Map()));
-  let number = numbers.get(table);
-  if (number === undefined) {
-    const row = await ctx.db.prepare('SELECT "number" FROM "_tables" WHERE "name" = ?').bind(table).first<{ number: number }>();
-    if (row === null) throw new Error(`D1 has no table number for ${table}: load a snapshot first (scripts/d1/load.ts).`);
-    numbers.set(table, (number = row.number));
-  }
+  const number = await tableNumber(ctx.db, table);
+  if (number === null) throw new Error(`D1 has no table number for ${table}: load a snapshot first (scripts/d1/load.ts).`);
   return encode(number, (ctx.ids ?? ctx.random)(16));
 }

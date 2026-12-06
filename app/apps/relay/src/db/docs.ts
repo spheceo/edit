@@ -22,6 +22,11 @@ import { columnsOf, insertOf, tableOf, type Column, type Sql } from "./rows";
  *   a mutation that lost a race. A zero-row UPDATE never stands in for this:
  *   nothing in the batch runs on a state the work didn't see.
  *
+ * - What it answers without writing (a refusal, a retry answered with what's
+ *   there, a query) comes from one moment's state too, as Convex's snapshot
+ *   reads did: D1 runs each read on its own, so when a table it read changed
+ *   while it was reading (`stale`), it reads again (`transact`, `snapshot`).
+ *
  * Reads a port makes straight on `ctx.db` (access checks against projects and
  * scripts) aren't guarded, as the relay's own checks never were.
  */
@@ -183,6 +188,14 @@ export class Docs {
     return entry === undefined ? null : copy(entry.doc);
   }
 
+  /** Whether a table this work read or wrote has changed since it began: what the batch's guard refuses. */
+  async stale(): Promise<boolean> {
+    const tables = [...this.tables];
+    if (tables.length === 0) return false;
+    const row = await this.ctx.db.prepare(`SELECT EXISTS (SELECT 1 FROM "_changes" WHERE "seq" > ? AND "tbl" IN (${tables.map(() => "?").join(", ")})) AS "stale"`).bind(this.since, ...tables).first<{ stale: number }>();
+    return row?.stale === 1;
+  }
+
   /** The batch: the guard, then each row changed in its final state. Empty when nothing was written. */
   statements(): D1Statement[] {
     const db = this.ctx.db;
@@ -221,10 +234,18 @@ export const lostRace = (error: unknown) => error instanceof Error && /integer o
  */
 export async function transact<T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>, after?: (docs: Docs) => Promise<void>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
-    const since = (await ctx.db.prepare('SELECT coalesce(max("seq"), 0) AS "seq" FROM "_changes"').first<{ seq: number }>())?.seq ?? 0;
-    const docs = new Docs(ctx, since);
-    const value = await work(docs);
+    const docs = new Docs(ctx, await changeSeq(ctx));
+    let value: T;
+    try {
+      value = await work(docs);
+    } catch (error) {
+      // A refusal read from two moments (a write landed between its reads) is decided again on one.
+      if (attempt < ATTEMPTS && (await docs.stale())) continue;
+      throw error;
+    }
     const batch = docs.statements();
+    // Nothing to write: the answer stands if what it read held still (the batch's guard isn't there to say).
+    if (batch.length === 0 && attempt < ATTEMPTS && (await docs.stale())) continue;
     try {
       if (batch.length > 0) await ctx.db.batch(batch);
     } catch (error) {
@@ -233,6 +254,28 @@ export async function transact<T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>
       throw error;
     }
     if (after !== undefined) await after(docs);
+    return value;
+  }
+}
+
+/** The change log's last `seq`: where a piece of work's reads begin. */
+const changeSeq = async (ctx: PortCtx) => (await ctx.db.prepare('SELECT coalesce(max("seq"), 0) AS "seq" FROM "_changes"').first<{ seq: number }>())?.seq ?? 0;
+
+/**
+ * A query as Convex ran one, on one moment's state: `work` only reads, and when a table it read changed while it
+ * was reading, it reads again (at most `ATTEMPTS` times; the last answer stands, as a page's next read corrects it).
+ */
+export async function snapshot<T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    const docs = new Docs(ctx, await changeSeq(ctx));
+    let value: T;
+    try {
+      value = await work(docs);
+    } catch (error) {
+      if (attempt < ATTEMPTS && (await docs.stale())) continue;
+      throw error;
+    }
+    if (attempt < ATTEMPTS && (await docs.stale())) continue;
     return value;
   }
 }

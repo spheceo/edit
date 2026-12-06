@@ -1,4 +1,4 @@
-import { byIndex, Docs, transact, type Doc } from "../docs";
+import { byIndex, snapshot, transact, type Doc, type Docs } from "../docs";
 import type { Port, PortCtx } from "../port-kit";
 import { v, validate } from "../validate";
 import { cleanText, guestLimit, parseAnchor, parseDetails, REVIEW_LIMITS, reviewBlocks, reviewDuration, suggestionText, type ReviewApp, type ReviewKind } from "./review-rules";
@@ -119,7 +119,7 @@ function publicMeta(meta: unknown) {
 
 type Args = Record<string, unknown>;
 const write = <T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>) => transact(ctx, work, noticeReviews);
-const read = <T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>) => work(new Docs(ctx, 0));
+const read = <T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>) => snapshot(ctx, work);
 
 const page: Port = {
   kind: "query",

@@ -663,8 +663,14 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
     // A port always knows who's asking (Convex learned it only with CONVEX_CALLER). A review it changed is told to
     // that link's open pages (feedback.ts), which on Convex heard of it from their own subscription.
+    // A failure that isn't the function's own answer (D1 unreachable, a write that kept losing its race) is a 502,
+    // as Convex unreachable is, never a thrown Worker.
     const ctx = portCtx(env.DB, origin, r2Config(env));
-    answer = json(200, await answerOf(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, (body.args ?? {}) as Record<string, unknown>)));
+    try {
+      answer = json(200, await answerOf(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, (body.args ?? {}) as Record<string, unknown>)));
+    } catch (error) {
+      return json(502, { error: `D1: ${error instanceof Error ? error.message : String(error)}` });
+    }
     await tellReviews(env, ctx.notices);
   } else {
     try {
@@ -765,13 +771,22 @@ async function ownExports(access: Access, keys: string[]): Promise<boolean> {
 /** Edit's review of a project (`reviews:get`, as Edit, through the backend; its port on D1), or null when there's none. */
 async function reviewOf(env: CloudEnv, projectId: string): Promise<unknown> {
   if (env.DB !== undefined && (await backendState(env)) === "d1") {
-    const answer = await answerOf("reviews:get", "query", livePortCtx(env.DB, ""), { app: "edit", sourceId: projectId });
+    const answer = await d1Answer(env.DB, "reviews:get", { app: "edit", sourceId: projectId });
     if (answer.status !== "success") throw new Upstream(`D1: reviews:get: ${String(answer.errorMessage ?? "unknown error")}`);
     return answer.value ?? null;
   }
   const backend = backendOf(env);
   if (backend === null || !env.CONVEX_SERVICE_TOKEN) throw new Upstream("Convex is not configured on the relay yet.");
   return storeAnswer(() => backend.review(projectId));
+}
+
+/** A query's port answered as the relay itself (no caller), D1 failing to answer as `Upstream` (502), as Convex unreachable is. */
+async function d1Answer(db: D1, path: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  try {
+    return await answerOf(path, "query", livePortCtx(db, ""), args);
+  } catch (error) {
+    throw new Upstream(`D1: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /** The backend's answer, its `StoreUnreachable` as this file's `Upstream` (502). */

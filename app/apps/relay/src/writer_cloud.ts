@@ -458,7 +458,11 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   if (backend === "d1") {
     if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
     const ctx = livePortCtx(env.DB, "");
-    answer = json(200, await answerOf(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, args)));
+    try {
+      answer = json(200, await answerOf(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, args)));
+    } catch (error) {
+      return json(502, { error: `D1: ${error instanceof Error ? error.message : String(error)}` });
+    }
     await tellReviews(env, ctx.notices);
   } else {
     try {

@@ -1,5 +1,5 @@
-import { needSource, sourceFilter } from "../access";
-import { byIndex, Docs, transact, type Doc } from "../docs";
+import { needSource, theirSources } from "../access";
+import { byIndex, snapshot, transact, type Doc, type Docs } from "../docs";
 import { callerOf, type Port, type PortCaller, type PortCtx } from "../port-kit";
 import { callerArg, v, validate } from "../validate";
 import { claimable, cleanText, isSuggestionOutcome, jsonBytes, parseAnchor, parseDetails, REVIEW_APP_NAMES, REVIEW_FILE_CLEANUP, REVIEW_KIND, REVIEW_LIMITS, reviewKeyAllowed, suggestionText, type ReviewApp, type ReviewKind } from "./review-rules";
@@ -57,8 +57,8 @@ function label(value: string, what: string) {
 /** A write: Convex's mutation, its reviews named for the live pages once it's committed. */
 const write = <T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>) => transact(ctx, work, noticeReviews);
 
-/** A read: the documents as they are (nothing is written). */
-const read = <T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>) => work(new Docs(ctx, 0));
+/** A read: the documents as they are at one moment (nothing is written). */
+const read = <T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>) => snapshot(ctx, work);
 
 /** The review a call names by `sourceId` or `reviewId` (one of them), if it is this app's. */
 async function reviewNamed(docs: Docs, app: ReviewApp, named: { sourceId?: string; reviewId?: string }) {
@@ -80,9 +80,8 @@ async function noteOf(docs: Docs, app: ReviewApp, noteId: string) {
 /** For a list: only the rows (reviews or notes) whose source is the caller's (none: all of them). */
 async function onlyTheirs(docs: Docs, caller: PortCaller | undefined, app: ReviewApp, rows: Doc[]) {
   if (!caller || caller.admin) return rows;
-  const theirs = sourceFilter(docs.ctx.db, caller, app);
-  const kept = await Promise.all(rows.map((row) => theirs(row.sourceId as string)));
-  return rows.filter((_, i) => kept[i]);
+  const theirs = await theirSources(docs.ctx.db, caller, app, rows.map((row) => row.sourceId as string));
+  return rows.filter((row) => theirs.has(row.sourceId as string));
 }
 
 const versionView = (row: Doc) => ({

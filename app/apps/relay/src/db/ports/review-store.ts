@@ -1,6 +1,6 @@
 import { byIndex, type Doc, type Docs } from "../docs";
 import { decode } from "../ids";
-import { PortError, type PortCtx } from "../port-kit";
+import { PortError, tableNumber, type PortCtx } from "../port-kit";
 import { GUEST_NAME_MAX, guestName, isReviewApp, REVIEW_FILE_CLEANUP, reviewKeyAllowed, reviewPath, type ReviewApp, type SuggestionOutcome } from "./review-rules";
 
 /**
@@ -51,9 +51,7 @@ export const reviewUrl = (token: string) => `${REVIEW_SITE.replace(/\/$/, "")}${
 /** `ctx.db.normalizeId(table, id)`: the id when it is one of that table's, else null. */
 export async function normalizeId(docs: Docs, table: string, id: string): Promise<string | null> {
   const decoded = decode(id);
-  if (decoded === null) return null;
-  const row = await docs.ctx.db.prepare('SELECT "number" FROM "_tables" WHERE "name" = ?').bind(table).first<{ number: number }>();
-  return row !== null && row.number === decoded.table ? id : null;
+  return decoded !== null && decoded.table === (await tableNumber(docs.ctx.db, table)) ? id : null;
 }
 
 /** A `.unique()` read: the one document, null for none, Convex's error for more. */
@@ -111,12 +109,19 @@ export function writerOf(ctx: PortCtx, args: { guest?: string; author?: string }
   return { author, guest: args.guest };
 }
 
+/** Each write's `reviewSeq` row per app, once it has read or made it: a write moving many notes reads it once. */
+const counters = new WeakMap<Docs, Map<string, string>>();
+
 /** The app's next change number: every note write takes one. */
 async function nextSeq(docs: Docs, app: string) {
-  const row = unique("reviewSeq", await docs.query("reviewSeq", 'SELECT * FROM "reviewSeq" WHERE "app" = ?', [app], (doc) => doc.app === app, byIndex(["app"])));
+  let held = counters.get(docs);
+  if (held === undefined) counters.set(docs, (held = new Map()));
+  const id = held.get(app);
+  const row = id !== undefined ? await docs.get("reviewSeq", id) : unique("reviewSeq", await docs.query("reviewSeq", 'SELECT * FROM "reviewSeq" WHERE "app" = ?', [app], (doc) => doc.app === app, byIndex(["app"])));
   const seq = ((row?.seq as number | undefined) ?? 0) + 1;
   if (row) await docs.patch("reviewSeq", row._id, { seq });
-  else await docs.insert("reviewSeq", { app, seq });
+  else held.set(app, await docs.insert("reviewSeq", { app, seq }));
+  if (row) held.set(app, row._id);
   return seq;
 }
 

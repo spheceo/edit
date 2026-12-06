@@ -2,7 +2,8 @@
 // review calls answered by the ports (apps/relay/src/db/ports/reviews.ts, review-page.ts) once the backend state is
 // "d1" and by Convex before it, a reviewer's write signed as their token says, every write that changed a review told
 // to that link's `Review` object, the object's pages read from D1 (at once, on a notice, on its poll) and moved to the
-// other store on a flip, and two writes racing for one review's counters both landing (the guarded batch's retry).
+// other store on a flip, two writes racing for one review's counters both landing (the guarded batch's retry), and a
+// write landing between a call's reads making it read again, so it answers from one moment as Convex's did.
 // The ports' answers against Convex's own are the scenarios' (scripts/d1/scenarios/review*.ts).
 
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -11,6 +12,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { PAUSED_MESSAGE } from "../../../relay/src/cloud";
 import { Backend, forgetBackend, type BackendNamespace } from "../../../relay/src/db/backend";
+import type { D1, D1Statement } from "../../../relay/src/db/d1";
 import { local, type Local } from "../../../relay/src/db/local";
 import { livePortCtx, type PortIdentity } from "../../../relay/src/db/port-kit";
 import { answerOf } from "../../../relay/src/db/ports";
@@ -242,5 +244,53 @@ describe("reviews on D1, through the relay", () => {
     expect(counter?.seq).toBe(Math.max(...seqs));
     const review = await d1.db.prepare('SELECT "noteCount", "openCount" FROM "reviews" WHERE "sourceId" = ?').bind("p-race").first<{ noteCount: number; openCount: number }>();
     expect(review).toEqual({ noteCount: 4, openCount: 4 });
+  });
+  /**
+   * D1 with another write landing right after the first read whose SQL starts with `prefix` (as a Mac's write lands
+   * between two of a call's reads); `landed` says it did.
+   */
+  function between(prefix: string, write: () => Promise<unknown>) {
+    const state = { landed: false };
+    const after = async <T,>(read: Promise<T>) => {
+      const value = await read;
+      if (!state.landed) {
+        state.landed = true;
+        await write();
+      }
+      return value;
+    };
+    const watched = (statement: D1Statement): D1Statement => ({
+      bind: (...values) => watched(statement.bind(...values)),
+      first: (column) => after(statement.first(column)),
+      all: () => after(statement.all()),
+      run: () => statement.run(),
+      raw: () => statement.raw(),
+    });
+    const db: D1 = { prepare: (sql) => (sql.startsWith(prefix) ? watched(d1.db.prepare(sql)) : d1.db.prepare(sql)), batch: (statements) => d1.db.batch(statements), exec: (sql) => d1.db.exec(sql) };
+    return { db, state };
+  }
+
+  it("a read answers from one moment: a note landing between its reads has it read again, the review's counts with it", async () => {
+    const ctx = livePortCtx(d1.db, "");
+    await answerOf("reviews:publish", "mutation", ctx, { app: "edit", sourceId: "p-moment", title: "Cut", kind: "video", key: "edit/reviews/p-moment/v1/video.mp4", meta: null });
+    const { db, state } = between('SELECT * FROM "reviews"', () => answerOf("reviews:note", "mutation", livePortCtx(d1.db, ""), { app: "edit", sourceId: "p-moment", version: 1, text: "Between" }));
+    const got = (await answerOf("reviews:get", "query", livePortCtx(db, ""), { app: "edit", sourceId: "p-moment" })) as { value: { open: number; notes: { text: string }[] } };
+    expect(state.landed).toBe(true);
+    expect(got.value.open).toBe(1);
+    expect(got.value.notes.map((note) => note.text)).toEqual(["Between"]);
+  });
+
+  it("a refusal decided on what changed while it read is decided again on what's there now", async () => {
+    const ctx = livePortCtx(d1.db, "");
+    const edit = { app: "edit", sourceId: "p-refuse" };
+    await answerOf("reviews:publish", "mutation", ctx, { ...edit, title: "Cut", kind: "video", key: "edit/reviews/p-refuse/v1/video.mp4", meta: null });
+    const { value: noted } = (await answerOf("reviews:note", "mutation", ctx, { ...edit, version: 1, text: "Fix it" })) as { value: { noteId: string } };
+    await answerOf("reviews:resolve", "mutation", ctx, { app: "edit", noteId: noted.noteId, version: 1, fixSummary: "Fixed", changedRanges: null });
+    await answerOf("reviews:setAccess", "mutation", ctx, { ...edit, access: "closed" });
+    // The link opens again just as the check reads it closed: read again, it's open, and the check lands.
+    const { db, state } = between('SELECT * FROM "reviews" WHERE "_id"', () => answerOf("reviews:setAccess", "mutation", livePortCtx(d1.db, ""), { ...edit, access: "open" }));
+    const checked = await answerOf("reviews:check", "mutation", livePortCtx(db, ""), { app: "edit", noteId: noted.noteId, author: "Sphe", verdict: "confirmed" });
+    expect(state.landed).toBe(true);
+    expect(checked).toMatchObject({ status: "success", value: { status: "done" } });
   });
 });

@@ -55,6 +55,11 @@
 // run writes only its own job row (`args.run`: a replaced run had settled its successor's "failed: cancelled"), and a
 // cancel says its cause.
 //
+// A cleaned copy that takes the place of an earlier one dropped as it lands keeps the earlier one's id (`Media::replaced`,
+// #110: a clean by itself mid-round swapped m24258 for m24336 and the agent's next effect_picture failed "no media
+// m24258"): a tool given that id goes on with the copy and says so (mcp/index.ts), and the swap is said in `edit events`
+// and `edit status` (old → new), as is a clean starting by itself.
+//
 // A clip a clean moved onto a cleaned copy and put back on the original since stays there (#91, `putBack`): no later
 // clean moves it, the follow-up doesn't clean for it, and the clean's notes say what it moved and what it left. The
 // script's checks count a cleaned copy as its original (project.ts `footageIds`).
@@ -75,6 +80,7 @@ import { coversOf, piecesOf, shareOf, unseen, viewsOf, WHOLE, type Rect, type Vi
 import * as diag from "./diag.ts";
 import * as effectKept from "./effect_kept.ts";
 import * as effects from "./effects.ts";
+import * as events from "./events.ts";
 import { pin } from "./file_pins.ts";
 import { ApiError, bad, json, notFound } from "./http/errors.ts";
 import { readJson, type RouteContext, type Router } from "./http/router.ts";
@@ -700,6 +706,7 @@ export async function cleanPlayed(app: App, id: string): Promise<void> {
   if (!(cloudProjects.cloudOf(app)?.holdsHere(id) ?? true)) return;
   for (const media of playedUncleaned(live.project)) {
     diag.info("clean", `${id}: ${media}'s footage is played past where it was cleaned: cleaning it again`);
+    events.publish("clean", `${media} is played past where it was cleaned: cleaning it again by itself`, { project: id });
     await cleanProjectMedia(app, id, { media }, undefined, crypto.randomUUID());
   }
 }
@@ -1236,7 +1243,13 @@ async function afterClean(app: App, projectId: string, original: Media, cleanedI
             moved += 1;
           }
         }
-        if (!project.clips.some((clip) => "media" in clip && clip.media === one.media)) project.media = project.media.filter((m) => m.id !== one.media);
+        if (!project.clips.some((clip) => "media" in clip && clip.media === one.media)) {
+          const gone = project.media.find((m) => m.id === one.media);
+          project.media = project.media.filter((m) => m.id !== one.media);
+          // The still taking its place answers to its id (#110).
+          const taking = project.media.find((m) => m.id === fresh);
+          if (taking !== undefined) taking.replaced = [...new Set([...(taking.replaced ?? []), ...(gone?.replaced ?? []), one.media])];
+        }
       });
       notes.push(`${one.media} "${media.name}": grabbed again from the cleaned footage as ${fresh}${moved > 0 ? `, its ${moved} clip${moved === 1 ? "" : "s"} moved onto it` : ""}`);
     } catch (error) {
@@ -1325,6 +1338,7 @@ export async function adoptCleaned(
   let notCovered = 0;
   const moved: string[] = [];
   let stayed: string[] = [];
+  let dropped: string[] = [];
   const obsoleteFiles: string[] = [];
   await app.store.update(projectId, "clean", (project) => {
     const cleanMedia = project.media.find((m) => m.id === importedId);
@@ -1373,7 +1387,16 @@ export async function adoptCleaned(
     }
     if (obsoleteIds.size > 0) {
       project.media = project.media.filter((m) => !obsoleteIds.has(m.id));
+      // Kept on the copy taking their place, with what they had taken the place of, so a tool given an id the agent
+      // read before goes on with this one (#110: effect_picture "no media m24258" after a clean by itself).
+      dropped = [...obsoleteIds];
+      if (cleanMedia !== undefined) cleanMedia.replaced = [...new Set([...(cleanMedia.replaced ?? []), ...priorCleaned.filter((m) => obsoleteIds.has(m.id)).flatMap((m) => [...(m.replaced ?? []), m.id])])];
     }
+  });
+  // Said where everyone watching hears it (`edit events`, `edit status`): its clips play another media id now.
+  events.publish("clean", `${original.id} cleaned${dropped.length > 0 ? ` again: ${dropped.join(", ")} → ${importedId}` : `: ${importedId}`}${moved.length > 0 ? `, ${moved.length} clip${moved.length === 1 ? "" : "s"} moved onto it` : ""}`, {
+    project: projectId,
+    data: { original: original.id, media: importedId, replaced: dropped, moved: moved.length },
   });
   for (const file of obsoleteFiles) {
     try {

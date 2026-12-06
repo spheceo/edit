@@ -643,6 +643,7 @@ async function status(given: Flags): Promise<void> {
   const now = await api<{
     pid: number; build: string; machine: string; up_ms: number; host: boolean; service: boolean; window: boolean; signed_in: boolean;
     person: string | null; admin: boolean; sign_in_problem?: string | null; sign_in_renewal?: string | null; running: string[]; jobs: number; rss: number; memory: unknown;
+    replaced?: string[];
     cache?: import("./cli_cache.ts").CacheNow | null;
     started?: Started; stale_unit?: string | null;
   }>("GET", "/api/host/status");
@@ -653,6 +654,7 @@ async function status(given: Flags): Promise<void> {
     hostLine(now),
     now.running.length > 0 ? `Running: ${now.running.join("; ")}` : found.health.busy.length > 0 ? `Busy: ${found.health.busy.join("; ")}` : "Nothing running",
     ...(now.jobs > 0 ? [`${now.jobs} job${now.jobs === 1 ? "" : "s"} to do (edit jobs)`] : []),
+    ...(now.replaced ?? []).map((one) => `Media replaced: ${one}`),
     memoryLine(now.rss, now.memory),
     ...(now.cache == null ? [] : [(await import("./cli_cache.ts")).cacheStatusLine(now.cache)]),
   ];

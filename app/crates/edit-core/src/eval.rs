@@ -1327,6 +1327,7 @@ mod tests {
             cleaned_from: None,
             cleaned_ranges: None,
             moved_clips: None,
+            replaced: None,
             spoken_by: None,
         });
         let v1 = project.tracks[0].id.clone();

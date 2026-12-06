@@ -763,6 +763,22 @@ test("a clip moved onto another's on its track is refused with a free track to p
   expect(clipOf(projectOf(app, id), "s2")!.track).not.toBe(a2!);
 });
 
+test("a media id a clean replaced since goes on with the copy that took its place, and says so (#110)", async () => {
+  const { app, id, fixture } = setUp("tools-replaced");
+  await fixture.store.update(id, "test", (project) => {
+    project.media.push({ id: "m6", name: "a.mp4", path: "/x/a.mp4", kind: "video", duration: 60, width: 1920, height: 1080, fps: 30, has_audio: true });
+    project.media.push({ id: "m9", name: "a (cleaned x).mp4", path: "/x/a2.mp4", kind: "video", duration: 60, width: 1920, height: 1080, fps: 30, has_audio: true, cleaned_from: "m6", replaced: ["m7", "m8"] });
+  });
+  const v1 = projectOf(app, id).tracks[0]!.id;
+  const result = await tool(app, "add_clip", { clip: { type: "video", media: "m8", track: v1, start: 0, duration: 30, source_in: 1 } });
+  expect(result.isError).toBe(false);
+  expect(result.content.map((one) => one.text)).toEqual([expect.stringMatching(/^added clip c\d+$/u), "(m8 was replaced by m9; used m9)"]);
+  expect(projectOf(app, id).clips.map((one) => (one as { media?: string }).media)).toEqual(["m9"]);
+  // A refusal says it too; ids still in the project stay as given.
+  expect(await refused(app, "add_clip", { clip: { type: "video", media: "m7", track: v1, start: 0, duration: 30 } })).toEndWith("(m7 was replaced by m9; used m9)");
+  expect(await said(app, "add_clip", { clip: { type: "video", media: "m6", track: v1, start: 60, duration: 30 } })).toMatch(/^added clip c\d+$/u);
+});
+
 test("update_clip says when a clip's linked picture or sound kept its own timing", async () => {
   const { app, id, fixture } = setUp("tools-linked");
   await fixture.store.update(id, "test", (project) => {

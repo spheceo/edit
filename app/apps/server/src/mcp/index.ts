@@ -17,6 +17,7 @@ import { extensionOf, keepPicture, pruneToolPictures, TOOL_PICTURES } from "../c
 import * as otherProjects from "../other_projects.ts";
 import { workedOn } from "../opened.ts";
 import { join } from "../paths.ts";
+import { withSuccessors } from "../project.ts";
 import { isBug, crashed } from "../guard.ts";
 import { empty, json, text as plain } from "../http/errors.ts";
 import { readJson, type RouteContext } from "../http/router.ts";
@@ -280,20 +281,28 @@ export async function call(
   // A tool only an add-on gives, on a channel's project without it (registry.ts withheld; Nov 21).
   const notGiven = live === null ? null : withheld(live.project, name);
   if (notGiven !== null) throw new Error(notGiven);
+  // An id of media since replaced (a clean that landed by itself mid-round, #110): the media that took its place, said.
+  const { value: given, swapped } = live === null ? { value: args, swapped: [] as [string, string][] } : withSuccessors(live.project, args);
+  const swapNote = swapped.map(([old, now]) => `${old} was replaced by ${now}; used ${now}`).join("; ");
   // The agent's own edits, checked against what it read (store.ts agentCalls); not what it leaves running after.
   const asAgent = async (): Promise<Content[]> => {
     const state = { active: true, tool: name };
     try {
       // What's kept in the library from here notes this project (#42), when it's a project here.
-      const run = () => callers.run(caller, () => agentCalls.run(state, () => registered.handler({ app, args, projectId, scope, caller, ...ends })));
+      const run = () => callers.run(caller, () => agentCalls.run(state, () => registered.handler({ app, args: given, projectId, scope, caller, ...ends })));
       const kept = live === null ? run() : agentLibrary.keptFrom.run({ id: projectId, name: live.project.name }, run);
-      return withPictureFiles(join(app.store.cacheDir(), TOOL_PICTURES), projectId, await kept);
+      const content = withPictureFiles(join(app.store.cacheDir(), TOOL_PICTURES), projectId, await kept);
+      return swapNote === "" ? content : [...content, { type: "text", text: `(${swapNote})` }];
+    } catch (error) {
+      if (swapNote === "" || isBug(error) || !(error instanceof Error)) throw error;
+      error.message = `${error.message} (${swapNote})`;
+      throw error;
     } finally {
       state.active = false;
     }
   };
   if (!LONG.has(name)) return asAgent();
-  return once(`${projectId}|${name}|${stableStringify({ ...args, project_id: null })}`, name, asAgent);
+  return once(`${projectId}|${name}|${stableStringify({ ...given, project_id: null })}`, name, asAgent);
 }
 
 /**

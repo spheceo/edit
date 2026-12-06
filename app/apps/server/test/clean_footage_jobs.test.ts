@@ -12,6 +12,7 @@ import { adoptCleaned, cleanProjectMedia, parseCustomRegionSpec, playedUncleaned
 import { cleanTiming } from "../src/clean_tools.ts";
 import { regionsFromFile } from "../src/cli_clean.ts";
 import { offScript } from "../src/edit_review.ts";
+import * as events from "../src/events.ts";
 import * as jobs from "../src/jobs.ts";
 import { handlerFor } from "../src/mcp/registry.ts";
 import { registerEditingTools } from "../src/edit_tools.ts";
@@ -181,6 +182,10 @@ test("a clip put back on the original after a clean stays there through the next
     now = f.store.get(id)!.project;
     expect((now.clips.find((one) => one.id === "b") as { media: string }).media).toBe("m");
     expect([...now.media.find((one) => one.id === second.importedId)!.moved_clips!].sort()).toEqual(["a", "b"]);
+    // The first copy, played by nothing now, is dropped: the second answers to its id, and the swap is said (#110).
+    expect(now.media.some((one) => one.id === first.importedId)).toBe(false);
+    expect(now.media.find((one) => one.id === second.importedId)!.replaced).toEqual([first.importedId]);
+    expect(events.recent(0, id).map((one) => one.text)).toContain(`m cleaned again: ${first.importedId} → ${second.importedId}, 1 clip moved onto it`);
     // A clip cut in from the original afresh is still followed up and moved.
     await f.store.update(id, "agent", (p) => void p.clips.push(clip({ id: "c", track: "v1", start: 180, duration: 30, type: "video", media: "m", source_in: 8 })));
     expect(playedUncleaned(f.store.get(id)!.project)).toEqual(["m"]);

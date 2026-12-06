@@ -30,6 +30,7 @@ import * as accounts from "./accounts.ts";
 import type { App } from "./app.ts";
 import * as busy from "./busy.ts";
 import * as diag from "./diag.ts";
+import * as events from "./events.ts";
 import { footageWhere } from "./footage_map.ts";
 import { bad, json } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
@@ -635,6 +636,11 @@ export function status(app: App): Record<string, unknown> {
     memory: record,
     rss: memory.usageNow().rss,
     cache: cacheNow(app),
+    // Media a clean swapped for a new copy in the last minutes (#110), old → new: ids read before are out of date.
+    replaced: events
+      .recent(Date.now() - 15 * 60_000)
+      .filter((event) => event.kind === "clean" && Array.isArray(event.data?.replaced) && event.data.replaced.length > 0)
+      .map((event) => `${event.project?.name ?? "?"}: ${event.text} (${events.clock(event.at)})`),
   };
 }
 

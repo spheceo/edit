@@ -990,6 +990,32 @@ export function overlapHint(before: Project | null, project: Project, message: s
     : ` (track ${free.id}, ${trackLabel(project, free.id)}, is free there: {"track": "${free.id}"} on ${clip.id})`;
 }
 
+/**
+ * `value` (a tool's arguments) with each id of media dropped from the project for another that took its place
+ * (`Media::replaced`: a cleaned copy's earlier copies, a still grabbed again, #110) swapped for that one, and which were
+ * swapped. Anything that is in the project is left as it is.
+ */
+export function withSuccessors<T>(project: Project, value: T): { value: T; swapped: [string, string][] } {
+  const taking = new Map<string, string>();
+  for (const media of project.media) for (const id of media.replaced ?? []) taking.set(id, media.id);
+  if (taking.size === 0) return { value, swapped: [] };
+  const here = new Set([...project.media.map((media) => media.id), ...project.clips.map((clip) => clip.id), ...project.tracks.map((track) => track.id)]);
+  const swapped = new Map<string, string>();
+  const walk = (one: unknown): unknown => {
+    if (typeof one === "string") {
+      const now = here.has(one) ? undefined : taking.get(one);
+      if (now === undefined) return one;
+      swapped.set(one, now);
+      return now;
+    }
+    if (Array.isArray(one)) return one.map(walk);
+    if (typeof one === "object" && one !== null) return Object.fromEntries(Object.entries(one).map(([key, inner]) => [key, walk(inner)]));
+    return one;
+  };
+  const walked = walk(value) as T;
+  return swapped.size === 0 ? { value, swapped: [] } : { value: walked, swapped: [...swapped] };
+}
+
 /** The lowest track of `kind` free for the span, after the first `skip` of them. */
 export function freeTrackFrom(project: Project, kind: TrackKind, skip: number, start: number, end: number): string {
   const busy = (track: string) =>

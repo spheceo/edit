@@ -528,6 +528,12 @@ pub struct Media {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub moved_clips: Option<Vec<String>>,
+    /// The media this took the place of, dropped as it came in: a cleaned
+    /// copy's earlier copies of the same original, a still grabbed again from
+    /// one (#110). A tool given one of their ids goes on with this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub replaced: Option<Vec<String>>,
     /// For a narration take Edit spoke (a cut-in's voice-over): the voice that
     /// read it, so anyone can tell whether a video is in its channel's voice
     /// now (#45: a take from before a channel's voice changed looked the same

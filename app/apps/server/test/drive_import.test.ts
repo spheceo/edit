@@ -6,6 +6,7 @@ import { folderId, importDrive, importKey, removeStagedCopy, resumeImport } from
 import * as failure from "../src/failure.ts";
 import * as importing from "../src/import.ts";
 import * as jobs from "../src/jobs.ts";
+import { join } from "../src/paths.ts";
 import * as uploads from "../src/uploads.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
@@ -129,16 +130,23 @@ test("a Drive import whose download drops waits in the table and is tried again 
 // Nov 21 (audit I4): a file that came down and didn't come in ended the import whatever stopped it, and after a
 // restart nothing was shown at all; the download of a file that failed stayed on the disk until the project went.
 
-/** A two-second video, the bytes a Drive file holds. */
+/**
+ * A two-second video, the bytes a Drive file holds: at 60 fps, so every machine makes its master (masters.ts: halved to
+ * 30) and sends that to the cloud, not the download (Dec 6: at 25 fps whether one was kept hung on the encoder's size,
+ * NVENC's dropped and VideoToolbox's kept, so the tests passed on Linux and failed on the Macs).
+ */
 function video(dir: string): Uint8Array {
   const source = `${dir}/source.mp4`;
-  const made = Bun.spawnSync([ffmpeg!, "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x36:d=2", "-f", "lavfi", "-i", "sine=d=2", "-shortest", "-c:v", "libx264", "-c:a", "aac", source]);
+  const made = Bun.spawnSync([ffmpeg!, "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x36:d=2:r=60", "-f", "lavfi", "-i", "sine=d=2", "-shortest", "-c:v", "libx264", "-c:a", "aac", source]);
   expect(made.exitCode).toBe(0);
   return new Uint8Array(fs.readFileSync(source));
 }
 
 /** Its downloads (Drive's download address, the first byte's look included). */
 const downloads = (mock: MockServer) => mock.calls("/drive.usercontent.google.com/download").length;
+
+/** Where Drive file `file`'s download comes down in project `id` (drive_import.ts). */
+const downloadOf = (fx: ReturnType<typeof fixtureHome>, id: string, file: string, name: string) => join(fx.app.store.uploadsDir(id), "drive", file, name);
 
 /** Each file sent to the cloud as a copy beside it (not the download itself), after `fails` have failed first. */
 function cloudThat(dir: string, fails: unknown[]) {
@@ -175,8 +183,10 @@ test.skipIf(ffmpeg === null)("a resumed Drive import whose file fails to come in
     const row = jobs.get(home, key)!;
     // Before: the row was crossed off and nothing said so.
     expect(row).toMatchObject({ state: "waiting", put_off: 1 });
-    const staged = asked[0]!;
+    // Tried again from its download; its master, made once, is what goes to the cloud each time.
+    const staged = downloadOf(fx, id, "1RetryRetryRetryRetry", "Bodycam 1.mp4");
     expect(row.args.retry).toEqual([staged]);
+    expect(asked[0]).not.toBe(staged);
     expect(fx.app.store.get(id)!.project.media.length).toBe(0);
     const downloaded = downloads(mock);
     expect(downloaded).toBeGreaterThan(0);
@@ -186,12 +196,12 @@ test.skipIf(ffmpeg === null)("a resumed Drive import whose file fails to come in
     await jobs.wake(home, ["footage"]);
     for (let i = 0; i < 400 && jobs.get(home, key) !== undefined; i++) await Bun.sleep(25);
     expect(jobs.get(home, key)).toBeUndefined();
-    expect(asked).toEqual([staged, staged]);
+    expect(asked).toEqual([asked[0], asked[0]]);
     expect(downloads(mock)).toBe(downloaded);
     expect(fx.app.store.get(id)!.project.media.length).toBe(1);
     expect(fx.app.store.get(id)!.project.clips.length).toBe(2);
     expect(uploads.list(fx.app.store.uploadsDir(id)).filter((one) => one.media !== null).length).toBe(1);
-    // Up in the cloud, its staged copy goes, as for an import that never failed.
+    // Up in the cloud, its download goes, as for an import that never failed.
     for (let i = 0; i < 200 && fs.existsSync(staged); i++) await Bun.sleep(25);
     expect(fs.existsSync(staged)).toBe(false);
   } finally {
@@ -219,7 +229,7 @@ test.skipIf(ffmpeg === null)("a Drive import whose file only the person can chan
     expect(jobs.list(fx.app.store.home, "footage")).toEqual([]);
     // Before: the download stayed until the project was deleted.
     expect(asked.length).toBe(1);
-    expect(fs.existsSync(asked[0]!)).toBe(false);
+    expect(fs.existsSync(downloadOf(fx, id, "1PersonPersonPersonP", "Bodycam 2.mp4"))).toBe(false);
   } finally {
     importing.hooks.importLocal = importLocal;
     fx.cleanup();
@@ -241,8 +251,9 @@ test.skipIf(ffmpeg === null)("a live Drive import whose file fails for a dropped
     const [, added, errors] = await importDrive(fx.app, id, url, true, "");
     expect(added).toEqual([]);
     expect(errors).toEqual(["Bodycam 3.mp4 couldn't go to the cloud: could not reach Edit's relay: The socket connection was closed unexpectedly (tried again by itself)"]);
-    expect(jobs.get(fx.app.store.home, importKey(id, url))).toMatchObject({ state: "waiting", args: { retry: [asked[0]] } });
-    expect(fs.existsSync(asked[0]!)).toBe(true);
+    const download = downloadOf(fx, id, "1LiveLiveLiveLiveLive", "Bodycam 3.mp4");
+    expect(jobs.get(fx.app.store.home, importKey(id, url))).toMatchObject({ state: "waiting", args: { retry: [download] } });
+    expect(fs.existsSync(download)).toBe(true);
   } finally {
     importing.hooks.importLocal = importLocal;
     fx.cleanup();

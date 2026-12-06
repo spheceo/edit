@@ -155,9 +155,11 @@ test.skipIf(ffmpeg === null)("a master's keyframes are at most 5 s apart, so a c
   // A source with one keyframe in 20 s: its master's still come every 5 s.
   const input = source("sparse.mp4", ["-f", "lavfi", "testsrc2=size=160x90:rate=60"], 12, false, ["-c:v", "libx264", "-preset", "ultrafast", "-g", "1200"]);
   const { made } = await master(input);
-  const read = Bun.spawnSync([tools.ffprobe(), "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey", "-show_entries", "frame=pts_time", "-of", "csv=p=0", `${input}${masters.MASTER_SUFFIX}`]);
+  // Read from its packets' key flags, not by decoding its keyframes (Dec 6: VideoToolbox's master read that way gave no times on the Macs).
+  const read = Bun.spawnSync([tools.ffprobe(), "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", `${input}${masters.MASTER_SUFFIX}`]);
   expect(made).not.toBeNull();
-  const times = new TextDecoder().decode(read.stdout).trim().split("\n").map(Number);
+  const packets = new TextDecoder().decode(read.stdout).trim().split("\n").map((line) => line.split(","));
+  const times = packets.filter(([, flags]) => flags?.includes("K")).map(([at]) => Number(at)).sort((a, b) => a - b);
   expect(times[0]).toBe(0);
   const gaps = times.slice(1).map((at, i) => at - times[i]!);
   expect(Math.max(...gaps, 12 - times.at(-1)!)).toBeLessThanOrEqual(masters.KEYFRAME_SECONDS + 0.01);

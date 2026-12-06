@@ -168,6 +168,8 @@ test("a review link is its project's, and its notes read with their time now, th
         n4dddddd: note({ id: "n4dddddd", ms: null, text: "More visuals here", status: "done", fix: { clips: [], ranges: [], summary: "added the map", at: 3 }, unfixed: "Edit's agent didn't get to this note" }),
         n5eeeeee: note({ id: "n5eeeeee", ms: null, text: "Swap the take", unfixed: "the reviewer must choose" }),
       },
+      // What a note said before it was marked done again (#112).
+      earlier: { n4dddddd: [{ summary: "added a photo", at: 2 }] },
     }),
   );
   try {
@@ -175,10 +177,10 @@ test("a review link is its project's, and its notes read with their time now, th
     await expect(reviewProject(app, "https://feedback.spheceo.com/r/zzzzzzzzzzzzzzzzzzzz")).rejects.toThrow("No project of Edit's has that review link");
     await expect(reviewProject(app, "https://example.com/r/x")).rejects.toThrow("That isn't a review link");
     expect(await feedbackOf(app, id)).toEqual([
-      { id: "n1aaaaaa", on: "review", at: 14, clip: "Dave bodycam.mp4", author: "Marc", text: "Cut the pause here", status: "open", replies: [{ author: "JJ", text: "agreed" }], fix: null },
-      { id: "n2bbbbbb", on: "review", at: null, clip: null, author: "Marc", text: "Louder music overall", status: "fixed here, not shared yet", replies: [], fix: "music up 3 dB" },
-      { id: "n4dddddd", on: "review", at: null, clip: null, author: "Marc", text: "More visuals here", status: "done", replies: [], fix: "added the map" },
-      { id: "n5eeeeee", on: "review", at: null, clip: null, author: "Marc", text: "Swap the take", status: "left open: the reviewer must choose", replies: [], fix: null },
+      { id: "n1aaaaaa", on: "review", at: 14, clip: "Dave bodycam.mp4", author: "Marc", text: "Cut the pause here", status: "open", replies: [{ author: "JJ", text: "agreed" }], fix: null, earlier: [] },
+      { id: "n2bbbbbb", on: "review", at: null, clip: null, author: "Marc", text: "Louder music overall", status: "fixed here, not shared yet", replies: [], fix: "music up 3 dB", earlier: [] },
+      { id: "n4dddddd", on: "review", at: null, clip: null, author: "Marc", text: "More visuals here", status: "done", replies: [], fix: "added the map", earlier: [{ summary: "added a photo", at: 2 }] },
+      { id: "n5eeeeee", on: "review", at: null, clip: null, author: "Marc", text: "Swap the take", status: "left open: the reviewer must choose", replies: [], fix: null, earlier: [] },
     ]);
     // A note's project by its id, or a start of it.
     expect(noteProject(app, "[n1aaaaaa]")).toEqual({ id, note: "n1aaaaaa" });

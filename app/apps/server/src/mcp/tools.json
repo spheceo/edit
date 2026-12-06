@@ -1461,6 +1461,10 @@
             "type": "array"
           },
           "type": "array"
+        },
+        "replace": {
+          "description": "true to write over the summary of a note that's done already (it's refused otherwise, saying what's there); the old one is kept in its history.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -1503,6 +1507,10 @@
         "answer": {
           "description": "The answer, short.",
           "type": "string"
+        },
+        "replace": {
+          "description": "true to write over a note that's answered or done already (it's refused otherwise, saying what's there).",
+          "type": "boolean"
         },
         "note": {
           "description": "The note's id.",
@@ -3919,10 +3927,14 @@
           "description": "Only after a remember was refused for contradicting what's taught: the person's answer on which holds, quoted.",
           "type": "string"
         },
+        "dry_run": {
+          "description": "true: keep nothing; answer the skill as it would read, its length against its most (a change counts the whole skill after it), and any clash with what's taught.",
+          "type": "boolean"
+        },
         "change": {
           "type": "array",
           "maxItems": 20,
-          "description": "Instead of text, to change part of a skill that's there (any length): [{old: its exact words now, found once; new: what they become, \"\" takes them out}].",
+          "description": "Instead of text, to change part of a skill that's there (any length): [{old: its exact words now, found once; new: what they become, \"\" takes them out}]. A memory's 400 characters count the whole of it after the change.",
           "items": {
             "type": "object",
             "properties": {

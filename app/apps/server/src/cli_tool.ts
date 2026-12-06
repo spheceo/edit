@@ -93,7 +93,7 @@ export function exampleOf(one: Declared): string {
  * list ends with them, so an agent checking what a channel is taught never calls a tool once per lesson.
  */
 const READ_WITH: Record<string, string> = {
-  remember: "edit lessons <channel> lists what's remembered; edit lessons <channel> <name> prints one",
+  remember: "edit lessons <channel> lists what's remembered; edit lessons <channel> <name> prints one; edit remember <project> … keeps one (--dry-run checks it first)",
   read_skill: "edit lessons <channel> lists the skills by name; edit lessons <channel> <name> prints one",
   library: "edit lessons <channel> lists its effects and sounds, put-away ones too",
   save_to_library: "edit lessons <channel> lists its effects and sounds, put-away ones too",
@@ -103,7 +103,7 @@ const READ_WITH: Record<string, string> = {
 };
 
 /** The list's last lines: reading what's taught without a tool. */
-export const LIST_FOOTER = "\nTo read, not change: edit chat <project> --teaching (what its agent kept), edit lessons <channel|project> (what's taught), edit lessons check <project>, edit channel <name>";
+export const LIST_FOOTER = "\nTo read, not change: edit chat <project> --teaching (what its agent kept), edit lessons <channel|project> (what's taught), edit lessons check <project>, edit channel <name>. To teach: edit remember <project> <name> \"<lesson>\" --reason \"<their words>\"";
 
 /** `edit tool <name> --help`: what it does, its arguments, an example. */
 export function helpOf(one: Declared): string {

@@ -20,7 +20,7 @@ import * as houseWords from "./house_words_pass.ts";
 import { handlerFor, image, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
 import { fixed } from "./rust.ts";
 import * as tools from "./tools.ts";
-import { changeLesson, changedMost, lessonRefusal, MEMORY_MOST, PART_MOST } from "./teaching.ts";
+import { changeLesson, changedMost, dryRun, lessonRefusal, MEMORY_MOST, PART_MOST } from "./teaching.ts";
 import * as teachingConflicts from "./teaching_conflicts.ts";
 import * as draft from "./teaching_draft.ts";
 import * as lanes from "./lanes.ts";
@@ -558,11 +558,14 @@ async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> 
   const changed = changing ? changeLesson(skill, before!.text, args.change) : { text: String(args.text).trim(), added: String(args.text).trim() };
   const part = note !== undefined || before?.note !== undefined || (before?.text.length ?? 0) > MEMORY_MOST;
   const most = changing ? changedMost(part ? PART_MOST.edit : MEMORY_MOST, before!.text.length) : part ? PART_MOST.edit : MEMORY_MOST;
-  const refused = lessonRefusal(changed.text, "edit", part, most);
-  if (refused !== null) throw new Error(refused);
-  // What it contradicts is said first, and kept only once the person says which holds (teaching_conflicts.ts): for a change, the words it puts in.
+  const refused = lessonRefusal(changed.text, "edit", part, most, changing ? before!.text.length : undefined);
+  const dry = args.dry_run === true;
+  if (refused !== null && !dry) throw new Error(refused);
+  // What it contradicts is said first, and kept only once the person says which holds (teaching_conflicts.ts): for a change, the words it puts in, read in the lesson whole.
   const settled = typeof args.settled === "string" && args.settled.trim() !== "";
-  const clashes = settled || changed.added === "" ? [] : await teachingConflicts.conflicts(skill, changed.added, agentLibrary.memories(places));
+  const clashes = settled || changed.added === "" ? [] : await teachingConflicts.conflicts(skill, changed.added, agentLibrary.memories(places), changing ? changed.text : undefined);
+  // A dry run (#106): what it would read, its length and its clashes, nothing kept.
+  if (dry) return text(dryRun(skill, changed.text, most, before?.text, refused, teachingConflicts.dryLine(clashes)));
   if (clashes !== null && clashes.length > 0) throw new teachingConflicts.Clash(clashes);
   // A part keeps its note when it's saved somewhere else (a channel's own changed for its group).
   const key = agentLibrary.ownKey("skill", where.place, skill);

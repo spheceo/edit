@@ -282,6 +282,12 @@ export function whoMade(one: Pick<Change, "by" | "client">, reader: Caller | und
   return one.client === "edit" ? "Edit's agent" : `another agent (${one.client}, over MCP)`;
 }
 
+/** The changes made at or after `at` (oldest first), as kept, read off to the side first so a big file never holds the thread. */
+export async function changesSince(app: App, id: string, at: number): Promise<Change[]> {
+  await loadAside(app, id);
+  return changesOf(app, id).filter((one) => one.at >= at);
+}
+
 /** The changes after `rev` (oldest first), as kept: the last MOST. */
 export function since(app: App, id: string, rev: number): Change[] {
   return changesOf(app, id).filter((one) => one.rev > rev);

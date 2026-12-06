@@ -14,7 +14,7 @@
 import * as channels from "./channels.ts";
 import * as diag from "./diag.ts";
 import * as styles from "./script_styles.ts";
-import { CHANGE_ARG, changeLesson, changedMost, GUIDE_FROM, groupRule, keepRule, lessonRefusal, MEMORY_MOST, PART_MOST } from "./teaching.ts";
+import { CHANGE_ARG, changeLesson, changedMost, DRY_RUN_ARG, dryRun, GUIDE_FROM, groupRule, keepRule, lessonRefusal, MEMORY_MOST, PART_MOST } from "./teaching.ts";
 import * as teachingConflicts from "./teaching_conflicts.ts";
 import * as agentLibrary from "./agent_library.ts";
 
@@ -270,6 +270,7 @@ export function toolsFor(lane: WorkLane): { name: string; description: string; i
           reason: { type: "string", description: "What the person said, quoted" },
           settled: { type: "string", description: "Only after a remember was refused for contradicting what's taught: the person's answer on which holds, quoted" },
           for: FOR_ARG,
+          dry_run: DRY_RUN_ARG,
         },
         required: ["skill", "reason"],
       },
@@ -369,11 +370,14 @@ async function remember(args: Record<string, unknown>, place: Place): Promise<st
   const lane = PART_MOST[place.lane];
   const most = changing ? changedMost(part ? lane : MEMORY_MOST, before!.text.length) : part ? lane : MEMORY_MOST;
   // A style's examples are scripts with their times: it's held to its own length, never read as a transcript.
-  const refused = styles.isStyle(skill) ? (changed.text.length > styles.MOST ? `a style is at most ${styles.MOST.toLocaleString("en-US")} characters` : null) : lessonRefusal(changed.text, place.lane, part, most);
-  if (refused !== null) throw new Error(refused);
-  // What it contradicts is said first, and kept only once the person says which holds (teaching_conflicts.ts): for a change, the words it puts in.
+  const refused = styles.isStyle(skill) ? (changed.text.length > styles.MOST ? `a style is at most ${styles.MOST.toLocaleString("en-US")} characters` : null) : lessonRefusal(changed.text, place.lane, part, most, changing ? before!.text.length : undefined);
+  const dry = args.dry_run === true;
+  if (refused !== null && !dry) throw new Error(refused);
+  // What it contradicts is said first, and kept only once the person says which holds (teaching_conflicts.ts): for a change, the words it puts in, read in the lesson whole.
   const settled = typeof args.settled === "string" && args.settled.trim() !== "";
-  const clashes = settled || changed.added === "" || styles.isStyle(skill) ? [] : await teachingConflicts.conflicts(skill, changed.added, lessonsOf(place).filter((one) => !styles.isStyle(one.name)));
+  const clashes = settled || changed.added === "" || styles.isStyle(skill) ? [] : await teachingConflicts.conflicts(skill, changed.added, lessonsOf(place).filter((one) => !styles.isStyle(one.name)), changing ? changed.text : undefined);
+  // A dry run (#106): what it would read, its length and its clashes, nothing kept.
+  if (dry) return dryRun(skill, changed.text, styles.isStyle(skill) ? styles.MOST : most, before?.text, refused, teachingConflicts.dryLine(clashes));
   if (clashes !== null && clashes.length > 0) throw new teachingConflicts.Clash(clashes, "forget");
   const reason = settled ? `${args.reason.trim()} (settled against what was taught: ${String(args.settled).trim()})` : args.reason.trim();
   const saved = await agentLibrary.saveSkill(skill, changed.text, reason, note ?? before?.note, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}) });

@@ -16,9 +16,15 @@
 //                         effects and sounds (put-away ones too) and, for a project, its pending teaching draft with
 //                         what the agent asked of each and what the person said next; a name prints that lesson whole
 //   lessons check <project> [--since 7d]
-//                         the person's instructions in its chat against what its channel's edit style is taught:
+//                         the person's instructions in its chat, its review notes with what was done for each, and
+//                         the changes made outside the chat (#105), against what its channel's edit style is taught:
 //                         missing, clashing, awaiting a decision, taught (one model call, the server's)
 //   channel <name|key>    its settings as its page has them: narration, style, group, watermark, board, lanes, add-ons
+//   remember <project> <name> "<lesson>" | --old "<words>" --new "<words>"  --reason "<their words>" [--dry-run]
+//                         a lesson kept in the project's channel's edit style, or one's words changed: the edit agent's
+//                         remember (#105, Dec 6: teaching a review round from a shell took finding the tool with
+//                         `edit tool --list | grep`); --dry-run keeps nothing and says what it would read, its length
+//                         and any clash (#106). The one command here that changes anything.
 //
 // On a terminal each row is a line cut to its width; piped, lines are whole. `--json` gives the server's answer.
 
@@ -30,14 +36,20 @@ type Flags = ReturnType<typeof flags>;
 const CHAT_USAGE = "usage: edit chat <project|link> [--user] [--teaching] [--since 7d] [--last | -n N] [--json]";
 const LESSONS_USAGE = "usage: edit lessons <channel|project> [<name>] [--json] | edit lessons check <project> [--since 7d] [--json]";
 const CHANNEL_USAGE = "usage: edit channel <name|key> [--json]";
+const REMEMBER_USAGE = `usage: edit remember <project> <name> "<lesson>" --reason "<what the person said>" [--note "<when to read it>"] [--for group|channel] [--settled "<their answer>"] [--dry-run] [--json]
+       edit remember <project> <name> --old "<its words now>" --new "<what they become>" --reason "…" [--dry-run] [--json]`;
 
 /** `edit chat|lessons|channel …` (`args` with the command's name first). */
 export async function run(args: string[]): Promise<void> {
   const [command, ...rest] = args;
   const given = flags(rest);
   if (wantHelp(given)) {
-    console.log(command === "chat" ? CHAT_USAGE : command === "lessons" ? LESSONS_USAGE : CHANNEL_USAGE);
+    console.log(command === "chat" ? CHAT_USAGE : command === "lessons" ? LESSONS_USAGE : command === "remember" ? REMEMBER_USAGE : CHANNEL_USAGE);
     return;
+  }
+  if (command === "remember") {
+    checkFlags(given, ["reason", "note", "for", "settled", "old", "new", "dry-run"], REMEMBER_USAGE);
+    return remember(given);
   }
   if (command === "chat") {
     checkFlags(given, ["user", "teaching", "since", "last", "n"], CHAT_USAGE);
@@ -380,8 +392,8 @@ const HEADS: Record<Finding["status"], string> = { missing: "Missing", clashes: 
 
 /** The check's findings, grouped: missing, clashing, awaiting, then taught; each a line. */
 export function checkText(answer: CheckAnswer, room = width()): string {
-  const lines = [clip(`${answer.project.name} (${answer.project.short}) against ${answer.channel.title}'s edit style, its chat read from ${answer.from === "cloud" ? "the cloud" : "this machine"}`, room)];
-  if (answer.findings.length === 0) lines.push("", "Nothing the person said there holds beyond that video.");
+  const lines = [clip(`${answer.project.name} (${answer.project.short}) against ${answer.channel.title}'s edit style: its chat (read from ${answer.from === "cloud" ? "the cloud" : "this machine"}), review notes and changes made outside the chat`, room)];
+  if (answer.findings.length === 0) lines.push("", "Nothing said there holds beyond that video.");
   for (const status of ["missing", "clashes", "awaiting", "taught"] as const) {
     const found = answer.findings.filter((one) => one.status === status);
     if (found.length === 0) continue;
@@ -398,9 +410,36 @@ async function check(given: Flags): Promise<void> {
   if (query === undefined) throw new Error("usage: edit lessons check <project> [--since 7d]");
   const found = await resolveProject(query);
   const since = sinceOf(given);
-  if (process.stderr.isTTY === true) process.stderr.write(`edit: asking Claude to check ${found.name}'s chat against its channel's teaching (a minute or two)…\n`);
+  if (process.stderr.isTTY === true) process.stderr.write(`edit: asking Claude to check ${found.name}'s chat and review notes against its channel's teaching (a minute or two)…\n`);
   const answer = await api<CheckAnswer>("POST", `/api/host/projects/${encodeURIComponent(found.id)}/lessons/check`, since > 0 ? { since } : {});
   print(given, answer, () => checkText(answer));
+}
+
+// ---------------------------------------------------------------- edit remember
+
+/** The remember call `edit remember …` makes (its args, `given` parsed), or why it can't. */
+export function rememberArgs(given: Flags): { project: string; args: Record<string, unknown> } {
+  const [project, skill, ...words] = given.rest;
+  const reason = given.get("reason");
+  if (project === undefined || skill === undefined || reason === undefined || reason.trim() === "") throw new Error(REMEMBER_USAGE);
+  const old = given.get("old");
+  const next = given.get("new");
+  if ((old === undefined) !== (next === undefined)) throw new Error(`--old and --new go together\n${REMEMBER_USAGE}`);
+  if (old !== undefined && words.length > 0) throw new Error(`a lesson's text or --old/--new, not both\n${REMEMBER_USAGE}`);
+  if (old === undefined && words.join(" ").trim() === "") throw new Error(REMEMBER_USAGE);
+  const optional = Object.fromEntries((["note", "for", "settled"] as const).flatMap((name) => (given.get(name) === undefined ? [] : [[name, given.get(name)]])));
+  return {
+    project,
+    args: { skill, reason, ...(old === undefined ? { text: words.join(" ") } : { change: [{ old, new: next }] }), ...optional, ...(given.has("dry-run") ? { dry_run: true } : {}) },
+  };
+}
+
+async function remember(given: Flags): Promise<void> {
+  const { project, args } = rememberArgs(given);
+  const found = await resolveProject(project);
+  const { callTool } = await import("./cli_stills.ts");
+  const said = (await callTool("remember", { project_id: found.id, ...args }, found.id)).map((part) => part.text ?? "").join("\n").trim();
+  print(given, { project: found.id, skill: args.skill, said }, () => said);
 }
 
 // ---------------------------------------------------------------- edit channel

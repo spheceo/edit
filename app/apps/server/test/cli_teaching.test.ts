@@ -14,14 +14,17 @@ import * as agentLibrary from "../src/agent_library.ts";
 import { Agents, readChat as agentChat } from "../src/agent.ts";
 import * as channels from "../src/channels.ts";
 import { startsServer } from "../src/cli.ts";
-import { table } from "../src/cli_client.ts";
-import { callsText, channelText, checkText, lastOf, matchChannel, talkText, taughtText, type Call, type Taught } from "../src/cli_teaching.ts";
+import { flags, table } from "../src/cli_client.ts";
+import * as changes from "../src/changes.ts";
+import { callsText, channelText, checkText, lastOf, matchChannel, rememberArgs, talkText, taughtText, type Call, type Taught } from "../src/cli_teaching.ts";
 import * as claude from "../src/claude.ts";
 import * as cloud from "../src/cloud.ts";
 import { Cloud } from "../src/cloud_projects.ts";
 import { respond } from "../src/http/server.ts";
 import { buildRouter } from "../src/routes.ts";
-import { keepsAnswer } from "../src/teaching.ts";
+import { callers, IN_APP } from "../src/mcp/registry.ts";
+import { agentCalls } from "../src/store.ts";
+import { keepsAnswer, readsAsRule } from "../src/teaching.ts";
 import * as draft from "../src/teaching_draft.ts";
 import { chatSavedAt, hooks, talk, teachingCalls, type ChatEntry } from "../src/teaching_read.ts";
 import { fixtureHome } from "./helpers/home.ts";
@@ -310,6 +313,16 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
     expect(taughtText(taught, null, Number.POSITIVE_INFINITY)).toMatch(/^cut-ins +edit +group +v3 of 4 .* \(a part, read when: Placing cut-ins\)$/mu);
     expect(shown).toMatch(/^glass-timeline +effect +edit +group +v1 .* put away/mu);
 
+    // A review round fixed outside the chat (#105): its notes with what was done for each, and the changes another agent made.
+    const note = (id: string, text: string, fields: Record<string, unknown> = {}) => ({ id, reviewId: "r1", project, version: 1, ms: null, endMs: null, text, author: "Marc", status: "open", parentId: null, createdAt: Date.now(), updatedAt: Date.now(), ...fields });
+    fs.writeFileSync(
+      nodePath.join(store.home, "reviews.json"),
+      JSON.stringify({ cursor: 0, shared: {}, notes: { r1: note("r1", "Make it a default that we always have a riser before a cut-in.", { fix: { clips: [], ranges: [], summary: "riser before each cut-in", at: Date.now() } }), r2: note("r2", "agreed", { parentId: "r1" }) } }),
+    );
+    changes.start(app);
+    await callers.run({ inApp: false, key: "claude-code" }, () => agentCalls.run({ active: true, tool: "add_sound" }, () => store.update(project, "agent", (one) => void (one.name = "1986 (riser)"))));
+    await callers.run(IN_APP, () => agentCalls.run({ active: true, tool: "update_clip" }, () => store.update(project, "agent", (one) => void (one.name = "1986"))));
+
     // The check: the person's messages, the agent's question and the lessons go to the model; a quote not in its lesson is left out.
     let prompt = "";
     const saved = hooks.ask;
@@ -339,10 +352,21 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
       expect(prompt).not.toContain("End on the map.");
       expect(prompt).toContain("- effect glass-timeline (PUT AWAY)");
       expect(prompt).toContain('lesson hospital-red: Hospitals glow red. (said: Sphe: I like the red) — asked');
+      expect(prompt).toMatch(/THE PROJECT'S REVIEW NOTES, oldest first, each with what was done for it:\n- \[[^\]]+\] on the review, Marc: "Make it a default that we always have a riser before a cut-in\." — done: "riser before each cut-in"$/mu);
+      expect(prompt).not.toContain('"agreed"');
+      expect(prompt).toMatch(/CHANGES MADE OUTSIDE THE CHAT by other agents, oldest first:\n- \[[^\]]+\] claude-code, add_sound: .+$/mu);
+      expect(prompt.split("CHANGES MADE OUTSIDE THE CHAT")[1]).not.toContain("update_clip");
       const words = checkText(checked.body as never, 100);
       expect(words.split("\n").every((line) => line.length <= 100)).toBe(true);
       expect(words.indexOf("Missing (1)")).toBeLessThan(words.indexOf("Clashing with what's taught (1)"));
       expect(words).toContain("Awaiting a decision (1)");
+      // A project fixed only from outside its chat is checked all the same: no chat is none to read.
+      const quiet = store.create("1987", SIZE).project.id;
+      await store.update(quiet, "test", (one) => {
+        one.channel = "ch-felons";
+      });
+      expect((await ask(app, "POST", `/api/host/projects/${quiet}/lessons/check`, {})).status).toBe(200);
+      expect(prompt).toContain("THE PERSON'S MESSAGES IN THE PROJECT'S CHAT, oldest first:\n(none)");
     } finally {
       hooks.ask = saved;
     }
@@ -410,4 +434,26 @@ test("edit chat and edit lessons never start Edit, and the teaching tools' help 
   expect(run(["tool", "read_skill", "--help"]).stdout).toContain("To read it: edit lessons <channel> lists the skills by name");
   expect(run(["tool", "--list"]).stdout).toContain("To read, not change: edit chat <project> --teaching");
   expect(run(["help"]).stdout).toContain("edit lessons check <project> [--since 7d]");
+  // Teaching has a command of its own, listed (#105).
+  expect(run(["help"]).stdout).toContain('edit remember <project> <name> "<lesson>" --reason "<their words>" [--dry-run]');
+  expect(run(["tool", "remember", "--help"]).stdout).toContain("edit remember <project> … keeps one (--dry-run checks it first)");
 }, 60_000);
+
+test("edit remember: a lesson, or one change of a lesson's words, with the person's words and a dry run (#105, #106)", () => {
+  expect(startsServer("remember", ["hxlao", "risers"])).toBe(true);
+  expect(rememberArgs(flags(["hxlao", "risers", "A riser before every cut-in.", "--reason", "Marc: make it a default", "--for", "channel", "--dry-run"]))).toEqual({
+    project: "hxlao",
+    args: { skill: "risers", reason: "Marc: make it a default", text: "A riser before every cut-in.", for: "channel", dry_run: true },
+  });
+  expect(rememberArgs(flags(["hxlao", "title-card", "--old", "~-40 LUFS", "--new", "", "--reason", "Sphe"]))).toEqual({ project: "hxlao", args: { skill: "title-card", reason: "Sphe", change: [{ old: "~-40 LUFS", new: "" }] } });
+  expect(() => rememberArgs(flags(["hxlao", "risers", "A riser."]))).toThrow("usage: edit remember");
+  expect(() => rememberArgs(flags(["hxlao", "risers", "--old", "x", "--reason", "Sphe"]))).toThrow("--old and --new go together");
+  expect(() => rememberArgs(flags(["hxlao", "risers", "words", "--old", "x", "--new", "y", "--reason", "Sphe"]))).toThrow("not both");
+});
+
+test("a note that reads as a rule for every video is told apart from a fix for this one (#105)", () => {
+  expect(readsAsRule("Nice. Make it a default that we always have a riser before a cut-in. Thanks")).toBe("Make it a default that we always have a riser before a cut-in.");
+  expect(readsAsRule("This applies everywhere and for all future projects as well")).toBe("This applies everywhere and for all future projects as well");
+  expect(readsAsRule("cut the pause here")).toBeNull();
+  expect(readsAsRule("never mind, it's fine")).toBeNull();
+});

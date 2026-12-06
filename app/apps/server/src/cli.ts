@@ -79,8 +79,9 @@ USAGE
   edit feedback <id|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>']]
                           Its review's notes (video or Writer script), read only; --wait blocks until
                           feedback arrives and stays quiet for --idle (default 30m)
-  edit feedback done|unfixed|answer <note> "<words>" [--project <id>]
-                          Mark a note fixed (what changed), left open (why), or a question answered
+  edit feedback done|unfixed|answer <note> "<words>" [--project <id>] [--replace]
+                          Mark a note fixed (what changed), left open (why), or a question answered;
+                          one done already keeps its summary unless --replace
   edit stills <id> <time> [<time> …] [--out <dir>]
                           Frames as they export, at full size, for approval: 14, 0:14, 1:02.5, 300f
   edit chat <id|link> [--user] [--teaching] [--since 7d] [--last | -n N]
@@ -93,8 +94,13 @@ USAGE
                           effects and sounds (put away too), and a project's pending draft with what was
                           asked of it; a name prints that lesson whole
   edit lessons check <project> [--since 7d]
-                          What the person told its agent against what its channel is taught: missing,
-                          clashing, awaiting a decision (one model call)
+                          What the person told its agent, its review notes (and what was done for each)
+                          and changes made outside its chat, against what its channel is taught:
+                          missing, clashing, awaiting a decision (one model call)
+  edit remember <project> <name> "<lesson>" --reason "<their words>" [--dry-run]
+  edit remember <project> <name> --old "<words>" --new "<words>" --reason "…" [--dry-run]
+                          Teach its channel's edit style a lesson, or change one's words (--for channel:
+                          this channel alone in a group; --dry-run: what it would read, length, clashes)
   edit channel <name|key> Its settings as its page has them: narration, style, group, watermark, board
   edit agents             Agent turns running and waiting, here and on the farm: model, effort, spend
   edit models [--refresh] Claude Code's models (alias, id, name, efforts), Edit's default, and what
@@ -414,7 +420,7 @@ export async function main(args: string[]): Promise<void> {
     case "feedback": try { await (await import("./cli_feedback.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "stills": try { await (await import("./cli_stills.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "agents": try { await (await import("./cli_agents.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
-    case "chat": case "lessons": case "channel": try { await (await import("./cli_teaching.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "chat": case "lessons": case "channel": case "remember": try { await (await import("./cli_teaching.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
     case "logs": case "timeline": case "timings": await (await import("./cli_trace.ts")).run(args); return;
     case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
@@ -446,6 +452,8 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   if (command === "models") return false;
   // What a project's agent was told and its channel is taught: read only, the check too (#42).
   if (command === "chat" || command === "lessons" || command === "channel") return false;
+  // Teaching a lesson asks Edit to keep it (a dry run asks it to check one).
+  if (command === "remember") return true;
   if (command === "feedback") return ["done", "unfixed", "answer"].includes(rest[0] ?? "");
   if (command === "thumbs" || command === "ideas") return false;
   // `edit thumb <id>`, `edit idea <id>` and a thumbnail's `save` read; a new one and a message ask Claude.

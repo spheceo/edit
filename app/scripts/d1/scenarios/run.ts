@@ -8,19 +8,21 @@ import { differences, type Scenario } from "./runner";
  * every difference; exit 1 if there is one.
  *
  *   bun scripts/d1/scenarios/run.ts            every scenario here
- *   bun scripts/d1/scenarios/run.ts seen …     the ones named
+ *   bun scripts/d1/scenarios/run.ts seen …     the files named (a file may hold several)
  */
 
 const here = import.meta.dirname;
 const named = process.argv.slice(2);
-const files = readdirSync(here).filter((name) => name.endsWith(".ts") && name !== "runner.ts" && name !== "run.ts" && (named.length === 0 || named.includes(name.slice(0, -3))));
+const files = readdirSync(here).filter((name) => name.endsWith(".ts") && !name.startsWith("_") && name !== "runner.ts" && name !== "run.ts" && (named.length === 0 || named.includes(name.slice(0, -3))));
 if (files.length === 0) throw new Error(`No scenario called ${named.join(", ")}.`);
 
 let failed = 0;
+const all: Scenario[] = [];
 for (const file of files.sort()) {
-  const s = ((await import(join(here, file))) as { default?: Scenario }).default;
-  // A file of helpers several scenarios share (projects.ts) has none.
-  if (s === undefined) continue;
+  const kept = ((await import(join(here, file))) as { default: Scenario | Scenario[] }).default;
+  all.push(...(Array.isArray(kept) ? kept : [kept]));
+}
+for (const s of all) {
   const found = await differences(s);
   if (found.length === 0) console.log(`${s.name}: the same on Convex and D1 (${s.steps.length} steps, ${s.tables.join(", ")})`);
   else {

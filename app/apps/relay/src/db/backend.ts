@@ -29,6 +29,8 @@ export type BackendState = "convex" | "frozen" | "d1";
 export const STATES: readonly BackendState[] = ["convex", "frozen", "d1"];
 const STEPS: Record<BackendState, BackendState[]> = { convex: ["frozen"], frozen: ["d1", "convex"], d1: ["frozen"] };
 export const STATE_MS = 5_000;
+/** What Edit is told while the database moves (frozen): it reads as offline there, so work is kept and saved after. */
+export const PAUSED_MESSAGE = "Edit's cloud is moving to its new home: a few minutes. Your work is kept on this Mac and saved when it's back.";
 const HISTORY = 50;
 
 export type Flip = { from: BackendState; to: BackendState; by: string; at: number };

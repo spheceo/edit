@@ -61,6 +61,21 @@ export async function local(options: { persistTo?: string; migrate?: boolean } =
   return { db, machines, r2, dispose: () => mf.dispose() };
 }
 
+/**
+ * The relay itself (a bundle of src/index.ts, its `cloudflare:*` imports left to workerd) with its Durable Objects on
+ * SQLite and its D1, for running the objects as Cloudflare runs them (scripts/d1/bench-machines.ts).
+ */
+export function relayInWorkerd(bundle: string): Miniflare {
+  return new Miniflare(
+    convertV4MiniflareOptions({
+      modules: [{ type: "ESModule", path: "index.js", contents: bundle }],
+      compatibilityDate: "2026-09-07",
+      durableObjects: { MACHINES: { className: "Machines", useSQLite: true }, BACKEND: { className: "Backend", useSQLite: true } },
+      d1Databases: { DB: "DB" },
+    }),
+  );
+}
+
 /** The migrations in `dir` not yet applied, in order, each recorded as wrangler records it. */
 export async function migrate(db: D1, dir: string): Promise<string[]> {
   await db.prepare("CREATE TABLE IF NOT EXISTS d1_migrations(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)").run();

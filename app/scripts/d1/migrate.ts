@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { DB, RELAY } from "./paths";
-import { convexTables, triggers, TRIGGERS_HEADER } from "./schema";
+import { convexTables, machinesMigrationsModule, triggers, TRIGGERS_HEADER } from "./schema";
 
 /**
  * The SQL migrations from the Drizzle schemas (D1_REWRITE.md): drizzle-kit's
@@ -38,3 +38,7 @@ for (const [home, config, dir] of [["d1", "drizzle.config.ts", "migrations"], ["
   writeFileSync(join(DB, dir, made), wanted);
   console.log(`${dir}: ${made} makes the change log's triggers.`);
 }
+
+// The Machines object applies its migrations itself, from the Worker's own code: the same files, as a module.
+writeFileSync(join(DB, "machines/migrations.ts"), machinesMigrationsModule());
+console.log("machines/migrations.ts: the object's migrations, as a module.");

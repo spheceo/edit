@@ -36,7 +36,7 @@ import { channelCall, channelsLive, liveChannels, type LiveChannelsEnv } from ".
 import { lastIdleReport, makeIdleReport, noteRead, r2Lister } from "./footage_use";
 import { backendNow, backendOf, backendReading, StoreUnreachable } from "./backend";
 import { withoutToken } from "./backend/convex";
-import { backendState, type BackendNamespace } from "./db/backend";
+import { backendState, PAUSED_MESSAGE, type BackendNamespace } from "./db/backend";
 import { receiveUpload, UPLOAD_ROUTE, type BodyStore } from "./db/bodies";
 import type { D1 } from "./db/d1";
 import { livePortCtx, type FileStore, type PortCtx } from "./db/port-kit";
@@ -913,8 +913,8 @@ function json(status: number, body: unknown) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
-/** What Edit is told while the database moves: it reads as offline there, so work is kept and saved after. */
-export const PAUSED_MESSAGE = "Edit's cloud is moving to its new home: a few minutes. Your work is kept on this Mac and saved when it's back.";
+/** What Edit is told while the database moves (db/backend.ts): it reads as offline there, so work is kept and saved after. */
+export { PAUSED_MESSAGE };
 
 /**
  * While the database moves to its new home (`CONVEX_PAUSED` "1", Oct 30: off

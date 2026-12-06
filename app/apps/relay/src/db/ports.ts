@@ -2,6 +2,7 @@ import { uploadUrlPort } from "./bodies";
 import type { D1 } from "./d1";
 import { convexOrder } from "./docs";
 import { report } from "./logged";
+import { MACHINE_FUNCTIONS } from "./machines/store";
 import { ArgsError, livePortCtx, PortError, type Port, type PortCtx } from "./port-kit";
 import { channelInternalPorts, channelPorts } from "./ports/channels";
 import { groupPorts } from "./ports/groups";
@@ -76,9 +77,10 @@ export const INTERNAL_PORTS = new Map<string, Port>([...libraryInternalPorts, ..
  */
 export const GONE = new Set(["reviews:fixProgress"]);
 
-/** The relay's forwarded functions that have no port yet: while any is left, the backend can't be D1. */
+/** The relay's forwarded functions that have no port yet: while any is left, the backend can't be D1. The farm's and remote support's are the Machines object's (machines/store.ts). */
 export function missingPorts(callable: Iterable<string>): string[] {
-  return [...callable].filter((path) => !PORTS.has(path) && !GONE.has(path)).sort();
+  const machines = new Set(MACHINE_FUNCTIONS);
+  return [...callable].filter((path) => !PORTS.has(path) && !GONE.has(path) && !machines.has(path)).sort();
 }
 
 /**

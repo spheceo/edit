@@ -1,0 +1,296 @@
+// The farm and remote support on D1 (D1_REWRITE.md): the `Machines` object's own store (apps/relay/src/db/machines),
+// as the relay sends to it by backend state. Parity with Convex, function by function, is the scenarios'
+// (scripts/d1/scenarios, run.ts); the object in workerd and its benchmark are scripts/d1/bench-machines.ts. Here: a
+// kick finished durably when D1 fails or its answer is lost, live reads pushed after each write, the route choosing
+// the store by backend state, the placement code kept identical to Convex's, and every function counted as ported.
+
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
+import { Backend, forgetBackend, PAUSED_MESSAGE, type BackendNamespace } from "../../../relay/src/db/backend";
+import { stringify } from "../../../relay/src/db/cjson";
+import type { D1 } from "../../../relay/src/db/d1";
+import { encode } from "../../../relay/src/db/ids";
+import { local, type Local } from "../../../relay/src/db/local";
+import { creationClock } from "../../../relay/src/db/machines/docs";
+import { localSql } from "../../../relay/src/db/machines/local-sql";
+import { MACHINE_FUNCTIONS, MachinesStore, whoOf } from "../../../relay/src/db/machines/store";
+import { missingPorts } from "../../../relay/src/db/ports";
+import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
+import { CALLS } from "../../../relay/src/machines";
+import relay, { type Env } from "../../../relay/src/index";
+import { accountsDir } from "../../../../scripts/d1/paths";
+
+const START = 1_800_000_000_000;
+const SPHE = whoOf({ sub: "person-sphe", admin: true, perms: ["use"], name: "Sphe" });
+const JJ = whoOf({ sub: "person-jj", admin: false, perms: ["use"], name: "JJ" });
+const HEADROOM = { idleSeconds: 3600, userActive: false, load: 0.5, trend: "flat", availableBytes: 20e9, totalBytes: 32e9, memory: "ok", power: "mains", small: true, heavy: true };
+const beat = (machineId: string) => ({ machineId, label: machineId, env: "prod", build: "nightly-120", platform: "darwin", cores: 10, memoryBytes: 32e9, encoders: ["sw-x264"], kind: "own", claude: true, headroom: HEADROOM, speeds: {}, footage: { totalBytes: 0, projects: [] } });
+const task = (n: number) => ({ taskId: `task-${n}`, shortId: `qaaa${"bcdefg"[n]}`, kind: "export", projectId: "p1", projectName: "Cops", what: "Export", args: "{}", pinned: "mac-1", estimates: { seconds: 300, memoryBytes: 2e9, footageBytes: 10e9 } });
+
+/** Ids from a counter, the same every run. */
+const counter = () => {
+  let n = 0;
+  return (length: number) => Uint8Array.from({ length }, (_, i) => (n + i * 31) & 0xff, n++);
+};
+
+/** D1 that fails (`fail`), or does the batch and loses its answer (`lose`), on its next `batch` calls. */
+function flaky(d1: D1) {
+  const state = { fail: 0, lose: 0 };
+  const db = new Proxy(d1, {
+    get(target, key) {
+      if (key !== "batch") return Reflect.get(target, key) as unknown;
+      return async (statements: Parameters<D1["batch"]>[0]) => {
+        if (state.fail > 0) {
+          state.fail--;
+          throw new Error("D1_ERROR: Network connection lost.");
+        }
+        const out = await target.batch(statements);
+        if (state.lose > 0) {
+          state.lose--;
+          throw new Error("D1_ERROR: the answer was lost.");
+        }
+        return out;
+      };
+    },
+  });
+  return { db, state };
+}
+
+/** A fresh D1 (with an Edit sign-in on mac-1 and one on mac-2) and a store on its own SQLite. */
+async function world(d1: Local, db: D1 = d1.db) {
+  const numbers = new Map(Object.keys(SCHEMA.tables).map((name, i) => [name, 10_001 + i]));
+  await d1.db.prepare('DELETE FROM "_tables"').run();
+  for (const table of ["accountKicked", "accountSessions", "accountAudit", "accountPeople", "_changes"]) await d1.db.prepare(`DELETE FROM "${table}"`).run();
+  await d1.db.batch([...numbers].map(([name, number]) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
+  let clock = START;
+  const ids = counter();
+  const created = creationClock(() => clock);
+  const seed = async (table: string, doc: Record<string, unknown>) => {
+    const id = encode(numbers.get(table)!, ids(16));
+    const { row } = rowOf(table, stringify({ _id: id, _creationTime: created(), ...doc }));
+    const { sql, values } = insertOf(table, row);
+    await d1.db.prepare(sql).bind(...values).run();
+    return id;
+  };
+  const jj = await seed("accountPeople", { email: "jj@example.com", emailKey: "jj@example.com", name: "jj", image: null, googleSub: null, perms: ["edit:use"], epoch: 0, addedAt: START, addedBy: null, lastSignInAt: null, apps: { edit: START } });
+  const session = (key: string, machine: string) => ({ key, secretHash: `hash-${key}`, previousHash: null, rotatedAt: null, personId: jj, app: "edit", label: "Edit on macOS", createdAt: START, lastUsedAt: START, expiresAt: START + 1e9, refreshes: 0, machine });
+  await seed("accountSessions", session("s1", "mac-1"));
+  await seed("accountSessions", session("s2", "mac-2"));
+  const sql = await localSql();
+  const store = new MachinesStore(sql, { d1: db, now: () => clock, ids, created });
+  store.migrate();
+  await store.numbers();
+  await store.call("farm", "mutation", "heartbeat", beat("mac-1"), JJ);
+  await store.call("farm", "mutation", "create", task(1), JJ);
+  await store.call("farm", "mutation", "claim", { machineId: "mac-1", small: true, heavy: true }, JJ);
+  return { store, sql, tick: () => (clock += 1000) };
+}
+
+/** What a kick leaves: the object's rows and D1's, without ids or times. */
+async function after(d1: Local, sql: { all(query: string): Record<string, unknown>[] }) {
+  const strip = (rows: Record<string, unknown>[]) => rows.map(({ _id, _creationTime, at: _at, ...rest }) => rest);
+  return {
+    machines: strip(sql.all('SELECT * FROM "editMachines"')),
+    tasks: strip(sql.all('SELECT * FROM "editTasks"')),
+    kicks: sql.all('SELECT * FROM "_kicks"'),
+    kicked: strip((await d1.db.prepare('SELECT * FROM "accountKicked"').all()).results as Record<string, unknown>[]),
+    sessions: ((await d1.db.prepare('SELECT "key" FROM "accountSessions" ORDER BY "key"').all()).results as { key: string }[]).map((row) => row.key),
+    audit: strip((await d1.db.prepare('SELECT * FROM "accountAudit"').all()).results as Record<string, unknown>[]),
+  };
+}
+
+describe("a kick on D1", () => {
+  let d1: Local;
+  beforeAll(async () => {
+    d1 = await local();
+  }, 60_000);
+
+  it("is the denial record, the machine's Edit sign-ins ended with an audit line each, then its own effects", async () => {
+    const { store, sql, tick } = await world(d1);
+    tick();
+    expect(await store.call("farm", "mutation", "machine", { machine: "mac-1", action: "kick" }, SPHE)).toEqual({ status: "success", value: { name: "mac-1", status: "kicked" } });
+    const clean = await after(d1, sql);
+    expect(clean.kicks).toEqual([]);
+    expect(clean.kicked).toEqual([{ machine: "mac-1", app: "edit", by: "person-sphe" }]);
+    expect(clean.sessions).toEqual(["s2"]);
+    expect(clean.audit).toHaveLength(1);
+    expect(clean.audit[0]).toMatchObject({ byEmail: "kick by person-sphe", action: "sessions.kicked" });
+    expect(clean.machines[0]).toMatchObject({ status: "kicked", kickedBy: "person-sphe" });
+    expect(clean.tasks[0]).toMatchObject({ state: "queued" });
+    // Its change-log entries came in the same batch.
+    const logged = (await d1.db.prepare('SELECT "tbl", "op" FROM "_changes" WHERE "tbl" IN (\'accountKicked\', \'accountSessions\', \'accountAudit\') ORDER BY "seq"').all()).results;
+    expect(logged).toEqual([
+      { tbl: "accountSessions", op: "insert" },
+      { tbl: "accountSessions", op: "insert" },
+      { tbl: "accountKicked", op: "insert" },
+      { tbl: "accountSessions", op: "delete" },
+      { tbl: "accountAudit", op: "insert" },
+    ]);
+    sql.close();
+  });
+
+  it("when D1 fails, answers that it finishes on its own, and the alarm finishes it to the same rows", async () => {
+    const clean = await (async () => {
+      const { store, sql, tick } = await world(d1);
+      tick();
+      await store.call("farm", "mutation", "machine", { machine: "mac-1", action: "kick" }, SPHE);
+      const rows = await after(d1, sql);
+      sql.close();
+      return rows;
+    })();
+    const { db, state } = flaky(d1.db);
+    const { store, sql, tick } = await world(d1, db);
+    tick();
+    state.fail = 1;
+    const answer = await store.call("farm", "mutation", "machine", { machine: "mac-1", action: "kick" }, SPHE);
+    expect(answer).toEqual({ status: "error", errorMessage: expect.stringContaining("finishes on its own") });
+    const half = await after(d1, sql);
+    expect(half.kicks).toEqual([expect.objectContaining({ machineId: "mac-1", action: "kick", tries: 1, lastError: expect.stringContaining("Network") })]);
+    expect(half.kicked).toEqual([]);
+    expect(half.machines[0]).toMatchObject({ status: "up" });
+    expect(store.wantsAlarm()).toBe(true);
+    state.fail = 1;
+    expect(await store.reconcile()).toBe(0);
+    expect(sql.all('SELECT "tries" FROM "_kicks"')).toEqual([{ tries: 2 }]);
+    await store.alarm();
+    expect(await after(d1, sql)).toEqual(clean);
+    sql.close();
+  });
+
+  it("when D1's answer is lost, finishes it once: no second denial, no second audit line", async () => {
+    const clean = await (async () => {
+      const { store, sql, tick } = await world(d1);
+      tick();
+      await store.call("farm", "mutation", "machine", { machine: "mac-1", action: "kick" }, SPHE);
+      const rows = await after(d1, sql);
+      sql.close();
+      return rows;
+    })();
+    const { db, state } = flaky(d1.db);
+    const { store, sql, tick } = await world(d1, db);
+    tick();
+    state.lose = 1;
+    expect(await store.call("farm", "mutation", "machine", { machine: "mac-1", action: "kick" }, SPHE)).toMatchObject({ status: "error" });
+    expect(await store.reconcile()).toBe(1);
+    expect(await after(d1, sql)).toEqual(clean);
+    // A kicked machine is refused; an unkick removes the denial first.
+    expect(await store.call("farm", "mutation", "heartbeat", beat("mac-1"), JJ)).toMatchObject({ status: "error", errorMessage: "An admin removed this machine from the farm." });
+    expect(await store.call("farm", "mutation", "machine", { machine: "mac-1", action: "unkick" }, SPHE)).toMatchObject({ status: "success" });
+    expect((await d1.db.prepare('SELECT COUNT(*) AS "n" FROM "accountKicked"').first<{ n: number }>())?.n).toBe(0);
+    sql.close();
+  });
+});
+
+describe("the Machines store's live reads", () => {
+  it("answer at once, again after each write that changes the answer, and end on a query's error", async () => {
+    const sql = await localSql();
+    let clock = START;
+    const store = new MachinesStore(sql, { now: () => clock });
+    store.migrate();
+    sql.run('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL), (?, ?, NULL)', "editMachines", 10_001, "editTasks", 10_002);
+    const token = `x.${btoa(JSON.stringify({ sub: "person-jj", admin: false, perms: ["use"], name: "JJ" })).replace(/=+$/, "")}.y`;
+    const session = store.session({ token: () => token } as never);
+    const heard: unknown[] = [];
+    const errors: string[] = [];
+    session.watch("farm", "machines", {}, (value) => heard.push(value), (message) => errors.push(message));
+    await Promise.resolve();
+    expect(heard).toEqual([[]]);
+    await store.call("farm", "mutation", "heartbeat", beat("mac-1"), JJ);
+    expect(heard).toHaveLength(2);
+    expect(heard[1]).toEqual([expect.objectContaining({ machineId: "mac-1" })]);
+    clock += 1000;
+    await store.call("farm", "query", "machines", {}, JJ);
+    expect(heard).toHaveLength(2);
+    // A task that isn't there: the read's refusal ends the watch, as Convex's did.
+    session.watch("farm", "task", { task: "nope" }, (value) => heard.push(value), (message) => errors.push(message));
+    await Promise.resolve();
+    expect(errors).toEqual([expect.stringMatching(/./)]);
+    expect(heard).toHaveLength(2);
+    session.close();
+    await store.call("farm", "mutation", "heartbeat", beat("mac-2"), JJ);
+    expect(heard).toHaveLength(2);
+    sql.close();
+  });
+});
+
+describe("/v1/machines/call by backend state", () => {
+  const ISSUER = "https://accounts.spheceo.com";
+  let PERSON = "";
+  beforeAll(async () => {
+    const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
+    useKeys(createLocalJWKSet({ keys: [{ ...(await exportJWK(publicKey)), kid: "t1", alg: "RS256" }] }));
+    readCutOffsWith(async () => Response.json({ at: Date.now(), revoked: [] }));
+    PERSON = await new SignJWT({ perms: ["use"], admin: true, name: "Sphe" }).setProtectedHeader({ alg: "RS256", kid: "t1" }).setIssuer(ISSUER).setAudience("edit").setSubject("person-sphe").setIssuedAt().setExpirationTime("1h").sign(privateKey);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    forgetBackend();
+  });
+
+  const withState = async (state: "convex" | "frozen" | "d1") => {
+    const values = new Map<string, unknown>();
+    const object = new Backend({ storage: { get: async <T,>(key: string) => structuredClone(values.get(key)) as T | undefined, put: async (key: string, value: unknown) => void values.set(key, structuredClone(value)) } });
+    const namespace: BackendNamespace = { idFromName: () => "backend", get: () => object };
+    const flip = (from: string, to: string) => object.fetch(new Request("https://backend/flip", { method: "POST", body: JSON.stringify({ from, to, by: "person-a", at: 1000, missing: [] }) }));
+    if (state !== "convex") await flip("convex", "frozen");
+    if (state === "d1") await flip("frozen", "d1");
+    const told: Request[] = [];
+    const machines = { idFromName: () => "machines", get: () => ({ fetch: async (request: Request) => (told.push(request), Response.json({ status: "success", value: "from the object" })) }) };
+    return { env: { ACCOUNTS_ISSUER: ISSUER, CONVEX_URL: "https://example.convex.cloud", CONVEX_SERVICE_TOKEN: "svc", BACKEND: namespace, MACHINES: machines } as unknown as Env, told };
+  };
+  const call = (env: Env, kind: string, name: string) =>
+    relay.fetch(new Request("https://relay/v1/machines/call", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${PERSON}` }, body: JSON.stringify({ area: "farm", kind, name, args: {} }) }), env);
+
+  it("on convex, calls Convex and never the object's store", async () => {
+    const upstream = vi.fn(async () => Response.json({ status: "success", value: [] }));
+    vi.stubGlobal("fetch", upstream);
+    const { env, told } = await withState("convex");
+    expect(await (await call(env, "query", "machines")).json()).toEqual({ status: "success", value: [] });
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(told).toHaveLength(0);
+  });
+
+  it("while frozen, refuses writes as every cloud write waits, and reads from Convex", async () => {
+    const upstream = vi.fn(async () => Response.json({ status: "success", value: [] }));
+    vi.stubGlobal("fetch", upstream);
+    const { env, told } = await withState("frozen");
+    const write = await call(env, "mutation", "heartbeat");
+    expect(write.status).toBe(503);
+    expect(await write.json()).toEqual({ error: PAUSED_MESSAGE });
+    expect((await call(env, "query", "machines")).status).toBe(200);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(told).toHaveLength(0);
+  });
+
+  it("on d1, sends the call to the object as the person the relay verified, never to Convex", async () => {
+    const upstream = vi.fn();
+    vi.stubGlobal("fetch", upstream);
+    const { env, told } = await withState("d1");
+    expect(await (await call(env, "mutation", "heartbeat")).json()).toEqual({ status: "success", value: "from the object" });
+    expect(upstream).not.toHaveBeenCalled();
+    expect(told).toHaveLength(1);
+    expect(told[0]!.headers.get("x-edit-backend")).toBe("d1");
+    expect(JSON.parse(told[0]!.headers.get("x-edit-caller")!)).toEqual({ sub: "person-sphe", admin: true, perms: ["use"], name: "Sphe" });
+    expect(await told[0]!.json()).toEqual({ area: "farm", kind: "mutation", name: "heartbeat", args: {} });
+  });
+});
+
+describe("the ported functions", () => {
+  it("are every function Edit calls, and none is missing a port", () => {
+    const called = Object.entries(CALLS).flatMap(([area, names]) => Object.keys(names).map((name) => `${area === "farm" ? "editFarm" : "editSupport"}:${name}`));
+    for (const name of called) expect(MACHINE_FUNCTIONS).toContain(name);
+    expect(missingPorts(called).filter((name) => name.startsWith("editFarm:") || name.startsWith("editSupport:"))).toEqual([]);
+  });
+
+  const found = accountsDir();
+  const accounts = found === null ? "" : join(found, "convex/editFarmPlace.ts");
+  it.skipIf(accounts === "" || !existsSync(accounts))("place the farm's work with Convex's own code, unchanged", () => {
+    const ours = readFileSync(join(import.meta.dirname, "../../../relay/src/db/machines/farm-place.ts"), "utf8");
+    expect(ours.slice(ours.indexOf("// ----\n") + "// ----\n".length)).toBe(readFileSync(accounts, "utf8"));
+  });
+});

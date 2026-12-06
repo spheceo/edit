@@ -1,0 +1,112 @@
+import { beat, FARM_TABLES, HEADROOM, JJ, MARC, NOBODY, SPHE, START, task } from "./_machines";
+import { scenario } from "./runner";
+
+/**
+ * The queue between people and machines (editFarm.ts): agent turns one at a time per project across every owner
+ * (claim's `projectBusy`), a machine signed in by someone else (its last owner's work requeued), move (onto another
+ * machine, a running one stopped where it is), release (given back without an attempt), retry, cancel by short id
+ * and prefix, the third failure, drain and undrain, rename, a machine on dev or battery, and the leases: renewed,
+ * run out at a heartbeat, run out at the sweep (editFarm:sweep, the object's alarm), and month-old tasks removed with
+ * their logs.
+ */
+
+const agent = (n: number, over: Record<string, unknown> = {}) => task(n, { kind: "agent", what: `Turn ${n}`, estimates: { seconds: 60, memoryBytes: 1e9, footageBytes: 0 }, ...over });
+
+export default [
+  scenario({
+    name: "farm-project-busy",
+    tables: FARM_TABLES,
+    start: START,
+    steps: [
+      { as: JJ, call: "editFarm:heartbeat", args: beat("mac-j") },
+      { as: MARC, call: "editFarm:heartbeat", args: beat("mac-m") },
+      { as: JJ, call: "editFarm:create", args: agent(1), note: "JJ's turn on p1" },
+      { as: MARC, call: "editFarm:create", args: agent(2), note: "Marc's turn on the same project, after" },
+      { as: MARC, call: "editFarm:create", args: agent(3, { projectId: "p2" }), note: "Marc's on another project" },
+      { as: MARC, call: "editFarm:claim", args: { machineId: "mac-m", small: true, heavy: true }, note: "p1 waits for JJ's: p2's taken" },
+      { as: MARC, call: "editFarm:claim", args: { machineId: "mac-m", small: true, heavy: true }, note: "still JJ's ahead" },
+      { as: JJ, call: "editFarm:claim", args: { machineId: "mac-j", small: true, heavy: true } },
+      { as: MARC, call: "editFarm:claim", args: { machineId: "mac-m", small: true, heavy: true }, note: "JJ's runs: still busy" },
+      { as: JJ, call: "editFarm:release", args: { machineId: "mac-j", taskId: "task-1", why: "w".repeat(400), small: false, heavy: false }, note: "given back: the lock is held" },
+      { as: JJ, call: "editFarm:release", args: { machineId: "mac-j", taskId: "task-1", why: "again", small: true, heavy: true }, note: "not running now" },
+      { as: MARC, call: "editFarm:claim", args: { machineId: "mac-m", small: true, heavy: true }, note: "JJ's queued, older: still busy" },
+      { as: JJ, call: "editFarm:cancel", args: { task: task(1).shortId as string }, note: "by short id" },
+      { as: MARC, call: "editFarm:claim", args: { machineId: "mac-m", small: true, heavy: true }, note: "now Marc's p1 turn" },
+      { as: MARC, call: "editFarm:cancel", args: { task: "task-1" }, note: "not his" },
+      { as: MARC, call: "editFarm:cancel", args: { task: "qa" }, note: "too short a prefix" },
+      { as: SPHE, call: "editFarm:cancel", args: { task: "task-3" }, note: "an admin cancels anyone's" },
+      { as: SPHE, call: "editFarm:tasks", args: { all: true } },
+      { as: MARC, call: "editFarm:tasks", args: { all: true }, note: "not an admin: his own" },
+    ],
+  }),
+  scenario({
+    name: "farm-owner-move-retry",
+    tables: FARM_TABLES,
+    start: START,
+    steps: [
+      { as: JJ, call: "editFarm:heartbeat", args: beat("mac-1") },
+      { as: JJ, call: "editFarm:heartbeat", args: beat("mac-2", { speeds: { exportSpv: 0.01 } }) },
+      { as: JJ, call: "editFarm:create", args: task(1) },
+      { as: JJ, call: "editFarm:create", args: task(2) },
+      { as: JJ, call: "editFarm:claim", args: { machineId: "mac-2", small: true, heavy: true } },
+      { as: JJ, call: "editFarm:machine", args: { machine: "mac-2", action: "rename", name: "  Studio  " } },
+      { as: JJ, call: "editFarm:machine", args: { machine: "studio", action: "rename", name: "" }, note: "an empty name" },
+      { as: MARC, call: "editFarm:machine", args: { machine: "studio", action: "drain" }, note: "not his" },
+      { as: JJ, call: "editFarm:move", args: { task: "task-1", machine: "mac-1" }, note: "running: stopped there, pinned to mac-1" },
+      { as: JJ, call: "editFarm:move", args: { task: "task-1", machine: "nowhere" } },
+      { as: JJ, call: "editFarm:move", args: { task: "task-404", machine: "mac-1" } },
+      { as: SPHE, call: "editFarm:move", args: { task: "task-2", machine: "stu" }, note: "an admin, onto the owner's machine by part of its name" },
+      { as: JJ, call: "editFarm:machine", args: { machine: "mac-1", action: "drain" } },
+      { as: JJ, call: "editFarm:claim", args: { machineId: "mac-1", small: true, heavy: true }, note: "draining: nothing" },
+      { as: JJ, call: "editFarm:machine", args: { machine: "mac-1", action: "undrain" } },
+      { as: JJ, call: "editFarm:heartbeat", args: beat("mac-1"), note: "its name kept" },
+      { as: JJ, call: "editFarm:claim", args: { machineId: "mac-1", small: true, heavy: true } },
+      { as: MARC, call: "editFarm:heartbeat", args: beat("mac-1"), note: "Marc signs in on it: JJ's work requeued, the name gone" },
+      { as: JJ, call: "editFarm:claim", args: { machineId: "mac-1", small: true, heavy: true }, note: "not JJ's any more" },
+      { as: JJ, call: "editFarm:task", args: { task: "task-1" } },
+      { as: JJ, call: "editFarm:retry", args: { task: "task-1" }, note: "not failed" },
+      { as: JJ, call: "editFarm:cancel", args: { task: "task-1" } },
+      { as: JJ, call: "editFarm:move", args: { task: "task-1", machine: "studio" }, note: "ended: retry first" },
+      { as: JJ, call: "editFarm:retry", args: { task: "task-1" } },
+      { as: JJ, call: "editFarm:heartbeat", args: beat("mac-3", { env: "dev" }), note: "a dev Edit" },
+      { as: JJ, call: "editFarm:claim", args: { machineId: "mac-3", small: true, heavy: true }, note: "dev takes nothing" },
+      { as: JJ, call: "editFarm:heartbeat", args: beat("mac-4", { headroom: { ...HEADROOM, power: "battery" } }), note: "on battery" },
+      { as: JJ, call: "editFarm:machines", kind: "query" },
+      { as: MARC, call: "editFarm:machines", kind: "query" },
+      { as: NOBODY, call: "editFarm:machines", kind: "query", note: "without Edit" },
+      { as: SPHE, call: "editFarm:machine", args: { machine: "mac", action: "drain" }, note: "an admin: mac could be several" },
+    ],
+  }),
+  scenario({
+    name: "farm-leases-sweep",
+    tables: FARM_TABLES,
+    start: START,
+    steps: [
+      { as: JJ, call: "editFarm:heartbeat", args: beat("mac-1") },
+      { as: JJ, call: "editFarm:heartbeat", args: beat("mac-2") },
+      { as: JJ, call: "editFarm:create", args: task(1) },
+      { as: JJ, call: "editFarm:create", args: task(2, { kind: "frames", what: "Frames" }) },
+      { as: JJ, call: "editFarm:claim", args: { machineId: "mac-1", small: true, heavy: true } },
+      { as: JJ, call: "editFarm:claim", args: { machineId: "mac-2", small: true, heavy: true } },
+      { as: JJ, call: "editFarm:log", args: { machineId: "mac-1", taskId: "task-1", lines: [{ at: START + 1, line: "one" }] } },
+      { as: JJ, call: "editFarm:renew", args: { machineId: "mac-1", taskId: "task-1", progress: 0.25 }, wait: 30_000 },
+      { as: null, call: "editFarm:sweep", wait: 60_000, note: "mac-2's lease ran out: back to the queue, an attempt" },
+      { as: JJ, call: "editFarm:heartbeat", args: beat("mac-1"), wait: 30_000, note: "mac-1's lease ran out too: expired at its heartbeat" },
+      { as: JJ, call: "editFarm:task", args: { task: "task-1" } },
+      { as: JJ, call: "editFarm:claim", args: { machineId: "mac-2", small: true, heavy: true }, note: "mac-2 is down" },
+      { as: JJ, call: "editFarm:heartbeat", args: beat("mac-2") },
+      { as: JJ, call: "editFarm:claim", args: { machineId: "mac-2", small: true, heavy: true } },
+      { as: JJ, call: "editFarm:claim", args: { machineId: "mac-1", small: true, heavy: true } },
+      { as: null, call: "editFarm:sweep", wait: 200_000, note: "both run out" },
+      { as: JJ, call: "editFarm:heartbeat", args: beat("mac-1") },
+      { as: JJ, call: "editFarm:claim", args: { machineId: "mac-1", small: true, heavy: true } },
+      { as: null, call: "editFarm:sweep", wait: 200_000, note: "the third time: failed for good" },
+      { as: JJ, call: "editFarm:task", args: { task: "task-1" } },
+      { as: JJ, call: "editFarm:task", args: { task: "task-2" } },
+      { as: JJ, call: "editFarm:finish", args: { machineId: "mac-1", taskId: "task-1", ok: true }, note: "too late" },
+      { as: null, call: "editFarm:sweep", wait: 31 * 86_400_000, note: "a month on: ended tasks and their logs gone" },
+      { as: JJ, call: "editFarm:tasks", kind: "query" },
+      { as: JJ, call: "editFarm:logs", args: { task: "task-1" } },
+    ],
+  }),
+];

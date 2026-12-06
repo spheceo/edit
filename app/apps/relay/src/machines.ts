@@ -34,8 +34,12 @@
 // What the Edit side does with it (missed answers, a dropped socket, a wake, a token change) is in the server's
 // machines_line.ts.
 
-import { allow, burstKey, caller, KeysUnread, type AuthEnv } from "./auth";
+import { allow, burstKey, caller, KeysUnread, type AuthEnv, type Caller } from "./auth";
 import { backendOf, StoreUnreachable, type Area, type BackendEnv, type Kind, type Session, type SessionAuth } from "./backend";
+import { backendState, PAUSED_MESSAGE, type BackendNamespace, type BackendState } from "./db/backend";
+import type { D1 } from "./db/d1";
+import { objectSql, type ObjectStorage } from "./db/machines/sql";
+import { ALARM_MS, MachinesStore, whoOf } from "./db/machines/store";
 
 declare const WebSocketPair: { new (): { 0: WorkerSocket; 1: WorkerSocket } };
 
@@ -55,6 +59,10 @@ interface Namespace {
 export interface MachinesEnv extends AuthEnv, BackendEnv {
   /** The `Machines` Durable Object (wrangler.toml): one per environment, by the name "machines". */
   MACHINES?: Namespace;
+  /** The backend state (db/backend.ts): convex, frozen or d1. */
+  BACKEND?: BackendNamespace;
+  /** The environment's D1: a kick's denial record (db/machines/store.ts). */
+  DB?: D1;
   /** The cloud's calls a minute per person (wrangler.toml). */
   CLOUD_BURST?: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
@@ -85,11 +93,13 @@ export async function machinesRoute(request: Request, url: URL, env: MachinesEnv
   if (found instanceof Response) return found;
   if (found.kind !== "person") return json(401, { error: "Sign in to Edit." });
   const token = /^Bearer (\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1] ?? "";
+  // Which store answers (db/backend.ts): told to `Machines` with every request, so its sockets read from the same one.
+  const state = await backendState(env);
   if (url.pathname === "/v1/machines/socket") {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return json(426, { error: "Open /v1/machines/socket as a WebSocket." });
-    if (env.MACHINES === undefined || backendOf(env) === null) return json(503, { error: "The farm and remote support aren't set up on this relay yet." });
+    if (env.MACHINES === undefined || (state !== "d1" && backendOf(env) === null)) return json(503, { error: "The farm and remote support aren't set up on this relay yet." });
     const machines = env.MACHINES.get(env.MACHINES.idFromName("machines"));
-    return machines.fetch(new Request("https://machines/socket", { headers: { upgrade: "websocket", "x-edit-sub": found.sub, "x-edit-token": token } }));
+    return machines.fetch(new Request("https://machines/socket", { headers: { upgrade: "websocket", "x-edit-sub": found.sub, "x-edit-token": token, "x-edit-backend": state } }));
   }
   if (request.method !== "POST") return json(405, { error: "POST JSON to /v1/machines/call" });
   if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(413, { error: "Request too large." });
@@ -105,9 +115,17 @@ export async function machinesRoute(request: Request, url: URL, env: MachinesEnv
   if (!callable(area, kind, name)) return json(403, { error: "Only the farm's and remote support's functions Edit calls can be called." });
   const args = body.args ?? {};
   if (typeof args !== "object" || args === null || Array.isArray(args)) return json(400, { error: "args must be an object." });
+  if (env.CLOUD_BURST !== undefined && !(await env.CLOUD_BURST.limit({ key: `machines:${burstKey(request, found)}` })).success) return json(429, { error: "Too many requests at once; try again in a minute." });
+  // While the store moves (frozen), a write waits as every cloud write does (cloud.ts); reads still come from Convex.
+  if (state === "frozen" && kind === "mutation") return json(503, { error: PAUSED_MESSAGE });
+  // On D1, the farm and support are `Machines`' own (db/machines/store.ts), as the person the relay verified.
+  if (state === "d1") {
+    if (env.MACHINES === undefined) return json(503, { error: "The farm and remote support aren't set up on this relay yet." });
+    const machines = env.MACHINES.get(env.MACHINES.idFromName("machines"));
+    return machines.fetch(new Request("https://machines/call", { method: "POST", headers: { "content-type": "application/json", "x-edit-caller": callerHeader(found), "x-edit-backend": state }, body: JSON.stringify({ area, kind, name, args }) }));
+  }
   const backend = backendOf(env);
   if (backend === null) return json(503, { error: "The farm and remote support aren't set up on this relay yet." });
-  if (env.CLOUD_BURST !== undefined && !(await env.CLOUD_BURST.limit({ key: `machines:${burstKey(request, found)}` })).success) return json(429, { error: "Too many requests at once; try again in a minute." });
   try {
     return json(200, await backend.machines(area, kind as Kind, name as string, args as Record<string, unknown>, token));
   } catch (error) {
@@ -115,6 +133,9 @@ export async function machinesRoute(request: Request, url: URL, env: MachinesEnv
     throw error;
   }
 }
+
+/** The verified person as `Machines` takes them (never what the Edit sent): its ports read who's asking from this. */
+const callerHeader = (found: Extract<Caller, { kind: "person" }>) => JSON.stringify({ sub: found.sub, admin: found.admin, perms: found.perms, ...(found.name === undefined ? {} : { name: found.name }) });
 
 // --- The hub: every connection's watches (the Durable Object below is its home) -------------------------------------
 
@@ -211,6 +232,11 @@ export class Hub {
       // Already closed.
     }
     this.closed(connection);
+  }
+
+  /** Every connection closed (each Edit connects again and reads every watch fresh, machines_line.ts). */
+  closeAll(code: number, reason: string): void {
+    for (const connection of [...this.connections]) this.end(connection, code, reason);
   }
 
   private send(connection: Connection, message: Record<string, unknown>): void {
@@ -342,18 +368,39 @@ export class Hub {
   }
 }
 
+/** What `Machines` uses of its Durable Object state: its SQLite storage and alarm, and a way to hold events off. */
+export interface MachinesState {
+  storage: ObjectStorage & { getAlarm(): Promise<number | null>; setAlarm(at: number): Promise<void> };
+  blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T>;
+}
+
 /**
  * `Machines`: one per environment (idFromName "machines"), the home of every Edit's socket for the farm and remote
  * support. Its sockets aren't hibernated: it holds the store's subscriptions in memory, so it's awake while any Edit
  * is connected. When it's evicted or redeployed, every socket closes and each Edit connects again, which reads every
  * watch fresh (machines_line.ts).
+ *
+ * Which store it answers from is the backend state the relay tells it with each request (`x-edit-backend`):
+ * - convex (and frozen): Convex's own subscriptions, one client per Edit connection (backend/convex.ts);
+ * - d1: its own SQLite (db/machines/store.ts): `/call` runs the function there, a socket's watches read it and hear
+ *   every committed write, and its alarm is editFarm:sweep's minute, asked for again while there's work for it. Its
+ *   tables are made the first time it's d1, never before.
+ * When the state it's told changes, every socket closes, so each Edit reads every watch again from the store that
+ * answers now.
  */
 export class Machines {
   private readonly hub: Hub;
+  /** The backend state the relay last told it (null: not told since it started). */
+  private mode: BackendState | null = null;
+  private store: MachinesStore | null = null;
 
-  constructor(_state: unknown, env: MachinesEnv) {
+  constructor(
+    private readonly state: MachinesState,
+    private readonly env: MachinesEnv,
+  ) {
     this.hub = new Hub({
       session: (auth) => {
+        if (this.mode === "d1") return this.ours().session(auth);
         const backend = backendOf(env);
         if (backend === null) throw new Error("no store");
         return backend.session(auth);
@@ -365,7 +412,47 @@ export class Machines {
     });
   }
 
+  /** The store on its own SQLite, its tables made or brought up to date the first time. */
+  private ours(): MachinesStore {
+    if (this.store === null) {
+      const store = new MachinesStore(objectSql(this.state.storage), { ...(this.env.DB === undefined ? {} : { d1: this.env.DB }) });
+      store.migrate();
+      this.store = store;
+    }
+    return this.store;
+  }
+
+  /** The backend state the relay says answers now; a change closes every socket (each reads again from the new one). */
+  private told(request: Request): void {
+    const said = request.headers.get("x-edit-backend");
+    const mode: BackendState = said === "d1" || said === "frozen" ? said : "convex";
+    const before = this.mode;
+    this.mode = mode;
+    if (before !== null && (before === "d1") !== (mode === "d1")) this.hub.closeAll(1012, "Edit's cloud moved: connect again.");
+  }
+
+  /** The sweep's alarm, asked for while there's work it may have to do (a lease, an ended task, a kick to finish). */
+  private async arm(): Promise<void> {
+    if (this.store === null || !this.store.wantsAlarm()) return;
+    if ((await this.state.storage.getAlarm()) === null) await this.state.storage.setAlarm(Date.now() + ALARM_MS);
+  }
+
+  async alarm(): Promise<void> {
+    // Only while the farm is the object's own: before the switch (and once told it's not), Convex's cron sweeps.
+    if (this.mode !== null && this.mode !== "d1") return;
+    if (this.store === null && this.mode === null) {
+      const made = this.state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'editTasks'").toArray();
+      if (made.length === 0) return;
+    }
+    const swept = await this.ours().alarm();
+    if (swept.expired > 0 || swept.removed > 0) console.log(JSON.stringify({ machines: "sweep", ...swept }));
+    await this.arm();
+  }
+
   async fetch(request: Request): Promise<Response> {
+    const path = new URL(request.url).pathname;
+    this.told(request);
+    if (path === "/call") return this.call(request);
     const sub = request.headers.get("x-edit-sub") ?? "";
     const token = request.headers.get("x-edit-token") ?? "";
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket" || sub === "" || token === "") return json(400, { error: "Machines takes the relay's sockets only." });
@@ -389,6 +476,27 @@ export class Machines {
     server.addEventListener("close", () => this.hub.closed(connection));
     server.addEventListener("error", () => this.hub.closed(connection));
     return new Response(null, { status: 101, webSocket: client } as ResponseInit);
+  }
+
+  /** One function on the object's own store (d1 only), as the person the relay verified (`x-edit-caller`). */
+  private async call(request: Request): Promise<Response> {
+    if (this.mode !== "d1") return json(409, { error: "The farm and remote support are Convex's until the switch." });
+    let who: ReturnType<typeof whoOf> | null;
+    let body: { area?: unknown; kind?: unknown; name?: unknown; args?: unknown };
+    try {
+      const said = JSON.parse(request.headers.get("x-edit-caller") ?? "null") as { sub?: unknown; admin?: unknown; perms?: unknown; name?: unknown } | null;
+      who = said !== null && typeof said.sub === "string" ? whoOf({ sub: said.sub, admin: said.admin === true, perms: Array.isArray(said.perms) ? said.perms.filter((one): one is string => typeof one === "string") : [], ...(typeof said.name === "string" ? { name: said.name } : {}) }) : null;
+      body = (await request.json()) as typeof body;
+    } catch {
+      return json(400, { error: "Send the caller and a JSON call." });
+    }
+    const { area, kind, name } = body;
+    if (!callable(area, kind, name) || typeof body.args !== "object" || body.args === null || Array.isArray(body.args)) return json(403, { error: "Only the farm's and remote support's functions Edit calls can be called." });
+    const store = this.ours();
+    if (kind === "mutation") await store.numbers();
+    const answer = await store.call(area, kind as Kind, name as string, body.args as Record<string, unknown>, who);
+    if (kind === "mutation") await this.arm();
+    return json(200, answer);
   }
 }
 

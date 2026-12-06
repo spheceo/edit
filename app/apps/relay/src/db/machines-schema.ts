@@ -4,7 +4,8 @@
 import { index, integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import { cjson } from "./cjson-column";
-export { changes } from "./tables";
+export { changes, convexTableNumbers } from "./tables";
+export * from "./machines-tables";
 
 export const editMachines = sqliteTable("editMachines", {
   _id: text("_id").primaryKey(),

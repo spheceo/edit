@@ -283,5 +283,9 @@ proven way back.
 - [ ] How Repack, Writer desktop and writer-relay call Convex (not on mandalorian).
 - [ ] Whether the relay and the accounts Worker are in the same Cloudflare account (to share one D1 database).
 - [ ] How the preparatory nightly's relay pushes farm and support updates while Convex is still the store.
-- [ ] Whether one `Machines` object keeps up with every machine's heartbeats and a 1000-chunk split (benchmark).
+- [x] Whether one `Machines` object keeps up with every machine's heartbeats and a 1000-chunk split (benchmark).
+  It does (`bun scripts/d1/bench-machines.ts`, the object in local workerd): a heartbeat ~0.7 ms, 60 machines' at
+  once ~40–70 ms a round of the 15 s between them, ~9 ms each with 1000 chunks waiting; the split in one transaction
+  ~235 ms, a chunk claim ~1.5 ms, a chunk finish ~67 ms while ~800 wait (it places the owner's queue again, as
+  Convex does), cancelling the rest ~185 ms. Watch the finish if exports grow past 1000 chunks.
 - [ ] Confirm in the Convex dashboard which plan each team is on, and where the $20 limit applies.

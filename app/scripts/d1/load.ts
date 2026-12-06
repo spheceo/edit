@@ -8,6 +8,7 @@ import { decode } from "../../apps/relay/src/db/ids";
 import { local, type R2Like } from "../../apps/relay/src/db/local";
 import { insertOf, lineDifferences, lineOf, rowOf, SCHEMA, type Sql } from "../../apps/relay/src/db/rows";
 import { checkIdentifiers } from "./ids";
+import { remoteTarget, type RemoteEnvironment } from "./remote";
 import { exportOf, readSnapshot, sha256, type Environment, type Snapshot } from "./snapshot";
 
 /**
@@ -19,6 +20,7 @@ import { exportOf, readSnapshot, sha256, type Environment, type Snapshot } from 
  *
  *   bun scripts/d1/load.ts --from dev --persist-to ~/.edit-mig-d1       # export dev (read only), load, diff
  *   bun scripts/d1/load.ts --snapshot <unzipped export> [--persist-to <dir>]
+ *   bun scripts/d1/load.ts --from dev --to dev        # into dev's deployed D1 and R2 (remote.ts): the pre-copy
  *
  * Into a local D1 and R2 (Miniflare, as `wrangler --local`: see
  * apps/relay/src/db/local.ts); with no --persist-to, a fresh one under the
@@ -181,7 +183,9 @@ if (import.meta.main) {
   const started = Date.now();
   const snapshot = from !== undefined ? exportOf(from, work) : readSnapshot(given as string);
   console.log(`Snapshot: ${snapshot.dir} (${[...snapshot.tables.values()].reduce((sum, lines) => sum + lines.length, 0)} documents, ${snapshot.files.length} files).`);
-  const target = await local(persist === undefined ? {} : { persistTo: persist });
+  const to = option("--to") as RemoteEnvironment | undefined;
+  if (to !== undefined && to !== "dev") throw new Error("--to takes dev only: prod's D1 is filled at the switch.");
+  const target = to !== undefined ? await remoteTarget(to) : await local(persist === undefined ? {} : { persistTo: persist });
   try {
     const counts = await load(snapshot, target);
     console.log(`Loaded in ${((Date.now() - started) / 1000).toFixed(1)} s: ${Object.entries(counts).filter(([, n]) => n > 0).map(([name, n]) => `${name} ${n}`).join(", ")}.`);
@@ -190,8 +194,10 @@ if (import.meta.main) {
       console.error(`The diff isn't empty (${differences.length}):\n  ${differences.slice(0, 60).join("\n  ")}`);
       process.exitCode = 1;
     } else console.log("Diff: empty (every row field by field, every table number, every file by SHA-256 and size).");
-    const ids = await checkIdentifiers(snapshot, target);
-    if (ids.problems.length > 0) {
+    // Asked locally (a call each, thousands): a deployed copy is the same rows, which the diff has just shown.
+    const ids = to === undefined ? await checkIdentifiers(snapshot, target) : null;
+    if (ids === null) console.log("Identifiers: asked on a local load of the same snapshot, not here.");
+    else if (ids.problems.length > 0) {
       console.error(`Identifiers that didn't survive (${ids.problems.length}):\n  ${ids.problems.slice(0, 60).join("\n  ")}`);
       process.exitCode = 1;
     } else console.log(`Identifiers: every one found again (${Object.entries(ids.counts).map(([name, n]) => `${name} ${n}`).join(", ")}).`);

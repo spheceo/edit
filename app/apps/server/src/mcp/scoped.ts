@@ -1,8 +1,13 @@
 // JSON-RPC for the tools attached to one Ideas, Thumbnail or Script session.
+// During initialization, offer the default protocol version when the client
+// leaves it out or requests one these tools do not support.
 // Each workspace supplies its own tools and errors. The public MCP server owns
 // external client sessions and runs its batches in order.
 import { empty, json } from "../http/errors.ts";
 import { readJson, type RouteContext } from "../http/router.ts";
+
+const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
+const PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26", DEFAULT_PROTOCOL_VERSION];
 
 type Server = "Ideas" | "Thumbnails" | "Writer";
 type ToolResult = { content: unknown[]; isError?: boolean };
@@ -23,12 +28,14 @@ export async function answerScoped(
   const failure = (code: number, message: string) => ({ jsonrpc: "2.0", id, error: { code, message } });
 
   switch (method) {
-    case "initialize":
+    case "initialize": {
+      const requested = params?.protocolVersion;
       return reply({
-        protocolVersion: typeof params?.protocolVersion === "string" ? params.protocolVersion : "2025-06-18",
+        protocolVersion: typeof requested === "string" && PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION,
         capabilities: { tools: {} },
         serverInfo: { name: server.toLowerCase(), version: "1" },
       });
+    }
     case "ping":
       return reply({});
     case "tools/list":

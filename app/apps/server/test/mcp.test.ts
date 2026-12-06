@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 
+import { respond } from "../src/http/server.ts";
 import { dispatch, ADDON_TOOLS, INSTRUCTIONS, registerTool, targetProject, text, toolReference, TOOLS, toolsFor } from "../src/mcp/index.ts";
 import { handlerFor, unregisterTool, unregistered } from "../src/mcp/registry.ts";
+import { buildRouter } from "../src/routes.ts";
 import { stableStringify } from "../src/stable.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
@@ -72,6 +74,45 @@ test("JSON-RPC: initialize, ping, tools/list, notifications and unknown methods"
     });
     const listed = (await dispatch(app, { id: 4, method: "tools/list" }, null)) as { result: { tools: unknown[] } };
     expect(listed.result.tools).toEqual(toolsFor());
+  } finally {
+    cleanup();
+  }
+});
+
+test("workspace MCP routes initialize and ping after the session ends, and refuse its tools", async () => {
+  const { app, cleanup } = fixtureHome("workspace-mcp");
+  const router = buildRouter();
+  const routes = [
+    ["ideas", "ideas", "This run has ended."],
+    ["thumbnails", "thumbnails", "This turn has ended."],
+    ["writer", "writer", "This build has ended."],
+    ["writer-turn", "writer", "This turn has ended."],
+  ] as const;
+  try {
+    for (const [path, name, ended] of routes) {
+      const host = "127.0.0.1:7700";
+      const send = async (value: unknown) => (await respond(app, router, new Request(`http://${host}/mcp/${path}/ended`, {
+        method: "POST",
+        headers: { host, "content-type": "application/json" },
+        body: JSON.stringify(value),
+      }), null))!;
+      const batch = await send([
+        { id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } },
+        { method: "notifications/initialized" },
+        { id: 2, method: "ping" },
+        { id: 3, method: "tools/list" },
+        { id: 4, method: "tools/call" },
+      ]);
+      expect(batch.status).toBe(200);
+      expect(await batch.json()).toEqual([
+        { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name, version: "1" } } },
+        { jsonrpc: "2.0", id: 2, result: {} },
+        { jsonrpc: "2.0", id: 3, error: { code: -32001, message: ended } },
+        { jsonrpc: "2.0", id: 4, error: { code: -32001, message: ended } },
+      ]);
+      expect((await send({ method: "tools/call" })).status).toBe(202);
+      expect(await (await send({ id: 5, method: "ping" })).json()).toEqual({ jsonrpc: "2.0", id: 5, result: {} });
+    }
   } finally {
     cleanup();
   }

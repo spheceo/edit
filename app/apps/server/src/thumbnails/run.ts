@@ -32,6 +32,7 @@ import * as render from "./render.ts";
 import { sizeOf } from "./size.ts";
 import { THIS_MACHINE } from "../machine.ts";
 import * as youtube from "../youtube.ts";
+import { answerScoped, textResult } from "../mcp/scoped.ts";
 
 export const AT_ONCE = 2;
 const SENT_TURNS = 14;
@@ -1134,29 +1135,13 @@ async function work(context: Context, id: string, asked: string, given: string[]
   }
 }
 
-/** The MCP answer to one JSON-RPC message, on the thumbnail tools. */
-export async function answerTo(token: string, message: unknown): Promise<unknown> {
-  if (typeof message !== "object" || message === null) return null;
-  const { id, method, params } = message as { id?: unknown; method?: unknown; params?: Record<string, unknown> };
-  const reply = (result: unknown) => ({ jsonrpc: "2.0", id, result });
-  const failure = (code: number, text: string) => ({ jsonrpc: "2.0", id, error: { code, message: text } });
-  switch (method) {
-    case "initialize":
-      return reply({ protocolVersion: typeof params?.protocolVersion === "string" ? params.protocolVersion : "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "thumbnails", version: "1" } });
-    case "ping":
-      return reply({});
-    case "tools/list":
-      return sessions.has(token) ? reply({ tools: [...TOOLS, ...graphics.TOOLS, ...(sessions.get(token)!.place === null ? [] : lanes.toolsFor("thumbnails"))] }) : failure(-32001, "This turn has ended.");
-    case "tools/call": {
-      if (!sessions.has(token)) return id === undefined ? null : failure(-32001, "This turn has ended.");
-      const name = typeof params?.name === "string" ? params.name : "";
-      const args = (typeof params?.arguments === "object" && params.arguments !== null ? params.arguments : {}) as Args;
-      const [text, refused] = await call(token, name, args);
-      return reply({ content: [{ type: "text", text }], isError: refused });
-    }
-    default:
-      return id === undefined ? null : failure(-32601, `Thumbnails has no method ${String(method)}.`);
-  }
+/** The MCP answer for this thumbnails session. */
+export function answerTo(token: string, message: unknown): Promise<unknown> {
+  const session = sessions.get(token);
+  return answerScoped(message, "Thumbnails", "This turn has ended.", session === undefined ? undefined : {
+    tools: () => [...TOOLS, ...graphics.TOOLS, ...(session.place === null ? [] : lanes.toolsFor("thumbnails"))],
+    call: async (name, args) => textResult(await call(token, name, args)),
+  });
 }
 
 /** How a thumbnail turn works and what its tools do; how a channel's thumbnails look is its Thumbnails lane alone. */

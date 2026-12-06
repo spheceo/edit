@@ -21,8 +21,8 @@ import type { App } from "../app.ts";
 import * as agentLibrary from "../agent_library.ts";
 import * as diag from "../diag.ts";
 import * as lanes from "../lanes.ts";
-import { empty, json } from "../http/errors.ts";
-import { readJson, type Router } from "../http/router.ts";
+import type { Router } from "../http/router.ts";
+import { answerScoped, scopedRequest } from "../mcp/scoped.ts";
 import { native } from "../native/index.ts";
 import * as otherProjects from "../other_projects.ts";
 import { join, parent } from "../paths.ts";
@@ -113,43 +113,23 @@ const TOOLS = [
 
 /** The tools' MCP endpoint (JSON-RPC over HTTP, JSON answers), one turn per token. */
 export function routes(router: Router<App>): void {
-  router.post("/mcp/writer-turn/{token}", async (context) => {
-    const token = context.params.token ?? "";
-    const body = await readJson<unknown>(context);
-    const answers = (await Promise.all((Array.isArray(body) ? body : [body]).map((message) => answerTo(token, message, context.app)))).filter((one) => one !== null);
-    if (answers.length === 0) return empty(202);
-    return json(Array.isArray(body) ? answers : answers[0]);
-  });
+  router.post("/mcp/writer-turn/{token}", (context) => scopedRequest(context, answerTo));
 }
 
 /** One JSON-RPC message to a turn's tools, answered (null for a notification). */
-export async function answerTo(token: string, message: unknown, app?: App): Promise<unknown> {
-  if (typeof message !== "object" || message === null) return null;
-  const { id, method, params } = message as { id?: unknown; method?: unknown; params?: Record<string, unknown> };
-  const reply = (result: unknown) => ({ jsonrpc: "2.0", id, result });
-  const failure = (code: number, text: string) => ({ jsonrpc: "2.0", id, error: { code, message: text } });
+export function answerTo(token: string, message: unknown, app?: App): Promise<unknown> {
   const session = sessions.get(token);
-  switch (method) {
-    case "initialize":
-      return reply({ protocolVersion: typeof params?.protocolVersion === "string" ? params.protocolVersion : "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "writer", version: "1" } });
-    case "ping":
-      return reply({});
-    case "tools/list":
-      return session === undefined ? failure(-32001, "This turn has ended.") : reply({ tools: toolsOf(session) });
-    case "tools/call": {
-      if (session === undefined) return id === undefined ? null : failure(-32001, "This turn has ended.");
-      const name = typeof params?.name === "string" ? params.name : "";
-      const args = (typeof params?.arguments === "object" && params.arguments !== null ? params.arguments : {}) as Args;
+  return answerScoped(message, "Writer", "This turn has ended.", session === undefined ? undefined : {
+    tools: () => toolsOf(session),
+    async call(name, args) {
       try {
-        return reply({ content: await call(session, name, args, app) });
+        return { content: await call(session, name, args, app) };
       } catch (error) {
         diag.warn("writer", `${session.id}: ${name} failed: ${diag.messageOf(error)}`);
-        return reply({ content: [{ type: "text", text: diag.messageOf(error) }], isError: true });
+        return { content: [{ type: "text", text: diag.messageOf(error) }], isError: true };
       }
-    }
-    default:
-      return id === undefined ? null : failure(-32601, `Writer has no method ${String(method)}.`);
-  }
+    },
+  });
 }
 
 const said = (value: string): Content[] => [{ type: "text", text: value }];

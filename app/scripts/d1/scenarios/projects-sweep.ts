@@ -23,6 +23,8 @@ s.uploaded(SPHE, projectJson("fresh", 1), "an upload from an hour before the swe
 at({ as: null, call: "edit:sweepUploads", internal: true, args: { cutoff: START + 4_500, paginationOpts: { numItems: 2, cursor: null } }, wait: DAY, note: "a page of two, and two before the cutoff: done" });
 at({ as: null, call: "edit:sweepUploads", internal: true, args: { cutoff: START + 8_500, paginationOpts: { numItems: 2, cursor: null } }, note: "a page of two, and three before the cutoff: the next set off" });
 at({ as: null, call: "edit:sweepUploads", internal: true, args: { cutoff: "yesterday" }, note: "the cutoff isn't a number" });
+at({ as: null, call: "edit:sweepUploads", internal: true, args: { paginationOpts: { numItems: 2, cursor: null, pageSize: 3 } }, note: "a page option Convex doesn't take" });
+at({ as: null, call: "edit:sweepUploads", internal: true, args: { paginationOpts: { numItems: 2 } }, note: "no cursor" });
 at({ as: null, call: "edit:sweepUploads", internal: true, args: { cutoff: START + DAY - 3_600_000 }, note: "made before an hour before now" });
 at({ as: null, call: "edit:sweepUploads", internal: true, note: "a day ago: nothing more" });
 at({ as: SPHE, call: "edit:getProject", args: { projectId: "p1" } });

@@ -362,6 +362,8 @@ const sweepUploads: Port = {
     const cutoff = arg(args, "cutoff", "number", true) ?? ctx.now() - ORPHAN_MS;
     const opts = args.paginationOpts as { numItems?: unknown; cursor?: unknown } | undefined;
     if (opts !== undefined && (typeof opts !== "object" || opts === null || typeof opts.numItems !== "number" || (opts.cursor !== null && typeof opts.cursor !== "string"))) throw new ArgsError("Value does not match validator. Path: .paginationOpts");
+    // Convex's `paginationOptsValidator` takes these and no other.
+    if (opts !== undefined) only(opts as Record<string, unknown>, ["numItems", "cursor", "endCursor", "id", "maximumRowsRead", "maximumBytesRead"]);
     // The bytes go through the bodies' store, or the stored files' (the relay's own jobs have only that).
     const store = ctx.bodies?.store ?? ctx.files;
     if (store === undefined) throw new Error("The sweep needs the bodies' store.");

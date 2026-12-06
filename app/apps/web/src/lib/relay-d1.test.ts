@@ -599,6 +599,12 @@ describe("projects, locks and bodies on D1", () => {
     vi.spyOn(console, "error").mockImplementationOnce(() => {});
     await expect(answerOf("edit:acquireLock", "mutation", ctx(always), { projectId: "elsewhere", holder: "Mac B" })).rejects.toThrow(`changed ${TRIES} times`);
     expect(await d1.db.prepare('SELECT 1 FROM "editLocks" WHERE "projectId" = ?').bind("elsewhere").first()).toBeNull();
+    // Through the relay, giving up (or D1 failing) is a 502 Edit asks again after, as Convex unreachable is.
+    vi.spyOn(console, "error").mockImplementationOnce(() => {});
+    const env = { ...(await onBackend("d1")), DB: always } as unknown as Env;
+    const relayed = await call(env, "edit:acquireLock", { projectId: "elsewhere", holder: "Mac B" });
+    expect(relayed.code).toBe(502);
+    expect(String((relayed as unknown as { error: string }).error)).toContain(`changed ${TRIES} times`);
   });
 
   it("the relay's own project checks read D1 on d1 and Convex otherwise; internal functions answer no client", async () => {
@@ -636,6 +642,32 @@ describe("projects, locks and bodies on D1", () => {
     expect(got.value).toMatchObject({ rev: 1, bodySize: 15 });
     // An id that was never stored (uploaded to Convex after the last copy) is missing, and Edit's next save uploads here.
     expect((await commit(env, "copied", encode(STORAGE, bytesOf(91)), 1)).errorData).toMatchObject({ code: "missing_body" });
+  });
+
+  it("refuses, past Convex's checks, a commit of someone else's upload or of one past its attach window; a copied one has neither", async () => {
+    const { objects } = bucket();
+    const env = await onBackend("d1");
+    const stored = async (n: number, by: string | null, age: number) => {
+      const id = encode(STORAGE, bytesOf(n));
+      await d1.db.prepare('INSERT INTO "_storage" ("_id", "_creationTime", "sha256", "size", "contentType", "internalId", "key", "uploadedBy", "projectId", "attachedAt") VALUES (?, ?, ?, 2, ?, ?, ?, ?, NULL, NULL)').bind(id, Date.now() - age, "x", "application/json", `uuid-${n}`, bodyKey(id), by).run();
+      objects.set(bodyKey(id), "{}");
+      return id;
+    };
+    // Another person's upload URL is theirs alone: the URL was the grant, and only to them.
+    const theirs = await stored(100, "person-o", 60_000);
+    expect((await commit(env, "window", theirs, 0)).errorData).toMatchObject({ code: "invalid", message: "That upload is someone else's." });
+    // One's own, but older than a commit follows its upload: gone, as Convex's sweep would have made it; Edit uploads again.
+    const stale = await stored(101, "person-t", ATTACH_MS + 1);
+    expect((await commit(env, "window", stale, 0)).errorData).toMatchObject({ code: "missing_body" });
+    const fresh = await stored(102, "person-t", ATTACH_MS - 60_000);
+    expect((await commit(env, "window", fresh, 0)).value).toEqual({ rev: 1 });
+    // A body copied from Convex has no uploader: anyone who may work on the project commits it, until the sweep takes it.
+    const copied = await stored(103, null, ATTACH_MS + 60_000);
+    const lock = await call(env, "edit:acquireLock", { projectId: "window", holder: "Mac A" });
+    expect((await commit(env, "window", copied, 1, lock.value!.token!)).value).toEqual({ rev: 2 });
+    // Both are checked where Convex checks the body is there (before the lease): someone else's upload over a live lease is `invalid`, an admin's too.
+    const other = await stored(104, "person-o", 60_000);
+    expect((await call(env, "edit:commitProject", { projectId: "window", storageId: other, baseRev: 2, name: "w", holder: "Mac B", summary: { style: "bodycam" } }, ADMIN)).errorData).toMatchObject({ code: "invalid" });
   });
 
   it("sweeps day-old uploads no project kept, once a day and only on D1", async () => {

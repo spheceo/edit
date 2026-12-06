@@ -5,7 +5,7 @@ import { create } from "zustand";
 
 import { note, routeOf } from "./diagnostics";
 import type { ExportOptions } from "./exporting";
-import type { Patch } from "./patch";
+import type { Patch } from "@edit/types/patch";
 import type { PlaybackStatus } from "./store";
 import type { Creator, DriveFile, MediaStatus, Project, ProjectSummary, ScriptJob, Style } from "./types";
 

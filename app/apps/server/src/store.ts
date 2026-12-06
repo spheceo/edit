@@ -32,7 +32,7 @@ import { canonical, extension, fileStem, join } from "./paths.ts";
 import { duration, enforceAboveBlurs, footageMedia, newProject } from "./project.ts";
 import { asSerdeRead, jsonForSerde, unchangingJson } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
-import * as patches from "./patch.ts";
+import * as patches from "@edit/types/patch";
 
 export { nextFileId, nowMs, writeAtomic } from "./files.ts";
 

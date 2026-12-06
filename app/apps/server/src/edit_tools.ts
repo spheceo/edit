@@ -93,7 +93,7 @@ import * as scriptComments from "./script_comments.ts";
 import * as sfx from "./sfx.ts";
 import { compareKeys, stableStringify } from "./stable.ts";
 import { agentView, isSubtitled, revisionConflict, UpdateError, type Live, type Store } from "./store.ts";
-import * as patches from "./patch.ts";
+import * as patches from "@edit/types/patch";
 import * as framePicks from "./frame_picks.ts";
 import * as frameCompare from "./frame_compare.ts";
 import * as jobs from "./jobs.ts";

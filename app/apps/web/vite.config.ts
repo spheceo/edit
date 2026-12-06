@@ -158,13 +158,13 @@ function httpRedirect(secureName: string): Plugin {
  * src/lib holds the app's live singletons (preview engine, playhead, stores,
  * the events socket) and src/engine the WASM build. Hot-swapping them leaves
  * two copies alive (a reset timeline zoom, a detached preview), so reload the
- * page instead. Components still Fast Refresh.
+ * page instead. Shared project patches follow the same rule. Components still Fast Refresh.
  */
 function reloadOnCoreChange(): Plugin {
   return {
     name: "edit-reload-on-core-change",
     handleHotUpdate({ file, server }) {
-      if (!/\/src\/(lib|engine)\//.test(file)) return;
+      if (!/\/src\/(lib|engine)\/|\/packages\/edit-types\/src\/patch\.ts$/.test(file)) return;
       server.ws.send({ type: "full-reload" });
       return [];
     },

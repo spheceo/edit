@@ -5,8 +5,6 @@
 // added or changed, the ids removed and, when it moved, the new order.
 // Applying keeps everything unchanged as it was (the same objects), which the
 // UI's undo history shares.
-//
-// The same file is apps/web/src/lib/patch.ts (a test checks they match).
 
 export interface ListPatch {
   /** Items added or changed (whole). */

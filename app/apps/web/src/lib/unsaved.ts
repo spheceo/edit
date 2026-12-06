@@ -6,7 +6,7 @@
 // IndexedDB, not localStorage: a patch of a long edit can run to megabytes.
 // Storage that's blocked or full answers false or null, never throws.
 
-import type { Patch } from "./patch";
+import type { Patch } from "@edit/types/patch";
 
 export interface Unsaved {
   id: string;

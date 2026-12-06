@@ -10,7 +10,7 @@ import { type Help, useRemoteHelp } from "../components/RemoteHelp";
 import { note } from "./diagnostics";
 import { validateProject } from "./edit";
 import { perFrame } from "./frame";
-import * as patches from "./patch";
+import * as patches from "@edit/types/patch";
 import { shareProject } from "./project-sharing";
 import { readSetting, writeSetting } from "./storage";
 import { heardPing, heardTeam } from "./team";

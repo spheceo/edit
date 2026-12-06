@@ -17,7 +17,7 @@ import * as mapTiles from "../map_tiles.ts";
 import { isBug, panicResponse } from "../guard.ts";
 import * as mcp from "../mcp/index.ts";
 import * as notices from "../notices.ts";
-import * as patches from "../patch.ts";
+import * as patches from "@edit/types/patch";
 import * as relay from "../relay.ts";
 import { staticAsset } from "./assets.ts";
 import { compressed } from "./compress.ts";

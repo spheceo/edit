@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
-import * as fs from "node:fs";
 
-import { apply, diff, empty } from "../src/patch.ts";
+import { apply, diff, empty } from "@edit/types/patch";
 
 const clip = (id: string, start: number) => ({ id, track: "v", start, duration: 10 });
 
@@ -42,10 +41,4 @@ test("a new order is sent when items moved, and a patch that doesn't fit is refu
   expect(apply(before, patch)).toEqual(after);
   expect(() => apply({ clips: [clip("c9", 0)] }, patch)).toThrow("clips's new order doesn't match its items");
   expect(() => apply(before, { set: {}, unset: [], lists: { clips: { put: [{}], remove: [] } } })).toThrow("has no id");
-});
-
-test("the UI's copy is the same file", () => {
-  const server = fs.readFileSync(`${import.meta.dir}/../src/patch.ts`, "utf8");
-  const web = fs.readFileSync(`${import.meta.dir}/../../web/src/lib/patch.ts`, "utf8");
-  expect(web).toBe(server);
 });

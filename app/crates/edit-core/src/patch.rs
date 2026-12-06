@@ -1,4 +1,4 @@
-//! Project patches, as the page makes them (apps/web/src/lib/patch.ts): the
+//! Project patches, as the page makes them (packages/edit-types/src/patch.ts): the
 //! top-level fields set and removed, and for a list of things with ids the
 //! ones put (changed in place, new ones at the end), removed, and the new
 //! order when it moved. Edit.app's window and the page's engine both take the

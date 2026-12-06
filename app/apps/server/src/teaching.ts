@@ -95,14 +95,52 @@ const SPEAKER = /^\s*[A-Z][A-Za-z .'-]{0,30}:\s+\S/u;
  * subtitle file (most of its lines times, or a speaker and their words) rather
  * than rules. The house's guides have at most 2% of such lines.
  */
-export function lessonRefusal(text: string, lane: keyof typeof PART_MOST, part: boolean, most: number): string | null {
-  if (text.length > most) return `at most ${most.toLocaleString("en-US")} characters (this is ${text.length.toLocaleString("en-US")}): ${part ? "keep the part to its rules, not their history" : "a line or two, in the person's words (a longer part, read when needed, takes a note)"}`;
+export function lessonRefusal(text: string, lane: keyof typeof PART_MOST, part: boolean, most: number, before?: number): string | null {
+  if (text.length > most) {
+    const n = (value: number) => value.toLocaleString("en-US");
+    const over = text.length - most;
+    // A change is held to the whole lesson as it reads after it (#106, Dec 6: "at most 400 characters (this is 437)" on a
+    // one-line change read as the change being 437): what was there, what the change adds, the total, and by how much.
+    const counted =
+      before === undefined
+        ? `this is ${n(text.length)}, over by ${n(over)}`
+        : `the whole lesson after a change counts: ${n(before)} there now ${text.length >= before ? "+" : "−"} ${n(Math.abs(text.length - before))} from this change = ${n(text.length)}, over by ${n(over)}`;
+    const how = part ? "keep the part to its rules, not their history" : before === undefined ? "a line or two, in the person's words (a longer part, read when needed, takes a note)" : "shorten the new words, or take out ones the lesson no longer needs in the same change";
+    // A memory is short, so what it would read is shown to be cut down; a part's is too long to repeat.
+    return `at most ${n(most)} characters (${counted}): ${how}${part || before === undefined ? "" : `. As changed it would read:\n${text}`}`;
+  }
   if (!part || text.length <= GUIDE_FROM) return null;
   const lines = text.split("\n").filter((line) => line.trim() !== "");
   const stamped = lines.filter((line) => STAMP.test(line)).length;
   const spoken = lines.filter((line) => SPEAKER.test(line)).length;
   if (lines.length >= 20 && (stamped >= lines.length / 4 || spoken >= (lines.length * 2) / 5)) return `that reads as a transcript, not a ${lane === "edit" ? "part of the edit" : "guide"}: keep the rules it teaches, in a few lines each, never the words said in a video`;
   return null;
+}
+
+/**
+ * What a remember with `dry_run` answers, nothing kept (#106, Dec 6: a change was refused twice for its length and
+ * once for a clash before it was kept, each a retry in the dark): the lesson as it would read, its length against
+ * its most, why it would be refused, and what it would clash with.
+ */
+export function dryRun(name: string, text: string, most: number, before: string | undefined, refused: string | null, clashes: string): string {
+  const n = (value: number) => value.toLocaleString("en-US");
+  const length = `${n(text.length)} of at most ${n(most)} characters${before === undefined ? "" : `; ${n(before.length)} now`}`;
+  return [`Dry run, nothing kept. ${name} would read (${length}):`, text, "", `Length: ${refused === null ? "fits" : `refused: ${refused.split("\n")[0]}`}`, `Clashes with what's taught: ${clashes}`].join("\n");
+}
+
+/**
+ * The words of a note that read as a rule for every video, or null (#105, Dec 6: a review round's "make it a default
+ * that we always have a riser before a cut-in" and "this applies everywhere and for all future projects" were fixed
+ * and marked done, and nothing said they were never taught).
+ */
+export function readsAsRule(text: string): string | null {
+  const found = /\b(?:always|never(?! mind)|by default|(?:a|the|our) default|make (?:it|this|that) (?:a )?(?:default|rule|standard)|as a rule|from now on|going forward|in (?:the )?future|(?:all|every|any|each) (?:future |other |of our |our )?(?:videos?|projects?|edits?|episodes?)|every time|everywhere)\b/iu.exec(text);
+  if (found === null) return null;
+  // The sentence it's in, short.
+  const from = Math.max(0, text.lastIndexOf(".", found.index) + 1, text.lastIndexOf("\n", found.index) + 1);
+  const ends = [".", "\n", "!", "?"].map((mark) => text.indexOf(mark, found.index)).filter((at) => at >= 0);
+  const sentence = text.slice(from, ends.length === 0 ? text.length : Math.min(...ends) + 1).replace(/\s+/gu, " ").trim();
+  return sentence.length > 160 ? `${sentence.slice(0, 159)}…` : sentence;
 }
 
 /** The `change` argument every remember takes, as its schema says it. */
@@ -112,6 +150,9 @@ export const CHANGE_ARG = {
   description: 'Instead of text, to change part of a lesson that\'s there (any length, a guide brought over whole too; read a part with read_skill first): [{old: its exact words now, found once; new: what they become, "" takes them out}]. The rest stays word for word.',
   items: { type: "object", properties: { old: { type: "string" }, new: { type: "string" } }, required: ["old", "new"] },
 };
+
+/** The `dry_run` argument every remember takes. */
+export const DRY_RUN_ARG = { type: "boolean", description: "true: keep nothing; answer the lesson as it would read, its length against its most, and any clash with what's taught" };
 
 /**
  * A round of feedback applied, kept whole when asked (Sphe, Nov 20: "you've

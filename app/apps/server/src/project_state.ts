@@ -528,6 +528,8 @@ export interface FeedbackNote {
   status: string;
   replies: { author: string; text: string }[];
   fix: string | null;
+  /** The summaries its fix had before it was marked done again, oldest first (#112). */
+  earlier: { summary: string; at: number }[];
 }
 
 /** `id`'s notes, read only: the review's (its open ones first in time) and the team's own in Edit. Nothing is taken. */
@@ -557,6 +559,7 @@ export async function feedbackOf(app: App, id: string): Promise<FeedbackNote[]> 
       status: note.status !== "open" ? note.status : note.fix !== null ? "fixed here, not shared yet" : note.unfixed !== null ? `left open: ${note.unfixed}` : "open",
       replies: notes.filter((reply) => reply.reply_to === note.id).map((reply) => ({ author: reply.author ?? "", text: reply.text })),
       fix: note.fix?.summary ?? null,
+      earlier: reviews.earlierOf(app.store.home, note.id),
     }));
   if (cloud.enabled()) {
     try {
@@ -571,6 +574,7 @@ export async function feedbackOf(app: App, id: string): Promise<FeedbackNote[]> 
           status: note.status === "left" ? `left open: ${note.reason ?? ""}` : note.status === "sent" ? "with the agent" : note.status === "queued" ? "open" : note.status,
           replies: [],
           fix: note.fix?.summary ?? null,
+          earlier: reviews.earlierOf(app.store.home, `${editNotes.PREFIX}${note.id}`),
         });
       }
     } catch (error) {

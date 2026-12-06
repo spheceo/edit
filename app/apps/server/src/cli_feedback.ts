@@ -3,7 +3,9 @@
 //
 //   edit feedback <project|review link>          its notes, read only (nothing is taken, no agent starts): where each
 //                                                is in the edit now, the footage there, who said what, how it stands
-//   edit feedback done <note> "<summary>"        fixed: what changed for it (the agent's feedback_done)
+//   edit feedback done <note> "<summary>"        fixed: what changed for it (the agent's feedback_done); one done already
+//                                                is refused, saying its summary, unless --replace (#112), and one that
+//                                                reads as a rule for every video says to teach it (#105)
 //   edit feedback unfixed <note> "<reason>"      left open, saying why (feedback_unfixed)
 //   edit feedback answer <note> "<answer>"       a question answered (feedback_answer)
 //
@@ -15,7 +17,7 @@ import { callTool } from "./cli_stills.ts";
 
 const USAGE = `usage:
   edit feedback <project|writer script|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach]] [--json]
-  edit feedback done|unfixed|answer <note> "<words>" [--project <p>] [--json]`;
+  edit feedback done|unfixed|answer <note> "<words>" [--project <p>] [--replace] [--json]`;
 
 interface WriterNote {
   id: string;
@@ -43,7 +45,7 @@ export function writerNoteLine(note: WriterNote, width: number): string {
   return `${head}${said.length > room ? `${said.slice(0, room - 1)}…` : said}${tail}`;
 }
 
-type Note = { id: string; on: "review" | "app"; at: number | null; clip: string | null; author: string; text: string; status: string; replies: { author: string; text: string }[]; fix: string | null };
+type Note = { id: string; on: "review" | "app"; at: number | null; clip: string | null; author: string; text: string; status: string; replies: { author: string; text: string }[]; fix: string | null; earlier?: { summary: string; at: number }[] };
 
 /** 74 → "1:14". */
 export function clock(seconds: number): string {
@@ -90,9 +92,9 @@ export function saidLine(said: string): string {
     return said;
   }
   if (typeof value !== "object" || value === null) return said;
-  const one = value as { note?: unknown; status?: unknown; changed?: unknown; warning?: unknown; check?: unknown };
+  const one = value as { note?: unknown; status?: unknown; changed?: unknown; warning?: unknown; check?: unknown; teach?: unknown };
   const changed = Array.isArray(one.changed) && one.changed.length > 0 ? ` (changed: ${one.changed.join(", ")})` : "";
-  return [`${typeof one.note === "string" ? one.note : "the note"}: ${typeof one.status === "string" ? one.status : "done"}${changed}`, ...[one.warning, one.check].filter((line): line is string => typeof line === "string")].join("\n");
+  return [`${typeof one.note === "string" ? one.note : "the note"}: ${typeof one.status === "string" ? one.status : "done"}${changed}`, ...[one.warning, one.check, one.teach].filter((line): line is string => typeof line === "string")].join("\n");
 }
 
 const ACTIONS = { done: ["feedback_done", "summary"], unfixed: ["feedback_unfixed", "reason"], answer: ["feedback_answer", "answer"] } as const;
@@ -107,7 +109,7 @@ export async function run(args: string[]): Promise<void> {
   const [first, ...rest] = given.rest;
   if (first === undefined) throw new Error(USAGE);
   if (first in ACTIONS) {
-    checkFlags(given, ["project"], USAGE);
+    checkFlags(given, ["project", "replace"], USAGE);
     const [tool, key] = ACTIONS[first as keyof typeof ACTIONS];
     const [note, ...words] = rest;
     if (note === undefined || words.length === 0) throw new Error(`usage: edit feedback ${first} <note> "<${key}>" [--project <p>]`);
@@ -117,7 +119,7 @@ export async function run(args: string[]): Promise<void> {
     if (scope !== undefined) project = (await resolveProject(scope)).id;
     else if (note.startsWith("app:")) throw new Error("a note of the team's own in Edit needs its project: --project <p>");
     else ({ id: project, note: id } = await api<{ id: string; note: string }>("GET", `/api/host/note-project?note=${encodeURIComponent(note)}`));
-    const parts = await callTool(tool, { project_id: project, note: id, [key]: words.join(" ") }, project);
+    const parts = await callTool(tool, { project_id: project, note: id, [key]: words.join(" "), ...(given.has("replace") ? { replace: true } : {}) }, project);
     const said = parts.map((part) => part.text ?? "").join("\n").trim();
     console.log(given.json ? JSON.stringify({ note: id, project, said }, null, 2) : saidLine(said) || "done");
     return;

@@ -700,6 +700,35 @@ test("what the agent remembers: a line or two each, the global skill first and n
     } finally {
       teachingConflicts.hooks.ask = ask;
     }
+    // #106 (Dec 6): a change to a memory counts the whole memory after it, and says so with the numbers and what it
+    // would read; a dry run says the same, and what it would clash with, keeping nothing; a change's clash check
+    // reads its new words in the lesson whole.
+    teachingConflicts.hooks.ask = async () => ({ conflicts: [] });
+    await call(app, id, "remember", { skill: "title-card", text: `Title card typing ~-40 LUFS. ${"t".repeat(340)}`, reason: "Sphe" });
+    await agentLibrary.refreshSkills();
+    const longer = (await call(app, id, "remember", { skill: "title-card", change: [{ old: "~-40 LUFS.", new: `~-40 LUFS, ${"u".repeat(60)}.` }], reason: "Sphe" })).content[0]!.text!;
+    expect(longer).toContain("at most 400 characters (the whole lesson after a change counts: 369 there now + 62 from this change = 431, over by 31)");
+    expect(longer).toContain("As changed it would read:\nTitle card typing ~-40 LUFS, uuu");
+    const checked: string[] = [];
+    teachingConflicts.hooks.ask = async (prompt) => {
+      checked.push(prompt);
+      return { conflicts: [{ skill: "subtitles", line: "- Locked bottom middle.", subject: "where subtitles sit", why: "top against bottom" }] };
+    };
+    try {
+      const dry = (await call(app, id, "remember", { skill: "title-card", change: [{ old: "~-40 LUFS.", new: "~-38 LUFS." }], reason: "Sphe", dry_run: true })).content[0]!.text!;
+      expect(dry).toContain("Dry run, nothing kept. title-card would read (369 of at most 400 characters; 369 now):\nTitle card typing ~-38 LUFS.");
+      expect(dry).toContain("Length: fits");
+      expect(dry).toContain('- subtitles: "- Locked bottom middle." (on where subtitles sit: top against bottom)');
+      expect(checked[0]).toStartWith('The new lesson, "title-card", as it will read whole after a change:\nTitle card typing ~-38 LUFS.');
+      expect(checked[0]).toContain("The words the change puts in it (check these):\n~-38 LUFS.");
+      const tooLong = (await call(app, id, "remember", { skill: "pins-dry", text: "p".repeat(420), reason: "Sphe", dry_run: true })).content[0]!.text!;
+      expect(tooLong).toContain("Length: refused: at most 400 characters (this is 420, over by 20)");
+      await agentLibrary.refreshSkills();
+      expect(agentLibrary.skill("title-card", place)!.text).toStartWith("Title card typing ~-40 LUFS.");
+      expect(agentLibrary.skill("pins-dry", place)).toBeUndefined();
+    } finally {
+      teachingConflicts.hooks.ask = ask;
+    }
     // An unassigned edit sees the global instructions and no channel lessons.
     const plain = app.store.create("Plain", { width: 1920, height: 1080, fps: 30 }).project;
     expect(agentInstructions(plain)).toContain("VIDEO EDITING");

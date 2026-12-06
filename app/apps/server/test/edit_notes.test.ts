@@ -289,3 +289,48 @@ test("a review note fixed here is said to be fixed in the edit and not on the re
     cleanup();
   }
 });
+
+// #112 (Dec 6): a stray `edit feedback done <note> "x"` re-run replaced the 0:12 note's real summary.
+test("a note done already keeps its summary unless replace says so, from outside Edit; every summary written over is kept; a note asking for a default says to teach it (#112, #105)", async () => {
+  const { app, cleanup } = fixtureHome("notes-done-again");
+  const outside = { inApp: false, key: "mcp" };
+  const done = async (args: Record<string, unknown>, caller: unknown = outside) => ((await handlerFor("feedback_done")!.handler({ app, args, projectId: id, caller } as never)) as { text: string }[])[0]!.text;
+  let id = "";
+  try {
+    const db = mamagi();
+    id = await judge(app);
+    const note: reviews.Note = { id: "r-note-1", reviewId: "r1", project: id, version: 1, ms: 2_000, endMs: null, text: "Make it a default that we always have a riser before a cut-in.", author: "Marc", status: "open", parentId: null, createdAt: 1, updatedAt: 1 };
+    fs.writeFileSync(`${app.store.home}/reviews.json`, JSON.stringify({ cursor: 0, notes: { [note.id]: note }, shared: { [id]: { reviewId: "r1", url: "https://feedback.test/r/x", versions: [{ n: 1 }] } } }));
+    await app.store.update(id, "test", (draft) => {
+      draft.clips.find((clip) => clip.id === "c1")!.duration = 250;
+    });
+    const first = JSON.parse(await done({ note: note.id, summary: "riser before the 0:02 cut-in" })) as { teach?: string };
+    expect(first.teach).toContain('"Make it a default that we always have a riser before a cut-in."');
+    expect(first.teach).toContain("edit remember <project>");
+    // Again with other words: refused, saying what's there; nothing changed.
+    await expect(done({ note: note.id, summary: "x" })).rejects.toThrow('r-note-1 is done already, saying: "riser before the 0:02 cut-in". Nothing was changed. To write over it: replace: true');
+    expect(reviews.read(app.store.home).notes[note.id]!.fix!.summary).toBe("riser before the 0:02 cut-in");
+    // The same words again (a re-mark with its clips) is no change of summary.
+    await done({ note: note.id, summary: "riser before the 0:02 cut-in", clips: ["c1"] });
+    expect(reviews.earlierOf(app.store.home, note.id)).toEqual([]);
+    // With replace: written over, the old one kept.
+    await done({ note: note.id, summary: "riser before every cut-in", replace: true });
+    expect(reviews.read(app.store.home).notes[note.id]!.fix!.summary).toBe("riser before every cut-in");
+    expect(reviews.earlierOf(app.store.home, note.id).map((one) => one.summary)).toEqual(["riser before the 0:02 cut-in"]);
+    // Edit's own agent, marking a note it fixed again in a later round, isn't asked; what it wrote over is kept all the same.
+    await done({ note: note.id, summary: "riser and hit before every cut-in" }, { inApp: true, key: "edit" });
+    expect(reviews.earlierOf(app.store.home, note.id).map((one) => one.summary)).toEqual(["riser before the 0:02 cut-in", "riser before every cut-in"]);
+
+    // The team's own note in Edit, the same way; a note about this video only says nothing of teaching.
+    await editNotes.add(app, id, { text: "cut the pause", frame: 60 });
+    const own = JSON.parse(await done({ note: "app:n1", summary: "cut the pause at 0:02" })) as { teach?: string };
+    expect(own.teach).toBeUndefined();
+    await expect(done({ note: "app:n1", summary: "x" })).rejects.toThrow('app:n1 is done already, saying: "cut the pause at 0:02"');
+    expect(db.rows[0]!.fix!.summary).toBe("cut the pause at 0:02");
+    await done({ note: "app:n1", summary: "cut the pause and the breath", replace: true });
+    expect(db.rows[0]!.fix!.summary).toBe("cut the pause and the breath");
+    expect(reviews.earlierOf(app.store.home, "app:n1").map((one) => one.summary)).toEqual(["cut the pause at 0:02"]);
+  } finally {
+    cleanup();
+  }
+});

@@ -70,6 +70,7 @@ import { deepFreeze } from "./store.ts";
 import * as tools from "./tools.ts";
 import { bounded, whileMoving } from "./import_steps.ts";
 import { putOff } from "./put_off.ts";
+import { readsAsRule } from "./teaching.ts";
 import * as timeLeft from "./progress.ts";
 import { turnStatus, workingLine } from "./turn_status.ts";
 import { BUILD } from "./version.ts";
@@ -160,6 +161,8 @@ interface State {
   shareWatermark?: Record<string, string>;
   /** A project of no channel's last Share's watermark, by its style (V1's kind of video: "bodycam"), for that kind's first share; "" none. */
   styleWatermark?: Record<string, string>;
+  /** The summaries a note's fix had before it was marked done again, oldest first, by its id (`app:<id>` for the team's own notes in Edit). */
+  earlier?: Record<string, { summary: string; at: number }[]>;
 }
 
 /**
@@ -2901,6 +2904,73 @@ function whichOf(args: Record<string, unknown>, fps: number): Which {
   return out;
 }
 
+/**
+ * A note marked done again is never written over unasked (#112, Dec 6: a stray `edit feedback done <note> "x"` re-run
+ * replaced the 0:12 note's real summary, and the reviewer would have read "x"). From outside Edit (the shell, another
+ * agent over MCP) a summary that's there is shown, and changed only with `replace`; Edit's own agent, which marks a
+ * note it fixes again in a later round, isn't asked. Every summary written over is kept with the note (`earlier`,
+ * read back by `edit feedback <project> --json`).
+ */
+interface NoteNow {
+  /** Its id as kept here: a review note's whole id, or app:<id>. */
+  key: string;
+  /** The summary it has, null when none. */
+  summary: string | null;
+  at: number;
+  /** What the note says. */
+  text: string;
+}
+
+/** A note as it is now, before it's marked: null when it isn't found, or the team's notes can't be read just now. */
+async function noteNow(app: App, projectId: string, note: string): Promise<NoteNow | null> {
+  const own = editNotes.idOf(note);
+  if (own === null) {
+    const home = app.store.home;
+    const id = noteIdOf(home, projectId, note);
+    const found = read(home).notes[id];
+    if (found === undefined || found.project !== projectId) return null;
+    return { key: id, summary: found.fix?.summary ?? null, at: found.fix?.at ?? found.updatedAt, text: found.text };
+  }
+  try {
+    const found = (await editNotes.list(app, projectId)).find((one) => one.id === own);
+    if (found === undefined) return null;
+    return { key: `${editNotes.PREFIX}${own}`, summary: found.status === "done" ? (found.fix?.summary ?? null) : null, at: found.updatedAt, text: found.text };
+  } catch (error) {
+    diag.warn("review", `${projectId}: reading ${note} before marking it: ${diag.messageOf(error)}`);
+    return null;
+  }
+}
+
+/** Refuses writing over a note's summary from outside Edit unless `replace` (`NoteNow`). */
+function keepsSummary(note: string, now: NoteNow | null, next: string, args: Record<string, unknown>, caller: Caller | undefined): void {
+  if (now?.summary == null || now.summary === next || args.replace === true || (caller ?? IN_APP).inApp) return;
+  throw new Error(`${note} is done already, saying: "${now.summary}". Nothing was changed. To write over it: replace: true (from a shell, edit feedback … --replace); what it says now is kept in its history.`);
+}
+
+/** Keeps the summary a note had before it was marked again (`NoteNow`), the last 20. */
+function keepEarlier(home: string, now: NoteNow | null, next: string): void {
+  if (now?.summary == null || now.summary === next) return;
+  const before = { summary: now.summary, at: now.at };
+  update(home, (state) => {
+    const list = ((state.earlier ??= {})[now.key] ??= []);
+    list.push(before);
+    if (list.length > 20) list.splice(0, list.length - 20);
+  });
+}
+
+/** The summaries a note had before (`key`: its id, app:<id> for the team's own), oldest first. */
+export function earlierOf(home: string, key: string): { summary: string; at: number }[] {
+  return read(home).earlier?.[key] ?? [];
+}
+
+/** What's said on marking a note that reads as a rule for every video (teaching.ts `readsAsRule`, #105), or nothing. */
+function teachLine(now: NoteNow | null, caller: Caller | undefined): { teach?: string } {
+  const rule = now === null ? null : readsAsRule(now.text);
+  if (rule === null) return {};
+  const how = (caller ?? IN_APP).inApp ? "remember" : 'remember (from a shell: edit remember <project> <name> "<lesson>" --reason "<their words>")';
+  return { teach: `This note reads as a rule for every video ("${rule}"): if it is, keep it as a lesson with ${how}, the rule in general terms with their words as the reason; if you can't tell, ask.` };
+}
+
 registerTool("feedback_done", async ({ app, args, projectId, caller }: ToolCall) => {
   const note = str(args.note);
   const given = str(args.summary);
@@ -2912,13 +2982,17 @@ registerTool("feedback_done", async ({ app, args, projectId, caller }: ToolCall)
   const by = (caller ?? IN_APP).key;
   const own = editNotes.idOf(note);
   const summary = own === null ? forReviewer(given) : given.slice(0, 1900);
+  const now = await noteNow(app, projectId, note);
+  keepsSummary(note, now, summary, args, caller);
   const fix = own === null ? await done(app, projectId, note, summary, by, which) : await appDone(app, projectId, own, summary, by, which);
+  keepEarlier(app.store.home, now, fix.summary);
   const said = which.clips !== undefined || which.ranges !== undefined;
   return text(
     stableStringify({
       note,
       changed: fix.ranges.map(([start, end]) => `${fixed(start / fps, 2)}–${fixed(end / fps, 2)}s`),
       clips: fix.clips.length,
+      ...teachLine(now, caller),
       // Where it stands, as the agent says it (Nov 22: it said "the note is marked done" before it was on the site).
       status: own === null ? REVIEW_NOTE_FIXED : "done on the team's note in Edit",
       ...(fix.ranges.length === 0
@@ -2963,17 +3037,22 @@ registerTool("feedback_reopen", async ({ app, args, projectId }: ToolCall) => {
   return text(`${asked} is open again ("${note.text.replace(/\s+/gu, " ").slice(0, 120)}"): its pin is back on the picture; do it as any open comment`);
 });
 
-registerTool("feedback_answer", async ({ app, args, projectId }: ToolCall) => {
+registerTool("feedback_answer", async ({ app, args, projectId, caller }: ToolCall) => {
   const asked = str(args.note);
   const given = str(args.answer);
   if (asked === null || given === null) throw new Error("note (its id) and answer are required");
   const inApp = editNotes.idOf(asked);
+  const now = await noteNow(app, projectId, asked);
   if (inApp !== null) {
-    await editNotes.done(app, projectId, inApp, { summary: `Answer: ${given.slice(0, 1890)}`, clips: [], ranges: [] });
+    const summary = `Answer: ${given.slice(0, 1890)}`;
+    keepsSummary(asked, now, summary, args, caller);
+    await editNotes.done(app, projectId, inApp, { summary, clips: [], ranges: [] });
+    keepEarlier(app.store.home, now, summary);
     noteFixes.noteSettled(`${editNotes.PREFIX}${inApp}`);
     return text(`answered ${asked} on the note`);
   }
   const answer = forReviewer(given);
+  keepsSummary(asked, now, `Answer: ${answer}`, args, caller);
   const home = app.store.home;
   const note = noteIdOf(home, projectId, asked);
   const own = read(home).notes[note];
@@ -2987,6 +3066,7 @@ registerTool("feedback_answer", async ({ app, args, projectId }: ToolCall) => {
       found.fix = { clips: [], ranges: [], summary: `Answer: ${answer}`, at: Date.now() };
     }
   });
+  keepEarlier(home, now, `Answer: ${answer}`);
   noteFixes.noteSettled(note);
   return text(`answered ${note} on the review`);
 });

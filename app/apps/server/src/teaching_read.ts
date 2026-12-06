@@ -5,8 +5,10 @@
 //
 //   GET  /api/host/projects/{id}/chat           {project, from, saved_ms, entries}: its agent's conversation as kept
 //   GET  /api/host/lessons/{channel}?project=   {channel, group, lessons, effects, draft}: what its lanes are taught
-//   POST /api/host/projects/{id}/lessons/check  {since?} → {findings, …}: the person's instructions in its chat
-//                                               against what its channel's edit style is taught (one model call)
+//   POST /api/host/projects/{id}/lessons/check  {since?} → {findings, …}: the person's instructions in its chat,
+//                                               its review notes (and what was done for each) and the changes made
+//                                               outside the chat, against what its channel's edit style is taught
+//                                               (one model call)
 //
 // A chat is read, never loaded into the agent: the one the agent holds here when it has it, else its file beside the
 // project or the cloud's copy (chat_sync.ts mirrors every save), the newer one; a project neither here nor in the
@@ -15,7 +17,10 @@
 // use and its last change; the draft (teaching_draft.ts) with what the agent asked of each and what came next.
 // The check is one structured answer from the person's Claude (writer/claude.ts `structured`, as teaching_conflicts.ts
 // checks a new lesson), handed the person's own messages and the lessons, and its quotes kept only when they're in
-// the lesson as written.
+// the lesson as written. A review round is read too (#105, Dec 6: 5z2se's 9 notes were fixed with `edit tool` calls
+// and `edit feedback done`, several of them "make it a default…", "for all future projects"; the check read only
+// the chat and found 1 missing lesson of 9): the project's review notes and the team's own, each with its summary,
+// and the changes other agents made outside the chat, so a note done there and never taught is missing as well.
 
 import * as fs from "node:fs";
 
@@ -24,13 +29,17 @@ import * as agentLibrary from "./agent_library.ts";
 import * as channels from "./channels.ts";
 import { chatKey, savedAtOf } from "./chat_sync.ts";
 import * as cloud from "./cloud.ts";
+import * as changes from "./changes.ts";
 import * as diag from "./diag.ts";
+import * as editNotes from "./edit_notes.ts";
 import { projects as hostProjects, type HostProject } from "./host.ts";
 import { ApiError, bad, json, notFound } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
 import type { Project, TextClip } from "./model.ts";
 import { fps as fpsOf } from "./project.ts";
 import { join } from "./paths.ts";
+import { IN_APP } from "./mcp/registry.ts";
+import * as reviews from "./reviews.ts";
 import type { AgentPanel } from "./seams.ts";
 import { validId } from "./store.ts";
 import * as draftOf from "./teaching_draft.ts";
@@ -303,7 +312,7 @@ export function chatSavedAt(text: string): number {
 }
 
 /** A project's agent chat, read without loading it into the agent or opening the project. */
-export async function readChat(app: App, id: string): Promise<{ project: HostProject; from: From; saved_ms: number | null; entries: ChatEntry[] }> {
+export async function readChat(app: App, id: string, orEmpty = false): Promise<{ project: HostProject; from: From; saved_ms: number | null; entries: ChatEntry[] }> {
   const project = await projectRow(app, id);
   const agents = app.agents as AgentPanel;
   // A turn under way here: the chat as it is now, the answer still being written included.
@@ -319,7 +328,11 @@ export async function readChat(app: App, id: string): Promise<{ project: HostPro
     const heldAt = held.reduce((latest, one) => Math.max(latest, one.updated ?? one.at), 0);
     if (found === null || chatSavedAt(found.text) < heldAt) return { project, from: "here", saved_ms: heldAt || null, entries: [...held] };
   }
-  if (found === null && project.here) throw notFound(`${project.name}'s agent hasn't been asked anything yet`);
+  if (found === null && project.here) {
+    // The check reads a project fixed only from outside its chat as well (#105): no chat is none to read.
+    if (orEmpty) return { project, from: "here", saved_ms: null, entries: [] };
+    throw notFound(`${project.name}'s agent hasn't been asked anything yet`);
+  }
   if (found === null) {
     const signedOut = !cloud.enabled() ? " (this machine isn't signed in, so the cloud's copy wasn't asked for: edit login)" : "";
     throw notFound(`${project.name}'s agent chat isn't in the cloud and isn't on this machine${signedOut}: ${await whereItIs(app, project)}`);
@@ -564,13 +577,16 @@ const SYSTEM =
   "You get the person's messages from the project's chat, oldest first (with the agent's question just before, when they answered one), what the agent kept, changed, drafted or refused from the chat, " +
   "the channel's edit lessons as they are now (memories always in mind; parts read when needed), its effects and sounds (put-away ones marked), its pending teaching draft with what was asked, " +
   "and (when on disk) THE PROJECT AS IT ENDED (what is actually on the edit's timeline now). " +
+  "You also get the project's REVIEW NOTES (a reviewer's on its review link, or the team's own left in Edit), each with what was done for it, and the CHANGES MADE OUTSIDE THE CHAT by other agents (a shell's edit tool calls, an MCP client): " +
+  "a note is the person's instruction as a message is, and those changes show how a note was carried out. A note asking for a default (\"make it a default\", \"always\", \"everywhere\", \"for all future projects\") holds beyond this video; a note about this video only does not. " +
+  "A note done outside the chat and never kept as a lesson is missing like any other. " +
   "List each instruction that holds beyond this one video: said to always, never, from now on, for every video, to remember or teach; said yes to when the agent asked; or a taste the agent asked about and is still waiting on. " +
   "Never a fix for this video only (this clip, this name, this moment), and never a question or a thank-you. Several messages saying one thing are one instruction. " +
   "Before calling something clashes, check THE PROJECT AS IT ENDED: if the finished edit uses both looks in different parts (for example, boxed captions in the intro and a different subtitle look after the intro), they apply to different parts and are NOT a clash. " +
   "For each, a status: taught (a lesson says it: name that lesson); missing (nothing taught says it, and it isn't waiting on the person); " +
   "clashes (a lesson says otherwise, or a lesson still names an effect the person moved away from, or one that's put away or not in the library: name the lesson and quote its line exactly as written); " +
   "awaiting (the agent asked about it, or it's in the draft, and the person hasn't said yes or no). " +
-  'instruction: the person\'s words, short; said: its date as the chat gives it; lesson and line: "" when none; why: a few words.';
+  'instruction: the person\'s words (a message\'s or a note\'s), short; said: its date as the chat or the note gives it; lesson and line: "" when none; why: a few words.';
 
 /** The model's ask, which tests replace. */
 export const hooks = {
@@ -633,8 +649,48 @@ export function projectSummaryOf(project: Project): string {
   return lines.join("\n");
 }
 
-/** What the check asks the model: the person's messages (newest kept when long), the teaching calls, the edit lessons, effects, draft, and project summary. */
-export async function checkPrompt(entries: readonly ChatEntry[], taught: Omit<Taught, "draft">, draft: DraftItem[], since = 0, projectSummary?: string | null): Promise<string> {
+/** The most review notes and outside changes the check hands the model (the newest). */
+const NOTES_MOST = 120;
+const OUTSIDE_MOST = 150;
+
+/** The newest `most` of `lines`, with a line saying how many earlier were left out. */
+const newest = (lines: string[], most: number): string[] => (lines.length <= most ? lines : [`(${lines.length - most} earlier left out)`, ...lines.slice(-most)]);
+
+/**
+ * The project's review notes and the team's own in Edit, from `since` (written or fixed then), each with what was
+ * done for it, oldest first: a line each, for the check (#105).
+ */
+export async function notesRead(app: App, id: string, since = 0): Promise<string[]> {
+  const lines: { at: number; line: string }[] = [];
+  for (const note of Object.values(reviews.read(app.store.home).notes)) {
+    if (note.project !== id || note.parentId !== null || note.fromApp === true) continue;
+    if (note.createdAt < since && (note.fix?.at ?? 0) < since) continue;
+    const how = note.fix !== undefined ? `done: "${cut(note.fix.summary, 400)}"` : note.unfixed !== undefined ? `left open: ${cut(note.unfixed, 200)}` : note.status === "done" ? "done on the review" : "open";
+    lines.push({ at: note.createdAt, line: `- [${day(note.createdAt)}] on the review, ${note.author}: "${cut(note.text.trim(), MESSAGE_MOST)}" — ${how}` });
+  }
+  if (cloud.enabled()) {
+    try {
+      for (const note of await editNotes.list(app, id)) {
+        if (note.at < since && note.updatedAt < since) continue;
+        const how = note.status === "done" && note.fix !== null ? `done: "${cut(note.fix.summary, 400)}"` : note.status === "left" ? `left open: ${cut(note.reason ?? "", 200)}` : "open";
+        lines.push({ at: note.at, line: `- [${day(note.at)}] in Edit, ${note.by?.name ?? "the team"}: "${cut(note.text.trim(), MESSAGE_MOST)}" — ${how}` });
+      }
+    } catch (error) {
+      diag.warn("teaching", `${id}: reading the team's notes for the check: ${diag.messageOf(error)}`);
+    }
+  }
+  return newest(lines.sort((a, b) => a.at - b.at).map((one) => one.line), NOTES_MOST);
+}
+
+/** What other agents changed in the project outside Edit's chat (a shell's `edit tool`, an MCP client), from `since`: a line each (#105). */
+export async function outsideRead(app: App, id: string, since = 0): Promise<string[]> {
+  if (app.store.get(id) === null) return [];
+  const outside = (await changes.changesSince(app, id, since)).filter((one) => one.by === "agent" && one.client !== undefined && one.client !== IN_APP.key);
+  return newest(outside.map((one) => `- [${day(one.at)}] ${one.client}, ${one.tool ?? "a tool"}: ${cut(one.what, 200)}`), OUTSIDE_MOST);
+}
+
+/** What the check asks the model: the person's messages (newest kept when long), the teaching calls, the review notes and outside changes, the edit lessons, effects, draft, and project summary. */
+export async function checkPrompt(entries: readonly ChatEntry[], taught: Omit<Taught, "draft">, draft: DraftItem[], since = 0, projectSummary?: string | null, round: { notes?: string[]; outside?: string[] } = {}): Promise<string> {
   const pause = breather();
   // The person's messages, each with the agent's question it answered when the agent's last words before it asked one.
   const said: string[] = [];
@@ -666,6 +722,8 @@ export async function checkPrompt(entries: readonly ChatEntry[], taught: Omit<Ta
   return [
     `THE PERSON'S MESSAGES IN THE PROJECT'S CHAT, oldest first:\n${kept.reverse().join("\n\n") || "(none)"}`,
     `WHAT THE AGENT KEPT, CHANGED, DRAFTED OR WAS REFUSED FROM THE CHAT:\n${calls.join("\n") || "(nothing)"}`,
+    `THE PROJECT'S REVIEW NOTES, oldest first, each with what was done for it:\n${round.notes?.join("\n") || "(none)"}`,
+    `CHANGES MADE OUTSIDE THE CHAT by other agents, oldest first:\n${round.outside?.join("\n") || "(none)"}`,
     ...(projectSummary ? [`THE PROJECT AS IT ENDED (what is actually on the edit's timeline now):\n${projectSummary}`] : []),
     `THE CHANNEL'S EDIT LESSONS NOW:\n${lessons.map((one) => `--- ${one.name} (${one.kind}${one.note ? `, read when: ${one.note}` : ""}${one.scope === "group" ? ", the group's" : ""})\n${cut(one.text ?? "", LESSON_MOST)}`).join("\n\n") || "(none)"}${putAway.length > 0 ? `\n\nLessons put away: ${putAway.join(", ")}` : ""}`,
     `ITS EFFECTS AND SOUNDS:\n${pieces.map((one) => `- ${one.kind} ${one.name}${one.archived ? " (PUT AWAY)" : ""}: ${one.note ?? ""}`).join("\n") || "(none)"}`,
@@ -716,13 +774,13 @@ export function routes(router: Router<App>): void {
       // No body, `null` or one that isn't JSON: the whole chat.
       const given = (await readJson<{ since?: unknown } | null>(context).catch(() => null)) ?? {};
       const since = typeof given.since === "number" && given.since > 0 ? given.since : 0;
-      const chat = await readChat(app, params.id ?? "");
+      const chat = await readChat(app, params.id ?? "", true);
       if (chat.project.channel === null) throw bad(`${chat.project.name} isn't a channel's project, so nothing it was told is kept as teaching`);
-      const [taught, draft] = await Promise.all([taughtTo(chat.project.channel), readDraft(app, chat.project.id)]);
+      const [taught, draft, notes, outside] = await Promise.all([taughtTo(chat.project.channel), readDraft(app, chat.project.id), notesRead(app, chat.project.id, since), outsideRead(app, chat.project.id, since)]);
       const items = await draftItems(draft, chat.entries);
       const live = app.store.get(chat.project.id);
       const summary = live === null ? null : projectSummaryOf(live.project);
-      const answer = await hooks.ask(await checkPrompt(chat.entries, taught, items, since, summary));
+      const answer = await hooks.ask(await checkPrompt(chat.entries, taught, items, since, summary, { notes, outside }));
       const findings = keptFindings(answer, taught.lessons.filter((one) => one.lane === "edit"));
       return json({ project: { id: chat.project.id, short: chat.project.short, name: chat.project.name }, channel: taught.channel, from: chat.from, findings });
     });

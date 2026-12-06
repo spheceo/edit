@@ -39,6 +39,8 @@ export class MachinesStandIn {
   opened = 0;
   /** Sockets and calls refused while true (503). */
   down = false;
+  /** Whether new sockets hear that this relay sends the team's feed (`hello`): false is a relay from before it. */
+  feed = false;
   /** The store's own line, as `Machines` reports it in pongs. */
   storeDown = false;
   /** Sockets stay open but nothing sent on them is heard (no pong, no sub): a line that passes nothing one way. */
@@ -108,6 +110,7 @@ export class MachinesStandIn {
         },
         this.verify(socket.data.token) ?? "",
         socket.data.token,
+        this.feed,
       );
     },
     message: (socket, message) => {

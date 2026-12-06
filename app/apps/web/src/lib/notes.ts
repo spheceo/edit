@@ -11,6 +11,7 @@ import { api, type AppNote, type NoteBox } from "./api";
 import { preview } from "./playback";
 import { useEditor } from "./store";
 import { viewedFrame } from "./watching";
+import { teamPoll } from "./team";
 
 /** How often the list is looked at anyway (notes left on another Mac). */
 const REFRESH_MS = 120_000;
@@ -28,7 +29,7 @@ interface NotesState {
 
 export const useNotes = create<NotesState>(() => ({ project: null, notes: [], commenting: false, opened: null, scrubbing: false }));
 
-let timer: ReturnType<typeof setInterval> | null = null;
+let timer: (() => void) | null = null;
 if (typeof window !== "undefined") window.addEventListener("edit:notes", () => void loadNotes());
 let asked = 0;
 
@@ -48,13 +49,12 @@ export async function loadNotes(project: string | null = useNotes.getState().pro
 export function followNotes(project: string | null): void {
   if (useNotes.getState().project === project) return;
   useNotes.setState({ project, notes: [], commenting: false, opened: null });
-  if (timer !== null) clearInterval(timer);
+  timer?.();
   timer = null;
   if (project === null) return;
   void loadNotes(project);
-  timer = setInterval(() => {
-    if (typeof document === "undefined" || !document.hidden) void loadNotes();
-  }, REFRESH_MS);
+  // A teammate's note at once (lib/team.ts); polled every REFRESH_MS without the feed.
+  timer = teamPoll(["notes"], REFRESH_MS, () => void loadNotes());
 }
 
 /** A note begins at the playhead: playback pauses so the moment holds. */

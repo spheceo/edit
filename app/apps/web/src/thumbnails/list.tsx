@@ -15,6 +15,7 @@ import { useEditor } from "../lib/store";
 import { renderUrl, thumbnailsApi, type ThumbRow } from "../lib/thumbnails";
 import { Loader } from "../components/Logo";
 import { ProblemView } from "../components/ProblemView";
+import { teamPoll } from "../lib/team";
 
 /** The thumbnails' grid (or the way to the first), looked at again every 10 s. */
 export function ThumbnailGrid({ onMake }: { onMake: () => void }) {
@@ -33,10 +34,8 @@ export function ThumbnailGrid({ onMake }: { onMake: () => void }) {
   );
   useEffect(() => {
     void load();
-    const timer = setInterval(() => {
-      if (!document.hidden) void load();
-    }, 45_000);
-    return () => clearInterval(timer);
+    // A teammate's thumbnail at once (lib/team.ts); polled every 45 s without the feed.
+    return teamPoll(["thumbnails"], 45_000, () => void load());
   }, [load]);
   const [deleting, setDeleting] = useState<ThumbRow | null>(null);
   const toastError = useEditor((state) => state.toastError);

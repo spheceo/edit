@@ -20,6 +20,7 @@ import type { Caller } from "./auth";
 import { actorOf, isObject, portCtx, withoutToken, type CloudEnv } from "./cloud";
 import { backendState } from "./db/backend";
 import { answerOf } from "./db/ports";
+import { tellChanged } from "./changes";
 
 export interface LiveChannelsEnv {
   /** The dev relay: the live relay's address, which holds the one channel list. */
@@ -117,7 +118,9 @@ async function followHere(env: CloudEnv, follow: Record<string, unknown>, found:
   if (backend === "d1") {
     if (env.DB === undefined) return;
     try {
-      const answer = await answerOf("groups:followLibrary", "mutation", portCtx(env.DB, ""), { ...follow, ...(actor === null ? {} : { actor }) });
+      const ctx = portCtx(env.DB, "");
+      const answer = await answerOf("groups:followLibrary", "mutation", ctx, { ...follow, ...(actor === null ? {} : { actor }) });
+      await tellChanged(env, ctx.notices);
       console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), store: "d1", status: answer.status, ...(answer.status === "success" ? { done: answer.value } : { error: (typeof answer.errorMessage === "string" ? answer.errorMessage : "").slice(0, 300) }) }));
     } catch (error) {
       console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), store: "d1", error: error instanceof Error ? error.message : String(error) }));

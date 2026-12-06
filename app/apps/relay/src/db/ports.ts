@@ -4,6 +4,7 @@ import { convexOrder } from "./docs";
 import { report } from "./logged";
 import { MACHINE_FUNCTIONS } from "./machines/store";
 import { ArgsError, livePortCtx, PortError, type Port, type PortCtx } from "./port-kit";
+import { noticesOf, recording } from "./topics";
 import { accountsPorts } from "./ports/accounts";
 import { channelInternalPorts, channelPorts } from "./ports/channels";
 import { groupPorts } from "./ports/groups";
@@ -104,15 +105,27 @@ export function missingPorts(callable: Iterable<string>): string[] {
 export async function answerOf(path: string, kind: string, ctx: PortCtx, args: Record<string, unknown>, options: { internal?: boolean } = {}): Promise<Record<string, unknown>> {
   const port = PORTS.get(path) ?? (options.internal === true ? INTERNAL_PORTS.get(path) : undefined);
   if (port === undefined || port.kind !== kind || (port.internal === true && options.internal !== true)) return { status: "error", errorMessage: `Could not find public function for '${path}'.` };
+  // A write's tables are noted as they commit, and their topics named for the team's feed (topics.ts), even when the
+  // port refuses after a batch went in.
+  const written = new Set<string>();
+  const run = port.kind === "query" ? ctx : { ...ctx, db: recording(ctx.db, written), notices: (ctx.notices ??= new Set()) };
   try {
     // Arguments and answers cross as Convex's do: every object's fields in order of name (docs.ts `convexOrder`).
-    return { status: "success", value: convexOrder((await port.run(ctx, convexOrder(args))) ?? null) };
+    return { status: "success", value: convexOrder((await port.run(run, convexOrder(args))) ?? null) };
   } catch (error) {
     report(path, error, args);
     if (error instanceof PortError) return { status: "error", errorMessage: `Uncaught ConvexError: ${typeof error.data === "string" ? error.data : JSON.stringify(error.data)}`, errorData: error.data };
     if (error instanceof ArgsError) return { status: "error", errorMessage: `ArgumentValidationError: ${error.message}` };
     throw error;
+  } finally {
+    if (written.size > 0) for (const notice of noticesOf(written, whoOf(args))) ctx.notices!.add(notice);
   }
+}
+
+/** Who the relay says is calling (its verified `caller`); undefined for the relay itself and the review site. */
+function whoOf(args: Record<string, unknown>): string | undefined {
+  const caller = args.caller;
+  return typeof caller === "object" && caller !== null && typeof (caller as { sub?: unknown }).sub === "string" ? (caller as { sub: string }).sub : undefined;
 }
 
 /**

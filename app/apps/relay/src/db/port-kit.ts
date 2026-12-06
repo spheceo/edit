@@ -161,7 +161,9 @@ const tableNumbers = new WeakMap<D1, Map<string, number>>();
 
 /** A table's Convex number from `_tables` (the loader's copy of Convex's), read once per database; null when it has none. */
 export async function tableNumber(from: D1 | PortCtx, table: string): Promise<number | null> {
-  const db = "db" in from ? from.db : from;
+  const given = "db" in from ? from.db : from;
+  // Kept per database, not per wrapper (topics.ts `recording` wraps each write's).
+  const db = (given as { base?: D1 }).base ?? given;
   let numbers = tableNumbers.get(db);
   if (numbers === undefined) tableNumbers.set(db, (numbers = new Map()));
   const known = numbers.get(table);

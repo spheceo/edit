@@ -10,6 +10,7 @@ import { useCallback, useEffect } from "react";
 import { useAccount } from "./account";
 import { useKept } from "./kept";
 import { useEditor } from "./store";
+import { teamPoll } from "./team";
 
 export type DoneEntry = LaterEntry;
 export type DoneKey = LaterKey;
@@ -52,10 +53,8 @@ export function useDone(): Done {
   }, [setEntries]);
   useEffect(() => {
     refresh();
-    const timer = setInterval(() => {
-      if (!document.hidden) refresh();
-    }, 120_000);
-    return () => clearInterval(timer);
+    // A teammate's Later at once (lib/team.ts); polled every 2 minutes without the feed.
+    return teamPoll(["later"], 120_000, refresh);
   }, [refresh]);
   const change = (key: DoneKey, entry: DoneEntry | null) => setEntries((all) => [...all.filter((one) => one.key !== key), ...(entry ? [entry] : [])]);
   const save = (key: DoneKey, entry: DoneEntry | null, before: DoneEntry | null, doing: string) => {

@@ -13,6 +13,7 @@ import { perFrame } from "./frame";
 import * as patches from "./patch";
 import { shareProject } from "./project-sharing";
 import { readSetting, writeSetting } from "./storage";
+import { heardPing, heardTeam } from "./team";
 import { forgetUnsaved, keepUnsaved, readUnsaved } from "./unsaved";
 import type { MediaStatus, Project, ScriptJob } from "./types";
 
@@ -772,6 +773,12 @@ export function connectEvents() {
     if (event === null || typeof event !== "object") return;
     if (event.type === "ping") {
       beats = true;
+      heardPing(event);
+      return;
+    }
+    // A teammate changed a list this page may show (lib/team.ts).
+    if (event.type === "team") {
+      heardTeam(event.topics);
       return;
     }
     const state = useEditor.getState();
@@ -857,6 +864,8 @@ export function connectEvents() {
   };
   socket.onclose = () => {
     socket = null;
+    // No notices without the server: every poll at its old rate until a ping says the feed is live again.
+    heardPing(null);
     if (!dropped) {
       dropped = true;
       // A quick blip isn't worth a banner.

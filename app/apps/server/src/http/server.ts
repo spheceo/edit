@@ -24,6 +24,7 @@ import { compressed } from "./compress.ts";
 import { ApiError, notFound, text } from "./errors.ts";
 import { admitTailscale, checkApiAccess, checkHost, loopbackSibling, mediaPath, secure, sessionCookieHeader } from "./host.ts";
 import { Router, serving, withPosition, type RouteContext } from "./router.ts";
+import * as teamFeed from "../team_feed.ts";
 
 interface Socket {
   unsubscribe: (() => void) | null;
@@ -37,7 +38,8 @@ interface Socket {
   beat: ReturnType<typeof setInterval> | null;
 }
 
-const PING = JSON.stringify({ type: "ping" });
+/** The page's heartbeat, saying whether the team's feed is live (team_feed.ts): its polls slow while it is (web lib/team.ts). */
+const ping = () => JSON.stringify(teamFeed.live() ? { type: "ping", team: true } : { type: "ping" });
 
 /** The routes every server has; packages add theirs to the same router. */
 export function baseRouter(): Router<App> {
@@ -263,7 +265,9 @@ export function listen(app: App, router: Router<App>, hostname: string, port: nu
           if (ws.send(sent) === 0) ws.data.lagged = true;
         });
         ws.data.viewer = notices.connect((text) => void ws.send(text));
-        ws.data.beat = setInterval(() => void ws.send(PING), 20_000);
+        // A page opened while the feed is live hears so at once, and slows its polls from the start.
+        if (teamFeed.live()) void ws.send(ping());
+        ws.data.beat = setInterval(() => void ws.send(ping()), 20_000);
       },
       drain(ws: ServerWebSocket<Socket>) {
         if (ws.data.lagged && ws.send(JSON.stringify({ type: "resync" })) > 0) ws.data.lagged = false;

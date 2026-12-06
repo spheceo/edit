@@ -18,6 +18,7 @@ import { doneKey } from "../lib/done";
 import type { Fresh } from "../lib/seen-status";
 import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
+import { teamPoll } from "../lib/team";
 
 /** Where an idea is on Home: a draft (repackaging, ready, stopped), its card on the board, or done once the card is approved. */
 export function ideaStage(row: IdeaRow): "drafts" | "board" | "done" {
@@ -42,10 +43,9 @@ export function useIdeasHome(enabled: boolean): [IdeasHome | null, () => void, s
   useEffect(() => {
     if (!enabled) return;
     refresh();
-    const timer = setInterval(() => {
-      if (!document.hidden) refresh();
-    }, busy ? 4_000 : 60_000);
-    return () => clearInterval(timer);
+    // A teammate's idea at once (lib/team.ts). The poll keeps its rate: its rows carry their Trello places, which
+    // aren't the feed's.
+    return teamPoll(["ideas"], busy ? 4_000 : 60_000, refresh, false);
   }, [busy, refresh, enabled]);
   return [home, refresh, error];
 }

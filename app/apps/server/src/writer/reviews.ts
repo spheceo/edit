@@ -26,6 +26,7 @@ import * as machine from "../machine.ts";
 import * as outages from "../outages.ts";
 import { isFile, join } from "../paths.ts";
 import * as relay from "../relay.ts";
+import * as teamFeed from "../team_feed.ts";
 import { blocksOf, outline, targetMs, type Block, type Range } from "./blocks.ts";
 import * as cloud from "./cloud.ts";
 import * as commentary from "./commentary.ts";
@@ -1003,12 +1004,14 @@ export function start(data: string): void {
   let lastPoll = 0;
   let lastCheck = 0;
   let busyNow = false;
+  // A teammate's note, reply or new version (the team's feed, team_feed.ts): asked for on the next tick.
+  teamFeed.on("reviews", pollSoon);
   setInterval(() => {
     if (busyNow || !relay.cloudEnabled()) return;
     busyNow = true;
     // Both are background rounds: skipped while the relay is down, but for one probe at a time (outages.ts).
     void (async () => {
-      if (pollNow || Date.now() - lastPoll >= POLL_MS) {
+      if (pollNow || teamFeed.due("reviews", POLL_MS, lastPoll)) {
         pollNow = false;
         lastPoll = Date.now();
         await outages.background("relay", () => poll(data)).catch((error: unknown) => diag.warn("writer", `review notes: ${diag.messageOf(error)}`));

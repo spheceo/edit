@@ -27,6 +27,7 @@ import { Loader as EditLoader } from "../components/Logo";
 import { ProblemView } from "../components/ProblemView";
 import type { NewProjectStart } from "../components/Home";
 import { explain } from "@edit/types/problems";
+import { teamPoll } from "../lib/team";
 
 /** Home, on its Ideas section. */
 export function backToIdeas(): void {
@@ -94,10 +95,8 @@ export function IdeaScreen({ id }: { id: string }) {
   const checking = page !== null && page.idea.footage.some((one) => one.title === undefined && one.problem === undefined);
   useEffect(() => {
     void load();
-    const timer = setInterval(() => {
-      if (!document.hidden) void load();
-    }, active ? 2_500 : checking ? 3_000 : 60_000);
-    return () => clearInterval(timer);
+    // A teammate's change at once (lib/team.ts); the poll keeps its rate for the card's Trello place.
+    return teamPoll(["ideas"], active ? 2_500 : checking ? 3_000 : 60_000, () => void load(), false);
   }, [load, active, checking]);
   // The reviewers' comments, read fresh from the card when it's waiting on changes.
   const changesAsked = page?.place?.changes === true;

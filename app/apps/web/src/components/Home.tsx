@@ -13,6 +13,7 @@ import { loadSeen, markSeen, useSeen } from "../lib/seen";
 import { editWork, ideaWork, newOrChanged, scriptWork, type Fresh } from "../lib/seen-status";
 import { navigate } from "../lib/route";
 import { clientId, connectEvents, useEditor } from "../lib/store";
+import { onTeam, teamDue } from "../lib/team";
 import { ago, shortDuration } from "../lib/time";
 import { STYLES, type Creator, type ProjectSummary, type Style } from "../lib/types";
 import { CardTableRow, IdeaTableRow, ideaStage, NewIdea, NoIdeas, useIdeasHome } from "../ideas/home";
@@ -203,19 +204,31 @@ export function Home() {
     return () => clearInterval(timer);
   }, [busy]);
 
-  const refresh = () => {
+  // The team's lists, each read on its own when a teammate changes it (lib/team.ts), and all on Home's poll.
+  const readCloud = () =>
     // The cloud’s list is fetched beside this machine’s, never in its way.
     // Not reached this time: the last list stays (its error says so).
     void cloudApi
       .projects()
       .then(setCloud)
       .catch((error: unknown) => setCloud((last) => (last === null ? null : { ...last, error: (error as Error).message, offline: true })));
-    if (writesScripts(useAccount.getState().account)) {
-      void api
-        .writerScripts()
-        .then(({ scripts }) => setScripts(scripts.filter(isListed)))
-        // Noted by api.ts; the last list stays until the next refresh.
-        .catch(() => {});
+  const readScripts = () => {
+    if (!writesScripts(useAccount.getState().account)) return;
+    void api
+      .writerScripts()
+      .then(({ scripts }) => setScripts(scripts.filter(isListed)))
+      // Noted by api.ts; the last list stays until the next refresh.
+      .catch(() => {});
+  };
+  const cloudReadAt = useRef(0);
+  /** Everything Home shows; the team's lists only when `team` (with the feed live, at its reconciliation rate: lib/team.ts). */
+  const refreshing = (team: boolean) => {
+    if (team) {
+      cloudReadAt.current = Date.now();
+      readCloud();
+      readScripts();
+      // When this person last opened each (New and Changed); none while they can't be read.
+      void loadSeen();
     }
     // Feedback waiting, and finished edits not exported as they are now.
     void api
@@ -223,29 +236,31 @@ export function Home() {
       .then(setStatuses)
       // As above: noted by api.ts, the last statuses stay.
       .catch(() => {});
-    // When this person last opened each (New and Changed); none while they can't be read.
-    void loadSeen();
     return api
       .projects()
       .then(({ projects }) => setProjects(projects))
       .catch((error) => useEditor.getState().toastError(error, "reach Edit"));
   };
+  const refresh = () => refreshing(true);
 
   useEffect(() => {
     // Home hears the server too: a client's review notes Edit had missed are said here as well.
     connectEvents();
     void refresh();
-    // Who’s editing what changes while the list is up (paused while hidden; refreshed on return).
+    // Who’s editing what changes while the list is up (paused while hidden; refreshed on return). A teammate's change
+    // comes at once while the team's feed is live, and the team's lists are read at its reconciliation rate.
     const timer = setInterval(() => {
-      if (!document.hidden) void refresh();
+      if (!document.hidden) void refreshing(teamDue(60_000, cloudReadAt.current));
     }, 60_000);
     const onVisible = () => {
       if (!document.hidden) void refresh();
     };
     document.addEventListener("visibilitychange", onVisible);
+    const stops = [onTeam(["projects"], readCloud), onTeam(["scripts"], readScripts), onTeam(["seen"], () => void loadSeen())];
     return () => {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
+      for (const stop of stops) stop();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

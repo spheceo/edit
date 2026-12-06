@@ -26,7 +26,7 @@ import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
 import { BadRequest, convexPaused, escapeXml, isObject, objectUrl, PAUSED_MESSAGE, r2Config, r2Fetch, Upstream, unescapeXml, withoutToken, xmlValue, type CloudEnv, type R2 } from "./cloud";
 import { backendView, fencedAnswer } from "./db/backend";
 import { livePortCtx, portResponse, portValue } from "./db/ports";
-import { tellReviews } from "./feedback";
+import { tellChanged } from "./changes";
 
 const HOUR = 3600;
 const MAX_DELETE = 40;
@@ -466,7 +466,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     const ctx = livePortCtx(env.DB, origin);
     answer = await portResponse(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, args));
     if (answer.status !== 200) return answer;
-    await tellReviews(env, ctx.notices);
+    await tellChanged(env, ctx.notices);
   } else {
     try {
       answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/${kind}`, {

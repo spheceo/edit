@@ -229,3 +229,34 @@ test("a socket asked for and never opened (a line that takes connections and say
     silent.close();
   }
 });
+
+test("the team's feed: a relay that sends it says so as the socket opens, its notices reach the followers, and a reconnect says anything may have changed", async () => {
+  const { relay, line } = setup();
+  relay.feed = true;
+  const heard: (string[] | null)[] = [];
+  const stop = line.follow((topics) => heard.push(topics));
+  await until("the socket, held by the hub", () => relay.hub.connections.size === 1);
+  await until("the feed live", () => line.feedLive());
+  relay.hub.changed(["later", "seen@person-1", "seen@person-2"]);
+  await until("the notice", () => heard.length === 1);
+  expect(heard[0]).toEqual(["later", "seen"]);
+  // Dropped and back: anything may have changed meanwhile.
+  relay.drop();
+  await until("the feed down", () => !line.feedLive());
+  await until("the socket again", () => relay.opened >= 2 && line.feedLive(), 2_000);
+  await until("told to read everything", () => heard.at(-1) === null);
+  // With no follower and no watch, the line goes idle as before.
+  stop();
+  await until("the socket closed when idle", () => relay.hub.connections.size === 0, 2_000);
+});
+
+test("against a relay without the feed (an older one, or one on Convex): the line never says it's live", async () => {
+  const { relay, line } = setup();
+  const heard: unknown[] = [];
+  line.follow((topics) => heard.push(topics));
+  await until("the socket, held by the hub", () => relay.hub.connections.size === 1);
+  await Bun.sleep(200);
+  expect(line.healthy()).toBe(true);
+  expect(line.feedLive()).toBe(false);
+  expect(heard).toEqual([]);
+});

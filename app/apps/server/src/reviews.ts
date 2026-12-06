@@ -41,6 +41,7 @@ import { inArea, runPromise } from "./effect/runtime.ts";
 import * as machine from "./machine.ts";
 import * as notices from "./notices.ts";
 import * as outages from "./outages.ts";
+import * as teamFeed from "./team_feed.ts";
 import * as reviewGuard from "./review_guard.ts";
 import { DEFAULT_RELAY, url as relayUrl } from "./relay.ts";
 import { ApiError } from "./http/errors.ts";
@@ -2258,9 +2259,13 @@ let checkTimer: ReturnType<typeof setTimeout> | null = null;
 export function start(app: App, every = POLL_MS): void {
   if (timer !== null) return;
   let lastReconcile = 0;
-  // Both are background rounds: skipped while the relay is down, but for one probe at a time (outages.ts).
-  const tick = () => {
+  let lastPoll = 0;
+  // Both are background rounds: skipped while the relay is down, but for one probe at a time (outages.ts). With the
+  // team's feed live (team_feed.ts) a tick reads only at its reconciliation rate, and a notice reads at once.
+  const tick = (now = false) => {
     if (!cloud.enabled()) return;
+    if (!now && !teamFeed.due("reviews", every, lastPoll)) return;
+    lastPoll = Date.now();
     void outages
       .background("relay", async () => {
         await poll(app);
@@ -2275,6 +2280,7 @@ export function start(app: App, every = POLL_MS): void {
   timer = setInterval(tick, every);
   timer.unref?.();
   setTimeout(tick, Math.min(5_000, every)).unref?.();
+  teamFeed.on("reviews", () => tick(true));
   const check = () => {
     const next = () => {
       if (timer === null) return;

@@ -27,6 +27,7 @@ import { drawThumbnail, type Context as DrawContext } from "@edit/types/thumbnai
 import { captionShadow, HEIGHT, WIDTH } from "@edit/types/thumbnails";
 import { Loader } from "../components/Logo";
 import { ProblemView } from "../components/ProblemView";
+import { teamPoll } from "../lib/team";
 
 // The caption faces ship with Edit (the server has them); Helvetica Neue, Arial Black and Impact are the Mac's own.
 let fontsAdded = false;
@@ -167,10 +168,8 @@ export function ThumbnailScreen({ id }: { id: string }) {
   useEffect(() => {
     addFonts();
     void load();
-    const timer = setInterval(() => {
-      if (!document.hidden) void load();
-    }, running ? 2_500 : 45_000);
-    return () => clearInterval(timer);
+    // A teammate's change at once (lib/team.ts); while Claude works on it, every 2.5 s as before.
+    return teamPoll(["thumbnails"], running ? 2_500 : 45_000, () => void load(), !running);
   }, [load, running]);
 
   /**

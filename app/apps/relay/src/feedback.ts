@@ -38,6 +38,7 @@ import { backendView, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace, type 
 import type { D1 } from "./db/d1";
 import { livePortCtx, type PortIdentity } from "./db/port-kit";
 import { answerOf } from "./db/ports";
+import { tellChanged } from "./changes";
 
 /** A Durable Object namespace, as far as the relay uses one here. */
 type Namespace = { idFromName(name: string): unknown; get(id: unknown): { fetch(request: Request): Promise<Response> } };
@@ -49,6 +50,8 @@ export interface FeedbackEnv extends AuthEnv {
   CONVEX_PAUSED?: string;
   /** The `Review` objects, one per link. */
   REVIEWS?: Namespace;
+  /** The `Machines` object (machines.ts): told the topics a write on D1 changed (db/topics.ts). */
+  MACHINES?: Namespace;
   /** The environment's D1 database: the store once the backend state is "d1". */
   DB?: D1;
   /** The backend state's Durable Object (db/backend.ts): convex, frozen or d1. */
@@ -174,7 +177,7 @@ async function call(request: Request, env: FeedbackEnv, route: string, origin: s
     } catch (error) {
       return json(502, { error: `D1: ${error instanceof Error ? error.message : String(error)}` });
     }
-    await tellReviews(env, ctx.notices);
+    await tellChanged(env, ctx.notices);
     return json(200, answered);
   }
   let answer: Response;

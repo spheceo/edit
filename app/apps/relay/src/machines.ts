@@ -30,6 +30,9 @@
 //   {t: "value", id, seq, value}       an answer, numbered from 1 per watch
 //   {t: "error", id, message}          the query failed: that watch has ended
 //   {t: "need-token"}                  the store asked for a fresh token: an `auth` is waited for TOKEN_WAIT_MS
+//   {t: "hello", feed: true}           as it opens, when this relay sends the team's feed (db/topics.ts): while D1 is
+//                                        the store (none while Convex is, as from a relay before the feed)
+//   {t: "changed", topics}             a write on D1 changed these topics ("projects", "later"…): read them again
 // Closes: 4001 the sign-in ended (cut off by an admin, or ran out unrenewed: checked again at most every RECHECK_MS,
 // on a ping), 4003 a token for another person, 1011 the store isn't set up.
 //
@@ -225,10 +228,32 @@ export class Hub {
     return this.deps.now?.() ?? Date.now();
   }
 
-  open(socket: LineSocket, sub: string, token: string): Connection {
+  /** `feed`: whether this relay tells the connection of the team's changes (`changed`), said to it at once when it does. */
+  open(socket: LineSocket, sub: string, token: string, feed = false): Connection {
     const connection: Connection = { socket, sub, token, given: null, session: null, watches: new Map(), checkedAt: this.now(), waiting: [], closed: false };
     this.connections.add(connection);
+    if (feed) this.send(connection, { t: "hello", feed: true });
     return connection;
+  }
+
+  /**
+   * Topics a write changed (db/topics.ts), told to every connection in one frame each: a scoped one ("seen@<sub>")
+   * only to that person's, and named to them without whose. How many connections were told.
+   */
+  changed(topics: string[]): number {
+    let told = 0;
+    for (const connection of [...this.connections]) {
+      const theirs = new Set<string>();
+      for (const topic of topics) {
+        const at = topic.indexOf("@");
+        if (at === -1) theirs.add(topic);
+        else if (topic.slice(at + 1) === connection.sub) theirs.add(topic.slice(0, at));
+      }
+      if (theirs.size === 0) continue;
+      this.send(connection, { t: "changed", topics: [...theirs] });
+      told += 1;
+    }
+    return told;
   }
 
   closed(connection: Connection): void {
@@ -488,6 +513,8 @@ export class Machines {
     const path = new URL(request.url).pathname;
     // The admin's SQL (the loader and the way back) says nothing of the state, and changes no one's socket.
     if (path === "/sql") return this.sql(request);
+    // A write's topics (changes.ts `tellChanged`): told to the sockets, answered at once.
+    if (path === "/changed") return this.changed(request);
     this.told(request);
     if (path === "/call") return this.call(request);
     const sub = request.headers.get("x-edit-sub") ?? "";
@@ -497,7 +524,7 @@ export class Machines {
     const client = pair[0];
     const server = pair[1];
     server.accept();
-    const connection = this.hub.open({ send: (text) => server.send(text), close: (code, reason) => server.close(code, reason) }, sub, token);
+    const connection = this.hub.open({ send: (text) => server.send(text), close: (code, reason) => server.close(code, reason) }, sub, token, this.mode === "d1");
     server.addEventListener("message", (event) => {
       if (typeof event.data !== "string") return;
       this.hub.message(connection, event.data).catch((error: unknown) => {
@@ -554,6 +581,13 @@ export class Machines {
     }
     if (writes && store.wantsAlarm() && (await this.state.storage.getAlarm()) === null) await this.state.storage.setAlarm(Date.now() + ALARM_MS);
     return json(200, { answers });
+  }
+
+  /** `POST /changed {topics}` from the relay's own routes only (never routed from outside: machinesRoute sends /call and sockets). */
+  private async changed(request: Request): Promise<Response> {
+    const body = (await request.json().catch(() => null)) as { topics?: unknown } | null;
+    const topics = Array.isArray(body?.topics) ? body.topics.filter((one): one is string => typeof one === "string" && one.length <= 200).slice(0, 64) : [];
+    return json(200, { told: topics.length === 0 ? 0 : this.hub.changed(topics) });
   }
 
   /** One function on the object's own store (d1 only), as the person the relay verified (`x-edit-caller`). */

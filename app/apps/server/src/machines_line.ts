@@ -19,6 +19,12 @@
 // - An error from the query itself (the store said so) ends the watch (`onError`), as Convex's did: its owner makes it
 //   again (worker.ts, remote_support.ts).
 // Every wait here names what ends it: a timer's next tick (TICK_MS), the socket's open or close, a pong.
+//
+// The same socket carries the team's feed (the relay's db/topics.ts, the server's team_feed.ts): `Machines` says
+// `{t: "hello", feed: true}` as it opens when its relay sends it, then `{t: "changed", topics}` after each write on
+// D1. `follow` hears them (and keeps the line open as a watch does); `feedLive` says whether they can be trusted now
+// (a hello on this socket, and the line healthy). A socket opened again after a drop tells its followers that
+// anything may have changed (topics null), as its watches are read again.
 
 import * as accounts from "./accounts.ts";
 import * as diag from "./diag.ts";
@@ -122,12 +128,18 @@ export class Line {
   private tries = 0;
   /** Whether a socket was ever open: opening again after that is a reconnect (every watch read). */
   private wasOpen = false;
+  /** Whether the socket open now is one opened again after a drop. */
+  private reopened = false;
   private reconnect: ReturnType<typeof setTimeout> | null = null;
   private ticker: ReturnType<typeof setInterval> | null = null;
   private lastTick = 0;
   private idleSince: number | null = null;
   private unobserve: (() => void) | null = null;
   private warnedAt = 0;
+  /** Whether this socket's `Machines` said it sends the team's feed (`hello`). */
+  private feed = false;
+  /** Who hears the feed's topics (null: anything may have changed). */
+  private readonly followers = new Set<(topics: string[] | null) => void>();
 
   constructor(
     readonly base: string,
@@ -144,6 +156,37 @@ export class Line {
     if (!this.open || !this.upstream) return false;
     const waiting = this.pingAt > this.pongAt && this.deps.now() - this.pingAt > this.ms("pongMs");
     return !waiting;
+  }
+
+  /** Whether the team's feed is live now: its relay sends it, and the line is healthy (team_feed.ts slows its polls only then). */
+  feedLive(): boolean {
+    return this.feed && this.healthy();
+  }
+
+  /** Hears the team's feed (topics, or null for anything) until stopped; keeps the line open meanwhile. */
+  follow(listener: (topics: string[] | null) => void): () => void {
+    this.followers.add(listener);
+    this.idleSince = null;
+    this.start();
+    return () => {
+      if (!this.followers.delete(listener)) return;
+      if (!this.busy()) this.idleSince = this.deps.now();
+    };
+  }
+
+  /** Whether anything needs the socket: a watch, or a follower of the feed. */
+  private busy(): boolean {
+    return this.watches.size > 0 || this.followers.size > 0;
+  }
+
+  private told(topics: string[] | null): void {
+    for (const listener of [...this.followers]) {
+      try {
+        listener(topics);
+      } catch (error) {
+        diag.warn("machines", `a follower of the team's feed: ${diag.messageOf(error)}`);
+      }
+    }
   }
 
   watch<T>(area: Area, name: string, args: Record<string, unknown>, onValue: (value: T) => void, onError: (error: Error) => void): () => void {
@@ -175,7 +218,7 @@ export class Line {
     watch.ended = true;
     this.watches.delete(watch.id);
     if (this.open) this.send({ t: "unsub", id: watch.id });
-    if (this.watches.size === 0) this.idleSince = this.deps.now();
+    if (!this.busy()) this.idleSince = this.deps.now();
   }
 
   /** The ticker and the session's observer, once; the socket when there's someone to open it as. */
@@ -190,7 +233,7 @@ export class Line {
   }
 
   private connect(): void {
-    if (this.socket !== null || this.watches.size === 0) return;
+    if (this.socket !== null || !this.busy()) return;
     const token = this.deps.token();
     if (token === null) {
       // Nobody signed in (or the token being renewed): tried again by the next tick's `start`, after the backoff.
@@ -218,6 +261,8 @@ export class Line {
       this.upstream = true;
       this.pingAt = 0;
       this.pongAt = this.deps.now();
+      this.feed = false;
+      this.reopened = again;
       for (const watch of this.watches.values()) {
         watch.seq = 0;
         this.send({ t: "sub", id: watch.id, area: watch.area, name: watch.name, args: watch.args });
@@ -232,9 +277,10 @@ export class Line {
       if (this.socket !== socket) return;
       this.socket = null;
       this.open = false;
+      this.feed = false;
       this.downSince ??= this.deps.now();
       if (event.code === 4001) void this.deps.renew().catch(() => {});
-      if (event.code !== 1000) this.note(`the line closed (${event.code}${event.reason ? `: ${event.reason}` : ""}); watches are read every ~${Math.round(Math.min(...[...this.watches.values()].map((w) => w.everyMs), 60_000) / 1000)} s until it's back`);
+      if (event.code !== 1000) this.note(`the line closed (${event.code}${event.reason ? `: ${event.reason}` : ""})${this.watches.size === 0 ? "" : `; watches are read every ~${Math.round(Math.min(...[...this.watches.values()].map((w) => w.everyMs), 60_000) / 1000)} s until it's back`}`);
       this.later();
     };
     socket.onerror = () => {
@@ -244,7 +290,7 @@ export class Line {
 
   /** Connects again after the backoff (ends when the timer fires; nothing if nothing is watched then). */
   private later(): void {
-    if (this.reconnect !== null || this.watches.size === 0) return;
+    if (this.reconnect !== null || !this.busy()) return;
     const backoff = this.deps.times?.backoffMs ?? BACKOFF_MS;
     const wait = backoff[Math.min(this.tries, backoff.length - 1)]!;
     this.tries += 1;
@@ -269,6 +315,7 @@ export class Line {
     const socket = this.socket;
     this.socket = null;
     this.open = false;
+    this.feed = false;
     this.downSince ??= this.deps.now();
     if (socket !== null) {
       try {
@@ -281,7 +328,7 @@ export class Line {
   }
 
   private heard(text: string): void {
-    let message: { t?: unknown; id?: unknown; seq?: unknown; value?: unknown; message?: unknown; seqs?: unknown; upstream?: unknown };
+    let message: { t?: unknown; id?: unknown; seq?: unknown; value?: unknown; message?: unknown; seqs?: unknown; upstream?: unknown; feed?: unknown; topics?: unknown };
     try {
       message = JSON.parse(text) as typeof message;
     } catch {
@@ -311,6 +358,16 @@ export class Line {
         // An answer that never arrived on a connection that stayed open: asked for again.
         else if (there > one.seq) this.send({ t: "resend", id: one.id });
       }
+      return;
+    }
+    if (message.t === "hello") {
+      this.feed = message.feed === true;
+      // Open again after a drop: what the feed would have said meanwhile is read now.
+      if (this.feed && this.reopened) this.told(null);
+      return;
+    }
+    if (message.t === "changed" && Array.isArray(message.topics)) {
+      this.told(message.topics.filter((one): one is string => typeof one === "string"));
       return;
     }
     if (message.t === "need-token") {
@@ -369,7 +426,7 @@ export class Line {
     const now = this.deps.now();
     const slept = now - this.lastTick > Math.max(WAKE_MS, 3 * this.ms("tickMs"));
     this.lastTick = now;
-    if (this.watches.size === 0) {
+    if (!this.busy()) {
       if (this.idleSince !== null && now - this.idleSince >= this.ms("idleMs")) this.stop();
       return;
     }
@@ -426,6 +483,7 @@ export class Line {
     const socket = this.socket;
     this.socket = null;
     this.open = false;
+    this.feed = false;
     this.downSince = null;
     if (socket !== null) {
       try {
@@ -436,9 +494,10 @@ export class Line {
     }
   }
 
-  /** Closes everything and forgets every watch (Edit quitting, tests). */
+  /** Closes everything and forgets every watch and follower (Edit quitting, tests). */
   close(): void {
     for (const watch of [...this.watches.values()]) this.unwatch(watch);
+    this.followers.clear();
     this.stop();
   }
 

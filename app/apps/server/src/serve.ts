@@ -68,6 +68,7 @@ import { allowedHosts, API_TOKEN_HEADER, readTailscaleWith } from "./http/host.t
 import { encodersListed, initNative, native, quitNative } from "./native/index.ts";
 import { join } from "./paths.ts";
 import * as archive from "./archive.ts";
+import * as teamFeed from "./team_feed.ts";
 import * as firstPrompt from "./first_prompt.ts";
 import * as researchCloud from "./research_cloud.ts";
 import * as playbackRender from "./playback_render.ts";
@@ -561,6 +562,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
       signedIn = accounts.start(app);
     });
     optional("cloud", () => seams.cloudProjects.start(app));
+    // The team's changes as they happen (team_feed.ts), on the line to this Edit's relay.
+    optional("team feed", () => teamFeed.start(app));
     // A trial server (EDIT_TRIALS=1, the teaching loop's: app/scripts/trial-server.sh) signs in and syncs
     // cloud projects but takes no team work: this Mac's id is the one Ready for changes is asked of, and two servers on
     // it would both fix the same review notes and Writer jobs (Oct 31, the user: a server for training

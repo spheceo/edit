@@ -52,6 +52,7 @@ import * as machine from "../machine.ts";
 import { displayName } from "../sync_core.ts";
 import * as locks from "./locks.ts";
 import * as relay from "../relay.ts";
+import * as teamFeed from "../team_feed.ts";
 import { importing } from "./imports.ts";
 import * as jobs from "./jobs.ts";
 import { changeShelf, hooks as lessonHooks, merge, readShelf, type Shelf } from "./lessons.ts";
@@ -772,6 +773,7 @@ const holder = (): string => displayName(lockHolder).slice(0, 120);
 const syncing = (data: string) =>
   Effect.gen(function* () {
     let lastPull = 0;
+    let lastLessons = 0;
     for (;;) {
       yield* idle(TICK_MS);
       if (!relay.cloudEnabled()) {
@@ -779,9 +781,12 @@ const syncing = (data: string) =>
         continue;
       }
       status.enabled = true;
-      const pull = pullNow || Date.now() - lastPull >= PULL_EVERY_MS;
+      // With the team's feed live (team_feed.ts) the list is read on a teammate's change (`syncSoon`) and at its
+      // reconciliation rate; the lessons (R2, not the feed's) keep PULL_EVERY_MS.
+      const pull = pullNow || teamFeed.due("scripts", PULL_EVERY_MS, lastPull);
+      const lessons = pull || Date.now() - lastLessons >= PULL_EVERY_MS;
       const was = status.state;
-      const ran = yield* Effect.tryPromise(() => tick(data, pull)).pipe(Effect.result);
+      const ran = yield* Effect.tryPromise(() => tick(data, pull, lessons)).pipe(Effect.result);
       // A round that asked the cloud nothing (no pull, nothing to send) can't say the cloud is back: offline stays
       // offline until a round that asked gets through (the Mac's bad-day run, Nov 21: "offline", then "back in sync"
       // three seconds later, every 30 s of a two-minute drop).
@@ -800,12 +805,14 @@ const syncing = (data: string) =>
         lastPull = Date.now();
         pullNow = false;
       }
+      if (lessons) lastLessons = Date.now();
     }
   }).pipe(inArea("writer"));
 
 /** Starts syncing in the background, for as long as Edit runs; `holderLabel` holds the scripts' locks (cloud_projects' holder). */
 export function start(data: string, holderLabel?: string): void {
   lessonHooks.changed = syncSoon;
+  teamFeed.on("scripts", syncSoon);
   if (holderLabel !== undefined) lockHolder = holderLabel;
   locks.start(data, busy);
   store.hooks.mayWrite = locks.mayWrite;
@@ -1242,16 +1249,16 @@ export function resetFootageForTests(): void {
  * A round that throws lets go of the ledger in hand: what it changed and hadn't saved is dropped, as when each round
  * read the file afresh.
  */
-async function tick(data: string, pull: boolean): Promise<number> {
+async function tick(data: string, pull: boolean, lessons = pull): Promise<number> {
   try {
-    return await round(data, pull);
+    return await round(data, pull, lessons);
   } catch (error) {
     seen = null;
     throw error;
   }
 }
 
-async function round(data: string, pull: boolean): Promise<number> {
+async function round(data: string, pull: boolean, lessons = pull): Promise<number> {
   noteThread(`Script mode's cloud round${pull ? " (with a pull)" : ""}`);
   const ledger = ledgerNow(data);
   const save = () => saveLedger(data, ledger);
@@ -1411,7 +1418,7 @@ async function round(data: string, pull: boolean): Promise<number> {
     }
     left--;
   }
-  if (pull) await syncLessons(data);
+  if (lessons) await syncLessons(data);
   // Footage still going up keeps the sync "syncing"; its lane runs beside the rounds, never inside one.
   waiting += footageLeft(data);
   sendFootage(data);

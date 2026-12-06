@@ -41,12 +41,13 @@ import { receiveUpload, UPLOAD_ROUTE, type BodyStore } from "./db/bodies";
 import type { D1 } from "./db/d1";
 import { livePortCtx, type FileStore, type PortCtx } from "./db/port-kit";
 import { answerOf, portResponse } from "./db/ports";
-import { tellReviews, type FeedbackEnv } from "./feedback";
+import type { FeedbackEnv } from "./feedback";
 import { relayPortCtx } from "./backend/d1";
 import { stringify } from "./db/cjson";
 import { queueCleanup } from "./db/ports/cleanup";
 import { guard } from "./db/ports/rows";
 import { deletes, FRESH_MS, gather, isSweepKind, kindOf, plan, planLines, type Obj, type SweepPlan } from "./r2_sweep";
+import { tellChanged } from "./changes";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
   /** The environment's D1 database (D1_REWRITE.md): bound, dormant, until the backend state is "d1". */
@@ -55,6 +56,8 @@ export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
   BACKEND?: BackendNamespace;
   /** The review links' live pages (feedback.ts), told when a write on D1 changed their review. */
   REVIEWS?: FeedbackEnv["REVIEWS"];
+  /** The `Machines` object (machines.ts): told the topics a write on D1 changed, for the team's feed (db/topics.ts). */
+  MACHINES?: FeedbackEnv["REVIEWS"];
   R2_ACCOUNT_ID?: string;
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
@@ -690,7 +693,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     const ctx = portCtx(env.DB, origin, r2Config(env));
     answer = await portResponse(body.path, kind, ctx, callerless(body.path, withCaller({ CONVEX_CALLER: "1" }, found, body.path, (body.args ?? {}) as Record<string, unknown>)));
     if (answer.status !== 200) return answer;
-    await tellReviews(env, ctx.notices);
+    await tellChanged(env, ctx.notices);
   } else {
     try {
       answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/${kind}`, {
@@ -979,9 +982,9 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
     }
     if (changed.size > 0) {
       console.log(`r2 sweep: older review versions retired on ${changed.size} reviews`);
-      // Their open pages read them again (feedback.ts).
+      // Their open pages read them again (feedback.ts), and every Edit its reviews (the team's feed, changes.ts).
       const tokens = await db.prepare('SELECT "token" FROM "reviews" WHERE "_id" IN (SELECT "value" FROM json_each(?))').bind(JSON.stringify([...changed])).all<{ token: string }>();
-      await tellReviews(env, new Set(tokens.results.map((row) => `review:${row.token}`)));
+      await tellChanged(env, new Set([...tokens.results.map((row) => `review:${row.token}`), "changed:reviews"]));
     }
   }
   return swept;

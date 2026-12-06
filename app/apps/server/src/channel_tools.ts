@@ -10,6 +10,7 @@
 import * as lanes from "./lanes.ts";
 import { handlerFor, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
 import * as agentLibrary from "./agent_library.ts";
+import { registerChannelUses } from "./channel_uses.ts";
 
 async function otherChannels({ app, args, projectId }: ToolCall): Promise<Content[]> {
   if (!agentLibrary.enabled()) throw new Error("Channels need this computer signed in to Edit.");
@@ -23,4 +24,5 @@ async function otherChannels({ app, args, projectId }: ToolCall): Promise<Conten
 export function registerChannelTools(): void {
   if (handlerFor("other_channels")?.handler === otherChannels) return;
   registerTool("other_channels", otherChannels);
+  registerChannelUses();
 }

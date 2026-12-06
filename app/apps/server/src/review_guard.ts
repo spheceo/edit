@@ -13,6 +13,7 @@ import * as diag from "./diag.ts";
 export const BLOCKED = new Set([
   "list_projects",
   "other_projects",
+  "channel_uses",
   "search_web",
   "search_broll",
   "read_broll_source",

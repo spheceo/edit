@@ -1193,34 +1193,65 @@ export const remote = {
   },
 };
 
-/** What each project's body in the cloud names under its exports, by the revision read: read again only when it changed. */
-const exportsByRev = new Map<string, { rev: number; keys: ReadonlySet<string> }>();
+/** Bodies read from the cloud by `cloudBody`, the newest read last: each read again only when its revision changed. */
+const bodies = new Map<string, CloudBody>();
+const BODIES_KEPT = 40;
+
+export interface CloudBody {
+  rev: number;
+  project: Project;
+  /** The keys under `edit/exports/` it names (its effects' renders among them). */
+  exports: ReadonlySet<string>;
+}
+
+/**
+ * Project `id` as the cloud has it now, read only: never opened, locked or saved here (channel_uses.ts reads a
+ * channel's other edits with it, effect_cloud.ts what a body still plays). Fetched only when its revision changed;
+ * null when the cloud hasn't it; thrown when it can't be read.
+ */
+export async function cloudBody(id: string): Promise<CloudBody | null> {
+  const meta = await remote.get(id);
+  if (meta === null || meta.bodyUrl === "") return null;
+  let read = bodies.get(id);
+  if (read?.rev !== meta.rev) {
+    const project = await remote.download(meta.bodyUrl);
+    const text = JSON.stringify(project);
+    // As the relay's sweep reads a body (r2_sweep.ts `projectRefs`): a preview's address names its key URL-escaped.
+    const unescaped = text.replace(/%([0-9A-Fa-f]{2})/gu, (_all, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+    const exports = new Set<string>();
+    for (const [key] of `${text}\n${unescaped}`.matchAll(/edit\/exports\/[^"\\\n?&]+/gu)) exports.add(key);
+    read = { rev: meta.rev, project, exports };
+  }
+  bodies.delete(id);
+  bodies.set(id, read);
+  while (bodies.size > BODIES_KEPT) bodies.delete(bodies.keys().next().value!);
+  return read;
+}
 
 /**
  * The keys under `edit/exports/` project `id`'s body in the cloud names (its effects' renders among them), so a render
  * it still plays is never deleted for being old on this computer's list (effect_cloud.ts, #111): another computer may
- * have saved it since. Empty for a project the cloud hasn't; null when it couldn't be read now. The body is fetched
- * only when its revision changed.
+ * have saved it since. Empty for a project the cloud hasn't; null when it couldn't be read now.
  */
 export async function exportsNamedInCloud(id: string): Promise<ReadonlySet<string> | null> {
   if (!cloud.enabled()) return new Set();
   try {
-    const meta = await remote.get(id);
-    if (meta === null || meta.bodyUrl === "") return new Set();
-    const known = exportsByRev.get(id);
-    if (known?.rev === meta.rev) return known.keys;
-    const text = JSON.stringify(await remote.download(meta.bodyUrl));
-    // As the relay's sweep reads a body (r2_sweep.ts `projectRefs`): a preview's address names its key URL-escaped.
-    const unescaped = text.replace(/%([0-9A-Fa-f]{2})/gu, (_all, hex: string) => String.fromCharCode(parseInt(hex, 16)));
-    const keys = new Set<string>();
-    for (const [key] of `${text}\n${unescaped}`.matchAll(/edit\/exports\/[^"\\\n?&]+/gu)) keys.add(key);
-    if (exportsByRev.size > 200) exportsByRev.clear();
-    exportsByRev.set(id, { rev: meta.rev, keys });
-    return keys;
+    return (await cloudBody(id))?.exports ?? new Set();
   } catch (error) {
     diag.warn("cloud", `${id}: its body in the cloud wasn't read: ${diag.messageOf(error)}`);
     return null;
   }
+}
+
+/** The cloud's projects of channel `channel` (as their commits' summaries say), but test ones: null with the cloud off. */
+export async function channelProjects(app: App, channel: string): Promise<{ id: string; name: string; updatedAt: number }[] | null> {
+  const cloudProjects = cloudOf(app);
+  if (cloudProjects === null || !cloudProjects.on()) return null;
+  return (await remote.list()).flatMap((item) => {
+    const [id, name, summary] = [field(item, "projectId"), field(item, "name"), field(item, "summary")];
+    if (typeof id !== "string" || typeof name !== "string" || field(summary, "channel") !== channel || field(summary, "dev") === true) return [];
+    return [{ id, name, updatedAt: asU64(field(item, "updatedAt")) ?? 0 }];
+  });
 }
 
 /** The holder of a lease that hasn't run out by this machine's clock. */

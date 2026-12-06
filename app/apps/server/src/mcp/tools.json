@@ -4285,6 +4285,36 @@
     }
   },
   {
+    "name": "channel_uses",
+    "description": "How this channel's other edits (the newest 15, here or read from the cloud) use a sound or a graphic, to do it as the team does: each use's time, length, source_in, gain, speed (a reversed one said) and where it starts and ends against the nearest picture cut, with how often and how loud it usually is. kind sound (default) with query: the sounds named like it (\"riser\", \"typewriter\"); no query: the sound effects they use most. kind effect with query: the graphics named like it (\"title-card\"), each with its render's key. bring: a sound's name from an answer, put among this project's media (the same file) to place.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "sound",
+            "effect"
+          ],
+          "description": "sound (default) or effect (a graphic)."
+        },
+        "query": {
+          "type": "string",
+          "description": "Words in the sound's file name or the graphic's name; none: the sounds they use most."
+        },
+        "bring": {
+          "type": "string",
+          "description": "A sound's name, as an answer gave it: put among this project's media."
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        }
+      },
+      "required": []
+    }
+  },
+  {
     "name": "clean_detect",
     "description": "Detect burned-in subtitles, channel logos, and watermarks in the project's footage (or one named media). Returns detection IDs (e.g. logo1, subs1), hashes, boxes, time spans, and any saved removal plan or routing stats.",
     "inputSchema": {

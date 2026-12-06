@@ -3,7 +3,7 @@ import { scenario } from "./runner";
 
 /**
  * A computer checking in (`reviews:checkIn`, ports/reviews.ts): accounts' row for it and the app, made on the
- * first, spared a write when nothing changed within 10 s, written when something did (or the 10 s passed), its
+ * first, spared a write when nothing changed within 60 s, written when something did (or the 60 s passed), its
  * fields trimmed and cut to length, refusals of a bad machine id, name or app, and the retired "chosen" answer.
  */
 
@@ -22,7 +22,7 @@ export default scenario({
     { as: EDITOR, call: "reviews:checkIn", args: { app: "edit", machine: MAC, name: "Sphe's MacBook", email: "sphe@example.com", working, busy: true }, wait: 1000, note: "working is written again: its keys are read back sorted" },
     { as: EDITOR, call: "reviews:checkIn", args: { app: "edit", machine: MAC, name: "Sphe's MacBook", email: "sphe@example.com", busy: false }, wait: 1000, note: "done: working cleared" },
     { as: EDITOR, call: "reviews:checkIn", args: { app: "edit", machine: MAC, name: "Sphe's MacBook", email: "sphe@example.com", busy: false }, wait: 3000, note: "unchanged" },
-    { as: EDITOR, call: "reviews:checkIn", args: { app: "edit", machine: MAC, name: "Sphe's MacBook", email: "sphe@example.com" }, wait: 11_000, note: "past 10 s: lastSeenAt moves" },
+    { as: EDITOR, call: "reviews:checkIn", args: { app: "edit", machine: MAC, name: "Sphe's MacBook", email: "sphe@example.com" }, wait: 61_000, note: "past 60 s: lastSeenAt moves" },
     { as: EDITOR, call: "reviews:checkIn", args: { app: "edit", machine: MAC, name: "Sphe's MacBook", email: "   " }, wait: 1000, note: "a blank email: null" },
     { as: EDITOR, call: "reviews:checkIn", args: { app: "edit", machine: MAC, name: `  ${"N".repeat(80)}  ` }, wait: 1000, note: "no email: null; 80 characters fit" },
     { as: WRITER, call: "reviews:checkIn", args: { app: "writer", machine: MAC, name: "Sphe's MacBook", working: { title: "T".repeat(300), stage: "S".repeat(200) } }, note: "the same computer, another app: its own row, cut to length" },

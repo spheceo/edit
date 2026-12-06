@@ -681,8 +681,15 @@ function machineOf(value: string) {
   return value;
 }
 
-/** Writes are spared when nothing changed and the last check-in is this recent. */
-const CHECK_IN_WRITE_MS = 10_000;
+/**
+ * Writes are spared when nothing changed and the last check-in is this recent. What reads `lastSeenAt` bounds it:
+ * accounts' Computers page shows an app open while it checked in within MACHINE_ON_MS (2 min, ports/accounts.ts),
+ * and "last seen" to the minute. Edit checks in every 2 min (server reviews.ts POLL_MS), so each of its check-ins
+ * still writes; the Writer every 45 s, so every other one does (every 90 s, under the 2 min). Faster than 10 s it
+ * wrote all of the Writer's (Dec 6: 84 an hour a Mac); a cadence that this and its own interval would push past
+ * MACHINE_ON_MS would show an open app as closed.
+ */
+const CHECK_IN_WRITE_MS = 60_000;
 
 type Working = { title: string; stage: string } | null;
 

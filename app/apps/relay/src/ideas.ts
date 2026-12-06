@@ -28,7 +28,9 @@
 // Research's own token) and the YouTube key never leave the relay.
 
 import { forbiddenOf, withCaller, type Caller } from "./auth";
-import { actorOf, convexPaused, isObject, PAUSED_MESSAGE, r2Config, r2Fetch, Upstream, withoutToken, type CloudEnv } from "./cloud";
+import { actorOf, convexPaused, isObject, PAUSED_MESSAGE, portCtx, r2Config, r2Fetch, Upstream, withoutToken, type CloudEnv } from "./cloud";
+import { backendState } from "./db/backend";
+import { answerOf } from "./db/ports";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
 import { channelsLive } from "./live_channels";
 
@@ -879,13 +881,26 @@ async function savedBoard(key: string, env: IdeasEnv, request: Request): Promise
     if (answer.status >= 400 && answer.status < 500 && isObject(parsed) && typeof parsed.error === "string") throw new Refused(answer.status, parsed.error);
     throw new Upstream(`The live relay answered ${answer.status} for the channel's board.`);
   }
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) throw new Refused(503, "Convex is not configured on the relay yet.");
-  if (convexPaused(env) !== null) throw new Refused(503, PAUSED_MESSAGE);
   // Without a caller: Convex masks `trello` for someone who sees the channel by its label alone, and they may still send to it (checked above).
-  const row = await convexValue(env, "channels:getChannel", { key });
-  if (row === undefined) throw new Upstream("Convex couldn't read the channel; try again in a moment.");
+  const row = await channelRow(env, key);
+  if (row === undefined) throw new Upstream("Edit's cloud couldn't read the channel; try again in a moment.");
   if (row === null) throw new Refused(404, "That channel isn't in Edit any more: choose another in the project's settings.");
   return savedBoardOf(isObject(row) ? row.trello : null);
+}
+
+/**
+ * A channel's row as the relay itself reads it (no caller: in full), from the store the backend state says answers:
+ * D1's port of `channels:getChannel` once it's d1 (db/ports/channels.ts), Convex before. Undefined: it didn't answer.
+ */
+async function channelRow(env: IdeasEnv, key: string): Promise<unknown> {
+  if ((await backendState(env)) === "d1") {
+    if (env.DB === undefined) throw new Refused(503, "This relay has no D1 database bound.");
+    const answer = await answerOf("channels:getChannel", "query", portCtx(env.DB, ""), { key }).catch(() => null);
+    return answer?.status === "success" ? (answer.value ?? null) : undefined;
+  }
+  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) throw new Refused(503, "Convex is not configured on the relay yet.");
+  if (convexPaused(env) !== null) throw new Refused(503, PAUSED_MESSAGE);
+  return convexValue(env, "channels:getChannel", { key });
 }
 
 /** `trello/channel`: the saved board, its name and link left out for someone who sees the channel by its label alone. */

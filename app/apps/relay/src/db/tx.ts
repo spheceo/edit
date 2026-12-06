@@ -15,12 +15,18 @@ import { insertOf, lineOf, rowOf, tableOf } from "./rows";
  * What makes it one transaction: every write is held until the function
  * returns, then sent as one `batch()` (D1 runs a batch as one transaction, and
  * the change log's triggers append each row in it). The batch's first
- * statement is the guard: the change log's newest `seq` must still be the one
- * read before the function's first read. If anything was written in between,
- * the guard fails the statement, so the whole batch rolls back and nothing is
- * written, and the function runs again from the start on what's there now
- * (Convex retries a mutation that lost a race the same way). A function that
- * throws (a typed refusal) writes nothing, as in Convex.
+ * statement is the guard: no change log entry past the `seq` read before the
+ * function's first read may name a table the function read or wrote. If one
+ * does, the guard fails the statement, so the whole batch rolls back and
+ * nothing is written, and the function runs again from the start on what's
+ * there now (Convex retries a mutation that lost a race the same way; its
+ * conflicts are by what was read too, so a lock renewed elsewhere never makes
+ * a library save run again). A function that throws (a typed refusal) writes
+ * nothing, as in Convex.
+ *
+ * As in a Convex function, the clock stands still for each run of it
+ * (`ctx.now()` is the time it started), and the work it sets off
+ * (`ctx.effects`) counts only from the run whose batch went in.
  *
  * `read` is the same for a query: no writes, no guard.
  */
@@ -33,6 +39,8 @@ type Change = { table: string; doc: Doc | null; existed: boolean };
 export type Range = { index?: string; eq?: Record<string, unknown>; gt?: [string, number]; desc?: boolean; take?: number };
 
 const TRIES = 8;
+/** Rows one DELETE names (D1 binds at most 100 values to a statement). */
+const DELETES = 100;
 const STALE = "integer overflow";
 
 const docOf = (table: string, row: Record<string, unknown>) => JSON.parse(lineOf(table, row)) as Doc;
@@ -50,6 +58,8 @@ export class Tx {
   private readonly changes = new Map<string, Change>();
   private readonly fetched = new Map<string, Doc | null>();
   private readonly cached = new Map<string, Doc[]>();
+  /** Every table this transaction read or wrote: what its guard checks no one else wrote since. */
+  readonly tables = new Set<string>();
   private lastCreated = 0;
 
   constructor(
@@ -63,6 +73,7 @@ export class Tx {
 
   /** A row by its id, as this transaction has it (null: none, or deleted). */
   async get(table: string, id: string): Promise<Doc | null> {
+    this.tables.add(table);
     const change = this.changes.get(id);
     if (change !== undefined) return change.table === table && change.doc !== null ? { ...change.doc } : null;
     const key = `${table}\u0000${id}`;
@@ -76,6 +87,7 @@ export class Tx {
 
   /** Rows in index order (`_creationTime` last; the table's own order with no index), this transaction's writes included. */
   async query(table: string, range: Range = {}): Promise<Doc[]> {
+    this.tables.add(table);
     const fields = range.index === undefined ? [] : this.indexFields(table, range.index);
     const eq = Object.entries(range.eq ?? {});
     for (const [i, [field]] of eq.entries()) if (fields[i] !== field) throw new Error(`${table}.${range.index}: ${field} isn't its next field.`);
@@ -126,6 +138,7 @@ export class Tx {
 
   private write(table: string, id: string, doc: Doc | null, existed: boolean) {
     if (!this.writable) throw new Error("A query doesn't write.");
+    this.tables.add(table);
     const had = this.changes.get(id);
     this.changes.set(id, { table, doc, existed: had?.existed ?? existed });
     for (const key of this.cached.keys()) if (key.startsWith(`${table}\u0000`)) this.cached.delete(key);
@@ -165,12 +178,24 @@ export class Tx {
     this.write(table, id, null, true);
   }
 
-  /** The writes, one statement a row as it ends up, in the order first written. */
+  /**
+   * The writes, one statement a row as it ends up, in the order first written; a table's deletes together, up to
+   * `DELETES` rows a statement (D1 binds at most 100 values to one), where its first one was, so a reset of the
+   * library is a few statements and not one a version (each row's change log entry still comes by its trigger).
+   */
   statements(): D1Statement[] {
     const out: D1Statement[] = [];
+    const deleted = new Map<string, string[]>();
+    for (const [id, change] of this.changes) if (change.doc === null && change.existed) deleted.set(change.table, [...(deleted.get(change.table) ?? []), id]);
     for (const [id, change] of this.changes) {
       if (change.doc === null) {
-        if (change.existed) out.push(this.db.prepare(`DELETE FROM "${change.table}" WHERE "_id" = ?`).bind(id));
+        const ids = deleted.get(change.table);
+        if (!change.existed || ids === undefined) continue;
+        deleted.delete(change.table);
+        for (let at = 0; at < ids.length; at += DELETES) {
+          const some = ids.slice(at, at + DELETES);
+          out.push(this.db.prepare(`DELETE FROM "${change.table}" WHERE "_id" IN (${some.map(() => "?").join(", ")})`).bind(...some));
+        }
         continue;
       }
       const { row, problems } = rowOf(change.table, stringify(change.doc));
@@ -194,19 +219,27 @@ async function newest(db: D1): Promise<number> {
   return (await db.prepare('SELECT coalesce(max("seq"), 0) AS "seq" FROM "_changes"').first<{ seq: number }>())?.seq ?? 0;
 }
 
-/** Fails its batch (and so rolls it back) when anything was written since `seq`. */
-const guard = (db: D1, seq: number) => db.prepare(`SELECT CASE WHEN (SELECT coalesce(max("seq"), 0) FROM "_changes") = ? THEN 1 ELSE abs(-9223372036854775807 - 1) END`).bind(seq);
+/** Fails its batch (and so rolls it back) when any of `tables` was written since `seq`. */
+const guard = (db: D1, seq: number, tables: string[]) =>
+  db.prepare(`SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM "_changes" WHERE "seq" > ? AND "tbl" IN (${tables.map(() => "?").join(", ")})) THEN 1 ELSE abs(-9223372036854775807 - 1) END`).bind(seq, ...tables);
+
+/** One run of a function: the clock stopped at its start, the work it sets off kept apart until its batch goes in. */
+const runOf = (ctx: PortCtx): PortCtx => {
+  const at = ctx.now();
+  return { ...ctx, now: () => at, effects: ctx.effects === undefined ? undefined : [] };
+};
 
 /** A mutation as one transaction: `work` against a `Tx`, its writes in one guarded batch, run again if it lost a race. */
 export async function transact<T>(ctx: PortCtx, work: (tx: Tx) => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     const seq = await newest(ctx.db);
-    const tx = new Tx(ctx, true);
+    const run = runOf(ctx);
+    const tx = new Tx(run, true);
     const result = await work(tx);
     const statements = tx.statements();
-    if (statements.length === 0) return result;
     try {
-      await ctx.db.batch([guard(ctx.db, seq), ...statements]);
+      if (statements.length > 0) await ctx.db.batch([guard(ctx.db, seq, [...tx.tables].sort()), ...statements]);
+      ctx.effects?.push(...(run.effects ?? []));
       return result;
     } catch (error) {
       if (attempt < TRIES && error instanceof Error && error.message.includes(STALE)) continue;
@@ -215,7 +248,7 @@ export async function transact<T>(ctx: PortCtx, work: (tx: Tx) => Promise<T>): P
   }
 }
 
-/** A query: `work` against a `Tx` that doesn't write. */
+/** A query: `work` against a `Tx` that doesn't write, its clock stopped at its start. */
 export async function read<T>(ctx: PortCtx, work: (tx: Tx) => Promise<T>): Promise<T> {
-  return work(new Tx(ctx, false));
+  return work(new Tx(runOf(ctx), false));
 }

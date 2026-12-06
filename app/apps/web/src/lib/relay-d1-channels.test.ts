@@ -124,6 +124,63 @@ describe("the library, channels and groups on D1", () => {
       expect(await count(d1.db, 'SELECT count(*) AS n FROM "editLibraryVersions" WHERE "key" = ?', "skill:race")).toBe(3);
     });
 
+    it("runs a call again only when what it read was written: a write elsewhere (a lock renewed) never costs it a run", async () => {
+      const seen = (await d1.db.prepare('SELECT "number" FROM "_tables" WHERE "name" = ?').bind("editSeen").first<{ number: number }>())!.number;
+      let n = 0;
+      const elsewhere = async () => {
+        const row = { _id: encode(seen, new Uint8Array(16).fill(++n)), _creationTime: n, sub: "someone", key: `edit:p${n}`, at: n };
+        const { row: values } = rowOf("editSeen", stringify(row));
+        const { sql, values: bound } = insertOf("editSeen", values);
+        await d1.db.prepare(sql).bind(...bound).run();
+      };
+      let batches = 0;
+      const counting: D1 = { prepare: (sql) => d1.db.prepare(sql), exec: (sql) => d1.db.exec(sql), batch: (async (statements: D1Statement[]) => (batches++, d1.db.batch(statements))) as D1["batch"] };
+      const answer = await answerOf("edit:saveLibraryVersion", "mutation", ctxOf(racing(counting, 1, elsewhere)), { key: "skill:calm", name: "calm", text: "Breathe.", caller: TEACH });
+      expect(answer).toEqual({ status: "success", value: { key: "skill:calm", n: 1, current: 1, made: true } });
+      expect(batches).toBe(1);
+      expect(n).toBe(1);
+    });
+
+    it("keeps one time for the whole of a call, as Convex stops its clock: a channel, its grant's audit and its creation alike", async () => {
+      const people = (await d1.db.prepare('SELECT "number" FROM "_tables" WHERE "name" = ?').bind("accountPeople").first<{ number: number }>())!.number;
+      const id = encode(people, new Uint8Array(16).fill(9));
+      const { row } = rowOf("accountPeople", stringify({ _id: id, _creationTime: 1, email: "c@example.com", emailKey: "c@example.com", name: "c", image: null, googleSub: null, perms: ["edit:agent.teach", "edit:use"], epoch: 0, addedAt: 0, addedBy: null, lastSignInAt: null, apps: {} }));
+      const { sql, values } = insertOf("accountPeople", row);
+      await d1.db.prepare(sql).bind(...values).run();
+      let clock = 5_000_000;
+      const ticking: PortCtx = { ...ctxOf(d1.db), now: () => (clock += 7) };
+      const answer = (await answerOf("channels:addPlaceholder", "mutation", ticking, { title: "Mike", caller: { ...TEACH, sub: id } })) as { value: { at: number } };
+      const channel = (await d1.db.prepare('SELECT "_creationTime" AS created, "at" FROM "channels"').first<{ created: number; at: number }>())!;
+      const audit = (await d1.db.prepare('SELECT "_creationTime" AS created, "at" FROM "accountAudit"').first<{ created: number; at: number }>())!;
+      expect(answer.value.at).toBe(channel.at);
+      expect([channel.created, audit.at]).toEqual([channel.at, channel.at]);
+      expect(audit.created).toBeCloseTo(channel.at + 0.001, 6);
+    });
+
+    it("resets the library in a few statements, every row's delete in the change log", async () => {
+      const number = async (name: string) => (await d1.db.prepare('SELECT "number" FROM "_tables" WHERE "name" = ?').bind(name).first<{ number: number }>())!.number;
+      const [items, versions] = [await number("editLibrary"), await number("editLibraryVersions")];
+      const rows: D1Statement[] = [];
+      let made = 0;
+      const put = (table: string, tableNumber: number, fields: Record<string, unknown>) => {
+        const { row } = rowOf(table, stringify({ _id: encode(tableNumber, new Uint8Array(16).fill(0).map((_, i) => (i < 4 ? (made >> (8 * i)) & 0xff : 1))), _creationTime: ++made, ...fields }));
+        const { sql, values } = insertOf(table, row);
+        rows.push(d1.db.prepare(sql).bind(...values));
+      };
+      for (const name of ["a", "b"]) {
+        put("editLibrary", items, { key: `skill:${name}`, kind: "skill", name, current: 1, latest: 120, at: 1, by: { sub: "", name: "Edit" } });
+        for (let n = 1; n <= 120; n++) put("editLibraryVersions", versions, { key: `skill:${name}`, n, text: "x", at: 1, by: { sub: "", name: "Edit" } });
+      }
+      await d1.db.batch(rows);
+      const before = await count(d1.db, 'SELECT max("seq") AS n FROM "_changes"');
+      let sent = 0;
+      const counting: D1 = { prepare: (sql) => d1.db.prepare(sql), exec: (sql) => d1.db.exec(sql), batch: (async (statements: D1Statement[]) => ((sent += statements.length), d1.db.batch(statements))) as D1["batch"] };
+      expect(await answerOf("edit:clearLibrary", "mutation", ctxOf(counting), {}, INTERNAL_PORTS)).toEqual({ status: "success", value: { removed: 2 } });
+      expect(sent).toBeLessThanOrEqual(1 + 3 + 1);
+      expect(await count(d1.db, 'SELECT count(*) AS n FROM "editLibraryVersions"')).toBe(0);
+      expect(await count(d1.db, 'SELECT count(*) AS n FROM "_changes" WHERE "seq" > ? AND "op" = ?', before, "delete")).toBe(242);
+    });
+
     it("writes nothing of a call that keeps losing, and says so", async () => {
       const save = (db: D1, text: string) => answerOf("edit:saveLibraryVersion", "mutation", ctxOf(db), { key: "skill:busy", name: "busy", text, caller: TEACH });
       let n = 0;
@@ -193,6 +250,20 @@ describe("the relay on D1 for the library, channels and groups", () => {
     expect(refused.status).toBe("error");
     expect(refused.errorData).toBeDefined();
     expect(await (await post(env, "/v1/cloud/convex", { kind: "query", path: "groups:listGroups", args: {} }, ADMIN)).json()).toEqual({ status: "success", value: [] });
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("reads a channel's Trello board for its ideas from D1 too, not from Convex", async () => {
+    const upstream = vi.fn();
+    vi.stubGlobal("fetch", upstream);
+    const env = await withState("d1");
+    const added = (await (await post(env, "/v1/cloud/convex", { kind: "mutation", path: "channels:addPlaceholder", args: { title: "Papa" } }, ADMIN)).json()) as { value: { key: string } };
+    const board = { boardId: "a".repeat(24), name: "Papa's board", url: "https://trello.com/b/papa", lanes: [{ id: "b".repeat(24), name: "Ideas" }] };
+    const set = (await (await post(env, "/v1/cloud/convex", { kind: "mutation", path: "channels:setChannel", args: { key: added.value.key, trello: board } }, ADMIN)).json()) as { status: string };
+    expect(set.status).toBe("success");
+    const answer = await relay.fetch(new Request(`https://relay.test/v1/ideas/trello/channel?channel=${added.value.key}`, { headers: { authorization: `Bearer ${ADMIN}` } }), env);
+    expect(answer.status).toBe(200);
+    expect(((await answer.json()) as { board: { id?: string; name?: string } | null }).board).toMatchObject({ name: "Papa's board" });
     expect(upstream).not.toHaveBeenCalled();
   });
 

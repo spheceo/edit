@@ -30,6 +30,10 @@ const OTHER_TEACHER = { sub: seeded("accountPeople", 3), admin: false, perms: ["
 const ADMIN_PERSON = { sub: seeded("accountPeople", 4), admin: true, perms: ["use"] };
 /** A teacher holding BETA in full since their token. */
 const LATE_TEACHER = { sub: seeded("accountPeople", 5), admin: false, perms: ["use", "agent.teach"] };
+/** A teacher whose accounts row is gone (removed since their token). */
+const GONE_TEACHER = { sub: "person-gone", admin: false, perms: ["use", "agent.teach"] };
+/** The admin's row, by a token from before they were made one. */
+const MADE_ADMIN = { sub: seeded("accountPeople", 4), admin: false, perms: ["use", "agent.teach", `channel.${ALPHA}`] };
 
 const people = [
   personRow("teacher@example.com", ["edit:use", "edit:agent.teach", `edit:channel.${ALPHA}`, `edit:channel.${BETA}.label`]),
@@ -99,6 +103,9 @@ const adds = scenario({
     save(ADMIN_PERSON, youtubeOf(ucOf("f"), "Foxtrot"), "an admin is given nothing", actorOf(ADMIN_PERSON, "Admin")),
     save(null, youtubeOf(ucOf("g"), "Golf"), "the relay's own: nobody given it, Edit its maker", undefined),
     save(LATE_TEACHER, youtubeOf(ucOf("h"), "Hotel"), "a second teacher's: given it too", actorOf(LATE_TEACHER, "Late")),
+    { as: GONE_TEACHER, call: "channels:addPlaceholder", args: { title: "November" }, note: "a teacher with no accounts row: added, nobody given it" },
+    { as: MADE_ADMIN, call: "channels:addPlaceholder", args: { title: "Oscar" }, note: "made an admin since their token: given nothing, as an admin" },
+    { as: MADE_ADMIN, call: "channels:listChannels", args: {}, note: "their token's grants alone: an admin's row holds none" },
     { as: TEACHER, call: "channels:addPlaceholder", args: { title: "  India  ", actor: TEACHER_ACTOR }, note: "a placeholder: given to its teacher" },
     { as: TEACHER, call: "channels:addPlaceholder", args: { title: "   ", actor: TEACHER_ACTOR }, note: "no name" },
     { as: EDITOR, call: "channels:addPlaceholder", args: { title: "Juliet" }, note: "not a teacher" },

@@ -80,6 +80,8 @@ const life = scenario({
     call(TEACHER, "makeGroup", { channels: [A, D], from: A }, "Delta isn't theirs"),
     call(LABEL_TEACHER, "makeGroup", { channels: [A, C], from: A }, "Charlie by its label only"),
     call(ADMIN, "makeGroup", { channels: [A, D], from: A }, "Delta is in a group already"),
+    call(ADMIN, "makeGroup", { channels: [A, "ch-ffffffff06"], from: A }, "a put-away channel isn't one to group"),
+    call(ADMIN, "makeGroup", { channels: Array.from({ length: 51 }, (_, i) => `ch-${String(i).padStart(10, "0")}`), from: "ch-0000000000" }, "more than 50"),
     call(TEACHER, "makeGroup", { channels: [A, B, C], from: A }, "made: Alpha's lanes and teaching move in"),
     list(TEACHER),
     call(TEACHER, "makeGroup", { channels: [A, B], from: A }, "its answer lost and sent again: in a group already"),

@@ -7,6 +7,7 @@
 // store, so the open UI updates live. Agents read their text: change it
 // with care.
 
+import { defaultExportPath } from "./export_folder.ts";
 import * as fs from "node:fs";
 import { cleanedInfo } from "./music_removed.ts";
 import type { Measured } from "./graphics.ts";
@@ -136,7 +137,7 @@ export const hooks = {
   waitForMaps: (app: App, projectId: string, limitMs: number, range?: readonly [number, number] | null): Promise<void> =>
     seams.broll.waitForMaps(app, projectId, limitMs, undefined, range),
   mapExportWait: (): number => seams.broll.MAP_EXPORT_WAIT,
-  defaultExportPath: (store: Store, project: Project): string => seams.server.defaultExportPath(store, project),
+  defaultExportPath: (store: Store, project: Project): string => defaultExportPath(store, project),
   /** Whether `path` is one of `projectId`'s own exports (Edit made it), so writing it again is fine. */
   ownExport: (app: App, projectId: string, path: string): boolean => listExports(app.store.home, projectId).some((one) => resolvePath(one.path) === path),
   footageLoudness: (project: Project): Promise<number> => seams.library.footageLoudness(project),

@@ -32,6 +32,7 @@
 //   would make them (under the watermark it carries), so pressing Export mostly joins. Only chunks, never whole exports (export_ahead.ts says why);
 //   it stops the moment the machine is wanted, and never fills the cache past its budget.
 
+import { defaultExportPath } from "./export_folder.ts";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -653,7 +654,7 @@ export async function assemble(app: App, snapshotKey: string, chunkKeys: string[
     }
     if (fetched > 0) diag.info("export", `${snapshot.name}: fetched ${fetched} of its ${keys.length} chunks from the cloud`);
     const project = snapshot.project;
-    const output = snapshot.output ?? seams.server.defaultExportPath(app.store, project);
+    const output = snapshot.output ?? defaultExportPath(app.store, project);
     const path = await app.exports.start(app.store, app.library, project, structuredClone(snapshot.options), output, { ...snapshot.extra, stitch: true });
     const cancel = () => app.exports.cancel(project.id);
     signal.addEventListener("abort", cancel, { once: true });

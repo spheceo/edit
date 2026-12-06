@@ -1,21 +1,11 @@
-// The seams between the server's packages: every symbol one package uses from
-// another's, as a TS signature, filled by the module that owns it (typed by
-// the interface, so the compiler holds the module to what its callers were
-// promised). Services `App` carries that a test doesn't provide are stubs that
-// throw "not available".
-//
-// Callers always go through these objects (`seams.subtitles.footageSound(…)`),
-// never import another package's module directly, which keeps import cycles
-// out. A failure is a thrown Error; a project passed in is changed in place.
-//
-// The foundation (store, media, relay, diag, layout, import, project helpers,
-// `isSubtitled`, `isLocalCopy`, `scrub`, `cloudEnabled`, CAPTION_PREFIX) isn't
-// here: call it directly.
+// Server module bindings, tool registration and the services injected by App.
+// Static bindings use each module's own signatures. Lazy bindings keep their
+// initialization order, and service contracts let tests provide only the
+// capabilities their callers need.
 
 import type { App } from "./app.ts";
 import type { Attached } from "./chat_attachments.ts";
 import type { Router } from "./http/router.ts";
-import * as appModule from "./app_seam.ts";
 import * as brollModule from "./broll.ts";
 import * as captionsModule from "./captions.ts";
 import * as channelMarksModule from "./channel_marks.ts";
@@ -28,7 +18,6 @@ import * as editReviewModule from "./edit_review.ts";
 import * as footageSearchModule from "./footage_search.ts";
 import * as facesModule from "./faces.ts";
 import * as peopleModule from "./people.ts";
-import * as serverModule from "./server_seam.ts";
 import * as speakersModule from "./speakers.ts";
 import * as subtitlesModule from "./subtitles.ts";
 import * as voiceModule from "./voice.ts";
@@ -36,21 +25,15 @@ import * as voiceoverModule from "./voiceover.ts";
 import * as watchModule from "./watch.ts";
 import type {
   Clip,
-  DriveFile,
   ExportOptions,
   Marker,
   Media,
   Mute,
-  Plan,
   Probe,
   Project,
-  Rgba,
   ScriptBlock,
   ScriptJob,
-  Segment,
   Style,
-  TextStyle,
-  Transform,
 } from "./model.ts";
 import * as libraryModule from "./library.ts";
 import * as markersModule from "./markers.ts";
@@ -68,7 +51,6 @@ import "./shorts.ts";
 import "./motion_review.ts";
 import * as sfxModule from "./sfx.ts";
 import type { Store } from "./store.ts";
-import type { Transcript, Word } from "./transcribe.ts";
 
 /** What a seam does until its package lands. */
 export function unavailable(what: string): never {
@@ -139,22 +121,6 @@ export interface Updater {
   setChannel(channel: string): Promise<Json>;
 }
 
-export interface ServerSeam {
-  /** `<exports folder>/<name>.mp4`, in ~/Movies/Edit (or ~/Videos/Edit). */
-  defaultExportPath(store: Store, project: Project): string;
-  /** Sets a found image's status; kept the first time, it goes into the media bin, named after its caption (research.reviewFound's). */
-  reviewFound(app: App, id: string, item: string, status: string, origin: string): Promise<ResearchItem>;
-}
-
-export interface AppSeam {
-  /** The binary that was started (process.execPath in the compiled `edit`). */
-  originalExe(): string;
-}
-
-// server_seam.ts and app_seam.ts.
-export const server: ServerSeam = serverModule;
-export const app: AppSeam = appModule;
-
 // ---------------------------------------------------------------------------
 // Cloud
 
@@ -182,70 +148,6 @@ export interface Originals {
   sounds?: Record<string, string>;
   /** Stretches of the originals cut to this Mac, read instead of their URLs (export_excerpts.ts). */
   excerpts?: ExportExcerpt[];
-}
-
-export interface CloudMediaSeam {
-  registeredOriginal(source: string, expectedKey?: string): Promise<Original>;
-  youtubeExcerpts(home: string, cache: string, file: string, ranges: [number, number][], progress?: (bytes: number, total: number | null, name: string) => void): Promise<Excerpt[]>;
-  configurePlayback(app: App): void;
-  /** Starts a backfill of cloud project `id` in the background. */
-  backfillSoon(app: App, id: string): void;
-  /**
-   * An effect's render up in the cloud before it's placed in cloud project `id` (null: a project only here). `again`:
-   * drawn again under the same code's key (forced, or the copy there came out empty), so it replaces the one there.
-   */
-  renderUp(app: App, id: string, path: string, probe: Probe, name: string, again?: boolean): Promise<Made | null>;
-  /** The render placed: its own file let go once the cache has it, and its older renders gone from the cloud. */
-  renderPlaced(app: App, id: string, render: string, path: string, made: Made): Promise<void>;
-  /** Where `media`'s full-quality picture is read from here: its original on this machine, else R2's, else its own file. */
-  originalInput(cache: string, media: Pick<Media, "path" | "cloud">): Promise<string>;
-  /** What a render of frames `start..end` reads its cloud footage from: excerpts here, never the preview path (cloud_media.ts `renderExcerpts`). */
-  renderExcerpts(project: Project, start: number, end: number, cache: string, cancelled?: () => boolean, options?: { atOnce?: number; behindViewer?: boolean; restMaxMs?: number; signal?: AbortSignal }): Promise<ExportExcerpt[]>;
-  /** The media a script plays from Drive file `original`: an excerpt per span the `ranges` need. */
-  driveExcerpts(cache: string, original: Original, ranges: [number, number][], input?: string | null, onCut?: (done: number, total: number) => void): Promise<Excerpt[]>;
-  /** Puts YouTube video `file` (`youtube:<id>`) on R2 unless the registry has it; the download it was cut from here, for the caller to remove. */
-  youtubeOriginal(
-    home: string,
-    file: string,
-    scratch: string,
-    progress: (bytes: number, total: number | null, name: string) => void,
-    letGo?: () => void,
-    /** Its master's making (masters.ts), as it goes: the share made and the seconds left. */
-    converting?: (share: number, etaS: number | null) => void,
-  ): Promise<[Original, string | null]>;
-  /** Puts post `file` (`post:<url>`, posts.ts) on R2 unless the registry has it; the local download, for the caller to remove. */
-  postOriginal(
-    home: string,
-    file: string,
-    scratch: string,
-    progress: (bytes: number, total: number | null, name: string) => void,
-  ): Promise<[Original, string | null]>;
-  /**
-   * Puts Drive file `file` on R2, streamed from Drive into the upload, unless the registry has it. `letGo`: the file's
-   * download slot, let go before it waits on its original going up from this Mac (it brings nothing down meanwhile).
-   */
-  driveOriginal(file: string, scratch: string, progress: (bytes: number, total: number | null, name: string) => void, letGo?: () => void): Promise<Original>;
-  /** A finished video of ours (`review:<project>/<version>`) among the originals, fetched from its review once; the local copy too (the caller removes it). */
-  reviewOriginal(file: string, scratch: string, progress: (bytes: number, total: number | null, name: string) => void): Promise<[Original, string | null]>;
-  /** `project` as an export of frames start..end reads it: cloud media pointing at their originals (presigned URLs). */
-  /** `picture: false`: every chunk of its picture is in the chunk cache already (export_farm.ts `assemble`): only the sound is prepared. */
-  forExport(project: Project, start: number, end: number, cache: string, cancelled?: () => boolean, onPrep?: (phase: string, ratio: number) => void, signal?: AbortSignal, options?: { picture?: boolean }): Promise<[Project, Originals]>;
-  /** The cloud stills a render of `project` reads, fetched again where the cache dropped them. */
-  restoreStills(app: App, project: Project): Promise<void>;
-  /** Puts a file from this machine in the cloud (deduplicated by content) and returns the media to add; footage's uploads finish in the background. */
-  importLocal(cache: string, path: string, probe: Probe, name: string, as?: { hex: string; key: string }): Promise<Made>;
-  /** Resolves once the background uploads importing `file` are done: whether they all went up. */
-  uploaded(file: string): Promise<boolean>;
-  /** Removes Edit's own copy of a browser upload once it's in the cloud (kept while it isn't). */
-  removeWhenUploaded(file: string): void;
-  /** Starts again an import's upload a restart cut short (its job's args). */
-  resumeUpload(home: string, args: Record<string, unknown>): void;
-  /** Notes every original the job table has going up from here as not in R2 yet (as the server starts). */
-  noteOriginalsGoingUp(home: string): void;
-  /** `<cache>/cloud/tmp`, for files on their way up (old leftovers removed). */
-  scratchDir(cache: string): string;
-  /** The file on this machine that is still the original at `key`, if any (`use`: read now, so a copy Edit downloaded stays while it's used). */
-  localOriginal(cache: string, key: string, use?: boolean): string | null;
 }
 
 export interface CloudProjectsSeam {
@@ -282,12 +184,8 @@ export interface CloudSeam {
 }
 
 // cloud.ts, cloud_projects.ts and cloud_media.ts.
-export const cloudMedia: CloudMediaSeam = cloudMediaModule;
-/** A channel's watermark over an export (channel_marks.ts). */
-export interface ChannelMarksSeam {
-  addWatermark(app: { library: Library }, cacheDir: string, project: Project, plan: { start: number; end: number }, id: string): Promise<Project>;
-}
-export const channelMarks: ChannelMarksSeam = channelMarksModule;
+export const cloudMedia = cloudMediaModule;
+export const channelMarks = channelMarksModule;
 export const cloudProjects: CloudProjectsSeam = {
   delete: (app, id) => cloudProjectsModule.remove(app, id),
   fetch: (app, id) => cloudProjectsModule.fetchHere(app, id),
@@ -368,44 +266,6 @@ export interface ScriptJobs {
   keptMade(project: string, file: string, ranges: [number, number][]): Excerpt[] | null;
 }
 
-export interface ScriptSeam {
-  readonly CUT_IN_SECONDS: number;
-  attach(project: Project, source: string, parsed: Parsed): void;
-  /** Whether the script's footage is laid out on the timeline (its import got that far). */
-  laidOut(project: Project): boolean;
-  /** "1h02m03s": a time in an excerpt's name (seconds rounded, half away from zero). */
-  clock(seconds: number): string;
-  excerptExtension(ext: string): string;
-  /** FFmpeg cut of `source` (a file or a presigned URL) from `start` to `to` into `out` (picture copied, sound AAC 192k). */
-  cut(source: string, start: number, to: number, out: string): Promise<void>;
-  docId(url: string): string | null;
-  /** Seconds of a file (or a presigned URL's object): "couldn't read …" when ffprobe can't. */
-  durationOf(path: string): Promise<number>;
-  fetchDoc(id: string): Promise<[html: string, title: string]>;
-  /** The keyframe at or before `time` (seconds); 0 when none is found. */
-  keyframeBefore(path: string, time: number): Promise<number>;
-  parse(html: string): Parsed;
-  realign(app: App, id: string): Promise<Json[]>;
-  /** Where to cut a range from its first and last words (transcript seconds; null where a word isn't found). */
-  align(words: Word[], peaks: Uint8Array | null, cue: [string, string], start: number, end: number): [number | null, number | null];
-  /** The URL that downloads Drive file `file` (past the virus-scan page) and its headers; `scratch` may be written and is removed. */
-  resolve(file: string, scratch: string): Promise<[url: string, head: DriveHead]>;
-  /** The team's Google sign-in for a request to Google's API (null for any other address, or no sign-in). */
-  bearerFor(url: string): Promise<string | null>;
-  /** A file name safe on every disk: no separators or leading dots ("footage.mp4" when nothing's left). */
-  safeName(name: string): string;
-  /** The spans of a file that `ranges` need (10 s handles, joined under 120 s apart, inside the file). */
-  spans(ranges: [number, number][], duration: number): [number, number][];
-  /** Downloads the script's footage and lays it out in the background; the work, or null when one runs already. */
-  start(app: App, projectId: string, recut: boolean): Promise<void> | null;
-  /** Carries an import on from what its job kept (the job table's resumer, Retry, a remote resume, unstick): what it did. */
-  carryOn(app: App, id: string): "started" | "working" | "finished" | "nothing";
-  summary(parsed: Parsed): Json;
-  unfinished(project: Project): boolean;
-  /** `/api/scripts/preview`, `/api/projects/{id}/script`, `/api/projects/{id}/script/job`. */
-  routes: Routes;
-}
-
 /** Voice-over projects, `<home>/voice/<id>/`. */
 export interface Voices {
   list(): Json[];
@@ -426,29 +286,6 @@ export interface Voices {
 }
 
 export type VoiceProject = import("./voice.ts").VoiceProject;
-
-export interface VoiceSeam {
-  /** The lines of a video project's script narration (its cut-ins), in order, with their labels. */
-  narrationLines(project: Project): [string, string | null][];
-}
-
-export interface VoiceoverSeam {
-  /** Whether any cut-in already plays a voice-over. */
-  anyPlaced(project: Project): boolean;
-  /** Speaks the script's cut-ins with the house voice and lays the takes on them. */
-  generate(app: App, id: string, missingOnly?: boolean): Promise<Json>;
-  generateCase(app: App, id: string, request: string): Promise<Json>;
-  /** Each cut-in's narration: placed, missing (an untouched import card), or review (edited on purpose). */
-  narrationRecovery(project: Project): { cut_in: number; clip?: string; state: "placed" | "missing" | "review"; why?: string }[];
-  isVoiceover(project: Project, clip: Clip): boolean;
-  place(app: App, id: string, media: string[] | null): Promise<Json>;
-  send(app: App, voiceId: string, id: string): Promise<Json>;
-  /** Plays the voice-overs between `from` and `to` `speed` times faster (changes `project`); (sped start, sped end, frames saved). */
-  speedUp(project: Project, from: number, to: number, speed: number): [number, number, number];
-  tighten(app: App, id: string, span: [number, number], maxPause: number, keep: number, dryRun: boolean): Promise<Json>;
-  /** The voice-overs heard in frames [from, to). */
-  voiceoverSound(project: Project, from: number, to: number): Clip[];
-}
 
 /** A found image awaiting review. */
 export interface ResearchItem {
@@ -483,34 +320,12 @@ export interface WebResult {
   snippet: string;
 }
 
-export interface ResearchSeam {
-  addArticle(home: string, project: string, url: string, summary: string): Promise<[Article, number]>;
-  articles(home: string, project: string): Article[];
-  /** The case's names for the transcriber (names.ts), listed again when its articles or script changed. */
-  caseNames(app: App, project: Project): Promise<string[]>;
-  /** The names last listed for the case, none asked for. */
-  knownNames(app: App, project: Project): string[];
-  collect(home: string, project: string, queries: string[], perQuery: number): Promise<[added: number, had: number, failed: number]>;
-  collecting(project: string): boolean;
-  items(home: string, project: string): ResearchItem[];
-  readPage(url: string, limit: number): Promise<string>;
-  reject(home: string, project: string, ids: string[]): number;
-  /** Sets a found image's status; kept the first time, it goes into the media bin, named after its caption. */
-  reviewFound(app: App, id: string, item: string, status: string, origin: string): Promise<ResearchItem>;
-  searchWeb(query: string): Promise<WebResult[]>;
-  /** A found image shrunk into a 320×240 cell (letterboxed) as RGBA, for contact sheets. */
-  thumbnail(path: string): Promise<import("./native/index.ts").RawImage | null>;
-  update(home: string, project: string, id: string, change: (item: ResearchItem) => void): ResearchItem;
-  /** `/api/projects/{id}/research/*`. */
-  routes: Routes;
-}
-
 // Filled. Their modules import this file too; a namespace is there (if not
 // yet filled) whichever loads first, and nothing reads it before the first call.
-export const script: ScriptSeam = scriptModule;
-export const voice: VoiceSeam = voiceModule;
-export const voiceover: VoiceoverSeam = voiceoverModule;
-export const research: ResearchSeam = researchModule;
+export const script = scriptModule;
+export const voice = voiceModule;
+export const voiceover = voiceoverModule;
+export const research = researchModule;
 
 // ---------------------------------------------------------------------------
 // Subtitles, speakers, people, seats, faces
@@ -599,50 +414,6 @@ export interface SubtitleOptions {
   burned_in?: "leave_off" | "cover";
 }
 
-export interface SubtitlesSeam {
-  readonly DEFAULT_HOLD_MS: number;
-  /** How far before its first word a line may come up to be read (ms). */
-  readonly LEAD_MS: number;
-  /** A subtitle's rough box (project pixels) for `text` wrapped at `textWidth` (character counts, no font metrics). */
-  boxSize(text: string, textWidth: number, k: number): [number, number];
-  fillSegments(given: Segment[], duration: number): Segment[];
-  /** The footage's own sound in the span: audio clips of video files on tracks that are heard. */
-  footageSound(project: Project, from: number, to: number): Clip[];
-  lockSubtitles(project: Project, from?: number, to?: number): number;
-  movedSubtitles(project: Project, from?: number, to?: number): string[];
-  /** Starts a subtitle run of project `id` (`latestRun` says whether a newer one has started since). */
-  beginRun(id: string): number;
-  latestRun(id: string, run: number): boolean;
-  SUPERSEDED: Json;
-  hiddenRole(role: string): boolean;
-  /** A full edit, with narration of its own, not a subtitle video (a source's narrator is subtitled in one). */
-  fullEdit(project: Project): boolean;
-  houseStyle(width: number, height: number, color: Rgba): TextStyle;
-  houseWords(app: App, project: Project, from: number, to: number, neglect: boolean, extra?: readonly string[]): Promise<HouseWords>;
-  longestMs(word: string): number;
-  muteHouseWords(app: App, projectId: string, from: number, to: number, neglect: boolean, extra?: readonly string[], keep?: readonly number[]): Promise<Json>;
-  repackSubtitles(app: App, projectId: string, options: SubtitleOptions): Promise<Json>;
-  /** The person's fixes to the subtitles (lines deleted, holds lengthened), which a run over them keeps. */
-  handFixes(app: App, projectId: string, project: Project): { deleted(text: string, start: number, end: number): boolean; heldTo(text: string, start: number, said: number, limit: number): number };
-  roleOf(role: string | null, name: string): string;
-  segment(words: TimedWord[]): Cue[];
-  silentRole(role: string): boolean;
-  star(text: string, found: Suggestion[]): string;
-  starOnScreen(project: Project, from: number, to: number, neglect: boolean, extra?: readonly string[], kept?: readonly Kept[]): number;
-  suggestions(words: TimedWord[], neglect: boolean, fromMs: number, toMs: number, extra?: readonly string[]): Suggestion[];
-  timedWords(words: Word[], from: number, to: number): TimedWord[];
-  /** Repack's tokeniser: /[\p{L}\p{N}]+(?:['’][\p{L}]+)?/gu on lowercase text. */
-  tokens(text: string): string[];
-  uncram(lines: Line[]): void;
-  writeMutes(project: Project, mutes: ClipMutes): void;
-  /**
-   * The subtitles package's route (`/api/projects/{id}/repack-subtitles`),
-   * registered on the router. Its MCP tools register when the package loads
-   * (any use of this file).
-   */
-  routes(router: import("./http/router.ts").Router<App>): void;
-}
-
 /** One person on screen across the whole video, for `distinct`. */
 export interface Person {
   role: string;
@@ -652,26 +423,6 @@ export interface Person {
   name?: string;
 }
 
-export interface SpeakersSeam {
-  readonly BACKGROUND: string;
-  readonly ROLES: readonly string[];
-  distinct(people: Person[]): string[];
-  /** Changes a file's transcript with `edit` (re-read under the lock), recolours it and saves it. */
-  editTranscript(app: App, source: string, edit: (transcript: Transcript) => void): Promise<Transcript>;
-  /** Names a file's voices in the background if its transcript has no names yet. */
-  ensure(app: App, source: string): void;
-  roleTitle(role: string): string;
-  /** Names the voices of every transcript that comes in, from now on (the server starts it); returns a way to stop. */
-  watch(app: App): () => void;
-}
-
-export interface PeopleSeam {
-  /** Gives every person one colour across the video; each person with their colour and how many clips changed. */
-  oneColourPerPerson(project: Project): Json;
-  /** Each person's line count, colour and transcript names, for get_edit_context. */
-  summary(project: Project): Record<string, string>;
-}
-
 /**
  * Where a face is: [x0, y0, x1, y1], corners as shares of the picture from
  * its top left (the engine's faces.rs), or, once `inFrame` has placed it,
@@ -679,107 +430,20 @@ export interface PeopleSeam {
  */
 export type Face = Box;
 
-export interface FacesSeam {
-  /** Frames looked at per second of source. */
-  readonly RATE: number;
-  clearlyVisible(track: [number, Face][], samples: number): boolean;
-  detect(source: string, size: [number, number], indexes: number[]): Promise<Map<number, Face[]>>;
-  follow(found: Map<number, Face[]>, indexes: number[], at: number, start: Face): [number, Face][];
-  grown(face: Face): Face;
-  inFrame(media: [number, number], transform: Transform, frame: [number, number], face: Face): Face;
-  indexesBetween(a: number, b: number): number[];
-  overlap(a: Face, b: Face): number;
-  pick(faces: Face[], target: Face): Face | null;
-  pictureAt(project: Project, at: number): Clip | null;
-  placeFrom(size: [number, number], frame: [number, number], label: number, faces: Face[], bottom: number): [number, number];
-  placeSubtitles(app: App, projectId: string, from: number, to: number): Promise<Json>;
-  placedByEdit(text: string, style: TextStyle, transform: Transform, frame: [number, number]): boolean;
-  smooth(points: [number, number][]): [number, number][];
-  /** Subtitles and intro captions on someone's face (the audit), from the cache only. */
-  textOnFaces(project: Project): Json[];
-  picturesOnFaces(project: Project): Json[];
-  punchInsOffFace(project: Project, teasers: [number, number][]): Json[];
-}
-
 // subtitles.ts, speakers.ts, people.ts and faces.ts (seats.ts is behind
 // subtitles). They import this file too; a module namespace is
 // there (if not yet filled) whichever of the two loads first, and nothing
 // reads it before the first call.
-export const subtitles: SubtitlesSeam = subtitlesModule;
-export const speakers: SpeakersSeam = speakersModule;
-export const people: PeopleSeam = peopleModule;
-export const faces: FacesSeam = facesModule;
+export const subtitles = subtitlesModule;
+export const speakers = speakersModule;
+export const people = peopleModule;
+export const faces = facesModule;
 
 // ---------------------------------------------------------------------------
 // Captions, watching, review
 
 /** Where place_captions puts a caption. */
 export type Under = { kind: "auto" } | { kind: "bottom" } | { kind: "at"; x: number; y: number } | { kind: "side"; side: "left" | "right" };
-
-export interface CaptionsSeam {
-  /** The house caption look (bodycam's speaker captions): Montserrat with a glow in its colour, a see-through box with a wide soft shadow. */
-  captionStyle(width: number, height: number, look?: string | null): TextStyle;
-  /** Keeps a project's subtitle look from a tool's `look` ("house" or "in_video"), when given. */
-  keepLook(app: App, id: string, given: unknown): Promise<void>;
-  /** A caption's rough size (project pixels): wrapped at the style's width. */
-  captionSize(text: string, style: TextStyle): [number, number];
-  captionSpeakers(app: App, projectId: string, from: number, to: number): Promise<Json>;
-  /**
-   * Tracks `region` (project pixels from the top-left at timeline `time`) and keys clip `follow` to move with it
-   * (track_region): `more` are sightings at other moments (timeline seconds, box); `what` the param keyed
-   * (position, vignette, leader, blur); `place` on, above or below. What it did, in words.
-   */
-  followRegion(
-    app: App,
-    projectId: string,
-    time: number,
-    region: [number, number, number, number],
-    more: [number, [number, number, number, number]][],
-    follow: string,
-    place: string,
-    what: string,
-    offset: [number, number],
-  ): Promise<string>;
-  /** "#00e5c7" → a colour. */
-  hex(text: string): Rgba | null;
-  /** The intro (frames), when the project follows a script. */
-  intro(project: Project): [number, number] | null;
-  placeCaptions(app: App, projectId: string, from: number, to: number, under: Map<string, Under>): Promise<Json>;
-  /** A known speaker's first name; a short role when no name is known. */
-  subtitleName(name: string): string;
-  subtitles(app: App, projectId: string, from: number, to: number, neglect: boolean, missingOnly?: boolean, burnedIn?: "leave_off" | "cover"): Promise<Json>;
-  /** A media's transcript, transcribing it first if needed. */
-  /** A media's transcript; given the project, heard with the case's names (names.ts). */
-  transcriptOf(app: App, media: Media, project?: Project): Promise<Transcript>;
-  /**
-   * The captions package's routes (`/api/projects/{id}/captions`, `/api/projects/{id}/watch`,
-   * `/api/projects/{id}/media/{media}/transcribe`), registered on the router. Its MCP tools
-   * register when the package loads (any use of this file).
-   */
-  routes(router: import("./http/router.ts").Router<App>): void;
-}
-
-export interface EditReviewSeam {
-  calloutTiming(project: Project, transcripts: Map<string, Transcript>): Json[];
-  textLate(project: Project, transcripts: Map<string, Transcript>): unknown[];
-  cutMidWord(project: Project, transcripts: Map<string, Transcript>): Json[];
-  narrationCutOff(project: Project, transcripts: Map<string, Transcript>): Json[];
-  deadAir(project: Project, transcripts: Map<string, Transcript>, spans: [number, number][]): Json[];
-  spokenWords(project: Project, transcripts: Map<string, Transcript>): [number, string][];
-  lineFrames(lines: string[], heard: [number, string][], from: number, to: number): (number | null)[];
-  wordFrames(words: string[], heard: [number, string][], from: number, to: number): number[] | null;
-  offScript(project: Project, transcripts: Map<string, Transcript>): Json[];
-  scriptOrder(project: Project): Json[];
-  narrationInFootage(project: Project, transcripts?: Map<string, Transcript>): Json[];
-  footageAhead(project: Project, introEnd: number): Json[];
-  textNotSaid(project: Project, transcripts: Map<string, Transcript>): Json[];
-  unsubtitledSpeech(project: Project, transcripts: Map<string, Transcript>): Json[];
-  subtitleCoverage(project: Project, transcripts: Map<string, Transcript>): Json;
-}
-
-export interface FootageSearchSeam {
-  find(app: App, project: Project, phrases: string[], limit: number, context: number): Json;
-}
 
 /** A stretch of footage the watcher sends at once. */
 export interface Window {
@@ -795,40 +459,16 @@ export interface WatchOptions {
   background?: boolean;
 }
 
-export interface WatchSeam {
-  readonly MODEL: string;
-  cut(source: string, cache: string, window: Window, out: string): Promise<void>;
-  keyframesClose(source: string): Promise<boolean>;
-  /** The JSON in a model's answer, without Markdown fences. */
-  unfence(text: string): string;
-  watchFootage(app: App, projectId: string, options: WatchOptions): Promise<Json>;
-  /** Starts watching `projectId`'s footage in the background. */
-  watchInBackground(app: App, projectId: string): void;
-}
-
 // captions.ts (with captions_core.ts for `hex`,
 // `transcriptOf`, `subtitleName` and `captionSize`), edit_review.ts,
 // footage_search.ts and watch.ts; captions_tools.ts has their tools and routes.
-export const captions: CaptionsSeam = captionsModule;
-export const editReview: EditReviewSeam = editReviewModule;
-export const footageSearch: FootageSearchSeam = footageSearchModule;
-export const watch: WatchSeam = watchModule;
+export const captions = captionsModule;
+export const editReview = editReviewModule;
+export const footageSearch = footageSearchModule;
+export const watch = watchModule;
 
 // ---------------------------------------------------------------------------
 // Editing tools and plans
-
-export interface SfxSeam {
-  /** The marker a placed sound lines up on the cut. */
-  readonly HIT: string;
-  /** The marker on each other hit in a file of several (three clicks). */
-  readonly OTHER_HIT: string;
-  /** A sound effect's name saying it's one moment (a whoosh, a hit), not a bed. */
-  readonly MOMENT: RegExp;
-  /** A one-moment effect longer than this (seconds) plays only its hit. */
-  readonly LONG_MOMENT: number;
-  /** How long a hit plays (seconds) when not told. */
-  readonly HIT_PLAY: number;
-}
 
 /** How a sound is placed. */
 export interface PlacedSound {
@@ -866,7 +506,7 @@ export interface EditingSeam {
   timelineTranscript(app: App, project: Project): string;
 }
 
-export const sfx: SfxSeam = sfxModule;
+export const sfx = sfxModule;
 // Required when first called: edit_tools.ts reaches the other seams itself.
 export const editing: EditingSeam = {
   soundTimes: (...args) => (require("./edit_tools.ts") as typeof import("./edit_tools.ts")).soundTimes(...args),
@@ -964,56 +604,11 @@ export interface Sound {
   bytes: number;
 }
 
-export interface BrollSeam {
-  /** How long an export waits for map shots still rendering (ms). */
-  readonly MAP_EXPORT_WAIT: number;
-  /** Chrome on this machine, if any. */
-  chrome(): string | null;
-  /** The server's own address as a page in that Chrome reaches it ("127.0.0.1:7700"). */
-  pageHost(app: App): string;
-  isMapStandIn(path: string): boolean;
-  /** Why an export of this edit (frames `start` to `end`) can't go out yet (an effect not rendered, a map shot still its first frame), or null. */
-  exportReady?(store: Store, project: Project, start: number, end: number): string | null;
-  /** An effect's render (`<name>` at `key`) an export found gone or couldn't read (`unreadable`), made again or brought back (effects.ts `remake`). */
-  remakeEffect?(projectId: string, name: string, key: string, unreadable: boolean): Promise<void>;
-  /** A place for a coded effect's map: where it is, its address and its building's outline. */
-  findPlace(app: App, place: string): Promise<{ lat: number; lon: number; address: string; outline: [number, number][] | null }>;
-  mediaTranscript(app: App, media: Media, from: number, to: number, words: boolean): Promise<string>;
-  smoothInBackground(app: App, projectId: string, clipIds: string[]): string[];
-  smoothSlowMotion(app: App, projectId: string, clipId: string): Promise<Json>;
-  smoothingPending(projectId: string, project?: Project): string[];
-  /** A still as 30 s of steady footage (off macOS, where pictures don't stay images). */
-  /** `signal`: its asker's Cancel (a share's): the wait ends there, and lets go of the renders it put ahead. `range`: an export of those frames, which waits only for the graphics it shows. */
-  waitForMaps(app: App, projectId: string, limitMs: number, signal?: AbortSignal, range?: readonly [number, number] | null): Promise<void>;
-  /** Starts again the moving map shot whose stand-in is `first`, from its frames; false when it can't. */
-  resumeMap?(app: App, projectId: string, first: string): boolean;
-  stopLeftoverMaps?(): number;
-  waitForSmoothing(projectId: string, limitMs: number, signal?: AbortSignal): Promise<boolean>;
-}
-
-export interface DriveSeam {
-  checked(store: Store, library: Library, id: string): Promise<DriveFile | null>;
-  start(store: Store, library: Library, project: Project, path: string): void;
-  uploading(): boolean;
-  /** Whether an export is uploaded: a video file (MP4 or MOV) of all of it. */
-  wanted(project: Project, options: ExportOptions, plan: Plan): boolean;
-}
-
-export interface LibrarySeam {
-  /** URL-encodes a query value. */
-  encode(value: string): string;
-  footageLoudness(project: Project): Promise<number>;
-  gainTo(project: Project, clip: Clip, target: number): Promise<number>;
-  import(app: App, project: string, sound: string, origin: string): Promise<[string, Sound]>;
-  loudness(path: string, from: number, seconds: number): Promise<number>;
-  tagSounds(app: App, project: string): Promise<void>;
-}
-
 // broll.ts, drive.ts and library.ts (and agent.ts, which
 // App carries as `agents`, with library.ts's Library as `library`).
-export const broll: BrollSeam = brollModule;
-export const drive: DriveSeam = driveModule;
-export const library: LibrarySeam = libraryModule;
+export const broll = brollModule;
+export const drive = driveModule;
+export const library = libraryModule;
 
 /** The services App carries that other packages make: stubs for a test to replace, but the script jobs and voices. */
 export function stubServices(home: string): {

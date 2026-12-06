@@ -43,7 +43,9 @@ import { livePortCtx, type FileStore, type PortCtx } from "./db/port-kit";
 import { answerOf, portResponse } from "./db/ports";
 import { tellReviews, type FeedbackEnv } from "./feedback";
 import { relayPortCtx } from "./backend/d1";
+import { stringify } from "./db/cjson";
 import { queueCleanup } from "./db/ports/cleanup";
+import { guard } from "./db/ports/rows";
 import { deletes, FRESH_MS, gather, isSweepKind, kindOf, plan, planLines, type Obj, type SweepPlan } from "./r2_sweep";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
@@ -945,7 +947,8 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
     ),
   );
   for (const line of planLines(swept)) console.log(`r2 sweep: ${line}`);
-  const queued = swept.targets.filter((target) => deletes(target.class, now));
+  // A retired review version's files are queued with its row (below), never apart from it.
+  const queued = swept.targets.filter((target) => target.class !== "versions" && deletes(target.class, now));
   const ctx = relayPortCtx(db);
   for (let at = 0; at < queued.length; at += SWEEP_BATCH) {
     const some = queued.slice(at, at + SWEEP_BATCH);
@@ -957,6 +960,30 @@ export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<Swe
     ]);
   }
   if (queued.length > 0) console.log(`r2 sweep: ${queued.length} objects queued for deleting`);
+  if (deletes("versions", now)) {
+    const changed = new Set<string>();
+    for (const version of swept.retire) {
+      // As an approval retires the others (review-store.ts `retireOthers`): marked deleted, its meta gone, its files
+      // queued, in one batch, and only while it's live and not its review's newest (a share or an approval since the
+      // plan refuses it: the next run plans again). Through D1's own writes, so the change log keeps the way back.
+      try {
+        await db.batch([
+          guard(db, 'EXISTS (SELECT 1 FROM "reviewVersions" AS "v" WHERE "_id" = ? AND "deletedAt" IS NULL AND "n" < (SELECT max("n") FROM "reviewVersions" WHERE "reviewId" = "v"."reviewId" AND "deletedAt" IS NULL))', version.id),
+          db.prepare('UPDATE "reviewVersions" SET "deletedAt" = ?, "meta" = ? WHERE "_id" = ?').bind(now, stringify(null), version.id),
+          ...(await Promise.all(version.keys.map((key) => queueCleanup(ctx, kindOf("versions"), key)))),
+        ]);
+        changed.add(version.reviewId);
+      } catch (error) {
+        console.error(`r2 sweep: review version ${version.id} (v${version.n}) not retired: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (changed.size > 0) {
+      console.log(`r2 sweep: older review versions retired on ${changed.size} reviews`);
+      // Their open pages read them again (feedback.ts).
+      const tokens = await db.prepare('SELECT "token" FROM "reviews" WHERE "_id" IN (SELECT "value" FROM json_each(?))').bind(JSON.stringify([...changed])).all<{ token: string }>();
+      await tellReviews(env, new Set(tokens.results.map((row) => `review:${row.token}`)));
+    }
+  }
   return swept;
 }
 

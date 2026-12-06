@@ -24,8 +24,16 @@
 //   another computer (the farm's) never reached the Mac's list that deletes the rest. A deleted project's go too.
 // - reviews: files under `edit/reviews/<project>/<folder>/` in a folder no live version of any review names (its
 //   video, poster or a meta key), a week old: a share that failed before its version was written, a deleted review's.
-//   Every live version stays, older ones included: a review link still plays them (a review's approval already deletes
-//   the others').
+//   A live version's files stay; an older one's go by `versions` once its project is done (a review's approval, and
+//   Edit's next share, already retire the others').
+// - versions: a review's older versions once its project has been Done and untouched for 30 days (Sphe, Dec 6: 227 GB
+//   that day), the footage sweep's own rule (footage-plan.ts `due`, whether or not its footage was cleared). Every live
+//   version of an Edit review but its newest is retired as an approval retires the others (review-store.ts
+//   `retireOthers`): its row kept, marked deleted, its meta gone, every note kept, and its files (its folder's, and
+//   any key it names under `edit/reviews/` no staying version names) queued. The review page and Edit already show
+//   such a version as deleted, with no player. Each version is retired in a batch of its own, guarded on it being live
+//   and not its review's newest still, so a share or an approval since the plan never loses its files. Writer's
+//   reviews are never touched (their files aren't under `edit/`).
 // - exports: a project's export archives (`edit/exports/<project>/<file>`) but its newest, once that newest is a week
 //   old (the Mac's own rule, `cleanSupersededCloudExports`, kept from every Mac whatever exported it); never one its
 //   body names. A deleted project's archives a month after they were written.
@@ -33,7 +41,7 @@
 //   deleted project's), a day old, and only from Dec 20 (`WAY_BACK_RETIRED`): until the way back to Convex is retired
 //   it needs every body (D1_REWRITE.md). Before then it's always a dry run, switch or not.
 //
-// Never anything outside `edit/`, a key a live record names, nor a folder of review files a live version names. The
+// Never anything outside `edit/`, a key a live record names, nor a folder of review files a version that stays names. The
 // paid analysis (`edit/analysis/`, 1.7 GB, $0.03 a month on Dec 6) is never swept: it costs far more to make again than
 // to keep, and the Macs let their copies of an unused media's folder go only because R2 keeps it (cache_cleanup.ts).
 //
@@ -43,13 +51,13 @@
 // key) is settled without being deleted. The relay runs it once a day (index.ts `R2_SWEEP`), on D1 only and never
 // while frozen; `scripts/r2-sweep.ts` runs the same plan, read only, against prod from a terminal.
 
-import { identities as namedIn } from "./db/ports/footage-plan";
+import { due, identities as namedIn } from "./db/ports/footage-plan";
 
-/** Each class's switch: off, it's a dry run (the plan logged, nothing queued). On Dec 6 after the dry run against prod (footage 36.7 GB, effects 8.0, reviews 7.0, exports 1.7; Sphe: "do what you think is best"): all but bodies, which waits for Dec 20 whatever its switch. */
-export const SWEEP_ON: Record<SweepClass, boolean> = { footage: true, cleaned: true, effects: true, reviews: true, exports: true, bodies: false };
+/** Each class's switch: off, it's a dry run (the plan logged, nothing queued). On Dec 6 after the dry run against prod (footage 36.7 GB, effects 8.0, reviews 7.0, exports 1.7; Sphe: "do what you think is best"): all but bodies, which waits for Dec 20 whatever its switch. Versions on by Sphe's decision that day. */
+export const SWEEP_ON: Record<SweepClass, boolean> = { footage: true, cleaned: true, effects: true, reviews: true, versions: true, exports: true, bodies: false };
 
-export type SweepClass = "footage" | "cleaned" | "effects" | "reviews" | "exports" | "bodies";
-export const CLASSES: readonly SweepClass[] = ["footage", "cleaned", "effects", "reviews", "exports", "bodies"];
+export type SweepClass = "footage" | "cleaned" | "effects" | "reviews" | "versions" | "exports" | "bodies";
+export const CLASSES: readonly SweepClass[] = ["footage", "cleaned", "effects", "reviews", "versions", "exports", "bodies"];
 
 /** The day the way back to Convex is retired (D1_REWRITE.md): replaced bodies stay on R2 until then. */
 export const WAY_BACK_RETIRED = Date.UTC(2026, 11, 20);
@@ -57,7 +65,7 @@ export const WAY_BACK_RETIRED = Date.UTC(2026, 11, 20);
 const DAY = 86_400_000;
 
 /** How old an object is before its class may take it. */
-export const GRACE: Record<SweepClass, number> = { footage: 30 * DAY, cleaned: 7 * DAY, effects: 7 * DAY, reviews: 7 * DAY, exports: 7 * DAY, bodies: DAY };
+export const GRACE: Record<SweepClass, number> = { footage: 30 * DAY, cleaned: 7 * DAY, effects: 7 * DAY, reviews: 7 * DAY, versions: 7 * DAY, exports: 7 * DAY, bodies: DAY };
 /** A deleted project's export archives, from when they were written. */
 export const DELETED_EXPORTS_MS = 30 * DAY;
 /** The cleanup consumer never deletes a sweep's target written this lately (it was uploaded again after the plan). */
@@ -132,6 +140,29 @@ export interface RegistryRow {
   updatedAt: number;
 }
 
+/** A live review version (not deleted): whose it is and every key it names (its video, its poster, its meta's keys). */
+export interface LiveVersion {
+  id: string;
+  reviewId: string;
+  n: number;
+  /** Its review's app and source (an Edit review's is its project); null for a version whose review is gone. */
+  app: string | null;
+  sourceId: string | null;
+  keys: string[];
+}
+
+/** What the footage sweep reads of a project to tell it's done (footage-plan.ts `due`). */
+export interface Activity {
+  updatedAt: number;
+  openedAt: number | null;
+  doneAt: number | null;
+  lockedUntil: number | null;
+}
+
+/** Whether a project has been Done and untouched for 30 days, nobody holding it: the footage sweep's `due`, cleared or archived alike. */
+export const doneFor30Days = (projectId: string, activity: Activity, now: number): boolean =>
+  due({ projectId, name: "", rev: 0, ...activity, archived: false, cleared: false, footage: null }, now);
+
 export interface SweepInput {
   now: number;
   /** Everything under `edit/`. */
@@ -141,8 +172,10 @@ export interface SweepInput {
   /** What live Writer scripts (their rows and `edit-shared.json`), ideas, thumbnails, notes and library versions name. */
   others: Set<string>;
   registry: RegistryRow[];
-  /** Every key a live review version names (its video, its poster, its meta's keys). */
-  reviewKeys: Set<string>;
+  /** Every live review version. */
+  versions: LiveVersion[];
+  /** Projects Done and untouched for 30 days (`doneFor30Days`): their reviews keep only their newest version. */
+  settled: Set<string>;
   /** Every key a `_storage` row keeps (a project body in use, an upload a commit may still attach). */
   stored: Set<string>;
 }
@@ -171,6 +204,8 @@ export interface SweepPlan {
   targets: Planned[];
   /** Registry keys marked not ready with the footage they name. */
   registry: { key: string; field: "originalReady" | "proxyReady" }[];
+  /** Review versions retired with the `versions` class: each with its planned targets. */
+  retire: { id: string; reviewId: string; n: number; keys: string[] }[];
   classes: Record<SweepClass, ClassReport>;
   /** Why nothing of a class was planned, when that's the case (a body unread: footage can't be known unused). */
   held: string[];
@@ -211,10 +246,28 @@ export function plan(input: SweepInput): SweepPlan {
   for (const row of input.registry) {
     for (const key of [row.originalKey, row.proxyKey]) if (key) byKey.set(key, [...(byKey.get(key) ?? []), row]);
   }
-  const reviewFolders = new Set<string>();
-  for (const key of input.reviewKeys) {
-    const folder = REVIEW_FOLDER.exec(key)?.[1];
-    if (folder !== undefined) reviewFolders.add(folder);
+  // An Edit review whose project is done keeps its newest live version; the others retire, and what only they name goes.
+  const newest = new Map<string, number>();
+  for (const version of input.versions) newest.set(version.reviewId, Math.max(version.n, newest.get(version.reviewId) ?? -Infinity));
+  const retiring = (version: LiveVersion) => version.app === "edit" && version.sourceId !== null && input.settled.has(version.sourceId) && version.n < newest.get(version.reviewId)!;
+  const keptKeys = new Set<string>();
+  const keptFolders = new Set<string>();
+  const goneKeys = new Map<string, string[]>();
+  const goneFolders = new Map<string, string[]>();
+  const retire = new Map<string, SweepPlan["retire"][number]>();
+  for (const version of input.versions) {
+    const gone = retiring(version);
+    if (gone) retire.set(version.id, { id: version.id, reviewId: version.reviewId, n: version.n, keys: [] });
+    for (const key of version.keys) {
+      const folder = REVIEW_FOLDER.exec(key)?.[1];
+      if (!gone) {
+        keptKeys.add(key);
+        if (folder !== undefined) keptFolders.add(folder);
+        continue;
+      }
+      goneKeys.set(key, [...(goneKeys.get(key) ?? []), version.id]);
+      if (folder !== undefined) goneFolders.set(folder, [...(goneFolders.get(folder) ?? []), version.id]);
+    }
   }
   // Each effect's renders and each project's archives, newest first: the newest unnamed render (the undo) and the newest archive stay.
   const effects = new Map<string, Obj[]>();
@@ -260,7 +313,15 @@ export function plan(input: SweepInput): SweepPlan {
         continue;
       }
       const folder = REVIEW_FOLDER.exec(key)?.[1];
-      if (folder !== undefined && !reviewFolders.has(folder) && !input.reviewKeys.has(key) && age >= GRACE.reviews) take("reviews", object);
+      if (keptKeys.has(key)) continue;
+      const of = goneKeys.get(key) ?? (folder === undefined || keptFolders.has(folder) ? undefined : goneFolders.get(folder));
+      if (of !== undefined) {
+        if (age < GRACE.versions) continue;
+        take("versions", object);
+        for (const id of new Set(of)) retire.get(id)!.keys.push(key);
+        continue;
+      }
+      if (folder !== undefined && !keptFolders.has(folder) && age >= GRACE.reviews) take("reviews", object);
       continue;
     }
     if (BODY.test(key) && !input.stored.has(key) && age >= GRACE.bodies) take("bodies", object);
@@ -283,7 +344,7 @@ export function plan(input: SweepInput): SweepPlan {
     for (const file of files.slice(1)) take("exports", file);
   }
   const classes = Object.fromEntries(CLASSES.map((one) => [one, report(one, targets.filter((target) => target.class === one), now)])) as Record<SweepClass, ClassReport>;
-  return { at: now, targets, registry, classes, held };
+  return { at: now, targets, registry, retire: [...retire.values()], classes, held };
 }
 
 function report(one: SweepClass, planned: Planned[], now: number): ClassReport {
@@ -312,6 +373,7 @@ export function planLines(swept: SweepPlan): string[] {
       const it = swept.classes[one];
       return `${one}: ${it.objects.toLocaleString("en-US")} objects, ${(it.bytes / 1e9).toFixed(1)} GB ($${it.perMonth.toFixed(2)}/mo)${it.objects > 0 ? `, ${it.newestDays}–${it.oldestDays} days old` : ""} (${it.deletes ? "queued for deleting" : "dry run"})`;
     }),
+    ...(swept.retire.length > 0 ? [`versions: ${swept.retire.length} review versions retired with them (${swept.classes.versions.deletes ? "queued" : "dry run"})`] : []),
     ...swept.held,
   ];
 }
@@ -329,6 +391,16 @@ export interface SweepSource {
   text(key: string): Promise<string | null>;
 }
 
+/**
+ * Every project with its body's key and what tells it's done, read as the footage sweep reads them (footage.ts
+ * `clear`): its Later mark's and its lease's first rows.
+ */
+const PROJECTS = `SELECT "projectId", "footageCleared", "updatedAt", "openedAt",
+  (SELECT "key" FROM "_storage" WHERE "_storage"."_id" = "editProjects"."body") AS "bodyKey",
+  (SELECT CASE WHEN "done" = 1 THEN "at" END FROM "editLater" WHERE "key" = 'edit:' || "editProjects"."projectId" ORDER BY "_creationTime", rowid LIMIT 1) AS "doneAt",
+  (SELECT "until" FROM "editLocks" WHERE "editLocks"."projectId" = "editProjects"."projectId" ORDER BY "_creationTime", rowid LIMIT 1) AS "lockedUntil"
+FROM "editProjects"`;
+
 /** Bodies and scripts' shared files read at once. */
 const AT_ONCE = 6;
 
@@ -343,10 +415,10 @@ async function eachAtOnce<T>(items: T[], work: (item: T) => Promise<void>): Prom
 export async function gather(source: SweepSource, now: number): Promise<SweepInput> {
   const [objects, projectRows, storage, media, versions, scripts] = await Promise.all([
     source.objects(),
-    source.rows('SELECT "projectId", "footageCleared", (SELECT "key" FROM "_storage" WHERE "_storage"."_id" = "editProjects"."body") AS "bodyKey" FROM "editProjects"'),
+    source.rows(PROJECTS),
     source.rows('SELECT "key" FROM "_storage"'),
     source.rows('SELECT "source", "originalKey", "proxyKey", "updatedAt" FROM "editMedia"'),
-    source.rows('SELECT "key", "posterKey", "meta" FROM "reviewVersions" WHERE "deletedAt" IS NULL'),
+    source.rows('SELECT "v"."_id", "v"."reviewId", "v"."n", "v"."key", "v"."posterKey", "v"."meta", "r"."app", "r"."sourceId" FROM "reviewVersions" AS "v" LEFT JOIN "reviews" AS "r" ON "r"."_id" = "v"."reviewId" WHERE "v"."deletedAt" IS NULL'),
     source.rows('SELECT * FROM "writerScripts" WHERE "deletedAt" IS NULL'),
   ]);
   const others = new Set<string>();
@@ -376,18 +448,23 @@ export async function gather(source: SweepSource, now: number): Promise<SweepInp
     projects.set(String(row.projectId), text === null ? null : projectRefs(text, row.footageCleared ?? null));
   });
   if (unreadShared > 0) projects.set(`(${unreadShared} Writer shared files unread)`, null);
-  const reviewKeys = new Set<string>();
-  for (const version of versions) {
-    for (const key of [version.key, version.posterKey]) if (typeof key === "string") reviewKeys.add(key);
-    for (const key of metaKeyValues(typeof version.meta === "string" ? safeJson(version.meta) : version.meta)) reviewKeys.add(key);
-  }
+  const num = (value: unknown) => (typeof value === "number" ? value : null);
+  const settled = new Set(projectRows.filter((row) => doneFor30Days(String(row.projectId), { updatedAt: Number(row.updatedAt), openedAt: num(row.openedAt), doneAt: num(row.doneAt), lockedUntil: num(row.lockedUntil) }, now)).map((row) => String(row.projectId)));
   return {
     now,
     objects,
     projects,
     others,
     registry: media.map((row) => ({ source: String(row.source), originalKey: String(row.originalKey), proxyKey: typeof row.proxyKey === "string" ? row.proxyKey : null, updatedAt: Number(row.updatedAt) })),
-    reviewKeys,
+    versions: versions.map((version) => ({
+      id: String(version._id),
+      reviewId: String(version.reviewId),
+      n: Number(version.n),
+      app: typeof version.app === "string" ? version.app : null,
+      sourceId: typeof version.sourceId === "string" ? version.sourceId : null,
+      keys: [version.key, version.posterKey, ...metaKeyValues(typeof version.meta === "string" ? safeJson(version.meta) : version.meta)].filter((key): key is string => typeof key === "string"),
+    })),
+    settled,
     stored: new Set(storage.map((row) => String(row.key))),
   };
 }

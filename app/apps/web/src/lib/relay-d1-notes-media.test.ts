@@ -380,6 +380,47 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
     await d1.db.prepare('DELETE FROM "cleanup"').run();
   });
 
+  it("the R2 sweep retires a done project's older review versions as an approval does: row kept and marked, meta gone, notes kept, files queued; never one a share or approval made newest since the plan", async () => {
+    const now = Date.now();
+    await d1.db.prepare('DELETE FROM "cleanup"').run();
+    const project = "p-done-review";
+    const body = await put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: "i-done-review" });
+    await put(d1.db, "editProjects", { projectId: project, name: "Done", rev: 3, body, bodySize: 2, updatedAt: now - 60 * DAY, updatedBy: "s", summary: {}, openedAt: now - 50 * DAY });
+    await put(d1.db, "editLater", { key: `edit:${project}`, done: true, at: now - 40 * DAY, by: { name: "s" } });
+    const review = await put(d1.db, "reviews", { app: "edit", sourceId: project, title: "Done", token: "doneReviewToken0001", access: "open", currentVersion: 3, openCount: 1, noteCount: 1, createdBy: "edit", createdAt: now - 60 * DAY, updatedAt: now - 45 * DAY });
+    const files = (n: number) => [`edit/reviews/${project}/v${n}/video.mp4`, `edit/reviews/${project}/v${n}/poster.jpg`];
+    const versions = await Promise.all([1, 2, 3].map((n) => put(d1.db, "reviewVersions", { reviewId: review, n, kind: "video", key: files(n)[0], posterKey: files(n)[1], meta: { fps: 30 }, createdBy: "edit", createdAt: now - (60 - n) * DAY })));
+    const note = await put(d1.db, "reviewNotes", { reviewId: review, app: "edit", sourceId: project, version: 1, text: "Louder", author: "Ana", fromApp: false, status: "open", seq: 1, createdAt: now - 58 * DAY, updatedAt: now - 58 * DAY });
+    const listing = `<ListBucketResult><IsTruncated>false</IsTruncated>${[1, 2, 3].flatMap(files).map((key) => `<Contents><Key>${key}</Key><Size>9</Size><LastModified>${new Date(now - 45 * DAY).toISOString()}</LastModified></Contents>`).join("")}</ListBucketResult>`;
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (!url.hostname.endsWith("r2.cloudflarestorage.com") || (init?.method ?? "GET") !== "GET") throw new Error(`unexpected ${init?.method} ${url}`);
+      if (url.searchParams.get("list-type") === "2") return new Response(listing);
+      return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
+    }));
+    // v2 is approved between the plan and its retirement (v3 retired by that approval): v2 is the newest live then, so it stays whole.
+    let batches = 0;
+    const env = await withState("d1");
+    const db = env.DB!;
+    env.DB = { ...db, prepare: (sql: string) => db.prepare(sql), exec: (sql: string) => db.exec(sql), batch: async (statements) => {
+      if (++batches === 2) await db.prepare('UPDATE "reviewVersions" SET "deletedAt" = ?, "meta" = ? WHERE "_id" = ?').bind(now, "null", versions[2]).run();
+      return db.batch(statements);
+    } };
+    const swept = await sweepStorage(env, now);
+    expect(swept?.classes.versions).toMatchObject({ objects: 4, deletes: true });
+    expect(swept?.retire.map((one) => one.n)).toEqual([1, 2]);
+    const rows = (await d1.db.prepare('SELECT "n", "deletedAt", "meta" FROM "reviewVersions" WHERE "reviewId" = ? ORDER BY "n"').bind(review).all()).results;
+    expect(rows).toEqual([{ n: 1, deletedAt: now, meta: "null" }, { n: 2, deletedAt: null, meta: '{"fps":30.0}' }, { n: 3, deletedAt: now, meta: "null" }]);
+    expect((await d1.db.prepare('SELECT "kind", "target" FROM "cleanup" ORDER BY "target"').all()).results).toEqual(files(1).sort().map((target) => ({ kind: "edit-sweep:versions", target })));
+    // Through D1's own writes: the way back's change log has it.
+    expect(await d1.db.prepare('SELECT "op", json_extract("row", \'$.deletedAt\') AS "at" FROM "_changes" WHERE "tbl" = ? AND "rowId" = ? ORDER BY "seq" DESC LIMIT 1').bind("reviewVersions", versions[0]).first()).toEqual({ op: "update", at: now });
+    // Edit and the review page read it as a deleted version; its note stays.
+    const got = await valueOf(ctxOn(d1.db), "query", "reviews:get", { app: "edit", sourceId: project, caller: { sub: "a", admin: true, perms: ["use"] } });
+    expect((got.versions as { n: number; deleted: boolean }[]).map((one) => [one.n, one.deleted])).toEqual([[1, true], [2, false], [3, true]]);
+    expect((got.notes as { noteId: string }[]).map((one) => one.noteId)).toEqual([note]);
+    await d1.db.prepare('DELETE FROM "cleanup"').run();
+  });
+
   it("on D1, the daily upload sweep is the relay's; while convex it's Convex's own cron; while frozen nothing runs", async () => {
     const orphan = await put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: "i-wired" }, 1);
     const deleted: string[] = [];

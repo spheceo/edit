@@ -19,9 +19,11 @@ beforeAll(() => {
 
 const hardware = masters.hooks.hardware;
 const preset = masters.QUALITY.nvencPreset;
+const stall = masters.STALL.ms;
 afterEach(() => {
   masters.hooks.hardware = hardware;
   masters.QUALITY.nvencPreset = preset;
+  masters.STALL.ms = stall;
 });
 
 /** A source made with FFmpeg: `video` its picture's options, `audio` whether it has a sine tone. */
@@ -139,6 +141,23 @@ test.skipIf(ffmpeg === null)("a hardware encode that fails is made again on libx
   expect(made!.encoder).toBe("libx265");
   expect(made!.info.rate).toEqual({ num: 30, den: 1 });
 }, 60_000);
+
+test.skipIf(ffmpeg === null || process.platform === "win32")("an encode that makes no frame is stopped and the next encoder tried, never waited on for ever", async () => {
+  // Its input a pipe nothing writes to: FFmpeg waits on it as a hung hardware encoder would, on every encoder.
+  const real = source("stall-look.mp4", ["-f", "lavfi", "testsrc2=size=640x360:rate=60"], 1);
+  const info = await masters.inspect(real);
+  const plan = masters.plan(info);
+  if ("skip" in plan) throw new Error("expected a plan");
+  const pipe = join(dir, "stalled.fifo");
+  expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
+  masters.hooks.hardware = () => "nvenc";
+  masters.STALL.ms = 300;
+  const began = Date.now();
+  await expect(masters.make(pipe, info, join(dir, "stalled.master.mp4"), plan, { what: "stalled" })).rejects.toThrow("it made no frame for 0 s, so it was stopped");
+  // Both encoders tried, each stopped soon after its stall.
+  expect(Date.now() - began).toBeLessThan(10_000);
+  expect(fs.existsSync(join(dir, "stalled.master.mp4.partial.mp4"))).toBe(false);
+}, 30_000);
 
 test("VideoToolbox is given its ceiling times VT_LIMIT, as it holds every second to its -maxrate and averages 2/3 of it", () => {
   masters.hooks.hardware = () => "videotoolbox";

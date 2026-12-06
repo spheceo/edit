@@ -450,11 +450,28 @@ function showMaking(): void {
 /** How a master's progress is told: the share of the source made, and the seconds left when known. */
 export type Tell = (share: number, etaS: number | null) => void;
 
+/**
+ * How long an encode may go without making a frame before it's taken for stalled: killed, said, and the next encoder
+ * tried (Dec 6: a hardware encoder that hung instead of refusing held its import until someone cancelled it; none was
+ * seen on the M1 Air, but nothing else would end that wait). FFmpeg reports its progress twice a second, and a 4K60
+ * source decodes at ~1.4x realtime there, so two minutes without a frame is never a slow encode. Tests change `ms`.
+ */
+export const STALL = { ms: 120_000 };
+
 /** Runs one encode, telling its progress from FFmpeg's report as it comes; its stderr's words when it fails. */
 async function encode(argv: string[], duration: number, tell: (share: number) => void, signal: AbortSignal): Promise<void> {
   const child = Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const kill = () => child.kill();
   signal.addEventListener("abort", kill, { once: true });
+  // Ended by a frame made within `STALL.ms`, the encode's end, or its kill.
+  let made = -1;
+  let moved = Date.now();
+  let stalled = false;
+  const watch = setInterval(() => {
+    if (Date.now() - moved <= STALL.ms) return;
+    stalled = true;
+    child.kill();
+  }, Math.min(5_000, Math.max(50, STALL.ms / 4)));
   let stderr = "";
   const errors = (async () => {
     const decoder = new TextDecoder();
@@ -469,14 +486,20 @@ async function encode(argv: string[], duration: number, tell: (share: number) =>
       const line = pending.slice(0, at);
       pending = pending.slice(at + 1);
       const time = /^out_time_(?:us|ms)=(\d+)$/u.exec(line.trim());
+      if (time !== null && Number(time[1]) > made) {
+        made = Number(time[1]);
+        moved = Date.now();
+      }
       if (time !== null && duration > 0) tell(Math.min(1, Number(time[1]) / 1e6 / duration));
       at = pending.indexOf("\n");
     }
   }
   const code = await child.exited;
+  clearInterval(watch);
   await errors;
   signal.removeEventListener("abort", kill);
   if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("its master was cancelled");
+  if (stalled) throw new Error(`it made no frame for ${Math.round(STALL.ms / 1000)} s, so it was stopped`);
   if (code !== 0) {
     const error = new Error(tools.ffmpegSaid(stderr) ?? `ffmpeg exited ${code}`) as Error & { stderr?: string };
     error.stderr = stderr;

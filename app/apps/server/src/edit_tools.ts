@@ -92,6 +92,7 @@ import { reservedNameRefusal } from "./clean_strips.ts";
 import { read, readStruct, SerdeError, type Field, type Struct } from "./serde.ts";
 import * as scriptComments from "./script_comments.ts";
 import * as sfx from "./sfx.ts";
+import { silentNote, silentSounds } from "./silent_sounds.ts";
 import { compareKeys, stableStringify } from "./stable.ts";
 import { agentView, isSubtitled, revisionConflict, UpdateError, type Live, type Store } from "./store.ts";
 import * as patches from "@edit/types/patch";
@@ -721,7 +722,8 @@ async function addClip({ app, args, projectId }: ToolCall): Promise<Content[]> {
     return [id, bindBlurs(project, [id]).length > 0] as const;
   });
   const [id, bound] = clipId;
-  return text(`added clip ${id}${bound ? " (it blurs part of a picture that moves, so it moves with it and stops at its edges)" : ""}`);
+  const silent = await silentNote(app, app.store.get(projectId)?.project ?? null, [id]);
+  return text(`added clip ${id}${bound ? " (it blurs part of a picture that moves, so it moves with it and stops at its edges)" : ""}${silent}`);
 }
 
 async function updateClip({ app, args, projectId }: ToolCall): Promise<Content[]> {
@@ -749,8 +751,9 @@ async function updateClip({ app, args, projectId }: ToolCall): Promise<Content[]
   const timing = ["start", "duration", "source_in", "speed"].filter((field) => field in objectOf(patch));
   const partners = after === null || timing.length === 0 ? [] : linkedWith(after, clipId);
   const note = partners.length === 0 ? "" : ` (its linked ${partners.join(", ")} kept its own ${timing.join(", ")}: patch it too, or use set_in_out or extend_clip, which move both)`;
+  const silent = await silentNote(app, after, [clipId]);
   // serde_json::to_string of the clip: its fields in their own order.
-  return text(`updated ${clipId}: ${JSON.stringify(clip)}${note}`);
+  return text(`updated ${clipId}: ${JSON.stringify(clip)}${note}${silent}`);
 }
 
 const objectOf = (value: unknown): Args =>
@@ -825,7 +828,8 @@ async function updateClips({ app, args, projectId }: ToolCall): Promise<Content[
         (asksColour(patch as Args) && Array.isArray(people) && people.some((one) => ((one as { recoloured?: number }).recoloured ?? 0) > 0)
           ? `\nA colour set by hand that isn't the person's role's goes back to it: that's the team's colour code, not a fault. For another colour, give the person another role (person + role).`
           : "");
-  return text(`updated ${changed.length} clip(s): ${changed.join(", ")}${said}`);
+  const silent = await silentNote(app, app.store.get(projectId)?.project ?? null, changed);
+  return text(`updated ${changed.length} clip(s): ${changed.join(", ")}${said}${silent}`);
 }
 
 /** How far apart two people's lines must be to share a colour (people.ts), in minutes. */
@@ -2341,6 +2345,8 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   await breathe();
   const levels = footageLevels.issues(app, project);
   await breathe();
+  const silent = await silentSounds(app, project);
+  await breathe();
   audit.issues = editPlan.sortIssues([
     ...audit.issues,
     ...extra,
@@ -2348,6 +2354,7 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
     ...censored,
     ...(picture.issues as Json[]),
     ...(levels.issues as Json[]),
+    ...(silent as unknown as Json[]),
     ...(takeVoice.mismatches(project) as Json[]),
   ]);
   if (levels.pending > 0) audit.footage_level_pending = levels.pending;
@@ -2373,7 +2380,7 @@ export const FIXABLE = [
   "subtitle_unheard", "subtitle_late", "music_loud", "music_bed_long", "music_repeated", "music_change_mid_narration", "music_stops_mid_narration",
   "off_script", "script_order", "voiceover_in_footage", "footage_ahead", "room_wide", "hook_unmarked", "tape_start_unmarked", "prologue_without_map", "text_on_face", "text_under_blur", "text_off_frame",
   "vignette_snaps", "transition_off_lesson", "line_under_black", "punch_in_off_face", "callout_off_speech", "profile_line_off_speech", "subtitle_coloured", "actual_label_in_window", "intro_long", "intro_no_arrest", "windows_underused", "desktop_sparse",
-  "blur_off_shot", "blur_too_big", "blur_heavy", "sfx_long", "sfx_late_hit", "sfx_several_hits", "riser_off_cut", "sfx_loud", "typing_sound_off", "subtitle_two_lines", "pointer_off_target", "graphic_short", "text_short", "viewer_over_cut",
+  "blur_off_shot", "blur_too_big", "blur_heavy", "sfx_long", "sfx_late_hit", "sfx_several_hits", "riser_off_cut", "sfx_loud", "sound_silent", "typing_sound_off", "subtitle_two_lines", "pointer_off_target", "graphic_short", "text_short", "viewer_over_cut",
   "intro_uncaptioned", "short_length", "short_unfilled", "short_subject_off", "short_unsubtitled", "short_no_music", "short_music_stops",
   "face_overused", "countdown_late", "end_new_picture", "stacked_copies", "pause_jump", "voice_mismatch",
 ];

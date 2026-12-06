@@ -86,6 +86,46 @@ pub fn trace(what: impl FnOnce() -> String) {
     }
 }
 
+/// One black 64×64 H.264 frame (1.5 KB), decoded once to wake the Mac's decoders (`warm_decoders`).
+const WARM: &[u8] = include_bytes!("warm.mp4");
+
+/// The first picture a process decodes waits 85–150 ms on AVFoundation and
+/// VideoToolbox starting up; every reader after, of any file, size or codec
+/// (H.264 proxies, hvc1 masters) on any thread, opens in ~1 ms and has its
+/// first picture in ~10 ms (the M1 Air, Dec 6). The window's first frame paid
+/// it: 265, 125 and 100.4 ms over three runs of the native acceptance, 130 of
+/// its 137 ms in the decode. So it's paid on a thread of its own as the window
+/// starts (`edit-window` main.rs), long before a project's first frame is asked
+/// for. Once a process; how long it took is traced.
+pub fn warm_decoders() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("edit decoders warm".to_owned())
+            .spawn(|| {
+                crate::util::utility_thread();
+                let started = Instant::now();
+                let file =
+                    std::env::temp_dir().join(format!("edit-warm-{}.mp4", std::process::id()));
+                let warmed = std::fs::write(&file, WARM)
+                    .map_err(|error| error.to_string())
+                    .and_then(|()| crate::mac_media::Reader::open(&file, 64, 64))
+                    .and_then(|mut reader| {
+                        let mut picture = vec![0; 64 * 64 * 4];
+                        reader.frame(0.0, &mut picture, crate::render::Order::Bgra, false)
+                    });
+                let _ = std::fs::remove_file(&file);
+                trace(|| {
+                    format!(
+                        "decoders warmed in {:.1} ms: {}",
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        warmed.err().as_deref().unwrap_or("Ok")
+                    )
+                });
+            });
+    });
+}
+
 /// How far ahead of the playhead the cuts' readers are opened and seeked (seconds).
 const AHEAD_SECONDS: f64 = 3.0;
 /// Sound mixed ahead of the speaker, and each window handed to it (seconds).

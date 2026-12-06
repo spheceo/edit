@@ -189,6 +189,9 @@ fn run(
             }
             #[cfg(target_os = "macos")]
             notices::init(app.handle());
+            // The decoders' start-up (85–150 ms, once a process) paid while the page loads, not by the first frame.
+            #[cfg(target_os = "macos")]
+            edit_engine::player::warm_decoders();
             // Brought to the front when the server asks (the browser's sign-in came back), and its notices posted.
             if let (Some(host), Some(port)) = (local.host_str(), local.port_or_known_default()) {
                 let handle = app.handle().clone();

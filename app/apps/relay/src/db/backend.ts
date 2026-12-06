@@ -39,6 +39,18 @@ export const STATE_MS = 5_000;
 export const PAUSED_MESSAGE = "Edit's cloud is moving to its new home: a few minutes. Your work is kept on this Mac and saved when it's back.";
 const HISTORY = 50;
 
+/**
+ * Whether Convex answered with the switch's fence at the source (accounts' convex/fence.ts: every mutation refuses
+ * `moving` while it's frozen, and after the switch for good): told to the caller as this relay's own freeze is, a 503
+ * with PAUSED_MESSAGE, so every Edit build backs off and keeps its work instead of taking it as the function failing.
+ */
+export function fencedAnswer(parsed: unknown): boolean {
+  if (typeof parsed !== "object" || parsed === null) return false;
+  const answer = parsed as { status?: unknown; errorData?: unknown };
+  const data = answer.errorData as { code?: unknown } | null | undefined;
+  return answer.status === "error" && typeof data === "object" && data !== null && data.code === "moving";
+}
+
 export type Flip = { from: BackendState; to: BackendState; by: string; at: number };
 export type Kept = { state: BackendState; since: number | null; by: string | null; history: Flip[] };
 

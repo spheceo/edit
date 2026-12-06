@@ -36,7 +36,7 @@ import { channelCall, channelsLive, liveChannels, type LiveChannelsEnv } from ".
 import { lastIdleReport, makeIdleReport, noteRead, r2Lister } from "./footage_use";
 import { backendNow, backendOf, backendReading, StoreUnreachable } from "./backend";
 import { withoutToken } from "./backend/convex";
-import { backendState, backendView, PAUSED_MESSAGE, type BackendNamespace } from "./db/backend";
+import { backendState, backendView, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace } from "./db/backend";
 import { receiveUpload, UPLOAD_ROUTE, type BodyStore } from "./db/bodies";
 import type { D1 } from "./db/d1";
 import { livePortCtx, type FileStore, type PortCtx } from "./db/port-kit";
@@ -725,6 +725,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   }
   const forbidden = forbiddenOf(parsed);
   if (forbidden !== null) return forbidden;
+  if (fencedAnswer(parsed)) return json(503, { error: PAUSED_MESSAGE });
   if (isObject(parsed) && parsed.status === "error") {
     return json(200, { status: "error", errorMessage: String(parsed.errorMessage ?? "unknown error").trim(), errorData: parsed.errorData });
   }

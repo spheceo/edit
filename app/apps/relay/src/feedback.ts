@@ -34,7 +34,7 @@ import { makeFunctionReference } from "convex/server";
 import { decodeJwt } from "jose";
 
 import { caller, cutOff, KeysUnread, uncheckable, type AuthEnv } from "./auth";
-import { backendState, type BackendNamespace } from "./db/backend";
+import { backendState, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace } from "./db/backend";
 import type { D1 } from "./db/d1";
 import { livePortCtx, type PortIdentity } from "./db/port-kit";
 import { answerOf } from "./db/ports";
@@ -195,6 +195,7 @@ async function call(request: Request, env: FeedbackEnv, route: string, origin: s
     parsed = undefined;
   }
   if (isObject(parsed) && parsed.status === "success") return json(200, { status: "success", value: parsed.value ?? null });
+  if (fencedAnswer(parsed)) return json(503, { error: PAUSED_MESSAGE });
   if (isObject(parsed) && parsed.status === "error") {
     // Without the service token: Convex quotes every argument back when it refuses one (backend/convex.ts `withoutToken`).
     return json(200, { status: "error", errorMessage: withoutToken(String(parsed.errorMessage ?? "unknown error").trim(), env), ...(parsed.errorData !== undefined ? { errorData: parsed.errorData } : {}) });

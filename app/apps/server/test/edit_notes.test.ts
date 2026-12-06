@@ -133,6 +133,21 @@ test("notes are left, listed and taken away through the routes", async () => {
   }
 });
 
+test("while Edit's cloud moves (the switch's freeze), a note is refused with try again in a minute, not the saves' kept-on-this-Mac", async () => {
+  const { app, cleanup } = fixtureHome("notes-moving");
+  try {
+    const moving = "Edit's cloud is moving to its new home: a few minutes. Your work is kept on this Mac and saved when it's back.";
+    mock.on("POST", "/v1/cloud/convex", () => Response.json({ error: moving }, { status: 503 }));
+    const id = await judge(app);
+    const router = buildRouter();
+    const response = (await respond(app, router, new Request(`http://localhost:7700/api/projects/${id}/notes`, { method: "POST", headers: { host: "localhost:7700", "content-type": "application/json" }, body: JSON.stringify({ text: "too slow", frame: 45 }) }), null))!;
+    expect(response.status).toBe(503);
+    expect(JSON.stringify(await response.json())).toContain(editNotes.ONE_SHOT_PAUSED);
+  } finally {
+    cleanup();
+  }
+});
+
 test("implement the feedback: the team's notes go to the agent, are fixed with what changed, and one it didn't answer goes back in the queue; nothing is shared", async () => {
   const { app, cleanup } = fixtureHome("notes-pull");
   let running = true;

@@ -38,7 +38,7 @@
 
 import { allow, burstKey, caller, KeysUnread, type AuthEnv, type Caller } from "./auth";
 import { backendOf, StoreUnreachable, type Area, type BackendEnv, type Kind, type Session, type SessionAuth } from "./backend";
-import { backendState, PAUSED_MESSAGE, type BackendNamespace, type BackendState } from "./db/backend";
+import { backendState, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace, type BackendState } from "./db/backend";
 import type { D1 } from "./db/d1";
 import type { SqlAnswer, SqlCall } from "./db/machines/remote";
 import { objectSql, type ObjectStorage, type SqlValue } from "./db/machines/sql";
@@ -130,7 +130,8 @@ export async function machinesRoute(request: Request, url: URL, env: MachinesEnv
   const backend = backendOf(env);
   if (backend === null) return json(503, { error: "The farm and remote support aren't set up on this relay yet." });
   try {
-    return json(200, await backend.machines(area, kind as Kind, name as string, args as Record<string, unknown>, token));
+    const answer = await backend.machines(area, kind as Kind, name as string, args as Record<string, unknown>, token);
+    return fencedAnswer(answer) ? json(503, { error: PAUSED_MESSAGE }) : json(200, answer);
   } catch (error) {
     if (error instanceof StoreUnreachable) return json(502, { error: error.message });
     throw error;

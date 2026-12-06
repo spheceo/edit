@@ -24,7 +24,7 @@
 import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
 import { BadRequest, convexPaused, escapeXml, isObject, objectUrl, PAUSED_MESSAGE, r2Config, r2Fetch, Upstream, unescapeXml, withoutToken, xmlValue, type CloudEnv, type R2 } from "./cloud";
-import { backendView } from "./db/backend";
+import { backendView, fencedAnswer } from "./db/backend";
 import { livePortCtx, portResponse, portValue } from "./db/ports";
 import { tellReviews } from "./feedback";
 
@@ -492,6 +492,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   }
   const forbidden = forbiddenOf(parsed);
   if (forbidden !== null) return forbidden;
+  if (fencedAnswer(parsed)) return json(503, { error: PAUSED_MESSAGE });
   if (isObject(parsed) && parsed.status === "error") return json(200, { status: "error", errorMessage: String(parsed.errorMessage ?? "unknown error").trim(), errorData: parsed.errorData });
   const message = isObject(parsed) && parsed.code ? `${parsed.code}: ${parsed.message ?? ""}` : text.slice(0, 500) || `HTTP ${answer.status}`;
   return json(answer.ok ? 502 : answer.status, { error: `Convex: ${message}` });

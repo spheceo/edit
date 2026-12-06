@@ -31,7 +31,7 @@ import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { actorOf, convexPaused, isObject, PAUSED_MESSAGE, portCtx, r2Config, r2Fetch, Upstream, withoutToken, type CloudEnv } from "./cloud";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
 import { channelsLive } from "./live_channels";
-import { backendView } from "./db/backend";
+import { backendView, fencedAnswer } from "./db/backend";
 import { answerOf, livePortCtx, portResponse, portValue } from "./db/ports";
 
 export interface IdeasEnv extends CloudEnv {
@@ -285,6 +285,7 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
     const parsed: unknown = JSON.parse(text);
     const forbidden = forbiddenOf(parsed);
     if (forbidden !== null) return forbidden;
+    if (fencedAnswer(parsed)) return json(503, { error: PAUSED_MESSAGE });
     if (isObject(parsed) && parsed.status === "success" && !isAdmin(found)) {
       // Reads: only the workspaces the caller works in.
       if (path === "ideas:list" && Array.isArray(parsed.value)) return json(200, { ...parsed, value: parsed.value.filter((row) => mayIdea(found, row)) });

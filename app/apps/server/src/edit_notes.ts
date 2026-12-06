@@ -13,6 +13,11 @@
 // then done (its fix: what changed
 // where, as a review note's) or left (why); a sent note the turn never
 // answered goes back in the queue when the turn ends.
+//
+// A note is one-shot: nothing keeps it to send later. While Edit's cloud moves
+// (the switch to D1's freeze: the relay's "moving" answer) it's refused with
+// "try again in a minute" (`ONE_SHOT_PAUSED`), never the saves' "your work is
+// kept on this Mac", which isn't so for a note.
 
 import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
@@ -294,10 +299,14 @@ const asBox = (value: unknown): AppNote["box"] => {
   return [x, y, w, h].every((part) => typeof part === "number" && Number.isFinite(part)) ? { x: x as number, y: y as number, w: w as number, h: h as number } : null;
 };
 
+/** What a note (or its change) says while the cloud moves: it wasn't kept, so it's said again by the person. */
+export const ONE_SHOT_PAUSED = "Edit's cloud is updating: try again in a minute.";
+
 async function answered(work: () => Promise<unknown>): Promise<Response> {
   try {
     return sorted(await work());
   } catch (error) {
+    if (error instanceof cloud.ConvexFailure && error.paused) throw new ApiError(503, ONE_SHOT_PAUSED);
     throw new ApiError(400, diag.messageOf(error));
   }
 }

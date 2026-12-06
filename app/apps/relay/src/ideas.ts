@@ -34,7 +34,7 @@ import { answerOf } from "./db/ports";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
 import { channelsLive } from "./live_channels";
 import { backendState } from "./db/backend";
-import { answerOf, livePortCtx, portValue } from "./db/ports";
+import { livePortCtx, portResponse, portValue } from "./db/ports";
 
 export interface IdeasEnv extends CloudEnv {
   TRELLO_API_KEY?: string;
@@ -268,7 +268,8 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
   let answer: Response;
   if (backend === "d1") {
     // A port always knows who's asking (Convex learned it only with CONVEX_CALLER).
-    answer = json(200, await answerOf(path, kind, livePortCtx(env.DB!, origin), withCaller({ CONVEX_CALLER: "1" }, found, path, args)));
+    answer = await portResponse(path, kind, livePortCtx(env.DB!, origin), withCaller({ CONVEX_CALLER: "1" }, found, path, args));
+    if (answer.status !== 200) return answer;
   } else {
     try {
       answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/${kind}`, {

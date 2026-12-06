@@ -1,7 +1,7 @@
 // The move off Convex, step 3's ideas, thumbnails and Writer area (D1_REWRITE.md): every function of accounts'
 // convex/ideas.ts, thumbnails.ts, writer.ts and writerSupport.ts has a D1 port, each proved against Convex by the
 // scenarios (scripts/d1/scenarios/ideas.ts, thumbnails.ts, thumbnail-assets.ts, writer.ts, writer-changes.ts,
-// writer-changes-full.ts, writer-support.ts: run here against convex-test when the accounts repo is beside this
+// writer-changes-full.ts, writer-support.ts and the review's ideas-writer-edges.ts, writer-support-edges.ts: run here against convex-test when the accounts repo is beside this
 // checkout, as on the porter's machine; on D1 alone, without a crash, everywhere). The relay's ideas and Script
 // mode routes answer from them while the backend state is d1 (and only then), each write's change log row in its
 // own transaction; two saves racing from one revision give one save and one conflict, never a lost update.
@@ -32,8 +32,10 @@ import writer from "../../../../scripts/d1/scenarios/writer";
 import writerChanges from "../../../../scripts/d1/scenarios/writer-changes";
 import writerChangesFull from "../../../../scripts/d1/scenarios/writer-changes-full";
 import writerSupport from "../../../../scripts/d1/scenarios/writer-support";
+import ideasWriterEdges from "../../../../scripts/d1/scenarios/ideas-writer-edges";
+import writerSupportEdges from "../../../../scripts/d1/scenarios/writer-support-edges";
 
-const SCENARIOS: Scenario[] = [ideas, thumbnails, thumbnailAssets, writer, writerChanges, writerChangesFull, writerSupport];
+const SCENARIOS: Scenario[] = [ideas, thumbnails, thumbnailAssets, writer, writerChanges, writerChangesFull, writerSupport, ideasWriterEdges, writerSupportEdges];
 const SCENARIO_DIR = join(import.meta.dirname, "../../../../scripts/d1/scenarios");
 
 /** Every exported function of the area's Convex modules (accounts' convex/), by name. */
@@ -211,6 +213,24 @@ describe("the relay's ideas and Script mode routes by backend state", () => {
     expect(await (await script(env, WRITER, "query", "writer:getScript", { scriptId: "s1-d1" })).json()).toMatchObject({ status: "success", value: { scriptId: "s1-d1", rev: 3, files: [], deletedAt: expect.any(Number) } });
     expect(upstream).not.toHaveBeenCalled();
     expect((await logged("writerScripts")).map((one) => one.op)).toEqual(["insert", "update", "update"]);
+  });
+
+  it("on d1, a D1 that fails is a 502 Edit asks again on, as a Convex that couldn't be reached", async () => {
+    const upstream = vi.fn();
+    vi.stubGlobal("fetch", upstream);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const down = { prepare: () => { throw new Error("D1 is unreachable"); }, batch: async () => { throw new Error("D1 is unreachable"); } };
+    const env = { ...(await withState("d1")), DB: down } as unknown as Env;
+    for (const answer of [
+      await idea(env, IVY, "query", "ideas:list"),
+      await idea(env, IVY, "mutation", "thumbnails:putAsset", { assetId: "a1-down", body: {} }),
+      await script(env, WRITER, "query", "writer:listScripts"),
+      await post(env, "/v1/cloud/convex", WRITER, "query", "writer:listScripts"),
+    ]) {
+      expect(answer.status).toBe(502);
+      expect(await answer.json()).toEqual({ error: "D1: D1 is unreachable" });
+    }
+    expect(upstream).not.toHaveBeenCalled();
   });
 
   it("two saves racing from one revision: one lands, the other is a conflict, never a lost update", async () => {

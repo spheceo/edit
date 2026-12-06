@@ -40,7 +40,7 @@ import { backendState, type BackendNamespace } from "./db/backend";
 import { receiveUpload, UPLOAD_ROUTE, type BodyStore } from "./db/bodies";
 import type { D1 } from "./db/d1";
 import { livePortCtx, type FileStore, type PortCtx } from "./db/port-kit";
-import { answerOf } from "./db/ports";
+import { answerOf, portResponse } from "./db/ports";
 import { tellReviews, type FeedbackEnv } from "./feedback";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
@@ -661,16 +661,13 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   let answer: Response;
   if (backend === "d1") {
     if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
-    // A port always knows who's asking (Convex learned it only with CONVEX_CALLER). A review it changed is told to
-    // that link's open pages (feedback.ts), which on Convex heard of it from their own subscription.
-    // A failure that isn't the function's own answer (D1 unreachable, a write that kept losing its race) is a 502,
-    // as Convex unreachable is, never a thrown Worker.
+    // A port always knows who's asking (Convex learned it only with CONVEX_CALLER). A failure that isn't the
+    // function's own answer (D1 unreachable, a write that kept losing its race) is a 502, as Convex unreachable is,
+    // never a thrown Worker. A review it changed is told to that link's open pages (feedback.ts), which on Convex
+    // heard of it from their own subscription.
     const ctx = portCtx(env.DB, origin, r2Config(env));
-    try {
-      answer = json(200, await answerOf(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, (body.args ?? {}) as Record<string, unknown>)));
-    } catch (error) {
-      return json(502, { error: `D1: ${error instanceof Error ? error.message : String(error)}` });
-    }
+    answer = await portResponse(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, (body.args ?? {}) as Record<string, unknown>));
+    if (answer.status !== 200) return answer;
     await tellReviews(env, ctx.notices);
   } else {
     try {

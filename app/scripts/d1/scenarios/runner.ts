@@ -160,11 +160,11 @@ export async function onConvex(s: Scenario): Promise<Run> {
   process.env.CONVEX_SERVICE_TOKEN = SERVICE_TOKEN;
   try {
     const t = convexTest(schema, modules);
-    for (const [table, rows] of Object.entries(s.seed ?? {})) {
-      await t.run(async (ctx) => {
-        for (const row of rows) await ctx.db.insert(table, row);
-      });
-    }
+    // Every seed row in one transaction: convex-test moves each commit past the last by a nanosecond and a
+    // transaction's clock up to the next millisecond, so a third seeded table would be made a millisecond late.
+    await t.run(async (ctx) => {
+      for (const [table, rows] of Object.entries(s.seed ?? {})) for (const row of rows) await ctx.db.insert(table, row);
+    });
     const outcomes: Outcome[] = [];
     const times = timesOf(s);
     for (const [i, step] of s.steps.entries()) {

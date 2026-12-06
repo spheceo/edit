@@ -94,6 +94,23 @@ export async function answerOf(path: string, kind: string, ctx: PortCtx, args: R
   }
 }
 
+/**
+ * A port's answer as the relay's routes pass it on: 200 with Convex's shape,
+ * or 502 when D1 itself failed (it couldn't be reached, or a row kept
+ * changing under a write), as the routes answer when Convex couldn't be
+ * reached, so Edit keeps its work and asks again instead of reading an error
+ * page.
+ */
+export async function portResponse(path: string, kind: string, ctx: PortCtx, args: Record<string, unknown>): Promise<Response> {
+  try {
+    return Response.json(await answerOf(path, kind, ctx, args));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`${path} on D1: ${message}`);
+    return Response.json({ error: `D1: ${message}` }, { status: 502 });
+  }
+}
+
 /** A port's context live (port-kit.ts), for the routes that import it from here. */
 export { livePortCtx };
 

@@ -25,7 +25,7 @@ import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
 import { BadRequest, convexPaused, escapeXml, isObject, objectUrl, PAUSED_MESSAGE, r2Config, r2Fetch, Upstream, unescapeXml, withoutToken, xmlValue, type CloudEnv, type R2 } from "./cloud";
 import { backendState } from "./db/backend";
-import { answerOf, livePortCtx, portValue } from "./db/ports";
+import { livePortCtx, portResponse, portValue } from "./db/ports";
 import { tellReviews } from "./feedback";
 
 const HOUR = 3600;
@@ -464,12 +464,10 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   let answer: Response;
   if (backend === "d1") {
     if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
+    // A port always knows who's asking (Convex learned it only with CONVEX_CALLER); a D1 failure is a 502.
     const ctx = livePortCtx(env.DB, origin);
-    try {
-      answer = json(200, await answerOf(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, args)));
-    } catch (error) {
-      return json(502, { error: `D1: ${error instanceof Error ? error.message : String(error)}` });
-    }
+    answer = await portResponse(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, args));
+    if (answer.status !== 200) return answer;
     await tellReviews(env, ctx.notices);
   } else {
     try {

@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { SCHEMA } from "../../apps/relay/src/db/rows";
 import { needAccounts } from "./paths";
+import { CONVEX_ONLY } from "./schema";
 
 /**
  * A Convex snapshot export (D1_REWRITE.md, "Proving the new backend"): one
@@ -60,6 +61,27 @@ export function exportOf(environment: Environment, dir: string): Snapshot {
   return readSnapshot(out);
 }
 
+/** A command with `environment`'s deploy key, refused unless the key is that deployment's (as `exportOf`). */
+function withDeployKey(environment: Environment, command: string, args: string[]): string {
+  const deployment = DEPLOYMENTS[environment];
+  return run(
+    "infisical",
+    ["run", `--env=${environment}`, "--path=/mamagi", "--silent", "--", "sh", "-c", `case "$CONVEX_DEPLOY_KEY" in *:${deployment}\\|*) exec ${command} ;; *) echo "wrong deploy key" >&2; exit 1 ;; esac`, ...args],
+    needAccounts(),
+  );
+}
+
+/** One of the deployment's functions, as `npx convex run` runs it (internal ones too): its answer, parsed. */
+export function convexRun(environment: Environment, fn: string, args: Record<string, unknown> = {}): unknown {
+  const out = withDeployKey(environment, 'npx convex run "$0" "$1"', [fn, JSON.stringify(args)]).trim();
+  return JSON.parse(out.slice(out.search(/[[{"0-9tfn-]/)));
+}
+
+/** An export zip (reverse.ts `writeImport`) into the deployment, replacing every table: the way back, never a guess. */
+export function convexImport(environment: Environment, zip: string): void {
+  withDeployKey(environment, 'npx convex import --replace-all -y "$0"', [zip]);
+}
+
 const lines = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter((line) => line !== "") : []);
 
 /** An unzipped snapshot export. */
@@ -74,7 +96,8 @@ export function readSnapshot(dir: string): Snapshot {
     return { line, id, blob: join(dir, "_storage", blob) };
   });
   const exported = readdirSync(dir).filter((name) => existsSync(join(dir, name, "documents.jsonl")));
-  const unknown = exported.filter((name) => name !== "_tables" && name !== "_storage" && !tables.has(name));
+  // The switch's fence is Convex's own (schema.ts CONVEX_ONLY): read past, never loaded.
+  const unknown = exported.filter((name) => name !== "_tables" && name !== "_storage" && !tables.has(name) && !CONVEX_ONLY.has(name));
   if (unknown.length > 0) throw new Error(`The snapshot has tables convex-schema.json doesn't: ${unknown.join(", ")} (run scripts/d1/schema.ts).`);
   return { dir, tables, numbers: lines(join(dir, "_tables", "documents.jsonl")), files };
 }

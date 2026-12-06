@@ -123,16 +123,31 @@ export async function load(snapshot: Snapshot, target: Target): Promise<Record<s
   return counts;
 }
 
+/** Every row of a table, a page at a time by `_id` (a deployed D1's answer to one query is bounded). */
+export async function allRows(db: D1, name: string): Promise<Record<string, unknown>[]> {
+  const rows: Record<string, unknown>[] = [];
+  for (let after = ""; ; ) {
+    const page = (await db.prepare(`SELECT * FROM "${name}" WHERE "_id" > ? ORDER BY "_id" LIMIT 1000`).bind(after).all()).results ?? [];
+    rows.push(...page);
+    if (page.length < 1000) return rows;
+    after = String(page[page.length - 1]._id);
+  }
+}
+
 /**
  * Every difference between the snapshot and what's loaded: rows missing or
  * extra, each field (number types and exact values included), the table
  * numbers, and each stored file's bytes on R2 (SHA-256 and size against the
  * snapshot's, and against the snapshot's own bytes). Empty: the same.
+ *
+ * `hashed`: the stored files whose bytes are fetched and hashed (all, when not
+ * given); the others are checked present at their size. The switch hashes only
+ * what its delta copied: the pre-copy's diff hashed the rest.
  */
-export async function diff(snapshot: Snapshot, target: Target): Promise<string[]> {
+export async function diff(snapshot: Snapshot, target: Target, hashed?: Set<string>): Promise<string[]> {
   const out: string[] = [];
   const compare = async (name: string, lines: string[], db: D1) => {
-    const ours = new Map(((await db.prepare(`SELECT * FROM "${name}"`).all()).results ?? []).map((row) => [String(row._id), row]));
+    const ours = new Map((await allRows(db, name)).map((row) => [String(row._id), row]));
     for (const line of lines) {
       const id = (JSON.parse(line) as { _id: string })._id;
       const row = ours.get(id);
@@ -157,6 +172,11 @@ export async function diff(snapshot: Snapshot, target: Target): Promise<string[]
 
   for (const file of snapshot.files) {
     const doc = JSON.parse(file.line) as { sha256: string; size: number };
+    if (hashed !== undefined && !hashed.has(file.id)) {
+      const found = await target.r2.head(bodyKey(file.id));
+      if (found === null || found.size !== doc.size) out.push(`_storage ${file.id}: ${found === null ? "no object on R2" : `${found.size} bytes on R2, the snapshot's ${doc.size}`}`);
+      continue;
+    }
     const object = await target.r2.get(bodyKey(file.id));
     if (object === null) {
       out.push(`_storage ${file.id}: no object on R2`);

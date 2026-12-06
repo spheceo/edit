@@ -27,6 +27,7 @@ import { answerOf, missingPorts } from "../../../relay/src/db/ports";
 import { lineOf, rowOf } from "../../../relay/src/db/rows";
 import relay, { type Env } from "../../../relay/src/index";
 import { forwardedFunctions } from "../../../relay/src/db/forwarded";
+import { deltaCopy } from "../../../../scripts/d1/delta";
 import { diff, load } from "../../../../scripts/d1/load";
 import { compare, fromLog, fromTables } from "../../../../scripts/d1/reverse";
 import { readSnapshot, sha256 } from "../../../../scripts/d1/snapshot";
@@ -202,6 +203,37 @@ describe("the snapshot loader and the way back", () => {
     expect(await diff(snapshot, d1)).toEqual(expect.arrayContaining([expect.stringContaining(`_storage ${storageId}`)]));
   });
 
+  it("the switch's delta copy brings a later snapshot over the pre-copy: added, changed, deleted, a new file and table, with an empty diff after and the change log agreeing", async () => {
+    const target = await local();
+    try {
+      const before = readSnapshot(dir);
+      await load(before, target);
+      // After the fence: rev 68 and a new summary, one Seen gone, a new Later, a new stored file, the fence's own table
+      // (never loaded), and a table Convex made since.
+      const after = readSnapshot(dir);
+      const newFile = encode(STORAGE, bytesOf(20));
+      const newBytes = new TextEncoder().encode('{"clips":[3]}');
+      const later = dir + "-after";
+      mkdirSync(join(later, "_storage"), { recursive: true });
+      writeFileSync(join(later, "_storage", `${newFile}.json`), newBytes);
+      after.files = [...after.files, { id: newFile, line: `{"_id":"${newFile}","_creationTime":1795336931700.5,"sha256":"${await sha256(newBytes)}","size":${newBytes.length},"contentType":"application/json","internalId":"98c2c7fd-e717-486a-bb0e-0e55de955182"}`, blob: join(later, "_storage", `${newFile}.json`) }];
+      after.tables.set("editProjects", after.tables.get("editProjects")!.map((line) => line.replace('"rev":67.0', '"rev":68.0').replace(`"body":"${storageId}"`, `"body":"${newFile}"`)));
+      after.tables.set("editSeen", after.tables.get("editSeen")!.slice(1));
+      after.tables.set("editLater", [...after.tables.get("editLater")!, `{"_creationTime":1795349610619.0,"_id":"${encode(LATER, bytesOf(21))}","at":2.0,"by":{"sub":"person-u"},"done":true,"key":"edit:p2"}`]);
+      after.numbers = [...after.numbers, '{"name":"fence","id":10040}'];
+      const delta = await deltaCopy(after, target);
+      expect(delta).toMatchObject({ inserted: 2, updated: 1, deleted: 1, files: 1, numbers: 1 });
+      expect(await diff(after, target)).toEqual([]);
+      expect(await compare(after, await fromLog(target))).toEqual([]);
+      // The old body's bytes stay; nothing else changes on a second run.
+      expect(await target.r2.get(bodyKey(storageId))).not.toBeNull();
+      expect(await deltaCopy(after, target)).toMatchObject({ inserted: 0, updated: 0, deleted: 0, files: 0, numbers: 0 });
+      rmSync(later, { recursive: true, force: true });
+    } finally {
+      await target.dispose();
+    }
+  }, 60_000);
+
   it("loads nothing when a value wouldn't come back the same", async () => {
     const other = await local();
     try {
@@ -353,6 +385,18 @@ describe("the relay by backend state", () => {
     const query = await convexCall(env, "query", "edit:listSeen");
     expect(await query.json()).toEqual({ status: "success", value: [] });
     expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it("Convex's own fence (accounts' convex/fence.ts `moving`) is told as the relay's freeze, a 503 every build backs off on", async () => {
+    const upstream = vi.fn(async () => Response.json({ status: "error", errorMessage: "Uncaught ConvexError: moving", errorData: { code: "moving", message: PAUSED_MESSAGE } }));
+    vi.stubGlobal("fetch", upstream);
+    const env = await withState("convex");
+    const write = await convexCall(env, "mutation", "edit:markSeen", { key: "edit:p1" });
+    expect(write.status).toBe(503);
+    expect(await write.json()).toEqual({ error: PAUSED_MESSAGE });
+    // Any other refusal is still the function's own answer.
+    upstream.mockImplementation(async () => Response.json({ status: "error", errorMessage: "locked", errorData: { code: "locked", message: "Held" } }));
+    expect(await (await convexCall(env, "mutation", "edit:markSeen", { key: "edit:p1" })).json()).toMatchObject({ status: "error", errorData: { code: "locked" } });
   });
 
   it("frozen on the way back (d1 → frozen), reads from D1 and tells every write the cloud is moving, never calling Convex", async () => {

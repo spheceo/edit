@@ -31,6 +31,9 @@ import { DB, needAccounts, RELAY } from "./paths";
 /** The `Machines` Durable Object's tables: the farm and Edit's remote support, one single-threaded store. */
 export const MACHINES = new Set(["editMachines", "editTasks", "editTaskLogs", "editSupportDevices", "editSupportCommands"]);
 
+/** Convex's own tables, never D1's: the switch's fence (accounts' convex/fence.ts), which a snapshot may carry. */
+export const CONVEX_ONLY = new Set(["fence"]);
+
 type Shape = { type: string; value?: unknown; tableName?: string; keys?: Shape; values?: unknown };
 type Field = { fieldType: Shape; optional: boolean };
 export type Kind = "text" | "real" | "integer" | "boolean" | "json";
@@ -100,6 +103,7 @@ export async function convexTables(): Promise<{ source: string; tables: Record<s
   };
   const tables: Record<string, Table> = {};
   for (const name of Object.keys(schema.tables).sort()) {
+    if (CONVEX_ONLY.has(name)) continue;
     const table = schema.tables[name];
     const fields = table.validator.json.value;
     tables[name] = {

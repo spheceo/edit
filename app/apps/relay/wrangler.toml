@@ -317,11 +317,14 @@ class_name = "DriveToR2"
 # The switch and the way back are rehearsed here, twice, before prod: its own relay, D1 (`edit-rehearsal`), backend
 # state, Machines and farm, loaded from a prod snapshot, with channel forwarding off (no CHANNELS_UPSTREAM or
 # LIVE_RELAY: dev's channel changes go to prod, a rehearsal's never may). No routes and no crons until a rehearsal
-# needs them. Its secrets (its own Convex deployment and R2) are pushed like dev's. Deploy:
+# needs them. Its secrets (dev's Convex and dev's R2 key and bucket) are pushed like dev's. Deploy:
 # `npx wrangler deploy --env rehearsal` (the release token deploys it too, Dec 6; its D1's tables are applied).
 [env.rehearsal]
 name = "edit-relay-rehearsal"
 workers_dev = true
+# Its issuer is another workers.dev Worker of this account: without this flag such a fetch never leaves
+# Cloudflare and answers 404 (the JWKS read, Dec 6), so every token was uncheckable.
+compatibility_flags = ["global_fetch_strictly_public"]
 preview_urls = false
 routes = []
 
@@ -334,7 +337,8 @@ VOICES = "scribe"
 DIARIZE = "off"
 CONVEX_CALLER = "1"
 ELEVENLABS_VOICES_IDS = "vVj9i7yXuhHiV9JHF0kj,QWUeV5PUhJjaGUhu0cKp"
-ACCOUNTS_ISSUER = "https://accounts.spheceo.com"
+# Its own accounts Worker (accounts' wrangler.jsonc env.rehearsal): its own issuer and key, over the same D1 and backend state.
+ACCOUNTS_ISSUER = "https://accounts-rehearsal.sphe-g-personal.workers.dev"
 OPEN_MAPS = "0"
 STAMP_CREATOR = "1"
 DAILY_BYTES_PER_IP = "3240000000"

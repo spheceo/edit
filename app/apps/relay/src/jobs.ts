@@ -20,7 +20,9 @@
  * (bytes so far: R2's list of the parts uploaded).
  */
 
-import { backendOf } from "./backend";
+import { backendNow } from "./backend";
+import type { BackendNamespace } from "./db/backend";
+import type { D1 } from "./db/d1";
 import { BadRequest, escapeXml, isObject, needKey, objectUrl, r2Fetch, unescapeXml, Upstream, xmlValue, type R2 } from "./cloud";
 
 // The Workers runtime's modules (no @cloudflare/workers-types here).
@@ -60,6 +62,9 @@ export interface JobsEnv {
   CONVEX_URL?: string;
   CONVEX_PAUSED?: string;
   CONVEX_SERVICE_TOKEN?: string;
+  /** D1 and the backend state (db/backend.ts): which store a Drive copy is registered in. */
+  DB?: D1;
+  BACKEND?: BackendNamespace;
 }
 
 interface DriveParams {
@@ -210,7 +215,9 @@ async function existingSize(r2: R2, key: string): Promise<number | null> {
 async function register(env: JobsEnv, params: DriveParams, size: number): Promise<void> {
   // A test copy (edit/test/…) never names a Drive file's original.
   if (params.key.startsWith("edit/test/")) return;
-  await backendOf(env)?.registerDriveCopy({ source: `drive:${params.file}`, name: params.name, originalKey: params.key, size });
+  // The registry's store now (Convex, or D1's `edit:putMedia`); none while the backend is frozen: not registered, as
+  // while the database moved (Edit registers footage again when it next uses it).
+  await (await backendNow(env))?.registerDriveCopy({ source: `drive:${params.file}`, name: params.name, originalKey: params.key, size });
 }
 
 function r2Of(env: JobsEnv): R2 {

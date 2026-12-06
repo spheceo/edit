@@ -1,0 +1,340 @@
+// The move off Convex, step 3's notes, Later, footage and cleanup area on D1 (D1_REWRITE.md): what the scenarios
+// (scripts/d1/scenarios/, run against Convex and D1 by `bun scripts/d1/scenarios/run.ts`) can't show. Writes that
+// meet another write between their reads and their batch (each guard refuses the batch, and the port plans again as
+// Convex's OCC would run it again), the upload sweep's own rules on D1, the footage plan still accounts' own, and the
+// relay by backend state: its jobs and routes on D1's ports, R2 emptied before a cleanup row is settled, nothing run
+// while frozen, Convex as before otherwise.
+
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
+import { d1Backend } from "../../../relay/src/backend/d1";
+import { emptyCleanups, sweepUploads } from "../../../relay/src/cloud";
+import { Backend, forgetBackend, type BackendNamespace } from "../../../relay/src/db/backend";
+import { ATTACH_MS, bodyKey } from "../../../relay/src/db/bodies";
+import { stringify } from "../../../relay/src/db/cjson";
+import type { D1 } from "../../../relay/src/db/d1";
+import { encode } from "../../../relay/src/db/ids";
+import { local, type Local } from "../../../relay/src/db/local";
+import type { Effect, FileStore, PortCaller, PortCtx } from "../../../relay/src/db/port-kit";
+import { answerOf } from "../../../relay/src/db/ports";
+import { insertOf, rowOf, SCHEMA, type Sql } from "../../../relay/src/db/rows";
+import relay, { type Env } from "../../../relay/src/index";
+import { accountsDir, DB } from "../../../../scripts/d1/paths";
+
+let ADMIN_TOKEN = "";
+beforeAll(async () => {
+  const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
+  useKeys(createLocalJWKSet({ keys: [{ ...(await exportJWK(publicKey)), kid: "t1", alg: "RS256" }] }));
+  readCutOffsWith(async () => Response.json({ at: Date.now(), revoked: [] }));
+  ADMIN_TOKEN = await new SignJWT({ perms: ["use"], admin: true, name: "Admin" }).setProtectedHeader({ alg: "RS256", kid: "t1" }).setIssuer("https://accounts.spheceo.com").setAudience("edit").setSubject("person-a").setIssuedAt().setExpirationTime("1h").sign(privateKey);
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+});
+afterAll(() => {
+  useKeys(null);
+  readCutOffsWith(null);
+  vi.restoreAllMocks();
+});
+
+const NOW = 1_800_000_000_000;
+const DAY = 86_400_000;
+const EDITOR: PortCaller = { sub: "person-s", admin: false, perms: ["use", "cloud", "edit.bodycam"] };
+
+/** Table numbers as the scenario runner gives them. */
+const NUMBERS = new Map(Object.keys(SCHEMA.tables).map((name, i) => [name, name === "_storage" ? 540 : 10_001 + i]));
+
+async function fresh(): Promise<Local> {
+  const d1 = await local();
+  await d1.db.batch([...NUMBERS].map(([name, number]) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
+  return d1;
+}
+
+/** A row as Convex would have it (`fields` in Convex-JSON's terms), plus D1's own columns (`extra`); its id. */
+async function put(db: D1, table: string, fields: Record<string, unknown>, at = NOW, extra: Record<string, Sql> = {}): Promise<string> {
+  const id = encode(NUMBERS.get(table)!, crypto.getRandomValues(new Uint8Array(16)));
+  const { row, problems } = rowOf(table, stringify({ _id: id, _creationTime: at, ...fields }));
+  if (problems.length > 0) throw new Error(`${table}: ${problems.join(", ")}`);
+  const { sql, values } = insertOf(table, { ...row, ...(table === "_storage" ? { key: bodyKey(id) } : {}), ...extra });
+  await db.prepare(sql).bind(...values).run();
+  return id;
+}
+
+const ctxOn = (db: D1, extra: Partial<PortCtx> = {}): PortCtx => ({ db, now: () => NOW, random: (n) => crypto.getRandomValues(new Uint8Array(n)), origin: "https://relay.test", ...extra });
+
+/** `db`, with `before` run once just ahead of its `at`th batch: another write landing between a port's reads and its write. */
+function racing(db: D1, before: () => Promise<unknown>, at = 1): D1 {
+  let batches = 0;
+  return {
+    prepare: (sql) => db.prepare(sql),
+    exec: (sql) => db.exec(sql),
+    async batch(statements) {
+      if (++batches === at) await before();
+      return db.batch(statements);
+    },
+  };
+}
+
+const call = async (ctx: PortCtx, kind: string, path: string, args: Record<string, unknown>, internal = false) => answerOf(path, kind, ctx, args, { internal });
+const valueOf = async (ctx: PortCtx, kind: string, path: string, args: Record<string, unknown>, internal = false) => {
+  const answer = await call(ctx, kind, path, args, internal);
+  if (answer.status !== "success") throw new Error(`${path}: ${String(answer.errorMessage)}`);
+  return answer.value as Record<string, unknown>;
+};
+
+describe("D1's ports, as Convex runs them", () => {
+  it("refuse an internal function unless the relay itself asks, as Convex's HTTP API does", async () => {
+    const d1 = await fresh();
+    try {
+      const ctx = ctxOn(d1.db, { files: { text: async () => null, delete: async () => {}, url: async (key) => key } });
+      for (const [kind, path] of [["mutation", "edit:sweepUploads"], ["mutation", "footage:clear"], ["query", "footage:state"], ["action", "footageSweep:run"]]) {
+        expect(await call(ctx, kind!, path!, {})).toEqual({ status: "error", errorMessage: `Could not find public function for '${path}'.` });
+      }
+      expect(await call(ctx, "mutation", "edit:sweepUploads", {}, true)).toEqual({ status: "success", value: { removed: 0 } });
+    } finally {
+      await d1.dispose();
+    }
+  }, 60_000);
+
+  it("plan the footage sweep with accounts' own footagePlan.ts, line for line", () => {
+    const accounts = accountsDir();
+    if (accounts === null) return; // CI: accounts isn't beside this checkout.
+    const copy = readFileSync(join(DB, "ports/footage-plan.ts"), "utf8").split("\n").slice(4).join("\n");
+    expect(copy).toBe(readFileSync(join(accounts, "convex/footagePlan.ts"), "utf8"));
+  });
+});
+
+describe("a write meeting another between its reads and its batch", () => {
+  let d1: Local;
+  beforeAll(async () => {
+    d1 = await fresh();
+  }, 60_000);
+  afterAll(() => d1?.dispose());
+
+  it("putMedia: a source registered meanwhile is updated, never registered twice", async () => {
+    const source = "drive:race0001";
+    const other = () => valueOf(ctxOn(d1.db), "mutation", "edit:putMedia", { source, name: "First.mp4", originalKey: "edit/originals/drive/race0001.mp4", size: 10, caller: EDITOR });
+    const value = await valueOf(ctxOn(racing(d1.db, other)), "mutation", "edit:putMedia", { source, name: "Second.mp4", originalKey: "edit/originals/drive/race0001.mp4", size: 20, caller: EDITOR });
+    const rows = (await d1.db.prepare('SELECT "name", "size" FROM "editMedia" WHERE "source" = ?').bind(source).all<{ name: string; size: number }>()).results;
+    expect(rows).toEqual([{ name: "Second.mp4", size: 20 }]);
+    expect(value).toMatchObject({ source, name: "Second.mp4", size: 20 });
+  });
+
+  it("editNote: a note sent to the agent meanwhile is refused, not changed", async () => {
+    const projectId = "p-race-notes";
+    const note = await valueOf(ctxOn(d1.db), "mutation", "edit:addNote", { projectId, text: "Tighten this", frame: 10, fps: 30, caller: EDITOR });
+    const send = () => valueOf(ctxOn(d1.db), "mutation", "edit:sendNotes", { projectId, caller: EDITOR });
+    const answer = await call(ctxOn(racing(d1.db, send)), "mutation", "edit:editNote", { projectId, id: note.id, text: "Changed", caller: EDITOR });
+    expect(answer).toMatchObject({ status: "error", errorData: { code: "invalid", message: "Only a queued note can be changed: the agent has it." } });
+    expect(await d1.db.prepare('SELECT "text", "status" FROM "editNotes" WHERE "_id" = ?').bind(note.id).first()).toEqual({ text: "Tighten this", status: "sent" });
+  });
+
+  it("removeNote: a note changed meanwhile is removed as it is now (planned again)", async () => {
+    const projectId = "p-race-remove";
+    const note = await valueOf(ctxOn(d1.db), "mutation", "edit:addNote", { projectId, text: "Cut here", frame: 1, fps: 30, caller: EDITOR });
+    const edit = () => valueOf(ctxOn(d1.db), "mutation", "edit:editNote", { projectId, id: note.id, text: "Cut there", caller: EDITOR });
+    expect(await valueOf(ctxOn(racing(d1.db, edit)), "mutation", "edit:removeNote", { projectId, id: note.id, caller: EDITOR })).toEqual({ removed: true });
+    expect(await d1.db.prepare('SELECT 1 FROM "editNotes" WHERE "_id" = ?').bind(note.id).first()).toBeNull();
+  });
+
+  it("cleanup:settle: two failures settled at once count two attempts", async () => {
+    const id = await valueOf(ctxOn(d1.db), "mutation", "cleanup:enqueue", { kind: "r2", target: "edit/reviews/race/v1/video.mp4" });
+    const first = () => valueOf(ctxOn(d1.db), "mutation", "cleanup:settle", { id, error: "first" });
+    await valueOf(ctxOn(racing(d1.db, first)), "mutation", "cleanup:settle", { id, error: "second" });
+    expect(await d1.db.prepare('SELECT "attempts", "lastError", "nextAt" FROM "cleanup" WHERE "_id" = ?').bind(id).first()).toEqual({ attempts: 2, lastError: "second", nextAt: NOW + 30 * 60_000 });
+  });
+
+  it("footage:clear: a project committed meanwhile isn't cleared, one left alone is", async () => {
+    const seed = async (projectId: string) => {
+      await put(d1.db, "editProjects", { projectId, name: projectId, rev: 3, body: await put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: `i-${projectId}` }), bodySize: 2, updatedAt: NOW - 40 * DAY, updatedBy: "Sphe's Mac", summary: {} });
+      await put(d1.db, "editLater", { key: `edit:${projectId}`, done: true, at: NOW - 40 * DAY, by: { sub: "person-s", name: "Sphe" } });
+    };
+    const planned = (projectId: string) => ({ projectId, rev: 3, lastActive: NOW - 40 * DAY, media: [], targets: [`edit/originals/drive/${projectId}.mp4`], sources: [`drive:${projectId}`], freedBytes: 5 });
+    await seed("p-clear-raced");
+    await seed("p-clear-calm");
+    const commit = () => d1.db.prepare('UPDATE "editProjects" SET "rev" = 4.0 WHERE "projectId" = ?').bind("p-clear-raced").run();
+    expect(await valueOf(ctxOn(racing(d1.db, commit, 2)), "mutation", "footage:clear", { projects: [planned("p-clear-raced")] }, true)).toEqual({ cleared: 0, why: "p-clear-raced changed since" });
+    expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "target" = ?').bind("edit/originals/drive/p-clear-raced.mp4").first()).toBeNull();
+    expect(await d1.db.prepare('SELECT "footageCleared" FROM "editProjects" WHERE "projectId" = ?').bind("p-clear-raced").first()).toEqual({ footageCleared: null });
+    expect(await valueOf(ctxOn(d1.db), "mutation", "footage:clear", { projects: [planned("p-clear-calm")] }, true)).toEqual({ cleared: 1 });
+    expect(await d1.db.prepare('SELECT "kind" FROM "cleanup" WHERE "target" = ?').bind("edit/originals/drive/p-clear-calm.mp4").first()).toEqual({ kind: "edit-footage" });
+  });
+
+  it("projectsPage:archive: a lease taken meanwhile refuses it", async () => {
+    const projectId = "p-archive-raced";
+    await put(d1.db, "editProjects", { projectId, name: projectId, rev: 1, body: await put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: "i-archive" }), bodySize: 2, updatedAt: NOW - DAY, updatedBy: "Sphe's Mac", summary: {} });
+    const lease = () => put(d1.db, "editLocks", { projectId, holder: "JJ's Mac", token: "t", until: NOW + 60_000 });
+    const answer = await call(ctxOn(racing(d1.db, lease)), "mutation", "projectsPage:archive", { app: "edit", id: projectId, by: "Repack", freedBytes: 10, sources: [] });
+    expect(answer).toMatchObject({ status: "error", errorData: { code: "locked", message: "JJ's Mac is editing this project." } });
+    expect(await d1.db.prepare('SELECT "archived" FROM "editProjects" WHERE "projectId" = ?').bind(projectId).first()).toEqual({ archived: null });
+  });
+});
+
+describe("the upload sweep on D1", () => {
+  let d1: Local;
+  beforeAll(async () => {
+    d1 = await fresh();
+  }, 60_000);
+  afterAll(() => d1?.dispose());
+  afterEach(() => d1.db.prepare('DELETE FROM "_storage"').run());
+
+  const upload = (at: number, extra: Record<string, Sql> = {}) => put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: `i-${at}-${Math.random()}` }, at, extra);
+  /** R2 as the sweep sees it: each key deleted, and whether its row was still there when it was. */
+  const bytes = (deleted: { key: string; rowThere: boolean }[]): FileStore => ({
+    text: async () => null,
+    url: async (key) => key,
+    async delete(keys) {
+      for (const key of keys) deleted.push({ key, rowThere: (await d1.db.prepare('SELECT 1 FROM "_storage" WHERE "key" = ?').bind(key).first()) !== null });
+    },
+  });
+
+  it("deletes the bytes before the row, keeps a body a D1 commit attached, and never sweeps later than a commit may still attach", async () => {
+    const orphan = await upload(NOW - 2 * DAY);
+    const attached = await upload(NOW - 2 * DAY, { projectId: "p1", attachedAt: NOW - 2 * DAY, uploadedBy: "person-s" });
+    const young = await upload(NOW - ATTACH_MS + 60_000);
+    const old = await upload(NOW - ATTACH_MS - 60_000);
+    const deleted: { key: string; rowThere: boolean }[] = [];
+    // A cutoff of now asked for: held back to ATTACH_MS ago.
+    expect(await valueOf(ctxOn(d1.db, { files: bytes(deleted) }), "mutation", "edit:sweepUploads", { cutoff: NOW }, true)).toEqual({ removed: 2 });
+    expect(deleted).toEqual([orphan, old].map((id) => ({ key: bodyKey(id), rowThere: true })));
+    const left = (await d1.db.prepare('SELECT "_id" FROM "_storage"').all<{ _id: string }>()).results.map((row) => row._id);
+    expect(left.sort()).toEqual([attached, young].sort());
+  });
+
+  it("sets off its next page while a page is full, and the relay's backend follows every page", async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) ids.push(await upload(NOW - 2 * DAY + i));
+    const effects: Effect[] = [];
+    const deleted: { key: string; rowThere: boolean }[] = [];
+    expect(await valueOf(ctxOn(d1.db, { files: bytes(deleted), effects }), "mutation", "edit:sweepUploads", { paginationOpts: { numItems: 2, cursor: null } }, true)).toEqual({ removed: 2 });
+    expect(effects).toEqual([{ name: "edit:sweepUploads", args: { cutoff: NOW - DAY, paginationOpts: { numItems: 200, cursor: ids[1] } } }]);
+    // 201 orphans: two pages of 200, all of them gone in one run.
+    await d1.db.prepare('DELETE FROM "_storage"').run();
+    for (let at = 0; at < 201; at += 50) {
+      await Promise.all(Array.from({ length: Math.min(50, 201 - at) }, (_, i) => upload(1_000 + at + i)));
+    }
+    deleted.length = 0;
+    expect(await d1Backend(d1.db, null, bytes(deleted)).sweepUploads()).toEqual({ removed: 201 });
+    expect(deleted).toHaveLength(201);
+    expect(deleted.every((one) => one.rowThere)).toBe(true);
+  }, 60_000);
+});
+
+/** A Backend object over a map, as the namespace the relay is bound to. */
+function backendObject() {
+  const values = new Map<string, unknown>();
+  const object = new Backend({ storage: { get: async <T,>(key: string) => structuredClone(values.get(key)) as T | undefined, put: async (key: string, value: unknown) => void values.set(key, structuredClone(value)) } });
+  const namespace: BackendNamespace = { idFromName: () => "backend", get: () => object };
+  return { object, namespace };
+}
+const flip = (object: Backend, from: string, to: string) => object.fetch(new Request("https://backend/flip", { method: "POST", body: JSON.stringify({ from, to, by: "person-a", at: 1000, missing: [] }) }));
+const R2_ENV = { R2_ACCOUNT_ID: "account", R2_ACCESS_KEY_ID: "AKID", R2_SECRET_ACCESS_KEY: "SECRET", R2_BUCKET: "bucket", CONVEX_URL: "https://example.convex.cloud/", CONVEX_SERVICE_TOKEN: "service-token" };
+
+describe("the relay's notes, cleanup and sweeps by backend state", () => {
+  let d1: Local;
+  beforeAll(async () => {
+    d1 = await fresh();
+  }, 60_000);
+  afterAll(() => d1?.dispose());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    forgetBackend();
+  });
+
+  const withState = async (state: "convex" | "frozen" | "d1") => {
+    const { object, namespace } = backendObject();
+    if (state !== "convex") await flip(object, "convex", "frozen");
+    if (state === "d1") await flip(object, "frozen", "d1");
+    return { ...R2_ENV, BACKEND: namespace, DB: d1.db } as unknown as Env;
+  };
+  const convexCall = (env: Env, kind: string, path: string, args: Record<string, unknown>) =>
+    relay.fetch(new Request("https://relay.test/v1/cloud/convex", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${ADMIN_TOKEN}` }, body: JSON.stringify({ kind, path, args }) }), env);
+  /** R2 over fetch: each key deleted (and whether its cleanup row was still there), a key that fails, anything else a test's error. */
+  const r2 = (deleted: { key: string; rowThere: boolean }[], failing = "") =>
+    vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (!url.hostname.endsWith("r2.cloudflarestorage.com") || init?.method !== "DELETE") throw new Error(`unexpected ${init?.method} ${url}`);
+      const key = decodeURIComponent(url.pathname.split("/").slice(2).join("/"));
+      if (key === failing) return new Response("<Error><Code>InternalError</Code></Error>", { status: 500 });
+      const row = await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "target" = ?').bind(key).first();
+      deleted.push({ key, rowThere: row !== null });
+      return new Response(null, { status: 204 });
+    });
+
+  it("on D1, a note's call is the port's, its row and its change log written together", async () => {
+    const upstream = vi.fn(async () => new Response("Convex mustn't be asked", { status: 500 }));
+    vi.stubGlobal("fetch", upstream);
+    const answer = (await (await convexCall(await withState("d1"), "mutation", "edit:addNote", { projectId: "p-wired", text: "Louder", frame: 3, fps: 30 })).json()) as { status: string; value: { id: string; by: unknown } };
+    expect(answer).toMatchObject({ status: "success", value: { text: "Louder", status: "queued", by: { sub: "person-a", name: "Admin", picture: null } } });
+    expect(await d1.db.prepare('SELECT "op" FROM "_changes" WHERE "tbl" = ? AND "rowId" = ?').bind("editNotes", answer.value.id).all()).toMatchObject({ results: [{ op: "insert" }] });
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("while convex, the same call goes to Convex and D1 is left alone", async () => {
+    const upstream = vi.fn(async () => Response.json({ status: "success", value: { id: "n1" } }));
+    vi.stubGlobal("fetch", upstream);
+    const before = await d1.db.prepare('SELECT count(*) AS "n" FROM "editNotes"').first();
+    expect(await (await convexCall(await withState("convex"), "mutation", "edit:addNote", { projectId: "p-wired", text: "Louder", frame: 3, fps: 30 })).json()).toEqual({ status: "success", value: { id: "n1" } });
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(await d1.db.prepare('SELECT count(*) AS "n" FROM "editNotes"').first()).toEqual(before);
+  });
+
+  it("on D1, the cleanup consumer deletes from R2 first and settles the row after; a failure stays due, tried again later", async () => {
+    const queued = (target: string) => put(d1.db, "cleanup", { kind: "r2", target, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const done = await queued("edit/reviews/p1/v1/video.mp4");
+    const broken = await queued("edit/reviews/p1/v1/broken.mp4");
+    const deleted: { key: string; rowThere: boolean }[] = [];
+    vi.stubGlobal("fetch", r2(deleted, "edit/reviews/p1/v1/broken.mp4"));
+    expect(await emptyCleanups(await withState("d1"))).toEqual({ deleted: 1, failed: 1 });
+    expect(deleted).toEqual([{ key: "edit/reviews/p1/v1/video.mp4", rowThere: true }]);
+    expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "_id" = ?').bind(done).first()).toBeNull();
+    const kept = await d1.db.prepare('SELECT "attempts", "lastError", "nextAt" FROM "cleanup" WHERE "_id" = ?').bind(broken).first<{ attempts: number; lastError: string; nextAt: number }>();
+    expect(kept).toMatchObject({ attempts: 1, lastError: expect.stringContaining("R2 500") });
+    expect(kept!.nextAt).toBeGreaterThan(Date.now() + 14 * 60_000);
+    // Run again: the failed row isn't due yet, nothing else is queued.
+    expect(await emptyCleanups(await withState("d1"))).toEqual({ deleted: 0, failed: 0 });
+    await d1.db.prepare('DELETE FROM "cleanup"').run();
+  });
+
+  it("on D1, the daily upload sweep is the relay's; while convex it's Convex's own cron; while frozen nothing runs", async () => {
+    const orphan = await put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: "i-wired" }, 1);
+    const deleted: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (!url.hostname.endsWith("r2.cloudflarestorage.com") || init?.method !== "DELETE") throw new Error(`unexpected ${init?.method} ${url}`);
+      deleted.push(decodeURIComponent(url.pathname.split("/").slice(2).join("/")));
+      return new Response(null, { status: 204 });
+    }));
+    expect(await sweepUploads(await withState("frozen"))).toBeNull();
+    forgetBackend();
+    expect(await sweepUploads(await withState("convex"))).toBeNull();
+    forgetBackend();
+    expect(deleted).toEqual([]);
+    expect(await sweepUploads(await withState("d1"))).toEqual({ removed: 1 });
+    expect(deleted).toEqual([bodyKey(orphan)]);
+    expect(await d1.db.prepare('SELECT 1 FROM "_storage" WHERE "_id" = ?').bind(orphan).first()).toBeNull();
+  });
+
+  it("while frozen, the cleanup consumer waits: nothing deleted, nothing settled", async () => {
+    const id = await put(d1.db, "cleanup", { kind: "r2", target: "edit/reviews/p2/v1/video.mp4", attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const deleted: { key: string; rowThere: boolean }[] = [];
+    vi.stubGlobal("fetch", r2(deleted));
+    expect(await emptyCleanups(await withState("frozen"))).toEqual({ deleted: 0, failed: 0 });
+    expect(deleted).toEqual([]);
+    expect(await d1.db.prepare('SELECT "attempts" FROM "cleanup" WHERE "_id" = ?').bind(id).first()).toEqual({ attempts: 0 });
+    await d1.db.prepare('DELETE FROM "cleanup"').run();
+  });
+
+  it("on D1, a Drive copy registers as its ready original and drops the sweep's deletions still waiting for it", async () => {
+    const original = "edit/originals/drive/wired001.mp4";
+    await put(d1.db, "cleanup", { kind: "edit-footage", target: original, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    await put(d1.db, "editMedia", { source: "drive:wired001", name: "Wired.mp4", originalKey: original, originalReady: false, proxyReady: false, size: 9, createdAt: 1, updatedAt: 1 });
+    await d1Backend(d1.db, null).registerDriveCopy({ source: "drive:wired001", name: "Wired.mp4", originalKey: original, size: 9 });
+    expect(await d1.db.prepare('SELECT "originalReady" FROM "editMedia" WHERE "source" = ?').bind("drive:wired001").first()).toEqual({ originalReady: 1 });
+    expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "target" = ?').bind(original).first()).toBeNull();
+  });
+});

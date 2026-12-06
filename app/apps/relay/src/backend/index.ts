@@ -4,16 +4,20 @@
 // the crons in index.ts), the project and review checks behind the cloud's routes (cloud.ts), and every call and live
 // read of the farm and remote support (machines.ts).
 //
-// Convex is the only implementation for now (convex.ts) and stays the store until the switch. The switch chooses here
-// (`backendOf`), from the backend state its Durable Object holds, never from an env var; nothing else in the relay
-// knows which store answers. The interface is narrow on purpose: each method is one thing the relay needs, with the
+// Convex (convex.ts) stays the store until the switch; D1's ports (d1.ts) answer the relay's own jobs once the backend
+// state says "d1" (`backendNow`), from the state its Durable Object holds, never from an env var; nothing else in the
+// relay knows which store answers. The interface is narrow on purpose: each method is one thing the relay needs, with the
 // store's answer in a shape that doesn't name the store.
 //
 // Still outside this door (their own forwarding, ported area by area in the plan's step 3): `/v1/cloud/convex`'s
 // generic forwarding (cloud.ts `convex`), Script mode's (writer_cloud.ts), ideas (ideas.ts) and the channel list's
 // follow-up (live_channels.ts).
 
+import { backendState, type BackendNamespace } from "../db/backend";
+import type { D1 } from "../db/d1";
+import type { FileStore } from "../db/port-kit";
 import { convexBackend, type ConvexEnv } from "./convex";
+import { d1Backend } from "./d1";
 
 /** The two areas the relay's `Machines` object carries (machines.ts): the farm, and remote support. */
 export type Area = "farm" | "support";
@@ -68,6 +72,8 @@ export interface Backend {
   sweepFootage(writerShared: { scriptId: string; text: string }[]): Promise<unknown>;
   /** A Drive file copied to R2 by a cloud job, registered as its original (Edit's media registry). Throws on failure. */
   registerDriveCopy(media: { source: string; name: string; originalKey: string; size: number }): Promise<void>;
+  /** Project uploads no commit kept, removed (Convex's daily cron `edit:sweepUploads`, the relay's on D1); null: the store does it itself. */
+  sweepUploads(): Promise<{ removed: number } | null>;
 }
 
 export type BackendEnv = ConvexEnv;
@@ -75,4 +81,23 @@ export type BackendEnv = ConvexEnv;
 /** The store this relay talks to, or null when none is set up (a relay under `wrangler dev` with no secrets). */
 export function backendOf(env: BackendEnv): Backend | null {
   return env.CONVEX_URL ? convexBackend(env) : null;
+}
+
+/**
+ * The store the relay reads from now, by the backend state: Convex as the relay itself (its service token) until the
+ * state is "d1", while "frozen" too (reads still answer while writes wait), and D1's ports once it is. `files`: R2 for
+ * the D1 ports that read or delete stored files.
+ */
+export async function backendReading(env: BackendEnv & { DB?: D1; BACKEND?: BackendNamespace }, files?: FileStore): Promise<Backend | null> {
+  if ((await backendState(env)) === "d1") return env.DB === undefined ? null : d1Backend(env.DB, backendOf(env), files);
+  return env.CONVEX_SERVICE_TOKEN ? backendOf(env) : null;
+}
+
+/**
+ * The store the relay's own jobs use now (the cleanup consumer, the footage and upload sweeps, the Drive copy's
+ * registration): `backendReading`'s, and none while the state is "frozen" (the switch's fence: the relay's jobs wait,
+ * as Convex's crons do, and a Drive copy isn't registered, which Edit does again when it next uses the footage).
+ */
+export async function backendNow(env: BackendEnv & { DB?: D1; BACKEND?: BackendNamespace }, files?: FileStore): Promise<Backend | null> {
+  return (await backendState(env)) === "frozen" ? null : backendReading(env, files);
 }

@@ -135,6 +135,11 @@ export function convexBackend(env: ConvexEnv): Backend {
       return asRelay("action", "footage:sweep", { writerShared });
     },
 
+    async sweepUploads(): Promise<null> {
+      // Convex's own daily cron does it (accounts' convex/crons.ts).
+      return null;
+    },
+
     async registerDriveCopy(media: { source: string; name: string; originalKey: string; size: number }): Promise<void> {
       // While the database moves, a copy isn't registered (Edit registers footage again when it's next used).
       if (!env.CONVEX_SERVICE_TOKEN || env.CONVEX_PAUSED === "1") return;

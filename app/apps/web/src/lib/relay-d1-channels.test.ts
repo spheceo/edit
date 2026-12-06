@@ -175,7 +175,7 @@ describe("the library, channels and groups on D1", () => {
       const before = await count(d1.db, 'SELECT max("seq") AS n FROM "_changes"');
       let sent = 0;
       const counting: D1 = { prepare: (sql) => d1.db.prepare(sql), exec: (sql) => d1.db.exec(sql), batch: (async (statements: D1Statement[]) => ((sent += statements.length), d1.db.batch(statements))) as D1["batch"] };
-      expect(await answerOf("edit:clearLibrary", "mutation", ctxOf(counting), {}, INTERNAL_PORTS)).toEqual({ status: "success", value: { removed: 2 } });
+      expect(await answerOf("edit:clearLibrary", "mutation", ctxOf(counting), {}, { internal: true })).toEqual({ status: "success", value: { removed: 2 } });
       expect(sent).toBeLessThanOrEqual(1 + 3 + 1);
       expect(await count(d1.db, 'SELECT count(*) AS n FROM "editLibraryVersions"')).toBe(0);
       expect(await count(d1.db, 'SELECT count(*) AS n FROM "_changes" WHERE "seq" > ? AND "op" = ?', before, "delete")).toBe(242);

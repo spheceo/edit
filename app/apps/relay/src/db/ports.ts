@@ -3,7 +3,14 @@ import { ArgsError, PortError, type Port, type PortCtx } from "./port-kit";
 import { channelInternalPorts, channelPorts } from "./ports/channels";
 import { groupPorts } from "./ports/groups";
 import { libraryInternalPorts, libraryPorts } from "./ports/library";
+import { cleanupPorts } from "./ports/cleanup";
+import { footagePorts } from "./ports/footage";
+import { laterPorts } from "./ports/later";
+import { mediaPorts } from "./ports/media";
+import { notePorts } from "./ports/notes";
+import { projectsPagePorts } from "./ports/projects-page";
 import { seenPorts } from "./ports/seen";
+import { sweepUploadsPorts } from "./ports/sweep-uploads";
 
 /**
  * The Convex functions as D1 runs them (D1_REWRITE.md, "Each write's real
@@ -18,12 +25,27 @@ import { seenPorts } from "./ports/seen";
  */
 
 /** The ported functions, by Convex name. */
-export const PORTS = new Map<string, Port>([...seenPorts, uploadUrlPort, ...libraryPorts, ...channelPorts, ...groupPorts]);
+export const PORTS = new Map<string, Port>([
+  ...seenPorts,
+  uploadUrlPort,
+  // The library, channels and groups (convex/edit.ts, channels.ts, groups.ts).
+  ...libraryPorts,
+  ...channelPorts,
+  ...groupPorts,
+  // Later, notes, footage, its cleanup and sweep, Repack's projects page (convex/edit.ts, cleanup.ts, footage.ts, footageSweep.ts, projectsPage.ts).
+  ...laterPorts,
+  ...notePorts,
+  ...mediaPorts,
+  ...sweepUploadsPorts,
+  ...cleanupPorts,
+  ...footagePorts,
+  ...projectsPagePorts,
+]);
 
 /**
  * Convex's internal functions, ported: what `npx convex run` ran (the library reset, a skill set where Edit is made,
  * a channel's key moved). Never reachable from Edit (not in `PORTS`): an admin runs them on D1 through
- * `/v1/admin/run` (index.ts), as `answerOf(path, "mutation", ctx, args, INTERNAL_PORTS)`.
+ * `/v1/admin/run` (index.ts), as `answerOf(path, "mutation", ctx, args, { internal: true })`.
  */
 export const INTERNAL_PORTS = new Map<string, Port>([...libraryInternalPorts, ...channelInternalPorts]);
 
@@ -35,11 +57,12 @@ export function missingPorts(callable: Iterable<string>): string[] {
 /**
  * A port's answer as Convex's HTTP API gives one, which the relay passes on:
  * `{status: "success", value}`, or `{status: "error", errorMessage,
- * errorData}` (a refusal's data; none for bad arguments).
+ * errorData}` (a refusal's data; none for bad arguments). An internal
+ * function only with `internal` (the relay's own jobs, the scenarios).
  */
-export async function answerOf(path: string, kind: string, ctx: PortCtx, args: Record<string, unknown>, ports: Map<string, Port> = PORTS): Promise<Record<string, unknown>> {
-  const port = ports.get(path);
-  if (port === undefined || port.kind !== kind) return { status: "error", errorMessage: `Could not find public function for '${path}'.` };
+export async function answerOf(path: string, kind: string, ctx: PortCtx, args: Record<string, unknown>, options: { internal?: boolean } = {}): Promise<Record<string, unknown>> {
+  const port = PORTS.get(path) ?? (options.internal === true ? INTERNAL_PORTS.get(path) : undefined);
+  if (port === undefined || port.kind !== kind || (port.internal === true && options.internal !== true)) return { status: "error", errorMessage: `Could not find public function for '${path}'.` };
   try {
     return { status: "success", value: (await port.run(ctx, args)) ?? null };
   } catch (error) {

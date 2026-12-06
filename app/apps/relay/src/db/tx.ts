@@ -35,8 +35,8 @@ export type Doc = Record<string, unknown> & { _id: string; _creationTime: number
 
 type Change = { table: string; doc: Doc | null; existed: boolean };
 
-/** How a query reads: an index's fields equal to these (a prefix of it), the next one past a value, newest first, at most `take`. */
-export type Range = { index?: string; eq?: Record<string, unknown>; gt?: [string, number]; desc?: boolean; take?: number };
+/** How a query reads: an index (by name, or its fields) whose fields equal these (a prefix of it), the next one past a value, newest first, at most `take`. */
+export type Range = { index?: string | string[]; eq?: Record<string, unknown>; gt?: [string, number]; desc?: boolean; take?: number };
 
 const TRIES = 8;
 /** Rows one DELETE names (D1 binds at most 100 values to a statement). */
@@ -88,7 +88,7 @@ export class Tx {
   /** Rows in index order (`_creationTime` last; the table's own order with no index), this transaction's writes included. */
   async query(table: string, range: Range = {}): Promise<Doc[]> {
     this.tables.add(table);
-    const fields = range.index === undefined ? [] : this.indexFields(table, range.index);
+    const fields = range.index === undefined ? [] : Array.isArray(range.index) ? range.index : this.indexFields(table, range.index);
     const eq = Object.entries(range.eq ?? {});
     for (const [i, [field]] of eq.entries()) if (fields[i] !== field) throw new Error(`${table}.${range.index}: ${field} isn't its next field.`);
     if (range.gt !== undefined && fields[eq.length] !== range.gt[0]) throw new Error(`${table}.${range.index}: ${range.gt[0]} isn't its next field.`);

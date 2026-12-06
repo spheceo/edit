@@ -2,7 +2,7 @@ import { allow, budgetKey, burstKey, caller, KeysUnread, mayVoice, uncheckable, 
 import { exportDoc, listDocs } from "./docs";
 import { trelloCard, trelloCards } from "./trello";
 import { manifest } from "./manifest";
-import { cloud, emptyCleanups, portCtx, r2Config, sweepFootage, type CloudEnv } from "./cloud";
+import { cloud, emptyCleanups, portCtx, r2Config, sweepFootage, sweepUploads, type CloudEnv } from "./cloud";
 import { media, type EdgeCache } from "./media";
 import { makeIdleReport, noteRead, r2Lister, useRoute, type UseStorage } from "./footage_use";
 import { ideasRoute, mayIdeas, NO_IDEAS, youtubeCheck, youtubeSearch } from "./ideas";
@@ -112,8 +112,8 @@ const MODEL = "scribe_v3";
 export default {
   /**
    * Every half hour (wrangler.toml `crons`): Edit's queued cloud files deleted (cloud.ts `emptyCleanups`); and once
-   * a day (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts) and the report of footage nobody
-   * has read in 14 days (footage_use.ts: a report only).
+   * a day (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts), uploads no commit kept
+   * (`sweepUploads`, on D1 only) and the report of footage nobody has read in 14 days (footage_use.ts: a report only).
    */
   async scheduled(event: { cron?: string }, env: Env, ctx: { waitUntil(promise: Promise<unknown>): void }): Promise<void> {
     if (event.cron === FOOTAGE_SWEEP) {
@@ -121,6 +121,15 @@ export default {
         sweepFootage(env).then(
           (done) => console.log(`footage sweep: ${JSON.stringify(done)}`),
           (error: unknown) => console.error(`footage sweep: ${error instanceof Error ? error.message : String(error)}`),
+        ),
+      );
+      // Convex's daily "edit orphaned uploads", the relay's once the backend is D1 (nothing while it's Convex).
+      ctx.waitUntil(
+        sweepUploads(env).then(
+          (done) => {
+            if (done !== null) console.log(`upload sweep: ${done.removed} removed`);
+          },
+          (error: unknown) => console.error(`upload sweep: ${error instanceof Error ? error.message : String(error)}`),
         ),
       );
       const r2 = r2Config(env);
@@ -170,7 +179,7 @@ export default {
       const args = body?.args ?? {};
       if (typeof body?.path !== "string" || !INTERNAL_PORTS.has(body.path) || typeof args !== "object" || args === null || Array.isArray(args)) return json(400, { error: `Send {path, args}, path one of ${[...INTERNAL_PORTS.keys()].join(", ")}.` });
       console.log(JSON.stringify({ run: body.path, by: found.sub }));
-      return json(200, await answerOf(body.path, "mutation", portCtx(env.DB, url.origin), args as Record<string, unknown>, INTERNAL_PORTS));
+      return json(200, await answerOf(body.path, "mutation", portCtx(env.DB, url.origin), args as Record<string, unknown>, { internal: true }));
     }
     if (url.pathname.startsWith("/v1/cloud/")) return cloud(request, url, env, ctx);
     // The farm and remote support, as the person asking (machines.ts): calls, and the socket their live answers come on.

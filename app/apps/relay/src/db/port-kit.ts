@@ -21,12 +21,25 @@ export type PortCtx = {
   origin: string;
   /** What a port does beyond its rows (work it schedules, as Convex's `ctx.scheduler`): kept here when given, which the scenarios compare. */
   effects?: Effect[];
+  /** Stored files' bytes on R2 (`_storage`'s `key`, bodies.ts), as Convex's `ctx.storage`: read, deleted, linked. Absent: the port can't reach them (it says so). */
+  files?: FileStore;
 };
+
+/** What a port uses of R2 for `_storage`'s files: a file's text (null: not there), deleting keys (a missing one is no error), a link to read one. */
+export interface FileStore {
+  text(key: string): Promise<string | null>;
+  delete(keys: string[]): Promise<void>;
+  url(key: string): Promise<string>;
+}
 
 /** Work a write sets off, as Convex schedules it: the function and its arguments. */
 export type Effect = { name: string; args: Record<string, unknown> };
 
-export type Port = { kind: "query" | "mutation"; run(ctx: PortCtx, args: Record<string, unknown>): Promise<unknown> };
+/**
+ * One Convex function on D1. `internal`: an `internalQuery`/`internalMutation`/`internalAction`, which Convex's HTTP
+ * API never runs (`answerOf` refuses it as Convex does); the relay's own jobs and the scenarios call it.
+ */
+export type Port = { kind: "query" | "mutation" | "action"; internal?: true; run(ctx: PortCtx, args: Record<string, unknown>): Promise<unknown> };
 
 /** The person the relay verified, as Convex's `callerArg` (access.ts). */
 export type PortCaller = { sub: string; admin: boolean; perms: string[] };

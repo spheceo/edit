@@ -34,12 +34,12 @@ import { readable as scriptReadable, scriptKeyRefused, writerCloud } from "./wri
 import { mediaUrl, type MediaEnv } from "./media";
 import { channelCall, channelsLive, liveChannels, type LiveChannelsEnv } from "./live_channels";
 import { lastIdleReport, makeIdleReport, noteRead, r2Lister } from "./footage_use";
-import { backendOf, StoreUnreachable } from "./backend";
+import { backendNow, backendOf, backendReading, StoreUnreachable } from "./backend";
 import { withoutToken } from "./backend/convex";
 import { backendState, type BackendNamespace } from "./db/backend";
 import { receiveUpload, UPLOAD_ROUTE, type BodyStore } from "./db/bodies";
 import type { D1 } from "./db/d1";
-import type { PortCtx } from "./db/port-kit";
+import type { FileStore, PortCtx } from "./db/port-kit";
 import { answerOf } from "./db/ports";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
@@ -585,8 +585,20 @@ export const bodyStore = (r2: R2): BodyStore => ({
   },
 });
 
-/** A port's context live: D1, the clock, crypto, and where this relay is reached. */
-export const portCtx = (db: D1, origin: string): PortCtx => ({ db, origin, now: () => Date.now(), random: (length) => crypto.getRandomValues(new Uint8Array(length)) });
+/** `_storage`'s files on R2 for the D1 ports (db/port-kit.ts `FileStore`): read, deleted (a missing one is no error), linked for an hour. */
+export const fileStore = (r2: R2): FileStore => ({
+  async text(key) {
+    const answer = await r2Fetch(r2, "GET", key, {}, { allow404: true });
+    return answer.status === 404 ? null : answer.text();
+  },
+  async delete(keys) {
+    await Promise.all(keys.map((key) => r2Fetch(r2, "DELETE", key, {}, { allow404: true })));
+  },
+  url: (key) => objectUrl(r2, "GET", key, {}, HOUR),
+});
+
+/** A port's context live: D1, the clock, crypto, where this relay is reached, and R2 when it's set up. */
+export const portCtx = (db: D1, origin: string, r2: R2 | null = null): PortCtx => ({ db, origin, now: () => Date.now(), random: (length) => crypto.getRandomValues(new Uint8Array(length)), ...(r2 === null ? {} : { files: fileStore(r2) }) });
 
 async function convex(body: Record<string, unknown>, env: CloudEnv, found: Caller, origin: string): Promise<Response> {
   const kind = body.kind;
@@ -647,7 +659,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   if (backend === "d1") {
     if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
     // A port always knows who's asking (Convex learned it only with CONVEX_CALLER).
-    answer = json(200, await answerOf(body.path, kind, portCtx(env.DB, origin), withCaller({ CONVEX_CALLER: "1" }, found, body.path, (body.args ?? {}) as Record<string, unknown>)));
+    answer = json(200, await answerOf(body.path, kind, portCtx(env.DB, origin, r2Config(env)), withCaller({ CONVEX_CALLER: "1" }, found, body.path, (body.args ?? {}) as Record<string, unknown>)));
   } else {
     try {
       answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/${kind}`, {
@@ -773,11 +785,16 @@ const RUN_DELETES = 500;
  * so the queue tries it again later. A target ending in `/` is a footage
  * folder (the footage sweep's, mamagi footage.ts), emptied a listing at a
  * time and settled once nothing's left. Runs on the relay's schedule.
+ *
+ * The queue is the backend's now (backend/index.ts `backendNow`: Convex, or
+ * D1's `cleanup:due` and `cleanup:settle`; none while frozen): the order holds
+ * either way, R2 first and the row after, so a run cut short leaves a row to
+ * try again, never files without their row.
  */
 export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; failed: number }> {
   const r2 = r2Config(env);
-  const backend = backendOf(env);
-  if (!r2 || backend === null || !env.CONVEX_SERVICE_TOKEN) return { deleted: 0, failed: 0 };
+  const backend = r2 === null ? null : await backendNow(env, fileStore(r2));
+  if (!r2 || backend === null) return { deleted: 0, failed: 0 };
   let deleted = 0;
   let failed = 0;
   // A few pages a run, so a long queue empties over a few runs and a run stays short.
@@ -822,8 +839,8 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
  */
 export async function sweepFootage(env: CloudEnv): Promise<unknown> {
   const r2 = r2Config(env);
-  const backend = backendOf(env);
-  if (!r2 || backend === null || !env.CONVEX_SERVICE_TOKEN) return null;
+  const backend = r2 === null ? null : await backendNow(env, fileStore(r2));
+  if (!r2 || backend === null) return null;
   const scripts = await backend.scripts();
   if (scripts === null) throw new Error("Writer's scripts couldn't be listed");
   const writerShared: { scriptId: string; text: string }[] = [];
@@ -839,10 +856,23 @@ export async function sweepFootage(env: CloudEnv): Promise<unknown> {
   return answer;
 }
 
+/**
+ * Project uploads no commit kept, once a day (Convex's cron "edit orphaned
+ * uploads", `edit:sweepUploads`): the relay's to run once the backend is D1
+ * (Convex runs its own until then, so this does nothing there). Null: nothing
+ * ran.
+ */
+export async function sweepUploads(env: CloudEnv): Promise<{ removed: number } | null> {
+  const r2 = r2Config(env);
+  const backend = r2 === null ? null : await backendNow(env, fileStore(r2));
+  return backend === null ? null : backend.sweepUploads();
+}
+
 /** A project's card (`edit:getProject`, with its summary, through the backend), or null when it isn't in the cloud. */
+/** A project's card from the store the backend state reads (Convex until "d1", then D1's `edit:getProject`). */
 async function projectRow(env: CloudEnv, projectId: string): Promise<Record<string, unknown> | null> {
-  const backend = backendOf(env);
-  if (backend === null || !env.CONVEX_SERVICE_TOKEN) throw new Upstream("Convex is not configured on the relay yet.");
+  const backend = await backendReading(env);
+  if (backend === null) throw new Upstream("Convex is not configured on the relay yet.");
   return storeAnswer(() => backend.project(projectId));
 }
 

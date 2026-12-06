@@ -1,5 +1,5 @@
 // Bringing files into a project : probed,
-// sent to the cloud in cloud mode (the original goes to R2 and footage is
+// sent to the cloud in cloud mode (the original goes to R2 as its master, masters.ts, and footage is
 // edited from its proxy), added as media once per path, optionally laid at
 // the end of the timeline, and then their previews, loudness analysis and, for
 // footage in a project with no script, the transcript and the watcher.
@@ -7,7 +7,10 @@
 import * as fs from "node:fs";
 
 import type { App } from "./app.ts";
+import * as cloud from "./cloud.ts";
+import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
+import * as masters from "./masters.ts";
 import * as trace from "./trace.ts";
 import { NeedsPerson, NoRoom, surely } from "./failure.ts";
 import * as outages from "./outages.ts";
@@ -28,11 +31,44 @@ export type { Made } from "./seams.ts";
 
 /** How import hands a file to the cloud (`cloud_media.importLocal`); replaceable in tests. */
 export const hooks = {
-  importLocal: (cache: string, path: string, probe: media.Probe, name: string): Promise<seams.Made> =>
-    seams.cloudMedia.importLocal(cache, path, probe, name),
+  importLocal: (cache: string, path: string, probe: media.Probe, name: string, as?: cloudMedia.As): Promise<seams.Made> =>
+    seams.cloudMedia.importLocal(cache, path, probe, name, as),
   /** A local-first project's video (local_first.ts `importFile`). */
-  importHere: (home: string, cache: string, path: string, probe: media.Probe, name: string): Promise<seams.Made> => localFirst.importFile(home, cache, path, probe, name),
+  importHere: (home: string, cache: string, path: string, probe: media.Probe, name: string, as?: cloudMedia.As): Promise<seams.Made> => localFirst.importFile(home, cache, path, probe, name, as),
 };
+
+/**
+ * A video from outside Edit as the file the cloud stores (masters.ts, Dec 6): its master, made here and checked, with
+ * the source's hash kept as what it's known by (`sha256:<hex>` of the file as it came, so the same file imported again
+ * is the same footage) and the source sent up behind beside it. Footage the registry already holds as it came (before
+ * masters) is imported as it always was; footage it holds as a master is that master, brought here (a local-first
+ * project asks nothing of the cloud: a master made here before is used, else one is made). Null `as`'s file: the
+ * source stored as it came (`masters.plan`'s skip).
+ */
+async function masterOf(app: App, id: string, path: string, probe: media.Probe, name: string, local: boolean): Promise<{ path: string; probe: media.Probe; as: cloudMedia.As }> {
+  const cache = app.store.cacheDir();
+  const hex = await trace.step("hash", () => cloudMedia.sha256File(path));
+  const asCame = `edit/originals/sha256/${hex}/${cloudMedia.segment(name)}`;
+  if (!local) {
+    // Not answering (the cloud out): the master's made all the same; the import's own ask waits for the cloud after it.
+    const record = await cloudMedia.getRecord(`sha256:${hex}`).catch(() => null);
+    if (record !== null && cloudEnabledKey(record.originalKey)) {
+      if (!masters.isMasterKey(record.originalKey)) return { path, probe, as: { hex, key: record.originalKey } };
+      if (cloudMedia.readyOriginal(record) !== null) {
+        const at = cloudMedia.localPath(cache, record.originalKey);
+        if (!isFile(at)) await trace.step("master down", () => cloudMedia.fetchKey(record.originalKey, at));
+        return { path: at, probe: await media.probe(at), as: { hex, key: record.originalKey } };
+      }
+    }
+  }
+  const out = cloudMedia.localPath(cache, masters.masterKeyOf(asCame));
+  const landed = await trace.step("master", () => masters.land({ source: `sha256:${hex}`, originalKey: asCame, file: path, name, out, own: false, keep: true, home: app.store.home, cache, project: id }));
+  if (landed === null) return { path, probe, as: { hex, key: asCame } };
+  return { path: landed.path, probe: await media.probe(landed.path), as: { hex, key: landed.key } };
+}
+
+/** A registry key fit to use (cloud.ts `validKey`). */
+const cloudEnabledKey = (key: unknown): key is string => typeof key === "string" && cloud.validKey(key);
 
 /**
  * How long one import waits for Edit's cloud to come back when a file can't reach it, before that file is said to have
@@ -192,9 +228,19 @@ async function importNow(app: App, id: string, paths: string[], place: boolean, 
       items.push({ path, name, probe, cloud: null });
       continue;
     }
+    // Footage from outside Edit goes in as its master (masters.ts); the person's file is only read.
+    let stored: { path: string; probe: media.Probe; as?: cloudMedia.As } = { path, probe };
+    if (probe.kind === "video" && masters.fromOutside(origin)) {
+      try {
+        stored = await masterOf(app, id, path, probe, name, local);
+      } catch (error) {
+        fail(givenAs.get(path) ?? path, error, `${name} couldn't be imported: its master: ${diag.messageOf(error)}`);
+        continue;
+      }
+    }
     if (local && probe.kind === "video") {
       try {
-        items.push(await trace.timed("cloud", "cloud: import here", "import here", path, () => hooks.importHere(app.store.home, app.store.cacheDir(), path, probe, name)));
+        items.push(await trace.timed("cloud", "cloud: import here", "import here", path, () => hooks.importHere(app.store.home, app.store.cacheDir(), stored.path, stored.probe, name, stored.as)));
       } catch (error) {
         fail(givenAs.get(path) ?? path, error, `${name} couldn't be imported: ${diag.messageOf(error)}`);
       }
@@ -202,7 +248,7 @@ async function importNow(app: App, id: string, paths: string[], place: boolean, 
     }
     // Cloud mode: the original goes to R2 and footage is edited from its
     // proxy (`cloud_media`); the file on disk is left as it is.
-    const send = () => trace.timed("cloud", "cloud: import", "import", path, () => hooks.importLocal(app.store.cacheDir(), path, probe, name));
+    const send = () => trace.timed("cloud", "cloud: import", "import", path, () => hooks.importLocal(app.store.cacheDir(), stored.path, stored.probe, name, stored.as));
     try {
       items.push(await send());
     } catch (error) {

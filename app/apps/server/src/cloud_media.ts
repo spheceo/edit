@@ -63,6 +63,7 @@ import type { App } from "./app.ts";
 import * as cloudBlocks from "./cloud_blocks.ts";
 import * as localFirst from "./local_first.ts";
 import * as localPreviews from "./local_previews.ts";
+import * as masters from "./masters.ts";
 import * as playing from "./playing.ts";
 import * as storage from "./storage.ts";
 import * as exportExcerpts from "./export_excerpts.ts";
@@ -642,6 +643,9 @@ export function extensionOf(name: string): string {
 export function localPath(cache: string, key: string): string {
   return join(cache, "cloud", key.startsWith("edit/") ? key.slice("edit/".length) : key);
 }
+
+/** The cache a scratch folder (`scratchDir`) is in. */
+export const cacheOfScratch = (scratch: string): string => scratch.replace(/\/cloud\/tmp\/?$/u, "");
 
 /** `<cache>/cloud/tmp`, for files on their way up; anything left there by a run that died over half a day ago is removed. */
 export function scratchDir(cache: string): string {
@@ -1341,11 +1345,21 @@ async function publish(
  * the cloud has it already), a sound or picture as the file itself. The file
  * is never changed or removed.
  */
-export function importLocal(cache: string, path: string, probe: Probe, name: string): Promise<Made> {
+export function importLocal(cache: string, path: string, probe: Probe, name: string, as?: As): Promise<Made> {
   // Footage answers once its pieced proxy is playable (its first piece, made beside the hash); the rest of its
   // proxy and the uploads carry on behind (`piecesBehind`, `uploadLater`), so an import never waits for minutes of
   // encoding or gigabytes to go up.
-  return putLocal(cache, path, probe, name, probe.kind !== "video", parent(cache));
+  return putLocal(cache, path, probe, name, probe.kind !== "video", parent(cache), as);
+}
+
+/**
+ * What an import already knows of a file it hands over (import.ts): the source's content hash, which stays its
+ * registry source whatever is stored (`sha256:<hex>`), and the key it's stored under: the source's master
+ * (masters.ts, Dec 6), whose file is `path`, or the source's own key as before.
+ */
+export interface As {
+  hex: string;
+  key: string;
 }
 
 /**
@@ -1372,24 +1386,24 @@ const PIECED_BEHIND_FROM = 120;
  * (sounds, pictures, short renders Edit made), else it gets a proxy. With
  * `later` (the data folder), footage's uploads finish in the background.
  */
-async function putLocal(cache: string, path: string, probe: Probe, name: string, own: boolean, later: string | null = null): Promise<Made> {
+async function putLocal(cache: string, path: string, probe: Probe, name: string, own: boolean, later: string | null = null, as?: As): Promise<Made> {
   // A pieced proxy's first piece made while the file is read for its hash (proxy_pieces.ts): playable once it's known.
   const first = !own && piecedFromDisk(probe, later) ? pieces.startFirst(piecesContext(cache), path, probe) : null;
   try {
-    return await putHashed(cache, path, probe, name, own, later, first);
+    return await putHashed(cache, path, probe, name, own, later, first, as);
   } finally {
     // Taken by the pieced proxy, or not wanted (a whole proxy was there already).
     first?.discard();
   }
 }
 
-async function putHashed(cache: string, path: string, probe: Probe, name: string, own: boolean, later: string | null, first: pieces.FirstPiece | null): Promise<Made> {
-  const hex = await sha256File(path);
+async function putHashed(cache: string, path: string, probe: Probe, name: string, own: boolean, later: string | null, first: pieces.FirstPiece | null, as?: As): Promise<Made> {
+  const hex = as?.hex ?? (await sha256File(path));
   const source = `sha256:${hex}`;
   const size = sizeOf(path);
   const record = await getRecord(source);
   const known = record !== null && cloud.validKey(record.originalKey) ? record.originalKey : null;
-  const originalKey = known ?? `edit/originals/sha256/${hex}/${segment(name)}`;
+  const originalKey = known ?? as?.key ?? `edit/originals/sha256/${hex}/${segment(name)}`;
   if (record === null) await putRecord({ source, name, originalKey, size });
   const needOriginal = readyOriginal(record) === null;
   if (own) {
@@ -1579,6 +1593,7 @@ export async function youtubeOriginal(
   scratch: string,
   progress: (bytes: number, total: number | null, name: string) => void,
   letGo: () => void = () => {},
+  converting?: masters.Tell,
 ): Promise<[Original, string | null]> {
   const id = youtube.idOf(file);
   if (id === null) throw new steps.NeedsPerson(`${debugStr(file)} isn't a YouTube video`);
@@ -1595,19 +1610,29 @@ export async function youtubeOriginal(
   const dir = join(scratch, `youtube-${id}`);
   const got = await youtube.download(home, id, dir, progress);
   const name = scriptParts.safeName(got.name);
-  const key = record !== null && cloud.validKey(record.originalKey) ? record.originalKey : `edit/originals/youtube/${id}/${segment(name)}`;
-  if (record === null) await putRecord({ source, name, originalKey: key, size: got.size });
-  await trace.timed("cloud", "cloud: upload youtube", "upload youtube", source, () => cloud.uploadFile(got.path, key));
+  const asCame = record !== null && cloud.validKey(record.originalKey) ? record.originalKey : `edit/originals/youtube/${id}/${segment(name)}`;
+  // Stored as its master (masters.ts), made in the download's folder (the caller clears it once the excerpts are cut
+  // from it); the download itself is kept here as the source and sent up behind under its own key. A record from
+  // before masters, whose original never landed, keeps its key: the video goes up as it came.
+  const landed =
+    record === null || masters.isMasterKey(record.originalKey)
+      ? await trace.timed("cloud", "cloud: youtube master", "youtube master", source, () =>
+          masters.land({ source, originalKey: asCame, file: got.path, name, out: join(dir, `master${masters.MASTER_SUFFIX}`), own: true, keep: true, home, cache: cacheOfScratch(scratch), ...(converting === undefined ? {} : { tell: converting }) }),
+        )
+      : null;
+  const [path, key, size] = landed === null ? [got.path, asCame, got.size] : [landed.path, landed.key, landed.size];
+  if (record === null) await putRecord({ source, name, originalKey: key, size });
+  await trace.timed("cloud", "cloud: upload youtube", "upload youtube", source, () => cloud.uploadFile(path, key));
   let duration: number | null = null;
   try {
-    duration = await scriptParts.durationOf(got.path);
+    duration = await scriptParts.durationOf(path);
   } catch {
     duration = null;
   }
-  const done: Record<string, unknown> = { source, originalReady: true, size: got.size };
+  const done: Record<string, unknown> = { source, originalReady: true, size };
   if (duration !== null) done.duration = duration;
   await putRecord(done);
-  return [{ file, source, key, name, size: got.size }, got.path];
+  return [{ file, source, key, name, size }, path];
 }
 
 /**
@@ -1721,13 +1746,17 @@ export async function youtubeExcerpts(home: string, cache: string, file: string,
       const dir = join(scratchDir(cache), `youtube-range-${id}-${millis(from)}-${millis(to)}`);
       try {
         const got = await youtube.downloadRange(home, id, [from, to], dir, progress);
-        const probe = await native().probe(got.path);
-        const key = `edit/excerpts/youtube/${id}/${millis(from)}-${millis(to)}.mp4`;
+        const asCame = `edit/excerpts/youtube/${id}/${millis(from)}-${millis(to)}.mp4`;
+        // Stored as its master (masters.ts); YouTube itself is where its source is had again.
+        const mastered = join(dir, `excerpt${masters.MASTER_SUFFIX}`);
+        const [file, key] = (await excerptMaster(got.path, mastered, { key: asCame }, got.name)) ? [mastered, masters.masterKeyOf(asCame)] : [got.path, asCame];
+        const probe = await native().probe(file);
+        const size = sizeOf(file);
         const proxy = proxyKey(source); if (proxy === null) throw new Error("no excerpt proxy key");
-        await putRecord({ source, name: got.name, originalKey: key, size: got.size });
-        await publish(got.path, probe, source, key, true, proxy, localPath(cache, proxy));
+        await putRecord({ source, name: got.name, originalKey: key, size });
+        await publish(file, probe, source, key, true, proxy, localPath(cache, proxy));
         const path = previewPath(cache, proxy);
-        return { path, from, to: Math.min(to, from + probe.duration), cloud: { path, name: got.name, probe, cloud: { source, original: key, proxy, size: got.size } } };
+        return { path, from, to: Math.min(to, from + probe.duration), cloud: { path, name: got.name, probe, cloud: { source, original: key, proxy, size } } };
       } finally { fs.rmSync(dir, { recursive: true, force: true }); }
     });
     youtubeRanges.set(flightKey, flight);
@@ -2637,16 +2666,27 @@ async function excerptMedia(
       throw new NoRoom(mb * 1e6, `Needs ${mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : `${mb} MB`} free on this computer to cut the footage's excerpts: make room, and Edit goes on by itself.`);
     }
   }
+  const mastered = `${scratch}${masters.MASTER_SUFFIX}`;
   try {
     await cutting(() => trace.timed("cloud", "cloud: cut excerpt", "cut excerpt", source, () => scriptParts.cut(url, start, end, scratch)));
-    const probe = await native().probe(scratch);
-    const size = sizeOf(scratch);
-    await putRecord({ source, name, originalKey: key, size });
-    await publish(scratch, probe, source, key, true, proxy, local);
-    return { path: previewPath(cache, proxy), name, probe, cloud: { source, original: key, proxy, size } };
+    // Cut from an original R2 keeps as it came (a Drive file, Script mode's recording): the excerpt is stored as its
+    // master (masters.ts), the original being its kept source. One cut from a master is a master already.
+    const [file, stored] = (await excerptMaster(scratch, mastered, original, name)) ? [mastered, masters.masterKeyOf(key)] : [scratch, key];
+    const probe = await native().probe(file);
+    const size = sizeOf(file);
+    await putRecord({ source, name, originalKey: stored, size });
+    await publish(file, probe, source, stored, true, proxy, local);
+    return { path: previewPath(cache, proxy), name, probe, cloud: { source, original: stored, proxy, size } };
   } finally {
     fs.rmSync(scratch, { force: true });
+    fs.rmSync(mastered, { force: true });
   }
+}
+
+/** Whether excerpt `cut` of `original` was made a master at `out` (a video cut from an original that isn't one). */
+async function excerptMaster(cut: string, out: string, original: { key: string }, name: string): Promise<boolean> {
+  if (masters.isMasterKey(original.key) || (await native().probe(cut)).kind !== "video") return false;
+  return (await trace.timed("cloud", "cloud: excerpt master", "excerpt master", name, () => masters.shrink(cut, out, name))) !== null;
 }
 
 // ---------------------------------------------------------------------------

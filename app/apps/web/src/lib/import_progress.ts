@@ -16,14 +16,17 @@ export function importProgress(job: Moving, now = Date.now()): { fraction: numbe
   const at = (ms: number) => (ms <= now ? "now" : `at ${timeOfDay(ms)}`);
   const files = job.files;
   const done = files.filter((file) => file.state === "done").length;
-  // Each file: its download is most of it, then its excerpts.
+  // Each file: its download is most of it, then its master (the footage Edit stores, made smaller: server masters.ts),
+  // then its excerpts.
   const part = (file: ScriptJob["files"][number]) =>
     file.state === "done"
       ? 1
       : file.state === "cutting"
         ? 0.6 + 0.4 * (file.cut && file.cut.total > 0 ? file.cut.done / file.cut.total : 0)
+        : file.state === "converting"
+          ? 0.45 + 0.15 * Math.min(file.convert?.share ?? 0, 1)
         : file.state === "downloading" && file.total
-          ? 0.6 * (file.bytes / file.total)
+          ? 0.45 * (file.bytes / file.total)
           : (file.state === "waiting" || file.state === "queued") && file.total
             ? // In line for its cut (its bytes in) or waiting by itself: what came down still counts, never back to 0.
               0.6 * Math.min(file.bytes / file.total, 1)
@@ -50,14 +53,18 @@ export function importProgress(job: Moving, now = Date.now()): { fraction: numbe
   if (parked?.retry_at !== undefined) return { fraction: footage * 0.85, line: `YouTube turned Edit away · trying again ${at(parked.retry_at)}` };
   // Files that failed in a way that passes, tried again by themselves a little later.
   const again = files.filter((file) => file.state === "failed" && file.retry_at !== undefined);
-  if (again.length > 0 && !files.some((file) => file.state === "downloading" || file.state === "cutting")) {
+  if (again.length > 0 && !files.some((file) => file.state === "downloading" || file.state === "converting" || file.state === "cutting")) {
     return { fraction: footage * 0.85, line: `Trying ${again.length === 1 ? "a file" : `${again.length} files`} again ${at(Math.min(...again.map((file) => file.retry_at!)))}` };
   }
   if (job.moved_ms !== undefined && now - job.moved_ms >= STILL_MS) return { fraction: footage * 0.85, line: `Nothing has come in since ${timeOfDay(job.moved_ms)} · Edit keeps trying by itself` };
   const cutting = files.find((file) => file.state === "cutting" && file.cut);
+  const converting = files.find((file) => file.state === "converting");
+  const left = (seconds: number | undefined) => (seconds === undefined ? "" : seconds >= 90 ? ` · ${Math.round(seconds / 60)} min left` : ` · ${Math.max(1, Math.round(seconds))} s left`);
   const line = cutting?.cut
     ? `Cutting excerpts · ${cutting.cut.done} of ${cutting.cut.total}`
-    : files.some((file) => file.state === "downloading")
+    : converting !== undefined
+      ? `Preparing footage · ${Math.round(Math.min(converting.convert?.share ?? 0, 1) * 100)}%${left(converting.convert?.eta_s)}`
+      : files.some((file) => file.state === "downloading")
       ? "Downloading footage"
       : "Getting the footage ready";
   return { fraction: footage * 0.85, line: files.length > 1 ? `${line} · file ${Math.min(done + 1, files.length)} of ${files.length}` : line };

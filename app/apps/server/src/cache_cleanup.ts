@@ -71,6 +71,8 @@
 //   before any project's (first of all when work asks for room and they alone
 //   make it: `makeRoom`), oldest-unused first, each once R2 has said it holds
 //   it and never while it's cut from (`ledger.scriptCopies`).
+// - A source its checked master replaced (masters.ts `isSourceCopy`, Dec 6): nobody's, let go at any pass once R2
+//   holds it at its size, not after a week.
 //
 // - A clean's chunks (`clean-chunks/`, #72; the ledger's `clean`): what a clean
 //   cut off by a restart carries on from, and what a tweak re-cleans one chunk
@@ -134,6 +136,7 @@ import { createHash } from "node:crypto";
 import * as busy from "./busy.ts";
 import { pinned } from "./file_pins.ts";
 import * as ledgerOf from "./ledger.ts";
+import { isSourceCopy } from "./masters.ts";
 import type { Entry } from "./ledger.ts";
 import { evicted as nativeEvicted, oldCuts } from "./native_preview.ts";
 import { openedTimes } from "./opened.ts";
@@ -1261,7 +1264,7 @@ export async function confirmOriginals(
     if (group.state !== "done" && !nobodys && !localToo && !resting) continue;
     for (const entry of group.files) {
       if (ledgerOf.tierOf(entry.kind) !== 2) continue;
-      if (nobodys && !short && !unused && !staleCloudCopy(cache, entry, now)) continue;
+      if (nobodys && !short && !unused && !staleCloudCopy(cache, entry, now) && !isSourceCopy(cache, entry.path)) continue;
       // A stray cleaned copy goes without R2's word (`strayCleaned`): nothing to ask.
       if (nobodys && strayCleaned(app.store.home, entry, now)) continue;
       if (group.state !== "done" && !nobodys && !resting && local.get(entry.path)?.source.original !== entry.path) continue;
@@ -1659,7 +1662,7 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
     const duplicate = yield* duplicatesOf(cache, entries);
     for (const entry of groups.find((one) => one.state === "nobody's")?.files ?? []) {
       const r2Has = tierOf(entry) !== 2 || confirmed.has(entry.path);
-      if (strayCleaned(app.store.home, entry, now) || entry.kind === "clean" || duplicate(entry) || ((limits.unused === true || staleCloudCopy(cache, entry, now)) && r2Has)) yield* take(entry);
+      if (strayCleaned(app.store.home, entry, now) || entry.kind === "clean" || duplicate(entry) || ((limits.unused === true || staleCloudCopy(cache, entry, now) || isSourceCopy(cache, entry.path)) && r2Has)) yield* take(entry);
     }
     // Short of what's to be kept free: nobody's copies, the oldest first; then Script mode's copies; then the projects
     // not in work, whole, the one worked on longest ago first, each its derived copies and then its proxies.

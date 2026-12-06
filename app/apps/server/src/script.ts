@@ -53,6 +53,7 @@ import * as outages from "./outages.ts";
 import * as steps from "./import_steps.ts";
 import * as keyframeIndex from "./keyframe_index.ts";
 import * as localFirst from "./local_first.ts";
+import * as masters from "./masters.ts";
 import * as cloudMediaModule from "./cloud_media.ts";
 import * as storage from "./storage.ts";
 import { WORK_FLOOR_BYTES } from "./storage.ts";
@@ -3517,6 +3518,22 @@ function cutProgress(app: App, id: string, index: number): (done: number, total:
     });
 }
 
+/** Says how far a file's master is made (masters.ts), and the time left: the file is "converting" while it is. */
+function convertProgress(app: App, id: string, index: number): (share: number, etaS: number | null) => void {
+  let last = 0;
+  return (share, etaS) => {
+    if (share < 1 && timing.now() - last < 1000) return;
+    last = timing.now();
+    app.scripts.set(app, id, (job) => {
+      const entry = job.files[index];
+      if (entry === undefined) return;
+      heard(job, entry);
+      entry.state = "converting";
+      entry.convert = etaS === null ? { share } : { share, eta_s: etaS };
+    });
+  };
+}
+
 function setFileState(app: App, id: string, index: number, state: FileJob["state"]): void {
   app.scripts.set(app, id, (job) => {
     const entry = job.files[index];
@@ -3613,7 +3630,7 @@ async function footageAsBefore(app: App, id: string, index: number, file: string
         ? await trace.timed("script", "script: post to cloud", "post to cloud", file, () => seams.cloudMedia.postOriginal(app.store.home, file, scratch, progress))
         : youtube.idOf(file) !== null
       ? await trace.timed("script", "script: youtube to cloud", "youtube to cloud", file, () =>
-          seams.cloudMedia.youtubeOriginal(app.store.home, file, scratch, progress, letGo),
+          seams.cloudMedia.youtubeOriginal(app.store.home, file, scratch, progress, letGo, convertProgress(app, id, index)),
         )
       : [
           await trace.timed("script", "script: download to cloud", "download to cloud", `Drive file ${file}`, () =>
@@ -3738,7 +3755,7 @@ async function localFootage(app: App, id: string, index: number, file: string, l
   const { held, record } = way;
   let here: localFirst.Here;
   try {
-    here = await trace.timed("script", "script: footage here", "footage here", file, () => originalHere(app, file, source, cache, scratch, held, progress, record));
+    here = await trace.timed("script", "script: footage here", "footage here", file, () => originalHere(app, file, source, cache, scratch, held, progress, record, convertProgress(app, id, index)));
   } finally {
     held?.release();
   }
@@ -3757,6 +3774,7 @@ async function originalHere(
   held: { path: string; key: string; name: string; size: number } | null,
   progress: (bytes: number, total: number | null, name: string) => void,
   asked: Registered | undefined,
+  converting?: masters.Tell,
 ): Promise<localFirst.Here> {
   const place = (key: string) => cloudMediaModule.localPath(cache, key);
   if (held !== null) {
@@ -3797,6 +3815,22 @@ async function originalHere(
   const name = safeName(got.name);
   const segment = cloudMediaModule.segment(name);
   const key = record !== null && cloud.validKey(record.originalKey) ? record.originalKey : `edit/originals/youtube/${video}/${segment}`;
+  // Stored as its master (masters.ts), the download kept beside it as the source and sent up behind; the same video
+  // imported twice at once shares one download (youtube.ts), and the second finds the first's master made.
+  const master = masters.masterKeyOf(key);
+  if (!isFileHere(place(master)) && isFileHere(got.path)) {
+    const landed = await trace.timed("script", "script: youtube master", "youtube master", file, () =>
+      masters.land({ source, originalKey: key, file: got.path, name, out: place(master), own: true, keep: true, home: app.store.home, cache, ...(converting === undefined ? {} : { tell: converting }) }),
+    );
+    if (landed !== null) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return { source, key: landed.key, name, path: landed.path, size: landed.size, upload: true };
+    }
+  }
+  if (isFileHere(place(master))) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { source, key: master, name, path: place(master), size: fs.statSync(place(master)).size, upload: true };
+  }
   const at = place(key);
   fs.mkdirSync(parent(at)!, { recursive: true });
   // The same video imported twice at once shares one download (youtube.ts): the first to get here moved it.

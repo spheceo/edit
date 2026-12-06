@@ -32,6 +32,7 @@ import { nextFileId, writeAtomic } from "./files.ts";
 import * as jobs from "./jobs.ts";
 import * as keyframes from "./keyframe_index.ts";
 import * as localPreviews from "./local_previews.ts";
+import * as masters from "./masters.ts";
 import { keyIsThere } from "./media.ts";
 import type { Media, Probe, Project } from "./model.ts";
 import { native } from "./native/index.ts";
@@ -207,7 +208,8 @@ export async function media(home: string, cache: string, here: Here): Promise<cl
   cloudMedia.rememberLocalOriginal(cache, here.key, here.path);
   storage.ledger.note(here.path);
   const atKey = here.path === cloudMedia.localPath(cache, here.key);
-  const own = probe.kind !== "video" || (atKey && (await ownable(here.path, probe)));
+  // A master (H.265, masters.ts) never plays as it is: what plays stays H.264, so it always gets its working copy.
+  const own = probe.kind !== "video" || (atKey && !masters.isMasterKey(here.key) && (await ownable(here.path, probe)));
   const proxy = own ? here.key : workingKey(here.source);
   if (proxy === null) throw new Error(`${here.name} has no place for its working copy`);
   if (here.upload) {
@@ -228,10 +230,11 @@ export async function media(home: string, cache: string, here: Here): Promise<cl
  * import never answered). The person's file is only read: linked in at its key's place where the disk allows (so it's
  * its own working copy when its keyframes are close), else read where it is.
  */
-export async function importFile(home: string, cache: string, path: string, _probe: Probe, name: string): Promise<cloudMedia.Made> {
-  const hex = await cloudMedia.sha256File(path);
+export async function importFile(home: string, cache: string, path: string, _probe: Probe, name: string, as?: cloudMedia.As): Promise<cloudMedia.Made> {
+  // Its hash and key known already when import.ts made its master (masters.ts): `path` is the master, at its key's place.
+  const hex = as?.hex ?? (await cloudMedia.sha256File(path));
   const source = `sha256:${hex}`;
-  const key = `edit/originals/sha256/${hex}/${cloudMedia.segment(name)}`;
+  const key = as?.key ?? `edit/originals/sha256/${hex}/${cloudMedia.segment(name)}`;
   const at = cloudMedia.localPath(cache, key);
   let here = path;
   if (path !== at) {

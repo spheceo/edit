@@ -3,8 +3,9 @@ import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 
 import { cloudWait, footageRate, hooks, houseMedia, importMade, importPaths, placeAtEnd } from "../src/import.ts";
+import * as cloudMedia from "../src/cloud_media.ts";
 import * as outages from "../src/outages.ts";
-import type { Project } from "../src/model.ts";
+import type { Probe, Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
 import * as storage from "../src/storage.ts";
 import * as tools from "../src/tools.ts";
@@ -115,6 +116,47 @@ test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode the file goes up
     cleanup();
   }
 });
+
+test.skipIf(ffmpeg === null || ffprobe === null)("in cloud mode a video goes in as its master: what's stored, proxied and heard is the master, known by the source's hash, the source kept beside it", async () => {
+  const { dir, app, store, cleanup } = fixtureHome("import-master");
+  const before = hooks.importLocal;
+  const token = process.env.EDIT_RELAY_TOKEN;
+  try {
+    process.env.EDIT_RELAY_TOKEN = "cloud-token";
+    // 60 fps: its master is 30, whatever its size comes out at.
+    const clip = `${dir}/fast.mp4`;
+    expect(Bun.spawnSync([ffmpeg!, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=2", "-f", "lavfi", "-i", "sine=duration=2", "-c:v", "libx264", "-c:a", "aac", "-shortest", clip]).exitCode).toBe(0);
+    const hex = new Bun.CryptoHasher("sha256").update(fs.readFileSync(clip)).digest("hex");
+    const handed: { path: string; probe: Probe; as?: { hex: string; key: string } }[] = [];
+    hooks.importLocal = async (_cache, path, probe, name, as) => {
+      handed.push({ path, probe, ...(as === undefined ? {} : { as }) });
+      return { path: `${dir}/proxy-of-${name}`, name, probe, cloud: { source: `sha256:${as!.hex}`, original: as!.key, size: 10 } };
+    };
+    const id = store.create("p", { width: 1920, height: 1080, fps: 30 }).project.id;
+    const [, added, errors] = await importPaths(app, id, [clip], false, "ui");
+    expect(errors).toEqual([]);
+    expect(added.length).toBe(1);
+    const [one] = handed;
+    const key = `edit/originals/sha256/${hex}/fast.master.mp4`;
+    expect(one!.as).toEqual({ hex, key });
+    expect(one!.path).toBe(`${store.cacheDir()}/cloud/originals/sha256/${hex}/fast.master.mp4`);
+    expect(one!.probe.fps).toBe(30);
+    expect(store.get(id)!.project.media[0]!.cloud).toEqual({ source: `sha256:${hex}`, original: key, size: 10 });
+    // The person's file is only read; the source is kept beside the master, the same bytes, on its way up.
+    const kept = `${store.cacheDir()}/cloud/originals/sha256/${hex}/source/fast.mp4`;
+    expect(fs.readFileSync(kept).equals(fs.readFileSync(clip))).toBe(true);
+    expect(fs.existsSync(clip)).toBe(true);
+    const behind = cloudMedia.uploadsNow().filter((one) => one.originalKey === `edit/originals/sha256/${hex}/source/fast.mp4`);
+    expect(behind.length).toBe(1);
+    // Up before the next test, whose relay must stay quiet.
+    expect(await cloudMedia.uploaded(behind[0]!.file)).toBe(true);
+  } finally {
+    hooks.importLocal = before;
+    if (token === undefined) delete process.env.EDIT_RELAY_TOKEN;
+    else process.env.EDIT_RELAY_TOKEN = token;
+    cleanup();
+  }
+}, 60_000);
 
 // Dec 5, 13:00–13:28 UTC: the accounts site's 500s. A voice-over's 36 takes failed in the same second, "couldn't go to
 // the cloud: could not reach Edit's relay: the sign-in is being renewed", and the voice-over gave up.

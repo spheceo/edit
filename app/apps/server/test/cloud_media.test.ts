@@ -82,12 +82,15 @@ test("overlapping commentary import batches share one excerpt download and cloud
     raw.makeCloudProxy = async (source: string, _probe: Probe, out: string) => { encoded++; fs.copyFileSync(source, out); };
     useNative(wrap(raw));
     cloudMedia.configurePlayback(fixture.app);
+    // A real clip: a range that comes down becomes its master (masters.ts), made from what was downloaded.
+    const clip = `${fixture.dir}/scene.mp4`;
+    expect(Bun.spawnSync(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=1", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", clip]).exitCode).toBe(0);
     const binary = `${fixture.dir}/yt-dlp`;
     fs.writeFileSync(binary, `#!/bin/sh
 echo call >> '${fixture.dir}/calls'
 for arg in "$@"; do if [ "$prev" = '-P' ]; then out="$arg"; fi; prev="$arg"; done
 sleep 0.1
-printf 'video' > "$out/scene.mp4"
+cp '${clip}' "$out/scene.mp4"
 echo "EDIT-FILE $out/scene.mp4"
 `, { mode: 0o755 });
     process.env.EDIT_YTDLP = binary;
@@ -95,6 +98,7 @@ echo "EDIT-FILE $out/scene.mp4"
     const [a, b] = await Promise.all([request(), request()]);
     expect(a).toEqual(b);
     expect(a[0]?.cloud?.cloud?.source).toBe("youtube:rangeTEST01#0-30000");
+    expect(a[0]?.cloud?.cloud?.original).toEndWith(".master.mp4");
     expect(fs.readFileSync(`${fixture.dir}/calls`, "utf8").trim().split("\n")).toHaveLength(1);
     expect(encoded).toBe(1);
     expect(fs.readdirSync(cloudMedia.scratchDir(fixture.store.cacheDir()))).toEqual([]);

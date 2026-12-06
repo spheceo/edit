@@ -127,7 +127,7 @@ export interface ScriptJob {
    * its failure is (`import_steps.ts`): passing (Retry helps), person (another
    * link, or go on without it), quota or encoder (it waits, state waiting).
    */
-  files: { file: string; name?: string; bytes: number; total?: number; state: "queued" | "downloading" | "cutting" | "done" | "failed" | "waiting"; error?: string; why?: ImportWhy; retry_at?: number; tries?: number; cut?: { done: number; total: number } }[];
+  files: { file: string; name?: string; bytes: number; total?: number; state: "queued" | "downloading" | "converting" | "cutting" | "done" | "failed" | "waiting"; error?: string; why?: ImportWhy; retry_at?: number; tries?: number; cut?: { done: number; total: number }; convert?: { share: number; eta_s?: number } }[];
   /** What follows the layout, each its own line: the voice-over, the team's recording placed, the research, the words. Never fails the import. */
   after?: ImportAfter[];  /** Footage the footage sweep cleared, being brought back (archive.ts): shown over the picture as an import is. */
   back?: boolean;

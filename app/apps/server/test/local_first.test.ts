@@ -14,6 +14,7 @@ import { importPaths } from "../src/import.ts";
 import * as jobs from "../src/jobs.ts";
 import * as keyframes from "../src/keyframe_index.ts";
 import * as localFirst from "../src/local_first.ts";
+import * as masters from "../src/masters.ts";
 import * as localPreviews from "../src/local_previews.ts";
 import * as outages from "../src/outages.ts";
 import type { Probe, Project } from "../src/model.ts";
@@ -291,9 +292,13 @@ test("a YouTube import on a new channel project keeps the original, answers befo
     const clip = project.clips.find((one) => one.type === "video")!;
     expect(clip.media).toBe(media.id);
     expect(clip.source_in ?? 0).toBeCloseTo(1, 1);
-    // The original kept here at its key's place, noted, and nothing up yet.
+    // Stored as its master (masters.ts), kept here at its key's place and noted; the download kept beside it as the
+    // source, byte for byte; nothing up yet.
+    expect(media.cloud!.original).toBe("edit/originals/youtube/abcdefghijk/far.master.mp4");
     const original = cloudMedia.localPath(cache, media.cloud!.original);
-    expect(fs.readFileSync(original)).toEqual(fs.readFileSync(farApart));
+    expect((await masters.inspect(original)).codec).toBe("hevc");
+    const sourceKey = masters.sourceKeyOf("edit/originals/youtube/abcdefghijk/far.mp4");
+    expect(fs.readFileSync(cloudMedia.localPath(cache, sourceKey))).toEqual(fs.readFileSync(farApart));
     expect(cloudMedia.localOriginal(cache, media.cloud!.original)).toBe(original);
     expect(footageUp()).toEqual([]);
     // Played before its working copy is made: the window reads the original itself.
@@ -306,16 +311,23 @@ test("a YouTube import on a new channel project keeps the original, answers befo
     await until(() => fs.existsSync(at) && !localFirst.isStandIn(at, original));
     const after = (await (await nativeSources(fixture.app, project)).json()) as { sources: Record<string, string> };
     expect(after.sources[media.id]).toBe(at);
-    // Both go up behind, the original first; the registry's own proxy left for today's path.
+    // All go up behind, the source and the master before the working copy; the registry's own proxy left for today's
+    // path, and the source on a record of its own.
     letUp();
     await until(() => mock.cloud.objects.has(media.cloud!.proxy!) && jobs.list(fixture.home, "upload").length === 0);
-    expect(footageUp()).toEqual([media.cloud!.original, media.cloud!.proxy!]);
+    expect(footageUp().sort()).toEqual([media.cloud!.original, sourceKey, media.cloud!.proxy!].sort());
+    expect(footageUp().at(-1)).toBe(media.cloud!.proxy!);
+    expect(mock.cloud.objects.get(sourceKey)).toEqual(new Uint8Array(fs.readFileSync(farApart)));
     const record = mock.cloud.convex.media.get("youtube:abcdefghijk")!;
     expect(record.originalReady).toBe(true);
     expect(record.originalKey).toBe(media.cloud!.original);
     expect(record.proxyKey ?? null).toBeNull();
-    // One form per source here: no pieces, no joins, no cuts of pieces, no blocks, nothing left in scratch.
-    expect(filesUnder(join(cache, "cloud"))).toEqual(["local-originals.json", media.cloud!.original.slice("edit/".length), media.cloud!.proxy!.slice("edit/".length)]);
+    const kept = mock.cloud.convex.media.get(masters.sourceRecordOf("youtube:abcdefghijk"))!;
+    expect([kept.originalKey, kept.originalReady]).toEqual([sourceKey, true]);
+    // One form per source here: no pieces, no joins, no cuts of pieces, no blocks, nothing left in scratch; the
+    // source's copy until the cache lets it go (R2 holds it now: cache_cleanup.ts).
+    expect(filesUnder(join(cache, "cloud"))).toEqual(["local-originals.json", media.cloud!.original.slice("edit/".length), sourceKey.slice("edit/".length), media.cloud!.proxy!.slice("edit/".length)].sort());
+    expect(masters.isSourceCopy(cache, cloudMedia.localPath(cache, sourceKey))).toBe(true);
     expect(fs.readFileSync(join(fixture.dir, "calls"), "utf8").trim().split("\n")).toHaveLength(1);
   } finally {
     letUp();
@@ -453,14 +465,17 @@ test("a local file's import with the relay down answers with footage that plays 
     const began = Date.now();
     const [, added, errors] = await importPaths(fixture.app, id, [file], false, "test");
     expect(errors).toEqual([]);
-    expect(Date.now() - began).toBeLessThan(5_000);
+    // Its master made first (an 8 s 720p clip: a second or two, on libx265 too).
+    expect(Date.now() - began).toBeLessThan(15_000);
     const project = fixture.store.get(id)!.project;
     expect(project.local_media).toBe(true);
     const media = project.media.find((one) => one.id === added[0])!;
     const cache = fixture.store.cacheDir();
     const original = cloudMedia.localPath(cache, media.cloud!.original);
-    // The person's file linked in (only read), noted, and playing here now.
-    expect(fs.statSync(original).ino).toBe(fs.statSync(file).ino);
+    // Its master made here and noted, playing here now; the person's file linked in (only read) as the kept source.
+    expect(masters.isMasterKey(media.cloud!.original)).toBe(true);
+    const sourceKey = masters.sourceKeyOf(media.cloud!.original.replace(masters.MASTER_SUFFIX, ".mp4"));
+    expect(fs.statSync(cloudMedia.localPath(cache, sourceKey)).ino).toBe(fs.statSync(file).ino);
     expect(cloudMedia.localOriginal(cache, media.cloud!.original)).toBe(original);
     const sources = (await (await nativeSources(fixture.app, project)).json()) as { sources: Record<string, string> };
     expect([original, cloudMedia.localPath(cache, media.cloud!.proxy!)]).toContain(sources.sources[media.id]!);
@@ -469,8 +484,9 @@ test("a local file's import with the relay down answers with footage that plays 
     // Its uploads, the original's and the working copy's, wait for the relay, tried again by themselves.
     await until(() => jobs.list(fixture.home, "upload").some((job) => job.args.uploadOriginal === true && job.state === "waiting"));
     await until(() => jobs.list(fixture.home, "upload").some((job) => job.args.proxy === media.cloud!.proxy && job.args.working === undefined && job.state === "waiting"));
-    // Each on its own row, so a restart carries both on.
-    expect(jobs.list(fixture.home, "upload").filter((job) => job.state === "waiting").map((job) => job.args.uploadOriginal).sort()).toEqual([false, true]);
+    // Each on its own row, so a restart carries them on: the master's, the source's and the working copy's.
+    await until(() => jobs.list(fixture.home, "upload").filter((job) => job.state === "waiting").length === 3);
+    expect(jobs.list(fixture.home, "upload").filter((job) => job.state === "waiting").map((job) => job.args.uploadOriginal).sort()).toEqual([false, true, true]);
   } finally {
     process.env.EDIT_RELAY_URL = relayUrl;
     // The relay back, as Edit hears it once it answers again.
@@ -639,9 +655,11 @@ test("a YouTube download with no room here to keep it whole beside its working c
     expect(scripts.get(id)!.state).toBe("done");
     expect(project.media.length).toBeGreaterThan(0);
     for (const media of project.media) expect(localFirst.isWorkingKey(media.cloud?.proxy)).toBe(false);
-    // Today's path: the original went up before the answer and its copy here went.
-    expect(mock.cloud.objects.has("edit/originals/youtube/shortroom01/far.mp4")).toBe(true);
-    expect(fs.existsSync(cloudMedia.localPath(fixture.store.cacheDir(), "edit/originals/youtube/shortroom01/far.mp4"))).toBe(false);
+    // Today's path: the master went up before the answer and its copy here went; the source goes up behind, from its
+    // own place here, which the cache lets go once R2 holds it.
+    expect(mock.cloud.objects.has("edit/originals/youtube/shortroom01/far.master.mp4")).toBe(true);
+    expect(fs.existsSync(cloudMedia.localPath(fixture.store.cacheDir(), "edit/originals/youtube/shortroom01/far.master.mp4"))).toBe(false);
+    await until(() => mock.cloud.objects.has("edit/originals/youtube/shortroom01/source/far.mp4"));
     expect(fs.readFileSync(join(fixture.dir, "calls"), "utf8").trim().split("\n")).toHaveLength(1);
   } finally {
     short.mockRestore();

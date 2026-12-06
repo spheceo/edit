@@ -27,6 +27,15 @@ describe("a script import's lines", () => {
     expect(importProgress(busy).line).toBe("Downloading footage · file 1 of 2");
   });
 
+  it("a file whose master is being made says how far, with the time left, between its download and its cut", () => {
+    const job: ScriptJob = { state: "downloading", files: [{ file: "youtube:abcdefghijk", bytes: 10, total: 10, state: "converting", convert: { share: 0.42, eta_s: 200 } }] };
+    expect(importProgress(job).line).toBe("Preparing footage · 42% · 3 min left");
+    const downloaded = importProgress({ state: "downloading", files: [{ file: "a", bytes: 10, total: 10, state: "downloading" }] }).fraction;
+    const cutting = importProgress({ state: "downloading", files: [{ file: "a", bytes: 10, total: 10, state: "cutting", cut: { done: 0, total: 3 } }] }).fraction;
+    expect(importProgress(job).fraction).toBeGreaterThanOrEqual(downloaded);
+    expect(importProgress(job).fraction).toBeLessThanOrEqual(cutting);
+  });
+
   it("a dropped connection waits by itself, said as a try again with its time, never as the person's", () => {
     const at = new Date(2026, 10, 18, 22, 11).getTime();
     const job: ScriptJob = {

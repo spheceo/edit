@@ -210,6 +210,8 @@ export interface CloudMediaSeam {
     scratch: string,
     progress: (bytes: number, total: number | null, name: string) => void,
     letGo?: () => void,
+    /** Its master's making (masters.ts), as it goes: the share made and the seconds left. */
+    converting?: (share: number, etaS: number | null) => void,
   ): Promise<[Original, string | null]>;
   /** Puts post `file` (`post:<url>`, posts.ts) on R2 unless the registry has it; the local download, for the caller to remove. */
   postOriginal(
@@ -231,7 +233,7 @@ export interface CloudMediaSeam {
   /** The cloud stills a render of `project` reads, fetched again where the cache dropped them. */
   restoreStills(app: App, project: Project): Promise<void>;
   /** Puts a file from this machine in the cloud (deduplicated by content) and returns the media to add; footage's uploads finish in the background. */
-  importLocal(cache: string, path: string, probe: Probe, name: string): Promise<Made>;
+  importLocal(cache: string, path: string, probe: Probe, name: string, as?: { hex: string; key: string }): Promise<Made>;
   /** Resolves once the background uploads importing `file` are done: whether they all went up. */
   uploaded(file: string): Promise<boolean>;
   /** Removes Edit's own copy of a browser upload once it's in the cloud (kept while it isn't). */

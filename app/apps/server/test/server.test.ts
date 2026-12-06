@@ -15,7 +15,7 @@ import { createStub } from "../src/native/stub.ts";
 import { buildRouter, fileStamp, reserveUpload } from "../src/routes.ts";
 import { refusal } from "../src/folders.ts";
 import { bindAddresses, parseSocketAddr, showAddress } from "../src/serve.ts";
-import { defaultExportPath } from "../src/server_seam.ts";
+import { defaultExportPath } from "../src/export_folder.ts";
 import { fixtureHome, scratch } from "./helpers/home.ts";
 
 test("the router serves the API's routes", () => {

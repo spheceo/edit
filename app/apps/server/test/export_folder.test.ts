@@ -3,10 +3,9 @@ import * as os from "node:os";
 
 import { expect, test } from "bun:test";
 
-import { exportRoots, readExportFolder, saveExportFolder } from "../src/export_folder.ts";
+import { defaultExportPath, exportRoots, readExportFolder, saveExportFolder } from "../src/export_folder.ts";
 import type { Project } from "../src/model.ts";
 import { defaultExportsDir } from "../src/paths.ts";
-import { defaultExportPath } from "../src/server_seam.ts";
 import type { Store } from "../src/store.ts";
 import { THIS_MACHINE } from "../src/machine.ts";
 

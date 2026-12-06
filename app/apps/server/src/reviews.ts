@@ -56,7 +56,7 @@ import { IN_APP, registerTool, text, type Caller, type ToolCall } from "./mcp/re
 import * as noteFixes from "./changes.ts";
 import type { Clip, ExportOptions, Project, ScriptJob } from "./model.ts";
 import { fileName, join } from "./paths.ts";
-import { defaultExportPath } from "./server_seam.ts";
+import { defaultExportPath } from "./export_folder.ts";
 import { clipEnd, clipOf, fps as fpsOf, trackOf, footageMedia } from "./project.ts";
 import { lengthsOf, oddPieces, reviewCopyProblem } from "./review_check.ts";
 import { cachedTranscripts } from "./edit_tools.ts";

@@ -11,6 +11,9 @@ import { writeAtomic } from "./files.ts";
 import * as folderAccess from "./folder_access.ts";
 import { defaultExportsDir, expandHome, homePath, isDir, join, parent, userHome } from "./paths.ts";
 import { THIS_MACHINE } from "./machine.ts";
+import { isAlphanumeric } from "./rust.ts";
+import type { Project } from "./model.ts";
+import type { Store } from "./store.ts";
 
 const FILE = "export-folder.json";
 
@@ -33,6 +36,14 @@ export interface ExportFolder {
 /** The folder a new export is written into: the saved one, or the suggestion. */
 export function exportsDir(home: string): string {
   return readExportFolder(home).path;
+}
+
+/** `<exports folder>/<name>.mp4`. The folder is the one saved in Settings, or ~/Movies/Edit (or ~/Videos/Edit) until then. */
+export function defaultExportPath(store: Store, project: Project): string {
+  const dir = exportsDir(store.home);
+  const safe = [...project.name].map((char) => (isAlphanumeric(char) || " -_".includes(char) ? char : "_")).join("");
+  const trimmed = safe.trim();
+  return join(dir, `${trimmed === "" ? "Edit" : trimmed}.mp4`);
 }
 
 /**

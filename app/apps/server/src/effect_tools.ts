@@ -25,6 +25,8 @@ import * as teachingConflicts from "./teaching_conflicts.ts";
 import * as draft from "./teaching_draft.ts";
 import * as lanes from "./lanes.ts";
 import * as agentLibrary from "./agent_library.ts";
+import * as channelUses from "./channel_uses.ts";
+import type * as driveLibrary from "./library.ts";
 
 /** An effect's name from a call. */
 function named(_app: App, _projectId: string, args: Record<string, unknown>): string {
@@ -423,8 +425,33 @@ async function library({ app, args, projectId }: ToolCall): Promise<Content[]> {
       return `- ${one.name}${one.archived ? " (put away)" : ""}: "${font?.family ?? one.name}" (${font?.faces.map((face) => `${face.weight}${face.style === "italic" ? " italic" : ""}`).join(", ") ?? "?"}) [${one.category ?? "no category"}]: ${one.note ?? ""}`;
     }).join("\n") + "\nEach is there in every effect by its family name, as Edit's own faces are.");
   }
-  if (listed.length === 0) return text(words.length === 0 ? `No ${what} in Edit's library yet: write one, and it's kept when the person says to.` : `No ${what} match "${String(args.query)}".`);
-  return text(listed.map((one) => `- ${one.name}${one.archived ? " (put away)" : ""} [${one.category ?? "no category"}; ${agentLibrary.originOf(one, here)}]: ${one.note ?? ""}${one.brief ? ` To change it: ${one.brief}` : ""}`).join("\n"));
+  // A sound asked for by name is looked for where the team's sounds are too (#111: library {query: "Riser_1sec"} found
+  // nothing, the riser being a file in the team's sound library and the channel's edits, so the agent made do with others).
+  const elsewhere = kind === "sound" && words.length > 0 ? await soundsElsewhere(app, projectId, words) : "";
+  if (listed.length === 0) return text((words.length === 0 ? `No ${what} in Edit's library yet: write one, and it's kept when the person says to.` : `No ${kind === "sound" ? "coded " : ""}${what} match "${String(args.query)}".`) + elsewhere);
+  return text(listed.map((one) => `- ${one.name}${one.archived ? " (put away)" : ""} [${one.category ?? "no category"}; ${agentLibrary.originOf(one, here)}]: ${one.note ?? ""}${one.brief ? ` To change it: ${one.brief}` : ""}`).join("\n") + elsewhere);
+}
+
+/** The sound files named like `words` in the team's sound library and in this channel's other edits: "" when none. */
+async function soundsElsewhere(app: App, projectId: string, words: string[]): Promise<string> {
+  const has = (said: string) => words.every((word) => said.toLowerCase().includes(word));
+  const parts: string[] = [];
+  const listing = await (app.library as driveLibrary.Library).list(false).catch(() => null);
+  const drive = (listing?.sounds ?? []).filter((sound) => has(`${sound.name} ${sound.category} ${sound.note ?? ""}`)).slice(0, 12);
+  if (drive.length > 0) parts.push(`In the team's sound library (add_from_library {id}):\n${drive.map((sound) => `- ${sound.id} | ${sound.name} (${sound.category})${sound.note === undefined ? "" : ` — ${sound.note}`}`).join("\n")}`);
+  const edits = await channelUses.channelEdits(app, projectId).catch(() => null);
+  if (edits !== null) {
+    const counts = new Map<string, { name: string; uses: number; edits: Set<string> }>();
+    for (const use of edits.edits.flatMap((edit) => channelUses.usesIn(edit, (media) => media.kind === "audio" && has(media.name)))) {
+      const known = counts.get(use.media.name.toLowerCase()) ?? { name: use.media.name, uses: 0, edits: new Set<string>() };
+      known.uses += 1;
+      known.edits.add(use.edit.name);
+      counts.set(use.media.name.toLowerCase(), known);
+    }
+    const found = [...counts.values()].sort((a, b) => b.uses - a.uses).slice(0, 12);
+    if (found.length > 0) parts.push(`In this channel's other edits (channel_uses {query} shows how each is placed; its bring puts one here):\n${found.map((one) => `- ${one.name}: ${one.uses} use${one.uses === 1 ? "" : "s"} in ${[...one.edits].slice(0, 4).join(", ")}${one.edits.size > 4 ? ", …" : ""}`).join("\n")}`);
+  }
+  return parts.length === 0 ? "" : `\n\n${parts.join("\n\n")}`;
 }
 
 async function useFromLibrary({ app, args, projectId }: ToolCall): Promise<Content[]> {

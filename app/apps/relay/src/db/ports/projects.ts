@@ -135,14 +135,31 @@ export async function projectCard(db: D1, projectId: string): Promise<Record<str
   return row === null ? null : card(row, lock);
 }
 
-/** Every project's card, newest first, at most `LIST_LIMIT`, the caller's kinds only (none: all). */
+/**
+ * Every project's card, newest first, at most `LIST_LIMIT`, the caller's kinds only (none: all). One statement: the
+ * newest projects selected once, each with its first lease (`LOCK`'s: its project's oldest editLocks row).
+ */
 export async function projectCards(db: D1, caller?: PortCaller): Promise<Record<string, unknown>[]> {
-  const newest = `SELECT * FROM "editProjects" ORDER BY "updatedAt" DESC, "_creationTime" DESC, "_id" DESC LIMIT ${LIST_LIMIT}`;
-  const [projects, locks] = await db.batch([db.prepare(newest), db.prepare(`SELECT * FROM "editLocks" WHERE "projectId" IN (SELECT "projectId" FROM (${newest})) ORDER BY "_creationTime"`)]);
-  const lockOf = new Map<string, LockRow>();
-  for (const lock of (locks?.results ?? []) as LockRow[]) if (!lockOf.has(lock.projectId)) lockOf.set(lock.projectId, lock);
-  return ((projects?.results ?? []) as ProjectRow[]).filter((row) => !caller || mayWork(caller, shapeOf(JSON.parse(row.summary)))).map((row) => card(row, lockOf.get(row.projectId) ?? null));
+  const order = (table: string) => `"${table}"."updatedAt" DESC, "${table}"."_creationTime" DESC, "${table}"."_id" DESC`;
+  const newest = `SELECT * FROM "editProjects" ORDER BY ${order("editProjects")} LIMIT ${LIST_LIMIT}`;
+  const leases = LOCK_COLUMNS.map((name) => `"l"."${name}" AS "lock.${name}"`).join(", ");
+  const first = 'SELECT rowid FROM "editLocks" WHERE "projectId" = "p"."projectId" ORDER BY "_creationTime" LIMIT 1';
+  const found = await db.prepare(`SELECT "p".*, ${leases} FROM (${newest}) AS "p" LEFT JOIN "editLocks" AS "l" ON "l".rowid = (${first}) ORDER BY ${order("p")}`).all<Record<string, unknown>>();
+  const cards: Record<string, unknown>[] = [];
+  for (const joined of found.results) {
+    const row: Record<string, unknown> = {};
+    const lock: Record<string, unknown> = {};
+    for (const [name, value] of Object.entries(joined)) {
+      if (name.startsWith("lock.")) lock[name.slice("lock.".length)] = value;
+      else row[name] = value;
+    }
+    const project = row as ProjectRow;
+    if (caller && !mayWork(caller, shapeOf(JSON.parse(project.summary)))) continue;
+    cards.push(card(project, lock._id === null ? null : (lock as LockRow)));
+  }
+  return cards;
 }
+const LOCK_COLUMNS: (keyof LockRow)[] = ["_id", "projectId", "holder", "token", "until"];
 
 const listProjects: Port = {
   kind: "query",

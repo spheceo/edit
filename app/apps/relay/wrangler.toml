@@ -190,8 +190,8 @@ class_name = "Machines"
 tag = "v7-machines"
 new_sqlite_classes = ["Machines"]
 
-# The review site's live pages (feedback.ts): one object per review link, holding its open sockets and the store's
-# subscription they share. Nothing is kept in its storage.
+# The review site's live pages (feedback.ts): one object per review link, holding its open sockets (hibernating
+# between events) and the store's values they share. Its storage keeps only its next deadlines.
 [[durable_objects.bindings]]
 name = "REVIEWS"
 class_name = "Review"

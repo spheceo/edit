@@ -13,20 +13,20 @@
 // socket also carry their accounts token (aud "feedback"), checked here as every route's is (cut-offs included)
 // and, for writes, passed on so the store writes as them.
 //
-// Live updates: one `Review` Durable Object per review link holds that review's sockets and one subscription per
-// query they follow (`reviewPage:page`, `reviewPage:version` as the site), however many people have it open. A
-// socket reads on subscribe: the latest value is sent at once (or as soon as the store answers), then every change.
-// The page reconnects, and so reads again, when its socket drops, goes quiet or the page is shown again; a socket
-// ends at its token's expiry (4001: the page renews its sign-in and reconnects), when accounts cuts the person off
-// (4003), or when the page stops pinging (4000). Where the values come from is a `Source`: Convex's own
-// subscription while Convex is the store; the relay's writes once it isn't.
+// Live updates: one `Review` Durable Object per review link holds that review's sockets, hibernating between events
+// (the runtime keeps the sockets and answers pings), and what they follow (`reviewPage:page`, `reviewPage:version` as
+// the site), however many people have it open. A socket reads on subscribe: the latest value is sent at once (or as
+// soon as the store answers), then every change. The page reconnects, and so reads again, when its socket drops,
+// goes quiet or the page is shown again; a socket ends at its token's expiry (4001: the page renews its sign-in and
+// reconnects), when accounts cuts the person off (4003), or when the page stops pinging (4000).
 //
-// The store is the backend state's (db/backend.ts): Convex, as always, until the switch, and while frozen (reads
-// from Convex, the site's writes told to wait); on D1 the calls are the `reviewPage:` ports (db/ports/review-page.ts),
-// signed as the reviewer's token says (`ctx.identity`), and the `Review` object reads its pages from D1 (`d1Source`):
-// at once, again whenever a write on this relay changed the review (`tellReviews`: the site's, Edit's and Writer's),
-// and every `D1_POLL_MS` for what changes by time alone (a claim lapsing). An object follows a flip on its next
-// socket, notice or poll, moving every watch to the new store's source.
+// The store is the backend state's (db/backend.ts): Convex, as always, until the switch; while frozen, writes wait
+// and reads come from the store it was frozen from (`backendView().reads`: Convex on the way in, D1 on the way back).
+// On D1 the calls are the `reviewPage:` ports (db/ports/review-page.ts), signed as the reviewer's token says
+// (`ctx.identity`), and the `Review` object reads its pages from D1: on subscribe, again whenever a write on this
+// relay changed the review (`tellReviews`: the site's, Edit's and Writer's), when a claim on screen lapses, and every
+// `RECONCILE_MS` for a notice lost on the way. On Convex it holds Convex's own subscription. An object follows a flip
+// on its next socket, message, notice or alarm, moving every followed value to the new store.
 
 import { ConvexClient } from "convex/browser";
 import { withoutToken } from "./backend/convex";
@@ -34,7 +34,7 @@ import { makeFunctionReference } from "convex/server";
 import { decodeJwt } from "jose";
 
 import { caller, cutOff, issuer, KeysUnread, uncheckable, type AuthEnv } from "./auth";
-import { backendState, backendView, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace } from "./db/backend";
+import { backendView, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace, type Reads } from "./db/backend";
 import type { D1 } from "./db/d1";
 import { livePortCtx, type PortIdentity } from "./db/port-kit";
 import { answerOf } from "./db/ports";
@@ -231,8 +231,8 @@ async function live(request: Request, url: URL, env: FeedbackEnv, route: string)
 /**
  * After a write on D1 (here, cloud.ts, writer_cloud.ts): each review it changed (`ctx.notices`, "review:<link>") is
  * told to its `Review` object, whose open pages read it again. Each tell ends when the object answers, which it does
- * at once (its reads run after); a tell that fails is logged and the pages catch up on their next poll. Never fails
- * the write.
+ * at once (its reads run after); a tell that fails is logged and the pages catch up on the object's reconciliation
+ * read (`RECONCILE_MS`). Never fails the write.
  */
 export async function tellReviews(env: { REVIEWS?: Namespace }, notices: Set<string> | undefined): Promise<void> {
   const reviews = env.REVIEWS;
@@ -251,39 +251,56 @@ export async function tellReviews(env: { REVIEWS?: Namespace }, notices: Set<str
 
 // ---- the Review object ----
 
-/** One end of a socket, as the room uses it. */
-export type Peer = { send(text: string): void; close(code: number, reason: string): void };
 /** Who holds a socket: their accounts id, and their token's issue and expiry (seconds). */
 export type Viewer = { sub: string; iat: number; exp: number };
-/**
- * Where a review's values come from: `watch` calls `value` with each new one (the first as soon as it's read) until
- * stopped; `changed` is told when a write changed the review (a source that hears of writes itself has none).
- */
+/** Convex's values while it is the store (the way back): `watch` calls `value` with each new one until stopped. */
 export type Source = {
   watch(name: string, args: Record<string, unknown>, value: (value: unknown) => void, failed: (message: string) => void): () => void;
-  changed?(): void;
   close(): void;
 };
-/** The timers the room keeps, so tests can run them. */
-export type Clock = {
-  now(): number;
-  after(ms: number, run: () => void): unknown;
-  cancel(timer: unknown): void;
-  every(ms: number, run: () => void): unknown;
-  stop(timer: unknown): void;
+/** A hibernatable WebSocket, as the object uses one (the runtime's, or a test's). */
+export type Socket = {
+  send(text: string): void;
+  close(code?: number, reason?: string): void;
+  serializeAttachment(value: unknown): void;
+  deserializeAttachment(): unknown;
 };
-const realClock: Clock = {
-  now: () => Date.now(),
-  after: (ms, run) => setTimeout(run, ms),
-  cancel: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
-  every: (ms, run) => setInterval(run, ms),
-  stop: (timer) => clearInterval(timer as ReturnType<typeof setInterval>),
+/** The object's state, as far as it uses it (the runtime's `DurableObjectState`, or a test's). */
+export type ReviewState = {
+  acceptWebSocket(socket: Socket): void;
+  getWebSockets(): Socket[];
+  setWebSocketAutoResponse(pair: unknown): void;
+  getWebSocketAutoResponseTimestamp(socket: Socket): Date | null;
+  storage: {
+    get<T>(key: string): Promise<T | undefined>;
+    put(key: string, value: unknown): Promise<void>;
+    getAlarm(): Promise<number | null>;
+    setAlarm(at: number): Promise<void>;
+    deleteAlarm(): Promise<void>;
+  };
+};
+/** What the object needs of the Workers runtime beyond its state (tests give their own). */
+export type Runtime = {
+  now(): number;
+  /** A socket pair: the page's end, and the object's, which it accepts. */
+  pair(): [client: unknown, server: Socket];
+  /** The 101 that hands the page its end. */
+  upgraded(client: unknown): Response;
+  /** A request the runtime answers itself, without waking the object (`WebSocketRequestResponsePair`). */
+  autoResponse(request: string, response: string): unknown;
+  /** Convex's own subscription. */
+  convex(url: string, token: string): Source;
 };
 
-/** How often the room looks for quiet sockets and people cut off since they connected (ends when the last socket goes). */
+/** What a page sends every 25 s (its live.ts: `JSON.stringify({type: "ping"})`), and what it's answered: by the runtime, the object asleep. */
+export const PING = '{"type":"ping"}';
+export const PONG = '{"type":"pong"}';
+/** How often, while any page is open, the object wakes to end sockets that went quiet or whose person was cut off (accounts' cut-offs are read once a minute). */
 export const SWEEP_MS = 30_000;
 /** A page pings every 25 s; one not heard from in this long is gone (its socket half-open), and is closed. */
 export const QUIET_MS = 75_000;
+/** How often, while any page is open, every followed value is read again from D1: a notice lost on the way is caught by then. */
+export const RECONCILE_MS = 5 * 60_000;
 /** A socket ends this long before its token does, so the page reconnects with a renewed one. */
 export const RENEW_EARLY_MS = 60_000;
 /** ...but never sooner than this after it opened (a token about to run out still gets its first values). */
@@ -291,171 +308,46 @@ const RENEW_MIN_MS = 5_000;
 /** What one socket may follow at once: a page follows the review and the version on screen. */
 const MAX_SUBS = 8;
 
-type Watch = { key: string; name: string; args: Record<string, unknown>; json: string | null; failed: string | null; stop: () => void; peers: Map<Peer, string> };
-type Seat = { viewer: Viewer; heard: number; renew: unknown; subs: Map<string, string> };
-
 /**
- * A review's open pages: who's here, what each follows, and one `Source` watch per query shared by all of them.
- * The Durable Object (`Review`) gives it sockets; tests give it peers.
+ * What a socket carries through hibernation (its attachment, at most ~1.3 KB of the 2 KB allowed): the link, who,
+ * when it opened (`o`) and last sent something the object read (`h`), and what it follows: [id, key, a hash of what
+ * it was last sent], so a value read again after waking is sent only to the pages it's news to.
  */
-export class ReviewRoom {
-  private seats = new Map<Peer, Seat>();
-  private watches = new Map<string, Watch>();
-  private source: Source | null = null;
-  private sweeper: unknown = null;
+type Seat = { l: string; v: Viewer; o: number; h: number; s: [id: string, key: string, sent: string][] };
+/** The room's deadlines that outlive a sleep (its storage, "due"): the next reconciliation read, and when a claim on screen lapses. */
+type Due = { reconcile: number; claim: number | null };
+/** One followed value while the object is awake: the last read (the JSON sent, or the failure), and its read or subscription. */
+type Watch = { json: string | null; failed: string | null; stop: (() => void) | null; reading: boolean; again: boolean };
 
-  constructor(
-    private link: string,
-    private openSource: () => Source,
-    private stillAllowed: (viewer: Viewer) => Promise<boolean>,
-    private clock: Clock = realClock,
-  ) {}
+const isSeat = (value: unknown): value is Seat =>
+  isObject(value) && typeof value.l === "string" && isObject(value.v) && typeof value.v.sub === "string" && typeof value.o === "number" && typeof value.h === "number" && Array.isArray(value.s);
 
-  get size(): number {
-    return this.seats.size;
+/** A short hash of what a page was sent (cyrb53): equal values hash equal, so a read that changed nothing sends nothing. */
+function hashOf(text: string): string {
+  let a = 0xdeadbeef;
+  let b = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 2654435761);
+    b = Math.imul(b ^ c, 1597334677);
   }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+}
 
-  join(peer: Peer, viewer: Viewer): void {
-    const wait = Math.max(RENEW_MIN_MS, viewer.exp * 1000 - this.clock.now() - RENEW_EARLY_MS);
-    const renew = this.clock.after(wait, () => this.kick(peer, 4001, "renew"));
-    this.seats.set(peer, { viewer, heard: this.clock.now(), renew, subs: new Map() });
-    if (this.sweeper === null) this.sweeper = this.clock.every(SWEEP_MS, () => void this.sweep());
-  }
+/** When a seat's socket ends so its page renews: a minute before the token runs out, never in its first seconds. */
+const renewAt = (seat: Seat) => Math.max(seat.o + RENEW_MIN_MS, seat.v.exp * 1000 - RENEW_EARLY_MS);
 
-  message(peer: Peer, text: string): void {
-    const seat = this.seats.get(peer);
-    if (seat === undefined) return;
-    seat.heard = this.clock.now();
-    let message: unknown;
-    try {
-      message = JSON.parse(text);
-    } catch {
-      return;
-    }
-    if (!isObject(message)) return;
-    if (message.type === "ping") return this.send(peer, '{"type":"pong"}');
-    if (typeof message.id !== "string" || message.id.length > 100) return;
-    if (message.type === "unsub") return this.unsubscribe(peer, seat, message.id);
-    if (message.type !== "sub") return;
-    const name = message.name;
-    if (typeof name !== "string" || !LIVE.has(name)) return this.send(peer, JSON.stringify({ type: "error", id: message.id, message: "Only the page and a version can be followed." }));
-    const version = message.version;
-    if (name === "version" && !(typeof version === "number" && Number.isInteger(version) && version > 0)) return this.send(peer, JSON.stringify({ type: "error", id: message.id, message: "version is a version's number." }));
-    const args = name === "version" ? { link: this.link, version } : { link: this.link };
-    const key = name === "version" ? `version:${String(version)}` : "page";
-    // One id per thing followed: asked again under another id, that id takes it over (the store's watch stays);
-    // an id moved to something else lets go of what it followed.
-    for (const [id, held] of [...seat.subs]) {
-      if (held === key && id !== message.id) seat.subs.delete(id);
-      else if (id === message.id && held !== key) this.unsubscribe(peer, seat, id);
-    }
-    if (!seat.subs.has(message.id) && seat.subs.size >= MAX_SUBS) return this.send(peer, JSON.stringify({ type: "error", id: message.id, message: "Too many things followed on one page." }));
-    seat.subs.set(message.id, key);
-    let watch = this.watches.get(key);
-    if (watch === undefined) {
-      const made: Watch = { key, name, args, json: null, failed: null, stop: () => {}, peers: new Map() };
-      this.watches.set(key, made);
-      watch = made;
-      this.source ??= this.openSource();
-      made.stop = this.source.watch(name, args, (value) => this.changed(made, value), (failed) => this.failed(made, failed));
-    }
-    watch.peers.set(peer, message.id);
-    // Read on subscribe: what the store last said, at once; else it comes with the store's first answer.
-    if (watch.json !== null) this.send(peer, `{"type":"value","id":${JSON.stringify(message.id)},"value":${watch.json}}`);
-    else if (watch.failed !== null) this.send(peer, JSON.stringify({ type: "error", id: message.id, message: watch.failed }));
+/** The earliest claim on screen that lapses after `now` (a note's `working.until`, review-page.ts `liveNotes`). */
+function claimAt(value: unknown, now: number): number | null {
+  if (!isObject(value) || !Array.isArray(value.notes)) return null;
+  let next: number | null = null;
+  for (const note of value.notes) {
+    const until = isObject(note) && isObject(note.working) && typeof note.working.until === "number" ? note.working.until : null;
+    if (until !== null && until > now && (next === null || until < next)) next = until;
   }
-
-  /** A write changed the review: the source reads again (D1's; Convex's subscription hears of its own writes). */
-  reread(): void {
-    this.source?.changed?.();
-  }
-
-  /** The store changed (the backend state flipped): every watch moves to a source opened anew. */
-  reopen(): void {
-    if (this.source === null) return;
-    this.source.close();
-    const source = this.openSource();
-    this.source = source;
-    for (const watch of this.watches.values()) watch.stop = source.watch(watch.name, watch.args, (value) => this.changed(watch, value), (failed) => this.failed(watch, failed));
-  }
-
-  leave(peer: Peer): void {
-    const seat = this.seats.get(peer);
-    if (seat === undefined) return;
-    this.seats.delete(peer);
-    this.clock.cancel(seat.renew);
-    for (const id of [...seat.subs.keys()]) this.unsubscribe(peer, seat, id);
-    if (this.seats.size === 0) {
-      if (this.sweeper !== null) this.clock.stop(this.sweeper);
-      this.sweeper = null;
-      this.source?.close();
-      this.source = null;
-    }
-  }
-
-  private unsubscribe(peer: Peer, seat: Seat, id: string): void {
-    const key = seat.subs.get(id);
-    seat.subs.delete(id);
-    if (key === undefined) return;
-    const watch = this.watches.get(key);
-    if (watch === undefined) return;
-    watch.peers.delete(peer);
-    if (watch.peers.size === 0) {
-      watch.stop();
-      this.watches.delete(key);
-    }
-  }
-
-  private changed(watch: Watch, value: unknown): void {
-    if (this.watches.get(watch.key) !== watch) return;
-    const text = JSON.stringify(value ?? null);
-    if (text === watch.json && watch.failed === null) return;
-    watch.json = text;
-    watch.failed = null;
-    for (const [peer, id] of watch.peers) this.send(peer, `{"type":"value","id":${JSON.stringify(id)},"value":${text}}`);
-  }
-
-  private failed(watch: Watch, message: string): void {
-    if (this.watches.get(watch.key) !== watch) return;
-    watch.failed = message;
-    for (const [peer, id] of watch.peers) this.send(peer, JSON.stringify({ type: "error", id, message }));
-  }
-
-  private send(peer: Peer, text: string): void {
-    try {
-      peer.send(text);
-    } catch {
-      // Gone without a close: let it go as if it had closed.
-      this.leave(peer);
-    }
-  }
-
-  private kick(peer: Peer, code: number, reason: string): void {
-    this.leave(peer);
-    try {
-      peer.close(code, reason);
-    } catch {
-      // Already closed.
-    }
-  }
-
-  /** Quiet sockets closed, and anyone cut off since they connected. */
-  async sweep(): Promise<void> {
-    const now = this.clock.now();
-    for (const [peer, seat] of [...this.seats]) {
-      if (now - seat.heard > QUIET_MS) {
-        this.kick(peer, 4000, "quiet");
-        continue;
-      }
-      let allowed = true;
-      try {
-        allowed = await this.stillAllowed(seat.viewer);
-      } catch {
-        // The cut-offs couldn't be read: the token's own expiry still ends the socket.
-      }
-      if (!allowed && this.seats.has(peer)) this.kick(peer, 4003, "signed out");
-    }
-  }
+  return next;
 }
 
 /** Convex's own subscription, as the site: one client per review while anyone has it open. */
@@ -471,137 +363,419 @@ export function convexSource(url: string, token: string): Source {
   };
 }
 
-/** How often an open page's values are read again from D1 with no write heard of (what changes by time alone); ends with the watch. */
-export const D1_POLL_MS = 15_000;
-
-/** A store's answer to one read, as `answerOf` gives it; null: not read (the store has changed since). */
-type Read = (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
+declare const WebSocketPair: { new (): { 0: unknown; 1: Socket } };
+declare const WebSocketRequestResponsePair: { new (request: string, response: string): unknown };
+const workers: Runtime = {
+  now: () => Date.now(),
+  pair() {
+    const pair = new WebSocketPair();
+    return [pair[0], pair[1]];
+  },
+  upgraded: (client) => new Response(null, { status: 101, webSocket: client } as ResponseInit),
+  autoResponse: (request, response) => new WebSocketRequestResponsePair(request, response),
+  convex: convexSource,
+};
 
 /**
- * D1's values, as the site: each watch reads at once, again when told a write changed the review, and every
- * `D1_POLL_MS`. One read at a time per watch: told again while reading, it reads once more after.
+ * One review link's live pages (`REVIEWS.idFromName(link)`), on the WebSocket Hibernation API: the runtime holds the
+ * sockets and answers pings, so between a page's messages, the relay's notices and the alarm, the object sleeps and
+ * costs nothing. Woken, it rebuilds who's here and what they follow from the sockets' attachments; the values it
+ * read are gone with the sleep, so a page subscribing then is read for at once.
+ *
+ * On D1 nothing polls: a value is read on subscribe (unless already held), after every write that changed the review
+ * (`tellReviews`), when a claim on screen lapses, and every `RECONCILE_MS` for a notice lost on the way; each read
+ * goes only to the pages it's news to. One alarm, at the next deadline, does the time-driven work: a socket's renewal
+ * (4001), and every `SWEEP_MS` the quiet (4000) and the cut off (4003). On Convex (the way back, until Dec 20) the
+ * object holds Convex's subscription, which keeps it awake as before. A flip of the backend state, seen on any
+ * wake, moves every followed value to the other store.
  */
-export function d1Source(read: Read, clock: Clock = realClock): Source {
-  const pulls = new Map<() => void, () => void>();
-  return {
-    watch(name, args, value, failed) {
-      let stopped = false;
-      let reading = false;
-      let again = false;
-      const pull = async () => {
-        if (stopped) return;
-        if (reading) {
-          again = true;
-          return;
-        }
-        reading = true;
-        try {
-          do {
-            again = false;
-            let answer: Record<string, unknown> | null;
-            try {
-              answer = await read(name, args);
-            } catch (error) {
-              answer = { status: "error", errorMessage: `D1: ${error instanceof Error ? error.message : String(error)}` };
-            }
-            if (stopped || answer === null) continue;
-            if (answer.status === "success") value(answer.value ?? null);
-            else failed(String(answer.errorMessage ?? "unknown error"));
-          } while (again && !stopped);
-        } finally {
-          reading = false;
-        }
-      };
-      const run = () => void pull();
-      const timer = clock.every(D1_POLL_MS, run);
-      const stop = () => {
-        stopped = true;
-        clock.stop(timer);
-        pulls.delete(run);
-      };
-      pulls.set(run, stop);
-      run();
-      return stop;
-    },
-    changed() {
-      for (const run of [...pulls.keys()]) run();
-    },
-    close() {
-      for (const stop of [...pulls.values()]) stop();
-    },
-  };
-}
-
-/** The Workers runtime's socket pair, as far as the object uses it. */
-type Socket = {
-  accept(): void;
-  send(text: string): void;
-  close(code?: number, reason?: string): void;
-  addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
-  addEventListener(type: "close" | "error", listener: () => void): void;
-};
-declare const WebSocketPair: { new (): { 0: Socket; 1: Socket } };
-
-/** One review link's live pages (`REVIEWS.idFromName(link)`); nothing is stored: it lives while sockets are open. */
 export class Review {
-  private room: ReviewRoom | null = null;
-  /** The store the room's source reads: D1 once the backend state is "d1", Convex otherwise (frozen included). */
-  private store: "convex" | "d1" = "convex";
+  /** Who's here: rebuilt from the sockets' attachments on the first event after waking (null until then). */
+  private seats: Map<Socket, Seat> | null = null;
+  private watches = new Map<string, Watch>();
+  /** Where values come from, as the backend state's reads say (`backendView`); null until it's been read since waking. */
+  private store: Reads | null = null;
+  private convex: Source | null = null;
+  private due: Due | null = null;
+  private work = new Set<Promise<void>>();
 
   constructor(
-    _state: unknown,
+    private state: ReviewState,
     private env: FeedbackEnv,
-  ) {}
+    private runtime: Runtime = workers,
+  ) {
+    state.setWebSocketAutoResponse(runtime.autoResponse(PING, PONG));
+  }
+
+  /** Tests: every read started has been answered and sent. */
+  async settled(): Promise<void> {
+    while (this.work.size > 0) await Promise.all([...this.work]);
+  }
 
   async fetch(request: Request): Promise<Response> {
     const link = request.headers.get("x-review-link") ?? "";
-    // A write on D1 changed the review (`tellReviews`): open pages read again.
+    // A write on D1 changed the review (`tellReviews`): open pages read again. Nobody here, nothing to read.
     if (new URL(request.url).pathname === "/changed") {
       if (link === "" || request.method !== "POST") return json(400, { error: "Through tellReviews only." });
+      if (this.room().size === 0) return new Response(null, { status: 204 });
       await this.follow();
-      this.room?.reread();
+      if (this.store === "d1") for (const key of this.followed()) this.pull(key);
       return new Response(null, { status: 204 });
     }
     const sub = request.headers.get("x-review-sub") ?? "";
     if (link === "" || sub === "" || (request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") return json(400, { error: "Through /v1/feedback/live only." });
+    const seats = this.room();
     await this.follow();
     if (this.store === "convex" && (!this.env.CONVEX_URL || !this.env.CONVEX_SERVICE_TOKEN)) return json(503, { error: "Reviews are not configured on the relay yet." });
     if (this.store === "d1" && this.env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
+    const now = this.runtime.now();
     const viewer: Viewer = { sub, iat: Number(request.headers.get("x-review-iat") ?? 0), exp: Number(request.headers.get("x-review-exp") ?? 0) };
-    this.room ??= new ReviewRoom(link, () => this.openSource(), async (who) => !(await cutOff(this.env, who.sub, who.iat, "feedback")));
-    const room = this.room;
-    const pair = new WebSocketPair();
-    const [client, server] = [pair[0], pair[1]];
-    server.accept();
-    const peer: Peer = { send: (text) => server.send(text), close: (code, reason) => server.close(code, reason) };
-    room.join(peer, viewer);
-    server.addEventListener("message", (event) => {
-      if (typeof event.data === "string") room.message(peer, event.data);
-    });
-    server.addEventListener("close", () => room.leave(peer));
-    server.addEventListener("error", () => room.leave(peer));
-    return new Response(null, { status: 101, webSocket: client } as ResponseInit);
-  }
-
-  /** The store as the backend state says now; a flip moves the open pages' watches to the new one. */
-  private async follow(): Promise<void> {
-    const store = (await backendState(this.env)) === "d1" ? "d1" : "convex";
-    if (store === this.store) return;
-    this.store = store;
-    this.room?.reopen();
-  }
-
-  private openSource(): Source {
-    const { DB: db, CONVEX_URL: url, CONVEX_SERVICE_TOKEN: token } = this.env;
-    if (this.store === "d1" && db !== undefined) {
-      return d1Source(async (name, args) => {
-        // Each poll looks at the backend state too, so a flip back (d1 to frozen) is followed without a write.
-        await this.follow();
-        if (this.store !== "d1") return null;
-        return answerOf(`reviewPage:${name}`, "query", livePortCtx(db, ""), args);
-      });
+    const [client, server] = this.runtime.pair();
+    this.state.acceptWebSocket(server);
+    const seat: Seat = { l: link, v: viewer, o: now, h: now, s: [] };
+    server.serializeAttachment(seat);
+    const first = seats.size === 0;
+    seats.set(server, seat);
+    if (first) {
+      this.due = { reconcile: now + RECONCILE_MS, claim: null };
+      await this.state.storage.put("due", this.due);
     }
-    if (!url || !token) throw new Error("Reviews are not configured on the relay yet.");
-    return convexSource(url, token);
+    await this.schedule(false);
+    return this.runtime.upgraded(client);
+  }
+
+  async webSocketMessage(socket: Socket, data: string | ArrayBuffer): Promise<void> {
+    if (typeof data !== "string") return;
+    const seat = this.room().get(socket);
+    if (seat === undefined) return;
+    seat.h = this.runtime.now();
+    let message: unknown;
+    try {
+      message = JSON.parse(data);
+    } catch {
+      return this.keep(socket, seat);
+    }
+    if (!isObject(message)) return this.keep(socket, seat);
+    // A ping the runtime didn't answer itself (sent some other way than the page's own).
+    if (message.type === "ping") {
+      this.keep(socket, seat);
+      return this.send(socket, PONG);
+    }
+    if (typeof message.id !== "string" || message.id.length > 100) return this.keep(socket, seat);
+    const id = message.id;
+    // Woken by this message: the store as it is now (on Convex, its subscriptions open again).
+    await this.follow();
+    if (!this.room().has(socket)) return;
+    if (message.type === "unsub") {
+      this.unsubscribe(seat, id);
+      return this.keep(socket, seat);
+    }
+    if (message.type !== "sub") return this.keep(socket, seat);
+    const name = message.name;
+    if (typeof name !== "string" || !LIVE.has(name)) return this.send(socket, JSON.stringify({ type: "error", id, message: "Only the page and a version can be followed." }));
+    const version = message.version;
+    if (name === "version" && !(typeof version === "number" && Number.isInteger(version) && version > 0)) return this.send(socket, JSON.stringify({ type: "error", id, message: "version is a version's number." }));
+    const key = name === "version" ? `version:${String(version)}` : "page";
+    // One id per thing followed: asked again under another id, that id takes it over (the store's watch stays);
+    // an id moved to something else lets go of what it followed.
+    seat.s = seat.s.filter(([held, heldKey]) => !(heldKey === key && held !== id));
+    if (seat.s.some(([held, heldKey]) => held === id && heldKey !== key)) this.unsubscribe(seat, id);
+    let entry = seat.s.find(([held]) => held === id);
+    if (entry === undefined) {
+      if (seat.s.length >= MAX_SUBS) {
+        this.keep(socket, seat);
+        return this.send(socket, JSON.stringify({ type: "error", id, message: "Too many things followed on one page." }));
+      }
+      entry = [id, key, ""];
+      seat.s.push(entry);
+    }
+    // Read on subscribe: what the store last said, at once; else it comes with the store's first answer.
+    const watch = this.watches.get(key);
+    if (watch?.json != null) {
+      entry[2] = hashOf(watch.json);
+      this.send(socket, `{"type":"value","id":${JSON.stringify(id)},"value":${watch.json}}`);
+    } else if (watch?.failed != null) {
+      entry[2] = `!${hashOf(watch.failed)}`;
+      this.send(socket, JSON.stringify({ type: "error", id, message: watch.failed }));
+    } else {
+      // Not sent anything yet: the read under way (or the subscription's first value) reaches it.
+      entry[2] = "";
+      if (this.store !== "d1") this.watch(key);
+      else if (watch?.reading !== true) this.pull(key);
+    }
+    this.keep(socket, seat);
+  }
+
+  async webSocketClose(socket: Socket): Promise<void> {
+    this.room();
+    await this.leave(socket);
+    try {
+      socket.close(1000, "closed");
+    } catch {
+      // The runtime answered the close itself.
+    }
+  }
+
+  async webSocketError(socket: Socket): Promise<void> {
+    this.room();
+    await this.leave(socket);
+  }
+
+  /** The next deadline: renewals, then every `SWEEP_MS` the quiet and the cut off, a lapsed claim, and the reconciliation read. */
+  async alarm(): Promise<void> {
+    const seats = this.room();
+    if (seats.size === 0) return;
+    await this.follow();
+    const now = this.runtime.now();
+    for (const [socket, seat] of [...seats]) {
+      if (renewAt(seat) <= now) await this.kick(socket, 4001, "renew");
+      else if (now - this.heard(socket, seat) > QUIET_MS) await this.kick(socket, 4000, "quiet");
+    }
+    await Promise.all(
+      [...seats].map(async ([socket, seat]) => {
+        let allowed = true;
+        try {
+          allowed = !(await cutOff(this.env, seat.v.sub, seat.v.iat, "feedback"));
+        } catch {
+          // The cut-offs couldn't be read: the token's own expiry still ends the socket.
+        }
+        if (!allowed && seats.has(socket)) await this.kick(socket, 4003, "signed out");
+      }),
+    );
+    if (seats.size === 0) return;
+    const due = await this.dueOf();
+    const reconcile = due.reconcile <= now;
+    const lapsed = due.claim !== null && due.claim <= now;
+    if (reconcile || lapsed) {
+      if (this.store === "d1") for (const key of this.followed()) if (reconcile || key === "page") this.pull(key);
+      this.due = { reconcile: reconcile ? now + RECONCILE_MS : due.reconcile, claim: lapsed ? null : due.claim };
+      await this.state.storage.put("due", this.due);
+    }
+    await this.schedule(true);
+  }
+
+  /** Who's here, rebuilt from the sockets' attachments after a sleep. */
+  private room(): Map<Socket, Seat> {
+    if (this.seats !== null) return this.seats;
+    const seats = new Map<Socket, Seat>();
+    for (const socket of this.state.getWebSockets()) {
+      const seat = socket.deserializeAttachment();
+      if (isSeat(seat)) seats.set(socket, seat);
+    }
+    this.seats = seats;
+    return seats;
+  }
+
+  /** Each followed key, once. */
+  private followed(): Set<string> {
+    const keys = new Set<string>();
+    for (const seat of this.room().values()) for (const [, key] of seat.s) keys.add(key);
+    return keys;
+  }
+
+  private linkOf(): string {
+    for (const seat of this.room().values()) return seat.l;
+    return "";
+  }
+
+  private query(key: string): { name: string; args: Record<string, unknown> } {
+    const link = this.linkOf();
+    return key === "page" ? { name: "page", args: { link } } : { name: "version", args: { link, version: Number(key.slice("version:".length)) } };
+  }
+
+  private watchOf(key: string): Watch {
+    let watch = this.watches.get(key);
+    if (watch === undefined) {
+      watch = { json: null, failed: null, stop: null, reading: false, again: false };
+      this.watches.set(key, watch);
+    }
+    return watch;
+  }
+
+  /**
+   * The store as the backend state's reads say now (A2: frozen from D1 still reads D1). A flip moves every followed
+   * value: Convex's subscription opened for each, or each read from D1. The first look after waking only opens
+   * Convex's (D1's values are read when they're needed).
+   */
+  private async follow(): Promise<void> {
+    const reads = (await backendView(this.env)).reads;
+    if (reads === this.store) return;
+    const flipped = this.store !== null;
+    this.store = reads;
+    this.convex?.close();
+    this.convex = null;
+    for (const watch of this.watches.values()) watch.stop?.();
+    this.watches.clear();
+    for (const key of this.followed()) {
+      if (reads === "convex") this.watch(key);
+      else if (flipped) this.pull(key);
+    }
+  }
+
+  /** Convex: the value's subscription, opened once and shared by every page following it. */
+  private watch(key: string): void {
+    const watch = this.watchOf(key);
+    if (watch.stop !== null) return;
+    const { CONVEX_URL: url, CONVEX_SERVICE_TOKEN: token } = this.env;
+    if (!url || !token) return this.deliver(key, watch, { failed: "Reviews are not configured on the relay yet." });
+    this.convex ??= this.runtime.convex(url, token);
+    const { name, args } = this.query(key);
+    watch.stop = this.convex.watch(
+      name,
+      args,
+      (value) => this.deliver(key, watch, { value }),
+      (failed) => this.deliver(key, watch, { failed }),
+    );
+  }
+
+  /** D1: the value read now; told again while reading, it's read once more after (never two reads of one value at once). */
+  private pull(key: string): void {
+    const watch = this.watchOf(key);
+    if (watch.reading) {
+      watch.again = true;
+      return;
+    }
+    const db = this.env.DB;
+    if (db === undefined) return this.deliver(key, watch, { failed: "This relay has no D1 database bound." });
+    watch.reading = true;
+    const { name, args } = this.query(key);
+    const reading = (async () => {
+      try {
+        do {
+          watch.again = false;
+          let answer: Record<string, unknown>;
+          try {
+            answer = await answerOf(`reviewPage:${name}`, "query", livePortCtx(db, ""), args);
+          } catch (error) {
+            answer = { status: "error", errorMessage: `D1: ${error instanceof Error ? error.message : String(error)}` };
+          }
+          if (this.store !== "d1" || this.watches.get(key) !== watch) return;
+          if (answer.status === "success") this.deliver(key, watch, { value: answer.value ?? null });
+          else this.deliver(key, watch, { failed: String(answer.errorMessage ?? "unknown error") });
+        } while (watch.again);
+      } finally {
+        watch.reading = false;
+      }
+    })();
+    this.track(reading);
+  }
+
+  /** A value read (or its failure): kept, and sent to each page following it that wasn't sent it already. */
+  private deliver(key: string, watch: Watch, read: { value: unknown } | { failed: string }): void {
+    if (this.watches.get(key) !== watch) return;
+    const text = "value" in read ? JSON.stringify(read.value ?? null) : null;
+    watch.json = text;
+    watch.failed = "failed" in read ? read.failed : null;
+    const mark = text !== null ? hashOf(text) : `!${hashOf(watch.failed ?? "")}`;
+    for (const [socket, seat] of [...this.room()]) {
+      let changed = false;
+      for (const entry of seat.s) {
+        if (entry[1] !== key || entry[2] === mark) continue;
+        entry[2] = mark;
+        changed = true;
+        this.send(socket, text !== null ? `{"type":"value","id":${JSON.stringify(entry[0])},"value":${text}}` : JSON.stringify({ type: "error", id: entry[0], message: watch.failed }));
+      }
+      if (changed && this.room().has(socket)) this.keep(socket, seat);
+    }
+    if (key === "page" && "value" in read && this.store === "d1") this.track(this.claimLapses(claimAt(read.value, this.runtime.now())));
+  }
+
+  /** When the page on screen shows a claim, the alarm comes when it lapses, so the page shows it lapsed. */
+  private async claimLapses(at: number | null): Promise<void> {
+    const due = await this.dueOf();
+    if (due.claim === at) return;
+    this.due = { ...due, claim: at };
+    await this.state.storage.put("due", this.due);
+    await this.schedule(false);
+  }
+
+  private async dueOf(): Promise<Due> {
+    this.due ??= (await this.state.storage.get<Due>("due")) ?? { reconcile: this.runtime.now() + RECONCILE_MS, claim: null };
+    return this.due;
+  }
+
+  /** The alarm at the room's next deadline (`force`: set even if one is due sooner, as the alarm that ran has gone); none with nobody here. */
+  private async schedule(force: boolean): Promise<void> {
+    const seats = this.room();
+    if (seats.size === 0) return this.state.storage.deleteAlarm();
+    const due = await this.dueOf();
+    let next = Math.min(this.runtime.now() + SWEEP_MS, due.reconcile, due.claim ?? Infinity);
+    for (const seat of seats.values()) next = Math.min(next, renewAt(seat));
+    if (!force) {
+      const set = await this.state.storage.getAlarm();
+      if (set !== null && set <= next) return;
+    }
+    await this.state.storage.setAlarm(next);
+  }
+
+  /** When a socket was last heard from: its own messages, or the last ping the runtime answered for it. */
+  private heard(socket: Socket, seat: Seat): number {
+    const pinged = this.state.getWebSocketAutoResponseTimestamp(socket)?.getTime() ?? 0;
+    return Math.max(seat.h, pinged);
+  }
+
+  private unsubscribe(seat: Seat, id: string): void {
+    const entry = seat.s.find(([held]) => held === id);
+    seat.s = seat.s.filter(([held]) => held !== id);
+    if (entry !== undefined) this.release(entry[1]);
+  }
+
+  /** A value nobody follows any more: its subscription stopped and what was read of it let go. */
+  private release(key: string): void {
+    if (this.followed().has(key)) return;
+    this.watches.get(key)?.stop?.();
+    this.watches.delete(key);
+  }
+
+  private async leave(socket: Socket): Promise<void> {
+    const seats = this.room();
+    const seat = seats.get(socket);
+    if (seat === undefined) return;
+    seats.delete(socket);
+    // Not rebuilt into the room after a sleep while the runtime still holds it closing.
+    try {
+      socket.serializeAttachment(null);
+    } catch {
+      // Closed already.
+    }
+    for (const [, key] of seat.s) this.release(key);
+    if (seats.size === 0) {
+      this.convex?.close();
+      this.convex = null;
+      this.watches.clear();
+      await this.state.storage.deleteAlarm();
+    }
+  }
+
+  private async kick(socket: Socket, code: number, reason: string): Promise<void> {
+    await this.leave(socket);
+    try {
+      socket.close(code, reason);
+    } catch {
+      // Already closed.
+    }
+  }
+
+  /** The seat written back to its socket, so it outlives the next sleep. */
+  private keep(socket: Socket, seat: Seat): void {
+    try {
+      socket.serializeAttachment(seat);
+    } catch {
+      // Closed meanwhile.
+    }
+  }
+
+  private send(socket: Socket, text: string): void {
+    try {
+      socket.send(text);
+    } catch {
+      // Gone without a close: let it go as if it had closed.
+      this.track(this.leave(socket));
+    }
+  }
+
+  private track(work: Promise<void>): void {
+    const done = work.catch((error: unknown) => console.log(JSON.stringify({ review: "work failed", error: error instanceof Error ? error.message : String(error) }))).finally(() => this.work.delete(done));
+    this.work.add(done);
   }
 }

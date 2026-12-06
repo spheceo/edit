@@ -1,8 +1,8 @@
 // Reviews on D1, wired into the relay (D1_REWRITE.md, step 3, the reviews area): Edit's and the review site's
 // review calls answered by the ports (apps/relay/src/db/ports/reviews.ts, review-page.ts) once the backend state is
 // "d1" and by Convex before it, a reviewer's write signed as their token says, every write that changed a review told
-// to that link's `Review` object, the object's pages read from D1 (at once, on a notice, on its poll) and moved to the
-// other store on a flip, two writes racing for one review's counters both landing (the guarded batch's retry), and a
+// to that link's `Review` object (its pages: relay-review-object.test.ts), the site's reads from D1 while frozen on the
+// way back, two writes racing for one review's counters both landing (the guarded batch's retry), and a
 // write landing between a call's reads making it read again, so it answers from one moment as Convex's did.
 // The ports' answers against Convex's own are the scenarios' (scripts/d1/scenarios/review*.ts).
 
@@ -17,7 +17,7 @@ import { local, type Local } from "../../../relay/src/db/local";
 import { livePortCtx, type PortIdentity } from "../../../relay/src/db/port-kit";
 import { answerOf } from "../../../relay/src/db/ports";
 import { SCHEMA } from "../../../relay/src/db/rows";
-import { d1Source, D1_POLL_MS, ReviewRoom, SERVICE_HEADER, type Clock, type Peer, type Source } from "../../../relay/src/feedback";
+import { SERVICE_HEADER } from "../../../relay/src/feedback";
 import relay, { type Env } from "../../../relay/src/index";
 
 const ISSUER = "https://accounts.spheceo.com";
@@ -68,9 +68,6 @@ function reviewObjects() {
   };
   return { told, namespace };
 }
-
-/** Lets the D1 reads a source started run (Miniflare answers on its own loop). */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 150));
 
 describe("reviews on D1, through the relay", () => {
   let d1: Local;
@@ -192,74 +189,6 @@ describe("reviews on D1, through the relay", () => {
     expect(await (await siteCall(env, "version", { link: shared.token, version: 1 })).json()).toMatchObject({ status: "success" });
     expect((await siteCall(env, "note", { link: shared.token, text: "hi", general: true }, RIA)).status).toBe(503);
     expect(upstream).not.toHaveBeenCalled();
-  });
-
-  it("the Review object's pages read from D1: at once, again on each notice, on the poll, never two reads of one watch at once", async () => {
-    const ctx = livePortCtx(d1.db, "");
-    const { token: link } = (await answerOf("reviews:publish", "mutation", ctx, { app: "edit", sourceId: "p-live", title: "Cut", kind: "video", key: "edit/reviews/p-live/v1/video.mp4", meta: null })).value as { token: string };
-    const timers: (() => void)[] = [];
-    const clock: Clock = { now: () => Date.now(), after: () => 0, cancel: () => {}, every: (ms, run) => (ms === D1_POLL_MS ? timers.push(run) : 0), stop: (timer) => void (typeof timer === "number" && timer > 0 && (timers[timer - 1] = () => {})) };
-    let reads = 0;
-    let open = 0;
-    const read = async (name: string, args: Record<string, unknown>) => {
-      reads++;
-      open++;
-      expect(open).toBe(1);
-      try {
-        return await answerOf(`reviewPage:${name}`, "query", livePortCtx(d1.db, ""), args);
-      } finally {
-        open--;
-      }
-    };
-    const room = new ReviewRoom(link, () => d1Source(read, clock), async () => true, clock);
-    const sent: string[] = [];
-    const peer: Peer = { send: (text) => void sent.push(text), close: () => {} };
-    room.join(peer, { sub: "person-r", iat: 0, exp: Math.floor(Date.now() / 1000) + 3600 });
-    room.message(peer, JSON.stringify({ type: "sub", id: "p", name: "page" }));
-    await settle();
-    const values = () => sent.filter((text) => text.startsWith('{"type":"value"')).map((text) => JSON.parse(text) as { value: { notes: unknown[] } });
-    expect(values().map((one) => one.value.notes.length)).toEqual([0]);
-    const identity: PortIdentity = { issuer: ISSUER, subject: "person-r", app_id: "feedback", name: "Ria" };
-    await answerOf("reviewPage:note", "mutation", { ...livePortCtx(d1.db, ""), identity }, { link, text: "Too long", general: true });
-    // Told three times while reading: one more read after, not three at once.
-    room.reread();
-    room.reread();
-    room.reread();
-    await settle();
-    expect(values().map((one) => one.value.notes.length)).toEqual([0, 1]);
-    expect(reads).toBeLessThanOrEqual(3);
-    // The poll reads again; nothing changed, so nothing is sent.
-    const before = reads;
-    for (const run of timers) run();
-    await settle();
-    expect(reads).toBe(before + 1);
-    expect(values()).toHaveLength(2);
-    // The last page gone: the watch and its poll stop.
-    room.leave(peer);
-    for (const run of timers) run();
-    await settle();
-    expect(reads).toBe(before + 1);
-  });
-
-  it("a flip moves the open pages' watches to the other store's source", () => {
-    const opened: { name: string; closed: boolean; watched: string[] }[] = [];
-    const sourceOf = (name: string): Source => {
-      const made = { name, closed: false, watched: [] as string[] };
-      opened.push(made);
-      return { watch: (what, _args, value) => (made.watched.push(what), value({ from: name }), () => {}), close: () => void (made.closed = true) };
-    };
-    let store = "d1";
-    const room = new ReviewRoom("L", () => sourceOf(store), async () => true);
-    const sent: string[] = [];
-    const peer: Peer = { send: (text) => void sent.push(text), close: () => {} };
-    room.join(peer, { sub: "s", iat: 0, exp: Math.floor(Date.now() / 1000) + 3600 });
-    room.message(peer, JSON.stringify({ type: "sub", id: "p", name: "page" }));
-    room.message(peer, JSON.stringify({ type: "sub", id: "v", name: "version", version: 2 }));
-    store = "convex";
-    room.reopen();
-    expect(opened.map((one) => [one.name, one.closed, one.watched])).toEqual([["d1", true, ["page", "version"]], ["convex", false, ["page", "version"]]]);
-    expect(sent.filter((text) => text.includes('"from":"convex"'))).toHaveLength(2);
-    room.leave(peer);
   });
 
   it("two notes racing for one review both land: one guarded batch loses, runs again, and the counters hold", async () => {

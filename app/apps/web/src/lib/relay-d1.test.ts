@@ -13,11 +13,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { bodyRefused } from "../../../relay/src/authz";
-import { PAUSED_MESSAGE } from "../../../relay/src/cloud";
+import { backendOf } from "../../../relay/src/backend/index";
+import { forgetProjects, PAUSED_MESSAGE, sweepUploads } from "../../../relay/src/cloud";
 import { Backend, backendState, forgetBackend, STATE_MS, type BackendNamespace, type Kept } from "../../../relay/src/db/backend";
 import { attach, attachRefusal, ATTACH_MS, bodyKey, ORPHAN_MS, storedBody, sweepBodies, UPLOAD_MS, uploadUrl, type BodyStore } from "../../../relay/src/db/bodies";
 import { differences, float, read, stringify } from "../../../relay/src/db/cjson";
-import { afterChange } from "../../../relay/src/db/d1";
+import { afterChange, type D1 } from "../../../relay/src/db/d1";
+import { TRIES } from "../../../relay/src/db/occ";
 import { decode, encode, newId } from "../../../relay/src/db/ids";
 import { local, type Local } from "../../../relay/src/db/local";
 import type { PortCtx } from "../../../relay/src/db/port-kit";
@@ -32,6 +34,7 @@ import { readSnapshot, sha256 } from "../../../../scripts/d1/snapshot";
 let PERSON = "";
 let ADMIN = "";
 let NO_VIDEO = "";
+let INTERROGATION = "";
 beforeAll(async () => {
   const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
   useKeys(createLocalJWKSet({ keys: [{ ...(await exportJWK(publicKey)), kid: "t1", alg: "RS256" }] }));
@@ -40,6 +43,7 @@ beforeAll(async () => {
   PERSON = await sign({ perms: ["use", "cloud", "edit.bodycam"], admin: false }, "person-t");
   ADMIN = await sign({ perms: ["use"], admin: true }, "person-a");
   NO_VIDEO = await sign({ perms: ["use", "cloud"], admin: false }, "person-n");
+  INTERROGATION = await sign({ perms: ["use", "cloud", "edit.interrogation"], admin: false }, "person-i");
   vi.spyOn(console, "log").mockImplementation(() => {});
 });
 afterAll(() => {
@@ -265,8 +269,8 @@ describe("the backend state", () => {
     expect(read).toMatchObject({ state: "convex", settledAt: null });
     // Every function the relay forwards must have a port before the backend may be d1.
     expect(read.missing).toEqual(missingPorts(forwardedFunctions()));
-    expect(read.missing).toContain("edit:commitProject");
-    expect(read.missing).not.toContain("edit:markSeen");
+    expect(read.missing.length).toBeGreaterThan(0);
+    for (const ported of ["edit:markSeen", "edit:commitProject", "edit:acquireLock", "edit:getProject"]) expect(read.missing).not.toContain(ported);
     const before = Date.now();
     const frozen = await call(ADMIN, { from: "convex", to: "frozen" });
     expect(frozen.status).toBe(200);
@@ -475,5 +479,175 @@ describe("the generic R2 routes and project bodies", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(`<ListBucketResult><Contents><Key>edit/projects/uploads/a</Key><Size>3</Size></Contents><Contents><Key>edit/media/b.mp4</Key><Size>9</Size></Contents><IsTruncated>false</IsTruncated></ListBucketResult>`)));
     const listed = (await (await call("r2/list", { prefix: "edit/" }, ADMIN)).json()) as { objects: { key: string }[] };
     expect(listed.objects.map((object) => object.key)).toEqual(["edit/media/b.mp4"]);
+  });
+});
+
+describe("projects, locks and bodies on D1", () => {
+  const LOCKS = 10_013;
+  let d1: Local;
+  beforeAll(async () => {
+    d1 = await local();
+    await d1.db.batch([["editProjects", PROJECTS], ["editLocks", LOCKS], ["_storage", STORAGE]].map(([name, number]) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
+  }, 60_000);
+  afterAll(() => d1?.dispose());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    forgetBackend();
+    forgetProjects();
+  });
+
+  /** R2 as the relay's S3 calls reach it (a PUT kept, a presigned GET answered, a DELETE dropped); Convex is only counted. */
+  const bucket = () => {
+    const objects = new Map<string, string>();
+    const convex = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async (input: string | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === "string" ? input : input.url);
+      if (!url.hostname.endsWith(".r2.cloudflarestorage.com")) {
+        convex(url.href);
+        return Response.json({ status: "success", value: null });
+      }
+      const key = decodeURIComponent(url.pathname.replace(/^\/bucket\//, ""));
+      const method = init?.method ?? "GET";
+      if (method === "PUT") objects.set(key, new TextDecoder().decode(init!.body as Uint8Array));
+      if (method === "DELETE") objects.delete(key);
+      if (method !== "GET") return new Response("", { status: 200 });
+      const found = objects.get(key);
+      return found === undefined ? new Response("", { status: 404 }) : new Response(found);
+    }));
+    return { objects, convex };
+  };
+  const onBackend = async (state: "convex" | "d1") => {
+    const { object, namespace } = backendObject();
+    if (state === "d1") {
+      await flip(object, "convex", "frozen");
+      await flip(object, "frozen", "d1");
+    }
+    return { ...R2_ENV, BACKEND: namespace, DB: d1.db } as unknown as Env;
+  };
+  type Answer = { status: string; value?: Record<string, unknown> & { token?: string; rev?: number; bodyUrl?: string }; errorData?: Record<string, unknown> };
+  const call = async (env: Env, path: string, args: Record<string, unknown>, token = PERSON) => {
+    const kind = /:(get|list)/.test(path) ? "query" : "mutation";
+    const answer = await relay.fetch(new Request("https://relay.test/v1/cloud/convex", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ kind, path, args }) }), env);
+    return { code: answer.status, ...((await answer.json()) as Answer) };
+  };
+  /** A save as every installed Edit makes it (cloud_projects.ts `push`): an upload URL, the JSON POSTed there, its storage id. */
+  const upload = async (env: Env, text: string) => {
+    const url = (await call(env, "edit:uploadUrl", {})).value as unknown as string;
+    const answer = await relay.fetch(new Request(url, { method: "POST", headers: { "content-type": "application/json" }, body: text }), env);
+    return ((await answer.json()) as { storageId: string }).storageId;
+  };
+  const commit = (env: Env, projectId: string, storageId: string, baseRev: number, lockToken?: string) =>
+    call(env, "edit:commitProject", { projectId, storageId, baseRev, name: projectId, holder: "Mac A", summary: { style: "bodycam" }, ...(lockToken === undefined ? {} : { lockToken }) });
+
+  it("two saves race from one revision: one commit wins, the other is a conflict, and an old build downloads the winner", async () => {
+    const { objects, convex } = bucket();
+    const env = await onBackend("d1");
+    const lock = await call(env, "edit:acquireLock", { projectId: "race", holder: "Mac A" });
+    const token = lock.value!.token!;
+    const first = await upload(env, '{"version":3,"rev":1}');
+    expect((await commit(env, "race", first, 0, token)).value).toEqual({ rev: 1 });
+    // Two saves from rev 1, uploaded and committed at once: each upload its own object, one commit lands.
+    const texts = ['{"version":3,"save":"a"}', '{"version":3,"save":"b"}'];
+    const ids = await Promise.all(texts.map((text) => upload(env, text)));
+    expect(ids[0]).not.toBe(ids[1]);
+    const answers = await Promise.all(ids.map((id) => commit(env, "race", id, 1, token)));
+    const won = answers.findIndex((answer) => answer.status === "success");
+    expect(won).toBeGreaterThanOrEqual(0);
+    expect(answers[won]!.value).toEqual({ rev: 2 });
+    expect(answers[1 - won]).toMatchObject({ status: "error", errorData: { code: "conflict", rev: 2 } });
+    // What every installed build does to open it: getProject, then a plain GET of its bodyUrl.
+    const got = await call(env, "edit:getProject", { projectId: "race" });
+    expect(got.value).toMatchObject({ rev: 2, lock: { holder: "Mac A" } });
+    expect(got.value!.bodyUrl).toContain(`/bucket/${bodyKey(ids[won]!)}?`);
+    expect(await (await fetch(got.value!.bodyUrl!)).text()).toBe(texts[won]);
+    // The loser's bytes were never overwritten; the replaced body's row went with the commit, its bytes kept for the way back.
+    expect(objects.get(bodyKey(ids[1 - won]!))).toBe(texts[1 - won]);
+    expect(await storedBody(d1.db, first)).toBeNull();
+    expect(objects.has(bodyKey(first))).toBe(true);
+    expect((await storedBody(d1.db, ids[won]!))?.projectId).toBe("race");
+    // Every write is in the change log, from the commit's own batch.
+    const log = (await d1.db.prepare(`SELECT "tbl", "op", "rowId" FROM "_changes" WHERE "tbl" IN ('editProjects', '_storage', 'editLocks') ORDER BY "seq"`).all<{ tbl: string; op: string; rowId: string }>()).results;
+    const ops = log.map((entry) => `${entry.tbl} ${entry.op}${entry.rowId === first ? " (first)" : entry.rowId === ids[won] ? " (winner)" : ""}`);
+    expect(ops).toEqual(expect.arrayContaining(["editLocks insert", "editProjects insert", "_storage update (first)", "editProjects update", "_storage update (winner)", "_storage delete (first)"]));
+    expect(ops.indexOf("_storage delete (first)")).toBeGreaterThan(ops.indexOf("editProjects update"));
+    expect(convex).not.toHaveBeenCalled();
+  });
+
+  it("a write whose reads changed before it wrote runs again on what's there now, as Convex retries", async () => {
+    bucket();
+    const ctx = (db: D1): PortCtx => ({ db, now: () => 1_900_000_000_000, random: (n) => crypto.getRandomValues(new Uint8Array(n)), origin: "https://relay.test" });
+    await d1.db.prepare('INSERT INTO "editLocks" ("_id", "_creationTime", "projectId", "holder", "token", "until") VALUES (?, 1.0, ?, ?, ?, ?)').bind(encode(LOCKS, bytesOf(70)), "stale", "Mac A", "token-a", 1_900_000_000_000 - 1).run();
+    // Mac A renews between Mac B's read (Mac A's lease had run out) and its write.
+    let renewed = false;
+    const racing: D1 = {
+      prepare: (sql) => d1.db.prepare(sql),
+      exec: (sql) => d1.db.exec(sql),
+      batch: async (statements) => {
+        if (!renewed && statements.length === 2) {
+          renewed = true;
+          await d1.db.prepare('UPDATE "editLocks" SET "until" = ? WHERE "projectId" = ?').bind(1_900_000_120_000, "stale").run();
+        }
+        return d1.db.batch(statements);
+      },
+    };
+    const answer = await answerOf("edit:acquireLock", "mutation", ctx(racing), { projectId: "stale", holder: "Mac B" });
+    expect(renewed).toBe(true);
+    expect(answer).toEqual({ status: "success", value: { acquired: false, heldBy: "Mac A", until: 1_900_000_120_000 } });
+    expect(await d1.db.prepare('SELECT "holder", "token" FROM "editLocks" WHERE "projectId" = ?').bind("stale").first()).toEqual({ holder: "Mac A", token: "token-a" });
+    // A guard that never holds gives up after TRIES, and nothing is written.
+    const always: D1 = { ...racing, batch: async (statements) => (statements.length === 2 ? Promise.reject(new Error("D1_ERROR: malformed JSON: SQLITE_ERROR")) : d1.db.batch(statements)) };
+    vi.spyOn(console, "error").mockImplementationOnce(() => {});
+    await expect(answerOf("edit:acquireLock", "mutation", ctx(always), { projectId: "elsewhere", holder: "Mac B" })).rejects.toThrow(`changed ${TRIES} times`);
+    expect(await d1.db.prepare('SELECT 1 FROM "editLocks" WHERE "projectId" = ?').bind("elsewhere").first()).toBeNull();
+  });
+
+  it("the relay's own project checks read D1 on d1 and Convex otherwise; internal functions answer no client", async () => {
+    const { convex } = bucket();
+    const env = await onBackend("d1");
+    const id = await upload(env, '{"version":3}');
+    expect((await commit(env, "mine", id, 0)).value).toEqual({ rev: 1 });
+    // Another kind's editor is refused by the relay itself, from D1's card.
+    const refused = await call(env, "edit:acquireLock", { projectId: "mine", holder: "Mac I", force: true }, INTERROGATION);
+    expect(refused.code).toBe(403);
+    const cards = (await backendOf(env as never)!.projects())!;
+    expect(cards.map((card) => (card as { projectId: string }).projectId)).toContain("mine");
+    expect(await backendOf(env as never)!.project("mine")).toMatchObject({ projectId: "mine", summary: { style: "bodycam" }, rev: 1 });
+    expect(convex).not.toHaveBeenCalled();
+    // On Convex, the same read goes to Convex.
+    forgetBackend();
+    await backendOf((await onBackend("convex")) as never)!.project("mine");
+    expect(convex).toHaveBeenCalledTimes(1);
+    // The sweep is internal: no client reaches it, from a port or through the relay.
+    expect(await answerOf("edit:sweepUploads", "mutation", { db: d1.db, now: Date.now, random: (n) => new Uint8Array(n), origin: "" }, {})).toMatchObject({ errorMessage: expect.stringContaining("Could not find public function") });
+    forgetBackend();
+    expect((await call(env, "edit:sweepUploads", {})).code).toBe(403);
+  });
+
+  it("takes a body Convex stored before the switch, by the id Convex gave it (the loader's copy)", async () => {
+    const { objects } = bucket();
+    const env = await onBackend("d1");
+    // As the loader copies one (scripts/d1/load.ts): Convex's id, its bytes under that id, no uploader.
+    const convexId = encode(STORAGE, bytesOf(90));
+    await d1.db.prepare('INSERT INTO "_storage" ("_id", "_creationTime", "sha256", "size", "contentType", "internalId", "key", "uploadedBy", "projectId", "attachedAt") VALUES (?, ?, ?, 15, ?, ?, ?, NULL, NULL, NULL)').bind(convexId, Date.now() - 2 * 3_600_000, "x", "application/json", "uuid-90", bodyKey(convexId)).run();
+    objects.set(bodyKey(convexId), '{"version":3.0}');
+    expect((await commit(env, "copied", convexId, 0)).value).toEqual({ rev: 1 });
+    const got = await call(env, "edit:getProject", { projectId: "copied" });
+    expect(await (await fetch(got.value!.bodyUrl!)).text()).toBe('{"version":3.0}');
+    expect(got.value).toMatchObject({ rev: 1, bodySize: 15 });
+    // An id that was never stored (uploaded to Convex after the last copy) is missing, and Edit's next save uploads here.
+    expect((await commit(env, "copied", encode(STORAGE, bytesOf(91)), 1)).errorData).toMatchObject({ code: "missing_body" });
+  });
+
+  it("sweeps day-old uploads no project kept, once a day and only on D1", async () => {
+    const { objects } = bucket();
+    const old = encode(STORAGE, bytesOf(80));
+    await d1.db.prepare('INSERT INTO "_storage" ("_id", "_creationTime", "sha256", "size", "contentType", "internalId", "key", "uploadedBy", "projectId", "attachedAt") VALUES (?, ?, ?, 2, ?, ?, ?, ?, NULL, NULL)').bind(old, Date.now() - ORPHAN_MS - 1, "x", "application/json", "uuid-80", bodyKey(old), "person-t").run();
+    objects.set(bodyKey(old), "{}");
+    expect(await sweepUploads((await onBackend("convex")) as never)).toBeNull();
+    forgetBackend();
+    const swept = await sweepUploads((await onBackend("d1")) as never);
+    expect(swept?.removed).toBeGreaterThanOrEqual(1);
+    expect(await storedBody(d1.db, old)).toBeNull();
+    expect(objects.has(bodyKey(old))).toBe(false);
   });
 });

@@ -2,13 +2,15 @@
 // the Convex function's D1 port (db/ports.ts), called as the relay itself (no person, as Convex's service token was),
 // so the relay's jobs keep Convex's contract word for word: the cleanup consumer reads due rows and settles them
 // (`cleanup:due`, `cleanup:settle`, after deleting the R2 objects, cloud.ts `emptyCleanups`), the footage sweep is
-// `footage:sweep`, the Drive copy registers with `edit:putMedia`, and the daily upload sweep is `edit:sweepUploads`,
-// followed page by page. Every write appends to D1's change log in its own batch (the log's triggers).
+// `footage:sweep`, the Drive copy registers with `edit:putMedia`, and the daily upload sweep is `edit:sweepUploads`'s
+// pages one after another (db/bodies.ts `sweepBodies`). Every write appends to D1's change log in its own batch (the
+// log's triggers).
 //
 // A function whose port isn't there yet answers as Convex does for an unknown function, which the relay treats as
 // the store not answering (`StoreUnreachable`): the state can't be "d1" until every one has a port (`missingPorts`).
 // The farm's and remote support's calls stay Convex's until the Machines object holds them (D1_REWRITE.md step 3).
 
+import { sweepBodies } from "../db/bodies";
 import type { D1 } from "../db/d1";
 import type { FileStore, PortCtx } from "../db/port-kit";
 import { answerOf } from "../db/ports";
@@ -23,9 +25,6 @@ export const relayPortCtx = (db: D1, files?: FileStore, effects?: PortCtx["effec
   ...(files === undefined ? {} : { files }),
   ...(effects === undefined ? {} : { effects }),
 });
-
-/** Upload sweep pages a run follows at most (200 files each). */
-const SWEEP_PAGES = 50;
 
 export function d1Backend(db: D1, convex: Backend | null, files?: FileStore): Backend {
   /** A port's value as the relay itself; its refusal or a missing port as `StoreUnreachable`. */
@@ -67,17 +66,8 @@ export function d1Backend(db: D1, convex: Backend | null, files?: FileStore): Ba
       await call("mutation", "edit:putMedia", { ...media, originalReady: true });
     },
     async sweepUploads() {
-      let removed = 0;
-      let args: Record<string, unknown> = {};
-      for (let page = 0; page < SWEEP_PAGES; page++) {
-        const effects: NonNullable<PortCtx["effects"]> = [];
-        const value = (await call("mutation", "edit:sweepUploads", args, relayPortCtx(db, files, effects), true)) as { removed: number };
-        removed += value.removed;
-        const next = effects.find((effect) => effect.name === "edit:sweepUploads");
-        if (next === undefined) break;
-        args = next.args;
-      }
-      return { removed };
+      if (files === undefined) throw new StoreUnreachable("D1: the upload sweep deletes bytes on R2, which this job can't reach.");
+      return { removed: (await sweepBodies(db, files, Date.now())).deleted };
     },
   };
 }

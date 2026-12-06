@@ -17,6 +17,7 @@
 import { backendState, type BackendNamespace } from "../db/backend";
 import type { D1 } from "../db/d1";
 import type { FileStore } from "../db/port-kit";
+import { projectCard, projectCards } from "../db/ports/projects";
 import { convexBackend, type ConvexEnv } from "./convex";
 import { d1Backend } from "./d1";
 
@@ -77,11 +78,28 @@ export interface Backend {
   sweepUploads(): Promise<{ removed: number } | null>;
 }
 
-export type BackendEnv = ConvexEnv;
+export type BackendEnv = ConvexEnv & { DB?: D1; BACKEND?: BackendNamespace };
 
-/** The store this relay talks to, or null when none is set up (a relay under `wrangler dev` with no secrets). */
+/**
+ * The store this relay talks to, or null when none is set up (a relay under `wrangler dev` with no secrets). What's
+ * been ported reads the backend state on each call and answers from D1 while it's "d1" (db/ports/), Convex otherwise:
+ * so far a project's card and the projects' list (the cloud routes' access checks, cloud.ts `projectRow`).
+ */
 export function backendOf(env: BackendEnv): Backend | null {
-  return env.CONVEX_URL ? convexBackend(env) : null;
+  if (!env.CONVEX_URL) return null;
+  const convex = convexBackend(env);
+  const db = env.DB;
+  if (db === undefined) return convex;
+  const onD1 = async () => (await backendState(env)) === "d1";
+  return {
+    ...convex,
+    async project(projectId) {
+      return (await onD1()) ? projectCard(db, projectId) : convex.project(projectId);
+    },
+    async projects() {
+      return (await onD1()) ? projectCards(db) : convex.projects();
+    },
+  };
 }
 
 /**

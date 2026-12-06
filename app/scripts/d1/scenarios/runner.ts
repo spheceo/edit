@@ -1,13 +1,14 @@
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
+import { receiveUpload, UPLOAD_ROUTE, type BodyStore } from "../../../apps/relay/src/db/bodies";
 import { stringify } from "../../../apps/relay/src/db/cjson";
 import type { D1 } from "../../../apps/relay/src/db/d1";
 import { decode, encode } from "../../../apps/relay/src/db/ids";
 import { local } from "../../../apps/relay/src/db/local";
 import type { Effect, PortCaller, PortCtx } from "../../../apps/relay/src/db/port-kit";
 import { answerOf } from "../../../apps/relay/src/db/ports";
-import { insertOf, lineOf, rowOf, SCHEMA } from "../../../apps/relay/src/db/rows";
+import { insertOf, lineOf, rowOf, SCHEMA, tableOf } from "../../../apps/relay/src/db/rows";
 import { needAccounts } from "../paths";
 
 /**
@@ -35,7 +36,24 @@ import { needAccounts } from "../paths";
  *   side makes is the token the other makes;
  * - the clock: each step runs at its own time (`wait` after the last, a
  *   second by default), Date.now in Convex, `ctx.now()` in a port.
- * - the service token is added for Convex (the relay's), never for a port.
+ * - the service token is added for Convex (the relay's), never for a port,
+ *   nor for an internal function (`internal`, the relay's own work on D1).
+ *
+ * Project bodies (D1_REWRITE.md, "Project bodies"):
+ * - `upload(step, text)` POSTs a body to the upload URL that step answered:
+ *   Convex's storage (`ctx.storage.store`, as its upload URL does), and the
+ *   relay's upload route on D1 (bodies.ts `receiveUpload`), each answering
+ *   `{storageId}`;
+ * - `ref(step, …path)` is a value from an earlier step's answer, each side's
+ *   own (a storage id is a different string on each);
+ * - an upload URL is compared as one, and a download link (`bodyUrl`) by what
+ *   it downloads on its own side: `{download: <text>}`, so a scenario proves
+ *   which body each side serves;
+ * - `_storage` among the tables compares the stored files with their bytes
+ *   (D1's rows, its bytes on R2), not their internal ids.
+ *
+ * `patch(table, match, set)` is a change from outside the area being ported
+ * (the footage sweep marking a project), made the same way on both sides.
  *
  * Needs the accounts repo beside this checkout, with its dependencies
  * installed (`bun install` there).
@@ -52,7 +70,52 @@ export type Step = {
   /** Milliseconds since the step before (1000 when not said). */
   wait?: number;
   note?: string;
+  /** Convex's internal function (no service token; on D1 the relay's own call). */
+  internal?: boolean;
+  /** POST `body` to the upload URL step `from` (1-based) answered. */
+  upload?: { from: number; body: string; contentType?: string };
+  /** A change from outside: the row of `table` whose fields are `match` gets `set` (undefined: the field removed). */
+  patch?: { table: string; match: Record<string, unknown>; set: Record<string, unknown> };
 };
+
+/** A value from step `step`'s answer (1-based), at `path`: each side's own. */
+export const ref = (step: number, ...path: string[]) => ({ $ref: [step, ...path] });
+
+/** An upload of `body` to the URL step `from` answered. */
+export const upload = (from: number, body: string, step: Partial<Step> & { as?: Caller } = {}): Step => ({ as: null, call: "(upload)", ...step, upload: { from, body, contentType: "application/json" } });
+
+/** A change from outside the area, the same on both sides. */
+export const patch = (table: string, match: Record<string, unknown>, set: Record<string, unknown>, step: Partial<Step> = {}): Step => ({ as: null, call: `(patch ${table})`, ...step, patch: { table, match, set } });
+
+/** `args` with each `ref` replaced by this side's value. */
+function resolved(args: Record<string, unknown>, raws: unknown[]): Record<string, unknown> {
+  const one = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(one);
+    if (value !== null && typeof value === "object") {
+      const at = (value as { $ref?: unknown }).$ref;
+      if (Array.isArray(at)) {
+        const [step, ...path] = at as [number, ...string[]];
+        return path.reduce<unknown>((got, key) => (got !== null && typeof got === "object" ? (got as Record<string, unknown>)[key] : undefined), raws[step - 1]);
+      }
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, one(item)]));
+    }
+    return value;
+  };
+  return one(args) as Record<string, unknown>;
+}
+
+/** Each string in an answer that `link` knows (an upload URL, a download link) as what it stands for on this side. */
+async function linksIn(value: unknown, link: (url: string) => Promise<unknown> | null): Promise<unknown> {
+  if (typeof value === "string") return (await link(value)) ?? value;
+  if (Array.isArray(value)) return Promise.all(value.map((item) => linksIn(item, link)));
+  if (value !== null && typeof value === "object") return Object.fromEntries(await Promise.all(Object.entries(value).map(async ([key, item]) => [key, await linksIn(item, link)] as const)));
+  return value;
+}
+
+const UPLOAD_URL = "(an upload URL)";
+
+/** An upload's content type as both sides are sent it: as a Blob says it (Bun adds the charset), which is what Convex's storage keeps. */
+const sentType = (contentType: string | undefined) => (contentType === undefined ? undefined : new Blob([], { type: contentType }).type || undefined);
 
 export type Scenario = {
   name: string;
@@ -166,19 +229,65 @@ export async function onConvex(s: Scenario): Promise<Run> {
       for (const [table, rows] of Object.entries(s.seed ?? {})) for (const row of rows) await ctx.db.insert(table, row);
     });
     const outcomes: Outcome[] = [];
+    const raws: unknown[] = [];
     const times = timesOf(s);
+    const STORAGE_URL = "https://some-deployment.convex.cloud/api/storage/";
+    // convex-test's file link is its sha256 (base64); what it downloads is the file with that hash.
+    const link = (url: string) => {
+      if (url.startsWith(`${STORAGE_URL}upload?`)) return Promise.resolve(UPLOAD_URL);
+      if (!url.startsWith(STORAGE_URL)) return null;
+      const sha = url.slice(STORAGE_URL.length);
+      return t.run(async (ctx) => {
+        const file = ((await ctx.db.system.query("_storage").collect()) as { _id: string; sha256: string }[]).find((one) => one.sha256 === sha);
+        const blob = file === undefined ? null : await ctx.storage.get(file._id);
+        return { download: blob === null ? null : await blob.text() };
+      });
+    };
     for (const [i, step] of s.steps.entries()) {
       clock = times[i];
-      const reference = makeFunctionReference(step.call);
-      const args = { ...argsOf(step), token: SERVICE_TOKEN };
+      let raw: unknown = undefined;
       try {
-        outcomes.push({ value: (await (kindOf(step) === "query" ? t.query(reference, args) : t.mutation(reference, args))) ?? null });
+        if (step.upload !== undefined) {
+          const url = raws[step.upload.from - 1];
+          if (typeof url !== "string" || !url.startsWith(`${STORAGE_URL}upload?`)) throw new Error(`step ${step.upload.from} gave no upload URL`);
+          const { body } = step.upload;
+          const contentType = sentType(step.upload.contentType);
+          raw = { storageId: await t.run((ctx) => ctx.storage.store(new Blob([body], contentType === undefined ? {} : { type: contentType }))) };
+        } else if (step.patch !== undefined) {
+          const { table, match, set } = step.patch;
+          raw = await t.run(async (ctx) => {
+            const row = ((await ctx.db.query(table).collect()) as Record<string, unknown>[]).find((one) => Object.entries(match).every(([key, value]) => one[key] === value));
+            if (row === undefined) throw new Error(`no ${table} row ${JSON.stringify(match)}`);
+            await ctx.db.patch(row._id as string, set);
+            return null;
+          });
+        } else {
+          const reference = makeFunctionReference(step.call);
+          const args = { ...resolved(argsOf(step), raws), ...(step.internal ? {} : { token: SERVICE_TOKEN }) };
+          raw = (await (kindOf(step) === "query" ? t.query(reference, args) : t.mutation(reference, args))) ?? null;
+        }
+        outcomes.push({ value: await linksIn(raw, link) });
       } catch (error) {
         outcomes.push(convexRefusal(error));
       }
+      raws.push(raw);
     }
     const rows: Run["rows"] = {};
-    for (const table of s.tables) rows[table] = (await t.run((ctx) => ctx.db.query(table).collect())) as Record<string, unknown>[];
+    for (const table of s.tables) {
+      if (table !== "_storage") {
+        rows[table] = (await t.run((ctx) => ctx.db.query(table).collect())) as Record<string, unknown>[];
+        continue;
+      }
+      rows[table] = await t.run(async (ctx) => {
+        const files = (await ctx.db.system.query("_storage").collect()) as Record<string, unknown>[];
+        return Promise.all(
+          files.map(async (file) => {
+            const blob = await ctx.storage.get(file._id as string);
+            return { ...file, bytes: blob === null ? null : await blob.text() };
+          }),
+        );
+      });
+    }
     const scheduled = (await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect())) as { name: string; args: Record<string, unknown>[] }[];
     const effects = scheduled.map((one) => {
       const { token: _token, ...args } = one.args[0] ?? {};
@@ -195,7 +304,10 @@ export async function onConvex(s: Scenario): Promise<Run> {
   }
 }
 
-type ConvexCtx = { db: { insert(table: string, row: Record<string, unknown>): Promise<string>; query(table: string): { collect(): Promise<unknown[]> }; system: { query(table: string): { collect(): Promise<unknown[]> } } } };
+type ConvexCtx = {
+  db: { insert(table: string, row: Record<string, unknown>): Promise<string>; patch(id: string, fields: Record<string, unknown>): Promise<void>; query(table: string): { collect(): Promise<unknown[]> }; system: { query(table: string): { collect(): Promise<unknown[]> } } };
+  storage: { store(blob: Blob): Promise<string>; get(id: string): Promise<Blob | null> };
+};
 type ConvexT = {
   run<T>(fn: (ctx: ConvexCtx) => Promise<T>): Promise<T>;
   query(reference: unknown, args: Record<string, unknown>): Promise<unknown>;
@@ -231,25 +343,79 @@ export async function onD1(s: Scenario): Promise<Run> {
       }
     }
     const effects: Effect[] = [];
-    const ctx: PortCtx = { db, now: () => clock, random: stream(`${s.name}:values`), ids, origin: "https://relay.scenario", effects };
+    const own = stream(`${s.name}:own`);
+    const R2_URL = "https://r2.scenario/";
+    const store: BodyStore = {
+      put: async (key, bytes, contentType) => void (await target.r2.put(key, bytes, contentType === null ? {} : { httpMetadata: { contentType } })),
+      delete: (keys) => target.r2.delete(keys),
+    };
+    const ctx: PortCtx = { db, now: () => clock, random: stream(`${s.name}:values`), ids, own, origin: "https://relay.scenario", effects, bodies: { url: async (key) => `${R2_URL}${key}`, store } };
+    const text = async (key: string) => {
+      const object = await target.r2.get(key);
+      return object === null ? null : new TextDecoder().decode(await object.arrayBuffer());
+    };
+    const link = (url: string) => {
+      if (url.startsWith(`${ctx.origin}${UPLOAD_ROUTE}`)) return Promise.resolve(UPLOAD_URL);
+      if (!url.startsWith(R2_URL)) return null;
+      return text(url.slice(R2_URL.length)).then((download) => ({ download }));
+    };
     const outcomes: Outcome[] = [];
+    const raws: unknown[] = [];
     const times = timesOf(s);
     for (const [i, step] of s.steps.entries()) {
       clock = times[i];
+      let raw: unknown = undefined;
       try {
-        const answer = (await answerOf(step.call, kindOf(step), ctx, argsOf(step))) as { status: string; value?: unknown; errorMessage?: string; errorData?: unknown };
-        if (answer.status === "success") outcomes.push({ value: answer.value ?? null });
-        else if (answer.errorData !== undefined) outcomes.push({ refused: answer.errorData });
-        else if (answer.errorMessage?.startsWith("ArgumentValidationError")) outcomes.push({ badArgs: true });
-        else outcomes.push({ crashed: answer.errorMessage ?? "" });
+        if (step.upload !== undefined) {
+          const url = raws[step.upload.from - 1];
+          if (typeof url !== "string" || !url.startsWith(`${ctx.origin}${UPLOAD_ROUTE}`)) throw new Error(`step ${step.upload.from} gave no upload URL`);
+          const { body } = step.upload;
+          const contentType = sentType(step.upload.contentType);
+          const answer = await receiveUpload(new Request(url, { method: "POST", body, headers: contentType === undefined ? {} : { "content-type": contentType } }), new URL(url), db, store, { now: () => clock, random: own });
+          const parsed = (await answer.json()) as Record<string, unknown>;
+          if (answer.status !== 200) {
+            outcomes.push({ refused: { status: answer.status, ...parsed } });
+            raws.push(undefined);
+            continue;
+          }
+          raw = parsed;
+        } else if (step.patch !== undefined) {
+          raw = await patchRow(db, step.patch);
+        } else {
+          const answer = (await answerOf(step.call, kindOf(step), ctx, resolved(argsOf(step), raws), step.internal === true)) as { status: string; value?: unknown; errorMessage?: string; errorData?: unknown };
+          if (answer.status !== "success") {
+            if (answer.errorData !== undefined) outcomes.push({ refused: answer.errorData });
+            else if (answer.errorMessage?.startsWith("ArgumentValidationError")) outcomes.push({ badArgs: true });
+            else outcomes.push({ crashed: answer.errorMessage ?? "" });
+            raws.push(undefined);
+            continue;
+          }
+          raw = answer.value ?? null;
+        }
+        outcomes.push({ value: await linksIn(raw, link) });
       } catch (error) {
         outcomes.push({ crashed: error instanceof Error ? error.message : String(error) });
       }
+      raws.push(raw);
     }
     const rows: Run["rows"] = {};
     for (const table of s.tables) {
       const found = (await homeOf(target, table).prepare(`SELECT * FROM "${table}"`).all()).results;
-      rows[table] = found.map((row) => JSON.parse(lineOf(table, row)) as Record<string, unknown>);
+      if (table !== "_storage") {
+        rows[table] = found.map((row) => JSON.parse(lineOf(table, row)) as Record<string, unknown>);
+        continue;
+      }
+      // The stored files as Convex has them (no internal id), with their bytes on R2.
+      rows[table] = await Promise.all(
+        (found as { _id: string; _creationTime: number; sha256: string; size: number; contentType: string | null; key: string }[]).map(async (file) => ({
+          _id: file._id,
+          _creationTime: file._creationTime,
+          sha256: file.sha256,
+          size: file.size,
+          ...(file.contentType === null ? {} : { contentType: file.contentType }),
+          bytes: await text(file.key),
+        })),
+      );
     }
     return { outcomes, rows: settle(rows), effects, tableOfId: (id) => tableOf.get(decode(id)?.table ?? -1) ?? null };
   } finally {
@@ -258,6 +424,25 @@ export async function onD1(s: Scenario): Promise<Run> {
 }
 
 const homeOf = (target: { db: D1; machines: D1 }, table: string) => (SCHEMA.tables[table].home === "machines" ? target.machines : target.db);
+
+/** A `patch` step on D1: the row matched, each field set as its column keeps it (undefined or null: none). */
+async function patchRow(db: D1, change: NonNullable<Step["patch"]>): Promise<null> {
+  const columns = new Map(tableOf(change.table).columns.map((column) => [column.name, column]));
+  const value = (name: string, given: unknown) => {
+    const column = columns.get(name);
+    if (column === undefined) throw new Error(`${change.table} has no field ${name}`);
+    if (given === undefined || given === null) return null;
+    return column.kind === "json" ? stringify(given) : column.kind === "boolean" ? (given ? 1 : 0) : given;
+  };
+  const sets = Object.keys(change.set);
+  const wheres = Object.keys(change.match);
+  const done = await db
+    .prepare(`UPDATE "${change.table}" SET ${sets.map((name) => `"${name}" = ?`).join(", ")} WHERE ${wheres.map((name) => `"${name}" = ?`).join(" AND ")}`)
+    .bind(...sets.map((name) => value(name, change.set[name])), ...wheres.map((name) => value(name, change.match[name])))
+    .run();
+  if (done.meta.changes === 0) throw new Error(`no ${change.table} row ${JSON.stringify(change.match)}`);
+  return null;
+}
 
 /** Rows in the order they were made, `_creationTime` to the millisecond. */
 function settle(rows: Run["rows"]): Run["rows"] {
@@ -309,7 +494,12 @@ function named(run: Run): { outcomes: Outcome[]; rows: Run["rows"]; effects: Eff
   };
   const outcomes = run.outcomes.map((outcome) => label(outcome) as Outcome);
   const rows = Object.fromEntries(Object.entries(run.rows).map(([table, list]) => [table, list.map((row) => label(row) as Record<string, unknown>)]));
-  return { outcomes, rows, effects: run.effects.map((effect) => label(effect) as Effect) };
+  // A page's cursor is each store's own opaque text (Convex's paginate, a port's): compared as one.
+  const cursorless = (effect: Effect): Effect => {
+    const opts = effect.args.paginationOpts;
+    return opts !== null && typeof opts === "object" && typeof (opts as { cursor?: unknown }).cursor === "string" ? { ...effect, args: { ...effect.args, paginationOpts: { ...opts, cursor: "(a cursor)" } } } : effect;
+  };
+  return { outcomes, rows, effects: run.effects.map((effect) => label(cursorless(effect)) as Effect) };
 }
 
 /** Every difference between Convex's run of a scenario and its ports' (empty: the ports keep Convex's contract here). */

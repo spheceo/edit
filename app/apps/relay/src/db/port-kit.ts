@@ -1,5 +1,6 @@
+import type { BodyStore } from "./bodies";
 import type { D1 } from "./d1";
-import { encode } from "./ids";
+import { decode, encode } from "./ids";
 import { docOf } from "./rows";
 
 /**
@@ -18,8 +19,21 @@ export type PortCtx = {
   random(length: number): Uint8Array;
   /** A new row's id bytes (`newRowId`); `random` when absent. The scenarios keep them apart, so a port's tokens match Convex's, which makes its ids elsewhere. */
   ids?(length: number): Uint8Array;
+  /**
+   * Values only D1 makes, which Convex makes its own way (an upload URL's
+   * secret, a stored body's internal id): `random` when absent. The scenarios
+   * keep them off the stream both sides draw from, so a lock token one side
+   * makes is still the token the other makes.
+   */
+  own?(length: number): Uint8Array;
   /** Where this relay is reached (an upload URL points back at it). */
   origin: string;
+  /**
+   * Project bodies' bytes (bodies.ts): a download link to an object (a
+   * presigned GET on R2), and the store that deletes them. Absent: no link,
+   * as Convex gives none for a file it doesn't have.
+   */
+  bodies?: { url(key: string): Promise<string>; store: BodyStore };
   /** What a port does beyond its rows (work it schedules, as Convex's `ctx.scheduler`): kept here when given, which the scenarios compare. */
   effects?: Effect[];
   /** Stored files' bytes on R2 (`_storage`'s `key`, bodies.ts), as Convex's `ctx.storage`: read, deleted, linked. Absent: the port can't reach them (it says so). */
@@ -60,7 +74,7 @@ export type Effect = { name: string; args: Record<string, unknown> };
  * One Convex function on D1. `internal`: an `internalQuery`/`internalMutation`/`internalAction`, which Convex's HTTP
  * API never runs (`answerOf` refuses it as Convex does); the relay's own jobs and the scenarios call it.
  */
-export type Port = { kind: "query" | "mutation" | "action"; internal?: true; run(ctx: PortCtx, args: Record<string, unknown>): Promise<unknown> };
+export type Port = { kind: "query" | "mutation" | "action"; internal?: boolean; run(ctx: PortCtx, args: Record<string, unknown>): Promise<unknown> };
 
 /** The person the relay verified, as Convex's `callerArg` (access.ts). */
 export type PortCaller = { sub: string; admin: boolean; perms: string[] };
@@ -90,11 +104,31 @@ export function arg(args: Record<string, unknown>, name: string, type: "string")
 export function arg(args: Record<string, unknown>, name: string, type: "string", optional: true): string | undefined;
 export function arg(args: Record<string, unknown>, name: string, type: "number"): number;
 export function arg(args: Record<string, unknown>, name: string, type: "number", optional: true): number | undefined;
+export function arg(args: Record<string, unknown>, name: string, type: "boolean"): boolean;
 export function arg(args: Record<string, unknown>, name: string, type: "boolean", optional: true): boolean | undefined;
 export function arg(args: Record<string, unknown>, name: string, type: "string" | "number" | "boolean", optional = false): unknown {
   const value = args[name];
   if (value === undefined && optional) return undefined;
   if (typeof value !== type) throw new ArgsError(`Value does not match validator. Path: .${name}`);
+  return value;
+}
+
+/** Refuses an argument the function doesn't take, as Convex's validator does (Edit sees only that the arguments were bad). */
+export function only(args: Record<string, unknown>, names: readonly string[]): void {
+  for (const name of Object.keys(args)) if (args[name] !== undefined && !names.includes(name)) throw new ArgsError(`Object contains extra field \`${name}\` that is not in the validator.`);
+}
+
+/** An argument that must be there, whatever it is (`v.any()`: null is a value, absent isn't). */
+export function anyArg(args: Record<string, unknown>, name: string): unknown {
+  if (args[name] === undefined) throw new ArgsError(`Object is missing the required field \`${name}\`.`);
+  return args[name];
+}
+
+/** An id of `table` (`v.id(table)`): one that decodes, under that table's number. */
+export async function idArg(ctx: PortCtx, args: Record<string, unknown>, name: string, table: string): Promise<string> {
+  const value = arg(args, name, "string");
+  const decoded = decode(value);
+  if (decoded === null || decoded.table !== (await tableNumber(ctx, table))) throw new ArgsError(`Value does not match validator. Path: .${name}. Validator: v.id("${table}")`);
   return value;
 }
 
@@ -105,13 +139,15 @@ export function callerOf(args: Record<string, unknown>): PortCaller | undefined 
   if (typeof caller !== "object" || caller === null) throw new ArgsError("Value does not match validator. Path: .caller");
   const { sub, admin, perms } = caller as Record<string, unknown>;
   if (typeof sub !== "string" || typeof admin !== "boolean" || !Array.isArray(perms) || perms.some((perm) => typeof perm !== "string")) throw new ArgsError("Value does not match validator. Path: .caller");
+  only(caller as Record<string, unknown>, ["sub", "admin", "perms"]);
   return { sub, admin, perms: perms as string[] };
 }
 
 const tableNumbers = new WeakMap<D1, Map<string, number>>();
 
 /** A table's Convex number from `_tables` (the loader's copy of Convex's), read once per database; null when it has none. */
-export async function tableNumber(db: D1, table: string): Promise<number | null> {
+export async function tableNumber(from: D1 | PortCtx, table: string): Promise<number | null> {
+  const db = "db" in from ? from.db : from;
   let numbers = tableNumbers.get(db);
   if (numbers === undefined) tableNumbers.set(db, (numbers = new Map()));
   const known = numbers.get(table);

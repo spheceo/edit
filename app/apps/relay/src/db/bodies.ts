@@ -1,6 +1,6 @@
 import { editsVideo, forbidden } from "./access";
 import type { D1, D1Statement } from "./d1";
-import { callerOf, fail, newRowId, type Port, type PortCtx, type PortError } from "./port-kit";
+import { callerOf, fail, newRowId, only, type Port, type PortCtx, type PortError } from "./port-kit";
 
 /**
  * Project bodies on R2 (D1_REWRITE.md, "Project bodies"), with the protocol
@@ -19,19 +19,30 @@ import { callerOf, fail, newRowId, type Port, type PortCtx, type PortError } fro
  *   other's bytes; the upload names no project, so its key can't either), and
  *   writes the `_storage` row with Convex's fields (SHA-256 as base64, size,
  *   content type) and who uploaded it.
- * - The commit (step 3's `edit:commitProject` port) checks `attachRefusal`
- *   (the body is there, isn't another project's, is the committer's own and
- *   fresh) and attaches it in the commit's own batch (`attach`, guarded, so it
- *   attaches only what's still unattached or already this project's).
+ * - The commit (`edit:commitProject`, ports/projects.ts) checks
+ *   `attachRefusal` (the body is there, is the committer's own and fresh)
+ *   and attaches it in the commit's own batch (`attach`), after Convex's own
+ *   checks (lease, owner, base revision), all guarded on what it read
+ *   (occ.ts), so two commits racing for one revision can't both land.
  * - A body is read only through its project's authorised path: `getProject`
  *   (after its access check) hands out `bodyUrl`, a presigned GET of the
  *   object, as Convex's `bodyUrl` was. The generic R2 routes refuse
  *   `edit/projects/` outright (authz.ts `bodyRefused`), admins included.
+ * - A body a commit replaces, or a deleted project's, loses its `_storage` row
+ *   in that commit's batch, as Convex deleted the file: nothing hands it out
+ *   again and the change log records it. Its bytes stay on R2 under their
+ *   opaque key until the way back is retired (D1_REWRITE.md, "The way back").
  * - Bodies Convex stored come over with their `_storage` ids (the loader), so
- *   an id handed out before the switch and committed after it finds its copy.
- * - `sweepBodies` deletes uploads never attached and never committed after a
- *   day (Convex's `edit:sweepUploads`); an attached body is kept (old
- *   revisions too, until the way back is retired).
+ *   an id Convex handed out before the switch and committed after it finds
+ *   its copy: the copy map is the id itself, and a copied body has no
+ *   uploader, so `attachRefusal`'s freshness doesn't apply to it; one never
+ *   attached is swept a day after its upload like any other (the window). An
+ *   upload POSTed to Convex after the switch's last copy isn't here: its
+ *   commit is refused `missing_body`, and Edit's next save uploads again,
+ *   here.
+ * - `sweepBodies` (the relay's daily cron on D1) is Convex's `edit:sweepUploads`
+ *   (ports/projects.ts) page after page: uploads a day old that no project
+ *   keeps, their rows first, then their bytes; and spent or expired upload URLs.
  */
 
 export const BODIES = "edit/projects/";
@@ -58,7 +69,7 @@ const sha256 = async (bytes: Uint8Array<ArrayBuffer>) => new Uint8Array(await cr
 const base64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
 const uuid = (bytes: Uint8Array) => {
   const h = hex(bytes);
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${((parseInt(h.charAt(16), 16) & 3) | 8).toString(16)}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${((parseInt(h.slice(16, 17), 16) & 3) | 8).toString(16)}${h.slice(17, 20)}-${h.slice(20, 32)}`;
 };
 
 /** `edit:uploadUrl`: where to POST a project's JSON before committing it. */
@@ -67,6 +78,7 @@ export const uploadUrlPort: [string, Port] = [
   {
     kind: "mutation",
     async run(ctx, args) {
+      only(args, ["caller"]);
       const caller = callerOf(args);
       if (caller && !editsVideo(caller)) throw forbidden("Your account doesn't edit video: an admin can give you a kind of video at accounts.spheceo.com.");
       return await uploadUrl(ctx, caller?.sub ?? "");
@@ -76,7 +88,7 @@ export const uploadUrlPort: [string, Port] = [
 
 export async function uploadUrl(ctx: PortCtx, by: string): Promise<string> {
   const storageId = await newRowId(ctx, "_storage");
-  const secret = hex(ctx.random(32));
+  const secret = hex((ctx.own ?? ctx.random)(32));
   const now = ctx.now();
   await ctx.db
     .prepare('INSERT INTO "_uploads" ("storageId", "secretHash", "by", "createdAt", "expiresAt") VALUES (?, ?, ?, ?, ?)')
@@ -124,32 +136,75 @@ export async function storedBody(db: D1, storageId: string): Promise<StoredBody 
  * upload, or uploaded longer ago than a commit follows its upload.
  */
 export function attachRefusal(body: StoredBody | null, commit: { projectId: string; sub: string; now: number }): PortError | null {
+  if (body === null) return uploadRefusal(body, commit);
+  return ownedElsewhere(body, commit.projectId) ? fail("invalid", "That upload already belongs to another project.") : uploadRefusal(body, commit);
+}
+
+/** Whether a body is attached to a project other than `projectId` (Convex's "already belongs to another project", with its `by_body` owner). */
+export const ownedElsewhere = (body: StoredBody, projectId: string) => body.projectId !== null && body.projectId !== projectId;
+
+/**
+ * Why a commit may not take this upload, as the commit checks it where Convex
+ * checks the file is there: none stored (`missing_body`, Convex's own), or
+ * one not attached yet that someone else uploaded, or uploaded longer ago
+ * than a commit follows its upload (D1's: a URL is the only grant, so its
+ * body is only for who asked for it, and only while fresh). Null: it may.
+ */
+export function uploadRefusal(body: StoredBody | null, commit: { projectId: string; sub: string; now: number }): PortError | null {
   if (body === null) return fail("missing_body", "The uploaded body was not found.");
-  if (body.projectId !== null && body.projectId !== commit.projectId) return fail("invalid", "That upload already belongs to another project.");
   if (body.projectId === null && body.uploadedBy !== null && body.uploadedBy !== commit.sub) return fail("invalid", "That upload is someone else's.");
   if (body.projectId === null && body.uploadedBy !== null && commit.now - body._creationTime > ATTACH_MS) return fail("missing_body", "The uploaded body was not found.");
   return null;
 }
 
-/** The commit's statement attaching a body: only one unattached or already this project's (0 rows changed: lost a race; the commit's later statements guard on it). */
+/** The commit's statement attaching a body: only one unattached or already this project's (the commit's `unless` has checked it is). */
 export function attach(db: D1, storageId: string, projectId: string, now: number): D1Statement {
   return db.prepare('UPDATE "_storage" SET "projectId" = ?, "attachedAt" = coalesce("attachedAt", ?) WHERE "_id" = ? AND ("projectId" IS NULL OR "projectId" = ?)').bind(projectId, now, storageId, projectId);
 }
 
-/** A project's body to download: a presigned GET of its object (`getProject`'s `bodyUrl`, after its access check). */
-export async function bodyUrl(body: StoredBody, presign: (key: string, seconds: number) => Promise<string>): Promise<string> {
-  return presign(body.key, 3600);
+/** How many stored files a sweep page looks at (Convex's `edit:sweepUploads`). */
+export const SWEEP_PAGE = 200;
+
+/**
+ * One page of Convex's `edit:sweepUploads`: of the stored files made before
+ * `cutoff`, in creation order after `cursor`, the project JSON no project
+ * keeps (an upload never committed, or one that lost a conflict) is deleted:
+ * its row first, guarded so a body attached since stays, then its bytes. A
+ * row gone with its bytes left (R2 failed) is never handed out again; bytes
+ * gone with a row left would be. `continueCursor`: where the next page starts.
+ */
+export async function sweepPage(db: D1, store: Pick<BodyStore, "delete">, page: { cutoff: number; numItems: number; cursor: string | null }): Promise<{ removed: number; isDone: boolean; continueCursor: string }> {
+  const after = page.cursor === null ? null : /^(-?[\d.e+]+)\|([0-9a-z]+)$/.exec(page.cursor);
+  const rows = (
+    await db
+      .prepare(`SELECT "_id", "_creationTime", "contentType", "key" FROM "_storage" WHERE "_creationTime" < ?${after === null ? "" : ' AND ("_creationTime" > ? OR ("_creationTime" = ? AND "_id" > ?))'} ORDER BY "_creationTime", "_id" LIMIT ?`)
+      .bind(page.cutoff, ...(after === null ? [] : [Number(after[1]), Number(after[1]), after[2]]), page.numItems + 1)
+      .all<{ _id: string; _creationTime: number; contentType: string | null; key: string }>()
+  ).results;
+  const isDone = rows.length <= page.numItems;
+  const looked = rows.slice(0, page.numItems);
+  const last = looked[looked.length - 1];
+  const continueCursor = last === undefined ? (page.cursor ?? "") : `${last._creationTime}|${last._id}`;
+  const json = looked.filter((row) => row.contentType?.startsWith("application/json"));
+  if (json.length === 0) return { removed: 0, isDone, continueCursor };
+  const gone = await db.batch<{ key: string }>(
+    json.map((row) => db.prepare('DELETE FROM "_storage" WHERE "_id" = ? AND "projectId" IS NULL AND NOT EXISTS (SELECT 1 FROM "editProjects" WHERE "editProjects"."body" = "_storage"."_id") RETURNING "key"').bind(row._id)),
+  );
+  const keys = gone.flatMap((result) => result.results.map((row) => row.key));
+  if (keys.length > 0) await store.delete(keys);
+  return { removed: keys.length, isDone, continueCursor };
 }
 
-/** Uploads never attached nor committed after `ORPHAN_MS`, and spent or expired upload URLs: deleted, the bytes first. */
-export async function sweepBodies(db: D1, store: BodyStore, now: number, most = 100): Promise<{ deleted: number }> {
+/** The relay's daily sweep on D1: spent or expired upload URLs, then `sweepPage` page after page (at most `pages`), as Convex's cron ran `edit:sweepUploads`. */
+export async function sweepBodies(db: D1, store: Pick<BodyStore, "delete">, now: number, pages = 50): Promise<{ deleted: number }> {
   await db.prepare('DELETE FROM "_uploads" WHERE "expiresAt" <= ?').bind(now).run();
-  const orphan = '"projectId" IS NULL AND "_creationTime" < ? AND NOT EXISTS (SELECT 1 FROM "editProjects" WHERE "editProjects"."body" = "_storage"."_id")';
-  const found = await db.prepare(`SELECT "_id", "key" FROM "_storage" WHERE ${orphan} LIMIT ?`).bind(now - ORPHAN_MS, most).all<{ _id: string; key: string }>();
-  if (found.results.length === 0) return { deleted: 0 };
-  // Bytes first: a row whose bytes are gone is still an orphan the next sweep finds; bytes without a row nobody would.
-  await store.delete(found.results.map((row) => row.key));
-  const ids = found.results.map((row) => row._id);
-  await db.batch(ids.map((id) => db.prepare(`DELETE FROM "_storage" WHERE "_id" = ? AND ${orphan}`).bind(id, now - ORPHAN_MS)));
-  return { deleted: ids.length };
+  let cursor: string | null = null;
+  let deleted = 0;
+  for (let page = 0; page < pages; page++) {
+    const done = await sweepPage(db, store, { cutoff: now - ORPHAN_MS, numItems: SWEEP_PAGE, cursor });
+    deleted += done.removed;
+    if (done.isDone) break;
+    cursor = done.continueCursor;
+  }
+  return { deleted };
 }

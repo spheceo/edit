@@ -600,8 +600,14 @@ export const fileStore = (r2: R2): FileStore => ({
   url: (key) => objectUrl(r2, "GET", key, {}, HOUR),
 });
 
-/** A port's context live (db/port-kit.ts `livePortCtx`), with R2's stored files when it's set up. */
-export const portCtx = (db: D1, origin: string, r2: R2 | null = null): PortCtx & { notices: Set<string> } => ({ ...livePortCtx(db, origin), ...(r2 === null ? {} : { files: fileStore(r2) }) });
+/**
+ * A port's context live (db/port-kit.ts `livePortCtx`), with R2 when it's set up: `_storage`'s files, and project
+ * bodies (a body's download link an hour-long presigned GET, as Convex's `getUrl` was; bodies.ts).
+ */
+export const portCtx = (db: D1, origin: string, r2: R2 | null = null): PortCtx & { notices: Set<string> } => ({
+  ...livePortCtx(db, origin),
+  ...(r2 === null ? {} : { files: fileStore(r2), bodies: { url: (key: string) => objectUrl(r2, "GET", key, {}, HOUR), store: bodyStore(r2) } }),
+});
 
 async function convex(body: Record<string, unknown>, env: CloudEnv, found: Caller, origin: string): Promise<Response> {
   const kind = body.kind;

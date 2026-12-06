@@ -1,6 +1,7 @@
 import { uploadUrlPort } from "./bodies";
 import type { D1 } from "./d1";
 import { convexOrder } from "./docs";
+import { report } from "./logged";
 import { ArgsError, livePortCtx, PortError, type Port, type PortCtx } from "./port-kit";
 import { channelInternalPorts, channelPorts } from "./ports/channels";
 import { groupPorts } from "./ports/groups";
@@ -11,13 +12,14 @@ import { footagePorts } from "./ports/footage";
 import { laterPorts } from "./ports/later";
 import { mediaPorts } from "./ports/media";
 import { notePorts } from "./ports/notes";
+import { projectPorts } from "./ports/projects";
 import { projectsPagePorts } from "./ports/projects-page";
 import { reviewPagePorts } from "./ports/review-page";
 import { reviewsPorts } from "./ports/reviews";
 import { seenPorts } from "./ports/seen";
-import { sweepUploadsPorts } from "./ports/sweep-uploads";
 import { writerPorts } from "./ports/writer";
 import { writerSupportPorts } from "./ports/writer-support";
+import { enqueuePort } from "./records";
 
 /**
  * The Convex functions as D1 runs them (D1_REWRITE.md, "Each write's real
@@ -29,6 +31,8 @@ import { writerSupportPorts } from "./ports/writer-support";
  *
  * Only reached while the backend state (backend.ts) is "d1", which it can't
  * be until every function the relay forwards has a port (`missingPorts`).
+ * Every refusal and failure is logged as Convex's `logged` wrapper logged it
+ * (logged.ts).
  */
 
 /** The ported functions, by Convex name. */
@@ -43,13 +47,15 @@ export const PORTS = new Map<string, Port>([
   ...laterPorts,
   ...notePorts,
   ...mediaPorts,
-  ...sweepUploadsPorts,
   ...cleanupPorts,
   ...footagePorts,
   ...projectsPagePorts,
   // Reviews and the review site's page (convex/reviews.ts, reviewPage.ts).
   ...reviewsPorts,
   ...reviewPagePorts,
+  // Projects, locks, bodies and their sweep (convex/edit.ts, cleanup.ts's enqueue).
+  ...projectPorts,
+  enqueuePort,
   // Ideas, thumbnails and Writer (convex/ideas.ts, thumbnails.ts, writer.ts, writerSupport.ts).
   ...ideaPorts,
   ...writerPorts,
@@ -79,7 +85,8 @@ export function missingPorts(callable: Iterable<string>): string[] {
  * A port's answer as Convex's HTTP API gives one, which the relay passes on:
  * `{status: "success", value}`, or `{status: "error", errorMessage,
  * errorData}` (a refusal's data; none for bad arguments). An internal
- * function only with `internal` (the relay's own jobs, the scenarios).
+ * function only with `internal` (the relay's own jobs, the scenarios), as
+ * Convex's HTTP API never reached one.
  */
 export async function answerOf(path: string, kind: string, ctx: PortCtx, args: Record<string, unknown>, options: { internal?: boolean } = {}): Promise<Record<string, unknown>> {
   const port = PORTS.get(path) ?? (options.internal === true ? INTERNAL_PORTS.get(path) : undefined);
@@ -88,6 +95,7 @@ export async function answerOf(path: string, kind: string, ctx: PortCtx, args: R
     // Arguments and answers cross as Convex's do: every object's fields in order of name (docs.ts `convexOrder`).
     return { status: "success", value: convexOrder((await port.run(ctx, convexOrder(args))) ?? null) };
   } catch (error) {
+    report(path, error, args);
     if (error instanceof PortError) return { status: "error", errorMessage: `Uncaught ConvexError: ${typeof error.data === "string" ? error.data : JSON.stringify(error.data)}`, errorData: error.data };
     if (error instanceof ArgsError) return { status: "error", errorMessage: `ArgumentValidationError: ${error.message}` };
     throw error;

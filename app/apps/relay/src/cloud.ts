@@ -79,7 +79,17 @@ const MAX_BODY = 8 * 1024 * 1024;
 const CONVEX_KINDS = new Set(["query", "mutation", "action"]);
 /** Repack's reviews (always as Edit) and Writer's scripts, read only (the handoff). */
 const REVIEWS_PATH = /^reviews:[A-Za-z_][A-Za-z0-9_]*$/;
-export const WRITER_READS = new Set(["writer:listScripts", "writer:getScript"]);
+/**
+ * Writer's script reads Edit's handoff makes: the list (an older build's), what changed of it since a cursor (Dec 6),
+ * and one script. `scriptChanges` is asked as the relay itself, so its filter (writer_cloud.ts `readable`) can name
+ * a changed script the caller may no longer see (`gone`) and the handoff drop it; it sees no more than the list.
+ */
+export const WRITER_READS = new Set(["writer:listScripts", "writer:scriptChanges", "writer:getScript"]);
+/** Asked as the relay itself, then left to what the caller may see (above). */
+const callerless = (path: string, args: Record<string, unknown>): Record<string, unknown> => {
+  const { caller: _sent, ...rest } = args;
+  return path === "writer:scriptChanges" ? rest : args;
+};
 /** The reviews functions Edit calls, each as its kind (the audit, Oct 23: any reviews:* went through with the service token). */
 export const REVIEW_CALLS = new Map<string, string>([
   ["reviews:changes", "query"], ["reviews:get", "query"], ["reviews:open", "query"],
@@ -673,7 +683,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     // never a thrown Worker. A review it changed is told to that link's open pages (feedback.ts), which on Convex
     // heard of it from their own subscription.
     const ctx = portCtx(env.DB, origin, r2Config(env));
-    answer = await portResponse(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, (body.args ?? {}) as Record<string, unknown>));
+    answer = await portResponse(body.path, kind, ctx, callerless(body.path, withCaller({ CONVEX_CALLER: "1" }, found, body.path, (body.args ?? {}) as Record<string, unknown>)));
     if (answer.status !== 200) return answer;
     await tellReviews(env, ctx.notices);
   } else {
@@ -681,7 +691,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
       answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/${kind}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ path: body.path, args: { ...withCaller(env, found, body.path, (body.args ?? {}) as Record<string, unknown>), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
+        body: JSON.stringify({ path: body.path, args: { ...callerless(body.path, withCaller(env, found, body.path, (body.args ?? {}) as Record<string, unknown>)), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
       });
     } catch (error) {
       return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });

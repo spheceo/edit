@@ -215,6 +215,33 @@ describe("the relay's ideas and Script mode routes by backend state", () => {
     expect((await logged("writerScripts")).map((one) => one.op)).toEqual(["insert", "update", "update"]);
   });
 
+  // Dec 6 (B5): the handoff's list was the whole list every minute; now what changed, through Edit's own route.
+  it("on d1, Edit's route answers the handoff's scriptChanges, only what the caller may see, naming a changed one they may not as gone", async () => {
+    const upstream = vi.fn();
+    vi.stubGlobal("fetch", upstream);
+    const env = await withState("d1");
+    const since = Date.now() - 1000;
+    const made = { scriptId: "s2-handoff", baseRev: 0, title: "Two", bodyKey: "writer/scripts/s2-handoff/one.json", bodySize: 10, files: [], summary: { kind: "interrogation" }, holder: "mac-w" };
+    expect(await (await script(env, WRITER, "mutation", "writer:commitScript", made)).json()).toEqual({ status: "success", value: { rev: 1, stale: [] } });
+    type Changes = { status: string; value: { full: boolean; scripts: { scriptId: string }[]; gone?: string[] } };
+    const changes = async (token: string, args: Record<string, unknown>) => (await (await post(env, "/v1/cloud/convex", token, "query", "writer:scriptChanges", args)).json()) as Changes;
+    // Who may read it: the change, and nothing gone.
+    const theirs = await changes(WRITER, { since });
+    expect(theirs.value.full).toBe(false);
+    expect(theirs.value.scripts.map((one) => one.scriptId)).toContain("s2-handoff");
+    expect(theirs.value.gone).toBeUndefined();
+    // Who may not (another kind's writer), even claiming to be an admin: not the row, only its id as gone.
+    const other = await changes(FOIA, { since, caller: { sub: "x", admin: true, perms: [] } });
+    expect(other.value.scripts.map((one) => one.scriptId)).not.toContain("s2-handoff");
+    expect(other.value.gone).toContain("s2-handoff");
+    // The whole list (no cursor) names nothing gone: the handoff starts again from it.
+    const whole = await changes(FOIA, {});
+    expect(whole.value.full).toBe(true);
+    expect(whole.value.scripts).toEqual([]);
+    expect(whole.value.gone).toBeUndefined();
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
   it("on d1, a D1 that fails is a 502 Edit asks again on, as a Convex that couldn't be reached", async () => {
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);

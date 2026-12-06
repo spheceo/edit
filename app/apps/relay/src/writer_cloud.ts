@@ -508,7 +508,15 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
 export async function readable(path: string, value: unknown, env: CloudEnv, found: Caller): Promise<unknown> {
   if (grantsOf(found).admin) return value;
   if (path === "writer:listScripts") return Array.isArray(value) ? value.filter((row) => isObject(row) && mayReadScript(row.summary ?? {}, found)) : value;
-  if (path === "writer:scriptChanges") return isObject(value) && Array.isArray(value.scripts) ? { ...value, scripts: value.scripts.filter((row) => isObject(row) && mayReadScript(row.summary ?? {}, found)) } : value;
+  if (path === "writer:scriptChanges") {
+    if (!isObject(value) || !Array.isArray(value.scripts)) return value;
+    const seen = (row: unknown) => isObject(row) && mayReadScript(row.summary ?? {}, found);
+    // A changed script the caller may no longer see (moved to a channel they weren't given): its id alone, so a list
+    // kept from changes drops it (the handoff's). Only where it was asked as the relay itself (Edit's route); the
+    // whole list needs none.
+    const gone = value.full === true ? [] : value.scripts.flatMap((row) => (!seen(row) && isObject(row) && typeof row.scriptId === "string" ? [row.scriptId] : []));
+    return { ...value, scripts: value.scripts.filter(seen), ...(gone.length > 0 ? { gone } : {}) };
+  }
   if (path === "writer:getScript") return isObject(value) && !mayReadScript(value.summary ?? {}, found) ? json(403, { error: SCRIPT_UNAVAILABLE }) : value;
   // A port always has the caller (`onlyTheirs`), as Convex does with CONVEX_CALLER: on D1 there's nothing left to filter.
   if (env.CONVEX_CALLER !== "1" && (path === "reviews:open" || path === "reviews:changes") && (await backendView(env)).reads !== "d1") {

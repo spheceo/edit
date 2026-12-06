@@ -344,72 +344,106 @@ export async function convex(kind: string, path: string, args: Record<string, un
 //
 // Every pull asked for the whole list (`writer:listScripts`: every script's row with its files and summary) on every
 // Mac. Now a pull asks only what changed since the cursor the last answer gave (`writer:scriptChanges`) and keeps the
-// rest as it was; a delete comes as its row with `deletedAt`, like any change. The whole list comes again on the
-// first pull, every FULL_EVERY_MS (a script the person may no longer see leaves only with it), whenever the cloud
-// sends it, and for another data folder, relay or person. Where the relay or Convex hasn't the call yet (older
+// rest as it was; a delete comes as its row with `deletedAt`, like any change, and a changed row the person may no
+// longer see as its id in `gone` (Edit's route names them). The whole list comes again on the first pull, every
+// FULL_EVERY_MS (a script the person may no longer see leaves only with it where `gone` isn't said), whenever the
+// cloud sends it, and for another data folder, relay or person. Where the relay or Convex hasn't the call yet (older
 // ones), the whole list is asked as before, and the call again after CHANGES_AGAIN_MS. `listScripts` stays whole
-// for older builds, which rebuild their set from it.
+// for older builds, which rebuild their set from it. Script mode's pull and the Writer handoff's list
+// (writer_handoff.ts, through Edit's route) each keep their own: `scriptListing`.
 
 /** How long the rows built from changes are trusted before the whole list is asked for again. */
 const FULL_EVERY_MS = 30 * 60_000;
 /** How long after the cloud didn't know `scriptChanges` it's asked again (the relay or Convex updated meanwhile). */
 const CHANGES_AGAIN_MS = 30 * 60_000;
-/** The cloud's rows as last put together, whose they are, and the cursor to ask from. */
-let listing: { whose: string; rows: Map<string, Record<string, unknown>>; cursor: number; fullAt: number } | null = null;
-/** Until when the whole list is asked instead (the cloud didn't know `scriptChanges`). */
-let changesUnknownUntil = 0;
+
+export const ChangesAnswer = Schema.Struct({ full: Schema.Boolean, cursor: Schema.Number, scripts: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)), gone: Schema.optional(Schema.Array(Schema.String)) });
+export type ChangesAnswer = typeof ChangesAnswer.Type;
+
+/** One list of the cloud's scripts kept from `scriptChanges`: how it asks, and how each pull was answered (for tests). */
+export interface ScriptListing {
+  /** Every script in the cloud, newest first, as `listScripts` gives them, for `whose` (a data folder, relay and person). */
+  rows(whose: string): Promise<Record<string, unknown>[]>;
+  /** "changes", "full" (the whole list, from `scriptChanges`) or "list" (`listScripts`), the last few only. */
+  readonly pulls: string[];
+  reset(): void;
+}
+
+/**
+ * A list kept from what changed: `changes(since)` answers `scriptChanges` (null where the relay or Convex doesn't
+ * know it; it throws when offline or failing for a moment, and the round waits, as it would on the list), `list()`
+ * is `listScripts`.
+ */
+export function scriptListing(changes: (since: number | undefined) => Promise<ChangesAnswer | null>, list: () => Promise<Record<string, unknown>[]>): ScriptListing {
+  /** The cloud's rows as last put together, whose they are, and the cursor to ask from. */
+  let listing: { whose: string; rows: Map<string, Record<string, unknown>>; cursor: number; fullAt: number } | null = null;
+  /** Until when the whole list is asked instead (the cloud didn't know `scriptChanges`). */
+  let changesUnknownUntil = 0;
+  const pulls: string[] = [];
+  /** A pull noted for tests, the last few only (a pull every minute or two, all day). */
+  const pulled = (how: string): void => {
+    pulls.push(how);
+    if (pulls.length > 20) pulls.shift();
+  };
+  return {
+    pulls,
+    reset() {
+      listing = null;
+      changesUnknownUntil = 0;
+      pulls.length = 0;
+    },
+    async rows(whose) {
+      const now = Date.now();
+      if (now >= changesUnknownUntil) {
+        const since = listing !== null && listing.whose === whose && now - listing.fullAt < FULL_EVERY_MS ? listing.cursor : undefined;
+        const answer = await changes(since);
+        if (answer !== null) {
+          if (since === undefined || answer.full || listing === null) listing = { whose, rows: new Map(), cursor: answer.cursor, fullAt: now };
+          // Two lists asked at once (Home's and New edit's): an answer older than one already kept changes nothing.
+          if (answer.cursor >= listing.cursor) {
+            for (const row of answer.scripts) if (typeof row.scriptId === "string") listing.rows.set(row.scriptId, row);
+            for (const id of answer.gone ?? []) listing.rows.delete(id);
+            listing.cursor = answer.cursor;
+          }
+          pulled(since === undefined || answer.full ? "full" : "changes");
+          const newest = (row: Record<string, unknown>) => (typeof row.updatedAt === "number" ? row.updatedAt : 0);
+          return [...listing.rows.values()].sort((a, b) => newest(b) - newest(a));
+        }
+        changesUnknownUntil = now + CHANGES_AGAIN_MS;
+      }
+      listing = null;
+      pulled("list");
+      return list();
+    },
+  };
+}
+
+/** Script mode's own list, through its route. */
+const writerListing = scriptListing(
+  async (since) => {
+    let answer: Awaited<ReturnType<typeof convex>>;
+    try {
+      answer = await convex("query", "writer:scriptChanges", since === undefined ? {} : { since });
+    } catch (error) {
+      // Offline or failing for a moment: the round waits, as it would on the list. Anything else: not known there.
+      if (error instanceof Problem && (error.offline || error.temporary)) throw error;
+      return null;
+    }
+    if (!answer.ok) return null;
+    return Option.getOrNull(Schema.decodeUnknownOption(ChangesAnswer)(answer.value));
+  },
+  async () => {
+    const listed = await convex("query", "writer:listScripts", {});
+    if (!listed.ok) throw new Problem(`The cloud refused to list scripts (${listed.code}).`);
+    return (Array.isArray(listed.value) ? listed.value : []) as Record<string, unknown>[];
+  },
+);
 /** How each pull was answered, for tests: "changes", "full" (the whole list, from `scriptChanges`) or "list" (`listScripts`). */
-export const pullsForTests: string[] = [];
-/** A pull noted for tests, the last few only (a pull every two minutes, all day). */
-const pulled = (how: string): void => {
-  pullsForTests.push(how);
-  if (pullsForTests.length > 20) pullsForTests.shift();
-};
-export function resetListingForTests(): void {
-  listing = null;
-  changesUnknownUntil = 0;
-  pullsForTests.length = 0;
-}
-
-const ChangesAnswer = Schema.Struct({ full: Schema.Boolean, cursor: Schema.Number, scripts: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)) });
-
-/** `scriptChanges` from `since` (none: the whole list); null where the relay or Convex doesn't know it. */
-async function changesSince(since: number | undefined): Promise<typeof ChangesAnswer.Type | null> {
-  let answer: Awaited<ReturnType<typeof convex>>;
-  try {
-    answer = await convex("query", "writer:scriptChanges", since === undefined ? {} : { since });
-  } catch (error) {
-    // Offline or failing for a moment: the round waits, as it would on the list. Anything else: not known there.
-    if (error instanceof Problem && (error.offline || error.temporary)) throw error;
-    return null;
-  }
-  if (!answer.ok) return null;
-  return Option.getOrNull(Schema.decodeUnknownOption(ChangesAnswer)(answer.value));
-}
+export const pullsForTests = writerListing.pulls;
+export const resetListingForTests = (): void => writerListing.reset();
 
 /** Every script in the cloud, newest first, as `listScripts` gives them: put together from what changed since the last pull. */
-async function cloudScripts(data: string): Promise<Record<string, unknown>[]> {
-  const now = Date.now();
-  const whose = `${data}\n${relay.url()}\n${accounts.creator()?.sub ?? ""}`;
-  if (now >= changesUnknownUntil) {
-    const since = listing !== null && listing.whose === whose && now - listing.fullAt < FULL_EVERY_MS ? listing.cursor : undefined;
-    const answer = await changesSince(since);
-    if (answer !== null) {
-      if (since === undefined || answer.full || listing === null) listing = { whose, rows: new Map(), cursor: answer.cursor, fullAt: now };
-      for (const row of answer.scripts) if (typeof row.scriptId === "string") listing.rows.set(row.scriptId, row);
-      listing.cursor = answer.cursor;
-      pulled(since === undefined || answer.full ? "full" : "changes");
-      const newest = (row: Record<string, unknown>) => (typeof row.updatedAt === "number" ? row.updatedAt : 0);
-      return [...listing.rows.values()].sort((a, b) => newest(b) - newest(a));
-    }
-    changesUnknownUntil = now + CHANGES_AGAIN_MS;
-  }
-  listing = null;
-  pulled("list");
-  const listed = await convex("query", "writer:listScripts", {});
-  if (!listed.ok) throw new Problem(`The cloud refused to list scripts (${listed.code}).`);
-  return (Array.isArray(listed.value) ? listed.value : []) as Record<string, unknown>[];
-}
+const cloudScripts = (data: string): Promise<Record<string, unknown>[]> => writerListing.rows(`${data}\n${relay.url()}\n${accounts.creator()?.sub ?? ""}`);
 
 /** A presigned address for `key` (good for an hour). */
 export async function presign(key: string, method: "GET" | "PUT" | "HEAD"): Promise<string> {

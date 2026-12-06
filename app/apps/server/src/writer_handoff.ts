@@ -1,7 +1,7 @@
 // Writer's scripts into Edit:
 // Writer is where scripts are written, and its scripts sync to Repack's
-// Convex with their files on R2 (`writer:listScripts` / `getScript`, read
-// through Edit's relay, which never lets Edit write them). Importing one
+// Convex with their files on R2 (`writer:scriptChanges` / `listScripts` /
+// `getScript`, read through Edit's relay, which never lets Edit write them). Importing one
 // makes an Edit project with the script as a Doc would give it, and the
 // script import does the rest: footage Writer put in the shared registry
 // (`editMedia`, by Drive id or YouTube id) is found there, not downloaded.
@@ -17,6 +17,9 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 
+import { Option, Schema } from "effect";
+
+import * as accounts from "./accounts.ts";
 import type { App } from "./app.ts";
 import * as channels from "./channels.ts";
 import * as cloud from "./cloud.ts";
@@ -44,6 +47,7 @@ import { DEFAULT_SETTINGS } from "./project.ts";
 import { stableStringify } from "./stable.ts";
 import { THE_MACHINE } from "./machine.ts";
 import * as agentLibrary from "./agent_library.ts";
+import * as relay from "./relay.ts";
 
 /** A producer's comment on a Writer clip: on a cut-in's narration words, or a footage clip's timestamp (or its spoken words). */
 type WriterNote = { id?: string; text: string; anchor?: { quote: string } };
@@ -290,13 +294,45 @@ function creatorOf(value: unknown): Creator | null {
   return typeof given.picture === "string" && given.picture !== "" ? { sub: given.sub, name: given.name, picture: given.picture } : { sub: given.sub, name: given.name };
 }
 
+/**
+ * The handoff's list of Writer's scripts, kept from what changed since its last answer (`writer:scriptChanges`
+ * through Edit's route, Dec 6): Home asks for it every minute, and the whole list was every script's row each time
+ * (535 scripts, ~1,070 D1 rows a call). Its own cursor, apart from Script mode's (writer/cloud.ts `scriptListing`):
+ * Edit's route names a changed script the person may no longer see (`gone`), and another person, relay or set of
+ * grants starts it again from the whole list. A relay or Convex without the call (refused, or not there): the whole
+ * list, as before.
+ */
+const handoffListing = writerCloud.scriptListing(
+  async (since) => {
+    let value: unknown;
+    try {
+      value = await cloud.query("writer:scriptChanges", since === undefined ? {} : { since });
+    } catch (error) {
+      // Not known there: an older relay refuses it on this route (403), a relay or Convex without it says so. Anything
+      // else (offline, paused, signed out) fails the list as it would have.
+      if (error instanceof cloud.ConvexFailure && (error.kind === "function" || (error.kind === "relay" && (error.status === 403 || error.status === 404)))) return null;
+      throw error;
+    }
+    return Option.getOrNull(Schema.decodeUnknownOption(writerCloud.ChangesAnswer)(value));
+  },
+  async () => {
+    const rows = await cloud.query("writer:listScripts", {});
+    return (Array.isArray(rows) ? rows : []) as Record<string, unknown>[];
+  },
+);
+/** How the handoff's lists were answered, for tests ("full", "changes", "list"). */
+export const handoffPullsForTests = handoffListing.pulls;
+export const resetHandoffForTests = (): void => handoffListing.reset();
+
 /** Writer's scripts in the cloud, newest first (deleted ones left out), each with the Edit project made from it here. */
 export async function list(
   app: App,
 ): Promise<{ id: string; title: string; rev: number; updatedAt: number; updatedBy: string | null; createdBy: Creator | null; project: string | null; handoff: { at: number; by: string | null; changed: boolean } | null; clips: number; durationMs: number; built: boolean; builtAt?: number; style: Style | null; compilation: boolean; runFailed: { at: number; error: string } | null; note?: string; test?: boolean; shown?: boolean; channel?: string }[]> {
   const made = imports(app.store.home);
   if (!cloud.enabled()) throw new Error("Writer's scripts need Edit's cloud (the relay token)");
-  const rows = (await cloud.query("writer:listScripts", {})) as Record<string, unknown>[];
+  // Whose list: who's signed in to which relay, with what grants (a grant taken back starts it again, whole).
+  const grants = kinds.granted();
+  const rows = await handoffListing.rows(`${relay.url()}\n${accounts.creator()?.sub ?? ""}\n${grants === null ? "*" : [...grants].sort().join(",")}`);
   // A commentary's sources are part of it, not scripts of their own (Script mode hides them too): only this Mac's copies say which.
   let sources = new Set<string>();
   // This Mac's copies: one changed here since the cloud's (a rename, a new category) shows as it is here until its push lands.

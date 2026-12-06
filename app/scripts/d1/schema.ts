@@ -136,6 +136,46 @@ const drizzleColumn = (column: Column) => {
   return column.nullable ? base : `${base}.notNull()`;
 };
 
+/**
+ * D1's indexes beyond Convex's, read the way the ports read (an index's fields, `_creationTime`, then `_id`, Convex's
+ * order): without `_id` last, SQLite sorts each page again in a temporary B-tree, which D1 counts as every row read
+ * twice (writerScripts' newest 500: 1,001 rows read, 500 with it; editLater's list: 192, 96 with its own index).
+ * - `ID_LAST`: the indexes that list reads walk end with `_id` too (the hot ones: the projects', scripts', ideas',
+ *   thumbnails' and reviews' lists, and the accounts lists guarded.ts reads, which always order by `_id` last).
+ * - `D1_INDEXES`: an index Convex reads in its own order without one (editLater's list, by `_creationTime`).
+ * Convex's own (convex-schema.json, which the ports' reads name) don't change.
+ */
+const ID_LAST = new Set([
+  "editProjects_by_updated",
+  "ideas_by_updated",
+  "thumbnails_by_updated",
+  "writerScripts_by_updated",
+  "writerScripts_by_changed",
+  "reviews_by_app_updated",
+  "reviews_by_updated",
+  "reviewVersions_by_review",
+  "reviewNotes_by_review",
+  "reviewNotes_by_app_seq",
+  "reviewNotes_by_app_updated",
+  "reviewNotes_by_guest",
+  "reviewNotes_by_person",
+  "accountApps_by_app",
+  "accountAudit_by_at",
+  "accountAudit_by_person",
+  "accountCodes_by_expiresAt",
+  "accountDevices_by_expiresAt",
+  "accountMachines_by_lastSeenAt",
+  "accountPeople_by_addedAt",
+  "accountPermissions_by_app",
+  "accountRequests_by_lastAt",
+  "accountSessions_by_expiresAt",
+  "accountSessions_by_person",
+  "accountSessions_by_machine",
+]);
+const D1_INDEXES: Record<string, { name: string; fields: string[] }[]> = {
+  editLater: [{ name: "by_creation", fields: [] }],
+};
+
 const ident = (name: string) => (/^[A-Za-z_$][\w$]*$/.test(name) ? name : JSON.stringify(name));
 
 function drizzle(tables: Record<string, Table>, home: Table["home"], source: string): string {
@@ -155,12 +195,19 @@ function drizzle(tables: Record<string, Table>, home: Table["home"], source: str
     lines.push('  _id: text("_id").primaryKey(),');
     lines.push('  _creationTime: real("_creationTime").notNull(),');
     for (const column of [...table.columns, ...table.extra]) lines.push(`  ${ident(column.name)}: ${drizzleColumn(column)},`);
-    lines.push(table.indexes.length === 0 ? "});" : "}, (t) => [");
-    for (const index of table.indexes) {
-      lines.push(`  index(${JSON.stringify(`${name}_${index.name}`)}).on(${[...index.fields, "_creationTime"].map((field) => `t.${ident(field)}`).join(", ")}),`);
+    const indexes = [...table.indexes, ...(D1_INDEXES[name] ?? [])];
+    lines.push(indexes.length === 0 ? "});" : "}, (t) => [");
+    for (const index of indexes) {
+      const named = `${name}_${index.name}`;
+      lines.push(`  index(${JSON.stringify(named)}).on(${[...index.fields, "_creationTime", ...(ID_LAST.has(named) ? ["_id"] : [])].map((field) => `t.${ident(field)}`).join(", ")}),`);
     }
-    if (table.indexes.length > 0) lines.push("]);");
+    if (indexes.length > 0) lines.push("]);");
     lines.push("");
+  }
+  if (home === "d1") {
+    const named = new Set(Object.entries(tables).flatMap(([name, table]) => table.indexes.map((index) => `${name}_${index.name}`)));
+    const missing = [...ID_LAST].filter((name) => !named.has(name));
+    if (missing.length > 0) throw new Error(`ID_LAST names no index: ${missing.join(", ")}.`);
   }
   return lines.join("\n");
 }

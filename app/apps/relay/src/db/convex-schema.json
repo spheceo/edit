@@ -1,5 +1,5 @@
 {
- "source": "accounts dd07f95: convex/schema.ts",
+ "source": "accounts a41b326: convex/schema.ts",
  "tables": {
   "accountApps": {
    "home": "d1",

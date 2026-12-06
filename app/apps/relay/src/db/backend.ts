@@ -3,9 +3,9 @@
  * backend state, one `Backend` Durable Object per environment, never an env
  * var, so the switch is one authenticated call and not a deploy.
  *
- * - `convex`: everything as before (the default, and what a missing or
- *   unreadable object means: Convex is frozen whenever the state isn't
- *   `convex`, so a call that reaches it by mistake is refused, never lost).
+ * - `convex`: everything as before (what an object never flipped, or a relay
+ *   without one, means: Convex is frozen whenever the state isn't `convex`,
+ *   so a call that reaches it by mistake is refused, never lost).
  * - `frozen`: the switch's fence. Every write through the relay is told the
  *   cloud is moving (cloud.ts PAUSED_MESSAGE, which Edit backs off on and
  *   keeps its work for). Reads come from the store it was frozen from
@@ -22,10 +22,14 @@
  *
  * Every isolate reads the state at most once per `STATE_MS`, so a flip has
  * taken effect everywhere `STATE_MS` after it: the answer says when
- * (`settledAt`), which is what the switch waits for. An object that can't be
- * read keeps the state this isolate last read (after the switch, a hiccup
- * mustn't send reads to a Convex that stopped at the switch); only an isolate
- * that never read it takes `convex`.
+ * (`settledAt`), which is what the switch waits for. When the object can't be
+ * read (and this isolate's copy is older than `STATE_MS`, or it never had one)
+ * the state is taken as `frozen` and said to be `unread`: every write gets the
+ * moving answer (PAUSED_MESSAGE, a 503 every Edit backs off on and keeps its
+ * work for), as a flip this isolate can't see may be under way, and the object
+ * is asked again `UNREAD_MS` later. Reads come from the store this isolate
+ * last read from, and from D1 (`UNREAD_READS`) for one that never read it: a
+ * cold isolate never defaults to a Convex that stopped at the switch.
  *
  *   GET  /v1/admin/backend                      → {state, since, by, settledAt, history}
  *   POST /v1/admin/backend {from, to}           → the same, flipped (admins only, both)
@@ -96,32 +100,52 @@ const objectOf = (namespace: BackendNamespace) => namespace.get(namespace.idFrom
 export type Reads = "convex" | "d1";
 const readsOf = (kept: Pick<Kept, "state" | "history">): Reads => (kept.state === "d1" || (kept.state === "frozen" && kept.history.at(-1)?.from === "d1") ? "d1" : "convex");
 
-let cached: { state: BackendState; reads: Reads; at: number } | null = null;
+/**
+ * Where an isolate that never read the state reads from while the object can't be read: D1, the store both
+ * environments answer from since Dec 6 2026 (Convex is frozen as the way back until Dec 20). If the way back is ever
+ * taken for good (switch.ts `back`, ending in `convex`), this says "convex" again.
+ */
+export const UNREAD_READS: Reads = "d1";
+/** How soon an isolate that couldn't read the object asks it again (its writes wait meanwhile). */
+export const UNREAD_MS = 1_000;
+
+/** What the relay answers by: the state, where reads come from, and `unread` when the object couldn't be read. */
+export type BackendView = { state: BackendState; reads: Reads; unread?: true };
+
+let cached: (BackendView & { at: number }) | null = null;
+/** The last state this isolate read from the object itself: where its reads stay while the object can't be read. */
+let lastRead: Reads | null = null;
 
 /** Tests: forget the state read. */
 export function forgetBackend(): void {
   cached = null;
+  lastRead = null;
 }
 
-/** The backend state as this isolate last read it, at most `STATE_MS` ago; `convex` without the object or when it can't be read. */
+/** The backend state as this isolate last read it, at most `STATE_MS` ago; `frozen` when it can't be read (`backendView`). */
 export async function backendState(env: { BACKEND?: BackendNamespace }, now = Date.now()): Promise<BackendState> {
   return (await backendView(env, now)).state;
 }
 
 /** The state and where reads come from in it (`Reads`), read as `backendState` reads it: one answer, so the two agree. */
-export async function backendView(env: { BACKEND?: BackendNamespace }, now = Date.now()): Promise<{ state: BackendState; reads: Reads }> {
+export async function backendView(env: { BACKEND?: BackendNamespace }, now = Date.now()): Promise<BackendView> {
   if (env.BACKEND === undefined) return { state: "convex", reads: "convex" };
-  if (cached !== null && now - cached.at < STATE_MS) return { state: cached.state, reads: cached.reads };
+  if (cached !== null && now - cached.at < (cached.unread ? UNREAD_MS : STATE_MS)) return viewOf(cached);
   try {
-    const kept = (await (await objectOf(env.BACKEND).fetch(new Request("https://backend/state"))).json()) as Kept;
-    const state = STATES.includes(kept.state) ? kept.state : "convex";
-    cached = { state, reads: readsOf({ state, history: Array.isArray(kept.history) ? kept.history : [] }), at: now };
+    const response = await objectOf(env.BACKEND).fetch(new Request("https://backend/state"));
+    if (!response.ok) throw new Error(`the object answered ${response.status}`);
+    const kept = (await response.json()) as Kept;
+    if (!STATES.includes(kept.state)) throw new Error(`the object says ${String(kept.state)}`);
+    cached = { state: kept.state, reads: readsOf({ state: kept.state, history: Array.isArray(kept.history) ? kept.history : [] }), at: now };
+    lastRead = cached.reads;
   } catch (error) {
     console.error(`backend state unread: ${error instanceof Error ? error.message : String(error)}`);
-    cached = { state: cached?.state ?? "convex", reads: cached?.reads ?? "convex", at: now };
+    cached = { state: "frozen", reads: lastRead ?? UNREAD_READS, unread: true, at: now };
   }
-  return { state: cached.state, reads: cached.reads };
+  return viewOf(cached);
 }
+
+const viewOf = (view: BackendView): BackendView => (view.unread ? { state: view.state, reads: view.reads, unread: true } : { state: view.state, reads: view.reads });
 
 /** The admin route: read the state, or flip it (`by` is the admin's sub; `missing`, the functions without a port). */
 export async function backendRoute(request: Request, env: { BACKEND?: BackendNamespace }, by: string, missing: string[], now = Date.now()): Promise<Response> {

@@ -775,7 +775,7 @@ async function ownExports(access: Access, keys: string[]): Promise<boolean> {
 
 /** Edit's review of a project (`reviews:get`, as Edit, through the backend; its port on D1), or null when there's none. */
 async function reviewOf(env: CloudEnv, projectId: string): Promise<unknown> {
-  if (env.DB !== undefined && (await backendState(env)) === "d1") {
+  if (env.DB !== undefined && (await backendView(env)).reads === "d1") {
     const answer = await d1Answer(env.DB, "reviews:get", { app: "edit", sourceId: projectId });
     if (answer.status !== "success") throw new Upstream(`D1: reviews:get: ${String(answer.errorMessage ?? "unknown error")}`);
     return answer.value ?? null;

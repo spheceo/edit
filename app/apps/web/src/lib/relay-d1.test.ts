@@ -15,7 +15,7 @@ import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { bodyRefused } from "../../../relay/src/authz";
 import { backendOf } from "../../../relay/src/backend/index";
 import { forgetProjects, PAUSED_MESSAGE, sweepUploads } from "../../../relay/src/cloud";
-import { Backend, backendState, backendView, forgetBackend, STATE_MS, type BackendNamespace, type Kept } from "../../../relay/src/db/backend";
+import { Backend, backendState, backendView, forgetBackend, STATE_MS, UNREAD_MS, type BackendNamespace, type Kept } from "../../../relay/src/db/backend";
 import { attach, attachRefusal, ATTACH_MS, bodyKey, ORPHAN_MS, storedBody, sweepBodies, UPLOAD_MS, uploadUrl, type BodyStore } from "../../../relay/src/db/bodies";
 import { differences, float, read, stringify } from "../../../relay/src/db/cjson";
 import { afterChange, type D1 } from "../../../relay/src/db/d1";
@@ -277,34 +277,46 @@ describe("the backend state", () => {
     expect((await object.fetch(new Request("https://backend/flip", { method: "POST", body: JSON.stringify({ from: "frozen", to: "mongo", by: "x", at: 1 }) }))).status).toBe(400);
   });
 
-  it("is read at most once per STATE_MS by each isolate; an unreadable object means convex", async () => {
+  const broken: BackendNamespace = { idFromName: () => "backend", get: () => ({ fetch: async () => { throw new Error("object down"); } }) };
+
+  it("is read at most once per STATE_MS by each isolate; a cold isolate that can't read it is frozen, reading D1, never convex", async () => {
     const { object, namespace } = backendObject();
     expect(await backendState({ BACKEND: namespace }, 10_000)).toBe("convex");
     await flip(object, "convex", "frozen");
     expect(await backendState({ BACKEND: namespace }, 10_000 + STATE_MS - 1)).toBe("convex");
     expect(await backendState({ BACKEND: namespace }, 10_000 + STATE_MS)).toBe("frozen");
     forgetBackend();
-    const broken: BackendNamespace = { idFromName: () => "backend", get: () => ({ fetch: async () => { throw new Error("object down"); } }) };
-    vi.spyOn(console, "error").mockImplementationOnce(() => {});
-    expect(await backendState({ BACKEND: broken })).toBe("convex");
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await backendView({ BACKEND: broken }, 20_000)).toEqual({ state: "frozen", reads: "d1", unread: true });
+    // An object that answers with something that isn't a state is unread too.
+    forgetBackend();
+    const odd: BackendNamespace = { idFromName: () => "backend", get: () => ({ fetch: async () => Response.json({ state: "mongo", history: [] }) }) };
+    expect(await backendView({ BACKEND: odd }, 20_000)).toEqual({ state: "frozen", reads: "d1", unread: true });
+    // Asked again UNREAD_MS later, not STATE_MS: an object back up is read at once.
+    expect(await backendView({ BACKEND: namespace }, 20_000 + UNREAD_MS - 1)).toMatchObject({ unread: true });
+    expect(await backendView({ BACKEND: namespace }, 20_000 + UNREAD_MS)).toEqual({ state: "frozen", reads: "convex" });
+    quiet.mockRestore();
   });
 
-  it("keeps the state an isolate last read when the object can't be read, and says where a freeze reads from", async () => {
+  it("an object that can't be read once the copy expired freezes writes, and reads stay where this isolate last read", async () => {
     const { object, namespace } = backendObject();
     await flip(object, "convex", "frozen");
     expect(await backendView({ BACKEND: namespace }, 10_000)).toEqual({ state: "frozen", reads: "convex" });
     await flip(object, "frozen", "d1");
     expect(await backendView({ BACKEND: namespace }, 10_000 + STATE_MS)).toEqual({ state: "d1", reads: "d1" });
-    // After the switch, a hiccup mustn't send anything back to a Convex that stopped at it.
-    const broken: BackendNamespace = { idFromName: () => "backend", get: () => ({ fetch: async () => { throw new Error("object down"); } }) };
+    // After the switch, a hiccup mustn't send anything back to a Convex that stopped at it, nor write past a flip unseen.
     const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
-    expect(await backendView({ BACKEND: broken }, 10_000 + 2 * STATE_MS)).toEqual({ state: "d1", reads: "d1" });
+    expect(await backendView({ BACKEND: broken }, 10_000 + 2 * STATE_MS - 1)).toEqual({ state: "d1", reads: "d1" });
+    expect(await backendView({ BACKEND: broken }, 10_000 + 2 * STATE_MS)).toEqual({ state: "frozen", reads: "d1", unread: true });
+    expect(await backendView({ BACKEND: namespace }, 10_000 + 2 * STATE_MS + UNREAD_MS)).toEqual({ state: "d1", reads: "d1" });
     // The way back: frozen from d1 reads D1 while Convex is loaded, until it's convex again.
     await flip(object, "d1", "frozen");
-    expect(await backendView({ BACKEND: namespace }, 10_000 + 3 * STATE_MS)).toEqual({ state: "frozen", reads: "d1" });
-    expect(await backendView({ BACKEND: broken }, 10_000 + 4 * STATE_MS)).toEqual({ state: "frozen", reads: "d1" });
+    expect(await backendView({ BACKEND: namespace }, 10_000 + 4 * STATE_MS)).toEqual({ state: "frozen", reads: "d1" });
+    expect(await backendView({ BACKEND: broken }, 10_000 + 5 * STATE_MS)).toEqual({ state: "frozen", reads: "d1", unread: true });
     await flip(object, "frozen", "convex");
-    expect(await backendView({ BACKEND: namespace }, 10_000 + 5 * STATE_MS)).toEqual({ state: "convex", reads: "convex" });
+    expect(await backendView({ BACKEND: namespace }, 10_000 + 6 * STATE_MS)).toEqual({ state: "convex", reads: "convex" });
+    // Back on Convex, an unread object keeps reads on Convex (the store this isolate last read) and still freezes writes.
+    expect(await backendView({ BACKEND: broken }, 10_000 + 7 * STATE_MS)).toEqual({ state: "frozen", reads: "convex", unread: true });
     quiet.mockRestore();
   });
 
@@ -397,6 +409,56 @@ describe("the relay by backend state", () => {
     // Any other refusal is still the function's own answer.
     upstream.mockImplementation(async () => Response.json({ status: "error", errorMessage: "locked", errorData: { code: "locked", message: "Held" } }));
     expect(await (await convexCall(env, "mutation", "edit:markSeen", { key: "edit:p1" })).json()).toMatchObject({ status: "error", errorData: { code: "locked" } });
+  });
+
+  it("a cold isolate that can't read the backend state tells every write the cloud is moving and reads from D1, never Convex", async () => {
+    const upstream = vi.fn();
+    vi.stubGlobal("fetch", upstream);
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    await d1.db.prepare('DELETE FROM "editSeen"').run();
+    const broken: BackendNamespace = { idFromName: () => "backend", get: () => ({ fetch: async () => { throw new Error("object down"); } }) };
+    const env = { ...R2_ENV, BACKEND: broken, DB: d1.db } as unknown as Env;
+    const write = await convexCall(env, "mutation", "edit:markSeen", { key: "edit:cold" });
+    expect(write.status).toBe(503);
+    expect(await write.json()).toEqual({ error: PAUSED_MESSAGE });
+    const seen = (await (await convexCall(env, "query", "edit:listSeen")).json()) as { status: string; value: unknown[] };
+    expect(seen).toEqual({ status: "success", value: [] });
+    expect(await d1.db.prepare('SELECT count(*) AS n FROM "editSeen"').first<{ n: number }>()).toEqual({ n: 0 });
+    // The farm's route doesn't guess a state to tell the Machines object: it waits too.
+    const machines = await relay.fetch(new Request("https://relay.test/v1/machines/call", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${PERSON}` }, body: JSON.stringify({ area: "farm", kind: "query", name: "list", args: {} }) }), env);
+    expect(machines.status).toBe(503);
+    expect(await machines.json()).toEqual({ error: PAUSED_MESSAGE });
+    expect(upstream).not.toHaveBeenCalled();
+    quiet.mockRestore();
+  });
+
+  it("on D1, an isolate whose copy expired while the object can't be read tells writes the cloud is moving, then writes again once it reads", async () => {
+    const upstream = vi.fn();
+    vi.stubGlobal("fetch", upstream);
+    const { object } = backendObject();
+    await flip(object, "convex", "frozen");
+    await flip(object, "frozen", "d1");
+    let down = false;
+    const flaky: BackendNamespace = { idFromName: () => "backend", get: () => ({ fetch: async (request: Request) => { if (down) throw new Error("object down"); return object.fetch(request); } }) };
+    const env = { ...R2_ENV, BACKEND: flaky, DB: d1.db } as unknown as Env;
+    const at = vi.spyOn(Date, "now");
+    at.mockReturnValue(1_000_000);
+    expect((await (await convexCall(env, "mutation", "edit:markSeen", { key: "edit:before" })).json()) as { status: string }).toMatchObject({ status: "success" });
+    down = true;
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    at.mockReturnValue(1_000_000 + STATE_MS);
+    const write = await convexCall(env, "mutation", "edit:markSeen", { key: "edit:during" });
+    expect(write.status).toBe(503);
+    expect(await write.json()).toEqual({ error: PAUSED_MESSAGE });
+    const seen = (await (await convexCall(env, "query", "edit:listSeen")).json()) as { status: string; value: { key: string }[] };
+    expect(seen.value.map((one) => one.key)).toEqual(["edit:before"]);
+    down = false;
+    at.mockReturnValue(1_000_000 + STATE_MS + UNREAD_MS);
+    expect((await (await convexCall(env, "mutation", "edit:markSeen", { key: "edit:after" })).json()) as { status: string }).toMatchObject({ status: "success" });
+    expect(upstream).not.toHaveBeenCalled();
+    at.mockRestore();
+    quiet.mockRestore();
+    await d1.db.prepare('DELETE FROM "editSeen"').run();
   });
 
   it("frozen on the way back (d1 → frozen), reads from D1 and tells every write the cloud is moving, never calling Convex", async () => {

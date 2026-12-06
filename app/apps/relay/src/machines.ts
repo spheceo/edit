@@ -38,7 +38,7 @@
 
 import { allow, burstKey, caller, KeysUnread, type AuthEnv, type Caller } from "./auth";
 import { backendOf, StoreUnreachable, type Area, type BackendEnv, type Kind, type Session, type SessionAuth } from "./backend";
-import { backendState, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace, type BackendState } from "./db/backend";
+import { backendState, backendView, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace, type BackendState } from "./db/backend";
 import type { D1 } from "./db/d1";
 import type { SqlAnswer, SqlCall } from "./db/machines/remote";
 import { objectSql, type ObjectStorage, type SqlValue } from "./db/machines/sql";
@@ -97,7 +97,11 @@ export async function machinesRoute(request: Request, url: URL, env: MachinesEnv
   if (found.kind !== "person") return json(401, { error: "Sign in to Edit." });
   const token = /^Bearer (\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1] ?? "";
   // Which store answers (db/backend.ts): told to `Machines` with every request, so its sockets read from the same one.
-  const state = await backendState(env);
+  // A state this relay can't read isn't guessed at and told: every call and socket waits as a write does while frozen
+  // (the object would otherwise close every Edit's socket for one isolate's hiccup).
+  const view = await backendView(env);
+  if (view.unread) return json(503, { error: PAUSED_MESSAGE });
+  const state = view.state;
   if (url.pathname === "/v1/machines/socket") {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return json(426, { error: "Open /v1/machines/socket as a WebSocket." });
     if (env.MACHINES === undefined || (state !== "d1" && backendOf(env) === null)) return json(503, { error: "The farm and remote support aren't set up on this relay yet." });
@@ -531,7 +535,9 @@ export class Machines {
       return json(400, { error: "Send {statements: [{sql, params}]}." });
     }
     const writes = statements.some((one) => !/^\s*SELECT\b/i.test(one.sql));
-    if (writes && (await backendState(this.env)) === "d1") return json(409, { error: "The farm runs on this object now: only its own functions write it." });
+    // Unread (db/backend.ts) may be d1: no write then either.
+    const view = writes ? await backendView(this.env) : null;
+    if (view !== null && (view.unread || view.state === "d1")) return json(409, { error: "The farm runs on this object now: only its own functions write it." });
     const store = this.ours();
     let answers: SqlAnswer[];
     try {

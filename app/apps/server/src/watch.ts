@@ -23,6 +23,7 @@ import * as castOf from "./cast.ts";
 import * as voices from "./voices.ts";
 import { parseTranscript, transcriptOf } from "./captions_core.ts";
 import * as diag from "./diag.ts";
+import * as gpuCard from "./gpu.ts";
 import * as jobs from "./jobs.ts";
 import { ioMessage, writeAtomic } from "./files.ts";
 import { isBug } from "./guard.ts";
@@ -520,13 +521,16 @@ async function cutAt(source: string, preview: [string, string] | null, window: W
     const length = fixed(window.end - window.start, 3);
     const command = [tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-filter_threads", "1"];
     let audio: string[];
+    let card: gpuCard.Slot | null = null;
     if (preview !== null) {
       const [light, sound] = preview;
       const remote = (input: string) => (tools.isUrl(input) ? ["-protocol_whitelist", tools.protocols(input), ...tools.urlArgs(input)] : []);
       command.push("-skip_frame", "nokey", "-ss", start, "-t", length, ...remote(light), "-i", light, "-ss", start, "-t", length, ...remote(sound), "-i", sound, "-map", "0:v:0", "-map", "1:a:0");
       audio = ["-c:a", "copy"];
     } else {
-      command.push(...tools.hardwareDecode());
+      // The card's decoder with a slot of the machine's (gpu.ts), given back as FFmpeg ends; else the CPU's.
+      card = gpuCard.video("a watch window's cut");
+      command.push(...tools.hardwareDecode(card));
       // Keyframes close together (Premiere exports put one every ~1.25 s):
       // decode only those, about as often as Gemini samples.
       if (await keyframesClose(source)) command.push("-skip_frame", "nokey");
@@ -550,12 +554,14 @@ async function cutAt(source: string, preview: [string, string] | null, window: W
         child.kill("SIGKILL");
       }, limitMs);
       timer.unref?.();
+      card?.until(child.exited);
       try {
         [stderr, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
       } finally {
         clearTimeout(timer);
       }
     } catch (error) {
+      card?.release();
       throw new Error(`ffmpeg: ${diag.messageOf(error)}`);
     }
     // Killed, FFmpeg says nothing: the log read "couldn't cut the window: " (JJ's Mac, Nov 5).

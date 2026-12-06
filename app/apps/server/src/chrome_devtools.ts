@@ -10,6 +10,7 @@ import os from "node:os";
 import { join } from "node:path";
 import * as diag from "./diag.ts";
 import * as frameCapture from "./frame_capture.ts";
+import * as gpuCard from "./gpu.ts";
 import * as isolate from "./isolate.ts";
 import * as playing from "./playing.ts";
 import * as seams from "./seams.ts";
@@ -321,12 +322,16 @@ export const gpuHooks = {
 export async function webglDraws(switches: readonly string[]): Promise<boolean | null> {
   const binary = headlessBinary();
   if (binary === null) return null;
+  // On the card (switches given): with a slot of the machine's (gpu.ts), else it can't be told now.
+  const card = switches.length > 0 ? gpuCard.card("Chrome: is there WebGL on Vulkan") : null;
+  if (switches.length > 0 && card === null) return null;
   const profile = fs.mkdtempSync(join(os.tmpdir(), "edit-gl-check-"));
   const page = "<script>const c=document.createElement('canvas');document.title=(c.getContext('webgl2')||c.getContext('webgl'))?'GL:yes':'GL:no'</script>";
   const child = Bun.spawn(
     [binary, ...(isShell(binary) ? [] : ["--headless=new"]), ...switches, "--no-first-run", `--user-data-dir=${profile}`, "--dump-dom", `data:text/html,${encodeURIComponent(page)}`],
     { stdin: "ignore", stdout: "pipe", stderr: "ignore" },
   );
+  card?.until(child.exited);
   const timer = setTimeout(() => child.kill(), 20_000);
   try {
     const title = /<title>GL:(yes|no)<\/title>/.exec(await new Response(child.stdout).text())?.[1];
@@ -486,16 +491,20 @@ function relayCommand(socket: string): string[] {
 
 /** A Chrome with one blank page, ready for commands. */
 export async function open(opening: Opening): Promise<Page> {
-  if (opening.webkit === true && webkitHooks.wanted) {
+  // Linux's WebKit draws on the card whatever it's asked: only with a slot of the machine's (gpu.ts), else in Chrome,
+  // which draws on the CPU without one. A Mac's is free.
+  const onCard = opening.webkit === true && webkitHooks.wanted ? (process.platform === "linux" ? gpuCard.card(`WebKit: ${opening.what}`) : null) : null;
+  if (opening.webkit === true && webkitHooks.wanted && (process.platform !== "linux" || onCard !== null)) {
     const binary = await webkit.helper();
     if (binary !== null) {
       try {
-        return await webkit.open(binary, opening);
+        return await webkit.open(binary, opening, onCard);
       } catch (error) {
         diag.warn("webkit", `${diag.messageOf(error)}: drawn in Chrome instead`);
       }
     }
   }
+  onCard?.release();
   // A Chrome that didn't start goes, and another is started, once: Dec 4, #93, on a busy 32-core machine Chrome's first
   // answers timed out (Target.getTargets, Target.attachToTarget) three times in five minutes, and each failed its
   // render's try outright.
@@ -513,7 +522,19 @@ export const chromeStarts = { open: (opening: Opening): Promise<Page> => openChr
 
 async function openChrome(opening: Opening): Promise<Page> {
   await sweepOrphans(opening.profile);
-  if (opening.gpu === true && drawing.gpu) await gpuChecked();
+  // On the card with a slot of the machine's (gpu.ts: a Mac's is always free), given back when Chrome ends; none (the
+  // card full or not responding, or tests) draws on the CPU (#113: ~15 render Chromes on Vulkan helped wedge it).
+  const card = opening.gpu === true && drawing.gpu ? gpuCard.card(`Chrome: ${opening.what}`) : null;
+  try {
+    if (card !== null) await gpuChecked();
+    return await chromeOn(opening, card);
+  } catch (error) {
+    card?.release();
+    throw error;
+  }
+}
+
+async function chromeOn(opening: Opening, card: gpuCard.Slot | null): Promise<Page> {
   const profile = fs.mkdtempSync(join(os.tmpdir(), opening.profile));
   const command = headlessCommand(
     [
@@ -529,7 +550,7 @@ async function openChrome(opening: Opening): Promise<Page> {
       `--user-data-dir=${profile}`,
       "about:blank",
     ],
-    { gpu: opening.gpu === true && drawing.gpu },
+    { gpu: card !== null },
   );
   if (command === null) {
     fs.rmSync(profile, { recursive: true, force: true });
@@ -538,8 +559,9 @@ async function openChrome(opening: Opening): Promise<Page> {
   // Linux: a scope of its own and a high out-of-memory score (isolate.ts): short of memory, Chrome goes, not Edit.
   const child = Bun.spawn(isolate.heavyCommand(opening.below === true ? playing.belowCommand(command) : command, "chrome"), {
     stdio: PIPE_STDIO,
-    env: headlessEnv(opening.gpu === true && drawing.gpu),
+    env: headlessEnv(card !== null),
   });
+  card?.until(child.exited);
   started.add(child);
   watchPipes(child);
   const release = opening.below === true ? playing.keepBelow(child.pid) : () => {};

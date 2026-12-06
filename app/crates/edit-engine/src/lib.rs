@@ -21,6 +21,7 @@ pub mod export;
 #[cfg(not(target_os = "macos"))]
 pub mod face_model;
 pub mod faces;
+pub mod gpu;
 pub mod log;
 pub mod loudness;
 #[cfg(target_os = "macos")]

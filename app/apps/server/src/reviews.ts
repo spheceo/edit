@@ -30,6 +30,7 @@ import * as channels from "./channels.ts";
 import * as cloud from "./cloud.ts";
 import * as accounts from "./accounts.ts";
 import * as diag from "./diag.ts";
+import * as gpuCard from "./gpu.ts";
 import * as drives from "./drives.ts";
 import * as events from "./events.ts";
 import * as encoder from "./encoder.ts";
@@ -1668,7 +1669,9 @@ export async function reviewCopy(source: string, dest: string, run: ShareRun = p
 
 /** A review copy's picture at 3 Mbit/s on the video hardware, else libx264 at CRF 26; the encoder that made it. */
 async function encodeReview(common: string[], partial: string, run: ShareRun = plainRun, tell?: (share: number) => void): Promise<string> {
-  const hardware = tools.hardwareH264();
+  // NVENC with a slot of the machine's card (gpu.ts), else libx264.
+  const card = gpuCard.video("a review copy");
+  const hardware = tools.hardwareH264(card);
   if (hardware !== null) {
     try {
       await run([tools.ffmpeg(), ...common, ...hardware, "-b:v", "3M", partial], partial, tell);
@@ -1677,8 +1680,11 @@ async function encodeReview(common: string[], partial: string, run: ShareRun = p
       // Cancelled: nothing more. Else libx264 below (a hardware session that stood still too).
       if (diag.messageOf(error) === "the share was cancelled") throw error;
       diag.warn("review", `the review copy on ${hardware[1]} failed (${diag.messageOf(error).slice(0, 160)}); making it with libx264`);
+    } finally {
+      card?.release();
     }
   }
+  card?.release();
   await run([tools.ffmpeg(), ...common, "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", partial], partial, tell);
   return "libx264";
 }

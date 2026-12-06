@@ -1,12 +1,16 @@
 // Linux's slow-motion smoothing (rife.ts): RIFE's frames land where they play.
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import { join } from "node:path";
 
+import * as gpuCard from "../src/gpu.ts";
 import { forgetForTests, rife, smooth, warm } from "../src/rife.ts";
 import * as tools from "../src/tools.ts";
 
+// About RIFE on the card: it goes on it, through the machine's budget like any other work (gpu.ts).
+gpuCard.allow(true);
+afterAll(() => gpuCard.allow(false));
 const home = fs.mkdtempSync(join(os.tmpdir(), "rife-"));
 const gpu = process.platform === "linux" ? await warm(home) : null;
 

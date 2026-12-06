@@ -644,6 +644,7 @@ async function status(given: Flags): Promise<void> {
     pid: number; build: string; machine: string; up_ms: number; host: boolean; service: boolean; window: boolean; signed_in: boolean;
     person: string | null; admin: boolean; sign_in_problem?: string | null; sign_in_renewal?: string | null; running: string[]; jobs: number; rss: number; memory: unknown;
     replaced?: string[];
+    gpu?: string | null;
     cache?: import("./cli_cache.ts").CacheNow | null;
     started?: Started; stale_unit?: string | null;
   }>("GET", "/api/host/status");
@@ -652,6 +653,7 @@ async function status(given: Flags): Promise<void> {
     `Edit ${now.build} on ${now.machine} · :${port} · pid ${now.pid} · up ${ago(Date.now() - now.up_ms)}`,
     now.signed_in ? `Signed in as ${whoamiLine(now.person ?? "?", now.admin, now.sign_in_renewal ?? null)}` : signedOutLine,
     hostLine(now),
+    ...(now.gpu == null ? [] : [now.gpu]),
     now.running.length > 0 ? `Running: ${now.running.join("; ")}` : found.health.busy.length > 0 ? `Busy: ${found.health.busy.join("; ")}` : "Nothing running",
     ...(now.jobs > 0 ? [`${now.jobs} job${now.jobs === 1 ? "" : "s"} to do (edit jobs)`] : []),
     ...(now.replaced ?? []).map((one) => `Media replaced: ${one}`),

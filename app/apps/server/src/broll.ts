@@ -12,6 +12,7 @@ import * as os from "node:os";
 import type { App } from "./app.ts";
 import { parseTranscript } from "./captions_core.ts";
 import * as diag from "./diag.ts";
+import * as gpuCard from "./gpu.ts";
 import * as isolate from "./isolate.ts";
 import * as jobs from "./jobs.ts";
 import { notReady as effectsNotReady, remake as remakeEffectRender, waitForRenders as waitForEffectRenders } from "./effects.ts";
@@ -21,7 +22,7 @@ import { fingerprint } from "./hash.ts";
 import { probe as probeFile } from "./media.ts";
 import { Semaphore } from "./semaphore.ts";
 import type { Clip, Media, Probe, Project, VideoClip } from "./model.ts";
-import { gpuChecked, headlessBinary, headlessCommand, headlessEnv } from "./chrome_devtools.ts";
+import { drawing, gpuChecked, headlessBinary, headlessCommand, headlessEnv } from "./chrome_devtools.ts";
 import { canonical, fileName, fileStem, isFile, join, withExtension } from "./paths.ts";
 import * as progress from "./progress.ts";
 import { repinPlaceLabels } from "./graphics.ts";
@@ -1029,9 +1030,11 @@ async function renderMap(
   const profile = join(os.tmpdir(), `edit-map-${token}`);
   let answer: MapShot;
   let child: Bun.Subprocess | null = null;
+  // Headless, on the graphics card for the map's WebGL (`headlessCommand`), with a slot of the machine's (gpu.ts),
+  // given back as Chrome ends; none (the card full or not responding) draws it on the CPU, slower but drawn.
+  const card = drawing.gpu ? gpuCard.card("Chrome: a map shot") : null;
   try {
-    // Headless, on the graphics card for the map's WebGL (`headlessCommand`).
-    await gpuChecked();
+    if (card !== null) await gpuChecked();
     const command = headlessCommand(
       [
         "--hide-scrollbars",
@@ -1044,11 +1047,13 @@ async function renderMap(
         `--user-data-dir=${profile}`,
         `http://${pageHost(app)}/api/maps/${token}`,
       ],
-      { gpu: true },
+      { gpu: card !== null },
     );
     if (command === null) throw new Error("no Chrome");
-    child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: headlessEnv(true) });
+    child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: headlessEnv(card !== null) });
+    card?.until(child.exited);
   } catch (error) {
+    card?.release();
     answer = { error: `chrome: ${diag.messageOf(error)}` };
   }
   if (child !== null) {

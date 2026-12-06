@@ -70,6 +70,7 @@ import * as devtools from "./chrome_devtools.ts";
 import * as webkit from "./webkit_page.ts";
 import * as frameCapture from "./frame_capture.ts";
 import * as diag from "./diag.ts";
+import * as gpuCard from "./gpu.ts";
 import * as events from "./events.ts";
 import * as memory from "./memory.ts";
 import * as headroom from "./headroom.ts";
@@ -3621,6 +3622,9 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
   let stacked = false;
   // The hardware encoder failed this render once: every chunk on libx264 from then, so its video is one encoder's.
   let software = false;
+  // Its chunks so far are the card's (`madeOn`, the encoder): the rest go there too, or all are made again on libx264.
+  let onCard = false;
+  let madeOn = "libx264";
   const chunkPath = (n: number, alpha: boolean) => join(frames, `chunk-${String(n).padStart(5, "0")}${alpha ? ".alpha" : ""}.mp4`);
   const rangeOf = (n: number): [number, number] => [n * per, Math.min(render.frames, (n + 1) * per)];
   const rate = rateArg(project);
@@ -3687,6 +3691,9 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       const state = readState(statePath);
       stacked = state.stacked || Array.from({ length: count }, (_, n) => n).some((n) => fs.existsSync(chunkPath(n, true)));
       software = state.software;
+      // Chunks of an earlier turn on the card: this turn's go there too (`hold`).
+      onCard = !software && Array.from({ length: count }, (_, n) => n).some((n) => fs.existsSync(chunkPath(n, stacked)));
+      if (onCard) madeOn = process.platform === "darwin" ? "h264_videotoolbox" : "h264_nvenc";
       if (stacked) for (let n = 0; n < count; n++) fs.rmSync(chunkPath(n, false), { force: true });
       const queue: number[] = [];
       let toDraw = 0;
@@ -3800,9 +3807,24 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
           const partial = join(frames, `chunk-${String(n).padStart(5, "0")}.partial.mp4`);
           const encode = async () => {
             const began = performance.now();
+            // NVENC with a slot of the machine's card while it encodes (gpu.ts): the render's first chunk takes one where
+            // there's room, else the whole render is libx264's; a render already on the card keeps on it (`hold`), and
+            // one whose card stopped answering goes to libx264 as a refused one does (below).
+            const card = software ? null : encoderHooks.card(`${name}'s render`, onCard);
+            const hardware = software ? null : encoderHooks.hardware(card);
+            if (hardware === null && !software) {
+              if (onCard) throw new Error("the graphics card isn't responding");
+              software = true;
+              writeAtomic(statePath, JSON.stringify({ stacked, software }));
+            }
+            if (hardware !== null) {
+              onCard = true;
+              madeOn = hardware[1]!;
+            }
             try {
-              await tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", ...input, ...limit, ...encodeArgs(frame, stacked, software), "-an", partial], { background: true });
+              await tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", ...input, ...limit, ...encodeArgs(frame, stacked, software ? null : hardware), "-an", partial], { background: true });
             } finally {
+              card?.release();
               stats.encode.n += 1;
               stats.encode.ms += performance.now() - began;
             }
@@ -3813,8 +3835,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
             // The hardware encoder refused (NVENC busy or out of memory while the card is shared): this chunk and the
             // rest on libx264, as review copies do (reviews.ts), and the chunks it made before drawn again, as joined
             // they'd play with the first one's encoder setup. A full disk is the disk's, never the encoder's.
-            const hardware = encoderHooks.hardware();
-            if (software || hardware === null || outOfSpace(error) || outOfSpace(tools.saidOf(error))) throw error;
+            if (software || !onCard || outOfSpace(error) || outOfSpace(tools.saidOf(error))) throw error;
             software = true;
             writeAtomic(statePath, JSON.stringify({ stacked, software }));
             let again = 0;
@@ -3827,7 +3848,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
               queue.push(m);
               again += 1;
             }
-            diag.warn("effects", `${id}: ${name}'s frames didn't encode on ${hardware[1]} (${tools.saidOf(error)}): made with libx264 instead${again > 0 ? `, its ${again} chunks before drawn again` : ""}`);
+            diag.warn("effects", `${id}: ${name}'s frames didn't encode on ${madeOn} (${tools.saidOf(error)}): made with libx264 instead${again > 0 ? `, its ${again} chunks before drawn again` : ""}`);
             await encode();
           }
           fs.renameSync(partial, chunkPath(n, stacked));
@@ -3925,7 +3946,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       fs.writeFileSync(list, `${Array.from({ length: count }, (_, n) => `file '${chunkPath(n, stacked).replaceAll("'", "'\\''")}'`).join("\n")}\n`);
       // Which encoder made it (Nov 22: whether a render was the card's or the processor's couldn't be told): its join's
       // facts and its job's, with its size and whether it's stacked (see-through).
-      const encoder = software ? "libx264" : (encoderHooks.hardware()?.[1] ?? "libx264");
+      const encoder = software ? "libx264" : madeOn;
       await stage("join", () => tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-an", "-movflags", "+faststart", partial]), { silent: true, attrs: { chunks: count, bytes: chunkBytes } });
       fs.renameSync(partial, out);
       render.drew = true;
@@ -3978,11 +3999,14 @@ export function chunkFrames(frame: { width: number; height: number; fps: number 
  * lines: a 4K project's stack is half size.
  */
 /** The hardware encoder a render's chunks are made on, null for libx264 (tests: one that fails). */
-export const encoderHooks = { hardware: (): string[] | null => tools.hardwareH264() };
+export const encoderHooks = {
+  /** A chunk's slot of the card (gpu.ts): where there's room for a render starting, counted for one already on it. */
+  card: (label: string, onCard: boolean): gpuCard.Slot | null => (onCard ? gpuCard.hold(label) : gpuCard.video(label)),
+  hardware: (card: gpuCard.Slot | null): string[] | null => tools.hardwareH264(card),
+};
 
-function encodeArgs(frame: { width: number; height: number; fps: number }, stacked: boolean, software = false): string[] {
+function encodeArgs(frame: { width: number; height: number; fps: number }, stacked: boolean, hardware: string[] | null): string[] {
   const cap = Math.round(frame.width * frame.height * frame.fps * 0.14 * 2);
-  const hardware = software ? null : encoderHooks.hardware();
   const rate = stacked ? Math.round(cap * 1.5) : cap;
   const shrink = Math.min(1, 4096 / (frame.height * 2));
   const gop = ["-g", String(Math.max(1, Math.round(frame.fps / 2))), "-bf", "0"];

@@ -494,6 +494,9 @@ pub fn make_light(source: &Path, paths: &CachePaths, probe: &Probe) -> Result<()
     ) {
         return std::fs::rename(&partial, &paths.light).map_err(|error| error.to_string());
     }
+    // NVENC and CUDA's decode with a slot of the machine's card (gpu.rs), held while FFmpeg runs; else libx264.
+    let card = crate::gpu::take("a light preview");
+    let nvenc = card.is_some();
     let gop = (probe.fps / 2.0).round().max(1.0).to_string();
     let output = crate::util::ffmpeg_command()
         .args([
@@ -504,9 +507,9 @@ pub fn make_light(source: &Path, paths: &CachePaths, probe: &Probe) -> Result<()
             "-threads",
             "2",
             "-filter_threads",
-            filter_threads(),
+            filter_threads(nvenc),
         ])
-        .args(hardware_decode())
+        .args(hardware_decode(nvenc))
         .arg("-i")
         .arg(input)
         .args([
@@ -526,7 +529,7 @@ pub fn make_light(source: &Path, paths: &CachePaths, probe: &Probe) -> Result<()
             "-threads",
             "2",
         ])
-        .args(preview_encoder("26", None, "1500k", "3000k"))
+        .args(preview_encoder(nvenc, "26", None, "1500k", "3000k"))
         .args(["-g", &gop, "-bf", "0", "-an", "-movflags", "+faststart"])
         .arg(&partial)
         .stdin(Stdio::null())
@@ -549,10 +552,16 @@ pub fn make_light(source: &Path, paths: &CachePaths, probe: &Probe) -> Result<()
 /// `ceiling`. The caller sets the GOP and no B-frames. `superfast`, not
 /// `veryfast` (Dec 5, a 4-core cloud machine with no GPU, 1080p60 bodycam): a
 /// proxy 1.45x faster at SSIM 0.987 against 0.990; exports read the originals.
-fn preview_encoder(crf: &str, rate: Option<&str>, ceiling: &str, buffer: &str) -> Vec<String> {
+fn preview_encoder(
+    nvenc: bool,
+    crf: &str,
+    rate: Option<&str>,
+    ceiling: &str,
+    buffer: &str,
+) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| args.extend(items.iter().map(|item| (*item).to_owned()));
-    if crate::export::encoders().nvenc {
+    if nvenc {
         push(&[
             "-c:v",
             "h264_nvenc",
@@ -584,17 +593,17 @@ fn preview_encoder(crf: &str, rate: Option<&str>, ceiling: &str, buffer: &str) -
 /// FFmpeg's filter threads for a preview's resize: four beside NVENC, where the
 /// resize is what's left on the CPU (a 4K proxy: 8.2 s on one, 3.3 s on four,
 /// Nov 7), one beside libx264, which four only slowed (17.6 s against 11.3).
-fn filter_threads() -> &'static str {
-    if !cfg!(target_os = "macos") && crate::export::encoders().nvenc {
+fn filter_threads(nvenc: bool) -> &'static str {
+    if nvenc {
         "4"
     } else {
         "1"
     }
 }
 
-/// Decoding on an NVIDIA card (frames handed back for FFmpeg's scale), where its encoder answers; none on a Mac (its own paths decode there) or without one.
-fn hardware_decode() -> Vec<String> {
-    if !cfg!(target_os = "macos") && crate::export::encoders().nvenc {
+/// Decoding on an NVIDIA card (frames handed back for FFmpeg's scale) with a slot of the machine's (`nvenc`: gpu.rs `take`); none on a Mac (its own paths decode there) or without one.
+fn hardware_decode(nvenc: bool) -> Vec<String> {
+    if nvenc {
         vec!["-hwaccel".to_owned(), "cuda".to_owned()]
     } else {
         Vec::new()
@@ -639,6 +648,13 @@ pub fn make_proxy(
         std::fs::rename(&video_tmp, &paths.proxy).map_err(|error| error.to_string())?;
         return std::fs::write(&paths.proxy_done, b"").map_err(|error| error.to_string());
     }
+    // NVENC and CUDA's decode with a slot of the machine's card (gpu.rs), held while FFmpeg runs; else libx264.
+    let card = if video && !native {
+        crate::gpu::take("a proxy")
+    } else {
+        None
+    };
+    let nvenc = card.is_some();
     let mut command = crate::util::ffmpeg_command();
     command
         .args([
@@ -647,7 +663,7 @@ pub fn make_proxy(
             "-threads",
             "2",
             "-filter_threads",
-            filter_threads(),
+            filter_threads(nvenc),
             "-y",
             "-progress",
             "pipe:1",
@@ -655,7 +671,7 @@ pub fn make_proxy(
             "file,pipe",
         ])
         .args(if video && !native {
-            hardware_decode()
+            hardware_decode(nvenc)
         } else {
             Vec::new()
         })
@@ -687,7 +703,7 @@ pub fn make_proxy(
             ])
             // Never past the other paths' 8 Mbit/s: grainy bodycam at
             // CRF 20 alone came out at ~29 (a 6.6 GB preview).
-            .args(preview_encoder("20", None, "8M", "16M"))
+            .args(preview_encoder(nvenc, "20", None, "8M", "16M"))
             .args([
                 "-g",
                 &gop,
@@ -842,6 +858,13 @@ pub fn make_cloud_proxy(source: &Path, probe: &Probe, out: &Path) -> Result<(), 
         );
     #[cfg(not(target_os = "macos"))]
     let native = false;
+    // NVENC and CUDA's decode with a slot of the machine's card (gpu.rs), held while FFmpeg runs; else libx264.
+    let card = if native {
+        None
+    } else {
+        crate::gpu::take("a proxy")
+    };
+    let nvenc = card.is_some();
     let mut command = crate::util::ffmpeg_command();
     command.args([
         "-hide_banner",
@@ -852,7 +875,7 @@ pub fn make_cloud_proxy(source: &Path, probe: &Probe, out: &Path) -> Result<(), 
         "-threads",
         "2",
         "-filter_threads",
-        filter_threads(),
+        filter_threads(nvenc),
     ]);
     let protocols = crate::util::protocols(source);
     if native {
@@ -873,7 +896,7 @@ pub fn make_cloud_proxy(source: &Path, probe: &Probe, out: &Path) -> Result<(), 
         command
             .args(["-protocol_whitelist", protocols])
             .args(crate::util::url_args(source))
-            .args(hardware_decode())
+            .args(hardware_decode(nvenc))
             .arg("-i")
             .arg(source)
             .args([
@@ -894,7 +917,7 @@ pub fn make_cloud_proxy(source: &Path, probe: &Probe, out: &Path) -> Result<(), 
                 "-color_range",
                 "tv",
             ])
-            .args(preview_encoder("", Some(&rate), &ceiling, &buffer))
+            .args(preview_encoder(nvenc, "", Some(&rate), &ceiling, &buffer))
             .args(["-g", &gop, "-bf", "0"]);
     }
     command

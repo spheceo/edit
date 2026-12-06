@@ -10,6 +10,7 @@ import { Effect } from "effect";
 import * as proc from "./effect/proc.ts";
 import { runPromise } from "./effect/runtime.ts";
 
+import type * as gpuCard from "./gpu.ts";
 import { native } from "./native/index.ts";
 import { isAbsolute, isFile, join, parent } from "./paths.ts";
 
@@ -134,33 +135,27 @@ export function webkit(): { path: string; build: string[] | null } | null {
 
 /** The video hardware FFmpeg encodes H.264 on here. */
 export type VideoHardware = "videotoolbox" | "nvenc";
-let hardware: VideoHardware | null | undefined;
 
 /**
- * This machine's video hardware: VideoToolbox on a Mac; NVENC where an NVIDIA
- * card's driver answers, tried once with a one-frame encode (FFmpeg lists
- * h264_nvenc with no card or driver at all: Nov 7, Ubuntu on nouveau); else
- * null, and libx264 encodes.
+ * The video hardware a piece of work encodes and decodes on: VideoToolbox on a Mac, always; NVENC and CUDA only with
+ * a slot of the NVIDIA card's (gpu.ts `video`: the card answering, NVENC answering, room in the machine's budget),
+ * given back when its FFmpeg ends; else null, and libx264 encodes. No slot asked for is the CPU's: work can't land on
+ * the card without being counted (#113: 30+ contexts at once wedged mandalorian's driver). Whether NVENC answers is
+ * the engine's check, made off the server's thread (export.rs `encoders`; this was a synchronous one-frame encode,
+ * which a wedged driver would have held the server's thread on for good).
  */
-export function videoHardware(): VideoHardware | null {
-  if (hardware !== undefined) return hardware;
-  if (process.platform === "darwin") return (hardware = "videotoolbox");
-  try {
-    const tried = Bun.spawnSync([ffmpeg(), "-hide_banner", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=black:s=256x144:r=30:d=0.1", "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "/dev/null"], { stdout: "ignore", stderr: "ignore", timeout: 20_000 });
-    hardware = tried.exitCode === 0 ? "nvenc" : null;
-  } catch {
-    hardware = null;
-  }
-  return hardware;
+export function videoHardware(slot: gpuCard.Slot | null = null): VideoHardware | null {
+  if (process.platform === "darwin") return "videotoolbox";
+  return slot?.nvidia === true ? "nvenc" : null;
 }
 
 /**
  * `-c:v` for H.264 on the video hardware, with its speed setting (the rate
  * options are the caller's: `-b:v`, `-maxrate`, `-g` and `-bf` mean the same to
- * each); null where there's none.
+ * each); null where there's none (`slot`: as `videoHardware`).
  */
-export function hardwareH264(): string[] | null {
-  const found = videoHardware();
+export function hardwareH264(slot: gpuCard.Slot | null = null): string[] | null {
+  const found = videoHardware(slot);
   if (found === "videotoolbox") return ["-c:v", "h264_videotoolbox"];
   if (found === "nvenc") return ["-c:v", "h264_nvenc", "-preset", "p4"];
   return null;
@@ -177,13 +172,13 @@ export function hardwareH264(): string[] | null {
 export const seekable = (fps: number): string[] => ["-g", String(Math.max(1, Math.round(fps / 2))), "-bf", "0"];
 
 /** As `hardwareH264`, else libx264 at `superfast` (what plays and scrubs, never an export: media.rs `preview_encoder`). */
-export function h264(): string[] {
-  return hardwareH264() ?? ["-c:v", "libx264", "-preset", "superfast"];
+export function h264(slot: gpuCard.Slot | null = null): string[] {
+  return hardwareH264(slot) ?? ["-c:v", "libx264", "-preset", "superfast"];
 }
 
-/** Decoding on the video hardware, frames handed back in memory (the filters are FFmpeg's): `-hwaccel …`, or none. */
-export function hardwareDecode(): string[] {
-  const found = videoHardware();
+/** Decoding on the video hardware, frames handed back in memory (the filters are FFmpeg's): `-hwaccel …`, or none (`slot`: as `videoHardware`). */
+export function hardwareDecode(slot: gpuCard.Slot | null = null): string[] {
+  const found = videoHardware(slot);
   if (found === "videotoolbox") return ["-hwaccel", "videotoolbox"];
   if (found === "nvenc") return ["-hwaccel", "cuda"];
   return [];
@@ -197,7 +192,6 @@ export function bundled(): boolean {
 /** Forgets what was found (tests that change the environment). */
 export function forget(): void {
   found.clear();
-  hardware = undefined;
 }
 
 function cached(tool: string, variable: string): string {

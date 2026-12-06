@@ -196,7 +196,7 @@ test.skipIf(ffmpeg === null)("a resumed Drive import whose file fails to come in
     await jobs.wake(home, ["footage"]);
     for (let i = 0; i < 400 && jobs.get(home, key) !== undefined; i++) await Bun.sleep(25);
     expect(jobs.get(home, key)).toBeUndefined();
-    expect(asked).toEqual([asked[0], asked[0]]);
+    expect(asked).toEqual([asked[0]!, asked[0]!]);
     expect(downloads(mock)).toBe(downloaded);
     expect(fx.app.store.get(id)!.project.media.length).toBe(1);
     expect(fx.app.store.get(id)!.project.clips.length).toBe(2);
@@ -254,6 +254,7 @@ test.skipIf(ffmpeg === null)("a live Drive import whose file fails for a dropped
     const download = downloadOf(fx, id, "1LiveLiveLiveLiveLive", "Bodycam 3.mp4");
     expect(jobs.get(fx.app.store.home, importKey(id, url))).toMatchObject({ state: "waiting", args: { retry: [download] } });
     expect(fs.existsSync(download)).toBe(true);
+    expect(asked.length).toBe(1);
   } finally {
     importing.hooks.importLocal = importLocal;
     fx.cleanup();

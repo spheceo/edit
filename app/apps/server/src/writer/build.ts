@@ -22,8 +22,8 @@ import fs from "node:fs";
 import * as diag from "../diag.ts";
 import { writeAtomic } from "../files.ts";
 import { fingerprint } from "../hash.ts";
-import { json, empty } from "../http/errors.ts";
-import { readJson, type Router } from "../http/router.ts";
+import type { Router } from "../http/router.ts";
+import { answerScoped, scopedRequest, textResult } from "../mcp/scoped.ts";
 import { isCutIn } from "./blocks.ts";
 import * as claude from "./claude.ts";
 import type { Format } from "./formats.ts";
@@ -844,11 +844,7 @@ async function buildFastFrom(script: Script, note: string, research: Research | 
 export function routes(router: Router<App>): void {
   router.post("/mcp/writer/{token}", async (context) => {
     port = context.app.port;
-    const token = context.params.token ?? "";
-    const body = await readJson<unknown>(context);
-    const answers = (Array.isArray(body) ? body : [body]).map((message) => answerTo(token, message)).filter((one) => one !== null);
-    if (answers.length === 0) return empty(202);
-    return json(Array.isArray(body) ? answers : answers[0]);
+    return scopedRequest(context, answerTo);
   });
 }
 
@@ -860,27 +856,10 @@ export function usePort(given: number): void {
 /** An address on Edit's own server for a question's tools (this file's, turn_tools.ts's). */
 export const toolsAddress = (path: string): string => `http://127.0.0.1:${port}${path}`;
 
-function answerTo(token: string, message: unknown): unknown {
-  if (typeof message !== "object" || message === null) return null;
-  const { id, method, params } = message as { id?: unknown; method?: unknown; params?: Record<string, unknown> };
-  const reply = (result: unknown) => ({ jsonrpc: "2.0", id, result });
-  const failure = (code: number, text: string) => ({ jsonrpc: "2.0", id, error: { code, message: text } });
+function answerTo(token: string, message: unknown): Promise<unknown> {
   const draft = drafts.get(token);
-  switch (method) {
-    case "initialize":
-      return reply({ protocolVersion: typeof params?.protocolVersion === "string" ? params.protocolVersion : "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "writer", version: "1" } });
-    case "ping":
-      return reply({});
-    case "tools/list":
-      return draft === undefined ? failure(-32001, "This build has ended.") : reply({ tools: toolsOf(draft) });
-    case "tools/call": {
-      if (draft === undefined) return id === undefined ? null : failure(-32001, "This build has ended.");
-      const name = typeof params?.name === "string" ? params.name : "";
-      const args = (typeof params?.arguments === "object" && params.arguments !== null ? params.arguments : {}) as Args;
-      const [text, refused] = call(draft, name, args);
-      return reply({ content: [{ type: "text", text }], isError: refused });
-    }
-    default:
-      return id === undefined ? null : failure(-32601, `Writer has no method ${String(method)}.`);
-  }
+  return answerScoped(message, "Writer", "This build has ended.", draft === undefined ? undefined : {
+    tools: () => toolsOf(draft),
+    call: (name, args) => textResult(call(draft, name, args)),
+  });
 }

@@ -35,6 +35,7 @@ import * as cloud from "./cloud.ts";
 import * as frames from "./frames.ts";
 import { cleanGuide, cleanTitle, closest, framesProblem, guideProblem, identity, lookProblem, ORDINALS, lengthStyle, sourceProblem, summaryProblem, titleProblem, type LengthStyle } from "./policy.ts";
 import * as sources from "./sources.ts";
+import { answerScoped, textResult } from "../mcp/scoped.ts";
 
 /** Runs at once on one Mac. */
 export const AT_ONCE = 3;
@@ -1034,29 +1035,13 @@ function tell(id: string, what: IdeaRun["what"], ending: Ending, named: { title:
   notices.notify({ key: `idea:${id}:${Date.now()}`, title, body: titles ? name : `${name}: ${notices.line(ending.text)}`, path: `/ideas/${id}` });
 }
 
-/** The MCP answer to one JSON-RPC message (Script mode's endpoint, build.ts, on Ideas' tools). */
-export async function answerTo(token: string, message: unknown): Promise<unknown> {
-  if (typeof message !== "object" || message === null) return null;
-  const { id, method, params } = message as { id?: unknown; method?: unknown; params?: Record<string, unknown> };
-  const reply = (result: unknown) => ({ jsonrpc: "2.0", id, result });
-  const failure = (code: number, text: string) => ({ jsonrpc: "2.0", id, error: { code, message: text } });
-  switch (method) {
-    case "initialize":
-      return reply({ protocolVersion: typeof params?.protocolVersion === "string" ? params.protocolVersion : "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "ideas", version: "1" } });
-    case "ping":
-      return reply({});
-    case "tools/list":
-      return sessions.has(token) ? reply({ tools: sessions.get(token)!.place === null ? TOOLS : [...TOOLS, ...lanes.toolsFor("ideas")] }) : failure(-32001, "This run has ended.");
-    case "tools/call": {
-      if (!sessions.has(token)) return id === undefined ? null : failure(-32001, "This run has ended.");
-      const name = typeof params?.name === "string" ? params.name : "";
-      const args = (typeof params?.arguments === "object" && params.arguments !== null ? params.arguments : {}) as Args;
-      const [text, refused] = await call(token, name, args);
-      return reply({ content: [{ type: "text", text }], isError: refused });
-    }
-    default:
-      return id === undefined ? null : failure(-32601, `Ideas has no method ${String(method)}.`);
-  }
+/** The MCP answer for this ideas session. */
+export function answerTo(token: string, message: unknown): Promise<unknown> {
+  const session = sessions.get(token);
+  return answerScoped(message, "Ideas", "This run has ended.", session === undefined ? undefined : {
+    tools: () => session.place === null ? TOOLS : [...TOOLS, ...lanes.toolsFor("ideas")],
+    call: async (name, args) => textResult(await call(token, name, args)),
+  });
 }
 
 /** A fresh idea for these sources. */

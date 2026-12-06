@@ -11,6 +11,7 @@ import { creator } from "../accounts.ts";
 import type { App } from "../app.ts";
 import * as diag from "../diag.ts";
 import { ApiError, bad, empty, json, notFound } from "../http/errors.ts";
+import { scopedRequest } from "../mcp/scoped.ts";
 import { readBytes, readJson, type RouteContext, type Router } from "../http/router.ts";
 import { mayIdea, mayIdeas, workspacesOf } from "../ideas/routes.ts";
 import * as assets from "./assets.ts";
@@ -329,10 +330,5 @@ export function routes(router: Router<App>): void {
         failed(error);
       }
     })
-    .post("/mcp/thumbnails/{token}", async (context: Context) => {
-      const body = await readJson<unknown>(context);
-      const answers = (await Promise.all((Array.isArray(body) ? body : [body]).map((message) => run.answerTo(context.params.token ?? "", message)))).filter((one) => one !== null);
-      if (answers.length === 0) return empty(202);
-      return json(Array.isArray(body) ? answers : answers[0]);
-    });
+    .post("/mcp/thumbnails/{token}", (context) => scopedRequest(context, run.answerTo));
 }

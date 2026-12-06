@@ -287,3 +287,130 @@ export function keyOf(fonts: Font[]): string {
     .map((font) => `${font.family}:${font.faces.map((face) => `${face.file}@${(() => { try { return fs.statSync(join(font.dir, face.file)).size; } catch { return 0; } })()}`).join(",")}`)
     .join(";");
 }
+
+// ---------------------------------------------------------------- fonts an effect names that it hasn't
+
+// An effect that names a font it hasn't is drawn in a stand-in, and nothing said so (#107, nightly-118: title-card asked
+// for "Special Elite", rendered in a plain serif, and neither its render, the audit nor look_at_effect told the agent;
+// the reviewer did). What its code asks for is read from it (`namedIn`), each stack's first family the one that
+// counts: one Google Fonts has is fetched before the effect is drawn (effects.ts `fetchNamed`), so it's drawn as asked;
+// one it hasn't (a system font, a misspelling) is said in the look, the render's answer and the audit.
+
+/** Families that are the browser's own choice, never fetched or said. */
+const GENERIC = new Set([
+  "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded",
+  "emoji", "math", "fangsong", "inherit", "initial", "unset", "revert", "revert-layer", "-apple-system", "blinkmacsystemfont", "none", "default",
+]);
+
+/** What a family name can be (anything else read out of code is a variable, a size, or noise). */
+const FAMILY = /^[A-Za-z][A-Za-z0-9 \-]{1,59}$/u;
+
+/** A family list ("'Special Elite', serif") as its families, quotes off. */
+function familiesOf(list: string): string[] {
+  const out: string[] = [];
+  for (const part of list.match(/"[^"]*"|'[^']*'|[^,]+/gu) ?? []) {
+    const name = part.trim().replace(/^["']|["']$/gu, "").trim().replace(/\s+/gu, " ");
+    if (name !== "") out.push(name);
+  }
+  return out;
+}
+
+/** A `font` shorthand ("bold 120px 'Special Elite', serif") as its families: what follows its size. */
+function shorthandFamilies(value: string): string[] {
+  const after = /(?:^|\s)\d[\d.]*(?:px|pt|em|rem|%|vh|vw|vmin|vmax|ex|ch|q|cm|mm|in|pc)(?:\s*\/\s*[\d.]+[a-z%]*)?\s+(.+)$/iu.exec(value.trim());
+  return after === null ? [] : familiesOf(after[1]!);
+}
+
+/** A string literal's text, `${…}` in it a plain number (a size, a weight: a family is never one). */
+const literal = (text: string) => text.replace(/\$\{[^}]*\}/gu, "0");
+
+/**
+ * The families an effect's code (a page, script, style or drawing) asks for, each stack's first that isn't generic, as
+ * written; and those it declares itself (@font-face, `new FontFace`), which are its own.
+ */
+export function namedIn(code: string): { named: string[]; declared: string[] } {
+  const declared: string[] = [];
+  // Its own faces first, and out of what's read for names: a @font-face's family is one it has.
+  const rest = code
+    .replace(/@font-face\s*\{[^}]*\}/giu, (block) => {
+      const family = /font-family\s*:\s*([^;}]+)/iu.exec(block)?.[1];
+      if (family !== undefined) declared.push(...familiesOf(family).slice(0, 1));
+      return " ";
+    })
+    .replace(/new\s+FontFace\s*\(\s*(["'`])([^"'`]*)\1/gu, (_all, _quote, family: string) => {
+      declared.push(family.trim());
+      return " ";
+    });
+  const stacks: string[][] = [];
+  // CSS and SVG: font-family: a, b; font-family="a, b"; a custom property named for one (--title-font: "a").
+  for (const found of rest.matchAll(/(?:font-family|--[\w-]*(?:font|family|typeface))\s*(?::|=)\s*(?:"([^"\n]*)"(?=[\s/>])|'([^'\n]*)'(?=[\s/>])|([^;}\n<>]+))/giu)) {
+    stacks.push(familiesOf(found[1] ?? found[2] ?? found[3] ?? ""));
+  }
+  // Script: fontFamily = "a, b" / fontFamily: '"a", b'.
+  for (const found of rest.matchAll(/fontFamily\s*(?::|=)\s*(["'`])((?:(?!\1).)*)\1/gu)) stacks.push(familiesOf(literal(found[2]!)));
+  // The font shorthand: CSS font: …; a canvas's ctx.font = "…"; { font: "…" }; document.fonts.load("…") / check("…").
+  for (const found of rest.matchAll(/(?:^|[\s{;,])font\s*:\s*(?!["'`])([^;}\n<>]+)/gmu)) stacks.push(shorthandFamilies(found[1]!));
+  for (const found of rest.matchAll(/(?:\.font\s*=|\bfont\s*:|fonts\.(?:load|check)\s*\()\s*(["'`])((?:(?!\1).)*)\1/gu)) stacks.push(shorthandFamilies(literal(found[2]!)));
+  const named: string[] = [];
+  for (const stack of stacks) {
+    const first = stack.find((family) => !GENERIC.has(family.toLowerCase()));
+    // A stack that starts generic asks for the browser's own: never one to fetch.
+    if (first === undefined || GENERIC.has((stack[0] ?? "").toLowerCase()) || !FAMILY.test(first) || /^\d/u.test(first)) continue;
+    if (!named.some((one) => one.toLowerCase() === first.toLowerCase())) named.push(first);
+  }
+  return { named, declared };
+}
+
+/**
+ * Of the families an effect asks for, those it hasn't: not Edit's own (`builtIn`), the project's or the library's
+ * (`have`), nor declared in its own code.
+ */
+export function missingOf(named: readonly string[], declared: readonly string[], builtIn: readonly string[], have: readonly Font[]): string[] {
+  const known = new Set([...builtIn, ...declared, ...have.map((font) => font.family)].map((family) => family.toLowerCase()));
+  return named.filter((family) => !known.has(family.toLowerCase()));
+}
+
+/** Families Google Fonts was asked for and hasn't, by name in lower case: when it said so (asked again after a day). */
+const notOnGoogle = new Map<string, number>();
+/** Families whose fetch failed for another reason (the network), by name: when (asked again after a few minutes). */
+const fetchFailed = new Map<string, number>();
+const NOT_ON_GOOGLE_MS = 24 * 3600_000;
+const FAILED_MS = 5 * 60_000;
+
+/** "special elite" as Google Fonts spells most families: "Special Elite". */
+const titled = (family: string) => family.replace(/(^|[\s-])([a-z])/gu, (_all, before: string, letter: string) => `${before}${letter.toUpperCase()}`);
+
+/**
+ * Family `family`, named in an effect's code, from Google Fonts into the project's fonts (as written, then as Google
+ * spells most: "special elite" is "Special Elite"): the font when it came, null when Google hasn't it or it couldn't be
+ * fetched now (each remembered a while, so a render isn't held up asking again).
+ */
+export async function fetchNamed(store: Store, project: string, family: string): Promise<Font | null> {
+  const lower = family.toLowerCase();
+  const refused = notOnGoogle.get(lower);
+  if (refused !== undefined && Date.now() - refused < NOT_ON_GOOGLE_MS) return null;
+  const failedAt = fetchFailed.get(lower);
+  if (failedAt !== undefined && Date.now() - failedAt < FAILED_MS) return null;
+  const tries = [...new Set([family, titled(family)])];
+  for (const name of tries) {
+    try {
+      const font = await fetchGoogle(store, project, name);
+      fetchFailed.delete(lower);
+      return font;
+    } catch (error) {
+      const said = diag.messageOf(error);
+      if (/has no family|isn't a Google Fonts family name/u.test(said)) continue;
+      fetchFailed.set(lower, Date.now());
+      diag.warn("effects", `${project}: the ${family} font an effect names wasn't fetched: ${said}`);
+      return null;
+    }
+  }
+  notOnGoogle.set(lower, Date.now());
+  return null;
+}
+
+/** Tests: Google's answers forgotten. */
+export function forgetFetchedForTests(): void {
+  notOnGoogle.clear();
+  fetchFailed.clear();
+}

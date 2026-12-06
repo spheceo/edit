@@ -86,3 +86,30 @@ test("a project's own fonts follow it to another computer through the cloud; one
     mock.stop();
   }
 });
+
+test("the families an effect's code asks for are read from its CSS, SVG and canvas, each stack's first; its own @font-face is its own (#107)", () => {
+  const read = (code: string) => fonts.namedIn(code);
+  expect(read(`<style>h1 { font-family: "Special Elite", serif; } p { font: 600 40px/1.2 Geist, sans-serif } b { font-family: serif }</style>`).named).toEqual(["Special Elite", "Geist"]);
+  expect(read(`ctx.font = '120px special elite';`).named).toEqual(["special elite"]);
+  expect(read("ctx.font = `bold ${size}px \"Courier Prime\"`; el.style.fontFamily = \"'Oswald', sans-serif\";").named).toEqual(["Oswald", "Courier Prime"]);
+  expect(read(`<text font-family="Bebas Neue">a</text><text font-family="'Anton', serif">b</text>`).named).toEqual(["Bebas Neue", "Anton"]);
+  expect(read(`:root { --title-font: "Rock Salt"; --font-size: 20px; --font-weight: bold } h1 { font-family: var(--title-font) }`).named).toEqual(["Rock Salt"]);
+  expect(read(`await document.fonts.load('80px "Special Elite"'); const f = new FontFace("My Hand", "url(hand.ttf)");`)).toEqual({ named: ["Special Elite"], declared: ["My Hand"] });
+  expect(read(`@font-face { font-family: Hand; src: url(fonts/hand.ttf); } .a { font-family: Hand }`)).toEqual({ named: ["Hand"], declared: ["Hand"] });
+  // A variable, a size, a generic stack: nothing to fetch.
+  expect(read(`ctx.font = size + "px " + FONT; x.style.fontFamily = FAMILY; a { font-family: system-ui, Arial } b { font: 12px monospace }`).named).toEqual([]);
+  // What it hasn't: not Edit's own, the project's, nor declared.
+  const hand = { slug: "caveat", family: "Caveat", faces: [], source: "", dir: "" };
+  expect(fonts.missingOf(["special elite", "Geist", "Caveat", "Hand"], ["Hand"], ["Geist"], [hand])).toEqual(["special elite"]);
+});
+
+test("a family an effect names comes from Google Fonts as Google spells it; one Google hasn't is asked once a day", async () => {
+  fixture = fixtureHome("fonts-named");
+  const id = fixture.store.create("f", { width: 1920, height: 1080, fps: 30 }).project.id;
+  const asked = google({ "Special Elite": [400] });
+  expect((await fonts.fetchNamed(fixture.store, id, "special elite"))?.family).toBe("Special Elite");
+  expect(await fonts.fetchNamed(fixture.store, id, "Arial")).toBeNull();
+  const before = asked.length;
+  expect(await fonts.fetchNamed(fixture.store, id, "arial")).toBeNull();
+  expect(asked.length).toBe(before);
+});

@@ -395,6 +395,84 @@ function fontsUsed(store: Store, project: string, dir: string): string {
   return fonts.keyOf(all.filter((font) => named.has(font.family)));
 }
 
+/** Each code file's fonts asked for and declared (fonts.ts `namedIn`), kept while its size, time and inode stay the same. */
+const namings = new Map<string, { size: number; mtimeMs: number; ino: number; named: string[]; declared: string[] }>();
+
+/** What effect folder `dir`'s code asks for by font family, and what it declares itself, over all its files. */
+function namedFonts(dir: string): { named: string[]; declared: string[] } {
+  const named: string[] = [];
+  const declared: string[] = [];
+  try {
+    for (const [path] of filesIn(dir)) {
+      if (!isCode(path) || !NAMES_FONTS.test(path)) continue;
+      const full = join(dir, path);
+      const stat = fs.statSync(full);
+      if (stat.size > NAMES_MOST_BYTES) continue;
+      let known = namings.get(full);
+      if (known === undefined || known.size !== stat.size || known.mtimeMs !== stat.mtimeMs || known.ino !== stat.ino) {
+        known = { size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino, ...fonts.namedIn(fs.readFileSync(full, "utf8")) };
+        if (namings.size > 5_000) namings.clear();
+        namings.set(full, known);
+      }
+      for (const family of known.named) if (!named.some((one) => one.toLowerCase() === family.toLowerCase())) named.push(family);
+      declared.push(...known.declared);
+    }
+  } catch {
+    // A folder being written: read again next time.
+  }
+  return { named, declared };
+}
+
+/** Edit's own families (`FONTS`). */
+const OWN_FAMILIES = [...new Set(FONTS.map((font) => font.family))];
+
+/**
+ * The font families effect `name`'s code asks for that it hasn't (#107): neither Edit's own, the project's, the
+ * library's, nor declared in its code. Drawn in a stand-in, so said in its look, its render's answer and the audit.
+ */
+export function fontsMissing(store: Store, project: string, name: string): string[] {
+  try {
+    const { named, declared } = namedFonts(folder(store, project, name));
+    return named.length === 0 ? [] : fonts.missingOf(named, declared, OWN_FAMILIES, fonts.fontsFor(store, project));
+  } catch {
+    return [];
+  }
+}
+
+/** What's said of fonts an effect asks for and hasn't: "" when it has them all. */
+export function fontsMissingLine(missing: readonly string[]): string {
+  if (missing.length === 0) return "";
+  const listed = missing.map((family) => `"${family}"`).join(", ");
+  return `It names ${missing.length === 1 ? "a font" : "fonts"} it hasn't, ${listed}: ${missing.length === 1 ? "it's" : "they're"} drawn in a stand-in. Google Fonts has no family by ${missing.length === 1 ? "that name" : "those names"} (Edit fetches one it has by itself): fetch_font the closest there by its exact name, or use one of Edit's faces.`;
+}
+
+/** Fetches of fonts effects name, by project and family: one at a time each. */
+const fetchingNamed = new Map<string, Promise<unknown>>();
+
+/**
+ * The fonts effects `names` ask for and haven't, fetched from Google Fonts into the project's fonts (#107), so they're
+ * drawn as asked, never in a stand-in: a family Google hasn't is left to be said (`fontsMissing`). Their keys change
+ * as each comes (`fontsUsed`), so what was drawn in a stand-in is drawn again.
+ */
+export async function fetchNamedFonts(store: Store, project: string, names: readonly string[]): Promise<void> {
+  const wanted = new Set<string>();
+  for (const name of names) for (const family of fontsMissing(store, project, name)) wanted.add(family);
+  for (const family of wanted) {
+    const key = `${project}/${family.toLowerCase()}`;
+    let fetching = fetchingNamed.get(key);
+    if (fetching === undefined) {
+      fetching = fonts.fetchNamed(store, project, family).then(
+        (font) => {
+          if (font !== null) diag.info("effects", `${project}: fetched the ${font.family} font an effect names from Google Fonts`);
+        },
+        () => {},
+      ).finally(() => fetchingNamed.delete(key));
+      fetchingNamed.set(key, fetching);
+    }
+    await fetching;
+  }
+}
+
 /** The project's effects: every folder with a page in it, by name. */
 export function list(store: Store, project: string): Effect[] {
   const live = store.get(project);
@@ -1173,6 +1251,8 @@ export async function look(app: App, projectId: string, name: string, times: num
     const others = list(app.store, projectId).map((effect) => effect.name);
     throw new Error(`no effect "${name}": it needs ${ENTRY} at effects/${name}/${ENTRY}${others.length > 0 ? `; there are ${others.join(", ")}` : ""}`);
   }
+  // The fonts it names fetched first (#107): what's looked at is drawn as asked, and one it can't have is said.
+  await fetchNamedFonts(app.store, projectId, [name]);
   const frame = frameOf(live.project);
   const { width, height, fps } = frame;
   const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -1190,7 +1270,7 @@ export async function look(app: App, projectId: string, name: string, times: num
     if (now) played = true;
   });
   try {
-    return await inChrome(width, height, { owner: `${projectId}/${name}`, map }, async (page, interval, held) => {
+    const seen = await inChrome(width, height, { owner: `${projectId}/${name}`, map }, async (page, interval, held) => {
       let warm = held !== null && held.version === version ? held : null;
       let readied: Look["ready"] = null;
       if (warm === null) {
@@ -1238,6 +1318,8 @@ export async function look(app: App, projectId: string, name: string, times: num
       const measured = measure && !played && stills.length > 0;
       return { value: { duration: warm.duration, stills: measured ? stills : stills.map((still) => ({ ...still, cost: 0 })), interval, problems: said.problems, errors: await withWebgl(page, said.errors), ready: readied, measured }, warm };
     });
+    const fontsLine = fontsMissingLine(fontsMissing(app.store, projectId, name));
+    return fontsLine === "" ? seen : { ...seen, problems: [fontsLine, ...seen.problems] };
   } finally {
     stopListening();
     diag.record("effects", "look", Date.now() - started);
@@ -1275,6 +1357,8 @@ async function drawFramesNow(app: App, projectId: string, name: string, indexes:
   if (!fs.existsSync(join(dir, ENTRY))) throw new Error(`no effect "${name}"`);
   // What's beneath it made again first when it changed, as before its render (effect_inputs.ts): this frame is the render's.
   if (drawsBeneath(app.store, projectId, name)) await trace.step("beneath", async () => beforeRenders.get("beneath")?.(app, projectId, new Set([name])), { silent: true });
+  // And the fonts it names (#107), as before its render: this frame is the render's.
+  await fetchNamedFonts(app.store, projectId, [name]);
   const live = app.store.get(projectId);
   if (live === null) throw new Error("no such project");
   const frame = frameOf(live.project);
@@ -2720,6 +2804,9 @@ export function renderNow(app: App, project: string, name: string): Promise<void
     failure = undefined;
   }
   if (failure !== undefined) return Promise.reject(new Error(failure.told));
+  // Said in the log as it starts (#107): nothing said the title card was drawn in a plain serif.
+  const missingFonts = fontsMissing(app.store, project, name);
+  if (missingFonts.length > 0) diag.warn("effects", `${project}: ${name} is rendered with fonts it names and hasn't, in a stand-in: ${missingFonts.join(", ")}`);
   const render: Render = { project, title: live.project.name, name, key, drawn: 0, frames: 0, done: Promise.resolve(), spent: 0, queued: 0, made: 0 };
   // Its place among its project's renders, kept across the turns it gives way between (render_turns.ts `order`, #73).
   const order = ++asks;
@@ -4151,6 +4238,13 @@ async function readyToRender(app: App, project: string, only?: ReadonlySet<strin
   await ifItTook("the cloud's fonts", () => cloudFontsRead(app), true);
   // Code here older than the render another computer made comes down first: never drawn again over it.
   await ifItTook("effects' code from the cloud", () => bringDown(app, project).catch(() => []));
+  // The fonts its effects name and haven't, fetched by the computer editing it before their keys are read (#107): drawn
+  // as asked, never in a stand-in, and sent up with the project's fonts for every other computer.
+  if (editingHere(app, project)) {
+    const live = app.store.get(project);
+    const names = only === undefined ? (live === null ? [] : onTimeline(live.project)) : [...only];
+    await ifItTook("fonts its effects name", () => fetchNamedFonts(app.store, project, names)).catch((error: unknown) => diag.warn("effects", `${project}: fonts its effects name: ${diag.messageOf(error)}`));
+  }
   await ifItTook("render keys", () => rekey(app, project)).catch((error: unknown) => diag.warn("effects", `${project}: its renders' keys: ${diag.messageOf(error)}`));
   // Its own fonts kept in the cloud by the computer editing it, those from before they were kept there among them.
   if (editingHere(app, project)) await ifItTook("fonts to the cloud", () => fonts.keepUp(app.store, project)).catch((error: unknown) => diag.warn("effects", `${project}: its fonts didn't go to the cloud: ${diag.messageOf(error)}`));
@@ -4241,11 +4335,13 @@ function prepareAndRender(app: App, project: string): void {
 export function renderLine(app: App, project: string, name: string): string | null {
   const effect = needed(app.store, project).find((one) => one.name === name);
   if (effect === undefined) return null;
-  if (effect.fresh) return "Its render is of this code: that's what plays and exports.";
+  const fontsLine = fontsMissingLine(fontsMissing(app.store, project, name));
+  const withFonts = (line: string) => (fontsLine === "" ? line : `${line} ${fontsLine}`);
+  if (effect.fresh) return withFonts("Its render is of this code: that's what plays and exports.");
   const state = effect.current === null ? null : renderState(project, name, effect.current.key);
   // A failure said here isn't said again with the next message (`untoldFailures`).
   if (effect.current !== null && state?.startsWith("its render failed") === true) untold.delete(id(project, name, effect.current.key));
-  return state === null ? "Its render follows a few seconds after the code stops changing; until then the viewer plays the code live, and Edit's frames (render_frame, contact_sheet) draw it live from its code." : `Its render: ${state}.`;
+  return withFonts(state === null ? "Its render follows a few seconds after the code stops changing; until then the viewer plays the code live, and Edit's frames (render_frame, contact_sheet) draw it live from its code." : `Its render: ${state}.`);
 }
 
 /** Whether `project` has timeline effects that are unrendered, not currently queued/running, and not failed (#53). */
@@ -4266,7 +4362,7 @@ export async function startRenders(
   project: string,
   effectName?: string,
   opts: { retryFailed?: boolean; force?: boolean } = { retryFailed: true },
-): Promise<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[] }> {
+): Promise<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[]; fonts_missing?: { name: string; fonts: string[] }[] }> {
   const inScope = () => needed(app.store, project).filter((one) => effectName === undefined || one.name === effectName);
   let scoped = inScope();
   if (effectName !== undefined && scoped.length === 0) throw new ApiError(400, `the ${effectName} effect isn't on the timeline`);
@@ -4283,9 +4379,19 @@ export async function startRenders(
     }
     scoped = inScope();
   }
+  // Every render current: the fonts they name and haven't fetched first, which makes one to draw again when one comes (#107).
+  if (scoped.every((one) => one.fresh) && editingHere(app, project)) {
+    await fetchNamedFonts(app.store, project, scoped.map((one) => one.name));
+    scoped = inScope();
+  }
   const fresh = scoped.filter((one) => one.fresh).map((one) => one.name);
   const todo = scoped.filter((one) => !one.fresh);
-  if (todo.length === 0) return { started: [], rendering: [], fresh, failed: [] };
+  // Fonts an effect names and hasn't, after Edit fetched what Google Fonts has (#107): drawn in a stand-in, said here.
+  const withFonts = <T extends object>(answer: T): T & { fonts_missing?: { name: string; fonts: string[] }[] } => {
+    const missing = inScope().map((one) => ({ name: one.name, fonts: fontsMissing(app.store, project, one.name) })).filter((one) => one.fonts.length > 0);
+    return missing.length === 0 ? answer : { ...answer, fonts_missing: missing };
+  };
+  if (todo.length === 0) return withFonts({ started: [], rendering: [], fresh, failed: [] });
   await askedHere(app, project);
   const only = effectName === undefined ? undefined : new Set([effectName]);
   await readyToRender(app, project, only);
@@ -4317,7 +4423,7 @@ export async function startRenders(
     started.push(one.name);
     renderNow(app, project, one.name).catch(() => {});
   }
-  return { started, rendering, fresh, failed: failedOut };
+  return withFonts({ started, rendering, fresh, failed: failedOut });
 }
 
 /**

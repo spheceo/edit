@@ -2112,6 +2112,27 @@ function introUncaptioned(project: Project, teasers: [number, number][]): Json[]
   });
 }
 
+/**
+ * Effects on the timeline that name a font they haven't (#107, nightly-118: the title card asked for "Special Elite",
+ * was drawn in a plain serif, and only the reviewer noticed). Edit fetches what Google Fonts has before it draws one
+ * (effects.ts `fetchNamedFonts`), so what's left is a family it hasn't by that name: a system font, a misspelling.
+ */
+export function effectFontsMissing(app: App, project: Project): Json[] {
+  const hidden = new Set(project.tracks.filter((track) => track.hidden === true).map((track) => track.id));
+  const issues: Json[] = [];
+  for (const name of effectRenders.onTimeline(project)) {
+    const missing = effectRenders.fontsMissing(app.store, project.id, name);
+    if (missing.length === 0) continue;
+    const media = new Set(project.media.filter((one) => one.effect === name).map((one) => one.id));
+    const clips = project.clips.filter((clip) => "media" in clip && typeof clip.media === "string" && media.has(clip.media) && !hidden.has(clip.track));
+    if (clips.length === 0) continue;
+    const start = Math.min(...clips.map((clip) => clip.start));
+    const end = Math.max(...clips.map((clip) => clip.start + clip.duration));
+    issues.push({ kind: "effect_font_missing", effect: name, start, end, fonts: missing, fix: `${name} names ${missing.map((family) => `"${family}"`).join(", ")}, which it hasn't, so it's drawn in a stand-in: fetch_font the closest family on Google Fonts by its exact name (search_web), or use one of Edit's faces, and name that in its code` });
+  }
+  return issues;
+}
+
 /** An effect's page as last read, by its file's time: the audit reads each graphic's code once a change, not each audit. */
 const pages = new Map<string, { mtime: number; text: string }>();
 
@@ -2182,6 +2203,7 @@ export function audited(app: App, project: Project, rev: number | null): Args {
     ...(pointerIssues(project) as Json[]),
     ...(blurSizeIssues(project) as unknown as Json[]),
     ...introUncaptioned(project, teasers),
+    ...effectFontsMissing(app, project),
     // The house rule (one_line.ts): what's left over from before it, or couldn't be split.
     ...twoLineSubtitles(project).map((one) => ({ kind: "subtitle_two_lines", clip: one.id, start: one.start, text: one.text, lines: 1, fix: "split it into one-line cues at a natural break (any edit to its text splits it itself), or shorten it" })),
   ];
@@ -2331,6 +2353,7 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
       () => pointerIssues(project) as Json[],
       () => blurSizeIssues(project) as unknown as Json[],
       () => introUncaptioned(project, teasers),
+      () => effectFontsMissing(app, project),
       () => twoLineSubtitles(project).map((one) => ({ kind: "subtitle_two_lines", clip: one.id, start: one.start, text: one.text, lines: 1, fix: "split it into one-line cues at a natural break (any edit to its text splits it itself), or shorten it" })),
     ]);
   }
@@ -2379,7 +2402,7 @@ export const FIXABLE = [
   "letterboxed", "zoom_past_source", "watermarked_picture", "burned_subtitles", "picture_on_face", "name_not_introduced", "unsubtitled_speech",
   "subtitle_unheard", "subtitle_late", "music_loud", "music_bed_long", "music_repeated", "music_change_mid_narration", "music_stops_mid_narration",
   "off_script", "script_order", "voiceover_in_footage", "footage_ahead", "room_wide", "hook_unmarked", "tape_start_unmarked", "prologue_without_map", "text_on_face", "text_under_blur", "text_off_frame",
-  "vignette_snaps", "transition_off_lesson", "line_under_black", "punch_in_off_face", "callout_off_speech", "profile_line_off_speech", "subtitle_coloured", "actual_label_in_window", "intro_long", "intro_no_arrest", "windows_underused", "desktop_sparse",
+  "vignette_snaps", "transition_off_lesson", "effect_font_missing", "line_under_black", "punch_in_off_face", "callout_off_speech", "profile_line_off_speech", "subtitle_coloured", "actual_label_in_window", "intro_long", "intro_no_arrest", "windows_underused", "desktop_sparse",
   "blur_off_shot", "blur_too_big", "blur_heavy", "sfx_long", "sfx_late_hit", "sfx_several_hits", "riser_off_cut", "sfx_loud", "sound_silent", "typing_sound_off", "subtitle_two_lines", "pointer_off_target", "graphic_short", "text_short", "viewer_over_cut",
   "intro_uncaptioned", "short_length", "short_unfilled", "short_subject_off", "short_unsubtitled", "short_no_music", "short_music_stops",
   "face_overused", "countdown_late", "end_new_picture", "stacked_copies", "pause_jump", "voice_mismatch",

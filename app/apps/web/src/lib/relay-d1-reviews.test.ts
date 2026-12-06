@@ -85,10 +85,11 @@ describe("reviews on D1, through the relay", () => {
     forgetBackend();
   });
 
-  const withState = async (state: "convex" | "frozen" | "d1") => {
+  const withState = async (state: "convex" | "frozen" | "d1" | "frozen-from-d1") => {
     const { object, namespace } = backendObject();
     if (state !== "convex") await flip(object, "convex", "frozen");
-    if (state === "d1") await flip(object, "frozen", "d1");
+    if (state === "d1" || state === "frozen-from-d1") await flip(object, "frozen", "d1");
+    if (state === "frozen-from-d1") await flip(object, "d1", "frozen");
     const reviews = reviewObjects();
     const env = { CONVEX_URL: "https://example.convex.cloud/", CONVEX_SERVICE_TOKEN: SERVICE, BACKEND: namespace, DB: d1.db, REVIEWS: reviews.namespace } as unknown as Env;
     return { env, told: reviews.told };
@@ -178,6 +179,19 @@ describe("reviews on D1, through the relay", () => {
     expect((await siteCall(convex.env, "note", { link: "L", text: "hi", general: true }, RIA)).status).toBe(200);
     expect(upstream).toHaveBeenCalledTimes(2);
     expect(convex.told).toEqual([]);
+  });
+
+  it("frozen on the way back (d1 → frozen), the site's reads come from D1, never Convex, and its writes wait", async () => {
+    const upstream = vi.fn(async () => Response.json({ status: "success", value: { access: "open", title: "Convex's", notes: [] } }));
+    vi.stubGlobal("fetch", upstream);
+    const d1State = await withState("d1");
+    const { value: shared } = (await (await publish(d1State.env, "p-way-back")).json()) as { value: { token: string } };
+    forgetBackend();
+    const { env } = await withState("frozen-from-d1");
+    expect(await (await siteCall(env, "page", { link: shared.token })).json()).toMatchObject({ status: "success", value: { access: "open", title: "Cut" } });
+    expect(await (await siteCall(env, "version", { link: shared.token, version: 1 })).json()).toMatchObject({ status: "success" });
+    expect((await siteCall(env, "note", { link: shared.token, text: "hi", general: true }, RIA)).status).toBe(503);
+    expect(upstream).not.toHaveBeenCalled();
   });
 
   it("the Review object's pages read from D1: at once, again on each notice, on the poll, never two reads of one watch at once", async () => {

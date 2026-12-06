@@ -34,7 +34,7 @@ import { makeFunctionReference } from "convex/server";
 import { decodeJwt } from "jose";
 
 import { caller, cutOff, issuer, KeysUnread, uncheckable, type AuthEnv } from "./auth";
-import { backendState, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace } from "./db/backend";
+import { backendState, backendView, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace } from "./db/backend";
 import type { D1 } from "./db/d1";
 import { livePortCtx, type PortIdentity } from "./db/port-kit";
 import { answerOf } from "./db/ports";
@@ -161,9 +161,10 @@ async function call(request: Request, env: FeedbackEnv, route: string, origin: s
   }
   console.log(JSON.stringify({ route, name, ...(reviewer ? { who: reviewer.sub } : {}) }));
   const { token: _sent, ...args } = (body.args ?? {}) as Record<string, unknown>;
-  const backend = await backendState(env);
-  if (backend === "frozen" && kind === "mutation") return json(503, { error: MOVING });
-  if (backend === "d1") {
+  // Writes wait while frozen; reads come from the store it was frozen from (D1, on the way back).
+  const { state, reads } = await backendView(env);
+  if (state === "frozen" && kind === "mutation") return json(503, { error: MOVING });
+  if (reads === "d1") {
     if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
     // The reviewer signs a person's write as their token did Convex's; the site's own calls are nobody's.
     const ctx = livePortCtx(env.DB, origin, reviewer?.identity, issuer(env));

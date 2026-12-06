@@ -2,7 +2,7 @@
 // copies here, through this machine's running server (cache_cleanup.ts has the rules):
 //
 //   edit cache                          the cache by area and by project, with why each project's copies are here
-//   edit cache clean                    the cleaner's pass now; what stayed, and why, when the disk is still short
+//   edit cache clean                    the cleaner's pass now, copies no project here uses let go too; what stayed, and why, when the disk is still short
 //   edit cache clean --project <id>     that project's copies let go now (never while it's open or working)
 //   edit cache clean --older-than 7d    projects not opened here in 7 days let go as done ones, then the pass
 //

@@ -11,6 +11,7 @@
 // projects' media and evicts by project state from it; admission
 // (storage.ts `admit`) asks the cleaner for room from it before work starts.
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 
 import { join } from "./paths.ts";
@@ -19,12 +20,13 @@ import { join } from "./paths.ts";
  * What a file is to a project: its `original` (a copy of the full-quality file), its `proxy` (what plays: a whole
  * proxy, its blocks, a legacy preview), its `pieces` (a long video's pieced proxy, the window's cuts and joins), its
  * `excerpts` (an export's stretches of originals), its cleaned `strips` (the old removal's), its `effects` (renders), its
- * export `chunks` (and a share's review pieces), `derived` (sound copies, scrub copies, smooth
- * playback renders, review copies), or `other` (Edit's own state, paid analysis, fonts, tiles).
+ * export `chunks` (and a share's review pieces), a clean's `clean` chunks (`clean-chunks/`: what a tweak re-cleans one
+ * chunk against), `derived` (sound copies, scrub copies, smooth playback renders, review copies, what's beneath an
+ * effect), or `other` (Edit's own state, paid analysis, fonts, tiles).
  */
-export type Kind = "original" | "proxy" | "pieces" | "excerpts" | "strips" | "effects" | "chunks" | "derived" | "other";
+export type Kind = "original" | "proxy" | "pieces" | "excerpts" | "strips" | "effects" | "chunks" | "clean" | "derived" | "other";
 
-export const KINDS: readonly Kind[] = ["original", "proxy", "pieces", "excerpts", "strips", "effects", "chunks", "derived", "other"];
+export const KINDS: readonly Kind[] = ["original", "proxy", "pieces", "excerpts", "strips", "effects", "chunks", "clean", "derived", "other"];
 
 /**
  * How readily a kind leaves a project that isn't in work: 0 its derived copies (made again from what's here or in
@@ -36,6 +38,7 @@ export function tierOf(kind: Kind): 0 | 1 | 2 | null {
     case "chunks":
     case "pieces":
     case "excerpts":
+    case "clean":
     case "derived":
       return 0;
     case "proxy":
@@ -120,6 +123,13 @@ export function classifyCache(relative: string): Class {
   if (top === "playback" && second !== undefined) return own("derived", second.replace(/\.mp4$/, ""));
   if ((top === "reviews" || top === "range-exports") && second !== undefined && parts.length >= 3) return own("derived", second);
   if (top === "cleaned" || top === "watermarks") return keep("strips");
+  // A clean's chunks (clean.ts `chunkDirOf`): cloud footage's by its source (`clean-chunks/<cleanChunksFolder>/`), footage
+  // only here in its media folder (`<key>/clean-chunks/`). A whole cleaned copy of the footage beside the cleaned file
+  // itself (8.7 GB for one 50-minute source on mandalorian): until Dec 6 "other", never a project's, gone only a week
+  // after a clean last wrote there (23 GB on mandalorian, 14 GB on kenobi). Now its project's, kept while it's in work
+  // (a tweak re-cleans one chunk against them), and let go with its other derived copies (cache_cleanup.ts).
+  if (top === "clean-chunks" && parts.length >= 3) return own("clean");
+  if (top !== undefined && /^[0-9a-f]{16}$/.test(top) && second === "clean-chunks" && parts.length >= 3) return own("clean");
   if (top !== undefined && /^[0-9a-f]{16}$/.test(top) && parts.length === 2 && /^preview/.test(second ?? "")) return own("proxy");
   return keep("other");
 }
@@ -136,6 +146,10 @@ export function classifyMedia(relative: string): Class {
   // for good (kenobi: 16 GB no project used, and a pass for room freed 0 B).
   if (folder === "cleaned" && id !== null && rest.length === 1) return { kind: "original", project: null, evictable: true };
   if (folder === "effect-renders") return { kind: "effects", project: id, evictable: false };
+  // What's beneath an effect (effect_inputs.ts): rendered from the timeline into its folder, made again before the
+  // effect's next render wherever its `.beneath.json` is but the video isn't, and never kept in the library
+  // (agent_library.ts `REMADE`). 94% of the effects folders' bytes on mandalorian (2.3 of 2.5 GB), "other" until Dec 6.
+  if (folder === "effects" && id !== null && rest.length === 2 && rest[1] === "beneath.mp4") return { kind: "derived", project: id, evictable: true };
   if (folder === "smooth") return { kind: "derived", project: id, evictable: false };
   return { kind: "other", project: id, evictable: false };
 }
@@ -182,12 +196,17 @@ export function rootsOf(home: string, cache: string): Root[] {
   ];
 }
 
-/** Where a file here is, in a word a person reads: `cloud/proxies`, `export-chunks`, `previews`, `media`, `script copies`. */
+/** A cloud source's chunk folder under `<cache>/clean-chunks/` (clean.ts `chunkDirOf`): 16 hex of its id's SHA-256. */
+export function cleanChunksFolder(source: string): string {
+  return createHash("sha256").update(source).digest("hex").slice(0, 16);
+}
+
+/** Where a file here is, in a word a person reads: `cloud/proxies`, `export-chunks`, `clean-chunks`, `previews`, `media`, `script copies`. */
 export function areaOf(cache: string, home: string, path: string): string {
   if (path.startsWith(`${cache}/`)) {
     const [top, second] = path.slice(cache.length + 1).split("/");
     if (top === "cloud" && second !== undefined && path.slice(cache.length + 1).includes("/", "cloud/".length)) return `cloud/${second}`;
-    if (top !== undefined && /^[0-9a-f]{16}$/u.test(top)) return "previews";
+    if (top !== undefined && /^[0-9a-f]{16}$/u.test(top)) return second === "clean-chunks" ? "clean-chunks" : "previews";
     return top ?? "cache";
   }
   if (path.startsWith(`${scriptsOf(home)}/`)) return "script copies";

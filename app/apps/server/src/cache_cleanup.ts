@@ -50,7 +50,17 @@
 //   it: footage a farm task brought down for a project this machine doesn't
 //   have, footage_map.ts) untouched 7 days: let go as a done project's is
 //   (Nov 30), not only for room, so a machine that renders for the farm
-//   doesn't keep every export's footage until its disk is short.
+//   doesn't keep every export's footage until its disk is short. `edit cache
+//   clean` lets them all go now (Dec 6, mandalorian: 74 GB of them, nothing
+//   but the week or a short disk would free them), their originals once R2
+//   holds them.
+// - An original is a project's by the very name it gives it (Dec 6): cleaning
+//   the same footage again makes the same bytes under the new clean's name in
+//   the same content folder (`originals/sha256/<hex>/`), and every name was
+//   kept as the project's (mandalorian: one 9.19 GB clean six times over,
+//   czs45 holding 121 GB in work). A copy no project names beside one it does
+//   goes at any pass, and so does a clean's render a later clean replaced
+//   (`strayCleaned`), as a stray cleaned copy in the media does.
 // - Let go by hand (`edit footage evict <id>`: `evictProject`): as a done
 //   project's, at once, its copies of the last hours too; never while it's open
 //   or has work running, its originals only once R2 holds them. What stays of a
@@ -62,10 +72,19 @@
 //   make it: `makeRoom`), oldest-unused first, each once R2 has said it holds
 //   it and never while it's cut from (`ledger.scriptCopies`).
 //
-// - A clean's chunks (`clean-chunks/`, #72): what a clean cut off by a restart
-//   carries on from; never taken by a project's state, never while a clean
-//   holds them, gone a week after a clean last wrote there, and for room (after
-//   nobody's copies) only once no clean is running or waiting to carry on (#71).
+// - A clean's chunks (`clean-chunks/`, #72; the ledger's `clean`): what a clean
+//   cut off by a restart carries on from, and what a tweak re-cleans one chunk
+//   against: a whole cleaned copy of the footage beside the cleaned file. Its
+//   project's, by its footage (Dec 6: until then "other", no project's, kept a
+//   week after a clean last wrote there: 23 GB on mandalorian, 14 GB on
+//   kenobi): kept while it's in work, gone with its derived copies once it's
+//   idle (for room) or done (at each pass), at any pass when no project here
+//   has the footage; never while a clean holds them or one is running or
+//   waiting to carry on. For room, after nobody's copies, they go before any
+//   project's once no clean is on the table (#71), and a week after a clean
+//   last wrote there whatever the project.
+// - What's beneath an effect (`media/<project>/effects/<name>/beneath.mp4`,
+//   made again before its next render): its project's derived copy (Dec 6).
 //
 // The disk is kept with what Edit keeps free on it (storage.ts
 // `keepFreeBytes`: 15 GB); only with it under the
@@ -399,6 +418,8 @@ export interface Limits {
   letGoMs?: number;
   /** Filled with why each file of a let-go project stays, by path (`edit cache clean`, #71). */
   why?: Map<string, string>;
+  /** `edit cache clean`: nobody's copies go now, not a week after they were last written (their originals once R2 holds them). */
+  unused?: boolean;
 }
 
 export interface CleanReport {
@@ -626,6 +647,14 @@ function* used(app: App, pending: Set<string> | null): Steps<Used | null> {
   const keyProjects = new Map<string, Set<string>>();
   const pathProjects = new Map<string, Set<string>>();
   const originalOf = new Map<string, string>();
+  const exactKeys = new Map<string, Set<string>>();
+  const chunkProjects = new Map<string, Set<string>>();
+  const namedOriginals = new Set<string>();
+  const put = (map: Map<string, Set<string>>, key: string, id: string) => {
+    let ids = map.get(key);
+    if (ids === undefined) map.set(key, (ids = new Set()));
+    ids.add(id);
+  };
   const home = app.store.home;
   const goingUp = new Set(uploadsNow().flatMap((one) => [one.file, one.originalKey, ...(one.proxy === null ? [] : [one.proxy])]));
   const notUp = (one: unknown) => typeof one === "string" && (pending === null || pending.has(one) || goingUp.has(one) || uploadingNow(one));
@@ -650,11 +679,16 @@ function* used(app: App, pending: Set<string> | null): Steps<Used | null> {
       if (cloudMedia !== null && typeof cloudMedia === "object") {
         for (const key of [cloudMedia.original, cloudMedia.proxy]) {
           if (typeof key !== "string") continue;
+          put(exactKeys, key, id);
+          const named = hashFolderOf(key);
+          if (named !== null) namedOriginals.add(named);
           const token = ownerToken(key);
           if (token !== null) project.tokens.add(token);
           project.blocks.add(blockFolder(key));
         }
         if (typeof cloudMedia.source === "string") {
+          // Its clean's chunks, named by what the footage is (clean.ts `chunkDirOf`).
+          put(chunkProjects, ledgerOf.cleanChunksFolder(cloudMedia.source), id);
           const token = sourceToken(cloudMedia.source);
           if (token !== null) project.tokens.add(token);
           if (token !== null && typeof cloudMedia.original === "string" && cloud.validKey(cloudMedia.original)) originalOf.set(token, cloudMedia.original);
@@ -687,7 +721,12 @@ function* used(app: App, pending: Set<string> | null): Steps<Used | null> {
   }
   projectMedia.prune();
   localProjects = new Set([...projects].flatMap(([id, project]) => (project.local.length > 0 ? [id] : [])));
-  return { paths, keys, saved, missing, projects, keyProjects, pathProjects, originalOf };
+  return { paths, keys, saved, missing, projects, keyProjects, pathProjects, originalOf, exactKeys, chunkProjects, namedOriginals };
+}
+
+/** An original's content folder (`originals/sha256/<hex>/`, the hash of its bytes) from its key or its path under `<cache>/cloud/`; null for any other. */
+function hashFolderOf(key: string): string | null {
+  return /^(?:edit\/)?(originals\/sha256\/[0-9a-f]{64}\/)[^/]+$/u.exec(key)?.[1] ?? null;
 }
 
 interface UsedProject {
@@ -715,6 +754,12 @@ interface Used {
   pathProjects: Map<string, Set<string>>;
   /** Each source's original key in R2, by its place (`drive/<id>`), from the projects' media. */
   originalOf: Map<string, string>;
+  /** The projects naming each cloud key (an original's, a proxy's) exactly. */
+  exactKeys: Map<string, Set<string>>;
+  /** The projects whose footage each clean chunk folder (`<cache>/clean-chunks/<folder>/`) is of. */
+  chunkProjects: Map<string, Set<string>>;
+  /** The content folders (`originals/sha256/<hex>/`) of originals a project names exactly. */
+  namedOriginals: Set<string>;
 }
 
 /** Folders under `edit/` whose keys name a source's place next (`edit/<folder>/<place>…`); a sound copy's is its original's key again. */
@@ -815,6 +860,7 @@ function standings(app: App, inUse: Used, done: Set<string>, now: number, letGoM
 /** Whose each file is (`Entry.owners`), from the projects' media: its folder's project, its footage's place in keys, its block folder, its media key. */
 function* attribute(entries: Entry[], cache: string, home: string, inUse: Used): Steps<void> {
   const cloudDir = `${join(cache, "cloud")}/`;
+  const chunksDir = `${join(cache, "clean-chunks")}/`;
   const mediaDir = `${join(home, "media")}/`;
   const byToken = new Map<string, Set<string>>();
   const byBlock = new Map<string, Set<string>>();
@@ -860,9 +906,21 @@ function* attribute(entries: Entry[], cache: string, home: string, inUse: Used):
         const token = yield* blockToken(folder);
         if (token !== null) add(byToken.get(token));
       } else {
-        const token = ownerToken(`edit/${relative}`);
-        if (token !== null) add(byToken.get(token));
+        // An original by its content (`originals/sha256/<hex>/<name>`) is the projects' that name it, by that very name.
+        // Cleaning the same footage again makes the same bytes under the new clean's name, and each went into the same
+        // folder here (mandalorian, Dec 6: one 9.19 GB clean six times over, 54 GB in all): a copy no project names,
+        // beside one a project does, is no project's (`duplicateHere`). One whose folder no project names is its
+        // source's, as before.
+        const exact = inUse.exactKeys.get(`edit/${relative}`);
+        const folder = hashFolderOf(relative);
+        if (exact !== undefined) add(exact);
+        else if (folder === null || !inUse.namedOriginals.has(folder)) {
+          const token = ownerToken(`edit/${relative}`);
+          if (token !== null) add(byToken.get(token));
+        }
       }
+    } else if (entry.path.startsWith(chunksDir)) {
+      add(inUse.chunkProjects.get(entry.path.slice(chunksDir.length).split("/")[0] ?? ""));
     } else if (entry.path.startsWith(mediaDir)) {
       add(inUse.pathProjects.get(entry.path));
       const key = downloads.get(entry.path);
@@ -919,6 +977,18 @@ function* survey(app: App, entries: Entry[], now: number, done: Set<string>, kno
   // export from being made at all (#37: "freed 0.00 GB for work that needs 15.6 GB free", kenobi's every copy that new).
   const freshFor = (entry: Entry) => (exporting && entry.owners.length === 0 ? RECENT : COPY_RECENT);
   const scripts = yield* scriptOriginals(home);
+  // A clean's chunks are what a clean running or waiting to carry on goes on from (#72): none goes meanwhile.
+  const cleaning = cleanOnTable(home);
+  // A clean that reuses its chunks writes none of them; it marks their folder used (clean.ts `holdChunks`): a chunk is
+  // as new as the later of the two.
+  const folderAt = new Map<string, number>();
+  const usedAt = function* (entry: Entry): Steps<number> {
+    if (entry.kind !== "clean") return entry.at;
+    const dir = entry.path.slice(0, entry.path.lastIndexOf("/"));
+    let at = folderAt.get(dir);
+    if (at === undefined) folderAt.set(dir, (at = (yield* statOf(dir))?.mtimeMs ?? 0));
+    return Math.max(entry.at, at);
+  };
   // Script mode's copies go by its own word alone (`cleanCache`'s step for them), never with a project's.
   const scriptCopies = `${ledgerOf.scriptsOf(home)}/`;
   const groups = new Map<string, Group>();
@@ -938,12 +1008,16 @@ function* survey(app: App, entries: Entry[], now: number, done: Set<string>, kno
     if (PARTIAL.test(name) || (name === "meta.json" && entry.path.includes("/cloud/blocks/"))) continue;
     // Written lately stays, but a project let go by hand gives up even its newest copies (it isn't in work: `evictProject`).
     const letGo = entry.owners.length > 0 && entry.owners.every((id) => evict.has(id));
-    if (now - entry.at < freshFor(entry) && !letGo) {
+    if (now - (yield* usedAt(entry)) < freshFor(entry) && !letGo) {
       stays(entry, "written in the last hours (it may be uploading or playing): goes at a later pass");
       continue;
     }
     if (pinned(entry.path)) {
       stays(entry, "an export or an upload is reading it: goes once it's done");
+      continue;
+    }
+    if (entry.kind === "clean" && cleaning) {
+      stays(entry, "a clean's chunk, and a clean is running or waiting to carry on here: goes once it's done");
       continue;
     }
     if (scripts.has(entry.path)) {
@@ -1063,7 +1137,44 @@ const staleCloudCopy = (cache: string, entry: Entry, now: number): boolean => en
  * it at its size, as any original (kenobi, Dec 4: 16 GB of them listed as going "when room is short", none ever taken).
  */
 export const strayCleaned = (home: string, entry: Entry, now: number): boolean =>
-  entry.owners.length === 0 && entry.kind === "original" && /^[A-Za-z0-9_-]+\/cleaned\/[^/]+$/u.test(entry.path.startsWith(`${join(home, "media")}/`) ? entry.path.slice(join(home, "media").length + 1) : "") && now - entry.at >= 2 * 3600 * 1000;
+  entry.owners.length === 0 && entry.kind === "original" && now - entry.at >= 2 * 3600 * 1000 && (cleanedHere(home, entry.path) || cleanedInCloud(home, entry.path));
+
+const cleanedHere = (home: string, path: string): boolean => /^[A-Za-z0-9_-]+\/cleaned\/[^/]+$/u.test(path.startsWith(`${join(home, "media")}/`) ? path.slice(join(home, "media").length + 1) : "");
+
+/**
+ * A clean's render as R2's copy (`<cache>/cloud/originals/sha256/<hex>/<name> (cleaned <stamp>).<ext>`: a cleaned file
+ * goes up as footage and stays here under its key). One a later clean replaced is no project's the moment the project
+ * moves onto the new one, and was kept as nobody's copy for a week (mandalorian, Dec 6: 38 GB of a day's re-cleans of
+ * three videos); it goes as a stray cleaned copy does, by the same rule (nothing here plays it; made again by cleaning).
+ */
+const cleanedInCloud = (home: string, path: string): boolean => {
+  const dir = `${join(home, "cache", "cloud", "originals", "sha256")}/`;
+  return path.startsWith(dir) && /^[0-9a-f]{64}\/[^/]+ \(cleaned [a-z0-9]+\)\.[A-Za-z0-9]+$/u.test(path.slice(dir.length));
+};
+
+/**
+ * Copies of the same original under a name no project gives it (`attribute`): no project's, beside a file of the same
+ * size in the same content folder that a project names (the folder is the hash of the bytes, so it's the same footage),
+ * by the entry's folder; each goes at any pass, R2's word or not, as that copy stays.
+ */
+function* duplicatesOf(cache: string, entries: Entry[]): Steps<(entry: Entry) => boolean> {
+  const cloudDir = `${join(cache, "cloud")}/`;
+  const named = new Map<string, Set<number>>();
+  for (const entry of entries) {
+    yield BREATH;
+    if (entry.owners.length === 0 || !entry.path.startsWith(cloudDir)) continue;
+    const folder = hashFolderOf(entry.path.slice(cloudDir.length));
+    if (folder === null) continue;
+    const sizes = named.get(folder) ?? new Set<number>();
+    sizes.add(entry.bytes);
+    named.set(folder, sizes);
+  }
+  return (entry) => {
+    if (entry.owners.length > 0 || !entry.path.startsWith(cloudDir)) return false;
+    const folder = hashFolderOf(entry.path.slice(cloudDir.length));
+    return folder !== null && entry.bytes > 0 && (named.get(folder)?.has(entry.bytes) ?? false) && ledger.get(entry.path) !== undefined;
+  };
+}
 
 /** HEADs asked of R2 in one pass at most (the rest wait for the next). */
 const CONFIRM_MOST = 200;
@@ -1127,6 +1238,7 @@ export async function confirmOriginals(
   head: (key: string) => Promise<{ size: number } | null> = (key) => cloud.head(key),
   evict: ReadonlySet<string> = new Set(),
   letGoMs?: number,
+  unused = false,
 ): Promise<Set<string>> {
   const confirmed = new Set<string>();
   const cache = app.store.cacheDir();
@@ -1149,7 +1261,7 @@ export async function confirmOriginals(
     if (group.state !== "done" && !nobodys && !localToo && !resting) continue;
     for (const entry of group.files) {
       if (ledgerOf.tierOf(entry.kind) !== 2) continue;
-      if (nobodys && !short && !staleCloudCopy(cache, entry, now)) continue;
+      if (nobodys && !short && !unused && !staleCloudCopy(cache, entry, now)) continue;
       // A stray cleaned copy goes without R2's word (`strayCleaned`): nothing to ask.
       if (nobodys && strayCleaned(app.store.home, entry, now)) continue;
       if (group.state !== "done" && !nobodys && !resting && local.get(entry.path)?.source.original !== entry.path) continue;
@@ -1540,9 +1652,14 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
     }
     // Nobody's untouched a week, the same way (see the top): only R2's copies (`<cache>/cloud/`), never a legacy preview
     // in a media folder, which may be the only copy of a project's footage whose file is on a drive not plugged in.
-    // Cleaned copies no project uses go too, at any pass (`strayCleaned`).
+    // Cleaned copies no project uses go too, at any pass (`strayCleaned`), and so do a clean's chunks of footage no
+    // project here has (a clean of it is all they're for: one of a project's is its project's) and an original's copy
+    // under a name no project gives it beside the one a project does (`duplicatesOf`). Asked by hand (`edit cache
+    // clean`: `Limits.unused`), all of them now, their originals once R2 holds them.
+    const duplicate = yield* duplicatesOf(cache, entries);
     for (const entry of groups.find((one) => one.state === "nobody's")?.files ?? []) {
-      if (strayCleaned(app.store.home, entry, now) || (staleCloudCopy(cache, entry, now) && (tierOf(entry) !== 2 || confirmed.has(entry.path)))) yield* take(entry);
+      const r2Has = tierOf(entry) !== 2 || confirmed.has(entry.path);
+      if (strayCleaned(app.store.home, entry, now) || entry.kind === "clean" || duplicate(entry) || ((limits.unused === true || staleCloudCopy(cache, entry, now)) && r2Has)) yield* take(entry);
     }
     // Short of what's to be kept free: nobody's copies, the oldest first; then Script mode's copies; then the projects
     // not in work, whole, the one worked on longest ago first, each its derived copies and then its proxies.
@@ -2006,7 +2123,7 @@ function* oldRemoval(cache: string, home: string): Steps<{ bytes: number; files:
  * R2, then the cache cleaned to keep what Edit keeps free (`head`: tests stand in for R2). All of it gently (see the
  * top), after any pass for room already running.
  */
-export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Promise<{ size: number } | null>, letGoMs?: number, why?: Map<string, string>): Promise<CleanReport> {
+export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Promise<{ size: number } | null>, letGoMs?: number, why?: Map<string, string>, unused = false): Promise<CleanReport> {
   return inLane(async () => {
     const cache = app.store.cacheDir();
     // The farm's chunk cache to its budget (export_farm.ts: nothing over what Edit keeps free), before the ledger is counted.
@@ -2020,7 +2137,7 @@ export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Pr
     ledger.useRoots(ledgerOf.rootsOf(app.store.home, cache));
     const entries = await trace.step("count what's here", () => ledger.rebuild());
     thread.note("the hourly cache clean (originals asked of R2)");
-    const confirmed = await trace.step("originals asked of R2", () => confirmOriginals(app, entries, done, now, head, new Set(), letGoMs));
+    const confirmed = await trace.step("originals asked of R2", () => confirmOriginals(app, entries, done, now, head, new Set(), letGoMs, unused));
     // Room getting short: local-first originals R2 holds have their used stretches cut here, so they can go (local_first_room.ts).
     if (diskHooks.free(cache) < keepFreeBytes(cache) + LOCAL_SOON_BYTES) {
       thread.note("the hourly cache clean (local-first stretches kept)");
@@ -2029,7 +2146,7 @@ export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Pr
     // Each said as it starts (thread.ts): until Nov 21 the next two kept the server's thread 3 to 4.4 s each hour on a
     // home of 14,000 cached files; now each gives it back every few milliseconds.
     thread.note("the hourly cache clean (the cache)");
-    const report = await trace.step("the cache", () => cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed, ...(letGoMs === undefined ? {} : { letGoMs }), ...(why === undefined ? {} : { why }) }, done));
+    const report = await trace.step("the cache", () => cleanCacheGently(app, false, now, { freeBytes: keepFreeBytes(cache), entries, confirmed, unused, ...(letGoMs === undefined ? {} : { letGoMs }), ...(why === undefined ? {} : { why }) }, done));
     // What of the projects let go stayed, and why (`edit cache clean`, #71).
     if (why !== undefined) report.held = await gently(heldOf(entries, why, (entry) => entry.owners.length > 0 && why.has(entry.path)));
     thread.note("the hourly cache clean (old exports)");
@@ -2174,7 +2291,7 @@ export const areaOf = ledgerOf.areaOf;
 
 /** What keeps a project's copies here, or when they go (the rules at the top, in a line). */
 function whyOf(standing: Standing | undefined, project: UsedProject | undefined, now: number): string {
-  if (standing === undefined) return "no project here uses it: goes when room is short, or a week after it was last written";
+  if (standing === undefined) return "no project here uses it: goes when room is short, a week after it was last written, or now with edit cache clean";
   if (standing.active) return "open here now, or work running for it: kept";
   if (standing.state === "done") return "done, or not worked on in a week: goes at the next pass (its originals once R2 holds them)";
   if (standing.state === "idle") return "not worked on in 3 days: its copies go when room is short (its originals once it's let go)";
@@ -2207,8 +2324,7 @@ export function cacheView(app: App, now = Date.now()): Promise<CacheView> {
       // so the listing says so rather than "goes at the next pass" (#71, kenobi Dec 5: every done project listed at
       // 1.3–2 GB freed 0 B, each told "another project not let go uses it too" only once it was cleaned).
       const sharedKept = new Map<string, { bytes: number; with: Set<string> }>();
-      // A clean's chunks (no project's): they go for room once no clean is on the table (`cleanSteps`).
-      const chunksDir = `${join(cache, "clean-chunks")}/`;
+      // A clean's chunks of footage no project here has: they go at the next pass once no clean is on the table (`cleanSteps`).
       let cleanChunkBytes = 0;
       const seen = new Set<string>();
       let bytes = 0;
@@ -2217,7 +2333,7 @@ export function cacheView(app: App, now = Date.now()): Promise<CacheView> {
         if (!seen.has(entry.file)) {
           seen.add(entry.file);
           bytes += entry.bytes;
-          if (entry.path.startsWith(chunksDir)) cleanChunkBytes += entry.bytes;
+          if (entry.kind === "clean" && entry.owners.length === 0) cleanChunkBytes += entry.bytes;
           const area = areaOf(cache, home, entry.path);
           areas.set(area, (areas.get(area) ?? 0) + entry.bytes);
         }
@@ -2255,7 +2371,7 @@ export function cacheView(app: App, now = Date.now()): Promise<CacheView> {
           last: at?.last ?? 0,
           opened: at?.opened ?? 0,
           // Only what's Edit's to take goes (#71 follow-up: 16 GB said to go "when room is short" was never Edit's to take).
-          why: id === "" ? `${one.copies === 0 ? "no project here uses these, but none are copies Edit takes (its own state, or files brought in): kept" : `${whyOf(undefined, undefined, now)}${one.copies < one.bytes ? ` (the rest isn't Edit's to take: its own state, or files brought in)` : ""}`}${cleanChunkBytes >= 1e8 ? `; ${(cleanChunkBytes / 1e9).toFixed(1)} GB of it a clean's chunks: they go when room is short and no clean is running or waiting to carry on` : ""}` : `${at === undefined ? "a project no longer here: goes at the next pass" : whyOf(at, inUse?.projects.get(id), now)}${sharedWhy(id)}`,
+          why: id === "" ? `${one.copies === 0 ? "no project here uses these, but none are copies Edit takes (its own state, or files brought in): kept" : `${whyOf(undefined, undefined, now)}${one.copies < one.bytes ? ` (the rest isn't Edit's to take: its own state, or files brought in)` : ""}`}${cleanChunkBytes >= 1e8 ? `; ${(cleanChunkBytes / 1e9).toFixed(1)} GB of it a clean's chunks: they go at the next pass once no clean is running or waiting to carry on` : ""}` : `${at === undefined ? "a project no longer here: goes at the next pass" : whyOf(at, inUse?.projects.get(id), now)}${sharedWhy(id)}`,
         };
       });
       projects.sort((a, b) => b.bytes - a.bytes);
@@ -2290,7 +2406,8 @@ export async function cleanNow(app: App, ask: CleanAsk = {}, now = Date.now(), h
     kept = done.kept;
     held = done.held;
   } else {
-    const report = await cleanPass(app, now, head, ask.olderThanMs, new Map());
+    // Asked by hand, nobody's copies go now too, not a week after they were last written (see the top).
+    const report = await cleanPass(app, now, head, ask.olderThanMs, new Map(), true);
     files = report.files;
     bytes = report.bytes;
     held = report.held ?? [];

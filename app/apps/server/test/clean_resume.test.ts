@@ -123,8 +123,8 @@ test("a clean's chunks stay through cache passes, for room too, while a clean ma
   try {
     const cache = f.app.store.cacheDir();
     const { workDir } = chunkDirOf(f.app, { cloud: { source: "sha256:abc" } as never }, "/nowhere");
-    // Never Edit's to take by a project's state or for room: kept as its own.
-    expect(classifyCache(`clean-chunks/${sourceFolder("sha256:abc")}/chunk-v7-0001-0123456789abcdef.mp4`)).toEqual({ kind: "other", project: null, evictable: false });
+    // A clean's chunks, its footage's project's (cache_cleanup.ts: kept while it's in work, never while a clean is on the table).
+    expect(classifyCache(`clean-chunks/${sourceFolder("sha256:abc")}/chunk-v7-0001-0123456789abcdef.mp4`)).toEqual({ kind: "clean", project: null, evictable: true });
     write(`${workDir}/chunk-v7-0000-0123456789abcdef.mp4`, "x".repeat(1000));
     const old = `${cache}/clean-chunks/${sourceFolder("sha256:old")}`;
     write(`${old}/chunk-v7-0000-0123456789abcdef.mp4`, "x".repeat(1000));

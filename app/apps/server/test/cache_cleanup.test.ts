@@ -1179,3 +1179,158 @@ test("edit status says what Edit holds here, and warns with what to run once it'
   expect(short).toContain("short of the");
   expect(short).toContain("edit cache clean");
 });
+
+test("a clean's chunks, what's beneath an effect: each its own kind and a project's, named where the cache says what it holds", async () => {
+  const { classifyCache, classifyMedia, areaOf: areaIn, tierOf, cleanChunksFolder } = await import("../src/ledger.ts");
+  expect(classifyCache(`clean-chunks/${cleanChunksFolder("youtube:abc")}/chunk-0000-1042d152ae3e4f94.mp4`)).toEqual({ kind: "clean", project: null, evictable: true });
+  expect(classifyCache("04dab4553b975810/clean-chunks/chunk-0000-1042d152ae3e4f94.mp4")).toEqual({ kind: "clean", project: null, evictable: true });
+  // The rest of a media folder is as it was: paid analysis and Edit's state stay "other".
+  expect(classifyCache("04dab4553b975810/clean-v2.json")).toEqual({ kind: "other", project: null, evictable: false });
+  expect(classifyCache("04dab4553b975810/watch/abc.json")).toEqual({ kind: "other", project: null, evictable: false });
+  expect(tierOf("clean")).toBe(0);
+  expect(classifyMedia("p1795703190379-139/effects/key-33/beneath.mp4")).toEqual({ kind: "derived", project: "p1795703190379-139", evictable: true });
+  // The effect's own files (its page, the footage it was given) are the project's: never taken.
+  expect(classifyMedia("p1795703190379-139/effects/key-33/scene.html").evictable).toBe(false);
+  expect(classifyMedia("p1795703190379-139/effects/desktop-case4/footage1.mp4").evictable).toBe(false);
+  expect(areaIn("/h/cache", "/h", "/h/cache/04dab4553b975810/clean-chunks/chunk-0000-a.mp4")).toBe("clean-chunks");
+  expect(areaIn("/h/cache", "/h", "/h/cache/clean-chunks/04dab4553b975810/chunk-0000-a.mp4")).toBe("clean-chunks");
+  expect(areaIn("/h/cache", "/h", "/h/cache/04dab4553b975810/preview.mp4")).toBe("previews");
+});
+
+test("a clean's chunks go with their project: kept while it's in work, for room once it's idle, at any pass once it's done or no project here has the footage; never while a clean is on the table or holds them", async () => {
+  // mandalorian, Dec 6: 23 GB of chunks (a whole cleaned copy of each source, 8.7 GB for one) filed as "other", kept a
+  // week after a clean last wrote there whatever the project; kenobi 14 GB of its 24.9 GB "other".
+  const { cleanChunksFolder } = await import("../src/ledger.ts");
+  const { pin: hold } = await import("../src/file_pins.ts");
+  const { store, app, cleanup } = fixtureHome("cache-clean-chunks");
+  try {
+    const cache = store.cacheDir();
+    const day = 24 * 3600 * 1000;
+    const put = (path: string) => {
+      fs.mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+      fs.writeFileSync(path, Buffer.alloc(1000));
+      const at = (Date.now() - 5 * day) / 1000;
+      fs.utimesSync(path, at, at);
+      // Its folder too: a clean marks it used as it reuses them (clean.ts `holdChunks`), and a chunk is as new as it.
+      fs.utimesSync(path.slice(0, path.lastIndexOf("/")), at, at);
+      return path;
+    };
+    const work = await cloudProject(store, "work", Date.now() - 3600 * 1000);
+    const idle = await cloudProject(store, "idle", Date.now() - 4 * day);
+    const done = await cloudProject(store, "done", null);
+    const chunk = (name: string) => put(`${cache}/clean-chunks/${cleanChunksFolder(`drive:${name}File01`)}/chunk-0000-1042d152ae3e4f94.mp4`);
+    const chunks = { work: chunk("work"), idle: chunk("idle"), done: chunk("done") };
+    // No project here has their footage: a clean's of footage since dropped, and one named the old way (by the file's media key).
+    const nobodys = put(`${cache}/clean-chunks/ffffffffffffffff/chunk-0000-aa.mp4`);
+    const legacy = put(`${cache}/0123456789abcdef/clean-chunks/chunk-0003-bb.mp4`);
+    const held = put(`${cache}/clean-chunks/eeeeeeeeeeeeeeee/chunk-0000-cc.mp4`);
+    const here = () => Object.fromEntries(Object.entries({ ...chunks, nobodys, legacy, held }).map(([name, path]) => [name, fs.existsSync(path)]));
+    const plenty = { freeBytes: 0, free: 1e12 };
+    // A clean running here: none of them goes, nor would one carried on after a restart (#72).
+    fs.writeFileSync(`${store.home}/jobs.json`, JSON.stringify([{ id: "clean:x", kind: "clean", state: "running" }]));
+    cleanCache(app, false, Date.now(), plenty);
+    expect(here()).toMatchObject({ work: true, idle: true, done: true, nobodys: true, held: true });
+    // None on the table: the done project's and nobody's go; the one a clean holds stays, so do the projects' in work and idle.
+    fs.writeFileSync(`${store.home}/jobs.json`, "[]");
+    const release = hold([`${cache}/clean-chunks/eeeeeeeeeeeeeeee`]);
+    // A clean that reused the nobody's chunks a minute ago marked their folder used: they stay until it's quiet a while.
+    const reused = put(`${cache}/clean-chunks/dddddddddddddddd/chunk-0000-dd.mp4`);
+    fs.utimesSync(`${cache}/clean-chunks/dddddddddddddddd`, new Date(), new Date());
+    const report = cleanCache(app, false, Date.now(), plenty);
+    expect(here()).toEqual({ work: true, idle: true, done: false, nobodys: false, legacy: false, held: true });
+    expect(fs.existsSync(reused)).toBe(true);
+    expect(report.kinds?.clean).toBeGreaterThanOrEqual(2000);
+    release();
+    // Short of room: every chunk folder no clean used in the last hours goes before any project's copies (#71), the one in
+    // work's too; the idle project's other copies follow, the one in work keeps its own.
+    cleanCache(app, false, Date.now(), { freeBytes: 2e12, free: 1e12 });
+    expect(here()).toMatchObject({ work: false, idle: false, held: false });
+    expect(idle.here().sound).toBe(false);
+    expect(work.here().sound).toBe(true);
+    expect(done.id).not.toBe(work.id);
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});
+
+test("what's beneath an effect goes with its project's other derived copies; the effect's own page and footage stay", async () => {
+  const { store, app, cleanup } = fixtureHome("cache-beneath");
+  try {
+    const day = 24 * 3600 * 1000;
+    const put = (path: string) => {
+      fs.mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+      fs.writeFileSync(path, Buffer.alloc(1000));
+      const at = (Date.now() - 20 * day) / 1000;
+      fs.utimesSync(path, at, at);
+      return path;
+    };
+    const done = await cloudProject(store, "fxdone", null);
+    const work = await cloudProject(store, "fxwork", Date.now() - 3600 * 1000);
+    const effect = (id: string) => ({
+      beneath: put(`${store.home}/media/${id}/effects/key-1/beneath.mp4`),
+      note: put(`${store.home}/media/${id}/effects/key-1/.beneath.json`),
+      page: put(`${store.home}/media/${id}/effects/key-1/scene.html`),
+      footage: put(`${store.home}/media/${id}/effects/key-1/footage1.mp4`),
+    });
+    const of = { done: effect(done.id), work: effect(work.id) };
+    cleanCache(app, false, Date.now(), { freeBytes: 0, free: 1e12 });
+    expect(fs.existsSync(of.done.beneath)).toBe(false);
+    expect([of.done.note, of.done.page, of.done.footage].map((path) => fs.existsSync(path))).toEqual([true, true, true]);
+    expect(Object.values(of.work).map((path) => fs.existsSync(path))).toEqual([true, true, true, true]);
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});
+
+test("an original is the project's by the very name it gives it: the same bytes under another clean's name, and a clean a later one replaced, go at any pass; edit cache clean lets the rest of nobody's copies go now, never one held, going up, just written or not Edit's", async () => {
+  // mandalorian, Dec 6: czs45 (in work) held 121 GB, 54 GB of it one 9.19 GB clean six times over under each re-clean's
+  // name in one content folder, and 38 GB of cleans its project had moved off (nobody's: kept a week).
+  const { pin: hold } = await import("../src/file_pins.ts");
+  const { store, app, cleanup } = fixtureHome("cache-exact-originals");
+  try {
+    const cache = store.cacheDir();
+    const hour = 3600 * 1000;
+    const put = (path: string, bytes: number, ago: number) => {
+      fs.mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+      fs.writeFileSync(path, Buffer.alloc(bytes));
+      const at = (Date.now() - ago) / 1000;
+      fs.utimesSync(path, at, at);
+      return path;
+    };
+    const folder = `${cache}/cloud/originals/sha256/${"a".repeat(64)}`;
+    const key = `edit/originals/sha256/${"a".repeat(64)}/clip (cleaned mxa8).mp4`;
+    const work = await cloudProject(store, "dup", Date.now() - hour, { original: key });
+    const named = work.files.original;
+    const twin = put(`${folder}/clip (cleaned mxa4).mp4`, 3000, 72 * hour);
+    const odd = put(`${folder}/clip.mp4`, 10, 72 * hour);
+    const replaced = put(`${cache}/cloud/originals/sha256/${"b".repeat(64)}/clip (cleaned mx9e).mp4`, 5000, 50 * hour);
+    const cleanedNow = put(`${cache}/cloud/originals/sha256/${"b".repeat(64)}/clip (cleaned mx9f).mp4`, 5000, hour / 2);
+    const other = put(`${cache}/cloud/originals/sha256/${"c".repeat(64)}/other.mp4`, 2000, 48 * hour);
+    const sound = put(`${cache}/cloud/sound/originals/drive/nobodysFile1/x.mp4.mov`, 1000, 48 * hour);
+    const pinnedSound = put(`${cache}/cloud/sound/originals/drive/pinnedFile1/x.mp4.mov`, 1000, 48 * hour);
+    const freshSound = put(`${cache}/cloud/sound/originals/drive/freshFile1/x.mp4.mov`, 1000, hour);
+    const goingUp = put(`${cache}/cloud/originals/sha256/${"d".repeat(64)}/up.mp4`, 1000, 48 * hour);
+    const theirs = put(`${store.home}/media/${work.id}/uploads/mine.mp4`, 1000, 48 * hour);
+    fs.writeFileSync(`${store.home}/jobs.json`, JSON.stringify([{ id: "upload:x", kind: "upload", state: "running", args: { file: goingUp } }]));
+    const exists = (paths: string[]) => paths.map((path) => fs.existsSync(path));
+    // (A test's Edit counts as exporting: nobody's files of the last two days stay, as they do while an export runs.)
+    // The pass with room to spare: the twin and the replaced clean go; the odd one (not the same bytes) and nobody's younger than a week stay.
+    cleanCache(app, false, Date.now(), { freeBytes: 0, free: 1e12 });
+    expect(exists([twin, replaced])).toEqual([false, false]);
+    expect(exists([named, odd, cleanedNow, other, sound])).toEqual([true, true, true, true, true]);
+    // `edit cache clean`: nobody's go now (an original once R2 holds it at its size), never one held, going up, just written or not Edit's.
+    const release = hold([pinnedSound]);
+    await cleanNow(app, {}, Date.now(), async (one) => (one.includes("c".repeat(64)) || one.includes("d".repeat(64)) ? { size: one.includes("c".repeat(64)) ? 2000 : 1000 } : null));
+    release();
+    expect(exists([other, sound, odd])).toEqual([false, false, true]);
+    expect(exists([named, pinnedSound, freshSound, goingUp, theirs, cleanedNow])).toEqual([true, true, true, true, true, true]);
+    // R2 holds the odd one too: it goes then.
+    await cleanNow(app, {}, Date.now(), async (one) => (one.endsWith("/clip.mp4") ? { size: 10 } : null));
+    expect(exists([odd, named])).toEqual([false, true]);
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});

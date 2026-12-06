@@ -65,7 +65,6 @@
 // room the cleaned copy's import asks for is asked off the server's thread, waited for only when the copy wouldn't fit
 // without it (storage.ts `roomFirst`: Dec 4, a clean sat at 100% for 20 minutes behind a cache pass it didn't need).
 
-import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 
@@ -81,6 +80,7 @@ import { ApiError, bad, json, notFound } from "./http/errors.ts";
 import { readJson, type RouteContext, type Router } from "./http/router.ts";
 import { importMade, importPaths, proxiesBytes } from "./import.ts";
 import * as jobs from "./jobs.ts";
+import { cleanChunksFolder } from "./ledger.ts";
 import type { Media, Project } from "./model.ts";
 import type { Made } from "./seams.ts";
 import {
@@ -264,7 +264,7 @@ export function chunkDirOf(app: App, media: Pick<Media, "cloud">, sourcePath: st
 
 /** A source's chunk folder name: 16 hex of its id's SHA-256. */
 export function sourceFolder(source: string): string {
-  return createHash("sha256").update(source).digest("hex").slice(0, 16);
+  return cleanChunksFolder(source);
 }
 
 export function workDirFor(sourcePath: string, fallbackBeside?: string): string {

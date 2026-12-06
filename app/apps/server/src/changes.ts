@@ -12,7 +12,7 @@ import fs from "node:fs";
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
 import type { Clip, Project } from "./model.ts";
-import * as patches from "./patch.ts";
+import * as patches from "@edit/types/patch";
 import { join } from "./paths.ts";
 import { callers, registerTool, text, handlerFor, type Caller } from "./mcp/registry.ts";
 import { clipEnd, fps as fpsOf } from "./project.ts";

@@ -36,7 +36,7 @@ import { Semaphore } from "./media.ts";
 import type { ExportOptions, Project, Style } from "./model.ts";
 import type * as Model from "./model.ts";
 import { withProjectAsync } from "./native/index.ts";
-import * as patches from "./patch.ts";
+import * as patches from "@edit/types/patch";
 import { canonical, expandHome, extension, fileName, fileStem, isFile, join } from "./paths.ts";
 import { DEFAULT_SETTINGS, SHORTS_SETTINGS } from "./project.ts";
 import * as seams from "./seams.ts";

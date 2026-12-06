@@ -12,7 +12,7 @@ import { mutePoints } from "./mutes";
 import { polishedChunk, polishFrom } from "./voicePolish";
 import type { PcmChunk } from "./decoder.protocol";
 import { bounded, heardRun, nativeAvailable, nativePreview, NativeTimeout, playLine, sourcesRetryMs, type NativeDrawn, type NativeExcerpt, type NativeRun, type NativeWhere } from "./nativePreview";
-import * as patches from "./patch";
+import * as patches from "@edit/types/patch";
 import { SmoothStream } from "./smoothStream";
 import { savedFrame, saveFrame } from "./storage";
 import type { Clip, Media, Project, Sections, Track } from "./types";
@@ -1337,7 +1337,7 @@ class Preview {
   /**
    * The edit into the window, once it and its sources are known; at most once
    * a frame and one at a time: only what changed since the revision it has
-   * (lib/patch.ts), whole when it has none, the sources changed, or a patch
+   * (@edit/types/patch), whole when it has none, the sources changed, or a patch
    * didn't fit. A refused edit leaves the window's picture behind the page's
    * engine, so the page draws instead.
    */

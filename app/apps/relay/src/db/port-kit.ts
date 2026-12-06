@@ -48,6 +48,12 @@ export type PortCtx = {
    * (aud "feedback") the relay checked, for the review site's own writes (feedback.ts). Absent: nobody.
    */
   identity?: PortIdentity;
+  /**
+   * The accounts site whose tokens this relay checks (its ACCOUNTS_ISSUER): `identity` is one of its people only when
+   * issued there. Absent: accounts.spheceo.com, Convex's default. The rehearsal's relay has an accounts Worker of its
+   * own (rehearsal 2, Dec 6: its reviewers' notes were refused as nobody's before this).
+   */
+  issuer?: string;
   /** What a write changed that someone follows live ("review:<link>"): the relay tells their objects (feedback.ts `tellReviews`). */
   notices?: Set<string>;
   /** Settings a port reads where its Convex function read `process.env` (accounts' ACCOUNTS_ACTOR_KEY and ACCOUNTS_REQUIRE_PROOF). */
@@ -58,13 +64,14 @@ export type PortCtx = {
 export type PortIdentity = { issuer: string; subject: string; app_id?: unknown; name?: unknown; email?: unknown; pictureUrl?: unknown; picture?: unknown };
 
 /** A port's context live: D1, the clock, crypto, where this relay is reached, who signed (if anyone), and what its writes change for live pages. */
-export const livePortCtx = (db: D1, origin: string, identity?: PortIdentity): PortCtx & { notices: Set<string> } => ({
+export const livePortCtx = (db: D1, origin: string, identity?: PortIdentity, issuer?: string): PortCtx & { notices: Set<string> } => ({
   db,
   origin,
   now: () => Date.now(),
   random: (length) => crypto.getRandomValues(new Uint8Array(length)),
   notices: new Set(),
   ...(identity === undefined ? {} : { identity }),
+  ...(issuer === undefined ? {} : { issuer }),
 });
 
 /** What a port uses of R2 for `_storage`'s files: a file's text (null: not there), deleting keys (a missing one is no error), a link to read one. */

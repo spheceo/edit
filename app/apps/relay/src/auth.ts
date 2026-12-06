@@ -70,7 +70,8 @@ export function useKeys(keys: JWTVerifyGetKey | null): void {
   given = keys;
 }
 
-function issuer(env: AuthEnv): string {
+/** The accounts site whose tokens this relay checks. */
+export function issuer(env: AuthEnv): string {
   return (env.ACCOUNTS_ISSUER ?? ISSUER).replace(/\/+$/, "");
 }
 

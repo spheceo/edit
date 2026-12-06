@@ -41,7 +41,7 @@ export const ACCOUNTS_SITES: Record<RemoteEnvironment, string> = {
 /** The Convex deployment each environment's switch copies from (snapshot.ts DEPLOYMENTS). */
 export const SOURCES: Record<RemoteEnvironment, "dev" | "prod"> = { dev: "dev", rehearsal: "dev", prod: "prod" };
 
-function bucketOf(environment: RemoteEnvironment): string {
+export function bucketOf(environment: RemoteEnvironment): string {
   const given = BUCKETS[environment];
   if (given !== null) return given;
   const read = spawnSync("infisical", ["secrets", "get", "R2_BUCKET", "--env=prod", "--path=/edit-relay", "--plain", "--silent"], { cwd: needAccounts(), encoding: "utf8" });
@@ -205,7 +205,18 @@ export function remoteR2(environment: RemoteEnvironment): R2Like {
         if (!response.ok && response.status !== 404) throw new Error(`R2 DELETE ${key}: ${response.status}`);
       }
     },
-    list: () => Promise.reject(new Error("Listing a deployed bucket isn't needed by the loader.")),
+    // A page of keys under a prefix, with their sizes: the switch's diff asks once for every body's size this way
+    // (rehearsal 1, Dec 6: a HEAD-by-listing for each of 264 bodies took 137 s of a 191 s freeze).
+    async list(options = {}) {
+      const query = new URLSearchParams({ per_page: "1000", ...(options.prefix === undefined ? {} : { prefix: options.prefix }), ...(options.cursor === undefined ? {} : { cursor: options.cursor }) });
+      const send = async (stale: boolean) => fetch(`${API}/r2/buckets/${bucket}/objects?${query}`, { headers: { authorization: `Bearer ${await wranglerToken(stale)}` } });
+      let response = await send(false);
+      if (response.status === 401) response = await send(true);
+      const body = (await response.json().catch(() => null)) as { success?: boolean; result?: { key: string; size: number }[]; result_info?: { cursor?: string; is_truncated?: boolean | string } } | null;
+      if (!response.ok || body?.success !== true) throw new Error(`R2 list ${options.prefix ?? ""}: ${response.status}`);
+      const truncated = body.result_info?.is_truncated === true || body.result_info?.is_truncated === "true";
+      return { objects: (body.result ?? []).map((one) => ({ key: one.key, size: one.size })), truncated, ...(truncated && body.result_info?.cursor ? { cursor: body.result_info.cursor } : {}) };
+    },
   };
 }
 

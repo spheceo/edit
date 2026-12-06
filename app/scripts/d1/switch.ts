@@ -8,7 +8,7 @@ import { STATE_MS } from "../../apps/relay/src/db/backend";
 import type { R2Like } from "../../apps/relay/src/db/local";
 import { deltaCopy, type Delta } from "./delta";
 import { diff, load } from "./load";
-import { ACCOUNTS_SITES, RELAYS, remoteTarget, SOURCES, type RemoteEnvironment } from "./remote";
+import { ACCOUNTS_SITES, bucketOf, RELAYS, remoteD1, remoteR2, remoteTarget, SOURCES, type RemoteEnvironment } from "./remote";
 import { compare, fromLog, fromTables, writeImport } from "./reverse";
 import { convexImport, convexRun, exportOf, readSnapshot } from "./snapshot";
 
@@ -17,6 +17,7 @@ import { convexImport, convexRun, exportOf, readSnapshot } from "./snapshot";
  * switch" and "The way back"), as one script for the rehearsal and for prod:
  * the same steps, the same checks, only `--env` differs.
  *
+ *   bun scripts/d1/switch.ts reach    --env prod        read only: wrangler's sign-in reaches its D1 and bucket (before the day)
  *   bun scripts/d1/switch.ts sign-in  --env prod        an admin's sign-in for the run (the device code, approved once)
  *   bun scripts/d1/switch.ts precopy  --env prod        the day before: Convex's snapshot into the empty D1, Machines and R2
  *   bun scripts/d1/switch.ts switch   --env prod        fence, drain, delta, diff, leases, flip, thaw (a minute or two)
@@ -110,18 +111,22 @@ export class Operator {
     return this.access.token;
   }
 
-  /** The device grant (RFC 8628), approved by an admin at the accounts site's /device page. */
-  async signIn(): Promise<void> {
+  /**
+   * The device grant (RFC 8628), approved by an admin at the accounts site's /device page; a rehearsal's own approval
+   * (`approve`, given the user code) stands in for that page, whose Google sign-in a script can't do.
+   */
+  async signIn(approve?: (userCode: string) => Promise<void>): Promise<void> {
     const site = ACCOUNTS_SITES[this.env];
     const post = async (fields: Record<string, string>, path: string) => {
       const response = await fetch(`${site}${path}`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", "user-agent": "edit switch.ts" }, body: new URLSearchParams({ client_id: "edit", ...fields }) });
       return { status: response.status, body: (await response.json()) as Record<string, unknown> };
     };
     const started = await post({}, "/app/device");
-    if (started.status !== 200) throw new Error(`/app/device answered ${started.status}.`);
+    if (started.status !== 200) throw new Error(`/app/device answered ${started.status} ${String(started.body.error ?? "")}.`);
     const { device_code, user_code, verification_uri } = started.body as Record<string, string>;
     let interval = Number(started.body.interval ?? 5);
-    console.log(`An admin opens ${verification_uri} and types ${user_code}.`);
+    if (approve === undefined) console.log(`An admin opens ${verification_uri} and types ${user_code}.`);
+    else await approve(user_code);
     const until = Date.now() + Number(started.body.expires_in ?? 600) * 1000;
     while (Date.now() < until) {
       await sleep(interval * 1000);
@@ -179,6 +184,7 @@ export async function precopy(env: RemoteEnvironment, operator: Operator): Promi
   const state = await backendOf(env, operator);
   if (state.state !== "convex") throw new Error(`The relay is ${state.state}: the pre-copy goes in before the switch.`);
   if (fence(env).frozen) throw new Error("Convex is frozen: the pre-copy is taken while it's open.");
+  await reach(env);
   const target = await remoteTarget(env, () => operator.token());
   const dir = work();
   try {
@@ -193,6 +199,21 @@ export async function precopy(env: RemoteEnvironment, operator: Operator): Promi
     await target.dispose();
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/**
+ * Whether this machine's wrangler sign-in reaches the environment's D1 and bucket, read only: a count of D1's tables
+ * (migrated or not) and a page of keys listed under the bodies' prefix (prod's bucket name read from Infisical prod). Run before the
+ * day (`switch.ts reach --env prod`) and by every pre-copy and switch.
+ */
+export async function reach(env: RemoteEnvironment): Promise<{ tables: number; bucket: string; listed: number }> {
+  const db = remoteD1(env);
+  // Its tables, not its rows: prod's D1 is empty until its migrations are applied (`wrangler d1 migrations apply`).
+  const tables = (await db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite%'").first<{ n: number }>())?.n ?? 0;
+  const bucket = bucketOf(env);
+  const listed = (await remoteR2(env).list({ prefix: "edit/projects/uploads/" })).objects.length;
+  say(`Reached ${env}'s D1 (${tables} tables) and bucket ${bucket} (${listed} bodies listed${listed === 1000 ? " or more" : ""}).`);
+  return { tables, bucket, listed };
 }
 
 export type SwitchRun = {
@@ -212,6 +233,7 @@ async function preflight(env: RemoteEnvironment, operator: Operator, target: Tar
   if (state.missing.length > 0) throw new Error(`Functions without a D1 port: ${state.missing.join(", ")}.`);
   if (fence(env).frozen) throw new Error("Convex is already frozen.");
   if ((await count(target.db, "_tables")) === 0 || (await count(target.db, "editProjects")) === 0) throw new Error("D1 hasn't been pre-copied (switch.ts precopy).");
+  await reach(env);
   const health = (await (await fetch(`${RELAYS[env]}/health`, { signal: AbortSignal.timeout(15_000) })).json()) as { cloud?: boolean };
   if (health.cloud !== true) throw new Error("The relay's cloud isn't configured (R2 and Convex).");
   const jwks = await fetch(`${ACCOUNTS_SITES[env]}/.well-known/jwks.json`, { signal: AbortSignal.timeout(15_000) });
@@ -393,13 +415,14 @@ if (import.meta.main) {
   if (env === undefined || !(env in RELAYS)) throw new Error("Say --env rehearsal|prod|dev.");
   const operator = new Operator(env);
   try {
-    if (step === "sign-in") await operator.signIn();
+    if (step === "reach") await reach(env);
+    else if (step === "sign-in") await operator.signIn();
     else if (step === "precopy") await precopy(env, operator);
     else if (step === "switch") await runSwitch(env, operator);
     else if (step === "call-off") await callOff(env, operator, "asked");
     else if (step === "back") await runBack(env, operator, (option("--into") as "dev" | "prod" | undefined) ?? SOURCES[env]);
     else if (step === "empty") await empty(env, operator);
-    else throw new Error("Say sign-in, precopy, switch, call-off, back or empty.");
+    else throw new Error("Say reach, sign-in, precopy, switch, call-off, back or empty.");
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

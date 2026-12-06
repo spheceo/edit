@@ -25,6 +25,9 @@ const SERVICE = "service-token";
 let ADMIN = "";
 let RIA = "";
 let EDIT_AUD_RIA = "";
+/** Ria signed in at a rehearsal's own accounts Worker, the issuer its relay checks (ACCOUNTS_ISSUER). */
+const REHEARSAL = "https://accounts-rehearsal.example.workers.dev";
+let REHEARSAL_RIA = "";
 beforeAll(async () => {
   const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
   useKeys(createLocalJWKSet({ keys: [{ ...(await exportJWK(publicKey)), kid: "t1", alg: "RS256" }] }));
@@ -34,6 +37,7 @@ beforeAll(async () => {
   RIA = await sign({ perms: [], app_id: "feedback", name: "Ria  Reviewer", email: "ria@example.com", picture: "https://photos.example/ria.png" }, "person-r", "feedback");
   // A feedback token without the review site's app id: Convex's identity check refuses it, and so does the port.
   EDIT_AUD_RIA = await sign({ perms: [] }, "person-r", "feedback");
+  REHEARSAL_RIA = await new SignJWT({ perms: [], app_id: "feedback", name: "Ria" }).setProtectedHeader({ alg: "RS256", kid: "t1" }).setIssuer(REHEARSAL).setAudience("feedback").setSubject("person-r").setIssuedAt().setExpirationTime("1h").sign(privateKey);
   vi.spyOn(console, "log").mockImplementation(() => {});
 });
 afterAll(() => {
@@ -143,6 +147,20 @@ describe("reviews on D1, through the relay", () => {
     expect(await (await siteCall(env, "page", { link: "no-such-link-anywhere" })).json()).toEqual({ status: "success", value: null });
     expect(told).toHaveLength(1);
     expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("a relay with its own accounts site (a rehearsal's) takes its reviewers' notes as theirs, and only its own", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    const { env } = await withState("d1");
+    const { value: shared } = (await (await publish(env, "p-rehearsal")).json()) as { value: { token: string } };
+    const own = { ...env, ACCOUNTS_ISSUER: REHEARSAL } as Env;
+    const note = (await (await siteCall(own, "note", { link: shared.token, text: "From the rehearsal", general: true }, REHEARSAL_RIA)).json()) as { status: string; value: { id: string } };
+    expect(note.status).toBe("success");
+    // accounts.spheceo.com's token isn't this relay's: refused before the port.
+    expect((await siteCall(own, "note", { link: shared.token, text: "Elsewhere", general: true }, RIA)).status).toBe(401);
+    // The port itself: an identity from another issuer than the relay's is nobody's.
+    const elsewhere: PortIdentity = { issuer: ISSUER, subject: "person-r", app_id: "feedback", name: "Ria" };
+    await expect(answerOf("reviewPage:note", "mutation", { ...livePortCtx(d1.db, "", elsewhere, REHEARSAL) }, { link: shared.token, text: "No", general: true })).resolves.toMatchObject({ status: "error", errorData: { code: "signin" } });
   });
 
   it("while frozen, the site's writes wait and its reads still come from Convex; while convex, all of it is Convex's", async () => {

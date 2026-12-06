@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { bodyKey } from "../../apps/relay/src/db/bodies";
+import { BODIES, bodyKey } from "../../apps/relay/src/db/bodies";
 import type { D1, D1Statement } from "../../apps/relay/src/db/d1";
 import { decode } from "../../apps/relay/src/db/ids";
 import { local, type R2Like } from "../../apps/relay/src/db/local";
@@ -123,6 +123,28 @@ export async function load(snapshot: Snapshot, target: Target): Promise<Record<s
   return counts;
 }
 
+/** `work` over `items`, `width` at a time, answers in their order (a deployed D1 or R2 answers each call in ~0.5 s). */
+export async function pool<T, U>(items: readonly T[], width: number, work: (item: T) => Promise<U>): Promise<U[]> {
+  const out: U[] = new Array(items.length);
+  let next = 0;
+  const lane = async () => {
+    for (let at = next++; at < items.length; at = next++) out[at] = await work(items[at]);
+  };
+  await Promise.all(Array.from({ length: Math.min(width, items.length) }, lane));
+  return out;
+}
+
+/** Every object's size under `prefix`, a listing page at a time (one call per 1000, never one per object). */
+export async function sizesUnder(r2: R2Like, prefix: string): Promise<Map<string, number>> {
+  const sizes = new Map<string, number>();
+  for (let cursor: string | undefined; ; ) {
+    const page = await r2.list({ prefix, ...(cursor === undefined ? {} : { cursor }) });
+    for (const object of page.objects) sizes.set(object.key, object.size);
+    if (!page.truncated || page.cursor === undefined) return sizes;
+    cursor = page.cursor;
+  }
+}
+
 /** Every row of a table, a page at a time by `_id` (a deployed D1's answer to one query is bounded). */
 export async function allRows(db: D1, name: string): Promise<Record<string, unknown>[]> {
   const rows: Record<string, unknown>[] = [];
@@ -145,8 +167,8 @@ export async function allRows(db: D1, name: string): Promise<Record<string, unkn
  * what its delta copied: the pre-copy's diff hashed the rest.
  */
 export async function diff(snapshot: Snapshot, target: Target, hashed?: Set<string>): Promise<string[]> {
-  const out: string[] = [];
   const compare = async (name: string, lines: string[], db: D1) => {
+    const out: string[] = [];
     const ours = new Map((await allRows(db, name)).map((row) => [String(row._id), row]));
     for (const line of lines) {
       const id = (JSON.parse(line) as { _id: string })._id;
@@ -159,9 +181,12 @@ export async function diff(snapshot: Snapshot, target: Target, hashed?: Set<stri
       for (const difference of lineDifferences(line, lineOf(name, row))) out.push(`${name} ${id} ${difference}`);
     }
     for (const id of ours.keys()) out.push(`${name} ${id}: loaded, not in the snapshot`);
+    return out;
   };
-  for (const [name, lines] of snapshot.tables) await compare(name, lines, SCHEMA.tables[name].home === "machines" ? target.machines : target.db);
-  await compare("_storage", snapshot.files.map((file) => file.line), target.db);
+  // The tables read four at a time (rehearsal 1: one after another, ~11 s of a deployed D1's answers).
+  const tables: [string, string[], D1][] = [...snapshot.tables].map(([name, lines]) => [name, lines, SCHEMA.tables[name].home === "machines" ? target.machines : target.db]);
+  tables.push(["_storage", snapshot.files.map((file) => file.line), target.db]);
+  const out = (await pool(tables, 4, ([name, lines, db]) => compare(name, lines, db))).flat();
 
   const numbers = new Map(((await target.db.prepare('SELECT * FROM "_tables"').all<{ name: string; number: number; raw: string | null }>()).results ?? []).map((row) => [row.name, row]));
   for (const line of snapshot.numbers) {
@@ -170,22 +195,21 @@ export async function diff(snapshot: Snapshot, target: Target, hashed?: Set<stri
     if (kept === undefined || kept.number !== doc.id || kept.raw !== line) out.push(`_tables ${doc.name}: ${kept === undefined ? "not loaded" : `${kept.number}, the snapshot's ${doc.id}`}`);
   }
 
-  for (const file of snapshot.files) {
+  // The files not hashed are checked present at their size by one listing of the bodies' prefix.
+  const sizes = hashed === undefined ? null : await sizesUnder(target.r2, `${BODIES}uploads/`);
+  const files = await pool(snapshot.files, 8, async (file): Promise<string | null> => {
     const doc = JSON.parse(file.line) as { sha256: string; size: number };
-    if (hashed !== undefined && !hashed.has(file.id)) {
-      const found = await target.r2.head(bodyKey(file.id));
-      if (found === null || found.size !== doc.size) out.push(`_storage ${file.id}: ${found === null ? "no object on R2" : `${found.size} bytes on R2, the snapshot's ${doc.size}`}`);
-      continue;
+    if (sizes !== null && !hashed!.has(file.id)) {
+      const size = sizes.get(bodyKey(file.id));
+      return size === doc.size ? null : `_storage ${file.id}: ${size === undefined ? "no object on R2" : `${size} bytes on R2, the snapshot's ${doc.size}`}`;
     }
     const object = await target.r2.get(bodyKey(file.id));
-    if (object === null) {
-      out.push(`_storage ${file.id}: no object on R2`);
-      continue;
-    }
+    if (object === null) return `_storage ${file.id}: no object on R2`;
     const bytes = await object.arrayBuffer();
     const [onR2, inSnapshot] = await Promise.all([sha256(bytes), sha256(readFileSync(file.blob))]);
-    if (onR2 !== doc.sha256 || inSnapshot !== doc.sha256 || bytes.byteLength !== doc.size) out.push(`_storage ${file.id}: R2's bytes differ (sha256 ${onR2}, size ${bytes.byteLength}; the snapshot's ${doc.sha256}, ${doc.size})`);
-  }
+    return onR2 !== doc.sha256 || inSnapshot !== doc.sha256 || bytes.byteLength !== doc.size ? `_storage ${file.id}: R2's bytes differ (sha256 ${onR2}, size ${bytes.byteLength}; the snapshot's ${doc.sha256}, ${doc.size})` : null;
+  });
+  for (const problem of files) if (problem !== null) out.push(problem);
   return out;
 }
 

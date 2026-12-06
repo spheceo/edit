@@ -7,7 +7,7 @@ import { bodyKey } from "../../apps/relay/src/db/bodies";
 import type { D1 } from "../../apps/relay/src/db/d1";
 import { local } from "../../apps/relay/src/db/local";
 import { lineDifferences, lineOf, SCHEMA } from "../../apps/relay/src/db/rows";
-import type { Target } from "./load";
+import { allRows, pool, type Target } from "./load";
 import { readSnapshot, sha256, type Snapshot } from "./snapshot";
 
 /**
@@ -44,26 +44,42 @@ async function numbersOf(db: D1): Promise<string[]> {
   return rows.filter((row) => row.name !== "_storage").map((row) => row.raw ?? JSON.stringify({ name: row.name, id: row.number }));
 }
 
+/**
+ * Each body's bytes read once per bucket: its key is opaque and its object never rewritten (bodies.ts), so the log's
+ * replay and the tables' export share one read (rehearsal 1, Dec 6: each read twice, one at a time, 4.5 minutes of
+ * the way back's 6 frozen).
+ */
+const read = new WeakMap<object, Map<string, Promise<Uint8Array | null>>>();
+
 async function filesOf(target: Target, rows: Record<string, unknown>[]): Promise<Export["files"]> {
-  const files: Export["files"] = [];
-  for (const row of rows) {
+  let held = read.get(target.r2);
+  if (held === undefined) read.set(target.r2, (held = new Map()));
+  const bytesOf = (key: string) => {
+    let got = held.get(key);
+    if (got === undefined) {
+      got = target.r2.get(key).then(async (object) => (object === null ? null : new Uint8Array(await object.arrayBuffer())));
+      held.set(key, got);
+      got.catch(() => held.delete(key));
+    }
+    return got;
+  };
+  return pool(rows, 8, async (row) => {
     const id = String(row._id);
-    const object = await target.r2.get(String(row.key ?? bodyKey(id)));
-    if (object === null) throw new Error(`Stored file ${id}: no object on R2.`);
-    files.push({ line: lineOf("_storage", row), id, bytes: new Uint8Array(await object.arrayBuffer()), contentType: (row.contentType as string | null) ?? null });
-  }
-  return files;
+    const bytes = await bytesOf(String(row.key ?? bodyKey(id)));
+    if (bytes === null) throw new Error(`Stored file ${id}: no object on R2.`);
+    return { line: lineOf("_storage", row), id, bytes, contentType: (row.contentType as string | null) ?? null };
+  });
 }
 
 /** The tables as they are now. */
 export async function fromTables(target: Target): Promise<Export> {
   const tables = new Map<string, string[]>();
-  for (const name of Object.keys(SCHEMA.tables)) {
-    if (name === "_storage") continue;
-    const rows = (await homeOf(target, name).prepare(`SELECT * FROM "${name}" ORDER BY "_creationTime"`).all()).results;
-    tables.set(name, rows.map((row) => lineOf(name, row)));
-  }
-  const stored = (await target.db.prepare('SELECT * FROM "_storage" ORDER BY "_creationTime"').all()).results;
+  // A page at a time (a deployed D1's answer to one query is bounded; prod's footage is ~21,000 rows), four tables at once.
+  const byTime = (rows: Record<string, unknown>[]) => rows.sort((a, b) => Number(a._creationTime) - Number(b._creationTime));
+  const names = Object.keys(SCHEMA.tables).filter((name) => name !== "_storage");
+  const lines = await pool(names, 4, async (name) => byTime(await allRows(homeOf(target, name), name)).map((row) => lineOf(name, row)));
+  names.forEach((name, at) => tables.set(name, lines[at]));
+  const stored = byTime(await allRows(target.db, "_storage"));
   return { tables, numbers: await numbersOf(target.db), files: await filesOf(target, stored) };
 }
 

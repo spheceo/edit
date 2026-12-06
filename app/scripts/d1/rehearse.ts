@@ -4,7 +4,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { accountsPorts } from "../../apps/relay/src/db/ports/accounts";
-import { reviewPagePorts } from "../../apps/relay/src/db/ports/review-page";
 import { needAccounts } from "./paths";
 import { ACCOUNTS_SITES, RELAYS, remoteD1 } from "./remote";
 import { backendOf, empty, Operator, precopy, runBack, runSwitch, type BackRun, type SwitchRun } from "./switch";
@@ -236,17 +235,19 @@ let operator: Operator | null = null;
 let stateOf: () => Promise<string> = async () => (await backendOf(ENV, new Operator(ENV)).catch(() => ({ state: "convex" }))).state;
 const currentState = () => stateOf();
 
-/** The switch's own admin sign-in (the code grant with PKCE, as a desktop app makes it), kept where switch.ts reads it. */
+/**
+ * The switch's own admin sign-in, as prod's is made: switch.ts's device grant against the rehearsal's accounts
+ * Worker, kept where switch.ts reads it. The admin's approval at /device (a Google sign-in a script can't do) is
+ * accounts:answerDevice with the site's proof, as that page calls it.
+ */
 async function signInOperator(personId: string): Promise<Operator> {
-  const verifier = random(48);
-  const redirectUri = "http://127.0.0.1:9/callback";
-  const code = await approve(personId, { redirectUri, challenge: await sha256(verifier) });
-  const response = await fetch(`${ACCOUNTS_SITES[ENV]}/app/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", "user-agent": "edit rehearse.ts" }, body: new URLSearchParams({ client_id: "edit", grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: redirectUri }) });
-  const body = (await response.json()) as { refresh_token?: string; error?: string };
-  if (!response.ok || body.refresh_token === undefined) throw new Error(`The operator's sign-in failed: ${response.status} ${body.error}`);
   const made = new Operator(ENV);
-  Operator.keep(made.file, body.refresh_token);
-  await made.token();
+  await made.signIn(async (userCode) => {
+    const args = { personId, proof: await proof(personId), userCode: userCode.toUpperCase().replace(/[^A-Z]/g, ""), allow: true };
+    const answered = (await convexMutation("accounts:answerDevice", { token: env("ACCOUNTS_SERVICE_TOKEN"), ...args })) as { ok: boolean; reason?: string };
+    if (!answered.ok) throw new Error(`answerDevice refused: ${answered.reason}`);
+    say(`The operator's device code ${userCode} approved at the rehearsal's accounts site.`);
+  });
   return made;
 }
 
@@ -263,23 +264,26 @@ async function signInMac(mac: MacName, personId: string): Promise<void> {
 }
 
 /**
- * A signed-in reviewer's note, as the review site's call runs it on D1: the `reviewPage:note` port with the identity
- * the relay gives it from a reviewer's token. Written here, on the rehearsal's D1, because that port takes only
- * accounts.spheceo.com's issuer (review-store.ts ACCOUNTS_ISSUER, as Convex's auth config does), and the rehearsal's
- * accounts Worker is an issuer of its own; prod's reviewers sign in at accounts.spheceo.com. A note from the app
- * itself (`reviews:note`) is Edit's own and never feedback (reviews.ts `heard`), so the way back's review note is this.
+ * A signed-in reviewer's note, as the review site makes it: the reviewer signs in to the feedback app at the
+ * rehearsal's accounts Worker (the code grant, as the site's /auth/callback trades it), and the site's Worker calls
+ * the relay's `/v1/feedback/call` `note` with its service token and the reviewer's token. The relay checks that token
+ * against its own accounts site and, on D1, writes as them (feedback.ts, PortCtx.issuer).
  */
-export async function reviewerNote(personId: string, email: string, link: string, text: string): Promise<{ id: string | null; error: string | null }> {
-  const port = new Map(reviewPagePorts).get("reviewPage:note");
-  if (port === undefined) throw new Error("No D1 port for reviewPage:note.");
-  const identity = { issuer: "https://accounts.spheceo.com", subject: personId, app_id: "feedback", email, name: email.split("@")[0] };
-  const ctx = { db: remoteD1(ENV), now: Date.now, random: (n: number) => crypto.getRandomValues(new Uint8Array(n)), origin: RELAYS[ENV], identity, notices: new Set<string>() };
-  try {
-    const value = (await port.run(ctx as never, { link, text, general: true })) as { id?: string };
-    return { id: typeof value.id === "string" ? value.id : null, error: null };
-  } catch (error) {
-    return { id: null, error: error instanceof Error ? error.message : String(error) };
-  }
+export async function reviewerNote(personId: string, link: string, text: string): Promise<{ id: string | null; status: number; error: string | null }> {
+  const verifier = random(48);
+  const redirectUri = "http://localhost:8787/auth/callback";
+  const code = await approve(personId, { redirectUri, challenge: await sha256(verifier) }, "feedback");
+  const signed = await fetch(`${ACCOUNTS_SITES[ENV]}/app/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", "user-agent": "feedback rehearse.ts" }, body: new URLSearchParams({ client_id: "feedback", grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: redirectUri }) });
+  const tokens = (await signed.json()) as { access_token?: string; error?: string };
+  if (!signed.ok || tokens.access_token === undefined) return { id: null, status: signed.status, error: `the reviewer's sign-in: ${tokens.error}` };
+  const response = await fetch(`${RELAYS[ENV]}/v1/feedback/call`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-feedback-service": env("CONVEX_SERVICE_TOKEN"), authorization: `Bearer ${tokens.access_token}` },
+    body: JSON.stringify({ name: "note", args: { link, text, general: true } }),
+  });
+  const body = (await response.json().catch(() => ({}))) as { status?: string; value?: { id?: string }; errorMessage?: string; error?: string };
+  const id = body.status === "success" && typeof body.value?.id === "string" ? body.value.id : null;
+  return { id, status: response.status, error: id === null ? (body.errorMessage ?? body.error ?? JSON.stringify(body)) : null };
 }
 
 /** What Mac `mac`'s agent reads of a project's feedback (`pull_feedback` with peek: the review adopted and its notes heard, nothing taken), then the host's list. */
@@ -463,9 +467,9 @@ async function run(): Promise<void> {
   check("a note after the switch (on D1)", postNote.status === 200 && typeof postNote.body.id === "string", postNote.body);
   const published = await relayCall("mutation", "reviews:publish", { sourceId: projectId, title: "Rehearsal: the switch", kind: "video", key: `edit/reviews/${projectId}/v1.mp4`, meta: { duration: 1 }, sourceRev: kept?.rev ?? 0 });
   const review = published.body.value as { reviewId: string; token: string; url: string; version: number } | undefined;
-  const reviewNote = await reviewerNote(ids.b, PEOPLE.b, review?.token ?? "", "A reviewer's note on D1");
+  const reviewNote = await reviewerNote(ids.b, review?.token ?? "", "A reviewer's note on D1");
   const reviewNoteId = reviewNote.id;
-  check("a review link and a signed-in reviewer's note on it after the switch (on D1)", review !== undefined && typeof reviewNoteId === "string", { url: review?.url, reviewNoteId, publish: published.status, error: reviewNote.error });
+  check("a review link, and a signed-in reviewer's note on it through the review site's relay route, after the switch (on D1)", review !== undefined && typeof reviewNoteId === "string", { url: review?.url, reviewNoteId, publish: published.status, note: reviewNote.status, error: reviewNote.error });
   const heardOnD1 = await feedbackOn("b", projectId);
   check("Mac B's agent hears the reviewer's note and the project's note (on D1)", heardOnD1.ids.includes(String(reviewNoteId)) && heardOnD1.ids.includes(`app:${postNote.body.id}`), heardOnD1.ids);
   // Mac B signs in again on D1: a session made after the switch.

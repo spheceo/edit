@@ -4,7 +4,7 @@ import { bodyKey } from "../../apps/relay/src/db/bodies";
 import type { D1, D1Statement } from "../../apps/relay/src/db/d1";
 import { decode } from "../../apps/relay/src/db/ids";
 import { columnsOf, insertOf, lineDifferences, lineOf, rowOf, SCHEMA, tableOf, type Sql } from "../../apps/relay/src/db/rows";
-import { allRows, type Target } from "./load";
+import { allRows, pool, type Target } from "./load";
 import { sha256, type Snapshot } from "./snapshot";
 
 /**
@@ -78,10 +78,11 @@ export async function deltaCopy(snapshot: Snapshot, target: Target): Promise<Del
     delta.updated += updated;
     delta.deleted += ours.size;
     if (inserted + updated + ours.size > 0) delta.byTable[name] = `+${inserted} ~${updated} -${ours.size}`;
-    if (statements.length > 0) plans.push({ db, statements });
+    return statements.length > 0 ? { db, statements } : null;
   };
 
-  for (const [name, lines] of snapshot.tables) await planTable(name, lines);
+  // Each table read four at a time (a deployed D1 answers a page in ~0.5 s), planned in the snapshot's order.
+  for (const plan of await pool([...snapshot.tables], 4, ([name, lines]) => planTable(name, lines))) if (plan !== null) plans.push(plan);
 
   // Stored files: a new one's bytes first, checked; its row with its key, as the loader writes it.
   const known = new Set(((await target.db.prepare('SELECT "_id" FROM "_storage"').all<{ _id: string }>()).results ?? []).map((row) => row._id));
@@ -92,7 +93,8 @@ export async function deltaCopy(snapshot: Snapshot, target: Target): Promise<Del
     const hash = await sha256(bytes);
     if (hash !== doc.sha256 || bytes.length !== doc.size) throw new Error(`Stored file ${file.id}: its bytes aren't what the snapshot says (sha256 or size); nothing copied.`);
   }
-  await planTable("_storage", snapshot.files.map((file) => file.line), (row) => ({ ...row, key: bodyKey(String(row._id)) }));
+  const stored = await planTable("_storage", snapshot.files.map((file) => file.line), (row) => ({ ...row, key: bodyKey(String(row._id)) }));
+  if (stored !== null) plans.push(stored);
 
   // Table numbers the target lacks (a table Convex made since the pre-copy).
   const numbers = new Set(((await target.db.prepare('SELECT "name" FROM "_tables"').all<{ name: string }>()).results ?? []).map((row) => row.name));

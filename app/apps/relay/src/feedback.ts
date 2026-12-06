@@ -33,7 +33,7 @@ import { withoutToken } from "./backend/convex";
 import { makeFunctionReference } from "convex/server";
 import { decodeJwt } from "jose";
 
-import { caller, cutOff, KeysUnread, uncheckable, type AuthEnv } from "./auth";
+import { caller, cutOff, issuer, KeysUnread, uncheckable, type AuthEnv } from "./auth";
 import { backendState, fencedAnswer, PAUSED_MESSAGE, type BackendNamespace } from "./db/backend";
 import type { D1 } from "./db/d1";
 import { livePortCtx, type PortIdentity } from "./db/port-kit";
@@ -166,7 +166,7 @@ async function call(request: Request, env: FeedbackEnv, route: string, origin: s
   if (backend === "d1") {
     if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
     // The reviewer signs a person's write as their token did Convex's; the site's own calls are nobody's.
-    const ctx = livePortCtx(env.DB, origin, reviewer?.identity);
+    const ctx = livePortCtx(env.DB, origin, reviewer?.identity, issuer(env));
     let answered: Record<string, unknown>;
     try {
       answered = await answerOf(`reviewPage:${name}`, kind, ctx, args);

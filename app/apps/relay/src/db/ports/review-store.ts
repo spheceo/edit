@@ -25,7 +25,7 @@ export const REVIEW_SITE = "https://feedback.spheceo.com";
 export const SIGN_IN_REQUIRED = true;
 /** Convex's `REVIEW_APPROVE_NEEDS_CONFIRMED` is unset (dev and prod, Dec 6): an approval doesn't wait for confirmed fixes. */
 export const APPROVE_NEEDS_CONFIRMED = false;
-/** Whose tokens for the review site are the review page's people (Convex's `ACCOUNTS_ISSUER`, unset: the default). */
+/** Whose tokens for the review site are the review page's people (Convex's `ACCOUNTS_ISSUER`, unset: the default), unless the relay says its own (`PortCtx.issuer`). */
 export const ACCOUNTS_ISSUER = "https://accounts.spheceo.com";
 
 export type ReviewError = "invalid" | "missing" | "closed" | "limited" | "unconfirmed" | "signin";
@@ -85,7 +85,7 @@ export type SignedIn = { person: string; name: string; image?: string };
 /** The person behind a call, from accounts' token for the feedback site (what the relay checked); null for anyone else. */
 export function signedIn(ctx: PortCtx): SignedIn | null {
   const identity = ctx.identity;
-  if (!identity || identity.issuer !== ACCOUNTS_ISSUER || identity.app_id !== "feedback") return null;
+  if (!identity || identity.issuer !== (ctx.issuer ?? ACCOUNTS_ISSUER) || identity.app_id !== "feedback") return null;
   const email = typeof identity.email === "string" ? identity.email : undefined;
   const name = guestName(typeof identity.name === "string" ? identity.name : "") || email?.split("@")[0] || "Someone";
   const image = identity.pictureUrl ?? identity.picture;

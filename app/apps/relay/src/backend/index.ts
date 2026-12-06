@@ -51,6 +51,8 @@ export interface Session {
 export interface CleanupRow {
   id: string;
   target: string;
+  /** What queued it (`edit-footage`, `edit-sweep:<class>`…), when the store says. */
+  kind?: string;
 }
 
 export interface Backend {

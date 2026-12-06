@@ -13,7 +13,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { d1Backend } from "../../../relay/src/backend/d1";
-import { emptyCleanups, sweepUploads } from "../../../relay/src/cloud";
+import { emptyCleanups, sweepStorage, sweepUploads } from "../../../relay/src/cloud";
+import { SWEEP_ON } from "../../../relay/src/r2_sweep";
 import { Backend, forgetBackend, type BackendNamespace } from "../../../relay/src/db/backend";
 import { bodyKey, ORPHAN_MS, sweepBodies } from "../../../relay/src/db/bodies";
 import { stringify } from "../../../relay/src/db/cjson";
@@ -323,6 +324,57 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
     expect(kept!.nextAt).toBeGreaterThan(Date.now() + 14 * 60_000);
     // Run again: the failed row isn't due yet, nothing else is queued.
     expect(await emptyCleanups(await withState("d1"))).toEqual({ deleted: 0, failed: 0 });
+    await d1.db.prepare('DELETE FROM "cleanup"').run();
+  });
+
+  it("the R2 sweep's targets: one written again since it was planned is settled and kept, an old one deleted (r2_sweep.ts)", async () => {
+    const queued = (target: string) => put(d1.db, "cleanup", { kind: "edit-sweep:footage", target, attempts: 0, lastError: null, nextAt: 1, createdAt: 1 });
+    const old = await queued("edit/originals/drive/oldOne1234/old.mp4");
+    const again = await queued("edit/originals/drive/againOne12/again.mp4");
+    const deleted: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const key = decodeURIComponent(url.pathname.split("/").slice(2).join("/"));
+      if (!url.hostname.endsWith("r2.cloudflarestorage.com")) throw new Error(`unexpected ${url}`);
+      if (init?.method === "HEAD") return new Response(null, { status: 200, headers: { "last-modified": new Date(key.includes("again") ? Date.now() - DAY : Date.now() - 40 * DAY).toUTCString() } });
+      if (init?.method !== "DELETE") throw new Error(`unexpected ${init?.method} ${url}`);
+      deleted.push(key);
+      return new Response(null, { status: 204 });
+    }));
+    expect(await emptyCleanups(await withState("d1"))).toEqual({ deleted: 1, failed: 0 });
+    expect(deleted).toEqual(["edit/originals/drive/oldOne1234/old.mp4"]);
+    for (const id of [old, again]) expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "_id" = ?').bind(id).first()).toBeNull();
+  });
+
+  it("the R2 sweep runs on D1 only: a dry run plans and queues nothing; a class switched on queues its targets and marks their registry rows not ready", async () => {
+    const day = 86_400_000;
+    const now = Date.now();
+    await d1.db.prepare('DELETE FROM "cleanup"').run();
+    const media = await put(d1.db, "editMedia", { source: "drive:goneFile123", name: "gone.mp4", originalKey: "edit/originals/drive/goneFile123/gone.mp4", originalReady: true, proxyKey: "edit/proxies/drive/goneFile123.mp4", proxyReady: true, size: 9, createdAt: now - 60 * day, updatedAt: now - 60 * day });
+    const listing = `<ListBucketResult><IsTruncated>false</IsTruncated>${["edit/originals/drive/goneFile123/gone.mp4", "edit/proxies/drive/goneFile123.mp4"].map((key) => `<Contents><Key>${key}</Key><Size>9</Size><LastModified>${new Date(now - 60 * day).toISOString()}</LastModified></Contents>`).join("")}</ListBucketResult>`;
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (!url.hostname.endsWith("r2.cloudflarestorage.com") || (init?.method ?? "GET") !== "GET") throw new Error(`unexpected ${init?.method} ${url}`);
+      if (url.searchParams.get("list-type") === "2") return new Response(listing);
+      return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
+    }));
+    expect(await sweepStorage(await withState("convex"))).toBeNull();
+    forgetBackend();
+    const dry = await sweepStorage(await withState("d1"));
+    expect(dry?.classes.footage).toMatchObject({ objects: 2, bytes: 18, deletes: false });
+    expect(await d1.db.prepare('SELECT count(*) AS "n" FROM "cleanup"').first()).toEqual({ n: 0 });
+    forgetBackend();
+    SWEEP_ON.footage = true;
+    try {
+      await sweepStorage(await withState("d1"));
+    } finally {
+      SWEEP_ON.footage = false;
+    }
+    expect((await d1.db.prepare('SELECT "kind", "target" FROM "cleanup" ORDER BY "target"').all()).results).toEqual([
+      { kind: "edit-sweep:footage", target: "edit/originals/drive/goneFile123/gone.mp4" },
+      { kind: "edit-sweep:footage", target: "edit/proxies/drive/goneFile123.mp4" },
+    ]);
+    expect(await d1.db.prepare('SELECT "originalReady", "proxyReady" FROM "editMedia" WHERE "_id" = ?').bind(media).first()).toEqual({ originalReady: 0, proxyReady: 0 });
     await d1.db.prepare('DELETE FROM "cleanup"').run();
   });
 

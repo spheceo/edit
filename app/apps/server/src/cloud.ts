@@ -447,6 +447,7 @@ export async function copy(from: string, to: string): Promise<number | null> {
   }
   const size = asU64(answer.size);
   if (answer.ok !== true || size === null) throw lacking("the relay's copy said no size");
+  noteLanded(to);
   return size;
 }
 
@@ -925,6 +926,7 @@ export async function uploadFile(path: string, key: string, progress: Report = (
       await handle.close().catch(() => {});
     }
   });
+  noteLanded(key);
 }
 
 /**
@@ -1052,8 +1054,32 @@ export function goingUp(key: string): void {
 }
 
 export function upEnded(key: string, up: boolean): void {
-  if (up) neverUp.delete(key);
+  if (up) {
+    neverUp.delete(key);
+    noteLanded(key);
+  }
   if (notUpYet.delete(key) && !up) neverUp.add(key);
+}
+
+/**
+ * When each key last landed in R2 from here this run: an upload, a copy inside the cloud, an upload that found it there
+ * already. The cache cleaner asks R2 again about an original it was told is missing (or another size) only once one
+ * has landed since (cache_cleanup.ts `confirmOriginals`, Dec 6: JJ's hourly pass spent 24 s of 31 asking R2 the same
+ * 200 things again).
+ */
+const landedAt = new Map<string, number>();
+/** Landings kept: the oldest go past it (a day's imports are a few hundred). */
+const LANDED_KEPT = 20_000;
+
+export function noteLanded(key: string, at = Date.now()): void {
+  landedAt.delete(key);
+  landedAt.set(key, at);
+  if (landedAt.size > LANDED_KEPT) landedAt.delete(landedAt.keys().next().value!);
+}
+
+/** Whether `key` landed in R2 from here at `at` or after. */
+export function landedSince(key: string, at: number): boolean {
+  return (landedAt.get(key) ?? Number.NEGATIVE_INFINITY) >= at;
 }
 
 /** Lets go of a resumable upload of `key` begun here (the object got there another way): its parts in R2 and its journal. */

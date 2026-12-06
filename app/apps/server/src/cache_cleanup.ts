@@ -7,7 +7,10 @@
 // censor analysis); what cost money to make (transcripts, watch answers,
 // seats, faces) stays, so a project that brings the footage back pays
 // nothing again. Half-written files a day old go wherever they are. Nothing
-// touched in the last two days is removed.
+// touched in the last two days is removed. A folder no project uses, nothing in
+// it written for 30 days, goes whole once R2 holds its paid analysis as it is
+// here (`cloud-shared.json`; Dec 6, kenobi: 13,656 such folders of a few kB, most
+// of its 66,804 files); one with analysis R2 hasn't keeps it.
 //
 // Footage projects still used kept its previews forever, though (Oct 21: a
 // Mac's disk full with 36 GB of cache). Until Nov 18 the cache was kept
@@ -36,12 +39,18 @@
 //   the project opened here longest ago first; then, of a project in work by
 //   its saves alone (an agent's or the farm's, not opened here in 3 days), its
 //   copies as an idle project's, and then its originals R2 holds at their
-//   size. A project opened here in the last 3 days
-//   keeps its footage until the disk is under the hard floor, as before.
+//   size. Before any of it, the copies of footage no clip of it plays any more
+//   (excerpts, pieces, sound: a clean moved its clips onto the cleaned copy;
+//   czs45, Dec 6: 35 GB) go as an idle project's would. A project opened here in
+//   the last 3 days keeps its proxies until the disk is under the hard floor, and
+//   gives up only its originals R2 holds at their size whose proxy is here (czs45:
+//   23.6 GB of them on top of their proxies); a clean or an export reads them
+//   from R2 again.
 // - Done on Home, or idle 7 days: its local footage goes at each pass, room
 //   needed or not, its originals only once R2 has said it holds them at their
 //   size (`confirmOriginals`: 200 asked a pass, those asked longest ago first,
-//   so originals R2 never confirms can't hold the rest back, #71), never a
+//   so originals R2 never confirms can't hold the rest back, #71; R2's word
+//   stands a day, `ANSWER_STANDS_MS`), never a
 //   file from someone's disk (only Edit's
 //   own copies are ever taken: ledger.ts `evictable`). Opened again, it comes
 //   back as any cloud footage does (footage_ready.ts: "Getting the footage
@@ -130,7 +139,7 @@ import * as retention from "./export_retention.ts";
 import * as later from "./later.ts";
 import { exportRoots } from "./export_folder.ts";
 import * as reviews from "./reviews.ts";
-import { carryAnalysis, localPath, readLocalOriginals, uploadingNow, uploadsNow, writeLocalOriginals } from "./cloud_media.ts";
+import { analysisHeld, carryAnalysis, localPath, readLocalOriginals, uploadingNow, uploadsNow, writeLocalOriginals } from "./cloud_media.ts";
 import { createHash } from "node:crypto";
 
 import * as busy from "./busy.ts";
@@ -301,8 +310,8 @@ class ByStamp<T> {
  * A project file's media list (whatever it holds: each reader checks it) and when it went to Drive, or `bad` when it
  * isn't JSON.
  */
-const projectMedia = new ByStamp<{ media: unknown; driveAt: number | null; local: localRoom.Footage[] } | "bad">();
-const mediaOfText = (text: string): { media: unknown; driveAt: number | null; local: localRoom.Footage[] } | "bad" => {
+const projectMedia = new ByStamp<{ media: unknown; driveAt: number | null; local: localRoom.Footage[]; played: Set<string> } | "bad">();
+const mediaOfText = (text: string): { media: unknown; driveAt: number | null; local: localRoom.Footage[]; played: Set<string> } | "bad" => {
   try {
     const value = JSON.parse(text) as { media?: unknown; drive?: { uploaded_ms?: unknown } | null } | null;
     // A file of `null` stops a pass as one that won't parse does (reading `.media` of it threw).
@@ -315,11 +324,33 @@ const mediaOfText = (text: string): { media: unknown; driveAt: number | null; lo
     } catch {
       local = [];
     }
-    return { media: value.media, driveAt: typeof at === "number" ? at : null, local };
+    return { media: value.media, driveAt: typeof at === "number" ? at : null, local, played: playedOf(value) };
   } catch {
     return "bad";
   }
 };
+
+/**
+ * The media a project plays: every id anything of it names as its `media` (a clip, a waveform, a script's block, a
+ * clean's strips), the media list's own items' ids aside. Footage named by none is footage no clip plays any more
+ * (a clean moved them onto its copy): its excerpts, pieces and sound copies go for room (see the top).
+ */
+function playedOf(value: unknown): Set<string> {
+  const out = new Set<string>();
+  const stack: unknown[] = [value];
+  for (let at = stack.pop(); at !== undefined; at = stack.pop()) {
+    if (at === null || typeof at !== "object") continue;
+    if (Array.isArray(at)) {
+      stack.push(...at);
+      continue;
+    }
+    for (const [name, one] of Object.entries(at)) {
+      if (name === "media" && typeof one === "string") out.add(one);
+      else if (one !== null && typeof one === "object") stack.push(one);
+    }
+  }
+  return out;
+}
 
 /** A script's original (`originalPath`), or null when it has none or won't read (writer/store.ts `originals`). */
 const scriptOriginal = new ByStamp<unknown>();
@@ -404,6 +435,8 @@ export const IN_WORK_MS = 3 * DAY;
 export const LET_GO_MS = 7 * DAY;
 /** A clean's chunk folder goes this long after a clean last wrote or reused it (clean.ts `holdChunks`, #72). */
 export const CLEAN_CHUNKS_KEEP_MS = 7 * DAY;
+/** A media-key folder no project uses goes whole once nothing in it was written for this long and R2 holds its paid analysis. */
+export const UNUSED_FOLDER_MS = 30 * DAY;
 /** With the disk under the cache's hard floor, only a project open this lately (or with work running) keeps its copies. */
 const OPEN_NOW = 10 * 60 * 1000;
 
@@ -628,6 +661,17 @@ function* sizeOf(path: string, seen = new Set<string>(), known?: fs.Stats): Step
   return total;
 }
 
+/** Whether anything under `path` (it, a file or a folder in it) was written at `since` or later: the walk stops at the first. */
+function* writtenSince(path: string, since: number): Steps<boolean> {
+  yield BREATH;
+  const stat = yield* lstatOf(path);
+  if (stat === null) return false;
+  if (stat.mtimeMs >= since) return true;
+  if (!stat.isDirectory()) return false;
+  for (const name of yield* namesIn(path)) if (yield* writtenSince(join(path, name), since)) return true;
+  return false;
+}
+
 function* ageOf(path: string, now: number): Steps<number> {
   const stat = yield* statOf(path);
   return stat === null ? 0 : now - stat.mtimeMs;
@@ -653,6 +697,7 @@ function* used(app: App, pending: Set<string> | null): Steps<Used | null> {
   const exactKeys = new Map<string, Set<string>>();
   const chunkProjects = new Map<string, Set<string>>();
   const namedOriginals = new Set<string>();
+  const proxyOf = new Map<string, Set<string>>();
   const put = (map: Map<string, Set<string>>, key: string, id: string) => {
     let ids = map.get(key);
     if (ids === undefined) map.set(key, (ids = new Set()));
@@ -670,9 +715,9 @@ function* used(app: App, pending: Set<string> | null): Steps<Used | null> {
       return null;
     }
     const at = read.stat.mtimeMs;
-    const media = (Array.isArray(read.value.media) ? read.value.media : []) as { path?: unknown; kind?: unknown; cloud?: { source?: unknown; original?: unknown; proxy?: unknown } | null }[];
+    const media = (Array.isArray(read.value.media) ? read.value.media : []) as { id?: unknown; path?: unknown; kind?: unknown; cloud?: { source?: unknown; original?: unknown; proxy?: unknown } | null }[];
     const id = name.slice(0, -".json".length);
-    const project: UsedProject = { saved: at, tokens: new Set(), blocks: new Set(), unconfirmed: false, local: read.value.local };
+    const project: UsedProject = { saved: at, tokens: new Set(), played: new Set(), blocks: new Set(), unconfirmed: false, local: read.value.local };
     projects.set(id, project);
     for (const item of media) {
       yield BREATH;
@@ -680,6 +725,7 @@ function* used(app: App, pending: Set<string> | null): Steps<Used | null> {
       // Whether its file is here, and its key: looked at once for both questions below.
       const here = typeof item.path === "string" ? yield* keyOf(app, item.path, false) : null;
       if (cloudMedia !== null && typeof cloudMedia === "object") {
+        const played = typeof item.id === "string" && read.value.played.has(item.id);
         for (const key of [cloudMedia.original, cloudMedia.proxy]) {
           if (typeof key !== "string") continue;
           put(exactKeys, key, id);
@@ -687,13 +733,16 @@ function* used(app: App, pending: Set<string> | null): Steps<Used | null> {
           if (named !== null) namedOriginals.add(named);
           const token = ownerToken(key);
           if (token !== null) project.tokens.add(token);
+          if (token !== null && played) project.played.add(token);
           project.blocks.add(blockFolder(key));
         }
+        if (typeof cloudMedia.original === "string" && typeof cloudMedia.proxy === "string" && cloudMedia.proxy !== cloudMedia.original) put(proxyOf, cloudMedia.original, cloudMedia.proxy);
         if (typeof cloudMedia.source === "string") {
           // Its clean's chunks, named by what the footage is (clean.ts `chunkDirOf`).
           put(chunkProjects, ledgerOf.cleanChunksFolder(cloudMedia.source), id);
           const token = sourceToken(cloudMedia.source);
           if (token !== null) project.tokens.add(token);
+          if (token !== null && played) project.played.add(token);
           if (token !== null && typeof cloudMedia.original === "string" && cloud.validKey(cloudMedia.original)) originalOf.set(token, cloudMedia.original);
         }
         // Not in R2 yet: its upload pending or under way (the only copy may be here).
@@ -724,7 +773,7 @@ function* used(app: App, pending: Set<string> | null): Steps<Used | null> {
   }
   projectMedia.prune();
   localProjects = new Set([...projects].flatMap(([id, project]) => (project.local.length > 0 ? [id] : [])));
-  return { paths, keys, saved, missing, projects, keyProjects, pathProjects, originalOf, exactKeys, chunkProjects, namedOriginals };
+  return { paths, keys, saved, missing, projects, keyProjects, pathProjects, originalOf, exactKeys, chunkProjects, namedOriginals, proxyOf };
 }
 
 /** An original's content folder (`originals/sha256/<hex>/`, the hash of its bytes) from its key or its path under `<cache>/cloud/`; null for any other. */
@@ -737,6 +786,8 @@ interface UsedProject {
   saved: number;
   /** Its cloud footage's places in keys (`ownerToken`): `drive/<id>`, `sha256/<hex>`, `youtube/<id>`. */
   tokens: Set<string>;
+  /** Those of footage something of it plays (a clip, a script's block: `playedOf`). */
+  played: Set<string>;
   /** Its proxies' and originals' block folders (cloud_blocks.ts). */
   blocks: Set<string>;
   /** Something of it isn't in R2 yet (an upload pending or under way, a file Edit made that hasn't gone up): in work. */
@@ -763,6 +814,8 @@ interface Used {
   chunkProjects: Map<string, Set<string>>;
   /** The content folders (`originals/sha256/<hex>/`) of originals a project names exactly. */
   namedOriginals: Set<string>;
+  /** Each original's key to the keys of the proxies the projects play it from (none when it plays as it is). */
+  proxyOf: Map<string, Set<string>>;
 }
 
 /** Folders under `edit/` whose keys name a source's place next (`edit/<folder>/<place>…`); a sound copy's is its original's key again. */
@@ -1127,6 +1180,33 @@ function originalKeyOf(cache: string, home: string, path: string, downloads: Map
   return token === null ? null : (inUse?.originalOf.get(token) ?? null);
 }
 
+/**
+ * Whether a whole copy of a proxy the projects play `path` (an original) from is here and not taken: what lets a resting
+ * project opened in the last days give up that original for room (see the top). Never one that plays as it is.
+ */
+function proxyHere(cache: string, home: string, path: string, downloads: Map<string, string>, inUse: Used, here: (path: string) => boolean): boolean {
+  const key = originalKeyOf(cache, home, path, downloads, inUse);
+  if (key === null) return false;
+  for (const proxy of inUse.proxyOf.get(key) ?? []) if (cloud.validKey(proxy) && here(localPath(cache, proxy))) return true;
+  return false;
+}
+
+/**
+ * A copy under `<cache>/cloud/` (an excerpt, a pieced proxy's piece, a sound or scrub copy: tier 0) of footage that
+ * every project using it names but none plays (`UsedProject.played`): made again if a clip plays it again. A project
+ * that plays nothing yet (its footage just brought in, no cut made) keeps them: it's about to.
+ */
+function unplayed(cache: string, entry: Entry, inUse: Used): boolean {
+  const cloudDir = `${join(cache, "cloud")}/`;
+  if (ledgerOf.tierOf(entry.kind) !== 0 || !entry.path.startsWith(cloudDir) || entry.path.startsWith(`${cloudDir}blocks/`) || entry.owners.length === 0) return false;
+  const token = ownerToken(`edit/${entry.path.slice(cloudDir.length)}`);
+  if (token === null || token.startsWith("playback:")) return false;
+  return entry.owners.every((id) => {
+    const project = inUse.projects.get(id);
+    return project !== undefined && project.played.size > 0 && project.tokens.has(token) && !project.played.has(token);
+  });
+}
+
 /** A copy of an R2 object here (`<cache>/cloud/…`) untouched a week: let go though no project here uses it (see the top). */
 const staleCloudCopy = (cache: string, entry: Entry, now: number): boolean => entry.path.startsWith(`${join(cache, "cloud")}/`) && now - entry.at >= LET_GO_MS;
 
@@ -1197,9 +1277,32 @@ export interface R2Answer {
   /** Its size here, and R2's (when it holds another). */
   bytes: number;
   r2?: number;
+  /** When it was asked (before the ask went: an upload landing meanwhile is after it). */
   at: number;
+  /** The file asked about (`Entry.file`) and when it was written: another file at the path is asked again. */
+  file?: string;
+  written?: number;
   /** Said to a backfill (`noteR2Answer`), not yet asked by a pass. */
   backfill?: boolean;
+}
+
+/**
+ * How long an answer stands without asking R2 again (Dec 6: JJ's hourly pass was 31 s, 24 s of it 200 HEADs, each
+ * idle or in-work local-first original asked again though R2 had said it holds it an hour before, and every "missing"
+ * one too): a "held" at the same size, of the same file, a day; a "missing" or "differs" a day, unless an upload of
+ * its key landed here since (cloud.ts `landedSince`) or a backfill said otherwise. Asked by hand (`edit cache clean`,
+ * `edit footage evict`), a "missing" is asked again at once (it may have just been backed up from another Mac).
+ */
+export const ANSWER_STANDS_MS = DAY;
+
+/** Whether R2's last answer about `entry` at `key` still stands (`ANSWER_STANDS_MS`): "held", "not held", or not known. */
+function answerStands(entry: Entry, key: string, byHand: boolean): "held" | "not held" | null {
+  const answer = r2Answers.get(entry.path);
+  if (answer === undefined || answer.key !== key || Date.now() - answer.at >= ANSWER_STANDS_MS) return null;
+  if (answer.file !== undefined && (answer.file !== entry.file || answer.written !== entry.at)) return null;
+  if (answer.said === "held") return answer.bytes === entry.bytes && entry.bytes > 0 ? "held" : null;
+  if ((answer.said === "missing" || answer.said === "differs") && answer.backfill !== true && !byHand && !cloud.landedSince(key, answer.at)) return "not held";
+  return null;
 }
 
 export const r2Answers = new Map<string, R2Answer>();
@@ -1255,21 +1358,36 @@ export async function confirmOriginals(
   const surveyed = await gently(survey(app, entries, now, done, undefined, evict, letGoMs));
   const local = surveyed.inUse === null ? new Map<string, LocalFile>() : localFiles(cache, surveyed.inUse);
   const asked = new Set<string>();
+  const paths = new Set(entries.map((entry) => entry.path));
+  // Asked by hand: what R2 said it hasn't is asked again now (`ANSWER_STANDS_MS`).
+  const byHand = unused || evict.size > 0;
   for (const group of surveyed.groups) {
     const localToo = soon && (group.state === "idle" || group.state === "work");
     // Nobody's untouched a week go at any pass (see the top), so they're asked about too.
     const nobodys = group.state === "nobody's";
-    // A resting project in work by its saves alone gives up its originals R2 holds for room (#37), so they're asked about while the disk is short.
-    const resting = short && group.state === "work" && !group.active && now - group.opened >= IN_WORK_MS;
+    // A resting project in work gives up its originals R2 holds for room (#37), so they're asked about while the disk is
+    // short: one opened here in the last 3 days only those whose proxy is here (see the top).
+    const resting = short && group.state === "work" && !group.active;
+    const recent = now - group.opened < IN_WORK_MS;
     if (group.state !== "done" && !nobodys && !localToo && !resting) continue;
     for (const entry of group.files) {
       if (ledgerOf.tierOf(entry.kind) !== 2) continue;
       if (nobodys && !short && !unused && !staleCloudCopy(cache, entry, now) && !isSourceCopy(cache, entry.path)) continue;
       // A stray cleaned copy goes without R2's word (`strayCleaned`): nothing to ask.
       if (nobodys && strayCleaned(app.store.home, entry, now)) continue;
-      if (group.state !== "done" && !nobodys && !resting && local.get(entry.path)?.source.original !== entry.path) continue;
+      const isLocal = local.get(entry.path)?.source.original === entry.path;
+      const restingToo = resting && (!recent || (surveyed.inUse !== null && proxyHere(cache, app.store.home, entry.path, downloads, surveyed.inUse, (path) => paths.has(path))));
+      if (group.state !== "done" && !nobodys && !restingToo && !isLocal) continue;
       const key = originalKeyOf(cache, app.store.home, entry.path, downloads, surveyed.inUse);
       if (key !== null && cloud.validKey(key)) {
+        // R2's word of the last day stands: held, it goes without asking again; not held, it isn't asked again yet.
+        const stands = answerStands(entry, key, byHand);
+        if (stands === "held") {
+          confirmed.add(entry.path);
+          if (local.has(entry.path)) heldInR2.set(entry.path, entry.bytes);
+          continue;
+        }
+        if (stands === "not held") continue;
         asks.push([entry, key]);
         if (local.has(entry.path)) asked.add(entry.path);
       } else r2Answers.set(entry.path, { said: "no key", key: null, bytes: entry.bytes, at: now });
@@ -1285,15 +1403,16 @@ export async function confirmOriginals(
   const ranked = asks.map((ask) => ({ ask, by: order(ask) })).sort((a, b) => a.by[0] - b.by[0] || a.by[1] - b.by[1]);
   const slots = new Semaphore(3);
   await Promise.all(ranked.slice(0, CONFIRM_MOST).map(({ ask: [entry, key] }) => slots.with(async () => {
+    const at = Date.now();
+    const file = { file: entry.file, written: entry.at };
     try {
       const there = await head(key);
-      const at = Date.now();
       if (there !== null && there.size === entry.bytes && entry.bytes > 0) {
         confirmed.add(entry.path);
-        r2Answers.set(entry.path, { said: "held", key, bytes: entry.bytes, at });
+        r2Answers.set(entry.path, { said: "held", key, bytes: entry.bytes, at, ...file });
         if (asked.has(entry.path)) heldInR2.set(entry.path, entry.bytes);
       } else {
-        r2Answers.set(entry.path, there === null ? { said: "missing", key, bytes: entry.bytes, at } : { said: "differs", key, bytes: entry.bytes, r2: there.size, at });
+        r2Answers.set(entry.path, there === null ? { said: "missing", key, bytes: entry.bytes, at, ...file } : { said: "differs", key, bytes: entry.bytes, r2: there.size, at, ...file });
         if (asked.has(entry.path)) heldInR2.delete(entry.path);
       }
     } catch {
@@ -1398,6 +1517,8 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
   // Footage Edit downloaded from Drive (drive_import.ts) whose original is in
   // the cloud: the copy only speeds exports up, so it goes once unused a while.
   const known = readLocalOriginals(cache);
+  const downloads = new Map<string, string>();
+  for (const [key, entry] of Object.entries(known)) if (typeof entry.path === "string") downloads.set(entry.path, key);
   let dropped = false;
   // Only Edit's own Drive downloads (<media root>/media/[<project>/]drive/<file id>/<file>),
   // never a file of the user's whose path happens to say "drive" or "uploads".
@@ -1500,6 +1621,17 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
     if (entries === null) continue;
     // With a used file missing, no folder can be known unused (its key is unknown).
     const unused = inUse !== null && inUse.missing === 0 && !inUse.keys.has(name);
+    // A folder no project uses, untouched a month, goes whole once R2 holds its paid analysis as it is here (see the
+    // top). With a used file missing, only one whose analysis R2 holds (it's cloud footage's: the footage is in R2 too,
+    // so no legacy preview in it is anyone's only copy).
+    if (inUse !== null && !inUse.keys.has(name) && !(yield* writtenSince(dir, now - UNUSED_FOLDER_MS))) {
+      const analysis = analysisHeld(dir);
+      if (analysis.held && (unused || analysis.files > 0)) {
+        yield* remove(dir);
+        report.folders += 1;
+        continue;
+      }
+    }
     let touched = false;
     for (const entry of entries) {
       const path = join(dir, entry);
@@ -1706,10 +1838,17 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
     }
     yield* localOrder(local, groups, false);
     // Still short: projects in work that are resting (not open now, nothing running or waiting for them), the one
-    // opened here longest ago first (see the top). First what their exports left (sound minutes, a share's review
+    // opened here longest ago first (see the top). First the copies of their footage no clip plays any more (`unplayed`:
+    // an idle project's derived copies, as good as); then what their exports left (sound minutes, a share's review
     // pieces, smooth playback's chunks: made again by the next export or play); then, of those in work by their saves
     // alone (an agent's turns or the farm's; not opened here in 3 days), their copies as an idle project's.
     const resting = groups.filter((one) => one.state === "work" && !one.active).sort((a, b) => a.opened - b.opened || a.last - b.last);
+    for (const group of resting) {
+      for (const entry of group.files) {
+        if (short() <= 0) break;
+        if (!local.has(entry.path) && unplayed(cache, entry, inUse)) yield* take(entry);
+      }
+    }
     for (const group of resting) {
       if (short() <= 0) break;
       for (const entry of group.files) if (entry.kind === "chunks" && !local.has(entry.path)) yield* take(entry);
@@ -1723,6 +1862,18 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
       if (short() <= 0) break;
       // Its originals last, only those R2 has said it holds at their size (the hourly pass asks: `confirmOriginals`).
       for (const entry of group.files) if (tierOf(entry) === 2 && confirmed.has(entry.path) && !local.has(entry.path)) yield* take(entry);
+    }
+    // Then a resting project opened in the last 3 days gives up its originals R2 holds at their size whose proxy is here
+    // (what it plays and renders from), before the hard floor: a clean or an export reads the original from R2 again.
+    const kept = new Set(entries.map((entry) => entry.path));
+    const proxyKept = (path: string) => kept.has(path) && !gone.has(path);
+    for (const group of resting) {
+      if (short() <= 0) break;
+      if (now - group.opened >= IN_WORK_MS) continue;
+      for (const entry of group.files) {
+        if (short() <= 0) break;
+        if (tierOf(entry) === 2 && confirmed.has(entry.path) && !local.has(entry.path) && proxyHere(cache, app.store.home, entry.path, downloads, inUse, proxyKept)) yield* take(entry);
+      }
     }
     // Under the cache's hard floor with nothing else left: projects in work give their copies up too, the oldest
     // first, but never one open in the last minutes or with work running.

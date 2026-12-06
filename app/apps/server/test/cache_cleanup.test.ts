@@ -3,7 +3,8 @@ import * as fs from "node:fs";
 
 import { createHash } from "node:crypto";
 
-import { areaOf, cacheView, cleanCache, cleanCloudPreviews, cleanExports, cleanNow, cleanPass, ownerToken } from "../src/cache_cleanup.ts";
+import { areaOf, cacheView, cleanCache, cleanCloudPreviews, cleanExports, cleanNow, cleanPass, confirmOriginals, ownerToken } from "../src/cache_cleanup.ts";
+import { rootsOf } from "../src/ledger.ts";
 import * as jobs from "../src/jobs.ts";
 import * as storage from "../src/storage.ts";
 import { ledger } from "../src/storage.ts";
@@ -12,6 +13,7 @@ import { forget, markOpened } from "../src/opened.ts";
 import { PLAYBACK_ROUTE, playbackPath } from "../src/cloud_playback.ts";
 import * as localPreviews from "../src/local_previews.ts";
 import { nativeSources } from "../src/native_preview.ts";
+import * as cloud from "../src/cloud.ts";
 import * as cloudMedia from "../src/cloud_media.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { clip } from "./helpers/model.ts";
@@ -636,8 +638,17 @@ test("a done project's footage goes at any pass, its originals only once R2 has 
     expect(fs.existsSync(download)).toBe(true);
     expect(asked).toContain("edit/originals/drive/leftFile01/left.mp4");
     expect(asked).toContain("edit/originals/drive/leftFile01/left2.mp4");
-    // R2 holds them at their size: they go; the person's file is never asked about nor touched.
-    await cleanPass(app, Date.now(), async () => ({ size: 3000 }));
+    // R2's "another size" stands a day: the next pass doesn't ask again (ANSWER_STANDS_MS)…
+    asked.length = 0;
+    await cleanPass(app, Date.now(), async (key) => (asked.push(key), { size: 3000 }));
+    expect(asked).toEqual([]);
+    expect(left.here().original).toBe(true);
+    // …until an upload of its key lands here: R2 holds them at their size, they go; the person's file is never asked
+    // about nor touched.
+    cloud.noteLanded("edit/originals/drive/leftFile01/left.mp4");
+    cloud.noteLanded("edit/originals/drive/leftFile01/left2.mp4");
+    await cleanPass(app, Date.now(), async (key) => (asked.push(key), { size: 3000 }));
+    expect(asked.sort()).toEqual(["edit/originals/drive/leftFile01/left.mp4", "edit/originals/drive/leftFile01/left2.mp4"]);
     expect(left.here().original).toBe(false);
     expect(fs.existsSync(download)).toBe(false);
     expect(fs.existsSync(theirs)).toBe(true);
@@ -970,10 +981,11 @@ test("originals R2 never confirms can't keep the rest from being asked: each pas
     expect(first).toHaveLength(200);
     const second: string[] = [];
     await cleanPass(app, Date.now(), head(second));
-    // The 33 the first pass didn't reach are asked first now, then the oldest asked.
+    // The 33 the first pass didn't reach are asked now; R2's "another size" of the last day stands, so none of those is
+    // asked again (ANSWER_STANDS_MS: JJ's pass spent 24 s of 31 on 200 such asks every hour).
     const unasked = [...stuck.keys, ...finished.keys].filter((key) => !first.includes(key));
     expect(unasked).toHaveLength(33);
-    expect(new Set(second.slice(0, 33))).toEqual(new Set(unasked));
+    expect(new Set(second)).toEqual(new Set(unasked));
     // By the second pass at the latest the finished project's originals are gone; the stuck ones all stay.
     expect(finished.paths.map((path) => fs.existsSync(path))).toEqual([false, false, false]);
     expect(stuck.paths.every((path) => fs.existsSync(path))).toBe(true);
@@ -1331,6 +1343,164 @@ test("an original is the project's by the very name it gives it: the same bytes 
     expect(exists([odd, named])).toEqual([false, true]);
   } finally {
     forget(store.home);
+    cleanup();
+  }
+});
+
+test("R2's word that it holds an original at its size stands a day: the next pass lets it go without asking again, unless the file changed (Dec 6)", async () => {
+  const { store, app, cleanup } = fixtureHome("cache-held-stands");
+  try {
+    const same = await doneWithOriginals(store, "same", 1);
+    const changed = await doneWithOriginals(store, "changed", 1);
+    const asked: string[] = [];
+    const head = async (key: string) => (asked.push(key), { size: 1000 });
+    // R2 is asked (and holds both at their size) by a pass that took nothing yet.
+    ledger.useRoots(rootsOf(store.home, store.cacheDir()));
+    await confirmOriginals(app, await ledger.rebuild(), new Set(), Date.now(), head);
+    expect(asked.sort()).toEqual([...changed.keys, ...same.keys]);
+    expect([...same.paths, ...changed.paths].map((path) => fs.existsSync(path))).toEqual([true, true]);
+    // One is written again since (another file at its path): only it is asked again; both go.
+    const later = (Date.now() - 10 * 24 * 3600 * 1000) / 1000;
+    fs.utimesSync(changed.paths[0]!, later, later);
+    asked.length = 0;
+    await cleanPass(app, Date.now(), head);
+    expect(asked).toEqual(changed.keys);
+    expect([...same.paths, ...changed.paths].map((path) => fs.existsSync(path))).toEqual([false, false]);
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});
+
+test("short of room, a resting project's copies of footage no clip plays any more go as an idle project's would (czs45, Dec 6); what its clips play stays, and so does an open project's, or one that plays nothing yet", async () => {
+  const { store, app, cleanup } = fixtureHome("cache-unplayed");
+  try {
+    const cache = store.cacheDir();
+    const day = 24 * 3600 * 1000;
+    const old = (Date.now() - 5 * day) / 1000;
+    const put = (path: string) => {
+      fs.mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+      fs.writeFileSync(path, Buffer.alloc(1000));
+      fs.utimesSync(path, old, old);
+      return path;
+    };
+    // Two sources each; the clips play the first (a clean moved them off the second, which stays in the media list).
+    const make = async (name: string, opened: number, plays: boolean) => {
+      const live = store.create(name, { width: 1920, height: 1080, fps: 30 });
+      const project = structuredClone(live.project);
+      project.media = ["a", "b"].map((m) => ({ id: m, name: `${m}.mp4`, path: `/nowhere/${name}${m}.mp4`, kind: "video" as const, duration: 1, width: 2, height: 2, fps: 30, has_audio: true,
+        cloud: { source: `drive:${name}${m}File01`, original: `edit/originals/drive/${name}${m}File01/x.mp4`, proxy: `edit/proxies/drive/${name}${m}File01.mp4`, size: 1000 } }));
+      if (plays) project.clips.push(clip({ id: "c1", type: "video", track: "v1", media: "a", start: 0, duration: 30, source_in: 0 }));
+      await store.replace(project.id, null, project, "test");
+      markOpened(store.home, project.id, opened);
+      const at = opened / 1000;
+      fs.utimesSync(`${store.home}/projects/${project.id}.json`, at, at);
+      const copies = (m: string) => [
+        put(`${cache}/cloud/excerpts/originals/drive/${name}${m}File01/x.mp4/cells-30-30.000/0.mp4`),
+        put(`${cache}/cloud/sound/originals/drive/${name}${m}File01/x.mp4.mov`),
+      ];
+      return { played: copies("a"), unplayed: copies("b") };
+    };
+    const cut = await make("cut", Date.now() - day, true);
+    const open = await make("open", Date.now() - 60_000, true);
+    const fresh = await make("fresh", Date.now() - day, false);
+    const here = (paths: string[]) => paths.map((path) => fs.existsSync(path));
+    // Room enough: all stay.
+    expect(cleanCache(app, false, Date.now(), { freeBytes: 0, free: 1e12 }).files).toBe(0);
+    // Short over the hard floor, by however much: the resting project's copies of the source its clips left go, and no more.
+    const report = cleanCache(app, false, Date.now(), { freeBytes: 9e12, free: 1e12 });
+    expect(report.bytes).toBe(2000);
+    expect(here(cut.unplayed)).toEqual([false, false]);
+    expect(here([...cut.played, ...open.played, ...open.unplayed, ...fresh.played, ...fresh.unplayed]).every(Boolean)).toBe(true);
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});
+
+test("with the disk short of what's kept free, a resting project opened in the last 3 days gives up the originals R2 holds whose proxy is here; never one open now, nor one without its proxy here (Dec 6)", async () => {
+  const { store, app, cleanup } = fixtureHome("cache-recent-originals");
+  try {
+    const cache = store.cacheDir();
+    const day = 24 * 3600 * 1000;
+    const withProxy = async (name: string, opened: number) => {
+      const made = await cloudProject(store, name, opened);
+      const proxy = `${cache}/cloud/proxies/drive/${name}File01.mp4`;
+      fs.mkdirSync(`${cache}/cloud/proxies/drive`, { recursive: true });
+      fs.writeFileSync(proxy, Buffer.alloc(1000));
+      const old = (Date.now() - 20 * day) / 1000;
+      fs.utimesSync(proxy, old, old);
+      return { ...made, proxy };
+    };
+    const recent = await withProxy("recent", Date.now() - day);
+    const open = await withProxy("open", Date.now() - 60_000);
+    const blocks = await cloudProject(store, "blocks", Date.now() - day);
+    const asked: string[] = [];
+    const head = async (key: string) => (asked.push(key), { size: 3000 });
+    const free = storage.diskHooks.free;
+    try {
+      // Room enough: R2 isn't even asked, and every original stays.
+      storage.diskHooks.free = () => 1e12;
+      await cleanPass(app, Date.now(), head);
+      expect(asked).toEqual([]);
+      expect(recent.here().original && open.here().original && blocks.here().original).toBe(true);
+      // Short (5.6 GB free, 15 kept): the one opened yesterday, closed, gives up its original; its proxy stays.
+      storage.diskHooks.free = () => 5.6e9;
+      await cleanPass(app, Date.now(), head);
+    } finally {
+      storage.diskHooks.free = free;
+    }
+    expect(asked).toEqual(["edit/originals/drive/recentFile01/recent.mp4"]);
+    expect(recent.here().original).toBe(false);
+    expect(fs.existsSync(recent.proxy)).toBe(true);
+    expect(open.here().original && blocks.here().original).toBe(true);
+  } finally {
+    forget(store.home);
+    cleanup();
+  }
+});
+
+test("a media folder no project uses goes whole once nothing in it was written for a month and R2 holds its paid analysis as it is here; never paid analysis R2 hasn't (Dec 6)", async () => {
+  const { dir, app, store, cleanup } = fixtureHome("cache-unused-folders");
+  try {
+    const cache = store.cacheDir();
+    const day = 24 * 3600 * 1000;
+    const folder = (key: string, days: number, files: Record<string, string>, shared: string[]) => {
+      const at = (Date.now() - days * day) / 1000;
+      const root = `${cache}/${key}`;
+      const record: Record<string, string> = {};
+      for (const [name, text] of Object.entries(files)) {
+        const path = `${root}/${name}`;
+        fs.mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+        fs.writeFileSync(path, text);
+        fs.utimesSync(path, at, at);
+        if (shared.includes(name)) record[name] = `${fs.statSync(path).size}-${Math.floor(fs.statSync(path).mtimeMs)}`;
+      }
+      fs.writeFileSync(`${root}/cloud-shared.json`, JSON.stringify(record));
+      for (const path of [`${root}/cloud-shared.json`, `${root}/watch`, root]) if (fs.existsSync(path)) fs.utimesSync(path, at, at);
+      return root;
+    };
+    const paid = { "transcript.json": "words", "watch/abc.json": "answer", "thumbs.jpg": "t" };
+    const up = folder("1111111111111111", 40, paid, ["transcript.json", "watch/abc.json"]);
+    const notUp = folder("2222222222222222", 40, paid, ["transcript.json"]);
+    const young = folder("3333333333333333", 10, paid, ["transcript.json", "watch/abc.json"]);
+    const remade = folder("4444444444444444", 40, { "thumbs.jpg": "t", "preview.mp4": "p" }, []);
+    cleanCache(app, false, Date.now(), { freeBytes: 0, free: 1e12 });
+    expect([up, remade].map((path) => fs.existsSync(path))).toEqual([false, false]);
+    // Paid analysis R2 hasn't (a watch answer never shared), or a folder written in the month: what's made again goes, the analysis stays.
+    expect([`${notUp}/transcript.json`, `${notUp}/watch/abc.json`, `${young}/transcript.json`].map((path) => fs.existsSync(path))).toEqual([true, true, true]);
+    expect([`${notUp}/thumbs.jpg`, `${young}/thumbs.jpg`].map((path) => fs.existsSync(path))).toEqual([false, false]);
+    // A project's file missing (its drive not plugged in: its folder's key can't be known): only a folder whose analysis
+    // R2 holds goes (it's cloud footage's), never one with nothing to say whose it is.
+    const live = store.create("p", { width: 1920, height: 1080, fps: 30 });
+    const project = structuredClone(live.project);
+    project.media = [{ id: "m1", name: "away.mp4", path: `${dir}/unplugged/away.mp4`, kind: "video", duration: 1, width: 2, height: 2, fps: 30, has_audio: false }];
+    await store.replace(project.id, null, project, "test");
+    const up2 = folder("5555555555555555", 40, paid, ["transcript.json", "watch/abc.json"]);
+    const legacy = folder("6666666666666666", 40, { "preview.mp4": "the only copy" }, []);
+    cleanCache(app, false, Date.now(), { freeBytes: 0, free: 1e12 });
+    expect([fs.existsSync(up2), fs.existsSync(`${legacy}/preview.mp4`)]).toEqual([false, true]);
+  } finally {
     cleanup();
   }
 });

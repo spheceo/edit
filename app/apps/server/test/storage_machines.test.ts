@@ -345,3 +345,27 @@ test("on the team's Macs: whether a clean goes or is refused as it starts, how l
   }
   console.log(lines.join("\n"));
 });
+
+// Dec 6: what a project in work gives up when the disk is short (cache_cleanup.ts), how long R2's word about an
+// original stands, and when a media folder no project uses goes whole. A resting project opened in the last 3 days
+// gives up its originals R2 holds whose proxy is here only below what Edit keeps free (czs45: 23.6 GB of them on top
+// of their proxies); more free room never gives up more.
+test("on the team's Macs: when a project opened lately gives up its originals, how long R2's word stands, and when an unused media folder goes whole", async () => {
+  const { ANSWER_STANDS_MS, UNUSED_FOLDER_MS } = await import("../src/cache_cleanup.ts");
+  const givesUp = (disk: number, free: number) => (onDisk(disk, free), free < storage.keepFreeBytes("/d"));
+  for (const disk of DISKS) {
+    let before = true;
+    for (let free = 0; free <= Math.min(disk, 150 * GB); free += GB) {
+      const now = givesUp(disk, free);
+      expect([disk, free, now && !before]).toEqual([disk, free, false]);
+      before = now;
+    }
+  }
+  expect(ANSWER_STANDS_MS).toBe(24 * 3600_000);
+  expect(UNUSED_FOLDER_MS).toBe(30 * 24 * 3600_000);
+  const lines = MACS.map((mac) => {
+    const keep = (onDisk(mac.disk, mac.free), storage.keepFreeBytes("/d"));
+    return `${mac.who} (${mac.free / GB} GB free, keeps ${keep / GB}): a resting project opened lately ${givesUp(mac.disk, mac.free) ? "gives up its originals R2 holds whose proxy is here" : "keeps its originals"}, and its copies of footage no clip plays ${mac.free < keep ? "go" : "stay"}; R2's word stands ${ANSWER_STANDS_MS / 3600_000} h (200 asks a pass at most, each original once a day); an unused media folder goes whole after ${UNUSED_FOLDER_MS / (24 * 3600_000)} days`;
+  });
+  console.log(lines.join("\n"));
+});

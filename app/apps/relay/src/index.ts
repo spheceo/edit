@@ -2,7 +2,7 @@ import { allow, budgetKey, burstKey, caller, KeysUnread, mayVoice, uncheckable, 
 import { exportDoc, listDocs } from "./docs";
 import { trelloCard, trelloCards } from "./trello";
 import { manifest } from "./manifest";
-import { cloud, emptyCleanups, portCtx, r2Config, sweepFootage, sweepUploads, type CloudEnv } from "./cloud";
+import { cloud, emptyCleanups, portCtx, r2Config, sweepFootage, sweepStorage, sweepUploads, type CloudEnv } from "./cloud";
 import { media, type EdgeCache } from "./media";
 import { makeIdleReport, noteRead, r2Lister, useRoute, type UseStorage } from "./footage_use";
 import { ideasRoute, mayIdeas, NO_IDEAS, youtubeCheck, youtubeSearch } from "./ideas";
@@ -112,6 +112,8 @@ export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv,
  * refused a string.
  */
 const FOOTAGE_SWEEP = "15 3 * * *";
+/** The R2 sweep (cloud.ts `sweepStorage`, r2_sweep.ts): a listing of `edit/` and every body, so a slot of its own. */
+const R2_SWEEP = "30 3 * * *";
 const DAILY = "45 3 * * *";
 
 const SCRIBE = "https://api.elevenlabs.io/v1/speech-to-text";
@@ -120,7 +122,7 @@ const MODEL = "scribe_v3";
 export default {
   /**
    * Every half hour (wrangler.toml `crons`): Edit's queued cloud files deleted (cloud.ts `emptyCleanups`); once a day
-   * (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts); and once a day after it (DAILY), uploads
+   * (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts); and once a day after it, the R2 sweep (R2_SWEEP, `sweepStorage`: r2_sweep.ts, a dry run until a class is switched on); once a day after that (DAILY), uploads
    * no commit kept (`sweepUploads`, on D1 only) and the report of footage nobody has read in 14 days (footage_use.ts:
    * a report only).
    */
@@ -130,6 +132,17 @@ export default {
         sweepFootage(env).then(
           (done) => console.log(`footage sweep: ${JSON.stringify(done)}`),
           (error: unknown) => console.error(`footage sweep: ${error instanceof Error ? error.message : String(error)}`),
+        ),
+      );
+      return;
+    }
+    if (event.cron === R2_SWEEP) {
+      ctx.waitUntil(
+        sweepStorage(env).then(
+          (done) => {
+            if (done === null) console.log("r2 sweep: not on D1 (or no R2 here): nothing planned");
+          },
+          (error: unknown) => console.error(`r2 sweep: ${error instanceof Error ? error.message : String(error)}`),
         ),
       );
       return;

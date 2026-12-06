@@ -42,6 +42,9 @@ import type { D1 } from "./db/d1";
 import { livePortCtx, type FileStore, type PortCtx } from "./db/port-kit";
 import { answerOf, portResponse } from "./db/ports";
 import { tellReviews, type FeedbackEnv } from "./feedback";
+import { relayPortCtx } from "./backend/d1";
+import { queueCleanup } from "./db/ports/cleanup";
+import { deletes, FRESH_MS, gather, isSweepKind, kindOf, plan, planLines, type Obj, type SweepPlan } from "./r2_sweep";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
   /** The environment's D1 database (D1_REWRITE.md): bound, dormant, until the backend state is "d1". */
@@ -872,6 +875,11 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
           if (xmlValue(listed, "IsTruncated") === "true") continue;
         } else {
           if (!validKey(row.target)) throw new Error("not a key under edit/");
+          // The R2 sweep's (r2_sweep.ts): one written since it was planned (uploaded again: keys are their content's) stays.
+          if (isSweepKind(row.kind) && (await writtenLately(r2, row.target))) {
+            await backend.settleCleanup(row.id, null);
+            continue;
+          }
           await r2Fetch(r2, "DELETE", row.target, {}, { allow404: true });
           deleted += 1;
         }
@@ -884,6 +892,72 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
     if (due.length < 50) break;
   }
   return { deleted, failed };
+}
+
+/** Whether `key` was written in the last `FRESH_MS` (null: it's gone already, nothing to keep). */
+async function writtenLately(r2: R2, key: string): Promise<boolean> {
+  const head = await r2Fetch(r2, "HEAD", key, {}, { allow404: true });
+  if (head.status === 404) return false;
+  const at = Date.parse(head.headers.get("last-modified") ?? "");
+  // Not known when: kept, as one written lately would be.
+  return !Number.isFinite(at) || Date.now() - at < FRESH_MS;
+}
+
+/** Everything under `edit/` with when it was written, a listing page at a time. */
+async function listEdit(r2: R2): Promise<Obj[]> {
+  const out: Obj[] = [];
+  for (let cursor: string | undefined, pages = 0; pages < 600; pages++) {
+    const query: Record<string, string> = { "list-type": "2", prefix: "edit/", "max-keys": "1000", ...(cursor === undefined ? {} : { "continuation-token": cursor }) };
+    const text = await (await r2Fetch(r2, "GET", "", query)).text();
+    for (const [, item] of text.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+      out.push({ key: unescapeXml(xmlValue(item!, "Key") ?? ""), size: Number(xmlValue(item!, "Size") ?? 0), at: Date.parse(xmlValue(item!, "LastModified") ?? "") || Date.now() });
+    }
+    if (xmlValue(text, "IsTruncated") !== "true") return out;
+    cursor = unescapeXml(xmlValue(text, "NextContinuationToken") ?? "");
+  }
+  throw new Error("edit/ listed past 600 pages: stopped, nothing planned");
+}
+
+/** Targets and registry marks queued a batch. */
+const SWEEP_BATCH = 50;
+
+/**
+ * The R2 sweep, once a day (r2_sweep.ts): everything under `edit/` no record still uses, planned on D1 and the project
+ * bodies, logged a line a class; a class whose switch is on has its targets queued for the cleanup consumer, with the
+ * registry rows naming its footage marked not ready in the same batch. Only on D1 (`d1`, never while frozen): Convex
+ * has no part in it. Null: it didn't run.
+ */
+export async function sweepStorage(env: CloudEnv, now = Date.now()): Promise<SweepPlan | null> {
+  const r2 = r2Config(env);
+  const db = env.DB;
+  if (r2 === null || db === undefined || (await backendState(env)) !== "d1") return null;
+  const swept = plan(
+    await gather(
+      {
+        objects: () => listEdit(r2),
+        rows: async (sql) => (await db.prepare(sql).all<Record<string, unknown>>()).results,
+        text: async (key) => {
+          const answer = await r2Fetch(r2, "GET", key, {}, { allow404: true });
+          return answer.status === 404 ? null : answer.text();
+        },
+      },
+      now,
+    ),
+  );
+  for (const line of planLines(swept)) console.log(`r2 sweep: ${line}`);
+  const queued = swept.targets.filter((target) => deletes(target.class, now));
+  const ctx = relayPortCtx(db);
+  for (let at = 0; at < queued.length; at += SWEEP_BATCH) {
+    const some = queued.slice(at, at + SWEEP_BATCH);
+    const keys = new Set(some.map((target) => target.key));
+    const marks = swept.registry.filter((mark) => keys.has(mark.key));
+    await db.batch([
+      ...(await Promise.all(some.map((target) => queueCleanup(ctx, kindOf(target.class), target.key)))),
+      ...marks.map((mark) => db.prepare(`UPDATE "editMedia" SET "${mark.field}" = 0, "updatedAt" = ? WHERE "${mark.field === "originalReady" ? "originalKey" : "proxyKey"}" = ?`).bind(now, mark.key)),
+    ]);
+  }
+  if (queued.length > 0) console.log(`r2 sweep: ${queued.length} objects queued for deleting`);
+  return swept;
 }
 
 /**

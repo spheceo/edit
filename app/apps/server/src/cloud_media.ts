@@ -4392,6 +4392,17 @@ function stamp(path: string): string {
   }
 }
 
+/**
+ * The paid analysis in a media's cache dir and whether R2 holds each as it is here (`cloud-shared.json` names it at its
+ * size and time, written once its upload landed or once it came down): what lets the cleaner take a folder no project
+ * uses whole (cache_cleanup.ts). None: nothing paid in it.
+ */
+export function analysisHeld(dir: string): { files: number; held: boolean } {
+  const files = analysisFiles(dir);
+  const shared = readShared(dir);
+  return { files: files.length, held: files.every(([name, path]) => shared[name] === stamp(path)) };
+}
+
 function readShared(dir: string): Record<string, unknown> {
   try {
     const value = JSON.parse(fs.readFileSync(join(dir, SHARED), "utf8")) as unknown;

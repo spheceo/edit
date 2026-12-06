@@ -207,9 +207,10 @@ new_sqlite_classes = ["Review"]
 # Wrangler doesn't carry bindings into an environment: each is repeated here.
 # Every half hour: Edit's queued cloud files (a retired review version's) deleted (cloud.ts emptyCleanups).
 # 03:15 UTC: the footage sweep (cloud.ts sweepFootage, index.ts FOOTAGE_SWEEP), an invocation of its own.
+# 03:30 UTC: the R2 sweep (cloud.ts sweepStorage, r2_sweep.ts: a dry run logged until a class is switched on).
 # 03:45 UTC: uploads no commit kept and the unread-footage report (index.ts DAILY).
 [triggers]
-crons = ["*/30 * * * *", "15 3 * * *", "45 3 * * *"]
+crons = ["*/30 * * * *", "15 3 * * *", "30 3 * * *", "45 3 * * *"]
 
 [env.dev]
 name = "edit-relay-dev"
@@ -218,7 +219,7 @@ preview_urls = false
 routes = [{ pattern = "media-dev.spheceo.com", custom_domain = true }]
 
 [env.dev.triggers]
-crons = ["15 3 * * *", "45 3 * * *"]
+crons = ["15 3 * * *", "30 3 * * *", "45 3 * * *"]
 
 [env.dev.vars]
 MEDIA_HOST = "media-dev.spheceo.com"

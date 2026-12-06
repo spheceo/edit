@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,13 +7,15 @@ import type { D1, D1Statement } from "../../apps/relay/src/db/d1";
 import { decode } from "../../apps/relay/src/db/ids";
 import { local, type R2Like } from "../../apps/relay/src/db/local";
 import { insertOf, lineDifferences, lineOf, rowOf, SCHEMA, type Sql } from "../../apps/relay/src/db/rows";
+import { checkIdentifiers } from "./ids";
 import { exportOf, readSnapshot, sha256, type Environment, type Snapshot } from "./snapshot";
 
 /**
  * The loader and its diff (D1_REWRITE.md, "Proving the new backend: the
  * loader"): one consistent Convex snapshot into D1, the Machines object's
  * tables and R2, then compared field by field and hash by hash. The diff must
- * be empty.
+ * be empty. Then every identifier a client can hold is asked for again
+ * through its port (ids.ts). An export made here is deleted at the end.
  *
  *   bun scripts/d1/load.ts --from dev --persist-to ~/.edit-mig-d1       # export dev (read only), load, diff
  *   bun scripts/d1/load.ts --snapshot <unzipped export> [--persist-to <dir>]
@@ -188,8 +190,15 @@ if (import.meta.main) {
       console.error(`The diff isn't empty (${differences.length}):\n  ${differences.slice(0, 60).join("\n  ")}`);
       process.exitCode = 1;
     } else console.log("Diff: empty (every row field by field, every table number, every file by SHA-256 and size).");
+    const ids = await checkIdentifiers(snapshot, target);
+    if (ids.problems.length > 0) {
+      console.error(`Identifiers that didn't survive (${ids.problems.length}):\n  ${ids.problems.slice(0, 60).join("\n  ")}`);
+      process.exitCode = 1;
+    } else console.log(`Identifiers: every one found again (${Object.entries(ids.counts).map(([name, n]) => `${name} ${n}`).join(", ")}).`);
     if (persist !== undefined) console.log(`Kept in ${persist} (wrangler … --local --persist-to ${persist}).`);
   } finally {
     await target.dispose();
+    // An export holds people's data: it never outlives the run that made it.
+    if (from !== undefined) rmSync(work, { recursive: true, force: true });
   }
 }

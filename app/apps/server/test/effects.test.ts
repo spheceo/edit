@@ -868,3 +868,42 @@ test("FFmpeg's reason is kept, not the knock-on last line every failure ends wit
   expect(tools.saidOf(Object.assign(new Error("last line"), { stderr }))).toStartWith("h264_nvenc: No capable devices found");
   expect(tools.saidOf(new Error("plain"))).toBe("plain");
 });
+
+// #107 (nightly-118): title-card asked for "Special Elite", rendered in a plain serif, and nothing said so; fetch_font
+// after it was the agent's to think of.
+test("a font an effect names and hasn't is fetched from Google Fonts before it's drawn, its key changing; one Google hasn't is said in its render line and the audit", async () => {
+  const { app, cleanup, id } = hq("effects-font-missing");
+  const real = { ...fonts.net };
+  try {
+    fonts.net.fetch = async (url: string) => {
+      if (url.startsWith("https://fonts.gstatic.com/")) return new Response(new Uint8Array([0, 1, 0, 0, 7]));
+      if (new URL(url).searchParams.get("family") !== "Special Elite") return new Response("", { status: 400 });
+      return new Response("@font-face {\n  font-family: 'Special Elite';\n  font-style: normal;\n  font-weight: 400;\n  src: url(https://fonts.gstatic.com/s/specialelite/v1/w400.ttf) format('truetype');\n}");
+    };
+    write(app, id, "card", { "scene.html": GOOD, "title.js": "ctx.font = '120px special elite';" });
+    write(app, id, "sign", { "scene.html": GOOD.replace("sans-serif", "'Comic Sans MS', sans-serif") });
+    write(app, id, "bar", { "scene.html": GOOD.replace("sans-serif", "Geist") });
+    expect(effects.fontsMissing(app.store, id, "card")).toEqual(["special elite"]);
+    expect(effects.fontsMissing(app.store, id, "bar")).toEqual([]);
+    const keyOf = (name: string) => effects.list(app.store, id).find((one) => one.name === name)!.key;
+    const card = keyOf("card");
+    await effects.fetchNamedFonts(app.store, id, ["card", "sign", "bar"]);
+    expect(fonts.projectFonts(app.store, id).map((font) => font.family)).toEqual(["Special Elite"]);
+    expect(effects.fontsMissing(app.store, id, "card")).toEqual([]);
+    expect(keyOf("card")).not.toBe(card);
+    expect(effects.fontsMissing(app.store, id, "sign")).toEqual(["Comic Sans MS"]);
+
+    // On the timeline: its render line and the audit say what's drawn in a stand-in.
+    await app.store.update(id, "test", (project) => {
+      project.media.push({ id: "m1", name: "sign", path: join(app.store.uploadsDir(id), "sign-render.mp4"), kind: "video", duration: 2, width: 1920, height: 1080, fps: 30, has_audio: false, effect: "sign" } as (typeof project.media)[number]);
+      project.tracks.push({ id: "t1", kind: "video", name: "V1" } as unknown as (typeof project.tracks)[number]);
+      project.clips.push({ id: "c1", type: "video", track: "t1", start: 30, duration: 60, media: "m1", source_in: 0 } as unknown as (typeof project.clips)[number]);
+    });
+    expect(effects.renderLine(app, id, "sign")).toContain(`It names a font it hasn't, "Comic Sans MS"`);
+    const { effectFontsMissing } = await import("../src/edit_tools.ts");
+    expect(effectFontsMissing(app, app.store.get(id)!.project)).toEqual([expect.objectContaining({ kind: "effect_font_missing", effect: "sign", start: 30, end: 90, fonts: ["Comic Sans MS"] })]);
+  } finally {
+    Object.assign(fonts.net, real);
+    cleanup();
+  }
+});

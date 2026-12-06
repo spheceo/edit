@@ -67,3 +67,8 @@ headroomHooks.platform = "test";
 // seconds). Taken up again before each test: chrome_shell.test.ts leaves none behind. CI has none: Google Chrome.
 const installedEdit = join(os.homedir(), ".edit");
 beforeEach(() => findShell(installedEdit));
+// Fonts an effect names and hasn't are fetched from Google Fonts before it's drawn (fonts.ts `fetchNamed`, #107): never
+// the real one in a test. A test that wants Google stands its own in (fonts.test.ts), and forgets what it answered.
+import { forgetFetchedForTests, net as fontsNet } from "../src/fonts.ts";
+fontsNet.fetch = async () => new Response("", { status: 400 });
+beforeEach(() => forgetFetchedForTests());

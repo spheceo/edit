@@ -23,14 +23,15 @@
  */
 import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
-import { BadRequest, convexPaused, escapeXml, isObject, objectUrl, PAUSED_MESSAGE, r2Config, r2Fetch, Upstream, unescapeXml, withoutToken, xmlValue, type CloudEnv, type R2 } from "./cloud";
+import { convexPaused, PAUSED_MESSAGE, withoutToken, type CloudEnv } from "./cloud";
+import { BadRequest, isObject, Upstream, json } from "./http";
+import { fileRoutes, listObjects, objectUrl, r2Config, r2Fetch, wellFormedKey, type R2 } from "./r2";
 import { backendView, fencedAnswer } from "./db/backend";
 import { livePortCtx, portResponse, portValue } from "./db/ports";
 import { tellChanged } from "./changes";
 
 const HOUR = 3600;
 const MAX_DELETE = 40;
-const MAX_PART_URLS = 1000;
 const MAX_BODY = 8 * 1024 * 1024;
 const CONVEX_KINDS = new Set(["query", "mutation", "action"]);
 
@@ -212,16 +213,11 @@ export async function scriptKeyRefused(env: CloudEnv, found: Caller, key: string
   return allowed ? null : json(403, { error: SCRIPT_UNAVAILABLE });
 }
 
-function wellFormed(key: string): boolean {
-  if (key.length > 1024 || /[\u0000-\u001f\u007f\\]/.test(key)) return false;
-  return key.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
-}
-
 /** A key Script mode may delete: under `writer/`, well formed. */
-export const writerKey = (key: unknown): key is string => typeof key === "string" && key.startsWith("writer/") && wellFormed(key);
+export const writerKey = (key: unknown): key is string => typeof key === "string" && key.startsWith("writer/") && wellFormedKey(key);
 
 /** A key Script mode may read or write: its own, or Edit's shared footage and transcripts. */
-export const sharedKey = (key: unknown): key is string => typeof key === "string" && (key.startsWith("writer/") || SHARED_PREFIXES.some((prefix) => key.startsWith(prefix))) && wellFormed(key);
+export const sharedKey = (key: unknown): key is string => typeof key === "string" && (key.startsWith("writer/") || SHARED_PREFIXES.some((prefix) => key.startsWith(prefix))) && wellFormedKey(key);
 
 /** A listing prefix: `writer/` itself or a key-like prefix under it. */
 export const writerPrefix = (prefix: unknown): prefix is string => typeof prefix === "string" && (prefix === "writer/" || writerKey(prefix.endsWith("/") ? prefix.slice(0, -1) : prefix));
@@ -234,16 +230,6 @@ function needKey(key: unknown): string {
 function needSharedKey(key: unknown): string {
   if (!sharedKey(key)) throw new BadRequest("key must be a path under writer/, edit/originals/ or edit/analysis/ (no empty, . or .. segments).");
   return key;
-}
-
-function needUploadId(id: unknown): string {
-  if (typeof id !== "string" || !id || id.length > 1024 || /[\u0000-\u001f\u007f]/.test(id)) throw new BadRequest("Invalid uploadId.");
-  return id;
-}
-
-function needPartNumber(part: unknown): number {
-  if (typeof part !== "number" || !Number.isInteger(part) || part < 1 || part > 10000) throw new BadRequest("Part numbers run from 1 to 10000.");
-  return part;
 }
 
 export async function writerCloud(request: Request, url: URL, env: CloudEnv, found: Caller): Promise<Response> {
@@ -309,56 +295,7 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2) => Promi
     return json(200, { url: await objectUrl(r2, method, key, {}, expires), expires });
   },
 
-  async "multipart/create"(body, r2) {
-    const key = needSharedKey(body.key);
-    const headers: Record<string, string> = {};
-    if (body.contentType !== undefined) {
-      if (typeof body.contentType !== "string" || !/^[\w.+-]+\/[\w.+-]+(; ?[\w.+-]+=[\w.+-]+)*$/.test(body.contentType) || body.contentType.length > 200) throw new BadRequest("Invalid contentType.");
-      headers["content-type"] = body.contentType;
-    }
-    const uploadId = xmlValue(await (await r2Fetch(r2, "POST", key, { uploads: "" }, { headers })).text(), "UploadId");
-    if (!uploadId) throw new Upstream("R2 gave no upload id.");
-    return json(200, { uploadId });
-  },
-
-  async "multipart/urls"(body, r2) {
-    const key = needSharedKey(body.key);
-    const uploadId = needUploadId(body.uploadId);
-    if (!Array.isArray(body.parts) || body.parts.length === 0 || body.parts.length > MAX_PART_URLS) throw new BadRequest(`parts must list 1 to ${MAX_PART_URLS} part numbers.`);
-    const urls: Record<string, string> = {};
-    for (const part of body.parts) urls[String(needPartNumber(part))] = await objectUrl(r2, "PUT", key, { partNumber: String(part), uploadId }, HOUR);
-    return json(200, { urls });
-  },
-
-  async "multipart/complete"(body, r2) {
-    const key = needSharedKey(body.key);
-    const uploadId = needUploadId(body.uploadId);
-    if (!Array.isArray(body.parts) || body.parts.length === 0 || body.parts.length > 10000) throw new BadRequest("parts must list the uploaded parts.");
-    const parts = body.parts
-      .map((part: unknown) => {
-        if (!isObject(part) || typeof part.etag !== "string" || !part.etag || part.etag.length > 200) throw new BadRequest("Each part needs partNumber and etag.");
-        return { number: needPartNumber(part.partNumber), etag: part.etag };
-      })
-      .sort((a, b) => a.number - b.number);
-    const xml = `<CompleteMultipartUpload>${parts.map((part) => `<Part><PartNumber>${part.number}</PartNumber><ETag>${escapeXml(part.etag)}</ETag></Part>`).join("")}</CompleteMultipartUpload>`;
-    const text = await (await r2Fetch(r2, "POST", key, { uploadId }, { body: xml, headers: { "content-type": "application/xml" } })).text();
-    // S3 can answer 200 and still fail, with an <Error> body.
-    if (text.includes("<Error>")) throw new Upstream(`R2: ${xmlValue(text, "Code") ?? "Error"}: ${xmlValue(text, "Message") ?? text.slice(0, 300)}`);
-    const head = await r2Fetch(r2, "HEAD", key, {}, { allow404: true });
-    const size = head.status === 200 ? Number(head.headers.get("content-length")) : undefined;
-    return json(200, { ok: true, size, etag: unescapeXml(xmlValue(text, "ETag") ?? head.headers.get("etag") ?? "") || undefined });
-  },
-
-  async "multipart/abort"(body, r2) {
-    await r2Fetch(r2, "DELETE", needSharedKey(body.key), { uploadId: needUploadId(body.uploadId) }, { allow404: true });
-    return json(200, { ok: true });
-  },
-
-  async head(body, r2) {
-    const answer = await r2Fetch(r2, "HEAD", needSharedKey(body.key), {}, { allow404: true });
-    if (answer.status === 404) return json(200, { exists: false });
-    return json(200, { exists: true, size: Number(answer.headers.get("content-length")), etag: answer.headers.get("etag") ?? undefined, contentType: answer.headers.get("content-type") ?? undefined });
-  },
+  ...fileRoutes(needSharedKey),
 
   async delete(body, r2) {
     if (!Array.isArray(body.keys) || body.keys.length > MAX_DELETE) throw new BadRequest(`keys must list at most ${MAX_DELETE} keys.`);
@@ -369,17 +306,7 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2) => Promi
 
   async list(body, r2) {
     if (!writerPrefix(body.prefix)) throw new BadRequest("prefix must start with writer/.");
-    const query: Record<string, string> = { "list-type": "2", prefix: body.prefix, "max-keys": "1000" };
-    if (body.cursor !== undefined) {
-      if (typeof body.cursor !== "string" || !body.cursor || body.cursor.length > 2048) throw new BadRequest("Invalid cursor.");
-      query["continuation-token"] = body.cursor;
-    }
-    const text = await (await r2Fetch(r2, "GET", "", query)).text();
-    const objects = [...text.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)]
-      .map(([, item]) => ({ key: unescapeXml(xmlValue(item!, "Key") ?? ""), size: Number(xmlValue(item!, "Size") ?? 0) }))
-      .filter((object) => object.key.startsWith("writer/"));
-    const cursor = xmlValue(text, "IsTruncated") === "true" ? unescapeXml(xmlValue(text, "NextContinuationToken") ?? "") || undefined : undefined;
-    return json(200, { objects, cursor });
+    return listObjects(r2, body.prefix, body.cursor, (key) => key.startsWith("writer/"));
   },
 };
 
@@ -546,8 +473,4 @@ async function convexValue(env: CloudEnv, kind: string, path: string, args: Reco
   } catch {
     return undefined;
   }
-}
-
-function json(status: number, body: unknown) {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }

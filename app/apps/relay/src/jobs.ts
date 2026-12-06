@@ -23,7 +23,9 @@
 import { backendNow } from "./backend";
 import type { BackendNamespace } from "./db/backend";
 import type { D1 } from "./db/d1";
-import { BadRequest, escapeXml, isObject, needKey, objectUrl, r2Fetch, unescapeXml, Upstream, xmlValue, type R2 } from "./cloud";
+import { needKey } from "./cloud";
+import { BadRequest, isObject, Upstream } from "./http";
+import { escapeXml, objectUrl, r2Fetch, unescapeXml, xmlValue, type R2, r2Config, type R2Env } from "./r2";
 
 // The Workers runtime's modules (no @cloudflare/workers-types here).
 // @ts-ignore: resolved by wrangler
@@ -49,16 +51,12 @@ interface Step {
   do<T>(name: string, work: () => Promise<T>): Promise<T>;
 }
 
-export interface JobsEnv {
+export interface JobsEnv extends R2Env {
   /** The Workflow binding (wrangler.toml `[[workflows]]`). */
   DRIVE_TO_R2?: Workflow;
   GOOGLE_DRIVE_CLIENT_ID?: string;
   GOOGLE_DRIVE_CLIENT_SECRET?: string;
   GOOGLE_DOCS_REFRESH_TOKEN?: string;
-  R2_ACCOUNT_ID?: string;
-  R2_ACCESS_KEY_ID?: string;
-  R2_SECRET_ACCESS_KEY?: string;
-  R2_BUCKET?: string;
   CONVEX_URL?: string;
   CONVEX_PAUSED?: string;
   CONVEX_SERVICE_TOKEN?: string;
@@ -221,8 +219,9 @@ async function register(env: JobsEnv, params: DriveParams, size: number): Promis
 }
 
 function r2Of(env: JobsEnv): R2 {
-  if (!env.R2_ACCOUNT_ID || !env.R2_ACCESS_KEY_ID || !env.R2_SECRET_ACCESS_KEY || !env.R2_BUCKET) throw new NonRetryableError("Cloud storage is not configured on the relay.");
-  return { host: `${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`, bucket: env.R2_BUCKET, accessKeyId: env.R2_ACCESS_KEY_ID, secret: env.R2_SECRET_ACCESS_KEY };
+  const r2 = r2Config(env);
+  if (r2 === null) throw new NonRetryableError("Cloud storage is not configured on the relay.");
+  return r2;
 }
 
 // --- The Workflow -------------------------------------------------------------------

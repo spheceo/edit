@@ -22,7 +22,8 @@
  * not an Edit release.
  */
 import { allow, burstKey, type AuthEnv } from "./auth";
-import { objectUrl, r2Config, r2Fetch, validKey, type CloudEnv } from "./cloud";
+import { validKey, type CloudEnv } from "./cloud";
+import { objectUrl, r2Config, r2Fetch } from "./r2";
 import { JOB_AUDIO } from "./transcribe_jobs";
 
 export interface DiarizeEnv extends CloudEnv, AuthEnv {

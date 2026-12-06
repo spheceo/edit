@@ -48,6 +48,8 @@ import { queueCleanup } from "./db/ports/cleanup";
 import { guard } from "./db/ports/rows";
 import { deletes, FRESH_MS, gather, isSweepKind, kindOf, plan, planLines, type Obj, type SweepPlan } from "./r2_sweep";
 import { tellChanged } from "./changes";
+import { BadRequest, Forbidden, isObject, json, Upstream } from "./http";
+import { encodePath, fileRoutes, listObjects, objectUrl, r2Config, r2Fetch, unescapeXml, wellFormedKey, xmlValue, type R2 } from "./r2";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
   /** The environment's D1 database (D1_REWRITE.md): bound, dormant, until the backend state is "d1". */
@@ -58,10 +60,6 @@ export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv {
   REVIEWS?: FeedbackEnv["REVIEWS"];
   /** The `Machines` object (machines.ts): told the topics a write on D1 changed, for the team's feed (db/topics.ts). */
   MACHINES?: FeedbackEnv["REVIEWS"];
-  R2_ACCOUNT_ID?: string;
-  R2_ACCESS_KEY_ID?: string;
-  R2_SECRET_ACCESS_KEY?: string;
-  R2_BUCKET?: string;
   /** The Convex deployment (https://….convex.cloud), shared with Repack. */
   CONVEX_URL?: string;
   /** "1" while the database moves to its new home: every call answers 503 (see `convexPaused`). */
@@ -82,7 +80,6 @@ const HOUR = 3600;
 const DEFAULT_EXPIRES: Record<string, number> = { GET: HOUR, PUT: HOUR, HEAD: HOUR };
 /** Subrequests per invocation are limited (50 on the free plan). */
 const MAX_DELETE = 40;
-const MAX_PART_URLS = 1000;
 const MAX_BODY = 8 * 1024 * 1024;
 const CONVEX_KINDS = new Set(["query", "mutation", "action"]);
 /** Repack's reviews (always as Edit) and Writer's scripts, read only (the handoff). */
@@ -214,9 +211,7 @@ export function writerReadable(key: unknown): key is string {
 
 /** A key Edit may touch: under `edit/`, no empty, `.` or `..` segments, no control characters. */
 export function validKey(key: unknown): key is string {
-  if (typeof key !== "string" || key.length > 1024 || !key.startsWith("edit/")) return false;
-  if (/[\u0000-\u001f\u007f\\]/.test(key)) return false;
-  return key.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
+  return typeof key === "string" && key.startsWith("edit/") && wellFormedKey(key);
 }
 
 /** A listing prefix: `edit/` itself or a key-like prefix under it (may end in `/`). */
@@ -225,20 +220,6 @@ export function validPrefix(prefix: unknown): prefix is string {
   if (prefix === "edit/") return true;
   return validKey(prefix.endsWith("/") ? prefix.slice(0, -1) : prefix);
 }
-
-// --- R2 (S3 API, SigV4) -------------------------------------------------------
-
-export interface R2 { host: string; bucket: string; accessKeyId: string; secret: string }
-
-export function r2Config(env: CloudEnv): R2 | null {
-  if (!env.R2_ACCOUNT_ID || !env.R2_ACCESS_KEY_ID || !env.R2_SECRET_ACCESS_KEY || !env.R2_BUCKET) return null;
-  return { host: `${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`, bucket: env.R2_BUCKET, accessKeyId: env.R2_ACCESS_KEY_ID, secret: env.R2_SECRET_ACCESS_KEY };
-}
-
-export class BadRequest extends Error {}
-/** Not this person's to do (403). */
-export class Forbidden extends Error {}
-export class Upstream extends Error {}
 
 /** Who started cloud job `id` (with `sub`: keeps them as its starter unless it has one). Null when nobody's kept. */
 async function jobOwner(env: CloudEnv, id: string, sub?: string): Promise<string | null> {
@@ -319,65 +300,11 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
     return json(200, { url: edge ?? (await objectUrl(r2, method, key, {}, expires)), expires, ...(edge === null ? {} : { edge: true }) });
   },
 
-  async "multipart/create"(body, r2, access) {
-    const key = needKey(body.key);
-    await mayTouch(access, "write", key);
-    const headers: Record<string, string> = {};
-    if (body.contentType !== undefined) {
-      if (typeof body.contentType !== "string" || !/^[\w.+-]+\/[\w.+-]+(; ?[\w.+-]+=[\w.+-]+)*$/.test(body.contentType) || body.contentType.length > 200) throw new BadRequest("Invalid contentType.");
-      headers["content-type"] = body.contentType;
-    }
-    const answer = await r2Fetch(r2, "POST", key, { uploads: "" }, { headers });
-    const uploadId = xmlValue(await answer.text(), "UploadId");
-    if (!uploadId) throw new Upstream("R2 gave no upload id.");
-    return json(200, { uploadId });
-  },
-
-  async "multipart/urls"(body, r2, access) {
-    const key = needKey(body.key);
-    await mayTouch(access, "write", key);
-    const uploadId = needUploadId(body.uploadId);
-    if (!Array.isArray(body.parts) || body.parts.length === 0 || body.parts.length > MAX_PART_URLS) throw new BadRequest(`parts must list 1 to ${MAX_PART_URLS} part numbers.`);
-    const urls: Record<string, string> = {};
-    for (const part of body.parts) {
-      urls[String(needPartNumber(part))] = await objectUrl(r2, "PUT", key, { partNumber: String(part), uploadId }, DEFAULT_EXPIRES.PUT);
-    }
-    return json(200, { urls });
-  },
-
-  async "multipart/complete"(body, r2, access) {
-    const key = needKey(body.key);
-    await mayTouch(access, "write", key);
-    const uploadId = needUploadId(body.uploadId);
-    if (!Array.isArray(body.parts) || body.parts.length === 0 || body.parts.length > 10000) throw new BadRequest("parts must list the uploaded parts.");
-    const parts = body.parts.map((part: unknown) => {
-      if (!isObject(part) || typeof part.etag !== "string" || !part.etag || part.etag.length > 200) throw new BadRequest("Each part needs partNumber and etag.");
-      return { number: needPartNumber(part.partNumber), etag: part.etag };
-    }).sort((a, b) => a.number - b.number);
-    const xml = `<CompleteMultipartUpload>${parts.map((part) => `<Part><PartNumber>${part.number}</PartNumber><ETag>${escapeXml(part.etag)}</ETag></Part>`).join("")}</CompleteMultipartUpload>`;
-    const answer = await r2Fetch(r2, "POST", key, { uploadId }, { body: xml, headers: { "content-type": "application/xml" } });
-    const text = await answer.text();
-    // S3 can answer 200 and still fail, with an <Error> body.
-    if (text.includes("<Error>")) throw new Upstream(`R2: ${xmlValue(text, "Code") ?? "Error"}: ${xmlValue(text, "Message") ?? text.slice(0, 300)}`);
-    const head = await r2Fetch(r2, "HEAD", key, {}, { allow404: true });
-    const size = head.status === 200 ? Number(head.headers.get("content-length")) : undefined;
-    return json(200, { ok: true, size, etag: unescapeXml(xmlValue(text, "ETag") ?? head.headers.get("etag") ?? "") || undefined });
-  },
-
-  async "multipart/abort"(body, r2, access) {
-    const key = needKey(body.key);
-    await mayTouch(access, "write", key);
-    await r2Fetch(r2, "DELETE", key, { uploadId: needUploadId(body.uploadId) }, { allow404: true });
-    return json(200, { ok: true });
-  },
-
-  async head(body, r2, access) {
-    const key = needKey(body.key);
-    await mayTouch(access, "read", key);
-    const answer = await r2Fetch(r2, "HEAD", key, {}, { allow404: true });
-    if (answer.status === 404) return json(200, { exists: false });
-    return json(200, { exists: true, size: Number(answer.headers.get("content-length")), etag: answer.headers.get("etag") ?? undefined, contentType: answer.headers.get("content-type") ?? undefined });
-  },
+  ...fileRoutes(async (value, operation, access: Access) => {
+    const key = needKey(value);
+    await mayTouch(access, operation, key);
+    return key;
+  }),
 
   // One of a project's exports or review files copied to another of its keys inside R2 (Nov 22): a share of an export
   // already archived, or one that followed a plain export's upload, sent the same gigabytes up a second time (JJ's
@@ -450,19 +377,7 @@ const R2_ROUTES: Record<string, (body: Record<string, unknown>, r2: R2, access: 
     const refused = bodyRefused(body.prefix);
     if (refused !== null) throw new Forbidden(refused);
     if (!isAdmin(access.found) && !body.prefix.startsWith(LISTABLE) && !(await deletedReviewFiles(access, [body.prefix]))) throw new Forbidden(`Only ${LISTABLE} can be listed.`);
-    const query: Record<string, string> = { "list-type": "2", prefix: body.prefix, "max-keys": "1000" };
-    if (body.cursor !== undefined) {
-      if (typeof body.cursor !== "string" || !body.cursor || body.cursor.length > 2048) throw new BadRequest("Invalid cursor.");
-      query["continuation-token"] = body.cursor;
-    }
-    const text = await (await r2Fetch(r2, "GET", "", query)).text();
-    const objects = [...text.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)].map(([, item]) => ({
-      key: unescapeXml(xmlValue(item, "Key") ?? ""),
-      size: Number(xmlValue(item, "Size") ?? 0),
-    })).filter((object) => object.key.startsWith("edit/") && !object.key.startsWith(PROJECT_BODIES));
-    const truncated = xmlValue(text, "IsTruncated") === "true";
-    const cursor = truncated ? unescapeXml(xmlValue(text, "NextContinuationToken") ?? "") || undefined : undefined;
-    return json(200, { objects, cursor });
+    return listObjects(r2, body.prefix, body.cursor, (key) => key.startsWith("edit/") && !key.startsWith(PROJECT_BODIES));
   },
 };
 
@@ -481,101 +396,6 @@ export function needKey(key: unknown): string {
   if (!validKey(key)) throw new BadRequest("key must be a path under edit/ (no empty, . or .. segments).");
   return key;
 }
-
-function needUploadId(id: unknown): string {
-  if (typeof id !== "string" || !id || id.length > 1024 || /[\u0000-\u001f\u007f]/.test(id)) throw new BadRequest("Invalid uploadId.");
-  return id;
-}
-
-function needPartNumber(part: unknown): number {
-  if (typeof part !== "number" || !Number.isInteger(part) || part < 1 || part > 10000) throw new BadRequest("Part numbers run from 1 to 10000.");
-  return part;
-}
-
-/** A presigned URL for `key` in the bucket (path-style; `key` "" is the bucket); `signed`: headers the request must send as they are. */
-export function objectUrl(r2: R2, method: string, key: string, query: Record<string, string>, expires: number, signed?: Record<string, string>) {
-  const path = `/${encodePath(r2.bucket)}${key ? `/${encodePath(key)}` : ""}`;
-  return presign({ method, url: `https://${r2.host}${path}`, query, accessKeyId: r2.accessKeyId, secret: r2.secret, region: "auto", expires, ...(signed === undefined ? {} : { headers: signed }) });
-}
-
-/** One S3 call from the relay itself, through a minute-long presigned URL (`signed`: headers signed into it and sent). */
-export async function r2Fetch(r2: R2, method: string, key: string, query: Record<string, string>, options: { body?: string | Uint8Array<ArrayBuffer>; headers?: Record<string, string>; allow404?: boolean; signed?: Record<string, string> } = {}) {
-  const answer = await fetch(await objectUrl(r2, method, key, query, 60, options.signed), { method, body: options.body, headers: { ...options.headers, ...options.signed } });
-  if (answer.ok || (options.allow404 && answer.status === 404)) return answer;
-  const text = method === "HEAD" ? "" : await answer.text();
-  throw new Upstream(`R2 ${answer.status}: ${xmlValue(text, "Code") ?? ""} ${xmlValue(text, "Message") ?? text.slice(0, 300)}`.trim());
-}
-
-export interface PresignInput {
-  method: string;
-  /** Scheme, host and canonical (already encoded) path. */
-  url: string;
-  query?: Record<string, string>;
-  accessKeyId: string;
-  secret: string;
-  region: string;
-  service?: string;
-  expires: number;
-  date?: Date;
-  /** Headers signed beside `host` (lower-case names), which the request must then send as they are (a copy's `x-amz-copy-source`). */
-  headers?: Record<string, string>;
-}
-
-/** AWS SigV4 query-string signing (the host header and any `headers` given, unsigned payload). */
-export async function presign(input: PresignInput): Promise<string> {
-  const target = new URL(input.url);
-  const service = input.service ?? "s3";
-  const stamp = (input.date ?? new Date()).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
-  const day = stamp.slice(0, 8);
-  const scope = `${day}/${input.region}/${service}/aws4_request`;
-  const params: Record<string, string> = {
-    ...input.query,
-    "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
-    "X-Amz-Credential": `${input.accessKeyId}/${scope}`,
-    "X-Amz-Date": stamp,
-    "X-Amz-Expires": String(input.expires),
-    "X-Amz-SignedHeaders": "",
-  };
-  const signed: [string, string][] = [["host", target.host] as [string, string], ...Object.entries(input.headers ?? {}).map(([name, value]): [string, string] => [name.toLowerCase(), value.trim()])].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  const names = signed.map(([name]) => name).join(";");
-  params["X-Amz-SignedHeaders"] = names;
-  const query = Object.entries(params)
-    .map(([key, value]) => [rfc3986(key), rfc3986(value)])
-    .sort(([a, x], [b, y]) => (a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0))
-    .map(([key, value]) => `${key}=${value}`)
-    .join("&");
-  const canonical = [input.method, target.pathname, query, signed.map(([name, value]) => `${name}:${value}\n`).join(""), names, "UNSIGNED-PAYLOAD"].join("\n");
-  const toSign = ["AWS4-HMAC-SHA256", stamp, scope, hex(await sha256(canonical))].join("\n");
-  let signing: ArrayBuffer = new TextEncoder().encode(`AWS4${input.secret}`).buffer as ArrayBuffer;
-  for (const part of [day, input.region, service, "aws4_request"]) signing = await hmac(signing, part);
-  const signature = hex(new Uint8Array(await hmac(signing, toSign)));
-  return `${target.origin}${target.pathname}?${query}&X-Amz-Signature=${signature}`;
-}
-
-const rfc3986 = (value: string) => encodeURIComponent(value).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
-const encodePath = (path: string) => path.split("/").map(rfc3986).join("/");
-
-async function hmac(key: ArrayBuffer, data: string): Promise<ArrayBuffer> {
-  const imported = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return crypto.subtle.sign("HMAC", imported, new TextEncoder().encode(data));
-}
-
-async function sha256(text: string) {
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
-}
-
-const hex = (bytes: Uint8Array) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-
-export function xmlValue(xml: string, tag: string): string | undefined {
-  return xml.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`))?.[1];
-}
-
-export const escapeXml = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
-export const unescapeXml = (text: string) => text
-  .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'")
-  .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
-  .replace(/&#x([0-9a-fA-F]+);/g, (_, code) => String.fromCodePoint(parseInt(code, 16)))
-  .replace(/&amp;/g, "&");
 
 // --- Convex ---------------------------------------------------------------------
 
@@ -1035,14 +855,6 @@ async function projectRow(env: CloudEnv, projectId: string): Promise<Record<stri
   const backend = await backendReading(env);
   if (backend === null) throw new Upstream("Convex is not configured on the relay yet.");
   return storeAnswer(() => backend.project(projectId));
-}
-
-export function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function json(status: number, body: unknown) {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
 /** What Edit is told while the database moves (db/backend.ts): it reads as offline there, so work is kept and saved after. */

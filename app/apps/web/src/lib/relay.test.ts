@@ -1,7 +1,8 @@
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
-import { atMost, emptyCleanups, forgetProjects, presign, sweepFootage, validKey, validPrefix, writerReadable } from "../../../relay/src/cloud";
+import { atMost, emptyCleanups, forgetProjects, sweepFootage, validKey, validPrefix, writerReadable } from "../../../relay/src/cloud";
+import { presign } from "../../../relay/src/r2";
 import { forgetScripts } from "../../../relay/src/writer_cloud";
 import relay, { TranscriptionBudget, type Env } from "../../../relay/src/index";
 import { signed } from "../../../relay/src/transcribe_jobs";
@@ -123,6 +124,41 @@ describe("relay cloud endpoints", () => {
     return relay.fetch(new Request(`https://relay.test/v1/cloud/${route}`, { method, headers, body: method === "GET" ? undefined : JSON.stringify(body) }), options.env ?? env);
   };
   afterEach(() => { vi.unstubAllGlobals(); forgetProjects(); forgetScripts(); });
+
+  it.each([["r2", "edit/test.bin"], ["writer/r2", "writer/test.bin"]])(
+    "completes %s multipart uploads and reports R2 failures",
+    async (route, key) => {
+      const upstream = vi.fn(async (_url: string, init: RequestInit) => {
+        if (init.method === "HEAD") return new Response(null, { headers: { "content-length": "12", "content-type": "application/octet-stream" } });
+        if (init.method === "DELETE") return new Response(null, { status: 404 });
+        if (init.body === undefined) return new Response("<UploadId>upload</UploadId>");
+        if (String(init.body).includes("bad")) return new Response("<Error><Code>InvalidPart</Code><Message>Missing part</Message></Error>");
+        return new Response("<CompleteMultipartUploadResult><ETag>&quot;done&quot;</ETag></CompleteMultipartUploadResult>");
+      });
+      vi.stubGlobal("fetch", upstream);
+      const request = (path: string, fields: Record<string, unknown> = {}) => call(`${route}/${path}`, { key, ...fields }, { token: ADMIN });
+      expect(await (await request("multipart/create", { contentType: "application/octet-stream" })).json()).toEqual({ uploadId: "upload" });
+      const urls = await (await request("multipart/urls", { uploadId: "upload", parts: [2, 1] })).json() as { urls: Record<string, string> };
+      for (const part of ["1", "2"]) {
+        const url = new URL(urls.urls[part]!);
+        expect(url.pathname).toBe(`/bucket/${key}`);
+        expect(url.searchParams.get("partNumber")).toBe(part);
+        expect(url.searchParams.get("uploadId")).toBe("upload");
+        expect(url.searchParams.get("X-Amz-Expires")).toBe("3600");
+      }
+      const parts = [{ partNumber: 2, etag: "b" }, { partNumber: 1, etag: '"a&"' }];
+      const completed = await request("multipart/complete", { uploadId: "upload", parts });
+      expect(await completed.json()).toEqual({ ok: true, size: 12, etag: '"done"' });
+      expect(upstream.mock.calls[1]?.[1].body).toBe(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;a&amp;&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>b</ETag></Part></CompleteMultipartUpload>",
+      );
+      const refused = await request("multipart/complete", { uploadId: "upload", parts: [{ partNumber: 1, etag: "bad" }] });
+      expect(refused.status).toBe(502);
+      expect(await refused.json()).toEqual({ error: "R2: InvalidPart: Missing part" });
+      expect(await (await request("head")).json()).toEqual({ exists: true, size: 12, contentType: "application/octet-stream" });
+      expect(await (await request("multipart/abort", { uploadId: "upload" })).json()).toEqual({ ok: true });
+    },
+  );
 
   it("refuses every request without a signed-in person's token, the old shared one included", async () => {
     const upstream = vi.fn(); vi.stubGlobal("fetch", upstream);

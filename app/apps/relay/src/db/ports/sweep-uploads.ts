@@ -39,6 +39,17 @@ const paginationOpts = v.object({
   maximumBytesRead: v.optional(v.number()),
 });
 
+/** A page's cursor (this port's own, not Convex's): the last file's `[creation time, id]`; anything else starts over. */
+function cursorOf(cursor: string | null): [number, string] | null {
+  if (cursor === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(cursor);
+    return Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === "number" && typeof parsed[1] === "string" ? [parsed[0], parsed[1]] : null;
+  } catch {
+    return null;
+  }
+}
+
 /** An orphan: JSON, older than the cutoff, never attached by a D1 commit, and no project's body. */
 const ORPHAN = `substr("contentType", 1, 16) = 'application/json' AND "projectId" IS NULL AND NOT EXISTS (SELECT 1 FROM "editProjects" WHERE "editProjects"."body" = "_storage"."_id")`;
 
@@ -51,20 +62,22 @@ const sweepUploads: Port = {
     const cutoff = Math.min((args.cutoff as number | undefined) ?? now - ORPHAN_MS, now - ATTACH_MS);
     const page = (args.paginationOpts as { numItems: number; cursor: string | null } | undefined) ?? { numItems: PAGE, cursor: null };
     await ctx.db.prepare('DELETE FROM "_uploads" WHERE "expiresAt" <= ?').bind(now).run();
-    // The cursor is the last file of the page before: (its creation time, its id).
-    const after = page.cursor === null ? null : await ctx.db.prepare('SELECT "_creationTime", "_id" FROM "_storage" WHERE "_id" = ?').bind(page.cursor).first<{ _creationTime: number; _id: string }>();
+    // Only orphans are paged (a body kept is never one, and D1 keeps every body a commit attached): read in Convex's
+    // order, a page's files all go, and the next page starts after the last one's place, gone or not.
+    const after = cursorOf(page.cursor);
     const found = await ctx.db
-      .prepare(`SELECT "_id", "key", (${ORPHAN}) AS "orphan" FROM "_storage" WHERE "_creationTime" < ? ${after === null ? "" : 'AND ("_creationTime" > ? OR ("_creationTime" = ? AND "_id" > ?))'} ORDER BY "_creationTime", "_id" LIMIT ?`)
-      .bind(cutoff, ...(after === null ? [] : [after._creationTime, after._creationTime, after._id]), Math.max(1, Math.floor(page.numItems)))
-      .all<{ _id: string; key: string | null; orphan: number }>();
-    const orphans = found.results.filter((row) => row.orphan === 1);
+      .prepare(`SELECT "_id", "_creationTime", "key" FROM "_storage" WHERE "_creationTime" < ? AND ${ORPHAN} ${after === null ? "" : 'AND ("_creationTime" > ? OR ("_creationTime" = ? AND "_id" > ?))'} ORDER BY "_creationTime", "_id" LIMIT ?`)
+      .bind(cutoff, ...(after === null ? [] : [after[0], after[0], after[1]]), Math.max(1, Math.floor(page.numItems)))
+      .all<{ _id: string; _creationTime: number; key: string | null }>();
+    const orphans = found.results;
     if (orphans.length > 0) {
       if (ctx.files === undefined) throw new Error("Sweeping uploads deletes their bytes on R2, which this relay can't reach.");
       await ctx.files.delete(orphans.flatMap((row) => (row.key === null ? [] : [row.key])));
     }
+    // Each row only while it's still an orphan: a commit can't attach an upload past the cutoff (bodies.ts ATTACH_MS).
     const gone = orphans.length === 0 ? [] : await ctx.db.batch(orphans.map((row) => ctx.db.prepare(`DELETE FROM "_storage" WHERE "_id" = ? AND ${ORPHAN} RETURNING "_id"`).bind(row._id)));
-    const last = found.results.at(-1);
-    if (found.results.length >= page.numItems && last !== undefined) ctx.effects?.push({ name: "edit:sweepUploads", args: { cutoff, paginationOpts: { numItems: PAGE, cursor: last._id } } });
+    const last = orphans.at(-1);
+    if (orphans.length >= page.numItems && last !== undefined) ctx.effects?.push({ name: "edit:sweepUploads", args: { cutoff, paginationOpts: { numItems: PAGE, cursor: JSON.stringify([last._creationTime, last._id]) } } });
     return { removed: gone.filter((result) => result.results.length > 0).length };
   },
 };

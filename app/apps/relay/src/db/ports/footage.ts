@@ -3,7 +3,7 @@ import { stringify } from "../cjson";
 import type { Port, PortCtx } from "../port-kit";
 import { queueCleanup } from "./cleanup";
 import { CLEANUP_KIND, clearedMedia, due, footageOf, identities, lastActive, plan, registrySources, type RegistryRow, type SweepProject, type SweepScript } from "./footage-plan";
-import { docsOf, guard, retried, v, validate, versionSql, type Doc } from "./rows";
+import { docsOf, guard, retried, v, validate, type Doc } from "./rows";
 
 /**
  * The footage sweep on D1 (convex/footage.ts and footageSweep.ts, Sphe, Nov
@@ -18,9 +18,12 @@ import { docsOf, guard, retried, v, validate, versionSql, type Doc } from "./row
  * - `footage:clear` (internal mutation): all or none. Each planned project
  *   must still be as planned (same rev, still due, the same last activity);
  *   then its targets are queued for the relay's cleanup, its sources marked
- *   not ready, and what went recorded on its row. One batch, guarded on the
- *   versions of every table it read, so nothing that changed meanwhile is
- *   cleared on an old plan (the retry plans on what's there now).
+ *   not ready, and what went recorded on its row. One batch, guarded on each
+ *   planned project's row, Later mark and lease as read (their change-log
+ *   versions, or their absence), so nothing that changed meanwhile is cleared
+ *   on an old plan (the retry plans on what's there now), while a lease
+ *   renewed on another project, every few seconds across the team, doesn't
+ *   make it plan again.
  * - `footageSweep:run` (internal action) and `footage:sweep` (the action the
  *   relay calls): every project's body read from R2 one at a time (only
  *   what's planned on kept of each), the plan made, and cleared when the
@@ -113,20 +116,27 @@ type Planned = { projectId: string; rev: number; lastActive: number; media: unkn
 const clearedMediaArg = v.object({ id: v.string(), name: v.string(), key: v.string(), size: v.number(), source: v.object({ kind: v.string(), id: v.string(), url: v.optional(v.string()) }) });
 const plannedArg = v.object({ projectId: v.string(), rev: v.number(), lastActive: v.number(), media: v.array(clearedMediaArg), targets: v.array(v.string()), sources: v.array(v.string()), freedBytes: v.number() });
 
-/** The tables `clear` decides on: a change to any of them between its reads and its write makes it plan again. */
-const DECIDES = ["editProjects", "editLater", "editLocks"];
+/** The first row of `table` where `field` is the value, with its change-log version (null: never written since the log began). */
+const firstWithVersion = (table: string, field: string, columns: string) =>
+  `SELECT "_id", ${columns}, (SELECT max("seq") FROM "_changes" WHERE "tbl" = '${table}' AND "rowId" = "${table}"."_id") AS "version" FROM "${table}" WHERE "${field}" = ? ORDER BY "_creationTime", rowid LIMIT 1`;
+
+/** The same first row still, unchanged since read: one part of `clear`'s guard (the row, or its absence, as read). */
+const sameFirst = (table: string, field: string) => `(SELECT "_id" FROM "${table}" WHERE "${field}" = ? ORDER BY "_creationTime", rowid LIMIT 1) IS ? AND (SELECT max("seq") FROM "_changes" WHERE "tbl" = '${table}' AND "rowId" = ?) IS ?`;
+
+type Versioned = { _id: string; version: number | null };
 
 async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: number; why?: string }> {
   return retried(async () => {
-    const [versions] = await ctx.db.batch<Record<string, number | null>>([ctx.db.prepare(`SELECT ${DECIDES.map((table) => `${versionSql(table)} AS "${table}"`).join(", ")}`)]);
-    const read = versions.results[0]!;
     const now = ctx.now();
     const rows: ProjectDoc[] = [];
+    // What each planned project was judged on: its row, its Later mark and its lease, each as read (or absent).
+    const judged: D1Statement[] = [];
     for (const planned of projects) {
-      const [row] = docsOf<ProjectDoc>("editProjects", (await ctx.db.prepare('SELECT * FROM "editProjects" WHERE "projectId" = ? ORDER BY "_creationTime", rowid LIMIT 1').bind(planned.projectId).all()).results);
+      const found = await ctx.db.prepare(firstWithVersion("editProjects", "projectId", "*")).bind(planned.projectId).first<Record<string, unknown> & Versioned>();
+      const [row] = found === null ? [] : docsOf<ProjectDoc>("editProjects", [found]);
       if (!row || row.rev !== planned.rev) return { cleared: 0, why: `${planned.projectId} changed since` };
-      const later = await ctx.db.prepare('SELECT "done", "at" FROM "editLater" WHERE "key" = ? ORDER BY "_creationTime", rowid LIMIT 1').bind(`edit:${planned.projectId}`).first<{ done: number | null; at: number }>();
-      const lock = await ctx.db.prepare('SELECT "until" FROM "editLocks" WHERE "projectId" = ? ORDER BY "_creationTime", rowid LIMIT 1').bind(planned.projectId).first<{ until: number }>();
+      const later = await ctx.db.prepare(firstWithVersion("editLater", "key", '"done", "at"')).bind(`edit:${planned.projectId}`).first<Versioned & { done: number | null; at: number }>();
+      const lock = await ctx.db.prepare(firstWithVersion("editLocks", "projectId", '"until"')).bind(planned.projectId).first<Versioned & { until: number }>();
       const project: SweepProject = {
         projectId: row.projectId,
         name: row.name,
@@ -141,6 +151,17 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
       };
       if (!due(project, now) || lastActive(project) !== planned.lastActive) return { cleared: 0, why: `${planned.projectId} is no longer due` };
       rows.push(row);
+      // One guard a project (D1 binds at most 100 values a statement): a change to any of these makes it plan again,
+      // as Convex's OCC would; a lease renewed on another project, or another mark set, doesn't.
+      judged.push(
+        guard(
+          ctx.db,
+          [sameFirst("editProjects", "projectId"), sameFirst("editLater", "key"), sameFirst("editLocks", "projectId")].join(" AND "),
+          ...[planned.projectId, found!._id, found!._id, found!.version],
+          ...[`edit:${planned.projectId}`, later?._id ?? null, later?._id ?? null, later?.version ?? null],
+          ...[planned.projectId, lock?._id ?? null, lock?._id ?? null, lock?.version ?? null],
+        ),
+      );
     }
     const writes: D1Statement[] = [];
     for (const target of new Set(projects.flatMap((one) => one.targets))) writes.push(await queueCleanup(ctx, CLEANUP_KIND, target));
@@ -150,7 +171,9 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
     for (const [at, planned] of projects.entries()) {
       writes.push(ctx.db.prepare('UPDATE "editProjects" SET "footageCleared" = ? WHERE "_id" = ?').bind(stringify({ at: now, media: planned.media, targets: planned.targets, freedBytes: planned.freedBytes }), rows[at]!._id));
     }
-    await ctx.db.batch([guard(ctx.db, DECIDES.map((table) => `${versionSql(table)} IS ?`).join(" AND "), ...DECIDES.map((table) => read[table] ?? null)), ...writes]);
+    // Nothing planned: nothing to write (Convex's loops run over nothing).
+    if (judged.length === 0 && writes.length === 0) return { cleared: 0 };
+    await ctx.db.batch([...judged, ...writes]);
     return { cleared: rows.length };
   });
 }

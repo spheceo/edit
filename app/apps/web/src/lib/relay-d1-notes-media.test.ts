@@ -157,11 +157,36 @@ describe("a write meeting another between its reads and its batch", () => {
     await seed("p-clear-raced");
     await seed("p-clear-calm");
     const commit = () => d1.db.prepare('UPDATE "editProjects" SET "rev" = 4.0 WHERE "projectId" = ?').bind("p-clear-raced").run();
-    expect(await valueOf(ctxOn(racing(d1.db, commit, 2)), "mutation", "footage:clear", { projects: [planned("p-clear-raced")] }, true)).toEqual({ cleared: 0, why: "p-clear-raced changed since" });
+    expect(await valueOf(ctxOn(racing(d1.db, commit)), "mutation", "footage:clear", { projects: [planned("p-clear-raced")] }, true)).toEqual({ cleared: 0, why: "p-clear-raced changed since" });
     expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "target" = ?').bind("edit/originals/drive/p-clear-raced.mp4").first()).toBeNull();
     expect(await d1.db.prepare('SELECT "footageCleared" FROM "editProjects" WHERE "projectId" = ?').bind("p-clear-raced").first()).toEqual({ footageCleared: null });
     expect(await valueOf(ctxOn(d1.db), "mutation", "footage:clear", { projects: [planned("p-clear-calm")] }, true)).toEqual({ cleared: 1 });
     expect(await d1.db.prepare('SELECT "kind" FROM "cleanup" WHERE "target" = ?').bind("edit/originals/drive/p-clear-calm.mp4").first()).toEqual({ kind: "edit-footage" });
+    // Guarded on each planned project's own rows: a lease renewed on another project, or a project marked Done
+    // meanwhile, doesn't send it round again; its own lease taken does (and then it's no longer due).
+    await seed("p-clear-busy");
+    await seed("p-clear-leased");
+    const elsewhere = await put(d1.db, "editLocks", { projectId: "p-elsewhere", holder: "JJ's Mac", token: "t", until: NOW + 60_000 });
+    let batches = 0;
+    const counted: D1 = { prepare: (sql) => d1.db.prepare(sql), exec: (sql) => d1.db.exec(sql), batch: (statements) => (batches++, d1.db.batch(statements)) };
+    const renew = async () => {
+      await d1.db.prepare('UPDATE "editLocks" SET "until" = ? WHERE "_id" = ?').bind(NOW + 120_000, elsewhere).run();
+      await put(d1.db, "editLater", { key: "edit:p-other-done", done: true, at: NOW, by: { sub: "person-s", name: "Sphe" } });
+    };
+    expect(await valueOf(ctxOn(racing(counted, renew)), "mutation", "footage:clear", { projects: [planned("p-clear-busy")] }, true)).toEqual({ cleared: 1 });
+    expect(batches).toBe(1);
+    const take = () => put(d1.db, "editLocks", { projectId: "p-clear-leased", holder: "JJ's Mac", token: "t", until: NOW + 60_000 });
+    expect(await valueOf(ctxOn(racing(d1.db, take)), "mutation", "footage:clear", { projects: [planned("p-clear-leased")] }, true)).toEqual({ cleared: 0, why: "p-clear-leased is no longer due" });
+    expect(await d1.db.prepare('SELECT "footageCleared" FROM "editProjects" WHERE "projectId" = ?').bind("p-clear-leased").first()).toEqual({ footageCleared: null });
+  });
+
+  it("putMedia: another field changed meanwhile is planned on again, so the row answered is the row written", async () => {
+    const source = "drive:race0002";
+    await valueOf(ctxOn(d1.db), "mutation", "edit:putMedia", { source, name: "Clip.mp4", originalKey: "edit/originals/drive/race0002.mp4", size: 10, caller: EDITOR });
+    const rename = () => valueOf(ctxOn(d1.db), "mutation", "edit:putMedia", { source, name: "Renamed.mp4", caller: EDITOR });
+    const value = await valueOf(ctxOn(racing(d1.db, rename)), "mutation", "edit:putMedia", { source, proxyKey: "edit/proxies/drive/race0002.mp4", proxyReady: true, caller: EDITOR });
+    expect(value).toMatchObject({ source, name: "Renamed.mp4", proxyKey: "edit/proxies/drive/race0002.mp4", proxyReady: true });
+    expect(await d1.db.prepare('SELECT "name", "proxyReady" FROM "editMedia" WHERE "source" = ?').bind(source).first()).toEqual({ name: "Renamed.mp4", proxyReady: 1 });
   });
 
   it("projectsPage:archive: a lease taken meanwhile refuses it", async () => {
@@ -211,7 +236,7 @@ describe("the upload sweep on D1", () => {
     const effects: Effect[] = [];
     const deleted: { key: string; rowThere: boolean }[] = [];
     expect(await valueOf(ctxOn(d1.db, { files: bytes(deleted), effects }), "mutation", "edit:sweepUploads", { paginationOpts: { numItems: 2, cursor: null } }, true)).toEqual({ removed: 2 });
-    expect(effects).toEqual([{ name: "edit:sweepUploads", args: { cutoff: NOW - DAY, paginationOpts: { numItems: 200, cursor: ids[1] } } }]);
+    expect(effects).toEqual([{ name: "edit:sweepUploads", args: { cutoff: NOW - DAY, paginationOpts: { numItems: 200, cursor: JSON.stringify([NOW - 2 * DAY + 1, ids[1]]) } } }]);
     // 201 orphans: two pages of 200, all of them gone in one run.
     await d1.db.prepare('DELETE FROM "_storage"').run();
     for (let at = 0; at < 201; at += 50) {
@@ -221,6 +246,20 @@ describe("the upload sweep on D1", () => {
     expect(await d1Backend(d1.db, null, bytes(deleted)).sweepUploads()).toEqual({ removed: 201 });
     expect(deleted).toHaveLength(201);
     expect(deleted.every((one) => one.rowThere)).toBe(true);
+  }, 60_000);
+
+  it("pages only orphans: bodies kept, however many, never starve the sweep of the orphans after them", async () => {
+    // More kept bodies (attached by D1 commits) than a page, older than every orphan.
+    for (let at = 0; at < 250; at += 50) {
+      await Promise.all(Array.from({ length: Math.min(50, 250 - at) }, (_, i) => upload(1_000 + at + i, { projectId: "p1", attachedAt: 1_000, uploadedBy: "person-s" })));
+    }
+    const orphans = [await upload(5_000), await upload(5_001)];
+    const deleted: { key: string; rowThere: boolean }[] = [];
+    expect(await valueOf(ctxOn(d1.db, { files: bytes(deleted) }), "mutation", "edit:sweepUploads", { paginationOpts: { numItems: 200, cursor: null } }, true)).toEqual({ removed: 2 });
+    expect(deleted.map((one) => one.key)).toEqual(orphans.map(bodyKey));
+    // A cursor that isn't this port's (Convex's, from before the switch) starts over.
+    expect(await valueOf(ctxOn(d1.db, { files: bytes(deleted) }), "mutation", "edit:sweepUploads", { paginationOpts: { numItems: 200, cursor: "convex-cursor" } }, true)).toEqual({ removed: 0 });
+    expect(await d1.db.prepare('SELECT count(*) AS "n" FROM "_storage"').first()).toEqual({ n: 250 });
   }, 60_000);
 });
 

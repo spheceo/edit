@@ -335,3 +335,50 @@ export async function mayLater(source: Source, caller: Caller, key: string): Pro
   if (kind === "card") return mayIdeas(caller);
   return false;
 }
+
+/** A table's first row for each of these ids (Convex's `.unique()` on the id's index), read 90 at a time (D1 binds at most 100 values). */
+async function firstRows<T extends { id: string }>(db: D1, table: string, idField: string, columns: string, ids: string[]): Promise<Map<string, T>> {
+  const found = new Map<string, T>();
+  for (let at = 0; at < ids.length; at += BIND_CHUNK) {
+    const some = ids.slice(at, at + BIND_CHUNK);
+    const rows = await db.prepare(`SELECT "${idField}" AS "id", ${columns} FROM "${table}" WHERE "${idField}" IN (${some.map(() => "?").join(", ")}) ORDER BY "_creationTime", rowid`).bind(...some).all<T>();
+    for (const row of rows.results) if (!found.has(row.id)) found.set(row.id, row);
+  }
+  return found;
+}
+
+const parsed = (text: string | null): unknown => (text === null ? null : JSON.parse(text));
+
+/**
+ * `mayLater` for many keys at once on D1 (Home's list): each key judged as `mayLater` judges it (convex/access.ts,
+ * word for word: a project not in the cloud is anyone's, a script deleted or not there is judged as none, an idea
+ * deleted or not there by working on ideas at all), the rows they name read a few at a time, not one query per key.
+ */
+export async function laterJudge(db: D1, caller: Caller, keys: string[]): Promise<(key: string) => boolean> {
+  if (caller.admin) return () => true;
+  const split = (key: string) => {
+    const at = key.indexOf(":");
+    return { kind: key.slice(0, at), id: key.slice(at + 1) };
+  };
+  const idsOf = (kind: string) => [...new Set(keys.map(split).filter((one) => one.kind === kind).map((one) => one.id))];
+  const projects = await firstRows<{ id: string; summary: string }>(db, "editProjects", "projectId", '"summary"', idsOf("edit"));
+  const scripts = await firstRows<{ id: string; summary: string; deletedAt: number | null }>(db, "writerScripts", "scriptId", '"summary", "deletedAt"', idsOf("script"));
+  const ideas = await firstRows<{ id: string; workspace: string | null; summary: string | null; deletedAt: number | null }>(db, "ideas", "ideaId", '"workspace", "summary", "deletedAt"', idsOf("idea"));
+  return (key) => {
+    const { kind, id } = split(key);
+    if (kind === "edit") {
+      const row = projects.get(id);
+      return row === undefined || mayWork(caller, shapeOf(parsed(row.summary)));
+    }
+    if (kind === "script") {
+      const row = scripts.get(id);
+      return mayReadScript(caller, row === undefined || row.deletedAt !== null ? undefined : parsed(row.summary));
+    }
+    if (kind === "idea") {
+      const row = ideas.get(id);
+      return row === undefined || row.deletedAt !== null ? mayIdeas(caller) : mayIdeaOf(caller, row.workspace, parsed(row.summary));
+    }
+    if (kind === "card") return mayIdeas(caller);
+    return false;
+  };
+}

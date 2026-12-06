@@ -1,4 +1,4 @@
-import { forbidden, mayLater } from "../access";
+import { forbidden, laterJudge, mayLater } from "../access";
 import { callerOf, fail, newRowId, type Port, type PortCaller } from "../port-kit";
 import { callerArg, creatorFields, docsOf, insertDoc, keptCreator, setOf, shownCreator, v, validate, type Creator, type Doc } from "./rows";
 
@@ -14,8 +14,10 @@ import { callerArg, creatorFields, docsOf, insertDoc, keptCreator, setOf, shownC
  *   the same key at once leave one row, the later one's (the row keeps its id
  *   and creation time, as a replace does).
  * - `clearLater` deletes the key's row and says whether there was one.
- * - The list is in creation order (Convex's default), the newest 2000 rows'
- *   worth, left without what the caller may not see.
+ * - The list is in creation order (Convex's default), the first 2000 rows,
+ *   left without what the caller may not see (`laterJudge`: the same check as
+ *   `mayLater`, the projects, scripts and ideas it names read 90 at a time, not
+ *   one query per row: Home polls this list).
  *
  * Scenarios: scripts/d1/scenarios/later.ts.
  */
@@ -40,8 +42,8 @@ const listLater: Port = {
     validate(args, { caller: callerArg });
     const caller = callerOf(args);
     const all = docsOf<LaterDoc>("editLater", (await ctx.db.prepare('SELECT * FROM "editLater" ORDER BY "_creationTime", rowid LIMIT ?').bind(LATER_LIMIT).all()).results);
-    const rows: LaterDoc[] = [];
-    for (const row of all) if (!caller || (await mayLater(ctx.db, caller, row.key))) rows.push(row);
+    const sees = caller ? await laterJudge(ctx.db, caller, all.map((row) => row.key)) : () => true;
+    const rows = all.filter((row) => sees(row.key));
     return rows.map((row) => ({ key: row.key, until: row.until ?? null, done: row.done === true, at: row.at, by: shownCreator(row.by) }));
   },
 };

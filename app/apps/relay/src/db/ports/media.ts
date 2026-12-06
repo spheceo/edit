@@ -2,7 +2,7 @@ import { forbidden, needProject, NO_FOOTAGE, usesFootage } from "../access";
 import type { D1, D1Statement } from "../d1";
 import { callerOf, fail, newRowId, type Port } from "../port-kit";
 import { CLEANUP_KIND, targetsOf } from "./footage-plan";
-import { callerArg, docOf, docsOf, guard, insertDoc, retried, setOf, v, validate, type Doc } from "./rows";
+import { callerArg, docOf, docsOf, guard, insertDoc, retried, rowVersionSql, setOf, v, validate, type Doc } from "./rows";
 
 /**
  * Edit's footage registry on D1 (convex/edit.ts, "media"): `edit:getMedia`,
@@ -14,8 +14,10 @@ import { callerArg, docOf, docsOf, guard, insertDoc, retried, setOf, v, validate
  * - `putMedia` creates and updates separately, as Convex: a source not yet
  *   registered needs `name`, `originalKey` and `size` (ready flags false); a
  *   known one takes only the fields given. Each is one guarded batch (the
- *   source still absent, or its keys as read), so two Macs registering one
- *   source at once make one row, and the other's write becomes an update.
+ *   source still absent, or its row unchanged since read: its change-log
+ *   version), so two Macs registering one source at once make one row, the
+ *   other's write becomes an update, and the row answered is the row written
+ *   (another field changed meanwhile is planned on again, as Convex retries).
  * - A file marked ready again drops the footage sweep's deletions still
  *   waiting for its keys (`keepFootage`), in the same batch: a restore is
  *   never followed by the cleanup deleting what it put back.
@@ -109,6 +111,9 @@ const mediaFields = {
 
 type MediaFields = Partial<Pick<MediaDoc, "name" | "originalKey" | "originalReady" | "proxyKey" | "proxyReady" | "size" | "duration">>;
 
+/** A registry row's version in the change log (null: never written since the log began), read beside the row. */
+const MEDIA_VERSION = `(SELECT max("seq") FROM "_changes" WHERE "tbl" = 'editMedia' AND "rowId" = "editMedia"."_id")`;
+
 const putMedia: Port = {
   kind: "mutation",
   async run(ctx, args) {
@@ -118,16 +123,17 @@ const putMedia: Port = {
     const key = label(source as string, "source");
     const fields = Object.fromEntries(Object.entries(given).filter(([, value]) => value !== undefined)) as MediaFields;
     return retried(async () => {
-      const row = await mediaOf(ctx.db, key);
+      const found = await ctx.db.prepare(`SELECT *, ${MEDIA_VERSION} AS "version" FROM "editMedia" WHERE "source" = ? ORDER BY "_creationTime", rowid LIMIT 1`).bind(key).first<Record<string, unknown> & { version: number | null }>();
+      const row = found === null ? null : docOf<MediaDoc>("editMedia", found);
       const now = ctx.now();
-      if (row) {
+      if (row && found) {
         const set = setOf("editMedia", { ...fields, updatedAt: now });
         const merged = { ...row, ...fields, updatedAt: now };
         // Fetched again (a restore, or a new import of footage the sweep cleared): its deletions still waiting are dropped.
         const kept = fields.originalReady === true || fields.proxyReady === true ? keepFootage(ctx.db, sourceTargets(merged)) : [];
         await ctx.db.batch([
-          // Planned on the row's keys as read (the targets kept are theirs).
-          guard(ctx.db, 'EXISTS (SELECT 1 FROM "editMedia" WHERE "_id" = ? AND "originalKey" = ? AND "proxyKey" IS ?)', row._id, row.originalKey, row.proxyKey ?? null),
+          // Planned on the row as read (what's answered, and the targets kept, are its).
+          guard(ctx.db, `EXISTS (SELECT 1 FROM "editMedia" WHERE "_id" = ?) AND ${rowVersionSql} IS ?`, row._id, "editMedia", row._id, found.version),
           ctx.db.prepare(`UPDATE "editMedia" SET ${set.sql} WHERE "_id" = ?`).bind(...set.values, row._id),
           ...kept,
         ]);

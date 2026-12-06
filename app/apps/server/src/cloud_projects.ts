@@ -1193,6 +1193,36 @@ export const remote = {
   },
 };
 
+/** What each project's body in the cloud names under its exports, by the revision read: read again only when it changed. */
+const exportsByRev = new Map<string, { rev: number; keys: ReadonlySet<string> }>();
+
+/**
+ * The keys under `edit/exports/` project `id`'s body in the cloud names (its effects' renders among them), so a render
+ * it still plays is never deleted for being old on this computer's list (effect_cloud.ts, #111): another computer may
+ * have saved it since. Empty for a project the cloud hasn't; null when it couldn't be read now. The body is fetched
+ * only when its revision changed.
+ */
+export async function exportsNamedInCloud(id: string): Promise<ReadonlySet<string> | null> {
+  if (!cloud.enabled()) return new Set();
+  try {
+    const meta = await remote.get(id);
+    if (meta === null || meta.bodyUrl === "") return new Set();
+    const known = exportsByRev.get(id);
+    if (known?.rev === meta.rev) return known.keys;
+    const text = JSON.stringify(await remote.download(meta.bodyUrl));
+    // As the relay's sweep reads a body (r2_sweep.ts `projectRefs`): a preview's address names its key URL-escaped.
+    const unescaped = text.replace(/%([0-9A-Fa-f]{2})/gu, (_all, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+    const keys = new Set<string>();
+    for (const [key] of `${text}\n${unescaped}`.matchAll(/edit\/exports\/[^"\\\n?&]+/gu)) keys.add(key);
+    if (exportsByRev.size > 200) exportsByRev.clear();
+    exportsByRev.set(id, { rev: meta.rev, keys });
+    return keys;
+  } catch (error) {
+    diag.warn("cloud", `${id}: its body in the cloud wasn't read: ${diag.messageOf(error)}`);
+    return null;
+  }
+}
+
 /** The holder of a lease that hasn't run out by this machine's clock. */
 export function liveHolder(lock: unknown): string | null {
   const until = asU64(field(lock, "until"));

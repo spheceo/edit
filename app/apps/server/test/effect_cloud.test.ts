@@ -1,7 +1,7 @@
 // Edit V2's effect renders kept to what an edit can use (effect_cloud.ts):
 // two in the cloud an effect, one copy on the disk, none for what's gone.
 
-import { expect, spyOn, test } from "bun:test";
+import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,15 @@ function home(): string {
 function appAt(dir: string) {
   return { store: { home: dir, cacheDir: () => join(dir, "cache") } } as never;
 }
+
+// Nothing named by the project unless a test says (effects.ts sets the real one: the project's body here and in the cloud).
+const stillNamed = effectCloud.hooks.stillNamed;
+beforeEach(() => {
+  effectCloud.hooks.stillNamed = async () => new Set();
+});
+afterAll(() => {
+  effectCloud.hooks.stillNamed = stillNamed;
+});
 
 test("a render's key is its project's own, which only that project's renders match", () => {
   const key = effectCloud.keyOf("p1-2", "call-map-a-0123456789ab.mp4");
@@ -228,5 +237,53 @@ test("the render in use before a swap is kept beside the new one, never pushed o
   } finally {
     effectCloud.hooks.remove = before;
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// #111: mandalorian drew the BERSERK title card again under its own code and deleted the oldest render it knew, which
+// the cloud's body still played: the published project's title card answered 404.
+test("an old render the project's body still names stays in the cloud, and goes once nothing names it; one whose body can't be read waits", async () => {
+  const dir = home();
+  const app = appAt(dir);
+  const removed: string[][] = [];
+  const before = effectCloud.hooks.remove;
+  effectCloud.hooks.remove = async (keys) => void removed.push(keys);
+  try {
+    const key = (n: number) => effectCloud.keyOf("p1", `title-card-${String(n).padStart(12, "0")}.mp4`);
+    let named: ReadonlySet<string> | null = new Set([key(1)]);
+    effectCloud.hooks.stillNamed = async () => named;
+    await effectCloud.inUse(app, "p1", "title-card", key(1));
+    await effectCloud.inUse(app, "p1", "title-card", key(2));
+    await effectCloud.inUse(app, "p1", "title-card", key(3));
+    expect(removed).toEqual([]);
+    // The cloud unreachable: nothing goes.
+    named = null;
+    await effectCloud.inUse(app, "p1", "title-card", key(4));
+    expect(removed).toEqual([]);
+    // Its body moved on: the old ones go, still the newest two kept.
+    named = new Set([key(4)]);
+    await effectCloud.inUse(app, "p1", "title-card", key(5));
+    expect(removed).toEqual([[key(1), key(2), key(3)]]);
+  } finally {
+    effectCloud.hooks.remove = before;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the render keys a project's body in the cloud names are read from it, again only when its revision changed", async () => {
+  const { MockServer } = await import("./mocks/server.ts");
+  const { exportsNamedInCloud } = await import("../src/cloud_projects.ts");
+  const mock = MockServer.start();
+  const restore = mock.useEnv({ EDIT_RELAY_TOKEN: "cloud-token" });
+  try {
+    expect(await exportsNamedInCloud("p7")).toEqual(new Set());
+    const render = "edit/exports/p7/effect-title-card-f8de6b01aa38.mp4";
+    mock.cloud.convex.saveElsewhere({ id: "p7", name: "BERSERK", media: [{ id: "m1", effect: "title-card", path: `http://127.0.0.1:7700/api/cloud/preview?key=${encodeURIComponent(render)}`, cloud: { original: render, proxy: render } }] }, "kenobi");
+    expect(await exportsNamedInCloud("p7")).toEqual(new Set([render]));
+    mock.cloud.convex.saveElsewhere({ id: "p7", name: "BERSERK", media: [] }, "kenobi");
+    expect(await exportsNamedInCloud("p7")).toEqual(new Set());
+  } finally {
+    restore();
+    mock.stop();
   }
 });

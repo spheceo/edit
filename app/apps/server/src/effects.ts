@@ -1640,6 +1640,28 @@ export function forCloud(home: string, id: string, project: Project): Project {
 cloudProjects.hooks.outgoing = (app, id, project) => forCloud(app.store.home, id, project);
 
 /**
+ * Every render key project `id` still names, so none of them is deleted for being old on this computer's list
+ * (effect_cloud.ts `inUse`, #111): its body here, what's sent the cloud in place of a clear still (`forCloud`), and the
+ * cloud's own body (another computer may have saved it since); null when the cloud's couldn't be read.
+ */
+effectCloud.hooks.stillNamed = async (app, id) => {
+  const named = new Set<string>();
+  const add = (media: Media) => {
+    for (const key of [media.cloud?.original, media.cloud?.proxy]) if (typeof key === "string") named.add(key);
+  };
+  const live = app.store.get(id);
+  if (live !== null) for (const media of forCloud(app.store.home, id, live.project).media) add(media);
+  for (const render of Object.values(readKept(app.store.home)[id] ?? {})) {
+    const key = render.cloud?.original;
+    if (typeof key === "string") named.add(key);
+  }
+  const there = await cloudProjects.exportsNamedInCloud(id);
+  if (there === null) return null;
+  for (const key of there) named.add(key);
+  return named;
+};
+
+/**
  * A picture of the project's put into an effect's folder, where its page can
  * load it (the page reaches nothing outside the folder): a photo as it is, or
  * the frame of a video at `time`. Answers the file's name beside scene.html

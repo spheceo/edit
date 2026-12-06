@@ -19,6 +19,15 @@
 // ones it knows of (`<home>/cloud/effect-renders.json`) and the render each
 // new one replaced (said by effects.ts, whichever computer made it). A
 // deleted project's go with it.
+//
+// Never one the project still names (#111): its body here, what this computer
+// sends the cloud in place of a clear still (effects.ts `forCloud`), and the
+// cloud's own body, which another computer may have saved since. On Dec 4–6
+// mandalorian drew When GOOD Cops Go BERSERK's title card again three times
+// under its own code and deleted the oldest it knew, f8de6b01aa38, which the
+// cloud's body still played: the published project's title card answered 404
+// to the agent learning the channel's titles from it. A render the cloud's
+// body can't be read for stays on the list, tried again with the next.
 
 import fs from "node:fs";
 
@@ -35,8 +44,14 @@ export const KEPT = 2;
 
 type Known = Record<string, Record<string, string[]>>;
 
-/** Seams for tests. */
-export const hooks = { remove: (keys: string[]): Promise<void> => cloud.remove(keys) };
+/**
+ * Seams: the delete, and every render key `project` still names (here, in what's sent in place of a clear still, and
+ * in the cloud's body: effects.ts sets it), null when that can't be told now (the cloud unreachable).
+ */
+export const hooks = {
+  remove: (keys: string[]): Promise<void> => cloud.remove(keys),
+  stillNamed: async (_app: App, _project: string): Promise<ReadonlySet<string> | null> => new Set<string>(),
+};
 
 const fileOf = (home: string) => join(home, "cloud", "effect-renders.json");
 
@@ -107,7 +122,16 @@ export function inUse(app: App, project: string, name: string, key: string): Pro
     write(home, known);
     const old = list.slice(0, Math.max(0, list.length - KEPT));
     if (old.length === 0) return;
-    await retire(app, project, old);
+    // One the project still names stays (on the list, so it goes once nothing does).
+    const named = await hooks.stillNamed(app, project).catch(() => null);
+    if (named === null) {
+      diag.warn("effects", `${project}: ${old.length} old render(s) kept in the cloud for now: whether its body still names them couldn't be read`);
+      return;
+    }
+    const unnamed = old.filter((one) => !named.has(one));
+    if (unnamed.length < old.length) diag.info("effects", `${project}: ${old.length - unnamed.length} old render(s) kept in the cloud: its body still names them`);
+    if (unnamed.length === 0) return;
+    await retire(app, project, unnamed);
   });
   chain = work.catch(() => undefined);
   return work;

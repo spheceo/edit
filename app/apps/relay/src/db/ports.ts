@@ -1,5 +1,8 @@
 import { uploadUrlPort } from "./bodies";
 import { ArgsError, PortError, type Port, type PortCtx } from "./port-kit";
+import { channelInternalPorts, channelPorts } from "./ports/channels";
+import { groupPorts } from "./ports/groups";
+import { libraryInternalPorts, libraryPorts } from "./ports/library";
 import { seenPorts } from "./ports/seen";
 
 /**
@@ -15,7 +18,14 @@ import { seenPorts } from "./ports/seen";
  */
 
 /** The ported functions, by Convex name. */
-export const PORTS = new Map<string, Port>([...seenPorts, uploadUrlPort]);
+export const PORTS = new Map<string, Port>([...seenPorts, uploadUrlPort, ...libraryPorts, ...channelPorts, ...groupPorts]);
+
+/**
+ * Convex's internal functions, ported: what `npx convex run` ran (the library reset, a skill set where Edit is made,
+ * a channel's key moved). Never reachable from Edit (not in `PORTS`): an admin runs them on D1 through
+ * `/v1/admin/run` (index.ts), as `answerOf(path, "mutation", ctx, args, INTERNAL_PORTS)`.
+ */
+export const INTERNAL_PORTS = new Map<string, Port>([...libraryInternalPorts, ...channelInternalPorts]);
 
 /** The relay's forwarded functions that have no port yet: while any is left, the backend can't be D1. */
 export function missingPorts(callable: Iterable<string>): string[] {
@@ -27,8 +37,8 @@ export function missingPorts(callable: Iterable<string>): string[] {
  * `{status: "success", value}`, or `{status: "error", errorMessage,
  * errorData}` (a refusal's data; none for bad arguments).
  */
-export async function answerOf(path: string, kind: string, ctx: PortCtx, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const port = PORTS.get(path);
+export async function answerOf(path: string, kind: string, ctx: PortCtx, args: Record<string, unknown>, ports: Map<string, Port> = PORTS): Promise<Record<string, unknown>> {
+  const port = ports.get(path);
   if (port === undefined || port.kind !== kind) return { status: "error", errorMessage: `Could not find public function for '${path}'.` };
   try {
     return { status: "success", value: (await port.run(ctx, args)) ?? null };

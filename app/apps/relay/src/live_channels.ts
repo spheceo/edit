@@ -11,10 +11,15 @@
 // A group change moves teaching in the library (groups.ts), and prod's
 // function moves prod's. So once it went through there, the same move is made
 // in dev's own library (`groups:followLibrary`, called here with dev's
-// service token), so dev's teaching follows its channels.
+// service token), so dev's teaching follows its channels. It's made in the
+// store the backend state says answers (db/backend.ts): Convex, or D1's port
+// of it (db/ports/groups.ts); while frozen, in neither (Convex would refuse
+// the write), and it's logged as skipped.
 
 import type { Caller } from "./auth";
-import { actorOf, isObject, withoutToken, type CloudEnv } from "./cloud";
+import { actorOf, isObject, portCtx, withoutToken, type CloudEnv } from "./cloud";
+import { backendState } from "./db/backend";
+import { answerOf } from "./db/ports";
 
 export interface LiveChannelsEnv {
   /** The dev relay: the live relay's address, which holds the one channel list. */
@@ -101,10 +106,25 @@ export async function liveChannels(request: Request, route: string, body: Record
   return new Response(text, { status: answer.status, headers: { "content-type": answer.headers.get("content-type") ?? "application/json" } });
 }
 
-/** `groups:followLibrary` on this relay's own Convex; a failure is logged, never the caller's (prod's change went through). */
+/** `groups:followLibrary` in this relay's own store; a failure is logged, never the caller's (prod's change went through). */
 async function followHere(env: CloudEnv, follow: Record<string, unknown>, found: Caller): Promise<void> {
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) return;
   const actor = actorOf(found);
+  const backend = await backendState(env);
+  if (backend === "frozen") {
+    console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), skipped: "the backend is frozen" }));
+    return;
+  }
+  if (backend === "d1") {
+    if (env.DB === undefined) return;
+    try {
+      const answer = await answerOf("groups:followLibrary", "mutation", portCtx(env.DB, ""), { ...follow, ...(actor === null ? {} : { actor }) });
+      console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), store: "d1", status: answer.status, ...(answer.status === "success" ? { done: answer.value } : { error: (typeof answer.errorMessage === "string" ? answer.errorMessage : "").slice(0, 300) }) }));
+    } catch (error) {
+      console.log(JSON.stringify({ at: "channels", follow: Object.keys(follow), store: "d1", error: error instanceof Error ? error.message : String(error) }));
+    }
+    return;
+  }
+  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) return;
   try {
     const answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/mutation`, {
       method: "POST",

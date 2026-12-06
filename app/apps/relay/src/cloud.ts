@@ -586,7 +586,7 @@ export const bodyStore = (r2: R2): BodyStore => ({
 });
 
 /** A port's context live: D1, the clock, crypto, and where this relay is reached. */
-const portCtx = (db: D1, origin: string): PortCtx => ({ db, origin, now: () => Date.now(), random: (length) => crypto.getRandomValues(new Uint8Array(length)) });
+export const portCtx = (db: D1, origin: string): PortCtx => ({ db, origin, now: () => Date.now(), random: (length) => crypto.getRandomValues(new Uint8Array(length)) });
 
 async function convex(body: Record<string, unknown>, env: CloudEnv, found: Caller, origin: string): Promise<Response> {
   const kind = body.kind;

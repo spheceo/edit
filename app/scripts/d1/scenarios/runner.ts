@@ -6,7 +6,7 @@ import type { D1 } from "../../../apps/relay/src/db/d1";
 import { decode, encode } from "../../../apps/relay/src/db/ids";
 import { local } from "../../../apps/relay/src/db/local";
 import type { Effect, PortCaller, PortCtx } from "../../../apps/relay/src/db/port-kit";
-import { answerOf } from "../../../apps/relay/src/db/ports";
+import { answerOf, INTERNAL_PORTS } from "../../../apps/relay/src/db/ports";
 import { insertOf, lineOf, rowOf, SCHEMA } from "../../../apps/relay/src/db/rows";
 import { needAccounts } from "../paths";
 
@@ -52,6 +52,8 @@ export type Step = {
   /** Milliseconds since the step before (1000 when not said). */
   wait?: number;
   note?: string;
+  /** An internal function (what `npx convex run` ran, `/v1/admin/run` on D1): no service token, no caller. */
+  internal?: boolean;
 };
 
 export type Scenario = {
@@ -60,7 +62,9 @@ export type Scenario = {
   tables: string[];
   /** The first step's time (Date.now() is never read: the same every run). */
   start?: number;
-  /** Rows there before the first step, by table (Convex's fields only). */
+  /** Stored files there before the seeds (`_storage`, named by `seeded("_storage", n)`, as a project's `body`): each one's text. */
+  stored?: string[];
+  /** Rows there before the first step, by table (Convex's fields only; `seeded()` names a row seeded before it). */
   seed?: Record<string, Record<string, unknown>[]>;
   steps: Step[];
 };
@@ -119,7 +123,25 @@ const timesOf = (s: Scenario) => {
   return s.steps.map((step, i) => (at += i === 0 ? 0 : (step.wait ?? 1000)));
 };
 
-const argsOf = (step: Step) => ({ ...(step.args ?? {}), ...(step.as === null ? {} : { caller: step.as }) });
+const REF = "\u0000seed:";
+
+/** A seed row's id, by table and order (1 the first), wherever a step names it (a person's `sub`, an argument): each side's own. */
+export const seeded = (table: string, n: number) => `${REF}${table}#${n}`;
+
+/** A step's arguments with each `seeded()` reference as this side's id. */
+function resolved(value: unknown, ids: Map<string, string[]>): unknown {
+  if (typeof value === "string" && value.startsWith(REF)) {
+    const [table, n] = value.slice(REF.length).split("#");
+    const id = ids.get(table!)?.[Number(n) - 1];
+    if (id === undefined) throw new Error(`No seeded ${table} #${n}.`);
+    return id;
+  }
+  if (Array.isArray(value)) return value.map((item) => resolved(item, ids));
+  if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolved(item, ids)]));
+  return value;
+}
+
+const argsOf = (step: Step, ids: Map<string, string[]>) => resolved({ ...(step.args ?? {}), ...(step.as === null ? {} : { caller: step.as }) }, ids) as Record<string, unknown>;
 
 const kindOf = (step: Step) => step.kind ?? (/:(list|get|count|read)/.test(step.call) ? "query" : "mutation");
 
@@ -160,9 +182,11 @@ export async function onConvex(s: Scenario): Promise<Run> {
   process.env.CONVEX_SERVICE_TOKEN = SERVICE_TOKEN;
   try {
     const t = convexTest(schema, modules);
+    const ids = new Map<string, string[]>();
+    for (const text of s.stored ?? []) ids.set("_storage", [...(ids.get("_storage") ?? []), await t.run((ctx) => ctx.storage.store(new Blob([text])))]);
     for (const [table, rows] of Object.entries(s.seed ?? {})) {
       await t.run(async (ctx) => {
-        for (const row of rows) await ctx.db.insert(table, row);
+        for (const row of rows) ids.set(table, [...(ids.get(table) ?? []), await ctx.db.insert(table, resolved(row, ids) as Record<string, unknown>)]);
       });
     }
     const outcomes: Outcome[] = [];
@@ -170,7 +194,7 @@ export async function onConvex(s: Scenario): Promise<Run> {
     for (const [i, step] of s.steps.entries()) {
       clock = times[i];
       const reference = makeFunctionReference(step.call);
-      const args = { ...argsOf(step), token: SERVICE_TOKEN };
+      const args = step.internal ? argsOf(step, ids) : { ...argsOf(step, ids), token: SERVICE_TOKEN };
       try {
         outcomes.push({ value: (await (kindOf(step) === "query" ? t.query(reference, args) : t.mutation(reference, args))) ?? null });
       } catch (error) {
@@ -195,7 +219,7 @@ export async function onConvex(s: Scenario): Promise<Run> {
   }
 }
 
-type ConvexCtx = { db: { insert(table: string, row: Record<string, unknown>): Promise<string>; query(table: string): { collect(): Promise<unknown[]> }; system: { query(table: string): { collect(): Promise<unknown[]> } } } };
+type ConvexCtx = { storage: { store(blob: Blob): Promise<string> }; db: { insert(table: string, row: Record<string, unknown>): Promise<string>; query(table: string): { collect(): Promise<unknown[]> }; system: { query(table: string): { collect(): Promise<unknown[]> } } } };
 type ConvexT = {
   run<T>(fn: (ctx: ConvexCtx) => Promise<T>): Promise<T>;
   query(reference: unknown, args: Record<string, unknown>): Promise<unknown>;
@@ -221,10 +245,33 @@ export async function onD1(s: Scenario): Promise<Run> {
     const tableOf = new Map([...numbers].map(([name, number]) => [number, name]));
     let clock = s.start ?? START;
     const ids = stream(`${s.name}:ids`);
+    const seededIds = new Map<string, string[]>();
+    // Seeds made as convex-test makes them: each stored file, then each table's rows, a transaction of its own, whose
+    // time is the clock's or just past the last commit's (a frozen clock moves a nanosecond a commit, rounded up to a
+    // millisecond), each row a thousandth of a millisecond after the last made.
+    let created = 0;
+    let lastCommit = 0n;
+    const transaction = () => {
+      const time = Math.max(clock, Number((lastCommit + 999_999n) / 1_000_000n));
+      const now = BigInt(clock) * 1_000_000n;
+      lastCommit = now > lastCommit ? now : lastCommit + 1n;
+      return time;
+    };
+    for (const text of s.stored ?? []) {
+      const id = encode(numbers.get("_storage")!, ids(16));
+      seededIds.set("_storage", [...(seededIds.get("_storage") ?? []), id]);
+      const time = transaction();
+      created = time <= created ? created + 0.001 : time;
+      await db.prepare('INSERT INTO "_storage" ("_id", "_creationTime", "sha256", "size", "contentType", "internalId", "key") VALUES (?, ?, ?, ?, NULL, ?, ?)').bind(id, created, "", text.length, id, `edit/projects/uploads/${id}`).run();
+    }
     for (const [table, rows] of Object.entries(s.seed ?? {})) {
       const home = homeOf(target, table);
+      const time = transaction();
       for (const row of rows) {
-        const { row: values, problems } = rowOf(table, stringify({ _id: encode(numbers.get(table)!, ids(16)), _creationTime: clock, ...row }));
+        const id = encode(numbers.get(table)!, ids(16));
+        seededIds.set(table, [...(seededIds.get(table) ?? []), id]);
+        created = time <= created ? created + 0.001 : time;
+        const { row: values, problems } = rowOf(table, stringify({ _id: id, _creationTime: created, ...(resolved(row, seededIds) as Record<string, unknown>) }));
         if (problems.length > 0) throw new Error(`${s.name}: a ${table} seed row doesn't fit: ${problems.join(", ")}`);
         const { sql, values: bound } = insertOf(table, values);
         await home.prepare(sql).bind(...bound).run();
@@ -237,7 +284,7 @@ export async function onD1(s: Scenario): Promise<Run> {
     for (const [i, step] of s.steps.entries()) {
       clock = times[i];
       try {
-        const answer = (await answerOf(step.call, kindOf(step), ctx, argsOf(step))) as { status: string; value?: unknown; errorMessage?: string; errorData?: unknown };
+        const answer = (await answerOf(step.call, kindOf(step), ctx, argsOf(step, seededIds), step.internal ? INTERNAL_PORTS : undefined)) as { status: string; value?: unknown; errorMessage?: string; errorData?: unknown };
         if (answer.status === "success") outcomes.push({ value: answer.value ?? null });
         else if (answer.errorData !== undefined) outcomes.push({ refused: answer.errorData });
         else if (answer.errorMessage?.startsWith("ArgumentValidationError")) outcomes.push({ badArgs: true });
@@ -259,13 +306,13 @@ export async function onD1(s: Scenario): Promise<Run> {
 
 const homeOf = (target: { db: D1; machines: D1 }, table: string) => (SCHEMA.tables[table].home === "machines" ? target.machines : target.db);
 
-/** Rows in the order they were made, `_creationTime` to the millisecond. */
+/** Rows in the order they were made (rows made in one millisecond too), then `_creationTime` to the millisecond. */
 function settle(rows: Run["rows"]): Run["rows"] {
   const out: Run["rows"] = {};
   for (const [table, list] of Object.entries(rows)) {
-    out[table] = list
-      .map((row) => ({ ...row, _creationTime: Math.floor(Number(row._creationTime)) }))
-      .sort((a, b) => (a._creationTime as number) - (b._creationTime as number) || canonical(a).localeCompare(canonical(b)));
+    out[table] = [...list]
+      .sort((a, b) => Number(a._creationTime) - Number(b._creationTime) || canonical(a).localeCompare(canonical(b)))
+      .map((row) => ({ ...row, _creationTime: Math.floor(Number(row._creationTime)) }));
   }
   return out;
 }

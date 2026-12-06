@@ -2,7 +2,7 @@ import { allow, budgetKey, burstKey, caller, KeysUnread, mayVoice, uncheckable, 
 import { exportDoc, listDocs } from "./docs";
 import { trelloCard, trelloCards } from "./trello";
 import { manifest } from "./manifest";
-import { cloud, emptyCleanups, r2Config, sweepFootage, type CloudEnv } from "./cloud";
+import { cloud, emptyCleanups, portCtx, r2Config, sweepFootage, type CloudEnv } from "./cloud";
 import { media, type EdgeCache } from "./media";
 import { makeIdleReport, noteRead, r2Lister, useRoute, type UseStorage } from "./footage_use";
 import { ideasRoute, mayIdeas, NO_IDEAS, youtubeCheck, youtubeSearch } from "./ideas";
@@ -14,9 +14,9 @@ import { google, mayUseDrive } from "./google";
 import { holdsAnyChannel, isAdmin } from "./authz";
 import { machinesRoute, type MachinesEnv } from "./machines";
 import { feedback, type FeedbackEnv } from "./feedback";
-import { backendRoute } from "./db/backend";
+import { backendRoute, backendState } from "./db/backend";
 import { forwardedFunctions } from "./db/forwarded";
-import { missingPorts } from "./db/ports";
+import { answerOf, INTERNAL_PORTS, missingPorts } from "./db/ports";
 import { ISOLATE_DAILY_SECONDS_PER_CLIENT, ISOLATE_DAILY_SECONDS_TOTAL, ISOLATE_MAX_BYTES, ISOLATE_MAX_SECONDS, ISOLATE_MIN_SECONDS, wavSeconds } from "./isolate";
 
 export { DriveToR2 } from "./jobs";
@@ -157,6 +157,20 @@ export default {
       if (found instanceof Response) return found;
       if (!isAdmin(found) || found.kind !== "person") return json(403, { error: "Only an admin reads or flips the backend." });
       return backendRoute(request, env, found.sub, missingPorts(forwardedFunctions()));
+    }
+    // The store's own functions on D1 (db/ports.ts INTERNAL_PORTS: the library reset, a skill set where Edit is made,
+    // a channel's key moved), as `npx convex run` runs them on Convex: an admin's, and only once D1 is the store.
+    if (url.pathname === "/v1/admin/run") {
+      const found = await allow(request, env, "use", "admin/run");
+      if (found instanceof Response) return found;
+      if (!isAdmin(found) || found.kind !== "person") return json(403, { error: "Only an admin runs the store's own functions." });
+      if (request.method !== "POST") return json(405, { error: "POST {path, args}." });
+      if (env.DB === undefined || (await backendState(env)) !== "d1") return json(409, { error: "Convex is the store: run it there (npx convex run)." });
+      const body = (await request.json().catch(() => null)) as { path?: unknown; args?: unknown } | null;
+      const args = body?.args ?? {};
+      if (typeof body?.path !== "string" || !INTERNAL_PORTS.has(body.path) || typeof args !== "object" || args === null || Array.isArray(args)) return json(400, { error: `Send {path, args}, path one of ${[...INTERNAL_PORTS.keys()].join(", ")}.` });
+      console.log(JSON.stringify({ run: body.path, by: found.sub }));
+      return json(200, await answerOf(body.path, "mutation", portCtx(env.DB, url.origin), args as Record<string, unknown>, INTERNAL_PORTS));
     }
     if (url.pathname.startsWith("/v1/cloud/")) return cloud(request, url, env, ctx);
     // The farm and remote support, as the person asking (machines.ts): calls, and the socket their live answers come on.

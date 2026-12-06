@@ -292,10 +292,10 @@ describe("reviews on D1, through the relay", () => {
     };
     const db: D1 = {
       prepare: (sql) => (sql.startsWith(prefix) ? watched(d1.db.prepare(sql)) : d1.db.prepare(sql)),
-      batch: (statements) => {
+      batch: ((statements: D1Statement[]) => {
         const read = d1.db.batch(statements.map((one) => inner.get(one) ?? one));
         return statements.some((one) => inner.has(one)) ? after(read) : read;
-      },
+      }) as D1["batch"],
       exec: (sql) => d1.db.exec(sql),
     };
     return { db, state };

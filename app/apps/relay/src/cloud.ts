@@ -809,6 +809,20 @@ const FOLDER_PREFIXES = ["edit/originals/", "edit/excerpts/", "edit/proxies/", "
 /** Deletes a run makes at most, inside a Worker's subrequests with the queue's own calls beside them. */
 const RUN_DELETES = 500;
 
+/** R2 calls a job makes at once: Workers keep six connections open at a time (more only wait), and a job is one invocation. */
+const R2_AT_ONCE = 6;
+
+/** `work` on every item, at most `limit` at once, the answers in the items' order; the first failure fails it all (as Promise.all). */
+export async function atMost<T, U>(limit: number, items: T[], work: (item: T) => Promise<U>): Promise<U[]> {
+  const out: U[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    for (let at = next++; at < items.length; at = next++) out[at] = await work(items[at]!);
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
 /**
  * Empties Edit's own entries from mamagi's cleanup queue (Sphe, Nov 11: old
  * review versions are retired when a new one is shared, and their files were
@@ -841,7 +855,7 @@ export async function emptyCleanups(env: CloudEnv): Promise<{ deleted: number; f
           if (!validPrefix(row.target) || row.target.split("/").length < 6 || !FOLDER_PREFIXES.some((prefix) => row.target.startsWith(prefix))) throw new Error("not a footage folder under edit/");
           const listed = await (await r2Fetch(r2, "GET", "", { "list-type": "2", prefix: row.target, "max-keys": String(Math.min(1000, RUN_DELETES - deleted)) })).text();
           const keys = [...listed.matchAll(/<Key>([\s\S]*?)<\/Key>/g)].map(([, key]) => unescapeXml(key!)).filter((key) => key.startsWith(row.target) && validKey(key));
-          await Promise.all(keys.map((key) => r2Fetch(r2, "DELETE", key, {}, { allow404: true })));
+          await atMost(R2_AT_ONCE, keys, (key) => r2Fetch(r2, "DELETE", key, {}, { allow404: true }));
           deleted += keys.length;
           if (keys.length === 0 && /<Contents>/.test(listed)) throw new Error("what's under it isn't Edit's footage");
           // More under it: left due, not settled, so the next listing carries on.
@@ -875,14 +889,16 @@ export async function sweepFootage(env: CloudEnv): Promise<unknown> {
   if (!r2 || backend === null) return null;
   const scripts = await backend.scripts();
   if (scripts === null) throw new Error("Writer's scripts couldn't be listed");
-  const writerShared: { scriptId: string; text: string }[] = [];
+  const wanted: { scriptId: string; key: string }[] = [];
   for (const script of scripts as { scriptId?: unknown; deletedAt?: unknown; files?: unknown }[]) {
     if (script.deletedAt !== null && script.deletedAt !== undefined) continue;
     for (const file of Array.isArray(script.files) ? (script.files as { name?: unknown; key?: unknown }[]) : []) {
       if (file.name !== "edit-shared.json" || typeof file.key !== "string" || !writerReadable(file.key)) continue;
-      writerShared.push({ scriptId: String(script.scriptId), text: (await (await r2Fetch(r2, "GET", file.key, {})).text()).slice(0, 200_000) });
+      wanted.push({ scriptId: String(script.scriptId), key: file.key });
     }
   }
+  // Read `R2_AT_ONCE` at a time (Dec 6: 148 of them, one after another), kept in the scripts' order.
+  const writerShared = await atMost(R2_AT_ONCE, wanted, async ({ scriptId, key }) => ({ scriptId, text: (await (await r2Fetch(r2, "GET", key, {})).text()).slice(0, 200_000) }));
   const answer = await backend.sweepFootage(writerShared);
   if (answer === undefined) throw new Error("mamagi's footage:sweep didn't answer");
   return answer;

@@ -149,6 +149,7 @@ describe("a write meeting another between its reads and its batch", () => {
   });
 
   it("footage:clear: a project committed meanwhile isn't cleared, one left alone is", async () => {
+    // footage:clear reads in one batch, then writes in another: the race lands between them (the second).
     const seed = async (projectId: string) => {
       await put(d1.db, "editProjects", { projectId, name: projectId, rev: 3, body: await put(d1.db, "_storage", { sha256: "x", size: 2n, contentType: "application/json", internalId: `i-${projectId}` }), bodySize: 2, updatedAt: NOW - 40 * DAY, updatedBy: "Sphe's Mac", summary: {} });
       await put(d1.db, "editLater", { key: `edit:${projectId}`, done: true, at: NOW - 40 * DAY, by: { sub: "person-s", name: "Sphe" } });
@@ -157,7 +158,7 @@ describe("a write meeting another between its reads and its batch", () => {
     await seed("p-clear-raced");
     await seed("p-clear-calm");
     const commit = () => d1.db.prepare('UPDATE "editProjects" SET "rev" = 4.0 WHERE "projectId" = ?').bind("p-clear-raced").run();
-    expect(await valueOf(ctxOn(racing(d1.db, commit)), "mutation", "footage:clear", { projects: [planned("p-clear-raced")] }, true)).toEqual({ cleared: 0, why: "p-clear-raced changed since" });
+    expect(await valueOf(ctxOn(racing(d1.db, commit, 2)), "mutation", "footage:clear", { projects: [planned("p-clear-raced")] }, true)).toEqual({ cleared: 0, why: "p-clear-raced changed since" });
     expect(await d1.db.prepare('SELECT 1 FROM "cleanup" WHERE "target" = ?').bind("edit/originals/drive/p-clear-raced.mp4").first()).toBeNull();
     expect(await d1.db.prepare('SELECT "footageCleared" FROM "editProjects" WHERE "projectId" = ?').bind("p-clear-raced").first()).toEqual({ footageCleared: null });
     expect(await valueOf(ctxOn(d1.db), "mutation", "footage:clear", { projects: [planned("p-clear-calm")] }, true)).toEqual({ cleared: 1 });
@@ -173,10 +174,11 @@ describe("a write meeting another between its reads and its batch", () => {
       await d1.db.prepare('UPDATE "editLocks" SET "until" = ? WHERE "_id" = ?').bind(NOW + 120_000, elsewhere).run();
       await put(d1.db, "editLater", { key: "edit:p-other-done", done: true, at: NOW, by: { sub: "person-s", name: "Sphe" } });
     };
-    expect(await valueOf(ctxOn(racing(counted, renew)), "mutation", "footage:clear", { projects: [planned("p-clear-busy")] }, true)).toEqual({ cleared: 1 });
-    expect(batches).toBe(1);
+    expect(await valueOf(ctxOn(racing(counted, renew, 2)), "mutation", "footage:clear", { projects: [planned("p-clear-busy")] }, true)).toEqual({ cleared: 1 });
+    // Its reads' batch and its write's: not sent round again.
+    expect(batches).toBe(2);
     const take = () => put(d1.db, "editLocks", { projectId: "p-clear-leased", holder: "JJ's Mac", token: "t", until: NOW + 60_000 });
-    expect(await valueOf(ctxOn(racing(d1.db, take)), "mutation", "footage:clear", { projects: [planned("p-clear-leased")] }, true)).toEqual({ cleared: 0, why: "p-clear-leased is no longer due" });
+    expect(await valueOf(ctxOn(racing(d1.db, take, 2)), "mutation", "footage:clear", { projects: [planned("p-clear-leased")] }, true)).toEqual({ cleared: 0, why: "p-clear-leased is no longer due" });
     expect(await d1.db.prepare('SELECT "footageCleared" FROM "editProjects" WHERE "projectId" = ?').bind("p-clear-leased").first()).toEqual({ footageCleared: null });
   });
 

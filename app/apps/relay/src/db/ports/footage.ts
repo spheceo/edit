@@ -49,14 +49,45 @@ export interface State {
   scripts: (Omit<SweepScript, "refs"> & { refs: string[]; shared: boolean })[];
 }
 
-const all = async <T>(ctx: PortCtx, table: string, limit: number) => docsOf<T>(table, (await ctx.db.prepare(`SELECT * FROM "${table}" ORDER BY "_creationTime", rowid LIMIT ?`).bind(limit).all()).results);
+/**
+ * What a run costs (the sweep is one cron invocation: Workers allow it 1,000 subrequests and 128 MB): the tables it
+ * reads whole are read a page at a time (`PAGE` rows: a page of thumbnails, up to 142 KB a row on prod, is a few MB,
+ * where 4,000 at once could be hundreds), each page's references taken and the page let go; every body's R2 key
+ * comes with the projects' read, the registry `BATCH` sources a statement, and `clear`'s reads one batch; the bodies
+ * are read from R2 `BODIES` at a time. On prod (Dec 6: 174 projects, 166 live scripts) that's about 20 D1 calls and
+ * the 174 body reads, where it was a D1 call a body, a registry source and a planned project's three reads.
+ */
+const PAGE = 100;
+const BODIES = 6;
+
+const rowsOf = async (ctx: PortCtx, table: string, limit: number, select = "*") => (await ctx.db.prepare(`SELECT ${select} FROM "${table}" ORDER BY "_creationTime", rowid LIMIT ?`).bind(limit).all()).results;
+const all = async <T>(ctx: PortCtx, table: string, limit: number) => docsOf<T>(table, await rowsOf(ctx, table, limit));
+
+/** `all`'s rows (the same ones, in its order), `PAGE` at a time: each page handed to `each`, then let go. */
+async function eachPage<T>(ctx: PortCtx, table: string, limit: number, each: (rows: T[]) => void): Promise<void> {
+  const order = (await ctx.db.prepare(`SELECT rowid AS "r" FROM "${table}" ORDER BY "_creationTime", rowid LIMIT ?`).bind(limit).all<{ r: number }>()).results.map((row) => row.r);
+  for (let at = 0; at < order.length; at += PAGE) {
+    const some = order.slice(at, at + PAGE);
+    const found = (await ctx.db.prepare(`SELECT *, rowid AS "_rowid" FROM "${table}" WHERE rowid IN (SELECT "value" FROM json_each(?))`).bind(JSON.stringify(some)).all()).results;
+    const byRowid = new Map<number, Record<string, unknown>>(found.map((row) => [row._rowid as number, row]));
+    // A row deleted since the first read is left out, as a read a moment later would.
+    each(docsOf<T>(table, some.map((rowid) => byRowid.get(rowid)).filter((row) => row !== undefined)));
+  }
+}
 
 /** Convex's `JSON.stringify(row)` of a document: its fields in the order Convex keeps them (`_id`, `_creationTime`, then the rest). */
 const textOf = (row: Doc) => JSON.stringify(row);
 
-async function state(ctx: PortCtx): Promise<State> {
+/** `footage:state`'s answer, and each project body's R2 key (by its `_storage` id; null: none) for the run. */
+async function gather(ctx: PortCtx): Promise<{ state: State; keys: Map<string, string | null> }> {
   const now = ctx.now();
-  const [rows, locks, later] = await Promise.all([all<ProjectDoc>(ctx, "editProjects", 4000), all<LockDoc>(ctx, "editLocks", 4000), all<LaterDoc>(ctx, "editLater", 4000)]);
+  const [found, locks, later] = await Promise.all([
+    rowsOf(ctx, "editProjects", 4000, '*, (SELECT "key" FROM "_storage" WHERE "_storage"."_id" = "editProjects"."body") AS "_bodyKey"'),
+    all<LockDoc>(ctx, "editLocks", 4000),
+    all<LaterDoc>(ctx, "editLater", 4000),
+  ]);
+  const rows = docsOf<ProjectDoc>("editProjects", found);
+  const keys = new Map(found.map((row) => [String(row.body), (row._bodyKey as string | null) ?? null]));
   const lockOf = new Map(locks.map((lock) => [lock.projectId, lock.until]));
   const doneAt = new Map(later.filter((row) => row.done === true && row.key.startsWith("edit:")).map((row) => [row.key.slice("edit:".length), row.at]));
   const scriptLater = new Map(later.filter((row) => row.key.startsWith("script:")).map((row) => [row.key.slice("script:".length), row]));
@@ -65,25 +96,32 @@ async function state(ctx: PortCtx): Promise<State> {
     for (const ref of identities(text)) if (!held.has(ref)) held.set(ref, who);
   };
   const scripts: State["scripts"] = [];
-  for (const row of await all<ScriptDoc>(ctx, "writerScripts", 4000)) {
-    if (row.deletedAt) continue;
-    const mark = scriptLater.get(row.scriptId);
-    scripts.push({
-      scriptId: row.scriptId,
-      title: row.title,
-      updatedAt: row.updatedAt,
-      laterAt: mark?.at ?? null,
-      done: mark?.done === true,
-      handoff: !!row.handoff,
-      refs: [...identities(textOf(row))],
-      shared: Array.isArray(row.files) && (row.files as { name?: unknown }[]).some((file) => file?.name === "edit-shared.json"),
-    });
-  }
-  for (const row of await all<Doc & { deletedAt?: number }>(ctx, "ideas", 4000)) if (!row.deletedAt) hold(textOf(row), "an idea");
-  for (const row of await all<Doc & { deletedAt?: number }>(ctx, "thumbnails", 4000)) if (!row.deletedAt) hold(textOf(row), "a thumbnail");
-  for (const row of await all<Doc & { deletedAt?: number }>(ctx, "thumbnailAssets", 4000)) if (!row.deletedAt) hold(textOf(row), "a thumbnail asset");
-  for (const row of await all<Doc>(ctx, "editNotes", 8000)) hold(textOf(row), "a note");
-  return {
+  await eachPage<ScriptDoc>(ctx, "writerScripts", 4000, (page) => {
+    for (const row of page) {
+      if (row.deletedAt) continue;
+      const mark = scriptLater.get(row.scriptId);
+      scripts.push({
+        scriptId: row.scriptId,
+        title: row.title,
+        updatedAt: row.updatedAt,
+        laterAt: mark?.at ?? null,
+        done: mark?.done === true,
+        handoff: !!row.handoff,
+        refs: [...identities(textOf(row))],
+        shared: Array.isArray(row.files) && (row.files as { name?: unknown }[]).some((file) => file?.name === "edit-shared.json"),
+      });
+    }
+  });
+  const holdLive = (who: string) => (page: (Doc & { deletedAt?: number })[]) => {
+    for (const row of page) if (!row.deletedAt) hold(textOf(row), who);
+  };
+  await eachPage(ctx, "ideas", 4000, holdLive("an idea"));
+  await eachPage(ctx, "thumbnails", 4000, holdLive("a thumbnail"));
+  await eachPage(ctx, "thumbnailAssets", 4000, holdLive("a thumbnail asset"));
+  await eachPage<Doc>(ctx, "editNotes", 8000, (page) => {
+    for (const row of page) hold(textOf(row), "a note");
+  });
+  const state: State = {
     now,
     projects: rows.map((row) => ({
       projectId: row.projectId,
@@ -100,13 +138,20 @@ async function state(ctx: PortCtx): Promise<State> {
     held: [...held],
     scripts,
   };
+  return { state, keys };
 }
 
+const state = async (ctx: PortCtx): Promise<State> => (await gather(ctx)).state;
+
+/** Each source's first registry row (none: left out), in the order asked, `BATCH` sources a statement. */
 async function registry(ctx: PortCtx, sources: string[]): Promise<RegistryRow[]> {
   const out: RegistryRow[] = [];
-  for (const source of sources) {
-    const row = await ctx.db.prepare('SELECT "source", "originalKey", "proxyKey", "size" FROM "editMedia" WHERE "source" = ? ORDER BY "_creationTime", rowid LIMIT 1').bind(source).first<{ source: string; originalKey: string; proxyKey: string | null; size: number }>();
-    if (row) out.push({ source: row.source, originalKey: row.originalKey, proxyKey: row.proxyKey ?? null, size: row.size });
+  for (let at = 0; at < sources.length; at += BATCH) {
+    const found = await ctx.db
+      .prepare('SELECT "m"."source", "m"."originalKey", "m"."proxyKey", "m"."size" FROM json_each(?) AS "j" JOIN "editMedia" AS "m" ON "m".rowid = (SELECT rowid FROM "editMedia" WHERE "source" = "j"."value" ORDER BY "_creationTime", rowid LIMIT 1) ORDER BY "j"."key"')
+      .bind(JSON.stringify(sources.slice(at, at + BATCH)))
+      .all<{ source: string; originalKey: string; proxyKey: string | null; size: number }>();
+    for (const row of found.results) out.push({ source: row.source, originalKey: row.originalKey, proxyKey: row.proxyKey ?? null, size: row.size });
   }
   return out;
 }
@@ -125,18 +170,32 @@ const sameFirst = (table: string, field: string) => `(SELECT "_id" FROM "${table
 
 type Versioned = { _id: string; version: number | null };
 
+/** Planned projects whose reads `clear` sends in one batch (three statements each). */
+const CLEAR_READS = 50;
+
 async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: number; why?: string }> {
   return retried(async () => {
     const now = ctx.now();
     const rows: ProjectDoc[] = [];
     // What each planned project was judged on: its row, its Later mark and its lease, each as read (or absent).
     const judged: D1Statement[] = [];
-    for (const planned of projects) {
-      const found = await ctx.db.prepare(firstWithVersion("editProjects", "projectId", "*")).bind(planned.projectId).first<Record<string, unknown> & Versioned>();
+    // Each planned project's row, Later mark and lease, read in one batch a chunk of projects (one moment's state).
+    const reads: (Record<string, unknown> | null)[][] = [];
+    for (let at = 0; at < projects.length; at += CLEAR_READS) {
+      const statements = projects.slice(at, at + CLEAR_READS).flatMap((planned) => [
+        ctx.db.prepare(firstWithVersion("editProjects", "projectId", "*")).bind(planned.projectId),
+        ctx.db.prepare(firstWithVersion("editLater", "key", '"done", "at"')).bind(`edit:${planned.projectId}`),
+        ctx.db.prepare(firstWithVersion("editLocks", "projectId", '"until"')).bind(planned.projectId),
+      ]);
+      const answers = await ctx.db.batch(statements);
+      for (let one = 0; one < answers.length; one += 3) reads.push([0, 1, 2].map((part) => answers[one + part]!.results[0] ?? null));
+    }
+    for (const [at, planned] of projects.entries()) {
+      const [found, laterRow, lockRow] = reads[at]! as [(Record<string, unknown> & Versioned) | null, (Versioned & { done: number | null; at: number }) | null, (Versioned & { until: number }) | null];
       const [row] = found === null ? [] : docsOf<ProjectDoc>("editProjects", [found]);
       if (!row || row.rev !== planned.rev) return { cleared: 0, why: `${planned.projectId} changed since` };
-      const later = await ctx.db.prepare(firstWithVersion("editLater", "key", '"done", "at"')).bind(`edit:${planned.projectId}`).first<Versioned & { done: number | null; at: number }>();
-      const lock = await ctx.db.prepare(firstWithVersion("editLocks", "projectId", '"until"')).bind(planned.projectId).first<Versioned & { until: number }>();
+      const later = laterRow;
+      const lock = lockRow;
       const project: SweepProject = {
         projectId: row.projectId,
         name: row.name,
@@ -182,22 +241,28 @@ async function clear(ctx: PortCtx, projects: Planned[]): Promise<{ cleared: numb
 async function run(ctx: PortCtx, writerShared: { scriptId: string; text: string }[]): Promise<unknown> {
   const files = ctx.files;
   if (files === undefined) throw new Error("The footage sweep reads project bodies from R2, which this relay can't reach.");
-  const found = await state(ctx);
+  const { state: found, keys } = await gather(ctx);
   const shared = new Map<string, string[]>();
   for (const { scriptId, text } of writerShared) shared.set(scriptId, [...(shared.get(scriptId) ?? []), ...identities(text)]);
   const scripts: SweepScript[] = found.scripts.map(({ shared: _shared, refs, ...script }) => ({ ...script, refs: new Set([...refs, ...(shared.get(script.scriptId) ?? [])]) }));
   const unseen = found.scripts.filter((script) => script.shared && !shared.has(script.scriptId));
-  const projects: SweepProject[] = [];
-  for (const { body, ...row } of found.projects) {
-    let footage = null;
-    try {
-      const stored = await ctx.db.prepare('SELECT "key" FROM "_storage" WHERE "_id" = ?').bind(body).first<{ key: string | null }>();
-      footage = footageOf((stored?.key ? await files.text(stored.key) : null) ?? "");
-    } catch {
-      footage = null;
+  // Each body read and let go, `BODIES` at a time, in the projects' order.
+  const projects: SweepProject[] = new Array(found.projects.length);
+  let next = 0;
+  const reader = async () => {
+    for (let at = next++; at < found.projects.length; at = next++) {
+      const { body, ...row } = found.projects[at]!;
+      let footage = null;
+      try {
+        const key = keys.get(body) ?? null;
+        footage = footageOf((key ? await files.text(key) : null) ?? "");
+      } catch {
+        footage = null;
+      }
+      projects[at] = { ...row, footage };
     }
-    projects.push({ ...row, footage });
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(BODIES, found.projects.length) }, reader));
   const sources = registrySources(projects, found.now);
   const rows: RegistryRow[] = [];
   for (let at = 0; at < sources.length; at += BATCH) rows.push(...(await registry(ctx, sources.slice(at, at + BATCH))));

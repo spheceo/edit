@@ -1,7 +1,7 @@
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
-import { emptyCleanups, forgetProjects, presign, sweepFootage, validKey, validPrefix, writerReadable } from "../../../relay/src/cloud";
+import { atMost, emptyCleanups, forgetProjects, presign, sweepFootage, validKey, validPrefix, writerReadable } from "../../../relay/src/cloud";
 import { forgetScripts } from "../../../relay/src/writer_cloud";
 import relay, { TranscriptionBudget, type Env } from "../../../relay/src/index";
 import { signed } from "../../../relay/src/transcribe_jobs";
@@ -723,6 +723,21 @@ describe("relay cloud endpoints", () => {
 });
 
 describe("relay cloud: Edit's queued files", () => {
+  it("runs a job's R2 calls a few at a time, answering in order (atMost)", async () => {
+    let running = 0;
+    let most = 0;
+    const answers = await atMost(6, Array.from({ length: 40 }, (_, i) => i), async (i) => {
+      most = Math.max(most, ++running);
+      await new Promise((done) => setTimeout(done, (i * 7) % 5));
+      running--;
+      return i * 2;
+    });
+    expect(most).toBe(6);
+    expect(answers).toEqual(Array.from({ length: 40 }, (_, i) => i * 2));
+    expect(await atMost(6, [], async () => 1)).toEqual([]);
+    await expect(atMost(2, [1, 2, 3], async (i) => (i === 2 ? Promise.reject(new Error("R2 500")) : i))).rejects.toThrow("R2 500");
+  });
+
   it("deletes what mamagi queued under edit/ and settles each, a failure settled with its error (Nov 11)", async () => {
     const settled: { id: string; error: string | null }[] = [];
     const deleted: string[] = [];

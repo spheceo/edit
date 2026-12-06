@@ -105,17 +105,24 @@ export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv,
   MAX_UPLOAD_BYTES: string;
 }
 
-/** The footage sweep's daily slot (wrangler.toml `crons`, both relays). Not exported: workerd takes every export of the entry as a handler, and `wrangler dev` refused a string. */
+/**
+ * The daily slots (wrangler.toml `crons`, both relays), each an invocation of its own, so each job has a Worker's
+ * 1,000 subrequests to itself: the footage sweep (an R2 read a project body and a live script's edit-shared.json:
+ * 322 on Dec 6), and the rest. Not exported: workerd takes every export of the entry as a handler, and `wrangler dev`
+ * refused a string.
+ */
 const FOOTAGE_SWEEP = "15 3 * * *";
+const DAILY = "45 3 * * *";
 
 const SCRIBE = "https://api.elevenlabs.io/v1/speech-to-text";
 const MODEL = "scribe_v3";
 
 export default {
   /**
-   * Every half hour (wrangler.toml `crons`): Edit's queued cloud files deleted (cloud.ts `emptyCleanups`); and once
-   * a day (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts), uploads no commit kept
-   * (`sweepUploads`, on D1 only) and the report of footage nobody has read in 14 days (footage_use.ts: a report only).
+   * Every half hour (wrangler.toml `crons`): Edit's queued cloud files deleted (cloud.ts `emptyCleanups`); once a day
+   * (FOOTAGE_SWEEP), the footage sweep (`sweepFootage`: mamagi's footage.ts); and once a day after it (DAILY), uploads
+   * no commit kept (`sweepUploads`, on D1 only) and the report of footage nobody has read in 14 days (footage_use.ts:
+   * a report only).
    */
   async scheduled(event: { cron?: string }, env: Env, ctx: { waitUntil(promise: Promise<unknown>): void }): Promise<void> {
     if (event.cron === FOOTAGE_SWEEP) {
@@ -125,6 +132,9 @@ export default {
           (error: unknown) => console.error(`footage sweep: ${error instanceof Error ? error.message : String(error)}`),
         ),
       );
+      return;
+    }
+    if (event.cron === DAILY) {
       // Convex's daily "edit orphaned uploads", the relay's once the backend is D1 (nothing while it's Convex).
       ctx.waitUntil(
         sweepUploads(env).then(

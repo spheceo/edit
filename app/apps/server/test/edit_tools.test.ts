@@ -12,6 +12,7 @@ import type { Project } from "../src/model.ts";
 import type { Transcript } from "../src/transcribe.ts";
 import { findAddon, native, useNative, wrap, type Native } from "../src/native/index.ts";
 import { clipOf, newProject } from "../src/project.ts";
+import { silentSounds } from "../src/silent_sounds.ts";
 import * as jobs from "../src/jobs.ts";
 import * as progress from "../src/progress.ts";
 import { fixtureHome, write, type Fixture } from "./helpers/home.ts";
@@ -777,6 +778,29 @@ test("a media id a clean replaced since goes on with the copy that took its plac
   // A refusal says it too; ids still in the project stay as given.
   expect(await refused(app, "add_clip", { clip: { type: "video", media: "m7", track: v1, start: 0, duration: 30 } })).toEndWith("(m7 was replaced by m9; used m9)");
   expect(await said(app, "add_clip", { clip: { type: "video", media: "m6", track: v1, start: 60, duration: 30 } })).toMatch(/^added clip c\d+$/u);
+});
+
+test("a sound placed on a silent stretch of its file is said as it's placed or moved, and in the audit (#108)", async () => {
+  const { app, id, fixture } = setUp("tools-silent");
+  const file = `${fixture.dir}/riser.wav`;
+  write(file, "not really a wav");
+  // Its waveform as media.ts makes it: 2 s of silence, 1 s heard, 1 s of silence (one byte per 10 ms).
+  const peaks = app.media.paths(file).peaks;
+  fs.mkdirSync(peaks.replace(/\/[^/]+$/u, ""), { recursive: true });
+  fs.writeFileSync(peaks, new Uint8Array([...new Array(200).fill(3), ...new Array(100).fill(180), ...new Array(100).fill(0)]));
+  await fixture.store.update(id, "test", (project) => {
+    project.media.push({ id: "m1", name: "riser.wav", path: file, kind: "audio", duration: 4, width: 0, height: 0, fps: 0, has_audio: true });
+  });
+  const a1 = projectOf(app, id).tracks.find((track) => track.kind === "audio")!.id;
+  const added = await said(app, "add_clip", { clip: { type: "audio", media: "m1", track: a1, start: 0, duration: 30, source_in: 0.5, volume_db: 0, speed: 1 } });
+  const clipId = /^added clip (c\d+)/u.exec(added)![1]!;
+  expect(added).toContain(`warning: ${clipId} plays nothing (peak -77 dBFS)`);
+  expect(added).toContain("the file is heard from 2.00 s to 3.00 s: move source_in into that (update_clip)");
+  expect((await silentSounds(app, projectOf(app, id))).map((one) => one.clip)).toEqual([clipId]);
+  // Moved into where it's heard: nothing said.
+  expect(await said(app, "update_clip", { clip_id: clipId, patch: { source_in: 2 } })).not.toContain("warning");
+  expect(await silentSounds(app, projectOf(app, id))).toEqual([]);
+  expect(await said(app, "update_clips", { clip_ids: [clipId], patch: { source_in: 3 } })).toContain(`warning: ${clipId} plays nothing (peak none)`);
 });
 
 test("update_clip says when a clip's linked picture or sound kept its own timing", async () => {

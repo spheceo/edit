@@ -2,8 +2,8 @@
 // feedback.spheceo.com's Worker and its pages reach reviews only here, never Convex themselves, so the store behind
 // them can change without touching the site.
 //
-//   POST /v1/feedback/call  {name, args}  one of the site's `reviewPage:` functions (CALLS), forwarded to Convex for
-//                                         now with the service token added, answered in Convex's own shape
+//   POST /v1/feedback/call  {name, args}  one of the site's `reviewPage:` functions (CALLS), forwarded to the store (below)
+//                                         with the service token added, answered in Convex's own shape
 //                                         ({status: "success", value} | {status: "error", errorMessage, errorData})
 //   GET  /v1/feedback/live?link=<link>    a WebSocket to the review's `Review` object: the page and its versions,
 //                                         pushed as they change
@@ -11,7 +11,7 @@
 // Only the site's Worker calls these: every request carries its service token (`x-feedback-service`, the
 // CONVEX_SERVICE_TOKEN the relay holds too). A reviewer's own writes (`note`, `deleteNote`, `check`) and the live
 // socket also carry their accounts token (aud "feedback"), checked here as every route's is (cut-offs included)
-// and, for writes, passed on so Convex writes as them.
+// and, for writes, passed on so the store writes as them.
 //
 // Live updates: one `Review` Durable Object per review link holds that review's sockets and one subscription per
 // query they follow (`reviewPage:page`, `reviewPage:version` as the site), however many people have it open. A
@@ -20,6 +20,13 @@
 // ends at its token's expiry (4001: the page renews its sign-in and reconnects), when accounts cuts the person off
 // (4003), or when the page stops pinging (4000). Where the values come from is a `Source`: Convex's own
 // subscription while Convex is the store; the relay's writes once it isn't.
+//
+// The store is the backend state's (db/backend.ts): Convex, as always, until the switch, and while frozen (reads
+// from Convex, the site's writes told to wait); on D1 the calls are the `reviewPage:` ports (db/ports/review-page.ts),
+// signed as the reviewer's token says (`ctx.identity`), and the `Review` object reads its pages from D1 (`d1Source`):
+// at once, again whenever a write on this relay changed the review (`tellReviews`: the site's, Edit's and Writer's),
+// and every `D1_POLL_MS` for what changes by time alone (a claim lapsing). An object follows a flip on its next
+// socket, notice or poll, moving every watch to the new store's source.
 
 import { ConvexClient } from "convex/browser";
 import { withoutToken } from "./backend/convex";
@@ -27,6 +34,10 @@ import { makeFunctionReference } from "convex/server";
 import { decodeJwt } from "jose";
 
 import { caller, cutOff, KeysUnread, uncheckable, type AuthEnv } from "./auth";
+import { backendState, type BackendNamespace } from "./db/backend";
+import type { D1 } from "./db/d1";
+import { livePortCtx, type PortIdentity } from "./db/port-kit";
+import { answerOf } from "./db/ports";
 
 /** A Durable Object namespace, as far as the relay uses one here. */
 type Namespace = { idFromName(name: string): unknown; get(id: unknown): { fetch(request: Request): Promise<Response> } };
@@ -38,7 +49,14 @@ export interface FeedbackEnv extends AuthEnv {
   CONVEX_PAUSED?: string;
   /** The `Review` objects, one per link. */
   REVIEWS?: Namespace;
+  /** The environment's D1 database: the store once the backend state is "d1". */
+  DB?: D1;
+  /** The backend state's Durable Object (db/backend.ts): convex, frozen or d1. */
+  BACKEND?: BackendNamespace;
 }
+
+/** What the site's writes are told while the store moves (the backend state is frozen): try again shortly. */
+const MOVING = "Reviews are moving to their new home: try again in a minute.";
 
 /** The site's service token, on every call the site makes here. */
 export const SERVICE_HEADER = "x-feedback-service";
@@ -77,7 +95,16 @@ function same(a: string, b: string): boolean {
 }
 
 /** A reviewer as their token says: checked against accounts' keys and cut-offs for `aud: "feedback"`. */
-type Reviewer = { sub: string; iat: number; exp: number; token: string };
+type Reviewer = { sub: string; iat: number; exp: number; token: string; identity: PortIdentity };
+
+/** The token's claims as Convex's `UserIdentity` gives them to `reviewPage:` (its `picture` is `pictureUrl`). */
+function identityOf(sub: string, claims: Record<string, unknown>): PortIdentity {
+  const identity: PortIdentity = { issuer: typeof claims.iss === "string" ? claims.iss : "", subject: sub };
+  for (const [claim, field] of [["app_id", "app_id"], ["name", "name"], ["email", "email"], ["picture", "pictureUrl"]] as const) {
+    if (claims[claim] !== undefined) identity[field] = claims[claim];
+  }
+  return identity;
+}
 
 async function reviewerOf(request: Request, env: FeedbackEnv): Promise<Reviewer | null | "unread"> {
   const found = await caller(request, env, "feedback").catch((error: unknown) => {
@@ -88,7 +115,7 @@ async function reviewerOf(request: Request, env: FeedbackEnv): Promise<Reviewer 
   if (found === null || found.kind !== "person") return null;
   const token = (request.headers.get("authorization") ?? "").slice("Bearer ".length);
   const claims = decodeJwt(token);
-  return { sub: found.sub, iat: typeof claims.iat === "number" ? claims.iat : 0, exp: typeof claims.exp === "number" ? claims.exp : 0, token };
+  return { sub: found.sub, iat: typeof claims.iat === "number" ? claims.iat : 0, exp: typeof claims.exp === "number" ? claims.exp : 0, token, identity: identityOf(found.sub, claims) };
 }
 
 /** `/v1/feedback/*`: the site's calls and its pages' live sockets. */
@@ -102,7 +129,7 @@ export async function feedback(request: Request, url: URL, env: FeedbackEnv): Pr
   if (env.CONVEX_PAUSED === "1") return json(503, { error: "Reviews are moving to their new home: try again in a minute." });
   if (url.pathname === "/v1/feedback/call") {
     if (request.method !== "POST") return json(405, { error: "POST a call." });
-    return call(request, env, route);
+    return call(request, env, route, url.origin);
   }
   if (url.pathname === "/v1/feedback/live") {
     if (request.method !== "GET") return json(405, { error: "GET, as a WebSocket." });
@@ -111,7 +138,7 @@ export async function feedback(request: Request, url: URL, env: FeedbackEnv): Pr
   return json(404, { error: "not found" });
 }
 
-async function call(request: Request, env: FeedbackEnv, route: string): Promise<Response> {
+async function call(request: Request, env: FeedbackEnv, route: string, origin: string): Promise<Response> {
   let body: unknown;
   try {
     body = await request.json();
@@ -134,6 +161,21 @@ async function call(request: Request, env: FeedbackEnv, route: string): Promise<
   }
   console.log(JSON.stringify({ route, name, ...(reviewer ? { who: reviewer.sub } : {}) }));
   const { token: _sent, ...args } = (body.args ?? {}) as Record<string, unknown>;
+  const backend = await backendState(env);
+  if (backend === "frozen" && kind === "mutation") return json(503, { error: MOVING });
+  if (backend === "d1") {
+    if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
+    // The reviewer signs a person's write as their token did Convex's; the site's own calls are nobody's.
+    const ctx = livePortCtx(env.DB, origin, reviewer?.identity);
+    let answered: Record<string, unknown>;
+    try {
+      answered = await answerOf(`reviewPage:${name}`, kind, ctx, args);
+    } catch (error) {
+      return json(502, { error: `D1: ${error instanceof Error ? error.message : String(error)}` });
+    }
+    await tellReviews(env, ctx.notices);
+    return json(200, answered);
+  }
   let answer: Response;
   try {
     answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/${kind}`, {
@@ -184,15 +226,40 @@ async function live(request: Request, url: URL, env: FeedbackEnv, route: string)
   return env.REVIEWS.get(env.REVIEWS.idFromName(link)).fetch(new Request("https://review/live", { headers }));
 }
 
+/**
+ * After a write on D1 (here, cloud.ts, writer_cloud.ts): each review it changed (`ctx.notices`, "review:<link>") is
+ * told to its `Review` object, whose open pages read it again. Each tell ends when the object answers, which it does
+ * at once (its reads run after); a tell that fails is logged and the pages catch up on their next poll. Never fails
+ * the write.
+ */
+export async function tellReviews(env: { REVIEWS?: Namespace }, notices: Set<string> | undefined): Promise<void> {
+  const reviews = env.REVIEWS;
+  if (reviews === undefined || notices === undefined) return;
+  const links = [...notices].filter((notice) => notice.startsWith("review:")).map((notice) => notice.slice("review:".length));
+  await Promise.all(
+    links.map(async (link) => {
+      try {
+        await reviews.get(reviews.idFromName(link)).fetch(new Request("https://review/changed", { method: "POST", headers: { "x-review-link": link } }));
+      } catch (error) {
+        console.log(JSON.stringify({ reviewNotice: link.slice(0, 8), failed: error instanceof Error ? error.message : String(error) }));
+      }
+    }),
+  );
+}
+
 // ---- the Review object ----
 
 /** One end of a socket, as the room uses it. */
 export type Peer = { send(text: string): void; close(code: number, reason: string): void };
 /** Who holds a socket: their accounts id, and their token's issue and expiry (seconds). */
 export type Viewer = { sub: string; iat: number; exp: number };
-/** Where a review's values come from: `watch` calls `value` with each new one (the first as soon as it's read) until stopped. */
+/**
+ * Where a review's values come from: `watch` calls `value` with each new one (the first as soon as it's read) until
+ * stopped; `changed` is told when a write changed the review (a source that hears of writes itself has none).
+ */
 export type Source = {
   watch(name: string, args: Record<string, unknown>, value: (value: unknown) => void, failed: (message: string) => void): () => void;
+  changed?(): void;
   close(): void;
 };
 /** The timers the room keeps, so tests can run them. */
@@ -296,6 +363,20 @@ export class ReviewRoom {
     else if (watch.failed !== null) this.send(peer, JSON.stringify({ type: "error", id: message.id, message: watch.failed }));
   }
 
+  /** A write changed the review: the source reads again (D1's; Convex's subscription hears of its own writes). */
+  reread(): void {
+    this.source?.changed?.();
+  }
+
+  /** The store changed (the backend state flipped): every watch moves to a source opened anew. */
+  reopen(): void {
+    if (this.source === null) return;
+    this.source.close();
+    const source = this.openSource();
+    this.source = source;
+    for (const watch of this.watches.values()) watch.stop = source.watch(watch.name, watch.args, (value) => this.changed(watch, value), (failed) => this.failed(watch, failed));
+  }
+
   leave(peer: Peer): void {
     const seat = this.seats.get(peer);
     if (seat === undefined) return;
@@ -388,6 +469,67 @@ export function convexSource(url: string, token: string): Source {
   };
 }
 
+/** How often an open page's values are read again from D1 with no write heard of (what changes by time alone); ends with the watch. */
+export const D1_POLL_MS = 15_000;
+
+/** A store's answer to one read, as `answerOf` gives it; null: not read (the store has changed since). */
+type Read = (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
+
+/**
+ * D1's values, as the site: each watch reads at once, again when told a write changed the review, and every
+ * `D1_POLL_MS`. One read at a time per watch: told again while reading, it reads once more after.
+ */
+export function d1Source(read: Read, clock: Clock = realClock): Source {
+  const pulls = new Map<() => void, () => void>();
+  return {
+    watch(name, args, value, failed) {
+      let stopped = false;
+      let reading = false;
+      let again = false;
+      const pull = async () => {
+        if (stopped) return;
+        if (reading) {
+          again = true;
+          return;
+        }
+        reading = true;
+        try {
+          do {
+            again = false;
+            let answer: Record<string, unknown> | null;
+            try {
+              answer = await read(name, args);
+            } catch (error) {
+              answer = { status: "error", errorMessage: `D1: ${error instanceof Error ? error.message : String(error)}` };
+            }
+            if (stopped || answer === null) continue;
+            if (answer.status === "success") value(answer.value ?? null);
+            else failed(String(answer.errorMessage ?? "unknown error"));
+          } while (again && !stopped);
+        } finally {
+          reading = false;
+        }
+      };
+      const run = () => void pull();
+      const timer = clock.every(D1_POLL_MS, run);
+      const stop = () => {
+        stopped = true;
+        clock.stop(timer);
+        pulls.delete(run);
+      };
+      pulls.set(run, stop);
+      run();
+      return stop;
+    },
+    changed() {
+      for (const run of [...pulls.keys()]) run();
+    },
+    close() {
+      for (const stop of [...pulls.values()]) stop();
+    },
+  };
+}
+
 /** The Workers runtime's socket pair, as far as the object uses it. */
 type Socket = {
   accept(): void;
@@ -401,6 +543,8 @@ declare const WebSocketPair: { new (): { 0: Socket; 1: Socket } };
 /** One review link's live pages (`REVIEWS.idFromName(link)`); nothing is stored: it lives while sockets are open. */
 export class Review {
   private room: ReviewRoom | null = null;
+  /** The store the room's source reads: D1 once the backend state is "d1", Convex otherwise (frozen included). */
+  private store: "convex" | "d1" = "convex";
 
   constructor(
     _state: unknown,
@@ -409,12 +553,20 @@ export class Review {
 
   async fetch(request: Request): Promise<Response> {
     const link = request.headers.get("x-review-link") ?? "";
+    // A write on D1 changed the review (`tellReviews`): open pages read again.
+    if (new URL(request.url).pathname === "/changed") {
+      if (link === "" || request.method !== "POST") return json(400, { error: "Through tellReviews only." });
+      await this.follow();
+      this.room?.reread();
+      return new Response(null, { status: 204 });
+    }
     const sub = request.headers.get("x-review-sub") ?? "";
     if (link === "" || sub === "" || (request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") return json(400, { error: "Through /v1/feedback/live only." });
-    const { CONVEX_URL: url, CONVEX_SERVICE_TOKEN: token } = this.env;
-    if (!url || !token) return json(503, { error: "Reviews are not configured on the relay yet." });
+    await this.follow();
+    if (this.store === "convex" && (!this.env.CONVEX_URL || !this.env.CONVEX_SERVICE_TOKEN)) return json(503, { error: "Reviews are not configured on the relay yet." });
+    if (this.store === "d1" && this.env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
     const viewer: Viewer = { sub, iat: Number(request.headers.get("x-review-iat") ?? 0), exp: Number(request.headers.get("x-review-exp") ?? 0) };
-    this.room ??= new ReviewRoom(link, () => convexSource(url, token), async (who) => !(await cutOff(this.env, who.sub, who.iat, "feedback")));
+    this.room ??= new ReviewRoom(link, () => this.openSource(), async (who) => !(await cutOff(this.env, who.sub, who.iat, "feedback")));
     const room = this.room;
     const pair = new WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
@@ -427,5 +579,27 @@ export class Review {
     server.addEventListener("close", () => room.leave(peer));
     server.addEventListener("error", () => room.leave(peer));
     return new Response(null, { status: 101, webSocket: client } as ResponseInit);
+  }
+
+  /** The store as the backend state says now; a flip moves the open pages' watches to the new one. */
+  private async follow(): Promise<void> {
+    const store = (await backendState(this.env)) === "d1" ? "d1" : "convex";
+    if (store === this.store) return;
+    this.store = store;
+    this.room?.reopen();
+  }
+
+  private openSource(): Source {
+    const { DB: db, CONVEX_URL: url, CONVEX_SERVICE_TOKEN: token } = this.env;
+    if (this.store === "d1" && db !== undefined) {
+      return d1Source(async (name, args) => {
+        // Each poll looks at the backend state too, so a flip back (d1 to frozen) is followed without a write.
+        await this.follow();
+        if (this.store !== "d1") return null;
+        return answerOf(`reviewPage:${name}`, "query", livePortCtx(db, ""), args);
+      });
+    }
+    if (!url || !token) throw new Error("Reviews are not configured on the relay yet.");
+    return convexSource(url, token);
   }
 }

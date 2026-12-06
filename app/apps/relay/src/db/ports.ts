@@ -1,4 +1,5 @@
 import { uploadUrlPort } from "./bodies";
+import { convexOrder } from "./docs";
 import { ArgsError, PortError, type Port, type PortCtx } from "./port-kit";
 import { channelInternalPorts, channelPorts } from "./ports/channels";
 import { groupPorts } from "./ports/groups";
@@ -9,6 +10,8 @@ import { laterPorts } from "./ports/later";
 import { mediaPorts } from "./ports/media";
 import { notePorts } from "./ports/notes";
 import { projectsPagePorts } from "./ports/projects-page";
+import { reviewPagePorts } from "./ports/review-page";
+import { reviewsPorts } from "./ports/reviews";
 import { seenPorts } from "./ports/seen";
 import { sweepUploadsPorts } from "./ports/sweep-uploads";
 
@@ -40,6 +43,9 @@ export const PORTS = new Map<string, Port>([
   ...cleanupPorts,
   ...footagePorts,
   ...projectsPagePorts,
+  // Reviews and the review site's page (convex/reviews.ts, reviewPage.ts).
+  ...reviewsPorts,
+  ...reviewPagePorts,
 ]);
 
 /**
@@ -49,9 +55,16 @@ export const PORTS = new Map<string, Port>([
  */
 export const INTERNAL_PORTS = new Map<string, Port>([...libraryInternalPorts, ...channelInternalPorts]);
 
+/**
+ * Functions the relay still lets an older build call that Convex no longer has: Convex answers that it can't find
+ * them, and so does D1 (`answerOf`), so there's nothing to port. `reviews:fixProgress` went with the "Ready for
+ * changes" flow (Dec 3); the relay keeps it callable for nightly-110 (cloud.ts REVIEW_CALLS).
+ */
+export const GONE = new Set(["reviews:fixProgress"]);
+
 /** The relay's forwarded functions that have no port yet: while any is left, the backend can't be D1. */
 export function missingPorts(callable: Iterable<string>): string[] {
-  return [...callable].filter((path) => !PORTS.has(path)).sort();
+  return [...callable].filter((path) => !PORTS.has(path) && !GONE.has(path)).sort();
 }
 
 /**
@@ -64,7 +77,8 @@ export async function answerOf(path: string, kind: string, ctx: PortCtx, args: R
   const port = PORTS.get(path) ?? (options.internal === true ? INTERNAL_PORTS.get(path) : undefined);
   if (port === undefined || port.kind !== kind || (port.internal === true && options.internal !== true)) return { status: "error", errorMessage: `Could not find public function for '${path}'.` };
   try {
-    return { status: "success", value: (await port.run(ctx, args)) ?? null };
+    // Arguments and answers cross as Convex's do: every object's fields in order of name (docs.ts `convexOrder`).
+    return { status: "success", value: convexOrder((await port.run(ctx, convexOrder(args))) ?? null) };
   } catch (error) {
     if (error instanceof PortError) return { status: "error", errorMessage: `Uncaught ConvexError: ${JSON.stringify(error.data)}`, errorData: error.data };
     if (error instanceof ArgsError) return { status: "error", errorMessage: `ArgumentValidationError: ${error.message}` };

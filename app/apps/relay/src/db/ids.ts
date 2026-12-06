@@ -82,7 +82,7 @@ export function decode(id: string): { table: number; internal: Uint8Array } | nu
   let at = 0;
   for (let shift = 1; ; shift *= 128) {
     if (at >= bytes.length || at > 4) return null;
-    const byte = bytes[at++];
+    const byte = bytes[at++]!;
     table += (byte & 0x7f) * shift;
     if ((byte & 0x80) === 0) break;
   }

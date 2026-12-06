@@ -23,7 +23,27 @@ export type PortCtx = {
   effects?: Effect[];
   /** Stored files' bytes on R2 (`_storage`'s `key`, bodies.ts), as Convex's `ctx.storage`: read, deleted, linked. Absent: the port can't reach them (it says so). */
   files?: FileStore;
+  /**
+   * Who signed the call, as Convex's `ctx.auth.getUserIdentity()` gave it: the reviewer whose accounts token
+   * (aud "feedback") the relay checked, for the review site's own writes (feedback.ts). Absent: nobody.
+   */
+  identity?: PortIdentity;
+  /** What a write changed that someone follows live ("review:<link>"): the relay tells their objects (feedback.ts `tellReviews`). */
+  notices?: Set<string>;
 };
+
+/** A signed-in person as Convex's `UserIdentity` names them (the token's claims: `picture` is `pictureUrl`). */
+export type PortIdentity = { issuer: string; subject: string; app_id?: unknown; name?: unknown; email?: unknown; pictureUrl?: unknown; picture?: unknown };
+
+/** A port's context live: D1, the clock, crypto, where this relay is reached, who signed (if anyone), and what its writes change for live pages. */
+export const livePortCtx = (db: D1, origin: string, identity?: PortIdentity): PortCtx & { notices: Set<string> } => ({
+  db,
+  origin,
+  now: () => Date.now(),
+  random: (length) => crypto.getRandomValues(new Uint8Array(length)),
+  notices: new Set(),
+  ...(identity === undefined ? {} : { identity }),
+});
 
 /** What a port uses of R2 for `_storage`'s files: a file's text (null: not there), deleting keys (a missing one is no error), a link to read one. */
 export interface FileStore {

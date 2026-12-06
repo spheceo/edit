@@ -23,7 +23,11 @@
  */
 import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
-import { BadRequest, convexPaused, escapeXml, isObject, objectUrl, r2Config, r2Fetch, Upstream, unescapeXml, withoutToken, xmlValue, type CloudEnv, type R2 } from "./cloud";
+import { BadRequest, convexPaused, escapeXml, isObject, objectUrl, PAUSED_MESSAGE, r2Config, r2Fetch, Upstream, unescapeXml, withoutToken, xmlValue, type CloudEnv, type R2 } from "./cloud";
+import { backendState } from "./db/backend";
+import { livePortCtx } from "./db/port-kit";
+import { answerOf } from "./db/ports";
+import { tellReviews } from "./feedback";
 
 const HOUR = 3600;
 const MAX_DELETE = 40;
@@ -446,15 +450,26 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     const actor = env.STAMP_CREATOR === "1" ? actorOf(found) : null;
     if (actor !== null) args.actor = actor;
   }
+  // The backend state (db/backend.ts), as cloud.ts's forwarding: Convex as always; while frozen, writes wait; on D1,
+  // the function's port answers in Convex's own shape (a review it changed told to the link's open pages).
+  const backend = await backendState(env);
+  if (backend === "frozen" && kind !== "query") return json(503, { error: PAUSED_MESSAGE });
   let answer: Response;
-  try {
-    answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/${kind}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: body.path, args: { ...withCaller(env, found, body.path, args), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-    });
-  } catch (error) {
-    return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
+  if (backend === "d1") {
+    if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
+    const ctx = livePortCtx(env.DB, "");
+    answer = json(200, await answerOf(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, args)));
+    await tellReviews(env, ctx.notices);
+  } else {
+    try {
+      answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/${kind}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: body.path, args: { ...withCaller(env, found, body.path, args), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
+      });
+    } catch (error) {
+      return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
+    }
   }
   const text = withoutToken(await answer.text(), env);
   let parsed: unknown;
@@ -487,7 +502,8 @@ export async function readable(path: string, value: unknown, env: CloudEnv, foun
   if (path === "writer:listScripts") return Array.isArray(value) ? value.filter((row) => isObject(row) && mayReadScript(row.summary ?? {}, found)) : value;
   if (path === "writer:scriptChanges") return isObject(value) && Array.isArray(value.scripts) ? { ...value, scripts: value.scripts.filter((row) => isObject(row) && mayReadScript(row.summary ?? {}, found)) } : value;
   if (path === "writer:getScript") return isObject(value) && !mayReadScript(value.summary ?? {}, found) ? json(403, { error: SCRIPT_UNAVAILABLE }) : value;
-  if (env.CONVEX_CALLER !== "1" && (path === "reviews:open" || path === "reviews:changes")) {
+  // A port always has the caller (`onlyTheirs`), as Convex does with CONVEX_CALLER: on D1 there's nothing left to filter.
+  if (env.CONVEX_CALLER !== "1" && (path === "reviews:open" || path === "reviews:changes") && (await backendState(env)) !== "d1") {
     const rows = await convexValue(env, "query", "writer:listScripts", {});
     if (!Array.isArray(rows)) return json(502, { error: "Convex couldn't list the scripts to see whose reviews these are; Edit asks again." });
     const summaries = new Map(rows.filter(isObject).map((row) => [String(row.scriptId ?? ""), row.summary ?? {}]));
@@ -499,9 +515,13 @@ export async function readable(path: string, value: unknown, env: CloudEnv, foun
   return value;
 }
 
-/** One Convex call's value as the relay itself (undefined when it failed). */
+/** One Convex call's value as the relay itself (undefined when it failed); its port's on D1 (the backend state). */
 async function convexValue(env: CloudEnv, kind: string, path: string, args: Record<string, unknown>): Promise<unknown> {
   try {
+    if (env.DB !== undefined && (await backendState(env)) === "d1") {
+      const answer = await answerOf(path, kind, livePortCtx(env.DB, ""), args);
+      return answer.status === "success" ? (answer.value ?? null) : undefined;
+    }
     const answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/${kind}`, {
       method: "POST",
       headers: { "content-type": "application/json" },

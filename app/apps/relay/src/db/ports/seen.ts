@@ -40,7 +40,7 @@ const markSeen: Port = {
       ctx.db.prepare('UPDATE "editSeen" SET "at" = ? WHERE "sub" = ? AND "key" = ? AND "at" < ?').bind(at, sub, key, at),
       ctx.db.prepare('SELECT "at" FROM "editSeen" WHERE "sub" = ? AND "key" = ?').bind(sub, key),
     ]);
-    return { key, at: read.results[0].at };
+    return { key, at: read!.results[0]!.at };
   },
 };
 

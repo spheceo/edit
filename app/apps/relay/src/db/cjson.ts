@@ -130,7 +130,7 @@ export function differences(a: Value, b: Value, path = ""): string[] {
     case "array": {
       const other = (b as typeof a).v;
       if (a.v.length !== other.length) return [`${here}: ${a.v.length} items vs ${other.length}`];
-      return a.v.flatMap((item, i) => differences(item, other[i], `${path}[${i}]`));
+      return a.v.flatMap((item, i) => differences(item, other[i]!, `${path}[${i}]`));
     }
     case "object": {
       const other = (b as typeof a).v;

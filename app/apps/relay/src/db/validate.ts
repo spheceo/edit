@@ -25,8 +25,9 @@ export const v = {
   number: (): Validator => ({ check: (value, path) => void (typeof value === "number" || refuse(path, "v.float64()")) }),
   boolean: (): Validator => ({ check: (value, path) => void (typeof value === "boolean" || refuse(path, "v.boolean()")) }),
   null: (): Validator => ({ check: (value, path) => void (value === null || refuse(path, "v.null()")) }),
-  any: (): Validator => ({ check: () => undefined }),
-  literal: (literal: string | number | boolean): Validator => ({ check: (value, path) => void (value === literal || refuse(path, `v.literal(${JSON.stringify(literal)})`)) }),
+  any: (): Validator => ({ check: (value, path) => void (value !== undefined || refuse(path, "v.any()")) }),
+  /** One of these values (`v.literal(a)`, or `v.union(v.literal(a), v.literal(b)…)` as one). */
+  literal: (...literals: (string | number | boolean)[]): Validator => ({ check: (value, path) => void (literals.includes(value as string) || refuse(path, `v.literal(${literals.map((one) => JSON.stringify(one)).join(" | ")})`)) }),
   optional: (inner: Validator): Validator => ({ check: (value, path) => (value === undefined ? undefined : inner.check(value, path)), optional: true }),
   array: (inner: Validator): Validator => ({
     check(value, path) {
@@ -68,6 +69,16 @@ export function parse<T = Record<string, unknown>>(shape: Record<string, Validat
   const { token: _token, ...rest } = args;
   checkObject(shape, rest, "");
   return rest as T;
+}
+
+/**
+ * A function's arguments checked against its validator, as `parse`, but given back whole: a top-level `token` (the
+ * relay's to Convex, which the relay checks itself and never passes on) is let through, not checked.
+ */
+export function validate<T = Record<string, unknown>>(args: Record<string, unknown>, shape: Record<string, Validator>): T {
+  const { token: _token, ...rest } = args;
+  checkObject(shape, rest, "");
+  return args as T;
 }
 
 /** Who's asking (access.ts `callerArg`): optional. */

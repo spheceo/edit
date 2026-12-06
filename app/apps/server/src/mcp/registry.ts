@@ -44,6 +44,21 @@ export interface ToolCall {
   signal?: AbortSignal;
 }
 
+/**
+ * A tool's whole answer that is still a failure: a batch with a call refused in it (#109: an overlap refusal read as
+ * one plain line among "updated" ones, the call answered as a success and nobody saw it). It goes back as it is,
+ * marked as an error (`isError`, `edit tool`'s exit 1).
+ */
+export class Refused extends Error {
+  constructor(
+    message: string,
+    readonly content: Content[],
+  ) {
+    super(message);
+    this.name = "Refused";
+  }
+}
+
 /** A tool's answer, or a thrown Error whose message is the agent's error text. */
 export type ToolHandler = (call: ToolCall) => Promise<Content[]> | Content[];
 

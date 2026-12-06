@@ -45,7 +45,7 @@ import * as markers from "./markers.ts";
 import * as takeVoice from "./take_voice.ts";
 import { agentRunning, call, ORIGIN } from "./mcp/index.ts";
 import { whileWaiting } from "./turn_status.ts";
-import { handlerFor, image, registerTool, text, type Caller, type Content, type ToolCall } from "./mcp/registry.ts";
+import { handlerFor, image, Refused, registerTool, text, type Caller, type Content, type ToolCall } from "./mcp/registry.ts";
 import type { AudioClip, Clip, ExportOptions, Marker, Media, Project } from "./model.ts";
 import * as addons from "./addons.ts";
 import { closeMarks } from "@edit/types/marks";
@@ -732,7 +732,9 @@ async function updateClip({ app, args, projectId }: ToolCall): Promise<Content[]
     const index = project.clips.findIndex((clip) => clip.id === clipId);
     if (index < 0) throw new Error(`no clip ${clipId}`);
     const before = new Map([[clipId, editPlan.playKey(project.clips[index]!)]]);
-    const value = mergeClip(structuredClone(project.clips[index]!) as unknown as Args, structuredClone(patch));
+    // {"track": "new"}: a track of its own (as add_clip's), what an overlap refusal says when no track is free there.
+    const asked = objectOf(patch).track === "new" ? { ...objectOf(patch), track: addTrack(project, project.clips[index]!.type === "audio" ? "audio" : "video") } : patch;
+    const value = mergeClip(structuredClone(project.clips[index]!) as unknown as Args, structuredClone(asked));
     if (typeof value === "object" && value !== null && !Array.isArray(value)) value.id = clipId;
     project.clips[index] = serde("patched clip is invalid: ", () => clipFrom(value));
     const short = editPlan.runsOut({ ...project, clips: [project.clips[index]!] }, before);
@@ -2948,6 +2950,7 @@ export async function runBatch(app: App, args: Args, scope: string | null, calle
   const added: (string | null)[] = [];
   const content: Content[] = [];
   let failures = 0;
+  const ran = new Set<number>();
   const specOf = (index: number) => objectOf(calls[index]);
   const toolOf = (index: number) => str(specOf(index).tool) ?? "";
   const runOne = (index: number, refs: (string | null)[]): Promise<Outcome> => {
@@ -3000,6 +3003,7 @@ export async function runBatch(app: App, args: Args, scope: string | null, calle
       result = await runOne(index, added);
     }
     const label = `[${index + 1}] ${name}: `;
+    ran.add(index);
     index += 1;
     if ("ok" in result) {
       added.push(result.ok.map(addedClip).find((clip) => clip !== null) ?? null);
@@ -3012,6 +3016,7 @@ export async function runBatch(app: App, args: Args, scope: string | null, calle
         // Calls that already ran beside this one still report.
         for (let waiting = ready.shift(); waiting !== undefined; waiting = ready.shift()) {
           const [at, outcome] = waiting;
+          ran.add(at);
           const said =
             "ok" in outcome
               ? outcome.ok
@@ -3029,15 +3034,13 @@ export async function runBatch(app: App, args: Args, scope: string | null, calle
       }
     }
   }
-  if (failures > 0 && failures === calls.length) {
-    throw new Error(
-      content
-        .filter((item): item is { type: "text"; text: string } => item.type === "text")
-        .map((item) => item.text)
-        .join("\n"),
-    );
-  }
-  return content;
+  if (failures === 0) return content;
+  // A refused call fails the batch, its whole answer kept and summed up at the end (#109).
+  const lines = content.filter((item): item is { type: "text"; text: string } => item.type === "text").map((item) => item.text);
+  const refusals = lines.filter((line) => /^\[\d+\] [^:]*: FAILED: /u.test(line)).map((line) => line.replace(": FAILED: ", ": "));
+  const skipped = calls.length - ran.size;
+  const summary = `${ran.size - refusals.length} applied, ${refusals.length} refused${skipped > 0 ? `, ${skipped} didn't run` : ""}: ${refusals.join("; ")}`;
+  throw new Refused(failures === calls.length ? lines.join("\n") : summary, [...content, { type: "text", text: summary }]);
 }
 
 /** Runs `work` at most `limit` at a time, results in order (futures' `buffered`). */

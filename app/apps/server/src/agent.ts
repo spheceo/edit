@@ -1629,7 +1629,7 @@ export class Agents implements seams.AgentPanel {
             entry({
               id: known.id,
               kind: "tool",
-              text: failed ? takeChars(claude.resultText(block.content) || "The tool failed", 300) : summarizeArgs(known.args),
+              text: failed ? takeChars(failedText(known.tool, claude.resultText(block.content)) || "The tool failed", 300) : summarizeArgs(known.args),
               tool: known.tool,
               status: failed ? "failed" : "done",
               detail: stableStringify(known.args ?? null, 2),
@@ -2335,6 +2335,11 @@ export function editToolsFailed(message: Record<string, unknown>): boolean {
   if (message.type !== "system" || message.subtype !== "init" || !Array.isArray(message.mcp_servers)) return false;
   const edit = (message.mcp_servers as { name?: unknown; status?: unknown }[]).find((server) => server.name === "edit");
   return edit !== undefined && edit.status !== "connected" && edit.status !== "pending";
+}
+
+/** What a failed call's line says: its error, or a batch's summary (its last line: "2 applied, 1 refused: …"). */
+export function failedText(tool: string, said: string): string {
+  return /(^|__)batch$/u.test(tool) ? (said.trimEnd().split("\n").at(-1) ?? said) : said;
 }
 
 /**

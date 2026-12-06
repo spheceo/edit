@@ -23,7 +23,7 @@ import { readJson, type RouteContext } from "../http/router.ts";
 import { stableStringify } from "../stable.ts";
 import { VERSION } from "../version.ts";
 import { INSTRUCTIONS } from "./instructions.ts";
-import { callers, handlerFor, IN_APP, registerTool, text, TOOLS, toolsFor, withheld, type Caller, type Content } from "./registry.ts";
+import { callers, handlerFor, IN_APP, Refused, registerTool, text, TOOLS, toolsFor, withheld, type Caller, type Content } from "./registry.ts";
 
 export { INSTRUCTIONS } from "./instructions.ts";
 export { toolReference } from "./reference.ts";
@@ -136,7 +136,8 @@ export async function dispatch(app: App, message: unknown, scope: string | null,
         result = { content: withAgentRunning(app, tool, args, scope, who.caller, content), isError: false };
       } catch (error) {
         const said = isBug(error) ? crashed(`tool ${tool}`, error) : diag.messageOf(error);
-        result = { content: withAgentRunning(app, tool, args, scope, who.caller, [{ type: "text", text: said }]), isError: true };
+        const content: Content[] = error instanceof Refused ? error.content : [{ type: "text", text: said }];
+        result = { content: withAgentRunning(app, tool, args, scope, who.caller, content), isError: true };
       }
       break;
     }

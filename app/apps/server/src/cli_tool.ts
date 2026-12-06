@@ -204,7 +204,9 @@ async function call(given: Flags, name: string, args: Record<string, unknown>, p
   if (answer.error !== undefined) throw new Error(answer.error.message ?? "the tool call failed");
   const result = answer.result ?? {};
   const parts = pictureFiles(result.content ?? [], given.get("o") ?? given.get("out"));
-  if (given.json) console.log(JSON.stringify({ ...result, content: parts }, null, 2));
+  // A refusal's words as `error` too, so a script reads it without looking for it (a batch's: its summary, #109).
+  const refusal = result.isError === true ? ((result.content ?? []).filter((part) => part.type === "text").at(-1)?.text ?? `${name} failed`) : null;
+  if (given.json) console.log(JSON.stringify({ ...result, content: parts, ...(refusal === null ? {} : { error: refusal }) }, null, 2));
   else console.log(parts.map((part) => (part.type === "text" ? (part.text ?? "") : part.type === "image" ? (part as { file: string }).file : `[${part.type}]`)).join("\n"));
   if (result.isError === true) process.exit(1);
 }

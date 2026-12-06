@@ -452,7 +452,7 @@
     "name": "update_clips"
   },
   {
-    "description": "Run several tool calls in one go, in order, and get every result back: use it whenever you already know the next few edits (placing sounds, transitions and flashes across a section, setting keyframes on several clips, deleting and relabelling), instead of one call at a time; it's far faster. Any argument that is exactly \"$N\" (a string) becomes the id of the clip that call N (1-based) added, so a batch can add a clip and then animate or track it. Stops at the first error unless keep_going (what ran before it stays). Not for tools that take minutes (caption_speakers, add_subtitles, watch_footage, map_view, place_voiceovers): call those on their own.",
+    "description": "Run several tool calls in one go, in order, and get every result back: use it whenever you already know the next few edits (placing sounds, transitions and flashes across a section, setting keyframes on several clips, deleting and relabelling), instead of one call at a time; it's far faster. Any argument that is exactly \"$N\" (a string) becomes the id of the clip that call N (1-based) added, so a batch can add a clip and then animate or track it. Stops at the first error unless keep_going (what ran before it stays); a call refused fails the batch, its last line saying what applied and what was refused. Not for tools that take minutes (caption_speakers, add_subtitles, watch_footage, map_view, place_voiceovers): call those on their own.",
     "inputSchema": {
       "properties": {
         "calls": {

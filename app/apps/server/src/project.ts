@@ -964,6 +964,32 @@ export function freeTrack(project: Project, kind: TrackKind, start: number, end:
   return freeTrackFrom(project, kind, kind === "video" ? 1 : 0, start, end);
 }
 
+/**
+ * Where a clip refused for overlapping another on its track could go (#109): a track of its kind free over its span
+ * (past V1, the footage's), or how to make one. The clip named is the one this change moved. "" when `message` isn't an
+ * overlap refusal.
+ */
+export function overlapHint(before: Project | null, project: Project, message: string): string {
+  const match = /^clips (\S+) and (\S+) overlap on track /u.exec(message);
+  if (match === null) return "";
+  const [a, b] = [clipOf(project, match[1]!), clipOf(project, match[2]!)];
+  if (a === undefined || b === undefined) return "";
+  const moved = (clip: Clip) => {
+    const was = before === null ? undefined : clipOf(before, clip.id);
+    return was === undefined || was.track !== clip.track || was.start !== clip.start || was.duration !== clip.duration;
+  };
+  const clip = moved(a) && !moved(b) ? a : b;
+  const kind = trackOf(project, clip.track)?.kind;
+  if (kind === undefined) return "";
+  const free = project.tracks
+    .filter((track) => track.kind === kind && track.subtitles !== true && track.locked !== true)
+    .slice(kind === "video" ? 1 : 0)
+    .find((track) => !project.clips.some((other) => other.id !== clip.id && other.track === track.id && other.start < clipEnd(clip) && clip.start < clipEnd(other)));
+  return free === undefined
+    ? ` (no ${kind} track is free there: update_clip ${clip.id} {"track": "new"} puts it on one of its own)`
+    : ` (track ${free.id}, ${trackLabel(project, free.id)}, is free there: {"track": "${free.id}"} on ${clip.id})`;
+}
+
 /** The lowest track of `kind` free for the span, after the first `skip` of them. */
 export function freeTrackFrom(project: Project, kind: TrackKind, skip: number, start: number, end: number): string {
   const busy = (track: string) =>

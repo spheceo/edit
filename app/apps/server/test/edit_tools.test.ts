@@ -710,7 +710,8 @@ test("a batch runs calls in order, fills in $N, and stops at the first failure",
       { tool: "tidy_tracks" },
     ],
   });
-  expect(result.isError).toBe(false);
+  // A call refused fails the batch (#109): what ran stays, and the last line sums it up.
+  expect(result.isError).toBe(true);
   const texts = result.content.map((item) => item.text);
   const added = projectOf(app, id).clips[0]!.id;
   expect(texts).toEqual([
@@ -718,18 +719,48 @@ test("a batch runs calls in order, fills in $N, and stops at the first failure",
     `[2] set_keyframes: set opacity keyframes on ${added}`,
     "[3] export: FAILED: export can't run in a batch; call it on its own",
     "stopped; calls 4 to 4 didn't run",
+    "2 applied, 1 refused, 1 didn't run: [3] export: export can't run in a batch; call it on its own",
   ]);
   const going = await tool(app, "batch", {
     keep_going: true,
     calls: [{ tool: "update_clip", args: { clip_id: "$2" } }, { tool: "tidy_tracks" }],
   });
+  expect(going.isError).toBe(true);
   expect(going.content.map((item) => item.text)).toEqual([
     "[1] update_clip: FAILED: $2: there's no earlier call 2",
     "[2] tidy_tracks: moved 0 clip(s) down, removed 2 empty track(s)",
+    "1 applied, 1 refused: [1] update_clip: $2: there's no earlier call 2",
   ]);
   // Every call failed: the batch did.
   expect(await refused(app, "batch", { calls: [{ tool: "nope" }] })).toBe("[1] nope: FAILED: unknown tool nope");
   expect(await refused(app, "batch", {})).toBe("calls must be a list");
+});
+
+test("a clip moved onto another's on its track is refused with a free track to put it on", async () => {
+  const { app, id, fixture } = setUp("tools-overlap");
+  await fixture.store.update(id, "test", (project) => {
+    project.media.push({ id: "m1", name: "riser.wav", path: "/x/riser.wav", kind: "audio", duration: 10, width: 0, height: 0, fps: 0, has_audio: true });
+    const [a1, a2] = project.tracks.filter((track) => track.kind === "audio").map((track) => track.id);
+    project.clips.push(clip({ id: "s1", track: a1!, start: 0, duration: 60, type: "audio", media: "m1" }));
+    project.clips.push(clip({ id: "s2", track: a2!, start: 100, duration: 60, type: "audio", media: "m1" }));
+  });
+  const project = projectOf(app, id);
+  const [a1, a2] = project.tracks.filter((track) => track.kind === "audio").map((track) => track.id);
+  const result = await tool(app, "batch", {
+    keep_going: true,
+    calls: [
+      { tool: "update_clip", args: { clip_id: "s2", patch: { track: a1, start: 30 } } },
+      { tool: "update_clip", args: { clip_id: "s1", patch: { volume_db: -3 } } },
+    ],
+  });
+  expect(result.isError).toBe(true);
+  const last = result.content.at(-1)!.text!;
+  expect(last).toStartWith("1 applied, 1 refused: [1] update_clip: clips s1 and s2 overlap on track A1");
+  expect(last).toContain(`(track ${a2}, A2, is free there: {"track": "${a2}"} on s2)`);
+  expect(clipOf(projectOf(app, id), "s2")!.track).toBe(a2!);
+  // No track free there: one of its own.
+  expect(await said(app, "update_clip", { clip_id: "s2", patch: { start: 0, track: "new" } })).toStartWith("updated s2");
+  expect(clipOf(projectOf(app, id), "s2")!.track).not.toBe(a2!);
 });
 
 test("update_clip says when a clip's linked picture or sound kept its own timing", async () => {

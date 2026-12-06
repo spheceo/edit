@@ -29,7 +29,7 @@ import { copyFile, ioMessage, nextFileId, nowMs, writeAtomic } from "./files.ts"
 import type { Clip, DriveFile, Media, Project, ProjectSummary, Settings, Style } from "./model.ts";
 import { native, type Prepared } from "./native/index.ts";
 import { canonical, extension, fileStem, join } from "./paths.ts";
-import { duration, enforceAboveBlurs, footageMedia, newProject } from "./project.ts";
+import { duration, enforceAboveBlurs, footageMedia, newProject, overlapHint } from "./project.ts";
 import { asSerdeRead, jsonForSerde, unchangingJson } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
 import * as patches from "@edit/types/patch";
@@ -778,7 +778,7 @@ export class Store {
         case "conflict":
           throw new Error("project changed while editing; retry");
         default:
-          throw new Error(error.message);
+          throw new Error(`${error.message}${overlapHint(current.project, project, error.message)}`);
       }
     }
   }

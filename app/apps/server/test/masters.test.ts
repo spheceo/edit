@@ -140,6 +140,17 @@ test.skipIf(ffmpeg === null)("a hardware encode that fails is made again on libx
   expect(made!.info.rate).toEqual({ num: 30, den: 1 });
 }, 60_000);
 
+test("VideoToolbox is given its ceiling times VT_LIMIT, as it holds every second to its -maxrate and averages 2/3 of it", () => {
+  masters.hooks.hardware = () => "videotoolbox";
+  const vt = masters.encoders()[0]!;
+  expect(vt.name).toBe("hevc_videotoolbox");
+  const made = { width: 1920, height: 1080, rate: { num: 30, den: 1 }, retimed: true, shrunk: false, audio: "copy" as const, maxrate: 4_000_000 };
+  const args = vt.args(made);
+  expect(args[args.indexOf("-maxrate") + 1]).toBe(String(4_000_000 * masters.VT_LIMIT));
+  expect(args).not.toContain("-bufsize");
+  expect(vt.args({ ...made, maxrate: null })).not.toContain("-maxrate");
+});
+
 test.skipIf(ffmpeg === null)("non-AAC sound becomes AAC, as long as the source's", async () => {
   const input = join(dir, "pcm.mov");
   const made = Bun.spawnSync([ffmpeg!, "-v", "error", "-y", "-f", "lavfi", "-t", "2", "-i", "testsrc2=size=640x360:rate=50", "-f", "lavfi", "-t", "2", "-i", "sine=sample_rate=48000", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", input]);

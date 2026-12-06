@@ -17,7 +17,11 @@
 //   mandalorian (Dec 6, a 60 s stretch of a typical YouTube 1080p60 download at 4.5 Mbit/s, VMAF against the source at
 //   30 fps): NVENC CQ 20 uncapped came out at 190% of the source's size (VMAF 99.5), CQ 26 at 95% (98.8); CQ 21
 //   under the ceiling at 79% (98.3). The ceiling only binds on footage already squeezed thin; a camera's or a phone's
-//   original (tens of Mbit/s) is held by the quality alone.
+//   original (tens of Mbit/s) is held by the quality alone. VideoToolbox takes `-maxrate` as a hard limit on every
+//   second (its `-bufsize` is ignored) and averages about 2/3 of it, so it's given the ceiling times `VT_LIMIT` to
+//   average at the ceiling as the others do. Measured on the M1 Air (Dec 6, a 60 s excerpt of a 1080p60 YouTube
+//   download at 5.6 Mbit/s): given the ceiling itself, 51% of the source's size at VMAF 95.9 whatever its `-q:v`;
+//   given 1.5x, 73% at 98.7, where libx265 made 73% at 98.6; uncapped, 82% at 99.2.
 // - A keyframe at least every 5 s (`KEYFRAME_SECONDS`), closed GOPs: excerpts are copied from the keyframe before.
 // - Skipped (`plan` says why) when the source is already H.265, within 1080p, at 30 fps or below and constant. A
 //   master that came out bigger than a source it didn't need to shrink or slow down is dropped too (`worthIt`).
@@ -62,6 +66,8 @@ export const QUALITY = { nvencCq: 21, videotoolboxQ: 65, x265Crf: 20, x265Preset
 export const KEYFRAME_SECONDS = 5;
 /** The ceiling, as a share of the source's own video bitrate. */
 export const CEILING = 0.75;
+/** VideoToolbox's `-maxrate`, as a multiple of the ceiling: it holds every second to it and averages 2/3 of it (see the top). */
+export const VT_LIMIT = 1.5;
 /** Sound that isn't AAC becomes AAC at this rate. */
 export const AUDIO_RATE = "192k";
 /** A master's file name ends so: what tells a master's key from an original stored as it came (`isMasterKey`). */
@@ -355,7 +361,7 @@ export function encoders(): Encoder[] {
     out.push({
       name: "hevc_videotoolbox",
       decode: ["-hwaccel", "videotoolbox"],
-      args: (made) => ["-c:v", "hevc_videotoolbox", "-q:v", String(QUALITY.videotoolboxQ), "-allow_sw", "0", ...ceiling(made)],
+      args: (made) => ["-c:v", "hevc_videotoolbox", "-q:v", String(QUALITY.videotoolboxQ), "-allow_sw", "0", ...(made.maxrate === null ? [] : ["-maxrate", String(Math.round(made.maxrate * VT_LIMIT))])],
     });
   }
   out.push(X265);

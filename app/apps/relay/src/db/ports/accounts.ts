@@ -238,9 +238,10 @@ async function channelGrants(tx: Reader, features: string[]) {
     const grant = channelGrant(feature);
     if (grant) labelOnly.set(grant.key, (labelOnly.get(grant.key) ?? false) || grant.label);
   }
-  const kept: string[] = [];
-  for (const [key, label] of labelOnly) if (await channelRow(tx, key)) kept.push(`channel.${key}${label ? ".label" : ""}`);
-  return kept.sort();
+  // Each channel's row at once (Convex asks one after another, in one call; here each is a round trip to D1).
+  const keys = [...labelOnly];
+  const rows = await Promise.all(keys.map(([key]) => channelRow(tx, key)));
+  return keys.flatMap(([key, label], i) => (rows[i] ? [`channel.${key}${label ? ".label" : ""}`] : [])).sort();
 }
 
 function oneGrantPerChannel(perms: string[]) {
@@ -740,14 +741,15 @@ const overview = queryPort(ACTOR, async (tx, args) => {
   await adminOf(tx, args.actor, args.proof);
   const now = tx.now;
   const people = (await tx.read("accountPeople", { index: ["addedAt"], limit: LIST_LIMIT })) as Person[];
-  const listed = [];
-  for (const person of people) {
-    const signedIn: Record<string, number> = {};
-    for (const session of await sessionsOf(tx, person._id)) if (session.expiresAt > now) signedIn[session.app] = (signedIn[session.app] ?? 0) + 1;
-    listed.push({ ...view(person), signedIn });
-  }
   return {
-    people: listed,
+    // Every person's sign-ins at once, as Convex's Promise.all.
+    people: await Promise.all(
+      people.map(async (person) => {
+        const signedIn: Record<string, number> = {};
+        for (const session of await sessionsOf(tx, person._id)) if (session.expiresAt > now) signedIn[session.app] = (signedIn[session.app] ?? 0) + 1;
+        return { ...view(person), signedIn };
+      }),
+    ),
     catalog: (await catalogOf(tx)).map(({ app, feature, label }) => ({ app, feature, label })),
     apps: await appViews(tx),
     requests: (await tx.read("accountRequests", { index: ["lastAt"], order: "desc", limit: REQUEST_LIMIT })).map((row) => ({

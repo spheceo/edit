@@ -6,9 +6,12 @@
  * - `convex`: everything as before (the default, and what a missing or
  *   unreadable object means: Convex is frozen whenever the state isn't
  *   `convex`, so a call that reaches it by mistake is refused, never lost).
- * - `frozen`: the switch's fence. Reads still come from Convex; every write
- *   through the relay is told the cloud is moving (cloud.ts PAUSED_MESSAGE,
- *   which Edit backs off on and keeps its work for).
+ * - `frozen`: the switch's fence. Every write through the relay is told the
+ *   cloud is moving (cloud.ts PAUSED_MESSAGE, which Edit backs off on and
+ *   keeps its work for). Reads come from the store it was frozen from
+ *   (`backendReads`): Convex on the way in, D1 on the way back (d1 → frozen),
+ *   while Convex is still being loaded and would answer from before the
+ *   switch.
  * - `d1`: the relay answers from D1 (db/ports.ts).
  *
  * Only the steps the plan takes are allowed, each from the state it says it
@@ -19,7 +22,10 @@
  *
  * Every isolate reads the state at most once per `STATE_MS`, so a flip has
  * taken effect everywhere `STATE_MS` after it: the answer says when
- * (`settledAt`), which is what the switch waits for.
+ * (`settledAt`), which is what the switch waits for. An object that can't be
+ * read keeps the state this isolate last read (after the switch, a hiccup
+ * mustn't send reads to a Convex that stopped at the switch); only an isolate
+ * that never read it takes `convex`.
  *
  *   GET  /v1/admin/backend                      → {state, since, by, settledAt, history}
  *   POST /v1/admin/backend {from, to}           → the same, flipped (admins only, both)
@@ -74,7 +80,11 @@ export class Backend {
 
 const objectOf = (namespace: BackendNamespace) => namespace.get(namespace.idFromName("backend"));
 
-let cached: { state: BackendState; at: number } | null = null;
+/** Where reads come from in each state: `frozen` reads the store it was frozen from. */
+export type Reads = "convex" | "d1";
+const readsOf = (kept: Pick<Kept, "state" | "history">): Reads => (kept.state === "d1" || (kept.state === "frozen" && kept.history.at(-1)?.from === "d1") ? "d1" : "convex");
+
+let cached: { state: BackendState; reads: Reads; at: number } | null = null;
 
 /** Tests: forget the state read. */
 export function forgetBackend(): void {
@@ -83,16 +93,22 @@ export function forgetBackend(): void {
 
 /** The backend state as this isolate last read it, at most `STATE_MS` ago; `convex` without the object or when it can't be read. */
 export async function backendState(env: { BACKEND?: BackendNamespace }, now = Date.now()): Promise<BackendState> {
-  if (env.BACKEND === undefined) return "convex";
-  if (cached !== null && now - cached.at < STATE_MS) return cached.state;
+  return (await backendView(env, now)).state;
+}
+
+/** The state and where reads come from in it (`Reads`), read as `backendState` reads it: one answer, so the two agree. */
+export async function backendView(env: { BACKEND?: BackendNamespace }, now = Date.now()): Promise<{ state: BackendState; reads: Reads }> {
+  if (env.BACKEND === undefined) return { state: "convex", reads: "convex" };
+  if (cached !== null && now - cached.at < STATE_MS) return { state: cached.state, reads: cached.reads };
   try {
     const kept = (await (await objectOf(env.BACKEND).fetch(new Request("https://backend/state"))).json()) as Kept;
-    cached = { state: STATES.includes(kept.state) ? kept.state : "convex", at: now };
+    const state = STATES.includes(kept.state) ? kept.state : "convex";
+    cached = { state, reads: readsOf({ state, history: Array.isArray(kept.history) ? kept.history : [] }), at: now };
   } catch (error) {
     console.error(`backend state unread: ${error instanceof Error ? error.message : String(error)}`);
-    cached = { state: "convex", at: now };
+    cached = { state: cached?.state ?? "convex", reads: cached?.reads ?? "convex", at: now };
   }
-  return cached.state;
+  return { state: cached.state, reads: cached.reads };
 }
 
 /** The admin route: read the state, or flip it (`by` is the admin's sub; `missing`, the functions without a port). */

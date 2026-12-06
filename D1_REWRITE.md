@@ -37,7 +37,9 @@ Reviewed by GPT 6.2 Astra on Dec 5 against the code in edit, accounts and feedba
 - **~38 tables:** 11 for accounts, 3 for the farm, ~24 for the rest. ~180 functions (54 queries, 115 mutations, 2
   actions, 12 internal), ~11,500 lines. No search or vector indexes, no components, no HTTP actions.
 - **Every writer** (Astra: the switch has to fence all of these, not just the relay routes):
-  - The accounts Worker (`src/store.ts`, `ConvexHttpClient`, `accounts:*`).
+  - The accounts Worker (`src/store.ts`, `ConvexHttpClient`, `accounts:*`), and accounts' laptop scripts that call
+    Convex directly with `ACCOUNTS_READ_TOKEN` or the service token (`audit`, `report-access`, `seed`,
+    `refresh-apps`): they need a D1 path before the switch (the D1 ports take no token).
   - The Edit relay, by function name: `/v1/cloud/convex` (`apps/relay/src/cloud.ts`), `/v1/cloud/writer/convex`
     (`writer_cloud.ts`), `/v1/ideas/convex` (`ideas.ts`), `live_channels.ts`; its Drive workflow registers media
     directly (`jobs.ts:209`); its crons call `cleanup:due`/`settle` and `footage:sweep`; its cleanup consumer deletes
@@ -187,7 +189,8 @@ values). So proof comes in three separate parts:
 
 **A rehearsal environment of its own**: today a dev farm claim is refused (`editFarm.ts:326`) and dev's channel
 changes go to prod (`relay/src/live_channels.ts`), so dev can't rehearse a switch. The rehearsal gets its own relay,
-accounts Worker, Convex deployment, D1, `Machines` and farm, loaded from a prod snapshot, with channel forwarding off.
+accounts Worker, Convex deployment, D1, `Machines` and farm, loaded from a prod snapshot, with channel forwarding off
+(accounts' `wrangler.jsonc` needs a rehearsal environment bound to that D1 and that relay's `Backend`).
 
 ### The switch
 
@@ -281,7 +284,8 @@ proven way back.
 ## Open questions
 
 - [ ] How Repack, Writer desktop and writer-relay call Convex (not on mandalorian).
-- [ ] Whether the relay and the accounts Worker are in the same Cloudflare account (to share one D1 database).
+- [x] Whether the relay and the accounts Worker are in the same Cloudflare account (to share one D1 database): they are
+  (`35d80c36…`); accounts' `wrangler.jsonc` binds D1 `edit` and edit-relay's `Backend`.
 - [ ] How the preparatory nightly's relay pushes farm and support updates while Convex is still the store.
 - [x] Whether one `Machines` object keeps up with every machine's heartbeats and a 1000-chunk split (benchmark).
   It does (`bun scripts/d1/bench-machines.ts`, the object in local workerd): a heartbeat ~0.7 ms, 60 machines' at

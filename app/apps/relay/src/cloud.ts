@@ -36,7 +36,7 @@ import { channelCall, channelsLive, liveChannels, type LiveChannelsEnv } from ".
 import { lastIdleReport, makeIdleReport, noteRead, r2Lister } from "./footage_use";
 import { backendNow, backendOf, backendReading, StoreUnreachable } from "./backend";
 import { withoutToken } from "./backend/convex";
-import { backendState, PAUSED_MESSAGE, type BackendNamespace } from "./db/backend";
+import { backendState, backendView, PAUSED_MESSAGE, type BackendNamespace } from "./db/backend";
 import { receiveUpload, UPLOAD_ROUTE, type BodyStore } from "./db/bodies";
 import type { D1 } from "./db/d1";
 import { livePortCtx, type FileStore, type PortCtx } from "./db/port-kit";
@@ -660,12 +660,13 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     const actor = actorOf(found);
     body.args = actor === null ? args : { ...args, actor };
   }
-  // The backend state (db/backend.ts): Convex as always; while frozen, writes wait as when the database moved; on
-  // D1, the function's port answers in Convex's own shape, and everything below treats it as Convex's answer.
-  const backend = await backendState(env);
-  if (backend === "frozen" && kind !== "query") return json(503, { error: PAUSED_MESSAGE });
+  // The backend state (db/backend.ts): Convex as always; while frozen, writes wait as when the database moved, and
+  // reads come from the store it was frozen from; on D1, the function's port answers in Convex's own shape, and
+  // everything below treats it as Convex's answer.
+  const backend = await backendView(env);
+  if (backend.state === "frozen" && kind !== "query") return json(503, { error: PAUSED_MESSAGE });
   let answer: Response;
-  if (backend === "d1") {
+  if (backend.reads === "d1") {
     if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
     // A port always knows who's asking (Convex learned it only with CONVEX_CALLER). A failure that isn't the
     // function's own answer (D1 unreachable, a write that kept losing its race) is a 502, as Convex unreachable is,

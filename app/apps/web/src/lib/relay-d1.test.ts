@@ -15,7 +15,7 @@ import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { bodyRefused } from "../../../relay/src/authz";
 import { backendOf } from "../../../relay/src/backend/index";
 import { forgetProjects, PAUSED_MESSAGE, sweepUploads } from "../../../relay/src/cloud";
-import { Backend, backendState, forgetBackend, STATE_MS, type BackendNamespace, type Kept } from "../../../relay/src/db/backend";
+import { Backend, backendState, backendView, forgetBackend, STATE_MS, type BackendNamespace, type Kept } from "../../../relay/src/db/backend";
 import { attach, attachRefusal, ATTACH_MS, bodyKey, ORPHAN_MS, storedBody, sweepBodies, UPLOAD_MS, uploadUrl, type BodyStore } from "../../../relay/src/db/bodies";
 import { differences, float, read, stringify } from "../../../relay/src/db/cjson";
 import { afterChange, type D1 } from "../../../relay/src/db/d1";
@@ -257,6 +257,25 @@ describe("the backend state", () => {
     expect(await backendState({ BACKEND: broken })).toBe("convex");
   });
 
+  it("keeps the state an isolate last read when the object can't be read, and says where a freeze reads from", async () => {
+    const { object, namespace } = backendObject();
+    await flip(object, "convex", "frozen");
+    expect(await backendView({ BACKEND: namespace }, 10_000)).toEqual({ state: "frozen", reads: "convex" });
+    await flip(object, "frozen", "d1");
+    expect(await backendView({ BACKEND: namespace }, 10_000 + STATE_MS)).toEqual({ state: "d1", reads: "d1" });
+    // After the switch, a hiccup mustn't send anything back to a Convex that stopped at it.
+    const broken: BackendNamespace = { idFromName: () => "backend", get: () => ({ fetch: async () => { throw new Error("object down"); } }) };
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await backendView({ BACKEND: broken }, 10_000 + 2 * STATE_MS)).toEqual({ state: "d1", reads: "d1" });
+    // The way back: frozen from d1 reads D1 while Convex is loaded, until it's convex again.
+    await flip(object, "d1", "frozen");
+    expect(await backendView({ BACKEND: namespace }, 10_000 + 3 * STATE_MS)).toEqual({ state: "frozen", reads: "d1" });
+    expect(await backendView({ BACKEND: broken }, 10_000 + 4 * STATE_MS)).toEqual({ state: "frozen", reads: "d1" });
+    await flip(object, "frozen", "convex");
+    expect(await backendView({ BACKEND: namespace }, 10_000 + 5 * STATE_MS)).toEqual({ state: "convex", reads: "convex" });
+    quiet.mockRestore();
+  });
+
   it("is read and flipped by an admin only, through /v1/admin/backend, which says when the flip has settled", async () => {
     const { namespace } = backendObject();
     const env = { BACKEND: namespace } as unknown as Env;
@@ -332,6 +351,27 @@ describe("the relay by backend state", () => {
     const query = await convexCall(env, "query", "edit:listSeen");
     expect(await query.json()).toEqual({ status: "success", value: [] });
     expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it("frozen on the way back (d1 → frozen), reads from D1 and tells every write the cloud is moving, never calling Convex", async () => {
+    const upstream = vi.fn();
+    vi.stubGlobal("fetch", upstream);
+    const { object, namespace } = backendObject();
+    await flip(object, "convex", "frozen");
+    await flip(object, "frozen", "d1");
+    const env = { ...R2_ENV, BACKEND: namespace, DB: d1.db } as unknown as Env;
+    const marked = (await (await convexCall(env, "mutation", "edit:markSeen", { key: "edit:way-back" })).json()) as { status: string; value: { key: string; at: number } };
+    expect(marked.status).toBe("success");
+    await flip(object, "d1", "frozen");
+    forgetBackend();
+    const write = await convexCall(env, "mutation", "edit:markSeen", { key: "edit:p2" });
+    expect(write.status).toBe(503);
+    expect(await write.json()).toEqual({ error: PAUSED_MESSAGE });
+    const seen = (await (await convexCall(env, "query", "edit:listSeen")).json()) as { status: string; value: { key: string }[] };
+    expect(seen.status).toBe("success");
+    expect(seen.value.map((one) => one.key)).toContain("edit:way-back");
+    expect(upstream).not.toHaveBeenCalled();
+    await d1.db.prepare('DELETE FROM "editSeen"').run();
   });
 
   it("on d1, answers from the ports in Convex's shape, refusals and bad arguments included, and never calls Convex", async () => {

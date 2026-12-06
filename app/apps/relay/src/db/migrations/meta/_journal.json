@@ -15,6 +15,13 @@
       "when": 1796510470312,
       "tag": "0001_change_log",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796519053346,
+      "tag": "0002_tables",
+      "breakpoints": true
     }
   ]
 }

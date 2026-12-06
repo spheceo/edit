@@ -1,0 +1,142 @@
+// What the parity scenarios (scripts/d1/scenarios/accounts-*.ts) can't show, being one call at a time: the D1
+// transaction (apps/relay/src/db/tx.ts) when calls race. Two refreshes of one sign-in at once turn it once, the other
+// answered as the replay it is; a read that changed under a mutation aborts its whole batch, change log included, and
+// the mutation runs again; a refusal or an answer without writes never comes from a view that changed while it was
+// read. Only on a local D1 (Miniflare), with sessions made up for it. And no accounts function is Edit's to call through
+// the relay: on D1 they check no service token, so only the accounts Worker, in its own process, may reach them.
+
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { callable } from "../../../relay/src/cloud";
+import { ACCOUNTS_FUNCTIONS } from "../../../relay/src/db/accounts-functions";
+import { stringify } from "../../../relay/src/db/cjson";
+import { encode } from "../../../relay/src/db/ids";
+import { local, type Local } from "../../../relay/src/db/local";
+import { PortError, type PortCtx } from "../../../relay/src/db/port-kit";
+import { PORTS } from "../../../relay/src/db/ports";
+import { GRACE_MS } from "../../../relay/src/db/ports/accounts";
+import { insertOf, rowOf, SCHEMA } from "../../../relay/src/db/rows";
+import { mutation, Tx } from "../../../relay/src/db/guarded";
+
+const T0 = 1_800_000_000_000;
+const DAY = 86_400_000;
+let d1: Local;
+let ctx: PortCtx;
+let clock = T0;
+let n = 0;
+const PERSON = encode(10_001, new Uint8Array(16).fill(1));
+
+async function insert(table: string, fields: Record<string, unknown>): Promise<string> {
+  const number = Object.keys(SCHEMA.tables).indexOf(table) + 10_001;
+  const _id = encode(number, new Uint8Array(16).map((_, i) => (i * 31 + ++n) & 0xff));
+  const { row } = rowOf(table, stringify({ _id: table === "accountPeople" ? PERSON : _id, _creationTime: T0 - DAY + n, ...fields }));
+  const { sql, values } = insertOf(table, row);
+  await d1.db.prepare(sql).bind(...values).run();
+  return String(row._id);
+}
+
+const session = (key: string, secretHash: string) => ({ key, secretHash, previousHash: null, rotatedAt: null, personId: PERSON, app: "edit", label: "Edit on macOS", createdAt: T0 - DAY, lastUsedAt: T0 - DAY, expiresAt: T0 + DAY, refreshes: 0 });
+const refresh = (sessionKey: string, secretHash: string, nextSecretHash: string) => PORTS.get("accounts:refresh")!.run(ctx, { app: "edit", sessionKey, secretHash, nextSecretHash }) as Promise<Record<string, unknown>>;
+const sessionRow = (key: string) => d1.db.prepare('SELECT "secretHash", "previousHash", "refreshes" FROM "accountSessions" WHERE "key" = ?').bind(key).first<Record<string, unknown>>();
+const changesOf = (id: string) => d1.db.prepare('SELECT "op" FROM "_changes" WHERE "rowId" = ? ORDER BY "seq"').bind(id).all<{ op: string }>().then((all) => all.results.map((row) => row.op));
+
+beforeEach(async () => {
+  d1 = await local();
+  const names = Object.keys(SCHEMA.tables);
+  await d1.db.batch(names.map((name, i) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, name === "_storage" ? 540 : 10_001 + i)));
+  clock = T0;
+  n = 0;
+  ctx = { db: d1.db, now: () => clock, random: (size) => crypto.getRandomValues(new Uint8Array(size)), origin: "https://relay.test", effects: [] };
+  await insert("accountPermissions", { app: "edit", feature: "use", label: "Use", addedAt: T0 - 200 * DAY });
+  await insert("accountPeople", { email: "jj@example.com", emailKey: "jj@example.com", name: null, image: null, googleSub: null, perms: ["edit:use"], epoch: 0, addedAt: T0 - 100 * DAY, addedBy: null, lastSignInAt: null, apps: {} });
+}, 30_000);
+afterEach(async () => {
+  await d1.dispose();
+});
+
+describe("accounts through the relay", () => {
+  it("can't be called: every accounts function is the accounts Worker's alone", () => {
+    expect(ACCOUNTS_FUNCTIONS).toHaveLength(30);
+    for (const name of ACCOUNTS_FUNCTIONS) for (const kind of ["query", "mutation", "action"]) expect(callable(name, kind)).toBe(false);
+  });
+});
+
+describe("accounts on D1 when calls race", () => {
+  it("turns a sign-in once for two refreshes at once, the other answered as the replay of the first", async () => {
+    const id = await insert("accountSessions", session("k0", "a"));
+    const [first, second] = await Promise.all([refresh("k0", "a", "b"), refresh("k0", "a", "b")]);
+    expect([first, second].map((answer) => answer.ok)).toEqual([true, true]);
+    expect([first, second].map((answer) => answer.replayed).sort()).toEqual([false, true]);
+    expect(await sessionRow("k0")).toEqual({ secretHash: "b", previousHash: "a", refreshes: 1 });
+    // One insert from the seed, one update from the one turn that landed.
+    expect(await changesOf(id)).toEqual(["insert", "update"]);
+  });
+
+  it("keeps the sign-in for a racing refresh with another next secret, refused as a mismatched replay", async () => {
+    await insert("accountSessions", session("k1", "a"));
+    const answers = await Promise.all([refresh("k1", "a", "b"), refresh("k1", "a", "c")]);
+    expect(answers.filter((answer) => answer.ok === true)).toHaveLength(1);
+    expect(answers.filter((answer) => answer.reason === "replay_mismatch")).toHaveLength(1);
+    expect((await sessionRow("k1"))?.refreshes).toBe(1);
+  });
+
+  it("ends a sign-in once when a stale secret races a turn past the grace", async () => {
+    const id = await insert("accountSessions", { ...session("k2", "b"), previousHash: "a", rotatedAt: T0 - GRACE_MS - 1 });
+    const answers = await Promise.all([refresh("k2", "a", "b"), refresh("k2", "b", "c")]);
+    // Whichever ran first: the reused secret ends it, and the turn either landed before or finds nothing.
+    expect(answers.some((answer) => answer.reason === "reused")).toBe(true);
+    expect(await sessionRow("k2")).toBeNull();
+    const ops = await changesOf(id);
+    expect(ops[0]).toBe("insert");
+    expect(ops.at(-1)).toBe("delete");
+    expect(ops.filter((op) => op === "delete")).toHaveLength(1);
+  });
+
+  it("aborts a whole batch, change log included, when something it read has changed", async () => {
+    const id = await insert("accountSessions", session("k3", "a"));
+    const other = await insert("accountSessions", session("k4", "x"));
+    const tx = new Tx(ctx, "write");
+    await tx.first("accountSessions", { index: ["key"], eq: { key: "k3" } });
+    await tx.patch("accountSessions", other, { label: "changed" });
+    await tx.insert("accountAudit", { at: T0, by: null, byEmail: null, action: "test", personId: null, email: null, detail: {} });
+    await d1.db.prepare('UPDATE "accountSessions" SET "refreshes" = 5 WHERE "key" = ?').bind("k3").run();
+    const before = await d1.db.prepare('SELECT count(*) AS "n" FROM "_changes"').first<{ n: number }>();
+    await expect(tx.commit()).rejects.toThrow(/stale_read/);
+    expect(await d1.db.prepare('SELECT count(*) AS "n" FROM "_changes"').first<{ n: number }>()).toEqual(before);
+    expect(await d1.db.prepare('SELECT "label" FROM "accountSessions" WHERE "_id" = ?').bind(other).first()).toEqual({ label: "Edit on macOS" });
+    expect(await d1.db.prepare('SELECT count(*) AS "n" FROM "accountAudit"').first()).toEqual({ n: 0 });
+    expect(await changesOf(id)).toEqual(["insert", "update"]);
+  });
+
+  it("runs a mutation again on what's there now when its read went stale, a refusal and an answer without writes included", async () => {
+    await insert("accountSessions", session("k5", "a"));
+    const bump = () => d1.db.prepare('UPDATE "accountSessions" SET "refreshes" = "refreshes" + 1 WHERE "key" = ?').bind("k5").run();
+    const seen: unknown[] = [];
+    const read = async (tx: Tx) => {
+      const found = await tx.first("accountSessions", { index: ["key"], eq: { key: "k5" } });
+      seen.push(found?.refreshes);
+      if (seen.length === 1) await bump();
+      return found!;
+    };
+    // A write: committed on the second run.
+    const patched = await mutation(ctx, async (tx) => {
+      await tx.patch("accountSessions", (await read(tx))._id, { label: "x" });
+      return "done";
+    });
+    expect(patched).toBe("done");
+    expect(seen).toEqual([0, 1]);
+    // An answer without writes.
+    seen.length = 0;
+    expect(await mutation(ctx, async (tx) => (await read(tx)).refreshes)).toBe(2);
+    expect(seen).toEqual([1, 2]);
+    // A refusal from what it saw first is asked again, and stands when nothing changed.
+    seen.length = 0;
+    await expect(
+      mutation(ctx, async (tx) => {
+        await read(tx);
+        throw new PortError({ code: "no", message: "refused" });
+      }),
+    ).rejects.toThrow("refused");
+    expect(seen).toEqual([2, 3]);
+  });
+});

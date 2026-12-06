@@ -45,6 +45,8 @@ export type PortCtx = {
   identity?: PortIdentity;
   /** What a write changed that someone follows live ("review:<link>"): the relay tells their objects (feedback.ts `tellReviews`). */
   notices?: Set<string>;
+  /** Settings a port reads where its Convex function read `process.env` (accounts' ACCOUNTS_ACTOR_KEY and ACCOUNTS_REQUIRE_PROOF). */
+  env?: Record<string, string | undefined>;
 };
 
 /** A signed-in person as Convex's `UserIdentity` names them (the token's claims: `picture` is `pictureUrl`). */
@@ -163,6 +165,12 @@ export async function newRowId(ctx: PortCtx, table: string): Promise<string> {
   const number = await tableNumber(ctx.db, table);
   if (number === null) throw new Error(`D1 has no table number for ${table}: load a snapshot first (scripts/d1/load.ts).`);
   return encode(number, (ctx.ids ?? ctx.random)(16));
+}
+
+/** Convex's `ctx.db.normalizeId(table, id)`: the id when it's one of `table`'s, else null. */
+export async function normalizeId(ctx: PortCtx, table: string, id: string): Promise<string | null> {
+  const decoded = decode(id);
+  return decoded !== null && decoded.table === (await tableNumber(ctx, table)) ? id : null;
 }
 
 /**

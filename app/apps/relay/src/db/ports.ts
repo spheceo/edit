@@ -4,6 +4,7 @@ import { convexOrder } from "./docs";
 import { report } from "./logged";
 import { MACHINE_FUNCTIONS } from "./machines/store";
 import { ArgsError, livePortCtx, PortError, type Port, type PortCtx } from "./port-kit";
+import { accountsPorts } from "./ports/accounts";
 import { channelInternalPorts, channelPorts } from "./ports/channels";
 import { groupPorts } from "./ports/groups";
 import { ideaPorts } from "./ports/ideas";
@@ -61,6 +62,8 @@ export const PORTS = new Map<string, Port>([
   ...ideaPorts,
   ...writerPorts,
   ...writerSupportPorts,
+  // Accounts (convex/accounts.ts), the accounts Worker's store.
+  ...accountsPorts,
 ]);
 
 /**

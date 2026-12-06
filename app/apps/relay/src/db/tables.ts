@@ -1,4 +1,5 @@
-import { index, integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import { check, index, integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 /**
  * D1's own tables beside Convex's (D1_REWRITE.md): written by hand, never sent
@@ -16,6 +17,10 @@ import { index, integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core
  *   line as exported (none for `_storage`, which a snapshot doesn't list).
  * - `_uploads`: an upload URL handed out and not yet used (bodies.ts): the
  *   storage id it will get, a hash of its secret, who asked, until when.
+ * - `_guard`: always empty. A transaction's commit (tx.ts) starts with one
+ *   statement per read, inserting a row here only when what it read has
+ *   changed since; the row breaks `stale_read`, which aborts the whole batch,
+ *   and the transaction runs again on what's there now.
  */
 
 export const changes = sqliteTable("_changes", {
@@ -44,3 +49,7 @@ export const uploads = sqliteTable("_uploads", {
   createdAt: real("createdAt").notNull(),
   expiresAt: real("expiresAt").notNull(),
 }, (t) => [index("_uploads_by_expiry").on(t.expiresAt)]);
+
+export const guard = sqliteTable("_guard", {
+  ok: integer("ok").notNull(),
+}, (t) => [check("stale_read", sql`${t.ok} = 1`)]);

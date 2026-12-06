@@ -15,7 +15,7 @@
  * proxies (`edit/proxies/…`): they're named by what they hold and never
  * change. Without both settings nothing changes: presigned URLs, as before.
  */
-import { objectUrl, type R2 } from "./cloud";
+import { objectUrl, type R2 } from "./r2";
 
 export interface MediaEnv {
   /** The relay's host on the team's zone (`media.<zone>`), where the edge cache works. */

@@ -20,7 +20,8 @@
  * Spend is reserved as `/v1/transcribe` reserves it, by the audio's bytes.
  */
 import { allow, budgetKey, burstKey, type AuthEnv } from "./auth";
-import { objectUrl, r2Config, r2Fetch, type CloudEnv } from "./cloud";
+import { type CloudEnv } from "./cloud";
+import { objectUrl, r2Config, r2Fetch } from "./r2";
 
 export interface JobsEnv extends CloudEnv, AuthEnv {
   ELEVENLABS_MAIN_KEY?: string;

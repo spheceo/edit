@@ -2,7 +2,8 @@ import { allow, budgetKey, burstKey, caller, KeysUnread, mayVoice, uncheckable, 
 import { exportDoc, listDocs } from "./docs";
 import { trelloCard, trelloCards } from "./trello";
 import { manifest } from "./manifest";
-import { cloud, emptyCleanups, portCtx, r2Config, sweepFootage, sweepStorage, sweepUploads, type CloudEnv } from "./cloud";
+import { cloud, emptyCleanups, portCtx, sweepFootage, sweepStorage, sweepUploads, type CloudEnv } from "./cloud";
+import { r2Config } from "./r2";
 import { media, type EdgeCache } from "./media";
 import { makeIdleReport, noteRead, r2Lister, useRoute, type UseStorage } from "./footage_use";
 import { ideasRoute, mayIdeas, NO_IDEAS, youtubeCheck, youtubeSearch } from "./ideas";

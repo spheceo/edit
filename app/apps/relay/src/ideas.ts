@@ -28,7 +28,9 @@
 // Research's own token) and the YouTube key never leave the relay.
 
 import { forbiddenOf, withCaller, type Caller } from "./auth";
-import { actorOf, convexPaused, isObject, PAUSED_MESSAGE, portCtx, r2Config, r2Fetch, Upstream, withoutToken, type CloudEnv } from "./cloud";
+import { actorOf, convexPaused, PAUSED_MESSAGE, portCtx, withoutToken, type CloudEnv } from "./cloud";
+import { isObject, Upstream } from "./http";
+import { r2Config, r2Fetch } from "./r2";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
 import { channelsLive } from "./live_channels";
 import { backendView, fencedAnswer } from "./db/backend";

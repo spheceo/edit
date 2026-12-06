@@ -17,7 +17,8 @@
 // the write), and it's logged as skipped.
 
 import type { Caller } from "./auth";
-import { actorOf, isObject, portCtx, withoutToken, type CloudEnv } from "./cloud";
+import { actorOf, portCtx, withoutToken, type CloudEnv } from "./cloud";
+import { isObject } from "./http";
 import { backendState } from "./db/backend";
 import { answerOf } from "./db/ports";
 import { tellChanged } from "./changes";

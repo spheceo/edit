@@ -15,7 +15,7 @@
  * footage under `FOOTAGE_PREFIXES` is listed and each object compared with its last read; the report (count, bytes,
  * by prefix, the biggest) is kept in the same instance and logged.
  */
-import { r2Fetch, type R2 } from "./cloud";
+import { r2Fetch, type R2 } from "./r2";
 
 /** Footage on R2: what a sweep could ever delete (a project's exports, reviews and analysis never are). */
 export const FOOTAGE_PREFIXES = ["edit/originals/", "edit/proxies/", "edit/excerpts/", "edit/pieces/"] as const;

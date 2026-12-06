@@ -45,8 +45,8 @@
 
 import { identities as namedIn } from "./db/ports/footage-plan";
 
-/** Each class's switch: off, it's a dry run (the plan logged, nothing queued). */
-export const SWEEP_ON: Record<SweepClass, boolean> = { footage: false, cleaned: false, effects: false, reviews: false, exports: false, bodies: false };
+/** Each class's switch: off, it's a dry run (the plan logged, nothing queued). On Dec 6 after the dry run against prod (footage 36.7 GB, effects 8.0, reviews 7.0, exports 1.7; Sphe: "do what you think is best"): all but bodies, which waits for Dec 20 whatever its switch. */
+export const SWEEP_ON: Record<SweepClass, boolean> = { footage: true, cleaned: true, effects: true, reviews: true, exports: true, bodies: false };
 
 export type SweepClass = "footage" | "cleaned" | "effects" | "reviews" | "exports" | "bodies";
 export const CLASSES: readonly SweepClass[] = ["footage", "cleaned", "effects", "reviews", "exports", "bodies"];

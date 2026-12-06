@@ -358,17 +358,19 @@ describe("the relay's notes, cleanup and sweeps by backend state", () => {
       if (url.searchParams.get("list-type") === "2") return new Response(listing);
       return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
     }));
-    expect(await sweepStorage(await withState("convex"))).toBeNull();
-    forgetBackend();
-    const dry = await sweepStorage(await withState("d1"));
-    expect(dry?.classes.footage).toMatchObject({ objects: 2, bytes: 18, deletes: false });
-    expect(await d1.db.prepare('SELECT count(*) AS "n" FROM "cleanup"').first()).toEqual({ n: 0 });
-    forgetBackend();
-    SWEEP_ON.footage = true;
+    const switched = SWEEP_ON.footage;
     try {
+      SWEEP_ON.footage = false;
+      expect(await sweepStorage(await withState("convex"))).toBeNull();
+      forgetBackend();
+      const dry = await sweepStorage(await withState("d1"));
+      expect(dry?.classes.footage).toMatchObject({ objects: 2, bytes: 18, deletes: false });
+      expect(await d1.db.prepare('SELECT count(*) AS "n" FROM "cleanup"').first()).toEqual({ n: 0 });
+      forgetBackend();
+      SWEEP_ON.footage = true;
       await sweepStorage(await withState("d1"));
     } finally {
-      SWEEP_ON.footage = false;
+      SWEEP_ON.footage = switched;
     }
     expect((await d1.db.prepare('SELECT "kind", "target" FROM "cleanup" ORDER BY "target"').all()).results).toEqual([
       { kind: "edit-sweep:footage", target: "edit/originals/drive/goneFile123/gone.mp4" },

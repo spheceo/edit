@@ -175,7 +175,7 @@ const addNote: Port = {
 async function changeNote(ctx: PortCtx, note: Read, fields: Record<string, unknown>) {
   const set = setOf("editNotes", fields);
   const [, , read] = await ctx.db.batch([unchanged(ctx, note), ctx.db.prepare(`UPDATE "editNotes" SET ${set.sql} WHERE "_id" = ?`).bind(...set.values, note._id), ctx.db.prepare('SELECT * FROM "editNotes" WHERE "_id" = ?').bind(note._id)]);
-  return shownNote(docOf<NoteDoc>("editNotes", read.results[0] as Record<string, unknown>));
+  return shownNote(docOf<NoteDoc>("editNotes", read!.results[0] as Record<string, unknown>));
 }
 
 const editNote: Port = {

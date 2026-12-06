@@ -1,4 +1,3 @@
-import type { BodyStore } from "./bodies";
 import type { D1 } from "./d1";
 import { decode, encode } from "./ids";
 import { docOf } from "./rows";
@@ -12,6 +11,12 @@ import { docOf } from "./rows";
  * controlled clock and generator in a scenario (scripts/d1/scenarios/), so
  * Convex and D1 see the same times and the same tokens.
  */
+
+/** Where bytes go: R2 through the relay's S3 credentials live (cloud.ts), the R2 binding in tests and scripts. */
+export interface BodyStore {
+  put(key: string, bytes: Uint8Array<ArrayBuffer>, contentType: string | null): Promise<void>;
+  delete(keys: string[]): Promise<void>;
+}
 
 export type PortCtx = {
   db: D1;
@@ -235,7 +240,7 @@ export type Doc = Record<string, unknown> & { _id: string; _creationTime: number
 export async function uniqueBy(ctx: PortCtx, table: string, key: string, value: unknown): Promise<Doc | null> {
   const found = (await ctx.db.prepare(`SELECT * FROM "${table}" WHERE "${key}" = ? ORDER BY "_creationTime", "_id" LIMIT 2`).bind(value).all()).results;
   if (found.length > 1) throw new Error(`unique() query returned more than one result from table ${table}`);
-  return found.length === 0 ? null : (docOf(table, found[0]) as Doc);
+  return found.length === 0 ? null : (docOf(table, found[0]!) as Doc);
 }
 
 /** Documents of `table` as a port reads them (rows.ts `docOf`). */

@@ -1,4 +1,4 @@
-import { forbidden, needProject, NO_FOOTAGE, usesFootage } from "../access";
+import { forbidden, NO_FOOTAGE, usesFootage } from "../access";
 import type { D1, D1Statement } from "../d1";
 import { callerOf, fail, newRowId, type Port } from "../port-kit";
 import { CLEANUP_KIND, targetsOf } from "./footage-plan";
@@ -6,9 +6,8 @@ import { callerArg, docOf, docsOf, guard, insertDoc, retried, rowVersionSql, set
 
 /**
  * Edit's footage registry on D1 (convex/edit.ts, "media"): `edit:getMedia`,
- * `edit:listMedia`, `edit:putMedia`, `edit:deleteMedia`, and
- * `edit:clearRestore` (a project's footage back: its waiting deletions
- * dropped). Footage is keyed by its source (`drive:<id>`, `sha256:<hex>`…),
+ * `edit:listMedia`, `edit:putMedia` and `edit:deleteMedia` (`edit:clearRestore`
+ * is the projects' port, ports/projects.ts). Footage is keyed by its source (`drive:<id>`, `sha256:<hex>`…),
  * the public id every Edit holds.
  *
  * - `putMedia` creates and updates separately, as Convex: a source not yet
@@ -170,33 +169,9 @@ const deleteMedia: Port = {
   },
 };
 
-type Cleared = { at: number; media: unknown[]; targets: string[]; freedBytes: number };
-
-const clearRestore: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    validate(args, { projectId: v.string(), caller: callerArg });
-    const projectId = args.projectId as string;
-    await needProject(ctx.db, callerOf(args), projectId);
-    return retried(async () => {
-      const row = await ctx.db.prepare('SELECT "_id", "footageCleared" FROM "editProjects" WHERE "projectId" = ? ORDER BY "_creationTime", rowid LIMIT 1').bind(projectId).first<{ _id: string; footageCleared: string | null }>();
-      if (row === null) return { cleared: false };
-      const cleared = row.footageCleared === null ? null : (JSON.parse(row.footageCleared) as Cleared);
-      await ctx.db.batch([
-        // Planned on what the sweep cleared, as read.
-        guard(ctx.db, 'EXISTS (SELECT 1 FROM "editProjects" WHERE "_id" = ? AND "footageCleared" IS ?)', row._id, row.footageCleared),
-        ...(cleared ? keepFootage(ctx.db, cleared.targets) : []),
-        ctx.db.prepare('UPDATE "editProjects" SET "restore" = NULL, "archived" = NULL, "footageCleared" = NULL WHERE "_id" = ?').bind(row._id),
-      ]);
-      return { cleared: true };
-    });
-  },
-};
-
 export const mediaPorts: [string, Port][] = [
   ["edit:getMedia", getMedia],
   ["edit:listMedia", listMedia],
   ["edit:putMedia", putMedia],
   ["edit:deleteMedia", deleteMedia],
-  ["edit:clearRestore", clearRestore],
 ];

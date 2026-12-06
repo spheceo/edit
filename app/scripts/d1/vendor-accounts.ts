@@ -16,7 +16,7 @@ import { accountsDir, DB } from "./paths";
  *   bun scripts/d1/vendor-accounts.ts --check   only say what differs
  */
 
-const CODE = ["backend.ts", "cjson.ts", "d1.ts", "ids.ts", "local.ts", "port-kit.ts", "rows.ts", "tx.ts", "ports/accounts.ts"];
+const CODE = ["backend.ts", "cjson.ts", "d1.ts", "ids.ts", "local.ts", "port-kit.ts", "rows.ts", "guarded.ts", "ports/accounts.ts"];
 const sql = (dir: string) => readdirSync(join(DB, dir)).filter((name) => name.endsWith(".sql")).map((name) => `${dir}/${name}`);
 
 const header = (path: string) => `// Copied from edit's app/apps/relay/src/db/${path} by app/scripts/d1/vendor-accounts.ts: change it there, never here.\n`;

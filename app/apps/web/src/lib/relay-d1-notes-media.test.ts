@@ -15,7 +15,7 @@ import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { d1Backend } from "../../../relay/src/backend/d1";
 import { emptyCleanups, sweepUploads } from "../../../relay/src/cloud";
 import { Backend, forgetBackend, type BackendNamespace } from "../../../relay/src/db/backend";
-import { ATTACH_MS, bodyKey } from "../../../relay/src/db/bodies";
+import { bodyKey, ORPHAN_MS, sweepBodies } from "../../../relay/src/db/bodies";
 import { stringify } from "../../../relay/src/db/cjson";
 import type { D1 } from "../../../relay/src/db/d1";
 import { encode } from "../../../relay/src/db/ids";
@@ -217,26 +217,13 @@ describe("the upload sweep on D1", () => {
     },
   });
 
-  it("deletes the bytes before the row, keeps a body a D1 commit attached, and never sweeps later than a commit may still attach", async () => {
-    const orphan = await upload(NOW - 2 * DAY);
-    const attached = await upload(NOW - 2 * DAY, { projectId: "p1", attachedAt: NOW - 2 * DAY, uploadedBy: "person-s" });
-    const young = await upload(NOW - ATTACH_MS + 60_000);
-    const old = await upload(NOW - ATTACH_MS - 60_000);
-    const deleted: { key: string; rowThere: boolean }[] = [];
-    // A cutoff of now asked for: held back to ATTACH_MS ago.
-    expect(await valueOf(ctxOn(d1.db, { files: bytes(deleted) }), "mutation", "edit:sweepUploads", { cutoff: NOW }, true)).toEqual({ removed: 2 });
-    expect(deleted).toEqual([orphan, old].map((id) => ({ key: bodyKey(id), rowThere: true })));
-    const left = (await d1.db.prepare('SELECT "_id" FROM "_storage"').all<{ _id: string }>()).results.map((row) => row._id);
-    expect(left.sort()).toEqual([attached, young].sort());
-  });
-
-  it("sets off its next page while a page is full, and the relay's backend follows every page", async () => {
+  it("sets off its next page while a page is full, as Convex's does; the relay's cron sweeps every orphan, each row gone before its bytes", async () => {
     const ids: string[] = [];
     for (let i = 0; i < 3; i++) ids.push(await upload(NOW - 2 * DAY + i));
     const effects: Effect[] = [];
     const deleted: { key: string; rowThere: boolean }[] = [];
     expect(await valueOf(ctxOn(d1.db, { files: bytes(deleted), effects }), "mutation", "edit:sweepUploads", { paginationOpts: { numItems: 2, cursor: null } }, true)).toEqual({ removed: 2 });
-    expect(effects).toEqual([{ name: "edit:sweepUploads", args: { cutoff: NOW - DAY, paginationOpts: { numItems: 200, cursor: JSON.stringify([NOW - 2 * DAY + 1, ids[1]]) } } }]);
+    expect(effects).toEqual([{ name: "edit:sweepUploads", args: { cutoff: NOW - ORPHAN_MS, paginationOpts: { numItems: 200, cursor: `${NOW - 2 * DAY + 1}|${ids[1]}` } } }]);
     // 201 orphans: two pages of 200, all of them gone in one run.
     await d1.db.prepare('DELETE FROM "_storage"').run();
     for (let at = 0; at < 201; at += 50) {
@@ -245,20 +232,18 @@ describe("the upload sweep on D1", () => {
     deleted.length = 0;
     expect(await d1Backend(d1.db, null, bytes(deleted)).sweepUploads()).toEqual({ removed: 201 });
     expect(deleted).toHaveLength(201);
-    expect(deleted.every((one) => one.rowThere)).toBe(true);
+    expect(deleted.some((one) => one.rowThere)).toBe(false);
   }, 60_000);
 
-  it("pages only orphans: bodies kept, however many, never starve the sweep of the orphans after them", async () => {
+  it("the cron asks for orphans only: bodies kept, however many, never use up a run before the orphans after them", async () => {
     // More kept bodies (attached by D1 commits) than a page, older than every orphan.
     for (let at = 0; at < 250; at += 50) {
       await Promise.all(Array.from({ length: Math.min(50, 250 - at) }, (_, i) => upload(1_000 + at + i, { projectId: "p1", attachedAt: 1_000, uploadedBy: "person-s" })));
     }
     const orphans = [await upload(5_000), await upload(5_001)];
     const deleted: { key: string; rowThere: boolean }[] = [];
-    expect(await valueOf(ctxOn(d1.db, { files: bytes(deleted) }), "mutation", "edit:sweepUploads", { paginationOpts: { numItems: 200, cursor: null } }, true)).toEqual({ removed: 2 });
+    expect(await sweepBodies(d1.db, bytes(deleted), NOW, 1)).toEqual({ deleted: 2 });
     expect(deleted.map((one) => one.key)).toEqual(orphans.map(bodyKey));
-    // A cursor that isn't this port's (Convex's, from before the switch) starts over.
-    expect(await valueOf(ctxOn(d1.db, { files: bytes(deleted) }), "mutation", "edit:sweepUploads", { paginationOpts: { numItems: 200, cursor: "convex-cursor" } }, true)).toEqual({ removed: 0 });
     expect(await d1.db.prepare('SELECT count(*) AS "n" FROM "_storage"').first()).toEqual({ n: 250 });
   }, 60_000);
 });

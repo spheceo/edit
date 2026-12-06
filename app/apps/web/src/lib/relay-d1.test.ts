@@ -286,9 +286,9 @@ describe("the backend state", () => {
     expect((await call(PERSON, { from: "convex", to: "frozen" })).status).toBe(403);
     const read = (await (await call(ADMIN)).json()) as Kept & { missing: string[]; settledAt: number | null };
     expect(read).toMatchObject({ state: "convex", settledAt: null });
-    // Every function the relay forwards must have a port before the backend may be d1.
+    // Every function the relay forwards must have a port before the backend may be d1: all of them have.
     expect(read.missing).toEqual(missingPorts(forwardedFunctions()));
-    expect(read.missing.length).toBeGreaterThan(0);
+    expect(read.missing).toEqual([]);
     for (const ported of ["edit:markSeen", "edit:commitProject", "edit:acquireLock", "edit:getProject"]) expect(read.missing).not.toContain(ported);
     const before = Date.now();
     const frozen = await call(ADMIN, { from: "convex", to: "frozen" });
@@ -298,8 +298,10 @@ describe("the backend state", () => {
     expect(body.by).toBe("person-a");
     expect(body.settledAt - (body.since ?? 0)).toBe(STATE_MS);
     expect(body.since).toBeGreaterThanOrEqual(before);
-    expect((await call(ADMIN, { from: "frozen", to: "d1" })).status).toBe(409);
+    // Every function ported: frozen may go on to d1, and a flip from a state it isn't in changes nothing.
     expect((await call(ADMIN, { from: "convex", to: "frozen" })).status).toBe(409);
+    expect((await call(ADMIN, { from: "frozen", to: "d1" })).status).toBe(200);
+    expect((await call(ADMIN, { from: "frozen", to: "d1" })).status).toBe(409);
     expect((await relay.fetch(new Request("https://relay.test/v1/admin/backend", { headers: { authorization: `Bearer ${ADMIN}` } }), {} as Env)).status).toBe(503);
   });
 });

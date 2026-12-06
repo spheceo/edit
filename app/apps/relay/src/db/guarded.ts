@@ -169,8 +169,8 @@ export class Tx {
     if (this.mode === "read") return ((await this.db.prepare(sql).bind(...values).all()).results ?? []).map((row) => docOf(table, row));
     const fpSql = `SELECT json_group_array(json_array(${fingerprintColumns(table)})) AS "fp" FROM (${sql})`;
     const [rows, fp] = await this.db.batch([this.db.prepare(sql).bind(...values), this.db.prepare(fpSql).bind(...values)]);
-    this.guards.push({ sql: fpSql, values, fp: String((fp.results[0] as { fp: string }).fp) });
-    return (rows.results ?? []).map((row) => docOf(table, row as Record<string, unknown>));
+    this.guards.push({ sql: fpSql, values, fp: String((fp!.results[0] as { fp: string }).fp) });
+    return (rows!.results ?? []).map((row) => docOf(table, row as Record<string, unknown>));
   }
 
   /** `ctx.db.query(table).withIndex(…)…`: what Convex's query would give now, this transaction's writes included. */

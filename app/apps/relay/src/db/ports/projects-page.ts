@@ -209,9 +209,9 @@ const saveSizes: Port = {
       const given = new Map<string, Size>(sizes.map((size) => [`${appOf(size.app)}:${size.projectId}`, size]));
       given.set(`${TOTALS.app}:${TOTALS.projectId}`, { ...TOTALS, bytes: given0.bytes, frees: given0.suggestedFrees });
       const [versions, read] = await ctx.db.batch([ctx.db.prepare(`SELECT ${versionSql("projectSizes")} AS "version"`), ctx.db.prepare('SELECT * FROM "projectSizes" ORDER BY "_creationTime", rowid LIMIT 4000')]);
-      const version = (versions.results[0] as { version: number | null }).version;
+      const version = (versions!.results[0] as { version: number | null }).version;
       const writes: D1Statement[] = [];
-      for (const row of docsOf<SizeDoc>("projectSizes", read.results)) {
+      for (const row of docsOf<SizeDoc>("projectSizes", read!.results)) {
         const size = given.get(`${row.app}:${row.projectId}`);
         if (!size) writes.push(ctx.db.prepare('DELETE FROM "projectSizes" WHERE "_id" = ?').bind(row._id));
         else {

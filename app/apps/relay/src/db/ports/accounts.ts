@@ -155,7 +155,7 @@ export function emailKey(email: string) {
   let local = lower.slice(0, at);
   let domain = lower.slice(at + 1);
   if (domain === "gmail.com" || domain === "googlemail.com") {
-    local = local.split("+")[0].replaceAll(".", "");
+    local = local.split("+")[0]!.replaceAll(".", "");
     domain = "gmail.com";
   }
   return `${local}@${domain}`;
@@ -227,7 +227,7 @@ const CHANNEL_GRANT = /^channel\.([a-z0-9][a-z0-9-]{0,39})(\.label)?$/;
 /** A channel grant's channel and whether it's label only, or null for anything else. */
 export function channelGrant(feature: string) {
   const match = CHANNEL_GRANT.exec(feature);
-  return match ? { key: match[1], label: match[2] !== undefined } : null;
+  return match ? { key: match[1]!, label: match[2] !== undefined } : null;
 }
 
 const channelRow = async (tx: Reader, key: string) => (await tx.first("channels", { index: ["key"], eq: { key } })) as Channel | null;
@@ -860,7 +860,7 @@ const auditLog = queryPort({ ...ACTOR, cursor: "string|null?", limit: "number?" 
   const page = docs.slice(0, numItems);
   const last = page[page.length - 1];
   const isDone = docs.length <= numItems;
-  return { page: page.map(auditView), continueCursor: isDone ? null : `${CURSOR}${JSON.stringify([last.at, last._creationTime, last._id])}` };
+  return { page: page.map(auditView), continueCursor: isDone ? null : `${CURSOR}${JSON.stringify([last!.at, last!._creationTime, last!._id])}` };
 });
 
 const addPerson = mutationPort({ ...ACTOR, email: "string", perms: "string[]?" }, async (tx, args) => {

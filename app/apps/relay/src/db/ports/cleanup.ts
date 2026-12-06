@@ -41,7 +41,7 @@ const enqueue: Port = {
     const kind = args.kind as string;
     const target = args.target as string;
     const [, found] = await ctx.db.batch<{ _id: string }>([await queueCleanup(ctx, kind, target), firstOf(ctx.db, kind, target)]);
-    return String(found.results[0]!._id);
+    return String(found!.results[0]!._id);
   },
 };
 

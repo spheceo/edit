@@ -706,7 +706,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
     // With CONVEX_CALLER=1, Convex's reviews:open and reviews:changes already filter by caller (`onlyTheirs`),
     // so skipping the relay's fallback edit:listProjects scan avoids a full table read on every review poll. A port
     // always has the caller, so on D1 they always do.
-    if (given !== null && env.CONVEX_CALLER !== "1" && backend !== "d1" && (body.path === "reviews:open" || body.path === "reviews:changes")) {
+    if (given !== null && env.CONVEX_CALLER !== "1" && backend.reads !== "d1" && (body.path === "reviews:open" || body.path === "reviews:changes")) {
       const cards = (await backendOf(env)?.projects()) ?? null;
       if (cards === null) return json(502, { error: "Convex couldn't list the projects to see whose reviews these are; Edit asks again." });
       const shapes = new Map(cards.filter(isObject).map((card) => [String(card.projectId ?? ""), card.summary ?? {}]));

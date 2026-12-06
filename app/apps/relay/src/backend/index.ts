@@ -14,7 +14,7 @@
 // follow-up (live_channels.ts). The first three read the backend state themselves and answer from D1's ports
 // (db/ports.ts) when it's d1.
 
-import { backendState, type BackendNamespace } from "../db/backend";
+import { backendState, backendView, type BackendNamespace } from "../db/backend";
 import type { D1 } from "../db/d1";
 import type { FileStore } from "../db/port-kit";
 import { projectCard, projectCards } from "../db/ports/projects";
@@ -90,7 +90,7 @@ export function backendOf(env: BackendEnv): Backend | null {
   const convex = convexBackend(env);
   const db = env.DB;
   if (db === undefined) return convex;
-  const onD1 = async () => (await backendState(env)) === "d1";
+  const onD1 = async () => (await backendView(env)).reads === "d1";
   return {
     ...convex,
     async project(projectId) {
@@ -104,11 +104,12 @@ export function backendOf(env: BackendEnv): Backend | null {
 
 /**
  * The store the relay reads from now, by the backend state: Convex as the relay itself (its service token) until the
- * state is "d1", while "frozen" too (reads still answer while writes wait), and D1's ports once it is. `files`: R2 for
- * the D1 ports that read or delete stored files.
+ * state is "d1", and D1's ports once it is; while "frozen", the store it was frozen from (reads still answer while
+ * writes wait: Convex on the way there, D1 on the way back). `files`: R2 for the D1 ports that read or delete stored
+ * files.
  */
 export async function backendReading(env: BackendEnv & { DB?: D1; BACKEND?: BackendNamespace }, files?: FileStore): Promise<Backend | null> {
-  if ((await backendState(env)) === "d1") return env.DB === undefined ? null : d1Backend(env.DB, backendOf(env), files);
+  if ((await backendView(env)).reads === "d1") return env.DB === undefined ? null : d1Backend(env.DB, backendOf(env), files);
   return env.CONVEX_SERVICE_TOKEN ? backendOf(env) : null;
 }
 

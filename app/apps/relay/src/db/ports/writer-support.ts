@@ -178,7 +178,7 @@ const finish: Port = {
         // Only by the finish that moved the command.
         ctx.db.prepare(`UPDATE "writerSupportDevices" SET ${device.set} WHERE ${afterChange('"_id" = ?')}`).bind(...device.values, target._id),
       ]);
-      return changed(moved) ? null : AGAIN;
+      return changed(moved!) ? null : AGAIN;
     });
   },
 };

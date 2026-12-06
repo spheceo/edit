@@ -1,5 +1,5 @@
 import { beat, JJ, MARC, SPHE, START, task } from "./_machines";
-import { ref, scenario } from "./runner";
+import { scenario, seedRef } from "./runner";
 
 /**
  * A machine kicked from the farm and let back (editFarm:machine kick and unkick), across both stores: on Convex one
@@ -37,11 +37,11 @@ export default [
     seed: {
       accountPeople: [person("jj@example.com"), person("marc@example.com")],
       accountSessions: [
-        session("s1", ref("accountPeople", 1), "edit", "mac-1", "Edit on macOS"),
-        session("s2", ref("accountPeople", 2), "edit", "mac-1", null),
-        session("s3", ref("accountPeople", 1), "writer", "mac-1", "Writer"),
-        session("s4", ref("accountPeople", 1), "edit", "mac-2", "Edit on macOS"),
-        session("s5", ref("accountPeople", 2), "edit", undefined, "an older Edit"),
+        session("s1", seedRef("accountPeople", 1), "edit", "mac-1", "Edit on macOS"),
+        session("s2", seedRef("accountPeople", 2), "edit", "mac-1", null),
+        session("s3", seedRef("accountPeople", 1), "writer", "mac-1", "Writer"),
+        session("s4", seedRef("accountPeople", 1), "edit", "mac-2", "Edit on macOS"),
+        session("s5", seedRef("accountPeople", 2), "edit", undefined, "an older Edit"),
       ],
     },
     steps: [

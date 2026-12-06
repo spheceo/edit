@@ -29,12 +29,10 @@
 
 import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { actorOf, convexPaused, isObject, PAUSED_MESSAGE, portCtx, r2Config, r2Fetch, Upstream, withoutToken, type CloudEnv } from "./cloud";
-import { backendState } from "./db/backend";
-import { answerOf } from "./db/ports";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
 import { channelsLive } from "./live_channels";
-import { backendState } from "./db/backend";
-import { livePortCtx, portResponse, portValue } from "./db/ports";
+import { backendView } from "./db/backend";
+import { answerOf, livePortCtx, portResponse, portValue } from "./db/ports";
 
 export interface IdeasEnv extends CloudEnv {
   TRELLO_API_KEY?: string;
@@ -242,12 +240,13 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
   const kind = IDEA_FUNCTIONS.get(path);
   if (kind === undefined || body.kind !== kind) return json(403, { error: "Only the ideas and thumbnails functions Edit calls can be called here." });
   if (body.args !== undefined && !isObject(body.args)) return json(400, { error: "args must be an object." });
-  const backend = await backendState(env);
-  if (backend === "d1" && env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
-  if (backend !== "d1" && (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN)) return json(503, { error: "Convex is not configured on the relay yet." });
+  // The backend state (db/backend.ts): while frozen, writes wait and reads come from the store it was frozen from.
+  const backend = await backendView(env);
+  if (backend.reads === "d1" && env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
+  if (backend.reads !== "d1" && (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN)) return json(503, { error: "Convex is not configured on the relay yet." });
   const paused = convexPaused(env);
   if (paused !== null) return paused;
-  if (backend === "frozen" && kind !== "query") return json(503, { error: PAUSED_MESSAGE });
+  if (backend.state === "frozen" && kind !== "query") return json(503, { error: PAUSED_MESSAGE });
   const { actor: _sent, ...args } = (body.args ?? {}) as Record<string, unknown>;
   // An idea is its workspace's (Nov 4: an `ideas.bodycam` person could read and change Interrogation's ideas here):
   // a commit names one the caller works in, and an idea already in the cloud is changed or removed only in its own.
@@ -266,7 +265,7 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
     if ((path === "ideas:commit" || path === "thumbnails:commit") && actor !== null) args.actor = actor;
   }
   let answer: Response;
-  if (backend === "d1") {
+  if (backend.reads === "d1") {
     // A port always knows who's asking (Convex learned it only with CONVEX_CALLER).
     answer = await portResponse(path, kind, livePortCtx(env.DB!, origin), withCaller({ CONVEX_CALLER: "1" }, found, path, args));
     if (answer.status !== 200) return answer;
@@ -332,7 +331,7 @@ function workspaceOfIdea(row: unknown): unknown {
 
 /** One query's value as the relay itself, from the store the backend state names (undefined when it failed). */
 async function convexValue(env: IdeasEnv, path: string, args: Record<string, unknown>): Promise<unknown> {
-  if ((await backendState(env)) === "d1") return env.DB === undefined ? undefined : portValue(env.DB, "query", path, args);
+  if ((await backendView(env)).reads === "d1") return env.DB === undefined ? undefined : portValue(env.DB, "query", path, args);
   try {
     const answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/query`, {
       method: "POST",
@@ -913,7 +912,7 @@ async function savedBoard(key: string, env: IdeasEnv, request: Request): Promise
  * D1's port of `channels:getChannel` once it's d1 (db/ports/channels.ts), Convex before. Undefined: it didn't answer.
  */
 async function channelRow(env: IdeasEnv, key: string): Promise<unknown> {
-  if ((await backendState(env)) === "d1") {
+  if ((await backendView(env)).reads === "d1") {
     if (env.DB === undefined) throw new Refused(503, "This relay has no D1 database bound.");
     const answer = await answerOf("channels:getChannel", "query", portCtx(env.DB, ""), { key }).catch(() => null);
     return answer?.status === "success" ? (answer.value ?? null) : undefined;

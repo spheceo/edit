@@ -21,7 +21,6 @@ import { reviewsPorts } from "./ports/reviews";
 import { seenPorts } from "./ports/seen";
 import { writerPorts } from "./ports/writer";
 import { writerSupportPorts } from "./ports/writer-support";
-import { enqueuePort } from "./records";
 
 /**
  * The Convex functions as D1 runs them (D1_REWRITE.md, "Each write's real
@@ -38,7 +37,17 @@ import { enqueuePort } from "./records";
  */
 
 /** The ported functions, by Convex name. */
-export const PORTS = new Map<string, Port>([
+/** The ports by name; a name two areas both port is a mistake caught as the relay starts, not one silently shadowing the other. */
+function portsOf(list: [string, Port][]): Map<string, Port> {
+  const ports = new Map<string, Port>();
+  for (const [name, port] of list) {
+    if (ports.has(name)) throw new Error(`Two ports for ${name}.`);
+    ports.set(name, port);
+  }
+  return ports;
+}
+
+export const PORTS = portsOf([
   ...seenPorts,
   uploadUrlPort,
   // The library, channels and groups (convex/edit.ts, channels.ts, groups.ts).
@@ -55,9 +64,8 @@ export const PORTS = new Map<string, Port>([
   // Reviews and the review site's page (convex/reviews.ts, reviewPage.ts).
   ...reviewsPorts,
   ...reviewPagePorts,
-  // Projects, locks, bodies and their sweep (convex/edit.ts, cleanup.ts's enqueue).
+  // Projects, locks, bodies and their sweep (convex/edit.ts).
   ...projectPorts,
-  enqueuePort,
   // Ideas, thumbnails and Writer (convex/ideas.ts, thumbnails.ts, writer.ts, writerSupport.ts).
   ...ideaPorts,
   ...writerPorts,
@@ -71,7 +79,7 @@ export const PORTS = new Map<string, Port>([
  * a channel's key moved). Never reachable from Edit (not in `PORTS`): an admin runs them on D1 through
  * `/v1/admin/run` (index.ts), as `answerOf(path, "mutation", ctx, args, { internal: true })`.
  */
-export const INTERNAL_PORTS = new Map<string, Port>([...libraryInternalPorts, ...channelInternalPorts]);
+export const INTERNAL_PORTS = portsOf([...libraryInternalPorts, ...channelInternalPorts]);
 
 /**
  * Functions the relay still lets an older build call that Convex no longer has: Convex answers that it can't find

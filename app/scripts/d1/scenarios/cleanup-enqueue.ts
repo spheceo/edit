@@ -1,7 +1,7 @@
 import { scenario } from "./runner";
 
 /**
- * cleanup:enqueue, which is accounts' records.ts `queueCleanup` (db/records.ts):
+ * cleanup:enqueue, which is accounts' records.ts `queueCleanup` (db/ports/cleanup.ts):
  * a stored-files cleanup queued once per kind and target, the same row's id
  * when it's queued again; another kind or target its own; bad arguments.
  */

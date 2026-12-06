@@ -1,6 +1,8 @@
 import { editsVideo, forbidden } from "./access";
 import type { D1, D1Statement } from "./d1";
-import { callerOf, fail, newRowId, only, type Port, type PortCtx, type PortError } from "./port-kit";
+import { callerOf, fail, newRowId, only, type BodyStore, type Port, type PortCtx, type PortError } from "./port-kit";
+
+export type { BodyStore };
 
 /**
  * Project bodies on R2 (D1_REWRITE.md, "Project bodies"), with the protocol
@@ -56,11 +58,6 @@ export const ORPHAN_MS = 2 * ATTACH_MS;
 /** Far over any project's JSON (Dec: the largest on dev is ~1.7 MB). */
 export const MAX_BODY_BYTES = 64 * 1024 * 1024;
 
-/** Where bytes go: R2 through the relay's S3 credentials live (cloud.ts), the R2 binding in tests and scripts. */
-export interface BodyStore {
-  put(key: string, bytes: Uint8Array<ArrayBuffer>, contentType: string | null): Promise<void>;
-  delete(keys: string[]): Promise<void>;
-}
 
 export type StoredBody = { _id: string; _creationTime: number; sha256: string; size: number; contentType: string | null; key: string; uploadedBy: string | null; projectId: string | null };
 
@@ -195,16 +192,30 @@ export async function sweepPage(db: D1, store: Pick<BodyStore, "delete">, page: 
   return { removed: keys.length, isDone, continueCursor };
 }
 
-/** The relay's daily sweep on D1: spent or expired upload URLs, then `sweepPage` page after page (at most `pages`), as Convex's cron ran `edit:sweepUploads`. */
+/**
+ * The relay's daily sweep on D1: spent or expired upload URLs, then the
+ * uploads a day old no project keeps, as Convex's cron ran `edit:sweepUploads`,
+ * at most `pages` of them a run. It asks for orphans alone, not every stored
+ * file in order as the port pages them (Convex's page boundaries), so bodies
+ * kept, however many, never use up a run before the orphans after them. Each
+ * row goes before its bytes, guarded as `sweepPage`'s.
+ */
 export async function sweepBodies(db: D1, store: Pick<BodyStore, "delete">, now: number, pages = 50): Promise<{ deleted: number }> {
   await db.prepare('DELETE FROM "_uploads" WHERE "expiresAt" <= ?').bind(now).run();
-  let cursor: string | null = null;
   let deleted = 0;
   for (let page = 0; page < pages; page++) {
-    const done = await sweepPage(db, store, { cutoff: now - ORPHAN_MS, numItems: SWEEP_PAGE, cursor });
-    deleted += done.removed;
-    if (done.isDone) break;
-    cursor = done.continueCursor;
+    const orphans = (
+      await db
+        .prepare('SELECT "_id" FROM "_storage" WHERE "_creationTime" < ? AND substr("contentType", 1, 16) = \'application/json\' AND "projectId" IS NULL AND NOT EXISTS (SELECT 1 FROM "editProjects" WHERE "editProjects"."body" = "_storage"."_id") ORDER BY "_creationTime", "_id" LIMIT ?')
+        .bind(now - ORPHAN_MS, SWEEP_PAGE)
+        .all<{ _id: string }>()
+    ).results;
+    if (orphans.length === 0) break;
+    const gone = await db.batch<{ key: string }>(orphans.map((row) => db.prepare('DELETE FROM "_storage" WHERE "_id" = ? AND "projectId" IS NULL AND NOT EXISTS (SELECT 1 FROM "editProjects" WHERE "editProjects"."body" = "_storage"."_id") RETURNING "key"').bind(row._id)));
+    const keys = gone.flatMap((result) => result.results.map((row) => row.key));
+    if (keys.length > 0) await store.delete(keys);
+    deleted += keys.length;
+    if (orphans.length < SWEEP_PAGE) break;
   }
   return { deleted };
 }

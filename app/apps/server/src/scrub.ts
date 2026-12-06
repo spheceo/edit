@@ -19,6 +19,7 @@ import type { App } from "./app.ts";
 import { localPath, scratchDir, streamKey } from "./cloud_media.ts";
 import { playbackPath } from "./cloud_playback.ts";
 import * as diag from "./diag.ts";
+import * as gpuCard from "./gpu.ts";
 import * as encoder from "./encoder.ts";
 import { ApiError, json, notFound } from "./http/errors.ts";
 import { serveFile } from "./http/files.ts";
@@ -92,6 +93,8 @@ export function makePiece(app: App, media: Media, index: number): Promise<string
     // Made for the page: its turn on the encoder after an export and a share's review copy (encoder.ts).
     const lease = await encoder.turn(`${media.name}'s scrub strip`, "playback");
     const scratch = join(scratchDir(app.store.cacheDir()), `scrub-${process.pid}-${crypto.randomUUID().slice(0, 8)}.mp4`);
+    // NVENC with a slot of the machine's card (gpu.ts), else libx264.
+    const card = gpuCard.video(`${media.name}'s scrub strip`);
     try {
       const began = performance.now();
       const seconds = Math.min(PIECE, Math.max(media.duration - index * PIECE, 0.1));
@@ -100,7 +103,7 @@ export function makePiece(app: App, media: Media, index: number): Promise<string
         "-ss", String(index * PIECE), "-protocol_whitelist", tools.protocols(source.input), ...tools.urlArgs(source.input), "-i", source.input,
         "-t", seconds.toFixed(3), "-map", "0:v:0", "-an", "-sn", "-dn",
         "-vf", `scale=w=${WIDTH}:h=${HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
-        ...tools.h264(), "-b:v", String(BITRATE), "-g", "1", "-profile:v", "high", "-pix_fmt", "yuv420p",
+        ...tools.h264(card), "-b:v", String(BITRATE), "-g", "1", "-profile:v", "high", "-pix_fmt", "yuv420p",
         "-movflags", "+faststart", scratch,
       ], { timeoutMs: 20 * 60_000 });
       fs.mkdirSync(local.slice(0, local.lastIndexOf("/")), { recursive: true });
@@ -112,6 +115,7 @@ export function makePiece(app: App, media: Media, index: number): Promise<string
       return null;
     } finally {
       fs.rmSync(scratch, { force: true });
+      card?.release();
       lease.release();
       release();
     }

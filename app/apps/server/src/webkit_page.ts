@@ -75,10 +75,11 @@ async function prepare(path: string, build: string[] | null): Promise<string | n
 
 type Answer = { id?: number; ok?: boolean; error?: string; value?: unknown; data?: string; frame?: number; bytes?: number; event?: string } & FrameTimes;
 
-/** The page in a new edit-webkit at `opening`'s size. */
-export async function open(binary: string, opening: Opening): Promise<WebKitPage> {
+/** The page in a new edit-webkit at `opening`'s size (`card`: its slot of the machine's card, gpu.ts, given back as it ends). */
+export async function open(binary: string, opening: Opening, card: { until(done: Promise<unknown>): void } | null = null): Promise<WebKitPage> {
   const command = [binary, String(opening.width), String(opening.height)];
   const child = Bun.spawn(opening.below === true ? playing.belowCommand(command) : command, { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+  card?.until(child.exited);
   const release = opening.below === true ? playing.keepBelow(child.pid) : () => {};
   let gone = false;
   let next = 0;

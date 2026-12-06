@@ -31,6 +31,7 @@ import type { App } from "./app.ts";
 import * as busy from "./busy.ts";
 import * as diag from "./diag.ts";
 import * as events from "./events.ts";
+import * as gpuCard from "./gpu.ts";
 import { footageWhere } from "./footage_map.ts";
 import { bad, json } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
@@ -635,6 +636,8 @@ export function status(app: App): Record<string, unknown> {
     jobs: jobs.list(app.store.home).filter(jobs.live).length,
     memory: record,
     rss: memory.usageNow().rss,
+    // "GPU not responding since 14:41 — restart the computer", or null (gpu.ts).
+    gpu: gpuCard.downWords(),
     cache: cacheNow(app),
     // Media a clean swapped for a new copy in the last minutes (#110), old → new: ids read before are out of date.
     replaced: events

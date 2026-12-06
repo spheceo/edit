@@ -25,6 +25,7 @@ import type { App } from "./app.ts";
 import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
+import * as gpuCard from "./gpu.ts";
 import * as trace from "./trace.ts";
 import * as encoder from "./encoder.ts";
 import { NoRoom } from "./failure.ts";
@@ -364,8 +365,8 @@ export function stretchFrames(probe: Pick<Probe, "duration" | "fps">, n: number)
   return [at(n), n === stretchesOf(probe.duration) - 1 ? all : at(n + 1)];
 }
 
-/** FFmpeg's command for stretch `n` (`stretchFrames`) into `out`, picture only. */
-export function stretchCommand(input: string, probe: Probe, n: number, out: string, bitrate: number = WORKING.bitrate): string[] {
+/** FFmpeg's command for stretch `n` (`stretchFrames`) into `out`, picture only (`card`: its slot of the machine's card, gpu.ts). */
+export function stretchCommand(input: string, probe: Probe, n: number, out: string, bitrate: number = WORKING.bitrate, card: gpuCard.Slot | null = null): string[] {
   const fps = workingFps(probe.fps);
   const [width, height] = workingSize(probe.width, probe.height);
   const [first, end] = stretchFrames(probe, n);
@@ -375,13 +376,13 @@ export function stretchCommand(input: string, probe: Probe, n: number, out: stri
   const kbps = Math.round(bitrate / 1000);
   // On a Mac, VideoToolbox (its speed first, as the pieces' encode: proxy_pieces.ts); on Linux NVENC, quality-targeted
   // VBR under the bitrate cap so copies match VideoToolbox's size instead of filling the whole cap; else libx264.
-  const hw = tools.videoHardware();
+  const hw = tools.videoHardware(card);
   const codec =
     hw === "videotoolbox"
       ? ["-c:v", "h264_videotoolbox", "-prio_speed", "1", "-b:v", `${kbps}k`, "-maxrate", `${Math.round(kbps * 1.25)}k`, "-bufsize", `${kbps * 2}k`]
       : hw === "nvenc"
         ? ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-maxrate", `${kbps}k`, "-bufsize", `${kbps * 2}k`]
-        : [...tools.h264(), "-b:v", `${kbps}k`, "-maxrate", `${Math.round(kbps * 1.25)}k`, "-bufsize", `${kbps * 2}k`];
+        : [...tools.h264(card), "-b:v", `${kbps}k`, "-maxrate", `${Math.round(kbps * 1.25)}k`, "-bufsize", `${kbps * 2}k`];
   return [
     tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-threads", "4",
     ...(from > 0 ? ["-ss", from.toFixed(6)] : []),
@@ -436,6 +437,13 @@ async function makeNow(home: string, key: string, cache: string, one: Making): P
   const stretch = (n: number) => join(dir, `${n}.mp4`);
   // Never more than the original spends (`workingRate`): one stat, not the media-sized read.
   const rate = workingRate((await fs.promises.stat(one.input)).size, one.probe.duration);
+  // One encoder for every stretch, as they're joined as they are: the card's where it had room as the copy began
+  // (gpu.ts), kept beside them (`encoder`), else libx264's. A copy begun on the card keeps on it (`hold`); one whose
+  // card stopped answering is begun again on the CPU. Stretches from before this was kept were the card's wherever
+  // NVIDIA's driver is.
+  const chosen = join(dir, "encoder");
+  const begun = Array.from({ length: total }, (_, n) => n).some((n) => isFile(stretch(n)));
+  let onCard = begun ? (isFile(chosen) ? fs.readFileSync(chosen, "utf8").trim() === "card" : gpuCard.hooks.nvidia()) : null;
   for (let n = 0; n < total; n++) {
     if (isFile(stretch(n))) continue;
     jobs.step(home, key, `Making it quick to scrub, ${minutes(n * WORKING.segment_s)} of ${length} min`);
@@ -446,10 +454,25 @@ async function makeNow(home: string, key: string, cache: string, one: Making): P
     const hold = await encoder.turn("an import's working copy");
     const waited = performance.now() - asked;
     const temp = join(dir, `${n}.part.mp4`);
+    const card = onCard === false ? null : onCard === true ? gpuCard.hold(`${one.input}'s working copy`) : gpuCard.video(`${one.input}'s working copy`);
+    if (onCard === true && card === null && process.platform !== "darwin") {
+      diag.warn("import", `${one.input}'s working copy: the graphics card stopped answering, its stretches are made again on the CPU`);
+      for (let m = 0; m < total; m++) fs.rmSync(stretch(m), { force: true });
+      onCard = false;
+      writeAtomic(chosen, "cpu");
+      n = -1;
+      hold.release();
+      continue;
+    }
+    if (onCard === null) {
+      onCard = card !== null;
+      writeAtomic(chosen, onCard ? "card" : "cpu");
+    }
     try {
-      await hooks.run(stretchCommand(one.input, one.probe, n, temp, rate));
+      await hooks.run(stretchCommand(one.input, one.probe, n, temp, rate, card));
       fs.renameSync(temp, stretch(n));
     } finally {
+      card?.release();
       hold.release();
       fs.rmSync(temp, { force: true });
     }

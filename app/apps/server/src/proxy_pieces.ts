@@ -30,6 +30,7 @@ import * as fs from "node:fs";
 
 import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
+import * as gpuCard from "./gpu.ts";
 import * as fmp4 from "./fmp4.ts";
 import { Semaphore } from "./semaphore.ts";
 import { isFile, join, parent } from "./paths.ts";
@@ -353,13 +354,13 @@ export const layoutKeyOf = (base: string): string => layoutKey(base);
  * "gbr" matrix), encoded by VideoToolbox. Off a Mac FFmpeg decodes and
  * scales, and NVENC encodes where there's one, else libx264 (tools.ts).
  */
-export function videoCommand(layout: Layout, n: number, url: string, out: string, bitrate = layout.bitrate, hardware = true, ownSetup: number | null = null): string[] {
+export function videoCommand(layout: Layout, n: number, url: string, out: string, bitrate = layout.bitrate, hardware = true, ownSetup: number | null = null, card: gpuCard.Slot | null = null): string[] {
   const [first, end] = framesOf(layout, n);
   const gop = String(Math.max(1, Math.round(layout.fps / 2)));
   const mac = tools.videoHardware() === "videotoolbox" && ownSetup === null;
   hardware &&= mac;
   // Its own decoder setup (`makeVideo`): libx264's, under parameter set ids the head's don't use, before every keyframe.
-  const encoder = ownSetup !== null ? ["-c:v", "libx264", "-preset", "veryfast", "-x264-params", `sps-id=${ownSetup}`, "-bsf:v", "dump_extra=freq=keyframe"] : mac ? ["-c:v", "h264_videotoolbox", "-prio_speed", "1"] : tools.h264();
+  const encoder = ownSetup !== null ? ["-c:v", "libx264", "-preset", "veryfast", "-x264-params", `sps-id=${ownSetup}`, "-bsf:v", "dump_extra=freq=keyframe"] : mac ? ["-c:v", "h264_videotoolbox", "-prio_speed", "1"] : tools.h264(card);
   return [
     tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-threads", hardware ? "2" : "4",
     ...(hardware ? ["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"] : []),
@@ -407,8 +408,11 @@ export async function makeVideo(context: Context, base: string, layout: Layout, 
       const options = { timeoutMs: 30 * 60_000, ...(signal ? { signal } : {}) };
       // Stopped (the fill's piece giving way): why, not FFmpeg's end.
       const stopped = (error: unknown) => (signal?.aborted ? (signal.reason as Error) : new Error(`piece ${n}'s picture: ${diag.scrub(diag.messageOf(error))}`));
+      // Off a Mac, NVENC with a slot of the machine's card (gpu.ts), else libx264: a piece whose decoder setup then
+      // isn't the head's is made again with its own (below).
+      const card = process.platform === "darwin" || ownSetup !== null ? null : gpuCard.video(`${base}'s piece ${n}`);
       try {
-        await tools.run(videoCommand(layout, n, url, encoded, bitrate, hardware, ownSetup), options);
+        await tools.run(videoCommand(layout, n, url, encoded, bitrate, hardware, ownSetup, card), options);
       } catch (error) {
         if (!hardware || signal?.aborted) throw stopped(error);
         diag.warn("pieces", `${base}: VideoToolbox couldn't scale piece ${n} (${diag.scrub(diag.messageOf(error))}); FFmpeg scales it`);
@@ -416,6 +420,8 @@ export async function makeVideo(context: Context, base: string, layout: Layout, 
         await tools.run(videoCommand(layout, n, url, encoded, bitrate, false), options).catch((again: unknown) => {
           throw stopped(again);
         });
+      } finally {
+        card?.release();
       }
       const track = fmp4.readMp4(encoded).find((one) => one.handler === "vide");
       if (track === undefined) throw new Error(`piece ${n} came out with no picture`);

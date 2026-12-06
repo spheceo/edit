@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 import * as devtools from "../src/chrome_devtools.ts";
 import * as effects from "../src/effects.ts";
+import * as gpuCard from "../src/gpu.ts";
 import * as seams from "../src/seams.ts";
 import * as webkit from "../src/webkit_page.ts";
 import { scratch } from "./helpers/home.ts";
@@ -118,8 +119,16 @@ test.skipIf(linuxHelper === null)("Linux's WebKit helper loads a page, answers i
   });
   let page: webkit.WebKitPage | null = null;
   try {
+    // On the card, through the machine's budget (gpu.ts): it draws there whatever it's asked.
+    gpuCard.allow(true);
+    const card = gpuCard.card("test: Linux's WebKit helper");
+    gpuCard.allow(false);
+    if (card === null) {
+      console.warn("webkit_page: the graphics card is full or not responding here");
+      return;
+    }
     try {
-      page = await webkit.open(linuxHelper!, { profile: "edit-test-", width: 64, height: 36, what: "Rendering an effect" });
+      page = await webkit.open(linuxHelper!, { profile: "edit-test-", width: 64, height: 36, what: "Rendering an effect" }, card);
     } catch (error) {
       // Built, but no display to draw on here (a machine with no desktop session): renders are Chrome's there.
       console.warn(`webkit_page: Linux's helper didn't start here (${String(error)})`);

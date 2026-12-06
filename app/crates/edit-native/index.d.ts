@@ -249,6 +249,9 @@ export declare function facesCached(source: string): Record<number, Box[]> | nul
  */
 export declare function facesDetect(source: string, size: [number, number], indexes: number[]): Promise<Record<number, Box[]>>
 
+/** Whether the engine may put work on the NVIDIA card (`gpu::allow`): the server's tests turn it off (its gpu.ts). */
+export declare function gpuAllowed(allowed: boolean): void
+
 /**
  * Takes `path`'s lock (flock) for the life of the process: false when
  * another process holds it (or it can't be opened).

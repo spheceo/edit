@@ -632,6 +632,11 @@ fn clean_video_inner(
     prune_other_versions(&req.work_dir);
     let enc_profile = pick_encoder(req.encoder, req.options.device)?;
     let use_hw_decode = req.options.device != ComputeDevice::Cpu && hw_decodes(&req.input);
+    // On NVIDIA's card (NVENC, CUDA's decode): counted in the machine's GPU budget for the run (gpu.rs `hold`).
+    let _card = (matches!(enc_profile, ChunkEncoder::Nvenc)
+        || (use_hw_decode && !cfg!(target_os = "macos")))
+    .then(|| crate::gpu::hold("a clean"))
+    .flatten();
 
     // Precompute cache paths up front so we skip GPU init and sample decoding whenever
     // all chunks are already cached (or when uncached tweaks don't use math/inpaint).

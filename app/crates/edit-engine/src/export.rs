@@ -720,9 +720,12 @@ pub struct Encoders {
     pub x264: bool,
 }
 
+/// What this FFmpeg has, listed once a process; NVENC only while it can be
+/// used now (gpu.rs `nvenc`: its check answered, the card answering, and not in
+/// tests), so every encoder choice below leaves a card that stopped answering.
 pub fn encoders() -> Encoders {
     static FOUND: OnceLock<Encoders> = OnceLock::new();
-    *FOUND.get_or_init(|| {
+    let mut found = *FOUND.get_or_init(|| {
         let listing = crate::util::ffmpeg_command()
             .args(["-hide_banner", "-encoders"])
             .output()
@@ -735,16 +738,15 @@ pub fn encoders() -> Encoders {
         };
         Encoders {
             videotoolbox: has("h264_videotoolbox") && has("hevc_videotoolbox"),
-            nvenc: !cfg!(target_os = "macos")
-                && has("h264_nvenc")
-                && has("hevc_nvenc")
-                && nvenc_answers(),
+            nvenc: !cfg!(target_os = "macos") && has("h264_nvenc") && has("hevc_nvenc"),
             hevc: has("libx265"),
             prores: has("prores_ks"),
             mp3: has("libmp3lame"),
             x264: has("libx264"),
         }
-    })
+    });
+    found.nvenc = found.nvenc && crate::gpu::nvenc();
+    found
 }
 
 /// NVENC at `rate` bits a second: the rate VideoToolbox gets, at NVENC's p3
@@ -792,35 +794,6 @@ pub fn nvenc_args(hevc: bool, rate: u64) -> Vec<String> {
         args.extend(["-profile:v", "high"].map(str::to_owned));
     }
     args
-}
-
-/// Whether NVENC encodes a frame: the driver loads and the card takes a session.
-fn nvenc_answers() -> bool {
-    ["h264_nvenc", "hevc_nvenc"].iter().all(|codec| {
-        crate::util::ffmpeg_command()
-            .args([
-                "-hide_banner",
-                "-v",
-                "error",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=black:s=256x144:r=30:d=0.1",
-                "-frames:v",
-                "1",
-                "-c:v",
-                codec,
-                "-f",
-                "null",
-                "/dev/null",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    })
 }
 
 #[cfg(test)]

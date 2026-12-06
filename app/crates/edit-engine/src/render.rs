@@ -3890,6 +3890,12 @@ fn render_picture(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    // On NVENC: counted in the machine's GPU budget while it encodes (gpu.rs `hold`).
+    let _card = command
+        .get_args()
+        .any(|arg| arg.to_str().is_some_and(|arg| arg.ends_with("_nvenc")))
+        .then(|| crate::gpu::hold("an export"))
+        .flatten();
     let mut encoder = command
         .spawn()
         .map_err(|error| format!("ffmpeg: {error}"))?;

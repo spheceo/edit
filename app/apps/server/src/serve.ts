@@ -57,6 +57,7 @@ import * as effectFrames from "./effect_frames.ts";
 import { registerChannelTools } from "./channel_tools.ts";
 import * as changes from "./changes.ts";
 import * as busy from "./busy.ts";
+import * as gpuCard from "./gpu.ts";
 import * as headroom from "./headroom.ts";
 import * as isolate from "./isolate.ts";
 import * as memoryRecord from "./memory_record.ts";
@@ -707,6 +708,11 @@ function startHere(home: string, host: string | null, port: number): { app: App;
   // The machine's headroom and the memory guard: with no window and no work for a while, Edit lets go of what it keeps
   // warm; its memory recorded every minute; heavy children kept apart from the server (Linux).
   headroom.start({ idle: () => notices.viewersOpen() === 0 && busy.runningNow(app).length === 0 });
+  // The graphics card stopped answering (gpu.ts, read as headroom asks it): said once, as a toast or the system's
+  // notification; `edit status` and each project's state keep saying it until it answers again.
+  gpuCard.onChange((now) => {
+    if (now !== null) notices.notify({ key: "gpu-down", title: "GPU not responding", body: `Since ${gpuCard.clock(now.since)}: restart the computer. Work runs on the CPU meanwhile.`, path: "/" });
+  });
   memoryRecord.start(home);
   void isolate.prepare();
   // Once listening (the agents reach Edit's MCP on this port) and signed in

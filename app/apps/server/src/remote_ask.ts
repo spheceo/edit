@@ -33,6 +33,7 @@ import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
 import * as folderAccess from "./folder_access.ts";
+import * as gpuCard from "./gpu.ts";
 import { memorySummary } from "./export_capacity.ts";
 import { useNow as memoryUse } from "./memory.ts";
 import type { Router } from "./http/router.ts";
@@ -278,8 +279,12 @@ async function linuxSystem(): Promise<[string, string, string, string, string]> 
   const model = [await readText("/sys/devices/virtual/dmi/id/sys_vendor"), await readText("/sys/devices/virtual/dmi/id/product_name")].filter((part) => part !== "").join(" ") || "unknown machine";
   const supplies = await fs.promises.readdir("/sys/class/power_supply").catch(() => [] as string[]);
   const batteries = await Promise.all(supplies.filter((name) => name.startsWith("BAT")).map(async (name) => `${name}: ${await readText(`/sys/class/power_supply/${name}/capacity`)}% ${await readText(`/sys/class/power_supply/${name}/status`)}`));
-  const gpu = await run(["nvidia-smi", "--query-gpu=name,driver_version,memory.used,memory.total,utilization.gpu,utilization.encoder,temperature.gpu", "--format=csv,noheader"]);
-  return [product, model, os.cpus()[0]?.model ?? "", batteries.join("\n") || "no battery (on mains)", gpu.startsWith("(") ? "GPU: no NVIDIA driver answering" : `GPU: ${gpu}`];
+  // Through gpu.ts: one nvidia-smi on the machine at a time, never one more beside a hung one (#113).
+  const gpu = await gpuCard.ask(["--query-gpu=name,driver_version,memory.used,memory.total,utilization.gpu,utilization.encoder,temperature.gpu", "--format=csv,noheader"]);
+  const slots = gpuCard.held();
+  const budget = slots.length === 0 ? "" : ` · ${slots.length} of ${gpuCard.CAP} GPU slots held (${slots.map((one) => one.label).join(", ")})`;
+  const line = gpuCard.downWords() ?? (gpu === null ? "GPU: no NVIDIA driver answering" : `GPU: ${gpu.trim()}`);
+  return [product, model, os.cpus()[0]?.model ?? "", batteries.join("\n") || "no battery (on mains)", `${line}${budget}`];
 }
 
 async function system(app: App): Promise<string> {

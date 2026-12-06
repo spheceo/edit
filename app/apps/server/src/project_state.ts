@@ -21,6 +21,7 @@ import { agentCap, budgetOf, turnsRunning } from "./agent_slots.ts";
 import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
 import * as editNotes from "./edit_notes.ts";
+import * as gpuCard from "./gpu.ts";
 import * as effects from "./effects.ts";
 import { exportNow } from "./export_steps.ts";
 import { reviewCode } from "./finished.ts";
@@ -193,6 +194,10 @@ export async function stateOf(app: App, id: string, holders: Map<string, { holde
     share = null;
   }
   const rendering = effects.renderingLine(id);
+  // The graphics card stopped answering (gpu.ts): what's under way on it won't end until the computer restarts (#113:
+  // an import said only "fetching footage" for hours).
+  const gpuDown = gpuCard.downWords();
+  if (gpuDown !== null && ((job != null && job.state !== "done" && job.state !== "failed") || exporting !== null || rendering !== null)) waiting.push(gpuDown);
   const unrendered = effects.renderStates(app, id).filter((one) => !one.fresh);
   const renders =
     rendering ??

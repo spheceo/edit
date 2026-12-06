@@ -16,6 +16,12 @@ import { drawing, findShell, webkitHooks } from "../src/chrome_devtools.ts";
 if (process.env.CI === "true" && process.platform === "darwin") drawing.gpu = false;
 // Effects in WebKit (webkit_page.ts) on a team Mac only: CI's virtual Macs keep Chrome, which their tests were timed on.
 if (process.env.CI === "true") webkitHooks.wanted = false;
+// Nothing on the NVIDIA card (gpu.ts, #113: a dev server's test run beside production's imports and renders helped wedge
+// mandalorian's driver): FFmpeg on the CPU, Chrome on SwiftShader, and Linux's WebKit, which draws on the card
+// whatever it's asked, not at all. A test about the card turns it on (`allow`) and goes through the same budget.
+import { allow as allowGpu } from "../src/gpu.ts";
+allowGpu(false);
+if (process.platform === "linux") webkitHooks.wanted = false;
 // Edit asks Claude (ai_claude.ts, watch.ts); in tests the mock server's
 // stand-in model answers instead (mocks/model.ts).
 import { standIn } from "../src/ai_claude.ts";

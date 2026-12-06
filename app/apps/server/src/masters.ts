@@ -45,6 +45,7 @@ import * as fs from "node:fs";
 
 import * as cloudMedia from "./cloud_media.ts";
 import * as diag from "./diag.ts";
+import * as gpuCard from "./gpu.ts";
 import * as encoder from "./encoder.ts";
 import * as jobs from "./jobs.ts";
 import type { Probe } from "./model.ts";
@@ -344,12 +345,12 @@ const X265: Encoder = {
 
 /** Tests swap these (a hardware encoder that fails, to see the fallback). */
 export const hooks = {
-  hardware: (): tools.VideoHardware | null => tools.videoHardware(),
+  hardware: (card: gpuCard.Slot | null): tools.VideoHardware | null => tools.videoHardware(card),
 };
 
-/** The encoders to try, first to last: this machine's hardware, then libx265. */
-export function encoders(): Encoder[] {
-  const hardware = hooks.hardware();
+/** The encoders to try, first to last: this machine's hardware (NVIDIA's with `card`, a slot of the machine's: gpu.ts), then libx265. */
+export function encoders(card: gpuCard.Slot | null = null): Encoder[] {
+  const hardware = hooks.hardware(card);
   const out: Encoder[] = [];
   if (hardware === "nvenc") {
     out.push({
@@ -567,11 +568,13 @@ export async function make(
   const one = { what: options.what, project: options.project ?? "-", share: 0, started: Date.now(), etaS: null as number | null, stop };
   making.set(id, one);
   const held = encoder.hold(`the master of ${options.what}`, "background");
+  // The card with a slot of the machine's (gpu.ts), given back as the master's made; else libx265.
+  const card = gpuCard.video(`the master of ${options.what}`);
   const partial = `${out}.partial.mp4`;
   if (parent(out) !== null) fs.mkdirSync(parent(out)!, { recursive: true });
   try {
     let last: unknown = null;
-    for (const way of encoders()) {
+    for (const way of encoders(card)) {
       const began = Date.now();
       one.share = 0;
       try {
@@ -599,6 +602,7 @@ export async function make(
     }
     throw last instanceof Error ? last : new Error(String(last));
   } finally {
+    card?.release();
     held.release();
     making.delete(id);
     options.signal?.removeEventListener("abort", onAbort);

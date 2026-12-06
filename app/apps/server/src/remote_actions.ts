@@ -32,6 +32,7 @@ import type { App } from "./app.ts";
 import { cleanCacheGently, cleanCloudPreviews } from "./cache_cleanup.ts";
 import * as cloudProjects from "./cloud_projects.ts";
 import * as diag from "./diag.ts";
+import * as gpuCard from "./gpu.ts";
 import { API_TOKEN_HEADER } from "./http/host.ts";
 import * as speeds from "./export_speeds.ts";
 import { memorySummary } from "./export_capacity.ts";
@@ -123,6 +124,9 @@ const TYPICAL_FILE_BYTES = 5.5e9;
  */
 export function selfCheck(app: App): string[] {
   const out: string[] = [];
+  // The graphics card stopped answering (gpu.ts): nothing on it ends until the computer restarts.
+  const gpuDown = gpuCard.downWords();
+  if (gpuDown !== null) out.push(`${gpuDown}: work on it is stuck, new work runs on the CPU.`);
   // The server's one thread kept for seconds: every page, play and progress line waited (thread.ts).
   const holds = thread.report();
   if (holds !== null) out.push(holds);

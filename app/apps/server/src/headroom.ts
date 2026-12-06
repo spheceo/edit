@@ -21,7 +21,8 @@
 // - power: `pmset -g ps` on a Mac; /sys/class/power_supply on Linux (no
 //   battery at all is a desktop or a server: mains). Every 30 s.
 // - GPU: a Mac's IOAccelerator "Device Utilization %"; Linux's NVIDIA
-//   `nvidia-smi` or a card's `gpu_busy_percent`. Every 30 s; null elsewhere.
+//   `nvidia-smi` (gpu.ts `ask`: one at a time on the machine, with a hard end; this is what notices the card stopped
+//   answering) or a card's `gpu_busy_percent`. Every 30 s; null elsewhere.
 //
 // `onHeadroomChange` fires when an answer of `mayRun` may have changed (the
 // person came back, memory tightened), so work waiting on it looks again and
@@ -34,6 +35,7 @@ import * as os from "node:os";
 
 import * as diag from "./diag.ts";
 import * as events from "./events.ts";
+import * as gpuCard from "./gpu.ts";
 import * as memory from "./memory.ts";
 import * as presence from "./presence.ts";
 
@@ -182,7 +184,8 @@ export const hooks = {
   output: (command: string[]) => memory.output(command, 3_000),
   file: (path: string) => fs.promises.readFile(path, "utf8").catch(() => ""),
   dir: (path: string) => fs.promises.readdir(path).catch(() => [] as string[]),
-  which: (name: string) => Bun.which(name),
+  /** `nvidia-smi` with these arguments (gpu.ts `ask`), null when it can't be asked now. */
+  smi: (args: string[]) => gpuCard.ask(args),
   readMemory: () => memory.readMemory(),
   /** When Edit's window was last used (presence.ts). */
   windowUsedAt: () => presence.lastUsedAt(),
@@ -218,8 +221,9 @@ async function readPower(): Promise<Headroom["power"]> {
 async function readGpu(): Promise<number | null> {
   if (hooks.platform === "darwin") return macGpu(await hooks.output(["ioreg", "-r", "-d", "1", "-c", "IOAccelerator"]));
   if (hooks.platform !== "linux") return null;
-  if (hooks.which("nvidia-smi") !== null) {
-    const busy = percentGpu(await hooks.output(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"]));
+  const said = await hooks.smi(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"]);
+  if (said !== null) {
+    const busy = percentGpu(said);
     if (busy !== null) return busy;
   }
   const cards = (await hooks.dir("/sys/class/drm")).filter((name) => /^card\d+$/u.test(name));

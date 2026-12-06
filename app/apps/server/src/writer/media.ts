@@ -10,7 +10,8 @@ import * as diag from "../diag.ts";
 import { isFile } from "../paths.ts";
 import * as encoder from "../encoder.ts";
 import * as wake from "../wake.ts";
-import { ffmpeg, ffprobe, hardwareDecode, isUrl, protocols, urlArgs, videoHardware } from "../tools.ts";
+import * as gpuCard from "../gpu.ts";
+import { ffmpeg, ffprobe, hardwareDecode, isUrl, protocols, urlArgs, type VideoHardware, videoHardware } from "../tools.ts";
 import { ProgramTimedOut, run } from "./proc.ts";
 
 /**
@@ -139,10 +140,17 @@ export interface JoinPart {
   streams: Streams;
 }
 
-/** The encoder that makes previews on this machine's video hardware (tools.ts), or null. */
-function hardwareEncoder(): string | null {
-  const found = videoHardware();
-  return found === "videotoolbox" ? "h264_videotoolbox" : found === "nvenc" ? "h264_nvenc" : null;
+/**
+ * The video hardware "the video hardware" means here (a stretch's name says it, `stretchKey`): VideoToolbox on a Mac,
+ * NVENC elsewhere, used only with a slot of the NVIDIA card's (gpu.ts `video`, `card` below), given back as it ends.
+ */
+const HERE: VideoHardware = process.platform === "darwin" ? "videotoolbox" : "nvenc";
+const encoderName = (found: VideoHardware): string => (found === "videotoolbox" ? "h264_videotoolbox" : "h264_nvenc");
+
+/** The encoder that makes previews on this machine's video hardware with `card` (tools.ts), or null. */
+function hardwareEncoder(card: gpuCard.Slot | null): string | null {
+  const found = videoHardware(card);
+  return found === null ? null : encoderName(found);
 }
 /**
  * Decode on the video hardware, the frames handed on in memory. Kept on the
@@ -152,11 +160,11 @@ function hardwareEncoder(): string | null {
  * fell to libx264, two to three times real time on a Mac loaded to 40, where
  * the hardware encoder is many times that.
  */
-const HARDWARE_DECODE = (): string[] => hardwareDecode();
+const HARDWARE_DECODE = (card: gpuCard.Slot | null): string[] => hardwareDecode(card);
 /** The hardware encoder at a quality close to libx264's CRF 27, a key frame a second, High profile, TV range (`RANGE`). */
-function hardwareEncode(): string[] {
-  const quality = videoHardware() === "nvenc" ? ["-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0"] : ["-q:v", "65"];
-  return ["-c:v", hardwareEncoder() ?? "none", "-profile:v", "high", ...quality, "-g", "30", "-pix_fmt", "yuv420p", "-color_range", "tv"];
+function hardwareEncode(found: VideoHardware = HERE): string[] {
+  const quality = found === "nvenc" ? ["-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0"] : ["-q:v", "65"];
+  return ["-c:v", encoderName(found), "-profile:v", "high", ...quality, "-g", "30", "-pix_fmt", "yuv420p", "-color_range", "tv"];
 }
 /**
  * Every piece in TV range, whatever its recording was. Axon bodycam files are
@@ -304,10 +312,10 @@ export function inputsOf(part: JoinPart, first: number, decode: string[] = [], f
   return { args: [...one, ...seek, ...input(part.path, fromMs > 0), "-i", part.path], video: `${first}:v`, audio: `${first + 1}:a`, count: 2 };
 }
 
-async function joinHardware(part: JoinPart, dest: string, onPercent: (percent: number) => void, signal?: AbortSignal): Promise<void> {
+async function joinHardware(part: JoinPart, dest: string, onPercent: (percent: number) => void, card: gpuCard.Slot, signal?: AbortSignal): Promise<void> {
   const total = part.streams.durationMs;
   if (total === 0) throw new Error(NO_LENGTH);
-  const read = inputsOf(part, 0, HARDWARE_DECODE());
+  const read = inputsOf(part, 0, HARDWARE_DECODE(card));
   const picture = `[${read.video}]${hardwarePicture(854, 480)},trim=duration=${seconds(total)},setpts=PTS-STARTPTS[v]`;
   const sound = part.streams.audio
     ? `[${read.audio}]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration=${seconds(total)},asetpts=PTS-STARTPTS[a]`
@@ -324,17 +332,24 @@ async function joinHardware(part: JoinPart, dest: string, onPercent: (percent: n
 /** Which encoder made a piece, for the logs: the Mac's video hardware, or libx264 (several times slower). */
 export type Encoder = "the video hardware" | "libx264";
 
-/** One video's 480p piece, on the video hardware where it can, else libx264: which did. */
-async function joinOne(part: JoinPart, dest: string, onPercent: (percent: number) => void, hardware: boolean, signal?: AbortSignal): Promise<Encoder> {
-  if (hardware && hardwareEncoder() !== null) {
+/**
+ * One video's 480p piece, on the video hardware where it can, else libx264: which did. `must`: it's to copy onto one
+ * the hardware made (`joinLike`), so it takes the card beyond the machine's budget (gpu.ts `hold`).
+ */
+async function joinOne(part: JoinPart, dest: string, onPercent: (percent: number) => void, hardware: boolean, signal?: AbortSignal, must = false): Promise<Encoder> {
+  const card = !hardware ? null : must ? gpuCard.hold(`${shown(part.path)}'s piece`) : gpuCard.video(`${shown(part.path)}'s piece`);
+  if (card !== null && hardwareEncoder(card) !== null) {
     try {
-      await joinHardware(part, dest, onPercent, signal);
+      await joinHardware(part, dest, onPercent, card, signal);
       return "the video hardware";
     } catch (error) {
       if (signal?.aborted) throw error;
       diag.warn("writer", `the video hardware couldn't encode ${shown(part.path)}, so libx264 does: ${diag.scrub(diag.messageOf(error))}`);
+    } finally {
+      card.release();
     }
   }
+  card?.release();
   await joinSized([part], dest, onPercent, 854, 480, "27", signal);
   return "libx264";
 }
@@ -365,10 +380,10 @@ const STRETCH_SOUND = ["-c:a", "pcm_s16le"];
  */
 const NO_CHAPTERS = ["-map_chapters", "-1"];
 
-/** The picture's encoder for a stretch: the video hardware, or libx264 as `joinSized` encodes. */
-function stretchVideo(kind: Encoder): { decode: string[]; encode: string[] } {
+/** The picture's encoder for a stretch: the video hardware (decoding on it with `card`), or libx264 as `joinSized` encodes. */
+function stretchVideo(kind: Encoder, card: gpuCard.Slot | null = null): { decode: string[]; encode: string[] } {
   return kind === "the video hardware"
-    ? { decode: HARDWARE_DECODE(), encode: hardwareEncode() }
+    ? { decode: HARDWARE_DECODE(card), encode: hardwareEncode() }
     : { decode: [], encode: ["-c:v", "libx264", "-preset", "veryfast", "-crf", "27", "-g", "30", "-color_range", "tv"] };
 }
 
@@ -409,25 +424,31 @@ export async function joinStretched(
   const count = Math.ceil(total / stretchMs);
   const whole = (kind: Encoder, n: number) => `${work}/${stretchKey(kind, stretchMs)}-${String(n).padStart(4, "0")}.mov`;
   // A run whose hardware failed went on with libx264: so does this one, from what it made.
-  const fellBack = fs.readdirSync(work).some((name) => name.startsWith(`${stretchKey("libx264", stretchMs)}-`) && /-\d{4}\.mov$/.test(name));
-  const kinds: Encoder[] = hardwareEncoder() !== null && !fellBack ? ["the video hardware", "libx264"] : ["libx264"];
+  const madeBy = (kind: Encoder) => fs.readdirSync(work).some((name) => name.startsWith(`${stretchKey(kind, stretchMs)}-`) && /-\d{4}\.mov$/.test(name));
+  const fellBack = madeBy("libx264");
+  // The card with a slot of the machine's (gpu.ts) for the whole piece; one begun on it keeps on it (`hold`).
+  const card = fellBack ? null : madeBy("the video hardware") ? gpuCard.hold(`${shown(part.path)}'s piece`) : gpuCard.video(`${shown(part.path)}'s piece`);
+  const kinds: Encoder[] = hardwareEncoder(card) !== null && !fellBack ? ["the video hardware", "libx264"] : ["libx264"];
+  if (kinds.length === 1) card?.release();
   for (const kind of kinds) {
     try {
       const files = Array.from({ length: count }, (_, n) => whole(kind, n));
-      let kept = await makeStretches(part, kind, work, (n) => whole(kind, n), count, stretchMs, onPercent, signal);
+      let kept = await makeStretches(part, kind, work, (n) => whole(kind, n), count, stretchMs, onPercent, signal, card);
       // One that can't be copied with the rest (kept from a build whose FFmpeg differed, say) is made again, or the
       // import would fail the same way at every try, however long it waited.
       const odd = await oddStretches(files);
       if (odd.length > 0) {
         diag.warn("writer", `${odd.length} of ${count} stretches of ${shown(part.path)} didn't match the rest: made again`);
         for (const file of odd) fs.rmSync(file, { force: true });
-        kept = await makeStretches(part, kind, work, (n) => whole(kind, n), count, stretchMs, onPercent, signal);
+        kept = await makeStretches(part, kind, work, (n) => whole(kind, n), count, stretchMs, onPercent, signal, card);
         if ((await oddStretches(files)).length > 0) throw new Error("the stretches came out in different formats");
       }
+      card?.release();
       await joinStretches(files, dest, total, work, signal);
       onPercent(100);
       return { encoder: kind, stretches: count, kept };
     } catch (error) {
+      card?.release();
       fs.rmSync(dest, { force: true });
       if (signal?.aborted || kind === "libx264") throw error;
       diag.warn("writer", `the video hardware couldn't encode ${shown(part.path)} in stretches, so libx264 does: ${diag.scrub(diag.messageOf(error))}`);
@@ -437,7 +458,7 @@ export async function joinStretched(
 }
 
 /** Makes the stretches not already whole in `work` (anything else there is removed); how many were kept. */
-async function makeStretches(part: JoinPart, kind: Encoder, work: string, whole: (n: number) => string, count: number, stretchMs: number, onPercent: (percent: number) => void, signal?: AbortSignal): Promise<number> {
+async function makeStretches(part: JoinPart, kind: Encoder, work: string, whole: (n: number) => string, count: number, stretchMs: number, onPercent: (percent: number) => void, signal?: AbortSignal, card: gpuCard.Slot | null = null): Promise<number> {
   const total = part.streams.durationMs;
   const wanted = new Set(Array.from({ length: count }, (_, n) => whole(n).slice(work.length + 1)));
   // Partials of a cut run, and stretches made another way, are never joined: removed.
@@ -455,7 +476,7 @@ async function makeStretches(part: JoinPart, kind: Encoder, work: string, whole:
   const kept = count - todo.length;
   const todoMs = todo.reduce((sum, n) => sum + lengthOf(n), 0);
   const paced: Paced = { totalMs: todoMs, ranMs: 0, doneMs: 0 };
-  const { decode, encode: video } = stretchVideo(kind);
+  const { decode, encode: video } = stretchVideo(kind, card);
   for (const n of todo) {
     const startMs = n * stretchMs;
     const lengthMs = lengthOf(n);
@@ -549,7 +570,7 @@ export async function join(parts: JoinPart[], dest: string, onPercent: (percent:
 
 /** As `join`, encoded as `like` was (the hardware or libx264), so it copies onto `like` end to end. */
 export async function joinLike(parts: JoinPart[], dest: string, like: string, onPercent: (percent: number) => void = () => {}, signal?: AbortSignal): Promise<Encoder> {
-  if (parts.length === 1 && parts[0]!.streams.video) return joinOne(parts[0]!, dest, onPercent, ((await encoderOf(like)) ?? "").includes(hardwareEncoder() ?? "\0"), signal);
+  if (parts.length === 1 && parts[0]!.streams.video) return joinOne(parts[0]!, dest, onPercent, ((await encoderOf(like)) ?? "").includes(encoderName(HERE)), signal, true);
   await joinSized(parts, dest, onPercent, 854, 480, "27", signal);
   return "libx264";
 }
@@ -695,9 +716,11 @@ export async function append(base: string, more: string[], dest: string, onPerce
 /** A 480p preview with sound: on the Mac's video hardware, else by libx264. */
 export async function encodeProxy(source: string, dest: string, durationMs: number, onPercent: (percent: number) => void = () => {}, signal?: AbortSignal): Promise<void> {
   fs.mkdirSync(dest.slice(0, dest.lastIndexOf("/")), { recursive: true });
-  if (hardwareEncoder() !== null) try {
+  // The card with a slot of the machine's (gpu.ts), given back as it ends; else libx264.
+  const card = gpuCard.video(`${shown(source)}'s preview`);
+  if (hardwareEncoder(card) !== null) try {
     return await encode(
-      ["-hide_banner", "-y", ...HARDWARE_DECODE(), "-i", source, "-vf", hardwarePicture(null, 480), ...hardwareEncode(), "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", dest],
+      ["-hide_banner", "-y", ...HARDWARE_DECODE(card), "-i", source, "-vf", hardwarePicture(null, 480), ...hardwareEncode(), "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", dest],
       dest,
       durationMs,
       onPercent,
@@ -706,7 +729,10 @@ export async function encodeProxy(source: string, dest: string, durationMs: numb
   } catch (error) {
     if (signal?.aborted) throw error;
     diag.warn("writer", `the video hardware couldn't encode ${source}, so libx264 does: ${diag.messageOf(error)}`);
+  } finally {
+    card?.release();
   }
+  card?.release();
   await encode(
     ["-hide_banner", "-y", "-i", source, "-vf", `scale=-2:480${RANGE},fps=30`, "-c:v", "libx264", "-preset", "veryfast", "-crf", "27", "-pix_fmt", "yuv420p", "-color_range", "tv", "-g", "30", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", dest],
     dest,

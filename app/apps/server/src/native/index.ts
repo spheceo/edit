@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as nodePath from "node:path";
 
 import { nativeLog, scrub, warn } from "../diag.ts";
+import * as gpuCard from "../gpu.ts";
 
 import type {
   Encoders,
@@ -382,6 +383,8 @@ export interface Native {
   exportPlanAsync?(project: ProjectInput, options: ExportOptions): Promise<{ plan: Plan; fps: number; chunks?: string | null }>; // A
   withExtension(path: string, format: Format): string; // S
   encoders(): Promise<Encoders>; // A
+  /** Whether the engine may put work on the NVIDIA card (gpu.ts: off in tests). Missing from an addon built before Dec 6. */
+  gpuAllowed?(allowed: boolean): void; // S
   /** The chunks an export is made of and their encoder profile; null when it isn't made in chunks. Missing from an addon built before Nov 30. */
   exportChunks?(input: { project: { json: string }; options: ExportOptions; plan: Plan; contents?: Record<string, string> }): Promise<ChunkPlan | null>; // A
   /** The encoder profiles this machine makes chunks with, best first. Missing from an addon built before Nov 30. */
@@ -474,9 +477,15 @@ export function native(): Native {
         "the native addon wasn't found (beside the binary, or crates/edit-native built with napi): running on the stub, which renders, exports and measures nothing",
       );
     }
+    current.gpuAllowed?.(gpuCard.hooks.allowed);
   }
   return current;
 }
+
+// The engine hears whether it may use the card as tests turn it on and off, and is asked again whether NVENC answers
+// once the card is back (gpu.ts).
+gpuCard.hooks.tellEngine = (allowed) => current?.gpuAllowed?.(allowed);
+gpuCard.hooks.learn = () => void encodersListed();
 
 /** Puts `impl` in place of the addon (tests, the stub). Returns what was there. */
 export function useNative(impl: Native | null): Native | null {
@@ -610,8 +619,19 @@ export async function planOffThread(project: ProjectInput, options: ExportOption
  * mandalorian). Its listing failing is the plan's to say: it lists them itself.
  */
 export async function encodersListed(): Promise<void> {
-  await Promise.resolve(native().encoders?.()).catch(() => {});
+  if (learning !== null) return learning;
+  learning = Promise.resolve(native().encoders?.())
+    .then((found) => {
+      // Whether NVENC answers here, for the card's slots (gpu.ts `video`): the engine's own check, with its hard end.
+      if (found !== undefined) gpuCard.hooks.nvenc = found.nvenc;
+    })
+    .catch(() => {})
+    .finally(() => {
+      learning = null;
+    });
+  return learning;
 }
+let learning: Promise<void> | null = null;
 
 /** `withProject` for async work. */
 export async function withProjectAsync<T>(

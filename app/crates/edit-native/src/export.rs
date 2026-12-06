@@ -98,6 +98,12 @@ pub fn with_extension(
     })
 }
 
+/// Whether the engine may put work on the NVIDIA card (`gpu::allow`): the server's tests turn it off (its gpu.ts).
+#[napi]
+pub fn gpu_allowed(allowed: bool) {
+    edit_engine::gpu::allow(allowed);
+}
+
 /// The encoders this FFmpeg has that the export dialog's choices depend on.
 #[napi(ts_return_type = "Promise<Encoders>")]
 pub async fn encoders() -> napi::Result<serde_json::Value> {

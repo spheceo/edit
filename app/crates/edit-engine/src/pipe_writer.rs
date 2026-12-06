@@ -48,6 +48,8 @@ impl From<WriterOptions> for crate::mac_media::WriterOptions {
 
 pub struct Writer {
     child: Child,
+    /// Its place in the machine's GPU budget while it encodes on NVENC (gpu.rs `hold`), given back as it goes.
+    _card: Option<crate::gpu::Slot>,
     stdin: Option<BufWriter<ChildStdin>>,
     stderr: Option<std::thread::JoinHandle<String>>,
     width: u32,
@@ -183,6 +185,9 @@ impl Writer {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        let card = (options.profile == EncoderProfile::HwNvenc)
+            .then(|| crate::gpu::hold("an export's chunk"))
+            .flatten();
         let mut child = command
             .spawn()
             .map_err(|error| format!("ffmpeg: {error}"))?;
@@ -196,6 +201,7 @@ impl Writer {
         });
         Ok(Self {
             child,
+            _card: card,
             stdin: Some(BufWriter::with_capacity(1 << 20, stdin)),
             stderr,
             width,

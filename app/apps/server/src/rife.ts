@@ -12,6 +12,7 @@
 import * as fs from "node:fs";
 
 import * as diag from "./diag.ts";
+import * as gpuCard from "./gpu.ts";
 import { embedded } from "./embedded.ts";
 import { isFile, join, parent } from "./paths.ts";
 import * as tools from "./tools.ts";
@@ -96,8 +97,16 @@ async function look(home: string, given?: Rife | null): Promise<Rife | null> {
       for (const name of ["1", "2"]) {
         await Bun.spawn([tools.ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "color=gray:s=64x64", "-frames:v", "1", join(dir, "in", `${name}.png`)], { stdout: "ignore", stderr: "ignore" }).exited;
       }
+      // On the card with a slot of the machine's (gpu.ts): none, the card full or not responding, and smoothing stays
+      // FFmpeg's for this run.
+      const onCard = gpuCard.card("RIFE's check");
+      if (onCard === null) {
+        diag.info("broll", "the graphics card is full or not responding: smoothing stays FFmpeg's");
+        return null;
+      }
       // Up to 30 s (a GPU's first start can take seconds), on its own process: nothing in Edit waits on it.
       const ran = Bun.spawn([have.program, "-i", join(dir, "in"), "-o", join(dir, "out"), "-m", have.model, "-n", "3"], { stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+      onCard.until(ran.exited);
       const [out, err, exitCode] = await Promise.all([new Response(ran.stdout).text(), new Response(ran.stderr).text(), ran.exited]);
       const said = `${out}${err}`;
       const first = /^\[0 ([^\]]+)\]/mu.exec(said)?.[1] ?? "";
@@ -167,17 +176,30 @@ export async function smooth(rife: Rife, input: string, start: number, length: n
     const real = fs.readdirSync(frames).filter((name) => name.endsWith(".png")).length;
     if (real < 2) throw new Error(`the stretch had ${real} frame(s)`);
     const wanted = Math.max(real, Math.round((real * fps) / (sourceFps * speed)));
-    await tools.run([rife.program, "-i", frames, "-o", made, "-m", rife.model, "-n", String(wanted), "-j", "4:2:4", "-f", "%08d.png"], { timeoutMs: left() });
+    // RIFE on Vulkan is a context on the card: with a slot of the machine's (gpu.ts), else FFmpeg's smoothing (broll.ts).
+    const onCard = gpuCard.card("RIFE's slow motion");
+    if (onCard === null) throw new Error("the graphics card is full or not responding");
+    try {
+      await tools.run([rife.program, "-i", frames, "-o", made, "-m", rife.model, "-n", String(wanted), "-j", "4:2:4", "-f", "%08d.png"], { timeoutMs: left() });
+    } finally {
+      onCard.release();
+    }
     const count = fs.readdirSync(made).filter((name) => name.endsWith(".png")).length;
     if (count !== wanted) throw new Error(`RIFE made ${count} frames, not ${wanted}`);
     const bitrate = Math.max(4_000_000, Math.round((20_000_000 * width * height) / (1920 * 1080) * (fps / 30)));
-    const hardware = tools.hardwareH264();
+    // NVENC with a slot of the machine's card (gpu.ts), else libx264.
+    const card = gpuCard.video("a smoothed slow motion");
+    const hardware = tools.hardwareH264(card);
     const encode = hardware !== null ? [...hardware, "-b:v", String(bitrate), "-maxrate", String(Math.round(bitrate * 1.5)), "-bufsize", String(bitrate * 2)] : ["-c:v", "libx264", "-preset", "veryfast", "-crf", "15"];
-    await tools.run([
-      tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-framerate", rate(fps), "-i", join(made, "%08d.png"),
-      "-vf", `scale=out_color_matrix=${matrix}:out_range=tv,format=yuv420p`, "-colorspace", matrix, "-color_range", "tv",
-      ...encode, ...tools.seekable(fps), "-movflags", "+faststart", out,
-    ], { timeoutMs: left() });
+    try {
+      await tools.run([
+        tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-framerate", rate(fps), "-i", join(made, "%08d.png"),
+        "-vf", `scale=out_color_matrix=${matrix}:out_range=tv,format=yuv420p`, "-colorspace", matrix, "-color_range", "tv",
+        ...encode, ...tools.seekable(fps), "-movflags", "+faststart", out,
+      ], { timeoutMs: left() });
+    } finally {
+      card?.release();
+    }
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

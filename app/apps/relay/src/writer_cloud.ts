@@ -25,8 +25,7 @@ import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
 import { BadRequest, convexPaused, escapeXml, isObject, objectUrl, PAUSED_MESSAGE, r2Config, r2Fetch, Upstream, unescapeXml, withoutToken, xmlValue, type CloudEnv, type R2 } from "./cloud";
 import { backendState } from "./db/backend";
-import { livePortCtx } from "./db/port-kit";
-import { answerOf } from "./db/ports";
+import { answerOf, livePortCtx, portValue } from "./db/ports";
 import { tellReviews } from "./feedback";
 
 const HOUR = 3600;
@@ -188,7 +187,6 @@ export async function scriptSummary(env: CloudEnv, scriptId: string): Promise<{ 
   const id = `${env.CONVEX_URL ?? ""}\n${scriptId}`;
   const kept = scriptRows.get(id);
   if (kept !== undefined && Date.now() - kept.at < SCRIPT_ROW_MS) return { summary: kept.summary };
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) return null;
   const row = await convexValue(env, "query", "writer:getScript", { scriptId });
   if (row === undefined) return null;
   const summary = row === null || (isObject(row) && row.deletedAt !== undefined && row.deletedAt !== null) ? undefined : isObject(row) ? (row.summary ?? {}) : undefined;
@@ -261,7 +259,7 @@ export async function writerCloud(request: Request, url: URL, env: CloudEnv, fou
   }
   const grants = grantsOf(found);
   const route = url.pathname.slice("/v1/cloud/writer/".length);
-  if (route === "convex") return convex(body, env, found, grants);
+  if (route === "convex") return convex(body, env, found, grants, url.origin);
   const handler = route.startsWith("r2/") && Object.hasOwn(R2_ROUTES, route.slice(3)) ? R2_ROUTES[route.slice(3)] : undefined;
   if (!handler) return json(404, { error: "not found" });
   // Reading is everyone's; writing needs script work, and the lessons the teaching capability.
@@ -393,15 +391,24 @@ function actorOf(found: Caller): Record<string, string> | null {
   return actor;
 }
 
-/** Calls a `writer:` function (or a `reviews:` one, as Writer, or Edit's footage registry) with the service token added to its args. */
-async function convex(body: Record<string, unknown>, env: CloudEnv, found: Caller, grants: Grants): Promise<Response> {
+/**
+ * Calls a `writer:` function (or a `reviews:` one, as Writer, or Edit's footage registry) on the store the backend
+ * state names (db/backend.ts): Convex with the service token added to its args, as always; while frozen, writes wait
+ * (PAUSED_MESSAGE) and reads still come from Convex; on D1, the function's port (db/ports/writer.ts and the other
+ * areas') answers in Convex's own shape, its change log written in the same transaction, and everything after treats
+ * it as Convex's answer.
+ */
+async function convex(body: Record<string, unknown>, env: CloudEnv, found: Caller, grants: Grants, origin: string): Promise<Response> {
   const kind = body.kind;
   if (typeof kind !== "string" || !CONVEX_KINDS.has(kind)) return json(400, { error: "kind must be query, mutation or action." });
   if (typeof body.path !== "string" || !Object.hasOwn(WRITER_FUNCTIONS, body.path)) return json(403, { error: "That function isn't one Script mode calls." });
   if (body.args !== undefined && !isObject(body.args)) return json(400, { error: "args must be an object." });
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) return json(503, { error: "Convex is not configured on the relay yet." });
+  const backend = await backendState(env);
+  if (backend === "d1" && env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
+  if (backend !== "d1" && (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN)) return json(503, { error: "Convex is not configured on the relay yet." });
   const paused = convexPaused(env);
   if (paused !== null) return paused;
+  if (backend === "frozen" && kind !== "query") return json(503, { error: PAUSED_MESSAGE });
   const needs = WRITER_FUNCTIONS[body.path]!;
   const args = { ...((body.args as Record<string, unknown> | undefined) ?? {}) };
   // Footage (putMedia) is for who writes scripts at all, a channel's included (Nov 21); clearing a script's restore is
@@ -457,7 +464,7 @@ async function convex(body: Record<string, unknown>, env: CloudEnv, found: Calle
   let answer: Response;
   if (backend === "d1") {
     if (env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
-    const ctx = livePortCtx(env.DB, "");
+    const ctx = livePortCtx(env.DB, origin);
     try {
       answer = json(200, await answerOf(body.path, kind, ctx, withCaller({ CONVEX_CALLER: "1" }, found, body.path, args)));
     } catch (error) {
@@ -519,8 +526,10 @@ export async function readable(path: string, value: unknown, env: CloudEnv, foun
   return value;
 }
 
-/** One Convex call's value as the relay itself (undefined when it failed); its port's on D1 (the backend state). */
+/** One call's value as the relay itself, from the store the backend state names (undefined when it failed). */
 async function convexValue(env: CloudEnv, kind: string, path: string, args: Record<string, unknown>): Promise<unknown> {
+  if ((await backendState(env)) === "d1") return env.DB === undefined ? undefined : portValue(env.DB, kind, path, args);
+  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) return undefined;
   try {
     if (env.DB !== undefined && (await backendState(env)) === "d1") {
       const answer = await answerOf(path, kind, livePortCtx(env.DB, ""), args);

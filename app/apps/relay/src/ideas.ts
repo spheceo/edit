@@ -33,6 +33,8 @@ import { backendState } from "./db/backend";
 import { answerOf } from "./db/ports";
 import { holdsAnyChannel, holdsChannel, onChannel } from "./authz";
 import { channelsLive } from "./live_channels";
+import { backendState } from "./db/backend";
+import { answerOf, livePortCtx, portValue } from "./db/ports";
 
 export interface IdeasEnv extends CloudEnv {
   TRELLO_API_KEY?: string;
@@ -211,7 +213,7 @@ export async function ideasRoute(request: Request, url: URL, env: IdeasEnv, foun
     } catch {
       return json(400, { error: "Send a JSON object." });
     }
-    if (route === "convex") return await convex(body, env, found);
+    if (route === "convex") return await convex(body, env, found, url.origin);
     const board = await boardOf(body.workspace, body.channel, env, found, request);
     if (route === "trello/duplicates") return json(200, await duplicates(body.ids, env, board));
     if (route === "trello/where") return json(200, await where(body.cards, env, await labelled(env, board)));
@@ -227,14 +229,25 @@ export async function ideasRoute(request: Request, url: URL, env: IdeasEnv, foun
 
 // ---------------------------------------------------------------- Convex
 
-async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Caller): Promise<Response> {
+/**
+ * An ideas or thumbnails function, on the store the backend state names
+ * (db/backend.ts): Convex, with the service token added, as always; while
+ * frozen, writes wait (PAUSED_MESSAGE, which Edit backs off on and keeps its
+ * work for) and reads still come from Convex; on D1, the function's port
+ * (db/ports/ideas.ts) answers in Convex's own shape, the change log written in
+ * the same transaction, and everything after treats it as Convex's answer.
+ */
+async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Caller, origin: string): Promise<Response> {
   const path = typeof body.path === "string" ? body.path : "";
   const kind = IDEA_FUNCTIONS.get(path);
   if (kind === undefined || body.kind !== kind) return json(403, { error: "Only the ideas and thumbnails functions Edit calls can be called here." });
   if (body.args !== undefined && !isObject(body.args)) return json(400, { error: "args must be an object." });
-  if (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN) return json(503, { error: "Convex is not configured on the relay yet." });
+  const backend = await backendState(env);
+  if (backend === "d1" && env.DB === undefined) return json(503, { error: "This relay has no D1 database bound." });
+  if (backend !== "d1" && (!env.CONVEX_URL || !env.CONVEX_SERVICE_TOKEN)) return json(503, { error: "Convex is not configured on the relay yet." });
   const paused = convexPaused(env);
   if (paused !== null) return paused;
+  if (backend === "frozen" && kind !== "query") return json(503, { error: PAUSED_MESSAGE });
   const { actor: _sent, ...args } = (body.args ?? {}) as Record<string, unknown>;
   // An idea is its workspace's (Nov 4: an `ideas.bodycam` person could read and change Interrogation's ideas here):
   // a commit names one the caller works in, and an idea already in the cloud is changed or removed only in its own.
@@ -253,14 +266,19 @@ async function convex(body: Record<string, unknown>, env: IdeasEnv, found: Calle
     if ((path === "ideas:commit" || path === "thumbnails:commit") && actor !== null) args.actor = actor;
   }
   let answer: Response;
-  try {
-    answer = await fetch(`${env.CONVEX_URL.replace(/\/+$/, "")}/api/${kind}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path, args: { ...withCaller(env, found, path, args), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
-    });
-  } catch (error) {
-    return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
+  if (backend === "d1") {
+    // A port always knows who's asking (Convex learned it only with CONVEX_CALLER).
+    answer = json(200, await answerOf(path, kind, livePortCtx(env.DB!, origin), withCaller({ CONVEX_CALLER: "1" }, found, path, args)));
+  } else {
+    try {
+      answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/${kind}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path, args: { ...withCaller(env, found, path, args), token: env.CONVEX_SERVICE_TOKEN }, format: "json" }),
+      });
+    } catch (error) {
+      return json(502, { error: `Convex: ${error instanceof Error ? error.message : String(error)}` });
+    }
   }
   const text = withoutToken(await answer.text(), env);
   try {
@@ -311,8 +329,9 @@ function workspaceOfIdea(row: unknown): unknown {
   return isObject(row.body) ? row.body.workspace : undefined;
 }
 
-/** One Convex call's value as the relay itself (undefined when it failed). */
+/** One query's value as the relay itself, from the store the backend state names (undefined when it failed). */
 async function convexValue(env: IdeasEnv, path: string, args: Record<string, unknown>): Promise<unknown> {
+  if ((await backendState(env)) === "d1") return env.DB === undefined ? undefined : portValue(env.DB, "query", path, args);
   try {
     const answer = await fetch(`${env.CONVEX_URL!.replace(/\/+$/, "")}/api/query`, {
       method: "POST",

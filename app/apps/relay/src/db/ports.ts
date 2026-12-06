@@ -1,8 +1,10 @@
 import { uploadUrlPort } from "./bodies";
+import type { D1 } from "./d1";
 import { convexOrder } from "./docs";
-import { ArgsError, PortError, type Port, type PortCtx } from "./port-kit";
+import { ArgsError, livePortCtx, PortError, type Port, type PortCtx } from "./port-kit";
 import { channelInternalPorts, channelPorts } from "./ports/channels";
 import { groupPorts } from "./ports/groups";
+import { ideaPorts } from "./ports/ideas";
 import { libraryInternalPorts, libraryPorts } from "./ports/library";
 import { cleanupPorts } from "./ports/cleanup";
 import { footagePorts } from "./ports/footage";
@@ -14,6 +16,8 @@ import { reviewPagePorts } from "./ports/review-page";
 import { reviewsPorts } from "./ports/reviews";
 import { seenPorts } from "./ports/seen";
 import { sweepUploadsPorts } from "./ports/sweep-uploads";
+import { writerPorts } from "./ports/writer";
+import { writerSupportPorts } from "./ports/writer-support";
 
 /**
  * The Convex functions as D1 runs them (D1_REWRITE.md, "Each write's real
@@ -46,6 +50,10 @@ export const PORTS = new Map<string, Port>([
   // Reviews and the review site's page (convex/reviews.ts, reviewPage.ts).
   ...reviewsPorts,
   ...reviewPagePorts,
+  // Ideas, thumbnails and Writer (convex/ideas.ts, thumbnails.ts, writer.ts, writerSupport.ts).
+  ...ideaPorts,
+  ...writerPorts,
+  ...writerSupportPorts,
 ]);
 
 /**
@@ -80,8 +88,26 @@ export async function answerOf(path: string, kind: string, ctx: PortCtx, args: R
     // Arguments and answers cross as Convex's do: every object's fields in order of name (docs.ts `convexOrder`).
     return { status: "success", value: convexOrder((await port.run(ctx, convexOrder(args))) ?? null) };
   } catch (error) {
-    if (error instanceof PortError) return { status: "error", errorMessage: `Uncaught ConvexError: ${JSON.stringify(error.data)}`, errorData: error.data };
+    if (error instanceof PortError) return { status: "error", errorMessage: `Uncaught ConvexError: ${typeof error.data === "string" ? error.data : JSON.stringify(error.data)}`, errorData: error.data };
     if (error instanceof ArgsError) return { status: "error", errorMessage: `ArgumentValidationError: ${error.message}` };
     throw error;
+  }
+}
+
+/** A port's context live (port-kit.ts), for the routes that import it from here. */
+export { livePortCtx };
+
+/**
+ * One port's value as the relay itself asks it (no caller: what it reads to
+ * judge a call, ideas.ts and writer_cloud.ts): undefined when it refused,
+ * isn't there or failed, as a Convex call that didn't answer.
+ */
+export async function portValue(db: D1, kind: string, path: string, args: Record<string, unknown>): Promise<unknown> {
+  try {
+    const answer = await answerOf(path, kind, livePortCtx(db, ""), args);
+    return answer.status === "success" ? (answer.value ?? null) : undefined;
+  } catch (error) {
+    console.error(`${path} on D1: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
   }
 }

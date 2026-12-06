@@ -36,14 +36,6 @@ import { needAccounts } from "../paths";
  * - the clock: each step runs at its own time (`wait` after the last, a
  *   second by default), Date.now in Convex, `ctx.now()` in a port.
  * - the service token is added for Convex (the relay's), never for a port.
- * - a signed-in person (a step's `identity`: the review site's reviewers) is
- *   Convex's `withIdentity` and a port's `ctx.identity`, the same claims.
- * - what an earlier step answered, or a seed row's id, is named in a later
- *   step's arguments as `"$3.noteId"` (step 3's answer, then its path) or
- *   `"$seed.reviews.0"`: each side gives its own (`refs`). A seed field
- *   `"$storage"` is a stored file's id on each side (`editProjects.body`).
- * - Convex runs with the deployment's settings dev and prod have (`DEPLOYMENT`),
- *   which the ports keep as constants.
  *
  * Needs the accounts repo beside this checkout, with its dependencies
  * installed (`bun install` there).
@@ -60,40 +52,7 @@ export type Step = {
   /** Milliseconds since the step before (1000 when not said). */
   wait?: number;
   note?: string;
-  /** Who signed the call (Convex's `ctx.auth`; the review site's reviewers), with their token's claims. */
-  identity?: Identity;
 };
-
-/** A signed-in person as their token says: accounts' issuer and the review site's `app_id` unless given. */
-export type Identity = { subject: string; name?: string; email?: string; pictureUrl?: string; app_id?: string; issuer?: string };
-
-const ACCOUNTS_ISSUER = "https://accounts.spheceo.com";
-const identityOf = (identity: Identity) => ({ issuer: ACCOUNTS_ISSUER, app_id: "feedback", ...identity });
-
-/** The Convex deployment's settings the functions read, as dev and prod have them (Dec 6): the ports' constants. */
-export const DEPLOYMENT: Record<string, string> = { REVIEW_PAGE_SIGNIN: "required", REVIEW_SITE_URL: "https://feedback.spheceo.com" };
-
-/** What `"$…"` arguments name, on one side: each step's outcome so far, and each seeded table's ids in order. */
-type Refs = { outcomes: Outcome[]; seeds: Record<string, string[]> };
-
-/** A value with every `"$<step>.<path>"` and `"$seed.<table>.<i>"` in it replaced by what it names on this side. */
-export function resolve(value: unknown, refs: Refs): unknown {
-  if (typeof value === "string" && value.startsWith("$") && value !== "$storage") {
-    const [head, ...path] = value.slice(1).split(".");
-    let found: unknown;
-    if (head === "seed") found = refs.seeds[path.shift() ?? ""];
-    else {
-      const outcome = refs.outcomes[Number(head) - 1] as { value?: unknown } | undefined;
-      found = outcome !== undefined && "value" in outcome ? outcome.value : undefined;
-    }
-    for (const part of path) found = found !== null && typeof found === "object" ? (found as Record<string, unknown>)[part] : undefined;
-    // Not there on this side (the step it names was refused here): a value neither side has, so the difference shows in the answers.
-    return found === undefined ? `(nothing at ${value})` : found;
-  }
-  if (Array.isArray(value)) return value.map((item) => resolve(item, refs));
-  if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolve(item, refs)]));
-  return value;
-}
 
 export type Scenario = {
   name: string;
@@ -118,11 +77,6 @@ export type Run = {
 };
 
 const START = 1_800_000_000_000;
-/**
- * Seed rows are written this long before the first step: convex-test starts a function no earlier than the
- * millisecond after the last commit, so a first step in the seeds' millisecond would run a millisecond late.
- */
-const SEEDED_BEFORE = 1000;
 const SERVICE_TOKEN = "scenario-service-token-".padEnd(48, "s");
 
 /** A scenario, checked: its tables exist, its calls are named. */
@@ -165,7 +119,7 @@ const timesOf = (s: Scenario) => {
   return s.steps.map((step, i) => (at += i === 0 ? 0 : (step.wait ?? 1000)));
 };
 
-const argsOf = (step: Step, refs: Refs) => ({ ...(resolve(step.args ?? {}, refs) as Record<string, unknown>), ...(step.as === null ? {} : { caller: step.as }) });
+const argsOf = (step: Step) => ({ ...(step.args ?? {}), ...(step.as === null ? {} : { caller: step.as }) });
 
 const kindOf = (step: Step) => step.kind ?? (/:(list|get|count|read)/.test(step.call) ? "query" : "mutation");
 
@@ -192,7 +146,7 @@ export async function onConvex(s: Scenario): Promise<Run> {
   const realNow = Date.now;
   const realCrypto = globalThis.crypto;
   const realToken = process.env.CONVEX_SERVICE_TOKEN;
-  let clock = (s.start ?? START) - SEEDED_BEFORE;
+  let clock = s.start ?? START;
   const values = stream(`${s.name}:values`);
   Date.now = () => clock;
   globalThis.crypto = {
@@ -204,31 +158,21 @@ export async function onConvex(s: Scenario): Promise<Run> {
     randomUUID: () => uuidOf(values(16)) as `${string}-${string}-${string}-${string}-${string}`,
   } as Crypto;
   process.env.CONVEX_SERVICE_TOKEN = SERVICE_TOKEN;
-  const realDeployment = Object.fromEntries(Object.keys(DEPLOYMENT).map((name) => [name, process.env[name]]));
-  Object.assign(process.env, DEPLOYMENT);
   try {
     const t = convexTest(schema, modules);
-    // Every seed in one commit: convex-test moves each later commit a millisecond on, and D1 writes them all at once.
-    const seeds: Refs["seeds"] = {};
-    await t.run(async (ctx) => {
-      for (const [table, rows] of Object.entries(s.seed ?? {})) {
-        seeds[table] = [];
-        for (const row of rows) {
-          const stored = Object.values(row).includes("$storage") ? await ctx.storage.store(new Blob(["{}"])) : null;
-          const fields = Object.fromEntries(Object.entries(resolve(row, { outcomes: [], seeds }) as Record<string, unknown>).map(([key, value]) => [key, value === "$storage" ? stored : value]));
-          seeds[table].push(await ctx.db.insert(table, fields));
-        }
-      }
-    });
+    for (const [table, rows] of Object.entries(s.seed ?? {})) {
+      await t.run(async (ctx) => {
+        for (const row of rows) await ctx.db.insert(table, row);
+      });
+    }
     const outcomes: Outcome[] = [];
     const times = timesOf(s);
     for (const [i, step] of s.steps.entries()) {
       clock = times[i];
       const reference = makeFunctionReference(step.call);
-      const args = { ...argsOf(step, { outcomes, seeds }), token: SERVICE_TOKEN };
-      const as = step.identity === undefined ? t : t.withIdentity(identityOf(step.identity));
+      const args = { ...argsOf(step), token: SERVICE_TOKEN };
       try {
-        outcomes.push({ value: (await (kindOf(step) === "query" ? as.query(reference, args) : as.mutation(reference, args))) ?? null });
+        outcomes.push({ value: (await (kindOf(step) === "query" ? t.query(reference, args) : t.mutation(reference, args))) ?? null });
       } catch (error) {
         outcomes.push(convexRefusal(error));
       }
@@ -248,24 +192,14 @@ export async function onConvex(s: Scenario): Promise<Run> {
     globalThis.crypto = realCrypto;
     if (realToken === undefined) delete process.env.CONVEX_SERVICE_TOKEN;
     else process.env.CONVEX_SERVICE_TOKEN = realToken;
-    for (const [name, value] of Object.entries(realDeployment)) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
   }
 }
 
-type ConvexCtx = {
-  db: { insert(table: string, row: Record<string, unknown>): Promise<string>; query(table: string): { collect(): Promise<unknown[]> }; system: { query(table: string): { collect(): Promise<unknown[]> } } };
-  storage: { store(blob: Blob): Promise<string> };
-};
-type ConvexCalls = {
+type ConvexCtx = { db: { insert(table: string, row: Record<string, unknown>): Promise<string>; query(table: string): { collect(): Promise<unknown[]> }; system: { query(table: string): { collect(): Promise<unknown[]> } } } };
+type ConvexT = {
+  run<T>(fn: (ctx: ConvexCtx) => Promise<T>): Promise<T>;
   query(reference: unknown, args: Record<string, unknown>): Promise<unknown>;
   mutation(reference: unknown, args: Record<string, unknown>): Promise<unknown>;
-};
-type ConvexT = ConvexCalls & {
-  run<T>(fn: (ctx: ConvexCtx) => Promise<T>): Promise<T>;
-  withIdentity(identity: Record<string, unknown>): ConvexCalls;
 };
 
 function convexRefusal(error: unknown): Outcome {
@@ -285,22 +219,15 @@ export async function onD1(s: Scenario): Promise<Run> {
     const numbers = new Map(Object.keys(SCHEMA.tables).map((name, i) => [name, name === "_storage" ? 540 : 10_001 + i]));
     await db.batch([...numbers].map(([name, number]) => db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, number)));
     const tableOf = new Map([...numbers].map(([name, number]) => [number, name]));
-    let clock = (s.start ?? START) - SEEDED_BEFORE;
+    let clock = s.start ?? START;
     const ids = stream(`${s.name}:ids`);
-    const seeds: Refs["seeds"] = {};
-    // As convex-test spaces one commit's inserts: each a microsecond after the last.
-    let made = 0;
     for (const [table, rows] of Object.entries(s.seed ?? {})) {
       const home = homeOf(target, table);
-      seeds[table] = [];
       for (const row of rows) {
-        const id = encode(numbers.get(table)!, ids(16));
-        const fields = Object.fromEntries(Object.entries(resolve(row, { outcomes: [], seeds }) as Record<string, unknown>).map(([key, value]) => [key, value === "$storage" ? encode(numbers.get("_storage")!, ids(16)) : value]));
-        const { row: values, problems } = rowOf(table, stringify({ _id: id, _creationTime: clock + made++ * 0.001, ...fields }));
+        const { row: values, problems } = rowOf(table, stringify({ _id: encode(numbers.get(table)!, ids(16)), _creationTime: clock, ...row }));
         if (problems.length > 0) throw new Error(`${s.name}: a ${table} seed row doesn't fit: ${problems.join(", ")}`);
         const { sql, values: bound } = insertOf(table, values);
         await home.prepare(sql).bind(...bound).run();
-        seeds[table].push(id);
       }
     }
     const effects: Effect[] = [];
@@ -310,8 +237,7 @@ export async function onD1(s: Scenario): Promise<Run> {
     for (const [i, step] of s.steps.entries()) {
       clock = times[i];
       try {
-        const signed: PortCtx = step.identity === undefined ? ctx : { ...ctx, identity: identityOf(step.identity) };
-        const answer = (await answerOf(step.call, kindOf(step), signed, argsOf(step, { outcomes, seeds }))) as { status: string; value?: unknown; errorMessage?: string; errorData?: unknown };
+        const answer = (await answerOf(step.call, kindOf(step), ctx, argsOf(step))) as { status: string; value?: unknown; errorMessage?: string; errorData?: unknown };
         if (answer.status === "success") outcomes.push({ value: answer.value ?? null });
         else if (answer.errorData !== undefined) outcomes.push({ refused: answer.errorData });
         else if (answer.errorMessage?.startsWith("ArgumentValidationError")) outcomes.push({ badArgs: true });
@@ -333,16 +259,14 @@ export async function onD1(s: Scenario): Promise<Run> {
 
 const homeOf = (target: { db: D1; machines: D1 }, table: string) => (SCHEMA.tables[table].home === "machines" ? target.machines : target.db);
 
-/**
- * Rows in the order they were made (rows one write makes in the same millisecond are a microsecond apart on both
- * sides, so they keep their order), then `_creationTime` to the millisecond.
- */
+/** Rows in the order they were made, `_creationTime` to the millisecond. */
 function settle(rows: Run["rows"]): Run["rows"] {
   const out: Run["rows"] = {};
   for (const [table, list] of Object.entries(rows)) {
-    out[table] = [...list]
-      .sort((a, b) => Number(a._creationTime) - Number(b._creationTime) || canonical(a).localeCompare(canonical(b)))
-      .map((row) => ({ ...row, _creationTime: Math.floor(Number(row._creationTime)) }));
+    out[table] = list
+      .map((row) => ({ ...row, _creationTime: Math.floor(Number(row._creationTime)) }))
+      // Ties (seed rows share a millisecond) by their fields, never their ids, which each side makes its own way.
+      .sort((a, b) => (a._creationTime as number) - (b._creationTime as number) || canonical({ ...a, _id: undefined }).localeCompare(canonical({ ...b, _id: undefined })));
   }
   return out;
 }
@@ -367,21 +291,17 @@ function canonical(value: unknown): string {
 function named(run: Run): { outcomes: Outcome[]; rows: Run["rows"]; effects: Effect[] } {
   const labels = new Map<string, string>();
   const counts = new Map<string, number>();
-  const nameOf = (id: string): string | null => {
-    const table = run.tableOfId(id);
-    if (table === null) return null;
-    let name = labels.get(id);
-    if (name === undefined) {
-      const n = (counts.get(table) ?? 0) + 1;
-      counts.set(table, n);
-      labels.set(id, (name = `${table}#${n}`));
-    }
-    return name;
-  };
   const label = (value: unknown): unknown => {
     if (typeof value === "string") {
-      // An id, or a message naming one ("Note <id> has no time to move.").
-      return nameOf(value) ?? value.replace(/[0-9A-Za-z_]{16,}/g, (word) => nameOf(word) ?? word);
+      const table = run.tableOfId(value);
+      if (table === null) return value;
+      let name = labels.get(value);
+      if (name === undefined) {
+        const n = (counts.get(table) ?? 0) + 1;
+        counts.set(table, n);
+        labels.set(value, (name = `${table}#${n}`));
+      }
+      return name;
     }
     if (Array.isArray(value)) return value.map(label);
     if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, label(item)]));

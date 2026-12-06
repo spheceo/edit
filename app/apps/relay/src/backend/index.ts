@@ -11,7 +11,8 @@
 //
 // Still outside this door (their own forwarding, ported area by area in the plan's step 3): `/v1/cloud/convex`'s
 // generic forwarding (cloud.ts `convex`), Script mode's (writer_cloud.ts), ideas (ideas.ts) and the channel list's
-// follow-up (live_channels.ts).
+// follow-up (live_channels.ts). The first three read the backend state themselves and answer from D1's ports
+// (db/ports.ts) when it's d1.
 
 import { backendState, type BackendNamespace } from "../db/backend";
 import type { D1 } from "../db/d1";

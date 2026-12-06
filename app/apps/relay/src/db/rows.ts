@@ -1,4 +1,4 @@
-import { differences, float, read, type Value } from "./cjson";
+import { differences, float, read, stringify, type Value } from "./cjson";
 import schemaJson from "./convex-schema.json";
 
 /**
@@ -115,4 +115,66 @@ export function insertOf(name: string, row: Record<string, Sql>): { sql: string;
     sql: `INSERT INTO "${name}" (${columns.map((column) => `"${column.name}"`).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
     values: columns.map((column) => row[column.name] ?? null),
   };
+}
+
+// ---------------------------------------------------------------- a port's reads and writes
+
+/**
+ * A row of `name` as D1 gives it back (every column, or the ones selected) as
+ * Convex's document: a JSON column's value parsed, a boolean a boolean, an
+ * optional field that's empty left out (as Convex leaves it out).
+ */
+export function docOf(name: string, row: Record<string, unknown>): Record<string, unknown> {
+  const table = tableOf(name);
+  const out: Record<string, unknown> = {};
+  for (const column of columnsOf(table)) {
+    if (table.extra.includes(column) || !(column.name in row)) continue;
+    const value = row[column.name];
+    if (value === null || value === undefined) {
+      if (!table.fields[column.name]?.optional && !column.name.startsWith("_")) out[column.name] = null;
+      continue;
+    }
+    out[column.name] = column.kind === "json" ? JSON.parse(String(value)) : column.kind === "boolean" ? value === 1 || value === true : value;
+  }
+  return out;
+}
+
+/** A field's value as its column keeps it: undefined (absent, or removed by a patch) is NULL; JSON as Convex-JSON text. */
+function sqlOf(column: Column, value: unknown): Sql {
+  if (value === undefined) return null;
+  if (column.kind === "json") return stringify(value);
+  if (value === null) return null;
+  if (column.kind === "boolean") return value ? 1 : 0;
+  return value as Sql;
+}
+
+const columnOf = (name: string, field: string): Column => {
+  const column = columnsOf(tableOf(name)).find((one) => one.name === field);
+  if (column === undefined) throw new Error(`${name} has no field ${field}.`);
+  return column;
+};
+
+/** `INSERT` of a new document of `name` (its `_id` and `_creationTime` given): the statement and its values. */
+export function insertDocOf(name: string, doc: Record<string, unknown>): { sql: string; values: Sql[] } {
+  const row: Record<string, Sql> = {};
+  for (const column of columnsOf(tableOf(name))) row[column.name] = sqlOf(column, doc[column.name]);
+  return insertOf(name, row);
+}
+
+/**
+ * `INSERT` of a new document of `name` unless a row already has its `key`
+ * (the public id a Convex mutation looked up with `.unique()` and found none):
+ * it changes nothing when another write made that row first, which the port
+ * reads as "read again" (port-kit.ts `retried`).
+ */
+export function insertUnlessOf(name: string, doc: Record<string, unknown>, key: string): { sql: string; values: Sql[] } {
+  const { sql, values } = insertDocOf(name, doc);
+  const at = sql.indexOf(" VALUES (");
+  return { sql: `${sql.slice(0, at)} SELECT ${sql.slice(at + " VALUES (".length, -1)} WHERE NOT EXISTS (SELECT 1 FROM "${name}" WHERE "${key}" = ?)`, values: [...values, sqlOf(columnOf(name, key), doc[key])] };
+}
+
+/** Convex's `patch` as the SET of an `UPDATE` of `name`: each field given set, one given as undefined removed. */
+export function patchOf(name: string, fields: Record<string, unknown>): { set: string; values: Sql[] } {
+  const names = Object.keys(fields);
+  return { set: names.map((field) => `"${field}" = ?`).join(", "), values: names.map((field) => sqlOf(columnOf(name, field), fields[field])) };
 }

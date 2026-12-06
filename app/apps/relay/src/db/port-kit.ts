@@ -1,5 +1,6 @@
 import type { D1 } from "./d1";
 import { encode } from "./ids";
+import { docOf } from "./rows";
 
 /**
  * What a port (ports.ts) is made of: its context, its typed refusals, and the
@@ -69,9 +70,12 @@ export type PortCaller = { sub: string; admin: boolean; perms: string[] };
  * message, …}`: `conflict`, `locked`, `missing_body`, `invalid`, `forbidden`…),
  * which Edit reads as `errorData` (ports.ts `answerOf`).
  */
-export class PortError extends Error {
-  constructor(readonly data: { code: string; message: string } & Record<string, unknown>) {
-    super(data.message);
+export type Refusal = { code: string; message: string } & Record<string, unknown>;
+
+export class PortError<D extends Refusal | string = Refusal> extends Error {
+  /** A string (`PortError<string>`) for a function that refuses with a bare `ConvexError("…")` (writerSupport.ts), as Convex sends it on. */
+  constructor(readonly data: D) {
+    super(typeof data === "string" ? data : (data as Refusal).message);
   }
 }
 
@@ -123,4 +127,74 @@ export async function newRowId(ctx: PortCtx, table: string): Promise<string> {
   const number = await tableNumber(ctx.db, table);
   if (number === null) throw new Error(`D1 has no table number for ${table}: load a snapshot first (scripts/d1/load.ts).`);
   return encode(number, (ctx.ids ?? ctx.random)(16));
+}
+
+/**
+ * A Convex argument validator (`v.string()`, `v.object({…})`…), as the
+ * function's `args` declares it: `checkArgs` refuses what Convex refuses
+ * before the handler runs (a missing field, a wrong type, a field it doesn't
+ * take), with an `ArgsError`, so a port answers bad arguments as Convex does
+ * whatever its handler would have said. `token` is the relay's to Convex and
+ * never reaches a port, so a port's shape leaves it out.
+ */
+export type Validator = { optional: boolean; ok(value: unknown): boolean };
+
+const plain = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const fits = (given: Record<string, unknown>, shape: Record<string, Validator>) =>
+  Object.keys(given).every((key) => given[key] === undefined || Object.hasOwn(shape, key)) &&
+  Object.entries(shape).every(([key, check]) => (given[key] === undefined ? check.optional : check.ok(given[key])));
+const required = (ok: (value: unknown) => boolean): Validator => ({ optional: false, ok });
+
+export const v = {
+  string: required((value) => typeof value === "string"),
+  number: required((value) => typeof value === "number"),
+  boolean: required((value) => typeof value === "boolean"),
+  any: required(() => true),
+  literal: (...values: string[]) => required((value) => typeof value === "string" && values.includes(value)),
+  array: (item: Validator) => required((value) => Array.isArray(value) && value.every((one) => one !== undefined && item.ok(one))),
+  object: (shape: Record<string, Validator>) => required((value) => plain(value) && fits(value, shape)),
+  optional: (inner: Validator): Validator => ({ optional: true, ok: inner.ok }),
+};
+
+/** Convex's `callerArg` (access.ts): who the relay verified, or absent. */
+export const CALLER = v.optional(v.object({ sub: v.string, admin: v.boolean, perms: v.array(v.string) }));
+
+/** Refuses arguments that don't fit `shape`, as Convex's validator does before its handler runs. */
+export function checkArgs(args: Record<string, unknown>, shape: Record<string, Validator>): void {
+  if (!fits(args, shape)) throw new ArgsError("Value does not match validator.");
+}
+
+/** A write that found its row changed under it (Convex would have retried the whole mutation): `retried` runs it again. */
+export const AGAIN = Symbol("again");
+
+/**
+ * Runs a mutation's reads and its guarded writes until they land, as Convex
+ * re-runs a mutation whose reads changed before it committed: each attempt
+ * reads afresh, and returns `AGAIN` when its write's guard (`WHERE rev = ?`,
+ * `NOT EXISTS`) matched nothing, so a write never lands on a row it didn't
+ * read. Bounded: a row that keeps changing is an error the caller retries.
+ */
+export async function retried<T>(attempt: () => Promise<T | typeof AGAIN>): Promise<T> {
+  for (let i = 0; i < 8; i++) {
+    const out = await attempt();
+    if (out !== AGAIN) return out;
+  }
+  throw new Error("The row kept changing while this was written; try again.");
+}
+
+/** Whether a statement's result changed a row (D1's count includes the change log's: none or some, d1.ts). */
+export const changed = (result: { meta: { changes: number } }) => result.meta.changes > 0;
+
+export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
+
+/** Convex's `.withIndex(…, q.eq(key, value)).unique()`: the one document of `table` whose `key` is `value`, or null; two are an error, as there. */
+export async function uniqueBy(ctx: PortCtx, table: string, key: string, value: unknown): Promise<Doc | null> {
+  const found = (await ctx.db.prepare(`SELECT * FROM "${table}" WHERE "${key}" = ? ORDER BY "_creationTime", "_id" LIMIT 2`).bind(value).all()).results;
+  if (found.length > 1) throw new Error(`unique() query returned more than one result from table ${table}`);
+  return found.length === 0 ? null : (docOf(table, found[0]) as Doc);
+}
+
+/** Documents of `table` as a port reads them (rows.ts `docOf`). */
+export async function docsOf(ctx: PortCtx, table: string, sql: string, ...values: unknown[]): Promise<Doc[]> {
+  return (await ctx.db.prepare(sql).bind(...values).all()).results.map((row) => docOf(table, row) as Doc);
 }

@@ -79,7 +79,7 @@ test("JSON-RPC: initialize, ping, tools/list, notifications and unknown methods"
   }
 });
 
-test("workspace MCP routes initialize and ping after the session ends, and refuse its tools", async () => {
+test("workspace MCP routes negotiate versions and ping after the session ends, and refuse its tools", async () => {
   const { app, cleanup } = fixtureHome("workspace-mcp");
   const router = buildRouter();
   const routes = [
@@ -110,8 +110,26 @@ test("workspace MCP routes initialize and ping after the session ends, and refus
         { jsonrpc: "2.0", id: 3, error: { code: -32001, message: ended } },
         { jsonrpc: "2.0", id: 4, error: { code: -32001, message: ended } },
       ]);
+      const versions = [
+        [{ protocolVersion: "2024-11-05" }, "2024-11-05"],
+        [{ protocolVersion: "2025-06-18" }, "2025-06-18"],
+        [{ protocolVersion: "2025-11-25" }, "2025-06-18"],
+        [{ protocolVersion: "2099-01-01" }, "2025-06-18"],
+        [undefined, "2025-06-18"],
+        [{}, "2025-06-18"],
+        [{ protocolVersion: 1 }, "2025-06-18"],
+      ] as const;
+      for (const [params, protocolVersion] of versions) {
+        const response = await send({ id: 5, method: "initialize", params });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({
+          jsonrpc: "2.0",
+          id: 5,
+          result: { protocolVersion, capabilities: { tools: {} }, serverInfo: { name, version: "1" } },
+        });
+      }
       expect((await send({ method: "tools/call" })).status).toBe(202);
-      expect(await (await send({ id: 5, method: "ping" })).json()).toEqual({ jsonrpc: "2.0", id: 5, result: {} });
+      expect(await (await send({ id: 6, method: "ping" })).json()).toEqual({ jsonrpc: "2.0", id: 6, result: {} });
     }
   } finally {
     cleanup();

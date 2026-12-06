@@ -21,6 +21,7 @@ beforeAll(() => {
   accounts.signedInForTests(["edit.bodycam", "channel.cuffed", "channel.jcs"]);
 });
 afterAll(() => {
+  accounts.resetForTests();
   restore();
   mock.stop();
 });

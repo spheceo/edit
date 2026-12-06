@@ -2,6 +2,7 @@ import { stringify } from "./cjson";
 import type { D1Statement } from "./d1";
 import { newRowId, type PortCtx } from "./port-kit";
 import { columnsOf, insertOf, tableOf, type Column, type Sql } from "./rows";
+import { changedSince } from "./tx";
 
 /**
  * Convex's `ctx.db` for a port whose write reads before it writes, as one
@@ -26,6 +27,10 @@ import { columnsOf, insertOf, tableOf, type Column, type Sql } from "./rows";
  *   there, a query) comes from one moment's state too, as Convex's snapshot
  *   reads did: D1 runs each read on its own, so when a table it read changed
  *   while it was reading (`stale`), it reads again (`transact`, `snapshot`).
+ * - The guard's line (`since`, the change log's newest `seq`) is read in the
+ *   same batch as the first read, so it costs no round trip of its own; and a
+ *   read made in one batch (one statement, or several through `queries`) is
+ *   one moment's state already, so `snapshot` doesn't ask whether it's stale.
  *
  * Reads a port makes straight on `ctx.db` (access checks against projects and
  * scripts) aren't guarded, as the relay's own checks never were.
@@ -95,24 +100,36 @@ export function byIndex(fields: string[], desc = false): (a: Doc, b: Doc) => num
   };
 }
 
+/** An index read for `Docs.query` and `Docs.queries`. */
+export type Query = { table: string; sql: string; binds: unknown[]; match: (doc: Doc) => boolean; order: (a: Doc, b: Doc) => number };
+
 export class Docs {
   private entries = new Map<string, Entry>();
   private order: string[] = [];
   private tables = new Set<string>();
   private made = 0;
+  /** The change log's `seq` at this work's first read: the guard's line (null until it reads). */
+  private since: number | null = null;
+  /** The batches it has read in: one is one moment's state. */
+  trips = 0;
 
-  constructor(
-    readonly ctx: PortCtx,
-    /** The change log's `seq` when this write began: the guard's line. */
-    private readonly since: number,
-  ) {}
+  constructor(readonly ctx: PortCtx) {}
+
+  /** These reads in one batch (one transaction: one moment), the first one led by the change log's newest `seq`. */
+  private async read(statements: D1Statement[]): Promise<Record<string, unknown>[][]> {
+    this.trips++;
+    const first = this.since === null;
+    const answers = await this.ctx.db.batch(first ? [this.ctx.db.prepare(NEWEST), ...statements] : statements);
+    if (first) this.since = (answers[0]!.results[0] as { seq: number } | undefined)?.seq ?? 0;
+    return answers.slice(first ? 1 : 0).map((answer) => answer.results as Record<string, unknown>[]);
+  }
 
   /** `ctx.db.get`: the document, this write's own changes included; null when there's none. */
   async get(table: string, id: string): Promise<Doc | null> {
     this.tables.add(table);
     const entry = this.entries.get(id);
     if (entry !== undefined) return entry.table === table && !entry.deleted ? copy(entry.doc) : null;
-    const row = await this.ctx.db.prepare(`SELECT * FROM "${table}" WHERE "_id" = ?`).bind(id).first();
+    const row = (await this.read([this.ctx.db.prepare(`SELECT * FROM "${table}" WHERE "_id" = ?`).bind(id)]))[0]![0] ?? null;
     if (row === null) return null;
     const doc = docOf(table, row);
     this.entries.set(id, { table, doc, isNew: false, changed: new Set(), deleted: false });
@@ -125,8 +142,17 @@ export class Docs {
    * in `sql` is applied before them: only read with one before this write has written that table.
    */
   async query(table: string, sql: string, binds: unknown[], match: (doc: Doc) => boolean, order: (a: Doc, b: Doc) => number): Promise<Doc[]> {
-    this.tables.add(table);
-    const rows = (await this.ctx.db.prepare(sql).bind(...binds).all()).results;
+    return (await this.queries([{ table, sql, binds, match, order }]))[0]!;
+  }
+
+  /** Several index reads (as `query`) in one batch: one round trip, and one moment's state. */
+  async queries(reads: Query[]): Promise<Doc[][]> {
+    for (const one of reads) this.tables.add(one.table);
+    const answers = await this.read(reads.map((one) => this.ctx.db.prepare(one.sql).bind(...one.binds)));
+    return reads.map((one, i) => this.merged(one, answers[i]!));
+  }
+
+  private merged({ table, match, order }: Query, rows: Record<string, unknown>[]): Doc[] {
     const found = new Map<string, Doc>();
     for (const row of rows) {
       const id = String(row._id);
@@ -191,8 +217,9 @@ export class Docs {
   /** Whether a table this work read or wrote has changed since it began: what the batch's guard refuses. */
   async stale(): Promise<boolean> {
     const tables = [...this.tables];
-    if (tables.length === 0) return false;
-    const row = await this.ctx.db.prepare(`SELECT EXISTS (SELECT 1 FROM "_changes" WHERE "seq" > ? AND "tbl" IN (${tables.map(() => "?").join(", ")})) AS "stale"`).bind(this.since, ...tables).first<{ stale: number }>();
+    // Nothing read: nothing it decided on can have changed.
+    if (tables.length === 0 || this.since === null) return false;
+    const row = await this.ctx.db.prepare(`SELECT EXISTS (${changedSince(tables)}) AS "stale"`).bind(this.since, ...tables).first<{ stale: number }>();
     return row?.stale === 1;
   }
 
@@ -218,8 +245,10 @@ export class Docs {
       }
     }
     if (writes.length === 0) return [];
+    // Nothing read (inserts alone): no state it decided on to guard, as a Convex mutation that reads nothing never conflicts.
+    if (this.since === null) return writes;
     const tables = [...this.tables];
-    const guard = db.prepare(`SELECT abs(CASE WHEN EXISTS (SELECT 1 FROM "_changes" WHERE "seq" > ? AND "tbl" IN (${tables.map(() => "?").join(", ")})) THEN -9223372036854775808 ELSE 0 END) AS "stale"`).bind(this.since, ...tables);
+    const guard = db.prepare(`SELECT abs(CASE WHEN EXISTS (${changedSince(tables)}) THEN -9223372036854775808 ELSE 0 END) AS "stale"`).bind(this.since, ...tables);
     return [guard, ...writes];
   }
 }
@@ -234,18 +263,18 @@ export const lostRace = (error: unknown) => error instanceof Error && /integer o
  */
 export async function transact<T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>, after?: (docs: Docs) => Promise<void>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
-    const docs = new Docs(ctx, await changeSeq(ctx));
+    const docs = new Docs(ctx);
     let value: T;
     try {
       value = await work(docs);
     } catch (error) {
       // A refusal read from two moments (a write landed between its reads) is decided again on one.
-      if (attempt < ATTEMPTS && (await docs.stale())) continue;
+      if (attempt < ATTEMPTS && docs.trips > 1 && (await docs.stale())) continue;
       throw error;
     }
     const batch = docs.statements();
     // Nothing to write: the answer stands if what it read held still (the batch's guard isn't there to say).
-    if (batch.length === 0 && attempt < ATTEMPTS && (await docs.stale())) continue;
+    if (batch.length === 0 && attempt < ATTEMPTS && docs.trips > 1 && (await docs.stale())) continue;
     try {
       if (batch.length > 0) await ctx.db.batch(batch);
     } catch (error) {
@@ -259,23 +288,24 @@ export async function transact<T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>
 }
 
 /** The change log's last `seq`: where a piece of work's reads begin. */
-const changeSeq = async (ctx: PortCtx) => (await ctx.db.prepare('SELECT coalesce(max("seq"), 0) AS "seq" FROM "_changes"').first<{ seq: number }>())?.seq ?? 0;
+const NEWEST = 'SELECT coalesce(max("seq"), 0) AS "seq" FROM "_changes"';
 
 /**
  * A query as Convex ran one, on one moment's state: `work` only reads, and when a table it read changed while it
  * was reading, it reads again (at most `ATTEMPTS` times; the last answer stands, as a page's next read corrects it).
+ * A read made in one batch is one moment's state as it is.
  */
 export async function snapshot<T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
-    const docs = new Docs(ctx, await changeSeq(ctx));
+    const docs = new Docs(ctx);
     let value: T;
     try {
       value = await work(docs);
     } catch (error) {
-      if (attempt < ATTEMPTS && (await docs.stale())) continue;
+      if (attempt < ATTEMPTS && docs.trips > 1 && (await docs.stale())) continue;
       throw error;
     }
-    if (attempt < ATTEMPTS && (await docs.stale())) continue;
+    if (attempt < ATTEMPTS && docs.trips > 1 && (await docs.stale())) continue;
     return value;
   }
 }

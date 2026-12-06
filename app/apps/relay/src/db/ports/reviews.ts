@@ -23,6 +23,7 @@ import {
   retireOthers,
   reviewBySource,
   reviewUrl,
+  reviewWhole,
   rootOf,
   versionOf,
   versionsOf,
@@ -231,9 +232,8 @@ const get: Port = {
     const args = validate<Args & { app: string; sourceId: string }>(raw, { app: v.string(), sourceId: v.string(), ...CALLER });
     return read(ctx, async (docs) => {
       await needSource(ctx.db, callerOf(raw), appOf(args.app), args.sourceId, "read");
-      const review = await reviewBySource(docs, appOf(args.app), args.sourceId);
+      const { review, versions, notes } = await reviewWhole(docs, { app: appOf(args.app), sourceId: args.sourceId });
       if (!review) return null;
-      const [versions, notes] = await Promise.all([versionsOf(docs, review._id), notesOf(docs, review._id)]);
       return { ...reviewView(review), versions: versions.map(versionView), notes: notes.filter((note) => !note.deletedAt).map(noteView) };
     });
   },

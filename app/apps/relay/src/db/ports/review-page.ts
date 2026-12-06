@@ -10,19 +10,19 @@ import {
   fail,
   insertNote,
   isKeyName,
+  isLinkToken,
   metaKeys,
   normalizeId,
-  notesOf,
   noticeReviews,
   patchNote,
   reopenNote as reopen,
   reviewByToken,
   reviewUrl,
+  reviewWhole,
   rootOf,
   signedIn,
   signInRequired,
   versionOf,
-  versionsOf,
   writerOf,
 } from "./review-store";
 
@@ -127,10 +127,10 @@ const page: Port = {
     const args = validate<Args & { link: string; token?: string }>(raw, { link: v.string(), token: v.optional(v.string()) });
     return read(ctx, async (docs) => {
       if (!mayRead()) return { access: "signin" as const };
-      const review = await reviewByToken(docs, args.link);
+      if (!isLinkToken(args.link)) return null;
+      const { review, versions, notes } = await reviewWhole(docs, { token: args.link });
       if (!review) return null;
       if (review.access !== "open") return { access: "closed" as const, app: review.app as ReviewApp };
-      const [versions, notes] = await Promise.all([versionsOf(docs, review._id), notesOf(docs, review._id)]);
       return {
         access: "open" as const,
         app: review.app as ReviewApp,

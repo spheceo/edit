@@ -77,6 +77,27 @@ export const versionsOf = (docs: Docs, reviewId: string) =>
 export const notesOf = (docs: Docs, reviewId: string) =>
   docs.query("reviewNotes", 'SELECT * FROM "reviewNotes" WHERE "reviewId" = ? ORDER BY "createdAt", "_creationTime", "_id"', [reviewId], (doc) => doc.reviewId === reviewId, byIndex(["reviewId", "createdAt"]));
 
+/**
+ * The review `named` finds (`reviewByToken`'s or `reviewBySource`'s read), with its versions and notes as
+ * `versionsOf` and `notesOf` read them, in one batch: one round trip and one moment's state, for the reads that
+ * answer with all three (reviewPage:page, reviews:get). The versions and notes are of whichever review that read
+ * finds (none: empty). For a read (`snapshot`) only: a write's own changes to them aren't merged in.
+ */
+export async function reviewWhole(docs: Docs, named: { token: string } | { app: ReviewApp; sourceId: string }): Promise<{ review: Doc | null; versions: Doc[]; notes: Doc[] }> {
+  const [where, binds, match, index] =
+    "token" in named
+      ? (['"token" = ?', [named.token], (doc: Doc) => doc.token === named.token, ["token"]] as const)
+      : (['"app" = ? AND "sourceId" = ?', [named.app, named.sourceId], (doc: Doc) => doc.app === named.app && doc.sourceId === named.sourceId, ["app", "sourceId"]] as const);
+  const ids = `SELECT "_id" FROM "reviews" WHERE ${where}`;
+  const [reviews, versions, notes] = await docs.queries([
+    { table: "reviews", sql: `SELECT * FROM "reviews" WHERE ${where}`, binds: [...binds], match, order: byIndex([...index]) },
+    { table: "reviewVersions", sql: `SELECT * FROM "reviewVersions" WHERE "reviewId" IN (${ids}) ORDER BY "n", "_creationTime", "_id"`, binds: [...binds], match: () => true, order: byIndex(["reviewId", "n"]) },
+    { table: "reviewNotes", sql: `SELECT * FROM "reviewNotes" WHERE "reviewId" IN (${ids}) ORDER BY "createdAt", "_creationTime", "_id"`, binds: [...binds], match: () => true, order: byIndex(["reviewId", "createdAt"]) },
+  ]);
+  const review = unique("reviews", reviews!);
+  return { review, versions: review === null ? [] : versions!, notes: review === null ? [] : notes! };
+}
+
 // ---- Who is reading or writing on the review page ----
 
 /** A person signed in on the feedback site: their accounts id, their account's name, their photo. */

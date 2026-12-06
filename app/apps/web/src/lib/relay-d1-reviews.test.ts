@@ -277,25 +277,47 @@ describe("reviews on D1, through the relay", () => {
       }
       return value;
     };
-    const watched = (statement: D1Statement): D1Statement => ({
-      bind: (...values) => watched(statement.bind(...values)),
-      first: (column) => after(statement.first(column)),
-      all: () => after(statement.all()),
-      run: () => statement.run(),
-      raw: () => statement.raw(),
-    });
-    const db: D1 = { prepare: (sql) => (sql.startsWith(prefix) ? watched(d1.db.prepare(sql)) : d1.db.prepare(sql)), batch: (statements) => d1.db.batch(statements), exec: (sql) => d1.db.exec(sql) };
+    // A watched statement in a batch (the ports read in batches, docs.ts) is the batch's statement, unwrapped.
+    const inner = new WeakMap<D1Statement, D1Statement>();
+    const watched = (statement: D1Statement): D1Statement => {
+      const one: D1Statement = {
+        bind: (...values) => watched(statement.bind(...values)),
+        first: (column) => after(statement.first(column)),
+        all: () => after(statement.all()),
+        run: () => statement.run(),
+        raw: () => statement.raw(),
+      };
+      inner.set(one, statement);
+      return one;
+    };
+    const db: D1 = {
+      prepare: (sql) => (sql.startsWith(prefix) ? watched(d1.db.prepare(sql)) : d1.db.prepare(sql)),
+      batch: (statements) => {
+        const read = d1.db.batch(statements.map((one) => inner.get(one) ?? one));
+        return statements.some((one) => inner.has(one)) ? after(read) : read;
+      },
+      exec: (sql) => d1.db.exec(sql),
+    };
     return { db, state };
   }
 
   it("a read answers from one moment: a note landing between its reads has it read again, the review's counts with it", async () => {
     const ctx = livePortCtx(d1.db, "");
-    await answerOf("reviews:publish", "mutation", ctx, { app: "edit", sourceId: "p-moment", title: "Cut", kind: "video", key: "edit/reviews/p-moment/v1/video.mp4", meta: null });
-    const { db, state } = between('SELECT * FROM "reviews"', () => answerOf("reviews:note", "mutation", livePortCtx(d1.db, ""), { app: "edit", sourceId: "p-moment", version: 1, text: "Between" }));
-    const got = (await answerOf("reviews:get", "query", livePortCtx(db, ""), { app: "edit", sourceId: "p-moment" })) as { value: { open: number; notes: { text: string }[] } };
-    expect(state.landed).toBe(true);
-    expect(got.value.open).toBe(1);
-    expect(got.value.notes.map((note) => note.text)).toEqual(["Between"]);
+    const { value: shared } = (await answerOf("reviews:publish", "mutation", ctx, { app: "edit", sourceId: "p-moment", title: "Cut", kind: "video", key: "edit/reviews/p-moment/v1/video.mp4", meta: null })) as { value: { token: string } };
+    // reviews:get reads the review, its versions and its notes in one batch: one moment, before the note.
+    const first = between('SELECT * FROM "reviews"', () => answerOf("reviews:note", "mutation", livePortCtx(d1.db, ""), { app: "edit", sourceId: "p-moment", version: 1, text: "Between" }));
+    const got = (await answerOf("reviews:get", "query", livePortCtx(first.db, ""), { app: "edit", sourceId: "p-moment" })) as { value: { open: number; notes: { text: string }[] } };
+    expect(first.state.landed).toBe(true);
+    expect(got.value.open).toBe(0);
+    expect(got.value.notes).toEqual([]);
+    const after = (await answerOf("reviews:get", "query", livePortCtx(d1.db, ""), { app: "edit", sourceId: "p-moment" })) as { value: { open: number; notes: { text: string }[] } };
+    expect(after.value.open).toBe(1);
+    expect(after.value.notes.map((note) => note.text)).toEqual(["Between"]);
+    // A read in more than one batch (the review, then its version) is read again when what it read changed between.
+    const second = between('SELECT * FROM "reviews"', () => answerOf("reviews:setAccess", "mutation", livePortCtx(d1.db, ""), { app: "edit", sourceId: "p-moment", access: "closed" }));
+    const version = await answerOf("reviewPage:version", "query", livePortCtx(second.db, ""), { link: shared.token, version: 1 });
+    expect(second.state.landed).toBe(true);
+    expect(version).toEqual({ status: "success", value: null });
   });
 
   it("a refusal decided on what changed while it read is decided again on what's there now", async () => {

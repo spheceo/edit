@@ -219,9 +219,20 @@ async function newest(db: D1): Promise<number> {
   return (await db.prepare('SELECT coalesce(max("seq"), 0) AS "seq" FROM "_changes"').first<{ seq: number }>())?.seq ?? 0;
 }
 
+/**
+ * The change log's entries past a `seq` (bound first) naming any of `tables` (bound after): what every staleness check
+ * and every write batch's guard asks (here, and docs.ts). `NOT INDEXED` makes it a seek on the integer primary key
+ * (seq > ?), reading only the entries written since the work began, whatever their table. Left to itself SQLite takes
+ * the row index (tbl, rowId, seq) by `tbl` and reads every entry the table ever had: on prod's log (Dec 6, 33,066
+ * entries) 21,241 rows read for an editMedia check against 10 this way, and 1,504 against 10 for a review's three
+ * tables. A (tbl, seq) index reads as few (1 to 8 on a local copy of that log, scripts/d1/bench-changes.ts) but costs
+ * every change-logged write a row more (7 to 8 rows written for one insert), so it isn't there.
+ */
+export const changedSince = (tables: string[]) => `SELECT 1 FROM "_changes" NOT INDEXED WHERE "seq" > ? AND "tbl" IN (${tables.map(() => "?").join(", ")})`;
+
 /** Fails its batch (and so rolls it back) when any of `tables` was written since `seq`. */
 const guard = (db: D1, seq: number, tables: string[]) =>
-  db.prepare(`SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM "_changes" WHERE "seq" > ? AND "tbl" IN (${tables.map(() => "?").join(", ")})) THEN 1 ELSE abs(-9223372036854775807 - 1) END`).bind(seq, ...tables);
+  db.prepare(`SELECT CASE WHEN NOT EXISTS (${changedSince(tables)}) THEN 1 ELSE abs(-9223372036854775807 - 1) END`).bind(seq, ...tables);
 
 /** One run of a function: the clock stopped at its start, the work it sets off kept apart until its batch goes in. */
 const runOf = (ctx: PortCtx): PortCtx => {

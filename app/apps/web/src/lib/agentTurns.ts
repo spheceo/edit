@@ -233,6 +233,7 @@ const HQ_STAGES: Record<string, string> = {
   Read: "Reading its code",
   Glob: "Reading its code",
   Grep: "Reading its code",
+  ToolSearch: "Finding a tool",
   Write: "Writing the graphic",
   Edit: "Writing the graphic",
   effect_picture: "Bringing a picture in",

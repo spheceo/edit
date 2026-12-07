@@ -11,7 +11,7 @@ import { join } from "node:path";
 import * as jobs from "../src/jobs.ts";
 import * as localPreviews from "../src/local_previews.ts";
 
-import { agentHooks, Agents, editToolsFailed, readChat, recapOf, STALL_MS, stuckConversation, timing, TURN_LOST, type Queued } from "../src/agent.ts";
+import { agentHooks, agentInstructions, Agents, editToolsFailed, readChat, recapOf, STALL_MS, stuckConversation, timing, TURN_LOST, type Queued } from "../src/agent.ts";
 import * as claude from "../src/claude.ts";
 import * as modelChoice from "../src/model_choice.ts";
 import * as planLimit from "../src/plan_limit.ts";
@@ -120,19 +120,25 @@ test("an edit project's turn runs in its effects folder with the file tools, all
     const { options } = asked[0]!;
     const folder = fs.realpathSync(join(home.home, "media", project, "effects"));
     expect(options.cwd).toBe(folder);
-    expect(options.tools).toEqual(["Read", "Write", "Edit", "Glob", "Grep"]);
-    expect(options.allowedTools).toEqual(["mcp__edit", `Read(/${folder}/**)`, `Edit(/${folder}/**)`, `Write(/${folder}/**)`]);
+    expect(options.tools).toEqual(["Read", "Write", "Edit", "Glob", "Grep", "ToolSearch"]);
+    expect(options.allowedTools).toEqual(["mcp__edit", "ToolSearch", `Read(/${folder}/**)`, `Edit(/${folder}/**)`, `Write(/${folder}/**)`]);
     // Still nothing asked and nothing run: a tool that isn't allowed is refused.
     expect(options.permissionMode).toBe("dontAsk");
-    // It compacts near the model's whole window, not the other chats' 180k (Sphe, Nov 12).
-    expect(options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1000000");
+    // Compacts at Claude Code's 400k window (not 1M) and defers non-core MCP schemas behind ToolSearch.
+    expect(options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("400000");
+    expect(options.env?.ENABLE_TOOL_SEARCH).toBe("true");
     expect(String(options.systemPrompt)).toContain("VIDEO EDITING");
+    expect(String(options.systemPrompt)).toContain("ToolSearch");
     // Opus 5.5 thinking high until the person picks in it, whatever another project's on (Sphe, Nov 16; Fable 5.2 until then).
     expect(options.model).toBe("claude-opus-5-5");
     expect(options.effort).toBe("high");
     expect(agents.modelName(project)).toBe("Opus 5.5");
-    expect(String(options.systemPrompt)).toContain("- look_at_effect(name: string, beside?: object, detail?: normal|full, end?: number, every_frame?: boolean, grid?: boolean, start?: number, times?: array, zoom?: object)");
-    expect(String(options.systemPrompt)).toContain("- fetch_font(family: string, weights?: array)");
+    // Static + channel prefix precedes project-specific details so parallel agents share prompt cache.
+    const secondPrompt = agentInstructions({ ...home.store.get(project)!.project, name: "Another video" });
+    const firstPrompt = String(options.systemPrompt);
+    const sharedPrefix = firstPrompt.slice(0, firstPrompt.indexOf("THIS PROJECT:"));
+    expect(sharedPrefix.length).toBeGreaterThan(2000);
+    expect(secondPrompt.startsWith(sharedPrefix)).toBe(true);
     queries[0]!.push({ type: "system", subtype: "init", session_id: "session-hq" });
     queries[0]!.push({ type: "result", subtype: "success", is_error: false, usage: {} });
     queries[0]!.end();
@@ -318,16 +324,18 @@ test("claude is the default provider and a turn streams text and edit tools onto
     expect(prompt).toBe("Tighten the intro");
     expect(options.model).toBe("claude-opus-5-5");
     expect(options.effort).toBe("high");
-    expect(options.tools).toEqual(["Read", "Write", "Edit", "Glob", "Grep"]);
+    expect(options.tools).toEqual(["Read", "Write", "Edit", "Glob", "Grep", "ToolSearch"]);
     expect(options.allowedTools).toContain("mcp__edit");
+    expect(options.allowedTools).toContain("ToolSearch");
     expect(options.permissionMode).toBe("dontAsk");
     expect(options.settingSources).toEqual([]);
     expect(options.strictMcpConfig).toBe(true);
     expect(options.pathToClaudeCodeExecutable).toBe("/test/claude");
-    expect(options.mcpServers).toEqual({ edit: { type: "http", url: `http://127.0.0.1:7700/mcp?project=${project}&by=edit` } });
+    expect(options.mcpServers).toEqual({ edit: { type: "http", url: `http://127.0.0.1:7700/mcp?project=${project}&by=edit`, alwaysLoad: true } });
     expect(options.resume).toBeUndefined();
-    expect(options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1000000");
-    expect(String(options.systemPrompt)).toContain("call them directly");
+    expect(options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("400000");
+    expect(options.env?.ENABLE_TOOL_SEARCH).toBe("true");
+    expect(String(options.systemPrompt)).toContain("ToolSearch");
     expect(String(options.systemPrompt)).not.toContain("yield_time_ms");
 
     const q = queries[0]!;

@@ -335,9 +335,8 @@ describe("what the agent is told", () => {
         agentLibrary.useSkillsForTests([...LESSONS, item(edit(key === "solo" ? "beta" : "solo"), "horror-look", true), item(agentLibrary.laneKey(key, "script"), "court-script", true)]);
         expect(agentInstructions(p)).toBe(before);
         expect(before).not.toContain("ADD-ONS");
-        // The two tools are in V2's list like every V2 tool; nothing else says add-on.
-        const head = before.slice(0, before.indexOf("The edit tools (call them directly"));
-        expect(head.toLowerCase()).not.toContain("add-on");
+        // Nothing in the instructions says add-on when the channel has none.
+        expect(before.toLowerCase()).not.toContain("add-on");
       }
     } finally {
       cleanup();
@@ -359,9 +358,9 @@ describe("what the agent is told", () => {
       );
       // After the channel's own words, before what it keeps.
       expect(said.indexOf("THIS PROJECT'S CHANNEL")).toBeLessThan(said.indexOf("THIS CHANNEL'S ADD-ONS"));
-      // The tools it gives are in its reference.
-      expect(said).toContain("- youtube_reference(");
-      expect(said).not.toContain("- reframe(");
+      // The tools it gives are named in its add-ons block and offered by toolsFor.
+      expect(said).toContain("youtube_reference");
+      expect(said).not.toContain("reframe");
     } finally {
       cleanup();
     }

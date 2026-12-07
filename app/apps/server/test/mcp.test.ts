@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import { respond } from "../src/http/server.ts";
 import { dispatch, ADDON_TOOLS, INSTRUCTIONS, registerTool, targetProject, text, toolReference, TOOLS, toolsFor } from "../src/mcp/index.ts";
-import { handlerFor, unregisterTool, unregistered } from "../src/mcp/registry.ts";
+import { CORE_TOOLS, handlerFor, unregisterTool, unregistered } from "../src/mcp/registry.ts";
 import { buildRouter } from "../src/routes.ts";
 import { stableStringify } from "../src/stable.ts";
 import { fixtureHome } from "./helpers/home.ts";
@@ -34,6 +34,12 @@ test("tool_reference_is_one_short_line_per_tool", () => {
   expect(reference).toContain("- apply_edit_plan(base_rev: integer, operations: array, ");
   expect(reference).toContain("- read_skill(");
   expect(reference).not.toContain("- skill(");
+  // Core everyday tools stay loaded upfront; specialized tools defer behind ToolSearch via _meta.
+  const listed = toolsFor();
+  for (const tool of listed) {
+    if (CORE_TOOLS.has(tool.name)) expect(tool._meta?.["anthropic/alwaysLoad"]).toBeUndefined();
+    else expect(tool._meta?.["anthropic/alwaysLoad"]).toBe(false);
+  }
 });
 
 test("every tool takes project_id; the instructions include the general operating rules", () => {

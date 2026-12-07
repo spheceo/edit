@@ -36,7 +36,6 @@ import * as channels from "./channels.ts";
 import * as addons from "./addons.ts";
 import * as addonTools from "./addon_tools.ts";
 import * as effects from "./effects.ts";
-import { toolReference, toolsFor } from "./mcp/index.ts";
 import { join, withExtension } from "./paths.ts";
 import { rateText } from "./project.ts";
 import { compareStrings, takeChars, charCount } from "./rust.ts";
@@ -1286,22 +1285,22 @@ export class Agents implements seams.AgentPanel {
     const options: claude.Options = {
       ...claude.baseOptions(binary, code),
       model: chat.model ?? this.turnModel(project),
-      // No built-in tools; Edit's own run without asking, anything else is refused.
-      tools: [...effects.FILE_TOOLS],
-      allowedTools: ["mcp__edit", ...effects.fileRules(code)],
+      // Only the project's file tools, ToolSearch (for deferred edit tools) and Edit's MCP tools; anything else is refused.
+      tools: [...effects.FILE_TOOLS, "ToolSearch"],
+      allowedTools: ["mcp__edit", "ToolSearch", ...effects.fileRules(code)],
       permissionMode: "dontAsk",
       // `by=edit`: its calls are Edit's own agent's (mcp/index.ts `whoOf`), told apart from an outside client's.
-      mcpServers: { edit: { type: "http", url: `http://127.0.0.1:${this.port}/mcp?project=${projectOf(project)}&by=edit` } },
+      // `alwaysLoad: true` waits for the MCP connection before turn 1 while keeping non-core tools deferred via `_meta` (registry.ts).
+      mcpServers: { edit: { type: "http", url: `http://127.0.0.1:${this.port}/mcp?project=${projectOf(project)}&by=edit`, alwaysLoad: true } },
       systemPrompt: agentInstructions(live.project),
       includePartialMessages: true,
       // A stop for a runaway turn (a whole edit is a few hundred tool calls); a turn
       // driven by review notes, which nobody's watching, gets a tighter one (the audit, Oct 23).
       ...(reviewGuard.inReviewTurn(project) ? { maxTurns: REVIEW_MAX_TURNS, maxBudgetUsd: Math.min(REVIEW_MAX_USD, budget ?? REVIEW_MAX_USD) } : { maxTurns: MAX_TURNS, ...(budget === undefined ? {} : { maxBudgetUsd: budget }) }),
     };
-    // The edit agent compacts near the model's whole window (1M), not near 180k (Sphe, Nov 12: picture-heavy work, "it compares a
-    // bunch of things at the same time", and compaction drops what it just studied; on trial: the turn log says its time and tokens).
-    // Claude Code clamps it to the model's own window.
-    options.env = { ...options.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(claude.FULL_COMPACT_WINDOW) };
+    // Compact at Claude Code's 400k window (not 1M: parallel agents re-read 500k–965k sessions while iterating) and defer
+    // non-core MCP schemas behind ToolSearch (saves ~34k tokens of tool schemas + ~8k of legacy Codex toolReference per call).
+    options.env = { ...options.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(claude.EDIT_COMPACT_WINDOW), ENABLE_TOOL_SEARCH: "true" };
     // The edit agent thinks at its own level (high until picked), the other chats at theirs; a caller naming a level gets it.
     const level = chat.effort ?? modelChoice.current().edit_effort;
     if (claude.EFFORTS.includes(level)) options.effort = level as claude.Options["effort"];
@@ -2183,11 +2182,14 @@ function editInstructions(project: Pick<Project, "name" | "style" | "settings" |
   const own = (one: agentLibrary.Skill) => (places !== null && places.length > 1 && agentLibrary.ownPlaceOf(one.key ?? "") === places[0] ? " (this channel only)" : "");
   const memory = remembered.length === 0 ? "" : `\n\nWHAT YOU REMEMBER (the library; keep it short, as it says):\n${remembered.map((one) => (one.name === agentLibrary.GLOBAL ? one.text : `[${one.name}${own(one)}] ${one.text}`)).join("\n")}`;
   const skills = parts.length === 0 ? "" : `\n\nYOUR SKILLS (the library): how the team does each part of this channel's edit. read_skill one before you work on that part (or answer about it), once per conversation; what you're taught goes into them.\n${parts.map((one) => `- ${one.name}${own(one)}: ${one.note}`).join("\n")}`;
+  // Ordered static → channel/skills → project so parallel agents on different videos (especially on the same channel)
+  // share the longest prompt-cache prefix. Core `edit` tools are loaded directly; the rest are fetched with ToolSearch.
   return (
-    `You are the agent built into Edit, a video editor, making "${project.name}" (${settings.width}x${settings.height} at ${rateText(settings)} fps) with the person watching: what you change appears in their viewer at once. ` +
-    "You work through the `edit` tools and write code with your file tools (Read, Write, Edit, Glob, Grep), which work only in your working directory, the project's effects folder; you have no shell. " +
+    "You are the agent built into Edit, a video editor, working with the person watching: what you change appears in their viewer at once. " +
+    "You work through the `edit` tools (core tools are loaded directly; use ToolSearch to load any other `mcp__edit__*` tool when needed) and write code with your file tools (Read, Write, Edit, Glob, Grep), which work only in your working directory, the project's effects folder; you have no shell. " +
     `Each tool call is a wait for them: do independent calls side by side. Reply in a line or two: what you made or changed, and where. ${PICTURES}\n\n` +
-    `${channel ?? ""}${channel === null ? "" : addonsText(project)}${keeping}\n\n${VIDEO_INSTRUCTIONS}${memory}${skills}${channel === null ? "" : !agentLibrary.teachingKnown() ? `\n\n${UNREAD}` : !agentLibrary.taughtAnything(places) ? `\n\n${UNTAUGHT}` : ""}\n\nThe edit tools (call them directly; every one is listed here):\n${toolReference(toolsFor(project))}`
+    `${VIDEO_INSTRUCTIONS}\n\n${channel ?? ""}${channel === null ? "" : addonsText(project)}${keeping}${memory}${skills}${channel === null ? "" : !agentLibrary.teachingKnown() ? `\n\n${UNREAD}` : !agentLibrary.taughtAnything(places) ? `\n\n${UNTAUGHT}` : ""}\n\n` +
+    `THIS PROJECT: "${project.name}" (${settings.width}x${settings.height} at ${rateText(settings)} fps).`
   );
 }
 

@@ -154,7 +154,14 @@ export function planName(subscription: string): string {
  * The options every query shares: the user's own `claude`, and nothing of
  * their setup (settings, CLAUDE.md, hooks, MCP servers, claude.ai connectors).
  */
-/** Where Edit V2's agent compacts: the model's whole window (agent.ts). */
+/**
+ * Where Edit's in-app edit agent compacts: Claude Code's 400k window for 1M
+ * models (Sphe, Dec 7: at 1M, 4 parallel Opus agents repeatedly re-read
+ * 500k–965k-token sessions while iterating on videos; 400k keeps plenty of
+ * room for picture comparisons while cutting peak context by 60%).
+ */
+export const EDIT_COMPACT_WINDOW = 400_000;
+/** Where a single-shot prompt longer than 180k compacts at most (writer/claude.ts `compactAbove`). */
 export const FULL_COMPACT_WINDOW = 1_000_000;
 
 export function baseOptions(binary: string, workspace: string): Options {

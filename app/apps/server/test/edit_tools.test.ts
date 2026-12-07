@@ -1106,6 +1106,24 @@ test("a link is waited on a minute at a time, the person told how far it is, and
   }
 });
 
+test("wait caps at 240 s so long waits don't expire Anthropic's 5-minute prompt cache", async () => {
+  const { app, id } = setUp("wait-cache-cap");
+  const real = { ...progress.timing };
+  let clock = 0;
+  progress.timing.now = () => clock;
+  progress.timing.sleep = async (ms: number) => {
+    clock += ms;
+  };
+  try {
+    progress.begin("export", id, "exp");
+    expect(await said(app, "wait", { for: ["export"], at_most: 600 })).toMatch(/^still running after 240 s:/);
+    expect(clock).toBe(240_000);
+  } finally {
+    progress.end("export", id, "exp", false);
+    Object.assign(progress.timing, real);
+  }
+});
+
 test("a plan's audit gives the issues where it worked and counts the rest, so a long edit's context isn't filled by the whole audit after every plan", async () => {
   const { changedSpan, scopedAudit } = await import("../src/edit_tools.ts");
   const before = new Map<string, [number, number, string]>([["a", [0, 100, "a"]], ["b", [1000, 1100, "b"]], ["gone", [2000, 2050, "g"]]]);

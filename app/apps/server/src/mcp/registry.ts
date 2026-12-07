@@ -66,7 +66,31 @@ export interface Tool {
   name: string;
   description: string;
   inputSchema: { type: "object"; properties: Record<string, Record<string, unknown>>; required: string[] };
+  /** MCP metadata (e.g. `anthropic/alwaysLoad: false` so Claude Code defers rarely-used schemas behind ToolSearch). */
+  _meta?: Record<string, unknown>;
 }
+
+/**
+ * Everyday edit tools kept loaded upfront (~10.5k tokens); the remaining ~113
+ * specialized tools (~34k tokens of schemas) stay deferred behind Claude Code's
+ * ToolSearch until the turn actually needs them (Dec 7: cut fixed per-call
+ * overhead from ~77k tokens without changing the model or reasoning level).
+ */
+export const CORE_TOOLS: ReadonlySet<string> = new Set([
+  "get_edit_context",
+  "apply_edit_plan",
+  "batch",
+  "render_frame",
+  "contact_sheet",
+  "look_at_media",
+  "look_at_effect",
+  "add_effect",
+  "read_skill",
+  "review_edit",
+  "wait",
+  "update_clips",
+  "update_clip",
+]);
 
 /** Every tool as tools/list declares it. */
 export const TOOLS: Tool[] = declared as unknown as Tool[];
@@ -79,7 +103,9 @@ export const ADDON_TOOLS: readonly string[] = [...GIVEN_BY.keys()];
 
 export function toolsFor(project?: addons.Of | null): Tool[] {
   const given = project?.channel ? new Set([...GIVEN_BY].filter(([, by]) => by.some((name) => addons.has(project, name))).map(([tool]) => tool)) : new Set<string>();
-  return TOOLS.filter((tool) => !ADDON_TOOLS.includes(tool.name) || given.has(tool.name));
+  return TOOLS.filter((tool) => !ADDON_TOOLS.includes(tool.name) || given.has(tool.name)).map((tool) =>
+    CORE_TOOLS.has(tool.name) ? tool : { ...tool, _meta: { ...tool._meta, "anthropic/alwaysLoad": false } },
+  );
 }
 
 /**

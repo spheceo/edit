@@ -5,7 +5,7 @@
 //
 //     effect:<project>/<name>   a project's coded effect: its folder's files at each settled version
 //     template:<name>           an effect every project can start from (a teacher's to change)
-//     sound:<name>              a sound effect as code every project can start from (a teacher's)
+//     sound:<name>              a sound effect every project can start from (a teacher's): code, or an audio file
 //     skill:<name>              something the agent was told to remember, a line or two (a teacher's);
 //                               skill:global, the one every agent has, is Edit's own (accounts' setGlobalSkill)
 //
@@ -127,6 +127,8 @@ export const fontKey = (name: string) => `font:${name}`;
 export const GLOBAL = "global";
 
 const fileKey = (sha256: string) => `edit/library/sha256/${sha256}`;
+/** Where a library file of `sha256` is kept in R2 (library_sounds.ts reads one small metadata file). */
+export const libraryFileKey = fileKey;
 
 /** One kind's items; those put away only with `archived`. */
 export async function list(kind: Exclude<Kind, "effect">, archived = false): Promise<Item[]> {

@@ -27,6 +27,7 @@ import { unusedNoteLinks } from "./note_links.ts";
 import { FRAME_SCALE, frameKey as screenFrameKey } from "./desktop_screen.ts";
 import * as diag from "./diag.ts";
 import * as houseEffects from "./house_effects.ts";
+import * as librarySounds from "./library_sounds.ts";
 import * as transitions from "./transitions.ts";
 import * as effectRenders from "./effects.ts";
 import * as uploads from "./uploads.ts";
@@ -357,6 +358,7 @@ export interface ProjectBrief {
   addons: { name: addons.Name; title: string; description: string }[];
   memories: { name: string; scope: "global" | "channel" | "group"; text: string }[];
   skills: { name: string; scope: "global" | "channel" | "group"; note: string; text?: string }[];
+  required_intro_sounds: librarySounds.RequiredSound[];
   open_notes: {
     id: string;
     status: string;
@@ -433,6 +435,12 @@ export async function buildProjectBrief(app: App, projectId: string, includeSkil
       diag.warn("brief", `${projectId}: couldn't read open notes: ${diag.messageOf(error)}`);
     }
   }
+  let requiredIntroSounds: librarySounds.RequiredSound[] = [];
+  try {
+    requiredIntroSounds = await librarySounds.requiredIntroSounds(project);
+  } catch (error) {
+    diag.warn("brief", `${projectId}: couldn't read required intro sounds: ${diag.messageOf(error)}`);
+  }
   const { externalAgentInstructions } = await import("./agent.ts");
   return {
     project: {
@@ -448,6 +456,7 @@ export async function buildProjectBrief(app: App, projectId: string, includeSkil
     addons: activeAddons,
     memories,
     skills,
+    required_intro_sounds: requiredIntroSounds,
     open_notes: openNotes,
     instructions: externalAgentInstructions(project, effectsDir),
     workflow: [
@@ -470,6 +479,10 @@ export function formatProjectBrief(brief: ProjectBrief): string {
       : [`Channel: ${brief.channel.name} (${brief.channel.key}${brief.channel.group ? `, group ${brief.channel.group}` : ""})`]),
     `Effects directory: ${brief.effects_dir}`,
   ];
+  if (brief.required_intro_sounds.length > 0) {
+    lines.push("", "## Required Intro Sounds");
+    for (const sound of brief.required_intro_sounds) lines.push(`- ${librarySounds.soundLine(sound)} (from ${sound.lesson})`);
+  }
   if (brief.open_notes.length > 0) {
     lines.push("", "## Open In-App Notes");
     for (const note of brief.open_notes) {
@@ -526,6 +539,11 @@ async function getEditContext({ app, args, projectId, caller }: ToolCall): Promi
   const shown = showAgent(live(app, projectId));
   const audit = await auditedGently(app, shown.project, shown.rev);
   const context = editContext(app, shown, args, audit);
+  const requiredIntroSounds = await librarySounds.requiredIntroSounds(shown.project).catch(() => []);
+  if (requiredIntroSounds.length > 0) {
+    context.required_intro_sounds = requiredIntroSounds;
+    context.required_intro_sounds_note = "these sounds are required in the intro by channel/group lessons; place each media id in the intro at its default source_in/volume_db, or use_from_library any without a media id first";
+  }
   // An outside client is told when Edit's own agent is working on the project, so its plan doesn't race it (#28).
   const running = caller?.inApp === false ? agentRunning(app, projectId) : null;
   return text(stableStringify(running === null ? context : { agent_running: running, ...context }));
@@ -2587,6 +2605,12 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   await breathe();
   const glimpse = await cutin.openingGlimpseIssues(project);
   await breathe();
+  // Lesson-required intro sounds (#124): a cloud/library failure never fails the audit itself.
+  const requiredSounds = await librarySounds.missingIntroSoundIssues(project, teasers).catch((error: unknown) => {
+    diag.warn("audit", `${project.id}: required intro sounds unchecked: ${diag.messageOf(error)}`);
+    return [] as Record<string, unknown>[];
+  });
+  await breathe();
   audit.issues = editPlan.sortIssues([
     ...audit.issues,
     ...extra,
@@ -2596,6 +2620,7 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
     ...(levels.issues as Json[]),
     ...(silent as unknown as Json[]),
     ...(glimpse as Json[]),
+    ...(requiredSounds as Json[]),
     ...(takeVoice.mismatches(project) as Json[]),
   ]);
   if (levels.pending > 0) audit.footage_level_pending = levels.pending;
@@ -2622,12 +2647,12 @@ export const FIXABLE = [
   "off_script", "script_order", "voiceover_in_footage", "footage_ahead", "room_wide", "hook_unmarked", "tape_start_unmarked", "prologue_without_map", "text_on_face", "text_under_blur", "text_off_frame",
   "vignette_snaps", "transition_off_lesson", "effect_font_missing", "line_under_black", "punch_in_off_face", "callout_off_speech", "profile_line_off_speech", "subtitle_coloured", "actual_label_in_window", "intro_long", "intro_no_arrest", "windows_underused", "desktop_sparse",
   "blur_off_shot", "blur_too_big", "blur_heavy", "sfx_long", "sfx_late_hit", "sfx_several_hits", "riser_off_cut", "sfx_loud", "sound_silent", "typing_sound_off", "subtitle_two_lines", "pointer_off_target", "graphic_short", "text_short", "viewer_over_cut",
-  "intro_uncaptioned", "short_length", "short_unfilled", "short_subject_off", "short_unsubtitled", "short_no_music", "short_music_stops",
+  "intro_uncaptioned", "intro_required_sound_missing", "short_length", "short_unfilled", "short_subject_off", "short_unsubtitled", "short_no_music", "short_music_stops",
   "face_overused", "countdown_late", "end_new_picture", "stacked_copies", "pause_jump", "voice_mismatch",
 ];
 
 /** Fixable flags that come once for the whole edit: one is enough for a follow-up. */
-export const WHOLE_EDIT = ["countdown_late", "end_new_picture", "intro_uncaptioned", "short_length", "short_unsubtitled", "short_no_music", "short_music_stops", "blur_off_shot", "teaser_wide", "intro_long", "intro_no_arrest", "windows_underused", "hook_unmarked", "tape_start_unmarked", "prologue_without_map", "commentary_uncovered_narration", "commentary_placeholder", "commentary_music_over_source", "commentary_text_heavy", "commentary_flash", "commentary_graphics_monotony"];
+export const WHOLE_EDIT = ["countdown_late", "end_new_picture", "intro_uncaptioned", "intro_required_sound_missing", "short_length", "short_unsubtitled", "short_no_music", "short_music_stops", "blur_off_shot", "teaser_wide", "intro_long", "intro_no_arrest", "windows_underused", "hook_unmarked", "tape_start_unmarked", "prologue_without_map", "commentary_uncovered_narration", "commentary_placeholder", "commentary_music_over_source", "commentary_text_heavy", "commentary_flash", "commentary_graphics_monotony"];
 
 /** The most issues of one kind an audit lists; the rest are counted. */
 export const ISSUES_PER_KIND = 25;

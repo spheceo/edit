@@ -6,6 +6,7 @@
 import { registerAddonTools } from "./addon_tools.ts";
 import type { App } from "./app.ts";
 import fs from "node:fs";
+import os from "node:os";
 import { join } from "node:path";
 import * as channels from "./channels.ts";
 import * as effectInputs from "./effect_inputs.ts";
@@ -18,13 +19,14 @@ import * as fonts from "./fonts.ts";
 import * as localPreviews from "./local_previews.ts";
 import * as houseWords from "./house_words_pass.ts";
 import { handlerFor, image, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
-import { fixed } from "./rust.ts";
+import { fixed, signed } from "./rust.ts";
 import * as tools from "./tools.ts";
 import { changeLesson, changedMost, crossLessonRewriteRefusal, dryRun, lessonRefusal, MEMORY_MOST, noteLessonUsed, PART_MOST } from "./teaching.ts";
 import * as teachingConflicts from "./teaching_conflicts.ts";
 import * as draft from "./teaching_draft.ts";
 import * as lanes from "./lanes.ts";
 import * as agentLibrary from "./agent_library.ts";
+import * as librarySounds from "./library_sounds.ts";
 import * as channelUses from "./channel_uses.ts";
 import type * as driveLibrary from "./library.ts";
 
@@ -395,6 +397,13 @@ async function library({ app, args, projectId }: ToolCall): Promise<Content[]> {
     const name = libraryName(args.name, "name");
     const found = agentLibrary.forPlace(await agentLibrary.list(kind), here).find((one) => one.name === name);
     if (found === undefined) throw new Error(`no ${kind === "template" ? "effect" : "sound"} ${name} in the library this project can use (library lists them)`);
+    const listed = await agentLibrary.current(found);
+    if (librarySounds.isAudioFiles(listed?.files)) {
+      const sound = await librarySounds.readMeta(found);
+      if (sound === null) throw new Error(`${name}'s library audio metadata can't be read`);
+      return text(`${found.name} (version ${sound.version.n}; ${agentLibrary.originOf(found, here)}) [${found.category ?? "no category"}]: ${found.note ?? ""}
+Audio file: ${sound.meta.filename}, ${fixed(sound.meta.duration, 2)} s, sha256 ${sound.meta.sha256}, default source_in ${fixed(sound.meta.source_in, 2)} s and volume_db ${signed(sound.meta.volume_db, 1)} dB. use_from_library brings it into this project's media; place it as an audio clip.`);
+    }
     const dir = fs.mkdtempSync(join(app.store.cacheDir(), "library-read-"));
     try {
       const version = await agentLibrary.fetchInto(found.key, found.current, join(dir, "item"));
@@ -460,15 +469,22 @@ async function useFromLibrary({ app, args, projectId }: ToolCall): Promise<Conte
   const kind = kindArg(args.kind);
   if (kind === "font") throw new Error("a font in the library is there in every effect already, by its family name (library kind font lists them): nothing to bring in");
   const name = libraryName(args.name, "name");
-  const as = args.as === undefined ? name : libraryName(args.as, "as");
-  const into = effects.folder(app.store, projectId, as);
-  if (fs.existsSync(into)) throw new Error(`there's a folder called ${as} already: give another with as`);
   const n = typeof args.version === "number" && Number.isInteger(args.version) ? args.version : null;
   // The one of that name this channel uses (its own).
   const here = await placeHere(app, projectId);
   const found = agentLibrary.forPlace(await agentLibrary.list(kind), here).find((one) => one.name === name);
   // Only this channel's (or its group's): another channel's comes in by other_channels' bring.
   if (found === undefined) throw new Error(`no ${kind === "template" ? "effect" : "sound"} ${name} in this channel's edit style (library lists them)`);
+  const listed = n === null ? await agentLibrary.current(found) : (await agentLibrary.version(found.key, n))?.version ?? null;
+  if (listed === null) throw new Error(`no ${kind === "template" ? "effect" : "sound"} ${name}${n === null ? "" : ` version ${n}`} in the library`);
+  // An audio file saved from media (#124) comes into the project's media directly, not into effects/.
+  if (librarySounds.isAudioFiles(listed.files)) {
+    const brought = await librarySounds.ensureInProject(app, projectId, found, n);
+    return text(`${name} (version ${brought.version.n}) is media ${brought.mediaId}${brought.already ? ", already here as the same file" : ""}: ${brought.meta.filename}, ${fixed(brought.meta.duration, 2)} s. Place it as an audio clip; its taught defaults are source_in ${fixed(brought.meta.source_in, 2)} s and volume_db ${signed(brought.meta.volume_db, 1)} dB.`);
+  }
+  const as = args.as === undefined ? name : libraryName(args.as, "as");
+  const into = effects.folder(app.store, projectId, as);
+  if (fs.existsSync(into)) throw new Error(`there's a folder called ${as} already: give another with as`);
   const from = await agentLibrary.fetchInto(found.key, n ?? found.current, into);
   if (from === null) throw new Error(`no ${kind === "template" ? "effect" : "sound"} ${name}${n === null ? "" : ` version ${n}`} in the library`);
   effectKept.noteFrom(into, name);
@@ -489,7 +505,7 @@ async function saveToLibrary({ app, args, projectId }: ToolCall): Promise<Conten
   cloudOn();
   teacherOnly("Keeping it in the library");
   const kind = kindArg(args.kind);
-  const name = libraryName(args.name, "name");
+  const name = typeof args.name === "string" ? libraryName(args.name, "name") : "";
   const as = args.as === undefined ? name : libraryName(args.as, "as");
   const line = (field: string, most: number) => {
     const value = args[field];
@@ -498,6 +514,7 @@ async function saveToLibrary({ app, args, projectId }: ToolCall): Promise<Conten
     return value.trim();
   };
   if (kind === "font") {
+    if (typeof args.name !== "string") throw new Error("name is required: the font's folder from fetch_font");
     // A font the project fetched (fetch_font), kept for every agent: its note says when it's the one to use.
     const font = fonts.projectFonts(app.store, projectId).find((one) => one.slug === name);
     if (font === undefined) throw new Error(`no font ${name} in this project: fetch_font it first (the project's are ${fonts.projectFonts(app.store, projectId).map((one) => one.slug).join(", ") || "none"})`);
@@ -505,6 +522,43 @@ async function saveToLibrary({ app, args, projectId }: ToolCall): Promise<Conten
     await fonts.refreshCloud(app.store, true);
     return text(kept.made ? `${as} ("${font.family}") is version ${kept.n} in the library: every edit's effects, in every channel, have it by that name now. If the person said when to use it ("on evidence boards from now on"), remember that too.` : `${as} is already exactly this (version ${kept.n}).`);
   }
+  // An audio file saved straight from this project's media (#124): `media_id` chooses
+  // this over the coded-sound folder form. Its version is the bytes plus library-sound.json's
+  // metadata, so another project never imports a Drive link by hand.
+  if (kind === "sound" && typeof args.media_id === "string") {
+    const project = app.store.get(projectId)?.project;
+    if (project === undefined) throw new Error("project vanished");
+    const media = project.media.find((one) => one.id === args.media_id);
+    if (media === undefined) throw new Error(`no media ${String(args.media_id)} in this project`);
+    if (media.kind !== "audio") throw new Error(`${media.id} is ${media.kind}, not audio: save_to_library's media_id is an audio media id`);
+    const placed = project.clips.find((one) => one.type === "audio" && one.media === media.id);
+    const clip = placed?.type === "audio" ? placed : undefined;
+    const numberArg = (field: string, fallback: number, least: number | null): number => {
+      const value = args[field];
+      if (value === undefined) return fallback;
+      if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`${field} is a number`);
+      if (least !== null && value < least) throw new Error(`${field} is at least ${least}`);
+      return value;
+    };
+    const defaults = { volume_db: numberArg("volume_db", clip?.volume_db ?? 0, null), source_in: numberArg("source_in", clip?.source_in ?? 0, 0) };
+    if (defaults.source_in >= media.duration && media.duration > 0) throw new Error(`source_in ${fixed(defaults.source_in, 2)} s is outside ${media.name}'s ${fixed(media.duration, 2)} s`);
+    const target = args.as === undefined ? librarySounds.slugify(media.name) : libraryName(args.as, "as");
+    if (target === "") throw new Error(`${media.name} has no letters or digits for a library name: give one with as`);
+    const category = line("category", 40);
+    const note = line("note", 160);
+    const brief = typeof args.brief === "string" && args.brief.trim() !== "" ? line("brief", 240) : undefined;
+    await placeHere(app, projectId);
+    const where = keptIn(app, projectId, args.for);
+    const dir = await fs.promises.mkdtemp(join(os.tmpdir(), "edit-library-audio-save-"));
+    try {
+      const meta = await librarySounds.stageFromMedia(app, media, dir, defaults);
+      const kept = await agentLibrary.save(agentLibrary.ownKey(kind, where.place, target), target, dir, { category, note, ...(brief !== undefined ? { brief } : {}), ...(typeof args.reason === "string" && args.reason !== "" ? { reason: args.reason } : {}) });
+      return text((kept.made ? `${target} is version ${kept.n} in the library, in this channel's edit style${where.words === "" ? "" : ` ${where.words}`}: ${meta.filename}, ${fixed(meta.duration, 2)} s, sha256 ${meta.sha256.slice(0, 12)}…, default source_in ${fixed(meta.source_in, 2)} s and volume_db ${signed(meta.volume_db, 1)} dB. use_from_library brings it into any project here as media; a lesson can require it in the intro with remember's intro_sounds.` : `${target} is already exactly this audio file and metadata (version ${kept.n}).`));
+    } finally {
+      await fs.promises.rm(dir, { recursive: true, force: true });
+    }
+  }
+  if (typeof args.name !== "string") throw new Error("name is required: the effect's folder under effects/ (or give media_id for an audio file)");
   const dir = effects.folder(app.store, projectId, name);
   const entry = kind === "template" ? effects.ENTRY : effects.SOUND_ENTRY;
   if (!fs.existsSync(join(dir, entry))) throw new Error(`effects/${name}/ has no ${entry}`);
@@ -571,7 +625,7 @@ async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> 
   // A channel's add-ons are kept by their own tool, never written over by hand.
   const reserved = agentLibrary.reservedName(skill);
   if (reserved !== null) throw new Error(reserved);
-  if (args.change === undefined && (typeof args.text !== "string" || args.text.trim() === "")) throw new Error("text is required (or change, for part of a skill that's there)");
+  if (args.change === undefined && args.intro_sounds === undefined && (typeof args.text !== "string" || args.text.trim() === "")) throw new Error("text is required (or change, for part of a skill that's there)");
   if (typeof args.reason !== "string" || args.reason.trim() === "") throw new Error("reason is required: what the person said");
   const note = typeof args.note === "string" && args.note.trim() !== "" ? args.note.trim() : undefined;
   if (note !== undefined && note.length > 160) throw new Error("note is at most 160 characters: when to read it");
@@ -582,27 +636,48 @@ async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> 
   const before = agentLibrary.skill(skill, places);
   const changing = args.change !== undefined;
   if (changing && before === undefined) throw new Error(`there's no ${skill} to change: give its text to keep it as a new skill`);
-  const changed = changing ? changeLesson(skill, before!.text, args.change) : { text: String(args.text).trim(), added: String(args.text).trim() };
+  if (!changing && typeof args.text !== "string" && before === undefined) throw new Error(`there's no ${skill} to attach sounds to: give its text to keep it as a new skill`);
+  const changed = changing ? changeLesson(skill, before!.text, args.change) : typeof args.text === "string" ? { text: args.text.trim(), added: args.text.trim() } : { text: before!.text, added: "" };
+  // A lesson's required intro sounds are library sound names (#124), checked now so a
+  // misspelt or coded sound isn't taught. The canonical line is part of the lesson, so
+  // read_skill, briefs and the audit all parse the same thing.
+  let introNames: string[] | undefined;
+  if (args.intro_sounds !== undefined) {
+    if (!Array.isArray(args.intro_sounds) || args.intro_sounds.some((one) => typeof one !== "string")) throw new Error("intro_sounds is a list of library sound names");
+    introNames = [...new Set((args.intro_sounds as string[]).map((one) => libraryName(one, "an intro sound's name")))];
+    const sounds = agentLibrary.forPlace(await agentLibrary.list("sound"), places);
+    const bad = (await Promise.all(introNames.map(async (one): Promise<string | null> => {
+      const item = sounds.find((sound) => sound.name === one);
+      if (item === undefined) return `${one} isn't in this channel/group library`;
+      const listed = await agentLibrary.current(item);
+      return librarySounds.isAudioFiles(listed?.files) ? null : `${one} is a coded sound, not an audio file`;
+    }))).filter((one): one is string => one !== null);
+    if (bad.length > 0) throw new Error(`intro_sounds: ${bad.join("; ")}`);
+  }
+  // A line change doesn't drop a requirement it never touched: only intro_sounds itself rewrites
+  // or removes that line (an empty list removes it). A canonical line already in the changed text wins.
+  const keptIntroNames = introNames === undefined && changing && librarySounds.requiredInLesson(changed.text).length === 0 ? librarySounds.requiredInLesson(before!.text) : [];
+  const finalText = introNames !== undefined ? librarySounds.withRequired(changed.text, introNames) : keptIntroNames.length > 0 ? librarySounds.withRequired(changed.text, keptIntroNames) : changed.text;
   const part = note !== undefined || before?.note !== undefined || (before?.text.length ?? 0) > MEMORY_MOST;
   const most = changing ? changedMost(part ? PART_MOST.edit : MEMORY_MOST, before!.text.length) : part ? PART_MOST.edit : MEMORY_MOST;
-  const refused = lessonRefusal(changed.text, "edit", part, most, changing ? before!.text.length : undefined);
+  const refused = lessonRefusal(finalText, "edit", part, most, changing ? before!.text.length : undefined);
   const dry = args.dry_run === true;
   if (refused !== null && !dry) throw new Error(refused);
   // What it contradicts or reaches past is said first, and kept only once the person says so (teaching_conflicts.ts,
   // #119): for a change, the words it puts in, read in the lesson whole. The note backstop refuses one note rewriting
   // several lessons silently.
   const settled = typeof args.settled === "string" && args.settled.trim() !== "";
-  const rewriting = before !== undefined && changed.text.trim() !== before.text.trim();
+  const rewriting = before !== undefined && finalText.trim() !== before.text.trim();
   const crossRewrite = settled ? null : crossLessonRewriteRefusal(projectId, args.reason, skill, rewriting);
   let clashes: teachingConflicts.Conflict[] | null = [];
   let scope: teachingConflicts.ScopeProblem[] = [];
   if (!settled && changed.added !== "") {
-    const checked = await teachingConflicts.review(skill, changed.added, agentLibrary.memories(places), changing ? changed.text : undefined, args.reason);
+    const checked = await teachingConflicts.review(skill, changed.added, agentLibrary.memories(places), changing ? finalText : undefined, args.reason);
     clashes = checked?.conflicts ?? null;
     scope = checked?.scope ?? [];
   }
   // A dry run (#106): what it would read, its length, scope and clashes, nothing kept.
-  if (dry) return text(dryRun(skill, changed.text, most, before?.text, refused, teachingConflicts.dryLine(clashes), teachingConflicts.scopeDryLine(scope), crossRewrite));
+  if (dry) return text(dryRun(skill, finalText, most, before?.text, refused, teachingConflicts.dryLine(clashes), teachingConflicts.scopeDryLine(scope), crossRewrite));
   if (crossRewrite !== null) throw new Error(crossRewrite);
   noteLessonUsed(projectId, args.reason, skill);
   if (scope.length > 0 && clashes !== null && clashes.length > 0) throw new Error(teachingConflicts.scopeClashRefusal(scope, clashes));
@@ -611,11 +686,13 @@ async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> 
   // A part keeps its note when it's saved somewhere else (a channel's own changed for its group).
   const key = agentLibrary.ownKey("skill", where.place, skill);
   const reason = settled ? `${args.reason.trim()} (settled against what was taught: ${String(args.settled).trim()})` : args.reason.trim();
-  const saved = await agentLibrary.saveSkill(skill, changed.text, reason, note ?? before?.note, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}) });
+  const saved = await agentLibrary.saveSkill(skill, finalText, reason, note ?? before?.note, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}) });
   // Kept for the group while this channel has its own of that name: the channel's still wins here.
   const shadowed = places !== null && where.place !== places[0] && agentLibrary.ownPlaceOf(before?.key ?? "") === places[0];
   agentLibrary.forgetSkills();
-  return text(`${changing ? "Changed" : "Remembered as"} ${skill} (version ${saved.n}) in this channel's edit style${where.words === "" ? "" : ` ${where.words}`}: its agents have it from their next turn.${shadowed ? ` This channel's own ${skill} still wins here: change that one (for: "channel") to change it for this channel.` : ""}${clashes === null ? teachingConflicts.UNCHECKED : ""}`);
+  const changedExisting = changing || (typeof args.text !== "string" && introNames !== undefined);
+  const soundsSaid = introNames === undefined ? "" : introNames.length === 0 ? " Required intro sounds removed." : ` Required intro sounds attached: ${introNames.join(", ")}.`;
+  return text(`${changedExisting ? "Changed" : "Remembered as"} ${skill} (version ${saved.n}) in this channel's edit style${where.words === "" ? "" : ` ${where.words}`}: its agents have it from their next turn.${soundsSaid}${shadowed ? ` This channel's own ${skill} still wins here: change that one (for: "channel") to change it for this channel.` : ""}${clashes === null ? teachingConflicts.UNCHECKED : ""}`);
 }
 
 // ---------------------------------------------------------------- the teaching draft (teaching_draft.ts; Sphe, Nov 22)
@@ -762,7 +839,13 @@ async function readSkill({ app, args, projectId }: ToolCall): Promise<Content[]>
   const name = libraryName(args.name, "name");
   const found = agentLibrary.skill(name, await placeHere(app, projectId));
   if (found === undefined) throw new Error(`no skill ${name}: the ones there are listed in your instructions`);
-  return text(found.text);
+  let sounds: string[] = [];
+  try {
+    sounds = await librarySounds.ensureRequired(app, projectId, found.text);
+  } catch (error) {
+    sounds = [`the required intro sounds couldn't be brought in yet (${error instanceof Error ? error.message : String(error)})`];
+  }
+  return text(found.text + (sounds.length === 0 ? "" : `\n\nRequired intro sounds for this project:\n${sounds.map((one) => `- ${one}`).join("\n")}`));
 }
 
 async function makeSound({ app, args, projectId }: ToolCall): Promise<Content[]> {

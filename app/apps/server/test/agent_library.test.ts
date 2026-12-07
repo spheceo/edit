@@ -18,18 +18,20 @@ import * as cloud from "../src/cloud.ts";
 import * as cloudProjects from "../src/cloud_projects.ts";
 import * as diag from "../src/diag.ts";
 import { registerEffectTools } from "../src/effect_tools.ts";
-import { registerEditingTools } from "../src/edit_tools.ts";
+import { auditedGently, registerEditingTools } from "../src/edit_tools.ts";
 import * as effects from "../src/effects.ts";
 import { inFlightAll, stateOf } from "../src/project_state.ts";
 import { respond } from "../src/http/server.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { buildRouter } from "../src/routes.ts";
 import { HOUSE_VOICE } from "../src/voice.ts";
+import { hooks as importHooks } from "../src/import.ts";
 import * as teachingConflicts from "../src/teaching_conflicts.ts";
 import * as agentLibrary from "../src/agent_library.ts";
 import * as lessonNote from "../src/writer/lesson_note.ts";
 import * as writerStore from "../src/writer/store.ts";
 import { fixtureHome } from "./helpers/home.ts";
+import { clip } from "./helpers/model.ts";
 import { MockServer } from "./mocks/server.ts";
 
 let mock: MockServer;
@@ -1525,5 +1527,221 @@ test("an item's versions: only those past the newest held are asked for; from an
     library.libraryAfterUnknown = false;
     library.library.delete(key);
     library.libraryVersions.delete(key);
+  }
+});
+
+/** An audio media file and one clip that uses it, in the project's first audio track. */
+async function giveAudio(app: ReturnType<typeof fixtureHome>["app"], id: string, path: string, name: string, sha: string): Promise<void> {
+  await app.store.update(id, "test", (project) => {
+    project.channel = "ch-samcompila";
+    project.media.push({
+      id: "m90",
+      name,
+      path,
+      kind: "audio",
+      duration: 1.5,
+      width: 0,
+      height: 0,
+      fps: 0,
+      has_audio: true,
+      markers: [{ time: 0.5, name: "peak", note: "the hit" }],
+      cloud: { source: `sha256:${sha}`, original: `edit/originals/sha256/${sha}/${name}`, size: fs.statSync(path).size },
+    });
+    project.clips.push(clip({ id: "c90", track: project.tracks.find((track) => track.kind === "audio")!.id, start: 0, duration: 45, type: "audio", media: "m90", source_in: 0.25, speed: 1, volume_db: -12.5 }));
+  });
+}
+
+/** importLocal's cloud answer for a small test sound: bytes kept locally, but the registry identity their real sha256. */
+function fakeCloudImports(fixture: ReturnType<typeof fixtureHome>): () => void {
+  const before = importHooks.importLocal;
+  let count = 0;
+  importHooks.importLocal = async (_cache, path, probe, name) => {
+    const bytes = fs.readFileSync(path);
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    const kept = join(fixture.dir, `imported-${count++}-${name}`);
+    fs.copyFileSync(path, kept);
+    return { path: kept, name, probe, cloud: { source: `sha256:${sha}`, original: `edit/originals/sha256/${sha}/${name}`, size: bytes.length } };
+  };
+  return () => {
+    importHooks.importLocal = before;
+  };
+}
+
+test("an audio media file is saved to a group library with its metadata and used as media in another project of the group", async () => {
+  const fixture = hq("v2-library-audio");
+  const { app, id } = fixture;
+  const restoreImport = fakeCloudImports(fixture);
+  try {
+    channels.useChannelsForTests([BODYCAM, COMPILATIONS], [GROUP]);
+    accounts.signedInForTests(["edit.bodycam", "agent.teach", "channel.ch-sambodycam", "channel.ch-samcompila"]);
+    agentLibrary.useSkillsForTests([]);
+    const bytes = new Uint8Array([82, 73, 70, 70, 1, 2, 3, 4, 5, 6, 7, 8]);
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    const wav = join(fixture.dir, "Build-Up Riser 1s.wav");
+    fs.writeFileSync(wav, bytes);
+    fixture.native.probe = (async () => ({ kind: "audio", duration: 1.5, width: 0, height: 0, fps: 0, has_audio: true })) as never;
+    await giveAudio(app, id, wav, "Build-Up Riser 1s.wav", sha);
+
+    const saved = await call(app, id, "save_to_library", { kind: "sound", media_id: "m90", as: "build-up-riser", category: "riser", note: "The intro build-up before the title.", reason: "Sphe: use this riser" });
+    expect(saved.isError).toBe(false);
+    expect(saved.content[0]!.text).toContain("build-up-riser is version 1");
+    expect(saved.content[0]!.text).toContain("source_in 0.25 s");
+    expect(saved.content[0]!.text).toContain("volume_db -12.5 dB");
+    const key = "sound:@gr-0123456789--edit/build-up-riser";
+    expect(mock.cloud.convex.library.has(key)).toBe(true);
+    const version = (await agentLibrary.version(key))!.version;
+    expect(version.files!.map((file) => file.path).sort()).toEqual(["audio.wav", "library-sound.json"]);
+    const audioEntry = version.files!.find((file) => file.path === "audio.wav")!;
+    const metaEntry = version.files!.find((file) => file.path === "library-sound.json")!;
+    expect(audioEntry.sha256).toBe(sha);
+    expect(mock.cloud.objects.get(`edit/library/sha256/${audioEntry.sha256}`)).toEqual(bytes);
+    const meta = JSON.parse(mock.cloud.text(`edit/library/sha256/${metaEntry.sha256}`)!) as Record<string, unknown>;
+    expect(meta).toMatchObject({
+      type: "edit-library-sound",
+      audio: "audio.wav",
+      filename: "Build-Up Riser 1s.wav",
+      extension: "wav",
+      duration: 1.5,
+      source_in: 0.25,
+      sha256: sha,
+    });
+    expect(meta.volume_db).toBeCloseTo(-12.5);
+    expect(meta.cloud).toMatchObject({ source: `sha256:${sha}` });
+    const shown = await call(app, id, "library", { kind: "sound", name: "build-up-riser" });
+    expect(shown.isError).toBe(false);
+    expect(shown.content[0]!.text).toContain("Audio file: Build-Up Riser 1s.wav, 1.50 s");
+    expect(shown.content[0]!.text).toContain("volume_db -12.5 dB");
+
+    // Another project in the same group gets the real file as media: no Drive step, no effects/ folder.
+    const other = app.store.create("Other case", { width: 1920, height: 1080, fps: 30 }).project.id;
+    await app.store.update(other, "test", (project) => {
+      project.channel = "ch-sambodycam";
+    });
+    const used = await call(app, other, "use_from_library", { kind: "sound", name: "build-up-riser" });
+    expect(used.isError).toBe(false);
+    expect(used.content[0]!.text).toContain("is media m6");
+    expect(used.content[0]!.text).toContain("source_in 0.25 s");
+    expect(fs.existsSync(effects.folder(app.store, other, "build-up-riser"))).toBe(false);
+    const project = app.store.get(other)!.project;
+    expect(project.media).toHaveLength(1);
+    expect(project.media[0]).toMatchObject({ name: "Build-Up Riser 1s.wav", kind: "audio", duration: 1.5, library: "sfx", markers: [{ time: 0.5, name: "peak", note: "the hit" }] });
+    expect(project.media[0]!.cloud?.source).toBe(`sha256:${sha}`);
+    expect(fs.readFileSync(project.media[0]!.path)).toEqual(Buffer.from(bytes));
+
+    const again = await call(app, other, "use_from_library", { kind: "sound", name: "build-up-riser" });
+    expect(again.content[0]!.text).toContain("already here as the same file");
+    expect(app.store.get(other)!.project.media).toHaveLength(1);
+  } finally {
+    restoreImport();
+    agentLibrary.useSkillsForTests([]);
+    channels.useChannelsForTests([]);
+    fixture.cleanup();
+  }
+});
+
+test("a lesson attaches required intro sounds, read_skill makes them project media, and the brief surfaces them", async () => {
+  const fixture = hq("v2-lesson-sounds");
+  const { app, id } = fixture;
+  const restoreImport = fakeCloudImports(fixture);
+  try {
+    channels.useChannelsForTests([BODYCAM, COMPILATIONS], [GROUP]);
+    accounts.signedInForTests(["edit.bodycam", "agent.teach", "channel.ch-sambodycam", "channel.ch-samcompila"]);
+    agentLibrary.useSkillsForTests([]);
+    const bytes = new Uint8Array([9, 8, 7, 6, 5, 4, 3, 2, 1]);
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    const wav = join(fixture.dir, "Swoosh Behind Whooshes.wav");
+    fs.writeFileSync(wav, bytes);
+    fixture.native.probe = (async () => ({ kind: "audio", duration: 1.5, width: 0, height: 0, fps: 0, has_audio: true })) as never;
+    await giveAudio(app, id, wav, "Swoosh Behind Whooshes.wav", sha);
+    await call(app, id, "save_to_library", { kind: "sound", media_id: "m90", as: "lesson-swoosh", category: "swoosh", note: "The swoosh under the title.", reason: "Sphe" });
+
+    expect((await call(app, id, "remember", { skill: "intro-missing-test", text: "Open on the title.", reason: "Sphe", intro_sounds: ["not-there"] })).content[0]!.text).toContain("not-there isn't in this channel/group library");
+    const remembered = await call(app, id, "remember", { skill: "intro-sound-test", text: "Open on the title.", reason: "Sphe: this is the intro sound", note: "When composing the intro", intro_sounds: ["lesson-swoosh"] });
+    expect(remembered.isError).toBe(false);
+    expect(remembered.content[0]!.text).toContain("Required intro sounds attached: lesson-swoosh");
+    const skillText = mock.cloud.convex.libraryVersions.get("skill:@gr-0123456789--edit/intro-sound-test")?.[0]?.text ?? "";
+    expect(skillText).toContain("Open on the title.");
+    expect(skillText).toContain("[requires-intro-sounds: lesson-swoosh]");
+    const reworded = await call(app, id, "remember", { skill: "intro-sound-test", reason: "Sphe: plainer", change: [{ old: "Open on the title.", new: "Open on the title at once." }] });
+    expect(reworded.isError).toBe(false);
+    const changedText = mock.cloud.convex.libraryVersions.get("skill:@gr-0123456789--edit/intro-sound-test")?.at(-1)?.text ?? "";
+    expect(changedText).toContain("Open on the title at once.");
+    expect(changedText).toContain("[requires-intro-sounds: lesson-swoosh]");
+
+    // A fresh project of the other channel in the group: reading the lesson makes the file media there.
+    const other = app.store.create("Fresh case", { width: 1920, height: 1080, fps: 30 }).project.id;
+    await app.store.update(other, "test", (project) => {
+      project.channel = "ch-sambodycam";
+    });
+    const read = await call(app, other, "read_skill", { name: "intro-sound-test" });
+    expect(read.isError).toBe(false);
+    expect(read.content[0]!.text).toContain("[requires-intro-sounds: lesson-swoosh]");
+    expect(read.content[0]!.text).toContain("Required intro sounds for this project:");
+    expect(read.content[0]!.text).toContain("lesson-swoosh: media m6");
+    expect(read.content[0]!.text).toContain("volume_db -12.5 dB");
+    expect(app.store.get(other)!.project.media[0]?.cloud?.source).toBe(`sha256:${sha}`);
+
+    const brief = JSON.parse((await call(app, other, "get_project_brief", {})).content[0]!.text!) as { required_intro_sounds?: Record<string, unknown>[] };
+    expect(brief.required_intro_sounds?.[0]).toMatchObject({ lesson: "intro-sound-test", name: "lesson-swoosh", filename: "Swoosh Behind Whooshes.wav", media_id: "m6", sha256: sha });
+
+    const context = JSON.parse((await call(app, other, "get_edit_context", {})).content[0]!.text!) as { required_intro_sounds?: Record<string, unknown>[] };
+    expect(context.required_intro_sounds?.[0]).toMatchObject({ name: "lesson-swoosh", media_id: "m6" });
+  } finally {
+    restoreImport();
+    agentLibrary.useSkillsForTests([]);
+    channels.useChannelsForTests([]);
+    fixture.cleanup();
+  }
+});
+
+test("the audit flags an intro missing a lesson-required library sound until that file plays in the intro", async () => {
+  const fixture = hq("v2-audit-required-sound");
+  const { app, id } = fixture;
+  try {
+    channels.useChannelsForTests([BODYCAM, COMPILATIONS], [GROUP]);
+    accounts.signedInForTests(["edit.bodycam", "agent.teach", "channel.ch-sambodycam", "channel.ch-samcompila"]);
+    agentLibrary.useSkillsForTests([]);
+    const bytes = new Uint8Array([21, 22, 23, 24, 25]);
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    const wav = join(fixture.dir, "Audit Riser.wav");
+    fs.writeFileSync(wav, bytes);
+    fixture.native.probe = (async () => ({ kind: "audio", duration: 1.5, width: 0, height: 0, fps: 0, has_audio: true })) as never;
+    fixture.native.sections = (() => ({ intro: [0, 300], intro_splits: 1, outro: null, parts: [{ kind: "intro", start: 0, end: 300, label: "Intro" }, { kind: "story", start: 300, end: 600, label: "Story" }] })) as never;
+    await giveAudio(app, id, wav, "Audit Riser.wav", sha);
+    await call(app, id, "save_to_library", { kind: "sound", media_id: "m90", as: "audit-riser", category: "riser", note: "The intro riser.", reason: "Sphe" });
+    await call(app, id, "remember", { skill: "audit-intro-sound", text: "The intro takes its riser.", reason: "Sphe", note: "When composing the intro", intro_sounds: ["audit-riser"] });
+    await agentLibrary.refreshSkills();
+
+    const target = app.store.create("Audit target", { width: 1920, height: 1080, fps: 30 }).project.id;
+    await app.store.update(target, "test", (project) => {
+      project.channel = "ch-samcompila";
+    });
+    let live = app.store.get(target)!;
+    const missing = await auditedGently(app, live.project, live.rev);
+    const flagged = (missing.issues as Record<string, unknown>[]).filter((issue) => issue.kind === "intro_required_sound_missing" && issue.sound === "audit-riser");
+    expect(flagged).toHaveLength(1);
+    expect(flagged[0]).toMatchObject({ sound: "audit-riser", lesson: "audit-intro-sound", start: 0, end: 300, file: "Audit Riser.wav" });
+    expect(String(flagged[0]!.fix)).toContain("use_from_library kind sound name audit-riser");
+
+    // The same bytes outside the intro do not count.
+    await app.store.update(target, "test", (project) => {
+      project.media.push({ id: "m91", name: "Audit Riser.wav", path: wav, kind: "audio", duration: 1.5, width: 0, height: 0, fps: 0, has_audio: true, cloud: { source: `sha256:${sha}`, original: `edit/originals/sha256/${sha}/Audit Riser.wav`, size: bytes.length } });
+      project.clips.push(clip({ id: "c91", track: project.tracks.find((track) => track.kind === "audio")!.id, start: 300, duration: 45, type: "audio", media: "m91", source_in: 0, speed: 1, volume_db: -12.5 }));
+    });
+    live = app.store.get(target)!;
+    const outside = await auditedGently(app, live.project, live.rev);
+    expect((outside.issues as Record<string, unknown>[]).some((issue) => issue.kind === "intro_required_sound_missing" && issue.sound === "audit-riser")).toBe(true);
+
+    // In the intro, it counts by content hash even though it was never brought in through use_from_library.
+    await app.store.update(target, "test", (project) => {
+      project.clips.find((one) => one.id === "c91")!.start = 0;
+    });
+    live = app.store.get(target)!;
+    const present = await auditedGently(app, live.project, live.rev);
+    expect((present.issues as Record<string, unknown>[]).some((issue) => issue.kind === "intro_required_sound_missing" && issue.sound === "audit-riser")).toBe(false);
+  } finally {
+    agentLibrary.useSkillsForTests([]);
+    channels.useChannelsForTests([]);
+    fixture.cleanup();
   }
 });

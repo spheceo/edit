@@ -3724,7 +3724,7 @@
     "name": "restore_effect"
   },
   {
-    "description": "Search Edit's library for an effect or a sound to start from. Each comes with its category, when to use it and a brief on how to change it; only what's in use, unless you ask for what was put away. Look here before writing one from nothing. kind font lists the team's fonts, each there in every effect by its family name. Lists what this channel's edit style has of its own. With name: that one's note, brief and code, to see how the team builds such a thing.",
+    "description": "Search Edit's library for an effect or a sound to start from. Each comes with its category, when to use it and a brief on how to change it; only what's in use, unless you ask for what was put away. Look here before writing one from nothing. kind font lists the team's fonts, each there in every effect by its family name. Lists what this channel's edit style has of its own. With name: that one's note, brief and code to see how the team builds such a thing, or an audio-file sound's metadata.",
     "inputSchema": {
       "properties": {
         "archived": {
@@ -3761,11 +3761,11 @@
     "name": "library"
   },
   {
-    "description": "Bring an effect or a sound from Edit's library into this project. Its files become a folder of yours (effects/<as>/) to place or change; a sound then needs make_sound.",
+    "description": "Bring an effect or a sound from Edit's library into this project. A coded effect or sound's files become a folder of yours (effects/<as>/) to place or change; a coded sound then needs make_sound. An audio-file sound saved from project media comes straight into this project's media, with its taught default source_in and volume_db in the reply; place it as an audio clip.",
     "inputSchema": {
       "properties": {
         "as": {
-          "description": "The folder's name here (default: its name).",
+          "description": "A coded item's folder name here (default: its name); an audio-file sound comes into media under its own filename.",
           "type": "string"
         },
         "kind": {
@@ -3799,11 +3799,11 @@
     "name": "use_from_library"
   },
   {
-    "description": "Keep an effect or a sound of this project's in Edit's library for this channel's projects, or as its next version (a teacher's). Only when the person says to keep it or use it from now on. A font (kind font, name: its folder from fetch_font) is kept the same way, with a note on when it's the one to use; every agent's effects then have it by its family name. An effect or a sound is kept in this channel's edit style (a channel's project only): its group's when it's in one, unless for says this channel alone. Only the files its page loads go with it (never its references, tests or this video's footage).",
+    "description": "Keep an effect or a sound of this project's in Edit's library for this channel's projects, or as its next version (a teacher's). Only when the person says to keep it or use it from now on. kind sound with media_id saves that audio media file itself (its bytes, filename/extension, duration, sha256/R2 backing and default source_in/volume_db), so use_from_library brings it into any project here without a Drive import. A font (kind font, name: its folder from fetch_font) is kept the same way, with a note on when it's the one to use; every agent's effects then have it by its family name. A coded effect or sound is kept in this channel's edit style (a channel's project only): its group's when it's in one, unless for says this channel alone. Only the files its page loads go with it (never its references, tests or this video's footage).",
     "inputSchema": {
       "properties": {
         "as": {
-          "description": "Its name in the library (default: the folder's).",
+          "description": "Its name in the library (default: the folder's, or the media file's name as a slug with media_id).",
           "type": "string"
         },
         "brief": {
@@ -3824,8 +3824,20 @@
           "type": "string"
         },
         "name": {
-          "description": "Its folder here (effects/<name>/).",
+          "description": "Its coded effect/sound folder here (effects/<name>/). Not used with media_id.",
           "type": "string"
+        },
+        "media_id": {
+          "description": "kind sound only: the project audio media id to save as the library sound itself (m1, m2, …).",
+          "type": "string"
+        },
+        "volume_db": {
+          "description": "media_id only: the gain it is taught with (default: its audio clip's, or 0).",
+          "type": "number"
+        },
+        "source_in": {
+          "description": "media_id only: the file second it is taught to start from (default: its audio clip's, or 0).",
+          "type": "number"
         },
         "note": {
           "description": "When to use it, in a line (at most 160 characters).",
@@ -3857,7 +3869,6 @@
       },
       "required": [
         "kind",
-        "name",
         "category",
         "note"
       ],
@@ -3928,7 +3939,7 @@
     "name": "archive_in_library"
   },
   {
-    "description": "Keep what the person said holds beyond this video, or said yes to keeping when you asked (never what they let pass unanswered), as one of your skills in Edit's library (a teacher's), scoped exactly to their words (never wider; a wider rule or a rewrite of another lesson needs their explicit yes first). A memory is a line or two, in the person's words (at most 400 characters). A part of the edit's skill (one with a note, read with read_skill) is up to a whole guide, at most 12,000 characters. To change one that's there, any length, give change: just its lines that change, the rest kept word for word (a line goes with new \"\"; a whole memory: archive_in_library). It's kept in this channel's edit style (a channel's project only): its group's when it's in one, unless for says this channel alone.",
+    "description": "Keep what the person said holds beyond this video, or said yes to keeping when you asked (never what they let pass unanswered), as one of your skills in Edit's library (a teacher's), scoped exactly to their words (never wider; a wider rule or a rewrite of another lesson needs their explicit yes first). A memory is a line or two, in the person's words (at most 400 characters). A part of the edit's skill (one with a note, read with read_skill) is up to a whole guide, at most 12,000 characters. intro_sounds attaches the library audio-file sounds an intro lesson requires; reading that lesson brings them into each project, and the audit flags one missing from the intro. To change one that's there, any length, give change: just its lines that change, the rest kept word for word (a line goes with new \"\"; a whole memory: archive_in_library). It's kept in this channel's edit style (a channel's project only): its group's when it's in one, unless for says this channel alone.",
     "inputSchema": {
       "properties": {
         "project_id": {
@@ -3962,6 +3973,13 @@
         "settled": {
           "description": "Only after a remember was refused for contradicting what's taught, reaching past the person's words, or rewriting another lesson from the same note: the person's answer on which holds, or their exact yes to that wording, quoted.",
           "type": "string"
+        },
+        "intro_sounds": {
+          "description": "Library sound names this lesson requires in the intro (each saved first with save_to_library kind sound media_id). They are made available to projects and checked by the audit; later text changes keep them unless intro_sounds is given again ([] removes them).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "dry_run": {
           "description": "true: keep nothing; answer the skill as it would read, its length against its most (a change counts the whole skill after it), and any reach past the person's words or clash with what's taught.",
@@ -4202,7 +4220,7 @@
     "name": "set_addon"
   },
   {
-    "description": "Read one of your skills in Edit's library: the part of the edit it covers, as the team does it. Read it before working on that part, once per conversation; your instructions list them with when each fits.",
+    "description": "Read one of your skills in Edit's library: the part of the edit it covers, as the team does it. Read it before working on that part, once per conversation; your instructions list them with when each fits. A lesson requiring intro sounds brings those library audio files into this project's media and lists their ids and taught defaults.",
     "inputSchema": {
       "properties": {
         "name": {

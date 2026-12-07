@@ -8,10 +8,10 @@ import { columnsOf, insertOf, lineOf, rowOf, tableOf, type Sql } from "./rows";
  * contract"): a port reads and writes through a `Tx` as its Convex function
  * did through `ctx.db`, and every write lands in one `batch()`, guarded by
  * everything it read, or none does. The accounts ports' (ports/accounts.ts):
- * each read guarded by a fingerprint of what it found, where tx.ts (the
- * library's, channels' and groups') guards on the change log's tables; both
- * keep Convex's contract, proved by their scenarios, and are one to merge
- * (TODO.md).
+ * each read guarded by a fingerprint of what it found. tx.ts (the library's,
+ * channels' and groups') is the same transaction in Convex's older query
+ * shape; both keep Convex's contract, proved by their scenarios, and are one
+ * to merge (TODO.md).
  *
  * - Reads go to D1 as they come, each with a fingerprint of what it found
  *   (its rows, every column, REALs to 17 digits), taken in the same

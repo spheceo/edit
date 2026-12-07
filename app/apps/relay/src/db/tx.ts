@@ -1,7 +1,7 @@
 import { stringify } from "./cjson";
 import type { D1, D1Statement } from "./d1";
 import { newRowId, type PortCtx } from "./port-kit";
-import { insertOf, lineOf, rowOf, tableOf } from "./rows";
+import { columnsOf, insertOf, lineOf, rowOf, tableOf, type Sql } from "./rows";
 
 /**
  * A Convex function's transaction on D1 (D1_REWRITE.md, "Each write's real
@@ -15,13 +15,13 @@ import { insertOf, lineOf, rowOf, tableOf } from "./rows";
  * What makes it one transaction: every write is held until the function
  * returns, then sent as one `batch()` (D1 runs a batch as one transaction, and
  * the change log's triggers append each row in it). The batch's first
- * statement is the guard: no change log entry past the `seq` read before the
- * function's first read may name a table the function read or wrote. If one
- * does, the guard fails the statement, so the whole batch rolls back and
- * nothing is written, and the function runs again from the start on what's
- * there now (Convex retries a mutation that lost a race the same way; its
- * conflicts are by what was read too, so a lock renewed elsewhere never makes
- * a library save run again). A function that throws (a typed refusal) writes
+ * statements are the guards: one for every read, a fingerprint of exactly the
+ * rows it found. If any read would now find something else, its guard inserts
+ * a row that breaks `_guard`'s `stale_read` check, so the whole batch rolls
+ * back and nothing is written, and the function runs again from the start on
+ * what's there now (Convex retries a mutation that lost a race the same way).
+ * The guard is never table-wide: a save of one library item doesn't cost a
+ * save of another its run. A function that throws (a typed refusal) writes
  * nothing, as in Convex.
  *
  * As in a Convex function, the clock stands still for each run of it
@@ -41,9 +41,18 @@ export type Range = { index?: string | string[]; eq?: Record<string, unknown>; g
 const TRIES = 8;
 /** Rows one DELETE names (D1 binds at most 100 values to a statement). */
 const DELETES = 100;
-const STALE = "integer overflow";
+const STALE = "stale_read";
+
+type Guard = { sql: string; values: Sql[]; fp: string };
 
 const docOf = (table: string, row: Record<string, unknown>) => JSON.parse(lineOf(table, row)) as Doc;
+
+/** The columns as a fingerprint reads them: REALs to 17 significant digits, so any change of a double shows. */
+function fingerprintColumns(table: string): string {
+  return columnsOf(tableOf(table))
+    .map((column) => (column.kind === "real" ? `CASE typeof("${column.name}") WHEN 'real' THEN printf('%!.17g', "${column.name}") ELSE "${column.name}" END` : `"${column.name}"`))
+    .join(", ");
+}
 
 function compare(a: unknown, b: unknown): number {
   if (a === b) return 0;
@@ -58,8 +67,8 @@ export class Tx {
   private readonly changes = new Map<string, Change>();
   private readonly fetched = new Map<string, Doc | null>();
   private readonly cached = new Map<string, Doc[]>();
-  /** Every table this transaction read or wrote: what its guard checks no one else wrote since. */
-  readonly tables = new Set<string>();
+  /** A fingerprint of every read made of the database, in the order made. */
+  private readonly guards: Guard[] = [];
   private lastCreated = 0;
 
   constructor(
@@ -71,15 +80,23 @@ export class Tx {
     return this.ctx.db;
   }
 
+  /** Rows from D1 for a read, and (in a mutation) its fingerprint, both in one round trip. */
+  private async fetchRows(table: string, sql: string, values: Sql[]): Promise<Doc[]> {
+    if (!this.writable) return (await this.db.prepare(sql).bind(...values).all()).results.map((row) => docOf(table, row));
+    const fpSql = `SELECT json_group_array(json_array(${fingerprintColumns(table)})) AS "fp" FROM (${sql})`;
+    const [rows, fp] = await this.db.batch([this.db.prepare(sql).bind(...values), this.db.prepare(fpSql).bind(...values)]);
+    this.guards.push({ sql: fpSql, values, fp: String((fp?.results[0] as { fp?: unknown } | undefined)?.fp ?? "[]") });
+    return (rows?.results ?? []).map((row) => docOf(table, row));
+  }
+
   /** A row by its id, as this transaction has it (null: none, or deleted). */
   async get(table: string, id: string): Promise<Doc | null> {
-    this.tables.add(table);
     const change = this.changes.get(id);
     if (change !== undefined) return change.table === table && change.doc !== null ? { ...change.doc } : null;
     const key = `${table}\u0000${id}`;
     if (!this.fetched.has(key)) {
-      const row = await this.db.prepare(`SELECT * FROM "${table}" WHERE "_id" = ?`).bind(id).first();
-      this.fetched.set(key, row === null ? null : docOf(table, row));
+      const rows = await this.fetchRows(table, `SELECT * FROM "${table}" WHERE "_id" = ?`, [id]);
+      this.fetched.set(key, rows[0] ?? null);
     }
     const doc = this.fetched.get(key)!;
     return doc === null ? null : { ...doc };
@@ -87,7 +104,6 @@ export class Tx {
 
   /** Rows in index order (`_creationTime` last; the table's own order with no index), this transaction's writes included. */
   async query(table: string, range: Range = {}): Promise<Doc[]> {
-    this.tables.add(table);
     const fields = range.index === undefined ? [] : Array.isArray(range.index) ? range.index : this.indexFields(table, range.index);
     const eq = Object.entries(range.eq ?? {});
     for (const [i, [field]] of eq.entries()) if (fields[i] !== field) throw new Error(`${table}.${range.index}: ${field} isn't its next field.`);
@@ -96,12 +112,16 @@ export class Tx {
     let rows = this.cached.get(cacheKey);
     if (rows === undefined) {
       const where = [...eq.map(([field]) => `"${field}" = ?`), ...(range.gt === undefined ? [] : [`"${range.gt[0]}" > ?`])];
-      const order = [...fields, "_creationTime"].map((field) => `"${field}" ${range.desc ? "DESC" : "ASC"}`).join(", ");
+      const order = [...fields, "_creationTime", "_id"].map((field) => `"${field}" ${range.desc ? "DESC" : "ASC"}`).join(", ");
       const touched = [...this.changes.values()].filter((change) => change.table === table).length;
       const limit = range.take === undefined ? "" : ` LIMIT ${range.take + touched}`;
       const sql = `SELECT * FROM "${table}"${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ${order}${limit}`;
-      const found = await this.db.prepare(sql).bind(...eq.map(([, value]) => value), ...(range.gt === undefined ? [] : [range.gt[1]])).all();
-      rows = found.results.map((row) => docOf(table, row));
+      const values = [...eq.map(([, value]) => value), ...(range.gt === undefined ? [] : [range.gt[1]])] as Sql[];
+      rows = await this.fetchRows(table, sql, values);
+      for (const row of rows) {
+        const key = `${table}\u0000${row._id}`;
+        if (!this.fetched.has(key)) this.fetched.set(key, row);
+      }
       this.cached.set(cacheKey, rows);
     }
     const matches = (doc: Doc) => eq.every(([field, value]) => doc[field] === value) && (range.gt === undefined || (typeof doc[range.gt[0]] === "number" && (doc[range.gt[0]] as number) > range.gt[1]));
@@ -138,7 +158,6 @@ export class Tx {
 
   private write(table: string, id: string, doc: Doc | null, existed: boolean) {
     if (!this.writable) throw new Error("A query doesn't write.");
-    this.tables.add(table);
     const had = this.changes.get(id);
     this.changes.set(id, { table, doc, existed: had?.existed ?? existed });
     for (const key of this.cached.keys()) if (key.startsWith(`${table}\u0000`)) this.cached.delete(key);
@@ -210,29 +229,25 @@ export class Tx {
     }
     return out;
   }
+
+  /** A guard for every read: insert an impossible row when what it found isn't exactly what it would find now. */
+  guardStatements(): D1Statement[] {
+    return this.guards.map((guard) => this.db.prepare(`INSERT INTO "_guard" ("ok") SELECT 0 WHERE (${guard.sql}) IS NOT ?`).bind(...guard.values, guard.fp));
+  }
 }
 
 const withoutUndefined = (fields: Record<string, unknown>) => Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
 
-/** The change log's newest entry (0: none yet): what a transaction's guard checks is still the newest. */
-async function newest(db: D1): Promise<number> {
-  return (await db.prepare('SELECT coalesce(max("seq"), 0) AS "seq" FROM "_changes"').first<{ seq: number }>())?.seq ?? 0;
-}
-
 /**
- * The change log's entries past a `seq` (bound first) naming any of `tables` (bound after): what every staleness check
- * and every write batch's guard asks (here, and docs.ts). `NOT INDEXED` makes it a seek on the integer primary key
- * (seq > ?), reading only the entries written since the work began, whatever their table. Left to itself SQLite takes
- * the row index (tbl, rowId, seq) by `tbl` and reads every entry the table ever had: on prod's log (Dec 6, 33,066
- * entries) 21,241 rows read for an editMedia check against 10 this way, and 1,504 against 10 for a review's three
- * tables. A (tbl, seq) index reads as few (1 to 8 on a local copy of that log, scripts/d1/bench-changes.ts) but costs
- * every change-logged write a row more (7 to 8 rows written for one insert), so it isn't there.
+ * The change log's entries past a `seq` (bound first) naming any of `tables` (bound after): what docs.ts's staleness
+ * checks ask. `NOT INDEXED` makes it a seek on the integer primary key (seq > ?), reading only the entries written
+ * since the work began, whatever their table. Left to itself SQLite takes the row index (tbl, rowId, seq) by `tbl`
+ * and reads every entry the table ever had: on prod's log (Dec 6, 33,066 entries) 21,241 rows read for an editMedia
+ * check against 10 this way, and 1,504 against 10 for a review's three tables. A (tbl, seq) index reads as few (1 to
+ * 8 on a local copy of that log, scripts/d1/bench-changes.ts) but costs every change-logged write a row more (7 to 8
+ * rows written for one insert), so it isn't there.
  */
 export const changedSince = (tables: string[]) => `SELECT 1 FROM "_changes" NOT INDEXED WHERE "seq" > ? AND "tbl" IN (${tables.map(() => "?").join(", ")})`;
-
-/** Fails its batch (and so rolls it back) when any of `tables` was written since `seq`. */
-const guard = (db: D1, seq: number, tables: string[]) =>
-  db.prepare(`SELECT CASE WHEN NOT EXISTS (${changedSince(tables)}) THEN 1 ELSE abs(-9223372036854775807 - 1) END`).bind(seq, ...tables);
 
 /** One run of a function: the clock stopped at its start, the work it sets off kept apart until its batch goes in. */
 const runOf = (ctx: PortCtx): PortCtx => {
@@ -243,13 +258,12 @@ const runOf = (ctx: PortCtx): PortCtx => {
 /** A mutation as one transaction: `work` against a `Tx`, its writes in one guarded batch, run again if it lost a race. */
 export async function transact<T>(ctx: PortCtx, work: (tx: Tx) => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
-    const seq = await newest(ctx.db);
     const run = runOf(ctx);
     const tx = new Tx(run, true);
     const result = await work(tx);
     const statements = tx.statements();
     try {
-      if (statements.length > 0) await ctx.db.batch([guard(ctx.db, seq, [...tx.tables].sort()), ...statements]);
+      if (statements.length > 0) await ctx.db.batch([...tx.guardStatements(), ...statements]);
       ctx.effects?.push(...(run.effects ?? []));
       return result;
     } catch (error) {

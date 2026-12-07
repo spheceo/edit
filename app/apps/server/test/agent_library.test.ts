@@ -16,9 +16,11 @@ import * as lanes from "../src/lanes.ts";
 import { registerChannelTools } from "../src/channel_tools.ts";
 import * as cloud from "../src/cloud.ts";
 import * as cloudProjects from "../src/cloud_projects.ts";
+import * as diag from "../src/diag.ts";
 import { registerEffectTools } from "../src/effect_tools.ts";
 import { registerEditingTools } from "../src/edit_tools.ts";
 import * as effects from "../src/effects.ts";
+import { inFlightAll, stateOf } from "../src/project_state.ts";
 import { respond } from "../src/http/server.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { buildRouter } from "../src/routes.ts";
@@ -390,6 +392,41 @@ test("a save goes up from the copy it judged: its code changing, and changing ba
   }
 });
 
+test("a slow library upload is background work: the server answers other work meanwhile, and the copy shows pending (#117)", async () => {
+  const { app, cleanup, id } = hq("v2-library-pending");
+  try {
+    const dir = effects.folder(app.store, id, "board");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(join(dir, "scene.html"), "<p>slow to keep</p><script>window.duration = 2; window.ready = Promise.resolve(); window.seek = () => {};</script>");
+    const key = effects.list(app.store, id)[0]!.key;
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let started = () => {};
+    const going = new Promise<void>((resolve) => (started = resolve));
+    mock.cloud.beforePut = async (object) => {
+      if (object.startsWith("edit/library/sha256/")) {
+        started();
+        await gate;
+      }
+    };
+    const saving = effects.keepVersion(app, id, "board", key, "settled");
+    await going;
+    expect(effects.librarySaveStates(id)).toMatchObject([{ effect: "board", key, state: "pending", attempt: 1 }]);
+    expect((await stateOf(app, id, null))!.library).toEqual(["board's library copy is being saved (try 1 of 4)"]);
+    // The cloud's answer hasn't come, but nothing of the server's one thread is waiting on it.
+    await app.store.update(id, "test", (project) => {
+      project.name = "Answered meanwhile";
+    });
+    expect(app.store.get(id)!.project.name).toBe("Answered meanwhile");
+    release();
+    await saving;
+    expect(effects.librarySaveStates(id)).toEqual([]);
+  } finally {
+    mock.cloud.beforePut = null;
+    cleanup();
+  }
+});
+
 test("a settled save that failed is tried again while it's still the code here, nothing else needed (PR #14's CodeRabbit review)", async () => {
   const { app, cleanup, id } = hq("v2-again");
   const before = { ...effects.keepHooks };
@@ -404,8 +441,38 @@ test("a settled save that failed is tried again while it's still the code here, 
     mock.cloud.failPuts = 4;
     await effects.keepVersion(app, id, "board", key, "settled");
     expect(await agentLibrary.versions(item)).toEqual([]);
+    expect(effects.librarySaveStates(id)).toMatchObject([{ effect: "board", key, state: "retrying", attempt: 1, tries: 4 }]);
+    expect((await stateOf(app, id, null))!.library).toEqual(["board's library copy failed try 1 of 4; trying again"]);
     for (let wait = 0; wait < 100 && (await agentLibrary.versions(item)).length === 0; wait++) await Bun.sleep(20);
     expect((await agentLibrary.versions(item)).map((one) => one.source)).toEqual([key]);
+    // Kept in the end: its outcome is in the log, and nothing pending or failed is shown.
+    expect(diag.lines(50).some((line) => line.level === "info" && line.message === `${id}: board was kept in the library on try 2 of 4`)).toBe(true);
+    expect(effects.librarySaveStates(id)).toEqual([]);
+  } finally {
+    mock.cloud.failPuts = 0;
+    Object.assign(effects.keepHooks, before);
+    cleanup();
+  }
+});
+
+test("a library copy whose retries run out stays visible as failed in the project's state and edit status (#117)", async () => {
+  const { app, cleanup, id } = hq("v2-library-failed");
+  const before = { ...effects.keepHooks };
+  effects.keepHooks.tries = 2;
+  effects.keepHooks.againMs = 20;
+  try {
+    const dir = effects.folder(app.store, id, "board");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(join(dir, "scene.html"), "<p>never kept</p><script>window.duration = 2; window.ready = Promise.resolve(); window.seek = () => {};</script>");
+    const key = effects.list(app.store, id)[0]!.key;
+    // Every upload retry of both tries refused: two tries, four upload attempts each.
+    mock.cloud.failPuts = 8;
+    await effects.keepVersion(app, id, "board", key, "settled");
+    for (let wait = 0; wait < 100 && effects.librarySaveStates(id)[0]?.state !== "failed"; wait++) await Bun.sleep(20);
+    expect(effects.librarySaveStates(id)).toMatchObject([{ effect: "board", key, state: "failed", attempt: 2, tries: 2 }]);
+    expect((await stateOf(app, id, null))!.library).toEqual(["board's library copy couldn't be saved: R2 refused the upload (500): InternalError: We encountered an internal error."]);
+    expect(diag.lines(50).some((line) => line.level === "warn" && line.message.includes(`${id}: board wasn't kept in the library (final try 2 of 2)`))).toBe(true);
+    expect((await inFlightAll(app)).some((one) => one.id === id)).toBe(true);
   } finally {
     mock.cloud.failPuts = 0;
     Object.assign(effects.keepHooks, before);

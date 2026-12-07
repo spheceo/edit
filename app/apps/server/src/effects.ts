@@ -3267,6 +3267,57 @@ async function place(app: App, render: Render): Promise<void> {
   void keepVersion(app, project, name, key);
 }
 
+/** An effect's library copy as this computer is keeping it, for `edit project` and `edit status`. */
+export interface LibrarySave {
+  project: string;
+  effect: string;
+  key: string;
+  state: "pending" | "retrying" | "failed";
+  attempt: number;
+  tries: number;
+  error: string | null;
+}
+
+/** Library copies under way or failed, by the effect's item (`effect:<project>/<name>`). */
+const librarySaves = new Map<string, LibrarySave>();
+/** The newest save asked for each effect's item: only it owns its line (a retry of an older one never writes over it). */
+const librarySaveRuns = new Map<string, number>();
+let nextLibrarySaveRun = 0;
+
+function noteLibrarySave(project: string, effect: string, key: string, state: LibrarySave["state"], attempt: number, error: string | null, run: number): number {
+  const item = agentLibrary.effectKey(project, effect);
+  if (run === 0) run = ++nextLibrarySaveRun;
+  if (run < (librarySaveRuns.get(item) ?? 0)) return run;
+  librarySaveRuns.set(item, run);
+  librarySaves.set(item, { project, effect, key, state, attempt, tries: keepHooks.tries, error });
+  return run;
+}
+
+function clearLibrarySave(project: string, effect: string, key: string, run: number): void {
+  const item = agentLibrary.effectKey(project, effect);
+  if (librarySaveRuns.get(item) === run && librarySaves.get(item)?.key === key) {
+    librarySaveRuns.delete(item);
+    librarySaves.delete(item);
+  }
+}
+
+/** `project`'s library copies being saved or whose last save failed. */
+export function librarySaveStates(project: string): LibrarySave[] {
+  return [...librarySaves.values()].filter((one) => one.project === project).sort((a, b) => a.effect.localeCompare(b.effect));
+}
+
+/** Projects with a library copy under way or failed, so `edit status` never misses one. */
+export function librarySaveProjects(): string[] {
+  return [...new Set([...librarySaves.values()].map((one) => one.project))];
+}
+
+/** `save`'s state in the project's words. */
+export function librarySaveLine(save: LibrarySave): string {
+  if (save.state === "pending") return `${save.effect}'s library copy is being saved (try ${save.attempt} of ${save.tries})`;
+  if (save.state === "retrying") return `${save.effect}'s library copy failed try ${save.attempt} of ${save.tries}; trying again`;
+  return `${save.effect}'s library copy couldn't be saved: ${save.error ?? "the cloud never answered"}`;
+}
+
 /**
  * Each settled version of an effect's code kept in V2's cloud as the effect's
  * next version: its history, to go back through (`restore`), and its code for
@@ -3279,8 +3330,14 @@ async function place(app: App, render: Render): Promise<void> {
  */
 export function keepVersion(app: App, project: string, name: string, key: string, reason: "settled" | "rendered" = "rendered", attempt = 1): Promise<void> {
   if (!agentLibrary.enabled()) return Promise.resolve();
+  return keepVersionTry(app, project, name, key, reason, attempt, 0);
+}
+
+/** One try of `keepVersion` (`run` the save it belongs to, kept through its retries). */
+function keepVersionTry(app: App, project: string, name: string, key: string, reason: "settled" | "rendered", attempt: number, run: number): Promise<void> {
   const item = agentLibrary.effectKey(project, name);
   const dir = folder(app.store, project, name);
+  const saveRun = noteLibrarySave(project, name, key, "pending", attempt, null, run);
   // One effect's saves one after another, in the order asked, each made the version in use: side by side, an older
   // one whose files went up slower was made the version in use after a newer one (PR #14's CodeRabbit review). A save
   // whose code here has moved on is left to the save asked for the newer code: its files aren't the code `key` names.
@@ -3302,16 +3359,27 @@ export function keepVersion(app: App, project: string, name: string, key: string
         const now = sent === undefined ? keyOf(app.store, project, folder, frame) : codeKey(sent.filter((file) => isCode(file.path)).map(({ path, sha256 }) => ({ path, sha256 })), frame, fontsUsed(app.store, project, folder));
         return now === key;
       };
-      if (!still(dir)) return;
+      if (!still(dir)) {
+        clearLibrarySave(project, name, key, saveRun);
+        return;
+      }
       await agentLibrary.save(item, name, dir, { source: key, reason, still });
+      clearLibrarySave(project, name, key, saveRun);
+      if (attempt > 1) diag.info("effects", `${project}: ${name} was kept in the library on try ${attempt} of ${keepHooks.tries}`);
     })
     .catch((error: unknown) => {
       // Moved on while it went up: the save asked for the newer code keeps that, or, back to this code by now, the
       // try below does (it does nothing once the code here isn't this).
-      if (!(error instanceof agentLibrary.Moved)) diag.warn("effects", `${project}: ${name} wasn't kept in the library (try ${attempt} of ${keepHooks.tries}): ${diag.messageOf(error)}`);
+      const last = attempt >= keepHooks.tries;
+      if (error instanceof agentLibrary.Moved) clearLibrarySave(project, name, key, saveRun);
+      else {
+        const message = diag.messageOf(error);
+        noteLibrarySave(project, name, key, last ? "failed" : "retrying", attempt, message, saveRun);
+        diag.warn("effects", `${project}: ${name} wasn't kept in the library (${last ? "final try" : "try"} ${attempt} of ${keepHooks.tries}): ${message}`);
+      }
       // Tried again a little later, while it's still the code here: nothing else may come to keep it (its render failing
       // too, and no change after), and the edit couldn't go on from another computer (PR #14's CodeRabbit review).
-      if (attempt < keepHooks.tries) setTimeout(() => void keepVersion(app, project, name, key, reason, attempt + 1), keepHooks.againMs).unref?.();
+      if (!last) setTimeout(() => void keepVersionTry(app, project, name, key, reason, attempt + 1, saveRun), keepHooks.againMs).unref?.();
     })
     .finally(() => {
       if (keeping.get(item) === next) keeping.delete(item);

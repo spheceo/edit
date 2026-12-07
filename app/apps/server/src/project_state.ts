@@ -70,6 +70,8 @@ export interface ProjectState {
   agent: { running: boolean; since: number | null; line: string | null; queued: number; budget: number | null; first: { at: number; why: string } | null };
   lock: { cloud: boolean; holder: string | null; here: boolean } | null;
   renders: string | null;
+  /** Effect library copies being saved here, or whose save failed. */
+  library: string[];
   export: { state: string; progress: number; line: string } | null;
   share: string | null;
   /** Waiting on something nobody here has to do (credit, the encoder, a channel's teaching): in words. */
@@ -213,6 +215,7 @@ export async function stateOf(app: App, id: string, holders: Map<string, { holde
     agent: { running, since, line: running ? workingLine(turnStatus(app, id)) : null, queued, budget: budgetOf(app, id) ?? null, first: first === null ? null : { at: first.at, why: first.why ?? (job !== null && job.state !== "done" ? "waits for its import" : "about to go") } },
     lock: lockOf(id, holders),
     renders,
+    library: effects.librarySaveStates(id).map(effects.librarySaveLine),
     export: exporting,
     share,
     waiting,
@@ -228,6 +231,7 @@ export function inFlight(state: ProjectState): boolean {
     state.agent.queued > 0 ||
     state.agent.first !== null ||
     state.renders !== null ||
+    state.library.length > 0 ||
     state.export !== null ||
     state.share !== null
   );
@@ -242,6 +246,7 @@ export async function inFlightAll(app: App, now = Date.now()): Promise<ProjectSt
   for (const job of jobs.list(app.store.home).filter(jobs.live)) ids.add(job.project);
   for (const id of turnsRunning(app)) ids.add(id);
   for (const one of firstPrompt.waitingAll(app)) ids.add(one.project);
+  for (const id of effects.librarySaveProjects()) ids.add(id);
   try {
     for (const row of app.exports.activity?.() ?? []) if (row.state === "queued" || row.state === "running") ids.add(row.id);
   } catch {

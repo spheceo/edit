@@ -18,6 +18,8 @@ export interface State {
   agent: { running: boolean; since: number | null; line?: string | null; queued: number; budget: number | null; first: { at: number; why: string } | null };
   lock: { cloud: boolean; holder: string | null; here: boolean } | null;
   renders: string | null;
+  /** Effect library copies being saved or failed; absent from a server before #117. */
+  library?: string[];
   export: { state: string; progress: number; line: string } | null;
   share: string | null;
   waiting: string[];
@@ -52,6 +54,7 @@ export function stateLines(state: State, tasks: readonly ProjectTask[] = [], pad
   else if (agent.queued > 0) say(`Agent: ${agent.queued} message${agent.queued === 1 ? "" : "s"} queued`);
   if (state.lock !== null && state.lock.cloud && state.lock.holder !== null) say(`Lock: ${state.lock.here ? "held here" : `held by ${state.lock.holder}`}`);
   if (state.renders !== null) say(`Renders: ${state.renders}`);
+  for (const line of state.library ?? []) say(`Library: ${line}`);
   if (state.export !== null) say(`Export: ${state.export.line}`);
   if (state.share !== null) say(`Share: ${state.share}`);
   for (const task of tasks.filter((one) => one.state === "queued" || one.state === "placed" || one.state === "running")) {
@@ -93,7 +96,7 @@ export async function inFlightLines(): Promise<{ projects: (State & { tasks: Pro
 }
 
 /** A project with nothing going on here (a farm task's own block). */
-const EMPTY: State = { id: "", short: "", name: "", import: null, questions: [], agent: { running: false, since: null, queued: 0, budget: null, first: null }, lock: null, renders: null, export: null, share: null, waiting: [] };
+const EMPTY: State = { id: "", short: "", name: "", import: null, questions: [], agent: { running: false, since: null, queued: 0, budget: null, first: null }, lock: null, renders: null, library: [], export: null, share: null, waiting: [] };
 
 const ANSWER_USAGE = "usage: edit answer <project> <question> <value>  (edit project <p> lists its questions)";
 

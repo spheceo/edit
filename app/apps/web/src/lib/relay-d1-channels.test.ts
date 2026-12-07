@@ -98,14 +98,17 @@ describe("the library, channels and groups on D1", () => {
       expect(await count(d1.db, 'SELECT max("seq") AS n FROM "_changes"')).toBe(before + 3);
     });
 
-    /** `db` with someone else's call made between this call's reads and its batch, `times` times. */
+    /** Whether a batch is a transaction's commit (its reads are SELECT batches of their own now). */
+    const writing = (statements: D1Statement[]) => statements.some((one) => !/^\s*select/iu.test(String((one as unknown as { statement?: unknown }).statement ?? "")));
+
+    /** `db` with someone else's call made between this call's reads and its commit, `times` times. */
     const racing = (db: D1, times: number, other: () => Promise<unknown>): D1 => {
       let left = times;
       return {
         prepare: (sql) => db.prepare(sql),
         exec: (sql) => db.exec(sql),
         batch: (async (statements: D1Statement[]) => {
-          if (left-- > 0) await other();
+          if (writing(statements) && left-- > 0) await other();
           return db.batch(statements);
         }) as D1["batch"],
       };
@@ -134,11 +137,21 @@ describe("the library, channels and groups on D1", () => {
         await d1.db.prepare(sql).bind(...bound).run();
       };
       let batches = 0;
-      const counting: D1 = { prepare: (sql) => d1.db.prepare(sql), exec: (sql) => d1.db.exec(sql), batch: (async (statements: D1Statement[]) => (batches++, d1.db.batch(statements))) as D1["batch"] };
+      const counting: D1 = { prepare: (sql) => d1.db.prepare(sql), exec: (sql) => d1.db.exec(sql), batch: (async (statements: D1Statement[]) => ((batches += writing(statements) ? 1 : 0), d1.db.batch(statements))) as D1["batch"] };
       const answer = await answerOf("edit:saveLibraryVersion", "mutation", ctxOf(racing(counting, 1, elsewhere)), { key: "skill:calm", name: "calm", text: "Breathe.", caller: TEACH });
       expect(answer).toEqual({ status: "success", value: { key: "skill:calm", n: 1, current: 1, made: true } });
       expect(batches).toBe(1);
       expect(n).toBe(1);
+    });
+
+    it("doesn't run a save again for another library item written beside it: only the rows it read count (#117)", async () => {
+      const save = (db: D1, key: string, text: string) => answerOf("edit:saveLibraryVersion", "mutation", ctxOf(db), { key, name: key.slice(key.indexOf(":") + 1), text, caller: TEACH });
+      let commits = 0;
+      const counting: D1 = { prepare: (sql) => d1.db.prepare(sql), exec: (sql) => d1.db.exec(sql), batch: (async (statements: D1Statement[]) => ((commits += writing(statements) ? 1 : 0), d1.db.batch(statements))) as D1["batch"] };
+      const answer = await save(racing(counting, 1, () => save(d1.db, "skill:beside-it", "theirs")), "skill:side-by-side", "mine");
+      expect(answer).toEqual({ status: "success", value: { key: "skill:side-by-side", n: 1, current: 1, made: true } });
+      expect(commits).toBe(1);
+      expect(await count(d1.db, 'SELECT count(*) AS n FROM "editLibrary" WHERE "key" IN (?, ?)', "skill:beside-it", "skill:side-by-side")).toBe(2);
     });
 
     it("keeps one time for the whole of a call, as Convex stops its clock: a channel, its grant's audit and its creation alike", async () => {
@@ -174,9 +187,9 @@ describe("the library, channels and groups on D1", () => {
       await d1.db.batch(rows);
       const before = await count(d1.db, 'SELECT max("seq") AS n FROM "_changes"');
       let sent = 0;
-      const counting: D1 = { prepare: (sql) => d1.db.prepare(sql), exec: (sql) => d1.db.exec(sql), batch: (async (statements: D1Statement[]) => ((sent += statements.length), d1.db.batch(statements))) as D1["batch"] };
+      const counting: D1 = { prepare: (sql) => d1.db.prepare(sql), exec: (sql) => d1.db.exec(sql), batch: (async (statements: D1Statement[]) => ((sent += writing(statements) ? statements.length : 0), d1.db.batch(statements))) as D1["batch"] };
       expect(await answerOf("edit:clearLibrary", "mutation", ctxOf(counting), {}, { internal: true })).toEqual({ status: "success", value: { removed: 2 } });
-      expect(sent).toBeLessThanOrEqual(1 + 3 + 1);
+      expect(sent).toBeLessThanOrEqual(3 + 3 + 1);
       expect(await count(d1.db, 'SELECT count(*) AS n FROM "editLibraryVersions"')).toBe(0);
       expect(await count(d1.db, 'SELECT count(*) AS n FROM "_changes" WHERE "seq" > ? AND "op" = ?', before, "delete")).toBe(242);
     });
@@ -184,7 +197,7 @@ describe("the library, channels and groups on D1", () => {
     it("writes nothing of a call that keeps losing, and says so", async () => {
       const save = (db: D1, text: string) => answerOf("edit:saveLibraryVersion", "mutation", ctxOf(db), { key: "skill:busy", name: "busy", text, caller: TEACH });
       let n = 0;
-      await expect(save(racing(d1.db, 100, () => save(d1.db, `theirs ${++n}`)), "mine")).rejects.toThrow(/integer overflow/);
+      await expect(save(racing(d1.db, 100, () => save(d1.db, `theirs ${++n}`)), "mine")).rejects.toThrow(/stale_read/);
       const texts = (await d1.db.prepare('SELECT "text" FROM "editLibraryVersions" WHERE "key" = ? ORDER BY "n"').bind("skill:busy").all<{ text: string }>()).results.map((row) => row.text);
       expect(texts).not.toContain("mine");
       expect(texts).toHaveLength(n);

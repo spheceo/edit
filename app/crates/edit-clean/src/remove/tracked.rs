@@ -54,6 +54,8 @@ pub struct TrackedMark {
     typical_match: f32,
     /// Learned well enough to undo: see-through, and taken out of its own crops.
     pub confident: bool,
+    /// Whether applying the mark below a pixel measured better than whole-pixel alignment.
+    subpixel: bool,
 }
 
 impl TrackedMark {
@@ -95,40 +97,76 @@ impl TrackedMark {
             detail: vec![],
             typical_match: 0.0,
             confident: false,
+            subpixel: false,
         };
         // First from the tight boxes alone (their mark is about where its box is), then every
         // crop lined up on what that learned, and again.
-        let tight: Vec<(&Frame, (isize, isize))> = crops
+        let as_float = |(x, y): (isize, isize)| (x as f32, y as f32);
+        let tight: Vec<(&Frame, (f32, f32))> = crops
             .iter()
             .filter(|c| c.2 <= base + tw.min(th) / 8)
-            .map(|c| (c.0, c.1))
+            .map(|c| (c.0, as_float(c.1)))
             .collect();
-        let mut lined: Vec<(&Frame, (isize, isize))> = if tight.len() >= MIN_CROPS {
+        let mut lined: Vec<(&Frame, (f32, f32))> = if tight.len() >= MIN_CROPS {
             tight
         } else {
-            crops.iter().map(|c| (c.0, c.1)).collect()
+            crops.iter().map(|c| (c.0, as_float(c.1))).collect()
         };
         for _ in 0..4 {
             mark.learn(&lined, w, h);
             lined = crops
                 .iter()
-                .map(|c| (c.0, mark.locate(c.0, c.1, c.2).map_or(c.1, |(o, _)| o)))
+                .map(|c| {
+                    (
+                        c.0,
+                        mark.locate_parts(c.0, c.1, c.2)
+                            .map_or(as_float(c.1), |(o, _, _, _, _)| (o.0 as f32, o.1 as f32)),
+                    )
+                })
                 .collect();
         }
         mark.learn(&lined, w, h);
-        // How well lined-up crops match, and whether undoing takes the mark out of them.
+        // How well lined-up crops match, and whether undoing takes the mark out of them. Learn
+        // at whole pixels first: that is the reliable alignment under compression noise. Then
+        // compare whole- and sub-pixel undoing and use the finer placement only when it really
+        // leaves less of the template, not merely because every noisy correlation peak bends a
+        // little (#80).
         let mut matches = vec![];
-        let (mut before, mut after) = (0f64, 0f64);
+        let mut before = 0f64;
         for &(f, o) in &lined {
-            let seen = mark.score(&detail_of(f), w, o);
+            let nearest = (o.0.round() as isize, o.1.round() as isize);
+            let seen = mark.score(&detail_of(f), w, nearest);
             matches.push(seen);
-            let mut g = f.clone();
-            mark.undo(&mut g, o);
             before += f64::from(seen.max(0.0));
-            after += f64::from(mark.score(&detail_of(&g), w, o).max(0.0));
         }
         matches.sort_by(f32::total_cmp);
         mark.typical_match = matches[matches.len() / 2];
+        let residual = |subpixel: bool| {
+            let mut total = 0f64;
+            for &(f, c_at, c_slack) in crops.iter() {
+                let precise = mark
+                    .locate_precise(f, c_at, c_slack)
+                    .map_or((c_at.0 as f32, c_at.1 as f32), |(o, _)| o);
+                let o = if subpixel {
+                    precise
+                } else {
+                    (precise.0.round(), precise.1.round())
+                };
+                let nearest = (o.0.round() as isize, o.1.round() as isize);
+                let mut g = (*f).clone();
+                mark.undo(&mut g, o);
+                total += f64::from(mark.score(&detail_of(&g), w, nearest).max(0.0));
+            }
+            total
+        };
+        let after_whole = residual(false);
+        let after_sub = residual(true);
+        let (after, subpixel) = if after_sub < after_whole * 0.9 {
+            (after_sub, true)
+        } else {
+            (after_whole, false)
+        };
+        mark.subpixel = subpixel;
         let mut sorted = mark.alpha.clone();
         sorted.sort_by(f32::total_cmp);
         let p90 = sorted[sorted.len() * 9 / 10];
@@ -142,7 +180,7 @@ impl TrackedMark {
     }
 
     /// Learn opacity and colour from the crops at `offsets`.
-    fn learn(&mut self, crops: &[(&Frame, (isize, isize))], w: usize, h: usize) {
+    fn learn(&mut self, crops: &[(&Frame, (f32, f32))], w: usize, h: usize) {
         let (tw, th) = (self.tw, self.th);
         let n = crops.len() as f32;
         let mut sum = vec![0f32; tw * th];
@@ -151,22 +189,25 @@ impl TrackedMark {
         let mut csum = vec![[0f32; 2]; tw * th];
         for &(f, (ox, oy)) in crops {
             for ty in 0..th {
-                let y = oy + ty as isize;
-                if y < 0 || y >= h as isize {
+                let y = oy + ty as f32;
+                if y < -0.5 || y >= h as f32 - 0.5 {
                     continue;
                 }
                 for tx in 0..tw {
-                    let x = ox + tx as isize;
-                    if x < 0 || x >= w as isize {
+                    let x = ox + tx as f32;
+                    if x < -0.5 || x >= w as f32 - 0.5 {
                         continue;
                     }
-                    let (x, y) = (x as usize, y as usize);
-                    let v = f32::from(f.y[y * w + x]);
+                    let v = sample_bilinear(&f.y, w, h, x, y);
                     let j = ty * tw + tx;
                     sum[j] += v;
                     sq[j] += v * v;
                     cnt[j] += 1.0;
-                    let c = (y / 2) * w + (x & !1);
+                    let (xi, yi) = (
+                        x.round().clamp(0.0, (w - 1) as f32) as usize,
+                        y.round().clamp(0.0, (h - 1) as f32) as usize,
+                    );
+                    let c = (yi / 2) * w + (xi & !1);
                     csum[j][0] += f32::from(f.uv[c]);
                     csum[j][1] += f32::from(f.uv[c + 1]);
                 }
@@ -321,13 +362,15 @@ impl TrackedMark {
         sxy / (sxx * syy).sqrt()
     }
 
-    /// Where the mark is in `f` within `search` of top-left `at`, and how well it matches.
-    fn locate(
+    /// The integer search's pieces, kept for sub-pixel refinement: best absolute top-left, its
+    /// score, the searched crop's detail, its width and its absolute origin.
+    #[allow(clippy::type_complexity)]
+    fn locate_parts(
         &self,
         f: &Frame,
         at: (isize, isize),
         search: usize,
-    ) -> Option<((isize, isize), f32)> {
+    ) -> Option<((isize, isize), f32, Vec<f32>, usize, (isize, isize))> {
         if self.detail.is_empty() {
             return None;
         }
@@ -374,24 +417,71 @@ impl TrackedMark {
                 }
             }
         }
-        Some(best)
+        Some((best.0, best.1, d, cw, (x0, y0)))
     }
 
-    /// Undo the mark in `f` with its top-left at `o`.
-    fn undo(&self, f: &mut Frame, o: (isize, isize)) {
+    /// Where the mark is, refined below a pixel by the correlation peak's curvature. A whole-pixel
+    /// offset leaves reverse-alpha unblending a few levels off on the mark's own pixels (#80); the
+    /// peak is near-quadratic within a pixel, so its neighbours place it to a fraction of one.
+    fn locate_precise(
+        &self,
+        f: &Frame,
+        at: (isize, isize),
+        search: usize,
+    ) -> Option<((f32, f32), f32)> {
+        let (best, score, detail, cw, origin) = self.locate_parts(f, at, search)?;
+        let at_score = |x: isize, y: isize| self.score(&detail, cw, (x - origin.0, y - origin.1));
+        let peak = |before: f32, centre: f32, after: f32| {
+            let denom = before - 2.0 * centre + after;
+            if denom.abs() < 1e-6 {
+                0.0
+            } else {
+                (0.5 * (before - after) / denom).clamp(-0.5, 0.5)
+            }
+        };
+        let dx = peak(
+            at_score(best.0 - 1, best.1),
+            score,
+            at_score(best.0 + 1, best.1),
+        );
+        let dy = peak(
+            at_score(best.0, best.1 - 1),
+            score,
+            at_score(best.0, best.1 + 1),
+        );
+        Some(((best.0 as f32 + dx, best.1 as f32 + dy), score))
+    }
+
+    /// Opacity at template coordinate `(x, y)`, linearly between its pixels.
+    fn alpha_at(&self, x: f32, y: f32) -> f32 {
+        if self.tw == 0 || self.th == 0 {
+            return 0.0;
+        }
+        if x < 0.0 || y < 0.0 || x > (self.tw - 1) as f32 || y > (self.th - 1) as f32 {
+            return 0.0;
+        }
+        let x = x.clamp(0.0, (self.tw - 1) as f32);
+        let y = y.clamp(0.0, (self.th - 1) as f32);
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(self.tw - 1), (y0 + 1).min(self.th - 1));
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let at = |xx: usize, yy: usize| self.alpha[yy * self.tw + xx];
+        let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+        let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+        top * (1.0 - fy) + bottom * fy
+    }
+
+    /// Undo the mark in `f` with its top-left at sub-pixel offset `o`.
+    fn undo(&self, f: &mut Frame, o: (f32, f32)) {
         let (w, h) = (f.w, f.h);
         let [cy, cu, cv] = self.colour;
-        for ty in 0..self.th {
-            let y = o.1 + ty as isize;
-            if y < 0 || y >= h as isize {
-                continue;
-            }
-            for tx in 0..self.tw {
-                let x = o.0 + tx as isize;
-                if x < 0 || x >= w as isize {
-                    continue;
-                }
-                let a = self.alpha[ty * self.tw + tx].min(MAX_ALPHA);
+        let x0 = (o.0.floor() as isize - 1).max(0);
+        let y0 = (o.1.floor() as isize - 1).max(0);
+        let x1 = ((o.0 + self.tw as f32).ceil() as isize + 1).min(w as isize);
+        let y1 = ((o.1 + self.th as f32).ceil() as isize + 1).min(h as isize);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let a = self.alpha_at(x as f32 - o.0, y as f32 - o.1).min(MAX_ALPHA);
                 if a <= 0.0 {
                     continue;
                 }
@@ -401,33 +491,34 @@ impl TrackedMark {
                     .clamp(0.0, 255.0) as u8;
             }
         }
-        // Chroma at half size: each pair's opacity is its 2×2 luma pixels' average.
-        for ty in (0..self.th).step_by(2) {
-            let y = o.1 + ty as isize;
-            if y < 0 || y + 1 >= h as isize || y % 2 != 0 {
-                continue;
-            }
-            for tx in (0..self.tw).step_by(2) {
-                let x = o.0 + tx as isize;
-                if x < 0 || x + 1 >= w as isize || x % 2 != 0 {
-                    continue;
+        // Chroma at half size: each pair's opacity is its 2×2 luma pixels' average, sampled at
+        // the same sub-pixel place rather than snapped to the nearest whole pixel.
+        let cx0 = (x0 & !1).max(0);
+        let cy0 = (y0 & !1).max(0);
+        let mut y = cy0;
+        while y < y1 {
+            let mut x = cx0;
+            while x < x1 {
+                if x + 1 < w as isize && y + 1 < h as isize {
+                    let a = (self.alpha_at(x as f32 - o.0, y as f32 - o.1)
+                        + self.alpha_at(x as f32 + 1.0 - o.0, y as f32 - o.1)
+                        + self.alpha_at(x as f32 - o.0, y as f32 + 1.0 - o.1)
+                        + self.alpha_at(x as f32 + 1.0 - o.0, y as f32 + 1.0 - o.1))
+                        / 4.0;
+                    let a = a.min(MAX_ALPHA);
+                    if a > 0.0 {
+                        let c = (y as usize / 2) * w + x as usize;
+                        f.uv[c] = ((f32::from(f.uv[c]) - a * cu) / (1.0 - a))
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        f.uv[c + 1] = ((f32::from(f.uv[c + 1]) - a * cv) / (1.0 - a))
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
                 }
-                let at = |dx: usize, dy: usize| {
-                    let (ax, ay) = ((tx + dx).min(self.tw - 1), (ty + dy).min(self.th - 1));
-                    self.alpha[ay * self.tw + ax]
-                };
-                let a = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.0).min(MAX_ALPHA);
-                if a <= 0.0 {
-                    continue;
-                }
-                let c = (y as usize / 2) * w + x as usize;
-                f.uv[c] = ((f32::from(f.uv[c]) - a * cu) / (1.0 - a))
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                f.uv[c + 1] = ((f32::from(f.uv[c + 1]) - a * cv) / (1.0 - a))
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
+                x += 2;
             }
+            y += 2;
         }
     }
 
@@ -456,7 +547,13 @@ impl TrackedMark {
     pub fn apply(&self, f: &mut Frame, bbox: Rect) -> bool {
         let base = search_base(self.tw, self.th);
         let search = slack(bbox, self.tw, self.th) + base;
-        let Some((o, sc)) = self.locate(f, centred(bbox, self.tw, self.th), search) else {
+        let at = centred(bbox, self.tw, self.th);
+        let Some((o, sc)) = (if self.subpixel {
+            self.locate_precise(f, at, search)
+        } else {
+            self.locate_parts(f, at, search)
+                .map(|(o, sc, _, _, _)| ((o.0 as f32, o.1 as f32), sc))
+        }) else {
             return false;
         };
         if sc < PRESENT * self.typical_match {
@@ -465,6 +562,22 @@ impl TrackedMark {
         self.undo(f, o);
         true
     }
+}
+
+/// Luma at fractional coordinate `(x, y)`, edges clamped.
+fn sample_bilinear(px: &[u8], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
+    let x = x.clamp(0.0, (w - 1) as f32);
+    let y = y.clamp(0.0, (h - 1) as f32);
+    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let at = |xx: usize, yy: usize| f32::from(px[yy * w + xx]);
+    let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+    let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+    top * (1.0 - fy) + bottom * fy
 }
 
 /// The average of `values` over the `keep` pixels within `r` of each pixel (`or` where none are).
@@ -557,4 +670,63 @@ fn detail_gray(g: &Gray) -> Vec<f32> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Time;
+
+    /// #80: reverse-alpha undo samples the learned opacity at the mark's fractional place, rather
+    /// than snapping it to the nearest pixel and leaving a one-pixel rim.
+    #[test]
+    fn subpixel_undo_uses_the_opacity_at_the_fractional_place() {
+        let (tw, th) = (8, 4);
+        let mut alpha = vec![0.0; tw * th];
+        for y in 0..th {
+            for x in 0..tw {
+                alpha[y * tw + x] = x as f32 / (tw - 1) as f32 * 0.4;
+            }
+        }
+        let mark = TrackedMark {
+            tw,
+            th,
+            alpha,
+            colour: [220.0, 128.0, 128.0],
+            detail: vec![],
+            typical_match: 1.0,
+            confident: true,
+            subpixel: true,
+        };
+        let (w, h) = (24, 16);
+        let mut f = Frame {
+            pts: Time {
+                value: 0,
+                scale: 1000,
+            },
+            w,
+            h,
+            y: vec![100; w * h],
+            uv: vec![128; w * h / 2],
+        };
+        let off = (10.5, 6.25);
+        let want = f.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let a = mark.alpha_at(x as f32 - off.0, y as f32 - off.1);
+                f.y[y * w + x] = (100.0 * (1.0 - a) + 220.0 * a).round() as u8;
+            }
+        }
+        mark.undo(&mut f, off);
+        let max_err =
+            f.y.iter()
+                .zip(&want.y)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+        assert!(
+            max_err <= 1,
+            "sub-pixel undo left luma residual up to {max_err}"
+        );
+    }
 }

@@ -214,6 +214,47 @@ fn a_caption_is_covered_from_its_first_frame_to_its_last() {
     }
 }
 
+/// #65/#69: the same words drifting across the frame are a moving logo, not scene text mixed into
+/// the whole-frame text selectors. The bottom captions beside them stay subtitles.
+#[test]
+fn a_drifting_repeated_mark_is_split_out_as_a_moving_logo() {
+    let frame = (960, 540);
+    let mut scans = vec![];
+    for k in 0..40 {
+        let t = k as f64 * 0.5;
+        let mut boxes = vec![];
+        // A compact watermark gliding right, then back: no overlap with itself at the next scan.
+        let x = 80 + (k * 19) % 520;
+        boxes.push(tb((x, 100, x + 96, 132), "ACME"));
+        // Ordinary centred captions below it.
+        if k % 8 < 6 {
+            boxes.push(tb((320, 450, 640, 488), ""));
+        }
+        scans.push((t, boxes));
+    }
+    let found = detect_text_with_options(&scans, 0.5, 20.0, frame, &[], &[]);
+    let moving: Vec<&Detection> = found
+        .iter()
+        .filter(|d| d.kind == Kind::MovingLogo)
+        .collect();
+    assert_eq!(moving.len(), 1, "{found:#?}");
+    assert!(!moving[0].spans.is_empty());
+    assert!(
+        moving[0].bbox.2 - moving[0].bbox.0 > 200,
+        "the moving logo's box should cover its path: {:?}",
+        moving[0].bbox
+    );
+    assert_eq!(
+        found.iter().filter(|d| d.kind == Kind::Subs).count(),
+        1,
+        "{found:#?}"
+    );
+    assert!(
+        !found.iter().any(|d| d.kind == Kind::Text && d.bbox.1 < 200),
+        "the drifting mark must not be dumped into scene text: {found:#?}"
+    );
+}
+
 /// #69: one `text1` held subtitles, a logo, a hoodie, name bars and a nameplate, so the scene's
 /// text couldn't be kept without dropping the subtitles.
 #[test]
@@ -439,6 +480,7 @@ fn manual(
         method,
         id: None,
         subs: false,
+        track: false,
     }
 }
 

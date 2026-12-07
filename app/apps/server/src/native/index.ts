@@ -98,7 +98,7 @@ export interface CleanSpan {
 }
 
 export interface CleanDetection {
-  kind: "logo" | "subs" | "text";
+  kind: "logo" | "moving_logo" | "subs" | "text";
   id: string;
   hash: string;
   text: string;
@@ -140,6 +140,8 @@ export interface CleanCustomRegion {
   id?: string | null;
   /** Subtitles inside the box: its letters filled one by one, as a detected subtitle span's (#70). */
   subs?: boolean;
+  /** A moving-logo seed: the box as it is at start, followed through the video into timed boxes (#65). */
+  track?: boolean;
 }
 
 export interface CleanRemoveOptions {

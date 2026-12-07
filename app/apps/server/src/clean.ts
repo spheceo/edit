@@ -216,11 +216,15 @@ export function parseRangeSpec(raw: string): CleanRangeOverride {
 export function parseCustomRegionSpec(raw: string): CleanCustomRegion {
   let lhs = raw.trim();
   let method: CleanMethod | null = null;
-  // `=subs`: subtitles in the box, their letters filled one by one (#70; edit-clean `parse_custom_region`).
+  // `=subs`: subtitles in the box, their letters filled one by one (#70); `=track`: the box as
+  // the moving logo is at its time, followed through the video into timed boxes (#65).
   let subs = false;
+  let track = false;
   const eq = lhs.lastIndexOf("=");
   if (eq >= 0) {
-    if (lhs.slice(eq + 1).trim().toLowerCase() === "subs") subs = true;
+    const suffix = lhs.slice(eq + 1).trim().toLowerCase();
+    if (suffix === "subs") subs = true;
+    else if (suffix === "track") track = true;
     else method = parseCleanMethod(lhs.slice(eq + 1));
     lhs = lhs.slice(0, eq).trim();
   }
@@ -231,14 +235,18 @@ export function parseCustomRegionSpec(raw: string): CleanCustomRegion {
     const span = lhs.slice(at + 1).trim();
     lhs = lhs.slice(0, at).trim();
     const dash = span.indexOf("-");
-    if (dash < 0) throw new Error(`invalid time span '${span}' in custom region '${raw}'`);
-    start = parseTimeSpec(span.slice(0, dash));
-    end = parseTimeSpec(span.slice(dash + 1));
-    if (end <= start) throw new Error(`custom region end must be after start in '${raw}'`);
+    if (dash < 0) {
+      if (!track) throw new Error(`invalid time span '${span}' in custom region '${raw}'`);
+      start = parseTimeSpec(span);
+    } else {
+      start = parseTimeSpec(span.slice(0, dash));
+      end = parseTimeSpec(span.slice(dash + 1));
+      if (end <= start) throw new Error(`custom region end must be after start in '${raw}'`);
+    }
   }
   const nums = lhs.split(",").map((p) => Number(p.trim()));
   if (nums.length !== 4 || nums.some((n) => !Number.isFinite(n)) || nums[2]! <= nums[0]! || nums[3]! <= nums[1]!) {
-    throw new Error(`invalid box '${raw}' (expected x0,y0,x1,y1[@start-end][=method|=subs])`);
+    throw new Error(`invalid box '${raw}' (expected x0,y0,x1,y1[@start-end][=method|=subs|=track])`);
   }
   return {
     bbox: [nums[0]!, nums[1]!, nums[2]!, nums[3]!],
@@ -246,6 +254,7 @@ export function parseCustomRegionSpec(raw: string): CleanCustomRegion {
     ...(end !== null ? { end } : {}),
     ...(method !== null ? { method } : {}),
     ...(subs ? { subs } : {}),
+    ...(track ? { track } : {}),
   };
 }
 

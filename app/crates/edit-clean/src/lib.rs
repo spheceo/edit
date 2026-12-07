@@ -431,6 +431,7 @@ mod tests {
             method: None,
             id: None,
             subs: false,
+            track: false,
         };
         // Like / Share / Subscribe, one box each, and a box elsewhere at another time.
         let opts = RemoveOptions {
@@ -453,6 +454,7 @@ mod tests {
                 method: None,
                 id: None,
                 subs: false,
+                track: false,
             })
             .collect();
         tracked.push(CustomRegion {
@@ -462,6 +464,7 @@ mod tests {
             method: None,
             id: None,
             subs: false,
+            track: false,
         });
         let opts2 = RemoveOptions {
             custom_regions: tracked,
@@ -480,6 +483,7 @@ mod tests {
                     method: None,
                     id: None,
                     subs: false,
+                    track: false,
                 },
             ],
             ..RemoveOptions::default()

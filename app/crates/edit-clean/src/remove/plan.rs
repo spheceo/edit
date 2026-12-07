@@ -14,7 +14,7 @@ use std::str::FromStr;
 /// (letters, kept scenes, hand boxes) went out without it, and pieces nightly-113 had left
 /// untouched came back in nightly-115's cleans (5z2se m9, 260 s). 8 (Dec 5): hand boxes over a
 /// see-through mark are undone (`remove/tracked.rs`), `math` on a hand box is no longer a no-op.
-pub const CHUNK_VERSION: u32 = 8;
+pub const CHUNK_VERSION: u32 = 9;
 
 use serde::{Deserialize, Serialize};
 
@@ -242,6 +242,10 @@ pub struct CustomRegion {
     /// over them left a soft blurred band.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub subs: bool,
+    /// A moving logo seed (`=track`, or `--track`): the box as it is at `start` (0 without one),
+    /// followed through the video and replaced by timed boxes before removal (#65).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub track: bool,
 }
 
 impl CustomRegion {
@@ -319,36 +323,45 @@ impl CustomRegion {
             },
         );
         format!(
-            "{:.4},{:.4},{:.4},{:.4}@{s}-{e}={m}{}",
+            "{:.4},{:.4},{:.4},{:.4}@{s}-{e}={m}{}{}",
             self.bbox[0],
             self.bbox[1],
             self.bbox[2],
             self.bbox[3],
-            if self.subs { ",subs" } else { "" }
+            if self.subs { ",subs" } else { "" },
+            if self.track { ",track" } else { "" }
         )
     }
 }
 
-/// Parse a custom region spec: `x0,y0,x1,y1[@<start>-<end>][=<method>|=subs]`
-/// (e.g. `100,800,600,900@0:48-0:55=smooth`, `0.1,0.8,0.9,0.95=inpaint`, or `…@1:02-1:05=subs`
-/// for subtitles filled letter by letter, #70).
+/// Parse a custom region spec: `x0,y0,x1,y1[@<start>-<end>][=<method>|=subs|=track]`
+/// (e.g. `100,800,600,900@0:48-0:55=smooth`, `0.1,0.8,0.9,0.95=inpaint`, `…@1:02-1:05=subs`
+/// for subtitles filled letter by letter, #70, or `…@1:02=track` / `…@1:02-2:00=track` for a
+/// moving logo seed, #65). A track with one time follows the whole video from that seed; with a
+/// span it seeds at the span's start and follows it to the span's end.
 pub fn parse_custom_region(raw: &str) -> std::result::Result<CustomRegion, String> {
-    let (lhs, method, subs) = match raw.rsplit_once('=') {
-        Some((l, m)) if m.trim().eq_ignore_ascii_case("subs") => (l.trim(), None, true),
-        Some((l, m)) => (l.trim(), Some(m.parse::<Method>()?), false),
-        None => (raw.trim(), None, false),
+    let (lhs, method, subs, track) = match raw.rsplit_once('=') {
+        Some((l, m)) if m.trim().eq_ignore_ascii_case("subs") => (l.trim(), None, true, false),
+        Some((l, m)) if m.trim().eq_ignore_ascii_case("track") => (l.trim(), None, false, true),
+        Some((l, m)) => (l.trim(), Some(m.parse::<Method>()?), false, false),
+        None => (raw.trim(), None, false, false),
     };
     let (coords_str, start, end) = match lhs.split_once('@') {
         Some((c, span)) => {
-            let (s_str, e_str) = span
-                .split_once('-')
-                .ok_or_else(|| format!("invalid time span '{span}' in custom region '{raw}'"))?;
-            let s = parse_time(s_str)?;
-            let e = parse_time(e_str)?;
-            if e <= s {
-                return Err(format!("custom region end must be after start in '{raw}'"));
+            if let Some((s_str, e_str)) = span.split_once('-') {
+                let s = parse_time(s_str)?;
+                let e = parse_time(e_str)?;
+                if e <= s {
+                    return Err(format!("custom region end must be after start in '{raw}'"));
+                }
+                (c.trim(), Some(s), Some(e))
+            } else if track {
+                (c.trim(), Some(parse_time(span)?), None)
+            } else {
+                return Err(format!(
+                    "invalid time span '{span}' in custom region '{raw}'"
+                ));
             }
-            (c.trim(), Some(s), Some(e))
         }
         None => (lhs, None, None),
     };
@@ -380,6 +393,7 @@ pub fn parse_custom_region(raw: &str) -> std::result::Result<CustomRegion, Strin
         method,
         id: None,
         subs,
+        track,
     })
 }
 
@@ -810,6 +824,15 @@ mod tests {
         assert!(r2.selector.is_none());
         assert!(r2.end.is_infinite());
         assert_eq!(r2.method, Method::Smooth);
+
+        let seed = parse_custom_region("0.1,0.2,0.3,0.4@1:02=track").unwrap();
+        assert!(seed.track);
+        assert_eq!(seed.start, Some(62.0));
+        assert_eq!(seed.end, None);
+        let ranged = parse_custom_region("10,20,30,40@1:02-2:00=track").unwrap();
+        assert!(ranged.track);
+        assert_eq!(ranged.end, Some(120.0));
+        assert!(parse_custom_region("10,20,30,40@1:02").is_err());
     }
 
     #[test]

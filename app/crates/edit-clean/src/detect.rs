@@ -28,6 +28,8 @@ use crate::{Frame, Gray, Result};
 pub enum Kind {
     /// Watermarks and channel logos: static for the whole video.
     Logo,
+    /// A watermark or channel logo that moves across the frame, timed box by timed box.
+    MovingLogo,
     /// Subtitles and captions.
     Subs,
     /// Other on-screen text.
@@ -35,10 +37,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Canonical lowercase label (`"logo"`, `"subs"`, `"text"`).
+    /// Canonical lowercase label (`"logo"`, `"moving_logo"`, `"subs"`, `"text"`).
     pub fn label(self) -> &'static str {
         match self {
             Kind::Logo => "logo",
+            Kind::MovingLogo => "moving_logo",
             Kind::Subs => "subs",
             Kind::Text => "text",
         }
@@ -1280,13 +1283,15 @@ pub fn detect_text_with_options(
     struct Open {
         span: Span,
         last: Rect,
+        text: String,
+        moved: bool,
         seen: usize,
         missed: usize,
     }
     let mut open: Vec<Open> = vec![];
-    let mut spans: Vec<(Span, usize)> = vec![];
+    let mut spans: Vec<(Span, usize, bool)> = vec![];
     for (t, boxes) in scans {
-        let mut frame_rects: Vec<Rect> = Vec::with_capacity(boxes.len());
+        let mut frame_rects: Vec<(Rect, String)> = Vec::with_capacity(boxes.len());
         let stamps = camera_stamp_lines(boxes, frame);
         for (b, stamp) in boxes.iter().zip(stamps) {
             let bb = (b.x0, b.y0, b.x1, b.y1);
@@ -1296,19 +1301,69 @@ pub fn detect_text_with_options(
             {
                 continue;
             }
-            frame_rects.push(bb);
+            frame_rects.push((bb, b.text.clone()));
         }
         // Merge stacked/adjacent subtitle lines on the same frame in the bottom subtitle band,
         // without crossing into any ignored camera stamp (e.g. bottom-left GPS coordinates).
-        let merged_rects = merge_same_frame_subtitles(frame_rects, frame, ignored);
+        let merged_rects = merge_same_frame_subtitles(
+            frame_rects.iter().map(|(r, _)| *r).collect(),
+            frame,
+            ignored,
+        );
+        let words = |bb: Rect| {
+            frame_rects
+                .iter()
+                .find(|(r, _)| *r == bb)
+                .map(|(_, text)| text.clone())
+                .unwrap_or_default()
+        };
+        let letters_of = |text: &str| {
+            text.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        };
+        // A watermark drifting between scans no longer overlaps itself, but it is still the same
+        // words at the same size. Follow it by OCR text and dimensions; scene text in two places
+        // does not become one span because equal words on a shirt/sign rarely repeat as one compact
+        // moving box, and static text still prefers the overlap match above.
+        let moving_match = |o: &Open, bb: Rect, text: &str| {
+            let a = letters_of(&o.text);
+            let b = letters_of(text);
+            if a.len() < 3 || b.len() < 3 || !(a == b || a.contains(&b) || b.contains(&a)) {
+                return false;
+            }
+            let (aw, ah) = (o.last.2 - o.last.0, o.last.3 - o.last.1);
+            let (bw, bh) = (bb.2 - bb.0, bb.3 - bb.1);
+            aw.abs_diff(bw) * 5 <= aw.max(bw)
+                && ah.abs_diff(bh) * 5 <= ah.max(bh)
+                && (o.last.0 + o.last.2).abs_diff(bb.0 + bb.2) / 2 <= frame.0 / 4
+                && (o.last.1 + o.last.3).abs_diff(bb.1 + bb.3) / 2 <= frame.1 / 4
+        };
 
         let mut next: Vec<Open> = vec![];
         for bb in merged_rects {
-            match open.iter().position(|o| same(o.last, bb)) {
+            let text = words(bb);
+            match open
+                .iter()
+                .position(|o| same(o.last, bb) || moving_match(o, bb, &text))
+            {
                 Some(k) => {
                     let mut o = open.swap_remove(k);
-                    (o.span.end, o.span.bbox, o.last, o.seen, o.missed) =
-                        (*t, union(o.span.bbox, bb), bb, o.seen + 1, 0);
+                    let centre_move = (o.last.0 + o.last.2).abs_diff(bb.0 + bb.2) / 2
+                        + (o.last.1 + o.last.3).abs_diff(bb.1 + bb.3) / 2;
+                    let drifting = centre_move > 2 || !same(o.last, bb);
+                    (o.span.end, o.span.bbox, o.last, o.moved, o.seen, o.missed) = (
+                        *t,
+                        union(o.span.bbox, bb),
+                        bb,
+                        o.moved || drifting,
+                        o.seen + 1,
+                        0,
+                    );
+                    if !text.is_empty() {
+                        o.text = text.clone();
+                    }
                     next.push(o);
                 }
                 None => next.push(Open {
@@ -1318,6 +1373,8 @@ pub fn detect_text_with_options(
                         bbox: bb,
                     },
                     last: bb,
+                    text,
+                    moved: false,
                     seen: 1,
                     missed: 0,
                 }),
@@ -1328,12 +1385,12 @@ pub fn detect_text_with_options(
                 o.missed = 1;
                 next.push(o);
             } else {
-                spans.push((o.span, o.seen));
+                spans.push((o.span, o.seen, o.moved));
             }
         }
         open = next;
     }
-    spans.extend(open.drain(..).map(|o| (o.span, o.seen)));
+    spans.extend(open.drain(..).map(|o| (o.span, o.seen, o.moved)));
     let total = scans.len().max(1) as f64;
     let max_end = if duration.is_finite() && duration > 0.0 {
         duration
@@ -1352,8 +1409,8 @@ pub fn detect_text_with_options(
     };
     // Keep spans that come and go, OR bottom-band subtitles (which can stay on screen almost
     // continuously on short clips while the words keep changing).
-    spans.retain(|(s, n)| (*n as f64) < TRANSIENT_SHARE * total || is_bottom_sub(s.bbox));
-    let (long, brief): (Vec<_>, Vec<_>) = spans.into_iter().partition(|(s, n)| {
+    spans.retain(|(s, n, _)| (*n as f64) < TRANSIENT_SHARE * total || is_bottom_sub(s.bbox));
+    let (long, brief): (Vec<_>, Vec<_>) = spans.into_iter().partition(|(s, n, _)| {
         let min_req = if is_bottom_sub(s.bbox) {
             MIN_SUB_SCANS
         } else {
@@ -1384,18 +1441,23 @@ pub fn detect_text_with_options(
         let shared = area((a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3)));
         centred || shared >= 0.5 * area(a).min(area(b))
     };
-    let mut groups: Vec<(Rect, Vec<Span>)> = vec![];
-    for (s, _) in long {
+    let mut groups: Vec<(Rect, Vec<Span>, bool)> = vec![];
+    let (moving_long, still_long): (Vec<_>, Vec<_>) =
+        long.into_iter().partition(|(_, _, moved)| *moved);
+    for (s, _, _) in moving_long {
+        groups.push((s.bbox, vec![widen(s)], true));
+    }
+    for (s, _, _) in still_long {
         let s = widen(s);
         let joins: Vec<usize> = (0..groups.len())
-            .filter(|&g| groups[g].1.iter().any(|o| same_line(o.bbox, s.bbox)))
+            .filter(|&g| !groups[g].2 && groups[g].1.iter().any(|o| same_line(o.bbox, s.bbox)))
             .collect();
         match joins.split_first() {
-            None => groups.push((s.bbox, vec![s])),
+            None => groups.push((s.bbox, vec![s], false)),
             Some((&first, rest)) => {
                 // Spans it bridges are one detection from now on.
                 for &g in rest.iter().rev() {
-                    let (area, spans) = groups.swap_remove(g);
+                    let (area, spans, _) = groups.swap_remove(g);
                     groups[first].0 = union(groups[first].0, area);
                     groups[first].1.extend(spans);
                 }
@@ -1407,29 +1469,35 @@ pub fn detect_text_with_options(
     // A brief blip inside or vertically adjacent to an established subtitle group is that
     // subtitle too (e.g. a quick 1-second 3rd line), not background texture.
     let sub_pad = (frame.1 / 18).max(20);
-    for (s, _) in brief {
+    for (s, _, moved) in brief {
+        if moved {
+            groups.push((s.bbox, vec![widen(s)], true));
+            continue;
+        }
         let expanded = (
             s.bbox.0,
             s.bbox.1.saturating_sub(sub_pad),
             s.bbox.2,
             (s.bbox.3 + sub_pad).min(frame.1),
         );
-        if let Some(g) = groups.iter_mut().find(|(_, spans)| {
-            spans.iter().any(|o| {
-                same_line(o.bbox, s.bbox) || (is_bottom_sub(s.bbox) && overlaps(o.bbox, expanded))
-            })
+        if let Some(g) = groups.iter_mut().find(|(_, spans, moving)| {
+            !*moving
+                && spans.iter().any(|o| {
+                    same_line(o.bbox, s.bbox)
+                        || (is_bottom_sub(s.bbox) && overlaps(o.bbox, expanded))
+                })
         }) {
             g.0 = union(g.0, s.bbox);
             g.1.push(widen(s));
         }
     }
-    for (_, spans) in &mut groups {
+    for (_, spans, _) in &mut groups {
         spans.sort_by(|a, b| a.start.total_cmp(&b.start));
     }
     groups.sort_by(|a, b| a.1[0].start.total_cmp(&b.1[0].start));
 
     let mut detections: Vec<Detection> = vec![];
-    for (area, spans) in groups {
+    for (area, spans, moving) in groups {
         // Subtitles: the low band, or a line that keeps coming back centred across the frame
         // wherever it sits (captions placed mid-frame); anything else is text in the scene, a
         // name bar or a sign, kept apart so it can be kept (#69).
@@ -1441,7 +1509,9 @@ pub fn detect_text_with_options(
         let offset = offsets[offsets.len() / 2];
         let centred_line = spans.len() >= 3 && offset * 100 <= frame.0 * 6;
         let low_band = (area.1 + area.3) / 2 > frame.1 * 2 / 3 && offset * 100 <= frame.0 * 20;
-        let kind = if low_band || centred_line {
+        let kind = if moving {
+            Kind::MovingLogo
+        } else if low_band || centred_line {
             Kind::Subs
         } else {
             Kind::Text

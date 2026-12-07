@@ -18,8 +18,8 @@ use crate::remove::still::{is_cut_between, Still};
 use crate::remove::TrackedMark;
 use crate::{
     smooth_fill_region, smooth_fill_temporal, texture_fill_region, texture_fill_temporal,
-    Detection, Frame, Gray, Method, RemovePlan, Remover, Result, SmoothOptions, SmoothRemover,
-    Subtitles,
+    Detection, Frame, Gray, Kind, Method, RemovePlan, Remover, Result, SmoothOptions,
+    SmoothRemover, Subtitles,
 };
 
 /// Number of ready frames accumulated per batched GPU inpaint submission (`push_batched`).
@@ -251,7 +251,7 @@ pub struct FramePipeline {
     /// Per mark (by its first detection), its boxes in time order: (start, end, detection), so
     /// a frame between two boxes is undone once (both were on there, `SPAN_MARGIN` either side,
     /// and undoing it twice left the mark dark at every box's change).
-    tracked_boxes: HashMap<usize, Vec<(f64, f64, usize)>>,
+    tracked_boxes: HashMap<usize, Vec<(f64, f64, usize, Rect)>>,
     /// Per-detection pure smooth remover (reused for causal in-place `Method::Smooth`).
     smooth_removers: Vec<Option<SmoothRemover>>,
     /// Per-detection texture-preserving remover (reused for causal in-place `Method::Texture`).
@@ -347,7 +347,7 @@ impl FramePipeline {
             gap <= 1.0 && together <= 0.5 * shorter && near
         };
         for (idx, d) in selected.iter().enumerate() {
-            if !d.manual || d.spans.is_empty() {
+            if !(d.manual || d.kind == Kind::MovingLogo) || d.spans.is_empty() {
                 continue;
             }
             let d = d.at_size(frame_size);
@@ -357,8 +357,11 @@ impl FramePipeline {
             if !matches!(wanted, Method::Math | Method::Auto) {
                 continue;
             }
-            // Its own boxes, not the overlapping ones `share_overlaps` lent it.
-            let own_w = own.bbox.2 - own.bbox.0;
+            // Its own boxes, not the overlapping ones `share_overlaps` lent it. A detected
+            // moving logo is one detection of many spans; a hand track is usually one span a box.
+            let mut widths: Vec<usize> = d.spans.iter().map(|s| s.bbox.2 - s.bbox.0).collect();
+            widths.sort_unstable();
+            let own_w = widths[widths.len() / 2].max(1);
             let boxes: Vec<(f64, f64, Rect)> = d
                 .spans
                 .iter()
@@ -407,11 +410,11 @@ impl FramePipeline {
             let first = (0..idx)
                 .find(|&j| tracked[j].as_ref().is_some_and(|m| Arc::ptr_eq(m, mark)))
                 .unwrap_or(idx);
-            if let Some(own) = self.detections[idx].spans.first() {
+            for own in &self.detections[idx].spans {
                 self.tracked_boxes
                     .entry(first)
                     .or_default()
-                    .push((own.start, own.end, idx));
+                    .push((own.start, own.end, idx, own.bbox));
             }
         }
         for boxes in self.tracked_boxes.values_mut() {
@@ -1416,14 +1419,15 @@ impl FramePipeline {
                         .iter()
                         .find(|b| b.0 - SPAN_MARGIN <= t && t <= b.1 + SPAN_MARGIN)
                 })
-                .map(|b| b.2)
+                .map(|b| (b.2, b.3))
         });
-        if owner != Some(idx) {
+        let Some((owner_idx, bbox)) = owner else {
+            return;
+        };
+        if owner_idx != idx {
             return;
         }
-        if let Some(own) = d.spans.first() {
-            mark.apply(frame, span_box(own.bbox, d.frame, frame.w, frame.h));
-        }
+        mark.apply(frame, span_box(bbox, d.frame, frame.w, frame.h));
     }
 
     fn detection_may_use_math_subtitles(&self, idx: usize) -> bool {
@@ -3175,6 +3179,7 @@ mod tests {
                 method: None,
                 id: None,
                 subs: false,
+                track: false,
             }],
             ..Default::default()
         };

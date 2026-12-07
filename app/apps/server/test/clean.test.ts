@@ -53,6 +53,17 @@ test("clean option parsers match edit-clean CLI and MCP specs", () => {
     end: 55,
     method: "smooth",
   });
+  expect(parseCustomRegionSpec("0.1,0.1,0.2,0.18@1:02=track")).toEqual({
+    bbox: [0.1, 0.1, 0.2, 0.18],
+    start: 62,
+    track: true,
+  });
+  expect(parseCustomRegionSpec("0.1,0.1,0.2,0.18@1:02-2:00=track")).toEqual({
+    bbox: [0.1, 0.1, 0.2, 0.18],
+    start: 62,
+    end: 120,
+    track: true,
+  });
 });
 
 test("edit clean remove --add-file reads regions a line each or as JSON, and names the file and line of a bad one (#65)", () => {
@@ -74,6 +85,8 @@ test("edit clean remove --add-file reads regions a line each or as JSON, and nam
       { bbox: [0.3, 0.85, 0.7, 0.95], start: 48, end: 55, method: "texture", id: "subs" },
       { bbox: [0, 0, 0.1, 0.1] },
     ]);
+    fs.writeFileSync(json, JSON.stringify([{ box: [0.1, 0.1, 0.2, 0.18], start: "1:02", kind: "track", id: "arrestflix" }]));
+    expect(regionsFromFile(json)).toEqual([{ bbox: [0.1, 0.1, 0.2, 0.18], start: 62, track: true, id: "arrestflix" }]);
     fs.writeFileSync(json, '[\n  "0.1,0.1,0.2,0.15@1-2",\n  {"box": [0.3, 0.85, 0.7, 0.95],\n   "start": 5}\n]');
     expect(() => regionsFromFile(json)).toThrow(`${json}:3: needs both start and end`);
     fs.writeFileSync(txt, "# nothing yet\n\n");

@@ -453,7 +453,7 @@ fn detect_video_inner(
                         text_n += 1;
                         d.id = format!("text{text_n}");
                     }
-                    Kind::Logo => {}
+                    Kind::Logo | Kind::MovingLogo => {}
                 }
             }
         }
@@ -537,6 +537,250 @@ fn init_gpu_inpainter(
     }
 }
 
+/// Evenly spread `target` sample times over the active spans, as if the spans were one continuous
+/// piece of tape. A 5 s moving-mark track in a two-hour video then gets as many learning frames
+/// as a whole-video track instead of one or two of the 48 whole-video samples (#80).
+fn active_span_sample_times(spans: &[edit_clean::Span], target: usize) -> Vec<f64> {
+    let total: f64 = spans.iter().map(|s| s.end - s.start).sum();
+    if total <= 0.0 || target == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(target);
+    for k in 0..target {
+        let mut at = (k as f64 + 0.5) * total / target as f64;
+        for span in spans {
+            let len = span.end - span.start;
+            if at < len {
+                out.push((span.start + at).min(span.end - 0.001).max(span.start));
+                break;
+            }
+            at -= len;
+        }
+    }
+    out
+}
+
+/// A hand box's `[x0, y0, x1, y1]` in source pixels, whether it was given normalized or in pixels.
+fn custom_region_source_bbox(r: &edit_clean::CustomRegion, size: (u32, u32)) -> [f64; 4] {
+    let normalized = r.bbox.iter().all(|&v| (0.0..=1.0).contains(&v));
+    let (sx, sy) = if normalized {
+        (f64::from(size.0), f64::from(size.1))
+    } else {
+        (1.0, 1.0)
+    };
+    [
+        (r.bbox[0] * sx).clamp(0.0, f64::from(size.0)),
+        (r.bbox[1] * sy).clamp(0.0, f64::from(size.1)),
+        (r.bbox[2] * sx).clamp(0.0, f64::from(size.0)),
+        (r.bbox[3] * sy).clamp(0.0, f64::from(size.1)),
+    ]
+}
+
+/// Expand `=track` seed boxes into timed hand boxes with the engine's region tracker. One seed at
+/// one moment follows the mark backwards and forwards through fades, edges and bounces; long
+/// videos are chained in tracker's own 180 s passes, the last box of one pass seeding the next.
+/// The output is ordinary timed boxes, so removal, caching and the tracked translucent-mark
+/// learner all see exactly what a hand-drawn box list would have given them (#65).
+fn expand_track_seed_regions(
+    input: &Path,
+    options: &mut edit_clean::RemoveOptions,
+    size: (u32, u32),
+    fps: f64,
+    duration: f64,
+) -> Result<(), String> {
+    if !options.custom_regions.iter().any(|r| r.track) {
+        return Ok(());
+    }
+    const PASS: f64 = 179.0;
+    let mut plain = Vec::new();
+    let mut generated = Vec::new();
+    for seed in options.custom_regions.drain(..) {
+        if !seed.track {
+            plain.push(seed);
+            continue;
+        }
+        let seed_at = seed.start.unwrap_or(0.0).clamp(0.0, duration.max(0.0));
+        // With an explicit end, the span is also the range to clean. With one time only, that
+        // time is just where the box was drawn and the mark is followed through the whole video.
+        let range_start = if seed.end.is_some() { seed_at } else { 0.0 };
+        let range_end = seed.end.unwrap_or(duration).min(duration);
+        if range_end <= range_start {
+            return Err("track seed range ends before it starts".into());
+        }
+        if !(range_start..range_end).contains(&seed_at) {
+            return Err("track seed time is outside its range".into());
+        }
+        let first_pass = (range_start / PASS).floor() as usize;
+        let last_pass = ((range_end - 0.001).max(range_start) / PASS).floor() as usize;
+        let seed_pass = (seed_at / PASS).floor() as usize;
+        let region = custom_region_source_bbox(&seed, size);
+        let mut samples: Vec<crate::track::Sample> = Vec::new();
+        let mut anchors: HashMap<usize, crate::track::Anchor> = HashMap::new();
+        anchors.insert(
+            seed_pass,
+            crate::track::Anchor {
+                at: seed_at,
+                region,
+            },
+        );
+        let run_pass = |pass: usize,
+                        anchor: crate::track::Anchor|
+         -> Result<Vec<crate::track::Sample>, String> {
+            let from = (pass as f64 * PASS).max(range_start);
+            let to = ((pass + 1) as f64 * PASS).min(range_end);
+            if to <= from {
+                return Ok(Vec::new());
+            }
+            crate::track::track_anchors(input, size, fps, from, to, &[anchor])
+                .map(|tracked| tracked.samples)
+        };
+
+        // Outwards from the seed pass. Each next pass is seeded from the box closest to its
+        // boundary in the pass just tracked; backwards passes use the first box likewise.
+        for pass in seed_pass..=last_pass {
+            let Some(&anchor) = anchors.get(&pass) else {
+                continue;
+            };
+            let got = run_pass(pass, anchor)?;
+            if let Some(next) = got.last() {
+                anchors.insert(
+                    pass + 1,
+                    crate::track::Anchor {
+                        at: next.time,
+                        region: [
+                            next.x - next.width * 0.5,
+                            next.y - next.height * 0.5,
+                            next.x + next.width * 0.5,
+                            next.y + next.height * 0.5,
+                        ],
+                    },
+                );
+            }
+            if pass == seed_pass && pass > 0 {
+                if let Some(previous) = got.first() {
+                    anchors.insert(
+                        pass - 1,
+                        crate::track::Anchor {
+                            at: previous.time,
+                            region: [
+                                previous.x - previous.width * 0.5,
+                                previous.y - previous.height * 0.5,
+                                previous.x + previous.width * 0.5,
+                                previous.y + previous.height * 0.5,
+                            ],
+                        },
+                    );
+                }
+            }
+            samples.extend(got);
+        }
+        for pass in (first_pass..seed_pass).rev() {
+            let Some(&anchor) = anchors.get(&pass) else {
+                continue;
+            };
+            let got = run_pass(pass, anchor)?;
+            if let Some(previous) = got.first() {
+                if pass > 0 {
+                    anchors.insert(
+                        pass - 1,
+                        crate::track::Anchor {
+                            at: previous.time,
+                            region: [
+                                previous.x - previous.width * 0.5,
+                                previous.y - previous.height * 0.5,
+                                previous.x + previous.width * 0.5,
+                                previous.y + previous.height * 0.5,
+                            ],
+                        },
+                    );
+                }
+            }
+            samples.extend(got);
+        }
+        samples.sort_by(|a, b| a.time.total_cmp(&b.time));
+        samples.dedup_by(|a, b| (a.time - b.time).abs() < 0.001);
+        if samples.is_empty() {
+            return Err("track seed matched no frames".into());
+        }
+
+        // Timed boxes twice a second are close enough for a drifting logo without making
+        // thousands of chunks' worth of tiny spans on long videos.
+        let mut emitted: Vec<(f64, [f64; 4])> = Vec::new();
+        let mut last_t = f64::NEG_INFINITY;
+        for sample in samples {
+            if sample.time < range_start || sample.time >= range_end {
+                continue;
+            }
+            if sample.time - last_t < 0.45 && !emitted.is_empty() {
+                continue;
+            }
+            last_t = sample.time;
+            emitted.push((
+                sample.time,
+                [
+                    (sample.x - sample.width * 0.5).clamp(0.0, f64::from(size.0)),
+                    (sample.y - sample.height * 0.5).clamp(0.0, f64::from(size.1)),
+                    (sample.x + sample.width * 0.5).clamp(0.0, f64::from(size.0)),
+                    (sample.y + sample.height * 0.5).clamp(0.0, f64::from(size.1)),
+                ],
+            ));
+        }
+        for (k, (start, bbox)) in emitted.iter().enumerate() {
+            let end = emitted
+                .get(k + 1)
+                .map_or((start + 0.55).min(range_end), |(next, _)| {
+                    next.max(start + 0.05)
+                });
+            generated.push(edit_clean::CustomRegion {
+                bbox: *bbox,
+                start: Some(*start),
+                end: Some(end.min(range_end)),
+                method: seed.method,
+                id: seed.id.clone(),
+                subs: false,
+                track: false,
+            });
+        }
+    }
+    plain.extend(generated);
+    options.custom_regions = plain;
+    Ok(())
+}
+
+/// Times inside the boxes of moving see-through marks learned by `edit-clean`: hand boxes, and
+/// automatically split moving-logo detections. Only the spans whose method can use reverse-alpha
+/// unblending count.
+fn moving_mark_sample_times(selected: &[Detection], plan: &RemovePlan, duration: f64) -> Vec<f64> {
+    let mut times = Vec::new();
+    for (i, d) in selected.iter().enumerate() {
+        if !(d.manual || d.kind == edit_clean::Kind::MovingLogo) {
+            continue;
+        }
+        let spans: Vec<edit_clean::Span> = d
+            .spans
+            .iter()
+            .filter(|s| {
+                matches!(
+                    plan.method_at(i, d, (s.start + s.end) * 0.5),
+                    edit_clean::Method::Auto | edit_clean::Method::Math
+                )
+            })
+            .cloned()
+            .collect();
+        if spans.is_empty() {
+            continue;
+        }
+        times.extend(active_span_sample_times(&spans, STATIC_SAMPLES / 2));
+    }
+    times.retain(|t| *t >= 0.0 && *t < duration);
+    times.sort_by(|a, b| a.total_cmp(b));
+    times.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+    // Targeted accurate seeks cost more than the keyframe-only whole-video samples. Keep the
+    // total bounded even when several separate moving marks were boxed; one mark still gets 24.
+    times.truncate(STATIC_SAMPLES * 2);
+    times
+}
+
 /// Clean overlays/subtitles from `req.input` into `req.output` using per-chunk caching.
 pub fn clean_video(
     req: &CleanRequest,
@@ -577,8 +821,9 @@ fn clean_video_inner(
     };
     let base_progress = if req.detections.is_some() { 0.0 } else { 0.25 };
 
-    let (selected, plan) = req
-        .options
+    let mut options = req.options.clone();
+    expand_track_seed_regions(&req.input, &mut options, (src_w, src_h), fps, duration)?;
+    let (selected, plan) = options
         .resolve(&detections, (src_w as usize, src_h as usize))
         .map_err(|e| e.to_string())?;
     let loaded =
@@ -758,7 +1003,7 @@ fn clean_video_inner(
         })
     });
     let sample_frames = if need_samples {
-        if duration > 60.0 {
+        let mut frames = if duration > 60.0 {
             decode_nv12_seek_samples(
                 &req.input,
                 src_w as usize,
@@ -770,7 +1015,22 @@ fn clean_video_inner(
         } else {
             let s_fps = (STATIC_SAMPLES as f64 / duration).min(fps).max(0.05);
             decode_nv12_sampled(&req.input, src_w as usize, src_h as usize, s_fps, cancel)?
+        };
+        // Plus frames inside the tracked boxes' active times, accurately seeked: a short track
+        // in a long video can otherwise see none of the evenly spaced whole-video samples (#80).
+        let active_times = moving_mark_sample_times(&selected, &plan, duration);
+        if !active_times.is_empty() {
+            frames.extend(decode_nv12_at_times(
+                &req.input,
+                src_w as usize,
+                src_h as usize,
+                &active_times,
+                true,
+                cancel,
+            )?);
+            frames.sort_by_key(|f| (f.pts.value as f64 / f64::from(f.pts.scale) * 1000.0) as i64);
         }
+        frames
     } else {
         Vec::new()
     };
@@ -1920,14 +2180,30 @@ fn decode_nv12_seek_samples(
 ) -> Result<Vec<Frame>, String> {
     let n = count.max(2);
     let step = duration / n as f64;
-    let times: Vec<(usize, f64)> = (0..n)
-        .map(|i| {
-            (
-                i,
-                ((i as f64 + 0.5) * step).clamp(0.0, (duration - 0.1).max(0.0)),
-            )
-        })
+    let times: Vec<f64> = (0..n)
+        .map(|i| ((i as f64 + 0.5) * step).clamp(0.0, (duration - 0.1).max(0.0)))
         .collect();
+    decode_nv12_at_times(path, w, h, &times, false, cancel)
+}
+
+/// Decode one NV12 frame at each requested time. `accurate` costs the frames between a keyframe
+/// and the requested time, and is worth it for the short active span of a tracked moving mark:
+/// the nearest preceding keyframe can be outside the span entirely (#80).
+fn decode_nv12_at_times(
+    path: &Path,
+    w: usize,
+    h: usize,
+    sample_times: &[f64],
+    accurate: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Frame>, String> {
+    let times: Vec<(usize, f64)> = sample_times
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, t)| (i, t.max(0.0)))
+        .collect();
+    let n = times.len().max(1);
     let y_len = w * h;
     let uv_len = w * h / 2;
     let next = AtomicUsize::new(0);
@@ -1957,18 +2233,13 @@ fn decode_nv12_seek_samples(
                     // The keyframe at or before `t_s`, as it is: a sample needn't be exact, and an
                     // exact seek decodes up to a few hundred frames past it for each (48 of them
                     // were 4–5 s of a 4-minute 1080p clean, Dec 3).
-                    let Ok(spawned) = crate::util::ffmpeg_command()
-                        .args([
-                            "-hide_banner",
-                            "-loglevel",
-                            "error",
-                            "-skip_frame",
-                            "nokey",
-                            "-noaccurate_seek",
-                            "-ss",
-                            &format!("{t_s:.3}"),
-                            "-i",
-                        ])
+                    let mut cmd = crate::util::ffmpeg_command();
+                    cmd.args(["-hide_banner", "-loglevel", "error"]);
+                    if !accurate {
+                        cmd.args(["-skip_frame", "nokey", "-noaccurate_seek"]);
+                    }
+                    let Ok(spawned) = cmd
+                        .args(["-ss", &format!("{t_s:.3}"), "-i"])
                         .arg(path)
                         .args([
                             "-map",
@@ -2454,6 +2725,7 @@ mod tests {
                     method: Some(edit_clean::Method::Smooth),
                     id: None,
                     subs: false,
+                    track: false,
                 }],
                 threads: 1,
                 device: ComputeDevice::Cpu,
@@ -2599,5 +2871,29 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.starts_with("ffmpeg decode failed"), "{err}");
+    }
+
+    /// #80: active-time samples are spread over the track itself, however short it is in the video.
+    #[test]
+    fn active_span_samples_cover_a_short_track_evenly() {
+        let spans = vec![
+            edit_clean::Span {
+                start: 10.0,
+                end: 12.0,
+                bbox: (0, 0, 10, 10),
+            },
+            edit_clean::Span {
+                start: 50.0,
+                end: 53.0,
+                bbox: (0, 0, 10, 10),
+            },
+        ];
+        let times = active_span_sample_times(&spans, 10);
+        assert_eq!(times.len(), 10);
+        assert!(times
+            .iter()
+            .all(|&t| (10.0..12.0).contains(&t) || (50.0..53.0).contains(&t)));
+        assert_eq!(times.iter().filter(|&&t| t < 20.0).count(), 4);
+        assert_eq!(times.iter().filter(|&&t| t > 20.0).count(), 6);
     }
 }

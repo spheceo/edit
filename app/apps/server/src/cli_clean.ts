@@ -53,7 +53,9 @@ REMOVE FLAGS
   --use <sel:method>           Per-detection override (repeatable: logo:math, subs:texture)
   --range <[sel@]a-b=method>   Time-range override (repeatable: 0:48-0:55=smooth, subs1@0:50-0:55=keep)
   --add <box[@a-b][=method]>   Manual region (repeatable: 0.1,0.8,0.9,0.95@0:48-0:55=smooth);
-                               =subs for subtitles in it, filled letter by letter (0.1,0.8,0.9,0.95@1:02-1:05=subs)
+                               =subs for subtitles in it, filled letter by letter (0.1,0.8,0.9,0.95@1:02-1:05=subs);
+                               =track for a moving-logo seed (0.1,0.1,0.2,0.18@1:02=track)
+  --track <box[@a[-b]]>        Moving-logo seed, followed through the video into timed boxes
   --add-file <path>            Manual regions from a file (alias --boxes): one --add per line (# comments),
                                or a JSON array of them or of {box, start, end, method} objects
   --model <name|path>          Neural model name (a1-lumen) or .aksin file path
@@ -201,12 +203,13 @@ function regionOf(item: unknown): CleanCustomRegion {
   };
   const start = time(rec.start ?? rec.from, "start");
   const end = time(rec.end ?? rec.to, "end");
-  if ((start === null) !== (end === null)) throw new Error("needs both start and end, or neither");
+  if ((start === null) !== (end === null) && rec.kind !== "track") throw new Error("needs both start and end, or neither (a track may give start alone)");
   if (rec.method != null && typeof rec.method !== "string") throw new Error(`method is a name, got ${JSON.stringify(rec.method)}`);
-  if (rec.kind != null && rec.kind !== "subs") throw new Error(`kind is "subs" or left out, got ${JSON.stringify(rec.kind)}`);
+  if (rec.kind != null && rec.kind !== "subs" && rec.kind !== "track") throw new Error(`kind is "subs", "track" or left out, got ${JSON.stringify(rec.kind)}`);
   if (rec.kind === "subs" && rec.method != null) throw new Error('kind "subs" fills its letters as found subtitles are: no method with it');
-  const timed = start === null ? "" : `@${start}-${end}`;
-  const method = rec.kind === "subs" ? "=subs" : rec.method == null ? "" : `=${rec.method}`;
+  if (rec.kind === "track" && rec.method != null) throw new Error('kind "track" follows a moving logo: no method with it');
+  const timed = start === null ? "" : rec.kind === "track" && end === null ? `@${start}` : `@${start}-${end}`;
+  const method = rec.kind === "subs" ? "=subs" : rec.kind === "track" ? "=track" : rec.method == null ? "" : `=${rec.method}`;
   const region = parseCustomRegionSpec(`${box.map((n) => (typeof n === "number" || typeof n === "string" ? String(n) : "?")).join(",")}${timed}${method}`);
   return typeof rec.id === "string" ? { ...region, id: rec.id } : region;
 }
@@ -357,6 +360,9 @@ export async function run(args: string[]): Promise<void> {
       for (const part of splitComma(need(i++, a))) ranges.push(parseRangeSpec(part));
     } else if (a === "--add") {
       customRegions.push(parseCustomRegionSpec(need(i++, a)));
+    } else if (a === "--track") {
+      const spec = need(i++, a);
+      customRegions.push(parseCustomRegionSpec(spec.includes("=") ? spec : `${spec}=track`));
     } else if (a === "--add-file" || a === "--boxes") {
       customRegions.push(...regionsFromFile(need(i++, a)));
     } else if (a === "--subs-expand") {

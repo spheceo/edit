@@ -334,8 +334,9 @@ test("an export runs one at a time, tells clients how it goes, and only its file
     expect([busy.status, await busy.json()]).toEqual([400, { error: "updater.install is not available" }]);
     expect((await send(`/api/exports/file?path=${encodeURIComponent(path)}`)).status).toBe(404);
     while (app.exports.running()) await Bun.sleep(10);
-    // Its prep is said before the encode's progress (Nov 3: a share sat at 0% while it got ready).
+    // Queued on entry (#116), then prep is said before the encode's progress (Nov 3: a share sat at 0% while it got ready).
     expect(events.map((event) => [event.state, event.phase ?? null])).toEqual([
+      ["queued", null],
       ["running", "preparing the footage"],
       ["running", "starting the export"],
       ["running", null],

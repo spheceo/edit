@@ -368,7 +368,9 @@ function liveOr404(app: App, id: string) {
 function health({ app }: Context): Response {
   let busy: string[] = [];
   try {
-    busy = remoteActions.busyWith(app);
+    // No disk here (`table` false): health is the answer a watcher uses to know the one server thread is alive,
+    // even while startup and the job table are being read. Work registered in memory is still named.
+    busy = remoteActions.busyWith(app, true, false);
   } catch {
     // A test's stubbed services: nothing of theirs is running.
   }

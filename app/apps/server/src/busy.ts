@@ -161,16 +161,18 @@ const WORDS: Record<jobs.Kind, string> = {
  * agent turn, Claude on a thumbnail or an idea, a fix, an effect's render. Work waiting in the
  * job table for its next try isn't running: nothing is cut off by a restart, and the Mac may sleep.
  */
-export function runningNow(app: App, agentTurns = true): string[] {
+export function runningNow(app: App, agentTurns = true, table = true): string[] {
   let uploading = false;
   try {
     uploading = seams.drive.uploading();
   } catch (error) {
     if (!seams.isUnavailable(error)) throw error;
   }
-  const shares = jobs.list(app.store.home ?? null, "share").filter((job) => job.state === "running" || job.state === "queued").length;
+  const shares = table ? jobs.list(app.store.home ?? null, "share").filter((job) => job.state === "running" || job.state === "queued").length : 0;
   const agents = app.agents as { hasRunningTurns?: () => boolean; runningProjects?: () => string[] } | undefined;
-  const turns = agents?.hasRunningTurns?.() ?? (agents?.runningProjects?.().length ?? 0) > 0;
+  // The table-backed `hasRunningTurns` and script registry count work a restart cut short too; health asks with
+  // `table` false so it never reads that table, and names only work this run holds in memory.
+  const turns = table ? (agents?.hasRunningTurns?.() ?? (agents?.runningProjects?.().length ?? 0) > 0) : (agents?.runningProjects?.().length ?? 0) > 0;
   let exporting = false;
   let archiving = false;
   try {
@@ -184,7 +186,7 @@ export function runningNow(app: App, agentTurns = true): string[] {
     archiving ? "an export going up to the cloud" : "",
     shares > 0 ? (shares === 1 ? "a share" : `${shares} shares`) : "",
     uploading ? "an upload to Drive" : "",
-    (app.scripts as ScriptJobs | undefined)?.running?.() || importing() || importingNow() ? "a footage import" : "",
+    (table && (app.scripts as ScriptJobs | undefined)?.running?.()) || importing() || importingNow() ? "a footage import" : "",
     writerImports.anyImporting() ? "a script's import" : "",
     writerJobs.runningList().length > 0 ? "Claude on a script" : "",
     agentTurns && turns ? "an agent turn" : "",
@@ -196,7 +198,7 @@ export function runningNow(app: App, agentTurns = true): string[] {
   // resumer's to start): each module's own word above can miss a moment between its steps, and the table is the one
   // record (bad-day awake-and-busy, Nov 19: the share's full-quality file going up alone said nothing, and the Mac
   // could sleep mid-upload).
-  for (const job of jobs.list(app.store.home ?? null)) {
+  for (const job of table ? jobs.list(app.store.home ?? null) : []) {
     if (job.state !== "running" || job.updated_ms < STARTED_MS) continue;
     if (!agentTurns && (job.kind === "turn" || job.kind === "idea" || job.kind === "thumbnail")) continue;
     said.push(WORDS[job.kind]);
@@ -228,4 +230,4 @@ function safely(check: () => boolean): boolean {
 }
 
 /** What a restart would cut off now (`runningNow`): one list for everything that restarts Edit from afar. */
-export const busyWith = (app: App, agentTurns = true): string[] => runningNow(app, agentTurns);
+export const busyWith = (app: App, agentTurns = true, table = true): string[] => runningNow(app, agentTurns, table);

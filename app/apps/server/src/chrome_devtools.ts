@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
+import { takeBrowser, type BrowserLease } from "./browser_slots.ts";
 import * as diag from "./diag.ts";
 import * as frameCapture from "./frame_capture.ts";
 import * as gpuCard from "./gpu.ts";
@@ -50,6 +51,8 @@ export interface Opening {
   webkit?: boolean;
   /** Another process draws from the page too (a render's frames, frame_capture.ts): its Chrome gets a relay, and the page a `target`. */
   shared?: boolean;
+  /** The machine-wide browser lease `open` took (internal; webkit_page.ts releases it as its helper ends). */
+  browserLease?: BrowserLease;
 }
 
 /** Whether `gpu` asks draw on the graphics card at all: tests on CI's virtual Macs turn it off (test/setup.ts). */
@@ -490,30 +493,39 @@ function relayCommand(socket: string): string[] {
 }
 
 /** A Chrome with one blank page, ready for commands. */
-export async function open(opening: Opening): Promise<Page> {
-  // Linux's WebKit draws on the card whatever it's asked: only with a slot of the machine's (gpu.ts), else in Chrome,
-  // which draws on the CPU without one. A Mac's is free.
-  const onCard = opening.webkit === true && webkitHooks.wanted ? (process.platform === "linux" ? gpuCard.card(`WebKit: ${opening.what}`) : null) : null;
-  if (opening.webkit === true && webkitHooks.wanted && (process.platform !== "linux" || onCard !== null)) {
-    const binary = await webkit.helper();
-    if (binary !== null) {
-      try {
-        return await webkit.open(binary, opening, onCard);
-      } catch (error) {
-        diag.warn("webkit", `${diag.messageOf(error)}: drawn in Chrome instead`);
+export async function open(given: Opening): Promise<Page> {
+  // Every browser tree counts against the machine's one budget first (#94). The lease is released by the browser's
+  // exit path below (or WebKit's), never merely by a caller remembering to close its page.
+  const lease = await takeBrowser(given.what);
+  const opening: Opening = { ...given, browserLease: lease };
+  try {
+    // Linux's WebKit draws on the card whatever it's asked: only with a slot of the machine's (gpu.ts), else in Chrome,
+    // which draws on the CPU without one. A Mac's is free. `gpu: false` is a software render's second slot: the CPU there too.
+    const onCard = opening.webkit === true && opening.gpu === true && webkitHooks.wanted ? (process.platform === "linux" ? gpuCard.card(`WebKit: ${opening.what}`) : null) : null;
+    if (opening.webkit === true && webkitHooks.wanted && (process.platform !== "linux" || onCard !== null)) {
+      const binary = await webkit.helper();
+      if (binary !== null) {
+        try {
+          return await webkit.open(binary, opening, onCard);
+        } catch (error) {
+          diag.warn("webkit", `${diag.messageOf(error)}: drawn in Chrome instead`);
+        }
       }
     }
-  }
-  onCard?.release();
-  // A Chrome that didn't start goes, and another is started, once: Dec 4, #93, on a busy 32-core machine Chrome's first
-  // answers timed out (Target.getTargets, Target.attachToTarget) three times in five minutes, and each failed its
-  // render's try outright.
-  try {
-    return await chromeStarts.open(opening);
+    onCard?.release();
+    // A Chrome that didn't start goes, and another is started, once: Dec 4, #93, on a busy 32-core machine Chrome's first
+    // answers timed out (Target.getTargets, Target.attachToTarget) three times in five minutes, and each failed its
+    // render's try outright.
+    try {
+      return await chromeStarts.open(opening);
+    } catch (error) {
+      if (!/Chrome didn't start|Chrome has no page/u.test(diag.messageOf(error))) throw error;
+      diag.warn("chrome", `${diag.messageOf(error)} Starting another.`);
+      return chromeStarts.open(opening);
+    }
   } catch (error) {
-    if (!/Chrome didn't start|Chrome has no page/u.test(diag.messageOf(error))) throw error;
-    diag.warn("chrome", `${diag.messageOf(error)} Starting another.`);
-    return chromeStarts.open(opening);
+    lease.release();
+    throw error;
   }
 }
 
@@ -568,6 +580,7 @@ async function chromeOn(opening: Opening, card: gpuCard.Slot | null): Promise<Pa
   void child.exited.then(() => {
     started.delete(child);
     release();
+    opening.browserLease?.release();
   });
   // A page another process draws from (a render's, frame_capture.ts) is reached through a relay of its own, which
   // the capture connects to as well; any other through the pipe itself.

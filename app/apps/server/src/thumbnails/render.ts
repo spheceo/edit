@@ -10,6 +10,7 @@ import * as os from "node:os";
 import { HEIGHT, WIDTH, type Design } from "@edit/types/thumbnails";
 import { rendererSource } from "./renderer_source.ts" with { type: "macro" };
 
+import { takeBrowser, watchBrowser } from "../browser_slots.ts";
 import * as diag from "../diag.ts";
 import * as isolate from "../isolate.ts";
 import { join } from "../paths.ts";
@@ -188,7 +189,15 @@ async function launch(origin: string): Promise<Browser> {
     fs.rmSync(profile, { recursive: true, force: true });
     throw new Error("Drawing a thumbnail needs Chrome installed.");
   }
-  const child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdio: PIPE_STDIO });
+  const lease = await takeBrowser("Drawing a thumbnail");
+  let child: Bun.Subprocess;
+  try {
+    child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdio: PIPE_STDIO });
+  } catch (error) {
+    lease.release();
+    throw error;
+  }
+  watchBrowser(child, lease);
   watchPipes(child);
   started.add(child);
   void child.exited.then(() => started.delete(child));

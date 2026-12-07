@@ -3,6 +3,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import { join } from "./paths.ts";
+import { takeBrowser, watchBrowser } from "./browser_slots.ts";
 import { attach, chromeFonts, DEVTOOLS_PIPE, watchPipes, headlessCommand, PIPE_STDIO, type Page } from "./chrome_devtools.ts";
 import * as isolate from "./isolate.ts";
 
@@ -330,7 +331,15 @@ export async function capture(url: string, path: string, phrase = "", selector =
   const profile = fs.mkdtempSync(join(os.tmpdir(), "edit-evidence-"));
   const command = headlessCommand(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--mute-audio", "--hide-scrollbars", "--window-size=1920,1400", DEVTOOLS_PIPE, `--user-data-dir=${profile}`, "about:blank"]);
   if (command === null) { fs.rmSync(profile, { recursive: true, force: true }); throw new Error("evidence capture needs Chrome installed"); }
-  const child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdio: PIPE_STDIO });
+  const lease = await takeBrowser("Evidence capture");
+  let child: Bun.Subprocess;
+  try {
+    child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdio: PIPE_STDIO });
+  } catch (error) {
+    lease.release();
+    throw error;
+  }
+  watchBrowser(child, lease);
   watchPipes(child);
   let tab: Page | null = null;
   let pageLoaded: (() => void) | null = null;

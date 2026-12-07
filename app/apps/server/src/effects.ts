@@ -2121,6 +2121,30 @@ export function webkitDraws(dir: string, map: boolean): boolean {
   }
 }
 
+/** Code files that make the page's drawing GPU work rather than canvas/CPU work. */
+const GPU_DRAWING = /\b(?:webgl2?|experimental-webgl|webgpu)\b|edit-map\/map\.js|three(?:\.min)?\.js/iu;
+
+/**
+ * Whether `dir`'s page can be drawn with Chrome's software raster (`gpu: false`): never a map or a page whose code
+ * asks for WebGL/WebGPU/three.js. A 2D canvas page playing footage qualifies; on Linux those are Chrome's already
+ * (`webkitDraws`), and forcing software raster keeps them off the one graphics card whose driver hung under four
+ * GPU Chromes (#93).
+ */
+export function softwareDraws(dir: string, map: boolean): boolean {
+  if (map) return false;
+  try {
+    for (const entry of fs.readdirSync(dir, { recursive: true, encoding: "utf8" })) {
+      if (!/\.(?:html?|m?js|css)$/iu.test(entry)) continue;
+      const file = join(dir, entry);
+      if (fs.statSync(file).size > 2 * 2 ** 20) continue;
+      if (GPU_DRAWING.test(fs.readFileSync(file, "utf8"))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** How long an effect's code has to stay unchanged before it's rendered: the agent saves a page several times a minute while it works. */
 const SETTLE_MS = 6_000;
 const RENDER_PROFILE = "edit-effect-render-";
@@ -2556,14 +2580,19 @@ function failureOf(render: string): { said: string; told: string; kind: Failure 
  */
 const untold = new Map<string, string>();
 const settling = new Map<string, ReturnType<typeof setTimeout>>();
+/** Extra software-only render slots this machine can afford beside the GPU-capable one: multi-core and 16 GB or more. */
+export function softwareRenderSlots(machine: { cores: number; totalBytes: number } = { cores: os.cpus().length, totalBytes: os.totalmem() }): number {
+  return machine.cores >= 12 && machine.totalBytes >= 16 * 2 ** 30 ? 1 : 0;
+}
+
 /**
- * One render draws at a time, renders taking turns at a chunk's end (render_turns.ts). A turn is five minutes, so most
- * renders finish in theirs: at 30 s (Nov 26, mandalorian, five projects rendering) each drew a chunk or two, gave way,
- * waited some 23 min and loaded its pages again, and four compilations' 130 effects went at one or two a quarter hour.
- * A render an export or a tool waits on still goes ahead at the next chunk's end. On a Mac with one edit rendering it
- * changes nothing; with two, the other's next render starts at most five minutes later, or at once when it's waited on.
+ * One GPU-capable render draws at a time, renders taking turns at a chunk's end (render_turns.ts). A turn is five
+ * minutes, so most renders finish in theirs: at 30 s (Nov 26, mandalorian, five projects rendering) each drew a chunk
+ * or two, gave way, waited some 23 min and loaded its pages again, and four compilations' 130 effects went at one or
+ * two a quarter hour. A render an export or a tool waits on still goes ahead at the next chunk's end. On a machine
+ * with cores and memory to spare, one software-drawn render may draw beside it (`softwareRenderSlots`).
  */
-export const turnHooks: TurnHooks = { sliceMs: 5 * 60_000, ageMs: 5 * 60_000, now: () => Date.now() };
+export const turnHooks: TurnHooks = { sliceMs: 5 * 60_000, ageMs: 5 * 60_000, softwareSlots: softwareRenderSlots(), now: () => Date.now() };
 const turns = new Turns(turnHooks, () => new Outdated());
 scheduler.onSchedulerChange(() => turns.poke());
 /** Effects someone waits on now (an export, a tool), by `project/name`, and how many wait: their renders go first. */
@@ -2876,6 +2905,14 @@ export function renderNow(app: App, project: string, name: string): Promise<void
   };
   const urgent = () => waitedFor.has(`${project}/${name}`);
   const active = () => workedOnHere(app, project);
+  const software = () => {
+    try {
+      const map = fs.readFileSync(join(dir, ENTRY), "utf8").includes("edit-map/map.js");
+      return process.platform === "linux" && !webkitDraws(dir, map) && softwareDraws(dir, map);
+    } catch {
+      return false;
+    }
+  };
   const heavyId = `render:${project}:${name}`;
   const heldBack = () => {
     const why = scheduler.holdRender(app.store.home, turnsRunning(app), urgent(), heavyId);
@@ -2901,7 +2938,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
         async () => {
           try {
             render.phase = "queued";
-            return await turns.take({ project, urgent, stale, active, order, heldBack });
+            return await turns.take({ project, urgent, stale, active, software: software(), order, heldBack });
           } finally {
             slotWaits.delete(behind);
             const ids = [...behind];
@@ -3754,7 +3791,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
           for (let at = 0; at < pages; at++) {
             checkStop();
             try {
-              opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: true, what: "Rendering an effect", below: true, shared: true, webkit: !chromeOnly }));
+              opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: !(process.platform === "linux" && softwareDraws(folder(app.store, id, name), map)), what: "Rendering an effect", below: true, shared: true, webkit: !chromeOnly }));
             } catch (error) {
               // One page at least: the render goes on with those that opened, its frames kept (#93: a second Chrome that
               // didn't start failed the whole try).

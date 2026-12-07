@@ -89,6 +89,7 @@ export async function open(binary: string, opening: Opening, card: { until(done:
     if (gone) return;
     gone = true;
     release();
+    opening.browserLease?.release();
     for (const one of pending.values()) one.fail(new Error(why));
     pending.clear();
   };

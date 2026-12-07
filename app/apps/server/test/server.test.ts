@@ -5,7 +5,7 @@ import { defaultExportsDir, parent } from "../src/paths.ts";
 
 import type { App } from "../src/app.ts";
 import { ExportRegistry, exportCloud, resumeSnapshot } from "../src/exports.ts";
-import type * as jobs from "../src/jobs.ts";
+import * as jobs from "../src/jobs.ts";
 import type { ExportOptions } from "../src/model.ts";
 import { parseRange } from "../src/http/files.ts";
 import type { Router } from "../src/http/router.ts";
@@ -55,6 +55,21 @@ function client(app: App, router: Router<App> = buildRouter()) {
   });
   return { send, jsonBody };
 }
+
+
+test("health answers from memory alone: it never reads the job table, so startup and resume work can't hold it", async () => {
+  const { app, cleanup } = fixtureHome("server-health-no-io");
+  const listed = spyOn(jobs, "list");
+  try {
+    const answer = await client(app).send("/api/health");
+    expect(answer.status).toBe(200);
+    expect(await answer.json()).toEqual({ machine: app.machine, name: "edit", version: expect.any(String), busy: [] });
+    expect(listed).not.toHaveBeenCalled();
+  } finally {
+    listed.mockRestore();
+    cleanup();
+  }
+});
 
 test("projects: create, read, replace with a stale rev, delete; refusals worded", async () => {
   const { app, cleanup } = fixtureHome("server-projects");

@@ -802,7 +802,7 @@ async function effectBeneath({ app, args, projectId }: ToolCall): Promise<Conten
   const made = await effectInputs.beneath(app, projectId, name);
   return text(
     `effects/${name}/${effectInputs.BENEATH}: what the tracks below ${name}'s clip show over its ${fixed(made.seconds, 2)} s (no sound), second t of it at second t of the effect${made.made ? "" : " (already of what's there now)"}. ` +
-      `Play it in the page (a <video> you seek to t and wait for, as effect_footage's) and draw it as you like: blurred, bent, refracted, cut up. Edit makes it again by itself when what's beneath changes, or the clip moves; the effect is rendered again after it.`,
+      `Play it in the page (a <video> you seek to t and wait for, as effect_footage's) and draw it as you like: blurred, bent, refracted, cut up. Edit makes it again by itself when what's beneath changes, or the clip moves; the effect is rendered again after it. If it reads only part of the frame, say so in effects/${name}/beneath-region.json as {"x":0,"y":0,"width":500,"height":300} (project pixels from the frame's centre, or {"regions":[…]}): a pure regional blur outside it then doesn't make the effect again.`,
   );
 }
 

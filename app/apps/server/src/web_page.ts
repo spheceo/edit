@@ -10,6 +10,7 @@
 // Measured Nov 18 on bodycam news pages: 0.4-2.8 s where Edit's own reader
 // took 1.3-19.5 s, the story in paragraphs instead of one line with the menus.
 
+import { takeBrowser, watchBrowser } from "./browser_slots.ts";
 import { headlessBinary } from "./chrome_devtools.ts";
 import * as diag from "./diag.ts";
 import * as isolate from "./isolate.ts";
@@ -174,12 +175,20 @@ async function scrape(url: string, local: boolean): Promise<Scraped> {
   // Its own limit is per page; this one only ends a reader that never answers.
   const command = [binary, "scrape", url, "--timeout", "30000", "--user-agent", USER_AGENT, ...(local ? [] : ["--public-only"])];
   // The Chrome it starts is a heavy child (isolate.ts): it and the reader go before Edit when memory runs out.
-  const child = Bun.spawn(isolate.heavyCommand(command, "chrome"), {
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { ...process.env, FIRECRAWL_CLOUD: "off", ...(chrome !== null ? { FIRECRAWL_CHROME_PATH: chrome } : {}) },
-  });
+  const lease = await takeBrowser("Reading a web page");
+  let child: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  try {
+    child = Bun.spawn(isolate.heavyCommand(command, "chrome"), {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, FIRECRAWL_CLOUD: "off", ...(chrome !== null ? { FIRECRAWL_CHROME_PATH: chrome } : {}) },
+    });
+  } catch (error) {
+    lease.release();
+    throw error;
+  }
+  watchBrowser(child, lease);
   const timer = setTimeout(() => child.kill(), 90_000);
   const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
   const code = await child.exited;

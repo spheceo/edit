@@ -200,3 +200,26 @@ test("renders that have all waited long enough to count as waited on take turns 
   tick(20_000);
   expect(a.turn!.shouldYield()).toBe(true);
 });
+
+test("a software-drawn render takes the second slot beside a GPU render; a GPU render still waits for the one GPU slot", async () => {
+  let now = 0;
+  const turns = new Turns({ sliceMs: 30_000, ageMs: 300_000, softwareSlots: 1, now: () => now }, () => new Dropped());
+  const gpu = track(turns.take({ ...asking("GPU"), software: false }));
+  await settle();
+  expect(gpu.turn).not.toBeNull();
+  const cpu = track(turns.take({ ...asking("CPU"), software: true }));
+  await settle();
+  expect(cpu.turn).not.toBeNull();
+  const anotherGpu = track(turns.take({ ...asking("GPU2"), software: false }));
+  const anotherCpu = track(turns.take({ ...asking("CPU2"), software: true }));
+  await settle();
+  expect(anotherGpu.turn).toBeNull();
+  expect(anotherCpu.turn).toBeNull();
+  cpu.turn!.release();
+  await settle();
+  expect(anotherCpu.turn).not.toBeNull();
+  expect(anotherGpu.turn).toBeNull();
+  gpu.turn!.release();
+  await settle();
+  expect(anotherGpu.turn).not.toBeNull();
+});

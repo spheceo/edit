@@ -11,6 +11,7 @@
 // through Bun's fetch; the browser stays a child process (`hooks.dump`, which
 // tests replace).
 
+import { takeBrowser, watchBrowser } from "./browser_slots.ts";
 import { safeFetch } from "./net_guard.ts";
 import { headlessBinary, headlessCommand } from "./chrome_devtools.ts";
 import { createHash } from "node:crypto";
@@ -252,7 +253,14 @@ async function chromeDump(url: string, waitMs = 6000): Promise<string> {
       url,
     ]);
     if (command === null) throw new Error("no Chrome");
-    child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    const lease = await takeBrowser("Researching a page");
+    try {
+      child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    } catch (error) {
+      lease.release();
+      throw error;
+    }
+    watchBrowser(child, lease);
   } catch (error) {
     throw new Error(`chrome: ${diag.messageOf(error)}`);
   }

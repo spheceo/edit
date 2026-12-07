@@ -33,6 +33,8 @@ export interface Asking {
   stale: () => boolean;
   /** Someone is working on its project here now (its editor open, the agent on it): ahead of idle projects' renders. */
   active?: () => boolean;
+  /** Drawn without the graphics card (a 2D/canvas page forced to software raster): it may use a software-only slot beside the GPU slot. */
+  software?: boolean;
   /**
    * When this render first asked, kept across the turns it gives way between (renderNow's): among its project's
    * renders of the same standing, the one asked first goes on first. Without it a render that gave way asked again as
@@ -70,14 +72,17 @@ export interface TurnHooks {
   sliceMs: number;
   /** How long a render nobody waits on waits before it counts as waited on. */
   ageMs: number;
+  /** Extra slots only software-drawn renders may use (beside the one GPU-capable slot). */
+  softwareSlots?: number;
   now: () => number;
 }
 
-/** The render holding the slot: since when, and its standing then but for being waited on (`Turns.standing`). */
+/** A render holding a slot: since when, its standing then but for being waited on, and whether the slot is software-only. */
 interface Held {
   asking: Asking;
   at: number;
   base: number;
+  software: boolean;
 }
 
 /** After this many `ageMs`, a render nobody waits on counts as waited on (30 minutes at five). */
@@ -85,7 +90,7 @@ const STARVED_AGES = 6;
 
 export class Turns {
   private readonly line: Waiter[] = [];
-  private held: Held | null = null;
+  private readonly held: Held[] = [];
   /** Each project's last turn, by count: the lowest went longest ago. */
   private readonly served = new Map<string, number>();
   /** When each project last held the slot (its turn's end, or its start while it holds): how long a project went without. */
@@ -174,18 +179,20 @@ export class Turns {
   }
 
   private next(): void {
-    if (this.held !== null) return;
+    if (!this.room()) return;
     this.dropStale();
     const now = this.hooks.now();
-    const eligible = this.line.filter((waiter) => waiter.asking.heldBack?.() == null);
+    const eligible = this.line.filter((waiter) => waiter.asking.heldBack?.() == null && this.fits(waiter.asking));
     const waiter = this.best(eligible, now);
     if (waiter === null) return;
     this.line.splice(this.line.indexOf(waiter), 1);
     const waited = now - waiter.since;
     // What it holds the slot as besides being waited on now: one given the slot while waited on keeps an old one's standing.
     const base = Math.min(this.standing(waiter.asking, waited, now), waiter.asking.urgent() ? 2 : 3);
-    const held: Held = { asking: waiter.asking, at: now, base };
-    this.held = held;
+    // The GPU-capable slot first; a software render takes a software-only slot only once that one is held.
+    const software = this.held.some((one) => !one.software);
+    const held: Held = { asking: waiter.asking, at: now, base, software };
+    this.held.push(held);
     this.served.set(waiter.asking.project, ++this.count);
     this.heldAt.set(waiter.asking.project, now);
     let released = false;
@@ -196,10 +203,28 @@ export class Turns {
         if (released) return;
         released = true;
         this.heldAt.set(held.asking.project, this.hooks.now());
-        if (this.held === held) this.held = null;
+        const at = this.held.indexOf(held);
+        if (at >= 0) this.held.splice(at, 1);
         this.next();
       },
     });
+    // Both slots can be filled from one line before either first turn's continuation runs.
+    this.next();
+  }
+
+  private softwareSlots(): number {
+    return Math.max(0, this.hooks.softwareSlots ?? 0);
+  }
+
+  /** Whether any slot can take another render. */
+  private room(): boolean {
+    return !this.held.some((one) => !one.software) || this.held.filter((one) => one.software).length < this.softwareSlots();
+  }
+
+  /** Whether `asking` can take a slot free now. */
+  private fits(asking: Asking): boolean {
+    if (!this.held.some((one) => !one.software)) return true;
+    return asking.software === true && this.held.filter((one) => one.software).length < this.softwareSlots();
   }
 
   private shouldYield(held: Held): boolean {
@@ -210,7 +235,7 @@ export class Turns {
     if (held.asking.heldBack?.() != null) return true;
     if (!held.asking.urgent() && this.line.some((waiter) => waiter.asking.project === held.asking.project && waiter.asking.urgent())) return true;
     const rival = this.best(
-      this.line.filter((waiter) => waiter.asking.project !== held.asking.project && waiter.asking.heldBack?.() == null),
+      this.line.filter((waiter) => waiter.asking.project !== held.asking.project && waiter.asking.heldBack?.() == null && (!held.software || waiter.asking.software === true)),
       now,
     );
     if (rival === null) return false;

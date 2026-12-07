@@ -203,8 +203,68 @@ const KEY_VERSION = 4;
 /** A graphic's code as it is now (`whole` false: without what's beneath it), null when its code isn't on this computer. */
 type CodeOf = (name: string, whole: boolean) => string | null;
 
+/** A rectangle in project pixels, centred as transforms and blur regions are. */
+export interface BeneathRegion { x: number; y: number; width: number; height: number; }
+
+/** The file an effect may use to declare which part of `beneath.mp4` it reads (project pixels, centred). */
+export const BENEATH_REGION = "beneath-region.json";
+
+/**
+ * The regions an effect declares it reads of what's beneath (`beneath-region.json`: `{x,y,width,height}` or
+ * `{regions:[...]}`; width or height 0 means the whole frame). Null when nothing is declared, which keys all of it.
+ */
+export function beneathRegions(dir: string): BeneathRegion[] | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(join(dir, BENEATH_REGION), "utf8")) as { regions?: unknown; x?: unknown; y?: unknown; width?: unknown; height?: unknown };
+    const list = Array.isArray(parsed.regions) ? parsed.regions : [parsed];
+    const regions = list
+      .map((one) => one as Partial<Record<"x" | "y" | "width" | "height", unknown>>)
+      .filter((one): one is BeneathRegion => [one.x, one.y, one.width, one.height].every((value) => typeof value === "number" && Number.isFinite(value)));
+    return regions.length === 0 ? null : regions;
+  } catch {
+    return null;
+  }
+}
+
+function overlaps(a: BeneathRegion, b: BeneathRegion): boolean {
+  return Math.abs(a.x - b.x) * 2 < a.width + b.width && Math.abs(a.y - b.y) * 2 < a.height + b.height;
+}
+
+function wholeFrame(settings: Project["settings"]): BeneathRegion {
+  return { x: 0, y: 0, width: settings.width, height: settings.height };
+}
+
+/** Whether an adjustment clip is only a static regional blur (an identity grade beside it). */
+function pureBlur(clip: Project["clips"][number]): boolean {
+  if (clip.type !== "adjustment" || clip.blur === undefined || clip.blur.radius <= 0) return false;
+  if (clip.shake !== undefined || clip.glitch !== undefined) return false;
+  if (Object.keys(clip.keyframes ?? {}).some((path) => path === "blur" || path.startsWith("blur."))) return false;
+  const grade = clip.grade;
+  return grade.exposure === 0 && grade.contrast === 0 && grade.saturation === 0 && grade.temperature === 0 && grade.vignette === 0 && (grade.focus_exposure ?? 0) === 0 && (grade.vignette_saturation ?? 0) === 0 && (grade.leak ?? 0) === 0 && (grade.grain ?? 0) === 0 && (grade.scanlines ?? 0) === 0 && (grade.fade ?? 0) === 0 && (grade.chromatic ?? 0) === 0 && (grade.sharpen ?? 0) === 0 && (grade.lens ?? 0) === 0;
+}
+
+/**
+ * Clips below that can affect `regions`. Only a pure static blur is scoped this way: its declared box is exactly what
+ * it changes, widened by its feather and radius because the blur samples across the edge. Everything else stays in
+ * the key, so without `beneath-region.json` nothing changes.
+ */
+function clipsRead(clips: Project["clips"], settings: Project["settings"], regions: BeneathRegion[] | null): Project["clips"] {
+  if (regions === null) return clips;
+  const read = regions.map((one) => (one.width === 0 || one.height === 0 ? wholeFrame(settings) : one));
+  return clips.filter((clip) => {
+    if (!pureBlur(clip)) return true;
+    const blur = clip.type === "adjustment" ? clip.blur! : null;
+    if (blur === null) return true;
+    const width = blur.width ?? 0, height = blur.height ?? 0;
+    if (width === 0 || height === 0) return true;
+    const spread = (blur.feather ?? 0) + blur.radius + 2;
+    const changed = { x: blur.x ?? 0, y: blur.y ?? 0, width: width + spread * 2, height: height + spread * 2 };
+    return read.some((region) => overlaps(region, changed));
+  });
+}
+
 /** The effect's clip, and the project as only the tracks below it: what it's laid over, or null when it isn't placed. */
-function under(project: Project, name: string, codeOf?: CodeOf): { start: number; end: number; project: Project; key: string; older: string[] } | null {
+function under(project: Project, name: string, codeOf?: CodeOf, regions: BeneathRegion[] | null = null): { start: number; end: number; project: Project; key: string; older: string[] } | null {
   const media = project.media.find((one) => one.effect === name);
   if (media === undefined) return null;
   const clip = project.clips.find((one) => one.type === "video" && one.media === media.id);
@@ -212,7 +272,7 @@ function under(project: Project, name: string, codeOf?: CodeOf): { start: number
   const order = project.tracks.filter((one) => one.kind === "video").map((one) => one.id);
   const below = new Set(order.slice(0, Math.max(0, order.indexOf(clip.track))));
   const [start, end] = [clip.start, clipEnd(clip)];
-  const clips = project.clips.filter((one) => below.has(one.track) && one.start < end && clipEnd(one) > start);
+  const clips = clipsRead(project.clips.filter((one) => below.has(one.track) && one.start < end && clipEnd(one) > start), project.settings, regions);
   const used = new Set(clips.map((one) => ("media" in one ? one.media : null)).filter((one): one is string => typeof one === "string"));
   const media_ = project.media.filter((one) => used.has(one.id));
   const hashed = (value: unknown) => new Bun.CryptoHasher("sha256").update(stableStringify(value)).digest("hex").slice(0, 16);
@@ -279,13 +339,13 @@ function beneathProject(project: Project, clips: Project["clips"], below: Readon
 }
 
 /** What's beneath effect `name` now, as its mark says it (null when it isn't placed): a change there is a new render. */
-export function beneathKey(project: Project, name: string, codeOf?: CodeOf): string | null {
-  return under(project, name, codeOf)?.key ?? null;
+export function beneathKey(project: Project, name: string, codeOf?: CodeOf, regions: BeneathRegion[] | null = null): string | null {
+  return under(project, name, codeOf, regions)?.key ?? null;
 }
 
 /** The project as the render of what's beneath effect `name` is sent it (null when it isn't placed). */
-export function beneathInput(project: Project, name: string): Project | null {
-  return under(project, name)?.project ?? null;
+export function beneathInput(project: Project, name: string, regions: BeneathRegion[] | null = null): Project | null {
+  return under(project, name, undefined, regions)?.project ?? null;
 }
 
 /** The code of a project's graphics as they are on this computer, for what's beneath the ones above them. */
@@ -422,7 +482,7 @@ async function beneathNow(app: App, projectId: string, name: string, forRender: 
   if (live === null) throw new Error("no such project");
   const dir = effects.folder(app.store, projectId, name);
   if (!fs.existsSync(join(dir, effects.ENTRY))) throw new Error(`no effect "${name}"`);
-  const found = under(live.project, name, codeHere(app, projectId));
+  const found = under(live.project, name, codeHere(app, projectId), beneathRegions(dir));
   if (found === null) throw new Error(`${name} isn't on the timeline: place it first (what's beneath it is what's on the tracks below its clip)`);
   // A graphic below it not drawn yet shows as its clear still. The agent asking now gets that, marked so, and it's made
   // again once that one is drawn; the key alone wouldn't say so, as it's of the graphic's code.

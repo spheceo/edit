@@ -11,6 +11,7 @@ import * as os from "node:os";
 
 import type { App } from "./app.ts";
 import { parseTranscript } from "./captions_core.ts";
+import { takeBrowser, watchBrowser } from "./browser_slots.ts";
 import * as diag from "./diag.ts";
 import * as gpuCard from "./gpu.ts";
 import * as isolate from "./isolate.ts";
@@ -1050,7 +1051,14 @@ async function renderMap(
       { gpu: card !== null },
     );
     if (command === null) throw new Error("no Chrome");
-    child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: headlessEnv(card !== null) });
+    const lease = await takeBrowser("Rendering a map");
+    try {
+      child = Bun.spawn(isolate.heavyCommand(command, "chrome"), { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: headlessEnv(card !== null) });
+    } catch (error) {
+      lease.release();
+      throw error;
+    }
+    watchBrowser(child, lease);
     card?.until(child.exited);
   } catch (error) {
     card?.release();

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 
 import * as devtools from "../src/chrome_devtools.ts";
-import { beneathInput, beneathKey } from "../src/effect_inputs.ts";
+import { beneathInput, beneathKey, beneathRegions } from "../src/effect_inputs.ts";
 import * as effects from "../src/effects.ts";
 import type { Media, Project } from "../src/model.ts";
 import { fixtureHome } from "./helpers/home.ts";
@@ -396,3 +396,47 @@ test("a frame showing an effect whose render isn't of its code says so with the 
     cleanup();
   }
 }, 30_000);
+
+
+test("a declared beneath region ignores a pure blur moved outside it, but not one overlapping it", () => {
+  const project = stack();
+  const blur = {
+    id: "blur", type: "adjustment", track: "t1", start: 0, duration: 300, color: "blue", fade_in: 0, fade_out: 0,
+    opacity: 1,
+    grade: { exposure: 0, contrast: 0, saturation: 0, temperature: 0, vignette: 0 },
+    blur: { radius: 20, x: -700, y: 0, width: 180, height: 180, feather: 0 },
+  };
+  project.clips.push(blur as unknown as (typeof project.clips)[number]);
+  const region = [{ x: 500, y: 0, width: 500, height: 400 }];
+  const key = beneathKey(project, "top", codes("v1"), region);
+  expect(key).not.toBeNull();
+
+  // Moving the face blur farther left never reaches what the key line reads on the right.
+  const farther = structuredClone(project);
+  (farther.clips.find((one) => one.id === "blur") as { blur: { x: number } }).blur.x = -850;
+  expect(beneathKey(farther, "top", codes("v1"), region)).toBe(key);
+
+  // Moving it into the key line's region does.
+  const over = structuredClone(project);
+  (over.clips.find((one) => one.id === "blur") as { blur: { x: number } }).blur.x = 430;
+  expect(beneathKey(over, "top", codes("v1"), region)).not.toBe(key);
+
+  // Without the declaration the same move is still a change, as before.
+  expect(beneathKey(farther, "top", codes("v1"))).not.toBe(beneathKey(project, "top", codes("v1")));
+});
+
+test("beneathRegions reads one declared region or a list, project pixels centred", () => {
+  const { app, cleanup } = fixtureHome("effect-beneath-region");
+  const id = app.store.create("Regions", { width: 1920, height: 1080, fps: 30 }).project.id;
+  try {
+    code(app, id, "glass", "<p>glass</p>");
+    const dir = effects.folder(app.store, id, "glass");
+    expect(beneathRegions(dir)).toBeNull();
+    fs.writeFileSync(join(dir, "beneath-region.json"), JSON.stringify({ x: 100, y: -20, width: 300, height: 200 }));
+    expect(beneathRegions(dir)).toEqual([{ x: 100, y: -20, width: 300, height: 200 }]);
+    fs.writeFileSync(join(dir, "beneath-region.json"), JSON.stringify({ regions: [{ x: 0, y: 0, width: 0, height: 0 }] }));
+    expect(beneathRegions(dir)).toEqual([{ x: 0, y: 0, width: 0, height: 0 }]);
+  } finally {
+    cleanup();
+  }
+});

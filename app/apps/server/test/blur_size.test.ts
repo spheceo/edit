@@ -51,3 +51,41 @@ test("a blur far bigger than what it hides, and a stretch mostly blurred, are fl
     cleanup();
   }
 });
+
+test("a logo or label blur over a detected face, or over our own graphic underneath, is flagged; a face-purpose cover isn't", () => {
+  const { store, native, cleanup } = fixtureHome("blur-overlaps");
+  try {
+    const project = structuredClone(store.createAs("Cuffed", "bodycam", SETTINGS).project) as Project;
+    project.media.push({ id: "m", name: "bodycam.mp4", path: "/bodycam.mp4", kind: "video", duration: 60, width: 1920, height: 1080, fps: 30, has_audio: true });
+    project.clips.push(
+      clip({ id: "footage", type: "video", track: project.tracks[0]!.id, start: 0, duration: 300, media: "m", source_in: 0, speed: 1 }),
+      blur(project, "mark", 0, { x: 0, y: -54, width: 260, height: 220 }),
+    );
+    // The face is centred there at every half-second sample the clip plays.
+    native.facesCached = () => Object.fromEntries(Array.from({ length: 24 }, (_, index) => [index, [[0.45, 0.3, 0.55, 0.45]]]));
+    const found = blurSizeIssues(project);
+    expect(found.filter((one) => one.kind === "blur_over_face")).toMatchObject([{ clip: "mark", over: "footage" }]);
+
+    // Explicitly a face cover: not a logo/label overlap.
+    const faceCover = project.clips.find((one) => one.id === "mark")!;
+    if (faceCover.type === "adjustment") faceCover.blur!.purpose = "face";
+    expect(blurSizeIssues(project).filter((one) => one.kind === "blur_over_face")).toEqual([]);
+
+    // Our text underneath a label cover is flagged; the same text above it is not.
+    if (faceCover.type === "adjustment") faceCover.blur!.purpose = "label";
+    project.clips.push(
+      clip({
+        id: "words", type: "text", track: project.tracks[0]!.id, start: 0, duration: 300, text: "THE HOUSE", transform: { x: 0, y: -54, scale: 1, rotation: 0 },
+        style: { font: "Geist", weight: 700, size: 72, color: [1, 1, 1, 1] },
+      }),
+    );
+    expect(blurSizeIssues(project).filter((one) => one.kind === "blur_over_graphic")).toMatchObject([{ clip: "mark", over: "words" }]);
+    const words = project.clips.find((one) => one.id === "words")!;
+    words.track = project.tracks[2]!.id;
+    const mark = project.clips.find((one) => one.id === "mark")!;
+    mark.track = project.tracks[1]!.id;
+    expect(blurSizeIssues(project).filter((one) => one.kind === "blur_over_graphic")).toEqual([]);
+  } finally {
+    cleanup();
+  }
+});

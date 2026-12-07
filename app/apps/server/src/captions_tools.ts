@@ -247,7 +247,14 @@ registerTool("track_region", async ({ app, args, projectId }) => {
     if (values.length !== 4) throw new Error("each of boxes is {time, box: [x0, y0, x1, y1]}");
     more.push([at, values as [number, number, number, number]]);
   }
-  const summary = await captions.followRegion(app, projectId, time, region as [number, number, number, number], more, follow, place, target, offset);
+  let purpose: "child" | "face" | "logo" | "label" | undefined;
+  if (args.purpose !== undefined && args.purpose !== null) {
+    if (typeof args.purpose !== "string" || !["child", "face", "logo", "label"].includes(args.purpose)) {
+      throw new Error("purpose is one of child, face, logo, label");
+    }
+    purpose = args.purpose as typeof purpose;
+  }
+  const summary = await captions.followRegion(app, projectId, time, region as [number, number, number, number], more, follow, place, target, offset, purpose);
   return text(summary);
 });
 

@@ -20,6 +20,7 @@ import * as fs from "node:fs";
 
 import type { App } from "./app.ts";
 import { captionSize, hex, parseTranscript, subtitleName, subtitleRow, transcriptOf } from "./captions_core.ts";
+import { TALL as BLUR_TALL, WIDE as BLUR_WIDE } from "./blur_size.ts";
 import * as clean from "./clean.ts";
 import * as diag from "./diag.ts";
 import { fixTurns } from "./turns.ts";
@@ -28,6 +29,7 @@ import * as claudeModels from "./writer/claude.ts";
 import { ioMessage } from "./files.ts";
 import { isBug } from "./guard.ts";
 import type {
+  BlurPurpose,
   Clip,
   ClipColor,
   Keyframe,
@@ -2043,6 +2045,7 @@ export async function followRegion(
   place: string,
   what: string,
   offset: [number, number],
+  purpose?: BlurPurpose,
 ): Promise<string> {
   const live = app.store.get(projectId);
   if (live === null) throw new Error("no such project");
@@ -2210,6 +2213,23 @@ export async function followRegion(
     return lo > 0 && (hi - lo) / lo > 0.04;
   };
   const keyBlurSize = what === "blur" && (sizeVaries(ws) || sizeVaries(hs));
+  if ((purpose === "logo" || purpose === "label") && what === "blur") {
+    for (const key of ws) key.value = f32(Math.min(key.value, width * BLUR_WIDE));
+    for (const key of hs) key.value = f32(Math.min(key.value, height * BLUR_TALL));
+  }
+  // Lost stretches are kept clip-local, as keyframes are, so a cut or move
+  // keeps them true: frames into the clip, merged where they touch.
+  const lostSorted = [...tracked.lost].sort((one, other) => one[0] - other[0]);
+  const lostRanges: [number, number][] = [];
+  for (const [a, b] of lostSorted) {
+    const at = (source: number) => shot.start + ((source - shot.source_in) / shot.speed) * fps - target.start;
+    const fromFrame = Math.max(0, at(a));
+    const toFrame = Math.min(target.duration, at(b));
+    if (toFrame <= 0 || fromFrame >= target.duration || toFrame <= fromFrame) continue;
+    const last = lostRanges[lostRanges.length - 1];
+    if (last !== undefined && fromFrame <= last[1] + 0.5) last[1] = Math.max(last[1], toFrame);
+    else lostRanges.push([Math.round(fromFrame * 1000) / 1000, Math.round(toFrame * 1000) / 1000]);
+  }
   await app.store.update(projectId, "agent", (project) => {
     const clip = project.clips.find((one) => one.id === follow);
     if (clip === undefined) throw new Error("clip vanished");
@@ -2220,10 +2240,17 @@ export async function followRegion(
       if (clip.type !== "adjustment") throw new Error(`${follow} isn't an adjustment, so it has no blur`);
       clip.blur ??= { radius: 0 };
       const blur = clip.blur;
-      blur.width = ws[0] !== undefined ? f32(ws[0].value) : f32(Math.abs(region[2] - region[0]));
-      blur.height = hs[0] !== undefined ? f32(hs[0].value) : f32(Math.abs(region[3] - region[1]));
+      const rawWidth = ws[0] !== undefined ? f32(ws[0].value) : f32(Math.abs(region[2] - region[0]));
+      const rawHeight = hs[0] !== undefined ? f32(hs[0].value) : f32(Math.abs(region[3] - region[1]));
+      // A logo or label cover is never a band across most of the frame: cap
+      // its box at the audit's sanity limits rather than baking a room-sized
+      // blur from one loose box (#79).
+      const cap = purpose === "logo" || purpose === "label";
+      blur.width = cap ? f32(Math.min(rawWidth, width * BLUR_WIDE)) : rawWidth;
+      blur.height = cap ? f32(Math.min(rawHeight, height * BLUR_TALL)) : rawHeight;
       if (blur.radius <= 0.0) blur.radius = f32((35.0 * height) / 1080.0);
       if ((blur.feather ?? 0) <= 0.0) blur.feather = f32((20.0 * height) / 1080.0);
+      if (purpose !== undefined) blur.purpose = purpose;
       clip.keyframes ??= {};
       if (keyBlurSize) {
         clip.keyframes["blur.width"] = ws;
@@ -2236,6 +2263,8 @@ export async function followRegion(
     clip.keyframes ??= {};
     clip.keyframes[x] = xs;
     clip.keyframes[y] = ys;
+    if (lostRanges.length > 0) clip.track_lost = lostRanges;
+    else delete clip.track_lost;
     // The path is where the box is on screen, its picture's movement and all:
     // a parent would move it a second time.
     delete clip.parent;
@@ -2245,7 +2274,7 @@ export async function followRegion(
     summary += `; the footage cuts at ${tracked.cuts.map((cut) => `${fixed(toTimeline(cut), 2)}s`).join(", ")}`;
   }
   if (tracked.lost.length > 0) {
-    const lost = tracked.lost.map(([a, b]) => `${fixed(toTimeline(a), 2)}–${fixed(toTimeline(b), 2)}s`);
+    const lost = lostSorted.map(([a, b]) => `${fixed(toTimeline(a), 2)}–${fixed(toTimeline(b), 2)}s`);
     summary += `; lost it ${lost.join(", ")} (it rode with the camera from where it was last seen): look at those moments and, where it's off, track again with the box as it is there in \`boxes\``;
   }
   return summary;

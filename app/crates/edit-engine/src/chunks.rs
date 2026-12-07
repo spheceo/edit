@@ -888,6 +888,7 @@ mod tests {
                 keyframes: Default::default(),
                 person: None,
                 parent: None,
+                track_lost: None,
                 content,
             };
             project.clips.push(clip(
@@ -977,6 +978,7 @@ mod tests {
                 keyframes: Default::default(),
                 person: None,
                 parent: None,
+                track_lost: None,
                 content: ClipContent::Video {
                     media: (*id).into(),
                     source_in: at as f64 * 10.0,

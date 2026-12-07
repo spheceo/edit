@@ -177,6 +177,8 @@ const BLUR = struct("Blur", [
   field("feather", "f32", 0, isZero),
   field("shape", enumOf("BlurShape", ["ellipse", "rect"]), "ellipse", (value) => value === "ellipse"),
   field("mosaic", "f32", 0, isZero),
+  field("style", enumOf("BlurStyle", ["gaussian", "smooth"]), "gaussian", (value) => value === "gaussian"),
+  optional("purpose", enumOf("BlurPurpose", ["child", "face", "logo", "label"])),
 ]);
 
 const GRADIENT = struct("Gradient", [required("from", "f32"), required("to", "f32")]);
@@ -217,6 +219,7 @@ const CLIP = struct("Clip", [
   field("keyframes", { map: { vec: { struct: KEYFRAME } } }, {}, isEmpty),
   optional("person", "string"),
   optional("parent", "string"),
+  optional("track_lost", { vec: { array: "f64", length: 2 } }),
 ]);
 
 const VARIANTS: Record<(typeof CLIP_TYPES)[number], Struct> = {

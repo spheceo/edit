@@ -720,6 +720,12 @@ pub struct Clip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub parent: Option<String>,
+    /// Stretches a tracked region was lost on, as end-exclusive frame ranges
+    /// into this clip (`track_region` writes them): the clip rides with the
+    /// camera there, so the audit checks them before the edit ships.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub track_lost: Option<Vec<(f64, f64)>>,
     #[serde(flatten)]
     pub content: ClipContent,
 }
@@ -1867,6 +1873,18 @@ impl Glitch {
     }
 }
 
+/// What a blur is meant to cover. Kept on the blur so a channel's logo or
+/// watermark cover is never mistaken for the cover over a minor's face.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum BlurPurpose {
+    Child,
+    Face,
+    Logo,
+    Label,
+}
+
 /// A blur of the picture beneath an adjustment layer, over a region (a
 /// minor's face, a name on screen) or the whole frame: blurred before the
 /// grade, so the grade and shake apply to it as to the rest.
@@ -1903,6 +1921,10 @@ pub struct Blur {
     /// cosine feather).
     #[serde(default, skip_serializing_if = "BlurStyle::is_gaussian")]
     pub style: BlurStyle,
+    /// What it's meant to cover; absent on older projects and look blurs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub purpose: Option<BlurPurpose>,
 }
 
 impl Blur {
@@ -2817,6 +2839,7 @@ mod validation_tests {
             keyframes: Default::default(),
             person: None,
             parent: None,
+            track_lost: None,
             content: ClipContent::Solid {
                 fill: Rgba::BLACK,
                 opacity: 1.0,
@@ -2918,6 +2941,7 @@ mod validation_tests {
             keyframes: Default::default(),
             person: Some("p1".into()),
             parent: None,
+            track_lost: None,
             content: ClipContent::Text {
                 text: "No.".into(),
                 style: TextStyle {
@@ -2995,6 +3019,7 @@ mod validation_tests {
             keyframes: Default::default(),
             person: Some("p1".into()),
             parent: None,
+            track_lost: None,
             content: ClipContent::Text {
                 text: "No.".into(),
                 style: TextStyle {
@@ -3152,6 +3177,7 @@ mod validation_tests {
                 shape: BlurShape::Rect,
                 mosaic: 0.0,
                 style: BlurStyle::Gaussian,
+                purpose: None,
             }
         );
         assert!(!blur.is_off() && !blur.is_whole_frame());
@@ -3296,6 +3322,41 @@ mod validation_tests {
         p.drive = None;
         assert!(!serde_json::to_string(&p).unwrap().contains("\"drive\""));
     }
+    #[test]
+    fn blur_purpose_and_track_lost_are_optional_and_roundtrip() {
+        // Projects written before either field load exactly as they did, and save without them.
+        let json = r#"{"id":"c","track":"v1","start":0,"duration":30,"type":"adjustment","blur":{"radius":35}}"#;
+        let clip: Clip = serde_json::from_str(json).unwrap();
+        assert_eq!(clip.track_lost, None);
+        let ClipContent::Adjustment { blur, .. } = &clip.content else {
+            panic!("not an adjustment");
+        };
+        assert_eq!(blur.purpose, None);
+        let written = serde_json::to_string(&clip).unwrap();
+        assert!(!written.contains("purpose"), "{written}");
+        assert!(!written.contains("track_lost"), "{written}");
+
+        let mut clip = clip;
+        clip.track_lost = Some(vec![(3.5, 8.0)]);
+        clip.content = ClipContent::Adjustment {
+            grade: Grade::default(),
+            shake: Shake::default(),
+            glitch: Glitch::default(),
+            blur: Blur {
+                radius: 35.0,
+                width: 100.0,
+                height: 120.0,
+                purpose: Some(BlurPurpose::Child),
+                ..Blur::default()
+            },
+            opacity: 1.0,
+        };
+        let written = serde_json::to_string(&clip).unwrap();
+        assert!(written.contains(r#""purpose":"child""#), "{written}");
+        assert!(written.contains(r#""track_lost":[[3.5,8.0]]"#), "{written}");
+        assert_eq!(serde_json::from_str::<Clip>(&written).unwrap(), clip);
+    }
+
     #[test]
     fn a_project_from_before_still_loads_with_legacy_fields_dropped() {
         // Legacy `hq` and `niche` fields from older builds still load cleanly and are dropped on save.

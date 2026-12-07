@@ -7,12 +7,17 @@
 // - `blur_too_big`: one box wider than `WIDE` or taller than `TALL` of the frame, or over `AREA` of it. A subtitle
 //   band is about half the frame's width and a sixth of its height; a logo's box far less.
 // - `blur_heavy`: a stretch where still region blurs together cover more than `HEAVY` of the picture.
+// - `blur_over_face`: a logo/label cover over a detected face in the footage beneath it.
+// - `blur_over_graphic`: a logo/label cover over our own text or picture underneath it.
 //
-// A whole-frame blur (no region: the blurred backdrop behind a card or an icon) is a look, not a cover, and isn't
-// counted.
+// A blur keeps what it covers in `purpose` (`child`, `face`, `logo`, `label`); older projects are read from their
+// names. Logo and label covers are also capped to `WIDE`/`TALL` when `track_region` writes them. A whole-frame blur
+// (no region: the blurred backdrop behind a card or an icon) is a look, not a cover, and isn't counted.
 
-import type { Clip, Project } from "./model.ts";
-import { clipEnd, trackOf } from "./project.ts";
+import { captionSize } from "./captions_core.ts";
+import * as faces from "./faces.ts";
+import type { Clip, Project, TextClip, VideoClip } from "./model.ts";
+import { clipEnd, fps as fpsOf, mediaOf, sample, trackLevel, trackOf } from "./project.ts";
 
 /** A still box blur wider than this share of the frame covers more than a subtitle band. */
 export const WIDE = 0.75;
@@ -26,6 +31,107 @@ export const HEAVY = 0.25;
 const GRID: [number, number] = [64, 36];
 
 type Box = { x0: number; y0: number; x1: number; y1: number };
+/** A box in project pixels from the frame's centre, as faces.ts's boxes. */
+export type FrameBox = [number, number, number, number];
+
+type Purpose = "child" | "face" | "logo" | "label";
+
+/**
+ * What a cover is for: its explicit `purpose`, else what its long-standing
+ * name says (older projects have no purpose field). An unlabelled box stays
+ * undefined, so a face-sized one can still count as a face cover; a logo,
+ * watermark or label cover never does.
+ */
+export function blurPurpose(clip: Clip): Purpose | undefined {
+  const given = clip.type === "adjustment" ? clip.blur?.purpose : undefined;
+  if (given !== undefined && given !== null) return given;
+  const name = (clip.name ?? "").toLowerCase();
+  if (/logo|watermark|mark blur/u.test(name)) return "logo";
+  if (/label|subtitle|text blur|burned-in/u.test(name)) return "label";
+  if (/child/u.test(name)) return "child";
+  if (/face|censor|redaction/u.test(name)) return "face";
+  return undefined;
+}
+
+function keyed(clip: Clip, param: string, base: number, local: number): number {
+  const keys = clip.keyframes?.[param];
+  return keys !== undefined && keys.length > 0 ? (sample(keys, local) ?? base) : base;
+}
+
+/**
+ * A blur's box at a timeline frame, project pixels from the frame's centre
+ * ([x0, y0, x1, y1]); null where it isn't up or has no strength. Unlike
+ * `stillBlurBox` this follows tracked x/y/size keyframes.
+ */
+export function blurBoxAt(project: Project, clip: Clip, frame: number): FrameBox | null {
+  if (clip.type !== "adjustment" || clip.blur == null || frame < clip.start || frame >= clipEnd(clip)) return null;
+  const blur = clip.blur;
+  const local = frame - clip.start;
+  const radius = keyed(clip, "blur", blur.radius ?? 0, local);
+  const mosaic = blur.mosaic ?? 0;
+  if (radius <= 0 && mosaic <= 0 && blur.style !== "smooth") return null;
+  const width = Math.max(keyed(clip, "blur.width", blur.width ?? 0, local), 0);
+  const height = Math.max(keyed(clip, "blur.height", blur.height ?? 0, local), 0);
+  const [fw, fh] = [project.settings.width, project.settings.height];
+  if (width <= 0 || height <= 0) return [-fw / 2, -fh / 2, fw / 2, fh / 2];
+  const x = keyed(clip, "blur.x", blur.x ?? 0, local);
+  const y = keyed(clip, "blur.y", blur.y ?? 0, local);
+  return [x - width / 2, y - height / 2, x + width / 2, y + height / 2];
+}
+
+function area(box: FrameBox): number {
+  return Math.max(box[2] - box[0], 0) * Math.max(box[3] - box[1], 0);
+}
+
+function intersection(a: FrameBox, b: FrameBox): number {
+  return Math.max(Math.min(a[2], b[2]) - Math.max(a[0], b[0]), 0) * Math.max(Math.min(a[3], b[3]) - Math.max(a[1], b[1]), 0);
+}
+
+/** How much of `box` `cover` covers. */
+export function coveredShare(box: FrameBox, cover: FrameBox): number {
+  return intersection(box, cover) / Math.max(area(box), 1);
+}
+
+function transformAt(clip: VideoClip | TextClip, frame: number): { x: number; y: number; scale: number; rotation: number } {
+  const base = clip.transform ?? { x: 0, y: 0, scale: 1, rotation: 0 };
+  const local = frame - clip.start;
+  return {
+    x: keyed(clip, "x", base.x ?? 0, local),
+    y: keyed(clip, "y", base.y ?? 0, local),
+    scale: keyed(clip, "scale", base.scale ?? 1, local),
+    rotation: keyed(clip, "rotation", base.rotation ?? 0, local),
+  };
+}
+
+/** The frame box a media clip's whole picture takes at `frame` (rotation ignored, as faces.inFrame's is). */
+function mediaBox(project: Project, clip: VideoClip, frame: number): FrameBox | null {
+  const media = mediaOf(project, clip.media);
+  if (media === undefined) return null;
+  const [fw, fh] = [project.settings.width, project.settings.height];
+  const [mw, mh] = [media.width || fw, media.height || fh];
+  const transform = transformAt(clip, frame);
+  const fit = Math.min(fw / mw, fh / mh) * transform.scale;
+  const w = mw * fit;
+  const h = mh * fit;
+  return [transform.x - w / 2, transform.y - h / 2, transform.x + w / 2, transform.y + h / 2];
+}
+
+/** The frame box our own text roughly takes at `frame`. */
+function textBox(clip: TextClip, frame: number): FrameBox {
+  const [w0, h0] = captionSize(clip.text, clip.style);
+  const transform = transformAt(clip, frame);
+  const sized = clip.style.size > 0 ? keyed(clip, "size", clip.style.size, frame - clip.start) / clip.style.size : 1;
+  const w = w0 * transform.scale * sized;
+  const h = h0 * transform.scale * sized;
+  return [transform.x - w / 2, transform.y - h / 2, transform.x + w / 2, transform.y + h / 2];
+}
+
+/** Our own graphic underneath a cover: a text clip, or a picture clip (not footage). */
+function graphicBox(project: Project, clip: Clip, frame: number): FrameBox | null {
+  if (clip.type === "text") return textBox(clip, frame);
+  if (clip.type === "video" && mediaOf(project, clip.media)?.kind === "image") return mediaBox(project, clip, frame);
+  return null;
+}
 
 /** Every value `param` takes over the clip: its own and its keyframes'. */
 function valuesOf(clip: Clip, param: string, base: number): number[] {
@@ -68,7 +174,9 @@ function coverOf(boxes: Box[]): number {
 
 export type BlurIssue =
   | { kind: "blur_too_big"; clip: string; start: number; size: string; fix: string }
-  | { kind: "blur_heavy"; start: number; end: number; covered: number; clips: string[]; fix: string };
+  | { kind: "blur_heavy"; start: number; end: number; covered: number; clips: string[]; fix: string }
+  | { kind: "blur_over_face"; clip: string; start: number; at: number; over: string; fix: string }
+  | { kind: "blur_over_graphic"; clip: string; start: number; at: number; over: string; fix: string };
 
 /** The audit's flags on blurs bigger than what they hide (see the top of this file). */
 export function blurSizeIssues(project: Project): BlurIssue[] {
@@ -124,5 +232,85 @@ export function blurSizeIssues(project: Project): BlurIssue[] {
     }
   }
   close();
+
+  // A logo/label cover is for a mark or words. When it lies over a detected
+  // face, or over our own text or picture underneath it, it is the wide or
+  // misplaced box #79 means, not a cover doing its job.
+  const fps = fpsOf(project);
+  const coverClips = project.clips.filter(
+    (clip) => clip.type === "adjustment" && shown(project, clip) && ["logo", "label"].includes(blurPurpose(clip) ?? ""),
+  );
+  for (const cover of coverClips) {
+    const level = trackLevel(project, cover.track);
+    let faceFound = false;
+    for (const footage of project.clips) {
+      if (faceFound || footage.type !== "video" || !shown(project, footage) || trackLevel(project, footage.track) >= level) continue;
+      const media = mediaOf(project, footage.media);
+      if (media === undefined || media.kind !== "video") continue;
+      const cache = faces.cached(media.path);
+      if (cache === null) continue;
+      const start = Math.max(cover.start, footage.start);
+      const end = Math.min(clipEnd(cover), clipEnd(footage));
+      if (end <= start) continue;
+      const sourceAt = (frame: number) => footage.source_in + ((frame - footage.start) / fps) * footage.speed;
+      const first = Math.max(0, Math.floor(sourceAt(start) * faces.RATE));
+      const last = Math.ceil(sourceAt(end) * faces.RATE);
+      for (let index = first; index <= last; index++) {
+        const seen = cache.get(index);
+        if (seen === undefined || seen.length === 0) continue;
+        const source = index / faces.RATE;
+        const frame = footage.start + ((source - footage.source_in) / footage.speed) * fps;
+        if (frame < start || frame >= end) continue;
+        const box = blurBoxAt(project, cover, frame);
+        if (box === null) continue;
+        const transform = transformAt(footage, frame);
+        for (const face of seen) {
+          const inFrame = faces.inFrame([media.width || project.settings.width, media.height || project.settings.height], transform, [project.settings.width, project.settings.height], face);
+          if (coveredShare(inFrame, box) < 0.2) continue;
+          issues.push({
+            kind: "blur_over_face",
+            clip: cover.id,
+            start: cover.start,
+            at: Math.round(frame),
+            over: footage.id,
+            fix: "this logo/label blur overlaps a face: shrink or move it to the mark or words it covers (a face cover needs purpose face or child in track_region)",
+          });
+          faceFound = true;
+          break;
+        }
+        if (faceFound) break;
+      }
+    }
+
+    let graphicFound = false;
+    for (const graphic of project.clips) {
+      if (graphicFound || graphic.id === cover.id || !shown(project, graphic) || trackLevel(project, graphic.track) >= level) continue;
+      const start = Math.max(cover.start, graphic.start);
+      const end = Math.min(clipEnd(cover), clipEnd(graphic));
+      if (end <= start) continue;
+      // Five moments across the overlap are enough for a cover/graphic
+      // intersection (unlike face samples, there is no detector cache to
+      // answer exactly), and keep a thousand-blur audit from walking every frame.
+      const moments = [...new Set([0, 0.25, 0.5, 0.75, 1].map((share) => Math.min(end - 1, Math.floor(start + (end - start) * share))))];
+      for (const frame of moments) {
+        const box = blurBoxAt(project, cover, frame);
+        const own = box === null ? null : graphicBox(project, graphic, frame);
+        if (box === null || own === null) continue;
+        const share = coveredShare(own, box);
+        const blurShare = coveredShare(box, own);
+        if (share < 0.15 && blurShare < 0.25) continue;
+        issues.push({
+          kind: "blur_over_graphic",
+          clip: cover.id,
+          start: cover.start,
+          at: frame,
+          over: graphic.id,
+          fix: "this logo/label blur overlaps our own text or graphic underneath it: shrink or move the blur, or put our graphic on a lane above it",
+        });
+        graphicFound = true;
+        break;
+      }
+    }
+  }
   return issues;
 }

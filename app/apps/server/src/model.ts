@@ -7,6 +7,7 @@ import type { Clip, Creator, DriveFile, Style } from "@edit/types";
 
 export type {
   Blur,
+  BlurPurpose,
   Chapter,
   Clip,
   ClipColor,

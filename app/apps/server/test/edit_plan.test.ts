@@ -516,6 +516,7 @@ test("a_desktop_opens_from_the_footage_types_its_notes_and_ends_back_in_that_pla
   expect(blurs.length).toBe(1);
   const blur = blurs[0]!;
   expect(blur.type === "adjustment" && blur.blur?.shape).toBe("rect");
+  expect(blur.type === "adjustment" ? blur.blur?.purpose : undefined).toBe("logo");
   expect(new Set((blur.keyframes?.["blur.x"] ?? []).map((key) => Math.round(key.value))).size).toBeGreaterThan(2);
   expect((blur.keyframes?.["blur.width"] ?? []).length).toBeGreaterThan(0);
   // One Video Player: the footage before (10 s + 300 frames = 20 s), then, while it's off screen, the footage after, ending where it starts (50 s).

@@ -22,6 +22,7 @@
 // keyframes thinned to what the curve needs, so the preview and the export
 // draw it alike.
 
+import { TALL as BLUR_TALL, WIDE as BLUR_WIDE } from "./blur_size.ts";
 import { clipFrom } from "./clips.ts";
 import * as markers from "./markers.ts";
 import type { Clip, Media, Project } from "./model.ts";
@@ -884,6 +885,9 @@ export function build(project: Project, spec: Spec, art: Art): Record<string, un
         const pad = 1.2;
         const keyed = keysFor((left + right) / 2, (top + bottom) / 2, 1, index, piece.from, piece.until);
         const keys = keyed.keyframes as Record<string, Args[]>;
+        // A loose mark box never becomes a band across the frame (#79's sanity cap).
+        const markWide = Math.min((right - left) * pad, W * BLUR_WIDE);
+        const markHigh = Math.min((bottom - top) * pad, H * BLUR_TALL);
         // The window's scale keys as a size: values and handle speeds times it.
         const times = (handle: unknown, size: number) => ({ ...(handle as Args), speed: ((handle as Args).speed as number) * size });
         const sized = (size: number) => (keys.scale ?? []).map((key) => ({ ...key, value: (key.value as number) * size, handle_in: times(key.handle_in, size), handle_out: times(key.handle_out, size) }));
@@ -892,8 +896,8 @@ export function build(project: Project, spec: Spec, art: Art): Record<string, un
           name: `${spec.prefix}${name} · mark blur`,
           start: spec.start + piece.from,
           duration: piece.until - piece.from,
-          blur: { radius: 18 * k, x: keyed.transform.x, y: keyed.transform.y, width: (right - left) * pad * keyed.transform.scale, height: (bottom - top) * pad * keyed.transform.scale, feather: 4 * k, shape: "rect" },
-          keyframes: { "blur.x": keys.x, "blur.y": keys.y, "blur.width": sized((right - left) * pad), "blur.height": sized((bottom - top) * pad), ...(keys.opacity !== undefined ? { opacity: keys.opacity } : {}) },
+          blur: { radius: 18 * k, x: keyed.transform.x, y: keyed.transform.y, width: markWide * keyed.transform.scale, height: markHigh * keyed.transform.scale, feather: 4 * k, shape: "rect", purpose: "logo" },
+          keyframes: { "blur.x": keys.x, "blur.y": keys.y, "blur.width": sized(markWide), "blur.height": sized(markHigh), ...(keys.opacity !== undefined ? { opacity: keys.opacity } : {}) },
         });
       }
     }

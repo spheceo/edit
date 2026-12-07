@@ -57,7 +57,13 @@ person?: string,
  * region and its leader the same way. Place it as it sits over the
  * parent at rest. A parent that's gone, or not playing, holds where it is.
  */
-parent?: string, } & ({ "type": "video", media: string, 
+parent?: string, 
+/**
+ * Stretches a tracked region was lost on, as end-exclusive frame ranges
+ * into this clip (`track_region` writes them): the clip rides with the
+ * camera there, so the audit checks them before the edit ships.
+ */
+track_lost?: Array<[number, number]>, } & ({ "type": "video", media: string, 
 /**
  * Seconds into the source at the clip's first frame.
  */

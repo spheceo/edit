@@ -3,20 +3,32 @@
 // (`source_cta`: the engine's screen_text.rs, Vision's text recognition),
 // another channel's subtitles burned into it (`burned_subtitles`: the 18-Year-
 // Old comp's Ava and Lola tapes showed theirs under ours, two subtitles at
-// once) and
-// B-roll shots that run across a cut in their footage (`broll_crosses_cut`:
+// once), B-roll shots that run across a cut in their footage (`broll_crosses_cut`:
 // seats.ts's cuts) and, in a courtroom video, one camera picture cut up into
-// short shots (`broll_recut`). Files not read yet start reading and are listed as
-// pending, as the censor check's are.
+// short shots (`broll_recut`). The face cache also feeds the cover audit:
+// a very small face left visible is `child_uncovered`, a prominent one hidden
+// by a logo/label or room-sized cover is `adult_covered` (the detector gives
+// boxes only, so the age split is the conservative size heuristic below). A
+// one-frame-a-second scan finds the source's own flat neutral censor boxes
+// (`source_censor`) so they can be replaced with a tracked blur, and lost
+// stretches `track_region` saves on a clip are flagged as `track_lost`.
+// Files not read yet start reading and are listed as pending, as the censor
+// check's are.
 
 import * as addons from "./addons.ts";
 import * as diag from "./diag.ts";
+import { blurBoxAt, blurPurpose, coveredShare, type FrameBox } from "./blur_size.ts";
+import * as faces from "./faces.ts";
+import * as fs from "node:fs";
 import { Semaphore } from "./semaphore.ts";
 import type { Clip, Media, Project } from "./model.ts";
-import { native, isReal, type ScreenText } from "./native/index.ts";
-import { clipEnd, fps as fpsOf, mediaOf, reusedMedia, trackOf } from "./project.ts";
+import { native, isReal, type Box, type ScreenText } from "./native/index.ts";
+import { join } from "./paths.ts";
+import { clipEnd, fps as fpsOf, mediaOf, reusedMedia, sample, trackOf } from "./project.ts";
 import { compareStrings, round } from "./rust.ts";
 import * as seats from "./seats.ts";
+import { breather, note } from "./thread.ts";
+import * as tools from "./tools.ts";
 
 /** A channel's call to action: "SUBSCRIBE", "SUBSCRIBED", the bell, "like and subscribe". */
 export const CTA = /subscrib|notification|hit the bell|turn on the bell|like (and|&) share/iu;
@@ -67,6 +79,214 @@ function footageClips(project: Project): [VideoClip, Media][] {
   return out;
 }
 
+/** Small RGB frames the source-censor scan reads: big enough for a redaction box's edges, small enough to scan in the background. */
+const CENSOR_WIDE = 96;
+const CENSOR_HIGH = 54;
+const CENSOR_FILE = "source-censor-v1.json";
+
+type CensorBoxes = Record<number, Box[]>;
+
+/** Whether two normalized boxes are the same rectangle a second apart. */
+function sameBox(a: Box, b: Box): boolean {
+  const acx = (a[0] + a[2]) / 2;
+  const acy = (a[1] + a[3]) / 2;
+  const bcx = (b[0] + b[2]) / 2;
+  const bcy = (b[1] + b[3]) / 2;
+  const scale = Math.max(a[2] - a[0], a[3] - a[1], b[2] - b[0], b[3] - b[1], 0.01);
+  return Math.hypot(acx - bcx, acy - bcy) < scale * 0.35 && Math.abs(a[2] - a[0] - (b[2] - b[0])) < scale * 0.35 && Math.abs(a[3] - a[1] - (b[3] - b[1])) < scale * 0.35;
+}
+
+/**
+ * Flat neutral rectangles in one small RGB frame, as normalized boxes. The
+ * scan is deliberately plain arithmetic: a redaction patch is a low-detail,
+ * low-chroma, well-filled rectangle with a visible edge against the picture;
+ * sky, walls and dark clothes either run to the frame edge or don't fill
+ * their bounding box so cleanly.
+ */
+export function censorBoxesInFrame(pixels: Buffer, wide = CENSOR_WIDE, high = CENSOR_HIGH): Box[] {
+  if (pixels.length < wide * high * 3) return [];
+  const lum = new Float32Array(wide * high);
+  const chroma = new Float32Array(wide * high);
+  const flat = new Uint8Array(wide * high);
+  for (let y = 0; y < high; y++) {
+    for (let x = 0; x < wide; x++) {
+      const at = y * wide + x;
+      const r = pixels[at * 3]!;
+      const g = pixels[at * 3 + 1]!;
+      const b = pixels[at * 3 + 2]!;
+      lum[at] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      chroma[at] = Math.max(r, g, b) - Math.min(r, g, b);
+    }
+  }
+  for (let y = 1; y + 1 < high; y++) {
+    for (let x = 1; x + 1 < wide; x++) {
+      const at = y * wide + x;
+      let lo = 255;
+      let hi = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const value = lum[(y + dy) * wide + x + dx]!;
+          lo = Math.min(lo, value);
+          hi = Math.max(hi, value);
+        }
+      }
+      if (hi - lo <= 6 && chroma[at]! <= 24 && lum[at]! >= 8 && lum[at]! <= 245) flat[at] = 1;
+    }
+  }
+  const seen = new Uint8Array(wide * high);
+  const out: Box[] = [];
+  for (let start = 0; start < flat.length; start++) {
+    if (flat[start] === 0 || seen[start] === 1) continue;
+    const stack = [start];
+    seen[start] = 1;
+    let count = 0;
+    let minX = wide;
+    let maxX = 0;
+    let minY = high;
+    let maxY = 0;
+    let lumSum = 0;
+    let lumSq = 0;
+    let chromaSum = 0;
+    while (stack.length > 0) {
+      const at = stack.pop()!;
+      const x = at % wide;
+      const y = Math.floor(at / wide);
+      count++;
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+      minY = Math.min(minY, y);
+      maxY = Math.max(maxY, y);
+      lumSum += lum[at]!;
+      lumSq += lum[at]! * lum[at]!;
+      chromaSum += chroma[at]!;
+      for (const next of [at - 1, at + 1, at - wide, at + wide]) {
+        if (next < 0 || next >= flat.length || flat[next] === 0 || seen[next] === 1) continue;
+        // No wraparound on horizontal neighbours.
+        if ((next === at - 1 || next === at + 1) && Math.floor(next / wide) !== y) continue;
+        seen[next] = 1;
+        stack.push(next);
+      }
+    }
+    const bw = maxX - minX + 1;
+    const bh = maxY - minY + 1;
+    if (count < 18 || bw < 5 || bh < 4 || bw > wide * 0.65 || bh > high * 0.65) continue;
+    if (minX === 0 || minY === 0 || maxX === wide - 1 || maxY === high - 1) continue;
+    if (count / (bw * bh) < 0.48) continue;
+    const mean = lumSum / count;
+    const variance = lumSq / count - mean * mean;
+    if (variance > 36 || chromaSum / count > 22) continue;
+    // It has to read as a rectangle laid on the picture: some contrast in the ring just outside it.
+    let ring = 0;
+    let contrast = 0;
+    for (let y = Math.max(0, minY - 2); y <= Math.min(high - 1, maxY + 2); y++) {
+      for (let x = Math.max(0, minX - 2); x <= Math.min(wide - 1, maxX + 2); x++) {
+        const inside = x >= minX && x <= maxX && y >= minY && y <= maxY;
+        if (inside) continue;
+        ring++;
+        contrast += Math.abs(lum[y * wide + x]! - mean);
+      }
+    }
+    if (ring === 0 || contrast / ring < 9) continue;
+    const roundShare = (value: number) => Math.round(value * 1000) / 1000;
+    // The flat interior ends inside the box's edge; give the edge back so a
+    // replacement cover doesn't leave a dark rim visible.
+    const x0 = Math.max(0, minX - 2);
+    const y0 = Math.max(0, minY - 2);
+    const x1 = Math.min(wide, maxX + 3);
+    const y1 = Math.min(high, maxY + 3);
+    out.push([roundShare(x0 / wide), roundShare(y0 / high), roundShare(x1 / wide), roundShare(y1 / high)]);
+  }
+  return out;
+}
+
+/**
+ * The flat boxes that persist across neighbouring one-second frames. One
+ * frame's flat wall or sleeve is noise; the source's redaction stays put (or
+ * nearly) long enough to be seen twice.
+ */
+export function censorBoxesInFrames(frames: Buffer, wide = CENSOR_WIDE, high = CENSOR_HIGH): CensorBoxes {
+  const size = wide * high * 3;
+  const count = Math.floor(frames.length / size);
+  const byFrame: Box[][] = [];
+  for (let frame = 0; frame < count; frame++) byFrame.push(censorBoxesInFrame(frames.subarray(frame * size, (frame + 1) * size), wide, high));
+  const out: CensorBoxes = {};
+  for (let frame = 0; frame < count; frame++) {
+    const keep = byFrame[frame]!.filter((box) =>
+      (frame > 0 && byFrame[frame - 1]!.some((other) => sameBox(box, other))) || (frame + 1 < count && byFrame[frame + 1]!.some((other) => sameBox(box, other))),
+    );
+    if (keep.length > 0) out[frame] = keep;
+  }
+  return out;
+}
+
+/** RGB frames at one a second of the media (the light preview when there is one), for the censor scan. */
+async function readCensorFrames(media: Media): Promise<Buffer> {
+  const cache = native().mediaCache(media.path);
+  const light = cache === null ? null : join(cache, "preview-light.mp4");
+  const input = light !== null && fs.existsSync(light) ? light : media.path;
+  const command = [tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-i", input, "-map", "0:v:0", "-vf", `fps=1,scale=${CENSOR_WIDE}:${CENSOR_HIGH},format=rgb24`, "-f", "rawvideo", "pipe:1"];
+  let output: [ArrayBuffer, string, number];
+  try {
+    const child = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    output = await Promise.all([new Response(child.stdout).arrayBuffer(), new Response(child.stderr).text(), child.exited]);
+  } catch (error) {
+    throw new Error(`ffmpeg: ${diag.messageOf(error)}`);
+  }
+  const [stdout, stderr, code] = output;
+  if (code !== 0) throw new Error(`couldn't read the footage's frames for censor boxes: ${stderr.trim()}`);
+  return Buffer.from(stdout);
+}
+
+/** Tests put synthetic frames in; production reads them with FFmpeg. */
+export const hooks = {
+  readCensorFrames,
+};
+
+function censorCacheFile(media: Media): string | null {
+  const cache = native().mediaCache(media.path);
+  return cache === null ? null : join(cache, CENSOR_FILE);
+}
+
+/** The source-censor scan's cache, null when it hasn't run (or can't be read). */
+function cachedCensors(media: Media): CensorBoxes | null {
+  const file = censorCacheFile(media);
+  if (file === null) return null;
+  try {
+    if (!fs.existsSync(file)) return null;
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { seconds?: Record<string, Box[]> };
+    const out: CensorBoxes = {};
+    for (const [second, boxes] of Object.entries(parsed.seconds ?? {})) out[Number(second)] = boxes;
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/** Scan the file's small frames in this background read and cache the boxes that persist. */
+async function analyseCensors(media: Media): Promise<void> {
+  const file = censorCacheFile(media);
+  if (file === null) return;
+  note(`source censor scan: ${media.name}`);
+  const frames = await hooks.readCensorFrames(media);
+  const size = CENSOR_WIDE * CENSOR_HIGH * 3;
+  const count = Math.floor(frames.length / size);
+  const byFrame: Box[][] = [];
+  const breathe = breather();
+  for (let frame = 0; frame < count; frame++) {
+    byFrame.push(censorBoxesInFrame(frames.subarray(frame * size, (frame + 1) * size)));
+    await breathe();
+  }
+  const found: CensorBoxes = {};
+  for (let frame = 0; frame < count; frame++) {
+    const keep = byFrame[frame]!.filter((box) =>
+      (frame > 0 && byFrame[frame - 1]!.some((other) => sameBox(box, other))) || (frame + 1 < count && byFrame[frame + 1]!.some((other) => sameBox(box, other))),
+    );
+    if (keep.length > 0) found[frame] = keep;
+  }
+  await fs.promises.mkdir(file.slice(0, file.lastIndexOf("/")), { recursive: true }).catch(() => undefined);
+  await fs.promises.writeFile(file, JSON.stringify({ seconds: found }));
+}
+
 /** Files being read now, so each is read once at a time. */
 const reading = new Set<string>();
 /**
@@ -91,14 +311,17 @@ export function couldNotRead(media: Media): boolean {
   return at !== undefined && Date.now() - at < RETRY_MS;
 }
 
-/** Reads in the background what isn't cached yet: the seconds of each file the timeline plays, then its cuts. */
-function warm(media: Media, seconds: number[], cuts: boolean): void {
+/** Reads in the background what isn't cached yet: the seconds of each file the timeline plays, its faces, censor boxes, then its cuts. */
+function warm(media: Media, seconds: number[], faceIndexes: number[], censors: boolean, cuts: boolean): void {
   if (!isReal() || reading.has(media.path) || couldNotRead(media)) return;
   reading.add(media.path);
   void (async () => {
     const release = await READS_AT_ONCE.acquire();
     try {
-      if (seconds.length > 0) await native().screenTextDetect(media.path, [media.width ?? 1920, media.height ?? 1080], seconds);
+      const size: [number, number] = [media.width ?? 1920, media.height ?? 1080];
+      if (seconds.length > 0) await native().screenTextDetect(media.path, size, seconds);
+      if (faceIndexes.length > 0) await native().facesDetect(media.path, size, faceIndexes);
+      if (censors) await analyseCensors(media);
       if (cuts) await seats.cutsOf(media.path);
     } catch (error) {
       failed.set(media.path, Date.now());
@@ -121,27 +344,28 @@ function onFrame(project: Project, clip: VideoClip, media: Media, [x0, y0, x1, y
   return [round(cx), round(cy), round((x1 - x0) * mw * fit), round((y1 - y0) * mh * fit)];
 }
 
-/** The rect blurs over the frame (adjustments of radius 15 or more on tracks shown), found once an audit. */
+/** The blurs over the frame (adjustments on tracks shown), found once an audit. */
 function blursOf(project: Project): VideoBlur[] {
   const out: VideoBlur[] = [];
   for (const clip of project.clips) {
     if (clip.type !== "adjustment" || trackOf(project, clip.track)?.hidden === true) continue;
     const blur = clip.blur;
-    if (blur === undefined || blur === null || (blur.radius ?? 0) < 15) continue;
-    out.push({ start: clip.start, end: clipEnd(clip), blur });
+    if (blur === undefined || blur === null) continue;
+    if ((blur.radius ?? 0) < 15 && (blur.mosaic ?? 0) <= 0 && blur.style !== "smooth" && !(clip.keyframes?.blur?.some((key) => key.value >= 15) ?? false)) continue;
+    out.push({ clip, start: clip.start, end: clipEnd(clip) });
   }
   return out;
 }
-type VideoBlur = { start: number; end: number; blur: NonNullable<Extract<Clip, { type: "adjustment" }>["blur"]> };
+type VideoBlur = { clip: Extract<Clip, { type: "adjustment" }>; start: number; end: number };
 
-/** Whether a rect blur over the frame covers `box` (centre x, y, size) at `frame`. */
-function blurred(blurs: readonly VideoBlur[], box: [number, number, number, number], frame: number): boolean {
+/** Whether a blur over the frame covers `box` (centre x, y, size) at `frame`, with an 8 px margin. */
+function blurred(project: Project, blurs: readonly VideoBlur[], box: [number, number, number, number], frame: number): boolean {
   const [x, y, w, h] = box;
-  return blurs.some(({ start, end, blur }) => {
+  return blurs.some(({ clip, start, end }) => {
     if (start > frame || end <= frame) return false;
-    // A blur with no box blurs the whole frame.
-    if (blur.width === undefined || blur.width === null || blur.width <= 0) return true;
-    return Math.abs(x - (blur.x ?? 0)) + w / 2 <= blur.width / 2 + 8 && Math.abs(y - (blur.y ?? 0)) + h / 2 <= (blur.height ?? 0) / 2 + 8;
+    const cover = blurBoxAt(project, clip, frame);
+    if (cover === null) return false;
+    return cover[0] <= x - w / 2 + 8 && cover[1] <= y - h / 2 + 8 && cover[2] >= x + w / 2 - 8 && cover[3] >= y + h / 2 - 8;
   });
 }
 
@@ -193,7 +417,7 @@ function burnedSubtitles(
   // Cropped off, or below the frame where the clip sits, or blurred over (add_subtitles burned_in "cover").
   if ((clip.crop?.bottom ?? 0) >= 1 - top) return null;
   const band = onFrame(project, clip, media, [0.2, top, 0.8, Math.min(1, top + 0.08)]);
-  if (blurred(blurs, band, clip.start + Math.floor(clip.duration / 2))) return null;
+  if (blurred(project, blurs, band, clip.start + Math.floor(clip.duration / 2))) return null;
   if (y + (top - 0.5) * mh * fit * scale >= height / 2 - 2) return null;
   return {
     start: clip.start,
@@ -202,6 +426,61 @@ function burnedSubtitles(
     band_top: round(top * 1000) / 1000,
     fix: `the footage has burned-in subtitles: call clean_footage (method "auto" adapts by scene exposure and detail; override any spot with ranges like "0:48-0:55=smooth" or "=keep") on the ranges this edit plays; never scale up or crop past them, which costs the picture its resolution`,
   };
+}
+
+function frameArea(box: FrameBox): number {
+  return Math.max(box[2] - box[0], 0) * Math.max(box[3] - box[1], 0);
+}
+
+/**
+ * How the blurs at `frame` treat a face: a tight explicit face/child cover
+ * (or an unlabelled face-sized one) counts as intentional; a logo/label
+ * cover never does, and a cover more than about three times the face's area
+ * is the overwide kind the audit means.
+ */
+function faceCover(project: Project, blurs: readonly VideoBlur[], face: FrameBox, frame: number): { covered: boolean; suspicious: boolean } {
+  let covered = false;
+  let suspicious = false;
+  for (const { clip, start, end } of blurs) {
+    if (start > frame || end <= frame) continue;
+    const cover = blurBoxAt(project, clip, frame);
+    if (cover === null || coveredShare(face, cover) < 0.55) continue;
+    const purpose = blurPurpose(clip);
+    const ratio = frameArea(cover) / Math.max(frameArea(face), 1);
+    if (purpose === "logo" || purpose === "label") {
+      suspicious = true;
+    } else if (ratio > 3.2) {
+      suspicious = true;
+    } else if (purpose === "child" || purpose === "face" || purpose === undefined) {
+      covered = true;
+    }
+  }
+  return { covered, suspicious: suspicious && !covered };
+}
+
+/** A footage clip's transform at a timeline frame, its x/y/scale keys included. */
+function footageTransformAt(clip: VideoClip, frame: number): { x: number; y: number; scale: number; rotation: number } {
+  const base = clip.transform ?? { x: 0, y: 0, scale: 1, rotation: 0 };
+  const local = frame - clip.start;
+  const keyed = (name: string, fallback: number) => {
+    const keys = clip.keyframes?.[name];
+    return keys !== undefined && keys.length > 0 ? (sample(keys, local) ?? fallback) : fallback;
+  };
+  return { x: keyed("x", base.x ?? 0), y: keyed("y", base.y ?? 0), scale: keyed("scale", base.scale ?? 1), rotation: keyed("rotation", base.rotation ?? 0) };
+}
+
+/**
+ * The detector doesn't tell age. The audit stays conservative with what a
+ * picture can say: a very small face, or one clearly small beside a full-size
+ * face in the same shot, is treated as a possible child; a prominent face is
+ * treated as an adult. Ambiguous middle sizes are left alone.
+ */
+function faceAge(face: FrameBox, everyone: FrameBox[], frameHeight: number): "child" | "adult" | null {
+  const height = face[3] - face[1];
+  const tallest = Math.max(...everyone.map((one) => one[3] - one[1]));
+  if (height <= frameHeight * 0.075 || (tallest >= frameHeight * 0.12 && height <= tallest * 0.65)) return "child";
+  if (height >= frameHeight * 0.12) return "adult";
+  return null;
 }
 
 /**
@@ -224,6 +503,16 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
     if (!cutsKnown.has(media.path)) cutsKnown.set(media.path, seats.cachedCuts(media.path));
     return cutsKnown.get(media.path)!;
   };
+  const facesKnown = new Map<string, faces.Faces | null>();
+  const facesOf = (media: Media) => {
+    if (!facesKnown.has(media.path)) facesKnown.set(media.path, faces.cached(media.path));
+    return facesKnown.get(media.path)!;
+  };
+  const censorsKnown = new Map<string, CensorBoxes | null>();
+  const censorsOf = (media: Media) => {
+    if (!censorsKnown.has(media.path)) censorsKnown.set(media.path, cachedCensors(media));
+    return censorsKnown.get(media.path)!;
+  };
   const blurs = blursOf(project);
   const out: unknown[] = [];
   const pending = new Set<string>();
@@ -240,10 +529,14 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
   for (const { media, seconds, broll } of wanted.values()) {
     const text = textOf(media);
     const missing = [...seconds].filter((second) => !Object.hasOwn(text, second)).sort((a, b) => a - b);
+    const wantedIndexes = [...new Set([...seconds].flatMap((second) => [Math.floor(second * faces.RATE), Math.floor(second * faces.RATE) + 1]))];
+    const faceCache = facesOf(media);
+    const missingFaces = faceCache === null ? wantedIndexes : wantedIndexes.filter((index) => !faceCache.has(index));
+    const censors = censorsOf(media);
     const cuts = broll ? cutsOf(media) : [];
-    if ((missing.length > 0 || cuts === null) && !couldNotRead(media)) {
+    if ((missing.length > 0 || missingFaces.length > 0 || censors === null || cuts === null) && !couldNotRead(media)) {
       pending.add(media.name);
-      warm(media, missing, cuts === null);
+      warm(media, missing, missingFaces, censors === null, cuts === null);
     }
   }
   // Burned-in subtitles: one issue per file (a tape plays in many clips), its clips listed.
@@ -270,7 +563,7 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
         continue;
       }
       const box = onFrame(project, clip, media, seen.b);
-      if (blurred(blurs, box, frame)) {
+      if (blurred(project, blurs, box, frame)) {
         close();
         continue;
       }
@@ -304,12 +597,136 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
         seen.end = Math.max(seen.end, burned.end);
       }
     }
+    // Faces: a possible child left visible is a publish-stopper; an adult
+    // hidden by a logo/label or room-sized cover is usually a misplaced blur.
+    // The age split is only the conservative size heuristic in faceAge.
+    const faceCache = facesOf(media);
+    const censors = censorsOf(media) ?? {};
+    let childAt: number | null = null;
+    let childSamples = 0;
+    let adultAt: number | null = null;
+    let adultSamples = 0;
+    type CensorRun = { start: number; end: number; box: [number, number, number, number] };
+    let censorOpen: CensorRun | null = null;
+    const closeCensor = () => {
+      if (censorOpen !== null) {
+        out.push({
+          kind: "source_censor",
+          clip: clip.id,
+          start: censorOpen.start,
+          end: censorOpen.end,
+          cover_box: censorOpen.box,
+          fix: "the footage already has a flat censor box here: replace it with a tracked blur (track_region, purpose child/face) sized to what it hides",
+        });
+      }
+      censorOpen = null;
+    };
+    for (let second = Math.floor(from); second < to; second++) {
+      const frame = clip.start + Math.max(0, Math.round(((second - from) / clip.speed) * fps));
+      if (frame >= clipEnd(clip)) {
+        closeCensor();
+        continue;
+      }
+      const transform = footageTransformAt(clip, frame);
+      const size: [number, number] = [media.width ?? project.settings.width, media.height ?? project.settings.height];
+      const frameSize: [number, number] = [project.settings.width, project.settings.height];
+      const sourceCensors = censors[second] ?? [];
+      let censorBox: FrameBox | null = null;
+      if (sourceCensors.length > 0) {
+        // Several boxes in one frame are surfaced as their union: a replacement cover has to hide them all.
+        const sourceCensor: Box = [
+          Math.min(...sourceCensors.map((box) => box[0])),
+          Math.min(...sourceCensors.map((box) => box[1])),
+          Math.max(...sourceCensors.map((box) => box[2])),
+          Math.max(...sourceCensors.map((box) => box[3])),
+        ];
+        const [cx, cy, cw, ch] = onFrame(project, clip, media, sourceCensor);
+        censorBox = [cx - cw / 2, cy - ch / 2, cx + cw / 2, cy + ch / 2];
+        const replaced = blurs.some(({ clip: coverClip, start, end }) => {
+          if (start > frame || end <= frame || ["logo", "label"].includes(blurPurpose(coverClip) ?? "")) return false;
+          const cover = blurBoxAt(project, coverClip, frame);
+          return cover !== null && coveredShare(censorBox!, cover) >= 0.6;
+        });
+        if (replaced) closeCensor();
+        else {
+          const end = Math.min(clipEnd(clip), frame + Math.round(fps / clip.speed));
+          const box: [number, number, number, number] = [cx, cy, cw, ch];
+          if (censorOpen === null) censorOpen = { start: frame, end, box };
+          else {
+            const was: CensorRun = censorOpen;
+            const [ox, oy, ow, oh] = was.box;
+            const left = Math.min(ox - ow / 2, cx - cw / 2);
+            const right = Math.max(ox + ow / 2, cx + cw / 2);
+            const top = Math.min(oy - oh / 2, cy - ch / 2);
+            const bottom = Math.max(oy + oh / 2, cy + ch / 2);
+            censorOpen = { start: was.start, end, box: [round((left + right) / 2), round((top + bottom) / 2), round(right - left), round(bottom - top)] };
+          }
+        }
+      } else closeCensor();
+
+      if (faceCache !== null) {
+        for (const index of [Math.floor(second * faces.RATE), Math.floor(second * faces.RATE) + 1]) {
+          const seen = faceCache.get(index) ?? [];
+          if (seen.length === 0) continue;
+          const inFrame = seen.map((face) => faces.inFrame(size, transform, frameSize, face));
+          for (const face of inFrame) {
+            const age = faceAge(face, inFrame, project.settings.height);
+            if (age === null) continue;
+            const sourceCovered = censorBox !== null && coveredShare(face, censorBox) >= 0.55;
+            const cover = faceCover(project, blurs, face, frame);
+            if (age === "child" && !sourceCovered && !cover.covered) {
+              childAt ??= frame;
+              childSamples++;
+            } else if (age === "adult" && cover.suspicious) {
+              adultAt ??= frame;
+              adultSamples++;
+            }
+          }
+        }
+      }
+    }
+    closeCensor();
+    if (childAt !== null) {
+      out.push({
+        kind: "child_uncovered",
+        clip: clip.id,
+        start: childAt,
+        samples: childSamples,
+        fix: "a small/child-sized face is visible: cover it with a tracked blur whose purpose is child or face (a logo or label cover never counts), then check every frame it moves through",
+      });
+    }
+    if (adultAt !== null) {
+      out.push({
+        kind: "adult_covered",
+        clip: clip.id,
+        start: adultAt,
+        samples: adultSamples,
+        fix: "an adult-sized face is hidden by a logo/label or overwide cover: shrink or retarget that blur; use purpose child/face only where a face really needs covering",
+      });
+    }
     // A B-roll shot is one picture: none of its footage's cuts inside it.
     if (!/B-roll/u.test(clip.name ?? "")) continue;
     for (const cut of seats.lone(cutsOf(media) ?? [])) {
       if (cut <= from + EDGE || cut >= to - EDGE) continue;
       out.push({ kind: "broll_crosses_cut", clip: clip.id, at: clip.start + Math.round(((cut - from) / clip.speed) * fps), cut_seconds: cut });
       break;
+    }
+  }
+  // A tracker that lost its box says so on the clip until it is tracked
+  // again; those frames ride with the camera and are never shipped silently.
+  for (const clip of project.clips) {
+    for (const [from, to] of clip.track_lost ?? []) {
+      const start = clip.start + Math.floor(from);
+      const end = clip.start + Math.ceil(to);
+      if (end <= clip.start || start >= clipEnd(clip) || end <= start) continue;
+      out.push({
+        kind: "track_lost",
+        clip: clip.id,
+        start,
+        end,
+        seconds: round(((end - start) / fps) * 10) / 10,
+        fix: "the tracker lost its target here and the clip rode with the camera: look at these frames and track that stretch again (track_region with a box there), or cut the cover shorter",
+      });
     }
   }
   out.push(...subtitled.values());

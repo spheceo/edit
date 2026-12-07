@@ -285,6 +285,7 @@ pub fn evaluate(project: &Project, frame: i64) -> Scene {
                         shape: blur.shape,
                         mosaic: blur.mosaic.max(0.0),
                         style: blur.style,
+                        purpose: blur.purpose,
                     }),
                     shake: shake_offset(
                         take_of(&clip.id),
@@ -692,6 +693,7 @@ impl Follow {
             shape: blur.shape,
             mosaic: blur.mosaic * scale,
             style: blur.style,
+            purpose: blur.purpose,
         }
     }
 }
@@ -1345,6 +1347,7 @@ mod tests {
             keyframes: Default::default(),
             person: None,
             parent: None,
+            track_lost: None,
             content: ClipContent::Video {
                 media: "m1".into(),
                 source_in: 2.0,
@@ -1388,6 +1391,7 @@ mod tests {
             .into(),
             person: None,
             parent: None,
+            track_lost: None,
             content: ClipContent::Solid {
                 fill: Rgba::WHITE,
                 opacity: 1.0,
@@ -1595,6 +1599,7 @@ mod tests {
             .into(),
             person: None,
             parent: None,
+            track_lost: None,
             content: ClipContent::Audio {
                 media: "m1".into(),
                 source_in: 1.0,
@@ -1707,6 +1712,7 @@ mod tests {
             keyframes: Default::default(),
             person: None,
             parent: None,
+            track_lost: None,
             content: ClipContent::Audio {
                 media: "m1".into(),
                 source_in,

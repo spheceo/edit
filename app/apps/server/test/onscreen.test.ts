@@ -18,14 +18,19 @@ afterEach(() => {
 });
 
 /** An addon whose caches say `text` (second → what's on screen) and whose files' cuts are `cuts`. */
-function addon(text: Record<number, ScreenText[]>, cuts: number[] | null): string {
+function addon(text: Record<number, ScreenText[]>, cuts: number[] | null, extra: { faces?: Record<number, [number, number, number, number][]>; censors?: Record<number, [number, number, number, number][]> } = {}): string {
   const cache = fs.mkdtempSync(join(os.tmpdir(), "edit-onscreen-"));
   if (cuts !== null) fs.writeFileSync(join(cache, "cuts-v1.json"), JSON.stringify(cuts));
+  fs.writeFileSync(join(cache, "source-censor-v1.json"), JSON.stringify({ seconds: extra.censors ?? {} }));
+  const noFaces: Record<number, [number, number, number, number][]> = Object.fromEntries(Array.from({ length: 1400 }, (_, index) => [index, []]));
+  const faceCache = { ...noFaces, ...(extra.faces ?? {}) };
   const raw = createStub() as unknown as Record<string, unknown>;
   raw.stub = false;
   raw.mediaCache = () => cache;
   raw.screenTextCached = () => text;
   raw.screenTextDetect = async () => text;
+  raw.facesCached = () => faceCache;
+  raw.facesDetect = async () => faceCache;
   before = useNative(wrap(raw as unknown as Native));
   return cache;
 }
@@ -159,6 +164,8 @@ test("a file whose picture can't be read isn't waited on as still being read (No
   raw.screenTextDetect = async () => {
     throw new Error("Invalid data found when processing input");
   };
+  raw.facesCached = () => Object.fromEntries(Array.from({ length: 1400 }, (_, index) => [index, []]));
+  raw.facesDetect = async () => ({});
   useNative(wrap(raw as unknown as Native));
   try {
     const p = project([video("c1", 0, 300, 0)]);
@@ -180,8 +187,13 @@ test("an edit cut into hundreds of clips of one file reads that file's caches on
   let reads = 0;
   const raw = createStub() as unknown as Record<string, unknown>;
   raw.stub = false;
-  raw.mediaCache = () => fs.mkdtempSync(join(os.tmpdir(), "edit-onscreen-"));
+  raw.mediaCache = () => {
+    const cache = fs.mkdtempSync(join(os.tmpdir(), "edit-onscreen-"));
+    fs.writeFileSync(join(cache, "source-censor-v1.json"), JSON.stringify({ seconds: {} }));
+    return cache;
+  };
   raw.screenTextCached = () => (reads++, SUBSCRIBED);
+  raw.facesCached = () => Object.fromEntries(Array.from({ length: 1400 }, (_, index) => [index, []]));
   useNative(wrap(raw as unknown as Native));
   const clips = Array.from({ length: 300 }, (_, i) => video(`c${i}`, i * 2, 2, 200 + (i % 20), 1, "Cut-in 1 · B-roll: shot"));
   const blurs = Array.from({ length: 500 }, (_, i) => ({ id: `b${i}`, track: "v2", start: i, duration: 1, color: "blue", fade_in: 0, fade_out: 0, type: "adjustment", blur: { radius: 40, x: 5000, y: 5000, width: 10, height: 10, feather: 10, shape: "rect" }, opacity: 1 }) as unknown as Clip);
@@ -191,4 +203,115 @@ test("an edit cut into hundreds of clips of one file reads that file's caches on
   expect(reads).toBe(1);
   // The same calls to action found as one clip of it would.
   expect(found.issues.filter((one) => (one as { kind: string }).kind === "source_cta").length).toBeGreaterThan(0);
+});
+
+const cover = (id: string, box: { x: number; y: number; width: number; height: number }, name = "Face blur", purpose?: "child" | "face" | "logo" | "label"): Clip =>
+  ({
+    id, track: "v2", start: 0, duration: 300, color: "blue", fade_in: 0, fade_out: 0, type: "adjustment", name,
+    blur: { radius: 35, ...box, feather: 12, shape: "ellipse", ...(purpose === undefined ? {} : { purpose }) }, opacity: 1,
+  }) as Clip;
+
+test("a child-sized face uncovered is flagged; a logo cover never counts, a child-purpose cover does", () => {
+  // At source 100–101 s: a face only 5% of the frame high, treated as a possible child by the conservative heuristic.
+  addon({}, [], { faces: { 200: [[0.45, 0.3, 0.5, 0.35]], 201: [[0.45, 0.3, 0.5, 0.35]] } });
+  const p = project([video("c1", 0, 300, 100)]);
+  p.tracks.push({ ...p.tracks[0]!, id: "v2" });
+  const childFlags = (one: Project) => issues(one).issues.filter((issue) => (issue as { kind: string }).kind === "child_uncovered");
+  expect(childFlags(p)).toMatchObject([{ kind: "child_uncovered", clip: "c1", start: 0 }]);
+
+  // A watermark/logo blur over the same spot is never mistaken for the child's cover.
+  p.clips.push(cover("logo", { x: -48, y: -189, width: 120, height: 80 }, "Logo blur · uploader"));
+  expect(childFlags(p)).toHaveLength(1);
+  const logo = p.clips.find((one) => one.id === "logo")!;
+  if (logo.type === "adjustment") logo.blur!.purpose = "child";
+  expect(childFlags(p)).toEqual([]);
+});
+
+test("an adult-sized face under a logo or overwide cover is flagged; a tight face-purpose cover isn't", () => {
+  addon({}, [], { faces: { 200: [[0.45, 0.2, 0.55, 0.4]], 201: [[0.45, 0.2, 0.55, 0.4]] } });
+  const p = project([video("c1", 0, 300, 100)]);
+  p.tracks.push({ ...p.tracks[0]!, id: "v2" });
+  const adultFlags = (one: Project) => issues(one).issues.filter((issue) => (issue as { kind: string }).kind === "adult_covered");
+  expect(adultFlags(p)).toEqual([]);
+  p.clips.push(cover("mark", { x: 0, y: -108, width: 250, height: 270 }, "Logo blur · channel", "logo"));
+  expect(adultFlags(p)).toMatchObject([{ kind: "adult_covered", clip: "c1", start: 0 }]);
+  const mark = p.clips.find((one) => one.id === "mark")!;
+  if (mark.type === "adjustment") mark.blur!.purpose = "face";
+  expect(adultFlags(p)).toEqual([]);
+});
+
+test("the source's own flat censor box is surfaced until a proper non-logo cover replaces it", () => {
+  const box: [number, number, number, number] = [0.4, 0.4, 0.6, 0.6];
+  addon({}, [], { censors: { 100: [box], 101: [box] } });
+  const p = project([video("c1", 0, 300, 100)]);
+  p.tracks.push({ ...p.tracks[0]!, id: "v2" });
+  const censorFlags = (one: Project) => issues(one).issues.filter((issue) => (issue as { kind: string}).kind === "source_censor");
+  expect(censorFlags(p)).toEqual([
+    { kind: "source_censor", clip: "c1", start: 0, end: 60, cover_box: [0, 0, 384, 216], fix: expect.any(String) },
+  ]);
+  p.clips.push(cover("replacement", { x: 0, y: 0, width: 410, height: 240 }, "Face blur", "face"));
+  expect(censorFlags(p)).toEqual([]);
+});
+
+test("tracker-lost stretches kept on the clip are flagged in timeline frames", () => {
+  addon({}, []);
+  const lost = cover("tracked", { x: 0, y: 0, width: 100, height: 100 }, "Face blur", "face");
+  lost.start = 100;
+  lost.duration = 90;
+  lost.track_lost = [[5.2, 20.2]];
+  const found = issues(project([lost])).issues.filter((one) => (one as { kind: string }).kind === "track_lost");
+  expect(found).toEqual([
+    { kind: "track_lost", clip: "tracked", start: 105, end: 121, seconds: 0.5, fix: expect.any(String) },
+  ]);
+});
+
+test("the censor scan finds a flat dark rectangle that persists, not one-frame noise", async () => {
+  const { censorBoxesInFrames } = await import("../src/onscreen.ts");
+  const wide = 96;
+  const high = 54;
+  const frameSize = wide * high * 3;
+  const frames = Buffer.alloc(frameSize * 3);
+  let seed = 7;
+  const noise = () => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed % 256;
+  };
+  for (let frame = 0; frame < 3; frame++) {
+    for (let at = 0; at < wide * high; at++) {
+      const offset = frame * frameSize + at * 3;
+      // Colourful high-frequency noise: nothing low-chroma and flat.
+      frames[offset] = noise();
+      frames[offset + 1] = noise();
+      frames[offset + 2] = noise();
+    }
+    // A black redaction rectangle, x 30–50 of 96 and y 20–32 of 54.
+    for (let y = 20; y < 32; y++) {
+      for (let x = 30; x < 50; x++) {
+        const offset = frame * frameSize + (y * wide + x) * 3;
+        frames[offset] = 20;
+        frames[offset + 1] = 20;
+        frames[offset + 2] = 20;
+      }
+    }
+  }
+  // One frame's rectangle different place: not persistent there, so only the
+  // matching box is kept.
+  for (let y = 5; y < 10; y++) {
+    for (let x = 5; x < 15; x++) {
+      const offset = 2 * frameSize + (y * wide + x) * 3;
+      frames[offset] = 20;
+      frames[offset + 1] = 20;
+      frames[offset + 2] = 20;
+    }
+  }
+  const found = censorBoxesInFrames(frames, wide, high);
+  for (const second of [0, 1, 2]) {
+    const box = found[second]![0]!;
+    // The scan keeps the flat interior inside the anti-aliased edge (within a couple of small-frame pixels).
+    expect(Math.abs(box[0] - 0.312)).toBeLessThan(0.025);
+    expect(Math.abs(box[1] - 0.37)).toBeLessThan(0.04);
+    expect(Math.abs(box[2] - 0.521)).toBeLessThan(0.025);
+    expect(Math.abs(box[3] - 0.593)).toBeLessThan(0.04);
+  }
+  expect(JSON.stringify(found)).not.toContain("0.052");
 });

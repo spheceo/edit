@@ -2692,6 +2692,16 @@
           "description": "Defaults to the project open in the UI.",
           "type": "string"
         },
+        "purpose": {
+          "description": "For target blur: what the blur covers, kept on the clip so the audit never counts a logo or label cover as a face cover.",
+          "enum": [
+            "child",
+            "face",
+            "logo",
+            "label"
+          ],
+          "type": "string"
+        },
         "target": {
           "description": "What follows: the clip's position (default), an adjustment's vignette centre (vignette_x/y: light kept on a person), a text's callout line start (leader.x/y), or an adjustment's blur region (blur.x/y, place on; its width/height set to the box, radius 35 and feather 20 at 1080p unless already set: a face hidden as it moves).",
           "enum": [

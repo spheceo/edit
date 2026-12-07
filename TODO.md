@@ -4,7 +4,6 @@ The one list of work that isn't done. An item is deleted from this file when it'
 
 ## The in-app agent
 
-- **Child and face covers (#102)**: there's no child detector (YuNet gives face boxes only, no age), so nothing checks that every child is covered or that no adult's face is. Wanted: an age/size-aware detector run on the cut's frames natively, an audit `child_uncovered` / `adult_covered`, a blur's purpose kept on the clip (`child`, `face`, `logo`, `label`) so a watermark blur is never taken for a child's cover, the source's own censor boxes (flat grey/black, blocky polygons) found as covers to swap for a tracked blur in one step, and the tracker's lost stretches saved on the clip and flagged by the audit (today they're only in the tool's answer; it slid onto a face at case 3's HUNCHO mark and lost the translucent UNPOPULAR one).
 - **Trello cards on the shared Raw Channels board (#104)**: once the relay is deployed with board/list names (the next nightly), check a pasted Daily Interrogation card on a shared-board list picks its channel, including one remembered from an earlier pick.
 
 ## Real-Mac & live checks (no code)
@@ -45,9 +44,8 @@ The one list of work that isn't done. An item is deleted from this file when it'
 - **Waits left after #98**: a project's scan for burned-in text (`clean detect`, `detectProjectMedia`) keeps no job row, so neither the agent's `wait` nor `edit wait` follows it; give it one (`clean:<project>:detect`) and both pick it up.
 
 - **`edit clean` leftovers from the nightly-111 Mac trial (Dec 4, real crash/trooper/interrogation clips)**: re-check on the Mac that the box-edge line (interrogation 210 s, 290 s) and the mirrored word on the PTZ caption (trooper 200 s) are gone (Dec 4 fix: wider plate margin, letters filled smooth only); a faint jagged streak where yellow text crossed a car (crash 58 s); detection still takes a poster on a wall as text (crash 106 s, "3 Ninjas") and misses one dark-box CCTV line (trooper ~199–201 s), and partly erases the camera's own captions and signs. Inside the letters on moving shots the fill is still a soft blur (the model per frame is too slow on an M1).
-- **The cleaner's look, what Dec 5 left (#92, #80, #79)**:
-  - #92: the "glassy" fill over a source's black censor bar wasn't reproduced on synthetic frames (`expand_subtitle_plate` caps the plate); needs the frame it happened on. A source's own censor bars kept covered goes with #102's censor-box item.
-  - #79: the audit's `blur_too_big`/`blur_heavy` (`blur_size.ts`) judge size only; a blur over a face or our own graphics needs the face boxes in the audit.
+- **The cleaner's look, what Dec 5 left (#92)**:
+  - #92: the "glassy" fill over a source's black censor bar wasn't reproduced on synthetic frames (`expand_subtitle_plate` caps the plate); needs the frame it happened on. A source's own censor bars kept covered is now the audit's `source_censor`.
 - **Clean past ~15× realtime at 1080p** (`edit-engine/src/clean.rs`): 7–7.5× now (Dec 3, RTX 4060, 4-minute clips); decode → raw NV12 pipe → NVENC alone tops out at 14–16× here (8 or 16 at once), so more needs the frames to stay on the GPU or only the overlays' rows to be re-encoded.
 
 - **Thread holds and memory after Dec 5's fixes (#26, #78, #94)**: on the next nightly, read kenobi's and mandalorian's `[thread]` lines (a startup, and a two-agent-turn evening on the 1,700- and 1,000-blur edits) and the memory record's minutes: what still holds, and whether the server's RSS and the garbage collector's share of the holds came down now that saves share unchanged objects (`store.ts` `frozenOver`). Then close or re-scope the issues. Still to do: when a tight snapshot shows `open_files` near the limit, find what leaks them (Bun's "Failed to get memory usage").

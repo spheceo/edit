@@ -2173,6 +2173,10 @@
         "wait_for_effects": {
           "description": "Wait (up to 10 min) for the coded effects in the frame to finish rendering first. Without it, an effect whose render isn't done is drawn live from its current code (the same page, size and inputs its render draws, in about a second), said under the picture.",
           "type": "boolean"
+        },
+        "watermark": {
+          "description": "Composite the project's channel watermark onto the rendered frame (as exports draw it), without changing the project.",
+          "type": "boolean"
         }
       },
       "required": [],
@@ -2784,7 +2788,7 @@
   },
   {
     "name": "wait",
-    "description": "Wait once for background work (smoothing, map shots, the watcher, an export, B-roll imports still downloading, a link coming in, effects' renders under way, burned-in text or logos being removed) for as long as it says it has left, instead of reading the project again to see. Returns when it's done, or after at_most seconds (default: its estimate, at most 300; a link: at most 60, so you can tell the person how far it is between waits) with what's still running.",
+    "description": "Wait once for background work (smoothing, map shots, the watcher, an export, B-roll imports still downloading, a link coming in, effects' renders under way, burned-in text or logos being removed) for as long as it says it has left, instead of reading the project again to see. Returns when it's done, or after at_most seconds (default: its estimate, at most 240; a link: at most 60, so you can tell the person how far it is between waits) with what's still running.",
     "inputSchema": {
       "properties": {
         "for": {
@@ -2805,7 +2809,7 @@
           "type": "array"
         },
         "at_most": {
-          "description": "Seconds (at most 300).",
+          "description": "Seconds (at most 240).",
           "type": "integer"
         },
         "project_id": {

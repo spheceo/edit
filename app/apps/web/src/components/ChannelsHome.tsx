@@ -47,6 +47,7 @@ import { Loader } from "./Logo";
 import { Button, ConfirmDialog, cx, IconButton, Select, spring, Switch } from "./ui";
 import { STYLES } from "../lib/types";
 import { ChannelWatermark } from "./ChannelWatermark";
+import { navigate } from "../lib/route";
 import { VoicePicker } from "./VoicePicker";
 
 /** A piece of work for a channel that isn't done, as Home lists it. */
@@ -61,8 +62,18 @@ export interface ChannelWork {
 type Dialog = "add" | "link" | "group" | "add-to-group" | "ungroup";
 
 /** Which page is open (none: the table), and which of its dialogs. */
-export const useChannelsNav = create<{ open: { channel?: string; group?: string } | null; dialog: Dialog | null }>(() => ({ open: null, dialog: null }));
-const go = (open: { channel?: string; group?: string } | null) => useChannelsNav.setState({ open, dialog: null });
+function initialChannelsOpen(): { channel?: string; group?: string } | null {
+  if (typeof window === "undefined") return null;
+  const match = window.location.pathname.match(/^\/channels\/([^/]+)$/);
+  return match === null ? null : { channel: decodeURIComponent(match[1]!) };
+}
+export const useChannelsNav = create<{ open: { channel?: string; group?: string } | null; dialog: Dialog | null }>(() => ({ open: initialChannelsOpen(), dialog: null }));
+const go = (open: { channel?: string; group?: string } | null) => {
+  useChannelsNav.setState({ open, dialog: null });
+  if (typeof window !== "undefined" && (window.location.pathname === "/channels" || window.location.pathname.startsWith("/channels/"))) {
+    navigate(open?.channel !== undefined ? `/channels/${encodeURIComponent(open.channel)}` : "/channels", true);
+  }
+};
 const dialog = (which: Dialog | null) => useChannelsNav.setState({ dialog: which });
 
 /** What's open, as the channels are now: a group only while two or more of its channels are seen. */

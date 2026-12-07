@@ -11,7 +11,7 @@ import { copyDriveLink, openDrive, useDriveLink } from "../lib/drive";
 import { doneKey, useDone, type DoneKey } from "../lib/done";
 import { loadSeen, markSeen, useSeen } from "../lib/seen";
 import { editWork, ideaWork, newOrChanged, scriptWork, type Fresh } from "../lib/seen-status";
-import { navigate } from "../lib/route";
+import { navigate, usePath } from "../lib/route";
 import { clientId, connectEvents, useEditor } from "../lib/store";
 import { onTeam, teamDue } from "../lib/team";
 import { ago, shortDuration } from "../lib/time";
@@ -154,9 +154,19 @@ export function Home() {
   const hasEdits = (projects?.length ?? 0) > 0 || (cloud?.projects?.length ?? 0) > 0;
   const edits = makes || hasEdits || (!ideasAllowed && !writes && scripts.length === 0);
   const places: Spot[] = [...(ideasAllowed ? (["ideas"] as const) : []), ...(writes || scripts.length > 0 ? (["scripts"] as const) : []), ...(edits ? (["edits"] as const) : [])];
+  const routePath = usePath();
   // One place at a time, remembered on this browser; /ideas is Home on its Ideas (the idea page's way back).
-  // /thumbnails is Home on its Thumbnails (a thumbnail's way back), as /ideas is on its Ideas.
-  const [where, setWhere] = useState<Where>(() => (window.location.pathname === "/ideas" ? "ideas" : window.location.pathname === "/thumbnails" ? "thumbnails" : window.location.pathname === "/channels" ? "channels" : savedWhere()));
+  // /thumbnails is Home on its Thumbnails (a thumbnail's way back), as /ideas is on its Ideas; /channels/<key> opens that channel's page.
+  const [where, setWhere] = useState<Where>(() => (window.location.pathname === "/ideas" ? "ideas" : window.location.pathname === "/thumbnails" ? "thumbnails" : window.location.pathname === "/channels" || window.location.pathname.startsWith("/channels/") ? "channels" : savedWhere()));
+  useEffect(() => {
+    const match = routePath.match(/^\/channels\/([^/]+)$/);
+    if (match !== null) {
+      setWhere("channels");
+      useChannelsNav.setState({ open: { channel: decodeURIComponent(match[1]!) }, dialog: null });
+    } else if (routePath === "/channels") {
+      setWhere("channels");
+    }
+  }, [routePath]);
   // This computer's exports: the sidebar's card and the Exports view.
   useWatchExports();
   const shownWhere: Where = (placeOf(where).place !== null && !places.includes(placeOf(where).place!)) || (where === "thumbnails" && !ideasAllowed) ? (places[0] ?? "edits") : where;
@@ -505,7 +515,7 @@ export function Home() {
       useChannelsNav.setState({ open: null, dialog: null });
       navigate("/channels", true);
     }
-    else if (window.location.pathname === "/ideas" || window.location.pathname === "/thumbnails" || window.location.pathname === "/channels") navigate("/", true);
+    else if (window.location.pathname === "/ideas" || window.location.pathname === "/thumbnails" || window.location.pathname === "/channels" || window.location.pathname.startsWith("/channels/")) navigate("/", true);
   };
   const chooseMine = (value: boolean) => {
     localStorage.setItem(MINE, value ? "1" : "0");

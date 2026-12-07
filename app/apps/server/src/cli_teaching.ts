@@ -28,14 +28,25 @@
 //
 // On a terminal each row is a line cut to its width; piped, lines are whole. `--json` gives the server's answer.
 
-import { ago, api, checkFlags, clip, flags, resolveProject, table, wantHelp, width } from "./cli_client.ts";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import { resolve } from "node:path";
+
+import { HOUSE_LOOK, LOOK_RANGE, type WatermarkLook } from "@edit/types/watermark";
+
+import { ago, api, apiBytes, checkFlags, clip, flags, resolveProject, table, target, wantHelp, width } from "./cli_client.ts";
 import { duration } from "./cli_wait.ts";
+import { join, parent } from "./paths.ts";
 
 type Flags = ReturnType<typeof flags>;
 
 const CHAT_USAGE = "usage: edit chat <project|link> [--user] [--teaching] [--since 7d] [--last | -n N] [--json]";
 const LESSONS_USAGE = "usage: edit lessons <channel|project> [<name>] [--json] | edit lessons check <project> [--since 7d] [--json]";
-const CHANNEL_USAGE = "usage: edit channel <name|key> [--json]";
+const CHANNEL_USAGE = `usage: edit channel <name|key> [--open] [--json]
+       edit channel <name|key> watermark <file> [--opacity 0.02..1] [--size 0.03..0.5] [--speed 0..0.5] [--still|--moving] [--reset-look] [--preview] [--project <id>] [--at <time>] [-o <file>] [--open] [--json]
+       edit channel <name|key> watermark preview [--file <path>] [--project <id>] [--at <time>] [--opacity …] [--size …] [--speed …] [--still|--moving] [-o <file>] [--max-size <px>] [--open] [--json]
+       edit channel <name|key> watermark --opacity <n> [--size <n>] [--speed <n>] [--still|--moving] [--reset-look] [--preview] [--open] [--json]
+       edit channel <name|key> watermark clear [--json]`;
 const REMEMBER_USAGE = `usage: edit remember <project> <name> "<lesson>" --reason "<what the person said>" [--note "<when to read it>"] [--for group|channel] [--settled "<their answer>"] [--dry-run] [--json]
        edit remember <project> <name> --old "<its words now>" --new "<what they become>" --reason "…" [--dry-run] [--json]`;
 
@@ -63,7 +74,11 @@ export async function run(args: string[]): Promise<void> {
     checkFlags(given, [], LESSONS_USAGE);
     return lessons(given);
   }
-  checkFlags(given, [], CHANNEL_USAGE);
+  if (given.rest[1] === "watermark") {
+    checkFlags(given, ["opacity", "size", "speed", "still", "moving", "reset-look", "preview", "file", "project", "at", "o", "out", "max-size", "open"], CHANNEL_USAGE);
+    return channelWatermark(given);
+  }
+  checkFlags(given, ["open"], CHANNEL_USAGE);
   return channel(given);
 }
 
@@ -530,10 +545,197 @@ export function channelText(page: ChannelPage, names: ReadonlyMap<string, string
 
 async function channel(given: Flags): Promise<void> {
   const [query] = given.rest;
-  if (query === undefined) throw new Error("usage: edit channel <name|key>");
+  if (query === undefined) throw new Error(CHANNEL_USAGE);
   const list = await channels();
   const found = await oneChannel(query, list);
   if (found === null) throw new Error(`no channel matches "${query}"`);
+  if (given.has("open")) {
+    const { openPage } = await import("./cli.ts");
+    await openPage(`/channels/${encodeURIComponent(found.key)}`);
+    print(given, { opened: found.key, channel: found.title }, () => `Opened ${found.title} (${found.key})`);
+    return;
+  }
   const page = await api<ChannelPage>("GET", `/api/channels/${encodeURIComponent(found.key)}`);
   print(given, page, () => channelText(page, new Map(list.map((one) => [one.key, one.title]))));
+}
+
+/** Parses optional `--opacity`, `--size`, `--speed`, `--still`, `--moving` look flags into validated overrides. */
+export function parseWatermarkLookFlags(given: Flags): Partial<WatermarkLook> {
+  const still = given.has("still");
+  const moving = given.has("moving");
+  if (still && moving) throw new Error("--still and --moving can't both be set");
+  const out: Partial<WatermarkLook> = {};
+  for (const name of ["opacity", "size", "speed"] as const) {
+    const raw = given.get(name);
+    if (raw === undefined) continue;
+    const value = Number(raw);
+    const [low, high] = LOOK_RANGE[name];
+    if (!Number.isFinite(value) || value < low || value > high) throw new Error(`--${name} must be between ${low} and ${high}`);
+    out[name] = value;
+  }
+  if (still) out.motion = false;
+  else if (moving) out.motion = true;
+  return out;
+}
+
+/** MIME type of a watermark picture from its magic bytes or filename extension. */
+function watermarkMime(filePath: string, bytes: Uint8Array): string {
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45) return "image/webp";
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  return "image/png";
+}
+
+function readWatermarkFile(filePath: string): { bytes: Uint8Array; type: string; resolved: string } {
+  const resolved = resolve(filePath);
+  if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) throw new Error(`no image file at ${filePath}`);
+  const bytes = new Uint8Array(fs.readFileSync(resolved));
+  return { bytes, type: watermarkMime(resolved, bytes), resolved };
+}
+
+function formatLook(look: WatermarkLook | null | undefined): string {
+  const shown = look ?? HOUSE_LOOK;
+  return `opacity ${Math.round(shown.opacity * 100)}%, size ${Math.round(shown.size * 100)}%, speed ${shown.speed}, ${shown.motion ? "moving" : "still"}`;
+}
+
+async function fetchWatermarkPreview(
+  channelKey: string,
+  given: Flags,
+  lookOverrides: Partial<WatermarkLook>,
+  file?: string,
+): Promise<{ file: string; bytes: number; frame: number; time: number; project: string | null; projectName: string | null; inStory: boolean | null; look: WatermarkLook }> {
+  const params = new URLSearchParams();
+  const projectArg = given.get("project");
+  if (projectArg !== undefined) {
+    const resolved = await resolveProject(projectArg);
+    params.set("project", resolved.id);
+  }
+  const atArg = given.get("at");
+  if (atArg !== undefined) {
+    const { parseTime } = await import("./cli_stills.ts");
+    const parsed = parseTime(atArg);
+    if ("frame" in parsed) params.set("frame", String(parsed.frame));
+    else params.set("time", String(parsed.time));
+  }
+  const maxSize = given.get("max-size");
+  if (maxSize !== undefined) {
+    const n = Number(maxSize);
+    if (!Number.isFinite(n) || n < 64) throw new Error("--max-size must be a number of pixels (>= 64)");
+    params.set("max_size", String(Math.round(n)));
+  }
+  if (lookOverrides.opacity !== undefined) params.set("opacity", String(lookOverrides.opacity));
+  if (lookOverrides.size !== undefined) params.set("size", String(lookOverrides.size));
+  if (lookOverrides.speed !== undefined) params.set("speed", String(lookOverrides.speed));
+  if (lookOverrides.motion !== undefined) params.set("motion", String(lookOverrides.motion));
+  const query = params.toString();
+  const url = `/api/channels/${encodeURIComponent(channelKey)}/watermark/preview${query === "" ? "" : `?${query}`}`;
+  const response = file !== undefined ? await apiBytes("POST", url, readWatermarkFile(file)) : await apiBytes("GET", url);
+  const out = given.get("o") ?? given.get("out");
+  const hash = createHash("sha256").update(response.bytes).digest("hex").slice(0, 12);
+  let dest: string;
+  if (out !== undefined) {
+    const isDir = out.endsWith("/") || (fs.existsSync(out) && fs.statSync(out).isDirectory());
+    dest = resolve(isDir ? join(out, `watermark-${channelKey}-${hash}.png`) : out);
+    const dir = parent(dest);
+    if (dir !== null && dir !== "") fs.mkdirSync(dir, { recursive: true });
+  } else {
+    const dir = join(target.home, "cache", "tool-pictures", "cli");
+    fs.mkdirSync(dir, { recursive: true });
+    dest = join(dir, `watermark-${channelKey}-${hash}.png`);
+  }
+  fs.writeFileSync(dest, response.bytes);
+  const lookHeader = response.headers.get("x-edit-watermark-look");
+  let look = HOUSE_LOOK;
+  if (lookHeader !== null) {
+    try {
+      look = JSON.parse(lookHeader) as WatermarkLook;
+    } catch {
+      // Fall back to house look.
+    }
+  }
+  const project = response.headers.get("x-edit-watermark-project");
+  const rawName = response.headers.get("x-edit-watermark-project-name");
+  const projectName = rawName === null ? null : decodeURIComponent(rawName);
+  const inStoryHeader = response.headers.get("x-edit-watermark-in-story");
+  return {
+    file: dest,
+    bytes: response.bytes.length,
+    frame: Number(response.headers.get("x-edit-watermark-frame") ?? 0),
+    time: Number(response.headers.get("x-edit-watermark-time") ?? 0),
+    project,
+    projectName,
+    inStory: inStoryHeader === null ? null : inStoryHeader === "true",
+    look,
+  };
+}
+
+function previewCaption(channelTitle: string, preview: Awaited<ReturnType<typeof fetchWatermarkPreview>>): string {
+  const on = preview.projectName !== null ? `${preview.projectName} at ${preview.time.toFixed(2)}s (frame ${preview.frame})` : `1080p backdrop at ${preview.time.toFixed(2)}s (frame ${preview.frame})`;
+  const story = preview.inStory === false ? " · note: this frame is outside Story spans (exports only show watermarks on Story)" : "";
+  return `${channelTitle} watermark preview on ${on} · ${formatLook(preview.look)}${story}`;
+}
+
+async function channelWatermark(given: Flags): Promise<void> {
+  const [query, , sub] = given.rest;
+  if (query === undefined) throw new Error(CHANNEL_USAGE);
+  const list = await channels();
+  const found = await oneChannel(query, list);
+  if (found === null) throw new Error(`no channel matches "${query}"`);
+  const lookOverrides = parseWatermarkLookFlags(given);
+  const resetLook = given.has("reset-look");
+  if (resetLook && Object.keys(lookOverrides).length > 0) throw new Error("--reset-look can't be combined with --opacity/--size/--speed/--still/--moving");
+
+  // `edit channel <name> watermark clear`
+  if (sub === "clear") {
+    const { channel: updated } = await api<{ channel: ChannelPage["channel"] }>("PUT", `/api/channels/${encodeURIComponent(found.key)}`, { watermark: null });
+    print(given, { channel: updated }, () => `Cleared ${found.title}'s watermark`);
+    return;
+  }
+
+  // `edit channel <name> watermark preview [--file <path>] ...`
+  if (sub === "preview") {
+    const preview = await fetchWatermarkPreview(found.key, given, lookOverrides, given.get("file"));
+    if (given.has("open")) {
+      const { openPage } = await import("./cli.ts");
+      await openPage(`/channels/${encodeURIComponent(found.key)}`);
+    }
+    print(given, { channel: found.key, ...preview, opened: given.has("open") }, () => `${preview.file}\n${previewCaption(found.title, preview)}${given.has("open") ? `\nOpened ${found.title} in Edit` : ""}`);
+    return;
+  }
+
+  // Upload `<file>` and/or update watermark look.
+  const hasLook = resetLook || Object.keys(lookOverrides).length > 0;
+  if (sub === undefined && !hasLook && !given.has("open") && !given.has("preview")) throw new Error(CHANNEL_USAGE);
+  let updated: ChannelPage["channel"] | null = null;
+  if (sub !== undefined) {
+    const upload = readWatermarkFile(sub);
+    const { bytes } = await apiBytes("POST", `/api/channels/${encodeURIComponent(found.key)}/watermark`, { bytes: upload.bytes, type: upload.type });
+    updated = (JSON.parse(new TextDecoder().decode(bytes)) as { channel: ChannelPage["channel"] }).channel;
+  }
+  if (hasLook) {
+    const base = updated?.watermarkLook ?? (await api<ChannelPage>("GET", `/api/channels/${encodeURIComponent(found.key)}`)).channel.watermarkLook ?? HOUSE_LOOK;
+    const nextLook: WatermarkLook | null = resetLook ? null : { ...base, ...lookOverrides };
+    updated = (await api<{ channel: ChannelPage["channel"] }>("PUT", `/api/channels/${encodeURIComponent(found.key)}`, { watermarkLook: nextLook })).channel;
+  }
+  const wantPreview = given.has("preview") || given.get("o") !== undefined || given.get("out") !== undefined;
+  const preview = wantPreview ? await fetchWatermarkPreview(found.key, given, {}) : null;
+  if (given.has("open")) {
+    const { openPage } = await import("./cli.ts");
+    await openPage(`/channels/${encodeURIComponent(found.key)}`);
+  }
+  print(
+    given,
+    { ...(updated === null ? { channel: found.key } : { channel: updated }), ...(preview === null ? {} : { preview }), ...(given.has("open") ? { opened: true } : {}) },
+    () => {
+      const lines: string[] = [];
+      if (sub !== undefined) lines.push(`Uploaded watermark for ${found.title} (${found.key}) · ${formatLook(updated?.watermarkLook)}`);
+      else if (hasLook) lines.push(`Updated ${found.title}'s watermark look · ${formatLook(updated?.watermarkLook)}`);
+      if (preview !== null) lines.push(preview.file, previewCaption(found.title, preview));
+      if (given.has("open")) lines.push(`Opened ${found.title} in Edit`);
+      return lines.join("\n");
+    },
+  );
 }

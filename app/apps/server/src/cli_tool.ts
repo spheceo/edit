@@ -119,7 +119,7 @@ export function helpOf(one: Declared): string {
 }
 
 const TOOL_USAGE = "usage: edit tool <name> ['<json>'] [--project <id>] [-o <file>], edit tool <name> --help, or edit tool --list";
-const FRAME_USAGE = "usage: edit frame <project> <time> [-o <file>] (time: 12.5 seconds, 1:02.5, or 300f for a frame)";
+const FRAME_USAGE = "usage: edit frame <project> <time> [--watermark] [-o <file>] (time: 12.5 seconds, 1:02.5, or 300f for a frame)";
 const SHEET_USAGE = "usage: edit sheet <project> <start> <end> [-n 12] [-o <file>] (seconds, or 1:02.5)";
 
 async function tool(given: Flags): Promise<void> {
@@ -163,13 +163,13 @@ async function frame(given: Flags): Promise<void> {
     console.log(FRAME_USAGE);
     return;
   }
-  checkFlags(given, ["o", "out"], FRAME_USAGE);
+  checkFlags(given, ["o", "out", "watermark"], FRAME_USAGE);
   const [query, at] = given.rest;
   if (query === undefined || at === undefined) throw new Error(FRAME_USAGE);
   const { id } = await resolveProject(query);
   const frameNumber = /^(?:f(\d+)|(\d+)f)$/iu.exec(at);
   const where = frameNumber !== null ? { frame: Number(frameNumber[1] ?? frameNumber[2]) } : { time: seconds(at) };
-  await call(given, "render_frame", { project_id: id, ...where }, null);
+  await call(given, "render_frame", { project_id: id, ...where, ...(given.has("watermark") ? { watermark: true } : {}) }, null);
 }
 
 /** `edit sheet <id> <start> <end>`. */

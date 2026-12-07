@@ -13,6 +13,8 @@ import { cleanedInfo } from "./music_removed.ts";
 import type { Measured } from "./graphics.ts";
 
 import type { App } from "./app.ts";
+import * as channelMarks from "./channel_marks.ts";
+import * as channels from "./channels.ts";
 import { clipFrom, keyframesFrom } from "./clips.ts";
 import * as cutin from "./cutin.ts";
 import * as commentaryAudit from "./commentary_audit.ts";
@@ -263,8 +265,9 @@ async function waitTool({ app, args, projectId }: ToolCall): Promise<Content[]> 
   // A link coming in is waited on a minute at most, so the person hears how far it is in between (progress.LINK_WAIT).
   const linking = progress.linking(projectId, kinds);
   // Nothing measured yet (a script's footage before its first file is in): the longest one wait, never five seconds at a time.
-  const asked = uint(args.at_most) ?? (linking ? progress.LINK_WAIT_S : estimate > 0 ? Math.ceil(estimate / 1000) + 5 : 300);
-  const most = clamp(linking ? Math.min(asked, progress.LINK_WAIT_S) : asked, 1, 300);
+  // Capped at 240 s (below Anthropic's 5-minute prompt-cache TTL: a 300 s wait expired the cache and forced a full re-read).
+  const asked = uint(args.at_most) ?? (linking ? progress.LINK_WAIT_S : estimate > 0 ? Math.ceil(estimate / 1000) + 5 : 240);
+  const most = clamp(linking ? Math.min(asked, progress.LINK_WAIT_S) : asked, 1, 240);
   const started = progress.timing.now();
   // Its turn's agent slot lent meanwhile (agent_slots.ts, #48).
   const done = await whileWaiting(projectId, () => progress.waitFor(projectId, kinds, most * 1000, busy), [...kinds, ...others].join(", ") || "its work");
@@ -1270,7 +1273,8 @@ export async function lookAt<T>(cache: string, project: Project, frames: readonl
 }
 
 async function renderFrame({ app, args, projectId }: ToolCall): Promise<Content[]> {
-  const fps = fpsOf(live(app, projectId).project);
+  const base = live(app, projectId);
+  const fps = fpsOf(base.project);
   const given = int(args.frame);
   const time = num(args.time);
   const frame = given ?? (time !== null ? asInt(Math.floor(time * fps)) : 0);
@@ -1278,14 +1282,35 @@ async function renderFrame({ app, args, projectId }: ToolCall): Promise<Content[
   // Asked to, their renders are waited for first; an effect whose render still isn't of its code is drawn live (#48).
   if (args.wait_for_effects === true) await effectsShown(app, projectId, [frame], true);
   const asked = { maxSide: max, priority: "agent", encode: "agent" } as const;
-  const { drawn, images } = await lookAt(app.store.cacheDir(), live(app, projectId).project, [frame], async () => {
-    const drawn = await effectFrames.render(app, live(app, projectId), [frame], asked);
-    return { drawn, images: drawn?.images ?? (await onLiveAsync(app, live(app, projectId), (project) => native().renderFrames({ project, frames: [frame], ...asked }))) };
+  let target = live(app, projectId);
+  let markNote = "";
+  let marked: Project | null = null;
+  if (args.watermark === true) {
+    if (typeof target.project.channel === "string" && target.project.channel !== "") await channels.refresh();
+    const channel = channels.channelOf(target.project);
+    const mark = channel === null ? undefined : channels.markFor(channel);
+    if (mark === undefined) throw new Error("this project's channel has no watermark set (upload one with `edit channel <name> watermark <file>`)");
+    const end = Math.max(frame + 1, durationOf(target.project), 1);
+    marked = await channelMarks.addWatermark(app, app.store.cacheDir(), target.project, { start: 0, end }, mark);
+    const shownHere = marked.clips.some((clip) => clip.track.startsWith(channelMarks.TRACK) && frame >= clip.start && frame < clip.start + clip.duration);
+    target = { rev: target.rev, project: marked };
+    markNote = shownHere ? " (with channel watermark)" : " (channel watermark: not shown at this frame — outside Story spans)";
+  }
+  const { drawn, images } = await lookAt(app.store.cacheDir(), target.project, [frame], async () => {
+    const drawn = await effectFrames.render(app, target, [frame], asked);
+    return {
+      drawn,
+      images:
+        drawn?.images ??
+        (marked !== null
+          ? await native().renderFrames({ project: { json: jsonForSerde(marked) }, frames: [frame], ...asked })
+          : await onLiveAsync(app, target, (project) => native().renderFrames({ project, frames: [frame], ...asked }))),
+    };
   });
   const rendered = images[0];
   if (rendered === undefined) throw new Error("nothing was rendered");
   const said = effectFrames.note(drawn?.shown);
-  return imageContent(rendered, `frame ${frame} (${fixed(frame / fps, 2)}s)${said === null ? "" : `\n${said}`}`);
+  return imageContent(rendered, `frame ${frame} (${fixed(frame / fps, 2)}s)${markNote}${said === null ? "" : `\n${said}`}`);
 }
 
 async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content[]> {

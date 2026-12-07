@@ -16,7 +16,7 @@ import * as channels from "../src/channels.ts";
 import { startsServer } from "../src/cli.ts";
 import { flags, table } from "../src/cli_client.ts";
 import * as changes from "../src/changes.ts";
-import { callsText, channelText, checkText, lastOf, matchChannel, rememberArgs, talkText, taughtText, type Call, type Taught } from "../src/cli_teaching.ts";
+import { callsText, channelText, checkText, lastOf, matchChannel, parseWatermarkLookFlags, rememberArgs, run as runTeaching, talkText, taughtText, type Call, type Taught } from "../src/cli_teaching.ts";
 import * as claude from "../src/claude.ts";
 import * as cloud from "../src/cloud.ts";
 import { Cloud } from "../src/cloud_projects.ts";
@@ -456,4 +456,88 @@ test("a note that reads as a rule for every video is told apart from a fix for t
   expect(readsAsRule("This applies everywhere and for all future projects as well")).toBe("This applies everywhere and for all future projects as well");
   expect(readsAsRule("cut the pause here")).toBeNull();
   expect(readsAsRule("never mind, it's fine")).toBeNull();
+});
+
+test("edit channel watermark: startsServer, flag validation, upload, look update, preview, and clear", async () => {
+  expect(startsServer("channel", ["Daily Interrogation"])).toBe(false);
+  expect(startsServer("channel", ["Daily Interrogation", "watermark", "/tmp/logo.png"])).toBe(true);
+  expect(startsServer("channel", ["Daily Interrogation", "watermark", "preview"])).toBe(true);
+  expect(startsServer("channel", ["Daily Interrogation", "--open"])).toBe(true);
+
+  expect(parseWatermarkLookFlags(flags(["--opacity", "0.2", "--size", "0.12", "--speed", "0.05", "--moving"]))).toEqual({ opacity: 0.2, size: 0.12, speed: 0.05, motion: true });
+  expect(parseWatermarkLookFlags(flags(["--still"]))).toEqual({ motion: false });
+  expect(() => parseWatermarkLookFlags(flags(["--still", "--moving"]))).toThrow(/can't both be set/);
+  expect(() => parseWatermarkLookFlags(flags(["--opacity", "2"]))).toThrow(/between/);
+
+  // End-to-end against a tiny mock server exercising upload, look PUT, preview PNG write, and clear.
+  const calls: { method: string; path: string; body?: unknown; bytes?: number }[] = [];
+  const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const ch = { ...FELONS, key: "ch-daily", title: "Daily Interrogation", handle: "dailyinterrogation", watermark: null as string | null, watermarkUpload: null as { sha256: string; ext: string } | null, watermarkLook: null as Record<string, unknown> | null };
+  const srv = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/api/health") return Response.json({ name: "edit", machine: "test", version: "0", busy: [] });
+      if (url.pathname === "/api/channels" && req.method === "GET") return Response.json({ channels: [ch] });
+      if (url.pathname === "/api/channels/ch-daily" && req.method === "GET") return Response.json({ channel: ch, taught: {}, group: null, addons: [] });
+      if (url.pathname === "/api/channels/ch-daily/watermark" && req.method === "POST") {
+        const bytes = new Uint8Array(await req.arrayBuffer());
+        calls.push({ method: "POST", path: url.pathname, bytes: bytes.length });
+        ch.watermarkUpload = { sha256: "a".repeat(64), ext: "png" };
+        return Response.json({ channel: ch });
+      }
+      if (url.pathname === "/api/channels/ch-daily" && req.method === "PUT") {
+        const body = await req.json();
+        calls.push({ method: "PUT", path: url.pathname, body });
+        if ((body as { watermark?: unknown }).watermark === null) { ch.watermark = null; ch.watermarkUpload = null; }
+        if ((body as { watermarkLook?: unknown }).watermarkLook !== undefined) ch.watermarkLook = (body as { watermarkLook: Record<string, unknown> | null }).watermarkLook;
+        return Response.json({ channel: ch });
+      }
+      if (url.pathname === "/api/channels/ch-daily/watermark/preview") {
+        calls.push({ method: req.method, path: url.pathname + url.search });
+        return new Response(fakePng, { headers: { "content-type": "image/png", "x-edit-watermark-frame": "300", "x-edit-watermark-time": "10", "x-edit-watermark-look": JSON.stringify(ch.watermarkLook ?? { opacity: 0.1, size: 0.14, speed: 0.04, motion: true }) } });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "edit-cli-wm-"));
+  const { target } = await import("../src/cli_client.ts");
+  const prev = { ...target };
+  const log = console.log;
+  const out: string[] = [];
+  console.log = (...a: unknown[]) => out.push(a.join(" "));
+  try {
+    target.port = srv.port!;
+    target.home = dir;
+    target.start = false;
+    const logo = nodePath.join(dir, "detective.png");
+    const previewOut = nodePath.join(dir, "preview.png");
+    fs.writeFileSync(logo, fakePng);
+    await runTeaching(["channel", "Daily Interrogation", "watermark", logo, "--opacity", "0.2", "--still", "--preview", "-o", previewOut]);
+    expect(fs.existsSync(previewOut)).toBe(true);
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      "POST /api/channels/ch-daily/watermark",
+      "PUT /api/channels/ch-daily",
+      "GET /api/channels/ch-daily/watermark/preview",
+    ]);
+    expect(calls[1]!.body).toEqual({ watermarkLook: { opacity: 0.2, size: 0.14, speed: 0.04, motion: false } });
+    expect(out.join("\n")).toContain("Uploaded watermark for Daily Interrogation");
+    expect(out.join("\n")).toContain(previewOut);
+
+    // Preview a local file before uploading + clear.
+    calls.length = 0;
+    const preOut = nodePath.join(dir, "pre.png");
+    await runTeaching(["channel", "Daily Interrogation", "watermark", "preview", "--file", logo, "--at", "0:15", "-o", preOut]);
+    expect(fs.existsSync(preOut)).toBe(true);
+    expect(calls[0]).toEqual({ method: "POST", path: "/api/channels/ch-daily/watermark/preview?time=15" });
+
+    calls.length = 0;
+    await runTeaching(["channel", "Daily Interrogation", "watermark", "clear"]);
+    expect(calls[0]).toEqual({ method: "PUT", path: "/api/channels/ch-daily", body: { watermark: null } });
+  } finally {
+    console.log = log;
+    Object.assign(target, prev);
+    srv.stop(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

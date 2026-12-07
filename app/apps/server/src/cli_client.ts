@@ -353,8 +353,8 @@ export class Answered extends Error {
   }
 }
 
-/** A call to the running server whose body (sent or answered) is a file's bytes, not JSON: its answer's bytes and type. */
-export async function apiBytes(method: string, path: string, body?: { bytes: Uint8Array; type: string }, waitMs = 10 * 60_000): Promise<{ bytes: Uint8Array; type: string }> {
+/** A call to the running server whose body (sent or answered) is a file's bytes, not JSON: its answer's bytes, type and headers. */
+export async function apiBytes(method: string, path: string, body?: { bytes: Uint8Array; type: string }, waitMs = 10 * 60_000): Promise<{ bytes: Uint8Array; type: string; headers: Headers }> {
   const { base } = await server({ start: target.start ?? method !== "GET" });
   const response = await fetch(`${base}${path}`, {
     method,
@@ -373,7 +373,7 @@ export async function apiBytes(method: string, path: string, body?: { bytes: Uin
     }
     throw new Error(said(value, `${method} ${path}: ${response.status}`));
   }
-  return { bytes, type: (response.headers.get("content-type") ?? "").split(";")[0]!.trim() };
+  return { bytes, type: (response.headers.get("content-type") ?? "").split(";")[0]!.trim(), headers: response.headers };
 }
 
 /** The terminal's width when the output goes to one; none for a pipe or a file (a script reads whole lines). */
@@ -428,7 +428,7 @@ export function table(rows: Record<string, unknown>[], columns: string[], fit: s
 }
 
 /** Flags that take a value (`--on mac`); any other takes one only as `--name=value`. */
-const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--budget", "--model", "--effort", "--kinds", "--since", "--category", "--area", "--grep", "--level", "--job", "--mac", "--effect", "--timeout", "--then", "--idle", "--poll", "--every", "--reason", "--note", "--for", "--settled", "--old", "--new"]);
+const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--budget", "--model", "--effort", "--kinds", "--since", "--category", "--area", "--grep", "--level", "--job", "--mac", "--effect", "--timeout", "--then", "--idle", "--poll", "--every", "--reason", "--note", "--for", "--settled", "--old", "--new", "--opacity", "--size", "--speed", "--file", "--at", "--max-size"]);
 
 /** Global flags accepted by every `edit` command. */
 const GLOBAL_FLAGS = new Set(["--port", "--home", "--json"]);

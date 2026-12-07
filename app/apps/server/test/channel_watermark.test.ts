@@ -4,7 +4,7 @@
 // what an export of a channel's project carries; a project of no channel (V1)
 // keeps the folder's pictures to pick from.
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 
@@ -182,4 +182,86 @@ test("an uploaded picture is a PNG, a JPEG or a WebP, by its bytes", () => {
   expect(channelMarks.pictureType(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]))).toBe("jpg");
   expect(channelMarks.pictureType(new TextEncoder().encode("RIFF\u0000\u0000\u0000\u0000WEBPVP8 "))).toBe("webp");
   expect(channelMarks.pictureType(new TextEncoder().encode("<svg xmlns=…"))).toBeNull();
+});
+
+test("GET and POST /api/channels/{key}/watermark/preview render a PNG over a channel's project or 1080p backdrop with optional look overrides", async () => {
+  const fixture = home("watermark-preview");
+  const { app, project, home: dir, cleanup } = fixture;
+  try {
+    const logoBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    const sha = new Bun.CryptoHasher("sha256").update(logoBytes).digest("hex");
+    fs.mkdirSync(`${dir}/cache/watermarks`, { recursive: true });
+    fs.writeFileSync(`${dir}/cache/watermarks/${sha}.png`, logoBytes);
+    const renderedProjects: { project: { tracks: { id: string }[]; clips: { track: string; opacity?: number; keyframes?: unknown }[] }; frames: number[] }[] = [];
+    fixture.native.probe = (async () => ({ kind: "image", duration: 1, width: 800, height: 200, fps: 0, hasAudio: false })) as never;
+    fixture.native.renderFrames = (async (request: { project: { json: string }; frames: number[] }) => {
+      renderedProjects.push({ project: JSON.parse(request.project.json), frames: request.frames });
+      return request.frames.map(() => ({ data: logoBytes, mime: "image/png" }));
+    }) as never;
+    const UP = { ...channel("ch-daily", "Daily Interrogation", null), watermarkUpload: { sha256: sha, ext: "png" as const }, watermarkLook: { opacity: 0.2, size: 0.14, speed: 0.04, motion: true } };
+    const EMPTY = channel("ch-empty", "Empty Channel", null);
+    channels.useChannelsForTests([UP, EMPTY]);
+    const readSpy = spyOn(channels, "read").mockImplementation(async (key) => {
+      const found = [UP, EMPTY].find((one) => one.key === key);
+      if (found === undefined) throw new Error(`no channel ${key}`);
+      return found;
+    });
+    try {
+      const router = buildRouter();
+      const raw = async (url: string, init?: RequestInit) => (await respond(app, router, new Request(url, { ...init, headers: { host: "localhost:7700", ...(init?.headers as Record<string, string> | undefined) } }), null))!;
+      // No local project yet: composites onto a 1080p dark backdrop with look overrides.
+      const backdropRes = await raw("http://localhost:7700/api/channels/ch-daily/watermark/preview?opacity=0.35&motion=false&time=5&max_size=640");
+      expect(backdropRes.status).toBe(200);
+      expect(backdropRes.headers.get("content-type")).toBe("image/png");
+      expect(backdropRes.headers.get("x-edit-watermark-project")).toBeNull();
+      expect(backdropRes.headers.get("x-edit-watermark-frame")).toBe("150");
+      expect(JSON.parse(backdropRes.headers.get("x-edit-watermark-look")!)).toEqual({ opacity: 0.35, size: 0.14, speed: 0.04, motion: false });
+      expect(channelMarks.pictureType(new Uint8Array(await backdropRes.arrayBuffer()))).toBe("png");
+      // Still mode: opacity 0.35 and no bounce keyframes.
+      const backdropMark = renderedProjects.at(-1)!.project.clips.find((c) => c.track.startsWith("watermark"));
+      expect(backdropMark?.opacity).toBe(0.35);
+      expect(backdropMark?.keyframes).toBeUndefined();
+
+      // With a local project on the channel: composites onto that project without mutating it.
+      const id = await project("7hpa4", UP.key);
+      await app.store.update(id, "test", (p) => {
+        p.clips.push({ id: "bg", track: p.tracks[0]!.id, type: "solid", name: "BG", color: "blue", start: 0, duration: 300, fade_in: 0, fade_out: 0, fill: [0.2, 0.2, 0.2, 1], opacity: 1 });
+      });
+      const projRes = await raw(`http://localhost:7700/api/channels/ch-daily/watermark/preview?project=${id}&frame=60&max_size=640`);
+      expect(projRes.status).toBe(200);
+      expect(projRes.headers.get("x-edit-watermark-project")).toBe(id);
+      expect(projRes.headers.get("x-edit-watermark-frame")).toBe("60");
+      expect(channelMarks.pictureType(new Uint8Array(await projRes.arrayBuffer()))).toBe("png");
+      const projMark = renderedProjects.at(-1)!.project.clips.find((c) => c.track.startsWith("watermark"));
+      expect(projMark?.opacity).toBe(0.2);
+      expect(projMark?.keyframes).toBeDefined();
+      // The saved project itself is untouched (no watermark track added).
+      expect(app.store.get(id)!.project.tracks.some((t) => t.id.startsWith("watermark"))).toBe(false);
+
+      // POST previews raw image bytes before uploading, even on a channel with no watermark yet.
+      const postRes = await raw("http://localhost:7700/api/channels/ch-empty/watermark/preview?opacity=0.25&max_size=640", { method: "POST", body: logoBytes, headers: { "content-type": "image/png" } });
+      expect(postRes.status).toBe(200);
+      expect(channelMarks.pictureType(new Uint8Array(await postRes.arrayBuffer()))).toBe("png");
+      expect(renderedProjects.at(-1)!.project.clips.find((c) => c.track.startsWith("watermark"))?.opacity).toBe(0.25);
+      // GET on a channel with no watermark returns 404.
+      const missingRes = await raw("http://localhost:7700/api/channels/ch-empty/watermark/preview");
+      expect(missingRes.status).toBe(404);
+
+      // MCP render_frame { watermark: true } composites the project's channel watermark in-memory without touching the edit.
+      const { registerEditingTools } = await import("../src/edit_tools.ts");
+      registerEditingTools();
+      const { call } = await import("../src/mcp/index.ts");
+      const rendered = await call(app, "render_frame", { frame: 60, max_size: 640, watermark: true }, id);
+      expect(rendered.some((part) => part.type === "image")).toBe(true);
+      expect(rendered.filter((part) => part.type === "text").map((part) => part.text).join("\n")).toContain("with channel watermark");
+      expect(app.store.get(id)!.project.tracks.some((t) => t.id.startsWith("watermark"))).toBe(false);
+      // Project on a channel with no watermark refuses clearly.
+      const noMarkId = await project("NoMark", EMPTY.key);
+      await expect(call(app, "render_frame", { frame: 0, watermark: true }, noMarkId)).rejects.toThrow(/no watermark set/i);
+    } finally {
+      readSpy.mockRestore();
+    }
+  } finally {
+    cleanup();
+  }
 });

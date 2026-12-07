@@ -41,12 +41,13 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 
-import { boxOf, HOUSE_LOOK, MARGIN, type Picture, readMark, startOf, uploadKey, type WatermarkLook } from "@edit/types/watermark";
+import { boxOf, HOUSE_LOOK, LOOK_RANGE, MARGIN, type Picture, readMark, startOf, uploadKey, type WatermarkLook } from "@edit/types/watermark";
 
 import * as diag from "./diag.ts";
 import type { App } from "./app.ts";
 import * as channelList from "./channels.ts";
 import * as cloud from "./cloud.ts";
+import * as effectFrames from "./effect_frames.ts";
 import { notePicture } from "./exports.ts";
 import { ApiError, bad, json } from "./http/errors.ts";
 import { readBytes, type Router } from "./http/router.ts";
@@ -54,7 +55,7 @@ import { curl, driveError, encode, quote } from "./library.ts";
 import type { Clip, Keyframe, Media, Plan, Project, Sections, Track } from "./model.ts";
 import { native } from "./native/index.ts";
 import { join } from "./paths.ts";
-import { clipEnd, reusedScriptBlock, reusedSpans } from "./project.ts";
+import { clipEnd, duration as durationOf, fps as fpsOf, newProject, reusedScriptBlock, reusedSpans } from "./project.ts";
 import { read as reviewState } from "./reviews.ts";
 import { jsonForSerde, serdeParse } from "./rust.ts";
 import * as seams from "./seams.ts";
@@ -367,6 +368,189 @@ export async function channelPicture(app: Pick<App, "library">, cacheDir: string
   return read === null ? null : (await pictureFile(app, cacheDir, read.picture)).path;
 }
 
+export interface PreviewOptions {
+  /** Preview a local picture's bytes before uploading; omit to use the channel's saved watermark. */
+  bytes?: Uint8Array;
+  /** Optional look overrides on top of the channel's saved look (or HOUSE_LOOK). */
+  look?: Partial<WatermarkLook>;
+  /** Project id to composite onto; omit to pick the channel's newest local project (else a 1080p dark backdrop). */
+  projectId?: string;
+  /** Timeline seconds to render (default: a Story frame, or 10 s on a backdrop). */
+  time?: number;
+  /** Timeline frame to render (takes precedence over `time`). */
+  frame?: number;
+  /** Longest side in px (default 1280). */
+  maxSide?: number;
+}
+
+export interface WatermarkPreview {
+  png: Uint8Array;
+  frame: number;
+  time: number;
+  projectId: string | null;
+  projectName: string | null;
+  look: WatermarkLook;
+  inStory: boolean | null;
+}
+
+function previewLook(base: WatermarkLook, overrides?: Partial<WatermarkLook>): WatermarkLook {
+  const merged: WatermarkLook = {
+    opacity: overrides?.opacity ?? base.opacity,
+    size: overrides?.size ?? base.size,
+    speed: overrides?.speed ?? base.speed,
+    motion: overrides?.motion ?? base.motion,
+  };
+  for (const name of ["opacity", "size", "speed"] as const) {
+    const [low, high] = LOOK_RANGE[name];
+    if (!Number.isFinite(merged[name]) || merged[name] < low || merged[name] > high) throw bad(`${name} is between ${low} and ${high}`);
+  }
+  return merged;
+}
+
+/**
+ * Renders a PNG preview of `channel`'s watermark (or `options.bytes` before uploading) using the exact export
+ * compositor (`withWatermark` + `native().renderFrames`), without touching any saved project. Composites over
+ * `options.projectId`, else the channel's newest local project, else a 1080p dark backdrop matching ChannelWatermark.
+ */
+export async function previewWatermark(app: App, channel: channelList.Channel, options: PreviewOptions = {}): Promise<WatermarkPreview> {
+  const cacheDir = app.store.cacheDir();
+  const look = previewLook(channel.watermarkLook ?? HOUSE_LOOK, options.look);
+  let logoPath: string;
+  let code = channel.key;
+  if (options.bytes !== undefined) {
+    const ext = pictureType(options.bytes);
+    if (ext === null) throw bad("A watermark is a PNG, JPEG or WebP picture.");
+    const sha256 = new Bun.CryptoHasher("sha256").update(options.bytes).digest("hex");
+    const dir = join(cacheDir, "watermarks");
+    fs.mkdirSync(dir, { recursive: true });
+    logoPath = join(dir, `preview-${sha256.slice(0, 16)}.${ext}`);
+    fs.writeFileSync(`${logoPath}.part`, options.bytes);
+    fs.renameSync(`${logoPath}.part`, logoPath);
+    code = sha256.slice(0, 8);
+  } else {
+    const saved = await channelPicture(app, cacheDir, channel);
+    if (saved === null) throw new ApiError(404, `${channel.title} has no watermark yet: upload one first, or pass --file to preview a picture.`);
+    logoPath = saved;
+  }
+  const probe = await native().probe(logoPath);
+  if (probe.kind !== "image" || probe.width < 8 || probe.height < 8) throw bad("That picture couldn't be read: try a PNG with a transparent background.");
+  const logo: Media = { id: `watermark-${code.toLowerCase()}`, name: `${channel.title} watermark`, path: logoPath, kind: "image", duration: probe.duration, width: probe.width, height: probe.height, fps: probe.fps, has_audio: false };
+  const maxSide = Math.max(64, Math.min(4096, Math.round(options.maxSide ?? 1280)));
+
+  // Pick the target project: explicit, else the channel's newest local project, else a 1080p dark backdrop.
+  let live = options.projectId !== undefined ? app.store.get(options.projectId) : null;
+  if (options.projectId !== undefined && live === null) throw new ApiError(404, `no project ${options.projectId}`);
+  if (live === null && options.projectId === undefined) {
+    const summaries = app.store.visible().filter((one) => one.channel === channel.key);
+    for (const one of summaries) {
+      const candidate = app.store.get(one.id);
+      if (candidate !== null && candidate.project.clips.length > 0) {
+        live = candidate;
+        break;
+      }
+    }
+  }
+
+  if (live !== null) {
+    const project = live.project;
+    const fps = fpsOf(project);
+    const total = Math.max(durationOf(project), 1);
+    const spans = storySpans(project, native().sections({ json: jsonForSerde(project) }), { start: 0, end: total }, fps);
+    let frame: number;
+    if (options.frame !== undefined) frame = Math.max(0, Math.floor(options.frame));
+    else if (options.time !== undefined) frame = Math.max(0, Math.floor(options.time * fps));
+    else if (spans.length > 0) frame = Math.min(spans[0]![0] + Math.round(5 * fps), Math.floor((spans[0]![0] + spans[0]![1]) / 2));
+    else frame = Math.min(Math.round(10 * fps), Math.max(total - 1, 0));
+    const end = Math.max(frame + 1, total, 1);
+    const marked = withWatermark(project, { start: 0, end }, logo, [[0, end]], look);
+    const asked = { maxSide, priority: "agent", encode: "png" } as const;
+    const drawn = await effectFrames.render(app, { rev: live.rev, project: marked }, [frame], asked);
+    const images = drawn?.images ?? (await native().renderFrames({ project: { json: jsonForSerde(marked) }, frames: [frame], ...asked }));
+    const rendered = images[0];
+    if (rendered === undefined) throw new Error("nothing was rendered");
+    return {
+      png: rendered.data,
+      frame,
+      time: Math.round((frame / fps) * 100) / 100,
+      projectId: project.id,
+      projectName: project.name,
+      look,
+      inStory: spans.some(([a, b]) => frame >= a && frame < b),
+    };
+  }
+
+  // No local project for this channel yet: composite on a clean 1080p dark backdrop, seeded by the channel key
+  // (the same bounce path ChannelWatermark.tsx draws on the channel page).
+  const backdrop = newProject(channel.key, channel.title, { width: 1920, height: 1080, fps: 30, ntsc: false });
+  const frame = options.frame !== undefined ? Math.max(0, Math.floor(options.frame)) : options.time !== undefined ? Math.max(0, Math.floor(options.time * 30)) : 300;
+  const end = Math.max(frame + 1, 600);
+  backdrop.clips.push({
+    id: "backdrop",
+    track: backdrop.tracks[0]!.id,
+    type: "solid",
+    name: "Backdrop",
+    color: "blue",
+    start: 0,
+    duration: end,
+    fade_in: 0,
+    fade_out: 0,
+    fill: [0.11, 0.12, 0.14, 1],
+    opacity: 1,
+  });
+  const marked = withWatermark(backdrop, { start: 0, end }, logo, [[0, end]], look);
+  const images = await native().renderFrames({ project: { json: jsonForSerde(marked) }, frames: [frame], maxSide, priority: "agent", encode: "png" });
+  const rendered = images[0];
+  if (rendered === undefined) throw new Error("nothing was rendered");
+  return { png: rendered.data, frame, time: Math.round((frame / 30) * 100) / 100, projectId: null, projectName: null, look, inStory: null };
+}
+
+function previewParams(url: URL): Omit<PreviewOptions, "bytes"> {
+  const numParam = (name: string): number | undefined => {
+    const raw = url.searchParams.get(name);
+    if (raw === null || raw === "") return undefined;
+    const value = Number(raw);
+    if (!Number.isFinite(value)) throw bad(`${name} must be a number`);
+    return value;
+  };
+  const projectId = url.searchParams.get("project") || undefined;
+  const frame = numParam("frame");
+  const time = numParam("time");
+  const maxSide = numParam("max_size");
+  const opacity = numParam("opacity");
+  const size = numParam("size");
+  const speed = numParam("speed");
+  const motionRaw = url.searchParams.get("motion");
+  const motion = motionRaw === null || motionRaw === "" ? undefined : motionRaw === "true" || motionRaw === "1" ? true : motionRaw === "false" || motionRaw === "0" ? false : (() => { throw bad("motion must be true or false"); })();
+  const look: Partial<WatermarkLook> = {
+    ...(opacity === undefined ? {} : { opacity }),
+    ...(size === undefined ? {} : { size }),
+    ...(speed === undefined ? {} : { speed }),
+    ...(motion === undefined ? {} : { motion }),
+  };
+  return {
+    ...(projectId === undefined ? {} : { projectId }),
+    ...(frame === undefined ? {} : { frame }),
+    ...(time === undefined ? {} : { time }),
+    ...(maxSide === undefined ? {} : { maxSide }),
+    ...(Object.keys(look).length === 0 ? {} : { look }),
+  };
+}
+
+function previewResponse(preview: WatermarkPreview): Response {
+  return new Response(new Uint8Array(preview.png), {
+    headers: {
+      "content-type": "image/png",
+      "cache-control": "no-store",
+      "x-edit-watermark-frame": String(preview.frame),
+      "x-edit-watermark-time": String(preview.time),
+      "x-edit-watermark-look": JSON.stringify(preview.look),
+      ...(preview.projectId === null ? {} : { "x-edit-watermark-project": preview.projectId }),
+      ...(preview.projectName === null ? {} : { "x-edit-watermark-project-name": encodeURIComponent(preview.projectName) }),
+      ...(preview.inStory === null ? {} : { "x-edit-watermark-in-story": String(preview.inStory) }),
+    },
+  });
+}
+
 export function routes(router: Router<App>): void {
   router
     .get("/api/watermarks", async ({ app, url }) => {
@@ -375,12 +559,21 @@ export function routes(router: Router<App>): void {
       const [given] = await Promise.all([channels(app.library), channelList.refresh()]);
       return json(offerFor(project, given, Object.values(reviewState(app.store.home).shareWatermark ?? {})));
     })
-    // The channel page's watermark (a teacher's): its picture, and a new one uploaded.
+    // The channel page's watermark (a teacher's): its picture, a rendered preview, and a new one uploaded.
     .get("/api/channels/{key}/watermark", async ({ app, params }) => {
       const channel = await channelList.read(params.key!);
       const path = await channelPicture(app, app.store.cacheDir(), channel);
       if (path === null) throw new ApiError(404, "This channel has no watermark.");
       return new Response(Bun.file(path), { headers: { "cache-control": "private, max-age=300" } });
+    })
+    .get("/api/channels/{key}/watermark/preview", async ({ app, params, url }) => {
+      const channel = await channelList.read(params.key!);
+      return previewResponse(await previewWatermark(app, channel, previewParams(url)));
+    })
+    .post("/api/channels/{key}/watermark/preview", async (context) => {
+      const channel = await channelList.read(context.params.key!);
+      const bytes = await readBytes(context.request, UPLOAD_LIMIT);
+      return previewResponse(await previewWatermark(context.app, channel, { ...previewParams(context.url), bytes }));
     })
     .post("/api/channels/{key}/watermark", async (context) => {
       channelList.needTeacher();

@@ -82,8 +82,9 @@ USAGE
   edit feedback done|unfixed|answer <note> "<words>" [--project <id>] [--replace]
                           Mark a note fixed (what changed), left open (why), or a question answered;
                           one done already keeps its summary unless --replace
-  edit stills <id> <time> [<time> …] [--out <dir>]
+  edit stills <id> <time> [<time> …] [--watermark] [--out <dir>]
                           Frames as they export, at full size, for approval: 14, 0:14, 1:02.5, 300f
+                          (--watermark composites the project's channel watermark as exports draw it)
   edit chat <id|link> [--user] [--teaching] [--since 7d] [--last | -n N]
                           Its agent's conversation, read only: from the cloud when it isn't here, never
                           opened or locked. --user: the person's words; --teaching: every remember, save,
@@ -101,7 +102,14 @@ USAGE
   edit remember <project> <name> --old "<words>" --new "<words>" --reason "…" [--dry-run]
                           Teach its channel's edit style a lesson, or change one's words (--for channel:
                           this channel alone in a group; --dry-run: what it would read, length, clashes)
-  edit channel <name|key> Its settings as its page has them: narration, style, group, watermark, board
+  edit channel <name|key> [--open]
+                          Its settings as its page has them: narration, style, group, watermark, board
+                          (--open opens the channel's page in Edit's window)
+  edit channel <name|key> watermark <file> [--opacity 0.02..1] [--size 0.03..0.5] [--speed 0..0.5] [--still|--moving] [--preview] [--open]
+  edit channel <name|key> watermark preview [--file <path>] [--project <id>] [--at <time>] [-o <file>] [--open]
+  edit channel <name|key> watermark clear
+                          Upload, tune, clear, or preview a channel's watermark (rendered with Edit's
+                          export compositor, or opened live on its page in Edit with --open)
   edit agents             Agent turns running and waiting, here and on the farm: model, effort, spend
   edit models [--refresh] Claude Code's models (alias, id, name, efforts), Edit's default, and what
                           each project's latest turn ran on and spent; --refresh asks Claude Code now
@@ -156,7 +164,7 @@ USAGE
                           answers is a file (its path printed: the cache's, or -o's)
   edit tool --list | <name> --help
                           The tools, or one's arguments with an example
-  edit frame <id> <time> [-o <file>]
+  edit frame <id> <time> [--watermark] [-o <file>]
                           One frame as it exports: 12.5 (seconds), 1:02.5, or 300f (a frame number)
   edit sheet <id> <start> <end> [-n 12] [-o <file>]
                           Frames from start to end (seconds) in one picture
@@ -451,7 +459,8 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   // The list is Claude Code's, read through the running Edit: a read.
   if (command === "models") return false;
   // What a project's agent was told and its channel is taught: read only, the check too (#42).
-  if (command === "chat" || command === "lessons" || command === "channel") return false;
+  if (command === "chat" || command === "lessons") return false;
+  if (command === "channel") return rest.includes("watermark") || rest.includes("--open");
   // Teaching a lesson asks Edit to keep it (a dry run asks it to check one).
   if (command === "remember") return true;
   if (command === "feedback") return ["done", "unfixed", "answer"].includes(rest[0] ?? "");
@@ -805,10 +814,8 @@ async function renderCommand(given: Flags): Promise<void> {
   if (code !== 0) process.exit(code);
 }
 
-/** Shows a project in Edit's window: the open one, told to; else a window opened onto it. */
-async function openProject(given: Flags, query: string): Promise<void> {
-  const found = await resolveProject(query);
-  const page = `/p/${encodeURIComponent(found.id)}`;
+/** Shows an Edit page (`/p/<id>`, `/channels/<key>`) in Edit's window: the open one, told to; else a window opened onto it. */
+export async function openPage(page: string): Promise<void> {
   const { port, home } = target;
   const { shown } = await api<{ shown: boolean }>("POST", "/api/host/open", { path: page });
   if (!shown) {
@@ -823,6 +830,12 @@ async function openProject(given: Flags, query: string): Promise<void> {
     if (command === null) throw new Error(`Edit's window is Google Chrome's, and there's none here: open ${url} in a browser`);
     spawn(command[0]!, command.slice(1), { detached: true, stdio: "ignore" }).unref();
   }
+}
+
+/** Shows a project in Edit's window: the open one, told to; else a window opened onto it. */
+async function openProject(given: Flags, query: string): Promise<void> {
+  const found = await resolveProject(query);
+  await openPage(`/p/${encodeURIComponent(found.id)}`);
   say(given, { opened: found.id }, `Opened ${found.name} (${found.shortId})`);
 }
 

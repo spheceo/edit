@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   importCompilation: vi.fn(),
   createCommentary: vi.fn(),
   trelloCard: vi.fn(),
+  rememberTrelloChannel: vi.fn(async (_place: unknown) => ({ ok: true })),
 }));
 
 vi.mock("../lib/api", async () => {
@@ -49,6 +50,7 @@ vi.mock("../writer/api", () => ({
   importCompilation: (...args: unknown[]) => mocks.importCompilation(...args),
   createCommentary: (...args: unknown[]) => mocks.createCommentary(...args),
   trelloCard: (...args: unknown[]) => mocks.trelloCard(...args),
+  rememberTrelloChannel: (place: { channel: string }) => mocks.rememberTrelloChannel(place),
 }));
 
 vi.mock("../lib/route", () => ({

@@ -576,8 +576,13 @@ export type TrelloCard = {
   reuses: number;
   problem: string | null;
   scripted: boolean;
-  /** The channel the card is for (its board's, or the one a label names); null when that can't be told. */
+  /** The channel the card is for (its board/list or a label, or one remembered); null when that can't be told. */
   channel?: string | null;
+  /** Where Trello says it is, for remembering a board/list's channel once it's picked. */
+  board?: string | null;
+  boardName?: string | null;
+  list?: string | null;
+  listName?: string | null;
 };
 /** A producer's brief as Writer read it (brief.rs): each link labelled by the line that names it. */
 export type BriefRole = "hearing" | "supporting" | "background" | "article";

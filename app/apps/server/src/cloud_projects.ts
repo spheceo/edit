@@ -294,9 +294,21 @@ export class Entry {
     return this.changedAt !== null && since(now, this.changedAt) < LINGER;
   }
 
-  /** Whether this machine may write it as far as it knows now (the page's `writable`, `permission`): not while someone else holds it. */
+  /** Whether this machine may write it as far as it knows now (the page's `writable`, `permission`): not while someone else holds it, and paused while its own lease may have lapsed. */
   writable(): boolean {
-    return this.lock.kind !== "elsewhere";
+    return this.lock.kind !== "elsewhere" && this.writePaused(now()) === null;
+  }
+
+  /**
+   * Why a write waits while this machine's held lock may no longer be safe, or null while the lease is clearly alive
+   * (#96). The lease is LEASE, but its margin is kept back for a renewal already in flight and clock skew: once that much
+   * has gone by unrenewed, writing on would risk a save another computer's lock overtakes. The refusal is retryable, and
+   * `succeeded` clears it the moment a renewal gets through.
+   */
+  writePaused(at: number): string | null {
+    const unrenewed = this.unrenewedFor(at);
+    if (unrenewed === null || unrenewed < LEASE - TIMING.QUICK) return null;
+    return `this project's cloud lock hasn't been renewed for ${Math.round(unrenewed / 1000)} s, so its lease may have lapsed and another computer could be editing it; try again in a moment (writing resumes by itself when a renewal gets through)`;
   }
 
   /**
@@ -353,6 +365,8 @@ export class Entry {
     if (this.lock.kind === "elsewhere") return `${displayName(this.lock.holder)} is editing it`;
     if (this.lock.kind !== "held") return "nobody here has it open";
     if (this.renewedAt === null) return "its lock isn't confirmed since Edit started";
+    if (this.writePaused(now()) !== null) return "its cloud lock may have lapsed while renewals fail";
+
     // Open here only to look (Dec 2, #43): nobody has changed it here, so nothing of Edit's own changes it either.
     return this.worked || working ? null : "it's only open here: nobody has changed it on this computer";
   }
@@ -401,7 +415,10 @@ export class Entry {
    */
   permission(now: number): Permission {
     switch (this.lock.kind) {
-      case "held":
+      case "held": {
+        const paused = this.writePaused(now);
+        return paused === null ? { kind: "allow" } : { kind: "refuse", why: paused };
+      }
       case "provisional":
         return { kind: "allow" };
       case "elsewhere":
@@ -519,7 +536,9 @@ export class Entry {
       lock: this.lock.kind,
       // The one answer to "may this machine change it now" (the page's read-only, `permission`).
       writable: this.writable(),
-      message: this.note?.message ?? null,
+      // A lock whose lease may have lapsed is a state of its own, shown beside any older cloud error.
+      message: [this.writePaused(now()), this.note?.message ?? null].filter((one) => one !== null).join(" ") || null,
+      unrenewed_s: (() => { const unrenewed = this.unrenewedFor(now()); return unrenewed === null ? undefined : Math.round(unrenewed / 1000); })(),
       missing: this.missing,
       on,
       rev: this.saved.rev,
@@ -1760,7 +1779,7 @@ async function renew(app: App, cloudProjects: Cloud, id: string): Promise<void> 
     renewed = await remote.renew(id, token);
   } catch (error) {
     // Couldn't reach the cloud: tried again on its own short wait, never the pushes' backoff (#96).
-    if (error instanceof ConvexFailure && error.kind === "unreachable") {
+    if (error instanceof ConvexFailure && (error.kind === "unreachable" || (error.kind === "relay" && (error.status === 408 || error.status === 429 || (error.status ?? 0) >= 500)))) {
       const risk = cloudProjects.with(id, (entry) => entry.renewFailed(now(), error.message)) ?? null;
       if (risk !== null) diag.warn("cloud", `${id}: ${risk}`);
       return;

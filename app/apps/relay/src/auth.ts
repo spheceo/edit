@@ -267,7 +267,7 @@ export async function allow(request: Request, env: AuthEnv, permission: Permissi
   const checked = await Promise.race([caller(request, env).catch(unread), late]).finally(() => clearTimeout(timer));
   if (checked === "late" || checked === "unread") {
     console.log(JSON.stringify({ route, ...(checked === "late" ? { late: CHECK_MS } : { keys: "unread" }) }));
-    return uncheckable();
+    return uncheckable(checked === "late" ? `the check took over ${CHECK_MS / 1000} s` : "the accounts site's keys couldn't be read");
   }
   const found = checked;
   const sent = request.headers.get("authorization") ?? "";
@@ -287,9 +287,9 @@ export async function allow(request: Request, env: AuthEnv, permission: Permissi
   return result;
 }
 
-/** The sign-in couldn't be checked (too slow, or the accounts site's keys unread): Edit asks again in a second. */
-export function uncheckable(): Response {
-  return new Response(JSON.stringify({ error: "The relay couldn't check your sign-in in time; Edit asks again." }), { status: 503, headers: { "content-type": "application/json; charset=utf-8", "retry-after": "1" } });
+/** The sign-in couldn't be checked (too slow, or the accounts site's keys unread): Edit asks again in a second. `why` is diagnostic only, never a secret. */
+export function uncheckable(why: string | null = null): Response {
+  return new Response(JSON.stringify({ error: `The relay couldn't check your sign-in in time${why === null ? "" : ` (${why})`}; Edit asks again.` }), { status: 503, headers: { "content-type": "application/json; charset=utf-8", "retry-after": "1" } });
 }
 
 function refuse(status: number, error: string): Response {

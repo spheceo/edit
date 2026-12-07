@@ -357,10 +357,28 @@ export function recapOf(entries: readonly Entry[]): string {
   return kept.toReversed().join("\n");
 }
 
-/** A new conversation's first message: why it's new, what was said before (`recapOf`), then the person's message. */
-export function freshPrompt(entries: readonly Entry[], text: string): string {
+/**
+ * A compact project handoff for a new conversation (#104): where the timeline stands, so a cloud handoff or a lost
+ * Claude session doesn't begin blind and redo measurements already made. Keep it small; get_edit_context has the detail.
+ */
+export function handoffBrief(project: Project | null): string {
+  if (project === null) return "";
+  const fps = project.settings.fps;
+  const end = project.clips.reduce((furthest, clip) => Math.max(furthest, clip.start + clip.duration), 0);
+  const comments = (project.script?.blocks ?? []).flatMap((block) => block.comments ?? []);
+  const lines = [
+    `Project “${project.name}”: timeline ${Math.round((end / fps) * 10) / 10} s, ${project.clips.length} clips on ${project.tracks.length} tracks, ${project.media.length} media.`,
+    ...(project.script === undefined ? [] : [`Script: ${project.script.blocks.length} blocks${comments.length === 0 ? "" : `, ${comments.length} comments`}.${comments.length === 0 ? "" : ` Notes: ${comments.slice(0, 3).map((comment) => takeChars(comment.text.replace(/\s+/gu, " ").trim(), 120)).join(" · ")}`}`]),
+    "Read get_edit_context before measuring or changing anything; treat its tracks, media, script blocks, comments and audit issues as already established, not work to redo.",
+  ];
+  return lines.join("\n");
+}
+
+/** A new conversation's first message: why it's new, the handoff and what was said before (`recapOf`), then the person's message. */
+export function freshPrompt(entries: readonly Entry[], text: string, brief = ""): string {
   const recap = recapOf(entries);
-  return recap === "" ? `${SESSION_GONE} My message:\n\n${text}` : `${SESSION_GONE} What was said before, oldest first:\n\n${recap}\n\nMy message:\n\n${text}`;
+  const before = [brief === "" ? "" : `Where the edit stands now:\n${brief}`, recap === "" ? "" : `What was said before, oldest first:\n\n${recap}`].filter((part) => part !== "").join("\n\n");
+  return before === "" ? `${SESSION_GONE} My message:\n\n${text}` : `${SESSION_GONE} ${before}\n\nMy message:\n\n${text}`;
 }
 
 /**
@@ -1317,7 +1335,15 @@ export class Agents implements seams.AgentPanel {
     this.save(project);
     this.emit(project, { event: "status", running: true });
     if (updated !== "") diag.info("agent", `${project}: told the resumed session what changed in the tools`);
-    await this.runClaude(project, generation, updated === "" ? text + context : `${updated}\n\n${text}${context}`, options, 0, given);
+    let prompt = updated === "" ? text + context : `${updated}\n\n${text}${context}`;
+    // A chat whose Claude thread didn't come over (a cloud handoff, or one saved before Claude Code): don't start blind.
+    if (now.thread === null) {
+      const brief = handoffBrief(this.store.get(projectOf(project))?.project ?? null);
+      const prior = now.entries.slice(0, -1).some((item) => item.kind === "user" || item.kind === "assistant" || item.kind === "tool");
+      if (prior) prompt = freshPrompt(now.entries, prompt, brief);
+      else if (brief !== "") prompt = `(Edit, automatically) Where the edit stands now:\n${brief}\n\n${prompt}`;
+    }
+    await this.runClaude(project, generation, prompt, options, 0, given);
   }
 
   /**
@@ -1347,7 +1373,7 @@ export class Agents implements seams.AgentPanel {
         ? null
         : () => {
             const { resume: _gone, ...rest } = options;
-            return this.runClaude(project, generation, freshPrompt(this.withChat(project).entries, text), rest, 0, given);
+            return this.runClaude(project, generation, freshPrompt(this.withChat(project).entries, text, handoffBrief(this.store.get(projectOf(project))?.project ?? null)), rest, 0, given);
           };
     void this.followClaude(project, generation, new ClaudeTurn(nowMs(), this.turnSpans.get(project) ?? null), running, fresh, text, again);
     const after = this.withChat(project);

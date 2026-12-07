@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 
 import * as fs from "node:fs";
 
+import * as diag from "../src/diag.ts";
 import * as relay from "../src/relay.ts";
 import { scratch } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
@@ -88,6 +89,25 @@ test("an unreachable relay says so", async () => {
   } finally {
     process.env.EDIT_RELAY_URL = before;
   }
+});
+
+
+test("concurrent startup calls share one sign-in-check wait and one warning", async () => {
+  let asked = 0;
+  mock.on("POST", "/v1/unchecked-together", () =>
+    ++asked <= 2
+      ? Response.json({ error: "The relay couldn't check your sign-in in time; Edit asks again." }, { status: 503, headers: { "retry-after": "1" } })
+      : Response.json({ ok: true }),
+  );
+  const before = diag.lines(1000).filter((line) => line.area === "relay" && line.message.includes("/v1/unchecked-together")).length;
+  const [one, two] = await Promise.all([
+    relay.json<{ ok: boolean }>("POST", "/v1/unchecked-together", {}, "ideas", 10),
+    relay.json<{ ok: boolean }>("POST", "/v1/unchecked-together", {}, "ideas", 10),
+  ]);
+  expect(one).toEqual({ ok: true });
+  expect(two).toEqual({ ok: true });
+  const warnings = diag.lines(1000).filter((line) => line.area === "relay" && line.message.includes("/v1/unchecked-together")).length - before;
+  expect(warnings).toBe(1);
 });
 
 test("the relay's couldn't-check-your-sign-in is waited out; another 503 is passed on at once", async () => {

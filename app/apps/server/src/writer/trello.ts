@@ -16,7 +16,11 @@
 // card is on, or else the one channel a label of the card names. The New
 // script dialog picks it when nothing's picked yet.
 
+import * as fs from "node:fs";
+
 import { knownChannels } from "../channels.ts";
+import { writeAtomic } from "../files.ts";
+import { join } from "../paths.ts";
 import * as relay from "../relay.ts";
 import { decode } from "../research.ts";
 import * as drive from "./drive.ts";
@@ -46,6 +50,11 @@ export interface Card {
   scripted: boolean;
   /** The channel the card is for (`channelOfCard`), null when that can't be told. */
   channel: string | null;
+  /** Where Trello says it is: its board/list ids and names, for remembering a channel pick. */
+  board: string | null;
+  boardName: string | null;
+  list: string | null;
+  listName: string | null;
 }
 
 export interface Cards {
@@ -102,7 +111,11 @@ export function pastedCard(value: Raw, id: string, link: string, titles: string[
     videos,
     reuses: links.length - videos,
     problem: null,
-    channel: channelOfCard(value.board, strings(value.labels)),
+    channel: channelOfCard(value.board, strings(value.labels), value),
+    board: text(value.board) || null,
+    boardName: text(value.boardName) || null,
+    list: text(value.list) || null,
+    listName: text(value.listName) || null,
   };
   if (videos === 1) found.footage = links.find((one) => !one.reuse)?.url ?? null;
   if (videos === 0) found.problem = "No YouTube or Drive video on the card.";
@@ -176,14 +189,109 @@ export function cardId(link: string): string | null {
   return id.length >= 6 && id.length <= 32 ? id : null;
 }
 
-/** The key of the one channel a card is for: whose board it's on, or else whose title one of its labels is; null for none or several. */
-export function channelOfCard(board: unknown, labels: readonly string[]): string | null {
+/** A card's Trello place as the relay sends it: board/list ids and their names. */
+export interface Place {
+  board?: unknown;
+  boardName?: unknown;
+  list?: unknown;
+  listName?: unknown;
+}
+
+/** A board/list picked for a channel once on this machine (`rememberTrelloChannel`). */
+interface Remembered {
+  places?: Record<string, { channel?: unknown; boardName?: unknown; listName?: unknown; at?: unknown }>;
+}
+
+let memoryHome: string | null = null;
+let memoryRead: { home: string; value: Remembered } | null = null;
+
+/** Where this server's Trello picks are remembered (the writer routes set it from the data folder). */
+export function useMemoryHome(home: string | null): void {
+  memoryHome = home;
+  memoryRead = null;
+}
+
+const memoryPath = (home: string) => join(home, "trello-channels.json");
+const placeId = (value: unknown): string => (typeof value === "string" && /^[a-f0-9]{24}$/u.test(value) ? value : "");
+const norm = (value: unknown): string => (typeof value === "string" ? value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "") : "");
+const close = (one: string, other: string): boolean => one !== "" && other !== "" && (one === other || (Math.min(one.length, other.length) >= 5 && (one.includes(other) || other.includes(one))));
+
+function memory(): Remembered {
+  if (memoryHome === null) return {};
+  if (memoryRead?.home === memoryHome) return memoryRead.value;
+  let value: Remembered = {};
+  try {
+    const read = JSON.parse(fs.readFileSync(memoryPath(memoryHome), "utf8")) as Remembered;
+    if (typeof read === "object" && read !== null) value = read;
+  } catch {
+    // None yet.
+  }
+  memoryRead = { home: memoryHome, value };
+  return value;
+}
+
+/** Remembers a Trello board/list as a channel's, so later cards on shared boards propose it (`channelOfCard`). */
+export function rememberTrelloChannel(place: Place, channel: string): void {
+  if (memoryHome === null) return;
+  const list = placeId(place.list);
+  const board = placeId(place.board);
+  if (list === "" && board === "") return;
+  const key = `${board}|${list}`;
+  const kept = memory();
+  kept.places = { ...(kept.places ?? {}), [key]: { channel, ...(typeof place.boardName === "string" ? { boardName: place.boardName } : {}), ...(typeof place.listName === "string" ? { listName: place.listName } : {}), at: Date.now() } };
+  fs.mkdirSync(memoryHome, { recursive: true });
+  writeAtomic(memoryPath(memoryHome), JSON.stringify(kept, null, 2));
+}
+
+function rememberedChannel(place: Place): string | null {
+  const list = placeId(place.list);
+  const board = placeId(place.board);
+  const entries = Object.entries(memory().places ?? {});
+  const exact = entries.filter(([key]) => key === `${board}|${list}` || (list !== "" && key.endsWith(`|${list}`))).map(([, row]) => row.channel);
+  const only = (found: unknown[]): string | null => {
+    const keys = [...new Set(found.filter((one): one is string => typeof one === "string" && one !== ""))];
+    return keys.length === 1 ? keys[0]! : null;
+  };
+  const first = only(exact);
+  if (first !== null) return first;
+  // A card Trello moved to another list still names its board/list in words: match those fuzzily, never an id guess.
+  const named = entries
+    .filter(([key, row]) => {
+      const [savedBoard] = key.split("|");
+      // Never carry a list's name across boards: the same lane name ("Script") means nothing there.
+      const sameBoard = board !== "" && savedBoard === board;
+      const boardNamed = norm(row.boardName) !== "" && close(norm(row.boardName), norm(place.boardName));
+      return close(norm(row.listName), norm(place.listName)) && (sameBoard || boardNamed || (board === "" && norm(place.boardName) === ""));
+    })
+    .map(([, row]) => row.channel);
+  return only(named);
+}
+
+/** The key of the one channel a card is for, or null for none or several. */
+export function channelOfCard(board: unknown, labels: readonly string[], place: Place = {}): string | null {
   const live = knownChannels().filter((one) => one.archived !== true);
   const only = (found: typeof live) => (found.length === 1 ? found[0]!.key : null);
-  const onBoard = typeof board === "string" && board !== "" ? live.filter((one) => one.trello?.boardId === board) : [];
-  if (onBoard.length > 0) return only(onBoard);
-  const named = new Set(labels.map((label) => label.trim().toLowerCase()));
-  return only(live.filter((one) => named.has(one.title.trim().toLowerCase())));
+  const spot: Place = { ...place, board };
+  const boardId = placeId(spot.board);
+  const listId = placeId(spot.list);
+  // A saved board/list mapping first: shared boards (Raw Channels) use their lists for channels.
+  const remembered = rememberedChannel(spot);
+  if (remembered !== null && live.some((one) => one.key === remembered)) return remembered;
+  // Then what the channel's settings say: its ideas board and the lists saved with it.
+  const onBoard = boardId === "" ? [] : live.filter((one) => one.trello?.boardId === boardId);
+  if (listId !== "") {
+    const byList = onBoard.filter((one) => one.trello?.lanes.some((lane) => lane.id === listId));
+    if (byList.length > 0) return only(byList);
+  }
+  if (onBoard.length === 1) return onBoard[0]!.key;
+  // Labels, then the list and board names: exact first, then a cautious fuzzy match ("Daily Interrogation · Script").
+  const names = (one: (typeof live)[number]) => [one.title, one.label ?? "", one.handle ?? ""].map(norm).filter((one) => one !== "");
+  const exactNames = new Set(labels.map(norm));
+  const exact = live.filter((one) => names(one).some((name) => exactNames.has(name)));
+  if (exact.length > 0) return only(exact);
+  const fuzzyText = [spot.listName, spot.boardName, ...labels];
+  const fuzzy = live.filter((one) => names(one).some((name) => fuzzyText.some((given) => close(name, norm(given)))));
+  return only(fuzzy);
 }
 
 export function parse(given: Raw, compilation: boolean, titles: string[]): Card | null {
@@ -193,7 +301,7 @@ export function parse(given: Raw, compilation: boolean, titles: string[]): Card 
   if (!compilation && labels.some((label) => label.trim().toLowerCase() === SKIP_LABEL)) return null;
   const desc = text(given.desc);
   const attachments = ["attachmentLabels", "attachments"].flatMap((field) => strings(given[field]));
-  const found: Card = { id: text(given.id), scripted: titles.includes(name.toLowerCase()), name, url: text(given.url), labels, activity: typeof given.activity === "string" ? given.activity : null, kind: compilation ? "compilation" : "case", footage: null, article: null, lines: [], videos: 0, reuses: 0, problem: null, channel: channelOfCard(given.board, labels) };
+  const found: Card = { id: text(given.id), scripted: titles.includes(name.toLowerCase()), name, url: text(given.url), labels, activity: typeof given.activity === "string" ? given.activity : null, kind: compilation ? "compilation" : "case", footage: null, article: null, lines: [], videos: 0, reuses: 0, problem: null, channel: channelOfCard(given.board, labels, given), board: text(given.board) || null, boardName: text(given.boardName) || null, list: text(given.list) || null, listName: text(given.listName) || null };
   if (compilation) {
     const links = cardLinks(desc, attachments);
     found.videos = links.filter((one) => !one.reuse).length;

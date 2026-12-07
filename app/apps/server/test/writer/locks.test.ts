@@ -23,6 +23,9 @@ const leases = new Map<string, { holder: string; token: string; until: number }>
 let keepsLocks = true;
 /** A commit done whose answer is lost on the way back. */
 let loseCommit = false;
+/** Lock calls in the order the cloud heard them; renewals can be made to fail. */
+let lockCalls: string[] = [];
+let failRenews = false;
 let tokens = 0;
 let server: ReturnType<typeof Bun.serve>;
 let env: Record<string, string | undefined>;
@@ -72,6 +75,7 @@ beforeAll(() => {
           return ok({ rev: rev + 1, stale: [] });
         }
         case "edit:acquireLock": {
+          lockCalls.push("acquire");
           if (!keepsLocks) return Response.json({ status: "error", errorMessage: "Uncaught Error: projectId isn't a project" });
           const lease = leases.get(args.projectId);
           if (lease !== undefined && lease.until > Date.now() && lease.holder !== args.holder && args.force !== true) return ok({ acquired: false, heldBy: lease.holder, until: lease.until });
@@ -80,6 +84,8 @@ beforeAll(() => {
           return ok({ acquired: true, token, until: Date.now() + 120_000 });
         }
         case "edit:renewLock": {
+          lockCalls.push("renew");
+          if (failRenews) return Response.json({ error: "socket closed" }, { status: 504 });
           const lease = leases.get(args.projectId);
           if (lease === undefined || lease.token !== args.lockToken) return ok({ renewed: false, heldBy: lease?.holder ?? null, until: lease?.until ?? null });
           lease.until = Date.now() + 120_000;
@@ -113,6 +119,8 @@ beforeEach(() => {
   leases.clear();
   keepsLocks = true;
   loseCommit = false;
+  lockCalls = [];
+  failRenews = false;
   locks.resetForTests();
   cloud.settleForTests(SETTLE_MS);
   // The cloud's waits after a refusal are kept by script id for the whole
@@ -223,6 +231,35 @@ test("a script another computer holds is read-only here, and Take over makes it 
   locks.closed(X, "page");
   await locks.round("Sphe's Mac #aaaaaaaaaaaa", () => false);
   expect(leases.has(`writer-${X}`)).toBe(false);
+});
+
+
+test("a renewal due goes before the round's pushes, and its failure pauses writes only once the lease margin is gone", async () => {
+  const a = mac(script(X, "Predator Tutor"));
+  // A lock kept from before a restart: renewed before anything else. The script has a change to push behind it.
+  fs.mkdirSync(join(a, "cloud"), { recursive: true });
+  fs.writeFileSync(join(a, "cloud", "locks.json"), JSON.stringify({ [X]: "kept" }));
+  leases.set(`writer-${X}`, { holder: "Sphe's Mac #aaaaaaaaaaaa", token: "kept", until: Date.now() + 120_000 });
+  store.update(store.scriptDir(a, X), (one) => void (one.title = "Predator Tutor 2"));
+  await settled();
+  await syncAs(a, "Sphe's Mac #aaaaaaaaaaaa");
+  expect(lockCalls[0]).toBe("renew");
+  expect(rows.get(X)!.title).toBe("Predator Tutor 2");
+
+  // Renewal failures are tracked on their own retry; once the safe margin is gone a write is refused as retryable,
+  // and the next successful renewal lets it through.
+  fs.writeFileSync(join(a, "cloud", "locks.json"), JSON.stringify({ [X]: "kept" }));
+  leases.set(`writer-${X}`, { holder: "Sphe's Mac #aaaaaaaaaaaa", token: "kept", until: Date.now() + 120_000 });
+  locks.resetForTests();
+  locks.start(a, () => false);
+  failRenews = true;
+  await locks.renewals("Sphe's Mac #aaaaaaaaaaaa");
+  expect(locks.status(X).writable).toBe(true);
+  locks.unrenewedForTests(X, 110_000);
+  expect(() => locks.mayWrite(X)).toThrow(/lease may have lapsed|resumes by itself/);
+  failRenews = false;
+  await locks.renewals("Sphe's Mac #aaaaaaaaaaaa");
+  expect(() => locks.mayWrite(X)).not.toThrow();
 });
 
 test("a commit whose answer was lost is this Mac's own save, never a copy", { timeout: 20_000 }, async () => {

@@ -1906,16 +1906,17 @@ export class ConvexFailure extends Error {
     readonly status: number | null = null,
     /** The relay is pausing the database while it moves: offline for minutes, not asked again by the call. */
     readonly paused = false,
+    cause?: unknown,
   ) {
-    super(readable(said));
+    super(readable(said), { cause });
   }
 
-  static unreachable(message: string, paused = false): ConvexFailure {
-    return new ConvexFailure("unreachable", message, null, null, null, paused);
+  static unreachable(message: string, paused = false, cause?: unknown): ConvexFailure {
+    return new ConvexFailure("unreachable", message, null, null, null, paused, cause);
   }
 
-  static relay(message: string, status: number | null = null): ConvexFailure {
-    return new ConvexFailure("relay", message, null, null, status);
+  static relay(message: string, status: number | null = null, cause?: unknown): ConvexFailure {
+    return new ConvexFailure("relay", message, null, null, status, false, cause);
   }
 
   static function(message: string, code: string | null, data: unknown): ConvexFailure {
@@ -1973,12 +1974,12 @@ function asConvexFailure(error: service.ServiceError): ConvexFailure {
   switch (error._tag) {
     case "ServiceUnreachable":
     case "ServiceTimedOut":
-      return ConvexFailure.unreachable(error.message);
+      return ConvexFailure.unreachable(error.message, false, error);
     case "ServiceRefused":
       // The relay pausing the database while it moves reads as offline: work waits here and is saved after.
-      return error.message.includes("cloud is moving to its new home") ? ConvexFailure.unreachable(error.message, true) : ConvexFailure.relay(error.message, error.status);
+      return error.message.includes("cloud is moving to its new home") ? ConvexFailure.unreachable(error.message, true, error) : ConvexFailure.relay(error.message, error.status, error);
     case "AnswerInvalid":
-      return ConvexFailure.relay(error.message);
+      return ConvexFailure.relay(error.message, null, error);
   }
 }
 

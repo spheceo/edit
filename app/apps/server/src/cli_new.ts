@@ -70,7 +70,7 @@ function mayBeWriterRef(ref: string): boolean {
 }
 
 /** One link or Writer script made into a project, its import started (and its first message given, with `start`). */
-async function make(url: string, name: string | undefined, channel: Channel | null, explicitChannel: boolean, start: boolean): Promise<Made> {
+async function make(url: string, name: string | undefined, channel: Channel | null, explicitChannel: boolean, start: boolean, channels: readonly Channel[] = []): Promise<Made> {
   if (mayBeWriterRef(url)) {
     const writer = await resolveWriterScript(url).catch(() => null);
     if (writer !== null) {
@@ -79,6 +79,17 @@ async function make(url: string, name: string | undefined, channel: Channel | nu
       return { url, id: imported.project, short: shortId(imported.project), name: name?.trim() || writer.title, channel: (explicitChannel ? channel?.title : writer.channel) ?? null, started: start };
     }
   }
+  let picked = channel;
+  let trelloPlace: Record<string, unknown> | null = null;
+  if (url.includes("trello.com/c/")) {
+    const card = await api<{ channel?: string | null; board?: string | null; boardName?: string | null; list?: string | null; listName?: string | null }>("POST", "/api/writer/trello/card", { link: url }).catch(() => null);
+    trelloPlace = card === null ? null : { board: card.board ?? null, boardName: card.boardName ?? null, list: card.list ?? null, listName: card.listName ?? null };
+    if (!explicitChannel && card?.channel) {
+      const proposed = channels.find((one) => one.key === card.channel);
+      if (proposed !== undefined) picked = proposed;
+    }
+  }
+  if (explicitChannel && picked !== null && trelloPlace !== null) await api("POST", "/api/writer/trello/remember", { ...trelloPlace, channel: picked.key }).catch(() => undefined);
   const preview = await api<{ title?: string; style?: string; files?: number }>("POST", "/api/scripts/preview", { url });
   const title = (name ?? preview.title ?? "").trim() || "Untitled";
   const { project } = await api<{ project: { id: string; name: string } }>("POST", "/api/projects", {
@@ -95,7 +106,7 @@ async function make(url: string, name: string | undefined, channel: Channel | nu
     throw error;
   }
   if (start) await api("POST", `/api/projects/${encodeURIComponent(project.id)}/first-prompt`, { text: START });
-  return { url, id: project.id, short: shortId(project.id), name: project.name, channel: channel?.title ?? null, started: start };
+  return { url, id: project.id, short: shortId(project.id), name: project.name, channel: picked?.title ?? null, started: start };
 }
 
 /** `edit new …` (`args` after the command's name). */
@@ -118,10 +129,11 @@ export async function run(args: string[]): Promise<void> {
     else {
       const { projects } = await api<{ projects: { id: string; channel: string | null }[] }>("GET", "/api/host/projects");
       const picked = defaultChannel(channels, projects);
-      if (picked === null && !urls.every(mayBeWriterRef)) throw new Error(`say which channel with --channel: ${channels.map((one) => one.title).join(", ")}`);
+      const needsPicked = urls.some((url) => !mayBeWriterRef(url) && !url.includes("trello.com/c/"));
+      if (picked === null && needsPicked) throw new Error(`say which channel with --channel: ${channels.map((one) => one.title).join(", ")}`);
       if (picked !== null) {
         channel = picked.channel;
-        if (!given.json && !urls.every(mayBeWriterRef)) console.error(`edit: on ${channel.title} (${picked.why}; --channel picks another)`);
+        if (!given.json && needsPicked) console.error(`edit: on ${channel.title} (${picked.why}; a Trello card's own channel wins, and --channel picks another)`);
       }
     }
   } else if (asked !== undefined) throw new Error("no channel is given to you here (or channels are off): leave --channel out");
@@ -132,7 +144,7 @@ export async function run(args: string[]): Promise<void> {
   await Promise.all(
     urls.map(async (url) => {
       try {
-        const one = await make(url, name, channel, asked !== undefined, start);
+        const one = await make(url, name, channel, asked !== undefined, start, channels);
         made.push(one);
         if (!given.json) console.log(`${one.id}  ${one.short}  ${one.name}`);
       } catch (error) {

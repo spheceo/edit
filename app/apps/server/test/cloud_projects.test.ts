@@ -549,6 +549,28 @@ test("edit release whose push fails keeps the project here as it was: open in th
   }
 });
 
+
+test("an agent write pauses while a held lock's lease may have lapsed and resumes when renewal succeeds", async () => {
+  const { app, store, projects, cleanup } = setup("cloud-lock-lapse");
+  try {
+    const id = store.create("Case", SETTINGS_1080).project.id;
+    await runStep(app, projects, id, "Acquire");
+    const entry = projects.projects.get(id)!;
+    entry.renewedAt = clock() - 110_000;
+    entry.renewFailures = 2;
+    await expect(store.update(id, "agent", (project) => void (project.name = "unsafe"))).rejects.toThrow(/lease may have lapsed|hasn't been renewed/);
+    expect(projects.status(id)).toMatchObject({ writable: false, unrenewed_s: 110 });
+    expect(store.get(id)!.project.name).toBe("Case");
+    entry.renewedAt = clock();
+    entry.succeeded();
+    await store.update(id, "agent", (project) => void (project.name = "safe again"));
+    expect(store.get(id)!.project.name).toBe("safe again");
+    expect(projects.status(id).writable).toBe(true);
+  } finally {
+    cleanup();
+  }
+});
+
 test("offline, writes go ahead and are queued", async () => {
   const { store, projects, cleanup } = setup("cloud-offline");
   try {

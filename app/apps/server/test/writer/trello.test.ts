@@ -1,8 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import { join } from "node:path";
 
 import { useChannelsForTests, type Channel } from "../../src/channels.ts";
 import { compilationLines } from "../../src/writer/imports.ts";
-import { cardId, cardLinks, caseLinks, channelOfCard, compilationLinks, line, linksIn, parse, pastedCard } from "../../src/writer/trello.ts";
+import { cardId, cardLinks, caseLinks, channelOfCard, compilationLinks, line, linksIn, parse, pastedCard, rememberTrelloChannel, useMemoryHome } from "../../src/writer/trello.ts";
 
 test("numbered cases and the canonical round trip keep shared recordings and time hints", () => {
   const found = compilationLinks("Case 1: [A](https://youtu.be/aaaaaaaaaaa?t=10)\nCase 2: https://youtu.be/aaaaaaaaaaa?t=120\nCase 3: https://youtu.be/aaaaaaaaaaa?t=120");
@@ -142,7 +145,10 @@ test("a start written t=63, t=63s or t=1m3s is one start", () => {
   expect(card.map(line)).toEqual(["https://www.youtube.com/watch?v=aaaaaaaaaaa&t=63", "https://youtu.be/bbbbbbbbbbb&t=83s"]);
 });
 
-afterEach(() => useChannelsForTests([]));
+afterEach(() => {
+  useChannelsForTests([]);
+  useMemoryHome(null);
+});
 
 test("a card says its channel: the one whose board it's on, or else the one a label names (#104)", () => {
   const board = (key: string, title: string, boardId: string | null) => ({ key, title, trello: boardId === null ? null : { boardId, name: title, url: "", lanes: [] } }) as unknown as Channel;
@@ -155,7 +161,23 @@ test("a card says its channel: the one whose board it's on, or else the one a la
   // Nothing to go on, or a relay that doesn't send the board yet: none.
   expect(channelOfCard(undefined, ["urgent"])).toBeNull();
   expect(pastedCard({ ...card, board: undefined }, "e2ILZPKP", "https://trello.com/c/e2ILZPKP", []).channel).toBeNull();
-  // Two channels on one board: the label decides nothing; none rather than a guess.
+  // Two channels on one shared board: a label that names one of them disambiguates; no signal, none rather than a guess.
   useChannelsForTests([board("a", "A", "6abfd240d4c0d819f0645800"), board("b", "B", "6abfd240d4c0d819f0645800")]);
-  expect(channelOfCard("6abfd240d4c0d819f0645800", ["A"])).toBeNull();
+  expect(channelOfCard("6abfd240d4c0d819f0645800", ["A"])).toBe("a");
+  expect(channelOfCard("6abfd240d4c0d819f0645800", [])).toBeNull();
+});
+
+test("a shared board's list resolves its channel exactly or fuzzily, and a pick is remembered", () => {
+  const lane = (key: string, title: string, boardId: string, list = "") => ({ key, title, trello: { boardId, name: "Raw Channels", url: "", lanes: list === "" ? [] : [{ id: list, name: `${title} · Script` }] } }) as unknown as Channel;
+  const boardId = "6abfd240d4c0d819f0645800";
+  const listId = "6abfd240d4c0d819f0645801";
+  useChannelsForTests([lane("di", "Daily Interrogation", boardId, listId), lane("bc", "Bodycam Daily", boardId)]);
+  expect(channelOfCard(boardId, [], { list: listId })).toBe("di");
+  expect(channelOfCard(boardId, [], { listName: "bodycam daily - script" })).toBe("bc");
+  const data = fs.mkdtempSync(join(os.tmpdir(), "edit-trello-memory-"));
+  useMemoryHome(data);
+  const mystery = "6abfd240d4c0d819f0645802";
+  expect(channelOfCard(boardId, [], { list: mystery })).toBeNull();
+  rememberTrelloChannel({ board: boardId, list: mystery, listName: "Daily Interrogation" }, "di");
+  expect(channelOfCard(boardId, [], { list: mystery })).toBe("di");
 });

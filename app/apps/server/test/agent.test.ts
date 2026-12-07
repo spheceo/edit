@@ -4,7 +4,7 @@
 
 import { expect, test } from "bun:test";
 
-import { busyModel, READY_FOR_MS, signInLine, stillReady, summarizeArgs } from "../src/agent.ts";
+import { busyModel, freshPrompt, READY_FOR_MS, signInLine, stillReady, summarizeArgs } from "../src/agent.ts";
 
 test("a_ready_status_is_kept_for_a_while", () => {
   const found = 1000;
@@ -32,6 +32,15 @@ test("tool arguments read as one short line; a busy model is tried again", () =>
 });
 
 // Nov 21: "choose Check Claude to continue", a button the page no longer has.
+
+test("a fresh conversation's first message carries the handoff brief before the chat recap", () => {
+  const prompt = freshPrompt([{ id: "u0", kind: "user", text: "make the watermark smaller", at: 1, updated: 1 }, { id: "u1", kind: "user", text: "carry on", at: 2, updated: 2 }], "carry on", "Project “Case”: timeline 42 s, 8 clips on 3 tracks, 5 media.");
+  expect(prompt.indexOf("Where the edit stands now")).toBeLessThan(prompt.indexOf("What was said before"));
+  expect(prompt).toContain("timeline 42 s");
+  expect(prompt).toContain("make the watermark smaller");
+  expect(prompt).toContain("carry on");
+});
+
 test("a sign-in Claude rejects twice names what the page offers, and says the message goes on by itself", () => {
   const said = signInLine(true);
   expect(said).not.toContain("Check Claude");

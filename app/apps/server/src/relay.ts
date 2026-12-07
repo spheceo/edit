@@ -342,6 +342,29 @@ export function call(method: string, route: string, body: unknown, out: string, 
 
 export const SERVICE = "Edit's relay";
 
+
+/** The one wait every concurrent caller shares while the relay can't check the sign-in (#96): at startup five calls otherwise each warned and backed off on their own. */
+let uncheckedWait: { promise: Promise<void>; until: number } | null = null;
+let uncheckedWarnedAt = 0;
+
+function waitForUnchecked(route: string, unchecked: number): Promise<void> {
+  const now = Date.now();
+  if (uncheckedWait === null || uncheckedWait.until <= now) {
+    const wait = Math.min(1000 * unchecked, 5000);
+    uncheckedWait = {
+      until: now + wait,
+      promise: new Promise<void>((resolve) => setTimeout(resolve, wait)).finally(() => {
+        uncheckedWait = null;
+      }),
+    };
+    if (now - uncheckedWarnedAt >= UNCHECKED_WAIT_MS) {
+      uncheckedWarnedAt = now;
+      warn("relay", `${route}: the relay couldn't check the sign-in; asking again for up to ${UNCHECKED_WAIT_MS / 1000} s`);
+    }
+  }
+  return uncheckedWait.promise;
+}
+
 /** One request to the relay (`base`: another relay than this Edit's, as the farm's is always the live one); any status is answered. */
 export const ask = Effect.fn("relay.ask")(function* (method: string, route: string, body: unknown, timeoutMs: number, base: string = url()) {
   const began = Date.now();
@@ -371,8 +394,7 @@ export const ask = Effect.fn("relay.ask")(function* (method: string, route: stri
     // chat and its repackage at once, as the relay's one 503 went straight back to them.
     if (signInUnchecked(answer) && Date.now() - began < UNCHECKED_WAIT_MS) {
       unchecked += 1;
-      if (unchecked === 1) warn("relay", `${route}: the relay couldn't check the sign-in; asking again for up to ${UNCHECKED_WAIT_MS / 1000} s`);
-      yield* Effect.sleep(Math.min(1000 * unchecked, 5000));
+      yield* Effect.promise(() => waitForUnchecked(route, unchecked));
       continue;
     }
     // Refused with a person's token: renewed once (a cut-off refuses tokens made before it).
@@ -382,6 +404,7 @@ export const ask = Effect.fn("relay.ask")(function* (method: string, route: stri
     }
     // Refused while the sign-in is being renewed: that moment's, never recorded as the person signed out.
     if (answer.status === 401 && used !== envToken() && accounts.renewalUnderWay()) return yield* renewing();
+    if (!signInUnchecked(answer)) uncheckedWarnedAt = 0;
     if (answer.status === 401 || answer.status >= 500) relayRefused(route, answer.status);
     return answer;
   }

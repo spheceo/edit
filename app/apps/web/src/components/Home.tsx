@@ -2069,6 +2069,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   /** Several videos: one case or a compilation, as the person said (null: not yet). */
   const [shape, setShape] = useState<Shape | null>(null);
   const [reading, setReading] = useState(false);
+  /** The first pasted Trello card's place, remembered with the channel once created (#104). */
+  const trelloPlace = useRef<{ board?: string | null; boardName?: string | null; list?: string | null; listName?: string | null } | null>(null);
   /** What each footage line was found to be, while the dialog is open: a line checked once isn't checked again. */
   const checkedLines = useRef(new Map<string, Source[]>());
   /** Reuse ticked or unticked by hand, by link: kept when the list is shown again. */
@@ -2167,6 +2169,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
         for (const line of input.split(/\n+/).map((one) => one.trim()).filter(Boolean)) {
           if (TRELLO.test(line)) {
             const card = await writer.trelloCard(line.match(LINK)?.[0] ?? line);
+            if (trelloPlace.current === null) trelloPlace.current = { board: card.board ?? null, boardName: card.boardName ?? null, list: card.list ?? null, listName: card.listName ?? null };
             if (alive && !typedTitle.current && card.name) setTitle(card.name);
             // The card's channel, when Edit can tell it and none is picked yet (#104).
             const cardChannel = card.channel ?? null;
@@ -2327,6 +2330,7 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
       }
       if (writing) {
         const writer = await import("../writer/api");
+        if (trelloPlace.current !== null && typeof writer.rememberTrelloChannel === "function") await writer.rememberTrelloChannel({ ...trelloPlace.current, channel: channel.key }).catch(() => ({ ok: false }));
         // The script workflow starts once the footage is in when `build` is given; omitted, the import stops ready to script.
         const buildNote = autoStart ? extra : undefined;
         const work = commentary

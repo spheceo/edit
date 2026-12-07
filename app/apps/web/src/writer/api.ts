@@ -36,9 +36,9 @@ export const editProject = (id: string) => http<{ project: string | null }>(`/ap
 export const startEdit = (id: string) => http<{ project: string }>(`/api/writer/handoff/${id}/import`, { method: "POST" });
 
 /** The script page has `id` open (said again every 30 s): its cloud lock is kept while it does; who else holds it, if anyone. */
-export const openScriptLock = (id: string, client: string) => http<{ holder: string | null; writable: boolean }>(`/api/writer/scripts/${id}/open`, json({ client }));
+export const openScriptLock = (id: string, client: string) => http<{ holder: string | null; writable: boolean; message?: string; unrenewed_s?: number }>(`/api/writer/scripts/${id}/open`, json({ client }));
 export const closeScriptLock = (id: string, client: string) => http<{ ok: boolean }>(`/api/writer/scripts/${id}/close`, json({ client }));
-export const takeOverScript = (id: string) => http<{ holder: string | null; writable: boolean }>(`/api/writer/scripts/${id}/takeover`, { method: "POST" });
+export const takeOverScript = (id: string) => http<{ holder: string | null; writable: boolean; message?: string; unrenewed_s?: number }>(`/api/writer/scripts/${id}/takeover`, { method: "POST" });
 
 export const listScripts = () =>
   http<Summary[]>("/api/writer/scripts");
@@ -326,3 +326,8 @@ export const getFootage = (id: string) => (http<Footage>(`/api/writer/scripts/${
 /** Where a downloaded stretch of a commentary's footage plays from. */
 export const footageUrl = (id: string, file: string) => `/api/writer/scripts/${id}/footage/${encodeURIComponent(file)}`;
 
+
+/** Remembers the channel picked for a Trello card's board/list, so later cards propose it (#104). */
+export function rememberTrelloChannel(place: { channel: string; board?: string | null; boardName?: string | null; list?: string | null; listName?: string | null }): Promise<{ ok: boolean }> {
+  return http("/api/writer/trello/remember", json(place));
+}

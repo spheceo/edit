@@ -656,9 +656,21 @@ export function routes(router: Router<App>): void {
     })
     .post("/api/writer/trello/card", async (context) => {
       const given = await body<{ link?: string }>(context);
+      trello.useMemoryHome(dataOf(context.app));
       return answer(() => trello.card(String(given.link ?? ""), titles(context.app)));
     })
-    .get("/api/writer/trello/{list}", (context) => answer(() => trello.cards(context.params.list ?? "", titles(context.app))))
+    .post("/api/writer/trello/remember", async (context) => {
+      const given = await body<{ channel?: string; board?: string; boardName?: string; list?: string; listName?: string }>(context);
+      trello.useMemoryHome(dataOf(context.app));
+      const key = String(given.channel ?? "");
+      if ((await channels.get(key)) === null) throw bad("no such channel");
+      trello.rememberTrelloChannel(given, key);
+      return json({ ok: true });
+    })
+    .get("/api/writer/trello/{list}", (context) => {
+      trello.useMemoryHome(dataOf(context.app));
+      return answer(() => trello.cards(context.params.list ?? "", titles(context.app)));
+    })
     .post("/api/writer/scripts/{id}/build", async (context) => {
       const given = await body<{ note?: string; kind?: Kind; review?: boolean; files?: string[] }>(context);
       return answer(async () => {

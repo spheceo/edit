@@ -31,7 +31,10 @@ export async function trelloCard(card: string, env: TrelloEnv): Promise<Response
   if (!env.TRELLO_API_KEY || !env.TRELLO_TOKEN) return json(503, { error: "Trello is not configured on the relay yet." });
   if (!/^[A-Za-z0-9]{6,32}$/.test(card)) return json(400, { error: "That isn't a Trello card link." });
   const query = new URLSearchParams({
-    fields: "name,desc,url,dateLastActivity,labels,idBoard",
+    fields: "name,desc,url,dateLastActivity,labels,idBoard,idList",
+    board: "true",
+    board_fields: "name",
+    list: "true",
     attachments: "true",
     attachment_fields: "name,url",
     checklists: "all",
@@ -46,7 +49,8 @@ export async function trelloCard(card: string, env: TrelloEnv): Promise<Response
   if (answer.status === 404 || answer.status === 401) return json(404, { error: "That card isn't on a board the team's Trello can read." });
   if (!answer.ok) return json(502, { error: `Trello answered ${answer.status}.` });
   type Found = {
-    id: string; name: string; desc?: string; url: string; dateLastActivity?: string; idBoard?: string;
+    id: string; name: string; desc?: string; url: string; dateLastActivity?: string; idBoard?: string; idList?: string;
+    board?: { name?: string }; list?: { name?: string };
     labels?: { name?: string }[]; attachments?: { name?: string; url?: string }[];
     checklists?: { checkItems?: { name?: string }[] }[];
     actions?: { data?: { text?: string } }[];
@@ -58,8 +62,11 @@ export async function trelloCard(card: string, env: TrelloEnv): Promise<Response
     desc: found.desc ?? "",
     url: found.url,
     activity: found.dateLastActivity ?? null,
-    // Its board, so Edit can tell the channel it's for (Dec 5, #104).
+    // Its board and list, so Edit can tell the channel it's for (#104).
     board: found.idBoard ?? null,
+    boardName: found.board?.name ?? null,
+    list: found.idList ?? null,
+    listName: found.list?.name ?? null,
     labels: (found.labels ?? []).map((label) => label.name ?? "").filter(Boolean),
     attachmentLabels: attachmentLabels(found.attachments ?? []),
     attachments: (found.attachments ?? []).map((item) => item.url ?? "").filter((link) => link.startsWith("http")),
@@ -74,7 +81,10 @@ export async function trelloCards(list: string, env: TrelloEnv): Promise<Respons
   const wanted = TRELLO_LISTS[list];
   if (!wanted) return json(400, { error: `Choose a list: ${Object.keys(TRELLO_LISTS).join(" or ")}.` });
   const query = new URLSearchParams({
-    fields: "name,desc,url,dateLastActivity,labels,idBoard",
+    fields: "name,desc,url,dateLastActivity,labels,idBoard,idList",
+    board: "true",
+    board_fields: "name",
+    list: "true",
     attachments: "true",
     attachment_fields: "name,url",
     key: env.TRELLO_API_KEY,
@@ -83,7 +93,7 @@ export async function trelloCards(list: string, env: TrelloEnv): Promise<Respons
   const answer = await fetch(`https://api.trello.com/1/lists/${wanted.id}/cards?${query}`, { signal: AbortSignal.timeout(20_000) }).catch(() => null);
   if (!answer) return json(502, { error: "Trello did not answer." });
   if (!answer.ok) return json(502, { error: `Trello answered ${answer.status}.` });
-  type Card = { id: string; name: string; desc?: string; url: string; dateLastActivity?: string; idBoard?: string; labels?: { name?: string }[]; attachments?: { name?: string; url?: string }[] };
+  type Card = { id: string; name: string; desc?: string; url: string; dateLastActivity?: string; idBoard?: string; idList?: string; labels?: { name?: string }[]; attachments?: { name?: string; url?: string }[] };
   const cards = (await answer.json()) as Card[];
   return json(200, {
     list: wanted.name,
@@ -94,6 +104,8 @@ export async function trelloCards(list: string, env: TrelloEnv): Promise<Respons
       url: card.url,
       activity: card.dateLastActivity ?? null,
       board: card.idBoard ?? null,
+      list: card.idList ?? wanted.id,
+      listName: wanted.name,
       labels: (card.labels ?? []).map((label) => label.name ?? "").filter(Boolean),
       attachmentLabels: attachmentLabels(card.attachments ?? []),
       attachments: (card.attachments ?? []).map((item) => item.url ?? "").filter((link) => link.startsWith("http")),

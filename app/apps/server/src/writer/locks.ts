@@ -22,7 +22,7 @@ import { writeAtomic } from "../files.ts";
 import { join, parent } from "../paths.ts";
 import { displayName, keepsLock, TIMING } from "../sync_core.ts";
 
-const { VIEWER_TTL, RENEW_EVERY, LEASE, LINGER, CHECK_EVERY } = TIMING;
+const { VIEWER_TTL, RENEW_EVERY, RENEW_CALL, RENEW_RETRY, LEASE, LINGER, CHECK_EVERY } = TIMING;
 const QUICK = TIMING.QUICK / 1000;
 
 /** One script's lock as this Mac knows it. */
@@ -35,6 +35,9 @@ interface Lock {
   checkedAt?: number;
   /** When this Mac last pushed it, for LINGER. */
   pushedAt?: number;
+  /** Renewals failed in a row, and when the next goes (never behind pushes or footage, #96). */
+  renewFailures?: number;
+  renewRetryAt?: number;
   /** Script pages here with it open, and when they last said so. */
   viewers: Map<string, number>;
   closing: boolean;
@@ -106,15 +109,37 @@ export function openHere(id: string): boolean {
 }
 
 /** What the script page shows: who holds it when it's someone else, and whether this Mac may change it. */
-export function status(id: string): { holder: string | null; writable: boolean } {
+export function status(id: string): { holder: string | null; writable: boolean; message?: string; unrenewed_s?: number } {
   const lock = locks.get(id);
   const holder = lock?.state === "elsewhere" ? displayName(lock.holder ?? "Someone") : null;
-  return { holder, writable: holder === null };
+  const paused = lock === undefined ? null : leaseRisk(lock, performance.now());
+  const unrenewed = lock?.state === "held" && lock.renewedAt !== undefined && (lock.renewFailures ?? 0) > 0 ? performance.now() - lock.renewedAt : null;
+  return { holder, writable: holder === null && paused === null, ...(paused === null ? {} : { message: paused }), ...(unrenewed === null ? {} : { unrenewed_s: Math.round(unrenewed / 1000) }) };
+}
+
+
+/** A renewal failure said as project locks say it (#96): how long unrenewed, and how much lease is left. */
+function renewalTrouble(lock: Lock, now: number, why: string): string {
+  const unrenewed = lock.renewedAt === undefined ? 0 : now - lock.renewedAt;
+  const left = Math.max(LEASE - unrenewed, 0);
+  return `this script's lock hasn't been renewed for ${Math.round(unrenewed / 1000)} s (${why}): ${left > 0 ? `its lease runs out in ${Math.round(left / 1000)} s` : "its lease has run out"} unless a renewal gets through, and then another computer could take it`;
+}
+
+/** Why this Mac's held lease may no longer be safe, or null while its renewal is clearly in time. */
+function leaseRisk(lock: Lock, now: number): string | null {
+  if (lock.state !== "held" || lock.renewedAt === undefined || (lock.renewFailures ?? 0) === 0) return null;
+  const unrenewed = now - lock.renewedAt;
+  if (unrenewed < LEASE - TIMING.QUICK) return null;
+  return `this script's cloud lock hasn't been renewed for ${Math.round(unrenewed / 1000)} s, so its lease may have lapsed and another computer could be editing it; try again in a moment (writing resumes by itself when a renewal gets through)`;
 }
 
 /** Refuses a save to a script another computer holds (store.ts's write): 423, saying who. */
 export function mayWrite(id: string): void {
   const lock = locks.get(id);
+  if (lock !== undefined) {
+    const paused = leaseRisk(lock, performance.now());
+    if (paused !== null) throw new ApiError(423, paused);
+  }
   if (lock?.state !== "elsewhere") return;
   throw new ApiError(423, `${displayName(lock.holder ?? "Someone")} is editing this script, so it's read-only here until they close it (or you take over).`);
 }
@@ -205,13 +230,23 @@ async function renew(id: string, holder: string): Promise<void> {
   if (lock.token === undefined) return acquire(id, holder, false);
   let answer: Record<string, unknown> | null;
   try {
-    answer = await call("renewLock", { projectId: keyOf(id), lockToken: lock.token });
-  } catch {
-    // The lease outlasts a missed renewal or two (sync_core's relations).
-    return;
+    // As an edit lock's renewal (#96): its own longer deadline and short retry, never the ordinary quick cloud call.
+    answer = (await cloud.convexCall("mutation", "edit:renewLock", { projectId: keyOf(id), lockToken: lock.token }, RENEW_CALL / 1000)) as Record<string, unknown> | null;
+  } catch (error) {
+    if (error instanceof ConvexFailure && (error.kind === "unreachable" || (error.kind === "relay" && (error.status === 408 || error.status === 429 || (error.status ?? 0) >= 500)))) {
+      lock.renewFailures = (lock.renewFailures ?? 0) + 1;
+      lock.renewRetryAt = performance.now() + RENEW_RETRY;
+      if (lock.renewFailures === 2) {
+        diag.warn("writer", `${id.slice(0, 8)}: ${renewalTrouble(lock, performance.now(), diag.messageOf(error))}`);
+      }
+      return;
+    }
+    throw error;
   }
   if (answer?.renewed === true) {
     lock.renewedAt = performance.now();
+    lock.renewFailures = 0;
+    lock.renewRetryAt = undefined;
     return;
   }
   const until = typeof answer?.until === "number" ? answer.until : 0;
@@ -241,6 +276,22 @@ async function release(id: string): Promise<void> {
   }
 }
 
+
+/** Renews every held lock due, before a sync round's pulls and pushes: a lease never waits behind other cloud work (#96). */
+export async function renewals(holder: string): Promise<void> {
+  const now = performance.now();
+  for (const [id, lock] of [...locks]) {
+    if (lock.state !== "held") continue;
+    if ((lock.renewRetryAt !== undefined && now >= lock.renewRetryAt) || lock.renewedAt === undefined || now - lock.renewedAt >= RENEW_EVERY) {
+      try {
+        await renew(id, holder);
+      } catch (error) {
+        diag.warn("writer", `${id.slice(0, 8)}'s lock renewal: ${diag.messageOf(error)}`);
+      }
+    }
+  }
+}
+
 /**
  * One round of the scripts' locks (writer/cloud.ts's tick, after its pushes):
  * taken for what's open or worked on here, renewed, let go once nobody here
@@ -255,7 +306,7 @@ export async function round(holder: string, changed: (id: string) => boolean): P
     try {
       if (lock.state === "held") {
         if (!wanted && !changed(id)) await release(id);
-        else if (lock.renewedAt === undefined || now - lock.renewedAt >= RENEW_EVERY) await renew(id, holder);
+        else if ((lock.renewRetryAt !== undefined && now >= lock.renewRetryAt) || lock.renewedAt === undefined || now - lock.renewedAt >= RENEW_EVERY) await renew(id, holder);
       } else if (lock.state === "unknown" || lock.state === "none") {
         // "none" is asked again now and then: a Convex deployed since may keep them.
         const due = lock.state === "unknown" || lock.checkedAt === undefined || now - lock.checkedAt >= 10 * CHECK_EVERY;
@@ -286,6 +337,13 @@ export async function releaseAll(): Promise<void> {
     }),
   );
   persist();
+}
+
+/** Tests: make a held lock look unrenewed by `ms` (its lease-risk path without waiting two minutes). */
+export function unrenewedForTests(id: string, ms: number): void {
+  const lock = lockOf(id);
+  lock.renewedAt = performance.now() - ms;
+  lock.renewFailures = Math.max(lock.renewFailures ?? 0, 1);
 }
 
 /** Tests: every lock forgotten. */

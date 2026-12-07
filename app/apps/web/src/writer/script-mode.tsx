@@ -146,11 +146,16 @@ export function ScriptMode() {
   // Open here: the script's cloud lock is kept while the page says so (apps/server/src/writer/locks.ts), and
   // another computer holding it makes it read-only here, with Take over.
   const [heldBy, setHeldBy] = useState<string | null>(null);
+  const [lockNote, setLockNote] = useState<string | null>(null);
   const scriptId = route.id;
   useEffect(() => {
     let alive = true;
     const say = () => {
-      void openScriptLock(scriptId, LOCK_CLIENT).then((lock) => alive && setHeldBy(lock.holder)).catch(() => {});
+      void openScriptLock(scriptId, LOCK_CLIENT).then((lock) => {
+        if (!alive) return;
+        setHeldBy(lock.holder);
+        setLockNote(lock.message ?? null);
+      }).catch(() => {});
     };
     say();
     const heartbeat = window.setInterval(say, HEARTBEAT_MS);
@@ -158,6 +163,7 @@ export function ScriptMode() {
       alive = false;
       window.clearInterval(heartbeat);
       setHeldBy(null);
+      setLockNote(null);
       void closeScriptLock(scriptId, LOCK_CLIENT).catch(() => {});
     };
   }, [scriptId]);
@@ -262,6 +268,11 @@ export function ScriptMode() {
               <Loader label="Opening the script…" />
             </div>
           )}
+        </div>
+      )}
+      {lockNote !== null && (
+        <div className="notice" role="status" style={{ position: "fixed", left: "50%", bottom: heldBy === null ? 16 : 64, transform: "translateX(-50%)", zIndex: 40 }}>
+          <span>{lockNote}</span>
         </div>
       )}
       {heldBy !== null && (

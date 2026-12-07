@@ -1285,6 +1285,8 @@ async function round(data: string, pull: boolean, lessons = pull): Promise<numbe
     writeJson(deletingPath(data), deleting(data).filter((other) => other !== id));
   }
   const gone = deleting(data);
+  // Renewals first, as edit project locks' are (#96): a lease never waits behind pulls, pushes, lessons or footage.
+  await locks.renewals(lockHolder);
   if (pull) {
     const rows = await cloudScripts(data);
     const listedLive = rows.filter((row) => row.deletedAt == null);

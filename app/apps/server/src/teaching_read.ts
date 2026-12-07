@@ -21,6 +21,8 @@
 // and `edit feedback done`, several of them "make it a default…", "for all future projects"; the check read only
 // the chat and found 1 missing lesson of 9): the project's review notes and the team's own, each with its summary,
 // and the changes other agents made outside the chat, so a note done there and never taught is missing as well.
+// Each lesson is handed with the person's words its version was kept from, and its older versions, so the check also
+// flags a lesson wider than those words or one that overruled what it said before beyond them (#119).
 
 import * as fs from "node:fs";
 
@@ -538,14 +540,14 @@ export async function draftItems(given: draftOf.Draft, entries: readonly ChatEnt
 
 /** What the check says of one instruction. */
 export interface Finding {
-  status: "taught" | "missing" | "clashes" | "awaiting";
+  status: "taught" | "missing" | "clashes" | "awaiting" | "broader" | "overriding";
   /** The person's words. */
   instruction: string;
   /** When they said it, as the chat dates it. */
   said: string;
-  /** The lesson it's taught in or clashes with ("" for none). */
+  /** The lesson it's taught in, clashes with, or overreaches in ("" for none). */
   lesson: string;
-  /** The lesson's line it clashes with, as written ("" when none, or the model's quote wasn't in it). */
+  /** The lesson's line it clashes or overreaches with, as written ("" when none, or the model's quote wasn't in it). */
   line: string;
   why: string;
 }
@@ -558,7 +560,7 @@ const SCHEMA = {
       items: {
         type: "object",
         properties: {
-          status: { type: "string", enum: ["taught", "missing", "clashes", "awaiting"] },
+          status: { type: "string", enum: ["taught", "missing", "clashes", "awaiting", "broader", "overriding"] },
           instruction: { type: "string" },
           said: { type: "string" },
           lesson: { type: "string" },
@@ -586,7 +588,10 @@ const SYSTEM =
   "For each, a status: taught (a lesson says it: name that lesson); missing (nothing taught says it, and it isn't waiting on the person); " +
   "clashes (a lesson says otherwise, or a lesson still names an effect the person moved away from, or one that's put away or not in the library: name the lesson and quote its line exactly as written); " +
   "awaiting (the agent asked about it, or it's in the draft, and the person hasn't said yes or no). " +
-  'instruction: the person\'s words (a message\'s or a note\'s), short; said: its date as the chat or the note gives it; lesson and line: "" when none; why: a few words.';
+  "Then check the lessons themselves against the person's words each was kept from: those words are a hard scope limit. broader (the lesson as it is now covers more moments, footage, text, sections, cases, channels, or the whole video than its quoted words permit; if they said the case intros, a lesson about the cases generally or all in-case subtitles is broader); " +
+  "overriding (the lesson now rewrites, contradicts or widens what an earlier version of it or another lesson said, while its own quoted words do not explicitly permit that wider replacement; several lessons changed from one quoted note are suspect unless that note plainly applies to each). Explicit breadth in the quote (all, every, always, throughout, the whole video) is never broader, and a lesson faithful to it is not flagged. A quoted settled answer that plainly confirms the exact wider wording is permission for it. Where those words are not recorded, never flag broader or overriding for their absence. " +
+  "For broader and overriding, instruction is the person's quoted words the lesson was kept from, lesson is the lesson now, line is the over-wide or overriding line in the lesson now, quoted exactly as written. " +
+  'instruction: the person\'s words (a message\'s, a note\'s, or the quoted reason), short; said: its date as the chat, the note or the version gives it; lesson and line: "" when none; why: a few words.';
 
 /** The model's ask, which tests replace. */
 export const hooks = {
@@ -689,8 +694,47 @@ export async function outsideRead(app: App, id: string, since = 0): Promise<stri
   return newest(outside.map((one) => `- [${day(one.at)}] ${one.client}, ${one.tool ?? "a tool"}: ${cut(one.what, 200)}`), OUTSIDE_MOST);
 }
 
+/** How much lesson history the check hands the model: the newest few older versions of each active edit lesson, capped whole. */
+const HISTORY_VERSIONS = 3;
+const HISTORY_ENTRIES = 30;
+const HISTORY_LESSON_MOST = 4_000;
+const HISTORY_MOST = 24_000;
+
+/**
+ * What the active edit lessons said before, for `lessons check` (#119): their older versions with the person's words
+ * each was kept from, so the model can tell a narrow rewrite that was confirmed from one note silently widening an
+ * older rule. A version that can't be read is left out, never the whole check failed.
+ */
+export async function lessonHistory(lessons: readonly Lesson[]): Promise<string> {
+  const active = lessons.filter((one) => one.lane === "edit" && !one.archived && !one.shadowed && one.dormant !== true && one.text !== null && one.version > 1);
+  const read = await agentLibrary.eachAtOnce(active, async (lesson) => {
+    try {
+      const older = (await agentLibrary.versions(lesson.key, true)).filter((one) => one.n < lesson.version && typeof one.text === "string" && one.text.trim() !== "").slice(0, HISTORY_VERSIONS);
+      return older.map((one) => ({ lesson, version: one }));
+    } catch (error) {
+      diag.warn("teaching", `reading ${lesson.name}'s older versions for the check: ${diag.messageOf(error)}`);
+      return [];
+    }
+  });
+  const entries = read.flat().sort((a, b) => b.version.at - a.version.at).slice(0, HISTORY_ENTRIES);
+  if (entries.length === 0) return "(none)";
+  let room = HISTORY_MOST;
+  const lines: string[] = [];
+  for (const { lesson, version } of entries) {
+    const head = `--- ${lesson.name} v${version.n} [${day(version.at)}] (the person's words then: ${version.reason === null || version.reason.trim() === "" ? "not recorded" : cut(version.reason, 600)})`;
+    const text = cut(version.text ?? "", Math.min(HISTORY_LESSON_MOST, Math.max(0, room - head.length)));
+    lines.push(`${head}\n${text}`);
+    room -= head.length + text.length;
+    if (room <= 0) {
+      if (lines.length < entries.length) lines.push(`(${entries.length - lines.length} older versions left out)`);
+      break;
+    }
+  }
+  return lines.join("\n\n");
+}
+
 /** What the check asks the model: the person's messages (newest kept when long), the teaching calls, the review notes and outside changes, the edit lessons, effects, draft, and project summary. */
-export async function checkPrompt(entries: readonly ChatEntry[], taught: Omit<Taught, "draft">, draft: DraftItem[], since = 0, projectSummary?: string | null, round: { notes?: string[]; outside?: string[] } = {}): Promise<string> {
+export async function checkPrompt(entries: readonly ChatEntry[], taught: Omit<Taught, "draft">, draft: DraftItem[], since = 0, projectSummary?: string | null, round: { notes?: string[]; outside?: string[]; history?: string } = {}): Promise<string> {
   const pause = breather();
   // The person's messages, each with the agent's question it answered when the agent's last words before it asked one.
   const said: string[] = [];
@@ -725,7 +769,8 @@ export async function checkPrompt(entries: readonly ChatEntry[], taught: Omit<Ta
     `THE PROJECT'S REVIEW NOTES, oldest first, each with what was done for it:\n${round.notes?.join("\n") || "(none)"}`,
     `CHANGES MADE OUTSIDE THE CHAT by other agents, oldest first:\n${round.outside?.join("\n") || "(none)"}`,
     ...(projectSummary ? [`THE PROJECT AS IT ENDED (what is actually on the edit's timeline now):\n${projectSummary}`] : []),
-    `THE CHANNEL'S EDIT LESSONS NOW:\n${lessons.map((one) => `--- ${one.name} (${one.kind}${one.note ? `, read when: ${one.note}` : ""}${one.scope === "group" ? ", the group's" : ""})\n${cut(one.text ?? "", LESSON_MOST)}`).join("\n\n") || "(none)"}${putAway.length > 0 ? `\n\nLessons put away: ${putAway.join(", ")}` : ""}`,
+    `WHAT THE ACTIVE EDIT LESSONS SAID BEFORE (older versions, newest first; use these to tell whether the version now overruled a narrower rule):\n${round.history ?? "(not read)"}`,
+    `THE CHANNEL'S EDIT LESSONS NOW:\n${lessons.map((one) => `--- ${one.name} (${one.kind}${one.note ? `, read when: ${one.note}` : ""}${one.scope === "group" ? ", the group's" : ""})\n${cut(one.text ?? "", LESSON_MOST)}\n(kept from the person's words: ${one.reason === null || one.reason.trim() === "" ? "not recorded" : cut(one.reason, 600)})`).join("\n\n") || "(none)"}${putAway.length > 0 ? `\n\nLessons put away: ${putAway.join(", ")}` : ""}`,
     `ITS EFFECTS AND SOUNDS:\n${pieces.map((one) => `- ${one.kind} ${one.name}${one.archived ? " (PUT AWAY)" : ""}: ${one.note ?? ""}`).join("\n") || "(none)"}`,
     `ITS PENDING TEACHING DRAFT:\n${draft.map((one) => `- ${one.type} ${one.name}: ${one.type === "lesson" ? one.text : one.note} (said: ${one.said})${one.question === null ? (one.asked === true ? " — asked" : " — not asked yet") : ` — asked ${day(one.question.at)}: "${cut(one.question.text, 300)}"; the person's next message: ${one.question.answer === null ? "none yet" : `"${cut(one.question.answer, 300)}"`}`}`).join("\n") || "(empty)"}`,
   ].join("\n\n");
@@ -734,7 +779,7 @@ export async function checkPrompt(entries: readonly ChatEntry[], taught: Omit<Ta
 /** The model's findings kept as said: a lesson it names that isn't taught left unnamed, a line not in its lesson as written left out. */
 export function keptFindings(answer: Record<string, unknown>, lessons: readonly Lesson[]): Finding[] {
   const given = Array.isArray(answer.findings) ? (answer.findings as unknown[]).map(record) : [];
-  const statuses = new Set(["taught", "missing", "clashes", "awaiting"]);
+  const statuses = new Set(["taught", "missing", "clashes", "awaiting", "broader", "overriding"]);
   return given.flatMap((one): Finding[] => {
     const status = typeof one.status === "string" && statuses.has(one.status) ? (one.status as Finding["status"]) : null;
     const instruction = words(one.instruction);
@@ -777,10 +822,10 @@ export function routes(router: Router<App>): void {
       const chat = await readChat(app, params.id ?? "", true);
       if (chat.project.channel === null) throw bad(`${chat.project.name} isn't a channel's project, so nothing it was told is kept as teaching`);
       const [taught, draft, notes, outside] = await Promise.all([taughtTo(chat.project.channel), readDraft(app, chat.project.id), notesRead(app, chat.project.id, since), outsideRead(app, chat.project.id, since)]);
-      const items = await draftItems(draft, chat.entries);
+      const [items, history] = await Promise.all([draftItems(draft, chat.entries), lessonHistory(taught.lessons)]);
       const live = app.store.get(chat.project.id);
       const summary = live === null ? null : projectSummaryOf(live.project);
-      const answer = await hooks.ask(await checkPrompt(chat.entries, taught, items, since, summary, { notes, outside }));
+      const answer = await hooks.ask(await checkPrompt(chat.entries, taught, items, since, summary, { notes, outside, history }));
       const findings = keptFindings(answer, taught.lessons.filter((one) => one.lane === "edit"));
       return json({ project: { id: chat.project.id, short: chat.project.short, name: chat.project.name }, channel: taught.channel, from: chat.from, findings });
     });

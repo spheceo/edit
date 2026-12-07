@@ -388,7 +388,7 @@ async function lessons(given: Flags): Promise<void> {
 }
 
 interface Finding {
-  status: "taught" | "missing" | "clashes" | "awaiting";
+  status: "taught" | "missing" | "clashes" | "awaiting" | "broader" | "overriding";
   instruction: string;
   said: string;
   lesson: string;
@@ -403,18 +403,18 @@ interface CheckAnswer {
   findings: Finding[];
 }
 
-const HEADS: Record<Finding["status"], string> = { missing: "Missing", clashes: "Clashing with what's taught", awaiting: "Awaiting a decision", taught: "Taught" };
+const HEADS: Record<Finding["status"], string> = { missing: "Missing", broader: "Broader than the person's words", overriding: "Overriding an older lesson", clashes: "Clashing with what's taught", awaiting: "Awaiting a decision", taught: "Taught" };
 
-/** The check's findings, grouped: missing, clashing, awaiting, then taught; each a line. */
+/** The check's findings, grouped: missing, over-scoped, overriding, clashing, awaiting, then taught; each a line. */
 export function checkText(answer: CheckAnswer, room = width()): string {
   const lines = [clip(`${answer.project.name} (${answer.project.short}) against ${answer.channel.title}'s edit style: its chat (read from ${answer.from === "cloud" ? "the cloud" : "this machine"}), review notes and changes made outside the chat`, room)];
   if (answer.findings.length === 0) lines.push("", "Nothing said there holds beyond that video.");
-  for (const status of ["missing", "clashes", "awaiting", "taught"] as const) {
+  for (const status of ["missing", "broader", "overriding", "clashes", "awaiting", "taught"] as const) {
     const found = answer.findings.filter((one) => one.status === status);
     if (found.length === 0) continue;
     lines.push("", `${HEADS[status]} (${found.length})`);
-    const rows = found.map((one) => ({ said: one.said, instruction: `"${one.instruction}"`, lesson: one.lesson, ...(status === "clashes" ? { "its line": one.line === "" ? "" : `"${one.line}"` } : {}), why: one.why }));
-    const columns = status === "clashes" ? ["said", "instruction", "lesson", "its line", "why"] : ["said", "instruction", "lesson", "why"];
+    const rows = found.map((one) => ({ said: one.said, instruction: `"${one.instruction}"`, lesson: one.lesson, ...(["clashes", "broader", "overriding"].includes(status) ? { "its line": one.line === "" ? "" : `"${one.line}"` } : {}), why: one.why }));
+    const columns = ["clashes", "broader", "overriding"].includes(status) ? ["said", "instruction", "lesson", "its line", "why"] : ["said", "instruction", "lesson", "why"];
     lines.push(table(rows, columns, ["why", "its line", "instruction"], room));
   }
   return lines.join("\n");

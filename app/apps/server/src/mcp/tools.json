@@ -3928,7 +3928,7 @@
     "name": "archive_in_library"
   },
   {
-    "description": "Keep what the person said holds beyond this video, or said yes to keeping when you asked (never what they let pass unanswered), as one of your skills in Edit's library (a teacher's). A memory is a line or two, in the person's words (at most 400 characters). A part of the edit's skill (one with a note, read with read_skill) is up to a whole guide, at most 12,000 characters. To change one that's there, any length, give change: just its lines that change, the rest kept word for word (a line goes with new \"\"; a whole memory: archive_in_library). It's kept in this channel's edit style (a channel's project only): its group's when it's in one, unless for says this channel alone.",
+    "description": "Keep what the person said holds beyond this video, or said yes to keeping when you asked (never what they let pass unanswered), as one of your skills in Edit's library (a teacher's), scoped exactly to their words (never wider; a wider rule or a rewrite of another lesson needs their explicit yes first). A memory is a line or two, in the person's words (at most 400 characters). A part of the edit's skill (one with a note, read with read_skill) is up to a whole guide, at most 12,000 characters. To change one that's there, any length, give change: just its lines that change, the rest kept word for word (a line goes with new \"\"; a whole memory: archive_in_library). It's kept in this channel's edit style (a channel's project only): its group's when it's in one, unless for says this channel alone.",
     "inputSchema": {
       "properties": {
         "project_id": {
@@ -3960,11 +3960,11 @@
           "type": "string"
         },
         "settled": {
-          "description": "Only after a remember was refused for contradicting what's taught: the person's answer on which holds, quoted.",
+          "description": "Only after a remember was refused for contradicting what's taught, reaching past the person's words, or rewriting another lesson from the same note: the person's answer on which holds, or their exact yes to that wording, quoted.",
           "type": "string"
         },
         "dry_run": {
-          "description": "true: keep nothing; answer the skill as it would read, its length against its most (a change counts the whole skill after it), and any clash with what's taught.",
+          "description": "true: keep nothing; answer the skill as it would read, its length against its most (a change counts the whole skill after it), and any reach past the person's words or clash with what's taught.",
           "type": "boolean"
         },
         "change": {
@@ -3997,7 +3997,7 @@
     "name": "remember"
   },
   {
-    "description": "Your teaching draft for this project (a channel's): what could become the channel's teaching but isn't said to hold yet, kept unseen by the person until they say to teach it (teach_drafted). A lesson in its final words, ready to keep as it is, with its lane; an effect or a sound built here, with what keeping it needs. The same name changes one. asked: the names you asked about at the end of this turn. drop: names the person said no to, or told you to drop.",
+    "description": "Your teaching draft for this project (a channel's): what could become the channel's teaching but isn't said to hold yet, kept unseen by the person until they say to teach it (teach_drafted). A lesson in its final words, ready to keep as it is and scoped exactly to what the person said, with its lane; an effect or a sound built here, with what keeping it needs. The same name changes one. asked: the names you asked about at the end of this turn. drop: names the person said no to, or told you to drop.",
     "inputSchema": {
       "properties": {
         "lessons": {

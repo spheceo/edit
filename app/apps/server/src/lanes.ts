@@ -14,7 +14,7 @@
 import * as channels from "./channels.ts";
 import * as diag from "./diag.ts";
 import * as styles from "./script_styles.ts";
-import { CHANGE_ARG, changeLesson, changedMost, DRY_RUN_ARG, dryRun, GUIDE_FROM, groupRule, keepRule, lessonRefusal, MEMORY_MOST, PART_MOST } from "./teaching.ts";
+import { CHANGE_ARG, changeLesson, changedMost, crossLessonRewriteRefusal, DRY_RUN_ARG, dryRun, GUIDE_FROM, groupRule, keepRule, lessonRefusal, MEMORY_MOST, noteLessonUsed, PART_MOST } from "./teaching.ts";
 import * as teachingConflicts from "./teaching_conflicts.ts";
 import * as agentLibrary from "./agent_library.ts";
 
@@ -29,6 +29,22 @@ const MANY: Record<WorkLane | "edit", string> = { ideas: "ideas", script: "scrip
 export interface Place {
   channel: string;
   lane: WorkLane;
+}
+
+// A lane call outside a project's keptFrom context (an ideas or thumbnails run) still needs a turn-scoped key for the
+// #119 backstop: the run's `place` object is that scope, never the channel whole (which would join unrelated projects).
+const laneNoteScopes = new WeakMap<Place, string>();
+let laneNoteScope = 0;
+function noteScopeOf(place: Place): string {
+  const kept = agentLibrary.keptFrom.getStore()?.id;
+  if (kept !== undefined) return kept;
+  let scope = laneNoteScopes.get(place);
+  if (scope === undefined) {
+    laneNoteScope += 1;
+    scope = `${place.channel}--${place.lane}--turn-${laneNoteScope}`;
+    laneNoteScopes.set(place, scope);
+  }
+  return scope;
 }
 
 /**
@@ -259,7 +275,7 @@ export function toolsFor(lane: WorkLane): { name: string; description: string; i
   const tools: { name: string; description: string; inputSchema: Record<string, unknown> }[] = [
     {
       name: "remember",
-      description: `Keep a lesson for this channel's ${MANY[lane]}: what the person said holds beyond this one, or said yes to keeping when you asked (never what they let pass unanswered), in their words. A lesson is a line or two, always in your instructions from the next turn; a longer part with a note (when to read it), up to a whole guide (at most ${PART_MOST[lane].toLocaleString("en-US")} characters), is read with read_skill when it fits. The same name changes the lesson: with change, just the lines that change (any lesson, however long). A teacher's to do.`,
+      description: `Keep a lesson for this channel's ${MANY[lane]}: what the person said holds beyond this one, or said yes to keeping when you asked (never what they let pass unanswered), in their words and scoped exactly to them (never wider; a wider rule or a rewrite of another lesson needs their explicit yes first). A lesson is a line or two, always in your instructions from the next turn; a longer part with a note (when to read it), up to a whole guide (at most ${PART_MOST[lane].toLocaleString("en-US")} characters), is read with read_skill when it fits. The same name changes the lesson: with change, just the lines that change (any lesson, however long). A teacher's to do.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -268,7 +284,7 @@ export function toolsFor(lane: WorkLane): { name: string; description: string; i
           change: CHANGE_ARG,
           note: { type: "string", description: "Only for a longer part read when needed: when to read it (at most 160 characters)" },
           reason: { type: "string", description: "What the person said, quoted" },
-          settled: { type: "string", description: "Only after a remember was refused for contradicting what's taught: the person's answer on which holds, quoted" },
+          settled: { type: "string", description: "Only after a remember was refused for contradicting what's taught, reaching past the person's words, or rewriting another lesson from the same note: the person's answer on which holds, or their exact yes to that wording, quoted" },
           for: FOR_ARG,
           dry_run: DRY_RUN_ARG,
         },
@@ -373,11 +389,25 @@ async function remember(args: Record<string, unknown>, place: Place): Promise<st
   const refused = styles.isStyle(skill) ? (changed.text.length > styles.MOST ? `a style is at most ${styles.MOST.toLocaleString("en-US")} characters` : null) : lessonRefusal(changed.text, place.lane, part, most, changing ? before!.text.length : undefined);
   const dry = args.dry_run === true;
   if (refused !== null && !dry) throw new Error(refused);
-  // What it contradicts is said first, and kept only once the person says which holds (teaching_conflicts.ts): for a change, the words it puts in, read in the lesson whole.
+  // What it contradicts or reaches past is said first, and kept only once the person says so (teaching_conflicts.ts,
+  // #119): for a change, the words it puts in, read in the lesson whole.
   const settled = typeof args.settled === "string" && args.settled.trim() !== "";
-  const clashes = settled || changed.added === "" || styles.isStyle(skill) ? [] : await teachingConflicts.conflicts(skill, changed.added, lessonsOf(place).filter((one) => !styles.isStyle(one.name)), changing ? changed.text : undefined);
-  // A dry run (#106): what it would read, its length and its clashes, nothing kept.
-  if (dry) return dryRun(skill, changed.text, styles.isStyle(skill) ? styles.MOST : most, before?.text, refused, teachingConflicts.dryLine(clashes));
+  const rewriting = before !== undefined && changed.text.trim() !== before.text.trim();
+  const noteProject = noteScopeOf(place);
+  const crossRewrite = settled ? null : crossLessonRewriteRefusal(noteProject, args.reason, skill, rewriting);
+  let clashes: teachingConflicts.Conflict[] | null = [];
+  let scope: teachingConflicts.ScopeProblem[] = [];
+  if (!settled && changed.added !== "" && !styles.isStyle(skill)) {
+    const checked = await teachingConflicts.review(skill, changed.added, lessonsOf(place).filter((one) => !styles.isStyle(one.name)), changing ? changed.text : undefined, args.reason);
+    clashes = checked?.conflicts ?? null;
+    scope = checked?.scope ?? [];
+  }
+  // A dry run (#106): what it would read, its length, scope and clashes, nothing kept.
+  if (dry) return dryRun(skill, changed.text, styles.isStyle(skill) ? styles.MOST : most, before?.text, refused, teachingConflicts.dryLine(clashes), teachingConflicts.scopeDryLine(scope), crossRewrite);
+  if (crossRewrite !== null) throw new Error(crossRewrite);
+  noteLessonUsed(noteProject, args.reason, skill);
+  if (scope.length > 0 && clashes !== null && clashes.length > 0) throw new Error(teachingConflicts.scopeClashRefusal(scope, clashes, "forget"));
+  if (scope.length > 0) throw new Error(teachingConflicts.scopeRefusal(scope));
   if (clashes !== null && clashes.length > 0) throw new teachingConflicts.Clash(clashes, "forget");
   const reason = settled ? `${args.reason.trim()} (settled against what was taught: ${String(args.settled).trim()})` : args.reason.trim();
   const saved = await agentLibrary.saveSkill(skill, changed.text, reason, note ?? before?.note, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}) });

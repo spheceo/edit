@@ -75,6 +75,68 @@ export const changedMost = (most: number, before: number): number => (before > m
 export const MEMORY_MOST = 400;
 
 /**
+ * A note's saves in one project's turn, remembered for two hours (#119, Dec 6: "the case intros" became one new
+ * lesson and two silent rewrites of other subtitle lessons). A rewrite of an existing lesson is refused when the
+ * same substantive note already kept or changed a different one, unless the person explicitly confirms that exact
+ * widening (`settled`); the first line of defense is the scope check in teaching_conflicts.ts, this is the backstop.
+ */
+const NOTE_REWRITE_WINDOW_MS = 2 * 60 * 60_000;
+interface NoteSave {
+  skill: string;
+  at: number;
+}
+const noteSaves = new Map<string, NoteSave[]>();
+
+/** The note's key, or null when it's only a name or too short to tell one note from another. */
+function noteKey(project: string, reason: string): string | null {
+  const plain = reason.trim().toLowerCase().replace(/\s+/gu, " ");
+  const withoutSpeaker = plain.replace(/^[a-z][a-z .'-]{0,40}:\s+/u, "");
+  const key = withoutSpeaker.length >= 12 ? withoutSpeaker : plain;
+  if (key.length < 12 || key.split(" ").filter((one) => /[a-z0-9]/u.test(one)).length < 3) return null;
+  return `${project}\n${key.slice(0, 500)}`;
+}
+
+function pruneNotes(now = Date.now()): void {
+  for (const [key, saves] of noteSaves) {
+    const kept = saves.filter((one) => now - one.at < NOTE_REWRITE_WINDOW_MS).slice(-10);
+    if (kept.length === 0) noteSaves.delete(key);
+    else noteSaves.set(key, kept);
+  }
+}
+
+/**
+ * Why `skill` may not be rewritten from `reason` yet: the same note already kept or changed another lesson in this
+ * project. Null when this is the note's first lesson here, the same lesson again, or the note isn't substantive.
+ */
+export function crossLessonRewriteRefusal(project: string, reason: string, skill: string, rewriting: boolean): string | null {
+  if (!rewriting) return null;
+  const key = noteKey(project, reason);
+  if (key === null) return null;
+  pruneNotes();
+  const prior = (noteSaves.get(key) ?? []).find((one) => one.skill !== skill);
+  if (prior === undefined) return null;
+  const quote = reason.trim().replace(/\s+/gu, " ");
+  const short = quote.length > 140 ? `${quote.slice(0, 139)}…` : quote;
+  return (
+    `Not changed yet: the same note${short === "" ? "" : ` ("${short}")`} was already used for ${prior.skill} here. ` +
+    `One person's note never rewrites another lesson silently. Show the person the exact wording you would put in ${skill} and ask whether this note may change that lesson; only once they say yes, remember it again with settled (their yes). Otherwise leave ${skill} as it is, or draft the wording first.`
+  );
+}
+
+/** Notes a lesson kept or tried from `reason`, so the next rewrite from the same note is guarded even when the first was refused in the same batch. */
+export function noteLessonUsed(project: string, reason: string, skill: string): void {
+  const key = noteKey(project, reason);
+  if (key === null) return;
+  pruneNotes();
+  noteSaves.set(key, [...(noteSaves.get(key) ?? []), { skill, at: Date.now() }].slice(-10));
+}
+
+/** Forgets the note backstop (tests). */
+export function forgetNoteSavesForTests(): void {
+  noteSaves.clear();
+}
+
+/**
  * A part read when needed (it has a note), by lane: up to a whole guide of
  * that lane, so one can be kept through the app (Nov 21: the courtroom script
  * guides had to be saved from a script, past 2,400). The house's longest of
@@ -120,12 +182,12 @@ export function lessonRefusal(text: string, lane: keyof typeof PART_MOST, part: 
 /**
  * What a remember with `dry_run` answers, nothing kept (#106, Dec 6: a change was refused twice for its length and
  * once for a clash before it was kept, each a retry in the dark): the lesson as it would read, its length against
- * its most, why it would be refused, and what it would clash with.
+ * its most, why it would be refused, where it reaches past the person's words, and what it would clash with.
  */
-export function dryRun(name: string, text: string, most: number, before: string | undefined, refused: string | null, clashes: string): string {
+export function dryRun(name: string, text: string, most: number, before: string | undefined, refused: string | null, clashes: string, scope = "inside the person's words", rewrite: string | null = null): string {
   const n = (value: number) => value.toLocaleString("en-US");
   const length = `${n(text.length)} of at most ${n(most)} characters${before === undefined ? "" : `; ${n(before.length)} now`}`;
-  return [`Dry run, nothing kept. ${name} would read (${length}):`, text, "", `Length: ${refused === null ? "fits" : `refused: ${refused.split("\n")[0]}`}`, `Clashes with what's taught: ${clashes}`].join("\n");
+  return [`Dry run, nothing kept. ${name} would read (${length}):`, text, "", `Length: ${refused === null ? "fits" : `refused: ${refused.split("\n")[0]}`}`, `Scope against the person's words: ${scope}`, `Same-note rewrite: ${rewrite === null ? "none" : `refused: ${rewrite.split("\n")[0]}`}`, `Clashes with what's taught: ${clashes}`].join("\n");
 }
 
 /**
@@ -152,7 +214,7 @@ export const CHANGE_ARG = {
 };
 
 /** The `dry_run` argument every remember takes. */
-export const DRY_RUN_ARG = { type: "boolean", description: "true: keep nothing; answer the lesson as it would read, its length against its most, and any clash with what's taught" };
+export const DRY_RUN_ARG = { type: "boolean", description: "true: keep nothing; answer the lesson as it would read, its length against its most, and any reach past the person's words or clash with what's taught" };
 
 /**
  * A round of feedback applied, kept whole when asked (Sphe, Nov 20: "you've
@@ -161,13 +223,14 @@ export const DRY_RUN_ARG = { type: "boolean", description: "true: keep nothing; 
  * has it, in keepRule.
  */
 export const ROUND_RULE = (word: string): string =>
-  `A ROUND OF FEEDBACK KEPT WHOLE: when they ask you to remember feedback you've applied ("remember all of this for the future", "keep these for next time"), that's their yes to every note of it. Read it back first if it isn't all in front of you (pull_feedback with done: true, where you have it). Then go through every note: each lasting point is its own lesson (one remember each, the rule in general terms, the reviewer's words as reason); where several notes are one part of the work (how a section opens, how pictures are found and placed), keep them as one longer part with a note on when to read it, its rules whole. A note only about this ${word} is kept as the rule behind it, or left when there's none. One that repeats or changes what's taught changes that lesson (the same name): its changed lines with change, never by writing a long one out again. End with the list of what you kept, by name, and what you left and why.`;
+  `A ROUND OF FEEDBACK KEPT WHOLE: when they ask you to remember feedback you've applied ("remember all of this for the future", "keep these for next time"), that's their yes to every note of it. Read it back first if it isn't all in front of you (pull_feedback with done: true, where you have it). Then go through every note: each lasting point is its own lesson (one remember each, the rule in general terms, the reviewer's words as reason); where several notes are one part of the work (how a section opens, how pictures are found and placed), keep them as one longer part with a note on when to read it, its rules whole. A note only about this ${word} is kept as the rule behind it, or left when there's none. One that repeats or changes what's taught changes that lesson (the same name) only at the note's own scope: its changed lines with change, never by writing a long one out again, and never by widening another lesson past the note. End with the list of what you kept, by name, and what you left and why.`;
 
 export function keepRule(word: string, how: string, asks = true, grouped = false): string {
   const line = grouped ? `"I'll remember this for the group: …", or "I'll remember this for this channel only: …"` : `"I'll remember this for future ${word}s: …"`;
   const sure =
     `KEEPING WHAT YOU'RE TAUGHT: when they tell you plainly to keep it ("always…", "never…", "from now on…", "make this a rule", "we don't do that for any…", "remember this", "teach this", "keep that"), ${how} at once, the rule in general terms with their words, ` +
-    `and end your reply with a line saying so (${line}). A thought, a liking or a wish said in passing is not that, even when it names every ${word} ("I like that lower third", "I think every ${word} here should open on the loudest line", "maybe…", "it'd be nice if…"). A fix for this ${word} only (this clip, this name, this moment) is never kept.` +
+    `and end your reply with a line saying so (${line}). A thought, a liking or a wish said in passing is not that, even when it names every ${word} ("I like that lower third", "I think every ${word} here should open on the loudest line", "maybe…", "it'd be nice if…"). A fix for this ${word} only (this clip, this name, this moment) is never kept. ` +
+    `Keep the scope of their words exactly: if they say the case intros, the lesson governs the case intros alone — never the cases generally, all in-case subtitles, or the whole ${word}; whatever part, section, effect, speaker or moment they name stays unmistakable in the lesson. One note changes only the lesson it is about: never rewrite another existing lesson wider from it. If the right rule would be wider or another lesson would have to change, show the person the exact wording and ask first (or draft it where you have a teaching draft); only a clear yes to that wording lets you keep it.` +
     (grouped ? ` ${groupRule()}` : "") +
     ` ${ROUND_RULE(word)}`;
   if (!asks) return `${sure} Anything less sure than that, leave.`;
@@ -185,4 +248,4 @@ export function keepRule(word: string, how: string, asks = true, grouped = false
  * teach what was talked about.
  */
 export const DRAFT_RULE =
-  "YOUR TEACHING DRAFT: what could become this channel's teaching but isn't said to hold (a taste that sounds general, an effect or a sound they liked, a fix that might hold for every video, a thought or liking said in passing however general) goes into your draft as you work, quietly, with draft_teaching: each lesson in the words it will be kept in, with its lane; each effect by its folder. The person never sees it; you're shown it with each of their messages. Still ask at the end of your turn as above, and mark what you asked (asked). A yes: teach_drafted with its names. A no: drop it. Unanswered, it stays in the draft and isn't asked again. \"Teach everything we talked about\" (\"teach this\", \"keep all of that\") is their yes to the whole draft: teach_drafted, then name what was kept and what wasn't, and why. They can ask what's in it, or tell you to drop one. Only what they plainly tell you to keep is kept at once, as above, never drafted; a fix for this video only is neither.";
+  "YOUR TEACHING DRAFT: what could become this channel's teaching but isn't said to hold (a taste that sounds general, an effect or a sound they liked, a fix that might hold for every video, a thought or liking said in passing however general) goes into your draft as you work, quietly, with draft_teaching: each lesson in the words it will be kept in, with its lane; each effect by its folder. Every drafted lesson keeps the scope of the person's words exactly, never wider (the case intros are never the cases or all in-case subtitles). The person never sees it; you're shown it with each of their messages. Still ask at the end of your turn as above, and mark what you asked (asked). A yes: teach_drafted with its names. A no: drop it. Unanswered, it stays in the draft and isn't asked again. \"Teach everything we talked about\" (\"teach this\", \"keep all of that\") is their yes to the whole draft: teach_drafted, then name what was kept and what wasn't, and why. They can ask what's in it, or tell you to drop one. Only what they plainly tell you to keep is kept at once, as above, never drafted; a fix for this video only is neither.";

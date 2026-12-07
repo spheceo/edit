@@ -20,7 +20,7 @@ import * as houseWords from "./house_words_pass.ts";
 import { handlerFor, image, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
 import { fixed } from "./rust.ts";
 import * as tools from "./tools.ts";
-import { changeLesson, changedMost, dryRun, lessonRefusal, MEMORY_MOST, PART_MOST } from "./teaching.ts";
+import { changeLesson, changedMost, crossLessonRewriteRefusal, dryRun, lessonRefusal, MEMORY_MOST, noteLessonUsed, PART_MOST } from "./teaching.ts";
 import * as teachingConflicts from "./teaching_conflicts.ts";
 import * as draft from "./teaching_draft.ts";
 import * as lanes from "./lanes.ts";
@@ -588,11 +588,25 @@ async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> 
   const refused = lessonRefusal(changed.text, "edit", part, most, changing ? before!.text.length : undefined);
   const dry = args.dry_run === true;
   if (refused !== null && !dry) throw new Error(refused);
-  // What it contradicts is said first, and kept only once the person says which holds (teaching_conflicts.ts): for a change, the words it puts in, read in the lesson whole.
+  // What it contradicts or reaches past is said first, and kept only once the person says so (teaching_conflicts.ts,
+  // #119): for a change, the words it puts in, read in the lesson whole. The note backstop refuses one note rewriting
+  // several lessons silently.
   const settled = typeof args.settled === "string" && args.settled.trim() !== "";
-  const clashes = settled || changed.added === "" ? [] : await teachingConflicts.conflicts(skill, changed.added, agentLibrary.memories(places), changing ? changed.text : undefined);
-  // A dry run (#106): what it would read, its length and its clashes, nothing kept.
-  if (dry) return text(dryRun(skill, changed.text, most, before?.text, refused, teachingConflicts.dryLine(clashes)));
+  const rewriting = before !== undefined && changed.text.trim() !== before.text.trim();
+  const crossRewrite = settled ? null : crossLessonRewriteRefusal(projectId, args.reason, skill, rewriting);
+  let clashes: teachingConflicts.Conflict[] | null = [];
+  let scope: teachingConflicts.ScopeProblem[] = [];
+  if (!settled && changed.added !== "") {
+    const checked = await teachingConflicts.review(skill, changed.added, agentLibrary.memories(places), changing ? changed.text : undefined, args.reason);
+    clashes = checked?.conflicts ?? null;
+    scope = checked?.scope ?? [];
+  }
+  // A dry run (#106): what it would read, its length, scope and clashes, nothing kept.
+  if (dry) return text(dryRun(skill, changed.text, most, before?.text, refused, teachingConflicts.dryLine(clashes), teachingConflicts.scopeDryLine(scope), crossRewrite));
+  if (crossRewrite !== null) throw new Error(crossRewrite);
+  noteLessonUsed(projectId, args.reason, skill);
+  if (scope.length > 0 && clashes !== null && clashes.length > 0) throw new Error(teachingConflicts.scopeClashRefusal(scope, clashes));
+  if (scope.length > 0) throw new Error(teachingConflicts.scopeRefusal(scope));
   if (clashes !== null && clashes.length > 0) throw new teachingConflicts.Clash(clashes);
   // A part keeps its note when it's saved somewhere else (a channel's own changed for its group).
   const key = agentLibrary.ownKey("skill", where.place, skill);
@@ -645,6 +659,7 @@ async function draftTeaching({ app, args, projectId }: ToolCall): Promise<Conten
     if (reserved !== null) throw new Error(reserved);
     const text = said(given.text, `${name}: text`, PART_MOST[lane]);
     const note = given.note === undefined || given.note === "" ? undefined : said(given.note, `${name}: note`, 160);
+    const quoted = said(given.said, `${name}: said`, 600);
     // Checked now as remember will check it, so it moves word for word: a part (with a note, or one taught as a part) up to its lane's longest, else a memory.
     const before = taughtIn(channel, lane).find((one) => one.name === name);
     const part = note !== undefined || before?.note !== undefined || (before?.text.length ?? 0) > MEMORY_MOST;
@@ -654,7 +669,10 @@ async function draftTeaching({ app, args, projectId }: ToolCall): Promise<Conten
       done.push(`${name} is taught already, word for word: not drafted`);
       continue;
     }
-    const lesson: draft.Lesson = { name, lane, text, said: said(given.said, `${name}: said`, 600), at: Date.now(), ...(note !== undefined ? { note } : {}), ...(forOf(given.for) !== undefined ? { for: forOf(given.for)! } : {}) };
+    // A draft is unseen, never the person's review of wider wording: it is held to the same scope as a kept lesson (#119).
+    const scope = (await teachingConflicts.review(name, text, taughtIn(channel, lane), undefined, quoted))?.scope ?? [];
+    if (scope.length > 0) throw new Error(`${name}: ${teachingConflicts.scopeRefusal(scope, "drafted")}`);
+    const lesson: draft.Lesson = { name, lane, text, said: quoted, at: Date.now(), ...(note !== undefined ? { note } : {}), ...(forOf(given.for) !== undefined ? { for: forOf(given.for)! } : {}) };
     const at = now.lessons.findIndex((one) => one.name === name && one.lane === lane);
     if (at >= 0) now.lessons[at] = lesson;
     else if (now.lessons.length >= draft.LESSONS_MOST) throw new Error(`the draft holds ${draft.LESSONS_MOST} lessons at most: teach or drop some first`);

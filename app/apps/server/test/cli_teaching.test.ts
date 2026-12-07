@@ -265,6 +265,10 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
     mock.cloud.convex.library.clear();
     mock.cloud.convex.libraryVersions.clear();
     seed("skill:@gr-0000000001--edit/cut-ins", "skill", "cut-ins", { text: "People pop-ups: v1-file-viewer.", note: "Placing cut-ins", reason: "Sphe: pop-ups", current: 3, latest: 4, at: Date.now() - 2 * DAY });
+    // #119: the narrow case-intro note became a rule for every subtitle inside the cases, over what the lesson said before.
+    const caseKey = "skill:@ch-felons--edit/case-subtitles-match-intro";
+    seed(caseKey, "skill", "case-subtitles-match-intro", { text: "Inside the cases, the footage's subtitles are the same as the intro's captions.", reason: "Sphe: the case intros must have captions like the main intro", current: 2, latest: 2 });
+    mock.cloud.convex.libraryVersions.get(caseKey)![0] = { ...mock.cloud.convex.libraryVersions.get(caseKey)![0]!, text: "Case-intro captions match the main intro's captions." };
     seed("skill:@ch-felons--edit/outro", "skill", "outro", { text: "End on the mugshot." });
     seed("skill:@gr-0000000001--edit/outro", "skill", "outro", { text: "End on the map." });
     seed("skill:@ch-felons--edit/addon-short-form", "skill", "addon-short-form", { text: "{}" });
@@ -294,11 +298,12 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
     expect(taught.channel).toEqual({ key: "ch-felons", title: "Female Felons", handle: "femalefelons" });
     expect(taught.group).toEqual({ key: "gr-0000000001", channels: [{ key: "ch-felons", title: "Female Felons" }, { key: "ch-inspector", title: "Inspector Ted" }] });
     expect(taught.lessons.map((one) => [one.name, one.scope, one.kind, one.version, one.latest, one.shadowed, one.text])).toEqual([
+      ["case-subtitles-match-intro", "channel", "memory", 2, 2, false, "Inside the cases, the footage's subtitles are the same as the intro's captions."],
       ["cut-ins", "group", "part", 3, 4, false, "People pop-ups: v1-file-viewer."],
       ["outro", "channel", "memory", 1, 1, false, "End on the mugshot."],
       ["outro", "group", "memory", 1, 1, true, "End on the map."],
     ]);
-    expect(taught.lessons[0]).toMatchObject({ reason: "Sphe: pop-ups", changed_by: "Sphe", note: "Placing cut-ins" });
+    expect(taught.lessons[1]).toMatchObject({ reason: "Sphe: pop-ups", changed_by: "Sphe", note: "Placing cut-ins" });
     expect(taught.effects.map((one) => [one.kind, one.name, one.scope, one.archived])).toEqual([
       ["effect", "glass-photo-viewer", "channel", false],
       ["sound", "whoosh", "group", false],
@@ -331,6 +336,8 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
       return {
         findings: [
           { status: "clashes", instruction: "glass photo viewer for pop-ups", said: "11-26", lesson: "cut-ins", line: "People pop-ups: v1-file-viewer.", why: "still the old viewer" },
+          { status: "broader", instruction: "the case intros must have captions like the main intro", said: "12-06", lesson: "case-subtitles-match-intro", line: "Inside the cases, the footage's subtitles are the same as the intro's captions.", why: "case intros became all in-case subtitles" },
+          { status: "overriding", instruction: "the case intros must have captions like the main intro", said: "12-06", lesson: "case-subtitles-match-intro", line: "Inside the cases, the footage's subtitles are the same as the intro's captions.", why: "widened the older case-intro rule" },
           { status: "awaiting", instruction: "Make the hospital red.", said: "11-26", lesson: "", line: "", why: "asked, no answer" },
           { status: "missing", instruction: "no music", said: "11-26", lesson: "nonsense", line: "made up", why: "" },
         ],
@@ -341,6 +348,8 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
       expect(checked.status).toBe(200);
       expect(checked.body.findings).toEqual([
         { status: "clashes", instruction: "glass photo viewer for pop-ups", said: "11-26", lesson: "cut-ins", line: "People pop-ups: v1-file-viewer.", why: "still the old viewer" },
+        { status: "broader", instruction: "the case intros must have captions like the main intro", said: "12-06", lesson: "case-subtitles-match-intro", line: "Inside the cases, the footage's subtitles are the same as the intro's captions.", why: "case intros became all in-case subtitles" },
+        { status: "overriding", instruction: "the case intros must have captions like the main intro", said: "12-06", lesson: "case-subtitles-match-intro", line: "Inside the cases, the footage's subtitles are the same as the intro's captions.", why: "widened the older case-intro rule" },
         { status: "awaiting", instruction: "Make the hospital red.", said: "11-26", lesson: "", line: "", why: "asked, no answer" },
         { status: "missing", instruction: "no music", said: "11-26", lesson: "", line: "", why: "" },
       ]);
@@ -350,6 +359,10 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
       expect(prompt).toContain("--- cut-ins (part, read when: Placing cut-ins, the group's)\nPeople pop-ups: v1-file-viewer.");
       expect(prompt).toContain("--- outro (memory)\nEnd on the mugshot.");
       expect(prompt).not.toContain("End on the map.");
+      expect(prompt).toContain("(kept from the person's words: Sphe: the case intros must have captions like the main intro)");
+      expect(prompt).toContain("WHAT THE ACTIVE EDIT LESSONS SAID BEFORE");
+      expect(prompt).toContain("--- case-subtitles-match-intro v1");
+      expect(prompt).toContain("Case-intro captions match the main intro's captions.");
       expect(prompt).toContain("- effect glass-timeline (PUT AWAY)");
       expect(prompt).toContain('lesson hospital-red: Hospitals glow red. (said: Sphe: I like the red) — asked');
       expect(prompt).toMatch(/THE PROJECT'S REVIEW NOTES, oldest first, each with what was done for it:\n- \[[^\]]+\] on the review, Marc: "Make it a default that we always have a riser before a cut-in\." — done: "riser before each cut-in"$/mu);
@@ -360,6 +373,8 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
       expect(words.split("\n").every((line) => line.length <= 100)).toBe(true);
       expect(words.indexOf("Missing (1)")).toBeLessThan(words.indexOf("Clashing with what's taught (1)"));
       expect(words).toContain("Awaiting a decision (1)");
+      expect(words).toContain("Broader than the person's words (1)");
+      expect(words).toContain("Overriding an older lesson (1)");
       // A project fixed only from outside its chat is checked all the same: no chat is none to read.
       const quiet = store.create("1987", SIZE).project.id;
       await store.update(quiet, "test", (one) => {

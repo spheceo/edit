@@ -43,7 +43,13 @@ const mayRead = () => true;
 
 /** What a version shows on the page: never its R2 keys, which only the server reads. */
 function pageMeta(kind: unknown, meta: unknown) {
-  return kind === "video" ? { durationMs: reviewDuration(meta) } : { blocks: reviewBlocks(meta) ?? [] };
+  const replacedAt =
+    meta && typeof meta === "object" && typeof (meta as { replacedAt?: unknown }).replacedAt === "number"
+      ? { replacedAt: (meta as { replacedAt: number }).replacedAt }
+      : {};
+  return kind === "video"
+    ? { durationMs: reviewDuration(meta), ...replacedAt }
+    : { blocks: reviewBlocks(meta) ?? [], ...replacedAt };
 }
 
 const pageNote = (note: Doc) => ({

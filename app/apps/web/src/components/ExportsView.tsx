@@ -40,7 +40,7 @@ export function exporting(jobs: Activity[]): Activity[] {
   const rank = (job: Activity) => (job.state === "running" && job.steps?.queued !== true ? 0 : exportGoing(job) ? 1 : 2);
   return jobs
     .filter((job) => exportGoing(job) || (job.state === "failed" && job.kind !== "script"))
-    .sort((a, b) => rank(a) - rank(b) || (a.started_ms ?? a.updated_ms) - (b.started_ms ?? b.updated_ms));
+    .sort((a, b) => rank(a) - rank(b) || (a.queue_position ?? Number.MAX_SAFE_INTEGER) - (b.queue_position ?? Number.MAX_SAFE_INTEGER) || (a.started_ms ?? a.updated_ms) - (b.started_ms ?? b.updated_ms));
 }
 
 /** The view's Exported: what finished since it was last opened (`since`), newest first. */

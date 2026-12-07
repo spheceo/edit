@@ -8,6 +8,7 @@
 
 import { afterEach, expect, spyOn, test } from "bun:test";
 
+import * as agentSlots from "../src/agent_slots.ts";
 import { where } from "../src/cli_farm.ts";
 import type { Backend } from "../src/farm/backend.ts";
 import { demandWanted, noteDemand, queueDemand } from "../src/farm/demand.ts";
@@ -521,3 +522,42 @@ test("a farm review task's percent is its export's while it renders, 85% once it
   expect(shareProgress(null, { state: "done", step: "published" }, 0.85)).toBe(1);
 });
 
+
+test("an agent task's progress poll timing out isn't the turn failing: it looks again and ends when the turn did", async () => {
+  const { app, cleanup } = fixtureHome("farm-agent-poll-timeout");
+  const id = app.store.create("Cops", { width: 1920, height: 1080, fps: 30 }).project.id;
+  const slot = spyOn(agentSlots, "takeSlot").mockReturnValue({ release: () => {} });
+  let gets = 0;
+  const answering = (async (input: string | Request | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const answer = (value: unknown) => new Response(JSON.stringify(value), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.includes(`/api/projects/${id}/cloud/open`)) return answer({ cloud: false, writable: true });
+    if (url.includes(`/api/projects/${id}/cloud/close`)) return answer({});
+    if (url.includes(`/api/projects/${id}/agent/stop`)) return answer({});
+    if (url.includes(`/api/projects/${id}/agent`) && method === "POST") return answer({});
+    if (url.includes(`/api/projects/${id}/agent`) && method === "GET") {
+      gets += 1;
+      if (gets === 1) throw new Error("The operation timed out.");
+      return answer({ running: false, queue: [], entries: [{ kind: "user", send_id: "t1-0", at: Date.now() }, { kind: "assistant", text: "Trimmed the intro." }] });
+    }
+    throw new Error(`unexpected fetch ${method} ${url}`);
+  }) as typeof fetch;
+  const fetcher = spyOn(globalThis, "fetch").mockImplementation(answering);
+  try {
+    const stop = new AbortController();
+    const logs: string[] = [];
+    const done = await run.executeHere(
+      app,
+      { taskId: "t1", shortId: "t1", owner: "o", kind: "agent", projectId: id, projectName: "Cops", what: "trim it", args: JSON.stringify({ instruction: "trim it" }), needs: "small", estimates: { seconds: 1, memoryBytes: 0, footageBytes: 0 }, attempts: 0 },
+      { signal: stop.signal, progress: () => {}, log: (line) => logs.push(line), waiting: () => {} },
+    );
+    expect(done).toMatchObject({ said: "Trimmed the intro." });
+    expect(gets).toBeGreaterThanOrEqual(2);
+    expect(logs.join("\n")).toContain("the agent's progress check didn't answer (The operation timed out.); looking again");
+  } finally {
+    fetcher.mockRestore();
+    slot.mockRestore();
+    cleanup();
+  }
+}, 15_000);

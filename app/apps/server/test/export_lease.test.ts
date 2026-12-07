@@ -9,7 +9,9 @@ import * as encoder from "../src/encoder.ts";
 import * as capacity from "../src/export_capacity.ts";
 import { exportCloud, ExportRegistry } from "../src/exports.ts";
 import type { Project } from "../src/model.ts";
+import * as jobs from "../src/jobs.ts";
 import * as playing from "../src/playing.ts";
+import * as speeds from "../src/export_speeds.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { clip } from "./helpers/model.ts";
 
@@ -21,7 +23,7 @@ afterEach(() => {
 });
 
 /** A registry whose engine renders until each export's release, on a Mac with room for `most` at once. */
-async function setUp(most: number, names: string[]) {
+async function setUp(most: number, names: string[], lengths: Record<string, number> = {}) {
   const was = process.env.EDIT_LOCAL_EXPORTS;
   process.env.EDIT_LOCAL_EXPORTS = String(most);
   const size = capacity.machine.totalBytes;
@@ -33,7 +35,10 @@ async function setUp(most: number, names: string[]) {
   t.app.exports = registry;
   const started: string[] = [];
   const releases = new Map<string, () => void>();
-  const plan = spyOn(t.native, "exportPlan").mockReturnValue({ plan: { start: 0, end: 30, width: 64, height: 36, audio: false }, fps: 30 });
+  const plan = spyOn(t.native, "exportPlan").mockImplementation((project) => {
+    const name = JSON.parse("json" in project ? project.json : "{}").name as string;
+    return { plan: { start: 0, end: lengths[name] ?? 30, width: 64, height: 36, audio: false }, fps: 30 };
+  });
   const archive = spyOn(exportCloud, "enabled").mockReturnValue(false);
   const render = spyOn(t.native.ExportJob, "start").mockImplementation((job) => {
     const name = JSON.parse(job.project.json).name as string;
@@ -49,6 +54,7 @@ async function setUp(most: number, names: string[]) {
     capacity.machine.totalBytes = size;
     if (was === undefined) delete process.env.EDIT_LOCAL_EXPORTS;
     else process.env.EDIT_LOCAL_EXPORTS = was;
+    speeds.reset();
     t.cleanup();
   });
   const projects: Project[] = [];
@@ -58,7 +64,7 @@ async function setUp(most: number, names: string[]) {
     projects.push(structuredClone(t.store.get(id)!.project));
   }
   const start = (project: Project) => registry.start(t.store, t.app.library, project, t.native.exportDefaults(), `${t.dir}/${project.name}.mp4`, { drive: false, keepLocal: true });
-  return { registry, started, releases, projects, start };
+  return { registry, home: t.home, started, releases, projects, start };
 }
 
 const until = async (ok: () => boolean) => {
@@ -118,4 +124,37 @@ test("smooth playback's render waits while a share's review copy holds the encod
   next.release!();
   again.release();
   expect(encoder.busy()).toBe(false);
+});
+
+test("queued exports say their place and queue-inclusive time, and a shorter one goes before a longer one behind the running export", async () => {
+  const { registry, home, started, releases, projects, start } = await setUp(1, ["huge", "middle", "small"], { huge: 300, middle: 120, small: 30 });
+  speeds.noteExport(home, 30, 30);
+  await start(projects[0]!);
+  await until(() => started.length >= 1);
+  await start(projects[1]!);
+  await start(projects[2]!);
+  await until(() => registry.activity().some((one) => one.name === "small" && one.state === "queued"));
+  await Bun.sleep(30);
+  const rows = registry.activity();
+  const small = rows.find((one) => one.name === "small")!;
+  const middle = rows.find((one) => one.name === "middle")!;
+  expect(small.state).toBe("queued");
+  expect(small.queue_position).toBe(2);
+  expect(small.queue_behind).toBe("huge");
+  expect(small.queue_length).toBe(3);
+  expect(small.waiting).toContain("#2 behind huge export");
+  expect(small.eta_s).toBeGreaterThan(250);
+  expect(middle.queue_position).toBe(3);
+  expect(middle.queue_behind).toBe("small");
+  const smallJob = jobs.get(home, jobs.keyOf("export", projects[2]!.id))!;
+  expect(smallJob.state).toBe("queued");
+  expect(smallJob.step).toContain("#2 behind huge export");
+  releases.get("huge")!();
+  await until(() => started.length >= 2);
+  expect(started).toEqual(["huge", "small"]);
+  releases.get("small")!();
+  await until(() => started.length >= 3);
+  expect(started).toEqual(["huge", "small", "middle"]);
+  releases.get("middle")!();
+  await until(() => !registry.running());
 });

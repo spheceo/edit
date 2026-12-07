@@ -109,6 +109,8 @@ export function failedExports(home: string): Record<string, ExportFailure> {
 
 interface Running {
   output: string;
+  /** Its project's name, for the queue's "behind …" without the store back. */
+  name: string;
   /** Its chunk folder's name when it isn't the project's own (a framed export's: `exportPlan`'s `chunks`). */
   chunks?: string;
   /** Its entry in the jobs a restart resumes. */
@@ -142,9 +144,20 @@ interface Running {
   bytes?: number;
   review?: number;
   restore?: number;
-  /** How long the video is, and when it was asked for: its steps (export_steps.ts). */
+  /** How long the video is, how many frames of the edit it renders, and when it was asked for: its steps and the queue's estimate. */
   seconds?: number;
+  frames?: number;
+  /** About how much picture work it is (frames × pixels), for shortest-first ordering behind what's already running. */
+  cost?: number;
   started_ms?: number;
+  /** When this run left the queue (never while it waits in it). */
+  run_started_ms?: number;
+  /** The last progress published for this run, for its own pace. */
+  current?: number;
+  /** The time left as smoothed here (`etaMs`), and when. */
+  eta?: { value: number; at: number };
+  /** The queue line last written to jobs.json, so only a change rewrites it. */
+  queueLine?: string;
   /** The share of its video made before this run, once known (`ExportBar`). */
   made?: number;
   /** Lets go of the files it holds (`holdFiles`), once its render has ended or it never starts. */
@@ -194,6 +207,12 @@ export interface ExportActivity {
   share?: boolean;
   /** Running: the share of its video made before this run (chunks kept from one cut short), counted as done (`ExportBar`). */
   made?: number;
+  /** Running or queued: seconds left at the export's own pace where it can tell (a queued one's includes the queue). */
+  eta_s?: number;
+  /** Queued: its place in the encoder order, the running export counted as #1; what export holds it up; and how many exports are in that order. */
+  queue_position?: number;
+  queue_behind?: string;
+  queue_length?: number;
 }
 
 /**
@@ -1744,6 +1763,107 @@ export class ExportRegistry implements seams.Exports {
     }
   }
 
+  /** The export line ordered shortest-first after what's already running; equal work keeps the order it was asked in. */
+  private sortQueue(): void {
+    this.localQueue.sort((a, b) => (a.running.cost ?? 0) - (b.running.cost ?? 0) || (a.running.started_ms ?? 0) - (b.running.started_ms ?? 0));
+  }
+
+  /** The exports rendering now, oldest first. */
+  private activeExports(): Running[] {
+    return [...this.jobs.values()].filter((one) => !one.queued && !one.cancelled).sort((a, b) => (a.run_started_ms ?? 0) - (b.run_started_ms ?? 0));
+  }
+
+  /** This export's whole time from this computer's measured pace, or from its own once that's clear; null before either. */
+  private totalMs(running: Running, now: number): number | null {
+    const spf = this.home === null ? undefined : speeds.read(this.home).export_spf;
+    if (spf !== undefined && running.frames !== undefined && running.frames > 0) return running.frames * spf * 1000;
+    if (running.run_started_ms !== undefined && (running.current ?? 0) >= 0.03) {
+      const elapsed = Math.max(1, now - running.run_started_ms);
+      return elapsed / running.current!;
+    }
+    return null;
+  }
+
+  /** A time left smoothed as export_steps.ts's is: counting down between looks, moving toward a new pace gradually. */
+  private smoothEta(running: Running, raw: number | null, now: number): number | null {
+    if (raw === null || !Number.isFinite(raw)) {
+      running.eta = undefined;
+      return null;
+    }
+    let value = Math.max(1000, raw);
+    const was = running.eta;
+    if (was !== undefined) {
+      const dt = Math.max(0, now - was.at);
+      const expected = Math.max(0, was.value - dt);
+      const pull = 1 - Math.exp(-(dt / 1000) / 8);
+      value = expected + (value - expected) * pull;
+      if (value > expected && raw < expected * 1.25 + 15_000) value = expected;
+    }
+    running.eta = { value, at: now };
+    return value;
+  }
+
+  /** A running export's time left at its own pace once real progress has moved; before that only this computer's measured pace, never a fixed guess. */
+  private remainingMs(running: Running, now = nowMs()): number | null {
+    if (running.run_started_ms === undefined) return null;
+    const elapsed = Math.max(0, now - running.run_started_ms);
+    const done = Math.min(0.999, Math.max(0, running.current ?? 0));
+    let raw: number | null = null;
+    if (done >= 0.03 && elapsed >= 5_000) raw = (elapsed * (1 - done)) / done;
+    else {
+      const total = this.totalMs(running, now);
+      if (total !== null) raw = Math.max(1000, total - elapsed);
+    }
+    return this.smoothEta(running, raw, now);
+  }
+
+  /**
+   * A queued export's place and time left. The place counts the running export as #1 (two running as #1 and #2), so
+   * the first one waiting is the next number. Its time is the work before it plus its own at this computer's measured
+   * pace; with nothing measured yet no time is said rather than a fixed "15 s" (#116).
+   */
+  private queueInfo(running: Running, now = nowMs()): { position: number; behind?: string; length: number; etaMs: number | null } | null {
+    const at = this.localQueue.findIndex((one) => one.running === running);
+    if (at < 0) return null;
+    const active = this.activeExports();
+    const ahead = this.localQueue.slice(0, at).map((one) => one.running);
+    const predecessor = ahead.at(-1) ?? active.at(-1);
+    const position = active.length + ahead.length + 1;
+    const length = active.length + this.localQueue.length;
+    if (active.length === 0) return { position, ...(predecessor === undefined ? {} : { behind: predecessor.name }), length, etaMs: null };
+    const lanes: number[] = [];
+    for (const one of active) {
+      const left = this.remainingMs(one, now);
+      if (left === null) return { position, ...(predecessor === undefined ? {} : { behind: predecessor.name }), length, etaMs: null };
+      lanes.push(left);
+    }
+    let etaMs: number | null = null;
+    for (const one of [...ahead, running]) {
+      const whole = this.totalMs(one, now);
+      if (whole === null) return { position, ...(predecessor === undefined ? {} : { behind: predecessor.name }), length, etaMs: null };
+      const lane = lanes.indexOf(Math.min(...lanes));
+      lanes[lane]! += whole;
+      if (one === running) etaMs = lanes[lane]!;
+    }
+    return { position, ...(predecessor === undefined ? {} : { behind: predecessor.name }), length, etaMs: etaMs === null ? null : this.smoothEta(running, etaMs, now) };
+  }
+
+  /** What a queued export waits as, wherever its line is shown: its place, what export is ahead, then the capacity reason. */
+  private queueText(running: Running): string {
+    const info = this.queueInfo(running);
+    const place = info === null ? "in line" : `#${info.position}${info.behind === undefined ? "" : ` behind ${info.behind} export`}`;
+    return `${place}${running.waiting === undefined || running.waiting === "" ? "" : ` · ${running.waiting}`}`;
+  }
+
+  /** The queued export's jobs.json row kept honest: queued, with its place and what it waits behind, never running at 0%. */
+  private noteQueued(running: Running): boolean {
+    const line = this.queueText(running);
+    if (running.queueLine === line) return false;
+    running.queueLine = line;
+    jobs.queued(this.home, running.key, line);
+    return true;
+  }
+
   activity(): ExportActivity[] {
     return [...this.recent.values()].map((one) => this.withPlace(one)).sort((a, b) => b.updated_ms - a.updated_ms);
   }
@@ -1757,10 +1877,15 @@ export class ExportRegistry implements seams.Exports {
 
   private publish(store: Store, project: Project, running: Running, state: ExportActivity["state"], progress: number, extra: Record<string, unknown> = {}): void {
     const phase = typeof extra.phase === "string" && extra.phase !== "" ? extra.phase : undefined;
-    const waiting = state === "queued" && typeof running.waiting === "string" && running.waiting !== "" ? running.waiting : undefined;
+    const waiting = state === "queued" ? this.queueText(running) : undefined;
+    if (state === "running") running.current = progress;
+    const queue = state === "queued" ? this.queueInfo(running) : null;
+    const etaMs = state === "running" ? this.remainingMs(running) : (queue?.etaMs ?? null);
+    const eta = etaMs === null ? {} : { eta_s: Math.max(1, Math.round(etaMs / 1000)) };
+    const place = queue === null ? {} : { queue_position: queue.position, queue_length: queue.length, ...(queue.behind === undefined ? {} : { queue_behind: queue.behind }) };
     const rest = { ...extra };
     delete rest.phase;
-    this.recent.set(project.id, { id: project.id, name: project.name, path: running.output, state, progress, updated_ms: nowMs(), ...(typeof extra.error === "string" ? { error: extra.error } : {}), ...(running.note === undefined ? {} : { note: running.note }), ...(waiting !== undefined ? { waiting } : {}), ...(phase !== undefined ? { phase } : {}), ...(running.seconds === undefined ? {} : { seconds: running.seconds }), ...(running.started_ms === undefined ? {} : { started_ms: running.started_ms }), ...(running.share === true ? { share: true } : {}), ...(state === "running" && running.made !== undefined ? { made: running.made } : {}) });
+    this.recent.set(project.id, { id: project.id, name: project.name, path: running.output, state, progress, updated_ms: nowMs(), ...(typeof extra.error === "string" ? { error: extra.error } : {}), ...(running.note === undefined ? {} : { note: running.note }), ...(waiting !== undefined ? { waiting } : {}), ...(phase !== undefined ? { phase } : {}), ...(running.seconds === undefined ? {} : { seconds: running.seconds }), ...(running.started_ms === undefined ? {} : { started_ms: running.started_ms }), ...(running.share === true ? { share: true } : {}), ...(state === "running" && running.made !== undefined ? { made: running.made } : {}), ...eta, ...place });
     // Keep every active job and only the latest completed outcomes.
     const ended = [...this.recent.values()].filter(one => one.state !== "queued" && one.state !== "running").sort((a, b) => b.updated_ms - a.updated_ms);
     for (const old of ended.slice(20)) {
@@ -1768,12 +1893,13 @@ export class ExportRegistry implements seams.Exports {
       this.held.delete(old.id);
     }
     // `waiting` rides the event too: the share chip reads it, and a queued publish used to leave it off.
-    store.emit({ type: "export", id: project.id, state, progress, path: running.output, ...rest, ...(phase !== undefined ? { phase } : {}), ...(waiting !== undefined ? { waiting } : {}) });
+    store.emit({ type: "export", id: project.id, state, progress, path: running.output, ...rest, ...(phase !== undefined ? { phase } : {}), ...(waiting !== undefined ? { waiting } : {}), ...eta, ...place });
   }
 
   /** Starts what waits in line while this Mac has room for another (export_capacity.ts). */
   private drain(): void {
     this.localQueue = this.localQueue.filter((one) => !one.running.cancelled);
+    this.sortQueue();
     while (this.ahead.length > 0 || this.localQueue.length > 0) {
       const room = capacity.noRoom(this.localActive);
       if (room !== null && this.localQueue.length > 0 && this.lentTo.size > 0) {
@@ -1851,7 +1977,12 @@ export class ExportRegistry implements seams.Exports {
       this.localActive++;
       next.running.queued = false;
       next.running.waiting = undefined;
+      next.running.run_started_ms = nowMs();
+      next.running.eta = undefined;
+      jobs.step(this.home, next.running.key, "exporting");
       next.start();
+      // Every place behind it moved up one.
+      for (const one of this.localQueue) one.notify();
     }
   }
 
@@ -2070,7 +2201,7 @@ export class ExportRegistry implements seams.Exports {
     const beats = extra.stretch === true ? extra.beats : key;
     const note = extra.note || undefined;
     span.set({ bytes_expected: size });
-    const running: Running = { span, output: path, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), ...(extra.stitch === true ? { stitch: true } : {}), bytes: size, review, restore: sizes.restore, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
+    const running: Running = { span, output: path, name: project.name, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), ...(extra.stitch === true ? { stitch: true } : {}), bytes: size, review, restore: sizes.restore, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), frames: Math.max(plan.end - plan.start, 0), cost: Math.max(plan.end - plan.start, 1) * Math.max(plan.width, 1) * Math.max(plan.height, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
     this.jobs.set(project.id, running);
     let upload = false;
     try {
@@ -2120,10 +2251,18 @@ export class ExportRegistry implements seams.Exports {
         jobs.end(this.home, running.key);
       }).finally(unpin);
     }, notify: () => {
-      if (running.queued && !running.cancelled) this.publish(store, project, running, "queued", 0);
+      if (running.queued && !running.cancelled) {
+        this.noteQueued(running);
+        this.publish(store, project, running, "queued", 0);
+      }
     } });
+    this.sortQueue();
+    for (const one of this.localQueue) one.notify();
     this.drain();
-    if (running.queued) this.publish(store, project, running, "queued", 0);
+    if (running.queued) {
+      this.noteQueued(running);
+      this.publish(store, project, running, "queued", 0);
+    }
     return path;
   }
 

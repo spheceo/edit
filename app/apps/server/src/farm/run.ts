@@ -79,6 +79,12 @@ export function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/** Whether a route call never got an answer worth trusting (a timeout or a dropped local connection), so a poll may look again. */
+function passingCall(error: unknown): boolean {
+  const said = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  return /operation timed out|timeout|timed out|fetch failed|connection|socket|terminated|ECONNRESET|ECONNREFUSED|UND_ERR/iu.test(said);
+}
+
 /** One of this server's own routes, as the app calls it; a refusal throws its message. */
 export async function local<T>(app: App, method: string, path: string, body?: unknown): Promise<T> {
   const answer = await fetch(`http://127.0.0.1:${app.port}${path}`, {
@@ -528,9 +534,23 @@ async function agentTask(app: App, task: Claimed, io: TaskIo, farmed = true): Pr
     io.progress(0, step);
     let started = false;
     // Ends when the turn with this message is over, after TURN_MAX_MS, or the task stops.
+    let pollTrouble: string | null = null;
     for (;;) {
       await sleep(POLL_MS, io.signal);
-      const chat = await local<Chat>(app, "GET", `/api/projects/${project}/agent`);
+      let chat: Chat;
+      try {
+        chat = await local<Chat>(app, "GET", `/api/projects/${project}/agent`);
+        pollTrouble = null;
+      } catch (error) {
+        // A poll that never got an answer says nothing about the turn, which runs on its own (#115): look again.
+        // Only an error entry in the chat, a turn that never starts, or the turn's own time limit fails the task.
+        if (!passingCall(error)) throw error;
+        const said = error instanceof Error ? error.message : String(error);
+        if (pollTrouble !== said) io.log(`the agent's progress check didn't answer (${said}); looking again`);
+        pollTrouble = said;
+        if (Date.now() - began > TURN_MAX_MS) throw new Error(`The turn didn't end in ${TURN_MAX_MS / 3600_000} hours.`);
+        continue;
+      }
       const at = chat.entries.findIndex((entry) => entry.send_id === sendId);
       const queued = (chat.queue ?? []).some((one) => one.send_id === sendId);
       const now = turnStatus(app, id);

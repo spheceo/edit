@@ -373,6 +373,27 @@ export function step(home: string | null, key: string, step: string, args: Recor
   });
 }
 
+/**
+ * Notes a job as queued in this run, with what place it holds (`step`), without making that a restart's progress:
+ * an export waiting for the encoder is queued for minutes or hours, not running at 0% (#116). Nothing when the job
+ * isn't listed (it was cancelled).
+ */
+export function queued(home: string | null, key: string, step: string, args: Record<string, unknown> = {}): void {
+  if (home === null) return;
+  change(home, (jobs) => {
+    const job = jobs.find((one) => one.key === key);
+    if (job === undefined || !live(job)) return false;
+    own(home, key);
+    job.step = step;
+    job.state = "queued";
+    delete job.retry_at;
+    delete job.until;
+    delete job.why;
+    Object.assign(job.args, args);
+    job.updated_ms = nowMs();
+  });
+}
+
 /** What a job is settled with. `retry_at` and `until` only for `waiting`: when, or on what, it's woken. */
 export interface Settled {
   error?: string;

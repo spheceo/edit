@@ -242,9 +242,9 @@ export function followExports(store: { subscribe(listener: (event: Record<string
   store.subscribe((event) => {
     if (event.type !== "export" || typeof event.id !== "string") return;
     const state = event.state;
-    if (state === "queued" || state === "running") {
+    if (state === "running") {
       begin("export", event.id, "export", 1);
-      if (state === "running" && typeof event.progress === "number") step("export", event.id, "export", event.progress, 1);
+      if (typeof event.progress === "number") step("export", event.id, "export", event.progress, 1);
     } else {
       end("export", event.id, "export", state === "done");
     }

@@ -780,9 +780,8 @@ function newestVersion(home: string, projectId: string): Version | null {
 }
 
 /**
- * The Share button: the whole edit exported for YouTube (`options`, the
- * dialog's: its script chapters; a keyframe every half second, 320 kbps
- * sound, −14 LUFS), then shared to its review link, made the first time
+ * The Share button: the whole edit exported for its review link (`options`, the
+ * dialog's: its script chapters; Balanced H.264 at −14 LUFS, `REVIEW_EXPORT`), then shared, made the first time
  * and a new version under it after. It runs on with nobody watching; its
  * job says how it's going (`shareNow`).
  *
@@ -796,8 +795,8 @@ export async function exportAndShare(app: App, projectId: string, options: Parti
   const home = app.store.home;
   canShare(home, projectId);
   // Remembered for the shares after it (Home's Share, the agent's): these settings, not this span or its chapters.
-  // Every share is for YouTube, including one from Home that sends no options (Sphe, Nov 3).
-  const { range: _range, chapters: _chapters, ...settings } = { ...options, preset: "youtube" as const };
+  // Every share uses the review export settings, including one from Home that sends no options (Sphe, Nov 3).
+  const { range: _range, chapters: _chapters, ...settings } = { ...options, ...REVIEW_EXPORT };
   // The watermark too (Sphe, Nov 2: a channel's logo on the final export): `null` takes it off, absent keeps the last
   // one (or, never shared, what `nextWatermark` gives); a project of no channel's is its kind of video's first one's too.
   const live = app.store.get(projectId);
@@ -866,6 +865,18 @@ function wakeWhenDrawn(app: App, key: string, projectId: string): () => void {
  * graphics' (export_steps.ts `shareStage`).
  */
 export const GRAPHICS_WAIT = "Waiting for its graphics to render. The link comes by itself.";
+
+/**
+ * What a review-link export is encoded as. The full-quality file is its own archive/upload job, so the copy the
+ * review page streams is the house codec at Balanced rather than YouTube's High bitrate and half-second keyframes
+ * (#116): lighter and quicker to encode, while still loudness-matched for review.
+ */
+export const REVIEW_EXPORT: Pick<ExportOptions, "preset" | "quality" | "loudness"> = { preset: "house", quality: "balanced", loudness: -14 };
+
+/** The options a share's export is started with: what the dialog chose, with the review preset decisive. */
+export function reviewExportOptions(defaults: ExportOptions, given: Partial<ExportOptions>): ExportOptions {
+  return { ...defaults, ...given, ...REVIEW_EXPORT };
+}
 
 function stillRendering(error: unknown): boolean {
   return /effect is (still rendering|waiting behind)|map view is still rendering|graphics are still rendering/iu.test(diag.messageOf(error));
@@ -1115,7 +1126,7 @@ async function exportStep(app: App, projectId: string, args: ShareArgs): Promise
     }
   }
   sharing.set(projectId, "exporting");
-  const asked = { ...native().exportDefaults(), ...args.export!.options, preset: "youtube" } as ExportOptions;
+  const asked = reviewExportOptions(native().exportDefaults(), args.export!.options);
   return exportOnce(app, projectId, project, asked, args.note, args.export!.watermark, args.replace === true);
 }
 

@@ -195,8 +195,14 @@ export interface ExportActivity {
   error?: string;
   /** Said beside it: "Trying again after the update". */
   note?: string;
-  /** Queued: what it waits for ("waiting for the encoder (this Mac has one)"). */
+  /** Queued: its place and what it waits behind, then what it waits for. */
   waiting?: string;
+  /** Running or queued: seconds left at the export's own pace where the server can tell. */
+  eta_s?: number;
+  /** Queued: its place in the encoder order (the running export #1), what export is ahead, and the order's length. */
+  queue_position?: number;
+  queue_behind?: string;
+  queue_length?: number;
   /** Running, before frames encode: "cutting the footage, 12 of 225". */
   phase?: string;
   /** A script share in the same queue. Absent on an edit's export. */

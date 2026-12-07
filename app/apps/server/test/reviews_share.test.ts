@@ -628,3 +628,8 @@ test("a share waiting for its graphics goes on the moment the last of them lands
     cleanup();
   }
 }, 30_000);
+
+test("a review-link export uses the lighter review preset, not YouTube's heavy one, whatever the dialog last chose", () => {
+  const defaults = { preset: "youtube", quality: "high", loudness: null } as Parameters<typeof reviews.reviewExportOptions>[0];
+  expect(reviews.reviewExportOptions(defaults, { preset: "youtube", quality: "high" })).toMatchObject({ preset: "house", quality: "balanced", loudness: -14 });
+});

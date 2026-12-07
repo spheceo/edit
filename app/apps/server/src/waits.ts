@@ -450,8 +450,8 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
         return { state: "pending", line: graphics !== null ? `queued: ${effects.graphicsWaitLine(graphics)}` : `queued${held.waiting ? `: ${held.waiting}` : ""}`, data: { progress: 0, ...(graphics === null ? {} : { graphics: graphics.graphics, eta_s: graphics.eta_s }) } };
       }
       if (row !== undefined && (row.state === "queued" || row.state === "running")) {
-        const left = progress.remainingMs(project, ["export"]);
-        return { state: "pending", line: row.state === "queued" ? `queued${row.waiting ? `: ${row.waiting}` : ""}` : `exporting ${Math.round(row.progress * 100)}%${row.phase ? ` · ${row.phase}` : ""}${left ? ` · ${progress.about(left)} left` : ""}`, data: { progress: row.progress } };
+        const left = row.eta_s === undefined ? null : row.eta_s * 1000;
+        return { state: "pending", line: row.state === "queued" ? `queued${row.waiting ? `: ${row.waiting}` : ""}${left ? ` · ${progress.about(left)} left` : ""}` : `exporting ${Math.round(row.progress * 100)}%${row.phase ? ` · ${row.phase}` : ""}${left ? ` · ${progress.about(left)} left` : ""}`, data: { progress: row.progress, ...(row.eta_s === undefined ? {} : { eta_s: row.eta_s }) } };
       }
       if (row !== undefined && row.updated_ms >= spec.since - RECENT_MS) {
         if (row.state === "done") return { state: "done", line: row.path, data: { path: row.path } };

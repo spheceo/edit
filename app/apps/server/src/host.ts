@@ -30,6 +30,7 @@ import * as accounts from "./accounts.ts";
 import type { App } from "./app.ts";
 import * as busy from "./busy.ts";
 import * as diag from "./diag.ts";
+import * as effects from "./effects.ts";
 import * as events from "./events.ts";
 import * as gpuCard from "./gpu.ts";
 import { footageWhere } from "./footage_map.ts";
@@ -674,7 +675,26 @@ function cacheNow(app: App): { bytes: number; free: number; keep_free: number; a
 }
 
 /** A running row's progress and time left, where they're measured (an export's, a full-quality upload's): `edit jobs`. */
-function timeLeft(job: jobs.Job): jobs.Job & { progress?: number; eta_s?: number } {
+function timeLeft(app: App, job: jobs.Job): jobs.Job & { progress?: number; eta_s?: number } {
+  // An export's queue and pace live in its registry: a queued row gets its place and the queue-inclusive estimate,
+  // and a running row the smoothed throughput estimate, rather than progress.ts counting its wait as encoding time.
+  if (job.kind === "export") {
+    const row = app.exports.activity?.().find((one) => one.id === job.project);
+    if (row !== undefined && (row.state === "queued" || row.state === "running")) {
+      return {
+        ...job,
+        state: row.state,
+        step: job.step ?? undefined,
+        ...(row.state === "queued" ? {} : { progress: row.progress }),
+        ...(row.eta_s !== undefined ? { eta_s: row.eta_s } : {}),
+      };
+    }
+  }
+  // A share waiting for its graphics says how many and, when every render's pace is known, about how long (#98).
+  if (job.kind === "share" && typeof job.step === "string" && job.step.startsWith("Waiting for its graphics")) {
+    const wait = effects.graphicsWait(app, job.project);
+    if (wait !== null) return { ...job, step: effects.graphicsWaitLine(wait), ...(wait.eta_s === null ? {} : { eta_s: wait.eta_s }) };
+  }
   if (job.state !== "running") return job;
   if (job.kind === "clean") {
     const now = jobs.chunkProgress(job);
@@ -712,7 +732,7 @@ export function routes(router: Router<App>): void {
     .get("/api/host/projects", async ({ app, query }) => json({ projects: await projects(app, query.get("machines") === "1") }))
     // The table's rows, then the work that keeps its own state (an effect's render with its progress, footage being
     // cleaned, work waiting for a sign-in): jobs.ts `show`.
-    .get("/api/host/jobs", ({ app }) => json({ jobs: [...jobs.list(app.store.home).map(timeLeft), ...jobs.shownNow()].map((job) => ({ ...job, short: shortId(job.project) })) }))
+    .get("/api/host/jobs", ({ app }) => json({ jobs: [...jobs.list(app.store.home).map((job) => timeLeft(app, job)), ...jobs.shownNow()].map((job) => ({ ...job, short: shortId(job.project) })) }))
     .post("/api/host/jobs/cancel", async (context) => {
       const { key } = await readJson<{ key?: unknown }>(context);
       const home = context.app.store.home;

@@ -537,7 +537,7 @@ test("edit channel watermark: startsServer, flag validation, upload, look update
   } finally {
     console.log = log;
     Object.assign(target, prev);
-    srv.stop(true);
+    await srv.stop(true);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

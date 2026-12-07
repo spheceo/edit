@@ -41,6 +41,8 @@ import * as memory from "./memory.ts";
 import { memoryRecord } from "./memory_record.ts";
 import { join, parent } from "./paths.ts";
 import * as progress from "./progress.ts";
+import * as scheduler from "./scheduler.ts";
+import { turnsRunning } from "./agent_slots.ts";
 import { shortId } from "./short_id.ts";
 import { diskHooks as storageDisk, keepFreeBytes, ledger } from "./storage.ts";
 import { appBundle, compiled } from "./update.ts";
@@ -634,6 +636,18 @@ export function status(app: App): Record<string, unknown> {
     sign_in_renewal: account.renewal?.words ?? null,
     running,
     jobs: jobs.list(app.store.home).filter(jobs.live).length,
+    // Heavy work competing for this machine (cleans, renders, exports, agent turns), beside the system's load (#123).
+    heavy: (() => {
+      const heavy = scheduler.heavySnapshot(app.store.home, turnsRunning(app));
+      const name = (project: string) => app.store.get(project)?.project.name ?? project;
+      return {
+        ...heavy,
+        entries: heavy.entries.map((one) => (one.kind === "agent" ? { ...one, label: `agent turn on ${name(one.project)}` } : one.kind === "export" ? { ...one, label: one.label.replace(`export of ${one.project}`, `export of ${name(one.project)}`) } : one)),
+        memoryWaits: heavy.memoryWaits.map(name),
+        load: os.loadavg()[0] ?? 0,
+        cores: os.cpus().length,
+      };
+    })(),
     memory: record,
     rss: memory.usageNow().rss,
     // "GPU not responding since 14:41 — restart the computer", or null (gpu.ts).

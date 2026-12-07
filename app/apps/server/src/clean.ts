@@ -108,9 +108,11 @@ import * as progress from "./progress.ts";
 import { fps, mediaOf, reusedMedia } from "./project.ts";
 import { stableStringify } from "./stable.ts";
 import * as stills from "./stills.ts";
+import * as scheduler from "./scheduler.ts";
 import * as storage from "./storage.ts";
 import * as tools from "./tools.ts";
 import * as trace from "./trace.ts";
+import { turnsRunning } from "./agent_slots.ts";
 
 const STATE_FILE = "clean-v2.json";
 const CHUNKS_DIR = "clean-chunks";
@@ -467,22 +469,39 @@ export async function detectProjectMedia(
   if (live === null) throw new Error("no such project");
   const targets = targetProjectMedia(live.project, opts.media);
   const out: ProjectDetectSummary[] = [];
-  for (const media of targets) {
-    const srcPath = await localOriginalPath(app, media);
-    const det = await detectFile(srcPath, { force: opts.force });
-    const state = readState(srcPath);
-    out.push({
-      mediaId: media.id,
-      name: media.name,
-      width: det.width,
-      height: det.height,
-      duration: det.duration,
-      detections: det.detections,
-      ...(state?.options ? { savedOptions: state.options } : {}),
-      ...(state?.lastStats ? { lastStats: state.lastStats } : {}),
-    });
+  // A job row of its own (`clean:<project>:detect`, #98): detection scans every frame and can run for hours, so
+  // `edit jobs`, `edit wait` and the agent's wait follow it as they follow a removal.
+  const key = jobs.begin(app.store.home, "clean", projectId, { files: targets.length, detect: true }, "detect", `detecting in ${targets.length} file${targets.length === 1 ? "" : "s"}`);
+  try {
+    for (const [at, media] of targets.entries()) {
+      jobs.step(app.store.home, key, `detecting file ${at + 1} of ${targets.length}: ${media.name}`, { file_index: at + 1, file_count: targets.length, fraction: 0, percent: Math.floor((at / Math.max(1, targets.length)) * 100) });
+      const srcPath = await localOriginalPath(app, media);
+      const det = await detectFile(srcPath, {
+        force: opts.force,
+        jobKey: key,
+        onProgress: (fraction) => {
+          jobs.patch(app.store.home, key, { fraction, percent: Math.floor(((at + fraction) / Math.max(1, targets.length)) * 100) });
+          jobs.progressed(app.store.home, key);
+        },
+      });
+      const state = readState(srcPath);
+      out.push({
+        mediaId: media.id,
+        name: media.name,
+        width: det.width,
+        height: det.height,
+        duration: det.duration,
+        detections: det.detections,
+        ...(state?.options ? { savedOptions: state.options } : {}),
+        ...(state?.lastStats ? { lastStats: state.lastStats } : {}),
+      });
+    }
+    jobs.settle(app.store.home, key, "done", { step: `detected in ${targets.length} file${targets.length === 1 ? "" : "s"}`, args: { percent: 100, files: targets.length } });
+    return out;
+  } catch (error) {
+    jobs.settle(app.store.home, key, "failed", { error: diag.messageOf(error) });
+    throw error;
   }
-  return out;
 }
 
 export interface CleanProjectArgs {
@@ -873,7 +892,17 @@ export async function cleanProjectMedia(
   );
   const mine = () => jobs.get(app.store.home, jobKey)?.args.run === runId;
   const note = (fields: Record<string, unknown>) => {
-    if (mine()) jobs.patch(app.store.home, jobKey, fields);
+    if (!mine()) return;
+    jobs.patch(app.store.home, jobKey, fields);
+    // The scheduler's copy of the machine's clean: a memory-blocked agent turn can say what it waits on and its ETA.
+    const row = jobs.get(app.store.home, jobKey);
+    if (row !== undefined) {
+      const measured = jobs.chunkProgress(row);
+      scheduler.updateHeavy(`clean:${projectId}`, {
+        ...(typeof row.args.percent === "number" ? { progress: row.args.percent / 100 } : {}),
+        ...(measured?.eta_s !== undefined ? { eta_s: measured.eta_s } : {}),
+      });
+    }
   };
   // Followed by the agent's `wait` (progress.ts), its share done as the engine says it.
   progress.begin("clean", projectId, runId, 1);
@@ -889,6 +918,7 @@ export async function cleanProjectMedia(
   let nudging: ReturnType<typeof setInterval> | undefined;
   const onAbort = () => {
     cancelled = true;
+    scheduler.cancelCleanTurn(runId);
     native().cleanCancel(jobKey);
     nudging ??= setInterval(() => native().cleanCancel(jobKey), 1000);
   };
@@ -912,7 +942,26 @@ export async function cleanProjectMedia(
 
   const isAborted = () => cancelled || signal?.aborted === true;
   const results: CleanProjectItemResult[] = [...(carried?.items ?? [])];
+  // Percentages only ever rise: detection's scan is counted before cleaning, but the engine's own fraction starts again
+  // at 0 for the cleaning pass, and a follow-up pass can make the queue longer. Neither may read as the clean going back.
+  let mostPercent = 0;
+  const percentAt = (value: number) => {
+    mostPercent = Math.max(mostPercent, Math.floor(value));
+    return mostPercent;
+  };
+  let machineTurn: scheduler.CleanLease | null = null;
   try {
+    // A second run under this key replaces the one before it. Before the machine-wide turn this happened when the
+    // newer run reached the same chunk folder; now it would wait for the older run's turn forever, so say so here.
+    for (const abort of [...(runsByKey.get(jobKey) ?? [])]) if (abort !== onAbort) abort();
+    // One clean at a time on the machine, and inside its heavy-work budget with renders, exports and agent turns
+    // (scheduler.ts): two projects' cleans no longer start 70 files' workers beside one another. This wait ends when
+    // the clean or heavy job ahead ends, or this run is cancelled.
+    const ahead = scheduler.cleanQueue().running;
+    if (mine()) jobs.step(app.store.home, jobKey, ahead === null ? "waiting for room in the machine's heavy-work budget" : `waiting for the clean of ${ahead} to end`);
+    machineTurn = await scheduler.takeCleanTurn({ id: runId, home: app.store.home, project: projectId, label: `cleaning ${live.project.name}`, agentsRunning: () => turnsRunning(app) });
+    if (isAborted()) throw new Error("cancelled");
+    if (mine()) jobs.step(app.store.home, jobKey, `cleaning ${targets.length} file${targets.length === 1 ? "" : "s"}`);
     // A footage whose clips were cut in past what its clean covered while it ran goes again (`passes`), its options as saved.
     // Carried on after a restart: the footage done with stays done, a pass still to go goes (its options as saved).
     const queue = [
@@ -923,6 +972,9 @@ export async function cleanProjectMedia(
     const before = done.length;
     const finish = (id: string) => {
       if (!done.includes(id)) done.push(id);
+      // Files skipped for having nothing to remove never get engine progress: their end is progress too, or a clean of
+      // mostly skipped files reads stuck at its first percent for the whole run (#123).
+      note({ percent: percentAt((100 * done.length) / Math.max(1, before + queue.length)) });
       if (ticket) note({ done });
     };
     for (let i = 0; i < queue.length; i++) {
@@ -933,11 +985,19 @@ export async function cleanProjectMedia(
       const merged = plan[original.id] ?? mergeOptions(prevState?.options, given);
       plan[original.id] = merged;
       if (ticket) note({ media: original.id, plan });
+      if (mine()) jobs.step(app.store.home, jobKey, `detecting file ${i + 1} of ${queue.length}: ${original.name}`, { file_index: i + 1, file_count: queue.length, percent: percentAt((100 * (before + i)) / (before + queue.length)) });
 
       // Ensure detections exist before deciding if there's anything to clean.
       const det = prevState?.detections
         ? { detections: prevState.detections }
-        : await detectFile(srcPath, { jobKey });
+        : await detectFile(srcPath, {
+            jobKey,
+            onProgress: (fraction) => {
+              note({ fraction, percent: percentAt((100 * (before + i + fraction / 10)) / (before + queue.length)) });
+              if (mine()) jobs.progressed(app.store.home, jobKey);
+            },
+          });
+      if (mine()) jobs.step(app.store.home, jobKey, `cleaning file ${i + 1} of ${queue.length}: ${original.name}`);
       // What's asked is saved as it starts, not only as it ends (#90): a reset cut off by a cancel or a timeout left
       // the options of the pass before it saved, and the next call merged with those, every chunk of that pass reused.
       saveAsked(srcPath, merged);
@@ -1018,7 +1078,7 @@ export async function cleanProjectMedia(
             jobKey,
             ...(used.length > 0 ? { used } : {}),
             onProgress: (fraction, chunks) => {
-              const percent = Math.floor(100 * (before + i + fraction) / (before + queue.length));
+              const percent = percentAt((100 * (before + i + fraction)) / (before + queue.length));
               progress.step("clean", projectId, runId, (before + i + fraction) / (before + queue.length), 1);
               // The engine's first word comes as its chunks start (the model and GPU ready): time left is measured from there.
               const start = started ? {} : { chunks_since_ms: Date.now(), chunks_from: fraction };
@@ -1093,6 +1153,7 @@ export async function cleanProjectMedia(
     progress.end("clean", projectId, runId, false);
     throw why === said ? error : new Error(why);
   } finally {
+    machineTurn?.release();
     causes.delete(runId);
     ends.delete(ended);
     if (ends.size === 0 && endsByKey.get(jobKey) === ends) endsByKey.delete(jobKey);

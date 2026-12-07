@@ -316,6 +316,8 @@ interface Pulling {
   files: number;
   error: string | null;
   finished: boolean;
+  /** Room it will leave under what Edit keeps free, when `--force` was taken anyway. */
+  warning?: string;
 }
 
 const pulling = new Map<string, Pulling>();
@@ -323,13 +325,29 @@ const pulling = new Map<string, Pulling>();
 /** What `pull` is doing for `id` (null: nothing asked since the server started). */
 export const pullState = (id: string): Pulling | null => pulling.get(id) ?? null;
 
+/** The disk-floor warning a footage pull of `total` bytes would need on the disk holding `cache`, or null. */
+export function pullFloorWarning(cache: string, total: number): string | null {
+  const gb = (bytes: number) => (Math.max(0, bytes) / 1e9).toFixed(bytes < 10e9 ? 1 : 0);
+  const free = storage.freeBytes(cache);
+  const after = free - storage.claimedBytes() - total;
+  const floor = storage.keepFreeBytes(cache);
+  if (!Number.isFinite(free) || total <= 0 || after >= floor) return null;
+  return `Bringing this footage here (about ${gb(total)} GB) would leave about ${gb(after)} GB free, under the ${gb(floor)} GB Edit keeps free`;
+}
+
+/** Seams for tests: the pull's downloads and the proxies fetched beside them. */
+export const pullHooks = {
+  fetchKey: cloudMedia.fetchKey,
+  fetchPreviews: localPreviews.fetchAll,
+};
+
 /**
  * Brings project `id`'s footage here: the original of each source its timeline uses (noted as this machine's copy, so
  * exports read it from the disk: cloud_media `localOriginal`), then every whole proxy it plays (local_previews.ts, as
  * an open does). Refused at once when the disk can't take the originals (storage.ts `admit`). Answers at once; the
  * originals come one at a time behind it (`pullState`).
  */
-export function pull(app: App, id: string): Pulling {
+export function pull(app: App, id: string, opts: { force?: boolean } = {}): Pulling {
   const running = pulling.get(id);
   if (running !== undefined && !running.finished) return running;
   const live = app.store.get(id);
@@ -346,15 +364,19 @@ export function pull(app: App, id: string): Pulling {
   const refused = storage.admit(cache, total, "Bringing this project's footage here");
   if (refused !== null) throw new ApiError(507, refused);
   if (wanted.size > 0 && !cloud.enabled()) throw new ApiError(409, "Sign in to Edit to bring footage from the cloud.");
-  const state: Pulling = { total, done: 0, files: wanted.size, error: null, finished: false };
+  // Footage pulled by hand is kept footage, not a write that may squeeze into the work floor: say before it starts
+  // when it would take the disk under the 15 GB Edit keeps free, and refuse unless the person passed --force (#123).
+  const warning = pullFloorWarning(cache, total);
+  if (warning !== null && opts.force !== true) throw new ApiError(507, `${warning}. Free some space, or use --force to pull it anyway.`);
+  const state: Pulling = { total, done: 0, files: wanted.size, error: null, finished: false, ...(warning === null ? {} : { warning: `${warning}.` }) };
   pulling.set(id, state);
-  localPreviews.fetchAll(cache, live.project);
+  pullHooks.fetchPreviews(cache, live.project);
   void (async () => {
     for (const [key, bytes] of wanted) {
       const at = cloudMedia.localPath(cache, key);
       const claim = storage.claim(bytes);
       try {
-        await cloudMedia.fetchKey(key, at);
+        await pullHooks.fetchKey(key, at);
         cloudMedia.rememberLocalOriginal(cache, key, at);
         state.done += bytes;
       } finally {
@@ -400,10 +422,10 @@ export function routes(router: Router<App>): void {
     })
     // A cloud project not on this machine yet is brought here first, as opening it does (#89: "No such project here"
     // until it was opened in the web page).
-    .post("/api/projects/{id}/footage/pull", async ({ app, params }) => {
+    .post("/api/projects/{id}/footage/pull", async ({ app, params, url }) => {
       const id = params.id ?? "";
       if (app.store.get(id) === null) await (await import("./seams.ts")).cloudProjects.fetch(app, id).catch((error: unknown) => diag.warn("cloud", `bringing ${id} here for its footage: ${diag.messageOf(error)}`));
-      return json(pull(app, id));
+      return json(pull(app, id, { force: url.searchParams.get("force") === "1" }));
     })
     .post("/api/projects/{id}/footage/evict", async ({ app, params }) => {
       const answer = await evictProject(app, params.id ?? "");

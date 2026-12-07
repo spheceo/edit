@@ -23,6 +23,7 @@ export interface Pulling {
   files: number;
   error: string | null;
   finished: boolean;
+  warning?: string;
 }
 
 export interface Footage {
@@ -32,7 +33,7 @@ export interface Footage {
   pulling: Pulling | null;
 }
 
-export const USAGE = "use edit footage where|pull|evict <project> [--json] (pull: --wait), or edit footage idle [--fresh] [--json]";
+export const USAGE = "use edit footage where|pull|evict <project> [--json] (pull: --wait, --force), or edit footage idle [--fresh] [--json]";
 
 export async function run(args: string[]): Promise<void> {
   const given = flags(args);
@@ -49,7 +50,7 @@ export async function run(args: string[]): Promise<void> {
     return;
   }
   if (what === undefined || query === undefined || !["where", "pull", "evict"].includes(what)) throw new Error(USAGE);
-  checkFlags(given, what === "pull" ? ["wait"] : [], USAGE);
+  checkFlags(given, what === "pull" ? ["wait", "force"] : [], USAGE);
   const project = await resolveProject(query);
   const path = `/api/projects/${encodeURIComponent(project.id)}/footage`;
   if (what === "where") {
@@ -63,10 +64,10 @@ export async function run(args: string[]): Promise<void> {
     out(done, [`${project.name}: ${done.files > 0 ? `let go of ${gb(done.freed)} (${done.files} files)` : "nothing let go"}${done.kept === null || held.length > 0 ? "." : `; ${done.kept}.`}`, ...held].join("\n"));
     return;
   }
-  let state = await api<Pulling>("POST", `${path}/pull`);
+  let state = await api<Pulling>("POST", `${path}/pull${given.has("force") ? "?force=1" : ""}`);
   const said = (one: Pulling) => (one.files === 0 ? "its originals are here; its proxies come down behind" : `${one.files} originals, ${gb(one.done)} of ${gb(one.total)}${one.finished ? (one.error === null ? ", done" : `, stopped: ${one.error}`) : ""}`);
   if (!given.has("wait")) {
-    out(state, `${project.name}: ${said(state)}.`);
+    out(state, `${project.name}: ${said(state)}.${state.warning === undefined ? "" : ` ${state.warning}`}`);
     return;
   }
   // Followed until the originals are down (or it stopped): the server says how far it's got every few seconds.

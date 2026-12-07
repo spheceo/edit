@@ -345,8 +345,8 @@ test("a frame showing an effect whose render isn't of its code says so with the 
     // Its render under way: said as rendering.
     const render = effects.renderNow(app, id, "case-papers");
     render.catch(() => {});
-    for (let wait = 0; wait < 100 && effects.pendingAt(app, id, [400])[0]?.state !== "rendering"; wait++) await Bun.sleep(20);
-    expect(effects.pendingAt(app, id, [400])[0]).toMatchObject({ effect: "case-papers", state: "rendering" });
+    for (let wait = 0; wait < 100 && effects.pendingAt(app, id, [400])[0]?.state !== "preparing (opening its pages and reading what it needs)"; wait++) await Bun.sleep(20);
+    expect(effects.pendingAt(app, id, [400])[0]).toMatchObject({ effect: "case-papers", state: "preparing (opening its pages and reading what it needs)" });
     letGo(new Error("its page is broken"));
     await render.catch(() => {});
   } finally {

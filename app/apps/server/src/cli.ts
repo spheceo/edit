@@ -660,6 +660,25 @@ export function whoamiLine(email: string, admin: boolean, renewal: string | null
   return `${email}${admin ? " (admin)" : ""}${renewal === null ? "" : ` · but ${renewal}`}`;
 }
 
+interface HeavyNow {
+  budget: number;
+  used: number;
+  full: boolean;
+  entries: { kind: string; label: string; eta_s?: number }[];
+  memoryWaits: string[];
+  load: number;
+  cores: number;
+}
+
+/** `edit status`'s machine-contention line: load, Edit's heavy-work budget, and the jobs competing for it (#123). */
+export function heavyLine(heavy: HeavyNow): string | null {
+  if (heavy.entries.length === 0 && heavy.memoryWaits.length === 0 && heavy.load < heavy.cores * 0.7) return null;
+  const work = heavy.entries.slice(0, 4).map((one) => one.label).join(", ");
+  const more = heavy.entries.length > 4 ? `, and ${heavy.entries.length - 4} more` : "";
+  const waiting = heavy.memoryWaits.length === 0 ? "" : ` · agent turns waiting for memory: ${heavy.memoryWaits.join(", ")}`;
+  return `Heavy work: ${heavy.used} of this machine's budget ${heavy.budget} · load ${heavy.load.toFixed(1)}/${heavy.cores}${work === "" ? "" : ` · ${work}${more}`}${waiting}`;
+}
+
 async function status(given: Flags): Promise<void> {
   const { port, home } = target;
   const host = hostOn(home);
@@ -674,6 +693,7 @@ async function status(given: Flags): Promise<void> {
     pid: number; build: string; machine: string; up_ms: number; host: boolean; service: boolean; window: boolean; signed_in: boolean;
     person: string | null; admin: boolean; sign_in_problem?: string | null; sign_in_renewal?: string | null; running: string[]; jobs: number; rss: number; memory: unknown;
     replaced?: string[];
+    heavy?: HeavyNow;
     gpu?: string | null;
     cache?: import("./cli_cache.ts").CacheNow | null;
     started?: Started; stale_unit?: string | null;
@@ -685,6 +705,7 @@ async function status(given: Flags): Promise<void> {
     hostLine(now),
     ...(now.gpu == null ? [] : [now.gpu]),
     now.running.length > 0 ? `Running: ${now.running.join("; ")}` : found.health.busy.length > 0 ? `Busy: ${found.health.busy.join("; ")}` : "Nothing running",
+    ...(now.heavy === undefined ? [] : (heavyLine(now.heavy) === null ? [] : [heavyLine(now.heavy)!])),
     ...(now.jobs > 0 ? [`${now.jobs} job${now.jobs === 1 ? "" : "s"} to do (edit jobs)`] : []),
     ...(now.replaced ?? []).map((one) => `Media replaced: ${one}`),
     memoryLine(now.rss, now.memory),

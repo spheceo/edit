@@ -87,7 +87,7 @@ test("a long clean_footage answers with its job; a new ask replaces it, says why
 
     const first = JSON.parse(await call("clean_footage", id, { media: "m", reset: true, add: ["0.1,0.7,0.5,0.9@1-3=inpaint"] }, f.app));
     expect(first.running).toBe(key);
-    expect(first.now).toContain("cleaning 1 file");
+    expect(first.now).toContain("cleaning file 1 of 1");
     // `wait` follows it.
     expect(progress.summary(id, ["clean"])).toContain("footage cleaning");
     // The same ask joins it.

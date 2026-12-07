@@ -3,8 +3,9 @@ import * as fs from "node:fs";
 
 import { cleanCache, evictProject } from "../src/cache_cleanup.ts";
 import * as cloudMedia from "../src/cloud_media.ts";
-import { footageHeld, footageWhere, machinesHook, noteFetchedFor, reset } from "../src/footage_map.ts";
+import { footageHeld, footageWhere, machinesHook, noteFetchedFor, pull, pullFloorWarning, pullHooks, reset } from "../src/footage_map.ts";
 import { ledger } from "../src/ledger.ts";
+import * as storage from "../src/storage.ts";
 import { forget, markOpened } from "../src/opened.ts";
 import type { Project } from "../src/model.ts";
 import { fixtureHome } from "./helpers/home.ts";
@@ -138,6 +139,46 @@ test("a project's footage let go by hand: its newest copies too, its originals o
     expect(fs.existsSync(cloudMedia.localPath(cache, other.media[0]!.cloud!.proxy!))).toBe(true);
   } finally {
     forget(store.home);
+    cleanup();
+  }
+});
+
+test("footage pull warns and refuses below the 15 GB floor unless forced", async () => {
+  const { app, store, cleanup } = fixtureHome("footage-pull-floor");
+  const realFree = storage.diskHooks.free;
+  const realFetch = pullHooks.fetchKey;
+  const realPreviews = pullHooks.fetchPreviews;
+  const token = process.env.EDIT_RELAY_TOKEN;
+  try {
+    reset();
+    process.env.EDIT_RELAY_TOKEN = "test-token";
+    const project = await twoSources(store, "pull-floor");
+    await store.update(project.id, "test", (one) => {
+      for (const media of one.media) if (media.cloud) media.cloud.size = 5e9;
+    });
+    // 18 GB free, 10 GB to pull: enough for a write's floor, but only 8 GB left of the 15 GB Edit keeps free.
+    storage.diskHooks.free = () => 18e9;
+    expect(pullFloorWarning(store.cacheDir(), 10e9)).toContain("would leave about 8.0 GB free, under the 15 GB");
+    expect(() => pull(app, project.id)).toThrow("use --force to pull it anyway");
+    expect(pullHooks.fetchKey).toBe(realFetch);
+    let fetches = 0;
+    pullHooks.fetchKey = async () => {
+      fetches += 1;
+    };
+    pullHooks.fetchPreviews = () => {};
+    const state = pull(app, project.id, { force: true });
+    expect(state.warning).toContain("under the 15 GB Edit keeps free");
+    expect(state.files).toBe(2);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(fetches).toBeGreaterThan(0);
+  } finally {
+    reset();
+    storage.diskHooks.free = realFree;
+    pullHooks.fetchKey = realFetch;
+    pullHooks.fetchPreviews = realPreviews;
+    if (token === undefined) delete process.env.EDIT_RELAY_TOKEN;
+    else process.env.EDIT_RELAY_TOKEN = token;
+    storage.resetRoom();
     cleanup();
   }
 });

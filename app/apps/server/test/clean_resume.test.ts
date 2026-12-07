@@ -84,7 +84,7 @@ test("a clean here cut off by a restart carries on under its ticket, with the op
     await until(() => jobs.get(f.home, key)?.state === "done");
 
     // One decision, said once.
-    expect(said.filter((line) => line.includes(key) && /starting .* again/.test(line))).toEqual([`starting ${key} again from cleaning 1 file (cut short by a restart)`]);
+    expect(said.filter((line) => line.includes(key) && /starting .* again/.test(line))).toEqual([`starting ${key} again from cleaning file 1 of 1: source.mp4 (cut short by a restart)`]);
     const job = jobs.get(f.home, key)!;
     expect(job.args.ticket).toBe(ticket);
     expect(job.attempts).toBe(1);

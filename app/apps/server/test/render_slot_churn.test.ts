@@ -139,12 +139,12 @@ test("an export waiting on its graphics says each one's state and why, waited on
     await Bun.sleep(20);
     wait = effects.graphicsWait(app, id)!;
     expect(wait.graphics.map((one) => [one.name, one.state, one.why])).toEqual([
-      ["court-e", "rendering", null],
+      ["court-e", "preparing", "opening its pages and reading what it needs"],
       ["court-h", "queued", "waiting behind the court-e effect's render"],
     ]);
     // Nothing measured of either: no time said.
     expect(wait.eta_s).toBeNull();
-    expect(effects.graphicsWaitLine(wait)).toBe("waiting on 2 graphics: court-e rendering 0/300; court-h queued 0/300 (waiting behind the court-e effect's render)");
+    expect(effects.graphicsWaitLine(wait)).toBe("waiting on 2 graphics: court-e preparing 0/300 (opening its pages and reading what it needs); court-h queued 0/300 (waiting behind the court-e effect's render)");
 
     // What `edit export --wait` hears of an export held for its graphics: each by name and state, the data the agent reads.
     const held = exportSteps.waitBegins(id, join(app.store.home, "out.mp4"));
@@ -152,8 +152,8 @@ test("an export waiting on its graphics says each one's state and why, waited on
     try {
       const said = await waits.check(app, { what: "export", project: id, since: Date.now() });
       expect(said.state).toBe("pending");
-      expect(said.line).toBe("queued: waiting on 2 graphics: court-e rendering 0/300; court-h queued 0/300 (waiting behind the court-e effect's render)");
-      expect((said.data as { graphics: effects.Prerequisite[] }).graphics.map((one) => one.state)).toEqual(["rendering", "queued"]);
+      expect(said.line).toBe("queued: waiting on 2 graphics: court-e preparing 0/300 (opening its pages and reading what it needs); court-h queued 0/300 (waiting behind the court-e effect's render)");
+      expect((said.data as { graphics: effects.Prerequisite[] }).graphics.map((one) => one.state)).toEqual(["preparing", "queued"]);
       expect((said.data as { eta_s: number | null }).eta_s).toBeNull();
     } finally {
       exportSteps.waitEnds(id, held);
@@ -161,7 +161,7 @@ test("an export waiting on its graphics says each one's state and why, waited on
 
     // Memory nearly out (headroom's "tight"): Edit lets go of what it keeps warm, never a render's turn or its place.
     await memory.letGo("tight");
-    expect(effects.graphicsWait(app, id)!.graphics.map((one) => one.state)).toEqual(["rendering", "queued"]);
+    expect(effects.graphicsWait(app, id)!.graphics.map((one) => one.state)).toEqual(["preparing", "queued"]);
   } finally {
     effects.cancelRender(id);
     letGo(new Error("its page is broken"));

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
-import { cleanProjectMedia, cleanThrough, playedUncleaned } from "../src/clean.ts";
-import { chunkProgress } from "../src/jobs.ts";
+import { cleanProjectMedia, cleanThrough, detectProjectMedia, playedUncleaned } from "../src/clean.ts";
+import { chunkProgress, get, keyOf } from "../src/jobs.ts";
 import * as tools from "../src/tools.ts";
 import { buildRouter } from "../src/routes.ts";
 import { respond } from "../src/http/server.ts";
@@ -84,6 +84,45 @@ test("a clip cut in while its footage is cleaned stays where it was until a seco
   }
 }, 60_000);
 
+
+test("clean detect has its own clean:<project>:detect job row with file progress (#98)", async () => {
+  const f = fixtureHome("clean-detect-job");
+  let release!: () => void;
+  const gate = new Promise<void>((done) => {
+    release = done;
+  });
+  f.native.cleanDetect = async (_path: string, _jobKey?: string | null, onProgress?: ((progress: number) => void) | null) => {
+    onProgress?.(0.4);
+    await gate;
+    return { detections: [], width: 64, height: 36, fps: 30, duration: 1 };
+  };
+  try {
+    const id = f.store.create("Detecting", { width: 64, height: 36, fps: 30 }).project.id;
+    const path = `${f.dir}/source.mp4`;
+    write(path, "");
+    await f.store.update(id, "test", (project) => {
+      project.media.push(media({ id: "m", name: "source", path, kind: "video", duration: 1 }));
+      project.clips.push(clip({ id: "a", track: "v1", start: 0, duration: 30, type: "video", media: "m" }));
+    });
+    const running = detectProjectMedia(f.app, id, { media: "m", force: true });
+    const key = keyOf("clean", id, "detect");
+    for (let n = 0; n < 100 && (get(f.home, key)?.step !== "detecting file 1 of 1: source" || get(f.home, key)?.args.fraction !== 0.4); n++) await Bun.sleep(2);
+    const row = get(f.home, key);
+    expect(row?.state).toBe("running");
+    expect(row?.step).toBe("detecting file 1 of 1: source");
+    expect(row?.args.fraction).toBe(0.4);
+    release();
+    await running;
+    const done = get(f.home, key);
+    expect(done?.state).toBe("done");
+    expect(done?.step).toBe("detected in 1 file");
+    expect(done?.args.percent).toBe(100);
+  } finally {
+    release();
+    f.cleanup();
+  }
+});
+
 test("a clean's time left counts the copies after its cleaning and starts from its first chunk, not before", () => {
   const job = (args: Record<string, unknown>) => chunkProgress({ state: "running", args }, 100_000);
   // Every chunk to clean is done, its copies not: not 0 time left.
@@ -94,6 +133,10 @@ test("a clean's time left counts the copies after its cleaning and starts from i
   expect(job({ fraction: 0.01, chunks_since_ms: 90_000, chunks_from: 0 })!.eta_s).toBeUndefined();
   // An addon before #61: a bare fraction, still a time left.
   expect(job({ fraction: 0.5, chunks_since_ms: 50_000, chunks_from: 0 })!).toEqual({ fraction: 0.5, eta_s: 50 });
+  // A multi-file clean's time left counts the files after this one (#123: not the current file's minute read as the whole job's).
+  const many = job({ fraction: 0.5, file_index: 2, file_count: 10, chunks_since_ms: 50_000, chunks_from: 0 })!;
+  expect(many.files).toEqual({ index: 2, count: 10 });
+  expect(many.eta_s).toBe(850);
   // A finished or failed clean says nothing of chunks.
   expect(chunkProgress({ state: "failed", args: { fraction: 0.3, chunks_since_ms: 0 } })!.eta_s).toBeUndefined();
 });

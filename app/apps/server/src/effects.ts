@@ -110,6 +110,8 @@ import * as agentLibrary from "./agent_library.ts";
 import * as fonts from "./fonts.ts";
 import * as accounts from "./accounts.ts";
 import * as trace from "./trace.ts";
+import * as scheduler from "./scheduler.ts";
+import { turnsRunning } from "./agent_slots.ts";
 
 import font0 from "../../../crates/edit-render/fonts/Geist-Regular.ttf" with { type: "file" };
 import font1 from "../../../crates/edit-render/fonts/Geist-Medium.ttf" with { type: "file" };
@@ -2278,6 +2280,12 @@ interface Render {
   from?: number;
   /** Its frames drawn and joined, its video being put in place (the slot given up): under way, not waiting. */
   placing?: boolean;
+  /** Where it is in plain words: preparing (its video looked for, its pages opened), queued, rendering, or placing. */
+  phase?: "preparing" | "queued" | "rendering" | "placing";
+  /** When a frame last finished (or drawing last started): a rendering with none for minutes reads as stalled, not moving. */
+  progressedAt?: number;
+  /** Why the machine-wide scheduler holds it out of the slot now (memory or the heavy-work budget), when it does. */
+  heldWhy?: string;
   /** Its time with the slot and its time waiting for it (ms), across its turns. */
   spent: number;
   queued: number;
@@ -2544,6 +2552,7 @@ const settling = new Map<string, ReturnType<typeof setTimeout>>();
  */
 export const turnHooks: TurnHooks = { sliceMs: 5 * 60_000, ageMs: 5 * 60_000, now: () => Date.now() };
 const turns = new Turns(turnHooks, () => new Outdated());
+scheduler.onSchedulerChange(() => turns.poke());
 /** Effects someone waits on now (an export, a tool), by `project/name`, and how many wait: their renders go first. */
 const waitedFor = new Map<string, number>();
 /** Renders asked for so far: each one's place among its project's (`order`). */
@@ -2830,7 +2839,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
   // Said in the log as it starts (#107): nothing said the title card was drawn in a plain serif.
   const missingFonts = fontsMissing(app.store, project, name);
   if (missingFonts.length > 0) diag.warn("effects", `${project}: ${name} is rendered with fonts it names and hasn't, in a stand-in: ${missingFonts.join(", ")}`);
-  const render: Render = { project, title: live.project.name, name, key, drawn: 0, frames: 0, done: Promise.resolve(), spent: 0, queued: 0, made: 0 };
+  const render: Render = { project, title: live.project.name, name, key, drawn: 0, frames: 0, done: Promise.resolve(), spent: 0, queued: 0, made: 0, phase: "preparing" };
   // Its place among its project's renders, kept across the turns it gives way between (render_turns.ts `order`, #73).
   const order = ++asks;
   const since = Date.now();
@@ -2854,6 +2863,12 @@ export function renderNow(app: App, project: string, name: string): Promise<void
   };
   const urgent = () => waitedFor.has(`${project}/${name}`);
   const active = () => workedOnHere(app, project);
+  const heavyId = `render:${project}:${name}`;
+  const heldBack = () => {
+    const why = scheduler.holdRender(app.store.home, turnsRunning(app), urgent(), heavyId);
+    render.heldWhy = why ?? undefined;
+    return why;
+  };
   const once = () => trace.within(job, async () => {
     tries += 1;
     // Made already, here or on another computer: brought in before it waits for the slot, so a download never holds up
@@ -2872,7 +2887,8 @@ export function renderNow(app: App, project: string, name: string): Promise<void
         "the render slot",
         async () => {
           try {
-            return await turns.take({ project, urgent, stale, active, order });
+            render.phase = "queued";
+            return await turns.take({ project, urgent, stale, active, order, heldBack });
           } finally {
             slotWaits.delete(behind);
             const ids = [...behind];
@@ -2886,7 +2902,9 @@ export function renderNow(app: App, project: string, name: string): Promise<void
         throw new Cancelled();
       }
       holding = render;
+      render.phase = "preparing";
       render.gaveWay = undefined;
+      scheduler.noteHeavy({ id: heavyId, kind: "render", project, label: `rendering ${live.project.name}'s ${name} effect`, since_ms: Date.now() });
       for (const waiting of slotWaits) waiting.add(job.id);
       render.queued += mine.waited;
       const began = Date.now();
@@ -2899,16 +2917,20 @@ export function renderNow(app: App, project: string, name: string): Promise<void
         render.spent += Date.now() - began;
         if (render.began !== undefined && render.from !== undefined) render.made += Math.max(0, render.drawn - render.from);
         holding = null;
+        scheduler.clearHeavy(heavyId);
         notifyHoldingFree();
         mine.release();
       }
       if (!gaveWay) break;
       const forOwn = [...renders.values()].some((other) => other !== render && other.project === project && waitedFor.has(`${project}/${other.name}`));
-      render.gaveWay = { at: Date.now(), to: forOwn ? "one of its project's an export waits on" : "another project's render" };
-      diag.info("effects", `${project}: ${name}'s render gives way to ${forOwn ? "one an export waits on" : "another project's"} at ${render.drawn} of ${render.frames} frames, ${seconds(render.spent)} drawn so far`);
+      const held = heldBack();
+      render.gaveWay = { at: Date.now(), to: held ?? (forOwn ? "one of its project's an export waits on" : "another project's render") };
+      render.phase = "queued";
+      diag.info("effects", `${project}: ${name}'s render gives way to ${held ?? (forOwn ? "one an export waits on" : "another project's")} at ${render.drawn} of ${render.frames} frames, ${seconds(render.spent)} drawn so far`);
     }
     if (render.cancelled) throw new Cancelled();
     render.placing = true;
+    render.phase = "placing";
     try {
       await stage("put in", () => place(app, render), { silent: true });
     } finally {
@@ -3712,6 +3734,8 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       }
       render.began = Date.now();
       render.from = render.drawn;
+      render.phase = "rendering";
+      render.progressedAt = Date.now();
       // Room for what it holds at once (two chunks' frames, its chunks and the video joined from them), asked before it
       // draws, beside every other write under way (storage.ts claims), the disk's floor kept; the cleaner asked once.
       need = renderBytes(frame, toDraw, duration);
@@ -3744,6 +3768,8 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
             (bytes) => {
               hold(bytes);
               render.drawn += 1;
+              render.progressedAt = Date.now();
+              noteRenderHeavy(app.store.home, render);
             },
             stopError,
             (kill) => {
@@ -3780,6 +3806,8 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
               fs.renameSync(`${path}.partial`, path);
               hold(png.length);
               render.drawn += 1;
+              render.progressedAt = Date.now();
+              noteRenderHeavy(app.store.home, render);
               const done = performance.now();
               noteFrame(stats, at, done - began, { seek_ms: sought - began, shot_ms: shotAt - sought, write_ms: done - shotAt });
             }
@@ -4500,6 +4528,11 @@ export function renderState(project: string, name: string, key: string): string 
       const behind = ahead.project === project ? `waiting behind the ${ahead.name} effect's render` : `waiting behind ${ahead.title}'s render`;
       return running.frames > 0 ? `${behind} (${running.drawn} of ${running.frames} frames drawn)` : behind;
     }
+    if (running.heldWhy !== undefined) return `held back: ${running.heldWhy}`;
+    if (running.placing === true || running.phase === "placing") return "placing its rendered video in the edit";
+    if (running.phase === "preparing" || running.frames === 0) return "preparing (opening its pages and reading what it needs)";
+    const still = running.progressedAt === undefined ? 0 : Date.now() - running.progressedAt;
+    if (still >= STALLED_MS) return `stalled: no frame finished for ${Math.round(still / 60_000)} min (${running.drawn} of ${running.frames} frames drawn)`;
     if (running.frames > 0) return `rendering, ${running.drawn} of ${running.frames} frames`;
     return "rendering";
   }
@@ -4537,6 +4570,13 @@ function drawRate(home: string, render: Render, now = Date.now()): number | null
   return (render.map === true ? known.map_fps : known.graphic_fps) ?? null;
 }
 
+/** The scheduler's copy of a drawing render's progress, for agent-slot waits that name what they're behind. */
+function noteRenderHeavy(home: string, render: Render, now = Date.now()): void {
+  if (render.frames <= 0) return;
+  const rate = drawRate(home, render, now);
+  scheduler.updateHeavy(`render:${render.project}:${render.name}`, { progress: render.drawn / render.frames, ...(rate !== null && rate > 0 ? { eta_s: Math.round((render.frames - render.drawn) / rate) } : {}) });
+}
+
 /** Where an effect's render is: what it's doing, its frames, and its seconds left when it can tell (#31). */
 export interface Progress {
   effect: string;
@@ -4547,18 +4587,42 @@ export interface Progress {
   eta_s?: number;
 }
 
-function progressOf(home: string, render: Render): Progress {
+/** No frame finished for this long while a render holds the slot reads as stalled, not as rendering normally. */
+const STALLED_MS = 10 * 60_000;
+
+function progressOf(home: string, render: Render, now = Date.now()): Progress {
   const ahead = holding;
   const behind = ahead !== null ? (ahead.project === render.project ? `waiting behind the ${ahead.name} effect's render` : `waiting behind ${ahead.title}'s render`) : "queued";
-  // One that gave its turn up says so (its chunks kept, it goes on from them): two renders taking turns read as stuck (#73).
-  const state = underWay(render) ? "rendering" : render.gaveWay !== undefined ? `gave way to ${render.gaveWay.to}, ${behind}` : behind;
+  let state: string;
+  let moving = false;
+  if (underWay(render)) {
+    if (render.placing === true || render.phase === "placing") state = "placing its rendered video in the edit";
+    else if (render.phase === "preparing" || render.frames === 0) state = "preparing (opening its pages and reading what it needs)";
+    else {
+      const still = render.progressedAt === undefined ? 0 : now - render.progressedAt;
+      state = still >= STALLED_MS ? `stalled: no frame finished for ${Math.round(still / 60_000)} min` : "rendering";
+      moving = still < STALLED_MS;
+    }
+  } else if (render.heldWhy !== undefined) {
+    // Memory or the machine's heavy-work budget, not an anonymous queue (#123): the hold says what ends it.
+    state = `held back: ${render.heldWhy}`;
+  } else if (render.gaveWay !== undefined) {
+    // One that gave its turn up says so (its chunks kept, it goes on from them): two renders taking turns read as stuck (#73).
+    state = `gave way to ${render.gaveWay.to}, ${behind}`;
+  } else {
+    state = render.phase === "preparing" ? "preparing (checking whether it is made already)" : behind;
+  }
   const out: Progress = { effect: render.name, state };
   if (render.frames > 0) {
     out.drawn = render.drawn;
     out.frames = render.frames;
-    const rate = drawRate(home, render);
-    if (rate !== null && rate > 0) out.eta_s = Math.round((render.frames - render.drawn) / rate);
+    // Time left only while frames are moving now: a queued or stalled render's old rate is not a wall-clock ETA (#123).
+    if (moving) {
+      const rate = drawRate(home, render, now);
+      if (rate !== null && rate > 0) out.eta_s = Math.round((render.frames - render.drawn) / rate);
+    }
   }
+  noteRenderHeavy(home, render, now);
   return out;
 }
 
@@ -4777,8 +4841,8 @@ export function stopKeeping(project: string): void {
 /** One graphic an export or share waits on, as `edit export --wait`, `edit wait review` and `edit jobs` say it (#73). */
 export interface Prerequisite {
   name: string;
-  /** rendering: holds the slot; gave way: had it and let it go at a chunk's end, its chunks kept; queued: never had it yet; held back: starts once what's beneath it lands. */
-  state: "done" | "rendering" | "gave way" | "queued" | "held back" | "failed" | "not started";
+  /** rendering/preparing/stalled: holds the slot; gave way: had it and let it go at a chunk's end, its chunks kept; queued: waiting; held back: starts once what holds it ends. */
+  state: "done" | "rendering" | "preparing" | "stalled" | "gave way" | "queued" | "held back" | "failed" | "not started";
   /** Why it isn't drawing now, in a few words (null while it draws or is done). */
   why: string | null;
   drawn: number;
@@ -4839,7 +4903,15 @@ export function graphicsWait(app: App, project: string, now = Date.now()): Graph
     const own = made >= 10 && spent >= 2_000 ? Math.round((made / (spent / 1000)) * 10) / 10 : null;
     const drawn = Math.min(render.drawn, frames);
     if (underWay(render)) {
-      graphics.push({ ...base, state: "rendering", why: null, drawn, fps: own });
+      const still = render.progressedAt === undefined ? 0 : now - render.progressedAt;
+      if (render.placing === true || render.phase === "placing") graphics.push({ ...base, state: "rendering", why: "placing its rendered video in the edit", drawn, fps: own });
+      else if (render.phase === "preparing" || render.frames === 0) graphics.push({ ...base, state: "preparing", why: "opening its pages and reading what it needs", drawn, fps: own });
+      else if (still >= STALLED_MS) graphics.push({ ...base, state: "stalled", why: `no frame finished for ${Math.round(still / 60_000)} min`, drawn, fps: own });
+      else graphics.push({ ...base, state: "rendering", why: null, drawn, fps: own });
+      continue;
+    }
+    if (render.heldWhy !== undefined) {
+      graphics.push({ ...base, state: "held back", why: render.heldWhy, drawn, fps: own });
       continue;
     }
     const ahead = holding === null ? null : holding.project === project ? `the ${holding.name} effect's render` : `${holding.title}'s render`;

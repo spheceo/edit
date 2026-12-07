@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { flags, table } from "../src/cli_client.ts";
-import { hostLine } from "../src/cli.ts";
+import { heavyLine, hostLine } from "../src/cli.ts";
 import { disableHost, enableHost, endOnce, envFileText, hostHooks, hostOn, keepOnPath, passedEnv, pathLine, plistText, service, staleUnit, startedBy, startedWords, startOnce, startService, stopService, unitOf, unitText } from "../src/host.ts";
 import { idOfLink, matchProjects, shortId } from "../src/short_id.ts";
 
@@ -270,4 +270,23 @@ test("the command's tables line up and its flags take values only where they sho
   expect(given.has("wait")).toBe(true);
   expect(given.has("f")).toBe(true);
   expect(given.get("wait")).toBeUndefined();
+});
+
+test("edit status's heavy-work line names the load, budget, competing jobs and memory-blocked agent turns", () => {
+  expect(
+    heavyLine({
+      budget: 2,
+      used: 3,
+      full: true,
+      entries: [
+        { kind: "agent", label: "agent turn on p1" },
+        { kind: "clean", label: "cleaning Case" },
+        { kind: "render", label: "rendering Case's lower third" },
+      ],
+      memoryWaits: ["p4"],
+      load: 24.2,
+      cores: 32,
+    }),
+  ).toBe("Heavy work: 3 of this machine's budget 2 · load 24.2/32 · agent turn on p1, cleaning Case, rendering Case's lower third · agent turns waiting for memory: p4");
+  expect(heavyLine({ budget: 2, used: 0, full: false, entries: [], memoryWaits: [], load: 1, cores: 32 })).toBeNull();
 });

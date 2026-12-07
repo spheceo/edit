@@ -25,6 +25,7 @@ import * as os from "node:os";
 
 import type { App } from "./app.ts";
 import { quietly, headroom } from "./headroom.ts";
+import * as scheduler from "./scheduler.ts";
 import { waitsNow } from "./turn_status.ts";
 
 const GB = 1e9;
@@ -77,7 +78,16 @@ export function takeSlot(app: App, project: string, cap = agentCap(), memory?: "
   const busy = all.filter((one) => !waitsNow(one) || !running.includes(one));
   const lent = all.length - busy.length;
   const why = slotWhy(busy, cap, memory) ?? (all.length >= cap * LENT_PER_SLOT ? `${all.length} agent turns running here, ${lent} of them waiting on renders: the most this machine runs at once` : null);
-  if (why !== null) return { why };
+  if (why !== null) {
+    // A memory refusal is the machine-wide scheduler's signal to hold background renders back (scheduler.ts): the
+    // waiting turn's next poll refreshes it, and its line names the heavy work it is behind with that work's ETA.
+    if (why.startsWith("memory is")) {
+      scheduler.noteAgentMemoryWait(project);
+      return { why: `${why}${scheduler.memoryWaitDetail(app.store?.home ?? null, running)}` };
+    }
+    return { why };
+  }
+  scheduler.clearAgentMemoryWait(project);
   const key = Symbol(project);
   taken.set(key, project);
   return { release: () => void taken.delete(key) };

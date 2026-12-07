@@ -40,6 +40,12 @@ export interface Asking {
    * (#73, Dec 4: nggty's court-e and court-h, every five minutes, beside another project's long-waiting renders).
    */
   order?: number;
+  /**
+   * Why the machine-wide scheduler keeps this render out of the slot now (memory short with an agent turn waiting,
+   * or the heavy-work budget full), or null. Urgent renders answer null. One holding the slot gives way at a chunk's
+   * end while this answers non-null.
+   */
+  heldBack?: () => string | null;
 }
 
 /** A render's turn with the slot. */
@@ -105,6 +111,11 @@ export class Turns {
     return this.line.length;
   }
 
+  /** Looks at the line again after a scheduler hold may have ended (memory freed, heavy work finished). */
+  poke(): void {
+    this.next();
+  }
+
   /**
    * 0: someone waits on it now (an export, a tool); 1: its project is being worked on here; 2: waiting longer than
    * `ageMs`; 3: the rest. One that's waited on goes before ones that are only old (Nov 27, mandalorian: with five
@@ -166,7 +177,8 @@ export class Turns {
     if (this.held !== null) return;
     this.dropStale();
     const now = this.hooks.now();
-    const waiter = this.best(this.line, now);
+    const eligible = this.line.filter((waiter) => waiter.asking.heldBack?.() == null);
+    const waiter = this.best(eligible, now);
     if (waiter === null) return;
     this.line.splice(this.line.indexOf(waiter), 1);
     const waited = now - waiter.since;
@@ -193,9 +205,12 @@ export class Turns {
   private shouldYield(held: Held): boolean {
     this.dropStale();
     const now = this.hooks.now();
+    // The machine's memory or heavy-work budget is needed elsewhere (scheduler.ts): give way at this chunk's end even
+    // when no other render is eligible yet, so the slot isn't taken straight back while the hold stands.
+    if (held.asking.heldBack?.() != null) return true;
     if (!held.asking.urgent() && this.line.some((waiter) => waiter.asking.project === held.asking.project && waiter.asking.urgent())) return true;
     const rival = this.best(
-      this.line.filter((waiter) => waiter.asking.project !== held.asking.project),
+      this.line.filter((waiter) => waiter.asking.project !== held.asking.project && waiter.asking.heldBack?.() == null),
       now,
     );
     if (rival === null) return false;

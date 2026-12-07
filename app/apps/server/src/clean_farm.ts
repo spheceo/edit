@@ -31,6 +31,7 @@ import {
   cleanFile,
   cleanPlayed,
   detectFile,
+  detectProjectMedia,
   localOriginalPath,
   readState,
   holdChunks,
@@ -139,6 +140,13 @@ export async function sendClean(
 
 /** serve.ts's resumer: a farm clean followed again after a restart; one here carried on as clean.ts `resumeHere` decides. */
 export function resume(app: App, job: jobs.Job): void {
+  // Detection has its own row (`clean:<project>:detect`, #98): start its scan again; files already detected answer from
+  // their saved state at once, so it carries on where the restart cut it off rather than becoming a removal clean.
+  if (job.key.endsWith(":detect")) {
+    if (app.store.get(job.project) === null) throw new jobs.Gone("the project is gone");
+    void detectProjectMedia(app, job.project).catch((error: unknown) => diag.warn("clean", `${job.project}: starting its detection again: ${diag.messageOf(error)}`));
+    return;
+  }
   if (typeof job.args.task !== "string") return resumeHere(app, job);
   if (app.store.get(job.project) === null) throw new jobs.Gone("the project is gone");
   follow(app, backendFor.make(app), job.key);

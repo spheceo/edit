@@ -121,7 +121,8 @@ export const COMMENTARY_TERMS = ["robbed", "robbery", "die", "dying", "death", "
  */
 export const HORROR_TERMS = [...COMMENTARY_TERMS, "died", "dies", "killed", "killing", "killer", "killers", "murdered", "murderer", "murders", "shooting", "shootings", "shooter", "tortured", "guns", "molest", "molested", "molester", "molestation", "raped", "raping", "sexually", "robber", "robbers"] as const;
 const starredTerm = (entry: string) => {
-  const term = entry.split("=")[0]!.trim(); return `${term} = ${term[0]}${"*".repeat(Math.max(0, term.length - 1))}`;
+  const term = entry.split("=")[0]!.trim();
+  return `${term} = ${starredInPlace(term)}`;
 };
 const commentaryTerms = [...HOUSE_TERMS, ...COMMENTARY_TERMS].map(starredTerm);
 const horrorTerms = [...HOUSE_TERMS, ...HORROR_TERMS].map(starredTerm);
@@ -498,6 +499,23 @@ function starred(word: string): string {
     .join("");
 }
 
+/** `written` starred word for word, every space and punctuation mark left where it is (word timings count words). */
+function starredInPlace(written: string): string {
+  const out: string[] = [];
+  let run = "";
+  for (const c of chars(written)) {
+    if (isAlphanumeric(c)) {
+      run += c;
+    } else {
+      out.push(...chars(starred(run)));
+      run = "";
+      out.push(c);
+    }
+  }
+  out.push(...chars(starred(run)));
+  return out.join("");
+}
+
 /** A word's set form in the case it was written: "Shit" → "S**t". */
 function inCase(display: string, written: string): string {
   const first = chars(written)[0];
@@ -571,20 +589,11 @@ export function star(text: string, found: Suggestion[], spare: readonly { term: 
         at = to;
         continue;
       }
-      if (suggestion.display !== null) {
+      if (suggestion.display !== null && splitWhitespace(inCase(suggestion.display, written)).length === splitWhitespace(written).length) {
         out.push(...chars(inCase(suggestion.display, written)));
       } else {
-        let run = "";
-        for (const c of chars(written)) {
-          if (isAlphanumeric(c)) {
-            run += c;
-          } else {
-            out.push(...chars(starred(run)));
-            run = "";
-            out.push(c);
-          }
-        }
-        out.push(...chars(starred(run)));
+        // A display that joins or drops words would part the text from its word_times: star in place instead.
+        out.push(...chars(starredInPlace(written)));
       }
       at = to;
     }
@@ -1684,7 +1693,9 @@ export function writeMutes(project: Project, mutes: ClipMutes): void {
  */
 export function timedWords(words: Word[], from: number, to: number): TimedWord[] {
   return words
-    .filter((word) => word.start >= from && word.end <= to + 0.05)
+    // Every word heard in the range counts, one crossing either edge included: dropping it parts the words on
+    // screen from the sound and shifts the words after it. Its own times stay the transcript's.
+    .filter((word) => word.end > from && word.start < to)
     .map((word) => {
       const longest = word.start * 1000.0 + longestMs(word.text);
       const timed: TimedWord = {

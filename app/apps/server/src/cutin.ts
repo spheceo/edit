@@ -7,6 +7,9 @@
 // store update, then optical flow for the shots that asked) is edit_tools.ts's.
 
 import { clipFrom } from "./clips.ts";
+import * as fs from "node:fs";
+import * as diag from "./diag.ts";
+import * as tools from "./tools.ts";
 import * as commentaryGraphics from "./commentary_graphics.ts";
 import * as screen from "./desktop_screen.ts";
 import * as framing from "./framing.ts";
@@ -197,6 +200,206 @@ const DISSOLVE = 12;
 
 /** The footage's zoom across a cut-in when nothing says otherwise: one slow push from the first frame to the last. */
 const PUSH: [number, number] = [1, 1.1];
+
+/** How much of a shot's opening is checked for a scene cut: a shorter flash is a glimpse of the shot before it. */
+export const OPENING_GLIMPSE_SECONDS = 0.5;
+/** Small greyscale frames the opening is compared as (the seats scan's shape, but every frame). */
+const OPENING_WIDE = 64;
+const OPENING_HIGH = 36;
+/** A jump between neighbouring frames this big (brightness removed) is a cut: seats.rs's threshold. */
+const OPENING_CUT = 0.16;
+/** ffmpeg's read of an opening is bounded: a cloud or drive path that can't answer never holds the edit up. */
+const OPENING_SCAN_TIMEOUT_MS = 8_000;
+
+function levelled(frame: Buffer, at: number, size: number): Float64Array {
+  const out = new Float64Array(size);
+  let mean = 0;
+  for (let index = 0; index < size; index++) mean += frame[at + index] ?? 0;
+  mean /= Math.max(size, 1);
+  for (let index = 0; index < size; index++) out[index] = (frame[at + index] ?? 0) - mean;
+  return out;
+}
+
+function frameDistance(a: Float64Array, b: Float64Array): number {
+  let total = 0;
+  for (let index = 0; index < a.length; index++) total += Math.abs(a[index]! - b[index]!);
+  return total / Math.max(a.length, 1) / 128.0;
+}
+
+/**
+ * The first scene cut inside the opening of `frames` (greyscale, OPENING_WIDE × OPENING_HIGH,
+ * `fps` a second), as seconds after the opening's first frame; null when the opening is one shot.
+ */
+export function openingSceneCutInFrames(frames: Buffer, fps: number, within = OPENING_GLIMPSE_SECONDS): number | null {
+  const size = OPENING_WIDE * OPENING_HIGH;
+  const count = Math.floor(frames.length / size);
+  let before: Float64Array | null = null;
+  for (let index = 0; index < count; index++) {
+    const now = levelled(frames, index * size, size);
+    if (before !== null && frameDistance(before, now) > OPENING_CUT) {
+      const at = index / Math.max(fps, 1);
+      if (at <= within + 1e-6) return at;
+      return null;
+    }
+    if (index / Math.max(fps, 1) > within + 1e-6) break;
+    before = now;
+  }
+  return null;
+}
+
+/** The media cache's record of opening scans (`opening-cuts-v1.json`): source opening start → cut seconds after it, or null. */
+type OpeningCache = Record<string, number | null>;
+const OPENING_CACHE_FILE = "opening-cuts-v1.json";
+
+function openingCache(path: string): [string, OpeningCache] | null {
+  const cache = tools.mediaCache(path);
+  if (cache === null) return null;
+  try {
+    const value = JSON.parse(fs.readFileSync(`${cache}/${OPENING_CACHE_FILE}`, "utf8")) as unknown;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return [`${cache}/${OPENING_CACHE_FILE}`, {}];
+    const out: OpeningCache = {};
+    for (const [key, cut] of Object.entries(value)) if (typeof cut === "number" || cut === null) out[key] = cut;
+    return [`${cache}/${OPENING_CACHE_FILE}`, out];
+  } catch {
+    return [`${cache}/${OPENING_CACHE_FILE}`, {}];
+  }
+}
+
+const openingKey = (start: number) => String(round(start * 1000) / 1000);
+
+/** The opening cut already found for `path` at `start` (the audit never scans), undefined when never scanned. */
+export function cachedOpeningSceneCut(path: string, start: number): number | null | undefined {
+  const cache = openingCache(path);
+  if (cache === null) return undefined;
+  const key = openingKey(start);
+  return Object.hasOwn(cache[1], key) ? cache[1][key]! : undefined;
+}
+
+function rememberOpeningSceneCut(path: string, start: number, cut: number | null): void {
+  const cache = openingCache(path);
+  if (cache === null) return;
+  const [file, all] = cache;
+  all[openingKey(start)] = cut;
+  try {
+    fs.mkdirSync(file.slice(0, file.lastIndexOf("/")), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(all));
+  } catch {
+    // Found again next time.
+  }
+}
+
+/** The local input an opening scan reads: the file itself when it is one, else the cached light preview; null when neither is here. */
+async function openingInput(path: string): Promise<string | null> {
+  const here = async (file: string) => {
+    try {
+      await fs.promises.access(file);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const preview = async () => {
+    const cache = tools.mediaCache(path);
+    const light = cache === null ? null : `${cache}/preview-light.mp4`;
+    return light !== null && (await here(light)) ? light : null;
+  };
+  if (/^https?:\/\//u.test(path)) return preview();
+  if (await here(path)) return path;
+  return preview();
+}
+
+/**
+ * The first scene cut inside `within` seconds after `start` in the video at `path` (seconds after `start`),
+ * null when there is none or the footage can't be read here. The answer is cached either way when a scan ran.
+ */
+export async function openingSceneCut(path: string, start: number, fps: number, within = OPENING_GLIMPSE_SECONDS): Promise<number | null> {
+  const cached = cachedOpeningSceneCut(path, start);
+  if (cached !== undefined) return cached;
+  const input = await openingInput(path);
+  if (input === null) return null;
+  const rate = Math.min(Math.max(fps > 0 ? fps : 30, 1), 60);
+  const seconds = within + 1.5 / rate;
+  let frames: Buffer;
+  try {
+    const out = await tools.run(
+      [
+        tools.ffmpeg(),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        fixed(Math.max(start, 0), 3),
+        "-i",
+        input,
+        "-map",
+        "0:v:0",
+        "-t",
+        fixed(seconds, 3),
+        "-vf",
+        `fps=${fixed(rate, 3)},scale=${OPENING_WIDE}:${OPENING_HIGH},format=gray`,
+        "-f",
+        "rawvideo",
+        "pipe:1",
+      ],
+      { timeoutMs: OPENING_SCAN_TIMEOUT_MS },
+    );
+    frames = Buffer.from(out);
+  } catch (error) {
+    diag.warn("cut-in", `opening scan of ${path} at ${fixed(start, 2)}s: ${diag.messageOf(error)}`);
+    return null;
+  }
+  const cut = openingSceneCutInFrames(frames, rate, within);
+  rememberOpeningSceneCut(path, start, cut);
+  return cut;
+}
+
+/**
+ * Trims B-roll shot openings past a scene cut in their first half second. `shots` are the tool or plan's raw
+ * objects; only video footage shots are touched, and a file that isn't local (or cached) is simply left as asked.
+ * Returns how many were trimmed.
+ */
+export async function trimOpeningGlimpses(project: Project, shots: unknown[], scan: typeof openingSceneCut = openingSceneCut): Promise<number> {
+  let trimmed = 0;
+  await Promise.all(
+    shots.map(async (value) => {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return;
+      const shot = value as { media?: unknown; source_in?: unknown; desktop?: unknown };
+      if (typeof shot.media !== "string" || typeof shot.source_in !== "number" || shot.desktop != null) return;
+      const media = mediaOf(project, shot.media);
+      if (media === undefined || media.kind !== "video") return;
+      const cut = await scan(media.path, shot.source_in, media.fps ?? 30);
+      if (cut !== null && cut > 0 && cut <= OPENING_GLIMPSE_SECONDS + 1e-6) {
+        shot.source_in = round((shot.source_in + cut + 1 / Math.max(media.fps ?? 30, 1)) * 1000) / 1000;
+        trimmed += 1;
+      }
+    }),
+  );
+  return trimmed;
+}
+
+/**
+ * The B-roll clips that open with a glimpse of another scene: a scene cut inside their first half second of source.
+ * Scans only openings not already cached (the scan is a few frames of one short stretch, and its answer is kept).
+ */
+export async function openingGlimpseIssues(project: Project, scan: typeof openingSceneCut = openingSceneCut): Promise<unknown[]> {
+  const out: unknown[] = [];
+  for (const clip of project.clips) {
+    if (clip.type !== "video" || !(clip.name ?? "").includes("B-roll")) continue;
+    const media = mediaOf(project, clip.media);
+    if (media === undefined || media.kind !== "video") continue;
+    const cut = await scan(media.path, clip.source_in, media.fps ?? 30);
+    if (cut === null || cut > OPENING_GLIMPSE_SECONDS + 1e-6) continue;
+    out.push({
+      kind: "broll_opening_glimpse",
+      clip: clip.id,
+      start: clip.start,
+      seconds: round(cut * 100) / 100,
+      source_in: clip.source_in,
+      fix: `start the shot after the scene cut ${fixed(cut, 2)}s into its source opening (cover_cut_in trims this itself); never leave a sub-${fixed(OPENING_GLIMPSE_SECONDS, 1)}s flash of the previous shot`,
+    });
+  }
+  return out;
+}
 
 export function cover(project: Project, given: Record<string, unknown>, art: screen.Art | null = null): [Record<string, unknown>, string[]] {
   let args: Args;

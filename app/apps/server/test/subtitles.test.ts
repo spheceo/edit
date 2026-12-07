@@ -27,6 +27,7 @@ import {
   beginRun,
   latestRun,
   suggestions,
+  timedWords,
   tokens,
   uncram,
   underFace,
@@ -466,6 +467,31 @@ test("mutes_house_words_and_stars_them", () => {
   expect(found.some((s) => s.term === "hit")).toBe(true);
   // Marc: shooting, killed, deadly and drugs are starred too, not only muted.
   expect(starText("Shooting him, they killed one: deadly drugs.", false)).toBe("S******* him, they k***** one: d***** d****.");
+});
+
+
+test("muted_words_at_a_clips_edge_are_never_dropped_or_retimed", () => {
+  const heard = timedWords(
+    [
+      { text: "well-rent", start: 0.9, end: 1.2, speaker: "a" },
+      { text: "lot", start: 1.25, end: 1.55, speaker: "a" },
+      { text: "next", start: 1.95, end: 2.2, speaker: "a" },
+    ],
+    1.0,
+    2.0,
+  );
+  expect(heard.map((one) => [one.text, one.start_ms, one.end_ms])).toEqual([
+    ["well-rent", 900.0, 1200.0],
+    ["lot", 1250.0, 1550.0],
+    ["next", 1950.0, 2200.0],
+  ]);
+});
+
+test("a_starred_phrase_keeps_every_word_in_place_for_word_times", () => {
+  const found = [{ term: "well-rent lot", display: "w************", word: 1, at_ms: 0, start_ms: 0, end_ms: 1 }];
+  const starred = star("the well-rent lot next door", found);
+  expect(starred).toBe("the w***-r*** l** next door");
+  expect(starred.split(/\s+/u)).toHaveLength("the well-rent lot next door".split(/\s+/u).length);
 });
 
 test("a_word_timed_as_an_instant_reaches_back", () => {

@@ -515,6 +515,13 @@ export function layOut(
         return anchor(face, "below", size, frame, gap);
       });
       points = faces.smooth(points);
+      // Smoothing must never pull a clamped point outside the safe area: the caption stays inside it for its whole span.
+      const margin = frame[1] * 0.04;
+      const inside = (value: number, low: number, high: number) => (low <= high ? clamp(value, low, high) : (low + high) / 2.0);
+      points = points.map(([x, y]) => [
+        inside(x, -frame[0] / 2.0 + size[0] / 2.0 + margin, frame[0] / 2.0 - size[0] / 2.0 - margin),
+        inside(y, -frame[1] / 2.0 + size[1] / 2.0 + margin, frame[1] / 2.0 - size[1] / 2.0 - margin),
+      ]);
       for (let index = 0; index < followed.length && index < points.length; index++) {
         const g = followed[index]!;
         const [x, y] = points[index]!;
@@ -576,6 +583,10 @@ export function speakerTrack(found: Map<number, Face[]>, indexes: number[], at: 
   return [];
 }
 
+/** A transform fixed for a caption, or the footage's transform at each source second. */
+type FramingAt = Transform | ((seconds: number) => Transform);
+const framingAt = (fit: FramingAt, seconds: number): Transform => (typeof fit === "function" ? fit(seconds) : fit);
+
 /**
  * The glimpses of a caption: at each sample of `indexes`, every face found
  * and the speaker's from `track`, in project pixels; `local` turns source
@@ -586,18 +597,19 @@ export function glimpses(
   indexes: number[],
   track: [number, Face][],
   media: [number, number],
-  fit: Transform,
+  fit: FramingAt,
   frame: [number, number],
   local: (seconds: number) => number,
 ): Glimpse[] {
   const faces = seams.faces;
-  const place = (face: Face) => faces.inFrame(media, fit, frame, face);
+  const place = (face: Face, seconds: number) => faces.inFrame(media, framingAt(fit, seconds), frame, face);
   return indexes.map((index) => {
+    const seconds = index / faces.RATE;
     const speaker = track.find(([at]) => at === index);
     return {
-      frame: local(index / faces.RATE),
-      faces: (found?.get(index) ?? []).map(place),
-      speaker: speaker === undefined ? null : place(speaker[1]),
+      frame: local(seconds),
+      faces: (found?.get(index) ?? []).map((face) => place(face, seconds)),
+      speaker: speaker === undefined ? null : place(speaker[1], seconds),
     };
   });
 }
@@ -693,14 +705,14 @@ export function followedGlimpses(
   found: Map<number, Face[]> | null,
   followed: [number, Face][],
   media: [number, number],
-  fit: Transform,
+  fit: FramingAt,
   frame: [number, number],
   local: (seconds: number) => number,
   length: number,
   fps: number,
 ): Glimpse[] {
   const faces = seams.faces;
-  const place = (face: Face) => faces.inFrame(media, fit, frame, face);
+  const place = (face: Face, seconds: number) => faces.inFrame(media, framingAt(fit, seconds), frame, face);
   const every = Math.max(1, Math.round((fps > 0 ? fps : 30) / FOLLOWED_RATE));
   const out: Glimpse[] = [];
   followed.forEach(([time, face], index) => {
@@ -708,7 +720,7 @@ export function followedGlimpses(
     const at = local(time);
     if (at < -1.0 || at > length + 1.0) return;
     const seenThen = found?.get(toI64(round(time * faces.RATE))) ?? [];
-    out.push({ frame: at, faces: seenThen.map(place), speaker: place(face) });
+    out.push({ frame: at, faces: seenThen.map((one) => place(one, time)), speaker: place(face, time) });
   });
   return out;
 }
@@ -1361,6 +1373,52 @@ async function limited<T, R>(items: T[], limit: number, work: (item: T) => Promi
   return out;
 }
 
+/**
+ * Holds a speaker through a continuous scene against diarisation's isolated flips. Lines on one footage
+ * clip are one scene for this purpose; a different voice has to hold for two lines or two seconds before
+ * it counts as a real speaker change (the line times are seconds), as does a change with a pause for an answer around it. A line held back takes the speaker's identity wholesale (voice,
+ * name, role and colour), never the colour alone. Returns how many lines moved back.
+ */
+export function holdSpeakerFlips(lines: Line[]): number {
+  let held = 0;
+  for (let index = 0; index < lines.length; index++) {
+    const first = lines[index]!;
+    if (first.voice === undefined || first.voice === null) continue;
+    let current = first;
+    let at = index + 1;
+    while (at < lines.length && lines[at]!.clip === first.clip) {
+      const next = lines[at]!;
+      if (next.voice === undefined || next.voice === null || next.voice === current.voice) {
+        if (next.voice === current.voice) current = next;
+        at += 1;
+        continue;
+      }
+      let end = at + 1;
+      while (end < lines.length && lines[end]!.clip === first.clip && lines[end]!.voice === next.voice) end += 1;
+      const realChange = end - at >= 2 || lineEnd(lines[end - 1]!) - lineStart(next) >= 2.0;
+      // A pause either side is audible evidence of an answer, not a flip inside one person's speech.
+      const beforeGap = lineStart(next) - lineEnd(current);
+      const after = lines[end];
+      const afterGap = after !== undefined && after.voice === current.voice ? lineStart(after) - lineEnd(lines[end - 1]!) : Infinity;
+      if (realChange || beforeGap > 0.5 || afterGap > 0.5) {
+        current = next;
+        at = end;
+        continue;
+      }
+      for (let flip = at; flip < end; flip++) {
+        lines[flip]!.voice = current.voice;
+        lines[flip]!.name = current.name;
+        lines[flip]!.role = current.role;
+        lines[flip]!.color = current.color;
+        held += 1;
+      }
+      at = end;
+    }
+    index = Math.max(index, at - 1);
+  }
+  return held;
+}
+
 /** Captions every line spoken in the footage between `from` and `to` (timeline frames). */
 export async function captionSpeakers(app: App, projectId: string, from: number, to: number): Promise<unknown> {
   const live = app.store.get(projectId);
@@ -1394,9 +1452,10 @@ export async function captionSpeakers(app: App, projectId: string, from: number,
         Math.abs(audio.source_in + ((at - audio.start) / fps) * audio.speed - said) < 0.5,
     );
   };
-  const lines = (await spokenLines(app, project, footage, from, to, false)).filter(
-    (line) => !throwaway(line) && !seams.subtitles.hiddenRole(line.role) && heard(line),
-  );
+  const spoken = await spokenLines(app, project, footage, from, to, false);
+  const beforeHold = new Map(spoken.map((line) => [line, { voice: line.voice, name: line.name, color: line.color, role: line.role, label: voiceLabel(line) }]));
+  holdSpeakerFlips(spoken);
+  const lines = spoken.filter((line) => !throwaway(line) && !seams.subtitles.hiddenRole(line.role) && heard(line));
   if (lines.length === 0) throw new Error("No speech in that part of the timeline (is the footage transcribed?).");
 
   // A still per line, for the model.
@@ -1438,7 +1497,9 @@ export async function captionSpeakers(app: App, projectId: string, from: number,
   for (const grabbed of await limited(grabs, 4, ([source, at, out]) => still(source, at, out))) {
     if (grabbed.status === "rejected") throw grabbed.reason;
   }
-  const voices = [...new Set(lines.map(voiceLabel))].sort(compareKeys);
+  // Voices diarisation flipped away from stay in the who's-who list: Claude can say when one is clearly
+  // the person on screen, which is the visual evidence that overrides the hold.
+  const voices = [...new Set([...lines.map(voiceLabel), ...lines.map((line) => beforeHold.get(line)?.label ?? voiceLabel(line))])].sort(compareKeys);
   const prompt = `Who's who: ${voices.join("; ")}.\n\nLines of the transcript, in order (line n [time on the timeline, who says it] text), each with its stills. The stills are attached in order of their numbers; each is a frame from while its line is said.\n\n${listing.join("\n")}`;
   // Claude looks at the stills.
   const answer = await askClaudeInstead(prompt, images, dir);
@@ -1472,6 +1533,23 @@ export async function captionSpeakers(app: App, projectId: string, from: number,
     /** The speaker followed frame by frame (source seconds), the tracker's path. */
     followed: [number, Face][];
     clear: boolean;
+  }
+  // A voice held through the scene goes back when the stills clearly show the flipped voice instead:
+  // that voice seen, the held voice never seen. Otherwise the continuous scene wins over diarisation's flip.
+  for (const line of lines) {
+    const before = beforeHold.get(line);
+    if (before === undefined || before.label === voiceLabel(line)) continue;
+    const n = lines.indexOf(line);
+    const entries = watched.lines.filter((said) => stills[said.n]?.line === n);
+    const originalSeen = entries.some((said) => said.people.some((person) => sameSpeaker(person.who, before.label)));
+    const held = [voiceLabel(line), line.name ?? "", line.voice ?? ""];
+    const heldSeen = entries.some((said) => said.people.some((person) => held.some((name) => sameSpeaker(person.who, name))));
+    if (originalSeen && !heldSeen) {
+      line.voice = before.voice;
+      line.name = before.name;
+      line.color = before.color;
+      line.role = before.role;
+    }
   }
   const plans: Plan[] = [];
   lines.forEach((line, n) => {
@@ -1698,7 +1776,7 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
   const framePx: [number, number] = [project.settings.width, project.settings.height];
   const frame: [number, number] = [framePx[0], framePx[1]];
   /** The footage under a caption: media path, size, transform, start, source in and speed. */
-  type Footage = [string, [number, number], Transform, number, number, number];
+  type Footage = [string, [number, number], Transform, number, number, number, VideoClip];
   interface Job {
     id: string;
     text: string;
@@ -1726,7 +1804,7 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
     if (picture !== null && picture.type === "video") {
       const media = mediaOf(project, picture.media);
       if (media !== undefined && media.kind === "video") {
-        footage = [media.path, [media.width, media.height], picture.transform, picture.start, picture.source_in, picture.speed];
+        footage = [media.path, [media.width, media.height], picture.transform, picture.start, picture.source_in, picture.speed, picture];
       }
     }
     let indexes: number[] = [];
@@ -1778,13 +1856,16 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
     // A caption by itself, unnamed, that sits on a face: moving it off is better than where it is.
     let onFace = false;
     if (job.footage !== null && found !== undefined) {
-      const [, media, fit, pictureStart, sourceIn, speed] = job.footage;
+      const [, media, baseFit, pictureStart, sourceIn, speed, shot] = job.footage;
       const toIndex = (frame: number) => toI64(round((sourceIn + ((frame - pictureStart) / fps) * speed) * faces.RATE));
-      // Project pixels from the frame's centre → shares of the picture.
-      const fitK = Math.min(frame[0] / Math.max(media[0], 1), frame[1] / Math.max(media[1], 1)) * f32(fit.scale);
+      const framing = (timelineFrame: number) => footageFraming(shot, baseFit, timelineFrame);
+      const middleFrame = job.start + Math.trunc((job.end - job.start) / 2);
+      const pointFit = framing(job.start);
+      // Project pixels from the frame's centre → shares of the picture, through the clip's framing at that frame.
+      const fitK = Math.min(frame[0] / Math.max(media[0], 1), frame[1] / Math.max(media[1], 1)) * f32(pointFit.scale);
       const share = (x: number, y: number): [number, number] => [
-        f32((x - f32(fit.x)) / fitK / Math.max(media[0], 1) + 0.5),
-        f32((y - f32(fit.y)) / fitK / Math.max(media[1], 1) + 0.5),
+        f32((x - f32(pointFit.x)) / fitK / Math.max(media[0], 1) + 0.5),
+        f32((y - f32(pointFit.y)) / fitK / Math.max(media[1], 1) + 0.5),
       ];
       if (asked.kind === "bottom") {
         why = "asked: bottom middle";
@@ -1798,7 +1879,7 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
         // The biggest face on that side of the frame; none: that side, low.
         const middle = toIndex(job.start + Math.trunc((job.end - job.start) / 2));
         const centre = (face: Face) => {
-          const box = faces.inFrame(media, fit, framePx, face);
+          const box = faces.inFrame(media, framing(middleFrame), framePx, face);
           return (box[0] + box[2]) / 2.0;
         };
         const area = (face: Face) => (face[2] - face[0]) * (face[3] - face[1]);
@@ -1817,7 +1898,7 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
           f32(nx + f32(f32(w) / 2.0)),
           f32(ny + f32(f32(h) / 2.0)),
         ];
-        const here: [Face, Face][] = (found.get(middle) ?? []).map((face) => [face, faces.inFrame(media, fit, framePx, face)]);
+        const here: [Face, Face][] = (found.get(middle) ?? []).map((face) => [face, faces.inFrame(media, framing(middleFrame), framePx, face)]);
         onFace = here.some(([, face]) => faces.overlap(area, face) > 0.0);
         let beside: [number, Face] | null = null;
         for (const [shareBox, face] of here) {
@@ -1852,19 +1933,21 @@ export async function placeCaptions(app: App, projectId: string, from: number, t
     let clear = faces.clearlyVisible(track, job.indexes.length);
     let glimpsed: Glimpse[] = [];
     if (job.footage !== null) {
-      const [path, media, fit, pictureStart, sourceIn, speed] = job.footage;
-      const local = (seconds: number) => pictureStart + ((seconds - sourceIn) / speed) * fps - job.start;
+      const [path, media, baseFit, pictureStart, sourceIn, speed, shot] = job.footage;
+      const timelineAt = (seconds: number) => pictureStart + ((seconds - sourceIn) / speed) * fps;
+      const local = (seconds: number) => timelineAt(seconds) - job.start;
+      const framing = (seconds: number) => footageFraming(shot, baseFit, timelineAt(seconds));
       // The face the detector found, followed frame by frame by the tracker between its sightings (captionSpeakers').
       const source = project.media.find((one) => one.path === path);
       const span: [number, number] = [sourceIn + ((job.start - pictureStart) / fps) * speed, sourceIn + ((job.end - pictureStart) / fps) * speed];
       const followed = source === undefined || track.length === 0 ? [] : await followSpeaker(app, source, span[0], span[1], track.map(([index, face]) => ({ at: index / faces.RATE, face })));
       if (followed.length > 0) {
         clear = clear || followedThrough(followed, span[0], span[1], source?.fps ?? fps);
-        glimpsed = followedGlimpses(found ?? null, followed, media, fit, framePx, local, job.end - job.start, source?.fps ?? fps);
+        glimpsed = followedGlimpses(found ?? null, followed, media, framing, framePx, local, job.end - job.start, source?.fps ?? fps);
       } else {
-        glimpsed = glimpses(found ?? null, job.indexes, track, media, fit, framePx, local);
+        glimpsed = glimpses(found ?? null, job.indexes, track, media, framing, framePx, local);
       }
-      if (source !== undefined) keepOffBurned(glimpsed, source, project.media, media, fit, framePx, span[0], span[1]);
+      if (source !== undefined) keepOffBurned(glimpsed, source, project.media, media, framing((span[0] + span[1]) / 2.0), framePx, span[0], span[1]);
     }
     if (pointed !== null) {
       // Still, under the point, clear of every face seen while it's up.

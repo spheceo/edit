@@ -657,6 +657,13 @@ async function applyEditPlan({ app, args, projectId }: ToolCall): Promise<Conten
   const project = current.project;
   timeProfileLines(app, project, operations);
   hearWords(app, project, operations);
+  await Promise.all(
+    operations.map(async (operation) => {
+      if (typeof operation !== "object" || operation === null) return;
+      const given = operation as { op?: unknown; shots?: unknown };
+      if (given.op === "cover_cut_in" && Array.isArray(given.shots)) await cutin.trimOpeningGlimpses(project, given.shots);
+    }),
+  );
   const [assets, house] = await planAssets(app, project, operations);
   const spans = clipSpans(project);
   const applied = diag.timeOn("agent", "plan: apply and validate", projectId, () =>
@@ -1029,6 +1036,7 @@ async function coverCutIn(call: ToolCall): Promise<Content[]> {
   // brought in first: the plan does that, as one plan of this one operation.
   const project = live(app, projectId).project;
   const shots = Array.isArray(args.shots) ? args.shots : [];
+  await cutin.trimOpeningGlimpses(project, shots);
   const screens = shots.some((shot) => {
     const given = typeof shot === "object" && shot !== null ? (shot as Record<string, unknown>) : {};
     return (typeof given.desktop === "object" && given.desktop !== null) || (typeof given.media === "string" && project.media.find((media) => media.id === given.media)?.kind === "image");
@@ -2577,6 +2585,8 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   await breathe();
   const silent = await silentSounds(app, project);
   await breathe();
+  const glimpse = await cutin.openingGlimpseIssues(project);
+  await breathe();
   audit.issues = editPlan.sortIssues([
     ...audit.issues,
     ...extra,
@@ -2585,6 +2595,7 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
     ...(picture.issues as Json[]),
     ...(levels.issues as Json[]),
     ...(silent as unknown as Json[]),
+    ...(glimpse as Json[]),
     ...(takeVoice.mismatches(project) as Json[]),
   ]);
   if (levels.pending > 0) audit.footage_level_pending = levels.pending;

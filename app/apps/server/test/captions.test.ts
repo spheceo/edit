@@ -15,6 +15,8 @@ import {
   followedGlimpses,
   followedThrough,
   followSpeaker,
+  glimpses,
+  holdSpeakerFlips,
   joinStrays,
   layOut,
   linesOf,
@@ -166,6 +168,68 @@ test("a_moving_speaker_is_followed_smoothly", () => {
   const [xs] = laid.keys!;
   // Smoothed: each step forward, no back-and-forth jitter.
   for (let i = 1; i < xs.length; i++) expect(xs[i]!.value).toBeGreaterThanOrEqual(xs[i - 1]!.value - 0.5);
+});
+
+
+test("a_mid-speech_diarisation_flip_keeps_the_scenes_speaker_and_colour", () => {
+  const said = (text: string, start: number, end: number, voice: string, name: string, color: string): Line => ({
+    clip: "f",
+    words: [{ text, start, end, speaker: voice }],
+    voice,
+    name,
+    color,
+    role: "witness",
+  });
+  const lines = [
+    said("Listen to me", 1.0, 1.4, "a", "Jane", "#111111"),
+    said("because this", 1.45, 1.9, "b", "Officer", "#222222"),
+    said("matters now", 1.95, 2.4, "a", "Jane", "#111111"),
+  ];
+  expect(holdSpeakerFlips(lines)).toBe(1);
+  expect(lines[1]).toMatchObject({ voice: "a", name: "Jane", color: "#111111" });
+
+  // A pause for an answer is evidence of a real speaker change, however short the answer is.
+  const answer = [
+    said("Stop moving now.", 1.0, 2.0, "a", "Officer", "#222222"),
+    said("Okay.", 3.0, 3.3, "b", "Jane", "#111111"),
+    said("Turn around.", 4.0, 4.5, "a", "Officer", "#222222"),
+  ];
+  expect(holdSpeakerFlips(answer)).toBe(0);
+  expect(answer[1]!.voice).toBe("b");
+});
+
+test("glimpses_put_faces_through_the_footages_transform_at_each_frame", () => {
+  const face: Face = [0.45, 0.45, 0.55, 0.55];
+  const found = new Map<number, Face[]>([
+    [0, [face]],
+    [1, [face]],
+  ]);
+  const fitting = (seconds: number): Transform => ({ x: seconds === 0 ? 0 : 100, y: 0, scale: seconds === 0 ? 1 : 2, rotation: 0 });
+  const out = glimpses(found, [0, 1], [], [1000, 1000], fitting, [1000, 1000], (seconds) => seconds * 30);
+  expect(out).toHaveLength(2);
+  const width = (box: Face) => box[2] - box[0];
+  expect(width(out[1]!.faces[0]!)).toBeCloseTo(width(out[0]!.faces[0]!) * 2, 3);
+  const centre = (box: Face) => (box[0] + box[2]) / 2;
+  expect(centre(out[1]!.faces[0]!) - centre(out[0]!.faces[0]!)).toBeCloseTo(100, 3);
+});
+
+test("a_followed_captions_keyframes_stay_inside_the_safe_area", () => {
+  const frame: [number, number] = [1920.0, 1080.0];
+  const style = captionStyle(1920, 1080);
+  const other: Face = [-900.0, -300.0, -760.0, -80.0];
+  const seen = Array.from({ length: 5 }, (_, i) => {
+    const x = 200 + i * 150;
+    const face: Face = [x, -300.0, x + 180.0, -80.0];
+    return glimpse(i * 15.0, [face, other], face);
+  });
+  const laid = layOut("a line that follows someone near the edge", style, frame, seen, true);
+  expect(laid.keys).not.toBeNull();
+  const width = laid.max_width;
+  const margin = frame[1] * 0.04;
+  for (const key of laid.keys![0]) {
+    expect(key.value + width / 2).toBeLessThanOrEqual(frame[0] / 2 - margin + 0.001);
+    expect(key.value - width / 2).toBeGreaterThanOrEqual(-frame[0] / 2 + margin - 0.001);
+  }
 });
 
 test("stretched_words_end_when_they_could_be_said", () => {

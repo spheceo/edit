@@ -30,10 +30,10 @@ export function unsided(clips: readonly Clip[], fps: number): Map<string, [numbe
   return out;
 }
 
-/** Measures a project's unsided sources and sets the side of their clips that need one. */
-export async function fix(app: App, project: string): Promise<void> {
+/** Measures a project's unsided sources and sets the side of their clips that need one; returns how many clips changed. */
+export async function fix(app: App, project: string): Promise<number> {
   const live = app.store.get(project);
-  if (live === null) return;
+  if (live === null) return 0;
   const fps = fpsOf(live.project);
   const sides = new Map<string, ears.Side>();
   for (const [mediaId, spans] of unsided(live.project.clips, fps)) {
@@ -48,7 +48,7 @@ export async function fix(app: App, project: string): Promise<void> {
       diag.warn("ears", `${project}: ${media.name}'s sides couldn't be measured: ${diag.messageOf(error)}`);
     }
   }
-  if (sides.size === 0) return;
+  if (sides.size === 0) return 0;
   const [, changed] = await app.store.update(project, "ears", (edited) => {
     let count = 0;
     for (const clip of edited.clips) {
@@ -61,6 +61,7 @@ export async function fix(app: App, project: string): Promise<void> {
     return count;
   });
   if (changed > 0) diag.info("ears", `${project}: ${changed} sound clip(s) put in both ears (${[...sides].map(([media, side]) => `${media} ${side}`).join(", ")})`);
+  return changed;
 }
 
 /** Puts an HQ project's sound in both ears whenever an agent's turn on it ends, one project at a time. */
@@ -69,6 +70,8 @@ export function start(app: App): void {
   app.store.subscribe((event) => {
     if (event.type !== "agent" || event.event !== "status" || event.running !== false || typeof event.project !== "string") return;
     const project = event.project.split("~")[0]!;
-    chain = chain.then(() => fix(app, project)).catch((error: unknown) => diag.warn("ears", `${project}: ${diag.messageOf(error)}`));
+    chain = chain.then(async () => {
+      await fix(app, project);
+    }).catch((error: unknown) => diag.warn("ears", `${project}: ${diag.messageOf(error)}`));
   });
 }

@@ -3,6 +3,12 @@
 
 export const INSTRUCTIONS = `Edit is a local video editor. Tools edit the project the user has open (pass project_id to target another). Changes appear live in their UI and are undoable there.
 
+Direct editing workflow (external MCP clients):
+- Call get_project_brief first to inherit the project's channel edit style, active add-ons, memories, skills, open notes, full operating instructions, and local effects_dir path (or invoke the edit_project MCP prompt).
+- Call get_edit_context for base_rev, tracks, media, script blocks, comments, and current audit issues, and read_skill for any channel skill you need.
+- Write custom HTML/JS effects inside effects_dir and register them with add_effect.
+- Call finish_edit when you finish so Edit runs stereo speech routing, house-word muting/starring, preview warming, and returns the final audit.
+
 Model (JSON):
 - settings: {width, height, fps, ntsc?}; ntsc means the rate is fps×1000/1001 (23.976, 29.97). Timeline times (clip.start, clip.duration, fade_in, fade_out, keyframe.frame) are integer FRAMES at that rate. source_in is SECONDS into the media.
 - tracks: video tracks composite in list order (first = bottom, label V1); audio tracks mix. A track holds non-overlapping clips. Video-type clips go on video tracks; audio clips on audio tracks. One video track may be the subtitles' own (subtitles: true): always the top video track, holding only subtitles (add_subtitles puts them there; new tracks go beneath it; tidy_tracks leaves it alone). Put nothing else on it.

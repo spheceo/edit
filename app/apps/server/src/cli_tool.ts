@@ -1,6 +1,10 @@
-// `edit tool`, `edit frame` and `edit sheet`: the agent's MCP tools from a shell, through this machine's running
-// Edit (its `/mcp`), for a person or an agent with no window (#27):
+// `edit tool`, `edit brief`, `edit finish`, `edit frame` and `edit sheet`: the agent's MCP tools from a shell,
+// through this machine's running Edit (its `/mcp`), for a person or an external agent (#27):
 //
+//   brief <id> [--skills]    the project's channel style, add-ons, memories, skills, open notes, effects_dir path,
+//                            and operating instructions (get_project_brief)
+//   finish <id>              run Edit's end-of-turn polish passes (stereo speech, house words, previews) and print
+//                            the final audit (finish_edit)
 //   tool --list              every tool and what it does (from this build's own list: no server needed), and the
 //                            commands that read what the teaching tools keep (edit chat, edit lessons, edit channel)
 //   tool <name> --help       its arguments, and an example call
@@ -44,6 +48,8 @@ export async function run(args: string[]): Promise<void> {
   const [command, ...rest] = args;
   const given = flags(rest);
   try {
+    if (command === "brief") return await brief(given);
+    if (command === "finish") return await finish(given);
     if (command === "frame") return await frame(given);
     if (command === "sheet") return await sheet(given);
     return await tool(given);
@@ -119,6 +125,8 @@ export function helpOf(one: Declared): string {
 }
 
 const TOOL_USAGE = "usage: edit tool <name> ['<json>'] [--project <id>] [-o <file>], edit tool <name> --help, or edit tool --list";
+const BRIEF_USAGE = "usage: edit brief <project> [--skills] [--json]";
+const FINISH_USAGE = "usage: edit finish <project> [--json]";
 const FRAME_USAGE = "usage: edit frame <project> <time> [--watermark] [-o <file>] (time: 12.5 seconds, 1:02.5, or 300f for a frame)";
 const SHEET_USAGE = "usage: edit sheet <project> <start> <end> [-n 12] [-o <file>] (seconds, or 1:02.5)";
 
@@ -155,6 +163,139 @@ async function tool(given: Flags): Promise<void> {
   const scope = given.get("project");
   const project = scope === undefined ? null : (await resolveProject(scope)).id;
   await call(given, name, args, project);
+}
+
+interface BriefPayload {
+  agent_running?: { since: string; why: string };
+  project: {
+    id: string;
+    short_id: string;
+    name: string;
+    style: string;
+    settings: { width: number; height: number; fps: number; ntsc?: boolean };
+    rev: number;
+  };
+  channel: { key: string; name: string; group: string | null } | null;
+  effects_dir: string;
+  open_notes: { id: string; status: string; frame: number; end_frame: number | null; text: string; by: string | null }[];
+  skills: { name: string; scope: string; note: string; text?: string }[];
+  instructions: string;
+  workflow: string[];
+}
+
+interface FinishPayload {
+  rev: number;
+  stereo_clips_fixed: number;
+  house_words: { narration: number; sound: number; starred: number; line: string } | null;
+  audit: { issues?: { kind?: string; detail?: string; at?: string }[]; audit_pending?: boolean; [key: string]: unknown };
+}
+
+/** Calls `name` on `/mcp` and returns its parsed JSON text payload, exiting 1 on refusal. */
+async function callJson<T>(name: string, args: Record<string, unknown>, project: string | null): Promise<{ data: T; extra: string[] }> {
+  const answer = await api<{ result?: { content?: Part[]; isError?: boolean }; error?: { message?: string } }>(
+    "POST",
+    `/mcp${project === null ? "" : `?project=${encodeURIComponent(project)}`}`,
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+  );
+  if (answer.error !== undefined) throw new Error(answer.error.message ?? "the tool call failed");
+  const result = answer.result ?? {};
+  const texts = (result.content ?? []).filter((part) => part.type === "text").map((part) => part.text ?? "");
+  if (result.isError === true) {
+    console.error(texts.at(-1) ?? `${name} failed`);
+    process.exit(1);
+  }
+  const first = texts[0];
+  if (first === undefined) throw new Error(`${name} returned no content`);
+  return { data: JSON.parse(first) as T, extra: texts.slice(1) };
+}
+
+/** Human- and agent-readable output for `edit brief <project>`. */
+export function formatBrief(brief: BriefPayload): string {
+  const lines: string[] = [
+    `# Edit Project Brief: ${brief.project.name}`,
+    `Project: ${brief.project.id} (${brief.project.short_id}) · rev ${brief.project.rev} · ${brief.project.settings.width}x${brief.project.settings.height}`,
+    ...(brief.channel === null
+      ? ["Channel: none (unassigned project)"]
+      : [`Channel: ${brief.channel.name} (${brief.channel.key}${brief.channel.group ? `, group ${brief.channel.group}` : ""})`]),
+    `Effects directory: ${brief.effects_dir}`,
+  ];
+  if (brief.agent_running !== undefined) {
+    lines.push(`Warning: Edit's own agent is running on this project (${brief.agent_running.why}, since ${brief.agent_running.since}).`);
+  }
+  if (brief.open_notes.length > 0) {
+    lines.push("", "## Open In-App Notes");
+    for (const note of brief.open_notes) {
+      const span = note.end_frame !== null ? `${note.frame}–${note.end_frame}f` : `${note.frame}f`;
+      lines.push(`- [${note.id}] (${note.status}, ${span}${note.by ? `, ${note.by}` : ""}): ${note.text}`);
+    }
+  }
+  lines.push("", brief.instructions);
+  const fullSkills = brief.skills.filter((skill) => typeof skill.text === "string" && skill.text !== "");
+  if (fullSkills.length > 0) {
+    lines.push("", "## Channel Skills (full text)");
+    for (const skill of fullSkills) {
+      lines.push("", `### ${skill.name} (${skill.scope})`, skill.text!);
+    }
+  }
+  lines.push("", "## Workflow", ...brief.workflow);
+  return lines.join("\n");
+}
+
+/** `edit brief <id> [--skills]`. */
+async function brief(given: Flags): Promise<void> {
+  if (wantHelp(given)) {
+    console.log(BRIEF_USAGE);
+    return;
+  }
+  checkFlags(given, ["skills"], BRIEF_USAGE);
+  const [query] = given.rest;
+  if (query === undefined) throw new Error(BRIEF_USAGE);
+  const { id } = await resolveProject(query);
+  const { data } = await callJson<BriefPayload>(
+    "get_project_brief",
+    { project_id: id, ...(given.has("skills") ? { include_skills: true } : {}) },
+    null,
+  );
+  if (given.json) console.log(JSON.stringify(data, null, 2));
+  else console.log(formatBrief(data));
+}
+
+/** Human-readable output for `edit finish <project>`. */
+export function formatFinish(projectId: string, finish: FinishPayload): string {
+  const issues = Array.isArray(finish.audit?.issues) ? finish.audit.issues : [];
+  const auditLine =
+    finish.audit?.audit_pending === true
+      ? `pending (${issues.length} issue(s) so far)`
+      : issues.length === 0
+        ? "clean"
+        : `${issues.length} issue(s) remaining`;
+  const lines = [
+    `Finished ${projectId} (rev ${finish.rev})`,
+    `- Stereo speech routing: ${finish.stereo_clips_fixed === 0 ? "no changes" : `${finish.stereo_clips_fixed} clip(s) fixed`}`,
+    `- House words: ${finish.house_words === null ? "no changes" : finish.house_words.line}`,
+    `- Audit: ${auditLine}`,
+  ];
+  for (const issue of issues.slice(0, 10)) {
+    const label = [issue.kind, issue.at].filter((one) => typeof one === "string" && one !== "").join(" @ ");
+    lines.push(`  - ${label === "" ? "" : `${label}: `}${issue.detail ?? JSON.stringify(issue)}`);
+  }
+  if (issues.length > 10) lines.push(`  … and ${issues.length - 10} more (--json for full audit)`);
+  return lines.join("\n");
+}
+
+/** `edit finish <id>`. */
+async function finish(given: Flags): Promise<void> {
+  if (wantHelp(given)) {
+    console.log(FINISH_USAGE);
+    return;
+  }
+  checkFlags(given, [], FINISH_USAGE);
+  const [query] = given.rest;
+  if (query === undefined) throw new Error(FINISH_USAGE);
+  const { id } = await resolveProject(query);
+  const { data, extra } = await callJson<FinishPayload>("finish_edit", { project_id: id }, null);
+  if (given.json) console.log(JSON.stringify(data, null, 2));
+  else console.log([formatFinish(id, data), ...extra].join("\n"));
 }
 
 /** `edit frame <id> <time>`. */

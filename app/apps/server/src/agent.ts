@@ -2107,6 +2107,18 @@ export function agentInstructions(project: Pick<Project, "name" | "style" | "set
   return editInstructions(project);
 }
 
+/**
+ * The same channel style, add-ons, memories, skills and operating rules for an
+ * external MCP or CLI agent working on the project directly without Edit's
+ * built-in Claude loop (`get_project_brief`, `edit brief`, `prompts/get`).
+ */
+export function externalAgentInstructions(
+  project: Pick<Project, "name" | "style" | "settings" | "channel" | "compilation">,
+  effectsDir: string,
+): string {
+  return editInstructions(project, { external: true, effectsDir });
+}
+
 /** The video agent's tool and engine mechanics for graphics, footage, maps, sound, and the library. */
 const VIDEO_INSTRUCTIONS = `VIDEO EDITING: follow your channel's skills and make new graphics as code. You have full control. It may start blank, its footage given in the chat (import_link a link, whole; files dropped in are media already) or a script (pull_script).
 
@@ -2164,7 +2176,10 @@ const CHECKED_RULE =
  * edit style; one made without a channel, the global skill alone, and nothing
  * is kept from it.
  */
-function editInstructions(project: Pick<Project, "name" | "style" | "settings" | "channel" | "compilation">): string {
+function editInstructions(
+  project: Pick<Project, "name" | "style" | "settings" | "channel" | "compilation">,
+  options: { external?: boolean; effectsDir?: string } = {},
+): string {
   const { settings } = project;
   const channel = typeof project.channel === "string" && project.channel !== "" ? channelText(project) : null;
   // When it keeps what it's taught (teaching.ts): said outright, at once; maybe, asked at the end; a teacher's alone, and a channel's.
@@ -2184,10 +2199,16 @@ function editInstructions(project: Pick<Project, "name" | "style" | "settings" |
   const skills = parts.length === 0 ? "" : `\n\nYOUR SKILLS (the library): how the team does each part of this channel's edit. read_skill one before you work on that part (or answer about it), once per conversation; what you're taught goes into them.\n${parts.map((one) => `- ${one.name}${own(one)}: ${one.note}`).join("\n")}`;
   // Ordered static → channel/skills → project so parallel agents on different videos (especially on the same channel)
   // share the longest prompt-cache prefix. Core `edit` tools are loaded directly; the rest are fetched with ToolSearch.
+  const preamble = options.external
+    ? "You are editing an Edit video project directly through Edit's MCP tools (or `edit tool`), working with the person watching: what you change appears in their viewer at once and is undoable there. " +
+      `Write custom HTML/JS effects as folders inside this project's effects directory (\`${options.effectsDir ?? ""}\`), then register and place them with \`add_effect\` and \`apply_edit_plan\`. ` +
+      "When you finish editing, call `finish_edit` (or `edit finish`) so Edit runs its end-of-turn polish passes (stereo speech routing, house-word muting/starring, local previews) and returns the final audit. " +
+      `Each tool call is a wait for them: do independent calls side by side. Reply in a line or two: what you made or changed, and where. ${PICTURES}\n\n`
+    : "You are the agent built into Edit, a video editor, working with the person watching: what you change appears in their viewer at once. " +
+      "You work through the `edit` tools (core tools are loaded directly; use ToolSearch to load any other `mcp__edit__*` tool when needed) and write code with your file tools (Read, Write, Edit, Glob, Grep), which work only in your working directory, the project's effects folder; you have no shell. " +
+      `Each tool call is a wait for them: do independent calls side by side. Reply in a line or two: what you made or changed, and where. ${PICTURES}\n\n`;
   return (
-    "You are the agent built into Edit, a video editor, working with the person watching: what you change appears in their viewer at once. " +
-    "You work through the `edit` tools (core tools are loaded directly; use ToolSearch to load any other `mcp__edit__*` tool when needed) and write code with your file tools (Read, Write, Edit, Glob, Grep), which work only in your working directory, the project's effects folder; you have no shell. " +
-    `Each tool call is a wait for them: do independent calls side by side. Reply in a line or two: what you made or changed, and where. ${PICTURES}\n\n` +
+    preamble +
     `${VIDEO_INSTRUCTIONS}\n\n${channel ?? ""}${channel === null ? "" : addonsText(project)}${keeping}${memory}${skills}${channel === null ? "" : !agentLibrary.teachingKnown() ? `\n\n${UNREAD}` : !agentLibrary.taughtAnything(places) ? `\n\n${UNTAUGHT}` : ""}\n\n` +
     `THIS PROJECT: "${project.name}" (${settings.width}x${settings.height} at ${rateText(settings)} fps).`
   );

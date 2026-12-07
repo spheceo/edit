@@ -36,6 +36,38 @@
     "name": "other_projects"
   },
   {
+    "description": "Start an external agent session here: returns the project's channel edit style, active add-ons, memories, skills (summaries by default; include_skills: true for full text), open in-app notes, the local effects_dir path where custom HTML/JS effects live, and the full operating instructions that Edit's built-in agent receives.",
+    "inputSchema": {
+      "properties": {
+        "include_skills": {
+          "description": "Include the full text of every channel skill instead of summaries only (default false; use read_skill to load one at a time).",
+          "type": "boolean"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "get_project_brief"
+  },
+  {
+    "description": "Run Edit's end-of-turn polish passes on the project (route one-sided speech to both ears, mute house words in footage/narration and star them on screen, warm local previews) and return the final mechanical audit. Call once when finishing an editing session from an external MCP client or CLI.",
+    "inputSchema": {
+      "properties": {
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "finish_edit"
+  },
+  {
     "description": "Start here, once per stage: the revision (base_rev), sections, tracks, media, cut-ins' narration with word timings (word@seconds), footage blocks with notes, script_comments (each at a frame), speaker line counts, mechanical issues, and the clips a line each (id, track, type, [start,end) frames, media@source seconds, text, keyframed params). Subtitles are only counted. section (intro, story = between intro and outro, outro) or start/end (seconds) narrow everything to that span; clip_ids returns those clips in full (keyframes too). include_transcript adds the span's cached speech. Never needs get_project. Issues alike but for where they are come as one row with their count. To an outside MCP client, agent_running {since, why} says Edit's own agent is working on the project now (its other tools' answers end with it too).",
     "inputSchema": {
       "properties": {

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { respond } from "../src/http/server.ts";
-import { dispatch, ADDON_TOOLS, INSTRUCTIONS, registerTool, targetProject, text, toolReference, TOOLS, toolsFor } from "../src/mcp/index.ts";
+import { allTools, dispatch, ADDON_TOOLS, INSTRUCTIONS, registerTool, targetProject, text, toolReference, TOOLS, toolsFor } from "../src/mcp/index.ts";
 import { CORE_TOOLS, handlerFor, unregisterTool, unregistered } from "../src/mcp/registry.ts";
 import { buildRouter } from "../src/routes.ts";
 import { stableStringify } from "../src/stable.ts";
@@ -65,7 +65,7 @@ test("JSON-RPC: initialize, ping, tools/list, notifications and unknown methods"
     };
     expect(init.result.protocolVersion).toBe("2025-03-26");
     expect(init.result.serverInfo.name).toBe("edit");
-    expect(init.result.capabilities).toEqual({ tools: { listChanged: false } });
+    expect(init.result.capabilities).toEqual({ tools: { listChanged: false }, prompts: { listChanged: false } });
     expect(init.result.instructions).toBe(INSTRUCTIONS);
     const old = (await dispatch(app, { id: 2, method: "initialize", params: { protocolVersion: "1999-01-01" } }, null)) as {
       result: { protocolVersion: string };
@@ -79,7 +79,14 @@ test("JSON-RPC: initialize, ping, tools/list, notifications and unknown methods"
       error: { code: -32601, message: "unknown method resources/list" },
     });
     const listed = (await dispatch(app, { id: 4, method: "tools/list" }, null)) as { result: { tools: unknown[] } };
-    expect(listed.result.tools).toEqual(toolsFor());
+    expect(listed.result.tools).toEqual(allTools());
+    const prompts = (await dispatch(app, { id: 5, method: "prompts/list" }, null)) as { result: { prompts: { name: string }[] } };
+    expect(prompts.result.prompts.map((one) => one.name)).toEqual(["edit_project"]);
+    expect(await dispatch(app, { id: 6, method: "prompts/get", params: { name: "nope" } }, null)).toEqual({
+      jsonrpc: "2.0",
+      id: 6,
+      error: { code: -32602, message: "unknown prompt nope" },
+    });
   } finally {
     cleanup();
   }

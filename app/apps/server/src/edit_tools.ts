@@ -13,8 +13,13 @@ import { cleanedInfo } from "./music_removed.ts";
 import type { Measured } from "./graphics.ts";
 
 import type { App } from "./app.ts";
+import * as agentLibrary from "./agent_library.ts";
 import * as channelMarks from "./channel_marks.ts";
 import * as channels from "./channels.ts";
+import * as cloud from "./cloud.ts";
+import * as editNotes from "./edit_notes.ts";
+import * as houseWordsPass from "./house_words_pass.ts";
+import * as stereoPass from "./stereo_pass.ts";
 import { clipFrom, keyframesFrom } from "./clips.ts";
 import * as cutin from "./cutin.ts";
 import * as commentaryAudit from "./commentary_audit.ts";
@@ -289,6 +294,8 @@ function imageContent(picture: EncodedImage, caption: string): Content[] {
 // Registration
 
 const TOOLS: [string, (call: ToolCall) => Promise<Content[]> | Content[]][] = [
+  ["get_project_brief", getProjectBrief],
+  ["finish_edit", finishEdit],
   ["get_edit_context", getEditContext],
   ["apply_edit_plan", applyEditPlan],
   ["review_edit", reviewEdit],
@@ -331,6 +338,181 @@ export const EDITING_TOOLS = TOOLS.map(([name]) => name);
 
 // ---------------------------------------------------------------------------
 // The tools
+
+export interface ProjectBrief {
+  project: {
+    id: string;
+    short_id: string;
+    name: string;
+    style: string;
+    settings: Project["settings"];
+    rev: number;
+  };
+  channel: {
+    key: string;
+    name: string;
+    group: string | null;
+  } | null;
+  effects_dir: string;
+  addons: { name: addons.Name; title: string; description: string }[];
+  memories: { name: string; scope: "global" | "channel" | "group"; text: string }[];
+  skills: { name: string; scope: "global" | "channel" | "group"; note: string; text?: string }[];
+  open_notes: {
+    id: string;
+    status: string;
+    frame: number;
+    end_frame: number | null;
+    text: string;
+    by: string | null;
+  }[];
+  instructions: string;
+  workflow: string[];
+}
+
+/**
+ * Assembles the full operating brief for an external MCP or CLI agent working
+ * directly on `projectId`: channel edit style, active add-ons, memories, skills,
+ * open in-app notes, the watched `effects_dir`, and the same operating
+ * instructions Edit's built-in agent receives.
+ */
+export async function buildProjectBrief(app: App, projectId: string, includeSkills = false): Promise<ProjectBrief> {
+  await addons.ready(undefined, projectId);
+  const current = live(app, projectId);
+  const { project } = current;
+  const effectsDir = effectRenders.workshop(app.store, projectId);
+  const channelKey = typeof project.channel === "string" && project.channel !== "" ? project.channel : null;
+  const foundChannel = channelKey === null ? null : channels.channelOf(project);
+  const group = channelKey === null ? null : channels.groupOf(channelKey);
+  const channel =
+    channelKey === null
+      ? null
+      : {
+          key: channelKey,
+          name: foundChannel === null ? channelKey : foundChannel.title,
+          group: group?.key ?? null,
+        };
+  const places = channels.placesOfProject(project);
+  const known = agentLibrary.memories(places);
+  const scopeOf = (one: agentLibrary.Skill): "global" | "channel" | "group" => {
+    if (one.name === agentLibrary.GLOBAL) return "global";
+    if (places === null) return "global";
+    if (places.length > 1) return agentLibrary.ownPlaceOf(one.key ?? "") === places[0] ? "channel" : "group";
+    return "channel";
+  };
+  const memories = known
+    .filter((one) => one.note === undefined)
+    .map((one) => ({ name: one.name, scope: scopeOf(one), text: one.text }));
+  const skills = known
+    .filter((one) => one.note !== undefined)
+    .map((one) => ({
+      name: one.name,
+      scope: scopeOf(one),
+      note: one.note!,
+      ...(includeSkills ? { text: one.text } : {}),
+    }));
+  const activeAddons = addons.NAMES.filter((name) => addons.has(project, name)).map((name) => ({
+    name,
+    title: addons.CATALOGUE[name].title,
+    description: addons.CATALOGUE[name].description,
+  }));
+  let openNotes: ProjectBrief["open_notes"] = [];
+  if (cloud.enabled()) {
+    try {
+      const listed = await editNotes.list(app, projectId);
+      openNotes = listed
+        .filter((note) => note.status !== "done")
+        .map((note) => ({
+          id: `${editNotes.PREFIX}${note.id}`,
+          status: note.status,
+          frame: note.now,
+          end_frame: note.nowEnd,
+          text: note.text,
+          by: note.by?.name ?? null,
+        }));
+    } catch (error) {
+      diag.warn("brief", `${projectId}: couldn't read open notes: ${diag.messageOf(error)}`);
+    }
+  }
+  const { externalAgentInstructions } = await import("./agent.ts");
+  return {
+    project: {
+      id: project.id,
+      short_id: shortId(project.id),
+      name: project.name,
+      style: project.style,
+      settings: project.settings,
+      rev: current.rev,
+    },
+    channel,
+    effects_dir: effectsDir,
+    addons: activeAddons,
+    memories,
+    skills,
+    open_notes: openNotes,
+    instructions: externalAgentInstructions(project, effectsDir),
+    workflow: [
+      "1. Call get_edit_context to inspect base_rev, tracks, media, script blocks, script comments, and current audit issues.",
+      "2. Call read_skill for any channel skill relevant to the part of the edit you are about to work on (or pass include_skills: true to get_project_brief).",
+      "3. Make timeline edits with apply_edit_plan, add_effect (after writing <name>/scene.html inside effects_dir), update_clips, and specialized tools.",
+      "4. Inspect frames with render_frame, contact_sheet, or look_at_effect after changes.",
+      "5. Call finish_edit when done so Edit runs stereo speech routing, house-word muting/starring, local preview warming, and returns the final mechanical audit.",
+    ],
+  };
+}
+
+/** Human- and agent-readable markdown rendering of a `ProjectBrief` (used by MCP `prompts/get` and `edit brief`). */
+export function formatProjectBrief(brief: ProjectBrief): string {
+  const lines: string[] = [
+    `# Edit Project Brief: ${brief.project.name}`,
+    `Project: ${brief.project.id} (${brief.project.short_id}) · rev ${brief.project.rev} · ${brief.project.settings.width}x${brief.project.settings.height}`,
+    ...(brief.channel === null
+      ? ["Channel: none (unassigned project)"]
+      : [`Channel: ${brief.channel.name} (${brief.channel.key}${brief.channel.group ? `, group ${brief.channel.group}` : ""})`]),
+    `Effects directory: ${brief.effects_dir}`,
+  ];
+  if (brief.open_notes.length > 0) {
+    lines.push("", "## Open In-App Notes");
+    for (const note of brief.open_notes) {
+      const span = note.end_frame !== null ? `${note.frame}–${note.end_frame}f` : `${note.frame}f`;
+      lines.push(`- [${note.id}] (${note.status}, ${span}${note.by ? `, ${note.by}` : ""}): ${note.text}`);
+    }
+  }
+  lines.push("", brief.instructions);
+  const fullSkills = brief.skills.filter((skill) => typeof skill.text === "string" && skill.text !== "");
+  if (fullSkills.length > 0) {
+    lines.push("", "## Channel Skills (full text)");
+    for (const skill of fullSkills) {
+      lines.push("", `### ${skill.name} (${skill.scope})`, skill.text!);
+    }
+  }
+  lines.push("", "## Workflow", ...brief.workflow);
+  return lines.join("\n");
+}
+
+async function getProjectBrief({ app, args, projectId, caller }: ToolCall): Promise<Content[]> {
+  const includeSkills = args.include_skills === true;
+  const brief = await buildProjectBrief(app, projectId, includeSkills);
+  const running = caller?.inApp === false ? agentRunning(app, projectId) : null;
+  return text(stableStringify(running === null ? brief : { agent_running: running, ...brief }));
+}
+
+async function finishEdit({ app, projectId }: ToolCall): Promise<Content[]> {
+  const current = live(app, projectId);
+  await addons.ready(current.project, projectId);
+  const stereoClipsFixed = await stereoPass.fix(app, projectId);
+  const passed = await houseWordsPass.pass(app, projectId);
+  const latest = live(app, projectId);
+  localPreviews.fetchAll(app.store.cacheDir(), latest.project);
+  const audit = await auditedGently(app, latest.project, latest.rev);
+  return text(
+    stableStringify({
+      rev: latest.rev,
+      stereo_clips_fixed: stereoClipsFixed,
+      house_words: passed === null ? null : { ...passed, line: houseWordsPass.line(passed) },
+      audit,
+    }),
+  );
+}
 
 /** Projects whose edit context an agent has asked for since the server started. */
 

@@ -159,6 +159,11 @@ USAGE
   edit cache clean [--project <id>] [--older-than 7d]
                           Free what's safe now (and say why the rest stays); one project's copies; or
                           what wasn't opened here in 7 days
+  edit brief <id> [--skills]
+                          Print the project's channel style, add-ons, memories, skills, open notes,
+                          effects folder path, and full editing instructions for an external agent
+  edit finish <id>        Run Edit's end-of-turn polish passes (stereo speech, house words, previews)
+                          and print the final audit
   edit tool <name> ['<json>'] [--project <id>] [-o <file|dir/>]
                           Run one of the agent's MCP tools through the running Edit; a picture it
                           answers is a file (its path printed: the cache's, or -o's)
@@ -200,8 +205,9 @@ USAGE
       Serve the editor in this terminal. Binds 127.0.0.1 only.
       Open http://localhost:7700 (WebGPU needs localhost or HTTPS; for other
       devices use \`tailscale serve --bg http://127.0.0.1:7700\`).
-  edit mcp
-      Print how to connect Codex / Claude Code to the editor.
+  edit mcp [--project <id>]
+      Print how to connect Codex / Claude Code / another MCP client to the editor
+      (--project pins the URL to one project).
   edit cloud [url | put | get | head | ls | rm | convex] …
       Try Edit's cloud storage (R2) and Convex through the relay by hand;
       \`edit cloud help\` says more.
@@ -241,14 +247,17 @@ ENV
               a Google sign-in that can read the team's sound library in Drive
 `;
 
-export function mcpText(port: string): string {
-  return `Start the editor with \`edit serve\`, then register it once:
+export function mcpText(port: string, project?: { id: string; name?: string } | null): string {
+  const url = project ? `http://127.0.0.1:${port}/mcp?project=${encodeURIComponent(project.id)}` : `http://127.0.0.1:${port}/mcp`;
+  const scopeNote = project ? ` (pinned to ${project.name ? `"${project.name}" (${project.id})` : project.id})` : "";
+  return `Start the editor with \`edit serve\`, then register it once${scopeNote}:
 
-  claude mcp add --transport http edit http://127.0.0.1:${port}/mcp
-  codex mcp add edit --url http://127.0.0.1:${port}/mcp
+  claude mcp add --transport http edit ${url}
+  codex mcp add edit --url ${url}
 
-Agents then see tools like get_project, add_text, update_clip, set_keyframes,
-render_frame and contact_sheet, and their edits appear live in the open project.`;
+Start an external agent session with \`get_project_brief\` (or \`edit brief <id>\` / the \`edit_project\` prompt)
+to inherit the channel's lessons, add-ons, memories, skills and effects folder, then call \`finish_edit\`
+(or \`edit finish <id>\`) when done. Edits appear live in the open project.`;
 }
 
 /**
@@ -318,9 +327,21 @@ export async function main(args: string[]): Promise<void> {
     case "app":
       await app(home(), port());
       return;
-    case "mcp":
-      console.log(mcpText(flag("--port") ?? String(DEFAULT_PORT)));
+    case "mcp": {
+      const given = flags(args.slice(1));
+      const scope = given.get("project");
+      if (scope !== undefined) {
+        try {
+          const resolved = await resolveProject(scope);
+          console.log(mcpText(String(port()), resolved));
+        } catch (error) {
+          fail(diag.messageOf(error));
+        }
+      } else {
+        console.log(mcpText(flag("--port") ?? String(DEFAULT_PORT)));
+      }
       return;
+    }
     case "launcher": {
       keepLauncher();
       const did = keepOnPath();
@@ -418,7 +439,7 @@ export async function main(args: string[]): Promise<void> {
       }
       return;
     // Commands of their own files, one line each: case "<name>": await (await import("./cli_<file>.ts")).run(args.slice(1)); return;
-    case "tool": case "frame": case "sheet": await (await import("./cli_tool.ts")).run(args); return;
+    case "brief": case "finish": case "tool": case "frame": case "sheet": await (await import("./cli_tool.ts")).run(args); return;
     case "frames": case "clip": await (await import("./cli_make.ts")).run(args); return;
     case "thumbs": case "thumb": await (await import("./cli_thumbs.ts")).run(args); return;
     case "ideas": case "idea": await (await import("./cli_ideas.ts")).run(args); return;
@@ -448,7 +469,7 @@ export async function main(args: string[]): Promise<void> {
  */
 export function startsServer(command: string | undefined, rest: string[]): boolean | null {
   if (rest.includes("--help") || rest.includes("-h")) return false;
-  const reads = ["status", "stop", "logs", "timeline", "timings", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine", "hold", "release", "scripts"];
+  const reads = ["status", "stop", "logs", "timeline", "timings", "host", "whoami", "logout", "projects", "project", "jobs", "tasks", "task", "machines", "machine", "hold", "release", "scripts", "mcp"];
   if (command === undefined || command.startsWith("-") || reads.includes(command)) return false;
   if (command === "tool") return !rest.includes("--list") && !rest.includes("--help") && !rest.includes("-h");
   if (command === "footage") return rest[0] === "pull";
@@ -467,7 +488,7 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   if (command === "thumbs" || command === "ideas") return false;
   // `edit thumb <id>`, `edit idea <id>` and a thumbnail's `save` read; a new one and a message ask Claude.
   if (command === "thumb" || command === "idea") return rest[0] === "new" || (rest[1] !== undefined && !["save", "stop"].includes(rest[1]) && !rest[1].startsWith("-"));
-  if (["start", "login", "open", "export", "do", "on", "frame", "sheet", "frames", "clip", "import", "new", "stills", "render", "take"].includes(command)) return true;
+  if (["start", "login", "open", "export", "do", "on", "brief", "finish", "frame", "sheet", "frames", "clip", "import", "new", "stills", "render", "take"].includes(command)) return true;
   return null;
 }
 

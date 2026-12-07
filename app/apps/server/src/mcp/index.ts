@@ -24,17 +24,37 @@ import { readJson, type RouteContext } from "../http/router.ts";
 import { stableStringify } from "../stable.ts";
 import { VERSION } from "../version.ts";
 import { INSTRUCTIONS } from "./instructions.ts";
-import { callers, handlerFor, IN_APP, Refused, registerTool, text, TOOLS, toolsFor, withheld, type Caller, type Content } from "./registry.ts";
+import { allTools, callers, handlerFor, IN_APP, Refused, registerTool, text, TOOLS, toolsFor, withheld, type Caller, type Content } from "./registry.ts";
 
 export { INSTRUCTIONS } from "./instructions.ts";
 export { toolReference } from "./reference.ts";
-export { image, ADDON_TOOLS, IN_APP, registerTool, text, TOOLS, toolsFor, withheld, type Caller, type Content, type ToolCall, type ToolHandler } from "./registry.ts";
+export { allTools, image, ADDON_TOOLS, IN_APP, registerTool, text, TOOLS, toolsFor, withheld, type Caller, type Content, type ToolCall, type ToolHandler } from "./registry.ts";
 export { stableStringify } from "../stable.ts";
 
 /** Who agent edits come from (clients skip their own echo by it). */
 export const ORIGIN = "agent";
 
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+const PROMPTS = [
+  {
+    name: "edit_project",
+    description:
+      "Load the full project brief: channel edit style, active add-ons, memories, skills, open notes, effects_dir path, and operating instructions.",
+    arguments: [
+      {
+        name: "project_id",
+        description: "Target project ID (defaults to the project open in the UI or the scoped ?project=).",
+        required: false,
+      },
+      {
+        name: "include_skills",
+        description: "Set to \"true\" to inline the full text of every channel skill instead of summaries only.",
+        required: false,
+      },
+    ],
+  },
+] as const;
 
 export function rejectGet(): Response {
   return plain("POST JSON-RPC to /mcp", 405);
@@ -105,7 +125,7 @@ export async function dispatch(app: App, message: unknown, scope: string | null,
       const version = PROTOCOLS.includes(requested) ? requested : PROTOCOLS[1];
       result = {
         protocolVersion: version,
-        capabilities: { tools: { listChanged: false } },
+        capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
         serverInfo: { name: "edit", version: VERSION },
         instructions: INSTRUCTIONS,
       };
@@ -123,9 +143,36 @@ export async function dispatch(app: App, message: unknown, scope: string | null,
       result = {};
       break;
     case "tools/list": {
-      // A channel's V2 project: V2's list and its add-ons' tools, as cached now (registry.ts toolsFor).
-      const project = scope === null ? null : (app.store.get(scope)?.project ?? null);
-      result = { tools: toolsFor(project) };
+      // Scoped (?project=<id>): that project's enabled add-ons only. Unscoped (/mcp): every declared tool so
+      // external clients can work across channels without reconnecting; `withheld` still guards each call.
+      result = { tools: scope === null ? allTools() : toolsFor(app.store.get(scope)?.project ?? null) };
+      break;
+    }
+    case "prompts/list": {
+      result = { prompts: PROMPTS };
+      break;
+    }
+    case "prompts/get": {
+      const promptName = typeof given.name === "string" ? given.name : "";
+      if (promptName !== "edit_project") {
+        return { jsonrpc: "2.0", id, error: { code: -32602, message: `unknown prompt ${promptName}` } };
+      }
+      const promptArgs = (typeof given.arguments === "object" && given.arguments !== null ? given.arguments : {}) as Record<string, unknown>;
+      const asked = typeof promptArgs.project_id === "string" ? promptArgs.project_id : null;
+      const includeSkills = promptArgs.include_skills === true || promptArgs.include_skills === "true";
+      try {
+        const named = targetProject(scope, asked, "get_project_brief");
+        if (named !== null && named !== "" && app.store.get(named) === null) await bringHere(app, named);
+        const projectId = app.store.resolve(named);
+        const { buildProjectBrief, formatProjectBrief } = await import("../edit_tools.ts");
+        const brief = await buildProjectBrief(app, projectId, includeSkills);
+        result = {
+          description: `Edit project brief for ${brief.project.name}`,
+          messages: [{ role: "user", content: { type: "text", text: formatProjectBrief(brief) } }],
+        };
+      } catch (error) {
+        return { jsonrpc: "2.0", id, error: { code: -32602, message: diag.messageOf(error) } };
+      }
       break;
     }
     case "tools/call": {
@@ -192,8 +239,8 @@ export function agentRunning(app: App, project: string): { since: string; why: s
   };
 }
 
-/** Tools that say `agent_running` in their own answer (get_edit_context's JSON); every other tool's answer gets it as a last line. */
-const SAYS_RUNNING = new Set(["get_edit_context"]);
+/** Tools that say `agent_running` in their own answer (get_edit_context's and get_project_brief's JSON); every other tool's answer gets it as a last line. */
+const SAYS_RUNNING = new Set(["get_edit_context", "get_project_brief"]);
 
 /** An outside client's answer, with Edit's agent's turn on the project when one runs (`agentRunning`); Edit's agent's own answers as they are. */
 function withAgentRunning(app: App, tool: string, args: Record<string, unknown>, scope: string | null, caller: Caller, content: Content[]): Content[] {

@@ -380,7 +380,8 @@ describe("the tools an add-on gives back", () => {
           expect([style, await listed(app, id)]).toEqual([style, BASE]);
           expect(toolsFor(projectOf(app, id))).toEqual(toolsFor());
         }
-        expect(await listed(app, null)).toEqual(BASE);
+        // Unscoped (/mcp) exposes all declared tools so external MCP clients can reach add-on tools without reconnecting; `withheld` guards each call.
+        expect(await listed(app, null)).toEqual(TOOLS.map((one) => one.name));
       }
     } finally {
       cleanup();

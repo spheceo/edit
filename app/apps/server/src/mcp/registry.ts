@@ -77,6 +77,7 @@ export interface Tool {
  * overhead from ~77k tokens without changing the model or reasoning level).
  */
 export const CORE_TOOLS: ReadonlySet<string> = new Set([
+  "get_project_brief",
   "get_edit_context",
   "apply_edit_plan",
   "batch",
@@ -87,6 +88,7 @@ export const CORE_TOOLS: ReadonlySet<string> = new Set([
   "add_effect",
   "read_skill",
   "review_edit",
+  "finish_edit",
   "wait",
   "update_clips",
   "update_clip",
@@ -101,11 +103,20 @@ for (const name of addons.NAMES) for (const tool of addons.CATALOGUE[name].tools
 /** Tools offered only when enabled by a project’s add-ons. */
 export const ADDON_TOOLS: readonly string[] = [...GIVEN_BY.keys()];
 
+const withMeta = (tool: Tool): Tool => (CORE_TOOLS.has(tool.name) ? tool : { ...tool, _meta: { ...tool._meta, "anthropic/alwaysLoad": false } });
+
 export function toolsFor(project?: addons.Of | null): Tool[] {
   const given = project?.channel ? new Set([...GIVEN_BY].filter(([, by]) => by.some((name) => addons.has(project, name))).map(([tool]) => tool)) : new Set<string>();
-  return TOOLS.filter((tool) => !ADDON_TOOLS.includes(tool.name) || given.has(tool.name)).map((tool) =>
-    CORE_TOOLS.has(tool.name) ? tool : { ...tool, _meta: { ...tool._meta, "anthropic/alwaysLoad": false } },
-  );
+  return TOOLS.filter((tool) => !ADDON_TOOLS.includes(tool.name) || given.has(tool.name)).map(withMeta);
+}
+
+/**
+ * Every declared tool, including add-on tools: what an unscoped external MCP
+ * client sees on `/mcp` so it can work on any channel without reconnecting.
+ * Per-project add-on authorization still runs on every `tools/call` via `withheld`.
+ */
+export function allTools(): Tool[] {
+  return TOOLS.map(withMeta);
 }
 
 /**

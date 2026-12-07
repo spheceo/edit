@@ -1283,19 +1283,24 @@ const MEASURED_SHARE = 0.03;
  * file's work (weighted: a chunk copied as it is costs a little of one cleaned), its chunks cleaned of those to clean,
  * and time left from the rate since its chunks started (`chunks_since_ms`, at `chunks_from`). Null before it notes any.
  */
-export function chunkProgress(job: { state: string; args: Record<string, unknown> }, now = Date.now()): { fraction: number; chunks?: { done: number; total: number }; files?: { index: number; count: number }; eta_s?: number } | null {
-  const a = job.args as { fraction?: number; chunks_done?: number; chunks_total?: number; chunks_since_ms?: number; chunks_from?: number; file_index?: number; file_count?: number };
+export function chunkProgress(job: { state: string; args: Record<string, unknown> }, now = Date.now()): { fraction: number; chunks?: { done: number; total: number }; files?: { index: number; count: number }; eta_s?: number; speed_x?: number } | null {
+  const a = job.args as { fraction?: number; chunks_done?: number; chunks_total?: number; chunks_since_ms?: number; chunks_from?: number; file_index?: number; file_count?: number; media_seconds?: number };
   if (typeof a.fraction !== "number") return null;
   const moved = a.fraction - (a.chunks_from ?? 0);
   // Multi-file work (a project clean): the measured rate is file-fractions a millisecond, so the time left counts the
   // files after this one too. Before this, a 36-file clean's ETA was only the file under way's, and read as no movement.
   const files = typeof a.file_index === "number" && typeof a.file_count === "number" && a.file_count > 0 ? { index: a.file_index, count: a.file_count } : undefined;
   const remaining = files === undefined ? Math.max(0, 1 - a.fraction) : Math.max(0, files.count - (files.index - 1 + a.fraction));
-  const eta = job.state === "running" && typeof a.chunks_since_ms === "number" && moved >= MEASURED_SHARE ? Math.round(((now - a.chunks_since_ms) * remaining) / moved / 1000) : undefined;
+  const since = typeof a.chunks_since_ms === "number" ? a.chunks_since_ms : undefined;
+  const measuring = job.state === "running" && since !== undefined && moved >= MEASURED_SHARE;
+  const eta = measuring ? Math.round(((now - since!) * remaining) / moved / 1000) : undefined;
+  // Source seconds of this file cleaned per wall second, over the same measured stretch as the ETA.
+  const speed = measuring && typeof a.media_seconds === "number" && a.media_seconds > 0 ? (moved * a.media_seconds) / Math.max(1, (now - since!) / 1000) : undefined;
   return {
     fraction: a.fraction,
     ...(typeof a.chunks_done === "number" && typeof a.chunks_total === "number" && a.chunks_total > 0 ? { chunks: { done: a.chunks_done, total: a.chunks_total } } : {}),
     ...(files === undefined ? {} : { files }),
     ...(eta !== undefined ? { eta_s: eta } : {}),
+    ...(speed !== undefined && Number.isFinite(speed) ? { speed_x: Math.round(speed * 100) / 100 } : {}),
   };
 }

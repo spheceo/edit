@@ -7,6 +7,7 @@ import { afterEach, expect, test } from "bun:test";
 
 import { Turns, type Asking, type Turn } from "../src/render_turns.ts";
 import * as scheduler from "../src/scheduler.ts";
+import { boundedCleanWorkers, encoderRoom } from "../src/gpu_budget.ts";
 
 afterEach(() => {
   scheduler.resetScheduler();
@@ -116,4 +117,17 @@ test("the heavy-work budget is small on a laptop and capped on a workstation, me
   expect(scheduler.heavyBudget(32, 32 * 2 ** 30)).toBe(3);
   expect(scheduler.heavyBudget(64, 64 * 2 ** 30)).toBe(4);
   expect(scheduler.heavyBudget(32, 8 * 2 ** 30)).toBe(1);
+});
+
+
+test("the shared encoder budget bounds a clean's workers by slots effects and exports hold", () => {
+  const linuxNvenc = { platform: "linux", nvidia: true, nvenc: true, cap: 6 };
+  expect(encoderRoom({ ...linuxNvenc, held: 0 })).toBe(6);
+  expect(encoderRoom({ ...linuxNvenc, held: 5 })).toBe(1);
+  expect(encoderRoom({ ...linuxNvenc, held: 8 })).toBe(0);
+  expect(encoderRoom({ platform: "darwin", nvidia: false, nvenc: null, held: 0, cap: 6 })).toBe(Number.POSITIVE_INFINITY);
+  expect(boundedCleanWorkers(0, 4)).toBe(4);
+  expect(boundedCleanWorkers(8, 2)).toBe(2);
+  // None free never means another unbounded worker: one tries, and the engine takes libx264 if it cannot claim it.
+  expect(boundedCleanWorkers(8, 0)).toBe(1);
 });

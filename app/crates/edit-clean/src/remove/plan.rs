@@ -14,7 +14,9 @@ use std::str::FromStr;
 /// (letters, kept scenes, hand boxes) went out without it, and pieces nightly-113 had left
 /// untouched came back in nightly-115's cleans (5z2se m9, 260 s). 8 (Dec 5): hand boxes over a
 /// see-through mark are undone (`remove/tracked.rs`), `math` on a hand box is no longer a no-op.
-pub const CHUNK_VERSION: u32 = 9;
+/// 10 (Dec 8): explicit inpaint reuses a still shot's model fill instead of running the model on
+/// every frame (#62).
+pub const CHUNK_VERSION: u32 = 10;
 
 use serde::{Deserialize, Serialize};
 

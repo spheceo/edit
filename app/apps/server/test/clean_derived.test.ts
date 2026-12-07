@@ -5,7 +5,7 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 
-import { cleanProjectMedia, staleNote } from "../src/clean.ts";
+import { cleanProjectMedia, frameReappears, staleNote } from "../src/clean.ts";
 import * as effects from "../src/effects.ts";
 import * as jobs from "../src/jobs.ts";
 import { join } from "../src/paths.ts";
@@ -149,3 +149,23 @@ test("a cancel the engine hadn't registered yet is said to it again until the ru
     f.cleanup();
   }
 }, 30_000);
+
+
+test("the post-clean reappearance check tells an untouched frame from a removed mark", () => {
+  const w = 32;
+  const h = 24;
+  const bbox: [number, number, number, number] = [8, 8, 24, 16];
+  const before = new Uint8Array(w * h * 3).fill(80);
+  const same = new Uint8Array(before);
+  const cleaned = new Uint8Array(before);
+  for (let y = 8; y < 16; y++) {
+    for (let x = 8; x < 24; x++) {
+      const i = (y * w + x) * 3;
+      before[i] = before[i + 1] = before[i + 2] = 230;
+      same[i] = same[i + 1] = same[i + 2] = 228;
+      cleaned[i] = cleaned[i + 1] = cleaned[i + 2] = 82;
+    }
+  }
+  expect(frameReappears(before, same, w, h, bbox).reappears).toBe(true);
+  expect(frameReappears(before, cleaned, w, h, bbox).reappears).toBe(false);
+});

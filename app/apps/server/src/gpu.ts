@@ -25,6 +25,7 @@ import { join } from "node:path";
 
 import * as diag from "./diag.ts";
 import * as events from "./events.ts";
+import * as budget from "./gpu_budget.ts";
 
 /** Linux’s NVIDIA driver, or Windows’ GPU device exposed to WSL. */
 function nvidiaHere(): boolean {
@@ -195,6 +196,11 @@ let seq = 0;
 
 function slotsDir(): string {
   return join(hooks.dir, "slots");
+}
+
+/** Hardware-encoder sessions free on the machine right now, unbounded off Linux/NVENC (#75). */
+export function encoderRoom(): number {
+  return budget.encoderRoom({ platform: hooks.platform, nvidia: hooks.nvidia(), nvenc: hooks.nvenc, held: held().length, cap: CAP });
 }
 
 /** The slots held on the machine now, oldest first; those whose process is gone are removed on the way. */

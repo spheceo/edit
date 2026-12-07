@@ -39,7 +39,8 @@
 // its clips moved onto it, and each effect's footage or frame is given to it again from the copy under its own name
 // (Dec 5: it was only listed, for the agent to give again by hand), which renders it again; one the copy isn't clean
 // through, or a still with no record of its source, is listed in the notes, and in the agent's media list while it
-// stays so (`staleNote`).
+// stays so (`staleNote`). As the copy lands, the removed detections are sampled against the original at their times
+// (`reappearedNotes`): one still essentially unchanged inside its box is said in the notes as still visible.
 //
 // A clean cut off by a restart or an update carries on by itself (#72, `resumeHere`): its job row keeps what it was
 // asked, each footage's options as first worked out and the footage finished, so it goes on under the same ticket
@@ -85,6 +86,8 @@ import { pin } from "./file_pins.ts";
 import { ApiError, bad, json, notFound } from "./http/errors.ts";
 import { readJson, type RouteContext, type Router } from "./http/router.ts";
 import { importMade, importPaths, proxiesBytes } from "./import.ts";
+import * as gpu from "./gpu.ts";
+import { boundedCleanWorkers } from "./gpu_budget.ts";
 import * as jobs from "./jobs.ts";
 import { cleanChunksFolder } from "./ledger.ts";
 import type { Media, Project } from "./model.ts";
@@ -369,13 +372,17 @@ export async function cleanFile(
 ): Promise<CleanOutput> {
   const cached = extra.detections ?? readState(input)?.detections ?? null;
   const workDir = extra.workDir ?? workDirFor(input, output);
+  // Clean encoder workers share the machine-wide hardware-encoder budget with effects and exports
+  // (#75): what is free now bounds the workers the engine starts (it claims one slot per worker).
+  const workers = extra.encoder === "sw-x264" ? undefined : boundedCleanWorkers(options.threads ?? 0, gpu.encoderRoom());
+  const bounded = workers === undefined ? options : { ...options, threads: workers };
   const out = await native().cleanVideo(
     {
       input,
       output,
       work_dir: workDir,
       detections: cached,
-      options,
+      options: bounded,
       chunk_seconds: extra.chunkSeconds ?? null,
       ...(extra.encoder ? { encoder: extra.encoder } : {}),
       ...(extra.used ? { used: extra.used } : {}),
@@ -1006,7 +1013,7 @@ export async function cleanProjectMedia(
               if (mine()) jobs.progressed(app.store.home, jobKey);
             },
           });
-      if (mine()) jobs.step(app.store.home, jobKey, `cleaning file ${i + 1} of ${queue.length}: ${original.name}`);
+      if (mine()) jobs.step(app.store.home, jobKey, `cleaning file ${i + 1} of ${queue.length}: ${original.name}`, { media_seconds: original.duration ?? prevState?.duration ?? 0 });
       // What's asked is saved as it starts, not only as it ends (#90): a reset cut off by a cancel or a timeout left
       // the options of the pass before it saved, and the next call merged with those, every chunk of that pass reused.
       saveAsked(srcPath, merged);
@@ -1117,6 +1124,7 @@ export async function cleanProjectMedia(
       });
       const { importedId, clipsUpdated, notCovered, moved, stayed } = adopted;
       notes.push(...movedNotes(original.id, importedId, moved, stayed));
+      notes.push(...(await reappearedNotes(srcPath, cleaned.output, det.detections, run, used, cleaned.width, cleaned.height, cleaned.duration)));
       notes.push(...(await afterClean(app, projectId, original, importedId, cleaned.output, derived)));
       for (const note of notes) diag.info("clean", `${projectId} ${original.id}: ${note}`);
 
@@ -1257,6 +1265,121 @@ export async function derivedOf(app: App, projectId: string, project: Project, i
     }
   }
   return { made, unknown };
+}
+
+/** How like the original a cleaned frame still is inside a removed mark's box (`verifyClean`). */
+export interface Reappearance {
+  reappears: boolean;
+  meanDiff: number;
+  changedShare: number;
+}
+
+/**
+ * Whether `cleaned` is still essentially `original` inside `bbox` (RGB24 frames of the same size).
+ * Compression noise is small; a removed overlay makes a measurable share of the box differ. Exact
+ * or lightly recompressed uncleaned pixels score under both thresholds. Exported for tests.
+ */
+export function frameReappears(original: Uint8Array, cleaned: Uint8Array, width: number, height: number, bbox: readonly [number, number, number, number]): Reappearance {
+  const x0 = Math.max(0, Math.floor(bbox[0]));
+  const y0 = Math.max(0, Math.floor(bbox[1]));
+  const x1 = Math.min(width, Math.ceil(bbox[2]));
+  const y1 = Math.min(height, Math.ceil(bbox[3]));
+  const pixels = Math.max(0, (x1 - x0) * (y1 - y0));
+  if (pixels === 0 || original.length < width * height * 3 || cleaned.length < width * height * 3) return { reappears: false, meanDiff: 0, changedShare: 1 };
+  // At most about four thousand positions, spread over the box: plenty for a box-sized band or logo,
+  // and small enough that checking a handful of samples is never the clean's bottleneck.
+  const step = Math.max(1, Math.floor(pixels / 4096));
+  let total = 0;
+  let changed = 0;
+  let count = 0;
+  const diffs: number[] = [];
+  let at = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      if (at++ % step !== 0) continue;
+      const i = (y * width + x) * 3;
+      const diff = (Math.abs(original[i]! - cleaned[i]!) + Math.abs(original[i + 1]! - cleaned[i + 1]!) + Math.abs(original[i + 2]! - cleaned[i + 2]!)) / 3;
+      total += diff;
+      diffs.push(diff);
+      if (diff >= 24) changed += 1;
+      count += 1;
+    }
+  }
+  const meanDiff = total / Math.max(1, count);
+  const changedShare = changed / Math.max(1, count);
+  diffs.sort((a, b) => b - a);
+  const top = diffs.slice(0, Math.max(1, Math.ceil(diffs.length / 100)));
+  const topMean = top.reduce((sum, one) => sum + one, 0) / top.length;
+  // The top percentile catches thin letters and small marks that never reach 2% of their box.
+  return { reappears: meanDiff < 7 && changedShare < 0.02 && topMean < 18, meanDiff, changedShare };
+}
+
+const detectionMatches = (one: CleanDetection, selector: string) => selector === one.id || selector === one.hash || selector === one.kind;
+
+/** `options`' method for `one` at `t`, enough for the post-clean check (`keep` samples are not evidence). */
+function cleanMethodAt(options: CleanRemoveOptions, one: CleanDetection, t: number): CleanMethod {
+  let method = options.method ?? "auto";
+  for (const [selector, override] of options.overrides ?? []) if (detectionMatches(one, selector)) method = override;
+  for (const range of options.range_overrides ?? []) {
+    if ((range.selector == null || detectionMatches(one, range.selector)) && range.start <= t && t < range.end) method = range.method;
+  }
+  return method;
+}
+
+/** The detections `options` still removes somewhere (`only`/`keep`; visibility filtering has already been applied to it). */
+function removedDetections(options: CleanRemoveOptions, detections: readonly CleanDetection[]): CleanDetection[] {
+  if (options.method === "keep") return [];
+  return detections.filter((one) => {
+    if ((options.keep ?? []).some((selector) => detectionMatches(one, selector))) return false;
+    return (options.only ?? []).length === 0 || (options.only ?? []).some((selector) => detectionMatches(one, selector));
+  });
+}
+
+/** One RGB24 frame of `path` at `time`, read by FFmpeg off the server thread; null when it can't be read. */
+async function rgbFrame(path: string, width: number, height: number, time: number): Promise<Uint8Array | null> {
+  try {
+    const raw = await tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-ss", time.toFixed(3), "-i", path, "-map", "0:v:0", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], { timeoutMs: 10_000, background: true });
+    return raw.length >= width * height * 3 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * After a clean, sample the original and its cleaned copy at the removed detections' times and say
+ * where the removed pixels are still there (#63). At most eight samples: enough for one static logo
+ * and the first/middle/last of a subtitle run, never a second pass over the film.
+ */
+async function reappearedNotes(input: string, output: string, detections: readonly CleanDetection[], options: CleanRemoveOptions, used: readonly [number, number][], width: number, height: number, duration: number): Promise<string[]> {
+  const notes: string[] = [];
+  const removed = removedDetections(options, detections);
+  type Sample = { id: string; time: number; bbox: readonly [number, number, number, number] };
+  const samples: Sample[] = [];
+  for (const one of removed) {
+    const scale = (box: readonly number[]): [number, number, number, number] => {
+      const [fw, fh] = one.frame[0] > 0 && one.frame[1] > 0 ? one.frame : [width, height];
+      return [(box[0]! / fw) * width, (box[1]! / fh) * height, (box[2]! / fw) * width, (box[3]! / fh) * height];
+    };
+    if (one.spans.length === 0) {
+      const [from, to] = used[0] ?? [0, duration];
+      const time = Math.max(0, (from + to) / 2);
+      if (cleanMethodAt(options, one, time) !== "keep") samples.push({ id: one.id, time, bbox: scale(one.bbox) });
+      continue;
+    }
+    const picked = [...new Set([0, Math.floor((one.spans.length - 1) / 2), one.spans.length - 1])];
+    for (const index of picked) {
+      const span = one.spans[index]!;
+      const time = (span.start + span.end) / 2;
+      if (cleanMethodAt(options, one, time) !== "keep") samples.push({ id: one.id, time, bbox: scale(span.bbox) });
+    }
+  }
+  for (const sample of samples.slice(0, 8)) {
+    const [before, after] = await Promise.all([rgbFrame(input, width, height, sample.time), rgbFrame(output, width, height, sample.time)]);
+    if (before === null || after === null) continue;
+    const score = frameReappears(before, after, width, height, sample.bbox);
+    if (score.reappears) notes.push(`${sample.id}: still visible at ${sample.time.toFixed(1)} s in the cleaned copy (mean pixel difference ${score.meanDiff.toFixed(1)}): check that removal`);
+  }
+  return notes;
 }
 
 /** Seconds as m:ss.s. */

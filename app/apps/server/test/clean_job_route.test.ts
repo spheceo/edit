@@ -133,6 +133,8 @@ test("a clean's time left counts the copies after its cleaning and starts from i
   expect(job({ fraction: 0.01, chunks_since_ms: 90_000, chunks_from: 0 })!.eta_s).toBeUndefined();
   // An addon before #61: a bare fraction, still a time left.
   expect(job({ fraction: 0.5, chunks_since_ms: 50_000, chunks_from: 0 })!).toEqual({ fraction: 0.5, eta_s: 50 });
+  // Source seconds a wall second, beside the ETA: 90 s of footage half cleaned in 50 s is 0.9× realtime.
+  expect(job({ fraction: 0.5, media_seconds: 90, chunks_since_ms: 50_000, chunks_from: 0 })!).toEqual({ fraction: 0.5, eta_s: 50, speed_x: 0.9 });
   // A multi-file clean's time left counts the files after this one (#123: not the current file's minute read as the whole job's).
   const many = job({ fraction: 0.5, file_index: 2, file_count: 10, chunks_since_ms: 50_000, chunks_from: 0 })!;
   expect(many.files).toEqual({ index: 2, count: 10 });

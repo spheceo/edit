@@ -875,13 +875,8 @@ fn clean_video_inner(
         .unwrap_or_else(|| crate::media::media_key(&req.input));
     // Chunks older removal code made can never be reused: they go now, not at a run's end.
     prune_other_versions(&req.work_dir);
-    let enc_profile = pick_encoder(req.encoder, req.options.device)?;
-    let use_hw_decode = req.options.device != ComputeDevice::Cpu && hw_decodes(&req.input);
-    // On NVIDIA's card (NVENC, CUDA's decode): counted in the machine's GPU budget for the run (gpu.rs `hold`).
-    let _card = (matches!(enc_profile, ChunkEncoder::Nvenc)
-        || (use_hw_decode && !cfg!(target_os = "macos")))
-    .then(|| crate::gpu::hold("a clean"))
-    .flatten();
+    let mut enc_profile = pick_encoder(req.encoder, req.options.device)?;
+    let mut use_hw_decode = req.options.device != ComputeDevice::Cpu && hw_decodes(&req.input);
 
     // Precompute cache paths up front so we skip GPU init and sample decoding whenever
     // all chunks are already cached (or when uncached tweaks don't use math/inpaint).
@@ -1070,7 +1065,7 @@ fn clean_video_inner(
     // decode + CPU prep + batched GPU inpaint + hw encode without blowing VRAM; otherwise (`auto`
     // runs the model on a frame now and then) fan out across cores, within the hardware
     // encoder's sessions.
-    let workers = if req.options.threads > 0 {
+    let mut workers = if req.options.threads > 0 {
         req.options.threads
     } else if gpu_inpainter.is_some() && plan.requires_inpaint() {
         // The model on every frame (asked for by name): what the GPU's memory takes.
@@ -1084,6 +1079,55 @@ fn clean_video_inner(
         (cores * 3 / 4).clamp(2, max_auto)
     }
     .min(chunks_total.max(1));
+
+    // One machine-wide encoder session slot per worker (#75), the same budget effects and exports
+    // hold slots in. Before, the whole clean counted as one whatever its fan-out, so eight NVENC
+    // chunk encoders could open beside renders and exports until the driver refused one 24 minutes
+    // in. None free is not one more session on the card: encode the chunks with libx264 instead.
+    let mut _encoder_slots: Vec<crate::gpu::Slot> = Vec::new();
+    if matches!(enc_profile, ChunkEncoder::Nvenc) && crate::gpu::nvenc() {
+        for _ in 0..workers {
+            match crate::gpu::take("a clean encoder") {
+                Some(slot) => _encoder_slots.push(slot),
+                None => break,
+            }
+        }
+        if _encoder_slots.is_empty() {
+            crate::log::warn(
+                "clean",
+                "the machine's hardware-encoder budget is full (effects or exports hold it): cleaning chunks encoded with libx264 instead",
+            );
+            enc_profile = ChunkEncoder::Libx264;
+        } else if _encoder_slots.len() < workers {
+            crate::log::info(
+                "clean",
+                format!(
+                    "{} hardware-encoder slots free: {} chunks at once, not {}",
+                    _encoder_slots.len(),
+                    _encoder_slots.len(),
+                    workers
+                ),
+            );
+            workers = _encoder_slots.len();
+        }
+    }
+    // Hardware decode without NVENC (or after the encoder fell back): one CUDA decoder context,
+    // counted as before. None free decodes in FFmpeg's software path rather than over the budget.
+    let _card = if !matches!(enc_profile, ChunkEncoder::Nvenc)
+        && use_hw_decode
+        && !cfg!(target_os = "macos")
+    {
+        match crate::gpu::take("a clean decoder") {
+            Some(slot) => Some(slot),
+            None if crate::gpu::nvenc() => {
+                use_hw_decode = false;
+                None
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
 
     // Chunks start now (the model, GPU and samples ready): time left is measured from here.
     progress(CleanProgress {

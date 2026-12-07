@@ -675,7 +675,7 @@ function cacheNow(app: App): { bytes: number; free: number; keep_free: number; a
 }
 
 /** A running row's progress and time left, where they're measured (an export's, a full-quality upload's): `edit jobs`. */
-function timeLeft(app: App, job: jobs.Job): jobs.Job & { progress?: number; eta_s?: number } {
+function timeLeft(app: App, job: jobs.Job): jobs.Job & { progress?: number; eta_s?: number; speed_x?: number } {
   // An export's queue and pace live in its registry: a queued row gets its place and the queue-inclusive estimate,
   // and a running row the smoothed throughput estimate, rather than progress.ts counting its wait as encoding time.
   if (job.kind === "export") {
@@ -702,9 +702,10 @@ function timeLeft(app: App, job: jobs.Job): jobs.Job & { progress?: number; eta_
     const percent = job.args.percent;
     return {
       ...job,
-      ...(now.chunks !== undefined ? { step: `${job.step ?? "cleaning"} · ${now.chunks.done} of ${now.chunks.total} chunks` } : {}),
+      step: `${job.step ?? "cleaning"}${now.chunks !== undefined ? ` · ${now.chunks.done} of ${now.chunks.total} chunks` : ""}${now.speed_x !== undefined ? ` · ${now.speed_x}× realtime` : ""}`,
       progress: typeof percent === "number" ? percent / 100 : now.fraction,
       ...(now.eta_s !== undefined ? { eta_s: now.eta_s } : {}),
+      ...(now.speed_x !== undefined ? { speed_x: now.speed_x } : {}),
     };
   }
   const work = job.kind === "export" ? "export" : job.kind === "full" ? "upload" : null;

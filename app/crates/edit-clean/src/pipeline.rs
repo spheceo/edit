@@ -525,7 +525,9 @@ impl FramePipeline {
             _ => vec![None; detections.len()],
         };
 
-        let still = if plan.may_use(Method::Auto) {
+        // Auto, and explicit model inpaint too, share the still-scene reuse below: a fill the
+        // model makes once is kept while the ring around its box is unchanged (#62).
+        let still = if plan.may_use(Method::Auto) || plan.may_use(Method::Inpaint) {
             let (w, h) = frame_size;
             let mut timed = vec![];
             let mut statics = vec![];
@@ -1185,12 +1187,12 @@ impl FramePipeline {
             self.still = Some(still);
             return;
         };
+        let explicit_model = self.plan.method_at(idx, &self.detections[idx], t) == Method::Inpaint;
         if decision.needs_kept_fill() {
-            // Once, kept while the shot holds still around it.
-            // Texture where there's surface detail around a subtitle band to carry through it
-            // (the model leaves a flat box on foliage, Dec 3); the model elsewhere.
+            // Once, kept while the shot holds still around it. An explicit inpaint keeps its
+            // model meaning; Auto uses texture where there's surface detail to carry through.
             let mut filled = self.original(around).clone();
-            let texture = self.instant_is_texture(idx, t, around);
+            let texture = !explicit_model && self.instant_is_texture(idx, t, around);
             if self.inpainter.is_some() && !texture {
                 self.count(idx, Count::Inpaint);
                 self.model_fill(idx, around, &mut filled);
@@ -1201,31 +1203,38 @@ impl FramePipeline {
             decision.kept_made();
         }
         if decision.needs_instant_fill() {
-            // Instant, every frame, where it moves.
-            let texture = self.instant_is_texture(idx, t, around);
-            self.count(
-                idx,
-                if texture {
-                    Count::Texture
-                } else {
-                    Count::Smooth
-                },
-            );
-            match (around, still.fill_columns(rect, &decision)) {
-                // Only the strips that need it (someone moving through a subtitle).
-                (Around::Window(center), Some((x0, x1))) => {
-                    let rw = rect.2 - rect.0;
-                    let part = (x0, rect.1, x1, rect.3);
-                    let fill = letters.as_deref().unwrap_or(&hole);
-                    let mask: Vec<bool> = (rect.1..rect.3)
-                        .flat_map(|y| {
-                            let row = (y - rect.1) * rw;
-                            fill[row + x0 - rect.0..row + x1 - rect.0].iter().copied()
-                        })
-                        .collect();
-                    self.fill_rect_centered(center, part, &mask, out, texture);
+            // Where it moves, Auto falls back to an instant fill. Explicit inpaint keeps its
+            // stronger meaning and reruns the model only on those frames; strips that hold still
+            // are still the kept fill rather than the model every frame (#62).
+            if explicit_model && self.inpainter.is_some() {
+                self.count(idx, Count::Inpaint);
+                self.model_fill(idx, around, out);
+            } else {
+                let texture = self.instant_is_texture(idx, t, around);
+                self.count(
+                    idx,
+                    if texture {
+                        Count::Texture
+                    } else {
+                        Count::Smooth
+                    },
+                );
+                match (around, still.fill_columns(rect, &decision)) {
+                    // Only the strips that need it (someone moving through a subtitle).
+                    (Around::Window(center), Some((x0, x1))) => {
+                        let rw = rect.2 - rect.0;
+                        let part = (x0, rect.1, x1, rect.3);
+                        let fill = letters.as_deref().unwrap_or(&hole);
+                        let mask: Vec<bool> = (rect.1..rect.3)
+                            .flat_map(|y| {
+                                let row = (y - rect.1) * rw;
+                                fill[row + x0 - rect.0..row + x1 - rect.0].iter().copied()
+                            })
+                            .collect();
+                        self.fill_rect_centered(center, part, &mask, out, texture);
+                    }
+                    _ => self.instant_fill(idx, around, out, texture),
                 }
-                _ => self.instant_fill(idx, around, out, texture),
             }
         } else {
             self.count(idx, Count::Math);
@@ -1490,7 +1499,11 @@ impl FramePipeline {
             }
             Method::Inpaint => {
                 if self.inpainter.is_some() {
-                    Effective::Inpaint
+                    if self.still.is_some() {
+                        Effective::Still
+                    } else {
+                        Effective::Inpaint
+                    }
                 } else {
                     Effective::Texture
                 }
@@ -2968,6 +2981,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn explicit_inpaint_reuses_a_static_frames_model_fill() {
+        let (w, h) = (192, 96);
+        let model = Arc::new(Inpainter::builtin("a1-lumen").unwrap().unwrap());
+        let bbox = (32, 40, 160, 64);
+        let d = Detection {
+            kind: Kind::Subs,
+            id: "subs1".into(),
+            hash: "0001".into(),
+            text: String::new(),
+            bbox,
+            frame: (w, h),
+            pixels: vec![],
+            spans: vec![Span {
+                start: 0.0,
+                end: 10.0,
+                bbox,
+            }],
+            manual: false,
+        };
+        let sel = [&d];
+        let plan = RemoveOptions::default()
+            .method(Method::Inpaint)
+            .build_plan(&sel)
+            .unwrap();
+        let mut p = FramePipeline::new(
+            (w, h),
+            &[],
+            &sel,
+            plan,
+            SmoothOptions::default(),
+            Some(model),
+        )
+        .unwrap();
+
+        for i in 0..20 {
+            let mut f = frame(w, h, i);
+            for y in 48..56 {
+                for x in 48..144 {
+                    f.y[y * w + x] = 235;
+                }
+            }
+            let _ = p.push(f);
+        }
+        let _ = p.flush();
+        let stats = p.stats();
+        // The model makes the flat scene's fill once, then the unchanged ring reuses it;
+        // before #62 every one of the 20 frames was a model run.
+        assert!(
+            stats.inpaint <= 3,
+            "static explicit inpaint ran the model {} times",
+            stats.inpaint
+        );
     }
 
     #[cfg(all(feature = "gpu", feature = "a1-lumen"))]

@@ -428,7 +428,14 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       if (mine.length === 0) return { state: "done", line: "no effects on the timeline to render" };
       const failed = mine.find((one) => one.state !== null && (one.state.startsWith("its render failed") || one.state.startsWith("not made yet")));
       if (failed !== undefined) return { state: "failed", line: `${failed.name}: ${failed.state}`, data: { effect: failed.name } };
-      if (mine.every((one) => one.fresh)) return { state: "done", line: `${mine.map((one) => one.name).join(", ")} rendered: what plays and exports is current`, data: { effects: mine.map((one) => one.name) } };
+      if (mine.every((one) => one.fresh)) {
+        const notes = mine.flatMap((one) => (one.note === undefined ? [] : [`${one.name}: ${one.note}`]));
+        return {
+          state: "done",
+          line: `${mine.map((one) => one.name).join(", ")} rendered: what plays and exports is current${notes.length === 0 ? "" : ` (${notes.join("; ")})`}`,
+          data: { effects: mine.map((one) => one.name), ...(notes.length === 0 ? {} : { notes }) },
+        };
+      }
       const waiting = mine.filter((one) => !one.fresh);
       // Start any waiting renders that aren't currently queued/running so `edit wait render` never sits idle (#53).
       if (waiting.some((one) => one.state === null)) effects.ensureRendering(app, project, spec.effect);

@@ -191,12 +191,24 @@ export async function forwardTiles(request: Request, from: URL, keptIn: string |
 /** Tiles being fetched now, by the file each is kept in. */
 const tilesComing = new Map<string, Promise<{ status: number; headers: Headers; body: Uint8Array }>>();
 
-/** A tile from the relay, with the sign-in's token (waited for while it's restored or renewed, as `ask` does: a tile sent without one is refused "Sign in to Edit"). */
-async function askTile(request: Request, from: URL): Promise<Response> {
-  const used = await token();
+/**
+ * A tile fetch's bounded retries: a hung one is cut off after `timeoutMs`, and a transient answer or network failure is
+ * tried again after `backoffMs`, doubling once. Three tries at these values end within about 25 s, inside the map page's
+ * 30 s stall (effect_map.html), so a relay or Google blip no longer throws away a render; a real outage still fails,
+ * bounded and saying why. Tests may make these small.
+ */
+export const tileRetry = { tries: 3, timeoutMs: 8_000, backoffMs: 400 };
+
+/** Whether a tile answer is a moment's trouble worth trying again (never a refusal, a missing tile, or Google's quota). */
+function retryTileStatus(status: number): boolean {
+  return status === 408 || status === 425 || status >= 500;
+}
+
+/** One tile fetch. */
+async function askTileOnce(request: Request, from: URL, used: string | null): Promise<Response> {
   return fetch(`${url()}${from.pathname}${from.search}`, {
     headers: { ...authHeaders(used), accept: request.headers.get("accept") ?? "*/*" },
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(tileRetry.timeoutMs),
   }).then(
     (answer) => {
       noteAnswered();
@@ -207,6 +219,25 @@ async function askTile(request: Request, from: URL): Promise<Response> {
       throw error;
     },
   );
+}
+
+/** A tile from the relay, with the sign-in's token (waited for while it's restored or renewed, as `ask` does: a tile sent without one is refused "Sign in to Edit"). */
+async function askTile(request: Request, from: URL): Promise<Response> {
+  const used = await token();
+  let last: unknown = null;
+  for (let attempt = 0; attempt < Math.max(1, tileRetry.tries); attempt++) {
+    if (attempt > 0) await Bun.sleep(tileRetry.backoffMs * 2 ** (attempt - 1));
+    try {
+      const answer = await askTileOnce(request, from, used);
+      if (!retryTileStatus(answer.status) || attempt + 1 >= tileRetry.tries) return answer;
+      // The failed answer's body is of no use; read it out before the connection is asked again.
+      await answer.arrayBuffer().catch(() => {});
+      last = new Error(`the relay answered ${answer.status}`);
+    } catch (error) {
+      last = error;
+    }
+  }
+  throw last instanceof Error ? last : new Error(String(last));
 }
 
 /** A tile's answer passed on to the page, its headers Google's. */

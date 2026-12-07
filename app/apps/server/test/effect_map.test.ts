@@ -24,6 +24,7 @@ const freeBefore = storage.diskHooks.free;
 const asked = new Map<string, number>();
 let cacheControl = "private, max-age=14400, must-revalidate, no-transform";
 let slowMs = 0;
+const transientFailures = new Map<string, number>();
 let relayServer: ReturnType<typeof Bun.serve>;
 
 beforeAll(() => {
@@ -33,6 +34,11 @@ beforeAll(() => {
       const url = new URL(request.url);
       asked.set(url.pathname, (asked.get(url.pathname) ?? 0) + 1);
       if (slowMs > 0) await Bun.sleep(slowMs);
+      const transient = transientFailures.get(url.pathname) ?? 0;
+      if (transient > 0) {
+        transientFailures.set(url.pathname, transient - 1);
+        return Response.json({ error: { code: 502, message: "bad gateway" } }, { status: 502 });
+      }
       if (url.pathname.endsWith("/refused.glb")) return Response.json({ error: { code: 403, message: "API key not valid", status: "PERMISSION_DENIED" } }, { status: 403 });
       return new Response(`tile ${url.pathname} ${url.searchParams.get("session")}`, { headers: { "content-type": "model/gltf-binary", "cache-control": cacheControl, etag: "CIHB7tcG" } });
     },
@@ -54,8 +60,11 @@ afterAll(() => {
 
 beforeEach(() => {
   asked.clear();
+  transientFailures.clear();
   cacheControl = "private, max-age=14400, must-revalidate, no-transform";
   slowMs = 0;
+  relay.tileRetry.backoffMs = 1;
+  relay.tileRetry.timeoutMs = 1_000;
   fs.rmSync(dir, { recursive: true, force: true });
   mapTiles.forgetSizes();
 });
@@ -111,6 +120,25 @@ test("pages asking for one tile at once wait on the one fetch, and a refusal is 
   expect(((await refused.json()) as { error: { message: string } }).error.message).toBe("API key not valid");
   await ask(tileAt("refused.glb"));
   expect(asked.get("/v1/3dtiles/datasets/x/files/refused.glb")).toBe(2);
+});
+
+test("a transient tile answer is retried with backoff before the page is failed, bounded; a refusal is not retried", async () => {
+  transientFailures.set("/v1/3dtiles/datasets/x/files/blip.glb", 2);
+  const answer = await ask(tileAt("blip.glb"));
+  expect(answer.status).toBe(200);
+  expect(await answer.text()).toBe("tile /v1/3dtiles/datasets/x/files/blip.glb s1");
+  expect(asked.get("/v1/3dtiles/datasets/x/files/blip.glb")).toBe(3);
+
+  transientFailures.set("/v1/3dtiles/datasets/x/files/down.glb", 10);
+  const down = await ask(tileAt("down.glb"));
+  expect(down.status).toBe(502);
+  expect(asked.get("/v1/3dtiles/datasets/x/files/down.glb")).toBe(relay.tileRetry.tries);
+
+  transientFailures.set("/v1/3dtiles/datasets/x/files/refused.glb", 0);
+  const before = asked.get("/v1/3dtiles/datasets/x/files/refused.glb") ?? 0;
+  const refused = await ask(tileAt("refused.glb"));
+  expect(refused.status).toBe(403);
+  expect(asked.get("/v1/3dtiles/datasets/x/files/refused.glb")).toBe(before + 1);
 });
 
 test("past the most kept, the least lately used tiles go first", async () => {
@@ -203,7 +231,13 @@ window.Cesium = (() => {
   };
   C.createGooglePhotorealistic3DTileset = async () => {
     await get(tiles() + "root.json?key=relay");
-    return { tileLoad: event(), tilesLoaded: true };
+    const tileset = { tileLoad: event(), tileFailed: event() };
+    Object.defineProperties(tileset, {
+      tilesLoaded: { get: () => window.__tilesLoaded !== false },
+      statistics: { get: () => window.__tileStats ?? {} },
+      _selectedTiles: { get: () => window.__selectedTiles ?? [] },
+    });
+    return tileset;
   };
   return C;
 })();
@@ -225,6 +259,26 @@ window.result = (async () => {
 })();
 </script></body></html>`;
 
+/** A page that draws one map frame; `?hold` keeps the tileset unfinished so the frame must fail instead of shipping half-loaded. */
+const PAGE_DRAW = `<!doctype html><html><body>
+<script src="edit-map/map.js?stall=1000"></script>
+<script>
+window.__tilesLoaded = false;
+if (!new URLSearchParams(location.search).has("hold")) setTimeout(() => (window.__tilesLoaded = true), 200);
+window.__tileStats = { selected: 2, numberOfTrianglesSelected: 180 };
+window.__selectedTiles = [{ geometricError: 4.5 }];
+window.result = (async () => {
+  const started = performance.now();
+  try {
+    const map = await EditMap.open({ tone: "natural" });
+    await map.draw();
+    return { report: window.__editMapReports?.[0], ms: performance.now() - started };
+  } catch (error) {
+    return { error: String((error && error.message) || error), report: window.__editMapReports?.[0], ms: performance.now() - started };
+  }
+})();
+</script></body></html>`;
+
 /** How the stand-in tiles answer: in time, slowly, a byte at a time, never, or refused. */
 let mode: "slow" | "trickle" | "stuck" | "unconfigured" | "google-key" = "slow";
 let pages: ReturnType<typeof Bun.serve> | null = null;
@@ -237,6 +291,7 @@ function servePages(): ReturnType<typeof Bun.serve> {
       const url = new URL(request.url);
       const cors = { "access-control-allow-origin": "*" };
       if (url.pathname === "/fx/scene.html") return new Response(PAGE, { headers: { "content-type": "text/html" } });
+      if (url.pathname === "/fx/draw.html") return new Response(PAGE_DRAW, { headers: { "content-type": "text/html" } });
       if (url.pathname === "/fx/edit-map/cesium/Cesium.js") return new Response(CESIUM, { headers: { "content-type": "text/javascript" } });
       if (url.pathname === "/fx/edit-map/place") return Response.json({ lat: 29.47, lon: -81.26, address: "Hymon Circle, Bunnell, FL" });
       if (url.pathname.startsWith("/fx/edit-map/v1/3dtiles/")) {
@@ -284,6 +339,28 @@ async function findPlace(): Promise<{ ground?: number; error?: string; ms: numbe
     page.close();
   }
 }
+
+async function drawFrame(hold = false): Promise<{ error?: string; report?: { frames: number; frames_with_tiles: number; empty_frames: number; selected: number; triangles: number; max_geometric_error: number }; ms: number }> {
+  pages ??= servePages();
+  const page = await devtools.open({ profile: "edit-map-draw-test-", width: 320, height: 180, gpu: false, what: "Testing a map frame" });
+  try {
+    await page.call("Page.navigate", { url: `http://127.0.0.1:${pages.port}/fx/draw.html${hold ? "?hold" : ""}` });
+    return await page.evaluate("new Promise((done) => { const wait = () => (window.result ? window.result.then(done) : setTimeout(wait, 50)); wait(); })", 30_000);
+  } finally {
+    page.close();
+  }
+}
+
+test.skipIf(chrome === null)("a frame waits for the tileset to finish and reports its tiles; one still unfinished is failed, never shipped", async () => {
+  mode = "slow";
+  const drawn = await drawFrame();
+  expect(drawn.error).toBeUndefined();
+  expect(drawn.report).toMatchObject({ frames: 1, frames_with_tiles: 1, empty_frames: 0, selected: 2, triangles: 180, max_geometric_error: 4.5 });
+
+  const held = await drawFrame(true);
+  expect(held.error).toContain("the map's tiles stopped coming");
+  expect(held.report?.frames ?? 0).toBe(0);
+}, 60_000);
 
 test.skipIf(chrome === null)("a place's heights wait as long as their tiles keep coming, however long that is", async () => {
   mode = "slow";

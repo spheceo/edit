@@ -324,6 +324,48 @@ test("an export of a cloud project nobody holds, asked with no window open, take
   }
 }, 30_000);
 
+test("edit render counts as waiting on the graphics while it takes the project's lock, so a just-finished export can't release it in the gap (#122)", async () => {
+  const { Cloud } = await import("../src/cloud_projects.ts");
+  const { app, cleanup } = fixtureHome("effect-render-lock-gap");
+  const id = app.store.create("7wixd", { width: 320, height: 180, fps: 30 }).project.id;
+  let held = false;
+  const waitingWhenTaken: boolean[] = [];
+  const cloud = Object.assign(Object.create(Cloud.prototype) as InstanceType<typeof Cloud>, {
+    status: () => ({ cloud: true, on: true, lock: held ? "held" : "unknown" }),
+    holdsHere: () => held,
+    askedHere: async () => {
+      waitingWhenTaken.push(effects.waitingHere(id));
+      // The cloud loop's release after the export can interleave here while the lock answer is awaited.
+      await Bun.sleep(10);
+      held = true;
+    },
+    mayWrite: async () => {},
+    wrote: () => {},
+    created: () => {},
+  });
+  (app.store as unknown as { cloudHook: unknown }).cloudHook = cloud;
+  opening.mockImplementation((() => Promise.reject(new Error("no Chrome in this test"))) as unknown as typeof devtools.open);
+  try {
+    code(app, id, "map-webster", "<p>map</p>");
+    await app.store.update(id, "test", (project) => {
+      project.tracks.push({ id: "v9", kind: "video", name: "v9", hidden: false, muted: false, locked: false } as unknown as Project["tracks"][number]);
+      project.media.push({ id: "m1", name: "map-webster", path: "/nowhere/map-webster.png", kind: "image", duration: 0.5, width: 320, height: 180, fps: 30, has_audio: false, effect: "map-webster" } as Media);
+      project.clips.push({ id: "c1", type: "video", track: "v9", start: 0, duration: 15, media: "m1", source_in: 0, speed: 1 } as Project["clips"][number]);
+    });
+
+    const started = await effects.startRenders(app, id, "map-webster", { force: true });
+    expect(started.started).toEqual(["map-webster"]);
+    expect(waitingWhenTaken.length).toBeGreaterThan(0);
+    expect(waitingWhenTaken.every(Boolean)).toBe(true);
+    expect(effects.waitingHere(id)).toBe(false);
+    expect(effects.cancelRender(id, "map-webster")).toBe(1);
+    await Bun.sleep(20);
+  } finally {
+    opening.mockReset();
+    cleanup();
+  }
+}, 30_000);
+
 test("a frame showing an effect whose render isn't of its code says so with the picture, with how far its render is; one elsewhere on the timeline isn't named (Dec 1, #31: frames silently showed case-papers' cut-ins without it for 25 minutes)", async () => {
   const { app, cleanup } = fixtureHome("effect-pending-at");
   const id = app.store.create("Woman Swears", { width: 1920, height: 1080, fps: 30 }).project.id;

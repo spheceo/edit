@@ -20,6 +20,7 @@ import { messageContext } from "../src/media_tools.ts";
 import * as trace from "../src/trace.ts";
 import * as webkit from "../src/webkit_page.ts";
 import * as traceRead from "../src/trace_read.ts";
+import * as waits from "../src/waits.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
 // An effect rendered from its code, a file of its own beside effects.test.ts: its renders in Chrome are most of that
@@ -799,6 +800,47 @@ test.skipIf(chrome === null)("a render Chrome let down (it didn't start) is trie
     cleanup();
   }
 }, 240_000);
+
+test.skipIf(chrome === null)("a map render's result says its renderer, whether tiles were present, their coverage and failures", async () => {
+  const { app, cleanup, id } = hq("effects-map-report", { width: 320, height: 180 });
+  const router = buildRouter();
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
+  try {
+    app.port = server.port!;
+    // The map marker makes this Chrome-only as a map render; the report is the shape effect_map.html writes, standing
+    // in here so the render pipeline's half of the reporting is checked without Google's tiles.
+    write(app, id, "map-place", {
+      "scene.html": `<!doctype html><html><body style="margin:0;background:#123"><!-- edit-map/map.js --><script>
+window.duration = 0.5;
+window.ready = Promise.resolve();
+window.__editMapReports = [{ version: 1, driven: true, tone: "natural", renderer: "ANGLE test GPU", frames: 0, frames_with_tiles: 0, empty_frames: 0, tile_failures: 1, tile_failure_keys: ["one tile missing"], last_tile_failure: "one tile missing", selected: 2, triangles: 180, pending: 0, processing: 0, max_geometric_error: 4.5 }];
+window.seek = () => {
+  const report = window.__editMapReports[0];
+  report.frames += 1;
+  report.frames_with_tiles += 1;
+};
+</script></body></html>`,
+    });
+    const added = await effects.add(app, id, "map-place");
+    await app.store.update(id, "test", (project) => {
+      project.tracks.push({ id: "t1", kind: "video", name: "V1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
+      project.clips.push({ id: "c1", type: "video", track: "t1", start: 0, duration: 15, media: added.media, source_in: 0 } as unknown as (typeof project.clips)[number]);
+    });
+    await seams.broll.waitForMaps(app, id, 90_000);
+    const state = effects.renderStates(app, id).find((one) => one.name === "map-place")!;
+    expect(state.note).toContain("drawn in Chrome");
+    expect(state.note).toContain("3D tiles present");
+    expect(state.note).toContain("1 tile failed to load");
+    expect(state.note).toContain("coarsest tile error 4.5 m");
+    const done = await waits.check(app, { what: "render", project: id, effect: "map-place", since: Date.now() });
+    expect(done.state).toBe("done");
+    expect(done.line).toContain("map-place: drawn in Chrome");
+    expect(done.line).toContain("3D tiles present");
+  } finally {
+    await server.stop(true);
+    cleanup();
+  }
+}, 180_000);
 
 test.skipIf(chrome === null)("a page held up by the network (the relay unreachable, its tiles hanging) is the network's, not its code's: the agent isn't told to fix it, and it renders again once the relay answers (Sphe's M4, Nov 17, nightly-78)", async () => {
   // A stand-in relay that's down: its health 503, its tiles held unanswered until it's back.

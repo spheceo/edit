@@ -330,7 +330,7 @@ export class Entry {
       // (`Cloud.mayWrite`).
       case "unknown":
       case "provisional": {
-        if (this.saved.dirty || working || (watched && !this.closing)) return "Acquire";
+        if (this.saved.dirty || working || this.asking || (watched && !this.closing)) return "Acquire";
         return null;
       }
       case "elsewhere": {
@@ -711,7 +711,7 @@ export class Cloud implements CloudHook {
    * (once: an agent or a background job editing a project the editor hasn't
    * opened). Unreachable, it's allowed and queued.
    */
-  async mayWrite(id: string, background = false): Promise<void> {
+  async mayWrite(id: string, background = false, confirm = false): Promise<void> {
     if (background) {
       const refused = this.backgroundRefusal(id);
       if (refused !== null) throw new NotHeldHere(id, refused);
@@ -723,7 +723,10 @@ export class Cloud implements CloudHook {
       const entry = this.projects.get(id);
       if (entry === undefined) return;
       const permission = entry.permission(now());
-      if (permission.kind === "allow") return;
+      // `confirm` (work asked here, not an ordinary local edit): a provisional existing project isn't enough. Its lock
+      // may be nobody's now that the cloud answers, so it is asked for at once; offline this still returns unconfirmed.
+      const unconfirmed = confirm && entry.lock.kind === "provisional" && entry.saved.rev > 0;
+      if (permission.kind === "allow" && !unconfirmed) return;
       if (permission.kind === "refuse") throw new Error(permission.why);
       if (entry.busy === null) {
         entry.busy = "Acquire";
@@ -868,9 +871,9 @@ export class Cloud implements CloudHook {
   async askedHere(id: string): Promise<void> {
     this.asked(id);
     const entry = this.projects.get(id);
-    if (!this.on() || entry === undefined || !entry.asking || entry.lock.kind !== "unknown") return;
+    if (!this.on() || entry === undefined || !entry.asking || (entry.lock.kind !== "unknown" && entry.lock.kind !== "provisional")) return;
     try {
-      await this.mayWrite(id);
+      await this.mayWrite(id, false, true);
     } catch (error) {
       diag.info("cloud", `${id}: an export asked here couldn't take its lock: ${diag.messageOf(error)}`);
     }

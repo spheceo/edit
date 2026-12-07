@@ -2300,6 +2300,10 @@ interface Render {
   chrome?: boolean;
   /** Its video was drawn and joined by this render (not found made already, here, in the cache or in the cloud). */
   drew?: boolean;
+  /** What its completed result says of how it was drawn (a map's tiles, its renderer), kept after `renders` lets it go. */
+  note?: string;
+  /** A map's quality reports across its turns (the pages are new each turn). */
+  mapReports?: MapReport[];
   /** Immediately stops active capture processes and Chromes for this render. */
   abort?: () => void;
   /** Its job in the timings (trace.ts): `edit timeline effect:<project>:<name>`. */
@@ -2307,6 +2311,15 @@ interface Render {
 }
 
 const renders = new Map<string, Render>();
+/** Completed renders' notes (a map's tile coverage and renderer), by render id, for `renderStates` after the render leaves `renders`. */
+const renderNotes = new Map<string, string>();
+
+function noteRender(key: string, note: string | undefined): void {
+  if (note === undefined || note === "") return;
+  renderNotes.set(key, note);
+  if (renderNotes.size > 500) renderNotes.delete(renderNotes.keys().next().value!);
+}
+
 /** The render drawing now (the slot's), for a render waiting behind it to say whose it waits for. */
 let holding: Render | null = null;
 /** Callbacks waiting for `holding` to finish its active turn (e.g. map looks waiting behind an active map render). */
@@ -2772,12 +2785,12 @@ async function askedHere(app: App, project: string): Promise<void> {
   await cloud?.askedHere(project);
 }
 
-/** Exports here waiting on a project's graphics, by project: each keeps a lock it took for them (`waitingHere`). */
+/** Exports and explicit render asks here waiting on a project's graphics, by project: each keeps a lock taken for them (`waitingHere`). */
 const exportWaits = new Map<string, number>();
 
 /**
- * Whether an export here waits on `project`'s graphics: Edit's own work that keeps its lock while it does (serve.ts's
- * `busy.registerProjectWork`), so a lock taken for a headless export isn't let go before its first render is under way.
+ * Whether an export or explicit render ask here waits on `project`'s graphics: Edit's own work that keeps its lock while
+ * it does (serve.ts's `busy.registerProjectWork`), so a lock taken for it isn't let go before its first render is under way.
  */
 export function waitingHere(project: string): boolean {
   return (exportWaits.get(project) ?? 0) > 0;
@@ -3027,6 +3040,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
       throw new Error(told);
     })
     .then(() => {
+      noteRender(id(project, name, key), render.note);
       strikes.delete(id(project, name, key));
       passingTries.delete(id(project, name, key));
       finish("ok");
@@ -3652,13 +3666,14 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
   const rate = rateArg(project);
   // This turn's stage in the timings (`renderNow`): whether it gave way, and how far it got.
   const turnSpan = trace.current();
+  let map = false;
   try {
     try {
       checkStop();
       // A map's page is far heavier on the graphics card (Google's 3D city, drawn half as big again from high up): four of
       // them at once with the viewer's and the agent's looks beside them ran an 8 GB card out, and their maps went black
       // (Nov 13: call-map-a failed at the same second every try, where its camera rose).
-      const map = fs.readFileSync(join(folder(app.store, id, name), ENTRY), "utf8").includes("edit-map/map.js");
+      map = fs.readFileSync(join(folder(app.store, id, name), ENTRY), "utf8").includes("edit-map/map.js");
       render.map = map;
       // Chrome's alone: what WebKit doesn't draw here (`webkitDraws`), or a render WebKit let down.
       const chromeOnly = render.chrome === true || !webkitDraws(folder(app.store, id, name), map);
@@ -3955,6 +3970,32 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       }
     } finally {
       render.abort = undefined;
+      if (map) {
+        const found = await Promise.all(
+          opened.map(async (page) => {
+            if (page.closed) return [];
+            return mapReportsOf(await page.evaluate<unknown>("window.__editMapReports ?? []", 5_000).catch(() => []));
+          }),
+        );
+        const reports = found.flat();
+        if (reports.length > 0) {
+          render.mapReports = [...(render.mapReports ?? []), ...reports];
+          const all = render.mapReports;
+          const engine = render.webkit === true ? "WebKit" : "Chrome";
+          render.span?.set(mapAttrsOf(all));
+          render.note = mapNoteOf(all, engine) ?? undefined;
+          const frames = reports.reduce((sum, one) => sum + one.frames, 0);
+          const withTiles = reports.reduce((sum, one) => sum + one.frames_with_tiles, 0);
+          const empty = reports.reduce((sum, one) => sum + one.empty_frames, 0);
+          const tileFailures = tileFailuresOf(reports);
+          const warnings: string[] = [];
+          if (frames > 0 && withTiles === 0) warnings.push("no 3D tiles were in view");
+          else if (empty > 0) warnings.push(`${empty} of ${frames} frames had no 3D tiles in view`);
+          if (tileFailures > 0) warnings.push(`${tileFailures} tile${tileFailures === 1 ? "" : "s"} failed to load, so parts may be low detail`);
+          const last = reports.map((one) => one.last_tile_failure).find((one) => one !== null);
+          if (warnings.length > 0) diag.warn("effects", `${id}: ${name}'s map render finished with ${warnings.join(" and ")}${last === undefined ? "" : ` (last tile failure: ${last})`}`);
+        }
+      }
       for (const page of opened) page.close();
     }
     const partial = join(dir, `${name}-${key}.partial.mp4`);
@@ -4082,6 +4123,94 @@ function captureCommand(): string[] {
 
 /** One frame's times as a capture tells them (frame_capture.ts, WebKit's helper): its seek, its screenshot and its write (ms). */
 type FrameTimes = webkit.FrameTimes;
+
+/** What a map page says of the tiles it drew (`effect_map.html`): numbers it doesn't have read as zero. */
+interface MapReport {
+  frames: number;
+  frames_with_tiles: number;
+  empty_frames: number;
+  tile_failures: number;
+  tile_failure_keys: string[];
+  last_tile_failure: string | null;
+  selected: number;
+  triangles: number;
+  pending: number;
+  processing: number;
+  max_geometric_error: number;
+  renderer: string;
+}
+
+/** `window.__editMapReports` as far as it can be believed. */
+function mapReportsOf(value: unknown): MapReport[] {
+  if (!Array.isArray(value)) return [];
+  const number = (one: Record<string, unknown>, name: string) => (typeof one[name] === "number" && Number.isFinite(one[name]) ? (one[name] as number) : 0);
+  return value.flatMap((one) => {
+    if (typeof one !== "object" || one === null) return [];
+    const row = one as Record<string, unknown>;
+    return [
+      {
+        frames: number(row, "frames"),
+        frames_with_tiles: number(row, "frames_with_tiles"),
+        empty_frames: number(row, "empty_frames"),
+        tile_failures: number(row, "tile_failures"),
+        tile_failure_keys: Array.isArray(row.tile_failure_keys) ? row.tile_failure_keys.filter((one): one is string => typeof one === "string").slice(0, 100) : [],
+        last_tile_failure: typeof row.last_tile_failure === "string" ? row.last_tile_failure.slice(0, 160) : null,
+        selected: number(row, "selected"),
+        triangles: number(row, "triangles"),
+        pending: number(row, "pending"),
+        processing: number(row, "processing"),
+        max_geometric_error: number(row, "max_geometric_error"),
+        renderer: typeof row.renderer === "string" ? row.renderer.slice(0, 120) : "",
+      },
+    ];
+  });
+}
+
+/** Distinct tile failures across the render's pages: the pages often ask for the same tile, so summing them would count one hole once a page. */
+function tileFailuresOf(reports: MapReport[]): number {
+  const keys = new Set(reports.flatMap((one) => one.tile_failure_keys));
+  return keys.size > 0 ? keys.size : Math.max(...reports.map((one) => one.tile_failures), 0);
+}
+
+/** The reports summed into the render result's note (`renderNotes`): renderer first, then whether its frames had 3D tiles. */
+function mapNoteOf(reports: MapReport[], engine: string): string | null {
+  const frames = reports.reduce((sum, one) => sum + one.frames, 0);
+  if (frames === 0) return null;
+  const withTiles = reports.reduce((sum, one) => sum + one.frames_with_tiles, 0);
+  const empty = reports.reduce((sum, one) => sum + one.empty_frames, 0);
+  const failed = tileFailuresOf(reports);
+  const pieces = [`drawn in ${engine}`];
+  if (withTiles > 0 && empty === 0) pieces.push("3D tiles present");
+  else if (withTiles > 0) pieces.push(`${empty} of ${frames} frames without 3D tiles`);
+  else pieces.push("no 3D tiles in view");
+  if (failed > 0) pieces.push(`${failed} tile${failed === 1 ? "" : "s"} failed to load, so parts may be low detail`);
+  const coarsest = Math.max(...reports.map((one) => one.max_geometric_error));
+  if (Number.isFinite(coarsest) && coarsest > 0) pieces.push(`coarsest tile error ${coarsest < 10 ? Math.round(coarsest * 10) / 10 : Math.round(coarsest)} m`);
+  const software = reports.map((one) => one.renderer).find((one) => /swiftshader|llvmpipe|software/i.test(one));
+  if (software !== undefined) pieces.push(`software WebGL (${software})`);
+  return pieces.join("; ");
+}
+
+/** Small facts about a map render for its job (`timings.jsonl`). */
+function mapAttrsOf(reports: MapReport[]): trace.Attrs {
+  if (reports.length === 0) return {};
+  const sum = (name: "frames" | "frames_with_tiles" | "empty_frames") => reports.reduce((total, one) => total + one[name], 0);
+  const renderers = [...new Set(reports.map((one) => one.renderer).filter((one) => one !== ""))];
+  const out: trace.Attrs = {
+    map_frames: sum("frames"),
+    map_frames_with_tiles: sum("frames_with_tiles"),
+    map_empty_frames: sum("empty_frames"),
+    map_tile_failures: tileFailuresOf(reports),
+  };
+  const selected = Math.max(...reports.map((one) => one.selected));
+  const triangles = Math.max(...reports.map((one) => one.triangles));
+  const geometric = Math.max(...reports.map((one) => one.max_geometric_error));
+  if (Number.isFinite(selected)) out.map_selected_tiles = selected;
+  if (Number.isFinite(triangles)) out.map_triangles = triangles;
+  if (Number.isFinite(geometric) && geometric > 0) out.map_coarsest_tile_error_m = Math.round(geometric * 10) / 10;
+  if (renderers.length > 0) out.map_webgl_renderer = renderers.join("; ").slice(0, 160);
+  return out;
+}
 
 /** What a turn's pages drew (`drawAndJoin`), for its draw stage's facts (`drawnFacts`). */
 interface DrawStats {
@@ -4431,7 +4560,7 @@ const ensuring = new Set<string>();
  * Marks the project worked on here so renders can be placed, runs `readyToRender`, clears passing/network failures for
  * explicitly requested effects, and queues all `startable` unrendered effects.
  */
-export async function startRenders(
+async function startRendersHeld(
   app: App,
   project: string,
   effectName?: string,
@@ -4501,6 +4630,27 @@ export async function startRenders(
 }
 
 /**
+ * Starts (or re-queues) unrendered effects for `project` (`edit render`, `edit wait render`, end-of-turn check; #53).
+ * The asking counts as work waiting on the graphics from before the lock is asked for until the renders are queued:
+ * right after an export the cloud loop is about to let the project's lock go, and without this it could release the
+ * lock again in the gap between taking it here and the first render registering as work, deleting the worked-on mark
+ * with it and making the render answer "edited on another computer" (#122).
+ */
+export async function startRenders(
+  app: App,
+  project: string,
+  effectName?: string,
+  opts: { retryFailed?: boolean; force?: boolean } = { retryFailed: true },
+): Promise<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[]; fonts_missing?: { name: string; fonts: string[] }[] }> {
+  exportWaits.set(project, (exportWaits.get(project) ?? 0) + 1);
+  try {
+    return await startRendersHeld(app, project, effectName, opts);
+  } finally {
+    leaveWait(project);
+  }
+}
+
+/**
  * Non-blocking kick-off for stranded unqueued renders (`edit wait render` and end-of-turn check, #53). Deduplicated
  * per project so repeated polls never stack up passes.
  */
@@ -4514,8 +4664,11 @@ export function ensureRendering(app: App, project: string, effectName?: string):
 }
 
 /** Each effect on the timeline: rendered from its code as it is (`fresh`), else what its render is doing (`edit wait render`, waits.ts). */
-export function renderStates(app: App, project: string): { name: string; fresh: boolean; state: string | null }[] {
-  return needed(app.store, project).map((one) => ({ name: one.name, fresh: one.fresh, state: one.current === null ? null : renderState(project, one.name, one.current.key) }));
+export function renderStates(app: App, project: string): { name: string; fresh: boolean; state: string | null; note?: string }[] {
+  return needed(app.store, project).map((one) => {
+    const note = one.current === null ? undefined : renderNotes.get(id(project, one.name, one.current.key));
+    return { name: one.name, fresh: one.fresh, state: one.current === null ? null : renderState(project, one.name, one.current.key), ...(note === undefined ? {} : { note }) };
+  });
 }
 
 /** What an effect's render is doing, for the agent and the person: null when there's nothing to say. */

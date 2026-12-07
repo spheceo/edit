@@ -176,6 +176,16 @@ test("offline_edits_are_allowed_and_retried_with_backoff", () => {
   expect(entry.step(at(t0, 100))).toBe("Push");
 });
 
+test("work asked here takes a provisional lock again once the cloud answers, even with no edit open or dirty", () => {
+  const t0 = 1_000_000;
+  const entry = new Entry({ rev: 2, dirty: false });
+  entry.unreachable(t0);
+  expect(entry.lock).toEqual({ kind: "provisional" });
+  entry.asking = true;
+  expect(entry.step(at(t0, 4), false, false)).toBeNull();
+  expect(entry.step(at(t0, 5), false, false)).toBe("Acquire");
+});
+
 test("someone_elses_lock_is_read_only_and_watched_while_open", () => {
   const t0 = 1_000_000;
   const entry = new Entry({ rev: 0, dirty: false });

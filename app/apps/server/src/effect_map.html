@@ -22,9 +22,10 @@
   // Edit's own Chrome opens the page by itself; the viewer frames it.
   const driven = window.parent === window;
   const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
-  // How long a wait for tiles goes on with none coming before it's given up: as Edit waits on an effect's page (effects.ts
-  // `waits.quietMs`). A test names a shorter one (map.js?stall=ms).
-  const STALL = Number(new URL(document.currentScript?.src ?? location.href).searchParams.get("stall")) || 15000;
+  // How long a wait for tiles goes on with none coming before it's given up. Longer than Edit's page quiet time now:
+  // Edit's tile proxy retries a hung or transiently failed tile within this time (relay.ts), and a frame must not be
+  // drawn half-loaded while one retry is still under way. A test names a shorter one (map.js?stall=ms).
+  const STALL = Number(new URL(document.currentScript?.src ?? location.href).searchParams.get("stall")) || 30000;
 
   // The tiles' links are paths on the relay (/v1/3dtiles/…): brought under the
   // folder, where Edit passes them on with its sign-in. On a loopback name in
@@ -244,6 +245,32 @@
     const preview = 0.75;
     widget.resolutionScale = driven ? 1 : preview;
     grade(Cesium, scene, options.tone ?? "natural");
+    // What Edit's render says of the map afterwards (effects.ts reads it): whether its frames had tiles, what failed,
+    // and the GPU it drew on. One entry a map on the page.
+    let renderer = "";
+    try {
+      const gl = scene.context?._gl;
+      const debug = gl?.getExtension("WEBGL_debug_renderer_info");
+      renderer = String((debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : gl?.getParameter(gl.RENDERER)) ?? "");
+    } catch {}
+    const report = {
+      version: 1,
+      driven,
+      tone: options.tone ?? "natural",
+      renderer,
+      frames: 0,
+      frames_with_tiles: 0,
+      empty_frames: 0,
+      tile_failures: 0,
+      tile_failure_keys: [],
+      last_tile_failure: null,
+      selected: 0,
+      triangles: 0,
+      pending: 0,
+      processing: 0,
+      max_geometric_error: 0,
+    };
+    (window.__editMapReports ??= []).push(report);
     let tileset;
     try {
       tileset = await Cesium.createGooglePhotorealistic3DTileset(
@@ -275,8 +302,15 @@
       }
     };
 
-    // Tiles come in through the tileset too (a tile's content ready), which counts as them coming.
+    // Tiles come in through the tileset too (a tile's content ready), which counts as them coming. One whose content
+    // fails leaves its parent in the frame (lower detail) or a hole, which the render's report says.
     tileset.tileLoad.addEventListener(() => (tiles.came = Date.now()));
+    tileset.tileFailed?.addEventListener((error) => {
+      const key = String(error?.url ?? error?.message ?? error).slice(0, 300);
+      if (!report.tile_failure_keys.includes(key)) report.tile_failure_keys.push(key);
+      report.tile_failures = report.tile_failure_keys.length;
+      report.last_tile_failure = typeof error?.message === "string" ? error.message.slice(0, 200) : key.slice(0, 200);
+    });
     /** Why a wait for tiles is given up: none came for STALL ms. */
     const stalled = () =>
       `the map's tiles stopped coming: none came in ${Math.round(STALL / 1000)} s` +
@@ -454,9 +488,25 @@
       return quad;
     };
 
+    /** What the last frame Edit draws had of the tileset in it, kept for the render's report. */
+    const noteFrame = () => {
+      if (!driven) return;
+      const stats = tileset.statistics ?? {};
+      const selected = tileset._selectedTiles ?? [];
+      report.frames += 1;
+      report.selected = stats.selected ?? 0;
+      report.triangles = stats.numberOfTrianglesSelected ?? 0;
+      report.pending = (stats.numberOfPendingRequests ?? 0) + (stats.numberOfAttemptedRequests ?? 0);
+      report.processing = stats.numberOfTilesProcessing ?? 0;
+      report.max_geometric_error = selected.reduce((most, tile) => Math.max(most, tile.geometricError ?? 0), 0);
+      if (report.selected > 0 && report.triangles > 0) report.frames_with_tiles += 1;
+      else report.empty_frames += 1;
+    };
+
     // A frame waits while its tiles keep coming, never for being slow (V1: "a render is stopped only when it stalls";
     // capped at 6 s a frame, the first frames of a render came out a blur, Nov 12), up to 45 s in all: Edit gives a
-    // frame's drawing a minute (effects.ts). A refusal fails the frame, saying it, where it drew an empty map.
+    // frame's drawing a minute (effects.ts). A refusal fails the frame, saying it, where it drew an empty map. So does
+    // a stall now: a frame is never drawn with tiles still missing and the render called done (#122).
     let drawing = 0;
     /** Draws the camera's view: live, at once and again as tiles come in; in Edit's Chrome, a Promise done once they're all in. */
     const draw = () => {
@@ -483,11 +533,18 @@
         while (!tileset.tilesLoaded && mine === drawing) {
           if (tiles.refused !== null) throw new Error(tiles.refused);
           const now = Date.now();
-          if (now - Math.max(tiles.came, started) > STALL || now - started > 45000) break;
+          if (now - Math.max(tiles.came, started) > STALL) throw new Error(stalled());
+          if (now - started > 45000) {
+            const waiting = tiles.waiting > 0 ? `, ${tiles.waiting} asked for and unanswered` : "";
+            throw new Error(`the map's tiles didn't finish loading in 45 s${waiting}; the frame wasn't drawn`);
+          }
           await sleep(25);
           render();
         }
-        if (mine === drawing) render();
+        if (mine === drawing) {
+          render();
+          noteFrame();
+        }
       })();
     };
 

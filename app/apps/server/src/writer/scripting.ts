@@ -553,16 +553,18 @@ export async function reviseWith(data: string, id: string, request: string, said
     house.withMuteNotes(now);
     save(dir, before, now);
     const open = await settle(before, done.feedback);
-    // Surface pending wording proposals clearly in the report and chat along with the exact CLI accept command (#54).
+    // Pending wording proposals with the exact CLI accept command, in the job's report only, which the CLI prints (#54).
+    // Not in the chat: the desktop's Suggested changes and the phone show them from `proposals`, and a command line read
+    // there as noise (Dec 9, the phone).
     const pending =
       done.proposals.length > 0
         ? `\n\n${done.proposals.length} wording change${done.proposals.length === 1 ? " is" : "s are"} pending as proposal${done.proposals.length === 1 ? "" : "s"} (not applied yet): run \`edit script proposals ${shortId(id)} accept\` (or accept them in Edit).`
         : "";
-    const answer = done.answer + noted + open + pending;
+    const answer = done.answer + noted + open;
     chat.add(dir, "editor", answer, done.costUsd);
     // Footage it brought in is heard exactly after it's done, its cuts moved onto those times a moment later (exact_after.ts).
     hearSoon(data, id);
-    return [answer, done.costUsd];
+    return [answer + pending, done.costUsd];
   });
 }
 

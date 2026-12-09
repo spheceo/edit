@@ -84,6 +84,11 @@ export interface Status {
   hls: string | null;
   /** The edit's frame at the playlist's time 0: the start of the chunk holding the frame asked for. */
   hls_start_frame: number | null;
+  /**
+   * The project's revision now: higher than `rev`, the render shows an older one (a phone asks for one then). Said
+   * again on every save (a `playback` event), so a phone hears an edit made while it plays without the whole project.
+   */
+  project_rev: number | null;
 }
 
 /** The share of a render's progress its preparation (excerpts and sound copies) takes. */
@@ -300,12 +305,12 @@ export function status(app: App, id: string): Status {
   // picture: no url, so nothing plays it as this one (JJ, Nov 2: "I've made
   // changes to the window screen rather than the paper, but on the screen, it
   // still shows the paper thing": the status gave the new rev with the old file).
-  const none = { hls: null, hls_start_frame: null };
+  const none = { hls: null, hls_start_frame: null, project_rev: live?.rev ?? null };
   if (running?.project === id && running.resting === true) return { state: "waiting", rev: running.rev, progress: 0, url: running.rev === ready?.rev ? url : null, error: null, stream: false, note: "preview", ...none };
   if (running?.project === id && running.waiting !== undefined) return { state: "waiting", rev: running.rev, progress: 0, url: running.rev === ready?.rev ? url : null, error: null, stream: false, note: "export", ...none };
   if (running?.project === id) {
     const start = running.hlsStart;
-    const hls = start === undefined ? none : { hls: `/api/projects/${encodeURIComponent(id)}/playback/live.m3u8?rev=${running.rev}&from=${start}`, hls_start_frame: start };
+    const hls = start === undefined ? none : { ...none, hls: `/api/projects/${encodeURIComponent(id)}/playback/live.m3u8?rev=${running.rev}&from=${start}`, hls_start_frame: start };
     return { state: "rendering", rev: running.rev, progress: running.progress, url: running.rev === ready?.rev ? url : null, error: null, stream: true, note: running.preparing === true ? "preparing" : null, ...hls };
   }
   if (asked.has(id)) return { state: "waiting", rev: asked.get(id)!, progress: 0, url: asked.get(id) === ready?.rev ? url : null, error: null, stream: false, note: null, ...none };
@@ -641,6 +646,11 @@ export const hooks = {
 export function start(app: App): void {
   const turns = new Map<string, number>();
   app.store.subscribe((event) => {
+    // Each save's revision, said in a few bytes (`project_rev`): the project's own event is the whole project.
+    if (event.type === "project" && typeof event.id === "string") {
+      publish(app, event.id);
+      return;
+    }
     if (event.type === "agent" && event.event === "status" && typeof event.project === "string" && process.env.EDIT_TRIALS !== "1") {
       // A sub-agent's turns (the fresh-eyes pass, `<project>~review`) are the project's: it's rendered after them.
       const project = event.project.split("~")[0]!;

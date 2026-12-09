@@ -296,3 +296,24 @@ test("a phone's player is told the edit's sections as the desktop's band shows t
     cleanup();
   }
 });
+
+test("each save says the project's revision beside the render's, in a few bytes, so a phone hears an edit made while it plays", async () => {
+  const { fixtureHome } = await import("./helpers/home.ts");
+  const playback = await import("../src/playback_render.ts");
+  const { app, store, cleanup } = fixtureHome("playback-project-rev");
+  try {
+    const created = store.create("rev", { width: 1920, height: 1080, fps: 30 });
+    const id = created.project.id;
+    playback.start(app);
+    const heard: { project_rev: number | null; state: string }[] = [];
+    const stop = store.subscribe((event) => {
+      if (event.type === "playback" && event.id === id) heard.push(event.status as never);
+    });
+    const saved = await store.commit(id, created.rev, { ...structuredClone(created.project), name: "rev 2" } as never, "test");
+    stop();
+    expect(heard.at(-1)).toMatchObject({ state: "none", project_rev: saved.rev });
+    expect(playback.status(app, id).project_rev).toBe(saved.rev);
+  } finally {
+    cleanup();
+  }
+});

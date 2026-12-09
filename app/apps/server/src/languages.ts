@@ -582,7 +582,13 @@ async function earlierIn(app: App, project: Project, ids: string[], media: Media
       await seams.broll.waitForMaps(app, other, RENDERS_WAIT_MS, signal, range);
       const live = app.store.get(other)!.project;
       const options = { ...app.native.exportDefaults(), range, chapters: [] };
-      const started = await app.exports.start(app.store, app.library, live, options, output, { keepLocal: true, stretch: true, language: code });
+      let started: string;
+      try {
+        started = await app.exports.start(app.store, app.library, live, options, output, { keepLocal: true, stretch: true, language: code });
+      } catch (error) {
+        // Refused before it began (its footage checked first): said as its failure is.
+        return diag.messageOf(error);
+      }
       const until = Date.now() + EARLIER_EXPORT_MS;
       while ((app.exports.runningFor?.(other) ?? null) !== null) {
         if (signal?.aborted === true) throw new Error("stopped");

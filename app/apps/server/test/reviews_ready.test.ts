@@ -115,8 +115,8 @@ test("a share follows the export already running for the same picture, and waits
   const live = app.store.createAs("Helpful Son", "bodycam", { width: 1920, height: 1080, fps: 30 });
   const id = live.project.id;
   const house = native().exportDefaults();
-  // A share always asks for YouTube, even with no options (Sphe, Nov 3). The export it follows has those settings.
-  const shareOptions = { ...house, preset: "youtube" as const };
+  // A share always asks for the review settings, even with no options (#116). The export it follows has those settings.
+  const shareOptions = reviews.reviewExportOptions(house, {});
   let busy: { output: string; timeline: string; options: string } | null = null;
   const started: string[] = [];
   (app as unknown as { exports: unknown }).exports = {
@@ -140,7 +140,7 @@ test("a share follows the export already running for the same picture, and waits
     app.store.emit({ type: "export", id, state: "done", progress: 1, path });
   };
   try {
-    // The same picture and the YouTube settings a share asks for: followed to its file, no second export.
+    // The same picture and the review settings a share asks for: followed to its file, no second export.
     busy = { output: "/out/resumed.mp4", timeline: timelineHash(live.project), options: optionsKey(shareOptions) };
     const same = reviews.exportAndShare(app, id, {});
     setTimeout(() => finish("/out/resumed.mp4"), 50);

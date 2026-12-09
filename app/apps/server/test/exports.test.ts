@@ -563,7 +563,7 @@ test("an export asks the disks again as it starts, a share's review copy counted
     for (let tries = 0; registry.runningFor(id) !== null && tries < 200; tries++) await Bun.sleep(5);
     // Said as what to free, and it goes by itself once there's room: no Retry to press (Nov 22).
     expect(registry.activity().find((one) => one.id === id)).toMatchObject({ state: "queued" });
-    expect(registry.activity().find((one) => one.id === id)!.waiting).toMatch(/^Your disk is full: free about \d+ GB\. Edit goes on by itself once there's room\.$/);
+    expect(registry.activity().find((one) => one.id === id)!.waiting).toMatch(/^in line · Your disk is full: free about \d+ GB\. Edit goes on by itself once there's room\.$/);
     expect(jobs.get(home, jobs.keyOf("export", id))).toMatchObject({ state: "waiting" });
     // Room when it was asked for, none by the time it renders (another export, a download filled the disk): refused
     // before anything is written, with nothing rendered.
@@ -575,7 +575,7 @@ test("an export asks the disks again as it starts, a share's review copy counted
     expect(render).not.toHaveBeenCalled();
     // In the words its start would have used, with the same sum (#37: "free about 1 GB" at 7.9 GB free, after its
     // start had asked for 7.4).
-    expect(registry.activity().find((one) => one.id === id)!.waiting).toMatch(/^This export needs about 1\.0 GB free and this (Mac|computer) has 0\.5 GB\. Edit goes on by itself once there's room\.$/);
+    expect(registry.activity().find((one) => one.id === id)!.waiting).toMatch(/^in line · This export needs about 1\.0 GB free and this (Mac|computer) has 0\.5 GB\. Edit goes on by itself once there's room\.$/);
   } finally {
     room.free = free;
     render.mockRestore();
@@ -744,7 +744,7 @@ test("smooth playback's render gives its place to an export someone asks for, wa
     const asked = Date.now();
     await registry.start(store, app.library, projects[0]!, options, `${dir}/one.mp4`, { drive: false, keepLocal: true });
     expect(gaveWay).toBe(1);
-    expect(registry.activity().find(one => one.name === "one")).toMatchObject({ state: "queued", waiting: "waiting for smooth playback's render to stop" });
+    expect(registry.activity().find(one => one.name === "one")).toMatchObject({ state: "queued", waiting: "#1 · waiting for smooth playback's render to stop" });
     for (let tries = 0; started.length < 1 && tries < 200; tries++) await Bun.sleep(5);
     expect(started).toEqual(["one"]);
     expect(Date.now() - asked).toBeLessThan(1000);
@@ -752,8 +752,9 @@ test("smooth playback's render gives its place to an export someone asks for, wa
     alone.release!();
     // "two" in line behind "one"; playback asks after it and waits behind it now.
     await registry.start(store, app.library, projects[1]!, options, `${dir}/two.mp4`, { drive: false, keepLocal: true });
-    expect(registry.activity().find(one => one.name === "two")).toMatchObject({ state: "queued", waiting: `waiting for the encoder (${THIS_MACHINE} has one)` });
-    expect(events.find(one => one.id === projects[1]!.id && one.state === "queued")).toMatchObject({ waiting: `waiting for the encoder (${THIS_MACHINE} has one)` });
+    expect(registry.activity().find(one => one.name === "two")).toMatchObject({ state: "queued", waiting: `#2 behind one export · waiting for the encoder (${THIS_MACHINE} has one)` });
+    // Its place is said first (#2 behind one export), then what it waits for beside it.
+    expect(events.filter(one => one.id === projects[1]!.id && one.state === "queued").map(one => one.waiting)).toContain(`#2 behind one export · waiting for the encoder (${THIS_MACHINE} has one)`);
     expect(events.some(one => one.id === projects[0]!.id && one.phase === "starting the export")).toBe(true);
     let given: (() => void) | null = null;
     const turn = registry.takeTurn((release) => { given = release; }, () => {});
@@ -773,7 +774,7 @@ test("smooth playback's render gives its place to an export someone asks for, wa
     const stuck = registry.takeTurn(() => { throw new Error("given at once"); });
     expect(stuck.release).not.toBeNull();
     await registry.start(store, app.library, projects[2]!, options, `${dir}/three.mp4`, { drive: false, keepLocal: true });
-    expect(registry.activity().find(one => one.name === "three")).toMatchObject({ state: "queued", waiting: "waiting for smooth playback's render to finish" });
+    expect(registry.activity().find(one => one.name === "three")).toMatchObject({ state: "queued", waiting: "#1 · waiting for smooth playback's render to finish" });
     // Its release lets the export go.
     stuck.release!();
     for (let tries = 0; started.length < 3 && tries < 100; tries++) await Bun.sleep(1);

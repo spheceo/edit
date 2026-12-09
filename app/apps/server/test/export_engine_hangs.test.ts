@@ -77,7 +77,8 @@ test("a stalled render the engine never ends is given up on: the export fails as
     const failed: string[] = [];
     t.store.subscribe((event) => {
       if (event.type === "export" && event.id === stuck.id && event.state === "failed") failed.push(String(event.error));
-      if (event.type === "export" && event.id === stuck.id && event.state === "queued") failed.push(String(event.waiting));
+      // Its place in line is said as it's queued (#1 · …): only its wait to go again is the stall's word.
+      if (event.type === "export" && event.id === stuck.id && event.state === "queued" && String(event.waiting).includes("again by itself")) failed.push(String(event.waiting));
     });
     await t.registry.start(t.store, t.app.library, stuck, options, `${t.dir}/stuck.mp4`, { drive: false, keepLocal: true });
     await t.registry.start(t.store, t.app.library, next, options, `${t.dir}/next.mp4`, { drive: false, keepLocal: true });
@@ -85,7 +86,7 @@ test("a stalled render the engine never ends is given up on: the export fails as
     // Within the stall (40 ms), its stop and the time it's given (60 ms): over, said as trouble that passes.
     expect(await t.until(() => failed.length > 0)).toBe(true);
     expect(t.cancels).toEqual(["Stuck"]);
-    expect(failed[0]).toStartWith("waiting to start again by itself (");
+    expect(failed[0]).toStartWith("in line · waiting to start again by itself (");
     expect(failed[0]).toContain("Edit tries again by itself");
     // A share following it (reviews.ts exportOnce) waits on this, and on the event above.
     expect(t.registry.runningFor(stuck.id)).toBeNull();
@@ -212,7 +213,7 @@ test("an effect's render that takes too long to make again ends the export as a 
     await t.registry.start(t.store, t.app.library, t.project, t.native.exportDefaults(), `${t.dir}/remade.mp4`, { drive: false, keepLocal: true });
     // In line to go again by itself, said so, never "failed" with a Retry to press while it waits (the Nov 21 audit).
     expect(await t.until(() => t.registry.activity().find((one) => one.id === t.id)?.state === "queued")).toBe(true);
-    expect(t.registry.activity().find((one) => one.id === t.id)?.waiting).toBe("waiting to start again by itself (making the fx effect's render again took more than 0 s and was stopped)");
+    expect(t.registry.activity().find((one) => one.id === t.id)?.waiting).toBe("in line · waiting to start again by itself (making the fx effect's render again took more than 0 s and was stopped)");
     expect(jobs.list(t.home, "export").find((one) => one.project === t.id)).toMatchObject({ state: "waiting" });
   } finally {
     REMAKE_MS.value = limit;

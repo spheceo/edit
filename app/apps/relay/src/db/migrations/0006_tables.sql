@@ -1,0 +1,1 @@
+ALTER TABLE `reviewNotes` ADD `language` text;

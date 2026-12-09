@@ -43,6 +43,20 @@
       "when": 1796550957663,
       "tag": "0005_change_log",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796818908208,
+      "tag": "0006_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796818908451,
+      "tag": "0007_change_log",
+      "breakpoints": true
     }
   ]
 }

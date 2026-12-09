@@ -1,5 +1,5 @@
 {
- "source": "accounts 6c73596: convex/schema.ts",
+ "source": "accounts 498b3d3: convex/schema.ts",
  "tables": {
   "accountApps": {
    "home": "d1",
@@ -5341,6 +5341,12 @@
      },
      "optional": true
     },
+    "language": {
+     "fieldType": {
+      "type": "string"
+     },
+     "optional": true
+    },
     "pin": {
      "fieldType": {
       "type": "object",
@@ -5674,6 +5680,11 @@
     {
      "name": "general",
      "kind": "boolean",
+     "nullable": true
+    },
+    {
+     "name": "language",
+     "kind": "text",
      "nullable": true
     },
     {

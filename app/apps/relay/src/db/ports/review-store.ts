@@ -187,6 +187,8 @@ export const detailsView = (note: Doc) => ({
   action: (note.action as "cut" | "extend" | "restore" | undefined) ?? null,
   general: note.general ?? false,
   pin: note.pin ?? null,
+  /** Only about this one of the version's languages ("es"); null, about every language. */
+  language: note.language ?? null,
   confirmed: note.confirmed ?? null,
   notFixed: note.notFixed ?? null,
 });

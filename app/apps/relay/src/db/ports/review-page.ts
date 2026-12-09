@@ -67,6 +67,19 @@ function pageLanguages(meta: unknown): { languages?: { code: string; original?: 
   return languages.length > 1 ? { languages } : {};
 }
 
+/** A BCP 47 tag as Edit writes one: "es", "pt-BR", "zh-Hant" (as the feedback site checks it). */
+const LANGUAGE_TAG = /^[a-z]{2,3}(-[a-z0-9]{2,8}){0,3}$/i;
+
+/** The one language a note is about, as the version lists it: none asked is every language; else the reason it can't be. */
+function noteLanguage(asked: string | undefined, kind: unknown, meta: unknown): { language?: string } | string {
+  if (asked === undefined) return {};
+  const code = asked.trim();
+  if (code.length > 35 || !LANGUAGE_TAG.test(code)) return "A language is a code like es or pt-BR.";
+  const listed = pageLanguages(kind === "video" ? meta : null).languages ?? [];
+  const found = listed.find((row) => row.code.trim().toLowerCase() === code.toLowerCase());
+  return found ? { language: found.code.trim() } : "That version has no such language.";
+}
+
 const pageNote = (note: Doc) => ({
   id: note._id,
   version: note.version,
@@ -200,8 +213,8 @@ const media: Port = {
 const note: Port = {
   kind: "mutation",
   async run(ctx, raw) {
-    const args = validate<Args & { link: string; guest?: string; author?: string; text: string; version?: number; anchor?: unknown; parentId?: string; reopen?: boolean } & Record<string, unknown>>(raw, {
-      link: v.string(), guest: v.optional(v.string()), author: v.optional(v.string()), text: v.string(), version: v.optional(v.number()), anchor: v.optional(v.any()), parentId: v.optional(v.string()), reopen: v.optional(v.boolean()),
+    const args = validate<Args & { link: string; guest?: string; author?: string; text: string; version?: number; anchor?: unknown; parentId?: string; reopen?: boolean; language?: string } & Record<string, unknown>>(raw, {
+      link: v.string(), guest: v.optional(v.string()), author: v.optional(v.string()), text: v.string(), version: v.optional(v.number()), anchor: v.optional(v.any()), parentId: v.optional(v.string()), reopen: v.optional(v.boolean()), language: v.optional(v.string()),
       intent: v.optional(v.any()), scope: v.optional(v.any()), box: v.optional(v.any()), suggestion: v.optional(v.any()), replacement: v.optional(v.any()), context: v.optional(v.any()), group: v.optional(v.any()), action: v.optional(v.any()), general: v.optional(v.any()), pin: v.optional(v.any()),
     });
     return write(ctx, async (docs) => {
@@ -249,12 +262,16 @@ const note: Port = {
         version.meta,
       );
       if (typeof details === "string") throw fail("invalid", details);
+      // Only about one of the version's languages (a reply's is ignored: it's its note's).
+      const language = noteLanguage(args.language, version.kind, version.meta);
+      if (typeof language === "string") throw fail("invalid", language);
       const id = await insertNote(docs, {
         ...common,
         text: common.text || suggestionText(anchor?.kind === "text" ? anchor.quote : "", details.replacement ?? ""),
         version: n,
         ...(anchor ? { anchor } : {}),
         ...details,
+        ...language,
       });
       return { id, reviewId: review._id };
     });

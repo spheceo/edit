@@ -15,7 +15,8 @@ The one list of work that isn't done. An item is deleted from this file when it'
 
 ## Prod ops & follow-ups
 
-- **Phones reaching computers in prod (relay `devices.ts`)**: with the nightly that carries it, `bun scripts/push-secrets.ts --yes --only TUNNELS_API_TOKEN --env prod` (in Infisical prod already), then check a prod Edit's log says `[tunnel] connected as edit-….spheceo.com`. Then the iOS app (edit-ios) lists `GET /v1/devices` and talks to each computer through its hostname (the API is at the top of `devices.ts` and `tunnel.ts`).
+- **Phones reaching computers in prod (relay `devices.ts`)**: nightly-125 carries it and `TUNNELS_API_TOKEN` is on the prod relay (Dec 9); check a prod Edit's log says `[tunnel] connected as edit-….spheceo.com`. Then the iOS app (edit-ios) lists `GET /v1/devices` and talks to each computer through its hostname (the API is at the top of `devices.ts` and `tunnel.ts`).
+- **Check's flaky tests on the Mac (Dec 9, each passed on a re-run and locally)**: `machines_line.test.ts` "a watch reads at once as it starts" (0 reads: the first answer came some other way) and `effect_renders.test.ts` "a page held up by the network" (`waitForMaps` resolved instead of failing). Find why each can go the other way, rather than re-running.
 - **Tunnels of computers gone for good**: a computer never seen again keeps its tunnel and hostname until it's forgotten from the phone (`DELETE /v1/devices/<machine>`); sweep those unseen for 90 days in the relay's daily cron.
 
 - **A master's kept source swept with its project (`masters.ts` `sourceKeyOf`)**: the footage sweep (`apps/relay/src/db/ports/footage-plan.ts` `targetsOf`, and the accounts Worker's copy, line for line) deletes an original's exact key, its excerpts and pieces, and its proxy; it should also delete `<the original's folder>/source/` 30 days after the last project using it is done, and the `<source>#source` registry row with it. Until then kept sources stay in R2.

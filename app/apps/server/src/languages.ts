@@ -12,6 +12,11 @@
 //     and spoken once more, and one still outside plays at the speed that fits;
 //   - every desktop window's frame (desktop.rs: "File Viewer", "Notepad" and their menus drawn into the picture) is
 //     drawn again with its words as that language's Windows says them, and its clips show that frame;
+//   - every coded effect (effects.ts: a web page whose words are in its code, "Outcome: Arrested and charged") is
+//     copied as an effect of its own, `<name>-<code>`, its words, only those a viewer sees, put in the language by
+//     Claude as exact replacements in its code (never the code itself), and rendered as any effect is; its clips play
+//     that render in the language. Made from one version of the effect's code (its render's key): a change to the
+//     effect makes the copy again. Rendered as the language is made, so an English export never waits for them;
 //   - the footage keeps its own sound, and nothing moves on the timeline.
 //
 // Only what isn't up to date is done again (`untranslated`): a clip whose words changed since, or a clip added. So
@@ -27,6 +32,7 @@ import { voiceOf } from "./channels.ts";
 import * as diag from "./diag.ts";
 import * as notices from "./notices.ts";
 import { FRAME_SCALE } from "./desktop_screen.ts";
+import * as effects from "./effects.ts";
 import { copyFile, ioMessage } from "./files.ts";
 import { importPaths } from "./import.ts";
 import type { Clip, Project } from "./model.ts";
@@ -51,6 +57,8 @@ export interface Translated {
   texts: number;
   /** Desktop windows' frames drawn in the language. */
   windows: number;
+  /** Coded effects' clips playing a render in the language (or with no words to put in it). */
+  effects: number;
   cut_ins: number;
   /** Cut-ins whose take plays outside 0.85–1.2× (fitted anyway). */
   tight: { cut_in: number; speed: number }[];
@@ -122,12 +130,13 @@ async function translateNow(app: App, id: string, code: string, signal?: AbortSi
   const narrated = new Set(narration(project).map((one) => one.clip.id));
   const texts = untranslated(project, code, (clip) => clip.type === "text");
   const lines = narration(project).filter((one) => untranslated(project, code, (clip) => clip.id === one.clip.id).length > 0);
-  const report: Translated = { language: code, texts: 0, windows: 0, cut_ins: 0, tight: [], left: [] };
+  const report: Translated = { language: code, texts: 0, windows: 0, effects: 0, cut_ins: 0, tight: [], left: [] };
   diag.info("languages", `${project.name}: ${languageName(code)}: ${texts.length} on-screen words and ${lines.length} cut-ins to translate`);
 
   const words = await diag.timeAsync("languages", `translate ${texts.length} on-screen words into ${code}`, () => onScreen(code, texts, signal));
   report.texts = await keep(app, id, code, words);
   report.windows = await keep(app, id, code, await diag.timeAsync("languages", `draw desktop windows in ${code}`, () => windows(app, project, code, signal)));
+  report.effects = await keep(app, id, code, await diag.timeAsync("languages", `coded effects in ${code}`, () => codedEffects(app, project, code, report.left, signal)));
 
   const done = async (line: Spoken) => {
     if ("left" in line) {
@@ -154,7 +163,7 @@ async function keep(app: App, id: string, code: string, entries: Map<string, InL
     let count = 0;
     for (const [clipId, entry] of entries) {
       const clip = clipOf(project, clipId);
-      if (clip === undefined || madeFrom(clip) !== entry.from) continue;
+      if (clip === undefined || madeFrom(clip, clip.type === "video" ? mediaOf(project, clip.media) : undefined) !== entry.from) continue;
       // A change made in this language by hand stays while the clip's own words are the same.
       const had = language.clips[clipId];
       if (had?.own === true && had.from === entry.from) continue;
@@ -252,9 +261,9 @@ async function windows(app: App, project: Project, code: string, signal?: AbortS
   const language = project.languages?.[code];
   const shown: { clip: Clip; media: string; kind: string; width: number; height: number; words: WindowWords }[] = [];
   for (const clip of project.clips) {
-    if (clip.type !== "video" || upToDate(clip, language?.clips[clip.id])) continue;
+    if (clip.type !== "video") continue;
     const media = mediaOf(project, clip.media);
-    if (media === undefined) continue;
+    if (media === undefined || typeof media.effect === "string" || upToDate(clip, language?.clips[clip.id], media)) continue;
     const drawn = native().desktopWindowOf(media.name) ?? native().desktopWindowOf(fileName(media.path) ?? "");
     if (drawn !== null) shown.push({ clip, media: clip.media, ...drawn });
   }
@@ -303,6 +312,140 @@ async function windows(app: App, project: Project, code: string, signal?: AbortS
     if (made !== undefined) entries.set(one.clip.id, { from: one.media, media: made.id });
   }
   return entries;
+}
+
+/** How long making a language waits for its effects' English renders, as an export does (routes.ts READY_WAIT_MS). */
+const RENDERS_WAIT_MS = 20 * 60_000;
+
+/** An effect's files that can hold words a viewer sees: its page and scripts, not its data (sound levels, a tracked path) or marks. */
+const WORDS_IN = /\.(html?|m?js)$/i;
+const NOT_WORDS = /\.(wave|levels|track)\.js$/i;
+/** A file bigger than this is data, never read for words. */
+const WORDS_MOST_BYTES = 400_000;
+
+/** A replacement Claude may make in an effect's code: a whole string literal with its quotes, or an element's text between its tags. */
+function onlyWords(find: string, replace: string): boolean {
+  const opens = find[0];
+  const closes = find[find.length - 1];
+  const pairs: Record<string, string> = { '"': '"', "'": "'", "`": "`", ">": "<" };
+  return find.length >= 3 && opens !== undefined && pairs[opens] === closes && replace[0] === opens && replace[replace.length - 1] === closes;
+}
+
+/**
+ * The coded effects on the timeline not yet in `code`: each copied with its words in the language and rendered, as
+ * entries by clip id. One still rendering, or whose code is on another computer, is left as it is (said in `left`).
+ */
+async function codedEffects(app: App, given: Project, code: string, left: string[], signal?: AbortSignal): Promise<Map<string, InLanguage>> {
+  const shownNow = (project: Project) => {
+    const language = project.languages?.[code];
+    const byName = new Map<string, { media: string; from: string; clips: string[] }>();
+    for (const clip of project.clips) {
+      if (clip.type !== "video") continue;
+      const media = mediaOf(project, clip.media);
+      if (media === undefined || typeof media.effect !== "string" || upToDate(clip, language?.clips[clip.id], media)) continue;
+      const had = byName.get(media.effect);
+      if (had !== undefined) had.clips.push(clip.id);
+      else byName.set(media.effect, { media: media.id, from: madeFrom(clip, media)!, clips: [clip.id] });
+    }
+    return byName;
+  };
+  let byName = shownNow(given);
+  if (byName.size === 0) return new Map();
+  // Each is copied from its code as rendered: the English renders first (an export in the language waits for them anyway).
+  if (effects.needed(app.store, given.id).some((one) => byName.has(one.name) && !one.fresh)) {
+    await effects.waitForRenders(app, given.id, RENDERS_WAIT_MS, signal).catch((error: unknown) => {
+      if (signal?.aborted === true) throw error;
+    });
+    const live = app.store.get(given.id);
+    if (live === null) throw new Error("no such project");
+    byName = shownNow(live.project);
+  }
+  const project = { id: given.id };
+  const fresh = new Map(effects.needed(app.store, project.id).map((one) => [one.name, one.fresh]));
+  const entries = new Map<string, InLanguage>();
+  const work = [...byName.entries()];
+  let next = 0;
+  const worker = async () => {
+    while (next < work.length) {
+      const [name, shown] = work[next++]!;
+      try {
+        if (fresh.get(name) !== true) {
+          left.push(`the ${name} effect is still rendering, so it isn't in ${languageName(code)} yet`);
+          continue;
+        }
+        const media = await effectIn(app, project.id, name, code, signal);
+        for (const clip of shown.clips) entries.set(clip, { from: shown.from, media: media ?? shown.media });
+      } catch (error) {
+        if (signal?.aborted === true) throw error;
+        left.push(`the ${name} effect: ${diag.messageOf(error)}`);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(AT_ONCE, work.length) }, worker));
+  return entries;
+}
+
+/** Effect `name` with its words in `code`: its copy's media id once rendered, or null when it has no words to put in it. */
+async function effectIn(app: App, id: string, name: string, code: string, signal?: AbortSignal): Promise<string | null> {
+  const dir = effects.folder(app.store, id, name);
+  if (!fs.existsSync(join(dir, effects.ENTRY))) throw new Error("its code is on another computer");
+  const files: { path: string; text: string }[] = [];
+  const walk = async (under: string) => {
+    for (const entry of await fs.promises.readdir(join(dir, under), { withFileTypes: true })) {
+      const path = under === "" ? entry.name : `${under}/${entry.name}`;
+      if (entry.name.startsWith(".")) continue;
+      if (entry.isDirectory()) await walk(path);
+      else if (WORDS_IN.test(entry.name) && !NOT_WORDS.test(entry.name) && (await fs.promises.stat(join(dir, path))).size <= WORDS_MOST_BYTES) {
+        files.push({ path, text: await fs.promises.readFile(join(dir, path), "utf8") });
+      }
+    }
+  };
+  await walk("");
+  const system = [
+    rules(code),
+    "",
+    "The files are the code of one animated graphic drawn over the video (a web page). Put every word a viewer sees on screen into the language, and nothing else.",
+    "Answer `changes`, each with `file`, `find` and `replace`:",
+    '- `find` is an exact piece of that file holding words a viewer sees: a whole string literal with its quotes ("Disorderly conduct", \'Outcome:\', `Charges`) or an element\'s text with the brackets around it (>Arrested and charged<). It must appear in the file exactly as written.',
+    "- `replace` is the same piece with those words in the language: the same quotes or brackets, the same escapes, the same ${…} and HTML tags inside it.",
+    "- Never change code: names of variables, functions, CSS classes and ids, file names, font names, colours, numbers, keys, comments. Words only a programmer reads (an error message, a console line) stay as they are.",
+    "- A name, a number, a time or a date written in digits stays as it is. Each line stays about as long as its English: it's drawn in the same box. Keep line breaks where they are.",
+    "No words a viewer sees: no changes.",
+  ].join("\n");
+  const schema = {
+    type: "object",
+    properties: { changes: { type: "array", items: { type: "object", properties: { file: { type: "string" }, find: { type: "string" }, replace: { type: "string" } }, required: ["file", "find", "replace"] } } },
+    required: ["changes"],
+  };
+  const changed = new Map(files.map((file) => [file.path, file.text]));
+  if (files.length > 0) {
+    const answer = await claude.structured(claude.OPUS, system, schema, JSON.stringify({ files }), signal, `Claude opus translating the ${name} effect into ${code}`);
+    for (const change of (answer.changes ?? []) as { file?: string; find?: string; replace?: string }[]) {
+      const text = typeof change.file === "string" ? changed.get(change.file) : undefined;
+      if (text === undefined || typeof change.find !== "string" || typeof change.replace !== "string" || change.find === change.replace) continue;
+      if (!onlyWords(change.find, change.replace) || !text.includes(change.find)) continue;
+      changed.set(change.file!, text.split(change.find).join(change.replace));
+    }
+  }
+  const edits = new Map(files.filter((file) => changed.get(file.path) !== file.text).map((file) => [file.path, changed.get(file.path)!]));
+  if (edits.size === 0) return null;
+  // Its copy, every file as it is (linked, not copied: an effect can hold footage) but the ones with its words.
+  const copy = `${name.slice(0, 39 - code.length)}-${code}`;
+  const into = effects.folder(app.store, id, copy);
+  await fs.promises.rm(into, { recursive: true, force: true });
+  const place = async (under: string) => {
+    await fs.promises.mkdir(join(into, under), { recursive: true });
+    for (const entry of await fs.promises.readdir(join(dir, under), { withFileTypes: true })) {
+      const path = under === "" ? entry.name : `${under}/${entry.name}`;
+      if (entry.isDirectory()) await place(path);
+      else if (edits.has(path)) await fs.promises.writeFile(join(into, path), edits.get(path)!);
+      else await fs.promises.link(join(dir, path), join(into, path)).catch(() => fs.promises.copyFile(join(dir, path), join(into, path)));
+    }
+  };
+  await place("");
+  const { media } = await effects.add(app, id, copy);
+  await effects.renderNow(app, id, copy);
+  return media;
 }
 
 /** New words' times over where the old words fell: the first word where the first was, the last where the last was, each after by its length. */
@@ -437,7 +580,7 @@ async function speakLine(app: App, project: Project, voice: VoiceProject, cutIn:
 
 /** A line of what `translate` did, for the agent and the command. */
 export function said(report: Translated): string {
-  const windows = report.windows > 0 ? `, ${report.windows} desktop window(s)` : "";
+  const windows = `${report.windows > 0 ? `, ${report.windows} desktop window(s)` : ""}${report.effects > 0 ? `, ${report.effects} effect clip(s)` : ""}`;
   const parts = [`${languageName(report.language)}: ${report.texts} on-screen words${windows} and ${report.cut_ins} cut-ins translated`];
   if (report.tight.length > 0) parts.push(`fitted tight: ${report.tight.map((one) => `cut-in ${one.cut_in} at ${one.speed}×`).join(", ")}`);
   if (report.left.length > 0) parts.push(`left as they are: ${report.left.join("; ")}`);

@@ -1216,6 +1216,8 @@ async function whenReady(app: App, id: string, expected: string, asked: exportSt
     }
     waiting = true;
   }
+  // An edit in another language is made (or brought up to date) first, its effects' copies rendered: in the background.
+  if (asked.extra.language !== undefined) waiting = true;
   if (!waiting) {
     try {
       // Cancelled in its first seconds: nothing to start.

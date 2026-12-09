@@ -72,6 +72,20 @@ test("a window's frame shows the one drawn in the language, until the clip shows
   expect((inLanguage(project, "es").clips[3] as Clip & { type: "video" }).media).toBe("m1");
 });
 
+test("an effect plays its copy in the language while its render is the code the copy was made from", () => {
+  const project = edit();
+  const effect = (id: string, name: string, key: string): Media => ({ id, name, path: `/tmp/${name}.mp4`, kind: "video", duration: 7, width: 1920, height: 1080, fps: 30, has_audio: false, effect: name, effect_key: key }) as Media;
+  const original = effect("m5", "charges", "k1");
+  project.media.push(original, effect("m6", "charges-es", "k9"));
+  const clip = { id: "c5", track: project.tracks[1]!.id, start: 0, duration: 200, color: "default", fade_in: 0, fade_out: 0, keyframes: {}, type: "video", media: "m5", source_in: 0, speed: 1 } as unknown as Clip;
+  project.clips.push(clip);
+  project.languages = { es: { clips: { c5: { from: "m5 k1", media: "m6" } } } };
+  expect((inLanguage(project, "es").clips[3] as Clip & { type: "video" }).media).toBe("m6");
+  // The effect's code changed and rendered again: the copy is of the old words until it's made again.
+  original.effect_key = "k2";
+  expect((inLanguage(project, "es").clips[3] as Clip & { type: "video" }).media).toBe("m5");
+});
+
 test("a caption's new words are spread over where its old words fell", () => {
   // First on the first, last on the last, each after the one before by its length.
   expect(spread([0, 10, 20, 30, 40], "¿Por qué estoy aquí?")).toEqual([0, 13.333, 24, 40]);

@@ -2,7 +2,8 @@
 // languages it allows us to do that, and we can have revisions made to both"). A project's `languages` say what each
 // clip says in another language: a text clip's words (subtitles, captions, titles, notes) and a voice-over's take.
 // A desktop window's frame (its title and menus drawn into a picture) is a video clip whose language entry is the
-// frame drawn with that language's words (`media`). Nothing else differs: one timeline, so a cut made to the edit is made to every language, and a review note's
+// frame drawn with that language's words (`media`); a coded effect's is its copy with its words in the language,
+// rendered as its own effect, made from one version of the effect's code (`from` says which). Nothing else differs: one timeline, so a cut made to the edit is made to every language, and a review note's
 // moment is the same moment in each. The footage keeps its own sound.
 //
 // `inLanguage` is the edit as it plays and exports in one language, here so the server's exports and stills and the
@@ -10,7 +11,7 @@
 // it says) plays as the edit has it until the server's languages.ts translates it again, which every export in that
 // language does first.
 
-import type { Clip, InLanguage, Project } from "./generated";
+import type { Clip, InLanguage, Media, Project } from "./generated";
 
 /** The language every edit is made in. */
 export const ORIGINAL = "en";
@@ -38,14 +39,19 @@ export function saysNow(clip: Clip): string | null {
   return null;
 }
 
-/** What a clip's entry in a language is made from: what it says, or the picture a video clip shows (a window's frame). */
-export function madeFrom(clip: Clip): string | null {
-  return saysNow(clip) ?? (clip.type === "video" ? clip.media : null);
+/**
+ * What a clip's entry in a language is made from: what it says, or the picture a video clip shows (a window's frame),
+ * with the version of its code when it's a coded effect's render (`media`, the clip's).
+ */
+export function madeFrom(clip: Clip, media?: Pick<Media, "effect" | "effect_key">): string | null {
+  const said = saysNow(clip);
+  if (said !== null || clip.type !== "video") return said;
+  return typeof media?.effect === "string" ? `${clip.media} ${media.effect_key ?? ""}` : clip.media;
 }
 
-/** Whether `entry` is still what `clip` says in its language: made from what the clip says now. */
-export function upToDate(clip: Clip, entry: InLanguage | undefined): entry is InLanguage {
-  return entry !== undefined && entry.from === madeFrom(clip);
+/** Whether `entry` is still what `clip` says in its language: made from what the clip says now (`media`: the clip's). */
+export function upToDate(clip: Clip, entry: InLanguage | undefined, media?: Pick<Media, "effect" | "effect_key">): entry is InLanguage {
+  return entry !== undefined && entry.from === madeFrom(clip, media);
 }
 
 /** The languages a project is in besides its own, in code order. */
@@ -57,10 +63,11 @@ export function languagesOf(project: Pick<Project, "languages">): string[] {
 export function inLanguage(project: Project, code: string): Project {
   const language = project.languages?.[code];
   if (code === ORIGINAL || language === undefined) return project;
-  const have = new Set(project.media.map((media) => media.id));
+  const media = new Map(project.media.map((one) => [one.id, one]));
+  const have = { has: (id: string) => media.has(id) };
   const clips = project.clips.map((clip): Clip => {
     const entry = language.clips[clip.id];
-    if (!upToDate(clip, entry)) return clip;
+    if (!upToDate(clip, entry, clip.type === "video" ? media.get(clip.media) : undefined)) return clip;
     if (clip.type === "text") {
       const style = clip.style.label && entry.label !== undefined ? { ...clip.style, label: { ...clip.style.label, text: entry.label } } : clip.style;
       const said: Clip = { ...clip, text: entry.text ?? clip.text, style };
@@ -74,7 +81,7 @@ export function inLanguage(project: Project, code: string): Project {
       const { mutes: _mutes, room: _room, ...rest } = clip;
       return { ...rest, media: entry.media, source_in: 0, speed: entry.speed ?? clip.speed };
     }
-    // A window's frame drawn with the language's words: the same size, in the same place.
+    // A window's frame drawn with the language's words, an effect's render with them: the same size, in the same place.
     if (clip.type === "video" && entry.media !== undefined && have.has(entry.media)) return { ...clip, media: entry.media };
     return clip;
   });

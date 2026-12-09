@@ -2009,7 +2009,14 @@ export const BENEATH_MARK = ".beneath.json";
 /** The first clip of effect `name`, as what's beneath it is read (effect_inputs.ts `under`). */
 function clipOf(project: Project, name: string): { track: string; start: number; duration: number } | undefined {
   const media = project.media.find((one) => one.effect === name);
-  return media === undefined ? undefined : project.clips.find((one) => one.type === "video" && one.media === media.id);
+  if (media === undefined) return undefined;
+  const own = project.clips.find((one) => one.type === "video" && one.media === media.id);
+  if (own !== undefined) return own;
+  // An effect's copy in another language (languages.ts) is where the clip it plays in that language is.
+  for (const language of Object.values(project.languages ?? {})) {
+    for (const [clip, entry] of Object.entries(language.clips)) if (entry.media === media.id) return project.clips.find((one) => one.id === clip);
+  }
+  return undefined;
 }
 
 /** The other graphics on the lanes below effect `name`'s clip, within its span: what its picture of what's beneath shows. */

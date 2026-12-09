@@ -57,7 +57,8 @@ stop() {
   echo "trial server stopped"
 }
 
-signed_in() { curl -s -m 5 "http://127.0.0.1:$PORT/api/account" | grep -q '"signed_in":true'; }
+# Through the `edit` command: the server refuses its internal routes to anything else (a bare curl gets a 403).
+signed_in() { (cd "$APP" && bun apps/server/src/main.ts whoami --port "$PORT" --home "$HOME_DIR" >/dev/null 2>&1); }
 
 # The latest sign-in code and link Edit printed (a new one comes when it runs out).
 code() {

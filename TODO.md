@@ -15,6 +15,8 @@ The one list of work that isn't done. An item is deleted from this file when it'
 
 ## Prod ops & follow-ups
 
+- **`just copy-to-dev` since dev moved to D1 (Dec 9)**: `scripts/copy_to_dev.py` still writes the footage rows and the body to dev's Convex, which now refuses every write (`moving`), after copying all the R2 footage (hours for a compilation). Write them to dev's D1 instead (as the relay's `edit:putMedia`/`commitProject` ports do), and write the body before the footage so the project opens at once and its footage plays as it lands. Meanwhile a prod body dropped into `~/.edit-trials/projects/<id>.json` opens on the trial server, on this machine only.
+
 - **Phones reaching computers in prod (relay `devices.ts`)**: nightly-125 carries it and `TUNNELS_API_TOKEN` is on the prod relay (Dec 9); check a prod Edit's log says `[tunnel] connected as edit-….spheceo.com`. Then the iOS app (edit-ios) lists `GET /v1/devices` and talks to each computer through its hostname (the API is at the top of `devices.ts` and `tunnel.ts`).
 - **Check's flaky tests on the Mac (Dec 9, each passed on a re-run and locally)**: `machines_line.test.ts` "a watch reads at once as it starts" (0 reads: the first answer came some other way) and `effect_renders.test.ts` "a page held up by the network" (`waitForMaps` resolved instead of failing). Find why each can go the other way, rather than re-running.
 - **Tunnels of computers gone for good**: a computer never seen again keeps its tunnel and hostname until it's forgotten from the phone (`DELETE /v1/devices/<machine>`); sweep those unseen for 90 days in the relay's daily cron.

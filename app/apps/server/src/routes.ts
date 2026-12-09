@@ -95,7 +95,6 @@ import * as remoteSupport from "./remote_support.ts";
 import * as farm from "./farm/routes.ts";
 import * as waits from "./waits.ts";
 import * as languages from "./languages.ts";
-import { languageName } from "@edit/types/languages";
 
 type Context = RouteContext<App>;
 
@@ -1134,7 +1133,7 @@ async function startExport(context: Context): Promise<Response> {
     }
   }
   const inOwn = path !== null && path.trim() !== "" ? expandHome(path) : defaultExportPath(app.store, liveOr404(app, id).project);
-  const output = language === null || language === "" ? inOwn : inOwn.replace(/(\.[a-z0-9]+)?$/i, (ending) => ` (${languageName(language)})${ending}`);
+  const output = languages.pathIn(inOwn, language);
   // A path given on a drive or in Desktop: macOS may ask first, and the export writes there synchronously.
   await folderAccess.reachForRoute([output]);
   // Taken once what it shows is ready (the edit as it is then), however long its effects and map shots take.

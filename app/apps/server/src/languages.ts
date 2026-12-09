@@ -78,6 +78,14 @@ export interface Translated {
   left: string[];
 }
 
+/**
+ * Where an export in `code` goes beside its edit's own: `<name> (Español).mp4`. Every export in a language is named so,
+ * a share's too (Dec 10: Rookie Cop's share wrote English, Spanish and German over one file, and found no English).
+ */
+export function pathIn(path: string, code: string | null | undefined): string {
+  return code === null || code === undefined || code === "" || code === ORIGINAL ? path : path.replace(/(\.[a-z0-9]+)?$/i, (ending) => ` (${languageName(code)})${ending}`);
+}
+
 /** Whether `code` is a language Edit makes edits in. */
 export function known(code: string): boolean {
   return code !== ORIGINAL && LANGUAGE_NAMES[code] !== undefined;

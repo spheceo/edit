@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
 
-import { madeOf, oneLabelEach, playedTo, shiftFor, spread, titleOf, tooWide } from "../src/languages.ts";
+import { madeOf, oneLabelEach, pathIn, playedTo, shiftFor, spread, titleOf, tooWide } from "../src/languages.ts";
 import type { Clip, Media, Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
 import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
@@ -177,4 +177,11 @@ test("an earlier video's export is named by its edit in the language, not by wha
   expect(madeOf(project, "es")).toBe(before);
   (project.clips[0] as { start: number }).start = 10;
   expect(madeOf(project, "es")).not.toBe(before);
+});
+
+test("an export in a language goes beside its edit's own, never over it", () => {
+  expect(pathIn("/v/Rookie Cop.mp4", "es")).toBe("/v/Rookie Cop (Español).mp4");
+  expect(pathIn("/v/Rookie Cop.mp4", "de")).toBe("/v/Rookie Cop (Deutsch).mp4");
+  expect(pathIn("/v/Rookie Cop.mp4", "en")).toBe("/v/Rookie Cop.mp4");
+  expect(pathIn("/v/Rookie Cop.mp4", undefined)).toBe("/v/Rookie Cop.mp4");
 });

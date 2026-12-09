@@ -1506,7 +1506,7 @@ const exportOnceEffect = Effect.fn("reviews.exportOnce")(function* (app: App, pr
         // The share holds the file while it reads it (withExport), so the
         // archive never takes it away underneath.
         const started = yield* Effect.tryPromise({
-          try: () => app.exports.start(app.store, app.library, structuredClone(project) as Project, options, defaultExportPath(app.store, project), { share: true, ...(replace ? { replace: true } : {}), ...(note === undefined ? {} : { note }), ...(watermark === undefined ? {} : { watermark }), ...(language === undefined ? {} : { language }) }),
+          try: () => app.exports.start(app.store, app.library, structuredClone(project) as Project, options, languages.pathIn(defaultExportPath(app.store, project), language), { share: true, ...(replace ? { replace: true } : {}), ...(note === undefined ? {} : { note }), ...(watermark === undefined ? {} : { watermark }), ...(language === undefined ? {} : { language }) }),
           catch: (error) => error as Error,
         }).pipe(Effect.result);
         // Another export began between the look and the start: wait for it, as above.

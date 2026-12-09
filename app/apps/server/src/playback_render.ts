@@ -657,6 +657,25 @@ export function routes(router: Router<App>): void {
   playbackStream.routes(router, lookup, (app, id) => app.store.get(id)?.project.settings.fps ?? 30, (app, id) => file(app, id));
   router
     .get("/api/projects/{id}/playback", ({ app, params }) => json(status(app, params.id ?? "")))
+    // The edit's sections as the desktop's timeline band shows them (edit-core's sections.rs: Intro 1/2, B-roll, Story,
+    // Outro, worked out from where the script's blocks sit), for a phone's player: frames of the timeline, which a
+    // render's frames are (it plays the whole edit from frame 0). `rev` says which revision; a render's `rev` may lag it.
+    .get("/api/projects/{id}/sections", ({ app, params }) => {
+      const live = app.store.get(params.id ?? "");
+      if (live === null) throw notFound("no such project");
+      const found = native().sections({ json: jsonForSerde(live.project) });
+      // A render covers the in to out points when they're set (export.rs `plan`): its frame 0 is this timeline frame.
+      const { mark_in: markIn, mark_out: markOut } = live.project;
+      const duration = live.project.clips.reduce((end, clip) => Math.max(end, clip.start + clip.duration), 0);
+      const first = markIn == null && markOut == null ? 0 : Math.min(Math.max(markIn ?? 0, 0), Math.max(duration - 1, 0));
+      const last = markOut == null ? duration : Math.min(markOut + 1, duration);
+      return json({
+        rev: live.rev,
+        fps: live.project.settings.fps,
+        render_start_frame: last > first ? first : 0,
+        sections: found.parts.map((part) => ({ label: part.label, kind: part.kind, start_frame: part.start, end_frame: part.end })),
+      });
+    })
     .post("/api/projects/{id}/playback", async ({ app, params, request: given }) => {
       let frame: number | undefined;
       try {

@@ -277,3 +277,22 @@ test("a render's address plays that render only: the one before while it's kept,
     cleanup();
   }
 });
+
+test("a phone's player is told the edit's sections as the desktop's band shows them, on the timeline's frames", async () => {
+  const { fixtureHome } = await import("./helpers/home.ts");
+  const { respond } = await import("../src/http/server.ts");
+  const { buildRouter } = await import("../src/routes.ts");
+  const { app, store, cleanup } = fixtureHome("playback-sections");
+  try {
+    const id = store.create("sections", { width: 1920, height: 1080, fps: 30 }).project.id;
+    const router = buildRouter();
+    const answer = (await respond(app, router, new Request(`http://127.0.0.1/api/projects/${id}/sections`, { headers: { host: "127.0.0.1" } }), null))!;
+    expect(answer.status).toBe(200);
+    // No script, nothing on the timeline: no sections, said with its revision and frame rate.
+    expect(await answer.json()).toEqual({ rev: store.get(id)!.rev, fps: 30, render_start_frame: 0, sections: [] });
+    const missing = (await respond(app, router, new Request("http://127.0.0.1/api/projects/nope/sections", { headers: { host: "127.0.0.1" } }), null))!;
+    expect(missing.status).toBe(404);
+  } finally {
+    cleanup();
+  }
+});

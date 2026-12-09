@@ -74,6 +74,13 @@ export function inLanguage(project: Project, code: string): Project {
       // Word times belong to the words they were made for: new words keep theirs, else they show whole.
       if (entry.word_times !== undefined) said.word_times = entry.word_times;
       else if (entry.text !== undefined) delete said.word_times;
+      // A left-aligned line starts where the edit's own did (it's placed by its middle): every x it takes moves alike.
+      const shift = entry.shift ?? 0;
+      if (shift !== 0) {
+        said.transform = { ...clip.transform, x: clip.transform.x + shift };
+        const xs = clip.keyframes?.x;
+        if (xs !== undefined) said.keyframes = { ...clip.keyframes, x: xs.map((key) => ({ ...key, value: key.value + shift })) };
+      }
       return said;
     }
     if (clip.type === "audio" && entry.media !== undefined && have.has(entry.media)) {

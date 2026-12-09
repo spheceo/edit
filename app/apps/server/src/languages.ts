@@ -27,9 +27,10 @@
 // Only what isn't up to date is done again (`untranslated`): a clip whose words changed since, or a clip added. So
 // a revision to the edit costs only its own lines, and every export in a language runs this first.
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 
-import { languageName, LANGUAGE_NAMES, madeFrom, ORIGINAL, saysNow, untranslated, upToDate } from "@edit/types/languages";
+import { inLanguage, languageName, LANGUAGE_NAMES, madeFrom, ORIGINAL, saysNow, untranslated, upToDate } from "@edit/types/languages";
 import type { InLanguage } from "@edit/types";
 
 import type { App } from "./app.ts";
@@ -144,6 +145,7 @@ async function translateNow(app: App, id: string, code: string, signal?: AbortSi
 
   const words = await diag.timeAsync("languages", `translate ${texts.length} on-screen words into ${code}`, () => onScreen(code, texts, signal));
   report.texts = await keep(app, id, code, words);
+  await placed(app, id, code);
   report.windows = await keep(app, id, code, await diag.timeAsync("languages", `draw desktop windows in ${code}`, () => windows(app, project, code, signal)));
   report.effects = await keep(app, id, code, await diag.timeAsync("languages", `coded effects in ${code}`, () => codedEffects(app, project, code, report.left, signal)));
   report.earlier = await keep(app, id, code, await diag.timeAsync("languages", `earlier videos in ${code}`, () => earlierVideos(app, project, code, report.left, signal)));
@@ -261,9 +263,47 @@ async function onScreen(code: string, clips: Clip[], signal?: AbortSignal): Prom
     const entry: InLanguage = { from, text: said.text };
     if (said.label !== undefined && clip.style.label) entry.label = said.label;
     if (clip.word_times !== undefined && clip.word_times.length > 0) entry.word_times = spread(clip.word_times, said.text);
+    const shift = shiftFor(clip, said.text);
+    if (shift !== 0) entry.shift = shift;
     entries.set(clip.id, entry);
   }
   return entries;
+}
+
+/** Every text kept in `code` placed as `shiftFor` says (one made before it was, or one whose clip moved its style since). */
+async function placed(app: App, id: string, code: string): Promise<void> {
+  const live = app.store.get(id)?.project;
+  const kept = live?.languages?.[code]?.clips ?? {};
+  const moves = new Map<string, number>();
+  for (const clip of live?.clips ?? []) {
+    const entry = kept[clip.id];
+    if (clip.type !== "text" || !upToDate(clip, entry) || entry.text === undefined) continue;
+    const shift = shiftFor(clip, entry.text);
+    if (shift !== (entry.shift ?? 0)) moves.set(clip.id, shift);
+  }
+  if (moves.size === 0) return;
+  await app.store.update(id, "agent", (project) => {
+    const clips = project.languages?.[code]?.clips ?? {};
+    for (const [clipId, shift] of moves) {
+      const entry = clips[clipId];
+      if (entry === undefined) continue;
+      if (shift === 0) delete entry.shift;
+      else entry.shift = shift;
+    }
+  });
+}
+
+/**
+ * How far a left- (or right-) aligned text moves along x so its new words start (or end) where its own did: a text is
+ * placed by its middle, so typed notes' dashes stood in a column in English and wandered in Spanish (Dec 9, "Cops
+ * Discover Fellow Officer…"). Measured as the renderer lays Geist out; another font isn't measured, and stays put.
+ */
+export function shiftFor(clip: Clip, words: string, measure = (text: string, px: number, weight: number, height: number) => native().textBlock(text, px, weight, height)[0]): number {
+  if (clip.type !== "text" || clip.style.align === "center" || clip.style.font !== "Geist") return 0;
+  const { size, weight, line_height } = clip.style;
+  const grew = measure(words, size, weight, line_height) - measure(clip.text, size, weight, line_height);
+  const shift = (grew * clip.transform.scale) / 2;
+  return round((clip.style.align === "left" ? shift : -shift) * 10) / 10;
 }
 
 /** The desktop windows' frames on the timeline not yet drawn in `code`: each window's words translated, its frame drawn with them, as entries by clip id. */
@@ -473,15 +513,17 @@ async function earlierVideos(app: App, project: Project, code: string, left: str
   for (const clip of project.clips) {
     if (clip.type !== "video") continue;
     const media = mediaOf(project, clip.media);
-    if (media === undefined || media.kind !== "video" || typeof media.effect === "string" || upToDate(clip, language?.clips[clip.id], media)) continue;
+    // Looked at every time, kept or not: the earlier video's own edit may have changed in the language since (its export is named by it).
+    if (media === undefined || media.kind !== "video" || typeof media.effect === "string" || language?.clips[clip.id]?.own === true) continue;
     // Only a file that names something: a camera's file or a clip id isn't a title.
     if (!/\s/u.test(titleOf(media.name))) continue;
     byMedia.set(media.id, [...(byMedia.get(media.id) ?? []), clip]);
   }
   if (byMedia.size === 0) return new Map();
   const host = await import("./host.ts");
+  // The newest first: of two projects with one name (a copy kept on another computer), the one edited last.
   const named = new Map<string, string[]>();
-  for (const row of await host.projects(app, false)) {
+  for (const row of (await host.projects(app, false)).sort((a, b) => (b.modified_ms ?? 0) - (a.modified_ms ?? 0))) {
     if (row.id === project.id) continue;
     named.set(row.name, [...(named.get(row.name) ?? []), row.id]);
   }
@@ -491,13 +533,9 @@ async function earlierVideos(app: App, project: Project, code: string, left: str
     const title = titleOf(media.name);
     const ids = named.get(title) ?? [];
     if (ids.length === 0) continue;
-    if (ids.length > 1) {
-      left.push(`"${title}" stays in English: ${ids.length} projects have that name`);
-      continue;
-    }
     try {
-      const made = await earlierIn(app, project, ids[0]!, media, clips, code, signal);
-      for (const clip of clips) entries.set(clip.id, { from: clip.media, media: made });
+      const made = await earlierIn(app, project, ids, media, clips, code, signal);
+      for (const clip of clips) if (language?.clips[clip.id]?.media !== made) entries.set(clip.id, { from: clip.media, media: made });
     } catch (error) {
       if (signal?.aborted === true) throw error;
       left.push(`"${title}" stays in English: ${diag.messageOf(error)}`);
@@ -506,22 +544,37 @@ async function earlierVideos(app: App, project: Project, code: string, left: str
   return entries;
 }
 
-/** Project `other` made in `code` and exported from its start to as far as `clips` play it; the export's media in `project`. */
-async function earlierIn(app: App, project: Project, other: string, media: Media, clips: Extract<Clip, { type: "video" }>[], code: string, signal?: AbortSignal): Promise<string> {
+/** The first of projects `ids` (by name) whose edit is `media`'s cut, made in `code` and exported from its start to as far as `clips` play it; the export's media in `project`. */
+async function earlierIn(app: App, project: Project, ids: string[], media: Media, clips: Extract<Clip, { type: "video" }>[], code: string, signal?: AbortSignal): Promise<string> {
   const cloudProjects = await import("./cloud_projects.ts");
-  if (app.store.get(other) === null) await cloudProjects.fetchHere(app, other);
-  const theirs = app.store.get(other)?.project;
-  if (theirs === undefined) throw new Error("its project isn't here or in the cloud");
-  const rate = fpsOf(theirs);
-  const length = duration(theirs) / rate;
-  // The same cut: a file a few frames off its edit (an encoder's padding) is; one a minute off isn't.
-  if (Math.abs(length - media.duration) > 2) throw new Error(`its file is ${round(media.duration)} s and its project's edit ${round(length)} s, not the same cut`);
+  let other: string | null = null;
+  let seen = "";
+  for (const id of ids) {
+    if (app.store.get(id) === null) await cloudProjects.fetchHere(app, id);
+    const theirs = app.store.get(id)?.project;
+    if (theirs === undefined) continue;
+    const length = duration(theirs) / fpsOf(theirs);
+    // The same cut: a file a few frames off its edit (an encoder's padding) is; one a minute off isn't.
+    if (Math.abs(length - media.duration) <= 2) {
+      other = id;
+      break;
+    }
+    seen = `its file is ${round(media.duration)} s and its project's edit ${round(length)} s, not the same cut`;
+  }
+  if (other === null) throw new Error(seen === "" ? "its project isn't here or in the cloud" : seen);
   await translate(app, other, code, signal);
+  const theirs = app.store.get(other)!.project;
+  const rate = fpsOf(theirs);
   const fps = fpsOf(project);
   const seconds = Math.max(...clips.map((clip) => clip.source_in + (clip.duration / fps) * clip.speed));
   const end = Math.min(duration(theirs), Math.ceil(seconds * rate) + Math.round(rate));
   const folder = join(app.store.uploadsDir(project.id), "languages");
-  const output = join(folder, `${safeName(titleOf(media.name))} (${code}, ${end}).mp4`);
+  // Named by its edit in the language as it is: a change there (its own earlier video made in it, a word fixed) exports it again.
+  const made = createHash("sha256").update(JSON.stringify(inLanguage(theirs, code).clips)).digest("hex").slice(0, 10);
+  const file = `${safeName(titleOf(media.name))} (${code}, ${end}, ${made}).mp4`;
+  const had = app.store.get(project.id)?.project.media.find((one) => one.name === file);
+  if (had !== undefined) return had.id;
+  const output = join(folder, file);
   if (!isFile(output)) {
     fs.mkdirSync(folder, { recursive: true });
     const range: [number, number] = [0, end];
@@ -539,9 +592,9 @@ async function earlierIn(app: App, project: Project, other: string, media: Media
     if (started !== output) fs.renameSync(started, output);
   }
   const [, added] = await importPaths(app, project.id, [output], false, "agent");
-  const made = added[0] ?? app.store.get(project.id)?.project.media.find((one) => one.path === output)?.id;
-  if (made === undefined) throw new Error("its export couldn't be added to the edit");
-  return made;
+  const imported = added[0] ?? app.store.get(project.id)?.project.media.find((one) => one.path === output)?.id;
+  if (imported === undefined) throw new Error("its export couldn't be added to the edit");
+  return imported;
 }
 
 /** New words' times over where the old words fell: the first word where the first was, the last where the last was, each after by its length. */

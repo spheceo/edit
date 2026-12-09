@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
 
-import { spread, titleOf } from "../src/languages.ts";
+import { shiftFor, spread, titleOf } from "../src/languages.ts";
 import type { Clip, Media, Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
 import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
@@ -113,4 +113,22 @@ test("an earlier video's file says its project's name: a YouTube download's id a
   expect(titleOf("Mom Leaves 5 Kids [a-b_c123456].webm")).toBe("Mom Leaves 5 Kids");
   // Brackets that aren't a YouTube id stay.
   expect(titleOf("Interview [part 2].mov")).toBe("Interview [part 2]");
+});
+
+test("a typed note's line starts where its English did: a left-aligned text, placed by its middle, moves by half its growth at its scale, and every x it takes moves alike", () => {
+  const project = edit();
+  const note = { ...project.clips[0]!, text: "- Body camera: OFF", style: { font: "Geist", size: 40, weight: 400, line_height: 1.4, align: "left" }, transform: { x: 350, y: 60, scale: 0.8, rotation: 0 }, keyframes: { x: [{ frame: 0, value: 800, ease: "linear" }, { frame: 16, value: 350, ease: "linear" }] } } as unknown as Clip;
+  // 10 px a letter: 18 letters, then 26.
+  const measure = (text: string) => text.length * 10;
+  expect(shiftFor(note, "- Cámara corporal: APAGADA", measure)).toBe(32);
+  expect(shiftFor({ ...note, style: { ...(note as { style: object }).style, align: "right" } } as unknown as Clip, "- Cámara corporal: APAGADA", measure)).toBe(-32);
+  // A subtitle is centred, and another font isn't measured: neither moves.
+  expect(shiftFor({ ...note, style: { ...(note as { style: object }).style, align: "center" } } as unknown as Clip, "x", measure)).toBe(0);
+  expect(shiftFor({ ...note, style: { ...(note as { style: object }).style, font: "Montserrat" } } as unknown as Clip, "x", measure)).toBe(0);
+  project.clips = [note];
+  project.languages = { es: { clips: { [note.id]: { from: saysNow(note)!, text: "- Cámara corporal: APAGADA", shift: 32 } } } };
+  const shown = inLanguage(project, "es").clips[0] as Clip & { transform: { x: number }; keyframes: { x: { value: number }[] } };
+  expect(shown.transform.x).toBe(382);
+  expect(shown.keyframes.x.map((key) => key.value)).toEqual([832, 382]);
+  expect((project.clips[0] as Clip & { transform: { x: number } }).transform.x).toBe(350);
 });

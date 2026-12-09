@@ -163,6 +163,12 @@ pub struct InLanguage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub speed: Option<f64>,
+    /// A left- or right-aligned text's move along x (px), so its words start
+    /// (or end) where the edit's own did: a line of typed notes is placed by
+    /// its middle, and its translation is longer or shorter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub shift: Option<f64>,
     /// What the clip said when this was made (its text and label, or its
     /// take's media id): once the clip's own changes, this is out of date and
     /// is made again.

@@ -146,7 +146,7 @@ async function translateNow(app: App, id: string, code: string, signal?: AbortSi
   const report: Translated = { language: code, texts: 0, windows: 0, effects: 0, earlier: 0, cut_ins: 0, tight: [], left: [] };
   diag.info("languages", `${project.name}: ${languageName(code)}: ${texts.length} on-screen words and ${lines.length} cut-ins to translate`);
 
-  const words = await diag.timeAsync("languages", `translate ${texts.length} on-screen words into ${code}`, () => onScreen(code, texts, signal));
+  const words = await diag.timeAsync("languages", `translate ${texts.length} on-screen words into ${code}`, () => onScreen(code, texts, signal, labelsIn(project, code)));
   report.texts = await keep(app, id, code, words);
   await placed(app, id, code);
   report.windows = await keep(app, id, code, await diag.timeAsync("languages", `draw desktop windows in ${code}`, () => windows(app, project, code, signal)));
@@ -209,8 +209,21 @@ function rules(code: string): string {
   ].join("\n");
 }
 
-/** Translates the text clips `clips`, as entries by clip id. */
-async function onScreen(code: string, clips: Clip[], signal?: AbortSignal): Promise<Map<string, InLanguage>> {
+/** The speakers' labels kept in `code`, by their English (the most kept, a hand-set one over all). */
+function labelsIn(project: Project, code: string): Map<string, string> {
+  const counts = new Map<string, Map<string, number>>();
+  for (const clip of project.clips) {
+    const entry = project.languages?.[code]?.clips[clip.id];
+    if (clip.type !== "text" || !clip.style.label || !upToDate(clip, entry) || entry.label === undefined) continue;
+    const each = counts.get(clip.style.label.text) ?? new Map<string, number>();
+    each.set(entry.label, (each.get(entry.label) ?? 0) + (entry.own === true ? 1_000_000 : 1));
+    counts.set(clip.style.label.text, each);
+  }
+  return new Map([...counts].map(([english, each]) => [english, [...each].sort((a, b) => b[1] - a[1])[0]![0]]));
+}
+
+/** Translates the text clips `clips`, as entries by clip id. `labels`: a speaker's label as it's already kept in the language, by its English. */
+async function onScreen(code: string, clips: Clip[], signal?: AbortSignal, labels: Map<string, string> = new Map()): Promise<Map<string, InLanguage>> {
   const ordered = [...clips].sort((a, b) => a.start - b.start);
   // The same words once (a subtitle said twice, a label on every line), in the order they're first seen.
   const unique = new Map<string, { text: string; label: string | null }>();
@@ -257,6 +270,7 @@ async function onScreen(code: string, clips: Clip[], signal?: AbortSignal): Prom
     }
   };
   await Promise.all(Array.from({ length: Math.min(AT_ONCE, batches.length) }, worker));
+  const label = oneLabelEach(ordered, answers, labels);
   const entries = new Map<string, InLanguage>();
   for (const clip of ordered) {
     if (clip.type !== "text") continue;
@@ -264,13 +278,32 @@ async function onScreen(code: string, clips: Clip[], signal?: AbortSignal): Prom
     const said = answers.get(from);
     if (said === undefined) continue;
     const entry: InLanguage = { from, text: said.text };
-    if (said.label !== undefined && clip.style.label) entry.label = said.label;
+    if (said.label !== undefined && clip.style.label) entry.label = label.get(clip.style.label.text) ?? said.label;
     if (clip.word_times !== undefined && clip.word_times.length > 0) entry.word_times = spread(clip.word_times, said.text);
     const shift = shiftFor(clip, said.text);
     if (shift !== 0) entry.shift = shift;
     entries.set(clip.id, entry);
   }
   return entries;
+}
+
+/**
+ * One translation of each speaker's label (Dec 9: Rookie Cop's Spanish had "Officer King" as "Oficial King" and
+ * "Agente King", batches translated apart): the one it's already kept as, else the one said most.
+ */
+export function oneLabelEach(clips: Clip[], answers: Map<string, { label?: string }>, kept: Map<string, string>): Map<string, string> {
+  const counts = new Map<string, Map<string, number>>();
+  for (const clip of clips) {
+    if (clip.type !== "text" || !clip.style.label) continue;
+    const said = answers.get(saysNow(clip)!)?.label;
+    if (said === undefined) continue;
+    const each = counts.get(clip.style.label.text) ?? new Map<string, number>();
+    each.set(said, (each.get(said) ?? 0) + 1);
+    counts.set(clip.style.label.text, each);
+  }
+  const one = new Map(kept);
+  for (const [english, each] of counts) if (!one.has(english)) one.set(english, [...each].sort((a, b) => b[1] - a[1])[0]![0]);
+  return one;
 }
 
 /** Every text kept in `code` placed as `shiftFor` says (one made before it was, or one whose clip moved its style since). */

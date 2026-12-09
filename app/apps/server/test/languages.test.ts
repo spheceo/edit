@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
 
-import { playedTo, shiftFor, spread, titleOf } from "../src/languages.ts";
+import { oneLabelEach, playedTo, shiftFor, spread, titleOf } from "../src/languages.ts";
 import type { Clip, Media, Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
 import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
@@ -141,4 +141,17 @@ test("an earlier video is exported only as far as what's played of it reaches, d
   // A clip that starts after `until` plays none of it; one sped up plays further into its source.
   expect(playedTo([{ start: 100, duration: 60, source_in: 10, speed: 2 }], 30, 30, 50)).toBe(30);
   expect(playedTo([{ start: 0, duration: 60, source_in: 10, speed: 2 }], 30, 30)).toBe(14 * 30 + 30);
+});
+
+test("a speaker's label is translated one way: as it's kept already, else as most batches said it", () => {
+  const said = (id: string, words: string, who: string) => ({ id, type: "text", start: 0, duration: 30, text: words, style: { label: { text: who } } }) as unknown as Clip;
+  const clips = [said("a", "one", "Officer King"), said("b", "two", "Officer King"), said("c", "three", "Officer King"), said("d", "four", "Victim")];
+  const answers = new Map<string, { label?: string }>([
+    [saysNow(clips[0]!)!, { label: "Oficial King" }],
+    [saysNow(clips[1]!)!, { label: "Agente King" }],
+    [saysNow(clips[2]!)!, { label: "Oficial King" }],
+    [saysNow(clips[3]!)!, { label: "Víctima" }],
+  ]);
+  expect(oneLabelEach(clips, answers, new Map())).toEqual(new Map([["Officer King", "Oficial King"], ["Victim", "Víctima"]]));
+  expect(oneLabelEach(clips, answers, new Map([["Officer King", "Agente King"]])).get("Officer King")).toBe("Agente King");
 });

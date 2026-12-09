@@ -667,7 +667,7 @@ async function earlierIn(app: App, project: Project, ids: string[], media: Media
   const theirs = app.store.get(other)!.project;
   const folder = join(app.store.uploadsDir(project.id), "languages");
   // Named by its edit in the language as it is: a change there (its own earlier video made in it, a word fixed) exports it again.
-  const made = createHash("sha256").update(JSON.stringify(inLanguage(theirs, code).clips)).digest("hex").slice(0, 10);
+  const made = madeOf(theirs, code);
   const file = `${safeName(titleOf(media.name))} (${code}, ${end}, ${made}).mp4`;
   const had = app.store.get(project.id)?.project.media.find((one) => one.name === file);
   if (had !== undefined) return had.id;
@@ -676,6 +676,13 @@ async function earlierIn(app: App, project: Project, ids: string[], media: Media
     fs.mkdirSync(folder, { recursive: true });
     const range: [number, number] = [0, end];
     const once = async (): Promise<string | null> => {
+      // One export a project at a time: another language's of it (Spanish and German made side by side) is waited for, not refused.
+      const until = Date.now() + EARLIER_EXPORT_MS;
+      while ((app.exports.runningFor?.(other) ?? null) !== null) {
+        if (signal?.aborted === true) throw new Error("stopped");
+        if (Date.now() > until) throw new Error("another export of it took over three hours");
+        await Bun.sleep(5_000);
+      }
       await seams.broll.waitForMaps(app, other, RENDERS_WAIT_MS, signal, range);
       const live = app.store.get(other)!.project;
       const options = { ...app.native.exportDefaults(), range, chapters: [] };
@@ -686,10 +693,10 @@ async function earlierIn(app: App, project: Project, ids: string[], media: Media
         // Refused before it began (its footage checked first): said as its failure is.
         return diag.messageOf(error);
       }
-      const until = Date.now() + EARLIER_EXPORT_MS;
+      const done = Date.now() + EARLIER_EXPORT_MS;
       while ((app.exports.runningFor?.(other) ?? null) !== null) {
         if (signal?.aborted === true) throw new Error("stopped");
-        if (Date.now() > until) throw new Error("its export took over three hours");
+        if (Date.now() > done) throw new Error("its export took over three hours");
         await Bun.sleep(5_000);
       }
       if (!isFile(started)) return app.exports.activity?.().find((one) => one.id === other && one.state === "failed")?.error ?? "see the log";
@@ -711,6 +718,15 @@ async function earlierIn(app: App, project: Project, ids: string[], media: Media
   const imported = added[0] ?? app.store.get(project.id)?.project.media.find((one) => one.path === output)?.id;
   if (imported === undefined) throw new Error("its export couldn't be added to the edit");
   return imported;
+}
+
+/**
+ * What names an earlier video's export in `code`: its edit in the language, less what the store works out for itself on
+ * every save. A clip's `room` (sound_room.ts) is measured from its footage's words, so footage brought back changes it
+ * with nothing edited ("Predator Cop"'s 157 clips, Dec 9: its Spanish exported again for nothing).
+ */
+export function madeOf(project: Project, code: string): string {
+  return createHash("sha256").update(JSON.stringify(inLanguage(project, code).clips, (key, value: unknown) => (key === "room" ? undefined : value))).digest("hex").slice(0, 10);
 }
 
 /** The frame (at `rate`) of an earlier video as far as `clips` play it, a second over; only what's before `until` (a frame of their edit, at `fps`) is played. */

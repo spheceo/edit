@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
 
-import { oneLabelEach, playedTo, shiftFor, spread, titleOf, tooWide } from "../src/languages.ts";
+import { madeOf, oneLabelEach, playedTo, shiftFor, spread, titleOf, tooWide } from "../src/languages.ts";
 import type { Clip, Media, Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
 import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
@@ -168,4 +168,13 @@ test("a typed note is too wide only past its window: the widest English note on 
   const wide = tooWide(clips, answers, (text) => text.length);
   expect([...wide.values()].map((one) => one.clip.id)).toEqual(["a", "c"]);
   expect(wide.get(saysNow(clips[0]!)!)).toMatchObject({ english: 33, now: 34 });
+});
+
+test("an earlier video's export is named by its edit in the language, not by what the store works out on a save", () => {
+  const project = { clips: [{ id: "c1", type: "audio", media: "m1", start: 0, duration: 30, source_in: 0, speed: 1 }], languages: {} } as unknown as Project;
+  const before = madeOf(project, "es");
+  (project.clips[0] as unknown as { room: object }).room = { from: 0, to: 2, words_from: 0, words_to: 2 };
+  expect(madeOf(project, "es")).toBe(before);
+  (project.clips[0] as { start: number }).start = 10;
+  expect(madeOf(project, "es")).not.toBe(before);
 });

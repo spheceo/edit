@@ -20,7 +20,9 @@
 //   - every earlier video of the team's that the edit plays (Dec 9: Rookie Cop's last 72 minutes are "Cops Discover
 //     Fellow Officer…", downloaded from YouTube as `<its title> [<id>].mp4`), found by its title as one project's name:
 //     that project is made in the language too, exported from its start to as far as this edit plays it, and the
-//     clips play that export. Only a file as long as its project's edit (the same cut) is taken; one whose project
+//     clips play that export. Only what's played counts down the line: an earlier video inside it is exported only as
+//     far as the part of it that's played reaches (Rookie Cop plays 72 minutes of "Cops Discover", which plays 118 of
+//     "Predator Cop" but only its first 45 inside those 72; `until`). Only a file as long as its project's edit (the same cut) is taken; one whose project
 //     changes later isn't followed until the clip changes;
 //   - the footage keeps its own sound, and nothing moves on the timeline.
 //
@@ -110,10 +112,10 @@ function told(app: App, id: string): void {
 }
 
 /** Makes `code` of project `id`, or brings it up to date with the edit: one at a time per language, the page told as it goes. */
-export async function translate(app: App, id: string, code: string, signal?: AbortSignal): Promise<Translated> {
+export async function translate(app: App, id: string, code: string, signal?: AbortSignal, until?: number): Promise<Translated> {
   const key = `${id} ${code}`;
   const before = going.get(key) ?? Promise.resolve();
-  const run = before.catch(() => undefined).then(() => translateNow(app, id, code, signal));
+  const run = before.catch(() => undefined).then(() => translateNow(app, id, code, signal, until));
   going.set(key, run);
   failures.delete(key);
   told(app, id);
@@ -132,7 +134,8 @@ export async function translate(app: App, id: string, code: string, signal?: Abo
   }
 }
 
-async function translateNow(app: App, id: string, code: string, signal?: AbortSignal): Promise<Translated> {
+/** `until`: the frame of the edit past which nothing is played (an earlier video played only so far): its earlier videos are exported only that far. */
+async function translateNow(app: App, id: string, code: string, signal?: AbortSignal, until?: number): Promise<Translated> {
   if (!known(code)) throw new Error(`Edit doesn't make edits in "${code}" yet (${Object.keys(LANGUAGE_NAMES).filter((one) => one !== ORIGINAL).join(", ")})`);
   const live = app.store.get(id);
   if (live === null) throw new Error("no such project");
@@ -148,7 +151,7 @@ async function translateNow(app: App, id: string, code: string, signal?: AbortSi
   await placed(app, id, code);
   report.windows = await keep(app, id, code, await diag.timeAsync("languages", `draw desktop windows in ${code}`, () => windows(app, project, code, signal)));
   report.effects = await keep(app, id, code, await diag.timeAsync("languages", `coded effects in ${code}`, () => codedEffects(app, project, code, report.left, signal)));
-  report.earlier = await keep(app, id, code, await diag.timeAsync("languages", `earlier videos in ${code}`, () => earlierVideos(app, project, code, report.left, signal)));
+  report.earlier = await keep(app, id, code, await diag.timeAsync("languages", `earlier videos in ${code}`, () => earlierVideos(app, project, code, report.left, signal, until)));
 
   const done = async (line: Spoken) => {
     if ("left" in line) {
@@ -507,7 +510,7 @@ export function titleOf(file: string): string {
 const EARLIER_EXPORT_MS = 3 * 60 * 60_000;
 
 /** The team's earlier videos the edit plays, in the language (see the top). Projects are listed once, and only when a clip may be one. */
-async function earlierVideos(app: App, project: Project, code: string, left: string[], signal?: AbortSignal): Promise<Map<string, InLanguage>> {
+async function earlierVideos(app: App, project: Project, code: string, left: string[], signal?: AbortSignal, until?: number): Promise<Map<string, InLanguage>> {
   const language = project.languages?.[code];
   const byMedia = new Map<string, Extract<Clip, { type: "video" }>[]>();
   for (const clip of project.clips) {
@@ -534,7 +537,7 @@ async function earlierVideos(app: App, project: Project, code: string, left: str
     const ids = named.get(title) ?? [];
     if (ids.length === 0) continue;
     try {
-      const made = await earlierIn(app, project, ids, media, clips, code, signal);
+      const made = await earlierIn(app, project, ids, media, clips, code, signal, until);
       for (const clip of clips) if (language?.clips[clip.id]?.media !== made) entries.set(clip.id, { from: clip.media, media: made });
     } catch (error) {
       if (signal?.aborted === true) throw error;
@@ -545,7 +548,7 @@ async function earlierVideos(app: App, project: Project, code: string, left: str
 }
 
 /** The first of projects `ids` (by name) whose edit is `media`'s cut, made in `code` and exported from its start to as far as `clips` play it; the export's media in `project`. */
-async function earlierIn(app: App, project: Project, ids: string[], media: Media, clips: Extract<Clip, { type: "video" }>[], code: string, signal?: AbortSignal): Promise<string> {
+async function earlierIn(app: App, project: Project, ids: string[], media: Media, clips: Extract<Clip, { type: "video" }>[], code: string, signal?: AbortSignal, until?: number): Promise<string> {
   const cloudProjects = await import("./cloud_projects.ts");
   let other: string | null = null;
   let seen = "";
@@ -562,12 +565,10 @@ async function earlierIn(app: App, project: Project, ids: string[], media: Media
     seen = `its file is ${round(media.duration)} s and its project's edit ${round(length)} s, not the same cut`;
   }
   if (other === null) throw new Error(seen === "" ? "its project isn't here or in the cloud" : seen);
-  await translate(app, other, code, signal);
+  const rate = fpsOf(app.store.get(other)!.project);
+  const end = Math.min(duration(app.store.get(other)!.project), playedTo(clips, fpsOf(project), rate, until));
+  await translate(app, other, code, signal, end);
   const theirs = app.store.get(other)!.project;
-  const rate = fpsOf(theirs);
-  const fps = fpsOf(project);
-  const seconds = Math.max(...clips.map((clip) => clip.source_in + (clip.duration / fps) * clip.speed));
-  const end = Math.min(duration(theirs), Math.ceil(seconds * rate) + Math.round(rate));
   const folder = join(app.store.uploadsDir(project.id), "languages");
   // Named by its edit in the language as it is: a change there (its own earlier video made in it, a word fixed) exports it again.
   const made = createHash("sha256").update(JSON.stringify(inLanguage(theirs, code).clips)).digest("hex").slice(0, 10);
@@ -614,6 +615,15 @@ async function earlierIn(app: App, project: Project, ids: string[], media: Media
   const imported = added[0] ?? app.store.get(project.id)?.project.media.find((one) => one.path === output)?.id;
   if (imported === undefined) throw new Error("its export couldn't be added to the edit");
   return imported;
+}
+
+/** The frame (at `rate`) of an earlier video as far as `clips` play it, a second over; only what's before `until` (a frame of their edit, at `fps`) is played. */
+export function playedTo(clips: Pick<Extract<Clip, { type: "video" }>, "start" | "duration" | "source_in" | "speed">[], fps: number, rate: number, until?: number): number {
+  const seconds = Math.max(0, ...clips.map((clip) => {
+    const frames = until === undefined ? clip.duration : Math.min(clip.duration, until - clip.start);
+    return frames <= 0 ? 0 : clip.source_in + (frames / fps) * clip.speed;
+  }));
+  return Math.ceil(seconds * rate) + Math.round(rate);
 }
 
 /** New words' times over where the old words fell: the first word where the first was, the last where the last was, each after by its length. */

@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
 
-import { shiftFor, spread, titleOf } from "../src/languages.ts";
+import { playedTo, shiftFor, spread, titleOf } from "../src/languages.ts";
 import type { Clip, Media, Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
 import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
@@ -131,4 +131,14 @@ test("a typed note's line starts where its English did: a left-aligned text, pla
   expect(shown.transform.x).toBe(382);
   expect(shown.keyframes.x.map((key) => key.value)).toEqual([832, 382]);
   expect((project.clips[0] as Clip & { transform: { x: number } }).transform.x).toBe(350);
+});
+
+test("an earlier video is exported only as far as what's played of it reaches, down the line", () => {
+  // Rookie Cop's numbers: "Cops Discover" plays "Predator Cop" from its 49657th frame for 7081 s, but Rookie plays only its first 4332 s.
+  const predator = [{ start: 49657, duration: 7081 * 30, source_in: 0, speed: 1 }, { start: 49416, duration: 240, source_in: 96, speed: 1 }];
+  expect(playedTo(predator, 30, 30)).toBe(7081 * 30 + 30);
+  expect(playedTo(predator, 30, 30, 4332 * 30)).toBe(4332 * 30 - 49657 + 30);
+  // A clip that starts after `until` plays none of it; one sped up plays further into its source.
+  expect(playedTo([{ start: 100, duration: 60, source_in: 10, speed: 2 }], 30, 30, 50)).toBe(30);
+  expect(playedTo([{ start: 0, duration: 60, source_in: 10, speed: 2 }], 30, 30)).toBe(14 * 30 + 30);
 });

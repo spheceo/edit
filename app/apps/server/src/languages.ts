@@ -10,6 +10,8 @@
 //     house voice) as a voice-over project of its own (`<name> (voice-over, es)`), each take played at the speed
 //     that fits its cut-in (0.85–1.2, as revoice_cut_in); a take outside that is translated again tighter or looser
 //     and spoken once more, and one still outside plays at the speed that fits;
+//   - every desktop window's frame (desktop.rs: "File Viewer", "Notepad" and their menus drawn into the picture) is
+//     drawn again with its words as that language's Windows says them, and its clips show that frame;
 //   - the footage keeps its own sound, and nothing moves on the timeline.
 //
 // Only what isn't up to date is done again (`untranslated`): a clip whose words changed since, or a clip added. So
@@ -17,18 +19,20 @@
 
 import * as fs from "node:fs";
 
-import { languageName, LANGUAGE_NAMES, ORIGINAL, saysNow, untranslated } from "@edit/types/languages";
+import { languageName, LANGUAGE_NAMES, madeFrom, ORIGINAL, saysNow, untranslated, upToDate } from "@edit/types/languages";
 import type { InLanguage } from "@edit/types";
 
 import type { App } from "./app.ts";
 import { voiceOf } from "./channels.ts";
 import * as diag from "./diag.ts";
 import * as notices from "./notices.ts";
+import { FRAME_SCALE } from "./desktop_screen.ts";
 import { copyFile, ioMessage } from "./files.ts";
 import { importPaths } from "./import.ts";
 import type { Clip, Project } from "./model.ts";
 import { registerTool, text } from "./mcp/registry.ts";
-import { join } from "./paths.ts";
+import { native, type WindowWords } from "./native/index.ts";
+import { fileName, join } from "./paths.ts";
 import { clipOf, fps as fpsOf, mediaOf } from "./project.ts";
 import { round, trim } from "./rust.ts";
 import { speakIn, type VoiceProject } from "./voice.ts";
@@ -45,6 +49,8 @@ const AT_ONCE = 4;
 export interface Translated {
   language: string;
   texts: number;
+  /** Desktop windows' frames drawn in the language. */
+  windows: number;
   cut_ins: number;
   /** Cut-ins whose take plays outside 0.85–1.2× (fitted anyway). */
   tight: { cut_in: number; speed: number }[];
@@ -116,11 +122,12 @@ async function translateNow(app: App, id: string, code: string, signal?: AbortSi
   const narrated = new Set(narration(project).map((one) => one.clip.id));
   const texts = untranslated(project, code, (clip) => clip.type === "text");
   const lines = narration(project).filter((one) => untranslated(project, code, (clip) => clip.id === one.clip.id).length > 0);
-  const report: Translated = { language: code, texts: 0, cut_ins: 0, tight: [], left: [] };
+  const report: Translated = { language: code, texts: 0, windows: 0, cut_ins: 0, tight: [], left: [] };
   diag.info("languages", `${project.name}: ${languageName(code)}: ${texts.length} on-screen words and ${lines.length} cut-ins to translate`);
 
   const words = await diag.timeAsync("languages", `translate ${texts.length} on-screen words into ${code}`, () => onScreen(code, texts, signal));
   report.texts = await keep(app, id, code, words);
+  report.windows = await keep(app, id, code, await diag.timeAsync("languages", `draw desktop windows in ${code}`, () => windows(app, project, code, signal)));
 
   const done = async (line: Spoken) => {
     if ("left" in line) {
@@ -147,7 +154,7 @@ async function keep(app: App, id: string, code: string, entries: Map<string, InL
     let count = 0;
     for (const [clipId, entry] of entries) {
       const clip = clipOf(project, clipId);
-      if (clip === undefined || saysNow(clip) !== entry.from) continue;
+      if (clip === undefined || madeFrom(clip) !== entry.from) continue;
       // A change made in this language by hand stays while the clip's own words are the same.
       const had = language.clips[clipId];
       if (had?.own === true && had.from === entry.from) continue;
@@ -236,6 +243,64 @@ async function onScreen(code: string, clips: Clip[], signal?: AbortSignal): Prom
     if (said.label !== undefined && clip.style.label) entry.label = said.label;
     if (clip.word_times !== undefined && clip.word_times.length > 0) entry.word_times = spread(clip.word_times, said.text);
     entries.set(clip.id, entry);
+  }
+  return entries;
+}
+
+/** The desktop windows' frames on the timeline not yet drawn in `code`: each window's words translated, its frame drawn with them, as entries by clip id. */
+async function windows(app: App, project: Project, code: string, signal?: AbortSignal): Promise<Map<string, InLanguage>> {
+  const language = project.languages?.[code];
+  const shown: { clip: Clip; media: string; kind: string; width: number; height: number; words: WindowWords }[] = [];
+  for (const clip of project.clips) {
+    if (clip.type !== "video" || upToDate(clip, language?.clips[clip.id])) continue;
+    const media = mediaOf(project, clip.media);
+    if (media === undefined) continue;
+    const drawn = native().desktopWindowOf(media.name) ?? native().desktopWindowOf(fileName(media.path) ?? "");
+    if (drawn !== null) shown.push({ clip, media: clip.media, ...drawn });
+  }
+  if (shown.length === 0) return new Map();
+  // Each kind's words once: a window says the same in every clip.
+  const kinds = [...new Map(shown.map((one) => [one.kind, one.words])).entries()];
+  const system = [
+    rules(code),
+    "",
+    "Each item is a window on a computer screen shown in the video: its title and its menus.",
+    `Say each as ${languageName(code)} Windows says it, as a viewer would see it on a ${languageName(code)} computer: the menus as that Windows names them (File, Edit, View, Help…), a program's name as its ${languageName(code)} version is called (Notepad, Paint, Internet Explorer), a generic title ("File Viewer", "Photo Viewer", "Video Player") translated plainly.`,
+    "Answer every item by its `n`, with `title` and `menus` (as many menus as it had, in the same order).",
+  ].join("\n");
+  const schema = {
+    type: "object",
+    properties: {
+      items: { type: "array", items: { type: "object", properties: { n: { type: "integer" }, title: { type: "string" }, menus: { type: "array", items: { type: "string" } } }, required: ["n", "title", "menus"] } },
+    },
+    required: ["items"],
+  };
+  const items = kinds.map(([, words], n) => ({ n, title: words.title, menus: words.menus }));
+  const answer = await claude.structured(claude.OPUS, system, schema, JSON.stringify({ items }), signal, `Claude opus translating desktop windows into ${code}`);
+  const said = new Map<string, WindowWords>();
+  for (const item of (answer.items ?? []) as { n?: number; title?: string; menus?: unknown }[]) {
+    const kind = typeof item.n === "number" ? kinds[item.n] : undefined;
+    if (kind === undefined || typeof item.title !== "string" || item.title.trim() === "") continue;
+    const menus = Array.isArray(item.menus) && item.menus.length === kind[1].menus.length && item.menus.every((one) => typeof one === "string") ? (item.menus as string[]) : kind[1].menus;
+    said.set(kind[0], { title: item.title.trim(), menus });
+  }
+  // Drawn at the scale apply_edit_plan drew the English ones (edit_tools.ts's desktop pictures).
+  const { width, height } = project.settings;
+  const scale = Math.min(width / 1920, height / 1080) * FRAME_SCALE;
+  const files = new Map<string, string>();
+  for (const one of shown) {
+    const words = said.get(one.kind);
+    const key = `${one.kind} ${one.width} ${one.height}`;
+    if (words !== undefined && !files.has(key)) files.set(key, await native().desktopWindow(one.kind, one.width, one.height, scale, words));
+  }
+  if (files.size === 0) return new Map();
+  await importPaths(app, project.id, [...new Set(files.values())], false, "agent");
+  const media = app.store.get(project.id)?.project.media ?? [];
+  const entries = new Map<string, InLanguage>();
+  for (const one of shown) {
+    const file = files.get(`${one.kind} ${one.width} ${one.height}`);
+    const made = file === undefined ? undefined : media.find((own) => own.path === file || own.name === fileName(file));
+    if (made !== undefined) entries.set(one.clip.id, { from: one.media, media: made.id });
   }
   return entries;
 }
@@ -372,7 +437,8 @@ async function speakLine(app: App, project: Project, voice: VoiceProject, cutIn:
 
 /** A line of what `translate` did, for the agent and the command. */
 export function said(report: Translated): string {
-  const parts = [`${languageName(report.language)}: ${report.texts} on-screen words and ${report.cut_ins} cut-ins translated`];
+  const windows = report.windows > 0 ? `, ${report.windows} desktop window(s)` : "";
+  const parts = [`${languageName(report.language)}: ${report.texts} on-screen words${windows} and ${report.cut_ins} cut-ins translated`];
   if (report.tight.length > 0) parts.push(`fitted tight: ${report.tight.map((one) => `cut-in ${one.cut_in} at ${one.speed}×`).join(", ")}`);
   if (report.left.length > 0) parts.push(`left as they are: ${report.left.join("; ")}`);
   return parts.join(". ");

@@ -1,7 +1,8 @@
 // One edit, many languages (Dec 9, Sphe: "ONE feedback link, ONE project but when we select to export it in other
 // languages it allows us to do that, and we can have revisions made to both"). A project's `languages` say what each
 // clip says in another language: a text clip's words (subtitles, captions, titles, notes) and a voice-over's take.
-// Nothing else differs: one timeline, so a cut made to the edit is made to every language, and a review note's
+// A desktop window's frame (its title and menus drawn into a picture) is a video clip whose language entry is the
+// frame drawn with that language's words (`media`). Nothing else differs: one timeline, so a cut made to the edit is made to every language, and a review note's
 // moment is the same moment in each. The footage keeps its own sound.
 //
 // `inLanguage` is the edit as it plays and exports in one language, here so the server's exports and stills and the
@@ -37,9 +38,14 @@ export function saysNow(clip: Clip): string | null {
   return null;
 }
 
+/** What a clip's entry in a language is made from: what it says, or the picture a video clip shows (a window's frame). */
+export function madeFrom(clip: Clip): string | null {
+  return saysNow(clip) ?? (clip.type === "video" ? clip.media : null);
+}
+
 /** Whether `entry` is still what `clip` says in its language: made from what the clip says now. */
 export function upToDate(clip: Clip, entry: InLanguage | undefined): entry is InLanguage {
-  return entry !== undefined && entry.from === saysNow(clip);
+  return entry !== undefined && entry.from === madeFrom(clip);
 }
 
 /** The languages a project is in besides its own, in code order. */
@@ -68,6 +74,8 @@ export function inLanguage(project: Project, code: string): Project {
       const { mutes: _mutes, room: _room, ...rest } = clip;
       return { ...rest, media: entry.media, source_in: 0, speed: entry.speed ?? clip.speed };
     }
+    // A window's frame drawn with the language's words: the same size, in the same place.
+    if (clip.type === "video" && entry.media !== undefined && have.has(entry.media)) return { ...clip, media: entry.media };
     return clip;
   });
   return { ...project, clips };

@@ -129,9 +129,20 @@ export declare function desktopFiles(width: number, height: number, photoTitle: 
 /**
  * A desktop window's frame (`kind`: photo_viewer, notepad or video_player)
  * `width` × `height` pixels at scale `scale`, drawn into `<home>/graphics/`
- * if missing: its path.
+ * if missing: its path. `words`: its title and menus in another language.
  */
-export declare function desktopWindow(kind: string, width: number, height: number, scale: number): Promise<string>
+export declare function desktopWindow(kind: string, width: number, height: number, scale: number, words?: WindowWords | undefined | null): Promise<string>
+
+/** What a desktop window's frame file (`name`, as `desktop_window` named it) is, or null for any other file. */
+export declare function desktopWindowOf(name: string): DrawnWindow | null
+
+/** A frame `desktop_window` drew, from its file name: its kind, size and the words it says. */
+export interface DrawnWindow {
+  kind: string
+  width: number
+  height: number
+  words: WindowWords
+}
 
 /** An encoded picture. */
 export interface EncodedImage {
@@ -695,6 +706,12 @@ export interface TrackSample {
   y: number
   width: number
   height: number
+}
+
+/** The words a desktop window's frame is drawn with: its title and menus. */
+export interface WindowWords {
+  title: string
+  menus: Array<string>
 }
 
 /** `path` ending in the format's extension. */

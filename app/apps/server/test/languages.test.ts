@@ -58,6 +58,20 @@ test("a clip changed after it was translated plays as the edit has it, and is wh
   expect(untranslated(project, "es").map((clip) => clip.id)).toEqual(["c1", "c2", "c3"]);
 });
 
+test("a window's frame shows the one drawn in the language, until the clip shows another picture", () => {
+  const project = edit();
+  const frame = (id: string, name: string): Media => ({ id, name, path: `/tmp/${name}`, kind: "image", duration: 0, width: 1076, height: 648, fps: 0, has_audio: false }) as Media;
+  project.media.push(frame("m3", "desktop-window-file-viewer-v2-1076x648-e8c21a83.png"), frame("m4", "desktop-window-file-viewer-v2-1076x648-e8c21a83-0badf00d.png"));
+  const window = { id: "c4", track: project.tracks[1]!.id, start: 0, duration: 90, color: "default", fade_in: 0, fade_out: 0, keyframes: {}, type: "video", media: "m3", source_in: 0, speed: 1 } as unknown as Clip;
+  project.clips.push(window);
+  project.languages = { es: { clips: { c4: { from: "m3", media: "m4" } } } };
+  expect((inLanguage(project, "es").clips[3] as Clip & { type: "video" }).media).toBe("m4");
+  // Windows are drawn, not translated as words: never counted among what's left to translate.
+  expect(untranslated(project, "es").map((clip) => clip.id)).toEqual(["c1", "c2", "c3"]);
+  (window as Clip & { type: "video" }).media = "m1";
+  expect((inLanguage(project, "es").clips[3] as Clip & { type: "video" }).media).toBe("m1");
+});
+
 test("a caption's new words are spread over where its old words fell", () => {
   // First on the first, last on the last, each after the one before by its length.
   expect(spread([0, 10, 20, 30, 40], "¿Por qué estoy aquí?")).toEqual([0, 13.333, 24, 40]);

@@ -531,6 +531,82 @@ pub fn frame(window: Window, title: &str, w: f64, h: f64, k: f64) -> Result<Vec<
     if window.xp_only() {
         return xp_frame(window, w, h, k);
     }
+    let words = Words {
+        title: title.to_string(),
+        menus: window
+            .menus()
+            .iter()
+            .map(|one| (*one).to_string())
+            .collect(),
+    };
+    frame_in(window, &words, w, h, k)
+}
+
+/// The words a window's frame is drawn with: its title and its menus. An edit in another language draws its windows
+/// with them translated (the server's languages.ts), as that language's Windows would say them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Words {
+    pub title: String,
+    pub menus: Vec<String>,
+}
+
+/// The words `kind`'s frame is drawn with (`xp_<kind>` for horror's era), as `window_file` draws it.
+pub fn window_words(kind: &str) -> Option<Words> {
+    let (xp, name) = match kind.strip_prefix("xp_") {
+        Some(rest) => (true, rest),
+        None => (false, kind),
+    };
+    let window = Window::parse(name)?;
+    let (title, menus): (&str, &[&str]) = if xp && window != Window::FileViewer {
+        xp_words(window)
+    } else {
+        (window.title(), window.menus())
+    };
+    Some(Words {
+        title: title.to_string(),
+        menus: menus.iter().map(|one| (*one).to_string()).collect(),
+    })
+}
+
+/// What a frame `window_file` drew is, from its file name: its kind (`xp_` before it for horror's era) and size.
+pub fn window_of(name: &str) -> Option<(String, u32, u32)> {
+    let rest = name.strip_prefix("desktop-window-")?.strip_suffix(".png")?;
+    let (xp, rest) = match rest.strip_prefix("xp-") {
+        Some(rest) => (true, rest),
+        None => (false, rest),
+    };
+    // By its slug as a prefix: "file-viewer" and "video-player" have a "-v" of their own.
+    let (window, rest) = ALL.iter().find_map(|one| {
+        let after = rest.strip_prefix(one.slug())?.strip_prefix("-v")?;
+        Some((*one, after))
+    })?;
+    let size = rest.split('-').nth(1)?;
+    let (w, h) = size.split_once('x')?;
+    let kind = format!(
+        "{}{}",
+        if xp { "xp_" } else { "" },
+        window.slug().replace('-', "_")
+    );
+    Some((kind, w.parse().ok()?, h.parse().ok()?))
+}
+
+const ALL: [Window; 9] = [
+    Window::PhotoViewer,
+    Window::Notepad,
+    Window::VideoPlayer,
+    Window::FileViewer,
+    Window::Browser,
+    Window::Dialog,
+    Window::Email,
+    Window::Messenger,
+    Window::Forum,
+];
+
+fn frame_in(window: Window, words: &Words, w: f64, h: f64, k: f64) -> Result<Vec<u8>, String> {
+    if window.xp_only() {
+        return xp_frame_in(window, words, w, h, k);
+    }
+    let title = words.title.as_str();
     let mut canvas = Canvas::new(w as usize, h as usize);
     if window == Window::FileViewer {
         // A thin near-black frame, the title small and grey in its top strip.
@@ -707,7 +783,7 @@ pub fn frame(window: Window, title: &str, w: f64, h: f64, k: f64) -> Result<Vec<
     // The menus.
     let menu_middle = (TITLE_BAR + MENU_BAR / 2.0) * k;
     let mut x = 18.0 * k;
-    for item in window.menus() {
+    for item in &words.menus {
         let drawn = canvas.text(item, x, menu_middle, 18.0 * k, hex(0xd6d6d6));
         x += drawn + 22.0 * k;
     }
@@ -727,8 +803,33 @@ const XP_VERSION: u32 = 2;
 /// old YouTube page, its controls the old player's (a red progress bar).
 /// Drawn, not copied: no Microsoft or YouTube artwork.
 pub fn xp_frame(window: Window, w: f64, h: f64, k: f64) -> Result<Vec<u8>, String> {
+    let words =
+        window_words(&format!("xp_{}", window.slug().replace('-', "_"))).ok_or("no such window")?;
+    xp_frame_in(window, &words, w, h, k)
+}
+
+/// Its title and menus in horror's era: Internet Explorer, Paint and Notepad as XP named them.
+fn xp_words(window: Window) -> (&'static str, &'static [&'static str]) {
+    match window {
+        Window::VideoPlayer => (
+            "YouTube - Windows Internet Explorer",
+            &["File", "Edit", "View", "Favorites", "Tools", "Help"],
+        ),
+        Window::PhotoViewer => (
+            "untitled - Paint",
+            &["File", "Edit", "View", "Image", "Colors", "Help"],
+        ),
+        Window::Notepad => (
+            "Untitled - Notepad",
+            &["File", "Edit", "Format", "View", "Help"],
+        ),
+        other => (other.title(), other.menus()),
+    }
+}
+
+fn xp_frame_in(window: Window, words: &Words, w: f64, h: f64, k: f64) -> Result<Vec<u8>, String> {
     if window == Window::FileViewer {
-        return frame(window, window.title(), w, h, k);
+        return frame_in(window, words, w, h, k);
     }
     let mut canvas = Canvas::new(w as usize, h as usize);
     let beige = hex(0xece9d8);
@@ -770,22 +871,7 @@ pub fn xp_frame(window: Window, w: f64, h: f64, k: f64) -> Result<Vec<u8>, Strin
     // A thin highlight under the top edge.
     canvas.rect(radius, 1.0 * k, w - radius, 2.0 * k, [1.0, 1.0, 1.0, 0.35]);
     let middle = bar / 2.0;
-    let (title, menus): (&str, &[&str]) = match window {
-        Window::VideoPlayer => (
-            "YouTube - Windows Internet Explorer",
-            &["File", "Edit", "View", "Favorites", "Tools", "Help"],
-        ),
-        Window::PhotoViewer => (
-            "untitled - Paint",
-            &["File", "Edit", "View", "Image", "Colors", "Help"],
-        ),
-        Window::Notepad => (
-            "Untitled - Notepad",
-            &["File", "Edit", "Format", "View", "Help"],
-        ),
-        Window::FileViewer => ("File Viewer", &[]),
-        other => (other.title(), other.menus()),
-    };
+    let (title, menus) = (words.title.as_str(), &words.menus);
     // The window's icon: a little page, a picture or a globe.
     let (ix, icon) = (12.0 * k, 20.0 * k);
     let iy = middle - icon / 2.0;
@@ -1372,7 +1458,14 @@ fn ensure(path: &Path, make: impl FnOnce() -> Result<Vec<u8>, String>) -> Result
 
 /// A `kind` window's frame `w` × `h` pixels at scale `k` (its title the
 /// team's name for it), drawn into `<home>/graphics/` if missing.
-pub fn window_file(home: &Path, kind: &str, w: u32, h: u32, k: f64) -> Result<PathBuf, String> {
+pub fn window_file(
+    home: &Path,
+    kind: &str,
+    w: u32,
+    h: u32,
+    k: f64,
+    words: Option<&Words>,
+) -> Result<PathBuf, String> {
     // `xp_<kind>`: the same window in horror's era (an XP desktop, its guide's Animation 1).
     let (xp, name) = match kind.strip_prefix("xp_") {
         Some(rest) => (true, rest),
@@ -1384,8 +1477,18 @@ pub fn window_file(home: &Path, kind: &str, w: u32, h: u32, k: f64) -> Result<Pa
     if w < 40 || h < 40 || w > 8000 || h > 8000 {
         return Err(format!("a window {w} × {h} is out of range"));
     }
+    let own = window_words(kind).ok_or_else(|| format!("no window {kind}"))?;
+    let words = words.unwrap_or(&own);
+    // Its own words keep the name it always had; other words (another language's) add theirs.
+    let said = if *words == own {
+        String::new()
+    } else {
+        let mut parts = vec![words.title.as_str()];
+        parts.extend(words.menus.iter().map(String::as_str));
+        format!("-{:08x}", hash(&parts))
+    };
     let path = home.join("graphics").join(format!(
-        "desktop-window-{}{}-v{}-{w}x{h}-{:08x}.png",
+        "desktop-window-{}{}-v{}-{w}x{h}-{:08x}{said}.png",
         if xp { "xp-" } else { "" },
         window.slug(),
         if xp { XP_VERSION } else { VERSION },
@@ -1393,9 +1496,9 @@ pub fn window_file(home: &Path, kind: &str, w: u32, h: u32, k: f64) -> Result<Pa
     ));
     ensure(&path, || {
         if xp {
-            xp_frame(window, f64::from(w), f64::from(h), k)
+            xp_frame_in(window, words, f64::from(w), f64::from(h), k)
         } else {
-            frame(window, window.title(), f64::from(w), f64::from(h), k)
+            frame_in(window, words, f64::from(w), f64::from(h), k)
         }
     })?;
     Ok(path)
@@ -1519,6 +1622,34 @@ mod tests {
                 "{name}: content bottom"
             );
         }
+    }
+
+    #[test]
+    fn a_frame_in_another_language_is_its_own_file_and_says_what_it_is() {
+        let home = std::env::temp_dir().join(format!("edit-desktop-words-{}", std::process::id()));
+        let own = window_file(&home, "notepad", 400, 300, 1.0, None).unwrap();
+        let mut words = window_words("notepad").unwrap();
+        assert_eq!(words.title, "Notepad");
+        words.title = "Bloc de notas".into();
+        words.menus = vec!["Archivo".into(), "Edición".into()];
+        let other = window_file(&home, "notepad", 400, 300, 1.0, Some(&words)).unwrap();
+        assert_ne!(own, other);
+        for path in [&own, &other] {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert_eq!(window_of(name), Some(("notepad".into(), 400, 300)));
+        }
+        let viewer = window_file(&home, "file_viewer", 500, 400, 1.0, Some(&words)).unwrap();
+        let name = viewer.file_name().unwrap().to_str().unwrap();
+        assert_eq!(window_of(name), Some(("file_viewer".into(), 500, 400)));
+        let xp = window_file(&home, "xp_video_player", 500, 400, 1.0, None).unwrap();
+        let name = xp.file_name().unwrap().to_str().unwrap();
+        assert_eq!(window_of(name), Some(("xp_video_player".into(), 500, 400)));
+        assert_eq!(
+            window_words("xp_video_player").unwrap().title,
+            "YouTube - Windows Internet Explorer"
+        );
+        assert_eq!(window_of("desktop-wallpaper-v2-1920x1080.png"), None);
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

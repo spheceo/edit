@@ -322,22 +322,60 @@ pub async fn desktop_files(
     .await
 }
 
+/// The words a desktop window's frame is drawn with: its title and menus.
+#[napi(object)]
+pub struct WindowWords {
+    pub title: String,
+    pub menus: Vec<String>,
+}
+
+/// A frame `desktop_window` drew, from its file name: its kind, size and the words it says.
+#[napi(object)]
+pub struct DrawnWindow {
+    pub kind: String,
+    pub width: u32,
+    pub height: u32,
+    pub words: WindowWords,
+}
+
 /// A desktop window's frame (`kind`: photo_viewer, notepad or video_player)
 /// `width` × `height` pixels at scale `scale`, drawn into `<home>/graphics/`
-/// if missing: its path.
+/// if missing: its path. `words`: its title and menus in another language.
 #[napi]
 pub async fn desktop_window(
     kind: String,
     width: u32,
     height: u32,
     scale: f64,
+    words: Option<WindowWords>,
 ) -> napi::Result<String> {
     crate::blocking("drawing a desktop window", move || {
         let home = crate::lifecycle::home()?;
-        let path = edit_engine::desktop::window_file(&home, &kind, width, height, scale)?;
+        let words = words.map(|words| edit_engine::desktop::Words {
+            title: words.title,
+            menus: words.menus,
+        });
+        let path =
+            edit_engine::desktop::window_file(&home, &kind, width, height, scale, words.as_ref())?;
         Ok(path.to_string_lossy().into_owned())
     })
     .await
+}
+
+/// What a desktop window's frame file (`name`, as `desktop_window` named it) is, or null for any other file.
+#[napi]
+pub fn desktop_window_of(name: String) -> Option<DrawnWindow> {
+    let (kind, width, height) = edit_engine::desktop::window_of(&name)?;
+    let words = edit_engine::desktop::window_words(&kind)?;
+    Some(DrawnWindow {
+        kind,
+        width,
+        height,
+        words: WindowWords {
+            title: words.title,
+            menus: words.menus,
+        },
+    })
 }
 
 /// The laid-out size [width, height] of `text` in Geist at `px`, as the

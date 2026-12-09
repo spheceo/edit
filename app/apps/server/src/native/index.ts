@@ -32,6 +32,9 @@ export type NativeLog =
   | { level: "info" | "warn" | "error"; area: string; message: string }
   | { timing: true; area: string; name: string; ms: number; failure?: string };
 
+/** The words a desktop window's frame is drawn with (desktop.rs `Words`). */
+export type WindowWords = { title: string; menus: string[] };
+
 export interface InitConfig {
   home: string;
   cacheDir: string;
@@ -420,7 +423,9 @@ export interface Native {
   /** Camera angles from 64×36 grey frames; TS does the FFmpeg read that makes them (the engine's seats.rs `scenes`). */
   seatsScenes(gray64x36: Buffer): Promise<{ scenes: [number, number, number | null][]; angles: number }>; // A (the addon answers asynchronously)
   desktopFiles(width: number, height: number, photoTitle: string, notepadTitle: string): Promise<[string, string, string]>; // A
-  desktopWindow(kind: string, width: number, height: number, scale: number): Promise<string>; // A desktop window's frame (photo_viewer, notepad or video_player) of that size, drawn into <home>/graphics/ if missing.
+  desktopWindow(kind: string, width: number, height: number, scale: number, words?: WindowWords | null): Promise<string>; // A desktop window's frame (photo_viewer, notepad or video_player) of that size, drawn into <home>/graphics/ if missing; `words`: its title and menus in another language.
+  /** What a frame desktopWindow drew is, from its file name (its kind, size and the words it says); null for any other file. */
+  desktopWindowOf(name: string): { kind: string; width: number; height: number; words: WindowWords } | null; // S
   /**
    * The laid-out size [width, height] of `text` in the bundled Geist at `px`
    * (left-aligned, still, 2 px pad), as the renderer lays it out: desktop.rs

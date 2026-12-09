@@ -395,7 +395,13 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
       // Laid over a shot (a blur bound to it): just above that shot, wherever it is (#77).
       else if (track === null && parent !== undefined && parent.type === "video") fields.track = trackAbove(project, parent, start, end);
       else if (track === null) fields.track = freeTrack(project, kind, start, end);
+      // `sound: true`: its sound comes with it, linked (`withSound`); a sound asked for after, with no id of its own, is that one.
+      const asked = fields.sound === true;
+      delete fields.sound;
+      const carried = kind === "audio" && str((given as Args).id) === null ? soundOf(project, fields) : undefined;
+      if (carried !== undefined) return carried.id;
       project.clips.push(clipOrSay(fields, "clip: "));
+      if (asked) withSound(project, project.clips.at(-1)!);
       return id;
     }
     case "update": {
@@ -2042,4 +2048,46 @@ function keepLeftEdge(before: Clip, after: Clip, patch: Args): void {
   if (xs !== undefined && xs !== null) {
     for (const key of xs) key.value += grow * scaleAt(key.frame);
   }
+}
+
+/**
+ * A picture of footage placed with `sound: true` (add_clip, or a plan's add) brings its sound with it: an audio clip
+ * of the same stretch on a free audio track, the two sharing a link id as an import places them (import.ts
+ * `placeAtEnd`). Asked for, never by itself: a picture alone (B-roll under narration, a cover shot) is as often meant
+ * (Dec 9, the phone's test: "Put the clip I uploaded on the timeline, whole" took the agent a second call to add the
+ * sound and link it, and its reply called that a fault). Null when the media has no sound.
+ */
+export function withSound(project: Project, picture: Clip): Clip | null {
+  if (picture.type !== "video") return null;
+  const media = project.media.find((one) => one.id === picture.media);
+  if (media === undefined || media.kind !== "video" || !media.has_audio) return null;
+  const link = picture.link ?? freshId(project, "l");
+  picture.link = link;
+  const sound = clipFrom({
+    id: freshId(project, "c"),
+    type: "audio",
+    media: media.id,
+    start: picture.start,
+    duration: picture.duration,
+    source_in: picture.source_in,
+    speed: picture.speed,
+    link,
+    track: freeTrack(project, "audio", picture.start, picture.start + picture.duration),
+  });
+  project.clips.push(sound);
+  return sound;
+}
+
+/**
+ * The sound already linked to the picture an audio clip is asked to be linked to (`link`: the picture's link id, or
+ * its clip id), of the same media from the same place: an agent adding the sound of a picture placed with it gets
+ * that one rather than the sound twice.
+ */
+export function soundOf(project: Project, fields: Record<string, unknown>): Clip | undefined {
+  if (typeof fields.link !== "string") return undefined;
+  const picture = project.clips.find((clip) => clip.type === "video" && (clip.id === fields.link || (clip.link !== undefined && clip.link === fields.link)));
+  if (picture === undefined || picture.link === undefined) return undefined;
+  const start = typeof fields.start === "number" ? fields.start : picture.start;
+  const from = typeof fields.source_in === "number" ? fields.source_in : 0;
+  return project.clips.find((clip) => clip.type === "audio" && clip.link === picture.link && clip.media === fields.media && clip.start === start && Math.abs(clip.source_in - from) < 1e-6);
 }

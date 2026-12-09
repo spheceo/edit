@@ -220,25 +220,35 @@ test("a clip of footage added without its duration runs to its media's end; anyt
   );
 });
 
-test("a picture of footage with sound added alone brings its sound, linked; its sound asked for after is that one, never a second", async () => {
+test("a picture of footage placed with sound: true brings its sound, linked as an import links them; alone it goes alone; its sound asked for after is that one", async () => {
   const { app, id } = setUp("tools-clip-sound");
-  // The phone's test (Dec 9): "Put the clip I uploaded on the timeline, whole" came out silent, and the agent added the audio by hand.
+  // The phone's test (Dec 9): "Put the clip I uploaded on the timeline, whole" took a second call to add the sound and link it.
   await app.store.update(id, "test", (project) => {
     project.media.push(media({ id: "m9", name: "phone-test.mp4", path: "/nowhere/phone-test.mp4", kind: "video", duration: 8, width: 1280, height: 720, fps: 30, has_audio: true }));
     project.media.push(media({ id: "m10", name: "silent.mp4", path: "/nowhere/silent.mp4", kind: "video", duration: 4, width: 1280, height: 720, fps: 30 }));
   });
-  const answer = await said(app, "add_clip", { clip: { type: "video", media: "m9", start: 30, source_in: 1 } });
+  const answer = await said(app, "add_clip", { clip: { type: "video", media: "m9", start: 30, source_in: 1, sound: true } });
   const [, picture, sound] = /^added clip (c\d+) with its sound, clip (c\d+) on a\d+, linked to it$/u.exec(answer)!;
-  const project = projectOf(app, id);
+  let project = projectOf(app, id);
   const [shown, heard] = [clipOf(project, picture!)!, clipOf(project, sound!)!];
-  expect(heard).toMatchObject({ type: "audio", media: "m9", start: 30, duration: shown.duration, source_in: 1, link: picture });
   expect(shown.duration).toBe(210);
-  // An agent adding the sound itself, as it had to before, is told it's there: still one sound.
-  expect(await said(app, "add_clip", { clip: { type: "audio", media: "m9", start: 30, source_in: 1, link: picture } })).toBe(`clip ${sound} is already that picture's sound (a picture of footage with sound brings it when it's added), so nothing was added`);
-  expect(projectOf(app, id).clips.filter((clip) => clip.type === "audio")).toHaveLength(1);
-  // Footage with no sound, or a picture linked already, brings nothing.
-  expect(await said(app, "add_clip", { clip: { type: "video", media: "m10", start: 300 } })).toMatch(/^added clip c\d+$/u);
-  expect(await said(app, "add_clip", { clip: { type: "video", media: "m9", start: 600, link: picture } })).toMatch(/^added clip c\d+$/u);
+  expect(heard).toMatchObject({ type: "audio", media: "m9", start: 30, duration: 210, source_in: 1 });
+  // One link id the two share, as import.ts places footage.
+  expect(shown.link).toMatch(/^l\d+$/u);
+  expect(heard.link).toBe(shown.link);
+  // An agent adding that sound itself, linked by the picture's id or its link, is told it's there: still one sound.
+  for (const link of [picture, shown.link]) {
+    expect(await said(app, "add_clip", { clip: { type: "audio", media: "m9", start: 30, source_in: 1, link } })).toBe(`clip ${sound} is already that picture's sound (it came with it), so nothing was added`);
+  }
+  // A plan's add does the same.
+  const base = (await app.store.get(id))!.rev;
+  await said(app, "apply_edit_plan", { base_rev: base, operations: [{ op: "add", clip: { type: "video", media: "m9", start: 600, duration: 60, source_in: 0, sound: true } }] });
+  project = projectOf(app, id);
+  expect(project.clips.filter((clip) => clip.type === "audio" && clip.start === 600)).toHaveLength(1);
+  // Without it, or for footage with no sound, the picture goes alone (B-roll).
+  expect(await said(app, "add_clip", { clip: { type: "video", media: "m9", start: 900, duration: 30 } })).toMatch(/^added clip c\d+$/u);
+  expect(await said(app, "add_clip", { clip: { type: "video", media: "m10", start: 300, sound: true } })).toMatch(/^added clip c\d+$/u);
+  expect(projectOf(app, id).clips.filter((clip) => clip.type === "audio")).toHaveLength(2);
 });
 
 test("adding, changing and removing clips answer", async () => {
@@ -794,12 +804,11 @@ test("a media id a clean replaced since goes on with the copy that took its plac
   const v1 = projectOf(app, id).tracks[0]!.id;
   const result = await tool(app, "add_clip", { clip: { type: "video", media: "m8", track: v1, start: 0, duration: 30, source_in: 1 } });
   expect(result.isError).toBe(false);
-  expect(result.content.map((one) => one.text)).toEqual([expect.stringMatching(/^added clip c\d+ with its sound, clip c\d+ on a\d+, linked to it$/u), "(m8 was replaced by m9; used m9)"]);
-  // The picture and the sound it brings (both of the copy).
-  expect(projectOf(app, id).clips.map((one) => (one as { media?: string }).media)).toEqual(["m9", "m9"]);
+  expect(result.content.map((one) => one.text)).toEqual([expect.stringMatching(/^added clip c\d+$/u), "(m8 was replaced by m9; used m9)"]);
+  expect(projectOf(app, id).clips.map((one) => (one as { media?: string }).media)).toEqual(["m9"]);
   // A refusal says it too; ids still in the project stay as given.
   expect(await refused(app, "add_clip", { clip: { type: "video", media: "m7", track: v1, start: 0, duration: 30 } })).toEndWith("(m7 was replaced by m9; used m9)");
-  expect(await said(app, "add_clip", { clip: { type: "video", media: "m6", track: v1, start: 60, duration: 30 } })).toMatch(/^added clip c\d+ with its sound/u);
+  expect(await said(app, "add_clip", { clip: { type: "video", media: "m6", track: v1, start: 60, duration: 30 } })).toMatch(/^added clip c\d+$/u);
 });
 
 test("a sound placed on a silent stretch of its file is said as it's placed or moved, and in the audit (#108)", async () => {

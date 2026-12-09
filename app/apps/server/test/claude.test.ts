@@ -213,7 +213,7 @@ test("a message sent while an Edit V2 turn runs waits on the server, kept with t
     ends(queries[0]!);
     await askedCount(asked, 2);
     expect(asked[1]!.options.resume).toBe("session-1");
-    expect(String(asked[1]!.prompt)).toStartWith("Make it red");
+    expect(String(asked[1]!.prompt)).toContain("Make it red");
     expect(agents.withChat(project).entries.filter((item) => item.kind === "user").at(-1)).toMatchObject({ text: "Make it red", attachments: [{ name: "ref.png", kind: "image", media: "m1" }], sendId: "s1" });
     // Its page's id goes with it into the chat, so a send of it repeated is told as the same message (media_tools.ts).
     expect((agents.chat(project) as { entries: { send_id?: string }[] }).entries.filter((item) => item.send_id !== undefined).map((item) => item.send_id)).toEqual(["s1"]);
@@ -916,7 +916,7 @@ test("files attached to a message: pictures go to Claude as pictures, the rest n
     expect(content[0]!.source!.media_type).toBe("image/jpeg");
     expect(Buffer.from(content[0]!.source!.data, "base64").subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
     const words = content[1]!.text!;
-    expect(words).toStartWith("what do you see here?");
+    expect(words).toContain("what do you see here?");
     expect(words).toContain('"shot.png": image media m1, the picture above');
     expect(words).toContain('"brief.pdf": a file (read_upload name "brief.pdf")');
 
@@ -1147,7 +1147,7 @@ test("a message sent while an Edit V2 turn is still starting queues at once, not
     await first;
     ends(queries[0]!);
     await askedCount(asked, 2);
-    expect(String(asked[1]!.prompt)).toStartWith("Make it red");
+    expect(String(asked[1]!.prompt)).toContain("Make it red");
   } finally {
     started();
     agentHooks.beforeTurn = before;
@@ -1181,7 +1181,7 @@ test("a message sent during a sign-in in progress doesn't hold the chat: its tur
     expect(asked).toHaveLength(1);
     ends(queries[0]!);
     await askedCount(asked, 2);
-    expect(String(asked[1]!.prompt)).toStartWith("Make it red");
+    expect(String(asked[1]!.prompt)).toContain("Make it red");
   } finally {
     finish();
     agents.shutdown();

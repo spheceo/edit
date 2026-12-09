@@ -362,7 +362,8 @@ export function recapOf(entries: readonly Entry[]): string {
  * Claude session doesn't begin blind and redo measurements already made. Keep it small; get_edit_context has the detail.
  */
 export function handoffBrief(project: Project | null): string {
-  if (project === null) return "";
+  // A project with nothing in it yet: nothing to brief, and the agent starts from the person's message alone.
+  if (project === null || (project.clips.length === 0 && project.media.length === 0 && (project.script?.blocks.length ?? 0) === 0)) return "";
   const fps = project.settings.fps;
   const end = project.clips.reduce((furthest, clip) => Math.max(furthest, clip.start + clip.duration), 0);
   const comments = (project.script?.blocks ?? []).flatMap((block) => block.comments ?? []);
@@ -1339,7 +1340,9 @@ export class Agents implements seams.AgentPanel {
     // A chat whose Claude thread didn't come over (a cloud handoff, or one saved before Claude Code): don't start blind.
     if (now.thread === null) {
       const brief = handoffBrief(this.store.get(projectOf(project))?.project ?? null);
-      const prior = now.entries.slice(0, -1).some((item) => item.kind === "user" || item.kind === "assistant" || item.kind === "tool");
+      // Before this message's own entry: a message sent again (after a sign-in, say) isn't an earlier conversation of its own.
+      const own = now.entries.findLastIndex((item) => item.kind === "user");
+      const prior = now.entries.slice(0, own < 0 ? -1 : own).some((item) => item.kind === "user" || item.kind === "assistant" || item.kind === "tool");
       if (prior) prompt = freshPrompt(now.entries, prompt, brief);
       else if (brief !== "") prompt = `(Edit, automatically) Where the edit stands now:\n${brief}\n\n${prompt}`;
     }

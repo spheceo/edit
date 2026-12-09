@@ -201,7 +201,7 @@ test("edit new makes a project of each link at once, on the channel used last, s
   calls.length = 0;
   const said = await printed(() => editNew(["https://docs.google.com/document/d/one", "https://docs.google.com/document/d/two", "--start"]));
   // Its channel said once: the one used last here.
-  expect(said.err[0]).toBe("edit: on Inspector Ted (the last one used; --channel picks another)");
+  expect(said.err[0]).toBe("edit: on Inspector Ted (the last one used; a Trello card's own channel wins, and --channel picks another)");
   // The first made is printed (id · short id · name); the second's script was refused: said, its project deleted, exit 1.
   expect(said.out).toHaveLength(1);
   expect(said.out[0]).toMatch(/^p1765000000001-1 {2}[a-z2-7]{5} {2}(First case|Second case)$/u);

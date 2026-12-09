@@ -224,9 +224,16 @@ export function replacesKept(replaced: number, kept: number | undefined, seen: R
   return (seen?.get(replaced) ?? Number.NEGATIVE_INFINITY) >= keptAt;
 }
 
-/** What's seen and heard: the project but its script (notes and words that change nothing on screen). */
+/**
+ * How a render's file is laid out, bumped when that changes so a render made before is made again when it's next asked
+ * for (its chunks kept, so only the join): 2, a second of picture then a second of sound (render.rs `join_chunks`),
+ * which AVPlayer opens in a moment where a 37-minute render took it 16 s (Dec 9).
+ */
+const LAYOUT = 2;
+
+/** What's seen and heard: the project but its script (notes and words that change nothing on screen), and the file's layout. */
 export function pictureHash(project: Project): string {
-  return createHash("sha256").update(jsonForSerde({ ...project, script: null })).digest("hex").slice(0, 16);
+  return createHash("sha256").update(`layout ${LAYOUT}\n`).update(jsonForSerde({ ...project, script: null })).digest("hex").slice(0, 16);
 }
 
 export function file(app: App, id: string): string {

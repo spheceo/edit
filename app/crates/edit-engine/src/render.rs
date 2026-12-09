@@ -3275,6 +3275,8 @@ fn export_chunked(
             sound,
             chapters.as_ref().map(|file| file.0.as_path()),
             output,
+            plan.end - plan.start,
+            seconds,
         )
     })?;
     let frames = chunks::frames_in(output)?;
@@ -3441,13 +3443,55 @@ pub fn render_chunks(
 }
 
 /// Joins the chunks in the concat list `list`, the sound (its first sound
-/// stream: a mix or the last export) and chapters into `output`.
+/// stream: a mix or the last export) and chapters into `output`, `frames`
+/// and `seconds` long.
+///
+/// An MP4 is laid out a second of picture, then a second of sound, its index
+/// at the front (`laid_out`). FFmpeg's plain join put each frame between
+/// sound packets, so every frame was a chunk of its own and the sound's
+/// samples-per-chunk changed at nearly every one: a 37-minute script cut's
+/// index had 67,450 chunks a track and 59,019 sample-to-chunk entries, and
+/// AVPlayer on the phone took 16 s to open it (Dec 9; a 3-minute edit, 140
+/// ms). Laid out, the same file has 2,276 chunks a track and 4 and 588
+/// entries, with every packet the same. A join that can't (an index bigger
+/// than the room kept for it) is joined the plain way.
 fn join_chunks(
     options: &ExportOptions,
     list: &Path,
     sound: Option<&Path>,
     chapters: Option<&Path>,
     output: &Path,
+    frames: i64,
+    seconds: f64,
+) -> Result<(), String> {
+    if matches!(options.format, Format::H264 | Format::Hevc) {
+        match join_chunks_as(options, list, sound, chapters, output, Some(index_room(frames, seconds))) {
+            Ok(()) => return Ok(()),
+            Err(error) => crate::log::warn(
+                "export",
+                format!("the chunks couldn't be joined a second at a time ({error}); joining them frame by frame"),
+            ),
+        }
+    }
+    join_chunks_as(options, list, sound, chapters, output, None)
+}
+
+/// Room for an MP4's index at the front, in bytes: per frame its size, its
+/// order and a keyframe mark (16), per second its sound packets and both
+/// tracks' chunk entries (256, ~2x what AAC at 48 kHz takes), and the rest.
+fn index_room(frames: i64, seconds: f64) -> u64 {
+    frames.max(0) as u64 * 16 + (seconds.max(0.0) * 256.0) as u64 + 128 * 1024
+}
+
+/// [`join_chunks`] laid out a second at a time with `room` kept for the index
+/// at the front, or the plain way (`None`).
+fn join_chunks_as(
+    options: &ExportOptions,
+    list: &Path,
+    sound: Option<&Path>,
+    chapters: Option<&Path>,
+    output: &Path,
+    room: Option<u64>,
 ) -> Result<(), String> {
     let mut command = crate::util::ffmpeg_command();
     command
@@ -3492,8 +3536,26 @@ fn join_chunks(
     if options.format == Format::Hevc {
         command.args(["-tag:v", "hvc1"]);
     }
+    match room {
+        // Written as one-second fragments (each track's samples together in
+        // each), made one plain index at the end in the `room` kept at the
+        // front: `faststart` can't go with it. The edit list kept, as the
+        // plain join keeps it, or a picture with B-frames starts late against
+        // its sound (0.1 s, three frames).
+        Some(room) => command.args([
+            "-movflags",
+            "+hybrid_fragmented",
+            "-frag_duration",
+            "1000000",
+            "-moov_size",
+            &room.to_string(),
+            "-use_editlist",
+            "1",
+        ]),
+        None => command.args(["-movflags", "+faststart"]),
+    };
     let result = command
-        .args(["-movflags", "+faststart", "-f", "mp4"])
+        .args(["-f", "mp4"])
         .arg(output)
         .stdin(Stdio::null())
         .output()
@@ -5241,6 +5303,31 @@ mod tests {
             .collect()
     }
 
+    /// Whether an MP4's index comes before its media, and each track's chunk count (its `stco`/`co64`).
+    fn layout(path: &Path) -> (bool, Vec<u32>) {
+        let bytes = std::fs::read(path).unwrap();
+        let be32 = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let (mut at, mut moov, mut mdat) = (0, None, None);
+        while at + 8 <= bytes.len() {
+            let size = be32(at) as usize;
+            match &bytes[at + 4..at + 8] {
+                b"moov" => moov = Some((at, at + size)),
+                b"mdat" => mdat = mdat.or(Some(at)),
+                _ => {}
+            }
+            if size < 8 {
+                break;
+            }
+            at += size;
+        }
+        let (start, end) = moov.unwrap();
+        let chunks = (start..end - 8)
+            .filter(|&at| matches!(&bytes[at..at + 4], b"stco" | b"co64"))
+            .map(|at| be32(at + 8))
+            .collect();
+        (start < mdat.unwrap(), chunks)
+    }
+
     fn duration(path: &Path, stream: &str) -> f64 {
         let output = crate::util::ffprobe_command()
             .args([
@@ -6221,6 +6308,13 @@ mod tests {
             "{}",
             duration(&two, "a:0")
         );
+        // Laid out a second at a time, its index at the front (`join_chunks`):
+        // ~a chunk a second a track (128 here: a few more where chunks join),
+        // where frame by frame the picture had 3000.
+        let (front, chunks) = layout(&two);
+        assert!(front, "the index is at the front");
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        assert!(chunks.iter().all(|&count| (90..200).contains(&count)), "{chunks:?}");
         // Trim exactly the first chunk. Trimming only one cut can move an
         // anchor below MIN_SECONDS and legitimately change later boundaries;
         // which cut is an anchor varies with the source's content key.

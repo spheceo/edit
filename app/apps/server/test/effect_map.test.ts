@@ -48,7 +48,10 @@ beforeAll(() => {
   storage.diskHooks.free = () => 100e9;
 });
 
+const RETRY_BEFORE = { ...relay.tileRetry };
 afterAll(() => {
+  // The tile proxy's retries as they were: the next file's renders (effect_renders.test.ts) wait on the real ones.
+  Object.assign(relay.tileRetry, RETRY_BEFORE);
   void relayServer.stop(true);
   if (RELAY_BEFORE === undefined) delete process.env.EDIT_RELAY_URL;
   else process.env.EDIT_RELAY_URL = RELAY_BEFORE;

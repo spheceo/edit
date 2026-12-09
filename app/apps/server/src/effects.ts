@@ -678,6 +678,12 @@ async function reachOut(app: App, request: Request, project: string, name: strin
   return answer;
 }
 
+/** What `project/name`'s page asked through Edit's relay that failed since `since` (a 5xx, or no answer), or null. */
+function failedThrough(project: string, name: string, since: number): string | null {
+  const failure = reaching.get(`${project}/${name}`)?.failure;
+  return failure !== null && failure !== undefined && failure.at >= since ? failure.said.replace(/[.\s]+$/u, "") : null;
+}
+
 /**
  * What was wrong with the network for `project/name`'s page since `since`, in
  * a line, or null when nothing was: its requests through Edit unanswered for a
@@ -4082,6 +4088,10 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       }
     } finally {
       render.abort = undefined;
+      // What its page asked through Edit's relay failing during the render (a tile, a place) is the network's: its
+      // picture was made without it, so it's never kept (a map low on detail, a page that took a 502 for its answer:
+      // Dec 9, a slow Mac's), and it renders again by itself once the relay answers.
+      const lostToNetwork = failedThrough(id, name, turnBegan);
       if (map) {
         const found = await Promise.all(
           opened.map(async (page) => {
@@ -4105,10 +4115,11 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
           else if (empty > 0) warnings.push(`${empty} of ${frames} frames had no 3D tiles in view`);
           if (tileFailures > 0) warnings.push(`${tileFailures} tile${tileFailures === 1 ? "" : "s"} failed to load, so parts may be low detail`);
           const last = reports.map((one) => one.last_tile_failure).find((one) => one !== null);
-          if (warnings.length > 0) diag.warn("effects", `${id}: ${name}'s map render finished with ${warnings.join(" and ")}${last === undefined ? "" : ` (last tile failure: ${last})`}`);
+          if (lostToNetwork === null && warnings.length > 0) diag.warn("effects", `${id}: ${name}'s map render finished with ${warnings.join(" and ")}${last === undefined ? "" : ` (last tile failure: ${last})`}`);
         }
       }
       for (const page of opened) page.close();
+      if (lostToNetwork !== null) throw new Error(`its page couldn't get what it asked through Edit (${lostToNetwork})`);
     }
     const partial = join(dir, `${name}-${key}.partial.mp4`);
     // The joined video is as big as its chunks: room for it asked now, at their real size (its chunks are kept, so a

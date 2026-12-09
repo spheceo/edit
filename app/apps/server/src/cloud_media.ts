@@ -3904,7 +3904,7 @@ export async function soundCopy(cache: string, key: string, url: string, signal?
  * 26 to 38 minutes "decoding", where an export's from its copies took 2 s.
  * A media whose copy can't be had is left out (the render reads it as before).
  */
-export async function playbackSounds(project: Project, start: number, end: number, cache: string, cancelled: () => boolean = () => false, signal?: AbortSignal): Promise<Record<string, string>> {
+export async function playbackSounds(project: Project, start: number, end: number, cache: string, cancelled: () => boolean = () => false, signal?: AbortSignal, onCopied?: (done: number, total: number) => void): Promise<Record<string, string>> {
   const sounds: Record<string, string> = {};
   if (!cloud.enabled() || signal?.aborted || cancelled()) return sounds;
   const stop = new AbortController();
@@ -3921,6 +3921,8 @@ export async function playbackSounds(project: Project, start: number, end: numbe
   });
   const began = Date.now();
   let made = 0;
+  let done = 0;
+  onCopied?.(0, heard.length);
   const copies = new Semaphore(3);
   try {
     await Promise.all(
@@ -3949,7 +3951,11 @@ export async function playbackSounds(project: Project, start: number, end: numbe
             }
           }
           if (where.proxy === undefined || cancelled() || stop.signal.aborted) return;
-          const proxy = await soundCopy(cache, where.proxy, await getUrl(where.proxy, HOUR, stop.signal), stop.signal);
+          // The proxy's whole copy here (the players' own, local_previews.ts) is read where it is: read from R2 instead,
+          // a 45-minute edit's 34 sounds took 17 minutes before its render began, its progress at 0 all the while
+          // (mandalorian, Dec 9; the phone sat on "Rendering 0%").
+          const here = localPath(cache, where.proxy);
+          const proxy = await soundCopy(cache, where.proxy, isFile(here) ? here : await getUrl(where.proxy, HOUR, stop.signal), stop.signal);
           if (proxy !== null && !stop.signal.aborted) {
             sounds[mediaId] = proxy;
             made += 1;
@@ -3957,6 +3963,8 @@ export async function playbackSounds(project: Project, start: number, end: numbe
         } catch (error) {
           if (!cancelled() && !stop.signal.aborted) diag.warn("playback", `${project.id}: a sound copy for ${mediaOf(project, mediaId)?.name ?? mediaId}: ${failure(error)}; its sound is read from the cloud`);
         } finally {
+          done += 1;
+          if (!stop.signal.aborted) onCopied?.(done, heard.length);
           release();
         }
       }),

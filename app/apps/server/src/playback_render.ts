@@ -71,16 +71,23 @@ export interface Status {
   state: "none" | "waiting" | "rendering" | "ready" | "failed";
   /** The revision the ready file shows, or the one being rendered. */
   rev: number | null;
-  /** 0–1 while rendering. */
+  /** 0–1 while rendering, the whole of it: its preparation (`note: "preparing"`) the first tenth, the encoding the rest. */
   progress: number;
   /** The file's address (with its version), when one is ready. */
   url: string | null;
   error: string | null;
   /** Rendered here in chunks: the viewer plays it a chunk at a time as each lands (playback_stream.ts), while it renders too. */
   stream: boolean;
-  /** Why it waits, when it waits: for an export's place, or for the preview to rest (the viewer comes first on the link); "preparing" while its excerpts are cut before encoding starts (progress still 0). */
+  /** Why it waits, when it waits: for an export's place, or for the preview to rest (the viewer comes first on the link); "preparing" while its excerpts and sounds are readied before encoding starts. */
   note: "export" | "preview" | "preparing" | null;
+  /** While it renders, once its first chunk can be played: an HLS playlist of the chunks made from `hls_start_frame` on, growing as each lands (playback_stream.ts `playlist`). */
+  hls: string | null;
+  /** The edit's frame at the playlist's time 0: the start of the chunk holding the frame asked for. */
+  hls_start_frame: number | null;
 }
+
+/** The share of a render's progress its preparation (excerpts and sound copies) takes. */
+const PREPARING_SHARE = 0.1;
 
 interface Made {
   rev: number;
@@ -109,8 +116,12 @@ interface Running {
   waiting?: () => void;
   /** Waiting for the preview to rest before starting (the viewer comes first on the link). */
   resting?: boolean;
-  /** Cutting its proxy excerpts before encoding starts (progress still 0 meanwhile). */
+  /** Readying its proxy excerpts and sound copies before encoding starts. */
   preparing?: boolean;
+  /** Its HLS playlist's first chunk's start (the chunk holding the frame asked for), once that chunk can be played. */
+  hlsStart?: number;
+  /** When it last looked for that chunk (ms since 1970). */
+  hlsLooked?: number;
 }
 
 const made = new Map<string, Made>();
@@ -289,14 +300,19 @@ export function status(app: App, id: string): Status {
   // picture: no url, so nothing plays it as this one (JJ, Nov 2: "I've made
   // changes to the window screen rather than the paper, but on the screen, it
   // still shows the paper thing": the status gave the new rev with the old file).
-  if (running?.project === id && running.resting === true) return { state: "waiting", rev: running.rev, progress: 0, url: running.rev === ready?.rev ? url : null, error: null, stream: false, note: "preview" };
-  if (running?.project === id && running.waiting !== undefined) return { state: "waiting", rev: running.rev, progress: 0, url: running.rev === ready?.rev ? url : null, error: null, stream: false, note: "export" };
-  if (running?.project === id) return { state: "rendering", rev: running.rev, progress: running.progress, url: running.rev === ready?.rev ? url : null, error: null, stream: true, note: running.preparing === true ? "preparing" : null };
-  if (asked.has(id)) return { state: "waiting", rev: asked.get(id)!, progress: 0, url: asked.get(id) === ready?.rev ? url : null, error: null, stream: false, note: null };
-  if (ready !== undefined) return { state: "ready", rev: ready.rev, progress: 1, url, error: null, stream: ready.key === undefined, note: null };
+  const none = { hls: null, hls_start_frame: null };
+  if (running?.project === id && running.resting === true) return { state: "waiting", rev: running.rev, progress: 0, url: running.rev === ready?.rev ? url : null, error: null, stream: false, note: "preview", ...none };
+  if (running?.project === id && running.waiting !== undefined) return { state: "waiting", rev: running.rev, progress: 0, url: running.rev === ready?.rev ? url : null, error: null, stream: false, note: "export", ...none };
+  if (running?.project === id) {
+    const start = running.hlsStart;
+    const hls = start === undefined ? none : { hls: `/api/projects/${encodeURIComponent(id)}/playback/live.m3u8?rev=${running.rev}&from=${start}`, hls_start_frame: start };
+    return { state: "rendering", rev: running.rev, progress: running.progress, url: running.rev === ready?.rev ? url : null, error: null, stream: true, note: running.preparing === true ? "preparing" : null, ...hls };
+  }
+  if (asked.has(id)) return { state: "waiting", rev: asked.get(id)!, progress: 0, url: asked.get(id) === ready?.rev ? url : null, error: null, stream: false, note: null, ...none };
+  if (ready !== undefined) return { state: "ready", rev: ready.rev, progress: 1, url, error: null, stream: ready.key === undefined, note: null, ...none };
   const lost = failed.get(id);
-  if (lost !== undefined) return { state: "failed", rev: lost.rev, progress: 0, url: null, error: lost.error, stream: false, note: null };
-  return { state: "none", rev: null, progress: 0, url: null, error: null, stream: false, note: null };
+  if (lost !== undefined) return { state: "failed", rev: lost.rev, progress: 0, url: null, error: lost.error, stream: false, note: null, ...none };
+  return { state: "none", rev: null, progress: 0, url: null, error: null, stream: false, note: null, ...none };
 }
 
 function publish(app: App, id: string): void {
@@ -517,8 +533,13 @@ async function render(app: App, project: Project, current: Running): Promise<voi
     return [];
   });
   // Its sound from copies on this Mac, as an export's, never decoded over the network (playbackSounds).
-  const sounds = plan.audio ? await playbackSounds(project, plan.start, plan.end, app.store.cacheDir(), () => current.cancelled, current.stop.signal) : {};
+  // Said as it goes (the first tenth of the progress): never a long wait at 0.
+  const sounds = plan.audio ? await playbackSounds(project, plan.start, plan.end, app.store.cacheDir(), () => current.cancelled, current.stop.signal, (done, total) => {
+    current.progress = PREPARING_SHARE * (total > 0 ? done / total : 1);
+    publishSoon(app, project.id);
+  }) : {};
   current.preparing = false;
+  current.progress = PREPARING_SHARE;
   if (current.cancelled) return;
   const unpin = exportExcerpts.pin(excerpts.map((one) => one.path));
   // The viewer's playhead's chunk first, then on from there (the viewer plays each as it lands).
@@ -530,8 +551,10 @@ async function render(app: App, project: Project, current: Running): Promise<voi
   const watch = new EngineWatch(`${project.name}'s smooth playback`, () => current.cancelled);
   try {
     job = native().ExportJob.start({ project: input, options, plan: at === undefined ? plan : { ...plan, focus: at }, output, cacheDir: app.store.cacheDir(), sounds, excerpts, background: true }, (progress) => {
-      if (progress !== current.progress) watch.move();
-      current.progress = progress;
+      const whole = PREPARING_SHARE + (1 - PREPARING_SHARE) * progress;
+      if (whole !== current.progress) watch.move();
+      current.progress = whole;
+      findPlayable(app, current, at ?? 0);
       publishSoon(app, project.id);
     });
   } catch (error) {
@@ -552,6 +575,16 @@ async function render(app: App, project: Project, current: Running): Promise<voi
   }
   if (current.cancelled) return;
   if (how === "abandoned" || watch.stalled) throw new Error("its render stopped moving; it's made again when watched");
+}
+
+/** Whether the chunk holding frame `from` can be played yet (its HLS playlist's first): looked at once a second at most, until it can. */
+function findPlayable(app: App, current: Running, from: number): void {
+  if (current.hlsStart !== undefined || current.cancelled || Date.now() - (current.hlsLooked ?? 0) < 1000) return;
+  current.hlsLooked = Date.now();
+  const first = playbackStream.playable(app, current.project, file(app, current.project), current.heard ?? true, current.started, from)?.chunks[0];
+  if (first === undefined) return;
+  current.hlsStart = first.start;
+  publish(app, current.project);
 }
 
 /** Only the KEEP renders made last stay; the others' files go (their next render starts over). */

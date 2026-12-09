@@ -15,6 +15,17 @@
 // changes), and `…/playback/sound` the render's sound (the mix the export
 // made first, then the joined file's), which the page plays beside the
 // picture.
+//
+// A phone (AVPlayer, through its tunnel) plays the render under way as HLS
+// instead (Sphe, Dec 9: a revision should show "somewhat instantly", where the
+// phone waited for the whole file): `…/playback/live.m3u8?rev=&from=` is an
+// EVENT playlist of the chunks made from the one holding frame `from` on, in a
+// row, which grows as each lands (the engine makes that chunk first, then on
+// from there) and ends once the last is in; each chunk, `…/playback/hls/{rev}/
+// {key}.ts`, is an MPEG-TS of its picture and its stretch of the render's
+// sound, stamped at its own place in the edit so they play on one clock. A
+// chunk is listed only once the sound is mixed too (a minute's chunks from the
+// playhead are made before the mix, render.rs), so none is ever heard silent.
 
 import * as fs from "node:fs";
 
@@ -153,6 +164,20 @@ function soundOf(id: string, output: string, manifest: Manifest | null): string 
  * (JJ, Nov 2: "on the screen, it still shows the paper thing").
  */
 export async function stream(app: App, id: string, output: string, heard: boolean, since: number | null, previous = false): Promise<Stream> {
+  const found = chunksOf(app, id, output, since, previous);
+  if (found === null) return { segments: [], codec: null, sound: heard ? "pending" : "none", soundUrl: null };
+  const { dir, planned, manifest } = found;
+  const segments = planned.chunks.map((chunk) => ({ ...chunk, ready: sourceOf(dir, planned, manifest, chunk.key) !== null }));
+  const first = segments.find((one) => one.ready);
+  const source = first === undefined ? null : sourceOf(dir, planned, manifest, first.key);
+  const codec = source === null ? null : await codecOf(source.path);
+  // The kept render's sound is in its joined file, when it has any.
+  const url = !heard ? null : previous ? addressOf(id, manifest?.sound != null ? manifest.output : null) : soundUrl(app, id, output);
+  return { segments, codec, sound: !heard ? "none" : url !== null ? "ready" : "pending", soundUrl: url };
+}
+
+/** The chunks of the render of one revision as `stream` reads them: by its plan while under way, by its manifest once made. */
+function chunksOf(app: App, id: string, output: string, since: number | null, previous: boolean): { dir: string; planned: Planned; manifest: Manifest | null } | null {
   const dir = chunkDir(app, id);
   const manifest = previous ? manifestOf(dir, previousManifest(output)) : manifestOf(dir);
   let planned: Planned | null = null;
@@ -165,14 +190,135 @@ export async function stream(app: App, id: string, output: string, heard: boolea
   } else if (manifest !== null) {
     planned = plannedBy(manifest);
   }
-  if (planned === null) return { segments: [], codec: null, sound: heard ? "pending" : "none", soundUrl: null };
-  const segments = planned.chunks.map((chunk) => ({ ...chunk, ready: sourceOf(dir, planned, manifest, chunk.key) !== null }));
-  const first = segments.find((one) => one.ready);
-  const source = first === undefined ? null : sourceOf(dir, planned, manifest, first.key);
-  const codec = source === null ? null : await codecOf(source.path);
-  // The kept render's sound is in its joined file, when it has any.
-  const url = !heard ? null : previous ? addressOf(id, manifest?.sound != null ? manifest.output : null) : soundUrl(app, id, output);
-  return { segments, codec, sound: !heard ? "none" : url !== null ? "ready" : "pending", soundUrl: url };
+  return planned === null ? null : { dir, planned, manifest };
+}
+
+/** The chunks a phone can play now from frame `from` on: the one holding it and those made after it in a row; whether that's all of them to the end. */
+export function playable(app: App, id: string, output: string, heard: boolean, since: number | null, from: number, previous = false): { chunks: { start: number; end: number; key: string }[]; whole: boolean } | null {
+  const found = chunksOf(app, id, output, since, previous);
+  if (found === null) return null;
+  const { dir, planned, manifest } = found;
+  if (heard && (previous ? manifest?.sound == null : soundOf(id, output, manifest) === null)) return { chunks: [], whole: false };
+  const ordered = [...planned.chunks].sort((a, b) => a.start - b.start);
+  const first = Math.max(0, ordered.findIndex((chunk) => chunk.end > from));
+  const chunks: { start: number; end: number; key: string }[] = [];
+  for (const chunk of ordered.slice(first)) {
+    if (sourceOf(dir, planned, manifest, chunk.key) === null) break;
+    chunks.push(chunk);
+  }
+  return { chunks, whole: first + chunks.length === ordered.length };
+}
+
+/**
+ * The EVENT playlist of what `playable` gives: the chunks so far, and
+ * `#EXT-X-ENDLIST` once the last is in. It starts at its first chunk
+ * (`EXT-X-START`), not at its live edge.
+ */
+export function playlist(rev: number, fps: number, chunks: { start: number; end: number; key: string }[], whole: boolean): string {
+  const seconds = (chunk: { start: number; end: number }) => (chunk.end - chunk.start) / fps;
+  const target = Math.max(1, Math.ceil(Math.max(0, ...chunks.map(seconds))));
+  const lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-PLAYLIST-TYPE:EVENT", `#EXT-X-TARGETDURATION:${target}`, "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES", "#EXT-X-INDEPENDENT-SEGMENTS"];
+  for (const chunk of chunks) lines.push(`#EXTINF:${seconds(chunk).toFixed(6)},`, `hls/${rev}/${chunk.key}.ts`);
+  if (whole) lines.push("#EXT-X-ENDLIST");
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Chunk `key` of the render of `rev` as MPEG-TS for HLS: its picture copied
+ * (from its own file or its stretch of the joined render) and its stretch of
+ * the render's sound, both stamped from the chunk's place in the edit, so the
+ * chunks play on one clock without a discontinuity between them.
+ */
+export async function hlsSegment(app: App, id: string, key: string, fps: number, found: { output: string; heard: boolean; since: number | null; previous?: boolean }): Promise<Response> {
+  if (!/^[A-Za-z0-9_-]+$/.test(key)) throw new ApiError(400, "not a chunk");
+  const chunks = chunksOf(app, id, found.output, found.since, found.previous === true);
+  const chunk = chunks?.planned.chunks.find((one) => one.key === key);
+  const source = chunks === null || chunk === undefined ? null : sourceOf(chunks.dir, chunks.planned, chunks.manifest, key);
+  if (chunks === null || chunk === undefined || source === null) throw notFound("that chunk isn't made yet");
+  const sound = !found.heard ? null : found.previous === true ? (chunks.manifest?.sound != null ? chunks.manifest.output : null) : soundOf(id, found.output, chunks.manifest);
+  if (found.heard && sound === null) throw notFound("the sound isn't mixed yet");
+  // Its place in the render: the render's frame 0 is the plan's first chunk's start.
+  const first = Math.min(...chunks.planned.chunks.map((one) => one.start));
+  const at = (chunk.start - first) / fps;
+  // Its sound: the mix's AAC frames from the one at its start to the one at the next chunk's, taken whole, so the
+  // chunks' sounds meet with nothing lost or heard twice (FFmpeg's own seek, copying, started each up to 0.7 s early).
+  const heard = sound === null ? null : await soundSlice(chunks.dir, sound, at, (chunk.end - first) / fps);
+  // A stretch of the joined file starts on its chunk's keyframe: half a frame in keeps the seek on it, and the half
+  // frame is given back so its first frame is at its place.
+  const seek = source.at > 0 ? ["-ss", ((source.at + 0.5) / fps).toFixed(6)] : [];
+  const shift = HLS_BASE + at + (source.at > 0 ? 0.5 / fps : 0);
+  const child = Bun.spawn([tools.ffmpeg(), "-v", "error", "-nostdin", ...seek, "-itsoffset", shift.toFixed(6), "-i", source.path,
+    ...(heard === null ? [] : ["-itsoffset", (HLS_BASE + heard.at).toFixed(6), "-f", "aac", "-i", "pipe:0"]), "-frames:v", String(source.frames), "-map", "0:v:0", ...(heard === null ? [] : ["-map", "1:a:0"]),
+    "-c", "copy", "-f", "mpegts", "pipe:1"], { stdin: heard === null ? "ignore" : new Blob([heard.bytes]), stdout: "pipe", stderr: "pipe" });
+  const [bytes, code, error] = await Promise.all([new Response(child.stdout).bytes(), child.exited, new Response(child.stderr).text()]);
+  if (code !== 0 || bytes.length === 0) {
+    diag.warn("playback", `${id}: chunk ${key} for HLS: ${code === 0 ? "nothing written" : `FFmpeg ended with ${code}: ${error.trim().slice(0, 200)}`}; asked again`);
+    return new Response("that chunk couldn't be read just now", { status: 503, headers: { "cache-control": "no-store", "retry-after": "1" } });
+  }
+  return new Response(bytes, { headers: { "content-type": "video/mp2t", "cache-control": "private, max-age=3600" } });
+}
+
+/**
+ * Seconds under every HLS chunk's clock: the first chunk's B-frames start decoding before 0, and the muxer shifted
+ * that chunk alone (0.1 s) to keep them above it, so its sound overlapped the next chunk's.
+ */
+const HLS_BASE = 10;
+
+/** A sound's AAC as ADTS (`<chunk folder>/sound-<version>.aac`), indexed: where each frame starts, the first's time, and the rate. */
+interface Adts {
+  path: string;
+  offsets: number[];
+  first: number;
+  rate: number;
+}
+
+const adts = new Map<string, Promise<Adts>>();
+
+/** The render's sound as ADTS, made once per version of its file (a fifth of a second for 45 minutes: a copy). */
+function adtsOf(dir: string, sound: string): Promise<Adts> {
+  const path = join(dir, `sound-${versionOf(sound) ?? "unknown"}.aac`);
+  const known = adts.get(path);
+  if (known !== undefined && isFile(path)) return known;
+  const made = (async (): Promise<Adts> => {
+    const probe = JSON.parse(new TextDecoder().decode(await tools.run([tools.ffprobe(), "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate", "-show_entries", "packet=pts_time", "-read_intervals", "%+#1", "-of", "json", sound], { timeoutMs: 30_000 }))) as { streams?: { sample_rate?: string }[]; packets?: { pts_time?: string }[] };
+    const rate = Number(probe.streams?.[0]?.sample_rate);
+    if (!(rate > 0)) throw new Error("the sound has no rate");
+    const partial = `${path}.${process.pid}.partial`;
+    await tools.run([tools.ffmpeg(), "-v", "error", "-nostdin", "-y", "-i", sound, "-map", "0:a:0", "-c", "copy", "-f", "adts", partial], { timeoutMs: 120_000 });
+    fs.renameSync(partial, path);
+    const bytes = await Bun.file(path).bytes();
+    const offsets: number[] = [];
+    for (let at = 0; at + 7 <= bytes.length; ) {
+      if (bytes[at] !== 0xff || (bytes[at + 1]! & 0xf0) !== 0xf0) throw new Error("the sound's ADTS lost its frames");
+      const length = ((bytes[at + 3]! & 0x03) << 11) | (bytes[at + 4]! << 3) | (bytes[at + 5]! >> 5);
+      if (length < 7) throw new Error("the sound's ADTS lost its frames");
+      offsets.push(at);
+      at += length;
+    }
+    offsets.push(bytes.length);
+    return { path, offsets, first: Number(probe.packets?.[0]?.pts_time ?? 0) || 0, rate };
+  })();
+  adts.set(path, made);
+  made.catch(() => adts.delete(path));
+  return made;
+}
+
+/** The sound's AAC frames for `[from, to)` seconds of the render, cut on its frames' own grid, and when the first starts. */
+async function soundSlice(dir: string, sound: string, from: number, to: number): Promise<{ bytes: Uint8Array; at: number }> {
+  const { path, offsets, first, rate } = await adtsOf(dir, sound);
+  const frames = offsets.length - 1;
+  const frame = (seconds: number) => Math.min(frames, Math.max(0, Math.round(((seconds - first) * rate) / 1024)));
+  // Never the encoder's priming before 0: a time below 0 had the muxer shift the first chunk 0.1 s from the rest.
+  const start = frame(Math.max(0, from));
+  const end = Math.max(start, frame(to));
+  const file = await fs.promises.open(path, "r");
+  try {
+    const bytes = new Uint8Array(offsets[end]! - offsets[start]!);
+    await file.read(bytes, 0, bytes.length, offsets[start]!);
+    return { bytes, at: first + (start * 1024) / rate };
+  } finally {
+    await file.close();
+  }
 }
 
 /**
@@ -292,6 +438,21 @@ export function routes(router: Router<App>, lookup: Lookup, fpsOf: (app: App, id
       const found = lookup(app, id, Number(url.searchParams.get("rev")));
       if (found === null) return json({ segments: [], codec: null, sound: "pending", soundUrl: null } satisfies Stream);
       return json(await stream(app, id, found.output, found.heard, found.since, found.previous === true));
+    })
+    .get("/api/projects/{id}/playback/live.m3u8", ({ app, params, url }) => {
+      const id = params.id ?? "";
+      const rev = Number(url.searchParams.get("rev"));
+      const found = lookup(app, id, rev);
+      if (found === null) throw new ApiError(410, "that revision's render isn't here: ask for the playback again");
+      const from = Math.max(0, Number(url.searchParams.get("from")) || 0);
+      const now = playable(app, id, found.output, found.heard, found.since, from, found.previous === true) ?? { chunks: [], whole: false };
+      return new Response(playlist(rev, found.fps, now.chunks, now.whole), { headers: { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" } });
+    })
+    .get("/api/projects/{id}/playback/hls/{rev}/{key}", ({ app, params }) => {
+      const id = params.id ?? "";
+      const found = lookup(app, id, Number(params.rev));
+      if (found === null) throw new ApiError(410, "that revision's render isn't here: ask for the playback again");
+      return hlsSegment(app, id, (params.key ?? "").replace(/\.ts$/u, ""), found.fps, found);
     })
     .get("/api/projects/{id}/playback/segment/{key}", ({ app, params }) => segment(app, params.id ?? "", params.key ?? "", fpsOf(app, params.id ?? ""), output(app, params.id ?? "")))
     .get("/api/projects/{id}/playback/sound", ({ app, params, request, url }) => {

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 
-import { chunkDir, keepPrevious, previousOf, segment, soundPath, stream } from "../src/playback_stream.ts";
+import { chunkDir, hlsSegment, keepPrevious, playable, playlist, previousOf, segment, soundPath, stream } from "../src/playback_stream.ts";
 import * as tools from "../src/tools.ts";
 import { fixtureHome } from "./helpers/home.ts";
 
@@ -141,6 +141,55 @@ test("the render before a new one stays playable for a viewer still on it: its c
     expect(soundPath(app, id, output, version(now.soundUrl))).toBe(output);
     expect(soundPath(app, id, output, null)).toBe(output);
     expect(fs.statSync(previous).size).toBeLessThan(fs.statSync(output).size);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a phone plays a render under way as HLS: the chunks from its playhead on in a row, once the sound is mixed, each on the edit's clock", async () => {
+  const { app, store, cleanup } = fixtureHome("playback-hls");
+  try {
+    const id = "p4";
+    const dir = chunkDir(app, id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(`${store.cacheDir()}/playback`, { recursive: true });
+    const output = `${store.cacheDir()}/playback/${id}.mp4`;
+    const started = Date.now() - 1000;
+    fs.writeFileSync(`${dir}/plan-v1.json`, JSON.stringify({ version: 1, extension: "mp4", chunks: [{ start: 0, end: 60, key: "c0" }, { start: 60, end: 120, key: "c1" }, { start: 120, end: 180, key: "c2" }, { start: 180, end: 240, key: "c3" }] }));
+    // The playhead's chunk and the one after are made (the engine's focus order), the last not yet.
+    await chunk(`${dir}/c1.mp4`);
+    await chunk(`${dir}/c2.mp4`);
+    // Heard, but the sound isn't mixed: nothing listed yet, so nothing plays silent.
+    expect(playable(app, id, output, true, started, 90)).toEqual({ chunks: [], whole: false });
+    const mix = `${output}.${process.pid}-${id}.playback.partial.mp4.sound.m4a`;
+    await tools.run([tools.ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=8", "-c:a", "aac", mix]);
+    const now = playable(app, id, output, true, started, 90)!;
+    expect(now.chunks.map((one) => one.key)).toEqual(["c1", "c2"]);
+    expect(now.whole).toBe(false);
+    const text = playlist(7, 30, now.chunks, now.whole);
+    expect(text).toContain("#EXT-X-PLAYLIST-TYPE:EVENT");
+    expect(text).toContain("#EXT-X-START:TIME-OFFSET=0,PRECISE=YES");
+    expect(text).toContain("#EXTINF:2.000000,\nhls/7/c1.ts\n#EXTINF:2.000000,\nhls/7/c2.ts\n");
+    expect(text).not.toContain("ENDLIST");
+    // The last lands: it ends.
+    await chunk(`${dir}/c3.mp4`);
+    const all = playable(app, id, output, true, started, 90)!;
+    expect(all.whole).toBe(true);
+    expect(playlist(7, 30, all.chunks, all.whole)).toContain("#EXT-X-ENDLIST");
+    // A chunk: picture and sound, starting at its place in the edit (2 s in).
+    const answer = await hlsSegment(app, id, "c1", 30, { output, heard: true, since: started });
+    expect(answer.headers.get("content-type")).toBe("video/mp2t");
+    const file = `${dir}/c1.ts`;
+    fs.writeFileSync(file, new Uint8Array(await answer.arrayBuffer()));
+    const probe = JSON.parse(new TextDecoder().decode(await tools.run([tools.ffprobe(), "-v", "error", "-show_entries", "stream=codec_type,start_time:format=duration", "-of", "json", file]))) as { streams: { codec_type: string; start_time: string }[]; format: { duration: string } };
+    expect(probe.streams.map((one) => one.codec_type).sort()).toEqual(["audio", "video"]);
+    // Every chunk is on one clock: 10 s under it, MPEG-TS's mux delay (1.4 s), then the chunk's own place in the edit.
+    const video = Number(probe.streams.find((one) => one.codec_type === "video")!.start_time);
+    expect(video).toBeCloseTo(13.4, 3);
+    const sound = Number(probe.streams.find((one) => one.codec_type === "audio")!.start_time);
+    expect(Math.abs(sound - 13.4)).toBeLessThan(0.022);
+    expect(Number(probe.format.duration)).toBeCloseTo(2, 0);
+    await expect(hlsSegment(app, id, "c0", 30, { output, heard: true, since: started })).rejects.toThrow();
   } finally {
     cleanup();
   }

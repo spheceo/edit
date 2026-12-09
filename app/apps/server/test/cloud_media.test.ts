@@ -971,6 +971,26 @@ test("smooth playback never mixes a broken sound copy kept from before: the prox
   }
 });
 
+test("smooth playback's sound copy reads a proxy whole on this computer where it is, never from R2, and says how far it's got", async () => {
+  const fixture = home("playback-local-proxy-sound");
+  const { dir, store, cleanup } = fixture;
+  try {
+    const cache = store.cacheDir();
+    // The proxy is here (the players' own copy) and nowhere in R2: read from R2, there'd be no sound.
+    const proxy = cloudMedia.localPath(cache, "edit/proxies/sha256/ee.mp4");
+    fs.mkdirSync(proxy.slice(0, proxy.lastIndexOf("/")), { recursive: true });
+    expect(Bun.spawnSync(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:size=64x36:rate=30:duration=2", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-c:a", "aac", proxy]).exitCode).toBe(0);
+    const project = projectWith([{ ...media("m1", `${dir}/p1.mp4`), has_audio: true, cloud: { source: "sha256:ee", original: "edit/originals/sha256/ee/one.mov", proxy: "edit/proxies/sha256/ee.mp4", size: 5 } }]);
+    project.clips.push({ id: "c1", track: "v1", start: 0, duration: 30, type: "video", media: "m1", source_in: 0, speed: 1 } as Project["clips"][number]);
+    const said: [number, number][] = [];
+    const sounds = await cloudMedia.playbackSounds(project, 0, 30, cache, () => false, undefined, (done, total) => said.push([done, total]));
+    expect(sounds.m1).toBe(cloudMedia.localPath(cache, cloudMedia.soundKey("edit/proxies/sha256/ee.mp4")));
+    expect(said).toEqual([[0, 1], [1, 1]]);
+  } finally {
+    cleanup();
+  }
+});
+
 test("a Drive file is copied in the cloud when the relay can, with its progress; a failed job falls back to this Mac", async () => {
   const fixture = home("cloud-drive-job");
   const { store, cleanup } = fixture;

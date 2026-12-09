@@ -3783,6 +3783,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
   // This turn's stage in the timings (`renderNow`): whether it gave way, and how far it got.
   const turnSpan = trace.current();
   let map = false;
+  let lostToNetwork: string | null = null;
   try {
     try {
       checkStop();
@@ -4091,7 +4092,7 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       // What its page asked through Edit's relay failing during the render (a tile, a place) is the network's: its
       // picture was made without it, so it's never kept (a map low on detail, a page that took a 502 for its answer:
       // Dec 9, a slow Mac's), and it renders again by itself once the relay answers.
-      const lostToNetwork = failedThrough(id, name, turnBegan);
+      lostToNetwork = failedThrough(id, name, turnBegan);
       if (map) {
         const found = await Promise.all(
           opened.map(async (page) => {
@@ -4119,8 +4120,8 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
         }
       }
       for (const page of opened) page.close();
-      if (lostToNetwork !== null) throw new Error(`its page couldn't get what it asked through Edit (${lostToNetwork})`);
     }
+    if (lostToNetwork !== null) throw new Error(`its page couldn't get what it asked through Edit (${lostToNetwork})`);
     const partial = join(dir, `${name}-${key}.partial.mp4`);
     // The joined video is as big as its chunks: room for it asked now, at their real size (its chunks are kept, so a
     // Retry once there's room only joins them).

@@ -929,12 +929,63 @@ async function addClip({ app, args, projectId }: ToolCall): Promise<Content[]> {
       // Laid over a shot (a blur bound to it): just above that shot, wherever it is, not the lowest free track (#77).
       fields.track = parent !== undefined && parent.type === "video" ? trackAbove(project, parent, start, start + number("duration", 1)) : freeTrack(project, kind, start, start + number("duration", 1));
     }
+    // The sound a picture already carries (`soundOf` below): that one, not a second copy.
+    const carried = fields.type === "audio" ? soundOf(project, fields) : undefined;
+    if (carried !== undefined) return [carried.id, false, null, true] as const;
     project.clips.push(serde("clip: ", () => clipFrom(fields)));
-    return [id, bindBlurs(project, [id]).length > 0] as const;
+    const sound = withSound(project, fields, id);
+    return [id, bindBlurs(project, [id]).length > 0, sound, false] as const;
   });
-  const [id, bound] = clipId;
-  const silent = await silentNote(app, app.store.get(projectId)?.project ?? null, [id]);
-  return text(`added clip ${id}${bound ? " (it blurs part of a picture that moves, so it moves with it and stops at its edges)" : ""}${silent}`);
+  const [id, bound, sound, already] = clipId;
+  if (already) return text(`clip ${id} is already that picture's sound (a picture of footage with sound brings it when it's added), so nothing was added`);
+  const silent = await silentNote(app, app.store.get(projectId)?.project ?? null, sound === null ? [id] : [id, sound.id]);
+  return text(`added clip ${id}${sound === null ? "" : ` with its sound, clip ${sound.id} on ${sound.track}, linked to it`}${bound ? " (it blurs part of a picture that moves, so it moves with it and stops at its edges)" : ""}${silent}`);
+}
+
+/**
+ * A picture of footage with sound added on its own brings its sound with it, linked, on a free audio track, as the
+ * timeline's own drop does (Dec 9, the phone's test: "Put the clip I uploaded on the timeline, whole" came out
+ * silent, and the agent added the audio by hand). Not when it's linked to something already (`link` given), nor when
+ * the media has no sound. Null when nothing was added.
+ */
+function withSound(project: Project, fields: Args, id: string): Clip | null {
+  if (fields.type !== "video" || fields.link !== undefined) return null;
+  const media = project.media.find((one) => one.id === fields.media);
+  if (media === undefined || media.kind !== "video" || !media.has_audio) return null;
+  const start = int(fields.start) ?? 0;
+  const duration = int(fields.duration) ?? 0;
+  const sound = clipFrom({
+    id: freshId(project, "c"),
+    type: "audio",
+    media: media.id,
+    start,
+    duration,
+    source_in: typeof fields.source_in === "number" ? fields.source_in : 0,
+    ...(typeof fields.speed === "number" ? { speed: fields.speed } : {}),
+    link: id,
+    track: freeTrack(project, "audio", start, start + duration),
+  });
+  project.clips.push(sound);
+  return sound;
+}
+
+/**
+ * The sound clip already linked to the picture an audio clip is asked for with (`link`), of the same media from the
+ * same place: an agent that adds a picture and then its sound, as it had to before `withSound`, gets that one rather
+ * than the sound twice.
+ */
+function soundOf(project: Project, fields: Args): Clip | undefined {
+  if (typeof fields.link !== "string") return undefined;
+  const picture = project.clips.find((clip) => clip.id === fields.link && clip.type === "video");
+  if (picture === undefined) return undefined;
+  return project.clips.find(
+    (clip) =>
+      clip.type === "audio" &&
+      clip.link === picture.id &&
+      clip.media === fields.media &&
+      clip.start === (int(fields.start) ?? picture.start) &&
+      Math.abs((clip.source_in ?? 0) - (typeof fields.source_in === "number" ? fields.source_in : 0)) < 1e-6,
+  );
 }
 
 async function updateClip({ app, args, projectId }: ToolCall): Promise<Content[]> {

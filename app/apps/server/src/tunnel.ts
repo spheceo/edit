@@ -9,7 +9,9 @@
 // Edit: anyone else's, however valid, is refused, as is one with none. Let in, it's answered as any request of the
 // window's would be (the whole API, its websocket and MCP), the host and API-token checks being for the loopback port.
 //
-//   GET  /remote/hello     who and what answers here: {machine, name, build, persistent, person}
+//   GET  /remote/hello     who and what answers here: {machine, name, build, persistent, person, kind, model}
+//                          (`kind`: "laptop" | "desktop" | "server", and `model`, machine.ts `hardware`, for the
+//                          phone's icon; either null when unknown, and the relay keeps them for when it's offline)
 //   POST /remote/session   a session cookie for this Edit's own pages in a web view (12 h, HttpOnly, Secure), so a
 //                          phone can show the editor itself; its requests then need no bearer header
 //
@@ -198,10 +200,11 @@ async function ask(): Promise<{ hostname: string; token: string }> {
   const port = openDoor();
   const app = tunnel.app!;
   const persistent = hostOn(app.store.home);
+  const { kind, model } = await machine.hardware();
   const answer = await relay.json<{ hostname?: unknown; token?: unknown }>(
     "POST",
     "/v1/devices/tunnel",
-    { machine: machine.id(), name: machine.name(), port, persistent, build: BUILD },
+    { machine: machine.id(), name: machine.name(), port, persistent, build: BUILD, ...(kind === null ? {} : { kind }), ...(model === null ? {} : { model }) },
     "reaching this computer from afar",
     30,
   );
@@ -513,8 +516,9 @@ export async function door(request: Request): Promise<Response | null> {
   const path = new URL(request.url).pathname;
   if (path === "/remote/hello" && request.method === "GET") {
     const app = tunnel.app;
+    const { kind, model } = await machine.hardware();
     return Response.json(
-      { machine: machine.id(), name: machine.name(), build: BUILD, persistent: app === null ? false : hostOn(app.store.home), person: accounts.email() },
+      { machine: machine.id(), name: machine.name(), build: BUILD, persistent: app === null ? false : hostOn(app.store.home), person: accounts.email(), kind, model },
       { headers: { "cache-control": "no-store" } },
     );
   }

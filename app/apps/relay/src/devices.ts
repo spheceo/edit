@@ -5,11 +5,16 @@
 // another's computers: a person's tunnels are kept under their own `Devices` object, and each tunnel's name and
 // hostname hash their account id with the computer's.
 //
-//   POST   /v1/devices/tunnel    from Edit: {machine, name, port, persistent, build}
+//   POST   /v1/devices/tunnel    from Edit: {machine, name, port, persistent, build, kind?, model?}
 //                                → {hostname, token}  (made the first time; the ingress pointed at `port` each time)
 //   GET    /v1/devices           from the phone: {devices: [{machine, name, hostname, persistent, online, build,
-//                                seenAt, offlineSince}]}, `online` as Cloudflare sees the tunnel (null: unknown now)
+//                                kind, model, seenAt, offlineSince}]}, `online` as Cloudflare sees the tunnel (null:
+//                                unknown now)
 //   DELETE /v1/devices/<machine> forget a computer: its tunnel and hostname deleted (it asks again as Edit starts there)
+//
+// `kind` ("laptop" | "desktop" | "server") and `model` ("MacBookAir10,1") are what the computer says it is (the
+// server's machine.ts), kept so an offline one keeps its icon on the phone; null when it never said (a build before
+// Dec 9, or one that couldn't tell), and an ask without them keeps what was said before.
 //
 // `persistent` is the computer's host mode (Edit runs from login, its window closed or not): a computer offline that
 // isn't persistent went when its window closed, one that is is asleep, off or without a network. The token runs
@@ -49,6 +54,9 @@ export interface DevicesEnv extends AuthEnv {
   CLOUD_BURST?: Limiter;
 }
 
+export type Kind = "laptop" | "desktop" | "server";
+const KINDS: readonly string[] = ["laptop", "desktop", "server"];
+
 /** A computer as its person's `Devices` keeps it. */
 export interface Device {
   machine: string;
@@ -58,6 +66,8 @@ export interface Device {
   port: number;
   persistent: boolean;
   build: string | null;
+  kind?: Kind | null;
+  model?: string | null;
   /** When its Edit last asked for the tunnel (it does as it starts, and when host mode changes). */
   seenAt: number;
   createdAt: number;
@@ -70,6 +80,8 @@ export interface Listed {
   hostname: string;
   persistent: boolean;
   build: string | null;
+  kind: Kind | null;
+  model: string | null;
   online: boolean | null;
   seenAt: number;
   offlineSince: number | null;
@@ -294,6 +306,8 @@ export class Devices {
         port,
         persistent: body.persistent === true,
         build: text(body.build, 40) ?? kept?.build ?? null,
+        kind: typeof body.kind === "string" && KINDS.includes(body.kind) ? (body.kind as Kind) : (kept?.kind ?? null),
+        model: text(body.model, 80) ?? kept?.model ?? null,
         seenAt: now,
         createdAt: kept?.createdAt ?? now,
       };
@@ -317,6 +331,8 @@ export class Devices {
           hostname: device.hostname,
           persistent: device.persistent,
           build: device.build,
+          kind: device.kind ?? null,
+          model: device.model ?? null,
           online,
           seenAt: device.seenAt,
           offlineSince: online === false && Number.isFinite(inactive) ? inactive : null,

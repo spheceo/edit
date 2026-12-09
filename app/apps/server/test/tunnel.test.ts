@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { Devices, labelOf, type DevicesEnv } from "../../relay/src/devices.ts";
 import * as accounts from "../src/accounts.ts";
 import { holder } from "../src/awake.ts";
+import { linuxKind, linuxModel, macKind } from "../src/machine.ts";
 import { door, holdLock, lockFile, rankOf, resetForTests, trustForTests } from "../src/tunnel.ts";
 
 // The door test signs a person in; every file after this one in the same run must start signed out again.
@@ -156,6 +157,37 @@ test("the phone's list says which computers answer, which stay on, and forgettin
   expect((await person.ask("sub-a", "DELETE", "/forget?machine=machine-laptop")).status).toBe(404);
 });
 
+test("each computer says what it is, kept for when it's offline: an ask without it (an older Edit) keeps what was said, and a made-up kind isn't taken", async () => {
+  const person = personDevices(fakeCloudflare());
+  await person.ask("sub-a", "POST", "/tunnel", { machine: "machine-air", name: "Air", port: 4000, kind: "laptop", model: "MacBookAir10,1" });
+  person.tick(1_000);
+  await person.ask("sub-a", "POST", "/tunnel", { machine: "machine-old", name: "Old", port: 4000 });
+  const kinds = async () => ((await person.ask("sub-a", "GET", "/list")).body.devices as Record<string, unknown>[]).map((one) => [one.name, one.kind, one.model]);
+  expect(await kinds()).toEqual(expect.arrayContaining([["Air", "laptop", "MacBookAir10,1"], ["Old", null, null]]));
+  person.tick(1_000);
+  await person.ask("sub-a", "POST", "/tunnel", { machine: "machine-air", name: "Air", port: 4000 });
+  await person.ask("sub-a", "POST", "/tunnel", { machine: "machine-old", name: "Old", port: 4000, kind: "toaster", model: "  " });
+  expect(await kinds()).toEqual(expect.arrayContaining([["Air", "laptop", "MacBookAir10,1"], ["Old", null, null]]));
+});
+
+test("what a computer is: a MacBook or a Mac with a battery a laptop; Linux by its chassis, a virtual or screenless one a server", () => {
+  expect(macKind("MacBookPro18,3", null)).toBe("laptop");
+  // Apple Silicon since the M2 names laptops and desktops alike: the battery tells.
+  expect(macKind("Mac14,2", true)).toBe("laptop");
+  expect(macKind("Mac14,3", false)).toBe("desktop");
+  expect(macKind("Macmini9,1", null)).toBe("desktop");
+  expect(macKind(null, null)).toBeNull();
+  expect(linuxKind(10, false, true)).toBe("laptop");
+  expect(linuxKind(3, false, true)).toBe("desktop");
+  expect(linuxKind(23, false, true)).toBe("server");
+  expect(linuxKind(1, true, true)).toBe("server");
+  expect(linuxKind(3, false, false)).toBe("server");
+  expect(linuxKind(null, false, null)).toBeNull();
+  expect(linuxModel("MS-7C91")).toBe("MS-7C91");
+  expect(linuxModel("To Be Filled By O.E.M.")).toBeNull();
+  expect(linuxModel("System Product Name")).toBeNull();
+});
+
 test("a computer's ask is checked: its id and the door's port", async () => {
   const person = personDevices(fakeCloudflare());
   expect((await person.ask("sub-a", "POST", "/tunnel", { machine: "no", port: 4000 })).status).toBe(400);
@@ -175,7 +207,11 @@ test("the door lets in only the person signed in here: no token, a bad one or so
   expect(await knock({ authorization: "Bearer mine" })).toBeNull();
   const hello = (await knock({ authorization: "Bearer mine" }, "/remote/hello"))!;
   expect(hello.status).toBe(200);
-  expect(((await hello.json()) as { person: string }).person).toBe("test@example.com");
+  const said = (await hello.json()) as { person: string; kind: unknown; model: unknown };
+  expect(said.person).toBe("test@example.com");
+  // What this computer is, for the phone's icon: one of the three, or null when it can't tell.
+  expect([null, "laptop", "desktop", "server"] as unknown[]).toContain(said.kind);
+  expect("model" in said).toBe(true);
 
   // A web view's session: made with the token, then its cookie alone lets it in; a made-up one doesn't.
   const made = (await knock({ authorization: "Bearer mine" }, "/remote/session", "POST"))!;

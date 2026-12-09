@@ -861,6 +861,31 @@ test("a finished project opened here only to look is never changed by Edit's own
   }
 });
 
+test("a file only this machine has goes up into a project held here only to look, without counting as work on it; never one it doesn't hold (Dec 9, a smoothed shot on JJ's Mac)", async () => {
+  const { app, store, projects, cleanup } = setup("cloud-rescue");
+  try {
+    const finished = newProject("p45-1", "Officers Surprise Rookie Cop", SETTINGS_1080);
+    mock.cloud.convex.saveElsewhere(finished as unknown as Record<string, unknown>, "mandalorian #abcdefabcdef");
+    await open(app, "p45-1", "cli");
+    expect(projects.holdsHere("p45-1")).toBe(false);
+    await expect(store.update("p45-1", "cloud", (project) => void (project.name = "x"), undefined, { background: true })).rejects.toBeInstanceOf(NotHeldHere);
+    // The backfill's cloud key: let through, and it goes up, but nobody has worked on it here, so closing lets the lock go.
+    await store.update("p45-1", "cloud", (project) => void (project.name = "Officers Surprise Rookie Cop (key)"), undefined, { background: "rescue" });
+    expect(projects.holdsHere("p45-1")).toBe(false);
+    expect(projects.projects.get("p45-1")!.worked).toBe(false);
+    projects.closed("p45-1", "cli");
+    await runStep(app, projects, "p45-1", "Push");
+    expect(mock.cloud.convex.projects.get("p45-1")!.rev).toBe(2);
+    await runStep(app, projects, "p45-1", "Release");
+    expect(mock.cloud.convex.locks.has("p45-1")).toBe(false);
+    // Not held here (let go, or another computer's): refused, and the lock isn't taken for it.
+    await expect(store.update("p45-1", "cloud", (project) => void (project.name = "y"), undefined, { background: "rescue" })).rejects.toBeInstanceOf(NotHeldHere);
+    expect(mock.cloud.convex.locks.has("p45-1")).toBe(false);
+  } finally {
+    cleanup();
+  }
+});
+
 test("an export asked here with no window open takes the lock nobody holds, so its renders land in the edit and go up; never another computer's (Dec 4, nightly-112: 5z2se's review link waited on `edit open`)", async () => {
   const { app, store, projects, cleanup } = setup("cloud-export-headless");
   const held = spyOn(cloudHooks, "held");

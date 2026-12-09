@@ -92,9 +92,10 @@ export interface CloudHook {
   /**
    * Resolves when project `id` may be changed here now; rejects with why not (HTTP 423 for the UI). `background`: Edit's
    * own work that nobody here asked for (an effect's render landing, an upload's cloud key): never takes the lock, and
-   * is refused unless this machine holds it (`NotHeldHere`).
+   * is refused unless this machine holds it (`NotHeldHere`). `"rescue"`: the same, but let through while held here even
+   * when it's only open to look: a file only this machine has, going up for everyone else (cloud_media.ts backfill).
    */
-  mayWrite(id: string, background?: boolean): Promise<void>;
+  mayWrite(id: string, background?: Background): Promise<void>;
   /**
    * A write landed (the push loop picks it up). `work`: someone's work on it here (a person's or an agent's change, or
    * what they asked for), not Edit's own upkeep (`update`'s `background` and `upkeep`).
@@ -103,6 +104,9 @@ export interface CloudHook {
   /** A project was made on this machine (a new cloud project). */
   created(id: string): void;
 }
+
+/** Edit's own work nobody here asked for (`CloudHook.mayWrite`): true, or `"rescue"` for a file only this machine has. */
+export type Background = boolean | "rescue";
 
 export type Event = Record<string, unknown>;
 
@@ -262,7 +266,7 @@ export class Store {
    * Resolves when project `id` may be changed here now: a cloud project only while this machine holds its lock.
    * `background` (Edit's own work nobody here asked for): never takes the lock (`CloudHook.mayWrite`).
    */
-  async mayWrite(id: string, background = false): Promise<void> {
+  async mayWrite(id: string, background: Background = false): Promise<void> {
     if (this.cloudHook !== null) await this.cloudHook.mayWrite(id, background);
   }
 
@@ -704,12 +708,12 @@ export class Store {
    * that may take it but is nobody's work on the project (an old conflicted
    * copy renamed). Neither makes it worked on here (cloud_projects.ts, #43).
    */
-  async update<T>(id: string, origin: string, edit: (project: Project) => T, read?: { rev: number; project: Project }, options: { restore?: boolean; background?: boolean; upkeep?: boolean } = {}): Promise<[Live, T]> {
+  async update<T>(id: string, origin: string, edit: (project: Project) => T, read?: { rev: number; project: Project }, options: { restore?: boolean; background?: Background; upkeep?: boolean } = {}): Promise<[Live, T]> {
     if (this.get(id) === null) throw new Error(`no project ${id}`);
     const cloud = this.cloudHook;
     if (cloud !== null) {
       try {
-        await cloud.mayWrite(id, options.background === true);
+        await cloud.mayWrite(id, options.background ?? false);
       } catch (error) {
         // Edit's own work refused a project this machine doesn't hold: said as such, so its caller keeps its work for later.
         if (error instanceof NotHeldHere) throw error;
@@ -739,7 +743,7 @@ export class Store {
     // as its own, each was checked against what it read and pushed the revision it planned on out of what it was shown,
     // and its next plan was a "revision conflict" it had to read the whole edit again for (#76, Dec 5: "the revision
     // jumped from 6 to 12").
-    const agents = call?.active === true && options.background !== true;
+    const agents = call?.active === true && (options.background ?? false) === false;
     // The agent's subtitles never go over ones burned into the footage (burned_subtitles.ts).
     const over = agents ? (agentRules.subtitlesOver?.(current.project, project) ?? null) : null;
     if (over !== null) throw new Error(over);
@@ -752,7 +756,7 @@ export class Store {
     this.enforceRoom(current.project, project);
     try {
       const live = this.commitUnguarded(id, current.rev, this.prepare(id, project), origin);
-      cloud?.wrote(id, options.background !== true && options.upkeep !== true);
+      cloud?.wrote(id, (options.background ?? false) === false && options.upkeep !== true);
       // What the agent knows now: what it read, with its own change on top (not what changed by hand meanwhile, which
       // it hasn't read). Its change as it was saved, not as the tool wrote it: saving rounds numbers and drops empty
       // fields, and a view holding the tool's own spelling of a clip read as "changed since you read it" the next time

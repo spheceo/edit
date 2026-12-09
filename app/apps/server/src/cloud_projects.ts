@@ -86,7 +86,7 @@ import * as relay from "./relay.ts";
 import { byteLength, serdeParse, takeChars } from "./rust.ts";
 import { stableStringify } from "./stable.ts";
 import * as kinds from "./kinds.ts";
-import { isSubtitled, NotHeldHere, nowMs, shapeOf, validId, type CloudHook, type Store } from "./store.ts";
+import { isSubtitled, NotHeldHere, nowMs, shapeOf, validId, type Background, type CloudHook, type Store } from "./store.ts";
 import * as busy from "./busy.ts";
 import * as trace from "./trace.ts";
 import { RELEASE } from "./version.ts";
@@ -730,9 +730,9 @@ export class Cloud implements CloudHook {
    * (once: an agent or a background job editing a project the editor hasn't
    * opened). Unreachable, it's allowed and queued.
    */
-  async mayWrite(id: string, background = false, confirm = false): Promise<void> {
-    if (background) {
-      const refused = this.backgroundRefusal(id);
+  async mayWrite(id: string, background: Background = false, confirm = false): Promise<void> {
+    if (background !== false) {
+      const refused = this.backgroundRefusal(id, background === "rescue");
       if (refused !== null) throw new NotHeldHere(id, refused);
       return;
     }
@@ -766,10 +766,15 @@ export class Cloud implements CloudHook {
     }
   }
 
-  /** Why Edit's own work may not write project `id` now (`Entry.backgroundRefusal`), or null: always null for one only on this machine. */
-  backgroundRefusal(id: string): string | null {
+  /**
+   * Why Edit's own work may not write project `id` now (`Entry.backgroundRefusal`), or null: always null for one only on
+   * this machine. `rescue`: a file only this machine has going up (cloud_media.ts backfill), let through while the lock
+   * is held here even when it's only open to look (Dec 9: a smoothed shot made on JJ's Mac Nov 21 never went up, the
+   * project only opened there since, and every other computer's export had 11 s of black where it plays).
+   */
+  backgroundRefusal(id: string, rescue = false): string | null {
     const entry = this.projects.get(id);
-    return entry === undefined ? null : entry.backgroundRefusal(this.on(), entry.lock.kind === "held" && !entry.worked && this.working(id));
+    return entry === undefined ? null : entry.backgroundRefusal(this.on(), entry.lock.kind === "held" && (rescue || (!entry.worked && this.working(id))));
   }
 
   /** Whether this machine is the one editing project `id` now, for Edit's own work: its own project, or the cloud's with its lock held here. */

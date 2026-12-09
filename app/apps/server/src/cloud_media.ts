@@ -105,7 +105,7 @@ import * as tools from "./tools.ts";
 import { stableStringify } from "./stable.ts";
 import { serialize, type Transcript } from "./transcribe.ts";
 import { THIS_MACHINE } from "./machine.ts";
-import { agentView, NotHeldHere } from "./store.ts";
+import { agentView, NotHeldHere, type Background } from "./store.ts";
 
 /**
  * A media's cloud proxy: footage's from the addon (the preview's picture and
@@ -4191,7 +4191,9 @@ async function backfillTimed(app: App, id: string, retryFailed: boolean, job: tr
   const missing = stranded(live.project);
   // Someone else editing it: refused (their machine has their files). By itself (after a push, an open, a render), only
   // while this machine holds it: never taking its lock from whoever is editing it (Dec 1, #35); a person's backfill asks.
-  const background = !retryFailed;
+  // Held here only to look is enough (`"rescue"`): what goes up is only ever this machine's, which no other computer can
+  // play until it does (Dec 9, a smoothed shot JJ's Mac made sat there 18 days while the project was only opened).
+  const background: Background = retryFailed ? false : "rescue";
   if (todo.length > 0) await app.store.mayWrite(id, background);
   const cache = app.store.cacheDir();
   const uploaded: Record<string, unknown>[] = [];

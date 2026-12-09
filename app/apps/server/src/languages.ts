@@ -1,0 +1,397 @@
+// The edit in other languages (Dec 9, Sphe: "the subtitles get translated, the original footage stays English, and
+// the graphics text on screen changes"; "ONE project… we can have revisions made to both"). A language is kept in
+// the project (`Project::languages`): what each clip says in it. `translate` makes or brings it up to date:
+//
+//   - every text clip (subtitles, a speaker's label, the intro's word-by-word captions, titles, typed notes) is
+//     translated by Claude in timeline order, a batch at a time, so a conversation reads as one; a caption's word
+//     times are spread over the new words where the old ones fell;
+//   - every cut-in's narration is translated as one script (so it reads on from line to line), each line kept to its
+//     English line's spoken length, and spoken in the project's narrator (its channel's, else its style's or the
+//     house voice) as a voice-over project of its own (`<name> (voice-over, es)`), each take played at the speed
+//     that fits its cut-in (0.85–1.2, as revoice_cut_in); a take outside that is translated again tighter or looser
+//     and spoken once more, and one still outside plays at the speed that fits;
+//   - the footage keeps its own sound, and nothing moves on the timeline.
+//
+// Only what isn't up to date is done again (`untranslated`): a clip whose words changed since, or a clip added. So
+// a revision to the edit costs only its own lines, and every export in a language runs this first.
+
+import * as fs from "node:fs";
+
+import { languageName, LANGUAGE_NAMES, ORIGINAL, saysNow, untranslated } from "@edit/types/languages";
+import type { InLanguage } from "@edit/types";
+
+import type { App } from "./app.ts";
+import { voiceOf } from "./channels.ts";
+import * as diag from "./diag.ts";
+import * as notices from "./notices.ts";
+import { copyFile, ioMessage } from "./files.ts";
+import { importPaths } from "./import.ts";
+import type { Clip, Project } from "./model.ts";
+import { registerTool, text } from "./mcp/registry.ts";
+import { join } from "./paths.ts";
+import { clipOf, fps as fpsOf, mediaOf } from "./project.ts";
+import { round, trim } from "./rust.ts";
+import { speakIn, type VoiceProject } from "./voice.ts";
+import * as claude from "./writer/claude.ts";
+
+/** How far a take may be sped or slowed to fit its cut-in, as revoice_cut_in's. */
+const SPEEDS: [number, number] = [0.85, 1.2];
+/** Beyond this even a take that couldn't be fitted is not played: its line is left in the edit's language. */
+const FURTHEST: [number, number] = [0.75, 1.35];
+/** On-screen words translated per request, and requests at once. */
+const BATCH = 150;
+const AT_ONCE = 4;
+
+export interface Translated {
+  language: string;
+  texts: number;
+  cut_ins: number;
+  /** Cut-ins whose take plays outside 0.85–1.2× (fitted anyway). */
+  tight: { cut_in: number; speed: number }[];
+  /** What's left as the edit has it, and why. */
+  left: string[];
+}
+
+/** Whether `code` is a language Edit makes edits in. */
+export function known(code: string): boolean {
+  return code !== ORIGINAL && LANGUAGE_NAMES[code] !== undefined;
+}
+
+/** The cut-ins' voice-over clips, numbered as the script's narration is (revoice_cut_in's numbers). */
+function narration(project: Project): { cutIn: number; clip: Extract<Clip, { type: "audio" }>; text: string }[] {
+  const blocks = (project.script?.blocks ?? []).filter((block) => block.kind === "narration");
+  return blocks.flatMap((block, index) => {
+    if (block.kind !== "narration" || block.voiceover === undefined || block.voiceover === null) return [];
+    const clip = clipOf(project, block.voiceover);
+    return clip !== undefined && clip.type === "audio" && trim(block.text) !== "" ? [{ cutIn: index + 1, clip, text: trim(block.text) }] : [];
+  });
+}
+
+/** Translations under way, by `<project> <language>`: one at a time each, a second waiting for the first (`translate`). */
+const going = new Map<string, Promise<unknown>>();
+/** Why a language last failed here, by `<project> <language>`; cleared when it's made again. */
+const failures = new Map<string, string>();
+
+/** What the page shows of a project's languages: those being made now, and why one failed. */
+export function stateOf(id: string): { running: string[]; failed: Record<string, string> } {
+  const own = (key: string) => key.startsWith(`${id} `);
+  return {
+    running: [...going.keys()].filter(own).map((key) => key.slice(id.length + 1)).sort(),
+    failed: Object.fromEntries([...failures].filter(([key]) => own(key)).map(([key, why]) => [key.slice(id.length + 1), why])),
+  };
+}
+
+function told(app: App, id: string): void {
+  app.store.emit({ type: "languages", id, ...stateOf(id) });
+}
+
+/** Makes `code` of project `id`, or brings it up to date with the edit: one at a time per language, the page told as it goes. */
+export async function translate(app: App, id: string, code: string, signal?: AbortSignal): Promise<Translated> {
+  const key = `${id} ${code}`;
+  const before = going.get(key) ?? Promise.resolve();
+  const run = before.catch(() => undefined).then(() => translateNow(app, id, code, signal));
+  going.set(key, run);
+  failures.delete(key);
+  told(app, id);
+  try {
+    const report = await run;
+    const name = app.store.get(id)?.project.name ?? "The edit";
+    notices.notify({ key: `language:${key}`, title: `${languageName(code)} is ready`, body: notices.line(`${name}: ${said(report)}`), path: `/p/${id}` });
+    return report;
+  } catch (error) {
+    failures.set(key, diag.messageOf(error));
+    diag.warn("languages", `${id}: ${code}: ${diag.messageOf(error)}`);
+    throw error;
+  } finally {
+    if (going.get(key) === run) going.delete(key);
+    told(app, id);
+  }
+}
+
+async function translateNow(app: App, id: string, code: string, signal?: AbortSignal): Promise<Translated> {
+  if (!known(code)) throw new Error(`Edit doesn't make edits in "${code}" yet (${Object.keys(LANGUAGE_NAMES).filter((one) => one !== ORIGINAL).join(", ")})`);
+  const live = app.store.get(id);
+  if (live === null) throw new Error("no such project");
+  const project = live.project;
+  const narrated = new Set(narration(project).map((one) => one.clip.id));
+  const texts = untranslated(project, code, (clip) => clip.type === "text");
+  const lines = narration(project).filter((one) => untranslated(project, code, (clip) => clip.id === one.clip.id).length > 0);
+  const report: Translated = { language: code, texts: 0, cut_ins: 0, tight: [], left: [] };
+  diag.info("languages", `${project.name}: ${languageName(code)}: ${texts.length} on-screen words and ${lines.length} cut-ins to translate`);
+
+  const words = await diag.timeAsync("languages", `translate ${texts.length} on-screen words into ${code}`, () => onScreen(code, texts, signal));
+  report.texts = await keep(app, id, code, words);
+
+  const done = async (line: Spoken) => {
+    if ("left" in line) {
+      report.left.push(line.left);
+      return;
+    }
+    report.cut_ins += await keep(app, id, code, new Map([[line.clip, line.entry]]));
+    const speed = line.entry.speed ?? 1;
+    if (speed < SPEEDS[0] || speed > SPEEDS[1]) report.tight.push({ cut_in: line.cutIn, speed: round(speed * 1000) / 1000 });
+  };
+  await diag.timeAsync("languages", `speak ${lines.length} cut-ins in ${code}`, () => spoken(app, project, code, lines, done, signal));
+  // Voice-overs that aren't the script's cut-ins (none in a script-made edit) stay as they are.
+  const others = untranslated(project, code, (clip) => clip.type === "audio" && !narrated.has(clip.id) && mediaOf(project, clip.media)?.spoken_by !== undefined);
+  if (others.length > 0) report.left.push(`${others.length} voice-over(s) not from the script stay in English`);
+  return report;
+}
+
+/** Puts `entries` (by clip id) into the project's `code`, each only while its clip still says what it was made from. */
+async function keep(app: App, id: string, code: string, entries: Map<string, InLanguage>): Promise<number> {
+  if (entries.size === 0) return 0;
+  const [, kept] = await app.store.update(id, "agent", (project) => {
+    const languages = (project.languages ??= {});
+    const language = (languages[code] ??= { clips: {} });
+    let count = 0;
+    for (const [clipId, entry] of entries) {
+      const clip = clipOf(project, clipId);
+      if (clip === undefined || saysNow(clip) !== entry.from) continue;
+      // A change made in this language by hand stays while the clip's own words are the same.
+      const had = language.clips[clipId];
+      if (had?.own === true && had.from === entry.from) continue;
+      language.clips[clipId] = entry;
+      count += 1;
+    }
+    return count;
+  });
+  return kept;
+}
+
+/** Which of a language's forms (Dec 9: a Spanish edit said "tío", Spain's, beside Latin America's "ustedes"). */
+const NEUTRAL: Record<string, string> = {
+  es: "neutral Latin American Spanish (ustedes, never vosotros; no Spain-only words such as tío, vale, coche)",
+  pt: "Brazilian Portuguese",
+  de: "standard German (Hochdeutsch); police and court terms as German news uses them",
+  fr: "standard French as French news uses it",
+};
+
+/** The rules every translation keeps, for the on-screen words and the narration alike. */
+function rules(code: string): string {
+  const name = languageName(code);
+  return [
+    `You translate a finished YouTube true-crime video from English into ${name} (${code}), for viewers who speak ${name} natively.`,
+    `Write it the way a native ${name} narrator or subtitler would: natural, idiomatic, the same tone and register (police radio stays clipped, swearing stays swearing, a calm narrator stays calm). Use the forms viewers across the language's countries understand, never one country's slang${NEUTRAL[code] === undefined ? "" : `: ${NEUTRAL[code]}`}.`,
+    "Names of people, towns, streets, agencies' own names, usernames and brands stay as they are. Facts, numbers, dates and quotes keep their meaning exactly: never add, drop or soften a fact.",
+    "A word censored with asterisks (f***, sh*t, r*pe, s*x) is censored the same way in the translation: the translated word's first letter, then asterisks.",
+  ].join("\n");
+}
+
+/** Translates the text clips `clips`, as entries by clip id. */
+async function onScreen(code: string, clips: Clip[], signal?: AbortSignal): Promise<Map<string, InLanguage>> {
+  const ordered = [...clips].sort((a, b) => a.start - b.start);
+  // The same words once (a subtitle said twice, a label on every line), in the order they're first seen.
+  const unique = new Map<string, { text: string; label: string | null }>();
+  for (const clip of ordered) {
+    if (clip.type !== "text") continue;
+    const label = clip.style.label?.text ?? null;
+    unique.set(saysNow(clip)!, { text: clip.text, label });
+  }
+  const keys = [...unique.keys()];
+  const batches: string[][] = [];
+  for (let at = 0; at < keys.length; at += BATCH) batches.push(keys.slice(at, at + BATCH));
+  const answers = new Map<string, { text: string; label?: string }>();
+  const system = [
+    rules(code),
+    "",
+    "Each item is words on screen, in the order they appear: subtitles of what people in the footage say (each `label` is who says it: \"Officer\", \"Detective\"), the intro's captions, title cards (a date and place, a name and age), and short typed notes (lines starting \"- \").",
+    "- Each item stays about as long as its English: it's on screen for the same time, in the same box. Say it as tightly as the language allows; never longer than it must be.",
+    "- Keep every line break and every leading \"- \" where it is: the same number of lines.",
+    "- An item that's only a name, a name and age, a number, a time, or a sound stays as it is (a month's name or a title like \"SGT.\" is translated: \"SGT.\" is the language's own abbreviation).",
+    "- A label is translated the same way every time it appears.",
+    "Answer every item by its `n`, with `text` (and `label` when it had one).",
+  ].join("\n");
+  const schema = {
+    type: "object",
+    properties: {
+      items: {
+        type: "array",
+        items: { type: "object", properties: { n: { type: "integer" }, text: { type: "string" }, label: { type: "string" } }, required: ["n", "text"] },
+      },
+    },
+    required: ["items"],
+  };
+  let next = 0;
+  const worker = async () => {
+    while (next < batches.length) {
+      const batch = batches[next++]!;
+      const items = batch.map((key, n) => ({ n, text: unique.get(key)!.text, ...(unique.get(key)!.label === null ? {} : { label: unique.get(key)!.label }) }));
+      const answer = await claude.structured(claude.OPUS, system, schema, JSON.stringify({ items }), signal, `Claude opus translating on-screen words into ${code}`);
+      for (const item of (answer.items ?? []) as { n?: number; text?: string; label?: string }[]) {
+        const key = typeof item.n === "number" ? batch[item.n] : undefined;
+        if (key === undefined || typeof item.text !== "string" || item.text.trim() === "") continue;
+        answers.set(key, { text: item.text, ...(typeof item.label === "string" && item.label.trim() !== "" ? { label: item.label } : {}) });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(AT_ONCE, batches.length) }, worker));
+  const entries = new Map<string, InLanguage>();
+  for (const clip of ordered) {
+    if (clip.type !== "text") continue;
+    const from = saysNow(clip)!;
+    const said = answers.get(from);
+    if (said === undefined) continue;
+    const entry: InLanguage = { from, text: said.text };
+    if (said.label !== undefined && clip.style.label) entry.label = said.label;
+    if (clip.word_times !== undefined && clip.word_times.length > 0) entry.word_times = spread(clip.word_times, said.text);
+    entries.set(clip.id, entry);
+  }
+  return entries;
+}
+
+/** New words' times over where the old words fell: the first word where the first was, the last where the last was, each after by its length. */
+export function spread(times: number[], words: string): number[] {
+  const parts = words.split(/\s+/).filter((part) => part !== "");
+  if (parts.length === 0) return [];
+  const first = times[0] ?? 0;
+  const last = times.at(-1) ?? first;
+  if (parts.length === 1) return [first];
+  const lengths = parts.map((part) => part.length + 1);
+  const total = lengths.slice(0, -1).reduce((sum, length) => sum + length, 0);
+  let at = 0;
+  return parts.map((_, index) => {
+    const time = first + (total === 0 ? 0 : ((last - first) * at) / total);
+    at += lengths[index]!;
+    return Math.round(time * 1000) / 1000;
+  });
+}
+
+type Line = { cutIn: number; clip: Extract<Clip, { type: "audio" }>; text: string };
+type Spoken = { cutIn: number; clip: string; entry: InLanguage } | { left: string };
+
+/** The cut-ins `lines` translated and spoken in `code`, each handed to `done` as soon as it's final (kept at once: a take is paid for). */
+async function spoken(app: App, project: Project, code: string, lines: Line[], done: (line: Spoken) => Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (lines.length === 0) return;
+  const fps = fpsOf(project);
+  const seconds = (line: Line) => line.clip.duration / fps;
+  const all = narration(project);
+  let said = await narrate(project, code, all, lines, new Map(), signal);
+  const voice = await voiceFor(app, project, code, all);
+  const out = new Map<number, Spoken>();
+  const settle = async (cutIn: number, line: Spoken) => {
+    out.set(cutIn, line);
+    await done(line);
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const again: { line: Line; speed: number }[] = [];
+    for (const line of lines) {
+      if (out.has(line.cutIn)) continue;
+      const words = said.get(line.cutIn);
+      if (words === undefined) {
+        await settle(line.cutIn, { left: `cut-in ${line.cutIn} wasn't translated` });
+        continue;
+      }
+      const take = await speakLine(app, project, voice, line.cutIn, words);
+      const speed = take.seconds / seconds(line);
+      const entry: InLanguage = { from: saysNow(line.clip)!, text: words, media: take.media, speed: round(speed * 1000) / 1000 };
+      if (speed >= SPEEDS[0] && speed <= SPEEDS[1]) await settle(line.cutIn, { cutIn: line.cutIn, clip: line.clip.id, entry });
+      else if (attempt === 0) again.push({ line, speed });
+      else if (speed >= FURTHEST[0] && speed <= FURTHEST[1]) await settle(line.cutIn, { cutIn: line.cutIn, clip: line.clip.id, entry });
+      else await settle(line.cutIn, { left: `cut-in ${line.cutIn}: its ${code} take is ${round(take.seconds * 10) / 10} s for ${round(seconds(line) * 10) / 10} s, too far to fit; it stays in English` });
+    }
+    if (again.length === 0) break;
+    // Said again nearer its length: how far off each was, for the translator to aim by.
+    said = new Map([...said, ...(await narrate(project, code, all, again.map((one) => one.line), new Map(again.map((one) => [one.line.cutIn, one.speed])), signal))]);
+  }
+}
+
+/** The cut-ins `wanted` in `code`, by cut-in number, translated with the whole narration as their context. `off`: a take's speed last time, to say it nearer. */
+async function narrate(project: Project, code: string, all: Line[], wanted: Line[], off: Map<number, number>, signal?: AbortSignal): Promise<Map<number, string>> {
+  const fps = fpsOf(project);
+  const system = [
+    rules(code),
+    "",
+    "These are the narration lines of the video, read by its narrator over the footage. Translate the ones asked for as spoken narration in the same voice, each reading on from the line before.",
+    `- Each line is read in the same time as its English (\`seconds\`): ${languageName(code)} usually runs longer, so say it more tightly (fewer, shorter words, never fewer facts) to land within 10% of the English length.`,
+    "- Write numbers, years, ages and times out in words as the narrator says them (\"dos mil veinticuatro\", not \"2024\"); keep names as they are.",
+    "- A line given a `speed` was spoken before and came out that many times too long (above 1) or too short (below 1): make it that much shorter or longer.",
+    "Answer each line asked for by its `cut_in`, with its `text`.",
+  ].join("\n");
+  const schema = {
+    type: "object",
+    properties: { lines: { type: "array", items: { type: "object", properties: { cut_in: { type: "integer" }, text: { type: "string" } }, required: ["cut_in", "text"] } } },
+    required: ["lines"],
+  };
+  const asked = new Set(wanted.map((line) => line.cutIn));
+  const prompt = JSON.stringify({
+    narration: all.map((line) => ({ cut_in: line.cutIn, english: line.text, seconds: round((line.clip.duration / fps) * 10) / 10, translate: asked.has(line.cutIn), ...(off.has(line.cutIn) ? { speed: round(off.get(line.cutIn)! * 100) / 100 } : {}) })),
+  });
+  const answer = await claude.structured(claude.OPUS, system, schema, prompt, signal, `Claude opus translating the narration into ${code}`);
+  const said = new Map<number, string>();
+  for (const line of (answer.lines ?? []) as { cut_in?: number; text?: string }[]) {
+    if (typeof line.cut_in === "number" && asked.has(line.cut_in) && typeof line.text === "string" && trim(line.text) !== "") said.set(line.cut_in, trim(line.text));
+  }
+  return said;
+}
+
+/** The project's voice-over in `code`: a voice-over project of its own, in the project's narrator. */
+async function voiceFor(app: App, project: Project, code: string, all: Line[]): Promise<VoiceProject> {
+  const name = `${project.name} (voice-over, ${code})`;
+  const narrator = await voiceOf(project);
+  const found = app.voices
+    .list()
+    .map((summary) => app.voices.get((summary as { id: string }).id))
+    .filter((own) => own.source === project.id && own.name === name)
+    .sort((a, b) => b.modified_ms - a.modified_ms)[0];
+  const voice = found ?? app.voices.create(name, project.id, all.map((line) => [line.text, `Cut-in ${line.cutIn}`]), narrator);
+  if (narrator !== null && speakIn(voice, narrator)) app.voices.save(voice);
+  return voice;
+}
+
+/** Speaks `words` as cut-in `cutIn` of `voice` and imports the take into the project: its media id and length. */
+async function speakLine(app: App, project: Project, voice: VoiceProject, cutIn: number, words: string): Promise<{ media: string; seconds: number }> {
+  const label = `Cut-in ${cutIn}`;
+  let line = voice.lines.find((own) => own.label === label);
+  if (line === undefined) {
+    voice.next_id += 1;
+    line = { id: `l${voice.next_id}`, text: words, label, takes: [], chosen: null };
+    voice.lines.push(line);
+  }
+  line.text = words;
+  app.voices.save(voice);
+  const made = await diag.timeAsync("voice", `voice: speak cut-in ${cutIn} in another language`, () => app.voices.generate(voice.id, line!.id));
+  Object.assign(voice, made);
+  const take = made.lines.find((own) => own.id === line!.id)?.chosen ?? null;
+  if (take === null) throw new Error(`cut-in ${cutIn} wasn't spoken`);
+  const folder = join(app.store.uploadsDir(project.id), "voice-over");
+  const file = join(folder, `${voice.name.replaceAll("/", "-")} - ${label} (${take}).mp3`);
+  try {
+    fs.mkdirSync(folder, { recursive: true });
+    copyFile(app.voices.takePath(voice.id, take), file);
+  } catch (error) {
+    throw new Error(ioMessage(error));
+  }
+  const [, added] = await importPaths(app, project.id, [file], false, "voice");
+  const media = added[0];
+  if (media === undefined) throw new Error(`cut-in ${cutIn}'s take couldn't be imported`);
+  const imported = mediaOf(app.store.get(project.id)!.project, media);
+  if (imported === undefined) throw new Error(`cut-in ${cutIn}'s take is gone from the project`);
+  return { media, seconds: imported.duration };
+}
+
+/** A line of what `translate` did, for the agent and the command. */
+export function said(report: Translated): string {
+  const parts = [`${languageName(report.language)}: ${report.texts} on-screen words and ${report.cut_ins} cut-ins translated`];
+  if (report.tight.length > 0) parts.push(`fitted tight: ${report.tight.map((one) => `cut-in ${one.cut_in} at ${one.speed}×`).join(", ")}`);
+  if (report.left.length > 0) parts.push(`left as they are: ${report.left.join("; ")}`);
+  return parts.join(". ");
+}
+
+/** How long translate_edit waits before answering that the rest carries on (a whole edit's narration takes ~5 min). */
+const TOOL_WAIT_MS = 4 * 60_000;
+
+registerTool("translate_edit", async ({ app, args, projectId }) => {
+  const code = typeof args.language === "string" ? args.language.trim().toLowerCase() : "";
+  const work = translate(app, projectId, code);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), TOOL_WAIT_MS)));
+  try {
+    const report = await Promise.race([work, late]);
+    if (report !== null) return text(said(report));
+    work.catch(() => undefined);
+    return text(`${languageName(code)} is still being made and carries on by itself (its takes are kept as each is spoken); the page shows how far it is and says when it's ready. Call translate_edit again later to see what's left.`);
+  } finally {
+    clearTimeout(timer);
+  }
+});

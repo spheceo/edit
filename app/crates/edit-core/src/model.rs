@@ -119,6 +119,59 @@ pub struct Project {
     /// never changes path mid-life; false for every project from before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_media: bool,
+    /// The edit in other languages (Dec 9, Sphe: "ONE project… when we select
+    /// to export it in other languages it allows us to do that"), by language
+    /// code ("es", "de"). One timeline for all of them: each language changes
+    /// only what a clip says (its words, a voice-over's take), never when or
+    /// where it is, so a revision to the edit is a revision to every language.
+    /// The server's languages.ts makes them; `inLanguage` (@edit/types) plays
+    /// and exports one. The edit itself is in English.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub languages: BTreeMap<String, Language>,
+}
+
+/// The edit in one other language (`Project::languages`): what each clip says
+/// in it, by clip id. A clip with none is the same in every language (footage,
+/// music, a name).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct Language {
+    #[serde(default)]
+    pub clips: BTreeMap<String, InLanguage>,
+}
+
+/// One clip in another language: only what differs from the edit's own.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct InLanguage {
+    /// A text clip's words, or what a voice-over's take says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub text: Option<String>,
+    /// A text clip's speaker label ("Officer:").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub label: Option<String>,
+    /// A `words` caption's times for these words (frames from the clip's start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub word_times: Option<Vec<f32>>,
+    /// A voice-over's take in this language, and the speed that fits it in the clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub media: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub speed: Option<f64>,
+    /// What the clip said when this was made (its text and label, or its
+    /// take's media id): once the clip's own changes, this is out of date and
+    /// is made again.
+    #[serde(default)]
+    pub from: String,
+    /// Changed by hand in this language (a note on the Spanish only): kept
+    /// as it is until the clip's own words change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
 }
 
 /// The account that started a project (accounts.spheceo.com).
@@ -2114,6 +2167,7 @@ impl Project {
             subtitle_look: None,
             removal_held: false,
             local_media: false,
+            languages: BTreeMap::new(),
         };
         for kind in [
             TrackKind::Video,

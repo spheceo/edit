@@ -13,7 +13,7 @@ import * as path from "node:path";
 
 import { api, checkFlags, flags, resolveProject, wantHelp } from "./cli_client.ts";
 
-const USAGE = "usage: edit stills <project> <time> [<time> …] [--watermark] [--out <dir>] [--json]  (times: 14, 0:14, 1:02.5, 300f)";
+const USAGE = "usage: edit stills <project> <time> [<time> …] [--watermark] [--language <es|de|…>] [--out <dir>] [--json]  (times: 14, 0:14, 1:02.5, 300f)";
 
 /** Extracts any `LIVE:` notices returned by `render_frame` when an effect was drawn live (#53). */
 export function liveNotices(parts: readonly Part[]): string[] {
@@ -72,7 +72,7 @@ export async function run(args: string[]): Promise<void> {
     console.log(USAGE);
     return;
   }
-  checkFlags(given, ["o", "out", "watermark"], USAGE);
+  checkFlags(given, ["o", "out", "watermark", "language"], USAGE);
   const [project, ...times] = given.rest;
   if (project === undefined || times.length === 0) throw new Error(USAGE);
   const ats = times.map(parseTime);
@@ -86,10 +86,10 @@ export async function run(args: string[]): Promise<void> {
   const written: { at: string; path: string; live?: string[] }[] = Array.from({ length: ats.length });
   const still = async (i: number) => {
     const at = ats[i]!;
-    const parts = await callTool("render_frame", { project_id: found.id, ...at, max_size: longest, ...(given.has("watermark") ? { watermark: true } : {}) }, found.id);
+    const parts = await callTool("render_frame", { project_id: found.id, ...at, max_size: longest, ...(given.has("watermark") ? { watermark: true } : {}), ...(given.get("language") ? { language: given.get("language") } : {}) }, found.id);
     const picture = parts.find((part) => part.type === "image" && part.data !== undefined);
     if (picture === undefined) throw new Error(`${times[i]}: no picture came back${parts[0]?.text ? ` (${parts[0].text})` : ""}`);
-    const file = path.join(out, `${found.shortId}-${timeName(at)}.${EXTENSIONS[picture.mimeType ?? ""] ?? "png"}`);
+    const file = path.join(out, `${found.shortId}-${given.get("language") ? `${given.get("language")}-` : ""}${timeName(at)}.${EXTENSIONS[picture.mimeType ?? ""] ?? "png"}`);
     fs.writeFileSync(file, Buffer.from(picture.data!, "base64"));
     const liveLines = liveNotices(parts);
     written[i] = { at: times[i]!, path: path.resolve(file), ...(liveLines.length > 0 ? { live: liveLines } : {}) };

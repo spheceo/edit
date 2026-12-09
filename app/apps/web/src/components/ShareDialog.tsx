@@ -354,7 +354,8 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
     }, false);
   const exportHere = () =>
     start(async (options, watermark) => {
-      await api.exportHere(project.id, options, watermark);
+      // In the language the viewer shows: what's seen is what's saved.
+      await api.exportHere(project.id, options, watermark, useEditor.getState().language);
       setOnly(true);
       setBatchShown(false);
     }, true);

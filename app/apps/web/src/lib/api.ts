@@ -323,8 +323,12 @@ export const api = {
   privacySettings: () => request<{ ok: boolean }>("POST", "/api/fs/privacy"),
   /** `drive`: upload the finished file to Drive (by default only a whole subtitled video is). */
   /** Exports to this computer only (the Share dialog's Export): into the exports folder, no review link, no Drive, no copy for the cloud. */
-  exportHere: (id: string, options: ExportOptions, watermark: string | null) =>
-    request<{ path: string }>("POST", `/api/projects/${id}/export`, { options, drive: false, keepLocal: true, ...(watermark === null ? {} : { watermark }) }),
+  exportHere: (id: string, options: ExportOptions, watermark: string | null, language = "en") =>
+    request<{ path: string }>("POST", `/api/projects/${id}/export`, { options, drive: false, keepLocal: true, ...(watermark === null ? {} : { watermark }), ...(language === "en" ? {} : { language }) }),
+  /** The project's languages being made now, and why one failed (the server's languages.ts). */
+  languages: (id: string) => request<{ running: string[]; failed: Record<string, string> }>("GET", `/api/projects/${id}/languages`),
+  /** Makes the edit in `language` (or brings it up to date): in the background, the page told as it goes. */
+  addLanguage: (id: string, language: string) => request<{ running: string[]; failed: Record<string, string> }>("POST", `/api/projects/${id}/languages`, { language }),
   /** The folder exports are written into (export_folder.ts). `chosen` is false until someone picks one. */
   exportFolder: () => request<ExportFolder>("GET", "/api/exports/folder"),
   /** Saves that folder. Later exports go there. */

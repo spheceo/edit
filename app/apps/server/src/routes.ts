@@ -93,6 +93,8 @@ import { jsonForSerde } from "./rust.ts";
 import * as remoteSupport from "./remote_support.ts";
 import * as farm from "./farm/routes.ts";
 import * as waits from "./waits.ts";
+import * as languages from "./languages.ts";
+import { languageName } from "@edit/types/languages";
 
 type Context = RouteContext<App>;
 
@@ -207,6 +209,9 @@ export function buildRouter(): Router<App> {
     .get("/api/projects/{id}/frame/{frame}", framePng)
     .post("/api/projects/{id}/frames", framesToFolder)
     .post("/api/projects/{id}/export", startExport)
+    // The edit in other languages (languages.ts): which are being made, and making one (in the background, the page told as it goes).
+    .get("/api/projects/{id}/languages", ({ app, params }) => (liveOr404(app, params.id!), json(languages.stateOf(params.id!))))
+    .post("/api/projects/{id}/languages", addLanguage)
     // The export as its events said it last, for a page that was away when one went (export_steps.ts `exportNow`).
     .get("/api/projects/{id}/export", ({ app, params }) => json({ export: exportSteps.exportNow(app, params.id!) }))
     .post("/api/projects/{id}/export/cancel", cancelExport)
@@ -1084,6 +1089,17 @@ async function exportInCloud(context: Context): Promise<Response> {
   return json({ url: await cloud.presign(key, "GET"), bytes: there.size });
 }
 
+async function addLanguage(context: Context): Promise<Response> {
+  const { app, params } = context;
+  const id = params.id!;
+  liveOr404(app, id);
+  const code = (field<string>((await optionalBody(context)) ?? {}, "language", "string") ?? "").trim().toLowerCase();
+  if (!languages.known(code)) throw bad(`Edit doesn't make edits in "${code}"`);
+  // Said on the page as it goes (the `languages` event) and when it's done (a notice); a failure is kept for the page.
+  void languages.translate(app, id, code).catch(() => undefined);
+  return json(languages.stateOf(id));
+}
+
 async function startExport(context: Context): Promise<Response> {
   const { app, params } = context;
   const id = params.id!;
@@ -1094,6 +1110,9 @@ async function startExport(context: Context): Promise<Response> {
   const keepLocal = field<boolean>(given, "keepLocal", "boolean");
   // A channel's watermark over it (channel_marks.ts): its picture's id in the Watermarks folder.
   const watermark = field<string>(given, "watermark", "string");
+  // The edit in another language (languages.ts): made or brought up to date first, then exported as that edit.
+  const language = field<string>(given, "language", "string");
+  if (language !== null && language !== "" && !languages.known(language)) throw bad(`Edit doesn't make edits in "${language}"`);
   const asked = given.options;
   if (asked !== undefined && (typeof asked !== "object" || asked === null || Array.isArray(asked))) {
     throw badShape(`options: invalid type: ${kindOf(asked)}, expected struct ExportOptions`);
@@ -1112,13 +1131,14 @@ async function startExport(context: Context): Promise<Response> {
       );
     }
   }
-  const output = path !== null && path.trim() !== "" ? expandHome(path) : defaultExportPath(app.store, liveOr404(app, id).project);
+  const inOwn = path !== null && path.trim() !== "" ? expandHome(path) : defaultExportPath(app.store, liveOr404(app, id).project);
+  const output = language === null || language === "" ? inOwn : inOwn.replace(/(\.[a-z0-9]+)?$/i, (ending) => ` (${languageName(language)})${ending}`);
   // A path given on a drive or in Desktop: macOS may ask first, and the export writes there synchronously.
   await folderAccess.reachForRoute([output]);
   // Taken once what it shows is ready (the edit as it is then), however long its effects and map shots take.
   // A channel's project carries its channel's own logo, or none (channels.watermarkFor).
   const mark = await channels.watermarkOf(liveOr404(app, id).project, watermark === null || watermark === "" ? undefined : watermark);
-  const extra = { ...(drive === null ? {} : { drive }), ...(keepLocal === true ? { keepLocal: true } : {}), ...(mark === undefined ? {} : { watermark: mark }) };
+  const extra = { ...(drive === null ? {} : { drive }), ...(keepLocal === true ? { keepLocal: true } : {}), ...(mark === undefined ? {} : { watermark: mark }), ...(language === null || language === "" ? {} : { language }) };
   return whenReady(app, id, app.native.withExtension(output, options.format), { options, output, extra });
 }
 
@@ -1163,7 +1183,11 @@ const READY_QUICK_MS = 5000;
  * waits), and `started` when it went on waiting.
  */
 async function whenReady(app: App, id: string, expected: string, asked: exportSteps.Asked): Promise<Response> {
-  const go = () => app.exports.start(app.store, app.library, liveOr404(app, id).project, asked.options, asked.output, asked.extra);
+  const go = async () => {
+    const language = asked.extra.language;
+    if (language !== undefined) await languages.translate(app, id, language);
+    return app.exports.start(app.store, app.library, liveOr404(app, id).project, asked.options, asked.output, asked.extra);
+  };
   const home = app.store.home;
   // What it waits on is what isn't rendered now: its steps count those (export_steps.ts).
   effects.noteWait(app, id, asked.options.range);

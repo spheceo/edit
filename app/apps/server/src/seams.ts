@@ -48,6 +48,7 @@ import "./ranges.ts";
 import "./commentary_effects.ts";
 import "./reframe.ts";
 import "./shorts.ts";
+import "./languages.ts";
 import "./motion_review.ts";
 import * as sfxModule from "./sfx.ts";
 import type { Store } from "./store.ts";

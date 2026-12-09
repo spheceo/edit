@@ -240,7 +240,7 @@ describe("ShareDialog once an export has ended (Astra, Nov 18: one obvious next 
     act(() => [...document.querySelectorAll("button")].find((one) => one.textContent?.trim() === "Retry")!.click());
     await settle();
     expect(shared).not.toHaveBeenCalled();
-    expect(saved).toHaveBeenCalledWith("p1", expect.anything(), null);
+    expect(saved).toHaveBeenCalledWith("p1", expect.anything(), null, "en");
   });
 
   it("Retry with nothing to retry, sending for feedback: it shares, as picked", async () => {

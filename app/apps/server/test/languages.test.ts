@@ -1,0 +1,81 @@
+// One edit, many languages: what each clip says in another language plays in place of what it says, only while it
+// was made from what the clip says now; nothing else about the edit changes.
+import { expect, test } from "bun:test";
+
+import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
+
+import { spread } from "../src/languages.ts";
+import type { Clip, Media, Project } from "../src/model.ts";
+import { newProject } from "../src/project.ts";
+import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
+
+function edit(): Project {
+  const project = newProject("p1", "Rookie", { width: 1920, height: 1080, fps: 30 });
+  const take = (id: string): Media => ({ id, name: `${id}.mp3`, path: `/tmp/${id}.mp3`, kind: "audio", duration: 10, width: 0, height: 0, fps: 0, has_audio: true }) as Media;
+  project.media = [take("m1"), take("m2")];
+  const text = (id: string, words: string, label?: string, wordTimes?: number[]): Clip =>
+    ({
+      id, track: project.tracks[2]!.id, start: 0, duration: 60, color: "default", fade_in: 0, fade_out: 0, keyframes: {},
+      type: "text", text: words, transform: {}, animation: {}, opacity: 1,
+      style: { ...(label ? { label: { text: label, color: [1, 1, 1, 1], size: 26 } } : {}) },
+      ...(wordTimes ? { word_times: wordTimes } : {}),
+    }) as unknown as Clip;
+  const voice = { id: "c3", track: project.tracks[3]!.id, start: 0, duration: 300, color: "default", fade_in: 0, fade_out: 0, keyframes: {}, type: "audio", media: "m1", source_in: 2, speed: 1, volume_db: 0, mutes: [{ start: 1, end: 2 }] } as unknown as Clip;
+  project.clips = [text("c1", "What's going on?", "Austin:"), text("c2", "How am I in trouble?", undefined, [0, 10, 20, 30, 40]), voice];
+  return project;
+}
+
+test("a clip's words, label, word times and take play in the language; the edit itself is left as it is", () => {
+  const project = edit();
+  const [c1, c2, c3] = project.clips as [Clip, Clip, Clip];
+  project.languages = {
+    es: {
+      clips: {
+        c1: { from: saysNow(c1)!, text: "¿Qué está pasando?", label: "Austin:" },
+        c2: { from: saysNow(c2)!, text: "¿Por qué estoy en problemas?", word_times: [0, 20, 40] },
+        c3: { from: saysNow(c3)!, media: "m2", speed: 1.1 },
+      },
+    },
+  };
+  const es = inLanguage(project, "es");
+  const [e1, e2, e3] = es.clips as [Clip & { type: "text" }, Clip & { type: "text" }, Clip & { type: "audio" }];
+  expect([e1.text, e1.style.label?.text]).toEqual(["¿Qué está pasando?", "Austin:"]);
+  expect(e2.word_times).toEqual([0, 20, 40]);
+  expect([e3.media, e3.speed, e3.source_in, e3.mutes]).toEqual(["m2", 1.1, 0, undefined]);
+  // Same times and ids: one timeline for every language.
+  expect(es.clips.map((clip) => [clip.id, clip.start, clip.duration])).toEqual(project.clips.map((clip) => [clip.id, clip.start, clip.duration]));
+  expect((project.clips[0] as Clip & { type: "text" }).text).toBe("What's going on?");
+  expect(inLanguage(project, "en")).toBe(project);
+  expect(untranslated(project, "es")).toEqual([]);
+});
+
+test("a clip changed after it was translated plays as the edit has it, and is what's translated next", () => {
+  const project = edit();
+  const c1 = project.clips[0] as Clip & { type: "text" };
+  project.languages = { es: { clips: { c1: { from: saysNow(c1)!, text: "¿Qué está pasando?" } } } };
+  c1.text = "What's going on here?";
+  expect((inLanguage(project, "es").clips[0] as Clip & { type: "text" }).text).toBe("What's going on here?");
+  expect(untranslated(project, "es").map((clip) => clip.id)).toEqual(["c1", "c2", "c3"]);
+});
+
+test("a caption's new words are spread over where its old words fell", () => {
+  // First on the first, last on the last, each after the one before by its length.
+  expect(spread([0, 10, 20, 30, 40], "¿Por qué estoy aquí?")).toEqual([0, 13.333, 24, 40]);
+  const times = spread([5, 10, 20, 45], "uno dos tres");
+  expect(times[0]).toBe(5);
+  expect(times.at(-1)).toBe(45);
+  expect(times).toEqual([...times].sort((a, b) => a - b));
+  expect(spread([3], "sola")).toEqual([3]);
+});
+
+test("a review version's languages' files are its own keys (cleaned up with it)", () => {
+  const meta = {
+    transcriptKey: "edit/reviews/p1/e1/transcript.json",
+    languages: [{ code: "en", original: true }, { code: "es", key: "edit/reviews/p1/e1/es/review.mp4", transcriptKey: "edit/reviews/p1/e1/es/transcript.json" }],
+  };
+  expect(metaKeys(meta)).toEqual({
+    transcriptKey: "edit/reviews/p1/e1/transcript.json",
+    "languages.es.key": "edit/reviews/p1/e1/es/review.mp4",
+    "languages.es.transcriptKey": "edit/reviews/p1/e1/es/transcript.json",
+  });
+});

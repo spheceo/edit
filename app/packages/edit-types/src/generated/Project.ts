@@ -2,6 +2,7 @@
 import type { Clip } from "./Clip";
 import type { Creator } from "./Creator";
 import type { DriveFile } from "./DriveFile";
+import type { Language } from "./Language";
 import type { Media } from "./Media";
 import type { Person } from "./Person";
 import type { Range } from "./Range";
@@ -125,4 +126,14 @@ removal_held?: boolean,
  * Chosen once, at its first import, and never changed after, so it
  * never changes path mid-life; false for every project from before.
  */
-local_media?: boolean, };
+local_media?: boolean, 
+/**
+ * The edit in other languages (Dec 9, Sphe: "ONE project… when we select
+ * to export it in other languages it allows us to do that"), by language
+ * code ("es", "de"). One timeline for all of them: each language changes
+ * only what a clip says (its words, a voice-over's take), never when or
+ * where it is, so a revision to the edit is a revision to every language.
+ * The server's languages.ts makes them; `inLanguage` (@edit/types) plays
+ * and exports one. The edit itself is in English.
+ */
+languages?: { [key in string]: Language }, };

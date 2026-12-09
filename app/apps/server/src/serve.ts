@@ -830,7 +830,7 @@ export async function resumeExport(app: App, job: jobs.Job, project: (id: string
   // An Export that was waiting for its graphics, or a batch of marked stretches, when Edit stopped: carried on as it
   // was asked (routes.ts; Nov 21: both lived in memory, and after an update the export someone asked for was gone).
   if (await carryOnAsked(app, job)) return;
-  const { options, output, drive, keepLocal, share, note, watermark, replace } = job.args as unknown as { options: ExportOptions; output: string } & StartExtra;
+  const { options, output, drive, keepLocal, share, note, watermark, replace, language } = job.args as unknown as { options: ExportOptions; output: string } & StartExtra;
   // The timeline it was started with, not edits made since.
   const current = project(job.project);
   const kept = resumeSnapshot(app.store.home, job.project, job.args);
@@ -854,7 +854,7 @@ export async function resumeExport(app: App, job: jobs.Job, project: (id: string
       .catch((error: unknown) => diag.warn("review", `sharing ${job.project} after the restart (key ${job.key}): ${diag.messageOf(error)}`));
     return;
   }
-  await app.exports.start(app.store, app.library, asked, options, output, { drive, ...(keepLocal === true ? { keepLocal } : {}), ...(said === undefined ? {} : { note: said }), ...(watermark === undefined ? {} : { watermark }) });
+  await app.exports.start(app.store, app.library, asked, options, output, { drive, ...(keepLocal === true ? { keepLocal } : {}), ...(said === undefined ? {} : { note: said }), ...(watermark === undefined ? {} : { watermark }), ...(language === undefined ? {} : { language }) });
 }
 
 /**

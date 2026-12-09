@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 
 import { Effect } from "effect";
+import { inLanguage } from "@edit/types/languages";
 
 import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
@@ -70,6 +71,8 @@ export interface StartExtra {
   beats?: string;
   /** Every chunk of its picture is in the chunk cache (export_farm.ts `assemble`): its footage isn't fetched or cut, only its sound copied. */
   stitch?: boolean;
+  /** The edit in this language (`Project::languages`, @edit/types `inLanguage`); its own when absent. */
+  language?: string;
 }
 
 /**
@@ -2041,6 +2044,9 @@ export class ExportRegistry implements seams.Exports {
     output: string,
     extra: StartExtra = {},
   ): Promise<string> {
+    // The edit in that language from here on: its snapshot, hash and clip map are of that edit (a restart carries on
+    // from the snapshot, already in it). Same clip ids, so a note on any language's export finds its clip.
+    if (extra.language !== undefined) project = inLanguage(project, extra.language);
     // Its job in the timings, from the first step: under the share or task that asked for it (trace.ts).
     const span = trace.job("export", extra.share === true ? "share's export" : extra.stretch === true ? "stretch's export" : "export", {
       key: jobs.keyOf("export", project.id),
@@ -2206,6 +2212,7 @@ export class ExportRegistry implements seams.Exports {
       ...(extra.drive === undefined ? {} : { drive: extra.drive }), ...(snapshot === null ? {} : { snapshot }),
       ...(extra.keepLocal === true ? { keepLocal: true } : {}), ...(extra.share === true ? { share: true } : {}),
       ...(extra.note === undefined ? {} : { note: extra.note }), ...(extra.watermark === undefined ? {} : { watermark: extra.watermark }),
+      ...(extra.language === undefined ? {} : { language: extra.language }),
       ...(extra.replace === true ? { replace: true } : {}),
     };
     // A stretch's key is never written, so settling or ending it changes nothing in jobs.json.

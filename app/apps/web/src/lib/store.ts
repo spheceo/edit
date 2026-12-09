@@ -86,6 +86,10 @@ interface EditorState {
   media: Record<string, MediaStatus>;
   exportState: ExportState | null;
   driveState: DriveState | null;
+  /** The language the viewer shows and Export saves (@edit/types/languages): "en", the edit's own, or one of its `languages`. */
+  language: string;
+  /** Languages being made now (the server's languages.ts), and why one failed. */
+  languageState: { running: string[]; failed: Record<string, string> };
   /** The project's script import (footage downloads), while one exists. */
   scriptJob: ScriptJob | null;
   /** The chat's width, set by dragging its edge. */
@@ -354,6 +358,8 @@ export const useEditor = create<EditorState>((set, get) => ({
   media: {},
   exportState: null,
   driveState: null,
+  language: "en",
+  languageState: { running: [], failed: {} },
   scriptJob: null,
   agentWidth: Number(readSetting("edit.agentWidth")) || null,
   toasts: [],
@@ -367,7 +373,7 @@ export const useEditor = create<EditorState>((set, get) => ({
     forgetUnsavedRun();
     server = { rev, project };
     synced = project;
-    set({ project, rev, past: [], future: [], gestureBase: null, dirty: false, saving: false, exportState: null, driveState: null, media: {}, scriptJob: null, resetAsked: false, playback: null });
+    set({ project, rev, past: [], future: [], gestureBase: null, dirty: false, saving: false, exportState: null, driveState: null, language: "en", languageState: { running: [], failed: {} }, media: {}, scriptJob: null, resetAsked: false, playback: null });
     void restoreUnsaved(project.id);
   },
   close: () => {
@@ -823,6 +829,8 @@ export function connectEvents() {
       useEditor.setState({ exportState: event });
     } else if (event.type === "playback" && project && event.id === project.id) {
       useEditor.setState({ playback: event.status });
+    } else if (event.type === "languages" && project && event.id === project.id) {
+      useEditor.setState({ languageState: { running: event.running ?? [], failed: event.failed ?? {} } });
     } else if (event.type === "drive" && project && event.id === project.id) {
       useEditor.setState({ driveState: event });
     } else if (event.type === "script" && project && event.id === project.id) {

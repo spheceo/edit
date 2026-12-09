@@ -276,16 +276,26 @@ export async function retireOthers(docs: Docs, review: Doc, versions: Doc[], n: 
 /** A key-like name in a version's meta: an R2 key the public page must not see. */
 export const isKeyName = (name: string) => /key$/i.test(name);
 
-/** The R2 keys named in a version's meta, by where they sit: "transcriptKey", "preview.key". */
+/**
+ * The R2 keys named in a version's meta, by where they sit: "transcriptKey", "preview.key", and each of its other
+ * languages' files (Edit's `languages`, Dec 9: one link, the edit in several languages) as "languages.es.key".
+ */
 export function metaKeys(meta: unknown, path = ""): Record<string, string> {
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) return {};
   const found: Record<string, string> = {};
   for (const [name, value] of Object.entries(meta)) {
     const at = path ? `${path}.${name}` : name;
     if (isKeyName(name) && typeof value === "string") found[at] = value;
+    else if (name === "languages" && Array.isArray(value) && !path) Object.assign(found, ...value.map((entry) => metaKeys(entry, `languages.${languageCode(entry)}`)));
     else if (value && typeof value === "object" && !Array.isArray(value) && !path) Object.assign(found, metaKeys(value, at));
   }
   return found;
+}
+
+/** A version's language entry's code ("es"), or "?" for one without. */
+function languageCode(entry: unknown): string {
+  const code = entry && typeof entry === "object" ? (entry as { code?: unknown }).code : undefined;
+  return typeof code === "string" && /^[a-z]{2,3}$/.test(code) ? code : "?";
 }
 
 /** What sits under a key-like name anywhere in a value, at any depth or in a list: the R2 keys to check. */

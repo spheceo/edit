@@ -7,6 +7,7 @@
 // store, so the open UI updates live. Agents read their text: change it
 // with care.
 
+import { inLanguage, ORIGINAL } from "@edit/types/languages";
 import { defaultExportPath } from "./export_folder.ts";
 import * as fs from "node:fs";
 import { cleanedInfo } from "./music_removed.ts";
@@ -1162,6 +1163,13 @@ async function removeMedia({ app, args, projectId }: ToolCall): Promise<Content[
       list.push(clip.id);
       inUse.set(clip.media, list);
     }
+    // A language's voice-over take (languages.ts) plays in that language's edit.
+    for (const [code, language] of Object.entries(project.languages ?? {})) {
+      for (const [clip, entry] of Object.entries(language.clips)) {
+        if (entry.media === undefined || !ids.includes(entry.media)) continue;
+        inUse.set(entry.media, [...(inUse.get(entry.media) ?? []), `${clip} in ${code}`]);
+      }
+    }
     if (inUse.size > 0) {
       const detail = [...inUse.entries()].map(([id, clips]) => `${id} (clips: ${clips.slice(0, 5).join(", ")}${clips.length > 5 ? ", …" : ""})`).join("; ");
       throw new Error(`cannot remove media still used on the timeline: ${detail}. Delete those clips first.`);
@@ -1493,6 +1501,13 @@ async function renderFrame({ app, args, projectId }: ToolCall): Promise<Content[
   let target = live(app, projectId);
   let markNote = "";
   let marked: Project | null = null;
+  // The edit in another language (languages.ts), as its export draws it.
+  const language = typeof args.language === "string" ? args.language.trim().toLowerCase() : "";
+  if (language !== "" && language !== ORIGINAL) {
+    if (target.project.languages?.[language] === undefined) throw new Error(`this edit isn't in "${language}" yet (translate_edit makes it)`);
+    marked = inLanguage(target.project, language);
+    target = { rev: target.rev, project: marked };
+  }
   if (args.watermark === true) {
     if (typeof target.project.channel === "string" && target.project.channel !== "") await channels.refresh();
     const channel = channels.channelOf(target.project);

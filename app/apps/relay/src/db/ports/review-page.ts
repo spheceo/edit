@@ -48,8 +48,23 @@ function pageMeta(kind: unknown, meta: unknown) {
       ? { replacedAt: (meta as { replacedAt: number }).replacedAt }
       : {};
   return kind === "video"
-    ? { durationMs: reviewDuration(meta), ...replacedAt }
+    ? { durationMs: reviewDuration(meta), ...replacedAt, ...pageLanguages(meta) }
     : { blocks: reviewBlocks(meta) ?? [], ...replacedAt };
+}
+
+/**
+ * A video version's languages as the page lists them (Edit's `languages`): each one's code, the edit's own marked
+ * `original`, and which files it has of its own ("key", "transcriptKey"), never the keys.
+ */
+function pageLanguages(meta: unknown): { languages?: { code: string; original?: true; files: string[] }[] } {
+  const list = meta && typeof meta === "object" ? (meta as { languages?: unknown }).languages : undefined;
+  if (!Array.isArray(list)) return {};
+  const languages = list.flatMap((entry) => {
+    if (!entry || typeof entry !== "object" || typeof (entry as { code?: unknown }).code !== "string") return [];
+    const { code, original } = entry as { code: string; original?: unknown };
+    return [{ code, ...(original === true ? { original: true as const } : {}), files: Object.keys(metaKeys(entry)) }];
+  });
+  return languages.length > 1 ? { languages } : {};
 }
 
 const pageNote = (note: Doc) => ({
@@ -120,6 +135,14 @@ function withoutKeys(value: unknown): unknown {
 function publicMeta(meta: unknown) {
   if (!meta || typeof meta !== "object") return {};
   const { clipMap: _clipMap, clips: _clips, ...rest } = meta as Record<string, unknown>;
+  // Each language's clip map is as private as the version's own.
+  if (Array.isArray(rest.languages)) {
+    rest.languages = rest.languages.map((entry) => {
+      if (!entry || typeof entry !== "object") return entry;
+      const { clipMap: _map, clips: _its, ...kept } = entry as Record<string, unknown>;
+      return kept;
+    });
+  }
   return withoutKeys(rest) as Record<string, unknown>;
 }
 

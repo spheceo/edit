@@ -13,6 +13,7 @@ import { AppMenu } from "./AppMenu";
 import { FootageCloud, footageShowing } from "./FootageReady";
 import { MissingCloud, useEditMissing } from "./MissingCloud";
 import { DocChangesButton } from "./DocChangesBar";
+import { LanguageSwitch } from "./LanguageSwitch";
 import { toggleMenu } from "./ContextMenu";
 import { Tile } from "./Logo";
 import { StartedBy } from "./StartedBy";
@@ -67,6 +68,7 @@ export function TopBar({ onShare, footage = null }: { onShare: () => void; foota
         <History />
         <SyncState footage={footage} />
         <ExportWords />
+        <LanguageSwitch />
         <Button
           variant="primary"
           className="ml-1.5"

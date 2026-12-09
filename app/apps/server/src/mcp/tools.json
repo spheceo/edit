@@ -2191,6 +2191,10 @@
         "frame": {
           "type": "integer"
         },
+        "language": {
+          "description": "Draw the edit in this language (es, de, …: one translate_edit made) as its export would.",
+          "type": "string"
+        },
         "max_size": {
           "description": "Longest side in px (default 960).",
           "type": "integer"
@@ -4503,5 +4507,25 @@
       },
       "required": []
     }
+  },
+  {
+    "description": "Makes the edit in another language, or brings it up to date with the edit: every subtitle, caption, title and note on screen translated, and every cut-in's narration translated and spoken in the project's narrator at the speed that fits its cut-in. The footage keeps its own sound and nothing moves on the timeline: one project and one timeline for every language, so later changes to the edit carry to each language the next time this runs (only what changed is done again). Exports in a language run it first. Costs Claude and ElevenLabs lines for what's new.",
+    "inputSchema": {
+      "properties": {
+        "language": {
+          "description": "The language's code: es (Spanish), de (German), fr, pt, it, nl, pl.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "language"
+      ],
+      "type": "object"
+    },
+    "name": "translate_edit"
   }
 ]

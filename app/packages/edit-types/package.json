@@ -20,7 +20,8 @@
     "./export_steps": "./src/export_steps.ts",
     "./footage_ready": "./src/footage_ready.ts",
     "./footage_ask": "./src/footage_ask.ts",
-    "./models": "./src/models.ts"
+    "./models": "./src/models.ts",
+    "./languages": "./src/languages.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

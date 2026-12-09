@@ -18,6 +18,7 @@ import { openMenu } from "./ContextMenu";
 import { importProgress } from "../lib/import_progress";
 import { numbers, openComment, openComments, setScrubbing, toggleNote, useNotes } from "../lib/notes";
 import { useEditor } from "../lib/store";
+import { inLanguage } from "@edit/types/languages";
 import { setLevel, toggleMute, useVolume } from "../lib/volume";
 import { AnimatePresence, motion } from "motion/react";
 import { agentSpot } from "../lib/agentTurns";
@@ -240,16 +241,18 @@ export function Viewer() {
     preview.setOutPoint(pinned === null || project === null ? undefined : liveOut === null ? null : mapFrame(project, pinned.project, liveOut));
   }, [pinned, project, liveOut]);
 
+  // In the language picked in the top bar (LanguageSwitch): the edit's own, or what each clip says in another.
+  const language = useEditor((state) => state.language);
   useEffect(() => {
     const viewed = pinned?.project ?? project;
-    if (viewed) preview.setProject(viewed, versions);
+    if (viewed) preview.setProject(inLanguage(viewed, language), versions);
     const then = moveTo.current;
     if (then !== null && pinned === null) {
       moveTo.current = null;
       if (project !== null) preview.seek(mapFrame(then.from, project, playhead.frame));
       if (then.play) preview.play();
     }
-  }, [project, versions, pinned]);
+  }, [project, versions, pinned, language]);
 
   useEffect(() => {
     const wrap = wrapRef.current!;

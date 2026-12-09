@@ -578,18 +578,31 @@ async function earlierIn(app: App, project: Project, ids: string[], media: Media
   if (!isFile(output)) {
     fs.mkdirSync(folder, { recursive: true });
     const range: [number, number] = [0, end];
-    await seams.broll.waitForMaps(app, other, RENDERS_WAIT_MS, signal, range);
-    const live = app.store.get(other)!.project;
-    const options = { ...app.native.exportDefaults(), range, chapters: [] };
-    const started = await app.exports.start(app.store, app.library, live, options, output, { keepLocal: true, stretch: true, language: code });
-    const until = Date.now() + EARLIER_EXPORT_MS;
-    while ((app.exports.runningFor?.(other) ?? null) !== null) {
-      if (signal?.aborted === true) throw new Error("stopped");
-      if (Date.now() > until) throw new Error("its export took over three hours");
-      await Bun.sleep(5_000);
+    const once = async (): Promise<string | null> => {
+      await seams.broll.waitForMaps(app, other, RENDERS_WAIT_MS, signal, range);
+      const live = app.store.get(other)!.project;
+      const options = { ...app.native.exportDefaults(), range, chapters: [] };
+      const started = await app.exports.start(app.store, app.library, live, options, output, { keepLocal: true, stretch: true, language: code });
+      const until = Date.now() + EARLIER_EXPORT_MS;
+      while ((app.exports.runningFor?.(other) ?? null) !== null) {
+        if (signal?.aborted === true) throw new Error("stopped");
+        if (Date.now() > until) throw new Error("its export took over three hours");
+        await Bun.sleep(5_000);
+      }
+      if (!isFile(started)) return app.exports.activity?.().find((one) => one.id === other && one.state === "failed")?.error ?? "see the log";
+      if (started !== output) fs.renameSync(started, output);
+      return null;
+    };
+    let failed = await once();
+    // Its footage cleared from the cloud (done and untouched 30 days, the footage sweep: "Predator Cop Gets 263 Years"
+    // had none left when Rookie Cop's Spanish asked for it): brought back from where it came from, as opening it offers.
+    if (failed !== null && /didn't come in|isn't in the cloud/u.test(failed)) {
+      diag.info("languages", `${theirs.name}: its footage isn't in the cloud: bringing it back for its ${languageName(code)} export`);
+      // Its cloud mark may not go (a copy never in this cloud): what came back is what the export needs.
+      await (await import("./archive.ts")).bringBack(app, other, {}, new Set()).catch((error: unknown) => diag.warn("languages", `${theirs.name}: bringing its footage back: ${diag.messageOf(error)}`));
+      failed = await once();
     }
-    if (!isFile(started)) throw new Error(`its export didn't finish: ${app.exports.activity?.().find((one) => one.id === other && one.state === "failed")?.error ?? "see the log"}`);
-    if (started !== output) fs.renameSync(started, output);
+    if (failed !== null) throw new Error(`its export didn't finish: ${failed}`);
   }
   const [, added] = await importPaths(app, project.id, [output], false, "agent");
   const imported = added[0] ?? app.store.get(project.id)?.project.media.find((one) => one.path === output)?.id;

@@ -56,6 +56,7 @@ import * as uploads from "./uploads.ts";
 import * as timelineMedia from "./timeline_media.ts";
 import * as effectFrames from "./effect_frames.ts";
 import * as playbackRender from "./playback_render.ts";
+import * as cutPlayback from "./writer/cut_playback.ts";
 import * as playbackReady from "./playback_ready.ts";
 import * as footageReady from "./footage_ready.ts";
 import * as scrub from "./scrub.ts";
@@ -124,6 +125,7 @@ export function buildRouter(): Router<App> {
   editNotes.routes(router);
   localFiles.routes(router);
   playbackRender.routes(router);
+  cutPlayback.routes(router);
   playbackReady.routes(router);
   footageReady.routes(router);
   scrub.routes(router);

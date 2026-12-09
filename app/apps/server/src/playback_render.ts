@@ -31,6 +31,12 @@
 // The Mac's file is `<cache>/playback/<project>.mp4`; either way the status
 // says which revision it shows (`rev`), and the viewer plays it only when
 // that's the revision on screen.
+//
+// A script's cut renders here too, in the same one place (writer/cut_playback.ts: Sphe, Dec 9, a 4-hour script took
+// 22 s to open on the phone): a render is of a key, an edit's project id or `script-<id>`, each its own `Subject`.
+// A viewer's ask stops what renders unless someone else is watching it (a phone on a script while this computer
+// opens an edit, or the other way): then it waits first in line behind it (`watchingOther`). The same viewer asking
+// for another has moved on, and what it left stops.
 
 import * as fs from "node:fs";
 
@@ -53,6 +59,7 @@ import { jsonForSerde } from "./rust.ts";
 import * as exportExcerpts from "./export_excerpts.ts";
 import { EngineWatch, planExport } from "./exports.ts";
 import * as playbackStream from "./playback_stream.ts";
+import { SCRIPT_KEY, type Viewer } from "./playback_stream.ts";
 import { playbackKey } from "./cloud_playback.ts";
 import * as player from "./player.ts";
 import * as playing from "./playing.ts";
@@ -62,6 +69,8 @@ import { createHash } from "node:crypto";
 
 /** Renders kept on disk: the projects rendered last (each about 900 MB for a 40-minute edit). */
 const KEEP = 3;
+/** Script cuts' renders kept on disk beside them (writer/cut_playback.ts), never pushing an edit's out: the scripts rendered last. */
+export const KEEP_SCRIPTS = 2;
 /** An edit longer than this (seconds) is not auto-rendered after an agent turn; the viewer's own ask still renders it. */
 export const AUTO_RENDER_MAX_SECONDS = 600;
 /** A background render's proxy cells cut at a time (was six through `prepare`'s default: six FFmpeg streams pulling R2 at once). */
@@ -134,12 +143,73 @@ const failed = new Map<string, { rev: number; error: string }>();
 let running: Running | null = null;
 /** The newest ask per project while another render runs: [rev wanted]. */
 const asked = new Map<string, number>();
+/** Who asked, for the asks a viewer made (the rest are background asks). */
+const askers = new Map<string, Viewer>();
 /** Where the viewer's playhead was when it asked: that chunk is rendered first. */
 const focus = new Map<string, number>();
 /** When each revision's render was last looked at by a viewer (its stream, every few seconds while one plays it): per project, rev → ms. */
 const watched = new Map<string, Map<number, number>>();
 /** A render looked at this recently is still on someone's screen (a hidden tab's timers run as seldom as once a minute). */
 const WATCHED_MS = 3 * 60_000;
+/** When each render was last read, by whom: per key, viewer → ms. */
+const readers = new Map<string, Map<Viewer, number>>();
+/**
+ * A render read this recently by a viewer is being watched by them: a phone's player reads its growing playlist at
+ * least once a chunk (30 s at most, chunks.rs `MAX_SECONDS`), the page its stream every few seconds while it plays.
+ */
+export const WATCHING_MS = 60_000;
+
+/**
+ * What a render is of, by its key: an edit (its project's id, the store's), or a script's cut (`script-<id>`, said
+ * here by writer/cut_playback.ts). An edit is also rendered after its agent's turns and looked for in R2; a cut only
+ * when it's watched, and here only.
+ */
+export interface Subject {
+  /** The picture now and its revision; null when it's gone. */
+  live(app: App, key: string): { rev: number; project: Project } | null;
+  /** Its status, said on each change. */
+  said(app: App, key: string, status: Status): void;
+}
+
+const edits: Subject = {
+  live: (app, id) => app.store.get(id),
+  said: (app, id, status) => app.store.emit({ type: "playback", id, status }),
+};
+const nothing: Subject = { live: () => null, said: () => {} };
+let scripts: Subject = nothing;
+
+/** Script cuts' subject (writer/cut_playback.ts). */
+export function sayScripts(subject: Subject): void {
+  scripts = subject;
+}
+
+/** When `key`'s render was last read, and by whom, or null. */
+export function lastRead(key: string): { viewer: Viewer; at: number } | null {
+  let last: { viewer: Viewer; at: number } | null = null;
+  for (const [viewer, at] of readers.get(key) ?? []) if (last === null || at > last.at) last = { viewer, at };
+  return last;
+}
+
+/** The revisions `key`'s renders are of: the one made, the one kept before it, the one rendering or asked for. */
+export function keptRevs(app: App, key: string): number[] {
+  const revs = [record(app, key)?.rev, previousRecord(app, key)?.rev, running?.project === key ? running.rev : undefined, asked.get(key)];
+  return revs.filter((rev): rev is number => rev !== undefined);
+}
+
+/** Whether `key` is an edit's (a project id), not a script's cut. */
+export const isEdit = (key: string): boolean => !key.startsWith(SCRIPT_KEY);
+const subjectOf = (key: string): Subject => (isEdit(key) ? edits : scripts);
+const liveOf = (app: App, key: string) => subjectOf(key).live(app, key);
+
+/**
+ * Whether a viewer other than `viewer` read `current`'s render within `WATCHING_MS`: then `viewer`'s ask for
+ * another waits behind it. Nobody named (a background ask, a test): no.
+ */
+function watchingOther(current: Running, viewer: Viewer | undefined, now = Date.now()): boolean {
+  if (viewer === undefined) return false;
+  for (const [who, at] of readers.get(current.project) ?? []) if (who !== viewer && now - at < WATCHING_MS) return true;
+  return false;
+}
 
 /**
  * Whether the render a new one replaces (`replaced`) takes the kept one's
@@ -295,12 +365,12 @@ async function turn(app: App, current: Running): Promise<(() => void) | null> {
 }
 
 export function status(app: App, id: string): Status {
-  const live = app.store.get(id);
+  const live = liveOf(app, id);
   const done = record(app, id);
   const ready = present(app, id, done) ? done : undefined;
   // A save that changed nothing seen (a note, the chat) keeps the render.
   if (live !== null && ready !== undefined && ready.rev !== live.rev && ready.hash === pictureHash(live.project)) ready.rev = live.rev;
-  const url = ready === undefined ? null : `/api/projects/${encodeURIComponent(id)}/playback.mp4?v=${ready.stamp}`;
+  const url = ready === undefined ? null : `${playbackStream.urlBase(id)}/playback.mp4?v=${ready.stamp}`;
   // While another revision renders or waits, the file there shows an older
   // picture: no url, so nothing plays it as this one (JJ, Nov 2: "I've made
   // changes to the window screen rather than the paper, but on the screen, it
@@ -310,7 +380,7 @@ export function status(app: App, id: string): Status {
   if (running?.project === id && running.waiting !== undefined) return { state: "waiting", rev: running.rev, progress: 0, url: running.rev === ready?.rev ? url : null, error: null, stream: false, note: "export", ...none };
   if (running?.project === id) {
     const start = running.hlsStart;
-    const hls = start === undefined ? none : { ...none, hls: `/api/projects/${encodeURIComponent(id)}/playback/live.m3u8?rev=${running.rev}&from=${start}`, hls_start_frame: start };
+    const hls = start === undefined ? none : { ...none, hls: `${playbackStream.urlBase(id)}/playback/live.m3u8?rev=${running.rev}&from=${start}`, hls_start_frame: start };
     return { state: "rendering", rev: running.rev, progress: running.progress, url: running.rev === ready?.rev ? url : null, error: null, stream: true, note: running.preparing === true ? "preparing" : null, ...hls };
   }
   if (asked.has(id)) return { state: "waiting", rev: asked.get(id)!, progress: 0, url: asked.get(id) === ready?.rev ? url : null, error: null, stream: false, note: null, ...none };
@@ -321,7 +391,7 @@ export function status(app: App, id: string): Status {
 }
 
 function publish(app: App, id: string): void {
-  app.store.emit({ type: "playback", id, status: status(app, id) });
+  subjectOf(id).said(app, id, status(app, id));
 }
 
 /**
@@ -329,8 +399,8 @@ function publish(app: App, id: string): void {
  * render of an older revision stops (its chunks are kept for this one); one
  * of another project stops too (the viewer moved on).
  */
-export function request(app: App, id: string, frame?: number): Status {
-  const live = app.store.get(id);
+export function request(app: App, id: string, frame?: number, viewer?: Viewer): Status {
+  const live = liveOf(app, id);
   if (live === null) throw notFound("no such project");
   const hash = pictureHash(live.project);
   const done = record(app, id);
@@ -339,15 +409,26 @@ export function request(app: App, id: string, frame?: number): Status {
     return status(app, id);
   }
   if (running !== null && running.project === id && running.hash === hash) return status(app, id);
+  // Someone else watches what renders now: this waits first in line behind it, the rest of the line kept. Else what
+  // renders stops, and the line goes but for other viewers' asks, which keep their places ahead of this one.
+  const behind = running !== null && running.project !== id && watchingOther(running, viewer);
+  const line = [...asked].filter(([one]) => one !== id);
+  const others = line.filter(([one]) => viewer !== undefined && askers.has(one) && askers.get(one) !== viewer);
   asked.clear();
+  if (!behind) for (const [one, rev] of others) asked.set(one, rev);
   asked.set(id, live.rev);
+  if (behind) for (const [one, rev] of line) asked.set(one, rev);
+  for (const one of askers.keys()) if (!asked.has(one)) askers.delete(one);
+  if (viewer !== undefined) askers.set(id, viewer);
+  else askers.delete(id);
+  if (behind) diag.info("playback", `${id}: smooth playback waits behind ${running!.project}'s, which someone else is watching`);
   if (frame !== undefined && Number.isFinite(frame) && frame >= 0) {
     focus.set(id, Math.floor(frame));
     // The viewer plays live from here until the render's chunk lands: its proxies read ahead from the playhead.
-    void prefetchProject(app, id, Math.floor(frame)).catch(() => {});
+    if (isEdit(id)) void prefetchProject(app, id, Math.floor(frame)).catch(() => {});
   }
-  if (running !== null) stop(running);
-  else void next(app);
+  if (running === null) void next(app);
+  else if (!behind) stop(running);
   publish(app, id);
   return status(app, id);
 }
@@ -371,21 +452,11 @@ memory.whenShort("smooth playback's render", (why) => {
   return true;
 });
 
-/** Asked in the background (an agent's turn over): queued behind what's asked, never stopping a render or dropping an ask. */
-function requestQuietly(app: App, id: string): void {
-  const live = app.store.get(id);
+/** Asked in the background (an agent's turn over, a watched script's revision): queued behind what's asked, never stopping a render or dropping an ask. */
+export function requestQuietly(app: App, id: string): void {
+  const live = liveOf(app, id);
   if (live === null) return;
-  // Drawn by Edit.app's window: it plays the edit live on its own clock, and a render here would only take the
-  // encoder from the exports (the Nov 8 audit's finding 4).
-  if (player.isNative(id)) return;
-  // A long edit is not auto-rendered on the team's Macs after every turn (a
-  // 29-minute 1080p render encoding in the background on 16 GB made the Mac
-  // laggy, nightly-50); the viewer's own ask still renders it when watched.
-  const seconds = duration(live.project) / fps(live.project);
-  if (seconds > AUTO_RENDER_MAX_SECONDS) {
-    diag.info("playback", `${live.project.name}: not auto-rendering ${Math.round(seconds / 60)} minutes of smooth playback after a turn; it renders when watched`);
-    return;
-  }
+  if (isEdit(id) && !editWanted(id, live.project)) return;
   const hash = pictureHash(live.project);
   const done = record(app, id);
   if (present(app, id, done) && done.hash === hash) return;
@@ -394,18 +465,35 @@ function requestQuietly(app: App, id: string): void {
   if (running === null) void next(app);
 }
 
+/** Whether an edit is rendered after its agent's turn: not one Edit.app's window draws, nor a long one. */
+function editWanted(id: string, project: Project): boolean {
+  // Drawn by Edit.app's window: it plays the edit live on its own clock, and a render here would only take the
+  // encoder from the exports (the Nov 8 audit's finding 4).
+  if (player.isNative(id)) return false;
+  // A long edit is not auto-rendered on the team's Macs after every turn (a
+  // 29-minute 1080p render encoding in the background on 16 GB made the Mac
+  // laggy, nightly-50); the viewer's own ask still renders it when watched.
+  const seconds = duration(project) / fps(project);
+  if (seconds > AUTO_RENDER_MAX_SECONDS) {
+    diag.info("playback", `${project.name}: not auto-rendering ${Math.round(seconds / 60)} minutes of smooth playback after a turn; it renders when watched`);
+    return false;
+  }
+  return true;
+}
+
 async function next(app: App): Promise<void> {
   if (running !== null) return;
   const first = asked.entries().next();
   if (first.done === true) return;
   const [id] = first.value;
-  const live = app.store.get(id);
+  const live = liveOf(app, id);
   if (live === null) {
     asked.delete(id);
     return void next(app);
   }
   const project = live.project;
   asked.delete(id);
+  askers.delete(id);
   const current: Running = { project: id, rev: live.rev, hash: pictureHash(project), progress: 0, job: null, cancelled: false, stop: new AbortController(), started: Date.now() };
   running = current;
   failed.delete(id);
@@ -415,9 +503,10 @@ async function next(app: App): Promise<void> {
     // Its record and file live here whichever way it's found or made.
     fs.mkdirSync(join(app.store.cacheDir(), "playback"), { recursive: true });
     const key = cloudKey(id, current.hash);
-    // A render of this very picture in R2 is played as it is: opened on a new Mac, it plays at once.
+    // A render of this very picture in R2 is played as it is: opened on a new Mac, it plays at once. A script's cut
+    // isn't put there or looked for.
     let found = false;
-    if (await hooks.inCloud(key)) {
+    if (isEdit(id) && (await hooks.inCloud(key))) {
       current.key = key;
       found = true;
     } else {
@@ -474,10 +563,18 @@ async function next(app: App): Promise<void> {
       diag.warn("playback", `${project.name}: smooth playback couldn't render: ${message}`);
     }
   } finally {
-    running = null;
+    // Only its own place given back (a test's `resetForTests` may have taken it from a render stuck in the engine).
+    if (running === current) running = null;
     publish(app, id);
     void next(app);
   }
+}
+
+/** Tests: as a fresh run, whatever a test before left rendering (stopped, its place taken from it). */
+export function resetForTests(): void {
+  if (running !== null) stop(running);
+  running = null;
+  for (const map of [made, failed, asked, askers, focus, watched, readers]) map.clear();
 }
 
 /** The render's export: the project's own size (the chunked encoder takes no other), smallest quality, with sound. */
@@ -502,13 +599,14 @@ function playbackOptions(): ExportOptions {
 
 async function render(app: App, project: Project, current: Running): Promise<void> {
   const output = file(app, project.id);
-  await seams.cloudMedia.restoreStills(app, project);
+  const edit = isEdit(project.id);
+  if (edit) await seams.cloudMedia.restoreStills(app, project);
   if (current.cancelled) return;
   const options = playbackOptions();
   // Its own chunk folder and file, so the real export's are never touched. The project as JSON for the engine, here
   // (37 ms for the longest real edit on mandalorian, Nov 21): said, so a hold of the thread here names itself.
   thread.note(`smooth playback: ${project.name} as JSON for its render`);
-  const playable = missingMedia.playable(app.store.home, project);
+  const playable = edit ? missingMedia.playable(app.store.home, project) : project;
   const own = { ...playable, id: `${project.id}.playback` };
   const input = { json: jsonForSerde(own) };
   // Planned by reference to the revision it renders, and kept (exports.ts `planExport`, Nov 21): sent as JSON, the
@@ -518,7 +616,8 @@ async function render(app: App, project: Project, current: Running): Promise<voi
   await encodersListed();
   if (current.cancelled) return;
   thread.note(`smooth playback: planning ${project.name}'s render`);
-  const { plan } = playable === project ? planExport(project, options, current.rev) : await planOffThread(input, options);
+  // A script's cut isn't a revision the addon holds: sent as JSON.
+  const { plan } = edit && playable === project ? planExport(project, options, current.rev) : await planOffThread(input, options);
   if (current.cancelled) return;
   if (plan.end <= plan.start) throw new ApiError(400, "nothing on the timeline to play");
   current.heard = plan.audio;
@@ -605,8 +704,10 @@ function keepRecent(app: App): void {
   const dated = names.map((name) => {
     try { return { name, at: fs.statSync(join(dir, name)).mtimeMs }; } catch { return { name, at: 0 }; }
   }).sort((a, b) => b.at - a.at);
-  for (const { name } of dated.slice(KEEP)) {
-    for (const gone of [name, name.replace(/\.mp4$/u, ".json"), name.replace(/\.mp4$/u, ".previous.mp4"), name.replace(/\.mp4$/u, ".previous.json"), name.replace(/\.mp4$/u, ".previous.manifest.json")]) fs.rmSync(join(dir, gone), { force: true });
+  // Edits' and scripts' each kept by their own count.
+  const gone = [...dated.filter(({ name }) => isEdit(name)).slice(KEEP), ...dated.filter(({ name }) => !isEdit(name)).slice(KEEP_SCRIPTS)];
+  for (const { name } of gone) {
+    for (const gone of [name, name.replace(/\.mp4$/u, ".json"), name.replace(/\.mp4$/u, ".previous.mp4"), name.replace(/\.mp4$/u, ".previous.json"), name.replace(/\.mp4$/u, ".previous.manifest.json"), name.replace(/\.mp4$/u, ".cuts.json")]) fs.rmSync(join(dir, gone), { force: true });
     for (const [id] of made) if (file(app, id).endsWith(`/${name}`)) made.delete(id);
   }
 }
@@ -669,10 +770,11 @@ export function start(app: App): void {
 }
 
 /** What playback_stream.ts serves for revision `rev` of `id`: the render under way, or the one made, when it's that revision's and made here; noted as watched. */
-const lookup: playbackStream.Lookup = (app, id, rev) => {
+const lookup: playbackStream.Lookup = (app, id, rev, viewer) => {
   const found = served(app, id, rev);
   if (found !== null) {
     const now = Date.now();
+    if (viewer !== undefined) readers.set(id, (readers.get(id) ?? new Map<Viewer, number>()).set(viewer, now));
     const seen = watched.get(id) ?? new Map<number, number>();
     for (const [one, at] of seen) if (now - at > WATCHED_MS) seen.delete(one);
     watched.set(id, seen.set(rev, now));
@@ -681,13 +783,13 @@ const lookup: playbackStream.Lookup = (app, id, rev) => {
 };
 
 function served(app: App, id: string, rev: number): ReturnType<playbackStream.Lookup> {
-  const fps = app.store.get(id)?.project.settings.fps ?? 30;
+  const fps = liveOf(app, id)?.project.settings.fps ?? 30;
   if (running?.project === id && running.waiting === undefined && running.rev === rev) return { output: file(app, id), heard: running.heard ?? true, fps, since: running.started };
   const done = record(app, id);
   // The finished render, also while the next renders (a viewer still on it plays on), or the one before it.
   if (present(app, id, done) && done.key === undefined) {
     // A save that changed nothing seen keeps the render (status's rule).
-    const live = app.store.get(id);
+    const live = liveOf(app, id);
     const current = done.rev === rev || (live !== null && live.rev === rev && done.hash === pictureHash(live.project));
     if (current) return { output: file(app, id), heard: done.heard ?? true, fps, since: null };
   }
@@ -696,8 +798,62 @@ function served(app: App, id: string, rev: number): ReturnType<playbackStream.Lo
   return null;
 }
 
+/** A render's chunk routes under `base` (an edit's under its project; writer/cut_playback.ts's under its script). */
+export function streamRoutes(router: Router<App>, base?: string, keyOf?: (id: string) => string, guard?: (app: App, id: string) => void): void {
+  playbackStream.routes(router, lookup, (app, id) => liveOf(app, id)?.project.settings.fps ?? 30, (app, id) => file(app, id), base, keyOf, guard);
+}
+
+/** The ask's frame, from its body (none: from the start). */
+export async function askedFrame(given: Request): Promise<number | undefined> {
+  try {
+    const body = (await given.json()) as { frame?: unknown };
+    if (typeof body.frame === "number") return body.frame;
+  } catch {
+    // No body: from the start.
+  }
+  return undefined;
+}
+
+/** Who asks: a phone through the tunnel, or this computer's own page. */
+export const viewerOf = (door: boolean | undefined): Viewer => (door === true ? "remote" : "here");
+
+/**
+ * The finished render of `id` as a file, a range at a time. `v` is the render asked for (status's url): a player
+ * reads it a range at a time (the phone's AVPlayer through its tunnel, Dec 9), so a newer render joined meanwhile
+ * must never answer its ranges with another file's bytes. The one before is served while it's kept; older than that,
+ * 410 says to ask the status again.
+ */
+export async function servePlayback(app: App, id: string, given: Request): Promise<Response> {
+  const done = record(app, id);
+  const asked = new URL(given.url).searchParams.get("v");
+  if (asked !== null && asked !== done?.stamp) {
+    if (previousRecord(app, id)?.stamp === asked && isFile(previousFile(app, id))) {
+      const response = serveFile(given, previousFile(app, id));
+      response.headers.set("cache-control", "private, max-age=86400");
+      return response;
+    }
+    if (present(app, id, done)) throw new ApiError(410, "a newer smooth playback replaced this one: ask for it again");
+  }
+  if (!present(app, id, done)) throw notFound("no smooth playback yet");
+  if (done.key !== undefined) {
+    const here = localCopy(app, id, done.key);
+    if (here !== null) {
+      const response = serveFile(given, here);
+      response.headers.set("cache-control", "private, max-age=86400");
+      return response;
+    }
+    const streamed = await streamFromCloud(given, { proxy: done.key }, "proxy");
+    if (streamed === null) throw new ApiError(503, "smooth playback needs Edit's cloud connection");
+    return streamed;
+  }
+  const response = serveFile(given, file(app, id));
+  // Each render is a new address (`v`), so a version may be kept.
+  response.headers.set("cache-control", "private, max-age=86400");
+  return response;
+}
+
 export function routes(router: Router<App>): void {
-  playbackStream.routes(router, lookup, (app, id) => app.store.get(id)?.project.settings.fps ?? 30, (app, id) => file(app, id));
+  streamRoutes(router);
   router
     .get("/api/projects/{id}/playback", ({ app, params }) => json(status(app, params.id ?? "")))
     // The edit's sections as the desktop's timeline band shows them (edit-core's sections.rs: Intro 1/2, B-roll, Story,
@@ -719,46 +875,6 @@ export function routes(router: Router<App>): void {
         sections: found.parts.map((part) => ({ label: part.label, kind: part.kind, start_frame: part.start, end_frame: part.end })),
       });
     })
-    .post("/api/projects/{id}/playback", async ({ app, params, request: given }) => {
-      let frame: number | undefined;
-      try {
-        const body = (await given.json()) as { frame?: unknown };
-        if (typeof body.frame === "number") frame = body.frame;
-      } catch {
-        // No body: from the start.
-      }
-      return json(request(app, params.id ?? "", frame));
-    })
-    .get("/api/projects/{id}/playback.mp4", async ({ app, params, request: given }) => {
-      const id = params.id ?? "";
-      const done = record(app, id);
-      // `v` is the render asked for (status's url): a player reads it a range at a time (the phone's AVPlayer through
-      // its tunnel, Dec 9), so a newer render joined meanwhile must never answer its ranges with another file's bytes.
-      // The one before is served while it's kept; older than that, 410 says to ask the status again.
-      const asked = new URL(given.url).searchParams.get("v");
-      if (asked !== null && asked !== done?.stamp) {
-        if (previousRecord(app, id)?.stamp === asked && isFile(previousFile(app, id))) {
-          const response = serveFile(given, previousFile(app, id));
-          response.headers.set("cache-control", "private, max-age=86400");
-          return response;
-        }
-        if (present(app, id, done)) throw new ApiError(410, "a newer smooth playback replaced this one: ask for it again");
-      }
-      if (!present(app, id, done)) throw notFound("no smooth playback yet");
-      if (done.key !== undefined) {
-        const here = localCopy(app, id, done.key);
-        if (here !== null) {
-          const response = serveFile(given, here);
-          response.headers.set("cache-control", "private, max-age=86400");
-          return response;
-        }
-        const streamed = await streamFromCloud(given, { proxy: done.key }, "proxy");
-        if (streamed === null) throw new ApiError(503, "smooth playback needs Edit's cloud connection");
-        return streamed;
-      }
-      const response = serveFile(given, file(app, id));
-      // Each render is a new address (`v`), so a version may be kept.
-      response.headers.set("cache-control", "private, max-age=86400");
-      return response;
-    });
+    .post("/api/projects/{id}/playback", async ({ app, params, request: given, door }) => json(request(app, params.id ?? "", await askedFrame(given), viewerOf(door))))
+    .get("/api/projects/{id}/playback.mp4", ({ app, params, request: given }) => servePlayback(app, params.id ?? "", given));
 }

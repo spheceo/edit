@@ -417,6 +417,7 @@ export function start(data: string, id: string, title: string, work: Work, run: 
         keep(data, id, job);
         durable.end(home, key);
         tell(id, title, work, job);
+        for (const listener of endedListeners) listener(id);
       }
       ended();
     }
@@ -454,6 +455,9 @@ export function resetForTests(): void {
   stops.clear();
   endings.clear();
 }
+
+/** Who hears a job end, done or not (cut_playback.ts: a watched script's cut renders again once its job's saves are over). */
+export const endedListeners = new Set<(id: string) => void>();
 
 /** What the person hears when a job they started ends (notices.ts); the background ones (speakers, exact hearing, transcription) say nothing. */
 const DONE: Partial<Record<Work["kind"], string>> = {

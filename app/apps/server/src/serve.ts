@@ -74,6 +74,7 @@ import * as teamFeed from "./team_feed.ts";
 import * as firstPrompt from "./first_prompt.ts";
 import * as researchCloud from "./research_cloud.ts";
 import * as playbackRender from "./playback_render.ts";
+import * as cutPlayback from "./writer/cut_playback.ts";
 import * as endCheck from "./end_check.ts";
 import * as stereoPass from "./stereo_pass.ts";
 import * as houseWordsPass from "./house_words_pass.ts";
@@ -578,6 +579,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     if (!trials) optional("retry after update", () => retryAfterUpdate.start(app));
     // Smooth playback: the open edit rendered small in the background, out of the way of exports.
     optional("playback", () => playbackRender.start(app));
+    optional("script playback", () => cutPlayback.start(app));
     // An exports sheet (the page's, the phone's) follows its project's exports live.
     exportsChanged.hear = (id) => app.store.emit({ type: "exports", id });
     optional("stereo pass", () => stereoPass.start(app));

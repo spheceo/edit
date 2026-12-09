@@ -21,6 +21,8 @@ export interface RouteContext<C> {
   request: Request;
   /** Socket peer, never a forwarded header. Null/absent for in-process calls. */
   peerAddress?: string | null;
+  /** It came through this computer's tunnel (tunnel.ts): a phone's, not this computer's own pages'. */
+  door?: boolean;
   url: URL;
   /** The pattern that matched ("/api/projects/{id}"). */
   route: string;

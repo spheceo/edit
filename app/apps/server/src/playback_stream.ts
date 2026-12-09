@@ -397,8 +397,19 @@ function versionOf(path: string): string | null {
 
 function addressOf(id: string, path: string | null): string | null {
   const version = path === null ? null : versionOf(path);
-  return version === null ? null : `/api/projects/${encodeURIComponent(id)}/playback/sound?v=${version}`;
+  return version === null ? null : `${urlBase(id)}/playback/sound?v=${version}`;
 }
+
+/** How a script's cut is named among the renders (writer/cut_playback.ts): `script-<script id>`, an edit's being its project's id. */
+export const SCRIPT_KEY = "script-";
+
+/** Where a render's routes are: an edit's under its project, a script's cut under its script. */
+export function urlBase(key: string): string {
+  return key.startsWith(SCRIPT_KEY) ? `/api/writer/scripts/${encodeURIComponent(key.slice(SCRIPT_KEY.length))}` : `/api/projects/${encodeURIComponent(key)}`;
+}
+
+/** Who reads a render: this computer's own pages and window, or a phone through the tunnel (tunnel.ts). */
+export type Viewer = "here" | "remote";
 
 /** The sound file to serve for version `asked`: the kept render's when that's the one it names (a viewer still on it), else the render's now. */
 export function soundPath(app: App, id: string, output: string, asked: string | null): string | null {
@@ -428,35 +439,47 @@ export function keepPrevious(app: App, id: string, output: string, previous: str
   return true;
 }
 
-/** What playback_render.ts knows of a project's render of revision `rev`: its file, whether it's heard, its rate, and when it started if it's under way; null when there's none of that revision here. */
-export type Lookup = (app: App, id: string, rev: number) => { output: string; heard: boolean; fps: number; since: number | null; previous?: boolean } | null;
+/** What playback_render.ts knows of a render of revision `rev` (by its key: an edit's project id, or `script-<id>`): its file, whether it's heard, its rate, and when it started if it's under way; null when there's none of that revision here. `viewer`: who reads it, noted as watching. */
+export type Lookup = (app: App, id: string, rev: number, viewer?: Viewer) => { output: string; heard: boolean; fps: number; since: number | null; previous?: boolean } | null;
 
-export function routes(router: Router<App>, lookup: Lookup, fpsOf: (app: App, id: string) => number, output: (app: App, id: string) => string): void {
+/**
+ * The render's routes under `base` (`/api/projects/{id}`, or `/api/writer/scripts/{id}` for a script's cut), `keyOf`
+ * naming the render from the route's id. `guard` refuses what the caller may not see (a script's, as its other routes do).
+ */
+export function routes(router: Router<App>, lookup: Lookup, fpsOf: (app: App, id: string) => number, output: (app: App, id: string) => string, base = "/api/projects/{id}", keyOf: (id: string) => string = (id) => id, guard: (app: App, id: string) => void = () => {}): void {
+  const keyed = (app: App, params: Record<string, string>): string => {
+    guard(app, params.id ?? "");
+    return keyOf(params.id ?? "");
+  };
+  const viewerOf = (door: boolean | undefined): Viewer => (door === true ? "remote" : "here");
   router
-    .get("/api/projects/{id}/playback/stream", async ({ app, params, url }) => {
-      const id = params.id ?? "";
-      const found = lookup(app, id, Number(url.searchParams.get("rev")));
+    .get(`${base}/playback/stream`, async ({ app, params, url, door }) => {
+      const id = keyed(app, params);
+      const found = lookup(app, id, Number(url.searchParams.get("rev")), viewerOf(door));
       if (found === null) return json({ segments: [], codec: null, sound: "pending", soundUrl: null } satisfies Stream);
       return json(await stream(app, id, found.output, found.heard, found.since, found.previous === true));
     })
-    .get("/api/projects/{id}/playback/live.m3u8", ({ app, params, url }) => {
-      const id = params.id ?? "";
+    .get(`${base}/playback/live.m3u8`, ({ app, params, url, door }) => {
+      const id = keyed(app, params);
       const rev = Number(url.searchParams.get("rev"));
-      const found = lookup(app, id, rev);
+      const found = lookup(app, id, rev, viewerOf(door));
       if (found === null) throw new ApiError(410, "that revision's render isn't here: ask for the playback again");
       const from = Math.max(0, Number(url.searchParams.get("from")) || 0);
       const now = playable(app, id, found.output, found.heard, found.since, from, found.previous === true) ?? { chunks: [], whole: false };
       return new Response(playlist(rev, found.fps, now.chunks, now.whole), { headers: { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" } });
     })
-    .get("/api/projects/{id}/playback/hls/{rev}/{key}", ({ app, params }) => {
-      const id = params.id ?? "";
-      const found = lookup(app, id, Number(params.rev));
+    .get(`${base}/playback/hls/{rev}/{key}`, ({ app, params, door }) => {
+      const id = keyed(app, params);
+      const found = lookup(app, id, Number(params.rev), viewerOf(door));
       if (found === null) throw new ApiError(410, "that revision's render isn't here: ask for the playback again");
       return hlsSegment(app, id, (params.key ?? "").replace(/\.ts$/u, ""), found.fps, found);
     })
-    .get("/api/projects/{id}/playback/segment/{key}", ({ app, params }) => segment(app, params.id ?? "", params.key ?? "", fpsOf(app, params.id ?? ""), output(app, params.id ?? "")))
-    .get("/api/projects/{id}/playback/sound", ({ app, params, request, url }) => {
-      const id = params.id ?? "";
+    .get(`${base}/playback/segment/{key}`, ({ app, params }) => {
+      const id = keyed(app, params);
+      return segment(app, id, params.key ?? "", fpsOf(app, id), output(app, id));
+    })
+    .get(`${base}/playback/sound`, ({ app, params, request, url }) => {
+      const id = keyed(app, params);
       const path = soundPath(app, id, output(app, id), url.searchParams.get("v"));
       if (path === null) throw notFound("the sound isn't mixed yet");
       const response = serveFile(request, path);

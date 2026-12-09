@@ -317,3 +317,68 @@ test("each save says the project's revision beside the render's, in a few bytes,
     cleanup();
   }
 });
+
+test("a viewer's ask waits behind a render someone else is watching, and stops one only its own viewer left", async () => {
+  // Dec 9: a phone watching a script's cut while this computer opens an edit; one render at a time.
+  const { spyOn } = await import("bun:test");
+  const { fixtureHome } = await import("./helpers/home.ts");
+  const { clip } = await import("./helpers/model.ts");
+  const playback = await import("../src/playback_render.ts");
+  const { respond } = await import("../src/http/server.ts");
+  const { buildRouter } = await import("../src/routes.ts");
+  const { app, store, native, cleanup } = fixtureHome("playback-watched");
+  // Whatever a test before left rendering (one stuck in the engine) isn't this one's.
+  playback.resetForTests();
+  const was = { ...playback.hooks };
+  playback.hooks.inCloud = async () => false;
+  playback.hooks.waitForRest = async () => true;
+  const plan = spyOn(native, "exportPlan").mockReturnValue({ plan: { start: 0, end: 30, width: 64, height: 36, audio: false }, fps: 30 });
+  const renders: string[] = [];
+  const cancelled: string[] = [];
+  // Every render runs until it's stopped.
+  const render = spyOn(native.ExportJob, "start").mockImplementation((job) => {
+    const id = JSON.parse(job.project.json!).id as string;
+    renders.push(id);
+    let stop: (() => void) | undefined;
+    const ended = new Promise<never>((_resolve, reject) => (stop = () => reject(new Error("cancelled"))));
+    ended.catch(() => {});
+    return { cancel: () => { cancelled.push(id); stop!(); }, wait: () => ended };
+  });
+  try {
+    Object.assign(app.exports, { localRunning: () => false, running: () => false });
+    const made = async (name: string) => {
+      const id = store.create(name, { width: 64, height: 36, fps: 30 }).project.id;
+      await store.update(id, "test", (p) => p.clips.push(clip({ id: "solid", track: p.tracks[0]!.id, start: 0, duration: 30, type: "solid" })));
+      return id;
+    };
+    const [a, b, c] = [await made("a"), await made("b"), await made("c")];
+    const router = buildRouter();
+    // The phone asks for a, and plays it as it renders.
+    playback.request(app, a, undefined, "remote");
+    for (let tries = 0; !renders.includes(`${a}.playback`) && tries < 400; tries++) await Bun.sleep(5);
+    const read = await respond(app, router, new Request(`http://127.0.0.1/api/projects/${a}/playback/stream?rev=${store.get(a)!.rev}`, { headers: { host: "127.0.0.1" } }), null, true);
+    expect(read!.status).toBe(200);
+    // This computer opens b: it waits behind a, which renders on.
+    expect(playback.request(app, b, undefined, "here")).toMatchObject({ state: "waiting" });
+    await Bun.sleep(30);
+    expect(cancelled).toEqual([]);
+    expect(playback.status(app, a).state).toBe("rendering");
+    // The phone moves on to c: a stops, b (waiting longest) renders next, c after it.
+    playback.request(app, c, undefined, "remote");
+    for (let tries = 0; !renders.includes(`${b}.playback`) && tries < 400; tries++) await Bun.sleep(5);
+    expect(cancelled).toEqual([`${a}.playback`]);
+    expect(renders).toEqual([`${a}.playback`, `${b}.playback`]);
+    expect(playback.status(app, c).state).toBe("waiting");
+    // The same viewer asking for another, with nobody else watching: what it left stops at once (as before).
+    playback.request(app, a, undefined, "here");
+    for (let tries = 0; renders.length < 3 && tries < 400; tries++) await Bun.sleep(5);
+    expect(cancelled).toEqual([`${a}.playback`, `${b}.playback`]);
+  } finally {
+    playback.request(app, store.create("elsewhere", { width: 64, height: 36, fps: 30 }).project.id);
+    await Bun.sleep(100);
+    Object.assign(playback.hooks, was);
+    render.mockRestore();
+    plan.mockRestore();
+    cleanup();
+  }
+});

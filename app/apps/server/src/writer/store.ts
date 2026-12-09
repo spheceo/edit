@@ -100,7 +100,11 @@ export function write(dir: string, script: Script): void {
   fs.mkdirSync(dir, { recursive: true });
   writeAtomic(join(dir, "script.json"), JSON.stringify(body(hooks.withSharedKeys(dir, script)), null, 2));
   hooks.written(script);
+  for (const listener of savedListeners) listener(script);
 }
+
+/** Who else hears each save (cut_playback.ts: a watched script's cut renders again). */
+export const savedListeners = new Set<(script: Script) => void>();
 
 /** Relabel the saved body without normalizing it or sending changes to its linked edit. */
 export function assignChannel(dir: string, channel: string): void {

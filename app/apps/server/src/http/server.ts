@@ -166,6 +166,7 @@ export async function respond(
           app,
           request,
           peerAddress: door ? null : (server?.requestIP(request)?.address ?? null),
+          door,
           url,
           route,
           params: match.params,

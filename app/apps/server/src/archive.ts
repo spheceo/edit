@@ -208,6 +208,22 @@ function said(app: App, id: string, job: ScriptJob): void {
  * goes; one that failed keeps it, so opening the project offers it again.
  */
 export async function bringBack(app: App, id: string, replacements: Record<string, string>, leftOut: Set<string>): Promise<void> {
+  // One at a time a project: two side by side (opening it, and an edit's language asking for it) removed each other's
+  // files mid-upload (Dec 9, "Predator Cop"'s Holtzclaw clips: R2 "InvalidPart", then ENOENT).
+  const before = bringingBack.get(id) ?? Promise.resolve();
+  const run = before.catch(() => undefined).then(() => bringBackNow(app, id, replacements, leftOut));
+  bringingBack.set(id, run);
+  try {
+    await run;
+  } finally {
+    if (bringingBack.get(id) === run) bringingBack.delete(id);
+  }
+}
+
+/** Bring-backs under way, by project (`bringBack`). */
+const bringingBack = new Map<string, Promise<void>>();
+
+async function bringBackNow(app: App, id: string, replacements: Record<string, string>, leftOut: Set<string>): Promise<void> {
   const live = app.store.get(id);
   if (live === null) throw new Error("no such project");
   const groups = cloudMedia.footageBySource(live.project);

@@ -709,7 +709,7 @@ async function earlierIn(app: App, project: Project, ids: string[], media: Media
     if (failed !== null && /didn't come in|isn't in the cloud/u.test(failed)) {
       diag.info("languages", `${theirs.name}: its footage isn't in the cloud: bringing it back for its ${languageName(code)} export`);
       // Its cloud mark may not go (a copy never in this cloud): what came back is what the export needs.
-      await (await import("./archive.ts")).bringBack(app, other, {}, new Set()).catch((error: unknown) => diag.warn("languages", `${theirs.name}: bringing its footage back: ${diag.messageOf(error)}`));
+      await broughtBack(app, other).catch((error: unknown) => diag.warn("languages", `${theirs.name}: bringing its footage back: ${diag.messageOf(error)}`));
       failed = await once();
     }
     if (failed !== null) throw new Error(`its export didn't finish: ${failed}`);
@@ -727,6 +727,29 @@ async function earlierIn(app: App, project: Project, ids: string[], media: Media
  */
 export function madeOf(project: Project, code: string): string {
   return createHash("sha256").update(JSON.stringify(inLanguage(project, code).clips, (key, value: unknown) => (key === "room" ? undefined : value))).digest("hex").slice(0, 10);
+}
+
+/** Bring-backs under way, by project: one at a time (see `broughtBack`). */
+const bringing = new Map<string, Promise<unknown>>();
+
+/**
+ * An earlier video's cleared footage brought back once, however many languages ask: a second waits for the first's
+ * and has it. Dec 9 prod: Spanish and German brought "Predator Cop" back side by side, one removing the Holtzclaw
+ * clips' proxies while the other uploaded them ("InvalidPart", then ENOENT), and its export stayed in English.
+ */
+async function broughtBack(app: App, id: string): Promise<void> {
+  const running = bringing.get(id);
+  if (running !== undefined) {
+    await running.catch(() => undefined);
+    return;
+  }
+  const run = (async () => (await import("./archive.ts")).bringBack(app, id, {}, new Set()))();
+  bringing.set(id, run);
+  try {
+    await run;
+  } finally {
+    if (bringing.get(id) === run) bringing.delete(id);
+  }
 }
 
 /** The frame (at `rate`) of an earlier video as far as `clips` play it, a second over; only what's before `until` (a frame of their edit, at `fps`) is played. */

@@ -124,12 +124,17 @@ function siblingPreflight(request: Request): Response | null {
   });
 }
 
-/** Answers one request (exported for tests: `fetch` without a socket). */
+/**
+ * Answers one request (exported for tests: `fetch` without a socket). `door`: it came through this computer's tunnel
+ * (tunnel.ts), whose door has checked the person already, so the host and API-token checks, which are for what
+ * reaches the loopback port, don't apply; its peer is cloudflared's, never taken for the local CLI.
+ */
 export async function respond(
   app: App,
   router: Router<App>,
   request: Request,
   server: Server<Socket> | null,
+  door = false,
 ): Promise<Response | undefined> {
   const started = performance.now();
   const url = new URL(request.url);
@@ -138,10 +143,10 @@ export async function respond(
   const route = match.kind === "route" ? match.route.pattern : match.kind === "method" ? match.pattern : "(static)";
   let response: Response | undefined;
   try {
-    let refused = checkHost(request, app.allowedHosts);
+    let refused = door ? null : checkHost(request, app.allowedHosts);
     if (refused !== null && (await admitTailscale(request, app.allowedHosts))) refused = checkHost(request, app.allowedHosts);
-    const preflight = refused === null ? siblingPreflight(request) : null;
-    if (refused === null && preflight === null) refused = checkApiAccess(request, app.apiToken);
+    const preflight = refused === null && !door ? siblingPreflight(request) : null;
+    if (refused === null && preflight === null && !door) refused = checkApiAccess(request, app.apiToken);
     if (refused !== null) {
       response = refused;
     } else if (preflight !== null) {
@@ -160,7 +165,7 @@ export async function respond(
         const answer = await trace.within(under, () => match.route.handler({
           app,
           request,
-          peerAddress: server?.requestIP(request)?.address ?? null,
+          peerAddress: door ? null : (server?.requestIP(request)?.address ?? null),
           url,
           route,
           params: match.params,
@@ -176,7 +181,7 @@ export async function respond(
         response = await relay.forwardTiles(request, url, mapTiles.folderOf(app.store));
       } else if (method === "GET" || method === "HEAD") {
         response = await compressed(request, staticAsset(url.pathname), url.pathname);
-        if (app.apiToken && (response.headers.get("content-type") ?? "").startsWith("text/html")) {
+        if (app.apiToken && !door && (response.headers.get("content-type") ?? "").startsWith("text/html")) {
           response.headers.append("set-cookie", sessionCookieHeader(app.apiToken));
         }
       } else {
@@ -199,7 +204,7 @@ export async function respond(
     diag.record("http", `${method} ${route}`, performance.now() - started, null);
     return undefined;
   }
-  withSiblingCors(request, response);
+  if (!door) withSiblingCors(request, response);
   return logged(method, route, url.pathname, performance.now() - started, response);
 }
 
@@ -245,8 +250,11 @@ async function logged(method: string, route: string, path: string, ms: number, r
   return response;
 }
 
-/** Starts listening on `hostname:port` (one per address `bind_addresses` gives). */
-export function listen(app: App, router: Router<App>, hostname: string, port: number): Server<Socket> {
+/**
+ * Starts listening on `hostname:port` (one per address `bind_addresses` gives). With `door`, it's the tunnel's
+ * (tunnel.ts): every request is asked of it first, and answered by it (a refusal, its own routes) or let in.
+ */
+export function listen(app: App, router: Router<App>, hostname: string, port: number, door?: (request: Request) => Promise<Response | null>): Server<Socket> {
   const server = Bun.serve<Socket>({
     hostname,
     port,
@@ -254,7 +262,10 @@ export function listen(app: App, router: Router<App>, hostname: string, port: nu
     maxRequestBodySize: Number.MAX_SAFE_INTEGER,
     // Agent tool calls and exports can take minutes without a byte sent.
     idleTimeout: 0,
-    fetch: (request, server) => respond(app, router, request, server),
+    fetch:
+      door === undefined
+        ? (request, server) => respond(app, router, request, server)
+        : async (request, server) => (await door(request)) ?? respond(app, router, request, server, true),
     websocket: {
       // Every commit sends the whole project (a couple of MB): compressed, a tenth of that.
       perMessageDeflate: true,

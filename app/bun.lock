@@ -31,6 +31,7 @@
         "@edit/types": "workspace:*",
         "@effect/platform-bun": "4.1.1",
         "effect": "4.1.1",
+        "jose": "^6.2.13",
       },
       "devDependencies": {
         "@types/bun": "^1.3.0",

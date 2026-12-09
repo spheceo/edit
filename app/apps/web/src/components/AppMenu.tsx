@@ -1,5 +1,5 @@
 // The account menu and its dialogs. Settings covers the account, notifications,
-// YouTube, exports, storage, and updates.
+// running in the background, YouTube, exports, storage, and updates.
 
 import { ChevronDown, Ellipsis, LogIn, LogOut, ScrollText, Settings, UserRound } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -10,13 +10,13 @@ import { copyText } from "../lib/diagnostics";
 import { chooseChannel, useUpdate, watchUpdates, type UpdateChannel } from "../lib/update";
 import { permission, sendTest, turnOn, type Permission, type TurnedOn } from "../lib/notices";
 import { toggleMenu, type MenuItem } from "./ContextMenu";
-import { api, type YoutubeSignIn } from "../lib/api";
+import { api, request, type YoutubeSignIn } from "../lib/api";
 import { ProblemView } from "./ProblemView";
 import { StartedBy } from "./StartedBy";
 import { ExportFolderPrompt, ExportsSettings } from "./ExportFolder";
 import { StorageSettings } from "./StorageSettings";
-import { Button, cx, IconButton, Modal, Select, Tabs } from "./ui";
-import { FILE_MANAGER, MOD } from "../lib/platform";
+import { Button, cx, IconButton, Modal, Select, Switch, Tabs } from "./ui";
+import { FILE_MANAGER, MOD, THIS_MACHINE } from "../lib/platform";
 
 /** `row`: as Home's sidebar has it (the study portal's): the photo, the name and a chevron across the sidebar's top. */
 export function AppMenu({ row = false }: { row?: boolean } = {}) {
@@ -332,6 +332,50 @@ function NotificationsGroup() {
   );
 }
 
+/**
+ * Host mode as one switch (server host.ts `POST /api/host/mode`): on, Edit keeps running after its window closes and
+ * from login, so the phone reaches this computer (its tunnel, tunnel.ts) whenever it's awake. Only a problem with that
+ * tunnel is said; working, there's nothing to say.
+ */
+function BackgroundGroup() {
+  const [host, setHost] = useState<boolean | null>(null);
+  const [trouble, setTrouble] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    void request<{ host: boolean; tunnel: { state: string; why: string | null } | null }>("GET", "/api/host/status")
+      .then((now) => {
+        setHost(now.host);
+        if (now.tunnel?.state === "trouble") setTrouble(`Your phone can’t reach ${THIS_MACHINE} right now: ${now.tunnel.why ?? "the tunnel isn’t up"}.`);
+      })
+      .catch(() => setHost(null));
+  }, []);
+  if (host === null) return null;
+  const turn = (on: boolean) => {
+    setBusy(true);
+    setHost(on);
+    void request<{ host: boolean }>("POST", "/api/host/mode", { on })
+      .then((now) => setHost(now.host))
+      .catch((reason: Error) => {
+        setHost(!on);
+        setTrouble(reason.message);
+      })
+      .finally(() => setBusy(false));
+  };
+  return (
+    <Group title="Background">
+      <Row
+        name="Keep running when closed"
+        detail={host ? `Edit stays on after you close it, so your phone can reach ${THIS_MACHINE}.` : `Your phone can reach ${THIS_MACHINE} only while Edit is open.`}
+        bad={trouble ?? undefined}
+      >
+        <span className={cx(busy && "pointer-events-none opacity-60")}>
+          <Switch checked={host} onChange={turn} />
+        </span>
+      </Row>
+    </Group>
+  );
+}
+
 /** Edit's settings, with the build number and Done at the foot. */
 function SettingsDialog() {
   const person = useAccount((state) => (state.account?.signed_in ? state.account.person : null));
@@ -356,6 +400,7 @@ function SettingsDialog() {
       <div className="flex max-h-[72vh] flex-col gap-[18px] overflow-y-auto px-6">
         {person && <p className="text-[13px] text-muted">Signed in as {person.email}</p>}
         <NotificationsGroup />
+        <BackgroundGroup />
         <YoutubeGroup />
         <ExportsSettings />
         <StorageSettings />

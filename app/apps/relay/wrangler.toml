@@ -200,6 +200,15 @@ class_name = "Review"
 tag = "v8-review-pages"
 new_sqlite_classes = ["Review"]
 
+# A person's computers reached from afar (devices.ts): one object per person, keeping each computer's tunnel.
+[[durable_objects.bindings]]
+name = "DEVICES"
+class_name = "Devices"
+
+[[migrations]]
+tag = "v9-devices"
+new_sqlite_classes = ["Devices"]
+
 # ── dev: edit-relay-dev (Oct 31) ──────────────────────────────────────────
 # What `just dev` and agents call (EDIT_RELAY_URL), with Infisical dev's
 # secrets (`bun scripts/push-secrets.ts --yes`) and dev's own Convex and R2. Deploy: `npx wrangler deploy --env dev`.
@@ -223,6 +232,7 @@ crons = ["15 3 * * *", "30 3 * * *", "45 3 * * *"]
 
 [env.dev.vars]
 MEDIA_HOST = "media-dev.spheceo.com"
+TUNNEL_PREFIX = "edit-dev"  # devices.ts: dev's tunnels and hostnames, never prod's
 VOICES = "scribe"
 DIARIZE = "off"
 CONVEX_CALLER = "1"  # dev Convex (determined-heron-867) has accounts 6d2c2a2's convex/access.ts
@@ -309,6 +319,10 @@ class_name = "Machines"
 [[env.dev.durable_objects.bindings]]
 name = "REVIEWS"
 class_name = "Review"
+
+[[env.dev.durable_objects.bindings]]
+name = "DEVICES"
+class_name = "Devices"
 
 [[env.dev.workflows]]
 name = "edit-drive-to-r2-dev"

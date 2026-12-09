@@ -41,6 +41,7 @@ import { registerEditingTools } from "./edit_tools.ts";
 import { archiveGoing, archiveJob, dropLeftSnapshot, ExportRegistry, room as exportRoom, resumeSnapshot, type ExportRecord, type StartExtra } from "./exports.ts";
 import * as encoder from "./encoder.ts";
 import * as hostMode from "./host.ts";
+import * as tunnel from "./tunnel.ts";
 import * as drives from "./drives.ts";
 import * as jobs from "./jobs.ts";
 import * as missingMediaTries from "./missing_media.ts";
@@ -324,7 +325,7 @@ export function endLeftovers(pid = process.pid, port: number | null = null): str
     if (found === null || Number(found[1]) === process.pid) continue;
     const child = Number(found[2]) === pid;
     if (!child && (ours === null || !orphaned(Number(found[2])) || !found[3]!.includes("--mcp-config") || !found[3]!.includes(ours))) continue;
-    const program = /(?:^|\/)(claude|ffmpeg|edit-ffmpeg|ffprobe|edit-ffprobe)(?:\s|$)/.exec(found[3]!)?.[1] ?? null;
+    const program = /(?:^|\/)(claude|ffmpeg|edit-ffmpeg|ffprobe|edit-ffprobe|cloudflared(?:-[\d.]+)?)(?:\s|$)/.exec(found[3]!)?.[1] ?? null;
     if (program === null || (!child && program !== "claude")) continue;
     try {
       process.kill(Number(found[1]), "SIGTERM");
@@ -691,6 +692,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     }
   });
   if (servers.length === 0) fail(`nothing to listen on (is port ${port} taken?)`);
+  // This computer reachable from afar by the person signed in here, through its own tunnel (tunnel.ts).
+  optional("tunnel", () => tunnel.start(app, router));
   console.log(`edit: data in ${home}`);
   // `edit` a command in this user's shells: a release, on its own data (not a trial server's).
   if (RELEASE && process.env.EDIT_TRIALS !== "1") {
@@ -704,7 +707,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     }, 5_000).unref?.();
   }
   // What runs now, the one answer (busy.ts `runningNow`): Script mode's imports, Claude's runs and shares keep it awake too.
-  keepAwakeWhile(() => busy.runningNow(app)[0] ?? null);
+  keepAwakeWhile(() => busy.runningNow(app)[0] ?? null, () => hostMode.hostOn(home));
   // The machine's headroom and the memory guard: with no window and no work for a while, Edit lets go of what it keeps
   // warm; its memory recorded every minute; heavy children kept apart from the server (Linux).
   headroom.start({ idle: () => notices.viewersOpen() === 0 && busy.runningNow(app).length === 0 });

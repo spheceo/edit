@@ -22,6 +22,11 @@
 //   the login shell's rc file when that folder isn't on it yet. Done as Edit starts and by `edit launcher`.
 // - The CLI's routes (`/api/host/*`): status, stop, open in the window, projects with short ids, jobs, the cache and its clean.
 // - With no window and no work for a while, what can be let go is: headroom.ts's memory guard (memory.ts `letGo`).
+// - The window's switch (`POST /api/host/mode`, Dec 9: "choose on the desktop app whether you want Edit to run in the
+//   background"): on is `edit host on`, run as its own process so launchctl and systemctl never hold this server's
+//   thread. Off, from a server the service runs (the window attached to it), leaves this server serving the open
+//   window: the service's file goes now (nothing starts it at the next login), and the server stops itself once its
+//   window has closed and nothing runs (`leaveWithWindow`), exiting cleanly so launchd and systemd leave it stopped.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -70,6 +75,49 @@ export const hostHooks = {
   uid: () => process.getuid?.() ?? 0,
   platform: () => process.platform,
 };
+
+/** The tunnel's word for `edit status` (tunnel.ts sets it as it starts: imported here, it'd bring the server into the CLI). */
+export const reach: { status: (() => { state: string; hostname: string | null; why: string | null }) | null } = { status: null };
+
+/** When host mode was turned off from the window while the service runs this server: stop once the window has gone. */
+let leaving: ReturnType<typeof setInterval> | null = null;
+
+/**
+ * Host mode turned off from the window of a server the service runs (`POST /api/host/mode`): the service's file goes
+ * now, so nothing starts Edit at the next login; this server carries on for the open window and stops itself (exit 0,
+ * which neither launchd nor systemd restarts) once the window has been gone a minute with nothing running.
+ */
+function leaveWithWindow(app: App, home: string): void {
+  const one = service(home);
+  if (one === null) return;
+  fs.rmSync(one.file, { force: true });
+  if (one.kind === "systemd") void Bun.spawn(["systemctl", "--user", "disable", `${one.name}.service`], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exited;
+  if (leaving !== null) return;
+  let goneSince: number | null = null;
+  leaving = setInterval(() => {
+    if (hostOn(home)) {
+      // Turned on again meanwhile: stays.
+      clearInterval(leaving!);
+      leaving = null;
+      return;
+    }
+    const idle = !windowFocus.attached() && busy.runningNow(app).length === 0;
+    goneSince = idle ? (goneSince ?? Date.now()) : null;
+    if (goneSince !== null && Date.now() - goneSince >= 60_000) {
+      diag.info("host", "host mode is off and the window has closed: stopping");
+      (control.quit ?? ((code: number) => process.exit(code)))(0, "host mode turned off, window closed");
+    }
+  }, 10_000);
+  leaving.unref?.();
+}
+
+/** `edit host on|off` run as a process of its own (its launchctl and systemctl calls are synchronous). */
+async function runHostCommand(home: string, port: number, what: "on" | "off"): Promise<void> {
+  const program = [fs.realpathSync(process.execPath), ...(compiled() ? [] : [Bun.main])];
+  const child = Bun.spawn([...program, "host", what, "--home", home, "--port", String(port)], { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: process.env });
+  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  if (code !== 0) throw new Error((err.trim() || out.trim() || `edit host ${what} failed (${code})`).split("\n").slice(-1)[0]!);
+}
 
 /** Edit's data folder unless one is given: `~/.edit`. */
 export function defaultHome(): string {
@@ -622,6 +670,8 @@ export function status(app: App): Record<string, unknown> {
     machine: app.machine,
     up_ms: Math.round(diag.uptime()),
     host: hostOn(app.store.home),
+    // Reachable from afar through this computer's tunnel (tunnel.ts), and as what.
+    tunnel: reach.status?.() ?? null,
     // Started by the login service (`edit serve --service`), not a window or a terminal.
     service: process.argv.includes("--service"),
     // How, in full (#99), worked out once: it doesn't change while this server runs.
@@ -718,6 +768,19 @@ function timeLeft(app: App, job: jobs.Job): jobs.Job & { progress?: number; eta_
 export function routes(router: Router<App>): void {
   router
     .get("/api/host/status", ({ app }) => json(status(app)))
+    // The window's "keep running in the background" (see the top): host mode on or off.
+    .post("/api/host/mode", async (context) => {
+      const { on } = await readJson<{ on?: unknown }>(context);
+      if (typeof on !== "boolean") throw bad("on: true or false");
+      const { app } = context;
+      const home = app.store.home;
+      if (service(home) === null) throw bad("Running in the background is for a Mac or Linux.");
+      if (on) await runHostCommand(home, app.port, "on");
+      else if (process.argv.includes("--service")) leaveWithWindow(app, home);
+      else await runHostCommand(home, app.port, "off");
+      diag.info("host", `host mode turned ${on ? "on" : "off"} from the window`);
+      return json({ host: hostOn(home) });
+    })
     .post("/api/host/stop", ({ app }) => {
       // The window goes first (it doesn't start the server again, and quits its own once told), then the server.
       windowFocus.quit();

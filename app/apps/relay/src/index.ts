@@ -14,6 +14,7 @@ import { diarizeJobs, diarizeOn, voicesOf, type DiarizeEnv } from "./diarize_job
 import { google, mayUseDrive } from "./google";
 import { holdsAnyChannel, isAdmin } from "./authz";
 import { machinesRoute, machinesSqlRoute, type MachinesEnv } from "./machines";
+import { devicesRoute, type DevicesEnv } from "./devices";
 import { feedback, type FeedbackEnv } from "./feedback";
 import { backendRoute, backendState } from "./db/backend";
 import { forwardedFunctions } from "./db/forwarded";
@@ -22,6 +23,7 @@ import { ISOLATE_DAILY_SECONDS_PER_CLIENT, ISOLATE_DAILY_SECONDS_TOTAL, ISOLATE_
 
 export { DriveToR2 } from "./jobs";
 export { Machines } from "./machines";
+export { Devices } from "./devices";
 export { Review } from "./feedback";
 export { Backend } from "./db/backend";
 
@@ -67,7 +69,7 @@ declare const FixedLengthStream:{ new(size: number): { readable: ReadableStream<
  * Worker never buffers or parses either (keeps CPU tiny on any plan).
  */
 
-export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv, MachinesEnv, FeedbackEnv {
+export interface Env extends CloudEnv, AuthEnv, JobsEnv, OpenArtEnv, DiarizeEnv, MachinesEnv, FeedbackEnv, DevicesEnv {
   /** The team's Browser Use account (kept for later use; nothing in Edit uses it right now). */
   BROWSER_USE_API_KEY?: string;
   /** Transcription and the existing house voice. */
@@ -216,6 +218,8 @@ export default {
     if (url.pathname.startsWith("/v1/cloud/")) return cloud(request, url, env, ctx);
     // The farm and remote support, as the person asking (machines.ts): calls, and the socket their live answers come on.
     if (url.pathname.startsWith("/v1/machines/")) return machinesRoute(request, url, env);
+    // A person's computers, reached from afar through their own tunnels (devices.ts).
+    if (url.pathname === "/v1/devices" || url.pathname.startsWith("/v1/devices/")) return devicesRoute(request, url, env);
     // The review site's reviews: its Worker's calls and its pages' live sockets (feedback.ts), with its service token.
     if (url.pathname.startsWith("/v1/feedback/")) return feedback(request, url, env);
     // The team's Google Drive, with its sign-in kept here (google.ts): only the calls Edit makes.

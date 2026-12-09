@@ -6314,7 +6314,10 @@ mod tests {
         let (front, chunks) = layout(&two);
         assert!(front, "the index is at the front");
         assert_eq!(chunks.len(), 2, "{chunks:?}");
-        assert!(chunks.iter().all(|&count| (90..200).contains(&count)), "{chunks:?}");
+        assert!(
+            chunks.iter().all(|&count| (90..200).contains(&count)),
+            "{chunks:?}"
+        );
         // Trim exactly the first chunk. Trimming only one cut can move an
         // anchor below MIN_SECONDS and legitimately change later boundaries;
         // which cut is an anchor varies with the source's content key.

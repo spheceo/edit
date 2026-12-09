@@ -116,7 +116,7 @@ export interface Cloudflare {
 }
 
 /** Workers' own fetch, called as a plain function: kept as `cf.fetch` and called as a method, it throws "Illegal invocation". */
-const workersFetch = ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init)) as typeof fetch;
+const workersFetch = ((input: string | URL | Request, init?: RequestInit) => fetch(input, init)) as typeof fetch;
 
 export function cloudflareOf(env: DevicesEnv, fetcher: typeof fetch = workersFetch): Cloudflare | null {
   if (!env.TUNNELS_API_TOKEN || !env.R2_ACCOUNT_ID) return null;

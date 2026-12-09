@@ -5,10 +5,13 @@
 // Watermarks folder on Drive. A channel (channels.ts) is linked to its picture
 // by the picture's Drive id, set on its page by a teacher (Sphe, Nov 16: "it's
 // linked to a channel"), so a renamed channel keeps its logo and nothing here
-// names one. A channel's project offers its channel's logo alone, or nothing
-// when it has none; a project of no channel (V1's, a niche's) still picks from
-// the folder's pictures, each named by the channel linked to it when this
-// person sees that channel, else by its file's name (`SI_watermark.png` → SI).
+// names one. A channel's project starts on its channel's logo and may pick
+// any other (the team, Dec 9: an Inspector Ted edit that's that channel's,
+// "but where we can still select other watermarks"): the other channels' logos
+// at their own looks, then the folder's pictures no channel has; a project of
+// no channel (V1's, a niche's) picks from the folder's pictures, each named by
+// the channel linked to it when this person sees that channel, else by its
+// file's name (`SI_watermark.png` → SI).
 //
 // A channel's logo can also be uploaded on its page (Sphe, Nov 16), kept in
 // Edit's cloud under the channel's key (`edit/channels/<key>/watermark/
@@ -34,7 +37,7 @@
 // reused case's footage. The bounce runs across the whole export, so the
 // logo comes back after a cut-in where it would have been.
 //
-//   GET /api/watermarks?project=   a channel's project: {channel: {key, name}, channels: [its picture] or []};
+//   GET /api/watermarks?project=   a channel's project: {channel: {key, name}, channels: [its own, then the rest], usual};
 //                                  else {channel: null, channels: [{id, code, name}], usual}: the folder's
 //                                  pictures, and the one to start on (`usual`)
 
@@ -303,9 +306,10 @@ export type Offer = { channel: { key: string; name: string } | null; channels: P
 
 /**
  * What a project's Export dialog offers (`given`: the folder's pictures; the
- * channels as last read). A channel's project: its channel's logo alone,
- * named by the channel as it's called now, or nothing when it has none (or
- * its picture left the folder). A project of no channel: every picture, by
+ * channels as last read). A channel's project: its channel's logo first
+ * (what it starts on), named by the channel as it's called now, then the other
+ * channels' logos this person sees and the folder's pictures no channel has
+ * (a logo whose picture left the folder isn't offered). A project of no channel: every picture, by
  * its linked channel's name when this person sees that channel, the one
  * picked most on this computer to start on (`picked`: each project's last),
  * else one linked to a channel.
@@ -315,10 +319,22 @@ export function offerFor(project: { channel?: string | null } | null, given: Cha
   if (project !== null && typeof project.channel === "string" && project.channel !== "") {
     const channel = channelList.channelOf(project);
     if (channel === null) throw bad("Its channel couldn't be read: try again in a moment.");
-    // Its own picture (Drive's, or one uploaded on its page) at its own look, as its exports carry it.
-    const mark = channelList.markFor(channel);
-    const logo = channel.watermarkUpload ? { code: channel.title } : given.find((one) => one.id === channel.watermark);
-    return { channel: { key: channel.key, name: channel.title }, channels: mark === undefined || logo === undefined ? [] : [{ id: mark, code: logo.code, name: channel.title }] };
+    // A channel's picture (Drive's, or one uploaded on its page) at its own look, as its exports carry it; none when
+    // its Drive picture left the folder.
+    const logoOf = (one: channelList.Channel) => {
+      const mark = channelList.markFor(one);
+      const logo = one.watermarkUpload ? { code: one.title } : given.find((picture) => picture.id === one.watermark);
+      return mark === undefined || logo === undefined ? [] : [{ id: mark, code: logo.code, name: one.title }];
+    };
+    const mine = logoOf(channel);
+    const others = channelList
+      .knownChannels()
+      .filter((one) => one.key !== channel.key && !one.archived && one.masked !== true)
+      .flatMap(logoOf)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const linked = new Set(channelList.knownChannels().flatMap((one) => (typeof one.watermark === "string" ? [one.watermark] : [])));
+    const loose = given.filter((one) => !linked.has(one.id)).map((one) => shown(one)).sort((a, b) => a.name.localeCompare(b.name));
+    return { channel: { key: channel.key, name: channel.title }, channels: [...mine, ...others, ...loose], usual: mine[0]?.id ?? null };
   }
   const linked = new Map(channelList.knownChannels().flatMap((one) => (typeof one.watermark === "string" && !one.archived && one.masked !== true ? [[one.watermark, one.title] as const] : [])));
   const named = given.map((one) => shown(one, linked.get(one.id) ?? one.name)).sort((a, b) => a.name.localeCompare(b.name));

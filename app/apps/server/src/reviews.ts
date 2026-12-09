@@ -178,7 +178,8 @@ interface State {
  */
 export function nextWatermark(home: string, project: Pick<Project, "id" | "style" | "channel">, state: State = read(home)): string | undefined {
   const kept = state.shareWatermark?.[project.id];
-  if (kept !== undefined) return kept === "" ? undefined : channels.watermarkFor(project, kept);
+  const ofChannel = typeof project.channel === "string" && project.channel !== "";
+  if (kept !== undefined) return kept === "" || (kept === channels.OWN_MARK && !ofChannel) ? undefined : channels.watermarkFor(project, kept);
   if (typeof project.channel === "string" && project.channel !== "") {
     const channel = channels.channelOf(project);
     return channel === null ? undefined : channels.markFor(channel);
@@ -804,12 +805,15 @@ export async function exportAndShare(app: App, projectId: string, options: Parti
     state.shareOptions = { ...state.shareOptions, [projectId]: settings };
     if (watermark === undefined) return;
     const picked = watermark ?? "";
-    state.shareWatermark = { ...state.shareWatermark, [projectId]: picked };
     const project = live?.project;
+    // A channel's project shared with its channel's own logo keeps "its channel's own", not that picture: a logo
+    // changed or taken off on the channel's page is what its next share carries. Another logo picked stays that one.
+    const own = project !== undefined && picked !== "" && channels.isOwnMark(project, picked);
+    state.shareWatermark = { ...state.shareWatermark, [projectId]: own ? channels.OWN_MARK : picked };
     if (project !== undefined && (typeof project.channel !== "string" || project.channel === "")) state.styleWatermark = { ...state.styleWatermark, [project.style]: picked };
   });
   const kept = read(home).shareWatermark?.[projectId];
-  const mark = live === null ? (kept === "" ? undefined : kept) : await nextWatermarkOf(home, live.project);
+  const mark = live === null ? (kept === "" || kept === channels.OWN_MARK ? undefined : kept) : await nextWatermarkOf(home, live.project);
   return startShare(app, projectId, { export: { options, ...(mark === undefined ? {} : { watermark: mark }) }, ...(replace ? { replace } : {}), ...(note === undefined ? {} : { note }) });
 }
 
@@ -2815,7 +2819,7 @@ export function view(app: App, projectId: string): unknown {
     sharing: now.line,
     share: now.share,
     // The channel whose watermark its shares carry (a picture id in the Watermarks folder), or none.
-    watermark: (live === null ? state.shareWatermark?.[projectId] || undefined : nextWatermark(app.store.home, live.project, state)) ?? null,
+    watermark: (live === null ? (state.shareWatermark?.[projectId] === channels.OWN_MARK ? undefined : state.shareWatermark?.[projectId] || undefined) : nextWatermark(app.store.home, live.project, state)) ?? null,
     review: shared === undefined ? null : { url: shared.url, versions: shared.versions.map((one) => ({ n: one.n, path: one.path })), approved: shared.approved ?? null },
     // What the next share makes (the dialog's button says it): the server's own rule, never worked out again on the page.
     // `unchanged`: the edit is the latest version's still, so a share puts that version up again, never a new one.

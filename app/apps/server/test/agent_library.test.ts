@@ -1394,11 +1394,11 @@ test("a teacher links a channel to its watermark's picture on its page, and take
     expect(mock.cloud.convex.channels[0]).toMatchObject({ watermark: "pic-sc", compilation: true });
     // Read again at the next ask (it was just changed here).
     await channels.refresh();
-    expect(channels.watermarkFor({ channel: "ch-samcompila" }, "pic-si")).toBe("pic-sc");
+    expect(channels.watermarkFor({ channel: "ch-samcompila" }, channels.OWN_MARK)).toBe("pic-sc");
     expect((await ask("PUT", "/api/channels/ch-samcompila", { watermark: 3 })).status).toBe(400);
     expect((await ask("PUT", "/api/channels/ch-samcompila", { watermark: null })).body).toMatchObject({ channel: { watermark: null } });
     await channels.refresh();
-    expect(channels.watermarkFor({ channel: "ch-samcompila" }, "pic-sc")).toBeUndefined();
+    expect(channels.watermarkFor({ channel: "ch-samcompila" }, channels.OWN_MARK)).toBeUndefined();
     // Not a teacher: refused before the cloud is asked.
     accounts.signedInForTests(["edit.bodycam", "channel.ch-samcompila"]);
     expect((await ask("PUT", "/api/channels/ch-samcompila", { watermark: "pic-sc" })).status).toBe(403);

@@ -43,7 +43,7 @@
 //   POST   /api/groups/{key}/move       {item}: a channel's own item moved into the group
 
 import * as addons from "./addons.ts";
-import { HOUSE_LOOK, LOOK_RANGE, markOf, type WatermarkLook } from "@edit/types/watermark";
+import { HOUSE_LOOK, LOOK_RANGE, markOf, readMark, type Picture, type WatermarkLook } from "@edit/types/watermark";
 
 import type { App } from "./app.ts";
 import * as accounts from "./accounts.ts";
@@ -301,17 +301,47 @@ export function markFor(channel: Channel): string | undefined {
   return typeof channel.watermark === "string" && channel.watermark !== "" ? markOf({ kind: "drive", id: channel.watermark }, channel.watermarkLook) : undefined;
 }
 
+/** Whether two marks' pictures are the same picture, whatever their looks. */
+function samePicture(a: Picture, b: Picture): boolean {
+  return a.kind === "drive" ? b.kind === "drive" && a.id === b.id : b.kind === "upload" && a.channel === b.channel && a.sha256 === b.sha256;
+}
+
 /**
- * The watermark a project's exports carry, from the one picked (a mark, or
- * a picture's Drive id; undefined: none): a channel's project its channel's
- * own, at its look, when one is picked and the channel has one, else none (a
- * GTA 6 project was offered Sams Interrogations', Nov 16); a project of no
- * channel, or one whose channel isn't read, the one picked.
+ * What a share of a channel's project keeps when it went with its channel's own logo (reviews.ts `shareWatermark`):
+ * not a mark, so `watermarkFor` reads it as the channel's own as it is then, and a logo changed or taken off on the
+ * channel's page is what the next share carries.
+ */
+export const OWN_MARK = "@channel";
+
+/** Whether `mark` is `project`'s channel's own picture (at any look). */
+export function isOwnMark(project: { channel?: string | null }, mark: string): boolean {
+  const channel = channelOf(project);
+  const own = channel === null ? undefined : markFor(channel);
+  const asked = readMark(mark);
+  const theirs = own === undefined ? null : readMark(own);
+  return asked !== null && theirs !== null && samePicture(theirs.picture, asked.picture);
+}
+
+/**
+ * The watermark a project's exports carry, from the one picked (a mark, or a picture's Drive id; undefined: none).
+ * A channel's project starts on its channel's own (reviews.ts `nextWatermark`) but may carry another (the team, Dec 9:
+ * an Inspector Ted or Sam's Bodycam edit "selected as that channel under the category, but where we can still select
+ * other watermarks"): a picture that is a channel's is drawn at that channel's look as it is now, its own first, so a
+ * look changed on a channel's page reaches the next export; a folder picture of no channel's, as picked. A pick that
+ * isn't a mark at all (`OWN_MARK`) is the channel's own. A project of no channel, or one whose channel isn't read: the
+ * one picked.
  */
 export function watermarkFor(project: { channel?: string | null }, picked: string | undefined): string | undefined {
   const channel = channelOf(project);
   if (channel === null || picked === undefined) return picked;
-  return markFor(channel);
+  const asked = readMark(picked);
+  if (asked === null) return markFor(channel);
+  for (const one of [channel, ...known.filter((other) => other.key !== channel.key)]) {
+    const mark = markFor(one);
+    const theirs = mark === undefined ? null : readMark(mark);
+    if (theirs !== null && samePicture(theirs.picture, asked.picture)) return mark;
+  }
+  return picked;
 }
 
 /** `watermarkFor` with the channels read again first when they're older than 30 s (an export about to start). */

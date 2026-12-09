@@ -90,8 +90,9 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
   const [deleting, setDeleting] = useState<"ask" | "running" | null>(null);
   const mayDelete = useGrants().shares;
   // A channel's watermark on the export (Sphe, Nov 2: "a checkbox to include the watermark and we pick the channel"):
-  // a channel's project offers its channel's logo alone, or nothing when it has none (Sphe, Nov 16: "show watermarks
-  // when available for that specific channel"); a project of no channel picks from the Watermarks folder's pictures.
+  // a channel's project starts on its channel's logo (Sphe, Nov 16: "show watermarks when available for that specific
+  // channel") with the other logos to pick after it, so an Inspector Ted edit of Sam's Bodycam can carry Ted's (the
+  // team, Dec 9); a project of no channel picks from the Watermarks folder's pictures.
   // What's offered and the project's last choice are the server's (channel_marks.ts, review.watermark).
   const [channels, setChannels] = useState<{ id: string; code: string; name: string }[] | null>(null);
   const [usual, setUsual] = useState<string | null>(null);
@@ -259,10 +260,11 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
     if (savedMark !== null) setChannel(savedMark);
   }, [review, savedMark, markTouched]);
   useEffect(() => {
-    // A channel's project: its channel's logo, whatever was picked before.
-    if (own && channels) setChannel(channels[0]?.id ?? null);
-    else if (channel === null && channels && channels.length > 0) setChannel((channels.find((one) => one.id === usual) ?? channels[0]!).id);
-  }, [own, channels, channel, usual]);
+    // Nothing picked yet, or a logo no longer offered: its channel's own, else the first.
+    if (channels && channels.length > 0 && (channel === null || !channels.some((one) => one.id === channel))) setChannel((channels.find((one) => one.id === usual) ?? channels[0]!).id);
+  }, [channels, channel, usual]);
+  // A channel's project with only its own logo to carry: named, with nothing to pick.
+  const onlyOwn = own && channels !== null && channels.length === 1;
 
   // A share that just finished: its link copied, said once.
   const [said, setSaid] = useState<string | null>(null);
@@ -605,7 +607,7 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
             {/* A channel's project whose channel has no watermark: no watermark at all (shown while it's read only if reading it failed). */}
             {(!own || channelsFailed !== null || (channels !== null && channels.length > 0)) && (
               <div className="mt-4 flex items-center gap-3 rounded-[10px] border border-line bg-panel px-3 py-2.5">
-                <label className="flex min-w-0 flex-1 items-center gap-2.5 text-[13px]" title={own ? "The channel’s logo at 10%, moving around the frame like a DVD player’s, over everything" : "A logo from the Watermarks folder at 10%, moving around the frame like a DVD player’s, over everything"}>
+                <label className="flex min-w-0 flex-1 items-center gap-2.5 text-[13px]" title="A logo at 10%, moving around the frame like a DVD player’s, over everything">
                   <input
                     type="checkbox"
                     checked={marked}
@@ -618,11 +620,11 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
                   <span className="min-w-0">
                     <span className="block text-fg">Watermark</span>
                     <span className="block text-[12px] leading-snug text-muted">
-                      {channelsFailed ? "The logos didn’t load. Close this and open it again." : channels === null ? "Loading the logos…" : channels.length === 0 ? "No logos in the Watermarks folder" : own ? `${possessive(channels[0]!.name)} logo at 10%, moving around the frame` : "A logo at 10%, moving around the frame"}
+                      {channelsFailed ? "The logos didn’t load. Close this and open it again." : channels === null ? "Loading the logos…" : channels.length === 0 ? "No logos in the Watermarks folder" : onlyOwn ? `${possessive(channels[0]!.name)} logo at 10%, moving around the frame` : "A logo at 10%, moving around the frame"}
                     </span>
                   </span>
                 </label>
-                {!own && channels && channels.length > 0 && channel !== null && (
+                {!onlyOwn && channels && channels.length > 0 && channel !== null && (
                   <Select
                     value={channel}
                     options={channels.map((one) => ({ value: one.id, label: one.name }))}

@@ -1,8 +1,9 @@
 // A channel's watermark (Sphe, Nov 16: "show watermarks when available for
 // that specific channel"): linked to the channel by its picture's Drive id,
 // never its name. What the Export dialog is offered (GET /api/watermarks), and
-// what an export of a channel's project carries; a project of no channel (V1)
-// keeps the folder's pictures to pick from.
+// what an export of a channel's project carries: its channel's own to start on,
+// any other logo when it's picked (the team, Dec 9); a project of no channel
+// (V1) keeps the folder's pictures to pick from.
 
 import { afterEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
@@ -53,22 +54,25 @@ function home(name: string) {
   return { ...fixture, ask, project };
 }
 
-test("the dialog of a channel's project is offered its channel's logo alone, by the channel's name now; one with none is offered nothing", async () => {
+test("the dialog of a channel's project starts on its channel's logo, by the channel's name now, and offers the other logos after it (Dec 9); one with none starts on none", async () => {
   const { ask, project, cleanup } = home("watermark-offer");
   try {
     channels.useChannelsForTests([SI, GTA, OLD]);
     channelMarks.usePicturesForTests(PICTURES);
     const si = await project("Interrogation", SI.key);
-    expect((await ask("GET", `/api/watermarks?project=${si}`)).body).toEqual({ channel: { key: SI.key, name: "Sam's Interrogations" }, channels: [{ id: "pic-si", code: "SI", name: "Sam's Interrogations" }] });
+    // Its own first, then the folder's pictures no channel has.
+    const loose = [{ id: "pic-ted", code: "InspectorTed", name: "Inspector Ted" }, { id: "pic-sb", code: "SB", name: "SB" }];
+    expect((await ask("GET", `/api/watermarks?project=${si}`)).body).toEqual({ channel: { key: SI.key, name: "Sam's Interrogations" }, channels: [{ id: "pic-si", code: "SI", name: "Sam's Interrogations" }, ...loose], usual: "pic-si" });
     // Renamed: the same logo, under its name now.
     channels.useChannelsForTests([{ ...SI, title: "Sam's Interrogation Room" }, GTA, OLD]);
-    expect((await ask("GET", `/api/watermarks?project=${si}`)).body).toMatchObject({ channels: [{ id: "pic-si", name: "Sam's Interrogation Room" }] });
-    // The GTA 6 project that was offered Sams Interrogations (Nov 16): nothing now; nor a channel from before watermarks.
-    expect((await ask("GET", `/api/watermarks?project=${await project("GTA", GTA.key)}`)).body).toEqual({ channel: { key: GTA.key, name: "GTA 6 Channel" }, channels: [] });
-    expect((await ask("GET", `/api/watermarks?project=${await project("Bodycam", OLD.key)}`)).body).toMatchObject({ channels: [] });
-    // Its picture gone from the folder: nothing, rather than a logo that can't be fetched.
+    expect((await ask("GET", `/api/watermarks?project=${si}`)).body).toMatchObject({ channels: [{ id: "pic-si", name: "Sam's Interrogation Room" }, ...loose] });
+    // The GTA 6 project that was given Sams Interrogations' by itself (Nov 16): it starts on none, with SI's to pick.
+    channels.useChannelsForTests([SI, GTA, OLD]);
+    expect((await ask("GET", `/api/watermarks?project=${await project("GTA", GTA.key)}`)).body).toEqual({ channel: { key: GTA.key, name: "GTA 6 Channel" }, channels: [{ id: "pic-si", code: "SI", name: "Sam's Interrogations" }, ...loose], usual: null });
+    expect((await ask("GET", `/api/watermarks?project=${await project("Bodycam", OLD.key)}`)).body).toMatchObject({ usual: null });
+    // Its picture gone from the folder: not offered, rather than a logo that can't be fetched.
     channelMarks.usePicturesForTests(PICTURES.filter((one) => one.id !== "pic-si"));
-    expect((await ask("GET", `/api/watermarks?project=${si}`)).body).toMatchObject({ channels: [] });
+    expect((await ask("GET", `/api/watermarks?project=${si}`)).body).toMatchObject({ channels: loose, usual: null });
     // A channel this computer can't read is said, not taken for a project of no channel.
     channels.useChannelsForTests([]);
     expect((await ask("GET", `/api/watermarks?project=${si}`)).status).toBe(400);
@@ -105,7 +109,7 @@ test("a V1 dialog starts on the picture picked most on this computer", () => {
   expect(channelMarks.offerFor(null, PICTURES, []).usual).toBe("pic-si");
 });
 
-test("an export of a channel's project carries its channel's logo or none, whatever was sent or kept; V1's the one picked", async () => {
+test("an export of a channel's project carries the logo picked, a channel's at that channel's look now; a share with its own keeps following its channel; V1's the one picked", async () => {
   const { app, ask, project, home: dir, cleanup } = home("watermark-export");
   const asked: (string | undefined)[] = [];
   (app as unknown as { exports: unknown }).exports = { running: () => false, runningFor: () => null, cancel: () => false, start: async (..._args: unknown[]) => (asked.push((_args[5] as { watermark?: string }).watermark), "/tmp/out.mp4") };
@@ -121,17 +125,31 @@ test("an export of a channel's project carries its channel's logo or none, whate
       return asked[0];
     };
     expect(await markOf(si, "pic-si")).toBe("pic-si");
-    // Another channel's logo sent for it: its own goes on instead.
-    expect(await markOf(si, "pic-ted")).toBe("pic-si");
+    // An Inspector Ted edit of that channel with another logo picked (the team, Dec 9): that logo.
+    expect(await markOf(si, "pic-ted")).toBe("pic-ted");
     expect(await markOf(si)).toBeUndefined();
-    expect(await markOf(gta, "pic-si")).toBeUndefined();
+    expect(await markOf(gta, "pic-si")).toBe("pic-si");
     expect(await markOf(v1, "pic-ted")).toBe("pic-ted");
-    // The review's watermark, as the dialog and Home's Share read it: a GTA project's kept Sams Interrogations is none.
-    fs.writeFileSync(nodePath.join(dir, "reviews.json"), JSON.stringify({ cursor: 0, shared: {}, notes: {}, shareWatermark: { [gta]: "pic-si", [si]: "pic-ted", [v1]: "pic-sb" } }));
-    expect(reviews.view(app, gta)).toMatchObject({ watermark: null });
+    // Another channel's logo goes on at that channel's look as it is now, whatever look was sent.
+    const look = { opacity: 0.25, size: 0.1, speed: 0.08, motion: false };
+    channels.useChannelsForTests([{ ...SI, watermarkLook: look }, GTA]);
+    expect(channels.watermarkFor({ channel: GTA.key }, "pic-si")).toBe("pic-si~0.25,0.1,0.08,0");
+    expect(channels.watermarkFor({ channel: SI.key }, "pic-si")).toBe("pic-si~0.25,0.1,0.08,0");
+    channels.useChannelsForTests([SI, GTA]);
+    // The review's watermark, as the dialog and Home's Share read it: what each kept; "its channel's own" follows the channel.
+    fs.writeFileSync(nodePath.join(dir, "reviews.json"), JSON.stringify({ cursor: 0, shared: {}, notes: {}, shareWatermark: { [gta]: "pic-si", [si]: channels.OWN_MARK, [v1]: "pic-sb" } }));
+    expect(reviews.view(app, gta)).toMatchObject({ watermark: "pic-si" });
     expect(reviews.view(app, si)).toMatchObject({ watermark: "pic-si" });
     expect(reviews.view(app, v1)).toMatchObject({ watermark: "pic-sb" });
+    // Its channel's logo taken off its page: its own is none now.
+    channels.useChannelsForTests([{ ...SI, watermark: null }, GTA]);
+    expect(reviews.view(app, si)).toMatchObject({ watermark: null });
     expect(channels.watermarkFor({ channel: SI.key }, undefined)).toBeUndefined();
+    // What a share keeps: its channel's own as "its own", another picked as that one.
+    channels.useChannelsForTests([SI, GTA]);
+    expect(channels.isOwnMark({ channel: SI.key }, "pic-si~0.25,0.1,0.08,0")).toBe(true);
+    expect(channels.isOwnMark({ channel: SI.key }, "pic-ted")).toBe(false);
+    expect(channels.isOwnMark({ channel: GTA.key }, "pic-si")).toBe(false);
   } finally {
     cleanup();
   }
@@ -154,7 +172,10 @@ test("a watermark uploaded on the channel's page, at the channel's own look: off
     expect(channels.markFor({ ...SI, watermarkLook: { opacity: 0.1, size: 0.14, speed: 0.04, motion: true } })).toBe("pic-si");
     expect(channels.markFor({ ...SI, watermarkLook: look })).toBe("pic-si~0.25,0.1,0.08,0");
     const id = await project("Compilation", UP.key);
-    expect((await ask("GET", `/api/watermarks?project=${id}`)).body).toEqual({ channel: { key: UP.key, name: "Cuffed & Caught" }, channels: [{ id: mark, code: "Cuffed & Caught", name: "Cuffed & Caught" }] });
+    const offered = (await ask("GET", `/api/watermarks?project=${id}`)).body as { channels: { id: string; code: string; name: string }[]; usual: string };
+    expect(offered).toMatchObject({ channel: { key: UP.key, name: "Cuffed & Caught" }, usual: mark });
+    expect(offered.channels[0]).toEqual({ id: mark, code: "Cuffed & Caught", name: "Cuffed & Caught" });
+    expect(offered.channels.map((one) => one.id)).toEqual([mark, "pic-si", "pic-ted", "pic-sb"]);
     expect((await ask("POST", `/api/projects/${id}/export`, { drive: false, keepLocal: true, watermark: mark })).status).toBe(200);
     expect(asked).toEqual([mark]);
     const { readMark } = await import("@edit/types/watermark");

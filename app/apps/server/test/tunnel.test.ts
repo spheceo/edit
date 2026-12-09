@@ -11,7 +11,11 @@ import * as accounts from "../src/accounts.ts";
 import { holder } from "../src/awake.ts";
 import { door, holdLock, lockFile, rankOf, resetForTests, trustForTests } from "../src/tunnel.ts";
 
-afterEach(() => resetForTests());
+// The door test signs a person in; every file after this one in the same run must start signed out again.
+afterEach(() => {
+  resetForTests();
+  accounts.resetForTests();
+});
 
 /** Cloudflare's API as the relay uses it, in memory: tunnels, their ingress, DNS records, and calls made. */
 function fakeCloudflare() {

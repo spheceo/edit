@@ -10,6 +10,12 @@
 // Two on an 8 GB laptop, four on a 16 GB machine, six on a 32 GB workstation,
 // eight at most; cores bound it the same way. Extras wait, and the wait says
 // which browsers it ends behind.
+//
+// Two things kept that wait from being for ever (Dec 9: a 2-browser Mac, CI's,
+// sat an hour): a render's pages past its first are spares, opened only on a
+// free lease (`tryBrowser`), so a render never waits on its own pages; and a
+// wait asks whoever keeps idle browsers warm (`whenWaited`: effects' looks,
+// kept five minutes) to close them now, so their leases come back.
 
 import * as os from "node:os";
 
@@ -41,6 +47,22 @@ const waiting: Waiting[] = [];
 let nextId = 0;
 let budgetHook = browserBudget;
 let nowHook = () => Date.now();
+const reclaimers: (() => void)[] = [];
+
+/** `close` closes idle browsers its owner keeps warm; called whenever something has to wait for a lease. */
+export function whenWaited(close: () => void): void {
+  reclaimers.push(close);
+}
+
+function reclaim(): void {
+  for (const close of reclaimers) {
+    try {
+      close();
+    } catch {
+      // One owner's trouble doesn't keep another's browsers.
+    }
+  }
+}
 
 function capacity(): number {
   return Math.max(1, budgetHook());
@@ -89,6 +111,7 @@ export function takeBrowser(what: string): Promise<BrowserLease> {
   return trace.wait(`the machine's browser budget (${words()}); it starts as one of those browsers ends`, () =>
     new Promise<BrowserLease>((grant) => {
       waiting.push({ what, since: nowHook(), grant });
+      reclaim();
     }),
   );
 }

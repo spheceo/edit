@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
-import { takeBrowser, type BrowserLease } from "./browser_slots.ts";
+import { takeBrowser, tryBrowser, type BrowserLease } from "./browser_slots.ts";
 import * as diag from "./diag.ts";
 import * as frameCapture from "./frame_capture.ts";
 import * as gpuCard from "./gpu.ts";
@@ -51,6 +51,8 @@ export interface Opening {
   webkit?: boolean;
   /** Another process draws from the page too (a render's frames, frame_capture.ts): its Chrome gets a relay, and the page a `target`. */
   shared?: boolean;
+  /** Opened only if the machine's browser budget has room now (a render's pages past its first), else `NoSpareBrowser`. */
+  spare?: boolean;
   /** The machine-wide browser lease `open` took (internal; webkit_page.ts releases it as its helper ends). */
   browserLease?: BrowserLease;
 }
@@ -492,11 +494,15 @@ function relayCommand(socket: string): string[] {
   return [...(compiled ? [process.execPath, "capture-frames"] : [process.execPath, join(import.meta.dir, "frame_capture.ts")]), "relay", socket];
 }
 
+/** A spare page asked for (`spare`) with the machine's browsers all in use: not an error, just no more pages. */
+export class NoSpareBrowser extends Error {}
+
 /** A Chrome with one blank page, ready for commands. */
 export async function open(given: Opening): Promise<Page> {
   // Every browser tree counts against the machine's one budget first (#94). The lease is released by the browser's
   // exit path below (or WebKit's), never merely by a caller remembering to close its page.
-  const lease = await takeBrowser(given.what);
+  const lease = given.spare === true ? tryBrowser(given.what) : await takeBrowser(given.what);
+  if (lease === null) throw new NoSpareBrowser(`${given.what}: the machine's browsers are all in use`);
   const opening: Opening = { ...given, browserLease: lease };
   try {
     // Linux's WebKit draws on the card whatever it's asked: only with a slot of the machine's (gpu.ts), else in Chrome,

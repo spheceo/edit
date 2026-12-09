@@ -67,6 +67,7 @@ import os from "node:os";
 import { join, sep } from "node:path";
 import type { App } from "./app.ts";
 import * as devtools from "./chrome_devtools.ts";
+import { whenWaited } from "./browser_slots.ts";
 import * as webkit from "./webkit_page.ts";
 import * as frameCapture from "./frame_capture.ts";
 import * as diag from "./diag.ts";
@@ -906,6 +907,10 @@ memory.whenShort("effects' kept Chromes", () => {
   const idle = kept.filter((slot) => slot.busy === 0);
   for (const slot of idle) close(slot);
   return idle.length > 0;
+});
+// Something waits on the machine's browser budget: the kept Chromes nothing is using give their leases back now.
+whenWaited(() => {
+  for (const slot of kept.filter((one) => one.busy === 0)) close(slot);
 });
 
 /** Opens `slot`'s Chrome at this size, its page and the screen's interval there. */
@@ -3791,8 +3796,10 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
           for (let at = 0; at < pages; at++) {
             checkStop();
             try {
-              opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: !(process.platform === "linux" && softwareDraws(folder(app.store, id, name), map)), what: "Rendering an effect", below: true, shared: true, webkit: !chromeOnly }));
+              opened.push(await devtools.open({ profile: RENDER_PROFILE, width: frame.width, height: frame.height, gpu: !(process.platform === "linux" && softwareDraws(folder(app.store, id, name), map)), what: "Rendering an effect", below: true, shared: true, webkit: !chromeOnly, spare: at > 0 }));
             } catch (error) {
+              // Its pages past the first only while the machine has browsers to spare: it goes on in those it has.
+              if (error instanceof devtools.NoSpareBrowser) break;
               // One page at least: the render goes on with those that opened, its frames kept (#93: a second Chrome that
               // didn't start failed the whole try).
               if (opened.length === 0) throw error;

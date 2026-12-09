@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 
-import { browserBudget, browserUse, resetBrowserSlots, takeBrowser, tryBrowser, watchBrowser } from "../src/browser_slots.ts";
+import { browserBudget, browserUse, resetBrowserSlots, takeBrowser, tryBrowser, watchBrowser, whenWaited } from "../src/browser_slots.ts";
 
 afterEach(() => resetBrowserSlots());
 
@@ -51,4 +51,25 @@ test("leases release once even when both the caller and the browser exit path re
   expect(browserUse().active.map((one) => one.what)).toEqual(["two"]);
   second.release();
   expect(browserUse().active).toEqual([]);
+});
+
+test("a wait never outlasts idle browsers kept warm: a wait asks their owner to close them, and a render's spare pages never wait (Dec 9: a 2-browser Mac sat an hour)", async () => {
+  resetBrowserSlots({ budget: () => 2 });
+  // Two kept looks, idle: their Chromes close when asked, and their exits give the leases back.
+  const idle = [await takeBrowser("Looking at an effect"), await takeBrowser("Looking at an effect")];
+  let asked = 0;
+  whenWaited(() => {
+    asked += 1;
+    for (const one of idle.splice(0)) one.release();
+  });
+  // A render's first page waits, and is let in as the idle looks go.
+  const first = await takeBrowser("Rendering an effect");
+  expect(asked).toBe(1);
+  // Its second, a spare: there's room for it now; a third isn't, and it never waits on its own pages.
+  const second = tryBrowser("Rendering an effect");
+  expect(second).not.toBeNull();
+  expect(tryBrowser("Rendering an effect")).toBeNull();
+  expect(browserUse().waiting).toEqual([]);
+  first.release();
+  second!.release();
 });

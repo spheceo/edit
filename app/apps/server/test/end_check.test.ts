@@ -266,7 +266,8 @@ describe("on a channel that sets it", () => {
       await Bun.sleep(100);
       expect(heard).toEqual([]);
       expect(await until(() => heard.length > 0)).toBe(true);
-      expect(linesOf(on.app, id)).toEqual([]);
+      // Its line goes as the check ends; told and cleared are a moment apart on a slow Mac.
+      expect(await until(() => linesOf(on.app, id).length === 0)).toBe(true);
       expect(heard.map((one) => one.notice.title)).toEqual(["Changes are done"]);
     } finally {
       on.cleanup();

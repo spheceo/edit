@@ -17,6 +17,11 @@
 //     Claude as exact replacements in its code (never the code itself), and rendered as any effect is; its clips play
 //     that render in the language. Made from one version of the effect's code (its render's key): a change to the
 //     effect makes the copy again. Rendered as the language is made, so an English export never waits for them;
+//   - every earlier video of the team's that the edit plays (Dec 9: Rookie Cop's last 72 minutes are "Cops Discover
+//     Fellow Officer…", downloaded from YouTube as `<its title> [<id>].mp4`), found by its title as one project's name:
+//     that project is made in the language too, exported from its start to as far as this edit plays it, and the
+//     clips play that export. Only a file as long as its project's edit (the same cut) is taken; one whose project
+//     changes later isn't followed until the clip changes;
 //   - the footage keeps its own sound, and nothing moves on the timeline.
 //
 // Only what isn't up to date is done again (`untranslated`): a clip whose words changed since, or a clip added. So
@@ -35,12 +40,14 @@ import { FRAME_SCALE } from "./desktop_screen.ts";
 import * as effects from "./effects.ts";
 import { copyFile, ioMessage } from "./files.ts";
 import { importPaths } from "./import.ts";
-import type { Clip, Project } from "./model.ts";
+import type { Clip, Media, Project } from "./model.ts";
 import { registerTool, text } from "./mcp/registry.ts";
 import { native, type WindowWords } from "./native/index.ts";
-import { fileName, join } from "./paths.ts";
-import { clipOf, fps as fpsOf, mediaOf } from "./project.ts";
+import { fileName, isFile, join } from "./paths.ts";
+import { safeName } from "./library.ts";
+import { clipOf, duration, fps as fpsOf, mediaOf } from "./project.ts";
 import { round, trim } from "./rust.ts";
+import * as seams from "./seams.ts";
 import { speakIn, type VoiceProject } from "./voice.ts";
 import * as claude from "./writer/claude.ts";
 
@@ -59,6 +66,8 @@ export interface Translated {
   windows: number;
   /** Coded effects' clips playing a render in the language (or with no words to put in it). */
   effects: number;
+  /** Clips of the team's earlier videos playing that video's own edit in the language. */
+  earlier: number;
   cut_ins: number;
   /** Cut-ins whose take plays outside 0.85–1.2× (fitted anyway). */
   tight: { cut_in: number; speed: number }[];
@@ -130,13 +139,14 @@ async function translateNow(app: App, id: string, code: string, signal?: AbortSi
   const narrated = new Set(narration(project).map((one) => one.clip.id));
   const texts = untranslated(project, code, (clip) => clip.type === "text");
   const lines = narration(project).filter((one) => untranslated(project, code, (clip) => clip.id === one.clip.id).length > 0);
-  const report: Translated = { language: code, texts: 0, windows: 0, effects: 0, cut_ins: 0, tight: [], left: [] };
+  const report: Translated = { language: code, texts: 0, windows: 0, effects: 0, earlier: 0, cut_ins: 0, tight: [], left: [] };
   diag.info("languages", `${project.name}: ${languageName(code)}: ${texts.length} on-screen words and ${lines.length} cut-ins to translate`);
 
   const words = await diag.timeAsync("languages", `translate ${texts.length} on-screen words into ${code}`, () => onScreen(code, texts, signal));
   report.texts = await keep(app, id, code, words);
   report.windows = await keep(app, id, code, await diag.timeAsync("languages", `draw desktop windows in ${code}`, () => windows(app, project, code, signal)));
   report.effects = await keep(app, id, code, await diag.timeAsync("languages", `coded effects in ${code}`, () => codedEffects(app, project, code, report.left, signal)));
+  report.earlier = await keep(app, id, code, await diag.timeAsync("languages", `earlier videos in ${code}`, () => earlierVideos(app, project, code, report.left, signal)));
 
   const done = async (line: Spoken) => {
     if ("left" in line) {
@@ -448,6 +458,92 @@ async function effectIn(app: App, id: string, name: string, code: string, signal
   return media;
 }
 
+/** The title a video file carries: its name less its extension, and a YouTube download's ` [<id>]`. */
+export function titleOf(file: string): string {
+  return trim(file.replace(/\.[a-z0-9]{2,4}$/iu, "").replace(/\s*\[[\w-]{11}\]$/u, ""));
+}
+
+/** How long an earlier video's export in a language may take (two hours of edit took 25 minutes here). */
+const EARLIER_EXPORT_MS = 3 * 60 * 60_000;
+
+/** The team's earlier videos the edit plays, in the language (see the top). Projects are listed once, and only when a clip may be one. */
+async function earlierVideos(app: App, project: Project, code: string, left: string[], signal?: AbortSignal): Promise<Map<string, InLanguage>> {
+  const language = project.languages?.[code];
+  const byMedia = new Map<string, Extract<Clip, { type: "video" }>[]>();
+  for (const clip of project.clips) {
+    if (clip.type !== "video") continue;
+    const media = mediaOf(project, clip.media);
+    if (media === undefined || media.kind !== "video" || typeof media.effect === "string" || upToDate(clip, language?.clips[clip.id], media)) continue;
+    // Only a file that names something: a camera's file or a clip id isn't a title.
+    if (!/\s/u.test(titleOf(media.name))) continue;
+    byMedia.set(media.id, [...(byMedia.get(media.id) ?? []), clip]);
+  }
+  if (byMedia.size === 0) return new Map();
+  const host = await import("./host.ts");
+  const named = new Map<string, string[]>();
+  for (const row of await host.projects(app, false)) {
+    if (row.id === project.id) continue;
+    named.set(row.name, [...(named.get(row.name) ?? []), row.id]);
+  }
+  const entries = new Map<string, InLanguage>();
+  for (const [mediaId, clips] of byMedia) {
+    const media = mediaOf(project, mediaId)!;
+    const title = titleOf(media.name);
+    const ids = named.get(title) ?? [];
+    if (ids.length === 0) continue;
+    if (ids.length > 1) {
+      left.push(`"${title}" stays in English: ${ids.length} projects have that name`);
+      continue;
+    }
+    try {
+      const made = await earlierIn(app, project, ids[0]!, media, clips, code, signal);
+      for (const clip of clips) entries.set(clip.id, { from: clip.media, media: made });
+    } catch (error) {
+      if (signal?.aborted === true) throw error;
+      left.push(`"${title}" stays in English: ${diag.messageOf(error)}`);
+    }
+  }
+  return entries;
+}
+
+/** Project `other` made in `code` and exported from its start to as far as `clips` play it; the export's media in `project`. */
+async function earlierIn(app: App, project: Project, other: string, media: Media, clips: Extract<Clip, { type: "video" }>[], code: string, signal?: AbortSignal): Promise<string> {
+  const cloudProjects = await import("./cloud_projects.ts");
+  if (app.store.get(other) === null) await cloudProjects.fetchHere(app, other);
+  const theirs = app.store.get(other)?.project;
+  if (theirs === undefined) throw new Error("its project isn't here or in the cloud");
+  const rate = fpsOf(theirs);
+  const length = duration(theirs) / rate;
+  // The same cut: a file a few frames off its edit (an encoder's padding) is; one a minute off isn't.
+  if (Math.abs(length - media.duration) > 2) throw new Error(`its file is ${round(media.duration)} s and its project's edit ${round(length)} s, not the same cut`);
+  await translate(app, other, code, signal);
+  const fps = fpsOf(project);
+  const seconds = Math.max(...clips.map((clip) => clip.source_in + (clip.duration / fps) * clip.speed));
+  const end = Math.min(duration(theirs), Math.ceil(seconds * rate) + Math.round(rate));
+  const folder = join(app.store.uploadsDir(project.id), "languages");
+  const output = join(folder, `${safeName(titleOf(media.name))} (${code}, ${end}).mp4`);
+  if (!isFile(output)) {
+    fs.mkdirSync(folder, { recursive: true });
+    const range: [number, number] = [0, end];
+    await seams.broll.waitForMaps(app, other, RENDERS_WAIT_MS, signal, range);
+    const live = app.store.get(other)!.project;
+    const options = { ...app.native.exportDefaults(), range, chapters: [] };
+    const started = await app.exports.start(app.store, app.library, live, options, output, { keepLocal: true, stretch: true, language: code });
+    const until = Date.now() + EARLIER_EXPORT_MS;
+    while ((app.exports.runningFor?.(other) ?? null) !== null) {
+      if (signal?.aborted === true) throw new Error("stopped");
+      if (Date.now() > until) throw new Error("its export took over three hours");
+      await Bun.sleep(5_000);
+    }
+    if (!isFile(started)) throw new Error(`its export didn't finish: ${app.exports.activity?.().find((one) => one.id === other && one.state === "failed")?.error ?? "see the log"}`);
+    if (started !== output) fs.renameSync(started, output);
+  }
+  const [, added] = await importPaths(app, project.id, [output], false, "agent");
+  const made = added[0] ?? app.store.get(project.id)?.project.media.find((one) => one.path === output)?.id;
+  if (made === undefined) throw new Error("its export couldn't be added to the edit");
+  return made;
+}
+
 /** New words' times over where the old words fell: the first word where the first was, the last where the last was, each after by its length. */
 export function spread(times: number[], words: string): number[] {
   const parts = words.split(/\s+/).filter((part) => part !== "");
@@ -580,7 +676,7 @@ async function speakLine(app: App, project: Project, voice: VoiceProject, cutIn:
 
 /** A line of what `translate` did, for the agent and the command. */
 export function said(report: Translated): string {
-  const windows = `${report.windows > 0 ? `, ${report.windows} desktop window(s)` : ""}${report.effects > 0 ? `, ${report.effects} effect clip(s)` : ""}`;
+  const windows = `${report.windows > 0 ? `, ${report.windows} desktop window(s)` : ""}${report.effects > 0 ? `, ${report.effects} effect clip(s)` : ""}${report.earlier > 0 ? `, ${report.earlier} clip(s) of an earlier video` : ""}`;
   const parts = [`${languageName(report.language)}: ${report.texts} on-screen words${windows} and ${report.cut_ins} cut-ins translated`];
   if (report.tight.length > 0) parts.push(`fitted tight: ${report.tight.map((one) => `cut-in ${one.cut_in} at ${one.speed}×`).join(", ")}`);
   if (report.left.length > 0) parts.push(`left as they are: ${report.left.join("; ")}`);

@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
 
-import { spread } from "../src/languages.ts";
+import { spread, titleOf } from "../src/languages.ts";
 import type { Clip, Media, Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
 import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
@@ -106,4 +106,11 @@ test("a review version's languages' files are its own keys (cleaned up with it)"
     "languages.es.key": "edit/reviews/p1/e1/es/review.mp4",
     "languages.es.transcriptKey": "edit/reviews/p1/e1/es/transcript.json",
   });
+});
+
+test("an earlier video's file says its project's name: a YouTube download's id and the extension aren't the title", () => {
+  expect(titleOf("Cops Discover Fellow Officer Using His Badge To Prey On Women While On Duty [JVV97KhzkdY].mp4")).toBe("Cops Discover Fellow Officer Using His Badge To Prey On Women While On Duty");
+  expect(titleOf("Mom Leaves 5 Kids [a-b_c123456].webm")).toBe("Mom Leaves 5 Kids");
+  // Brackets that aren't a YouTube id stay.
+  expect(titleOf("Interview [part 2].mov")).toBe("Interview [part 2]");
 });

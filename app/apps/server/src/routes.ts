@@ -19,7 +19,7 @@ import * as youtube from "./youtube.ts";
 import * as youtubeSignIn from "./youtube_signin.ts";
 import * as problemReports from "./problem_reports.ts";
 import * as remoteControl from "./remote_control.ts";
-import { cloudKeyFor, deleteExport, exportCloudKey, listExports } from "./exports.ts";
+import { cloudKeyFor, deleteExport, exportCloudKey, listExports, recordOf } from "./exports.ts";
 import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as localPreviews from "./local_previews.ts";
@@ -213,6 +213,7 @@ export function buildRouter(): Router<App> {
     .post("/api/projects/{id}/export/retry", retryExport)
     .get("/api/projects/{id}/exports", projectExports)
     .get("/api/projects/{id}/exports/cloud", exportInCloud)
+    .get("/api/projects/{id}/exports/file", projectExportFile)
     // Problem reports (problem_reports.ts): the Macs' own and the agent's, pulled by an admin.
     // Every Mac's latest report (problem_reports.latest), whether it's on or not.
     .get("/api/reports/latest", async ({ app }) => {
@@ -1072,9 +1073,12 @@ async function framesToFolder(context: Context): Promise<Response> {
  * size; 404 until it's there.
  */
 async function exportInCloud(context: Context): Promise<Response> {
-  const name = fileName(requiredQuery(context, "name"));
-  if (name === null || name === "") throw bad("name: the export's file name");
-  const key = exportCloudKey(context.params.id!, name);
+  // By its path (`path=`): the key its record names (a review's copy too), else where an export of that name goes.
+  const path = context.url.searchParams.get("path");
+  const record = path === null ? undefined : listExports(context.app.store.home, context.params.id!).find((one) => one.path === path);
+  const name = fileName(path ?? requiredQuery(context, "name"));
+  if (name === null || name === "") throw bad("name: the export's file name, or path: its path");
+  const key = record?.cloudKey ?? exportCloudKey(context.params.id!, name);
   const there = await cloud.head(key).catch(() => null);
   if (there === null) throw notFound(`${name} isn't in the cloud yet`);
   return json({ url: await cloud.presign(key, "GET"), bytes: there.size });
@@ -1299,9 +1303,41 @@ async function retryExport({ app, params }: Context): Promise<Response> {
   return whenReady(app, id, held!.output, { options: held!.options, output: held!.output, extra: held!.extra });
 }
 
-/** The project's exports, newest first (this machine's: each downloads from Edit, on the Mac or over Tailscale). */
+/**
+ * The project's exports, newest first (this machine's: each downloads from Edit, on the Mac or over Tailscale), each
+ * with `on_disk` (its file is here now) and `version` (the review version made from it, or null), so a phone needn't
+ * work either out.
+ */
+function exportsOf(app: Context["app"], id: string): unknown[] {
+  const versions = reviews.versionsByPath(app.store.home, id);
+  return listExports(app.store.home, id).map((record) => ({ ...record, on_disk: !record.missing && isFile(record.path), version: versions.get(record.path) ?? null }));
+}
+
 function projectExports({ app, params }: Context): Response {
-  return json(listExports(app.store.home, params.id!));
+  return json(exportsOf(app, params.id!));
+}
+
+/**
+ * One of the project's exports by its path, any it lists: its file with byte ranges (a phone's AVPlayer streams it
+ * through the tunnel), or, archived after upload, a redirect to its cloud copy.
+ */
+async function projectExportFile(context: Context): Promise<Response> {
+  const path = requiredQuery(context, "path");
+  const record = listExports(context.app.store.home, context.params.id!).find((one) => one.path === path);
+  if (record === undefined) throw notFound("not one of this project's exports");
+  return exportFile(context, path, record.cloudKey ?? null, "inline");
+}
+
+/** An export's file (ranges, as named), else its cloud copy's link. */
+async function exportFile(context: Context, path: string, cloudKey: string | null, disposition: "inline" | "attachment"): Promise<Response> {
+  if (!isFile(path)) {
+    if (cloudKey !== null) return Response.redirect(await cloud.presign(cloudKey, "GET"), 302);
+    throw notFound("its file isn't on this computer, and it has no cloud copy");
+  }
+  const name = fileName(path)?.replaceAll('"', "'") ?? "export";
+  const response = serveFile(context.request, path);
+  response.headers.set("content-disposition", `${disposition}; filename="${name}"`);
+  return response;
 }
 
 /** Deletes one of the project's exports (its file and its place on the list). */
@@ -1313,7 +1349,7 @@ async function deleteProjectExport(context: Context): Promise<Response> {
   } catch (error) {
     throw bad(diag.messageOf(error));
   }
-  return json(listExports(context.app.store.home, context.params.id!));
+  return json(exportsOf(context.app, context.params.id!));
 }
 
 /** Saves the exports folder. Future exports go there. */
@@ -1329,19 +1365,11 @@ async function setExportFolder(context: Context): Promise<Response> {
   }
 }
 
-/** A finished export, downloaded to the device the editor is open on. */
+/** A finished export, downloaded to the device the editor is open on: one of this session's, or any project lists. */
 async function exportedFile(context: Context): Promise<Response> {
   const path = requiredQuery(context, "path");
-  if (!context.app.exports.exported(path)) throw notFound("not an export from this session");
-  const name = fileName(path)?.replaceAll('"', "'") ?? "export";
-  if (!isFile(path)) {
-    // Archived after upload: hand out the verified cloud copy instead.
-    const key = cloudKeyFor(context.app.store.home, path);
-    if (key !== null) return Response.redirect(await cloud.presign(key, "GET"), 302);
-    throw notFound("not an export from this session");
-  }
-  const response = serveFile(context.request, path);
-  response.headers.set("content-disposition", `attachment; filename="${name}"`);
-  return response;
+  if (recordOf(context.app.store.home, path) === null && !context.app.exports.exported(path)) throw notFound("not one of Edit's exports");
+  // Archived after upload: the verified cloud copy instead.
+  return exportFile(context, path, cloudKeyFor(context.app.store.home, path), "attachment");
 }
 

@@ -1374,6 +1374,21 @@ function writeRecords(home: string, records: Record<string, ExportRecord[]>): vo
   writeAtomic(recordsFile(home), JSON.stringify(records, null, 1));
 }
 
+/**
+ * Told a project's export list changed (one listed, archived or deleted; a share made a review version of one): the
+ * server says `{type: "exports", id}` to every page and phone listening (serve.ts), so an exports sheet follows live.
+ */
+export const exportsChanged = { hear: (_id: string): void => {} };
+
+/** The record of `path` among any project's exports, and whose it is. */
+export function recordOf(home: string, path: string): { project: string; record: ExportRecord } | null {
+  for (const [project, own] of Object.entries(readRecords(home))) {
+    const record = own.find((one) => one.path === path);
+    if (record !== undefined) return { project, record };
+  }
+  return null;
+}
+
 /** Project `id`'s exports, newest first, each saying whether its file is still there. */
 export function listExports(home: string, id: string): (ExportRecord & { missing: boolean })[] {
   return [...(readRecords(home)[id] ?? [])]
@@ -1391,6 +1406,7 @@ function remember(home: string, id: string, record: ExportRecord): void {
   const kept = new Set([...whole.slice(Math.max(whole.length - KEEP_LISTED, 0)), ...parts.slice(Math.max(parts.length - KEEP_PARTS, 0))]);
   records[id] = own.filter((one) => kept.has(one));
   writeRecords(home, records);
+  exportsChanged.hear(id);
 }
 
 /** Lists a file made of exports (marked stretches joined, ranges.ts), so it's downloaded and shown as one. */
@@ -1566,6 +1582,7 @@ export function deleteExport(home: string, id: string, path: string): void {
   }
   records[id] = own.filter((record) => record.path !== path);
   writeRecords(home, records);
+  exportsChanged.hear(id);
   diag.info("export", `${id}: deleted the export ${path}`);
 }
 

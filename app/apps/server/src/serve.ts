@@ -38,7 +38,7 @@ import * as logShip from "./log_ship.ts";
 import { agentHooks } from "./agent.ts";
 import * as scriptSync from "./script_sync.ts";
 import { registerEditingTools } from "./edit_tools.ts";
-import { archiveGoing, archiveJob, dropLeftSnapshot, ExportRegistry, room as exportRoom, resumeSnapshot, type ExportRecord, type StartExtra } from "./exports.ts";
+import { archiveGoing, archiveJob, exportsChanged, dropLeftSnapshot, ExportRegistry, room as exportRoom, resumeSnapshot, type ExportRecord, type StartExtra } from "./exports.ts";
 import * as encoder from "./encoder.ts";
 import * as hostMode from "./host.ts";
 import * as tunnel from "./tunnel.ts";
@@ -578,6 +578,8 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     if (!trials) optional("retry after update", () => retryAfterUpdate.start(app));
     // Smooth playback: the open edit rendered small in the background, out of the way of exports.
     optional("playback", () => playbackRender.start(app));
+    // An exports sheet (the page's, the phone's) follows its project's exports live.
+    exportsChanged.hear = (id) => app.store.emit({ type: "exports", id });
     optional("stereo pass", () => stereoPass.start(app));
     // Footage cut in past what its clean covered (clean.ts `follow`).
     optional("clean follow", () => clean.follow(app));

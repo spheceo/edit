@@ -48,7 +48,7 @@ import { DEFAULT_RELAY, url as relayUrl } from "./relay.ts";
 import { ApiError } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
 import * as busy from "./busy.ts";
-import { archiveAgain, archiveGoing, chunkFolder, copiedBack, clipMap, cloudKeyFor, deleteExport, exportCloudKey, heldByReview, heldUnder, lastChunks, listExports, mapFile, optionsKey, ownArchive, repointHeld, timelineHash, wakeBehindShare, withExport, withWatermarkKey } from "./exports.ts";
+import { exportsChanged, archiveAgain, archiveGoing, chunkFolder, copiedBack, clipMap, cloudKeyFor, deleteExport, exportCloudKey, heldByReview, heldUnder, lastChunks, listExports, mapFile, optionsKey, ownArchive, repointHeld, timelineHash, wakeBehindShare, withExport, withWatermarkKey } from "./exports.ts";
 import { shareLine } from "./export_prep.ts";
 import * as speeds from "./export_speeds.ts";
 import * as effects from "./effects.ts";
@@ -1363,6 +1363,7 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       versions.push({ n: answer.version, timeline, made: madeOf, path: chosen.path, fps, durationMs, clips });
       state.shared[projectId] = { reviewId: answer.reviewId, url: answer.url, versions };
     });
+    exportsChanged.hear(projectId);
     diag.info("review", `${live.project.name}: ${unchanged ? `the edit hasn't changed since v${answer.version}, so it's still v${answer.version}` : `shared v${answer.version}`} at ${answer.url}`);
     return published(answer.version, answer.url, carries, unchanged);
   });
@@ -2833,6 +2834,8 @@ export function view(app: App, projectId: string): unknown {
         author: note.author,
         text: note.text,
         status: note.status,
+        // Done on the review: a count of open notes needn't read `status`'s words.
+        resolved: note.status === "done",
         reply_to: note.parentId,
         from_app: note.fromApp === true,
         frame,
@@ -2842,6 +2845,13 @@ export function view(app: App, projectId: string): unknown {
       };
     }),
   };
+}
+
+/** The review version made from each of `projectId`'s export files, by the file's path. */
+export function versionsByPath(home: string, projectId: string): Map<string, number> {
+  const found = new Map<string, number>();
+  for (const one of read(home).shared[projectId]?.versions ?? []) if (one.path !== "") found.set(one.path, Math.max(one.n, found.get(one.path) ?? 0));
+  return found;
 }
 
 /** A fix's stretches on the timeline now: its clips where they are (they move with later edits), else where they were. */

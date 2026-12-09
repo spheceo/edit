@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 
 import { Effect } from "effect";
-import { inLanguage } from "@edit/types/languages";
+import { inLanguage, ORIGINAL } from "@edit/types/languages";
 
 import * as cloud from "./cloud.ts";
 import * as diag from "./diag.ts";
@@ -126,6 +126,8 @@ interface Running {
   snapshot: string | null;
   /** What it exports, as `timelineHash`. */
   timeline: string;
+  /** The language it's the edit in, when not the edit's own (languages.ts). */
+  language?: string;
   /** The options it exports with, as JSON with sorted keys (and its watermark: `withWatermarkKey`). */
   options: string;
   /** The edit's picture clips, for the review's clip map: the watermark's own isn't one. */
@@ -248,6 +250,8 @@ export interface ExportRecord {
   timeline?: string;
   /** R2 key of the verified cloud copy, when the local file was deleted after upload. */
   cloudKey?: string;
+  /** The language it's the edit in, when not the edit's own (languages.ts): a share of the edit takes only its own. */
+  language?: string;
 }
 
 /** The R2 key an export of `project` named `name` is archived under. */
@@ -2225,7 +2229,7 @@ export class ExportRegistry implements seams.Exports {
     const beats = extra.stretch === true ? extra.beats : key;
     const note = extra.note || undefined;
     span.set({ bytes_expected: size });
-    const running: Running = { span, output: path, name: project.name, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), ...(extra.stitch === true ? { stitch: true } : {}), bytes: size, review, restore: sizes.restore, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), frames: Math.max(plan.end - plan.start, 0), cost: Math.max(plan.end - plan.start, 1) * Math.max(plan.width, 1) * Math.max(plan.height, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
+    const running: Running = { span, output: path, name: project.name, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), ...(extra.language === undefined || extra.language === ORIGINAL ? {} : { language: extra.language }), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), ...(extra.stitch === true ? { stitch: true } : {}), bytes: size, review, restore: sizes.restore, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), frames: Math.max(plan.end - plan.start, 0), cost: Math.max(plan.end - plan.start, 1) * Math.max(plan.width, 1) * Math.max(plan.height, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
     this.jobs.set(project.id, running);
     let upload = false;
     try {
@@ -2630,6 +2634,7 @@ export class ExportRegistry implements seams.Exports {
             ? { fresh_fps: Math.round((frames / (took / 1000)) * 10) / 10, subtitles: subtitleVideo(project) }
             : {}),
           timeline: running.timeline,
+          ...(running.language === undefined ? {} : { language: running.language }),
         });
         fs.mkdirSync(join(this.home ?? store.home, "export-maps"), { recursive: true });
         writeAtomic(mapFile(this.home ?? store.home, running.timeline), JSON.stringify(running.clips ?? clipMap(project)));

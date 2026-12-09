@@ -587,6 +587,32 @@ export function said(report: Translated): string {
   return parts.join(". ");
 }
 
+/**
+ * A change made in one language by hand (a review note about the Spanish edit only): a text clip's words, or its
+ * speaker's label, in `language`, kept (`own`) while the clip's own words are the same, whatever translating does.
+ */
+registerTool("set_in_language", async ({ app, args, projectId }) => {
+  const code = typeof args.language === "string" ? args.language.trim().toLowerCase() : "";
+  if (!known(code)) return text(`language: one Edit makes edits in (${Object.keys(LANGUAGE_NAMES).filter((one) => one !== ORIGINAL).join(", ")})`);
+  const clipId = typeof args.clip_id === "string" ? args.clip_id : "";
+  const words = typeof args.text === "string" ? args.text : undefined;
+  const label = typeof args.label === "string" ? args.label : undefined;
+  if (words === undefined && label === undefined) return text("text or label: what the clip says in that language");
+  const [, said] = await app.store.update(projectId, "agent", (project) => {
+    const clip = clipOf(project, clipId);
+    if (clip === undefined || clip.type !== "text") throw new Error(`${clipId} isn't a text clip of this edit`);
+    const language = ((project.languages ??= {})[code] ??= { clips: {} });
+    const had = language.clips[clipId];
+    const from = saysNow(clip)!;
+    const kept = had !== undefined && had.from === from ? had : { from };
+    language.clips[clipId] = { ...kept, from, own: true, ...(words === undefined ? {} : { text: words }), ...(label === undefined ? {} : { label }) };
+    // Word times belong to the words they were made for.
+    if (words !== undefined && kept.text !== words) delete language.clips[clipId]!.word_times;
+    return `${clipId} in ${languageName(code)}: ${language.clips[clipId]!.text ?? clip.text}${language.clips[clipId]!.label === undefined ? "" : ` (${language.clips[clipId]!.label})`}`;
+  });
+  return text(said);
+});
+
 /** How long translate_edit waits before answering that the rest carries on (a whole edit's narration takes ~5 min). */
 const TOOL_WAIT_MS = 4 * 60_000;
 

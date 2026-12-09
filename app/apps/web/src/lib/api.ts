@@ -442,8 +442,9 @@ export const api = {
   /** Share: exports the whole edit, then puts it on the project's review link. */
   /** The latest version is replaced when it has no comments, and the next version is added when it has any. `replace` and `byRule` are ignored. */
   /** `options` null: the last Share's settings. `watermark`: a channel's picture id, or null for none; left out, the last Share's. */
-  shareProject: (id: string, options: ExportOptions | null, replace = false, byRule = false, watermark?: string | null) =>
-    request<{ started?: boolean; url?: string; version?: number }>("POST", `/api/projects/${id}/share`, { ...(options === null ? {} : { options }), replace, byRule, ...(watermark === undefined ? {} : { watermark }) }),
+  /** `languages`: the languages it goes up in, the version's own first (languages.ts); left out, the edit's own alone. */
+  shareProject: (id: string, options: ExportOptions | null, replace = false, byRule = false, watermark?: string | null, languages?: string[]) =>
+    request<{ started?: boolean; url?: string; version?: number }>("POST", `/api/projects/${id}/share`, { ...(options === null ? {} : { options }), replace, byRule, ...(watermark === undefined ? {} : { watermark }), ...(languages === undefined ? {} : { languages }) }),
   /**
    * The watermarks `project`'s Export offers (channel_marks.ts): a channel's
    * project its channel's logo alone, or none (`channel` set); a project of

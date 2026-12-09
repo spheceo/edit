@@ -2,6 +2,7 @@ import { Copy, Download, Ellipsis, ExternalLink, FolderSearch, HardDriveDownload
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { ExportSteps as Steps } from "@edit/types/export_steps";
+import { languageName, languagesOf, ORIGINAL } from "@edit/types/languages";
 
 import { api, type RangesBatch, type RangesMode, type Review } from "../lib/api";
 import { projectDuration } from "../lib/edit";
@@ -110,6 +111,8 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
   // The exports folder as shown ("~/Movies/Edit") and this computer's home, so where an Export went reads as `~/…`.
   const [folder, setFolder] = useState<{ shown: string; home: string } | null>(null);
   const [where, setWhere] = useState<Where>(keptWhere);
+  // The languages a share goes up in (languages.ts): the edit's own on unless taken off, any made language added.
+  const [sharedIn, setSharedIn] = useState<string[]>([ORIGINAL]);
   const [what, setWhat] = useState<What>(keptWhat);
   // The marked stretches' export, and whether it's what the dialog says (begun here, or running as it opened).
   const [batch, setBatch] = useState<RangesBatch | null>(null);
@@ -349,7 +352,10 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
     start(async (options, watermark) => {
       setOnly(false);
       setBatchShown(false);
-      await api.shareProject(project.id, options, false, true, watermark);
+      // The version's own first: the edit's own when it's in, else the first picked.
+      const made = [ORIGINAL, ...languagesOf(project)];
+      const codes = made.filter((code) => sharedIn.includes(code));
+      await api.shareProject(project.id, options, false, true, watermark, codes.length === 1 && codes[0] === ORIGINAL ? undefined : codes);
       setReview(await api.review(project.id));
     }, false);
   const exportHere = () =>
@@ -603,6 +609,25 @@ export function ShareDialog({ open, onClose }: { open: boolean; onClose: () => v
                 onDelete={() => void removeLink()}
                 onCopy={() => void navigator.clipboard?.writeText(link.url).then(() => toast("Link copied", "info"))}
               />
+            )}
+
+            {where === "feedback" && languagesOf(project).length > 0 && (
+              <div className="mt-4 flex flex-wrap items-center gap-1.5 rounded-[10px] border border-line bg-panel px-3 py-2.5 text-[13px]">
+                {[ORIGINAL, ...languagesOf(project)].map((code) => {
+                  const on = sharedIn.includes(code);
+                  return (
+                    <button
+                      key={code}
+                      type="button"
+                      disabled={busy || (on && sharedIn.length === 1)}
+                      onClick={() => setSharedIn((was) => (on ? was.filter((one) => one !== code) : [...was, code]))}
+                      className={cx("h-[26px] rounded-full border px-2.5 transition-colors", on ? "border-fg bg-fg text-bg" : "border-line-strong text-muted hover:border-muted hover:text-fg")}
+                    >
+                      {languageName(code)}
+                    </button>
+                  );
+                })}
+              </div>
             )}
 
             {/* A channel's project whose channel has no watermark: no watermark at all (shown while it's read only if reading it failed). */}

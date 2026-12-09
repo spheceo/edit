@@ -17,6 +17,15 @@
 // so a note's moment on an old export still finds its clip after later
 // edits), every note heard, and the fixes made here. The review copy (720p,
 // ~3 Mbit/s) and the clip map go to R2 under `edit/reviews/<project>/<export>/`.
+//
+// In several languages (Dec 9, Sphe: "ONE feedback link, ONE project… we toggle between languages"; "add English by
+// default and other languages, or leave English out, full control"): a share names its languages, the version's own
+// first (`ShareArgs.languages`). Each is brought up to date first (languages.ts `translate`), the edit taken, and
+// exported once per language; the first is the version's video as any share's, each other one's review copy, poster,
+// transcript and waveform go up under `<export>/<code>/` and are listed in the version's meta as
+// `languages: [{code, original: true}, {code, key, posterKey, transcriptKey, waveformKey, …}]` (no clip map: one
+// timeline, the version's own holds). The review page switches between them; a note is about every language unless
+// its writer says only the one watched.
 
 import * as fs from "node:fs";
 
@@ -64,6 +73,8 @@ import { cachedTranscripts } from "./edit_tools.ts";
 import { Semaphore } from "./semaphore.ts";
 import { native } from "./native/index.ts";
 import { onScreen } from "./review.ts";
+import * as languages from "./languages.ts";
+import { inLanguage, languageName, ORIGINAL } from "@edit/types/languages";
 import { fixed, jsonForSerde } from "./rust.ts";
 import * as seams from "./seams.ts";
 import { stableStringify } from "./stable.ts";
@@ -107,7 +118,7 @@ export interface Note {
   /** Written by an app (the agent's own replies), not a reviewer. */
   fromApp?: boolean;
   /** What the reviewer said it is (spec-v2): the kind of change, here or everywhere, a box on the frame, the footage under it, a note on the whole video. */
-  asks?: { intent?: string; scope?: string; box?: { x: number; y: number; w: number; h: number }; pin?: { clipId?: string; source?: string; sourceMs?: number; words?: string }; general?: boolean };
+  asks?: { intent?: string; scope?: string; box?: { x: number; y: number; w: number; h: number }; pin?: { clipId?: string; source?: string; sourceMs?: number; words?: string }; general?: boolean; language?: string };
   createdAt: number;
   updatedAt: number;
   /** When the agent here was set on it. */
@@ -281,6 +292,12 @@ interface ShareArgs {
   takenAt?: number;
   /** Exported first, with these settings and watermark; absent, an export already made is shared. */
   export?: { options: Partial<ExportOptions>; watermark?: string };
+  /** The languages it goes up in, the version's own first (languages.ts); absent, the edit's own alone. Only with `export`. */
+  languages?: string[];
+  /** Each other language's export, once made, by code. */
+  inLanguages?: Record<string, string>;
+  /** Each other language's files once up on R2, by code: its entry in the version's `languages`. */
+  translated?: Record<string, Record<string, unknown>>;
   /** The edit as it was when its export was asked for (a file under `<home>/jobs`), so a restart exports the same. */
   snapshot?: string;
   /** The export it shares (null: the newest whole one), once it's known. */
@@ -532,8 +549,9 @@ export function cancelShare(app: App, projectId: string): boolean {
  * may be the edit's opening only (a first look at a long edit: "only export
  * like 6 minutes … that will be v1, maybe the full version can then be on v2").
  */
-export function shareable<T extends { path: string; whole: boolean; start?: number; missing?: boolean }>(exported: T[], path: string | null): T | undefined {
-  const usable = exported.filter((one) => one.missing !== true);
+export function shareable<T extends { path: string; whole: boolean; start?: number; missing?: boolean; language?: string }>(exported: T[], path: string | null, language: string = ORIGINAL): T | undefined {
+  // An export in another language is shared only as that language (`ShareArgs.languages`).
+  const usable = exported.filter((one) => one.missing !== true && (one.language ?? ORIGINAL) === language);
   return path === null ? usable.find((one) => one.whole) : usable.find((one) => one.path === path && (one.whole || one.start === 0));
 }
 
@@ -792,7 +810,7 @@ function newestVersion(home: string, projectId: string): Version | null {
  * agent's share_for_review: Sphe, Nov 21), and the share looks again before
  * it goes over a version (`publishSteps`).
  */
-export async function exportAndShare(app: App, projectId: string, options: Partial<ExportOptions>, replace = false, note?: string, watermark?: string | null): Promise<{ url: string; version: number }> {
+export async function exportAndShare(app: App, projectId: string, options: Partial<ExportOptions>, replace = false, note?: string, watermark?: string | null, inLanguages?: string[]): Promise<{ url: string; version: number }> {
   const home = app.store.home;
   canShare(home, projectId);
   // Remembered for the shares after it (Home's Share, the agent's): these settings, not this span or its chapters.
@@ -814,7 +832,8 @@ export async function exportAndShare(app: App, projectId: string, options: Parti
   });
   const kept = read(home).shareWatermark?.[projectId];
   const mark = live === null ? (kept === "" || kept === channels.OWN_MARK ? undefined : kept) : await nextWatermarkOf(home, live.project);
-  return startShare(app, projectId, { export: { options, ...(mark === undefined ? {} : { watermark: mark }) }, ...(replace ? { replace } : {}), ...(note === undefined ? {} : { note }) });
+  const asked = inLanguages === undefined || (inLanguages.length === 1 && inLanguages[0] === ORIGINAL) ? undefined : inLanguages;
+  return startShare(app, projectId, { export: { options, ...(mark === undefined ? {} : { watermark: mark }) }, ...(replace ? { replace } : {}), ...(note === undefined ? {} : { note }), ...(asked === undefined ? {} : { languages: asked }) });
 }
 
 /** The export settings a share sent with none (Home's Share, the farm's review task) goes with: the last Share's. */
@@ -1005,11 +1024,33 @@ async function runShareTimed(app: App, projectId: string): Promise<{ url: string
   let keptWaiting = false;
   try {
     if (first.export !== undefined && first.path === undefined) {
+      // Each language brought up to date before the edit is taken (its words, takes and effects' copies): the edit
+      // taken is then every language's.
+      for (const code of first.languages ?? []) {
+        if (code === ORIGINAL) continue;
+        sharing.set(projectId, `putting it in ${languageName(code)}`);
+        await trace.step("translate", () => untilCancelled(projectId, languages.translate(app, projectId, code, shareSignal(projectId))), { attrs: { language: code } });
+        haltShare(projectId);
+      }
       exporting = true;
       const path = await trace.step("export", () => exportStep(app, projectId, first));
       exporting = false;
       haltShare(projectId);
       jobs.step(home, key, "review copy", { path });
+    }
+    // Each other language exported from the same edit, outside the line out (an export holds no upload back).
+    const asked = argsOf(home, projectId);
+    for (const code of (asked.languages ?? []).slice(1)) {
+      if (asked.inLanguages?.[code] !== undefined || asked.translated?.[code] !== undefined || asked.export === undefined) continue;
+      const edit = readSnapshot(home, projectId, asked.snapshot);
+      if (edit === null) throw new Error("the edit this share took is gone: share again");
+      exporting = true;
+      sharing.set(projectId, `exporting in ${languageName(code)}`);
+      const options = reviewExportOptions(native().exportDefaults(), asked.export.options);
+      const made = await trace.step("export in a language", () => exportOnce(app, projectId, edit, options, asked.note, asked.export!.watermark, false, code), { attrs: { language: code } });
+      exporting = false;
+      haltShare(projectId);
+      jobs.step(home, key, shareJob(home, projectId)?.step ?? "review copy", { inLanguages: { ...(argsOf(home, projectId).inLanguages ?? {}), [code]: made } });
     }
     // The line out is the share's from its export's end to its link: the export's own copy for the cloud, which starts
     // the moment the export ends, and any full-quality file still going up wait behind it (cloud.first). Not during
@@ -1122,8 +1163,9 @@ async function exportStep(app: App, projectId: string, args: ShareArgs): Promise
   } else {
     // Carried on: an export of this edit that finished after the share began (its end came just before the restart) is it.
     const began = shareJob(home, projectId)?.started_ms ?? Date.now();
-    const timeline = timelineHash(project);
-    const made = listExports(home, projectId).find((one) => one.whole && !one.missing && one.timeline === timeline && one.finished_ms >= began);
+    const own = args.languages?.[0] ?? ORIGINAL;
+    const timeline = timelineHash(own === ORIGINAL ? project : inLanguage(project, own));
+    const made = listExports(home, projectId).find((one) => one.whole && !one.missing && one.timeline === timeline && (one.language ?? ORIGINAL) === own && one.finished_ms >= began);
     if (made !== undefined) {
       diag.info("review", `${project.name}: its share's export finished before the restart (${made.name}); sharing it`);
       return made.path;
@@ -1131,7 +1173,8 @@ async function exportStep(app: App, projectId: string, args: ShareArgs): Promise
   }
   sharing.set(projectId, "exporting");
   const asked = reviewExportOptions(native().exportDefaults(), args.export!.options);
-  return exportOnce(app, projectId, project, asked, args.note, args.export!.watermark, args.replace === true);
+  const own = args.languages?.[0];
+  return exportOnce(app, projectId, project, asked, args.note, args.export!.watermark, args.replace === true, own === undefined || own === ORIGINAL ? undefined : own);
 }
 
 /** Whether `key` on R2 already holds `file` (same size): a step a restart cut short after its upload landed. */
@@ -1158,7 +1201,8 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
   const live = app.store.get(projectId);
   if (live === null) throw new failure.NeedsPerson("no such project");
   const path = args.path ?? null;
-  const chosen = shareable(listExports(home, projectId), path);
+  const own = args.languages?.[0] ?? ORIGINAL;
+  const chosen = shareable(listExports(home, projectId), path, own);
   if (chosen === undefined) throw new failure.NeedsPerson(path === null ? "export the whole edit first: a review shares an export" : "that isn't one of this project's whole exports or an export of its opening");
   let replace = args.replace === true;
   // A version is gone over only while no one has a note on it: the rule is asked again here, with the notes heard
@@ -1294,6 +1338,19 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       haltShare(projectId);
       jobs.step(home, key, "publishing", { uploaded: true });
     }
+    // Each other language's files, beside the version's own (`ShareArgs.languages`).
+    const others = (args.languages ?? []).slice(1);
+    for (const code of others) {
+      if (argsOf(home, projectId).translated?.[code] !== undefined) continue;
+      const exported = argsOf(home, projectId).inLanguages?.[code];
+      if (exported === undefined) throw new Error(`its ${languageName(code)} export is missing: share again`);
+      const edit = readSnapshot(home, projectId, args.snapshot) ?? live.project;
+      const entry = await trace.step("in a language", () => languageFiles(app, projectId, inLanguage(edit, code), code, exported, `${prefix}/${code}`, join(work, `${timeline}-${code}`), clips, run, signal), { attrs: { language: code } });
+      haltShare(projectId);
+      jobs.step(home, key, shareJob(home, projectId)?.step ?? "publishing", { translated: { ...(argsOf(home, projectId).translated ?? {}), [code]: entry } });
+    }
+    const translated = argsOf(home, projectId).translated ?? {};
+    const inLanguages = others.length === 0 ? {} : { languages: [{ code: own, original: true }, ...others.map((code) => translated[code]!)] };
     // What the page shows beside the video: its transcript, chapters, the
     // censoring, a waveform and the files' details (Fields), and the clips
     // under each moment (a note is pinned to its footage as it's written).
@@ -1335,7 +1392,7 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       // the old length and chapters and pinned new notes to the wrong footage; since Oct 23, and a replace is what a
       // share is whenever no one has commented). A failure here fails the share, which carries on from this step.
       sharing.set(projectId, "publishing");
-      await cloud.mutation("reviews:setMeta", { sourceId: projectId, version: latest.n, meta: { fps, durationMs, timeline, share: args.id, replacedAt, ...extra } });
+      await cloud.mutation("reviews:setMeta", { sourceId: projectId, version: latest.n, meta: { fps, durationMs, timeline, share: args.id, replacedAt, ...extra, languages: inLanguages.languages ?? [] } });
       haltShare(projectId);
       diag.info("review", `${live.project.name}: v${latest.n} replaced in place with ${chosen.name} at ${shared.url} (no notes on it: same number, a new video)`);
       return published(latest.n, shared.url, carries, false, true);
@@ -1350,7 +1407,7 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
             title: live.project.name,
             kind: "video",
             key: `${prefix}/video.mp4`,
-            meta: { fps, durationMs, timeline, share: args.id, ...extra },
+            meta: { fps, durationMs, timeline, share: args.id, ...extra, ...inLanguages },
             posterKey: `${prefix}/poster.jpg`,
             by: app.machine,
           })) as { reviewId: string; url: string; version: number });
@@ -1393,8 +1450,9 @@ type Ended = { readonly file: string } | { readonly failed: string } | { readonl
  * "already being shared" until Edit restarted; now it's exported again, and
  * after `exportWatch.silentEnds` such ends the share says so.
  */
-const exportOnceEffect = Effect.fn("reviews.exportOnce")(function* (app: App, projectId: string, project: Project, options: ExportOptions, note?: string, watermark?: string, replace = false) {
-  const timeline = timelineHash(project);
+const exportOnceEffect = Effect.fn("reviews.exportOnce")(function* (app: App, projectId: string, project: Project, options: ExportOptions, note?: string, watermark?: string, replace = false, language?: string) {
+  // In another language (`language`): the edit in it, as exports.start makes it.
+  const timeline = timelineHash(language === undefined ? project : inLanguage(project, language));
   const wanted = withWatermarkKey(optionsKey(options), watermark);
   const began = Date.now();
   let followed = false;
@@ -1448,7 +1506,7 @@ const exportOnceEffect = Effect.fn("reviews.exportOnce")(function* (app: App, pr
         // The share holds the file while it reads it (withExport), so the
         // archive never takes it away underneath.
         const started = yield* Effect.tryPromise({
-          try: () => app.exports.start(app.store, app.library, structuredClone(project) as Project, options, defaultExportPath(app.store, project), { share: true, ...(replace ? { replace: true } : {}), ...(note === undefined ? {} : { note }), ...(watermark === undefined ? {} : { watermark }) }),
+          try: () => app.exports.start(app.store, app.library, structuredClone(project) as Project, options, defaultExportPath(app.store, project), { share: true, ...(replace ? { replace: true } : {}), ...(note === undefined ? {} : { note }), ...(watermark === undefined ? {} : { watermark }), ...(language === undefined ? {} : { language }) }),
           catch: (error) => error as Error,
         }).pipe(Effect.result);
         // Another export began between the look and the start: wait for it, as above.
@@ -1474,8 +1532,46 @@ const exportOnceEffect = Effect.fn("reviews.exportOnce")(function* (app: App, pr
   }
 });
 
-function exportOnce(app: App, projectId: string, project: Project, options: ExportOptions, note?: string, watermark?: string, replace = false): Promise<string> {
-  return runPromise(exportOnceEffect(app, projectId, project, options, note, watermark, replace).pipe(inArea("review")));
+/**
+ * One other language of a share (`ShareArgs.languages`): its export's review copy (checked as the version's own is),
+ * poster, transcript and waveform up under `prefix` (`<export>/<code>`), as its entry in the version's `languages`.
+ */
+async function languageFiles(app: App, projectId: string, edit: Project, code: string, exported: string, base: string, prefix: string, clips: [string, number, number][], run: ShareRun, signal: AbortSignal): Promise<Record<string, unknown>> {
+  const copy = `${base}.mp4`;
+  const poster = `${base}.jpg`;
+  const fps = fpsOf(edit);
+  if (!fs.existsSync(exported)) throw new Error(`its ${languageName(code)} export is gone: share again`);
+  sharing.set(projectId, `making the ${languageName(code)} review copy`);
+  const lease = encoder.hold("a share's review copy", "share");
+  let seconds = 0;
+  try {
+    const lengths = await lengthsOf(exported, signal);
+    seconds = lengths.video ?? 0;
+    if (!fs.existsSync(copy) || (await reviewCopyProblem(copy, lengths, fps, signal)) !== null) {
+      fs.rmSync(copy, { force: true });
+      await reviewCopy(exported, copy, run);
+      const problem = await reviewCopyProblem(copy, lengths, fps, signal);
+      if (problem !== null) {
+        fs.rmSync(copy, { force: true });
+        throw new Error(`the ${languageName(code)} review copy came out wrong (${problem}), so nothing was shared`);
+      }
+    }
+  } finally {
+    lease.release();
+  }
+  await run([tools.ffmpeg(), "-v", "error", "-nostdin", "-y", "-ss", fixed(posterSecond(edit, seconds), 2), "-i", exported, "-frames:v", "1", "-vf", "scale=1280:-2", poster]);
+  haltShare(projectId);
+  sharing.set(projectId, `uploading ${languageName(code)}`);
+  await cloud.uploadFileKeptAt(copy, `${prefix}/video.mp4`, () => haltShare(projectId), signal);
+  await cloud.uploadFileKeptAt(poster, `${prefix}/poster.jpg`, () => haltShare(projectId), signal);
+  const { clipMap: _clips, ...described } = await describe(app, edit, exported, copy, prefix, clips, run);
+  fs.rmSync(copy, { force: true });
+  fs.rmSync(poster, { force: true });
+  return { code, key: `${prefix}/video.mp4`, posterKey: `${prefix}/poster.jpg`, durationMs: Math.round(seconds * 1000), ...described };
+}
+
+function exportOnce(app: App, projectId: string, project: Project, options: ExportOptions, note?: string, watermark?: string, replace = false, language?: string): Promise<string> {
+  return runPromise(exportOnceEffect(app, projectId, project, options, note, watermark, replace, language).pipe(inArea("review")));
 }
 
 /**
@@ -1862,6 +1958,8 @@ export function heard(state: State, given: unknown[], projects: Set<string>): st
         ...(typeof one.box === "object" && one.box !== null ? { box: one.box as NonNullable<Note["asks"]>["box"] } : {}),
         ...(typeof one.pin === "object" && one.pin !== null ? { pin: one.pin as NonNullable<Note["asks"]>["pin"] } : {}),
         ...(one.general === true ? { general: true } : {}),
+        // Written about one language of the version only (its reviewer watching it said so); absent, every language.
+        ...(typeof one.language === "string" && one.language !== "" ? { language: one.language } : {}),
       },
       createdAt: typeof one.createdAt === "number" ? one.createdAt : Date.now(),
       updatedAt: typeof one.updatedAt === "number" ? one.updatedAt : Date.now(),
@@ -1912,12 +2010,13 @@ export function fixMessage(project: Project, shared: Shared | undefined, notes: 
     if (note.ms !== null) {
       const frame = frameNow(project, version, note.ms);
       const end = note.endMs === null ? null : frameNow(project, version, note.endMs);
-      const shown = onScreen(project, frame).slice(0, 4).join("; ");
+      const shown = onScreen(note.asks?.language === undefined ? project : inLanguage(project, note.asks.language), frame).slice(0, 4).join("; ");
       where = ` at ${clock(note.ms / 1000)}${note.endMs === null ? "" : `–${clock(note.endMs / 1000)}`} of v${note.version} (timeline ${fixed(frame / fps, 2)}s${end === null ? "" : `–${fixed(end / fps, 2)}s`}, frame ${frame}; there: ${shown})`;
     }
     const asks = note.asks ?? {};
     const said: string[] = [];
     if (asks.general === true) said.push("about the whole video, no one moment");
+    if (asks.language !== undefined) said.push(`about the ${languageName(asks.language)} edit only: change its words with set_in_language, never the edit itself`);
     if (asks.intent !== undefined) said.push(`kind: ${asks.intent}`);
     if (asks.scope === "everywhere") said.push("everywhere it happens, not only here");
     if (asks.box !== undefined) {
@@ -3144,7 +3243,10 @@ registerTool("share_for_review", async ({ app, args, projectId }: ToolCall) => {
   const path = str(args.path);
   const latest = newestVersion(home, projectId)?.n ?? 0;
   const { replace } = nextShare(home, projectId);
-  const shared = path === null ? await exportAndShare(app, projectId, read(home).shareOptions?.[projectId] ?? {}, replace) : await share(app, projectId, path, replace);
+  // The languages it goes up in, the version's own first (languages.ts); left out, the edit's own alone.
+  const asked = Array.isArray(args.languages) ? [...new Set(args.languages.filter((one): one is string => typeof one === "string"))] : undefined;
+  if (asked !== undefined && (asked.length === 0 || asked.some((code) => code !== ORIGINAL && !languages.known(code)))) return text("languages: the languages to share in, the version's own first (en, es, de…)");
+  const shared = path === null ? await exportAndShare(app, projectId, read(home).shareOptions?.[projectId] ?? {}, replace, undefined, undefined, asked) : await share(app, projectId, path, replace);
   // What it did, as it went: a note heard just before it would have gone over the latest makes it the next one.
   const replaced = latest > 0 && shared.version === latest;
   return text(`${replaced ? `Replaced v${shared.version}` : `Shared as v${shared.version}`} on the review link: ${shared.url}${devShareNote()}`);
@@ -3285,7 +3387,16 @@ export function routes(router: Router<App>): void {
     const { replace } = nextShare(home, id);
     // The dialog's watermark: a channel's picture id, or null for none; from Home, the last Share's.
     const watermark = typeof given?.watermark === "string" && given.watermark !== "" ? given.watermark : given?.watermark === null ? null : undefined;
-    const started = exportAndShare(context.app, id, options, replace, undefined, watermark);
+    // The languages it goes up in, the version's own first (the dialog's); absent, the edit's own alone. Each one Edit
+    // makes edits in, once: a language not made yet is made by the share.
+    let inLanguages: string[] | undefined;
+    if (given?.languages !== undefined) {
+      const asked = Array.isArray(given.languages) ? given.languages : [];
+      const codes = [...new Set(asked.filter((one): one is string => typeof one === "string"))];
+      if (codes.length === 0 || codes.length !== asked.length || codes.some((code) => code !== ORIGINAL && !languages.known(code))) throw new ApiError(400, "languages: a list of the languages to share in, each once (en, es, de…)");
+      inLanguages = codes;
+    }
+    const started = exportAndShare(context.app, id, options, replace, undefined, watermark, inLanguages);
     started.catch((error: unknown) => {
       const message = diag.messageOf(error);
       if (message === "the share was cancelled" || message === "the export was cancelled") return;

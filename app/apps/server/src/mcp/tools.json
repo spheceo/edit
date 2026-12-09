@@ -1589,6 +1589,13 @@
           "description": "An export already made to share instead (as the exports list has it), such as an opening's preview. Default: the whole edit as it is now, exported first.",
           "type": "string"
         },
+        "languages": {
+          "description": "The languages it goes up in on the one link, the version's own first (en, es, de…): any made with translate_edit, made or brought up to date first. Default: the edit's own alone.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "project_id": {
           "description": "Defaults to the project open in the UI.",
           "type": "string"
@@ -4527,5 +4534,37 @@
       "type": "object"
     },
     "name": "translate_edit"
+  },
+  {
+    "name": "set_in_language",
+    "description": "Change what a text clip (a subtitle, a caption, a title) says in one language of the edit only, as a review note about that language asks: the edit itself and its other languages stay as they are. Kept while the clip's own words are the same (a change to them translates it again).",
+    "inputSchema": {
+      "properties": {
+        "language": {
+          "description": "The language's code (es, de…).",
+          "type": "string"
+        },
+        "clip_id": {
+          "type": "string"
+        },
+        "text": {
+          "description": "Its words in that language.",
+          "type": "string"
+        },
+        "label": {
+          "description": "Its speaker's label in that language.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "language",
+        "clip_id"
+      ],
+      "type": "object"
+    }
   }
 ]

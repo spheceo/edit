@@ -255,7 +255,7 @@ describe("ShareDialog once an export has ended (Astra, Nov 18: one obvious next 
     act(() => [...document.querySelectorAll("button")].find((one) => one.textContent?.trim() === "Retry")!.click());
     await settle();
     expect(saved).not.toHaveBeenCalled();
-    expect(shared).toHaveBeenCalledWith("p1", expect.anything(), false, true, null);
+    expect(shared).toHaveBeenCalledWith("p1", expect.anything(), false, true, null, undefined);
   });
 
   it("a cancelled export: Export again, no Retry", async () => {
@@ -306,7 +306,7 @@ describe("ShareDialog's Send for feedback says what it will do, as the server an
     const shared = vi.spyOn(api, "shareProject").mockResolvedValue({ started: true } as never);
     act(() => [...document.querySelectorAll("button")].find((one) => one.textContent?.trim() === "Replace v2")!.click());
     await settle();
-    expect(shared).toHaveBeenCalledWith("p1", expect.anything(), false, true, null);
+    expect(shared).toHaveBeenCalledWith("p1", expect.anything(), false, true, null, undefined);
   });
 
   it("someone has commented on v2: Share as v3", async () => {

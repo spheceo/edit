@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
 
-import { oneLabelEach, playedTo, shiftFor, spread, titleOf } from "../src/languages.ts";
+import { oneLabelEach, playedTo, shiftFor, spread, titleOf, tooWide } from "../src/languages.ts";
 import type { Clip, Media, Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
 import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
@@ -154,4 +154,18 @@ test("a speaker's label is translated one way: as it's kept already, else as mos
   ]);
   expect(oneLabelEach(clips, answers, new Map())).toEqual(new Map([["Officer King", "Oficial King"], ["Victim", "Víctima"]]));
   expect(oneLabelEach(clips, answers, new Map([["Officer King", "Agente King"]])).get("Officer King")).toBe("Agente King");
+});
+
+test("a typed note is too wide only past its window: the widest English note on screen with it", () => {
+  const note = (id: string, words: string, start: number, align = "left") => ({ id, type: "text", start, duration: 100, text: words, transform: { scale: 1 }, style: { align, font: "Geist" } }) as unknown as Clip;
+  const clips = [note("a", "- A man harassing the neighbors", 0), note("b", "- Shortly before a shooting there", 0), note("c", "- He knew", 500), note("d", "Title card", 0)];
+  const answers = new Map<string, { text: string }>([
+    [saysNow(clips[0]!)!, { text: "- Un hombre acosando a los vecinos" }], // 34 characters: past the window (33)
+    [saysNow(clips[1]!)!, { text: "- Poco antes de un tiroteo ahí" }],
+    [saysNow(clips[2]!)!, { text: "- Sabía dónde vivía ella" }], // alone on screen: its window is only as wide as itself
+    [saysNow(clips[3]!)!, { text: "Una tarjeta de título mucho más larga" }],
+  ]);
+  const wide = tooWide(clips, answers, (text) => text.length);
+  expect([...wide.values()].map((one) => one.clip.id)).toEqual(["a", "c"]);
+  expect(wide.get(saysNow(clips[0]!)!)).toMatchObject({ english: 33, now: 34 });
 });

@@ -101,6 +101,12 @@ export type Script = {
   firstBuild?: { note: string };
   /** When its first build was saved (ms): Home's New is a script written since its person last opened it. */
   builtAt?: number;
+  /**
+   * Why its first build was held when its import was ready (a channel not taught yet, given no note: scripting.ts
+   * `needsTeaching`), said as the person reads it; gone once a build, or any message that writes, starts. The phone
+   * shows it with a "Write it" that builds with a note.
+   */
+  buildWaits?: string;
   speakerCheck?: { total: number; checked: number; failed: string[]; at: number; needsApply?: boolean };
   id: string;
   title: string;

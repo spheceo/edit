@@ -942,6 +942,9 @@ imports.hooks.build = (app, id, note) => {
   startJob(app, id, { kind: "build", note, review: scripting.scriptFreshEyes(undefined) });
 };
 
+/** The jobs that write the script's words: a first build, or a message (which builds a script not written yet). */
+const WRITES: ReadonlySet<jobs.Work["kind"]> = new Set(["build", "revise", "link", "hunt", "style"]);
+
 /** Starts `work` on a script the person may see, made by work.ts from what it's given (as a restart carries it on); its first status. */
 export function startJob(app: App, scriptId: string, work: jobs.Work): BuildStatus {
   const script = readFor(dataOf(app), scriptId);
@@ -952,8 +955,17 @@ export function startJob(app: App, scriptId: string, work: jobs.Work): BuildStat
   const holding = writes ? missing.holding(script) : [];
   if (writes && holding.length > 0) {
     const note = work.kind === "build" ? work.note : work.kind === "style" ? work.request : "";
-    store.update(store.scriptDir(dataOf(app), scriptId), (fresh) => (fresh.firstBuild = { note }), true);
+    store.update(
+      store.scriptDir(dataOf(app), scriptId),
+      (fresh) => {
+        fresh.firstBuild = { note };
+        delete fresh.buildWaits;
+      },
+      true,
+    );
     throw new Error(`Writing waits: ${missing.line({ ...script, missing: holding })}. It starts by itself in a few minutes, with or without it.`);
   }
+  // A held first build's reason (imports.ts `buildOnceReady`) goes once anything that writes the script starts.
+  if (script.buildWaits !== undefined && WRITES.has(work.kind)) store.update(store.scriptDir(dataOf(app), scriptId), (fresh) => delete fresh.buildWaits, true);
   return beginJob(app, scriptId, script.title, work);
 }

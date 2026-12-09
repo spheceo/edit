@@ -209,6 +209,68 @@ function rules(code: string): string {
   ].join("\n");
 }
 
+/** How much wider than its English a typed note may come out: its window is drawn around the English (Dec 9, "Un hombre acosando a los vecinos" ran out of Notepad). */
+const WIDER = 1.02;
+
+/**
+ * Typed notes (left- or right-aligned Geist lines starting "- ", as `shiftFor` measures) that came out wider than their
+ * window, translated once more to fit; kept only if narrower. The window is as wide as the widest English note on
+ * screen with it, so a note with room to grow keeps its words (asking every note that grew to shrink cut "Sección de
+ * Víctimas Especiales" to "Secc. Víct. Especiales").
+ */
+async function tighter(code: string, clips: Clip[], answers: Map<string, { text: string; label?: string }>, signal?: AbortSignal): Promise<void> {
+  const measure = (text: string, clip: Extract<Clip, { type: "text" }>) => native().textBlock(text, clip.style.size, clip.style.weight, clip.style.line_height)[0];
+  const wide = tooWide(clips, answers, measure);
+  if (wide.size === 0) return;
+  const keys = [...wide.keys()];
+  // Its characters scaled down by how much too wide it is.
+  const items = keys.map((key, n) => {
+    const { clip, english, now } = wide.get(key)!;
+    const yours = answers.get(key)!.text;
+    return { n, english: clip.text, yours, at_most_characters: Math.floor((yours.length * english * WIDER) / now) };
+  });
+  const system = [
+    rules(code),
+    "",
+    "Each item is a typed note in a window on screen (a line starting \"- \"), translated too long: the window is only as wide as its English.",
+    "Say each again so it's no longer than `at_most_characters`, meaning exactly what it says (a legal term stays the legal term), with its leading \"- \" and its line breaks. Drop a filler word or take a shorter word; never abbreviate a word that isn't abbreviated in the English, and never leave a word in English.",
+    "Answer every item by its `n`, with `text`.",
+  ].join("\n");
+  const schema = { type: "object", properties: { items: { type: "array", items: { type: "object", properties: { n: { type: "integer" }, text: { type: "string" } }, required: ["n", "text"] } } }, required: ["items"] };
+  const answer = await claude.structured(claude.OPUS, system, schema, JSON.stringify({ items }), signal, `Claude opus fitting typed notes in ${code}`).catch((error: unknown) => {
+    if (signal?.aborted === true) throw error;
+    diag.warn("languages", `fitting ${wide.size} typed notes in ${code}: ${diag.messageOf(error)}`);
+    return { items: [] };
+  });
+  let fitted = 0;
+  for (const item of (answer.items ?? []) as { n?: number; text?: string }[]) {
+    const key = typeof item.n === "number" ? keys[item.n] : undefined;
+    if (key === undefined || typeof item.text !== "string" || item.text.trim() === "") continue;
+    const one = wide.get(key)!;
+    if (measure(item.text, one.clip) >= one.now) continue;
+    answers.set(key, { ...answers.get(key)!, text: item.text });
+    fitted += 1;
+  }
+  diag.info("languages", `${fitted} of ${wide.size} typed notes wider than their English in ${code} said shorter`);
+}
+
+/** The typed notes in `answers` wider than their window (see `tighter`), by their words: the window's width and theirs. */
+export function tooWide(clips: Clip[], answers: Map<string, { text: string }>, measure: (text: string, clip: Extract<Clip, { type: "text" }>) => number): Map<string, { clip: Extract<Clip, { type: "text" }>; english: number; now: number }> {
+  // Only notes: a title or a date card has the room it needs.
+  const notes = clips.filter((clip): clip is Extract<Clip, { type: "text" }> => clip.type === "text" && clip.style.align !== "center" && clip.style.font === "Geist" && clip.text.trimStart().startsWith("- "));
+  const widths = new Map(notes.map((clip) => [clip.id, measure(clip.text, clip) * clip.transform.scale]));
+  const wide = new Map<string, { clip: Extract<Clip, { type: "text" }>; english: number; now: number }>();
+  for (const clip of notes) {
+    const key = saysNow(clip)!;
+    const said = answers.get(key);
+    if (said === undefined || wide.has(key)) continue;
+    const window = Math.max(...notes.filter((other) => other.start < clip.start + clip.duration && clip.start < other.start + other.duration).map((other) => widths.get(other.id)!));
+    const now = measure(said.text, clip) * clip.transform.scale;
+    if (now > window * WIDER) wide.set(key, { clip, english: window, now });
+  }
+  return wide;
+}
+
 /** The speakers' labels kept in `code`, by their English (the most kept, a hand-set one over all). */
 function labelsIn(project: Project, code: string): Map<string, string> {
   const counts = new Map<string, Map<string, number>>();
@@ -270,6 +332,7 @@ async function onScreen(code: string, clips: Clip[], signal?: AbortSignal, label
     }
   };
   await Promise.all(Array.from({ length: Math.min(AT_ONCE, batches.length) }, worker));
+  await tighter(code, ordered, answers, signal);
   const label = oneLabelEach(ordered, answers, labels);
   const entries = new Map<string, InLanguage>();
   for (const clip of ordered) {

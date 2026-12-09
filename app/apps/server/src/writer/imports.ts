@@ -539,6 +539,8 @@ async function buildOnceReady(app: App, data: string, script: Script, note: stri
   try {
     const now = store.read(dir);
     delete now.firstBuild;
+    // Held: why, kept on the script for whoever opens it (the phone's script page), until a build starts (routes.ts `startJob`).
+    if (waits !== null) now.buildWaits = waits;
     store.write(dir, now);
     delete script.firstBuild;
     if (waits !== null) {

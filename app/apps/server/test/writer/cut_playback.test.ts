@@ -145,8 +145,10 @@ test("a phone asks for a script's playback: it renders as an edit's does, under 
     expect(renders).toEqual([`script-${id}.playback`]);
     const ready = (await ask("GET", "/playback")).body as playback.Status;
     expect(ready).toMatchObject({ state: "ready", rev: 1, project_rev: 1 });
-    expect(ready.url).toMatch(new RegExp(`^/api/writer/scripts/${id}/playback\\.mp4\\?v=`));
+    expect(ready.url).toMatch(new RegExp(`^/api/writer/scripts/${id}/playback/file\\?v=`));
     expect(await ask("GET", ready.url!.slice(`/api/writer/scripts/${id}`.length))).toEqual({ status: 200, body: "rendered cut" });
+    // The address a phone held before the move off `.mp4` still answers.
+    expect(await ask("GET", ready.url!.slice(`/api/writer/scripts/${id}`.length).replace("/playback/file", "/playback.mp4"))).toEqual({ status: 200, body: "rendered cut" });
     // The cut's clock for the revision it shows.
     expect(await ask("GET", "/cut?rev=1")).toEqual({ status: 200, body: { rev: 1, fps: 30, frames: 540, clips: [
       { id: "a", kind: "footage", start_frame: 0, end_frame: 300, source_start_ms: 60_000, source_end_ms: 70_000 },

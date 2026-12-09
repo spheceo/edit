@@ -370,7 +370,10 @@ export function status(app: App, id: string): Status {
   const ready = present(app, id, done) ? done : undefined;
   // A save that changed nothing seen (a note, the chat) keeps the render.
   if (live !== null && ready !== undefined && ready.rev !== live.rev && ready.hash === pictureHash(live.project)) ready.rev = live.rev;
-  const url = ready === undefined ? null : `${playbackStream.urlBase(id)}/playback.mp4?v=${ready.stamp}`;
+  // Not `playback.mp4`: Cloudflare takes a path ending in `.mp4` for a file it may cache, drops a phone's Range and
+  // reads the whole render from here before it answers (Dec 9, through the tunnel: a 201 MB script cut took 15 s to
+  // start, where the exports' file route started in 1–3 s).
+  const url = ready === undefined ? null : `${playbackStream.urlBase(id)}/playback/file?v=${ready.stamp}`;
   // While another revision renders or waits, the file there shows an older
   // picture: no url, so nothing plays it as this one (JJ, Nov 2: "I've made
   // changes to the window screen rather than the paper, but on the screen, it
@@ -876,5 +879,7 @@ export function routes(router: Router<App>): void {
       });
     })
     .post("/api/projects/{id}/playback", async ({ app, params, request: given, door }) => json(request(app, params.id ?? "", await askedFrame(given), viewerOf(door))))
+    .get("/api/projects/{id}/playback/file", ({ app, params, request: given }) => servePlayback(app, params.id ?? "", given))
+    // The address before Dec 9, for a page still holding one.
     .get("/api/projects/{id}/playback.mp4", ({ app, params, request: given }) => servePlayback(app, params.id ?? "", given));
 }

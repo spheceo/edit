@@ -10,7 +10,8 @@
 //                                                     `project_rev` the script's revision now
 //   POST /api/writer/scripts/{id}/playback {frame?}   watch it: renders it unless the render shows this cut already;
 //                                                     `frame` (the cut's) is made first
-//   GET  /api/writer/scripts/{id}/playback.mp4?v=     the whole render, as an edit's
+//   GET  /api/writer/scripts/{id}/playback/file?v=    the whole render, as an edit's (never a path ending in `.mp4`:
+//                                                     Cloudflare drops the Range of one and reads the whole file first)
 //   GET  /api/writer/scripts/{id}/playback/live.m3u8?rev=&from=, …/playback/hls/{rev}/{key}.ts   HLS, as an edit's
 //   GET  /api/writer/scripts/{id}/cut?rev=            the cut's clock (`Cut`): each clip's frames in the render and
 //                                                     its stretch of the footage, for the revision a render shows
@@ -396,6 +397,12 @@ export function routes(router: Router<App>): void {
       }
       return json(playback.request(app, keyOf(id), frame, viewer));
     })
+    .get(`${base}/playback/file`, async ({ app, params, request }) => {
+      const id = params.id ?? "";
+      if (!lives.has(keyOf(id))) await asked(app, id);
+      return playback.servePlayback(app, keyOf(id), request);
+    })
+    // The address before Dec 9, for a phone still holding one.
     .get(`${base}/playback.mp4`, async ({ app, params, request }) => {
       const id = params.id ?? "";
       if (!lives.has(keyOf(id))) await asked(app, id);

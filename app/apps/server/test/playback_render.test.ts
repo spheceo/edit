@@ -263,7 +263,7 @@ test("a render's address plays that render only: the one before while it's kept,
     fs.writeFileSync(previous.replace(/\.mp4$/u, ".json"), JSON.stringify({ rev: live.rev - 1, hash: "before", stamp: "old" }));
     const router = buildRouter();
     const ask = async (v: string | null, range?: string) => {
-      const answer = (await respond(app, router, new Request(`http://127.0.0.1/api/projects/${id}/playback.mp4${v === null ? "" : `?v=${v}`}`, { headers: { host: "127.0.0.1", ...(range ? { range } : {}) } }), null))!;
+      const answer = (await respond(app, router, new Request(`http://127.0.0.1/api/projects/${id}/playback/file${v === null ? "" : `?v=${v}`}`, { headers: { host: "127.0.0.1", ...(range ? { range } : {}) } }), null))!;
       return { status: answer.status, text: await answer.text() };
     };
     expect(await ask("new")).toEqual({ status: 200, text: "new picture" });

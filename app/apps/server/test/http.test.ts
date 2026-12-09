@@ -44,6 +44,7 @@ test("the viewer reads media from a sibling loopback host, so slow media cannot 
   // reads each waiting on R2 held every API call behind them (nightly-50).
   expect(mediaPath("/api/projects/p1/media/m1/proxy")).toBe(true);
   expect(mediaPath("/api/projects/p1/playback.mp4")).toBe(true);
+  expect(mediaPath("/api/projects/p1/playback/file")).toBe(true);
   expect(mediaPath("/api/projects/p1/playback/segment/abc")).toBe(true);
   expect(mediaPath("/api/projects/p1/playback/sound")).toBe(true);
   expect(mediaPath("/api/projects/p1/scrub/m1/3")).toBe(true);

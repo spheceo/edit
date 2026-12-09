@@ -150,7 +150,7 @@ async function fromCloud(data: string, id: string, dir: string, name: string, on
  * made again when the cloud has none (an archive deleted it). Answers what
  * couldn't come back.
  */
-export async function bringBack(app: App, data: string, id: string, job?: jobs.Job, preview = false): Promise<string[]> {
+export async function bringBack(app: App, data: string, id: string, job?: jobs.Job, preview = false, remake = false): Promise<string[]> {
   const dir = store.scriptDir(data, id);
   const script = store.read(dir);
   const all = recordings(dir, script);
@@ -191,22 +191,98 @@ export async function bringBack(app: App, data: string, id: string, job?: jobs.J
     }
   }
   const proxy = store.proxyPath(dir);
-  const inCloud = cloud.fileKey(data, id, "proxy.mp4") !== null && !archive.archived(data, id);
+  // `remake`: the cloud's preview is named but gone (`remakePreview`), so it's made again here like one it never had.
+  const inCloud = !remake && cloud.fileKey(data, id, "proxy.mp4") !== null && !archive.archived(data, id);
   if (!isFile(proxy) && inCloud && preview) await cloud.fetchPreview(data, id);
   else if (!isFile(proxy) && !inCloud && files.every((file) => file !== null)) {
-    // The preview, as the import made it.
+    // The preview, as the import made it: beside its place, then moved in whole. Written in place (Dec 9), the sync
+    // sent a half-made preview up ("changed while uploading", twice) and a render read it as broken ("moov atom not
+    // found") while it was made.
     job?.stage("Rebuilding the preview");
-    if (joined) {
-      const parts = await Promise.all(files.map(async (file, index) => ({ path: file!, streams: { ...(await media.streams(file!)), durationMs: script.parts![index]!.durationMs } })));
-      await media.join(parts, proxy, (percent) => job?.stage(`Rebuilding the preview · ${percent}%`), job?.signal);
-    } else if (files[0]) {
-      const found = await media.streams(files[0]);
-      if (found.video) await media.encodeProxy(files[0], proxy, script.durationMs, (percent) => job?.stage(`Rebuilding the preview · ${percent}%`), job?.signal);
-      else await media.join([{ path: files[0], streams: { ...found, durationMs: script.durationMs } }], proxy, (percent) => job?.stage(`Rebuilding the preview · ${percent}%`), job?.signal);
+    const partial = makingBeside(proxy);
+    try {
+      if (joined) {
+        const parts = await Promise.all(files.map(async (file, index) => ({ path: file!, streams: { ...(await media.streams(file!)), durationMs: script.parts![index]!.durationMs } })));
+        await media.join(parts, partial, (percent) => job?.stage(`Rebuilding the preview · ${percent}%`), job?.signal);
+      } else if (files[0]) {
+        const found = await media.streams(files[0]);
+        if (found.video) await media.encodeProxy(files[0], partial, script.durationMs, (percent) => job?.stage(`Rebuilding the preview · ${percent}%`), job?.signal);
+        else await media.join([{ path: files[0], streams: { ...found, durationMs: script.durationMs } }], partial, (percent) => job?.stage(`Rebuilding the preview · ${percent}%`), job?.signal);
+      }
+      if (isFile(partial)) fs.renameSync(partial, proxy);
+    } finally {
+      fs.rmSync(partial, { force: true });
     }
     cloud.forgetPurged(data, id, "proxy.mp4");
   }
   return missing;
+}
+
+/** Where a preview is made before it's moved into place: hidden, so the sync leaves it (store.ts `inTheMaking`), and an .mp4 for FFmpeg. */
+const makingBeside = (proxy: string): string => join(proxy.slice(0, proxy.lastIndexOf("/")), `.proxy-making-${crypto.randomUUID().slice(0, 8)}.mp4`);
+
+/**
+ * A script's preview made again here when the cloud's copy is gone or never went up (Dec 9: the Raheem Sterling
+ * bodycam's rev-2 `proxy.mp4` key answered NoSuchKey on dev, so its cut never rendered on the phone): from its
+ * recording, as the import made it. A streamed YouTube or Drive import keeps no recording of its own (its
+ * `originalPath` is the preview, the recording in Edit's originals: `edit-shared.json` with no file), so the one
+ * recording comes from Edit's originals by its source, else from its link, into the cache while the 480p preview is
+ * encoded from it; a joined case's recordings come back as `bringBack` brings them and are joined again. The next push
+ * sends the new preview up, so the cloud has it again for every computer. Throws when there's nothing to make it from.
+ */
+export async function remakePreview(app: App, data: string, id: string, onProgress: (done: number, total: number) => void = () => {}, signal?: AbortSignal): Promise<string> {
+  const dir = store.scriptDir(data, id);
+  const script = store.read(dir);
+  const proxy = store.proxyPath(dir);
+  const label = jobs.named(id, script.title);
+  if ((script.parts ?? []).length > 1) {
+    const missing = await bringBack(app, data, id, undefined, false, true);
+    if (!isFile(proxy)) throw new Error(missing.length > 0 ? `${missing.join(", ")} can't come back to make its preview.` : "its preview couldn't be made again.");
+    return proxy;
+  }
+  const source = partSources(dir, script)[0]?.[0] ?? null;
+  const kept = readSharedEntries(dir);
+  const key = (kept.find((entry) => source !== null && entry.source === source) ?? (kept.length === 1 ? kept[0] : undefined))?.key ?? null;
+  const link = source?.startsWith("youtube:") ? `https://www.youtube.com/watch?v=${source.slice(8)}` : source?.startsWith("drive:") ? `https://drive.google.com/file/d/${source.slice(6)}/view` : null;
+  if (key === null && link === null) throw new Error("its recording isn't in Edit's originals and it has no link to bring it from.");
+  const original = join(app.store.cacheDir(), "writer-remake", `${id}.mp4`);
+  const partial = makingBeside(proxy);
+  fs.mkdirSync(join(app.store.cacheDir(), "writer-remake"), { recursive: true });
+  // Its two halves as one count of 1,000: the recording coming, then the preview encoded.
+  const half = (fraction: number, second: boolean) => onProgress(Math.round(500 * (second ? 1 + fraction : fraction)), 1000);
+  try {
+    const began = Date.now();
+    if (key !== null) {
+      try {
+        await editCloud.download(key, original, (done, total) => half(done / Math.max(total, 1), false), signal);
+      } catch (error) {
+        if (link === null) throw error;
+        diag.warn("writer", `${label}: its recording didn't come from Edit's originals (${diag.messageOf(error)}); from its link instead`);
+      }
+    }
+    if (!(await media.readable(original))) await fetchVideo(app, link!, original, (percent) => half(percent / 100, false), signal);
+    await media.encodeProxy(original, partial, script.durationMs, (percent) => half(percent / 100, true), signal);
+    const made = await media.streams(partial);
+    // The cut's clock is the preview's: one a different length would put every clip somewhere else.
+    if (!made.video || Math.abs(made.durationMs - script.durationMs) > 1_500) throw new Error(`the preview made again is ${Math.round(made.durationMs / 1000)} s, not the script's ${Math.round(script.durationMs / 1000)} s.`);
+    fs.renameSync(partial, proxy);
+    cloud.forgetPurged(data, id, "proxy.mp4");
+    diag.info("writer", `${label}: its preview was made again from ${key !== null && isFile(original) ? "Edit's originals" : "its link"} in ${Math.round((Date.now() - began) / 1000)} s`);
+    return proxy;
+  } finally {
+    fs.rmSync(partial, { force: true });
+    fs.rmSync(original, { force: true });
+  }
+}
+
+/** Edit's originals the script's recordings are in (`edit-shared.json`), with or without a file here. */
+function readSharedEntries(dir: string): { source: string; key: string }[] {
+  try {
+    const kept = JSON.parse(fs.readFileSync(join(dir, "edit-shared.json"), "utf8")) as { source?: unknown; key?: unknown }[];
+    return kept.flatMap((entry) => (typeof entry.source === "string" && typeof entry.key === "string" && entry.key !== "" ? [{ source: entry.source, key: entry.key }] : []));
+  } catch {
+    return [];
+  }
 }
 
 // ── The rounds (in Effect since Nov 1) ──

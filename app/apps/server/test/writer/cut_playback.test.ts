@@ -192,7 +192,7 @@ test("a script whose proxy is only in the cloud has it brought here first, prepa
     const dir = scriptIn(app.store.home, id, [footage("a", 0, 10_000)], {}, false);
     let arrive: (() => void) | undefined;
     const fetch = cut.hooks.fetch;
-    cut.hooks.fetch = (_data, _id, onProgress) => {
+    cut.hooks.fetch = (_app, _data, _id, onProgress) => {
       onProgress(50, 200);
       return new Promise<string>((resolve) => {
         arrive = () => {

@@ -180,6 +180,9 @@ class Problem extends Error {
 /** A file a revision names that isn't in the cloud (deleted by a push that lost, before each push had its own keys). */
 class Gone extends Problem {}
 
+/** Whether `error` is a file's key answering that nothing is there: the cloud doesn't have it, not that it couldn't be reached. */
+export const isGone = (error: unknown): boolean => error instanceof Gone;
+
 // ---- What this Mac knows of each script in the cloud ----
 
 interface Kept {

@@ -26,7 +26,9 @@
 // meanwhile), after a person's own changes once they settle (`hooks.settleMs`). Never put in R2: a render is this
 // computer's. A script whose proxy is only in the cloud (made on another computer) has it brought here first, as a
 // share does (cloud.ts `fetchPreview`), outside the render's one place: its sound has no copy in the cloud to mix
-// from, and read through the network every clip's sound would be decoded over it (playback_render.ts, Nov 5).
+// from, and read through the network every clip's sound would be decoded over it (playback_render.ts, Nov 5). One the
+// cloud names but doesn't have (its key gone) or never had is made again here from its recording
+// (storage.ts `remakePreview`), and goes up with the next push.
 
 import * as fs from "node:fs";
 
@@ -47,6 +49,7 @@ import { freshId, newProject } from "../project.ts";
 import * as can from "./can.ts";
 import * as cloud from "./cloud.ts";
 import * as jobs from "./jobs.ts";
+import * as storage from "./storage.ts";
 import * as store from "./store.ts";
 
 /** The proxy's rate (media.ts encodes every writer proxy at 30 fps), and so the render's. */
@@ -177,7 +180,16 @@ function probe(path: string): Promise<Proxy> {
 /** Tests replace them. */
 export const hooks = {
   probe: (path: string): Promise<{ width: number; height: number; duration: number; has_audio: boolean }> => native().probe(path),
-  fetch: (data: string, id: string, onProgress: (done: number, total: number) => void): Promise<string> => cloud.fetchPreview(data, id, onProgress),
+  fetch: async (app: App, data: string, id: string, onProgress: (done: number, total: number) => void): Promise<string> => {
+    try {
+      return await cloud.fetchPreview(data, id, onProgress);
+    } catch (error) {
+      // Only when the cloud has none: one out of reach now is tried again when asked, not remade.
+      if (!cloud.isGone(error) && cloud.fileKey(data, id, "proxy.mp4")?.key) throw error;
+      diag.warn("writer", `${id.slice(0, 8)}: its preview isn't in the cloud (${diag.messageOf(error)}); made again here for its cut's render`);
+      return await storage.remakePreview(app, data, id, onProgress);
+    }
+  },
   /** A person's own changes (trims, a clip moved) settle this long before the cut renders again (ms). */
   settleMs: 3_000,
 };
@@ -264,7 +276,7 @@ function bringProxy(app: App, id: string, rev: number, from: string, retry: bool
   let said = 0;
   diag.info("writer", `${id.slice(0, 8)}: its preview comes from the cloud for its cut's render`);
   void hooks
-    .fetch(dataOf(app), id, (done, total) => {
+    .fetch(app, dataOf(app), id, (done, total) => {
       state.done = done;
       state.total = total;
       if (Date.now() - said < 1000) return;

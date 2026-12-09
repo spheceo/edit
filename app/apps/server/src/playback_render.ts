@@ -670,6 +670,18 @@ export function routes(router: Router<App>): void {
     .get("/api/projects/{id}/playback.mp4", async ({ app, params, request: given }) => {
       const id = params.id ?? "";
       const done = record(app, id);
+      // `v` is the render asked for (status's url): a player reads it a range at a time (the phone's AVPlayer through
+      // its tunnel, Dec 9), so a newer render joined meanwhile must never answer its ranges with another file's bytes.
+      // The one before is served while it's kept; older than that, 410 says to ask the status again.
+      const asked = new URL(given.url).searchParams.get("v");
+      if (asked !== null && asked !== done?.stamp) {
+        if (previousRecord(app, id)?.stamp === asked && isFile(previousFile(app, id))) {
+          const response = serveFile(given, previousFile(app, id));
+          response.headers.set("cache-control", "private, max-age=86400");
+          return response;
+        }
+        if (present(app, id, done)) throw new ApiError(410, "a newer smooth playback replaced this one: ask for it again");
+      }
       if (!present(app, id, done)) throw notFound("no smooth playback yet");
       if (done.key !== undefined) {
         const here = localCopy(app, id, done.key);

@@ -243,3 +243,37 @@ test("a person's Export takes smooth playback's place at once, even from a rende
     cleanup();
   }
 });
+
+test("a render's address plays that render only: the one before while it's kept, older ones refused, so a player reading ranges never gets another file's bytes (the phone's AVPlayer, Dec 9)", async () => {
+  const fs = await import("node:fs");
+  const { fixtureHome } = await import("./helpers/home.ts");
+  const playback = await import("../src/playback_render.ts");
+  const { respond } = await import("../src/http/server.ts");
+  const { buildRouter } = await import("../src/routes.ts");
+  const { app, store, cleanup } = fixtureHome("playback-pinned");
+  try {
+    const id = store.create("pinned", { width: 1920, height: 1080, fps: 30 }).project.id;
+    const live = store.get(id)!;
+    const mp4 = playback.file(app, id);
+    fs.mkdirSync(mp4.replace(/\/[^/]+$/u, ""), { recursive: true });
+    fs.writeFileSync(mp4, "new picture");
+    fs.writeFileSync(mp4.replace(/\.mp4$/u, ".json"), JSON.stringify({ rev: live.rev, hash: playback.pictureHash(live.project), stamp: "new" }));
+    const previous = mp4.replace(/\.mp4$/u, ".previous.mp4");
+    fs.writeFileSync(previous, "old picture");
+    fs.writeFileSync(previous.replace(/\.mp4$/u, ".json"), JSON.stringify({ rev: live.rev - 1, hash: "before", stamp: "old" }));
+    const router = buildRouter();
+    const ask = async (v: string | null, range?: string) => {
+      const answer = (await respond(app, router, new Request(`http://127.0.0.1/api/projects/${id}/playback.mp4${v === null ? "" : `?v=${v}`}`, { headers: { host: "127.0.0.1", ...(range ? { range } : {}) } }), null))!;
+      return { status: answer.status, text: await answer.text() };
+    };
+    expect(await ask("new")).toEqual({ status: 200, text: "new picture" });
+    expect(await ask(null)).toEqual({ status: 200, text: "new picture" });
+    // A player still on the one before reads it, range by range.
+    expect(await ask("old")).toEqual({ status: 200, text: "old picture" });
+    expect(await ask("old", "bytes=0-2")).toEqual({ status: 206, text: "old" });
+    // Older than that: said, so it asks for the status again.
+    expect((await ask("older")).status).toBe(410);
+  } finally {
+    cleanup();
+  }
+});

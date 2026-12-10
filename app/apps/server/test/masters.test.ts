@@ -176,6 +176,15 @@ test.skipIf(ffmpeg === null)("a .ts excerpt whose picture starts after its sound
   expect(Math.abs(out!.duration - info.duration)).toBeLessThanOrEqual(1 / 30 + 1e-6);
 }, 60_000);
 
+test.skipIf(ffmpeg === null)("a .ts whose sound has gaps (a recorder's) makes a master that passes: its length read to its last packet", async () => {
+  const input = join(dir, "gaps.ts");
+  const made = Bun.spawnSync([ffmpeg!, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30", "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", "10", "-af", "aselect='not(between(t,4,5))'", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-f", "mpegts", input]);
+  expect(made.exitCode).toBe(0);
+  const info = await masters.inspect(input);
+  expect(info.audio!.duration).toBeCloseTo(10.027, 2);
+  expect(await masters.shrink(input, join(dir, "gaps.master.mp4"), "gaps")).not.toBeNull();
+}, 60_000);
+
 test.skipIf(ffmpeg === null)("a master that can't be made leaves the footage stored as it came, never failing its import", async () => {
   const input = source("unmade.mp4", ["-f", "lavfi", "testsrc2=size=640x360:rate=60"], 1);
   masters.hooks.hardware = () => null;

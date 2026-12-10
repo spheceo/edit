@@ -176,11 +176,12 @@ export async function inspect(path: string, count = false, signal?: AbortSignal)
   const audioRate = sound === undefined ? 0 : (numberOf(sound.bit_rate) ?? 0);
   const videoBitrate = numberOf(video.bit_rate) ?? (total !== null ? Math.max(total - audioRate, 0) : null);
   const tagged = numberOf((video.tags as Record<string, unknown> | undefined)?.NUMBER_OF_FRAMES);
-  // MPEG-TS stores no lengths: FFprobe's sound length there is its packets' times, short of the last few AAC frames
-  // (Dec 10: 206.498 s for sound its master, the same packets copied into an MP4, said was 206.583). Its AAC frames
-  // are counted instead, 1024 samples each.
+  // MPEG-TS stores no lengths: FFprobe's sound length there falls short of its last packets (Dec 10: 206.498 s for
+  // sound its master, the same packets copied into an MP4, said was 206.583). Read from where its last packet ends
+  // instead. Not its frames counted: a recorder's sound has gaps, which an MP4 keeps as time (205.845 s counted).
   const transport = textOf(format.format_name).split(",").includes("mpegts");
-  const soundFrames = transport && sound !== undefined && textOf(sound.codec_name) === "aac" ? await aacFrames(path, signal) : null;
+  const soundStart = sound === undefined ? 0 : (numberOf(sound.start_time) ?? 0);
+  const soundEnd = transport && sound !== undefined ? await soundEndOf(path, numberOf(format.duration) ?? duration, numberOf(format.start_time) ?? 0, signal) : null;
   const sampleRate = sound === undefined ? 48000 : (numberOf(sound.sample_rate) ?? 48000);
   return {
     codec: textOf(video.codec_name),
@@ -196,17 +197,22 @@ export async function inspect(path: string, count = false, signal?: AbortSignal)
     videoStart: numberOf(video.start_time) ?? 0,
     frames,
     videoBitrate: videoBitrate !== null && videoBitrate > 0 ? videoBitrate : null,
-    audio: sound === undefined ? null : { codec: textOf(sound.codec_name), duration: soundFrames !== null ? (soundFrames * 1024) / sampleRate : (numberOf(sound.duration) ?? duration), start: numberOf(sound.start_time) ?? 0, sampleRate },
+    audio: sound === undefined ? null : { codec: textOf(sound.codec_name), duration: soundEnd !== null && soundEnd > soundStart ? soundEnd - soundStart : (numberOf(sound.duration) ?? duration), start: soundStart, sampleRate },
     bytes: numberOf(format.size) ?? 0,
   };
 }
 
-/** How many AAC frames `path`'s first sound has (its packets read, not decoded); null when FFprobe can't say. */
-async function aacFrames(path: string, signal?: AbortSignal): Promise<number | null> {
-  const args = [tools.ffprobe(), "-v", "error", "-select_streams", "a:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path];
-  const read = new TextDecoder().decode(await tools.run(args, signal === undefined ? {} : { signal })).trim();
-  const frames = numberOf(read.split(",")[0]);
-  return frames !== null && frames > 0 ? frames : null;
+/** Where `path`'s first sound's last packet ends (s, its own clock), from its last half minute's packets; null when FFprobe can't say. */
+async function soundEndOf(path: string, length: number, start: number, signal?: AbortSignal): Promise<number | null> {
+  const from = Math.max(0, start + length - 30);
+  const args = [tools.ffprobe(), "-v", "error", "-select_streams", "a:0", "-read_intervals", `${from.toFixed(3)}%`, "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path];
+  const read = new TextDecoder().decode(await tools.run(args, signal === undefined ? {} : { signal }));
+  let end: number | null = null;
+  for (const line of read.split("\n")) {
+    const [at, lasts] = line.split(",").map(Number);
+    if (at !== undefined && lasts !== undefined && Number.isFinite(at) && Number.isFinite(lasts)) end = Math.max(end ?? 0, at + lasts);
+  }
+  return end;
 }
 
 /**

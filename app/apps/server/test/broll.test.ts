@@ -17,6 +17,7 @@ import { addTrack } from "../src/project.ts";
 import { routes } from "../src/media_tools.ts";
 import type { Project, VideoClip } from "../src/model.ts";
 import { mediaCache } from "../src/tools.ts";
+import { smoothedInfo } from "../src/slowed_media.ts";
 import { serialize } from "../src/transcribe.ts";
 import { fixtureHome, write } from "./helpers/home.ts";
 
@@ -363,7 +364,27 @@ test.skipIf(ffmpeg === null || ffprobe === null)("a slowed clip is smoothed into
     const made = saved.media.find((item) => item.id === smoothed.media)!;
     expect(made.name).toMatch(/^clip-0\.50x-[0-9a-f]{12}\.mp4$/);
     expect(fs.existsSync(made.path)).toBe(true);
-    await expect(broll.smoothSlowMotion(app, project.id, "c1")).rejects.toThrow("c1 plays at 1×; slow it first (speed below 1, e.g. 0.5)");
+    // The baked-in factor is on the media, still visible now that the clip reads 1×.
+    expect(smoothedInfo(made)).toEqual({ of: "m1", source_in: 0.5, speed: 0.5 });
+    // One rendered before the marker is still known by its name, so it can't be compounded either.
+    expect(smoothedInfo({ ...made, markers: undefined })).toEqual({ of: null, source_in: 0, speed: 0.5 });
+    // Even at 1× it is never smoothed again: that answer would tell the agent to slow the baked copy first.
+    await expect(broll.smoothSlowMotion(app, project.id, "c1")).rejects.toThrow("already has 0.5× slow motion baked into it");
+    // Slowed again by hand, smoothing it is refused by name rather than compounded.
+    await app.store.update(project.id, "test", (edited) => {
+      (edited.clips[0] as VideoClip).speed = 0.85;
+    });
+    await expect(broll.smoothSlowMotion(app, project.id, "c1")).rejects.toThrow("already has 0.5× slow motion baked into it");
+    await app.store.update(project.id, "test", (edited) => {
+      (edited.clips[0] as VideoClip).speed = 1;
+    });
+    // A plan that slows the baked copy again is refused before anything is saved.
+    const { apply } = await import("../src/edit_plan.ts");
+    const again = structuredClone(saved) as Project;
+    expect(() => apply(again, [{ op: "update", select: { ids: ["c1"] }, patch: { speed: 0.85 } }])).toThrow(
+      "already has 0.5× slow motion baked into it; slowing it again compounds it",
+    );
+    expect((again.clips[0] as VideoClip).speed).toBe(1);
   } finally {
     cleanup();
   }

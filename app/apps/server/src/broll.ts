@@ -32,6 +32,7 @@ import * as relay from "./relay.ts";
 import { compareStrings, display, fixed, serdeParse, trim } from "./rust.ts";
 import * as seams from "./seams.ts";
 import * as seats from "./seats.ts";
+import { markSmoothed, smoothedInfo, type Smoothed } from "./slowed_media.ts";
 import type { Store } from "./store.ts";
 import { stableStringify } from "./stable.ts";
 import { type Rife, rife, smooth as smoothWithRife } from "./rife.ts";
@@ -279,12 +280,17 @@ export async function smoothSlowMotion(app: App, projectId: string, clipId: stri
   const project = live.project;
   const found = clipOf(project, clipId);
   if (found === undefined) throw new Error(`no clip ${clipId}`);
-  const clip = structuredClone(found) as Clip;
-  if (clip.type !== "video") throw new Error("only video clips can be slowed smoothly");
+  if (found.type !== "video") throw new Error("only video clips can be slowed smoothly");
+  const clip = structuredClone(found) as VideoClip;
   const speed = clip.speed;
-  if (speed >= 0.999) throw new Error(`${clipId} plays at ${display(speed)}×; slow it first (speed below 1, e.g. 0.5)`);
   const source = mediaOf(project, clip.media);
   if (source === undefined) throw new Error("the clip's media is missing");
+  const baked = smoothedInfo(source);
+  if (baked !== null) {
+    const original = baked.of === null ? "its original media" : `${baked.of}, the original it was rendered from`;
+    throw new Error(`${source.name} already has ${display(baked.speed)}× slow motion baked into it; slowing it again compounds it. Use ${original} instead`);
+  }
+  if (speed >= 0.999) throw new Error(`${clipId} plays at ${display(speed)}×; slow it first (speed below 1, e.g. 0.5)`);
   const fps = fpsOf(project);
   // Interpolation loses a few frames at the ends: render a little more than
   // the clip plays, so the result always covers it at 1×.
@@ -504,7 +510,7 @@ const shapeOf = (clip: Clip): string => (clip.type === "video" ? `${clip.media}|
  * unless the clip has changed since (re-trimmed, re-timed, other media): the
  * render no longer matches it then, and it must be smoothed again.
  */
-async function swapInSmooth(app: App, projectId: string, rendered: Clip, out: string, fps: number): Promise<Json> {
+async function swapInSmooth(app: App, projectId: string, rendered: VideoClip, out: string, fps: number): Promise<Json> {
   const changed = () => new Superseded(`${rendered.id} changed while smoothing; kept the current clip`);
   const before = app.store.get(projectId);
   if (before === null) throw new Error("project vanished");
@@ -516,6 +522,7 @@ async function swapInSmooth(app: App, projectId: string, rendered: Clip, out: st
     const clip = clipOf(project, rendered.id);
     if (clip === undefined) throw new Superseded("the clip went away");
     if (sourceOf(clip) !== sourceOf(rendered) || clip.duration > rendered.duration) throw changed();
+    const madeFrom: Smoothed = { of: rendered.media, source_in: rendered.source_in, speed: rendered.speed };
     let smooth = project.media.find((media) => media.path === out)?.id;
     if (smooth === undefined) {
       smooth = freshId(project, "m");
@@ -531,6 +538,8 @@ async function swapInSmooth(app: App, projectId: string, rendered: Clip, out: st
         has_audio: probe.has_audio,
       });
     }
+    const made = project.media.find((media) => media.id === smooth);
+    if (made !== undefined) markSmoothed(made, madeFrom);
     const video = clip as VideoClip;
     video.media = smooth;
     video.source_in = 0.0;

@@ -102,6 +102,7 @@ import { read, readStruct, SerdeError, type Field, type Struct } from "./serde.t
 import * as scriptComments from "./script_comments.ts";
 import * as sfx from "./sfx.ts";
 import { silentNote, silentSounds } from "./silent_sounds.ts";
+import { compoundedSlowdown } from "./slowed_media.ts";
 import { compareKeys, stableStringify } from "./stable.ts";
 import { agentView, isSubtitled, revisionConflict, UpdateError, type Live, type Store } from "./store.ts";
 import * as patches from "@edit/types/patch";
@@ -934,7 +935,10 @@ async function addClip({ app, args, projectId }: ToolCall): Promise<Content[]> {
     delete fields.sound;
     const carried = fields.type === "audio" ? editPlan.soundOf(project, fields) : undefined;
     if (carried !== undefined) return [carried.id, false, null, true] as const;
-    project.clips.push(serde("clip: ", () => clipFrom(fields)));
+    const adding = serde("clip: ", () => clipFrom(fields));
+    const compounded = compoundedSlowdown(project, adding);
+    if (compounded !== null) throw new Error(compounded);
+    project.clips.push(adding);
     const sound = asked ? editPlan.withSound(project, project.clips.at(-1)!) : null;
     return [id, bindBlurs(project, [id]).length > 0, sound, false] as const;
   });
@@ -956,7 +960,10 @@ async function updateClip({ app, args, projectId }: ToolCall): Promise<Content[]
     const asked = objectOf(patch).track === "new" ? { ...objectOf(patch), track: addTrack(project, project.clips[index]!.type === "audio" ? "audio" : "video") } : patch;
     const value = mergeClip(structuredClone(project.clips[index]!) as unknown as Args, structuredClone(asked));
     if (typeof value === "object" && value !== null && !Array.isArray(value)) value.id = clipId;
-    project.clips[index] = serde("patched clip is invalid: ", () => clipFrom(value));
+    const next = serde("patched clip is invalid: ", () => clipFrom(value));
+    const compounded = compoundedSlowdown(project, next, project.clips[index]);
+    if (compounded !== null) throw new Error(compounded);
+    project.clips[index] = next;
     const short = editPlan.runsOut({ ...project, clips: [project.clips[index]!] }, before);
     if (short !== null) throw new Error(short);
     if (touchesPeople(objectOf(patch))) editPlan.hooks.oneColourPerPerson(project);
@@ -1027,6 +1034,8 @@ async function updateClips({ app, args, projectId }: ToolCall): Promise<Content[
       const value = mergeClip(structuredClone(clip) as unknown as Args, structuredClone(patch));
       value.id = clip.id;
       const next = serde(`patched ${clip.id} is invalid: `, () => clipFrom(value));
+      const compounded = compoundedSlowdown(project, next, clip);
+      if (compounded !== null) throw new Error(compounded);
       changed.push(clip.id);
       return next;
     });

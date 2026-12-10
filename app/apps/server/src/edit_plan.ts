@@ -54,6 +54,7 @@ import { framingAt } from "./frames_fill.ts";
 import { HIT } from "./sfx.ts";
 import { readStruct, SerdeError, type Struct } from "./serde.ts";
 import { compareKeys, stableStringify } from "./stable.ts";
+import { compoundedSlowdown } from "./slowed_media.ts";
 
 type Args = Record<string, unknown>;
 type Json = unknown;
@@ -400,7 +401,10 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
       delete fields.sound;
       const carried = kind === "audio" && str((given as Args).id) === null ? soundOf(project, fields) : undefined;
       if (carried !== undefined) return carried.id;
-      project.clips.push(clipOrSay(fields, "clip: "));
+      const adding = clipOrSay(fields, "clip: ");
+      const compounded = compoundedSlowdown(project, adding);
+      if (compounded !== null) throw new Error(compounded);
+      project.clips.push(adding);
       if (asked) withSound(project, project.clips.at(-1)!);
       return id;
     }
@@ -423,6 +427,8 @@ function operationOn(project: Project, args: Args, smooth: string[], assets: Ass
         const value = mergeClip(structuredClone(clip) as unknown as Args, structuredClone(patch));
         value.id = clip.id;
         const next = clipOrSay(value, "clip: ");
+        const compounded = compoundedSlowdown(project, next, clip);
+        if (compounded !== null) throw new Error(compounded);
         keepLeftEdge(clip, next, patch);
         if (next.link !== undefined && next.link !== null && (next.start !== start || next.duration !== duration)) {
           moved.push([next.link, next.start - start, duration, next.duration]);

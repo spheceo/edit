@@ -20,6 +20,7 @@ import { display, fixed, jsonForSerde, round } from "./rust.ts";
 import * as seams from "./seams.ts";
 import { NARRATION_ROOM } from "./voiceover.ts";
 import { field, optional, readStruct, required, SerdeError, type Struct } from "./serde.ts";
+import { compoundedSlowdown } from "./slowed_media.ts";
 
 interface Shot {
   /** Footage or a picture (a picture goes on as a Photo Viewer on the desktop); none with `desktop`. */
@@ -629,30 +630,31 @@ export function cover(project: Project, given: Record<string, unknown>, art: scr
     const scale = (shot.scale ?? 1) * filled.scale;
     const [from, to] = [zoomAt(start), zoomAt(start + duration - 1)];
     const id = freshId(project, "c");
-    project.clips.push(
-      clipOfFields({
-        id,
-        track: upper ? upperTrack : shotsTrack,
-        start,
-        duration,
-        color: "cyan",
-        name: `${prefix}B-roll: ${label}`,
-        fade_in: fadeIn,
-        fade_out: fadeOut,
-        type: "video",
-        media: media.id,
-        source_in: Math.max(shot.source_in, 0),
-        speed,
-        transform: { x: shot.x ?? filled.x, y: shot.y ?? filled.y, scale, rotation: 0 },
-        opacity: 1,
-        keyframes: {
-          scale: [
-            { frame: 0, value: scale * from, ease: "linear" },
-            { frame: Math.max(duration - 1, 1), value: scale * to, ease: "linear" },
-          ],
-        },
-      }),
-    );
+    const clip = clipOfFields({
+      id,
+      track: upper ? upperTrack : shotsTrack,
+      start,
+      duration,
+      color: "cyan",
+      name: `${prefix}B-roll: ${label}`,
+      fade_in: fadeIn,
+      fade_out: fadeOut,
+      type: "video",
+      media: media.id,
+      source_in: Math.max(shot.source_in, 0),
+      speed,
+      transform: { x: shot.x ?? filled.x, y: shot.y ?? filled.y, scale, rotation: 0 },
+      opacity: 1,
+      keyframes: {
+        scale: [
+          { frame: 0, value: scale * from, ease: "linear" },
+          { frame: Math.max(duration - 1, 1), value: scale * to, ease: "linear" },
+        ],
+      },
+    });
+    const compounded = compoundedSlowdown(project, clip);
+    if (compounded !== null) throw new Error(`shot ${index + 1}: ${compounded}`);
+    project.clips.push(clip);
     if (speed < 0.999 && (shot.smooth ?? smoothByDefault)) smooth.push(id);
     placed.push({
       clip: id,

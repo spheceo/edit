@@ -82,6 +82,37 @@ test("the review page is told how the full-quality upload goes, and the version 
   expect(listed(home)).toEqual([]);
 });
 
+
+test("the version not told its file is up keeps the upload waiting and tries that write again (#166)", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "edit-full-tell-"));
+  const file = path.join(home, "Case.mp4");
+  fs.writeFileSync(file, "export");
+  let refuse = true;
+  let tells = 0;
+  spies.push(
+    spyOn(cloud, "uploadFile").mockImplementation(async (_from: string, _key: string, progress?: (done: number, total: number) => void) => {
+      progress?.(6, 6);
+    }),
+    spyOn(cloud, "mutation").mockImplementation(async (_name: string, args: unknown) => {
+      if ("fullKey" in ((args as { meta?: Record<string, unknown> }).meta ?? {})) {
+        tells += 1;
+        if (refuse) throw new Error("Server Error");
+      }
+      return null as never;
+    }),
+  );
+  const key = "edit/reviews/p5/t/full.mp4";
+  await fullBehind(home, "p5", "Case", file, key, 4);
+  const waiting = jobs.get(home, jobs.list(home, "full")[0]?.key ?? "");
+  expect(waiting?.state).toBe("waiting");
+  expect(waiting?.why).toContain("couldn't be told");
+  expect(tells).toBe(1);
+  refuse = false;
+  await resumeFull(home, waiting!);
+  expect(tells).toBe(2);
+  expect(jobs.list(home, "full")).toEqual([]);
+});
+
 // Nov 21, the bad-day run on Sphe's MacBook Air (7 GB free): after a restart the export's cloud copy carried on first
 // and, the disk short, removed the file from here; the full-quality upload then tried a file that wasn't there twenty
 // times over an hour and a half and gave up with a line in the log: a review with no Download and nothing said.

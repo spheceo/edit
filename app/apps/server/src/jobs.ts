@@ -724,7 +724,15 @@ export function shownNow(): Shown[] {
       diag.warn("jobs", `listing work: ${diag.messageOf(error)}`);
     }
   }
-  return out;
+  // One piece of work can be seen by two listings as it moves between queued, waiting and running: it is listed
+  // once, as the state furthest along (then the newest note), never twice (#144).
+  const rank = { running: 3, waiting: 2, queued: 1 } as const;
+  const byKey = new Map<string, Shown>();
+  for (const one of out) {
+    const before = byKey.get(one.key);
+    if (before === undefined || rank[one.state] > rank[before.state] || (rank[one.state] === rank[before.state] && one.updated_ms >= before.updated_ms)) byKey.set(one.key, one);
+  }
+  return [...byKey.values()];
 }
 
 /**

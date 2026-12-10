@@ -44,7 +44,7 @@ import * as writerJobs from "./writer/jobs.ts";
 import * as writerReviews from "./writer/reviews.ts";
 import * as writerStore from "./writer/store.ts";
 
-export const WHATS = ["render", "export", "review", "full", "task", "agent", "notes", "feedback", "idle", "import", "script", "clean", "job"] as const;
+export const WHATS = ["render", "renders", "export", "review", "full", "task", "agent", "notes", "feedback", "idle", "import", "script", "clean", "job"] as const;
 export type What = (typeof WHATS)[number];
 
 /** Default quiet period for `edit wait feedback` (30 minutes of no new reviewer comments/replies). */
@@ -416,30 +416,61 @@ function pendingGraphics(app: App, project: string): effects.GraphicsWait | null
   }
 }
 
+/** One project's effect renders as a wait reads them (`render`): all of them, or one by name. */
+function renderProject(app: App, project: string, effect: string | undefined, start = true): Outcome {
+  const all = effects.renderStates(app, project);
+  const mine = effect === undefined ? all : all.filter((one) => one.name === effect);
+  if (effect !== undefined && mine.length === 0) return { state: "none", line: `the ${effect} effect isn't on the timeline` };
+  if (mine.length === 0) return { state: "done", line: "no effects on the timeline to render" };
+  const failed = mine.find((one) => one.state !== null && (one.state.startsWith("its render failed") || one.state.startsWith("not made yet")));
+  if (failed !== undefined) return { state: "failed", line: `${failed.name}: ${failed.state}`, data: { effect: failed.name } };
+  if (mine.every((one) => one.fresh)) {
+    const notes = mine.flatMap((one) => (one.note === undefined ? [] : [`${one.name}: ${one.note}`]));
+    return {
+      state: "done",
+      line: `${mine.map((one) => one.name).join(", ")} rendered: what plays and exports is current${notes.length === 0 ? "" : ` (${notes.join("; ")})`}`,
+      data: { effects: mine.map((one) => one.name), ...(notes.length === 0 ? {} : { notes }) },
+    };
+  }
+  const waiting = mine.filter((one) => !one.fresh);
+  // Start any waiting renders that aren't currently queued/running so `edit wait render` never sits idle (#53).
+  if (start && waiting.some((one) => one.state === null)) effects.ensureRendering(app, project, effect);
+  return { state: "pending", line: effects.renderingLine(project, new Set(waiting.map((one) => one.name))) ?? `${waiting.map((one) => one.name).join(", ")} waiting to render` };
+}
+
+/** Every project's effect renders as `edit wait renders` reads them: done only when none is stale or under way. */
+function rendersEverywhere(app: App): Outcome {
+  const rows = app.store.visible().map((one) => ({ id: one.id, name: one.name }));
+  const pending: string[] = [];
+  const failed: string[] = [];
+  let effectsCount = 0;
+  for (const row of rows) {
+    const outcome = renderProject(app, row.id, undefined, false);
+    if (outcome.state === "failed") failed.push(`${row.name}: ${outcome.line}`);
+    else if (outcome.state === "pending") {
+      const count = effects.renderStates(app, row.id).filter((one) => !one.fresh).length;
+      effectsCount += count;
+      pending.push(`${row.name}: ${outcome.line}`);
+    }
+  }
+  if (failed.length > 0) return { state: "failed", line: failed[0]!, data: { failed } };
+  if (pending.length === 0) return { state: "done", line: rows.length === 0 ? "no projects here to render" : "every project's effects are rendered" };
+  const shown = pending.slice(0, 3).join("; ");
+  return { state: "pending", line: `${effectsCount} effect${effectsCount === 1 ? "" : "s"} rendering or queued in ${pending.length} project${pending.length === 1 ? "" : "s"}: ${shown}${pending.length > 3 ? `; and ${pending.length - 3} more` : ""}`, data: { projects: pending.length, effects: effectsCount } };
+}
+
 /** Where what's waited on stands now. */
 export async function check(app: App, spec: Spec): Promise<Outcome> {
   const home = app.store.home;
   const project = spec.project ?? "";
   switch (spec.what) {
-    case "render": {
-      const all = effects.renderStates(app, project);
-      const mine = spec.effect === undefined ? all : all.filter((one) => one.name === spec.effect);
-      if (spec.effect !== undefined && mine.length === 0) return { state: "none", line: `the ${spec.effect} effect isn't on the timeline` };
-      if (mine.length === 0) return { state: "done", line: "no effects on the timeline to render" };
-      const failed = mine.find((one) => one.state !== null && (one.state.startsWith("its render failed") || one.state.startsWith("not made yet")));
-      if (failed !== undefined) return { state: "failed", line: `${failed.name}: ${failed.state}`, data: { effect: failed.name } };
-      if (mine.every((one) => one.fresh)) {
-        const notes = mine.flatMap((one) => (one.note === undefined ? [] : [`${one.name}: ${one.note}`]));
-        return {
-          state: "done",
-          line: `${mine.map((one) => one.name).join(", ")} rendered: what plays and exports is current${notes.length === 0 ? "" : ` (${notes.join("; ")})`}`,
-          data: { effects: mine.map((one) => one.name), ...(notes.length === 0 ? {} : { notes }) },
-        };
-      }
-      const waiting = mine.filter((one) => !one.fresh);
-      // Start any waiting renders that aren't currently queued/running so `edit wait render` never sits idle (#53).
-      if (waiting.some((one) => one.state === null)) effects.ensureRendering(app, project, spec.effect);
-      return { state: "pending", line: effects.renderingLine(project, new Set(waiting.map((one) => one.name))) ?? `${waiting.map((one) => one.name).join(", ")} waiting to render` };
+    case "render":
+      return renderProject(app, project, spec.effect);
+    case "renders": {
+      if (spec.project === undefined) return rendersEverywhere(app);
+      const outcome = renderProject(app, project, undefined);
+      if (outcome.state === "done" && outcome.line === "no effects on the timeline to render") return { state: "none", line: "it has no effects on the timeline to render" };
+      return outcome;
     }
     case "export": {
       const task = latestTask(app, "export", project, spec.since);
@@ -653,7 +684,7 @@ export function specOf(given: Record<string, unknown>): Spec {
   if (what === "script" && script === undefined && project === undefined) throw bad("Name the script.");
   if (what === "notes" || what === "feedback") {
     if (project === undefined && script === undefined) throw bad("Name the project or Writer script.");
-  } else if (what !== "task" && what !== "job" && what !== "idle" && what !== "script" && project === undefined) {
+  } else if (what !== "task" && what !== "job" && what !== "idle" && what !== "script" && what !== "renders" && project === undefined) {
     throw bad("Name the project.");
   }
   const since = Number(given.since);
@@ -697,6 +728,7 @@ export async function checked(app: App, spec: Spec, since: { at: number | null }
 /** Whether an event should wake a wait on `spec`. */
 function wakes(event: events.EditEvent, spec: Spec): boolean {
   if (spec.what === "idle") return true;
+  if (spec.what === "renders" && spec.project === undefined) return event.kind === "render" || event.kind === "task" || event.kind === "machine";
   if (spec.what === "task") return event.kind === "task" && (event.data?.task === spec.task || event.data?.short === spec.task);
   if (spec.what === "job") return event.project?.id === (spec.job ?? "").split(":")[1];
   return event.project?.id === spec.project;
@@ -870,7 +902,7 @@ function watchTitle(app: App, spec: Spec): string {
             }
           })()
         : null;
-  return spec.what === "task" ? `task ${spec.task ?? ""}` : spec.what === "job" ? `job ${spec.job ?? ""}` : spec.what === "idle" ? "this machine going idle" : `${spec.what}${spec.effect ? ` (${spec.effect})` : ""} of ${name ?? "?"}`;
+  return spec.what === "task" ? `task ${spec.task ?? ""}` : spec.what === "job" ? `job ${spec.job ?? ""}` : spec.what === "idle" ? "this machine going idle" : spec.what === "renders" && spec.project === undefined ? "every project's renders" : `${spec.what}${spec.effect ? ` (${spec.effect})` : ""} of ${name ?? "?"}`;
 }
 
 const looking = new Set<string>();

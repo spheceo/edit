@@ -157,6 +157,42 @@ export async function holdersNow(app: App): Promise<Map<string, { holder: string
   }
 }
 
+
+// Read commands are snapshots (#175): `edit project` and `edit status` asked several times in a row must not put the
+// same cloud lock read and per-project scans back on the one server thread. Two seconds is fresh enough for a person
+// watching work, and the routes stay cheap while renders hold the thread.
+const SNAPSHOT_MS = 2_000;
+const holdersCache = new WeakMap<App, { at: number; value: Map<string, { holder: string | null; here: boolean }> | null; reading: Promise<Map<string, { holder: string | null; here: boolean }> | null> | null }>();
+const stateCache = new WeakMap<App, Map<string, { at: number; state: ProjectState | null }>>();
+
+/** The cloud's locks as a short-lived snapshot: one read shared by the read routes that ask together. */
+export async function holdersSnapshot(app: App): Promise<Map<string, { holder: string | null; here: boolean }> | null> {
+  const now = Date.now();
+  const kept = holdersCache.get(app);
+  if (kept !== undefined && now - kept.at < SNAPSHOT_MS) return kept.value;
+  if (kept?.reading != null) return kept.reading;
+  const reading = holdersNow(app);
+  holdersCache.set(app, { at: now, value: kept?.value ?? null, reading });
+  const value = await reading;
+  holdersCache.set(app, { at: Date.now(), value, reading: null });
+  return value;
+}
+
+/** `id`'s state as a short-lived snapshot (`holders` read once by its caller). */
+export async function stateSnapshot(app: App, id: string, holders: Map<string, { holder: string | null; here: boolean }> | null): Promise<ProjectState | null> {
+  const now = Date.now();
+  let byProject = stateCache.get(app);
+  if (byProject === undefined) {
+    byProject = new Map();
+    stateCache.set(app, byProject);
+  }
+  const kept = byProject.get(id);
+  if (kept !== undefined && now - kept.at < SNAPSHOT_MS) return kept.state;
+  const state = await stateOf(app, id, holders);
+  byProject.set(id, { at: Date.now(), state });
+  return state;
+}
+
 /** `id`'s state now (`holders`: the cloud's locks, read once for many projects). */
 export async function stateOf(app: App, id: string, holders: Map<string, { holder: string | null; here: boolean }> | null): Promise<ProjectState | null> {
   const live = app.store.get(id);
@@ -254,10 +290,10 @@ export async function inFlightAll(app: App, now = Date.now()): Promise<ProjectSt
   }
   const summaries = app.store.visible();
   for (const summary of summaries) if (now - summary.modified_ms < RECENT_MS) ids.add(summary.id);
-  const holders = ids.size === 0 ? null : await holdersNow(app);
+  const holders = ids.size === 0 ? null : await holdersSnapshot(app);
   const out: ProjectState[] = [];
   for (const id of ids) {
-    const state = await stateOf(app, id, holders).catch(() => null);
+    const state = await stateSnapshot(app, id, holders).catch(() => null);
     if (state !== null && inFlight(state)) out.push(state);
   }
   const changed = new Map(summaries.map((one) => [one.id, one.modified_ms]));
@@ -610,7 +646,7 @@ export function routes(router: Router<App>): void {
   router
     .get("/api/host/projects/{id}/state", async ({ app, params }) => {
       const id = params.id ?? "";
-      const state = await stateOf(app, id, await holdersNow(app));
+      const state = await stateSnapshot(app, id, await holdersSnapshot(app));
       if (state === null) throw notFound("no such project");
       return Response.json(state);
     })

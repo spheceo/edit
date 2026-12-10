@@ -17,9 +17,9 @@ import { api, apiHeaders, checkFlags, flags, health, resolveProject, resolveWrit
 import * as events from "./events.ts";
 import type { Outcome, What } from "./waits.ts";
 
-const WHATS: readonly What[] = ["render", "export", "review", "full", "task", "agent", "notes", "feedback", "idle", "import", "script", "clean", "job"];
+const WHATS: readonly What[] = ["render", "renders", "export", "review", "full", "task", "agent", "notes", "feedback", "idle", "import", "script", "clean", "job"];
 
-export const USAGE = `usage: edit wait <render|export|review|full|task|agent|notes|feedback|idle|import|script|clean> [<project|script|task>] | edit wait <job key|task id> [--effect <name>] [--idle 30m] [--open] [--since 2h] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach] [--json]`;
+export const USAGE = `usage: edit wait <render|renders|export|review|full|task|agent|notes|feedback|idle|import|script|clean> [<project|script|task>] | edit wait <job key|task id> [--effect <name>] [--idle 30m] [--open] [--since 2h] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach] [--json]`;
 
 /**
  * The wait for a row `edit jobs` lists, by its key: those with a wait of their own by it (an export, a share, its
@@ -289,6 +289,7 @@ async function queryOf(
   opts: { effect?: string; idleMs?: number; open?: boolean; since?: number },
 ): Promise<{ query: Record<string, string>; name: string | null }> {
   if (what === "idle") return { query: { what }, name: null };
+  if (what === "renders" && ref === undefined) return { query: { what }, name: null };
   if (ref === undefined) throw new Error(`name the ${what === "task" ? "task" : what === "script" ? "script" : what === "job" ? "job" : "project"}: ${USAGE}`);
   if (what === "task") return { query: { what, task: ref }, name: null };
   if (what === "job") return { query: keyQuery(ref), name: ref };
@@ -352,7 +353,8 @@ export async function run(args: string[]): Promise<void> {
       console.log(given.json ? JSON.stringify(watches, null, 2) : watches.length === 0 ? "No watches (edit wait … --detach --notify makes one)" : table(watches.map((one) => ({ id: one.id, watching: one.title, for: ago(one.made), now: one.line ?? "" })), ["id", "watching", "for", "now"], ["now", "watching"]));
       return;
     }
-    let [what, ref] = given.rest;
+    let [what, ...refs] = given.rest;
+    let ref = refs[0];
     if (what === undefined) throw new Error(USAGE);
     // `edit wait <key|task id>`: a row edit jobs lists, else a task.
     if (!(WHATS as readonly string[]).includes(what)) {
@@ -378,12 +380,27 @@ export async function run(args: string[]): Promise<void> {
     const timeoutMs = timeoutText === undefined ? null : duration(timeoutText);
     if (timeoutMs === null && timeoutText !== undefined) throw new Error(`--timeout ${timeoutText}: say it as 2h, 90m, 1h30m or 45s`);
     const then = given.get("then");
-    const { query, name } = await queryOf(what as What, ref, {
-      ...(effect === undefined ? {} : { effect }),
-      ...(idleMs === undefined || idleMs === null ? {} : { idleMs }),
-      ...(given.has("open") ? { open: true } : {}),
-      ...(since === undefined ? {} : { since }),
-    });
+    const makeQuery = (one: string | undefined) =>
+      queryOf(what as What, one, {
+        ...(effect === undefined ? {} : { effect }),
+        ...(idleMs === undefined || idleMs === null ? {} : { idleMs }),
+        ...(given.has("open") ? { open: true } : {}),
+        ...(since === undefined ? {} : { since }),
+      });
+    if (refs.length > 1) {
+      if (what === "task" || what === "job" || what === "script" || what === "idle") throw new Error(`one ${what} at a time: ${USAGE}`);
+      if (given.has("detach")) throw new Error("several projects can't go with --detach: make one watch for each");
+      const waits = refs.map(async (one) => {
+        const { query, name } = await makeQuery(one);
+        const code = await waitAndSay(query, { name, timeoutMs, notify: given.has("notify"), json: given.json });
+        return { one, code };
+      });
+      const ended = await Promise.all(waits);
+      const failed = ended.find((one) => one.code !== 0);
+      if (failed !== undefined) process.exit(failed.code);
+      return;
+    }
+    const { query, name } = await makeQuery(ref);
     if (given.has("detach")) {
       if (then !== undefined) throw new Error("--then runs in this shell, so it can't go with --detach (--notify tells you instead)");
       const watch = await api<Watch>("POST", "/api/watches", { ...query, since: since ?? Date.now(), notify: given.has("notify"), ...(timeoutMs === null ? {} : { until: Date.now() + timeoutMs }) });

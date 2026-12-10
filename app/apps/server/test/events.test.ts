@@ -8,6 +8,7 @@ import * as path from "node:path";
 
 import type { App } from "../src/app.ts";
 import { target } from "../src/cli_client.ts";
+import { changed, steadyWords } from "../src/cli_events.ts";
 import { duration, EXIT, jobKeyOf, joined, keyQuery, out, thenEnv, timing as waitTiming, waitOn } from "../src/cli_wait.ts";
 import * as events from "../src/events.ts";
 import { backendFor } from "../src/farm/routes.ts";
@@ -49,6 +50,18 @@ function appWith(rows: Row[] = []): App {
     agents: {},
   } as unknown as App;
 }
+
+
+test("edit wait renders: one project or every project, and several projects share one wait call's shape (#184)", () => {
+  expect(() => waits.specOf({ what: "renders" })).not.toThrow();
+  expect(waits.WHATS).toContain("renders");
+  expect(steadyWords("working · 4 min so far · last: looking")).toBe(steadyWords("working · 7 min so far · last: looking"));
+  const seen = new Map<string, string>();
+  const base = { seq: 1, at: 1, severity: "info" as const, kind: "task" as const, project: null, text: "export r7 working · 4 min so far", data: { task: "t1", progress: 0.4 } };
+  expect(changed(base, seen)).toBe(true);
+  expect(changed({ ...base, text: "export r7 working · 5 min so far" }, seen)).toBe(false);
+  expect(changed({ ...base, data: { task: "t1", progress: 0.5 } }, seen)).toBe(true);
+});
 
 test("the bus keeps what's said for a late client, by project, with the project's name and one line each", () => {
   events.naming.name = (id) => (id === "p1" ? "71-Year-Old Grandma Arrested at Walmart" : null);

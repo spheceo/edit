@@ -688,8 +688,11 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
           try {
             await tell({ fullKey: key, fullUpload: null });
           } catch (error) {
-            diag.warn("review", `${name}: the full-quality file is up, but v${version} couldn't be told: ${diag.messageOf(error)}`);
-            failed = `v${version} couldn't be told: ${diag.messageOf(error)}`;
+            // The file itself is up, but the version doesn't name it yet: this is still the upload's work, not an
+            // ended job. Kept waiting and tried again, so `edit export --review --wait` can't lose its completion
+            // when this one cloud write is refused (#166).
+            diag.warn("review", `${name}: the full-quality file is up, but v${version} couldn't be told: ${diag.messageOf(error)}; trying again`);
+            putOff = `the full-quality file is up, but v${version} couldn't be told: ${diag.messageOf(error)}`;
             return;
           }
         }

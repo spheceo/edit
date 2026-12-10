@@ -59,7 +59,7 @@ export function stateLines(state: State, tasks: readonly ProjectTask[] = [], pad
   if (state.share !== null) say(`Share: ${state.share}`);
   for (const task of tasks.filter((one) => one.state === "queued" || one.state === "placed" || one.state === "running")) {
     const doing = task.kind === "agent" ? agentStep({ step: task.step, startedAt: task.startedAt ?? null }) : `${Math.round(task.progress * 100)}%${task.step ? ` ${task.step}` : ""}`;
-    const where = task.state === "running" ? `${task.place ?? `on ${task.machine ?? "?"}`} · ${doing}` : task.state === "queued" ? (task.why ?? "waiting for a machine") : (task.place ?? `next on ${task.machine ?? "?"}`);
+    const where = task.state === "running" ? `${task.place ?? `on ${task.machine ?? "?"}`} · ${doing}` : task.state === "queued" ? (task.why ?? "waiting for a machine") : [task.place ?? `next on ${task.machine ?? "?"}`, task.why].filter((one) => typeof one === "string" && one !== "").join(" · ");
     say(`Farm: ${task.kind} ${task.shortId} ${task.state} · ${where}`);
   }
   for (const why of state.waiting) say(`Waiting: ${why}`);

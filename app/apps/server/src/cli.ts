@@ -704,7 +704,13 @@ async function status(given: Flags): Promise<void> {
     now.signed_in ? `Signed in as ${whoamiLine(now.person ?? "?", now.admin, now.sign_in_renewal ?? null)}` : signedOutLine,
     hostLine(now),
     ...(now.gpu == null ? [] : [now.gpu]),
-    now.running.length > 0 ? `Running: ${now.running.join("; ")}` : found.health.busy.length > 0 ? `Busy: ${found.health.busy.join("; ")}` : "Nothing running",
+    now.running.length > 0
+      ? `Running: ${now.running.join("; ")}`
+      : found.health.busy.length > 0
+        ? `Busy: ${found.health.busy.join("; ")}`
+        : now.heavy !== undefined && now.heavy.entries.length === 0 && now.heavy.load >= now.heavy.cores * 0.7
+          ? `Nothing of Edit's is running; the machine is loaded by other processes (load ${now.heavy.load.toFixed(1)}/${now.heavy.cores})`
+          : "Nothing running",
     ...(now.heavy === undefined ? [] : (heavyLine(now.heavy) === null ? [] : [heavyLine(now.heavy)!])),
     ...(now.jobs > 0 ? [`${now.jobs} job${now.jobs === 1 ? "" : "s"} to do (edit jobs)`] : []),
     ...(now.replaced ?? []).map((one) => `Media replaced: ${one}`),
@@ -889,6 +895,16 @@ const lasting = (seconds: number): string => (seconds < 90 ? `${seconds} s` : se
 /** An ended job (done, failed, given up) shows for this long after its last change; then only under --all (#98). */
 export const JOBS_ENDED_SHOWN_MS = 10 * 60_000;
 
+
+/** The key `edit jobs` shows: an archive's whole output path is cut to its file's name; `--json` keeps the key whole (#144). */
+export function jobKeyShown(key: string): string {
+  const [kind = "", project = "", ...parts] = key.split(":");
+  const part = parts.join(":");
+  if (kind !== "archive" || part === "") return key;
+  const name = part.split(/[\/]/u).filter(Boolean).at(-1) ?? part;
+  return `${kind}:${project}:${name}`;
+}
+
 /**
  * The jobs `edit jobs` shows: those under way, and those that ended in the last ten minutes; every one with --all.
  * Dec 4, #98: a three-hour-old failed clean and an earlier share's "done" stayed listed, and an agent's polling loop
@@ -909,7 +925,7 @@ export function jobsTable(jobs: Job[], room = width(), hidden = 0): string {
   if (jobs.length === 0) return hidden === 0 ? "No jobs" : `No jobs under way (${more})`;
   const listed = table(
     jobs.map((job) => ({
-      key: job.key,
+      key: jobKeyShown(job.key),
       project: job.short,
       state: job.state,
       step: `${job.step ?? ""}${job.progress === undefined ? "" : ` ${Math.round(job.progress * 100)}%`}`.trim(),

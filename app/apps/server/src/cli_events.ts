@@ -6,7 +6,28 @@ import { checkFlags, flags, resolveProject, server, wantHelp } from "./cli_clien
 import { alive, cameBack, duration, joined, ndjson, Refused } from "./cli_wait.ts";
 import * as events from "./events.ts";
 
-const USAGE = "usage: edit events [-f|--follow] [--project <id>] [--since 30m] [--json]";
+const USAGE = "usage: edit events [-f|--follow] [--project <id>] [--since 30m] [--changes] [--json]";
+
+/** An event's identity for --changes: the work it is about, not the moment it was said. */
+function identityOf(event: events.EditEvent): string {
+  const data = event.data ?? {};
+  return [event.kind, event.project?.id ?? "", data.job ?? data.task ?? data.short ?? data.effect ?? ""].join(":");
+}
+
+/** Its words with the time-passing parts taken out ("working · 4 min so far", "12s ago"), which change on every poll. */
+export function steadyWords(text: string): string {
+  return text.replace(/\b(?:<1|\d+)\s?(?:s|sec|seconds|min|minutes|h|hr|hours)(?:\s+\d+\s?(?:s|min|h))?(?:\s+so far|\s+ago)?\b/gu, "<time>").replace(/\s+/gu, " ").trim();
+}
+
+/** Whether this event says something new for its work; `seen` is the caller's map of what it printed. */
+export function changed(event: events.EditEvent, seen: Map<string, string>): boolean {
+  const progress = typeof event.data?.progress === "number" ? Math.round(event.data.progress * 1000) / 1000 : "";
+  const now = `${event.severity}:${steadyWords(event.text)}:${progress}`;
+  const key = identityOf(event);
+  if (seen.get(key) === now) return false;
+  seen.set(key, now);
+  return true;
+}
 
 /** Runs `edit events …` (`args` after its name). */
 export async function run(args: string[]): Promise<void> {
@@ -16,7 +37,7 @@ export async function run(args: string[]): Promise<void> {
       console.log(USAGE);
       return;
     }
-    checkFlags(given, ["f", "follow", "project", "since"], USAGE);
+    checkFlags(given, ["f", "follow", "project", "since", "changes"], USAGE);
     const follow = args.includes("-f") || given.has("follow");
     const sinceText = given.get("since");
     const back = sinceText === undefined ? 10 * 60_000 : duration(sinceText);
@@ -31,6 +52,8 @@ export async function run(args: string[]): Promise<void> {
     };
     let pid: number | null = null;
     let reason: string | null = null;
+    const printed = new Map<string, string>();
+    const changes = given.has("changes");
     for (;;) {
       const { base } = await server({ start: false });
       const query = new URLSearchParams({ since: String(since), ...(project === null ? {} : { project }), ...(follow ? { follow: "1" } : {}) });
@@ -47,7 +70,7 @@ export async function run(args: string[]): Promise<void> {
           // A line once: the replay after a restart starts after the last one heard.
           since = Math.max(since, event.at + 1);
           if (event.kind === "server") reason = typeof event.data?.why === "string" ? event.data.why : event.text;
-          console.log(given.json ? JSON.stringify(event) : events.line(event));
+          if (!changes || changed(event, printed)) console.log(given.json ? JSON.stringify(event) : events.line(event));
         });
       } catch (error) {
         if (error instanceof Refused) throw error;

@@ -3,7 +3,7 @@
 
 import { expect, test } from "bun:test";
 
-import { channelWords, jobsTable, projectsOnChannel, projectsTable, shownJobs } from "../src/cli.ts";
+import { channelWords, jobKeyShown, jobsTable, projectsOnChannel, projectsTable, shownJobs } from "../src/cli.ts";
 import { clipMiddle, table, thisMachine } from "../src/cli_client.ts";
 import { machinesTable, tasksTable, type Machine, type Task } from "../src/cli_farm.ts";
 import { whereText } from "../src/cli_footage.ts";
@@ -121,4 +121,10 @@ test("table: cut, then dropped, then cut to the floor; empty droppable columns g
   expect(narrow[1]!.length).toBeLessThanOrEqual(60);
   // Nothing left to drop: cut to 8.
   expect(table(rows, ["a", "b"], ["a", "b"], 10).split("\n")[1]).toBe("xxxxxxx…  yyyyyyy…");
+});
+
+test("edit jobs: an archive row shows its file's name, not its whole path; --json keeps the key (#144)", () => {
+  const key = "archive:p1:/Users/sphe/Movies/Edit/exports/a-very-long-project-name-final-for-review.mp4";
+  expect(jobKeyShown(key)).toBe("archive:p1:a-very-long-project-name-final-for-review.mp4");
+  expect(jobKeyShown("export:p1")).toBe("export:p1");
 });

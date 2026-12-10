@@ -38,6 +38,7 @@ import * as diag from "./diag.ts";
 import * as effects from "./effects.ts";
 import * as events from "./events.ts";
 import * as gpuCard from "./gpu.ts";
+import * as firstPrompt from "./first_prompt.ts";
 import { footageWhere } from "./footage_map.ts";
 import { bad, json } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
@@ -49,6 +50,7 @@ import { join, parent } from "./paths.ts";
 import * as progress from "./progress.ts";
 import * as scheduler from "./scheduler.ts";
 import { turnsRunning } from "./agent_slots.ts";
+import { tasksHere } from "./farm/here.ts";
 import { shortId } from "./short_id.ts";
 import { diskHooks as storageDisk, keepFreeBytes, ledger } from "./storage.ts";
 import { appBundle, compiled } from "./update.ts";
@@ -609,6 +611,33 @@ export interface HostProject {
   machines?: { machine: string; bytes: number; complete: boolean; lastSeen: number }[];
 }
 
+
+// Project lists are read snapshots too (#175): several CLI reads together share one cloud scan instead of queueing
+// identical work on the server's one thread.
+const PROJECTS_SNAPSHOT_MS = 2_000;
+const projectsCache = new WeakMap<App, { local: { at: number; rows: HostProject[]; reading: Promise<HostProject[]> | null }; machines: { at: number; rows: HostProject[]; reading: Promise<HostProject[]> | null } }>();
+
+/** `projects` behind a two-second snapshot per app and shape (`machines` or not). */
+export async function projectsSnapshot(app: App, machines: boolean): Promise<HostProject[]> {
+  const now = Date.now();
+  let kept = projectsCache.get(app);
+  if (kept === undefined) {
+    kept = { local: { at: 0, rows: [], reading: null }, machines: { at: 0, rows: [], reading: null } };
+    projectsCache.set(app, kept);
+  }
+  const one = machines ? kept.machines : kept.local;
+  if (one.reading !== null) return one.reading;
+  if (now - one.at < PROJECTS_SNAPSHOT_MS) return one.rows;
+  one.reading = projects(app, machines);
+  try {
+    one.rows = await one.reading;
+    one.at = Date.now();
+    return one.rows;
+  } finally {
+    one.reading = null;
+  }
+}
+
 export async function projects(app: App, machines: boolean): Promise<HostProject[]> {
   const rows = new Map<string, HostProject>();
   for (const one of app.store.visible()) {
@@ -765,6 +794,35 @@ function timeLeft(app: App, job: jobs.Job): jobs.Job & { progress?: number; eta_
   return { ...job, ...(moving !== undefined && moving.total > 0 ? { progress: moving.done / moving.total } : {}), ...(left ? { eta_s: Math.round(left / 1000) } : {}) };
 }
 
+
+/** Work waiting on this machine that the job table doesn't own: first agent turns held for a slot or memory, and tasks here saying what they wait for (#144). */
+function waitingRows(app: App): jobs.Shown[] {
+  const out: jobs.Shown[] = [];
+  const now = Date.now();
+  const memory = new Set(scheduler.heavySnapshot(app.store.home, turnsRunning(app)).memoryWaits);
+  for (const one of firstPrompt.waitingAll(app)) {
+    memory.delete(one.project);
+    if (one.why === null) continue;
+    out.push({ key: `agent:${one.project}:first-message`, kind: "agent", project: one.project, state: "waiting", step: "its first message waits for an agent slot", why: one.why, updated_ms: now });
+  }
+  for (const project of memory) out.push({ key: `agent:${project}:memory`, kind: "agent", project, state: "waiting", step: "an agent turn waits for memory", why: "memory is short here", updated_ms: now });
+  for (const task of tasksHere()) {
+    if (task.state !== "running") continue;
+    const waiting = task.step !== null && /\bwaiting\b/iu.test(task.step);
+    if (!waiting) continue;
+    out.push({ key: `task:${task.taskId}`, kind: "task", project: task.projectId, state: "waiting", step: task.step ?? task.what, ...(task.why === null || task.why === "" ? {} : { why: task.why }), updated_ms: now });
+  }
+  return out;
+}
+
+/** The job table, work shown beside it, and these waits: deduplicated by key, table rows winning over a mirror of themselves. */
+function jobRows(app: App): ((jobs.Job & { progress?: number; eta_s?: number; speed_x?: number }) | jobs.Shown)[] {
+  const rows: ((jobs.Job & { progress?: number; eta_s?: number; speed_x?: number }) | jobs.Shown)[] = [...jobs.list(app.store.home).map((job) => timeLeft(app, job)), ...jobs.shownNow(), ...waitingRows(app)];
+  const byKey = new Map<string, (typeof rows)[number]>();
+  for (const row of rows) if (!byKey.has(row.key)) byKey.set(row.key, row);
+  return [...byKey.values()];
+}
+
 export function routes(router: Router<App>): void {
   router
     .get("/api/host/status", ({ app }) => json(status(app)))
@@ -793,10 +851,10 @@ export function routes(router: Router<App>): void {
       if (typeof path !== "string" || !path.startsWith("/")) throw bad("path is a page of Edit's, starting with /");
       return json({ shown: windowFocus.open(path) });
     })
-    .get("/api/host/projects", async ({ app, query }) => json({ projects: await projects(app, query.get("machines") === "1") }))
+    .get("/api/host/projects", async ({ app, query }) => json({ projects: await projectsSnapshot(app, query.get("machines") === "1") }))
     // The table's rows, then the work that keeps its own state (an effect's render with its progress, footage being
     // cleaned, work waiting for a sign-in): jobs.ts `show`.
-    .get("/api/host/jobs", ({ app }) => json({ jobs: [...jobs.list(app.store.home).map((job) => timeLeft(app, job)), ...jobs.shownNow()].map((job) => ({ ...job, short: shortId(job.project) })) }))
+    .get("/api/host/jobs", ({ app }) => json({ jobs: jobRows(app).map((job) => ({ ...job, short: shortId(job.project) })) }))
     .post("/api/host/jobs/cancel", async (context) => {
       const { key } = await readJson<{ key?: unknown }>(context);
       const home = context.app.store.home;

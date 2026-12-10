@@ -2992,9 +2992,9 @@ export function renderNow(app: App, project: string, name: string): Promise<void
       if (!gaveWay) break;
       const forOwn = [...renders.values()].some((other) => other !== render && other.project === project && waitedFor.has(`${project}/${other.name}`));
       const held = heldBack();
-      render.gaveWay = { at: Date.now(), to: held ?? (forOwn ? "one of its project's an export waits on" : "another project's render") };
+      render.gaveWay = { at: Date.now(), to: held ?? (forOwn ? "a render its export waits on" : "another project's render") };
       render.phase = "queued";
-      diag.info("effects", `${project}: ${name}'s render gives way to ${held ?? (forOwn ? "one an export waits on" : "another project's")} at ${render.drawn} of ${render.frames} frames, ${seconds(render.spent)} drawn so far`);
+      diag.info("effects", `${project}: ${name}'s render gives way to ${held ?? (forOwn ? "a render its export waits on" : "another project's render")} at ${render.drawn} of ${render.frames} frames, ${seconds(render.spent)} drawn so far`);
     }
     if (render.cancelled) throw new Cancelled();
     render.placing = true;

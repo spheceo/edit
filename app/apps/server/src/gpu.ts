@@ -314,11 +314,14 @@ function claimProbe(now: number): boolean {
   for (let tries = 0; tries < 3; tries++) {
     try {
       fs.mkdirSync(hooks.dir, { recursive: true });
-      const fd = fs.openSync(probeFile(), "wx");
+      // Made whole beside it, then linked in (only if absent): never seen empty by another Edit, which took an empty
+      // one for a dead one's and cleared it, and two ran at once (CI, Dec 10).
+      const made = `${probeFile()}.${process.pid}`;
+      fs.writeFileSync(made, `${process.pid} ${now}`);
       try {
-        fs.writeSync(fd, `${process.pid} ${now}`);
+        fs.linkSync(made, probeFile());
       } finally {
-        fs.closeSync(fd);
+        fs.rmSync(made, { force: true });
       }
       return true;
     } catch (error) {
@@ -379,7 +382,10 @@ async function askOnce(args: string[]): Promise<string | null> {
   }
   // Still ours (claimed above): it now names the child, whose life is the claim's.
   try {
-    fs.writeFileSync(probeFile(), `${child.pid} ${now}`);
+    // Replaced whole (renamed over it), never truncated where another Edit could read it empty.
+    const made = `${probeFile()}.${process.pid}`;
+    fs.writeFileSync(made, `${child.pid} ${now}`);
+    fs.renameSync(made, probeFile());
   } catch {
     // Unnoted: this one's hang is still caught here.
   }

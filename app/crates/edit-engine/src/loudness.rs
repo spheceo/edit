@@ -143,7 +143,7 @@ fn total_memory_bytes() -> Option<usize> {
         let mut len = std::mem::size_of::<u64>();
         let answer = unsafe {
             libc::sysctlbyname(
-                b"hw.memsize\0".as_ptr().cast(),
+                c"hw.memsize".as_ptr(),
                 (&mut bytes as *mut u64).cast::<libc::c_void>(),
                 &mut len,
                 std::ptr::null_mut(),

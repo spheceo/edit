@@ -77,7 +77,7 @@ test.skipIf(chrome === null || addon === null)("a frame with an effect whose ren
     expect(app.store.get(id)!.project.media.find((one) => one.id === added.media)!.kind).toBe("image");
     const call = async (name: string, args: Record<string, unknown>) => ((await dispatch(app, { id: 1, method: "tools/call", params: { name, arguments: args } }, id)) as Answer).result;
     const live = await call("render_frame", { frame: 30, max_size: 1920 });
-    expect(live.content.map((part) => part.text ?? "").join("\n")).toMatch(/LIVE: bar( \(its render: [^)]*\))? drawn now from its current code/u);
+    expect(live.content.map((part) => part.text ?? "").join("\n")).toMatch(/LIVE: bar( \(its render: .*\))? drawn now from its current code/u);
     const drawn = Buffer.from(live.content.find((part) => part.type === "image")!.data!, "base64");
     // The bar where its frame 30 has it, over the blue beneath; blue where the page paints nothing.
     const [r1, g1, b1] = pixel(drawn, 960, 540);

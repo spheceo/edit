@@ -30,6 +30,8 @@
 // long as the source's (to an AAC frame), its first sound and picture as far apart as the source's, and its frame
 // count what its rate and length make. Only then is the source let go here (cache_cleanup.ts, through
 // `isSourceCopy`: once R2 holds it at its size), and kept in R2 under its own key beside the master (`sourceKeyOf`).
+// One that no encoder makes to pass leaves the source stored as it came (`madeOrAsItCame`): the import never fails
+// for its master.
 //
 // Where masters are made: a file imported from this Mac (import.ts `masterOf`, cloud or local-first), a YouTube
 // download whole (cloud_media `youtubeOriginal`, script.ts `originalHere`) or a range of one (`youtubeExcerpts`), and
@@ -174,6 +176,12 @@ export async function inspect(path: string, count = false, signal?: AbortSignal)
   const audioRate = sound === undefined ? 0 : (numberOf(sound.bit_rate) ?? 0);
   const videoBitrate = numberOf(video.bit_rate) ?? (total !== null ? Math.max(total - audioRate, 0) : null);
   const tagged = numberOf((video.tags as Record<string, unknown> | undefined)?.NUMBER_OF_FRAMES);
+  // MPEG-TS stores no lengths: FFprobe's sound length there is its packets' times, short of the last few AAC frames
+  // (Dec 10: 206.498 s for sound its master, the same packets copied into an MP4, said was 206.583). Its AAC frames
+  // are counted instead, 1024 samples each.
+  const transport = textOf(format.format_name).split(",").includes("mpegts");
+  const soundFrames = transport && sound !== undefined && textOf(sound.codec_name) === "aac" ? await aacFrames(path, signal) : null;
+  const sampleRate = sound === undefined ? 48000 : (numberOf(sound.sample_rate) ?? 48000);
   return {
     codec: textOf(video.codec_name),
     width,
@@ -188,9 +196,17 @@ export async function inspect(path: string, count = false, signal?: AbortSignal)
     videoStart: numberOf(video.start_time) ?? 0,
     frames,
     videoBitrate: videoBitrate !== null && videoBitrate > 0 ? videoBitrate : null,
-    audio: sound === undefined ? null : { codec: textOf(sound.codec_name), duration: numberOf(sound.duration) ?? duration, start: numberOf(sound.start_time) ?? 0, sampleRate: numberOf(sound.sample_rate) ?? 48000 },
+    audio: sound === undefined ? null : { codec: textOf(sound.codec_name), duration: soundFrames !== null ? (soundFrames * 1024) / sampleRate : (numberOf(sound.duration) ?? duration), start: numberOf(sound.start_time) ?? 0, sampleRate },
     bytes: numberOf(format.size) ?? 0,
   };
+}
+
+/** How many AAC frames `path`'s first sound has (its packets read, not decoded); null when FFprobe can't say. */
+async function aacFrames(path: string, signal?: AbortSignal): Promise<number | null> {
+  const args = [tools.ffprobe(), "-v", "error", "-select_streams", "a:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path];
+  const read = new TextDecoder().decode(await tools.run(args, signal === undefined ? {} : { signal })).trim();
+  const frames = numberOf(read.split(",")[0]);
+  return frames !== null && frames > 0 ? frames : null;
 }
 
 /**
@@ -372,7 +388,9 @@ export function encoders(card: gpuCard.Slot | null = null): Encoder[] {
 /** FFmpeg's whole command for a master of `input` into `out` with `encoder`. */
 export function command(input: string, out: string, made: Exclude<Plan, { skip: string }>, encoder: Encoder, seconds = 0): string[] {
   // The picture never past the source's (its sound is never cut): at a lower rate the last frames' rounding ran a
-  // 60 fps file's master 50 ms long.
+  // 60 fps file's master 50 ms long. The `fps` filter alone sets the rate: `-r` (or `-fps_mode cfr`) also filled a
+  // picture that starts after its sound with copies of its first frame from 0 (Dec 10, JJ's WatchGuard `.ts` excerpts:
+  // every master 0.1–0.3 s long, refused by its check on both encoders, on every retry); it keeps its own start instead.
   const filters = [`scale=${made.width}:${made.height}:flags=lanczos`, "setsar=1", `fps=${rateText(made.rate)}`, ...(seconds > 0 ? [`trim=duration=${seconds.toFixed(6)}`] : []), "format=yuv420p"];
   const sound = made.audio === "copy" ? ["-c:a", "copy"] : made.audio === "aac" ? ["-c:a", "aac", "-b:a", AUDIO_RATE] : [];
   return [
@@ -398,10 +416,6 @@ export function command(input: string, out: string, made: Exclude<Plan, { skip: 
     "-1",
     "-vf",
     filters.join(","),
-    "-fps_mode",
-    "cfr",
-    "-r",
-    rateText(made.rate),
     ...encoder.args(made),
     "-g",
     String(Math.max(1, Math.round((made.rate.num / made.rate.den) * KEYFRAME_SECONDS))),
@@ -466,10 +480,12 @@ async function encode(argv: string[], duration: number, tell: (share: number) =>
   signal.addEventListener("abort", kill, { once: true });
   // Ended by a frame made within `STALL.ms`, the encode's end, or its kill.
   let made = -1;
-  let moved = Date.now();
+  // On the monotonic clock, which stands still while the Mac sleeps: on the wall clock a Mac that slept mid-encode
+  // took it for stalled the moment it woke (Dec 10, JJ: "no frame for 120 s" 50 s into an encode).
+  let moved = performance.now();
   let stalled = false;
   const watch = setInterval(() => {
-    if (Date.now() - moved <= STALL.ms) return;
+    if (performance.now() - moved <= STALL.ms) return;
     stalled = true;
     child.kill();
   }, Math.min(5_000, Math.max(50, STALL.ms / 4)));
@@ -489,7 +505,7 @@ async function encode(argv: string[], duration: number, tell: (share: number) =>
       const time = /^out_time_(?:us|ms)=(\d+)$/u.exec(line.trim());
       if (time !== null && Number(time[1]) > made) {
         made = Number(time[1]);
-        moved = Date.now();
+        moved = performance.now();
       }
       if (time !== null && duration > 0) tell(Math.min(1, Number(time[1]) / 1e6 / duration));
       at = pending.indexOf("\n");
@@ -683,7 +699,7 @@ export async function land(one: Landing): Promise<Landed | null> {
   }
   // Room for the master beside its source: at most about the source's size (its ceiling), asked off the thread.
   await storage.roomFirst(one.cache, info.bytes);
-  const done = await make(one.file, info, one.out, made, {
+  const done = await madeOrAsItCame(one.name, one.signal, () => make(one.file, info, one.out, made, {
     what: one.name,
     ...(one.project === undefined ? {} : { project: one.project }),
     ...(one.tell === undefined ? {} : { tell: one.tell }),
@@ -696,13 +712,28 @@ export async function land(one: Landing): Promise<Landed | null> {
       if (one.keep) keepSource(one, info);
       return true;
     },
-  });
+  }));
   if (done === null) return null;
   cloudMedia.carryAnalysis(one.cache, one.file, one.out);
   storage.ledger.note(one.out);
   if (!one.keep && one.own) fs.rmSync(one.file, { force: true });
   diag.info("masters", `${one.name}: ${said(info, done.info, done)}`);
   return { key, path: one.out, size: done.info.bytes, info: done.info };
+}
+
+/**
+ * A master is smaller footage, never the footage itself: one no encoder could make (or make to pass its check) leaves
+ * the source stored as it came, as before masters, and the import goes on (Dec 10: three of JJ's files never came in,
+ * each import failing again on every retry). Only a cancel ends the import.
+ */
+async function madeOrAsItCame(what: string, signal: AbortSignal | undefined, making: () => Promise<Made | null>): Promise<Made | null> {
+  try {
+    return await making();
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    diag.warn("masters", `${what}: stored as it came (no master: ${tools.saidOf(error).slice(0, 200)})`);
+    return null;
+  }
 }
 
 /**
@@ -713,7 +744,7 @@ export async function shrink(file: string, out: string, what: string, options: {
   const info = await inspect(file, false, options.signal);
   const made = plan(info);
   if ("skip" in made) return null;
-  const done = await make(file, info, out, made, { what, ...options, before: async (master) => worthIt(info, master, made) });
+  const done = await madeOrAsItCame(what, options.signal, () => make(file, info, out, made, { what, ...options, before: async (master) => worthIt(info, master, made) }));
   if (done === null) return null;
   diag.info("masters", `${what}: ${said(info, done.info, done)}`);
   return done.info;

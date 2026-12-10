@@ -85,7 +85,7 @@ export function archName(): string {
 }
 
 export function log(level: Level, area: string, message: string): void {
-  const line: Line = { at: Date.now(), level, area, message };
+  const line: Line = { at: Date.now(), level, area, message: maskEmails(message) };
   // Problems still show in the terminal running Edit.
   if (level !== "info") console.error(`${stamp(line.at)} edit: ${line.area}: ${line.message}`);
   writeFile(line);
@@ -261,6 +261,15 @@ export function uptime(): number {
 }
 
 /**
+ * `text` with each email address masked (`someone@gmail.com` → `s***@gmail.com`): logs and reports are read by the
+ * team, never by anyone who needs the address itself. The domain stays whole so which account provider it was still
+ * diagnoses sign-in trouble; the mailbox is the private part.
+ */
+export function maskEmails(text: string): string {
+  return text.replace(/[A-Za-z0-9._%+-]*[A-Za-z][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu, (found) => `${found[0]}***@${found.slice(found.indexOf("@") + 1)}`);
+}
+
+/**
  * `text` with every URL replaced: presigned URLs are credentials, never shown
  * or logged (native lines and errors go through it). The page's own built
  * code on this Mac's server stays, as `assets/<file>:<line>:<column>`: it's
@@ -283,7 +292,7 @@ export function scrub(text: string): string {
     out += `${rest.slice(0, at)}${asset ?? "<url>"}`;
     rest = end < 0 ? "" : tail.slice(end);
   }
-  return out + rest;
+  return maskEmails(out + rest);
 }
 
 /**

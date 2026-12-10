@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import * as fs from "node:fs";
 
-import { human, info, lines, open, rotation, scrub, timeAsync, timeOn, timings } from "../src/diag.ts";
+import { human, info, lines, maskEmails, open, rotation, scrub, timeAsync, timeOn, timings } from "../src/diag.ts";
 import { scratch } from "./helpers/home.ts";
 
 test("records_failures_and_timings", () => {
@@ -48,6 +48,23 @@ test("lines go to the log file", () => {
     const log = fs.readFileSync(`${dir}/logs/edit.log`, "utf8");
     expect(log).toContain("INFO [edit] started");
     expect(log).toMatch(/\d+ ERROR \[test\] diag file fails failed after .*: the subject: to the file/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("email addresses are masked in memory, the log file, and anything scrubbed for shipping", () => {
+  expect(maskEmails("Saved sign-in: ok claude.ai (someone@gmail.com)")).toBe("Saved sign-in: ok claude.ai (s***@gmail.com)");
+  expect(maskEmails("a@b.c stays short; user@example.co.uk is masked")).toBe("a@b.c stays short; u***@example.co.uk is masked");
+  const { dir, cleanup } = scratch("diag-email");
+  try {
+    open(dir);
+    info("claude", "Saved sign-in: ok claude.ai (someone@gmail.com)");
+    expect(lines(1)[0]!.message).not.toContain("someone@gmail.com");
+    const log = fs.readFileSync(`${dir}/logs/edit.log`, "utf8");
+    expect(log).toContain("s***@gmail.com");
+    expect(log).not.toContain("someone@gmail.com");
+    expect(scrub("auth status for someone@gmail.com")).toBe("auth status for s***@gmail.com");
   } finally {
     cleanup();
   }

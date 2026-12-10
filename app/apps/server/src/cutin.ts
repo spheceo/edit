@@ -16,6 +16,7 @@ import * as framing from "./framing.ts";
 import type { Project } from "./model.ts";
 import { addTrack, clipEnd, clipOf, fps as fpsOf, freshId, mediaOf } from "./project.ts";
 import { isReal, native } from "./native/index.ts";
+import * as onscreen from "./onscreen.ts";
 import { display, fixed, jsonForSerde, round } from "./rust.ts";
 import * as seams from "./seams.ts";
 import { NARRATION_ROOM } from "./voiceover.ts";
@@ -354,12 +355,20 @@ export async function openingSceneCut(path: string, start: number, fps: number, 
   return cut;
 }
 
+/** Seconds of a B-roll pick read for the uploader's own intro, captions and typed lines (`trimOpeningGlimpses`). */
+export const CREATOR_TEXT_LOOK_SECONDS = 12;
+
 /**
  * Trims B-roll shot openings past a scene cut in their first half second. `shots` are the tool or plan's raw
  * objects; only video footage shots are touched, and a file that isn't local (or cached) is simply left as asked.
  * Returns how many were trimmed.
  */
-export async function trimOpeningGlimpses(project: Project, shots: unknown[], scan: typeof openingSceneCut = openingSceneCut): Promise<number> {
+export async function trimOpeningGlimpses(
+  project: Project,
+  shots: unknown[],
+  scan: typeof openingSceneCut = openingSceneCut,
+  textScan: typeof onscreen.creatorTextIn = onscreen.creatorTextIn,
+): Promise<number> {
   let trimmed = 0;
   await Promise.all(
     shots.map(async (value) => {
@@ -368,10 +377,25 @@ export async function trimOpeningGlimpses(project: Project, shots: unknown[], sc
       if (typeof shot.media !== "string" || typeof shot.source_in !== "number" || shot.desktop != null) return;
       const media = mediaOf(project, shot.media);
       if (media === undefined || media.kind !== "video") return;
-      const cut = await scan(media.path, shot.source_in, media.fps ?? 30);
+      let sourceIn = shot.source_in;
+      const cut = await scan(media.path, sourceIn, media.fps ?? 30);
       if (cut !== null && cut > 0 && cut <= OPENING_GLIMPSE_SECONDS + 1e-6) {
-        shot.source_in = round((shot.source_in + cut + 1 / Math.max(media.fps ?? 30, 1)) * 1000) / 1000;
+        sourceIn = round((sourceIn + cut + 1 / Math.max(media.fps ?? 30, 1)) * 1000) / 1000;
+        shot.source_in = sourceIn;
         trimmed += 1;
+      }
+      // Keep the shot out of the uploader's own edit: their opening title card, captions and typed lines read as
+      // the source video, not as evidence (#160). Twelve seconds covers the ordinary short B-roll pick; a leading
+      // title card is trimmed past, one later in the shot refuses it so another stretch is chosen.
+      const added = await textScan(media, sourceIn, CREATOR_TEXT_LOOK_SECONDS);
+      if (added !== null) {
+        if (added.from <= sourceIn + 0.5 && added.to < sourceIn + CREATOR_TEXT_LOOK_SECONDS - 0.2) {
+          sourceIn = round((added.to + 0.1) * 1000) / 1000;
+          shot.source_in = sourceIn;
+          trimmed += 1;
+        } else {
+          throw new Error(`${media.name} has the uploader's own text at ${fixed(Math.max(added.from, sourceIn), 1)}s of the source${added.text === "" ? "" : ` (“${added.text}”)`}: choose a stretch outside its intro, captions and typed lines`);
+        }
       }
     }),
   );

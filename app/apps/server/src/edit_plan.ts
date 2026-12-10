@@ -77,6 +77,8 @@ export interface Applied {
   separated: string[];
   /** Box blurs the plan put over a moving picture, now moving with it (`bindBlurs`). */
   bound: string[];
+  /** Zooms lowered to what their source's resolution holds (`framing.capZooms`). */
+  zoomCapped: framing.ZoomCap[];
 }
 
 /**
@@ -194,6 +196,9 @@ export function applyWith(project: Project, operations: Json[], assets: Assets):
   const placed = new Map(project.clips.map((clip) => [clip.id, `${clip.track}/${clip.start}/${clip.duration}`]));
   const played = new Map(project.clips.map((clip) => [clip.id, playKey(clip)]));
   const adjusted = new Map(project.clips.filter((clip) => clip.type === "adjustment").map((clip) => [clip.id, stableStringify(clip)]));
+  // Clips already over their source's resolution come back inside it before the plan's own fitting: a fill or a pan
+  // placed from here works with the scale that will really play, instead of being undone after its x/y were clamped.
+  const zoomCapped = framing.capZooms(project);
   operations.forEach((original, index) => {
     let result: Json;
     try {
@@ -246,6 +251,8 @@ export function applyWith(project: Project, operations: Json[], assets: Assets):
   liftTextOverBlurs(project);
   // Typing sounds play exactly while their lines type (a desktop rebuilt moves its lines).
   typing.fitTypingSounds(project);
+  // No zoom the plan set resolves a source pixel over more frame pixels than it holds (#161).
+  zoomCapped.push(...framing.capZooms(project));
   // Every graphic op puts its layers on new tracks above everything; packed
   // down here, a plan never leaves the edit taller than what's on screen at
   // once needs (the interrogation intro's plans left 69 video tracks where 9 do).
@@ -255,7 +262,7 @@ export function applyWith(project: Project, operations: Json[], assets: Assets):
   if (invalid !== null) throw new Error(`final plan is invalid: ${invalid}${/ overlap on track /u.test(invalid) ? everyOverlap(project) : ""}; nothing saved`);
   const short = runsOut(project, played);
   if (short !== null) throw new Error(`final plan is invalid: ${short}; nothing saved`);
-  return { results, smooth, separated, bound };
+  return { results, smooth, separated, bound, zoomCapped };
 }
 
 /**
@@ -1440,10 +1447,10 @@ export function audit(project: Project): { issues: Json[]; frames: number; clips
     .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   let end = 0;
   for (const [start, to] of picture) {
-    if (start > end) issues.push({ kind: "picture_gap", start: end, end: start });
+    if (start > end) issues.push({ kind: "picture_gap", start: end, end: start, fix: "no picture covers the frame here: extend the neighbouring shot, place one over the gap, or close the gap" });
     end = Math.max(end, to);
   }
-  if (end < total) issues.push({ kind: "picture_gap", start: end, end: total });
+  if (end < total) issues.push({ kind: "picture_gap", start: end, end: total, fix: "no picture covers the frame at the end: extend the last shot or end the edit where its picture ends" });
   for (const clip of project.clips) {
     if (clip.type !== "video" && clip.type !== "audio") continue;
     const media = mediaOf(project, clip.media);
@@ -2011,7 +2018,7 @@ export function audit(project: Project): { issues: Json[]; frames: number; clips
       const name = text.name ?? "";
       if (trackOf(project, text.track)?.subtitles === true || /^(Subtitle|Caption|Desktop profile)/u.test(name)) continue;
       const size = text.style.size / scale;
-      if (size < smallest) issues.push({ kind: "small_text", clip: text.id, start: text.start, size: round(size), at_least: smallest, text: text.text.slice(0, 40) });
+      if (size < smallest) issues.push({ kind: "small_text", clip: text.id, start: text.start, size: round(size), at_least: smallest, text: text.text.slice(0, 40), fix: `make the text at least ${smallest} px at 1080p after its scale, or remove it if it isn't meant to be read` });
     }
   }
   // "actual image" / "actual footage" only on a picture filling the screen,

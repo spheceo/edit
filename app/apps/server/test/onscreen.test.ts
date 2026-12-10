@@ -102,6 +102,18 @@ test("a courtroom's B-roll cut up inside one camera picture is flagged; a held s
   expect(recut([judge, attorney], "bodycam")).toEqual([]);
 });
 
+test("the uploader's own large captions are flagged in B-roll, not in ordinary footage", () => {
+  const typed: Record<number, ScreenText[]> = Object.fromEntries(
+    Array.from({ length: 8 }, (_, index) => [30 + index, [{ b: [0.25, 0.72, 0.75, 0.8], t: "I typed this myself" }]]),
+  );
+  addon(typed, []);
+  const broll = issues(project([video("c1", 0, 120, 30, 1, "Cut-in 1 · B-roll: shot 1")])).issues.filter((one) => (one as { kind: string }).kind === "broll_creator_text");
+  expect(broll).toEqual([
+    { kind: "broll_creator_text", clip: "c1", start: 0, source_in: 30, source_out: 34, text: "I typed this myself", fix: expect.any(String) },
+  ]);
+  expect(issues(project([video("c2", 0, 120, 30)])).issues.filter((one) => (one as { kind: string }).kind === "broll_creator_text")).toEqual([]);
+});
+
 test("footage not read yet is pending", () => {
   addon({}, null);
   expect(issues(project([video("c1", 0, 60, 10, 1, "Cut-in 1 · B-roll: shot 1")])).pending).toEqual(["hearing.mp4"]);

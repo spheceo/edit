@@ -111,6 +111,7 @@ import { agentView, isSubtitled, revisionConflict, UpdateError, type Live, type 
 import * as patches from "@edit/types/patch";
 import * as framePicks from "./frame_picks.ts";
 import * as frameCompare from "./frame_compare.ts";
+import * as pictureScan from "./picture_scan.ts";
 import * as jobs from "./jobs.ts";
 import * as trace from "./trace.ts";
 import * as progress from "./progress.ts";
@@ -760,6 +761,9 @@ async function applyEditPlan({ app, args, projectId }: ToolCall): Promise<Conten
     ...(applied.bound.length > 0
       ? { moving_with_picture: `${applied.bound.join(", ")} blur part of a picture that moves, so each now moves with it (parent) and stops at its edges` }
       : {}),
+    ...(applied.zoomCapped.length > 0
+      ? { zoom_capped: applied.zoomCapped.map((one) => `${one.clip} ×${one.from} → ×${one.to} (its source's resolution holds no closer)`) }
+      : {}),
     audit,
     smoothing_started: smoothing,
     ...recleaning,
@@ -951,24 +955,27 @@ async function addClip({ app, args, projectId }: ToolCall): Promise<Content[]> {
     const asked = fields.sound === true;
     delete fields.sound;
     const carried = fields.type === "audio" ? editPlan.soundOf(project, fields) : undefined;
-    if (carried !== undefined) return [carried.id, false, null, true] as const;
+    if (carried !== undefined) return [carried.id, false, null, true, null] as const;
     const adding = serde("clip: ", () => clipFrom(fields));
     const compounded = compoundedSlowdown(project, adding);
     if (compounded !== null) throw new Error(compounded);
     project.clips.push(adding);
+    const capped = framing.capZoom(project, project.clips.at(-1)!);
     const sound = asked ? editPlan.withSound(project, project.clips.at(-1)!) : null;
-    return [id, bindBlurs(project, [id]).length > 0, sound, false] as const;
+    return [id, bindBlurs(project, [id]).length > 0, sound, false, capped] as const;
   });
-  const [id, bound, sound, already] = clipId;
+  const [id, bound, sound, already, capped] = clipId;
   if (already) return text(`clip ${id} is already that picture's sound (it came with it), so nothing was added`);
   const silent = await silentNote(app, app.store.get(projectId)?.project ?? null, sound === null ? [id] : [id, sound.id]);
-  return text(`added clip ${id}${sound === null ? "" : ` with its sound, clip ${sound.id} on ${sound.track}, linked to it`}${bound ? " (it blurs part of a picture that moves, so it moves with it and stops at its edges)" : ""}${silent}`);
+  const zoom = capped === null ? "" : ` (zoom capped at ×${capped.to}, what its source's resolution holds)`;
+  return text(`added clip ${id}${sound === null ? "" : ` with its sound, clip ${sound.id} on ${sound.track}, linked to it`}${bound ? " (it blurs part of a picture that moves, so it moves with it and stops at its edges)" : ""}${zoom}${silent}`);
 }
 
 async function updateClip({ app, args, projectId }: ToolCall): Promise<Content[]> {
   const clipId = str(args.clip_id);
   if (clipId === null) throw new Error("clip_id is required");
   const patch = args.patch ?? null;
+  const zoomCapped: { current: framing.ZoomCap | null } = { current: null };
   await app.store.update(projectId, ORIGIN, (project) => {
     const index = project.clips.findIndex((clip) => clip.id === clipId);
     if (index < 0) throw new Error(`no clip ${clipId}`);
@@ -981,6 +988,7 @@ async function updateClip({ app, args, projectId }: ToolCall): Promise<Content[]
     const compounded = compoundedSlowdown(project, next, project.clips[index]);
     if (compounded !== null) throw new Error(compounded);
     project.clips[index] = next;
+    zoomCapped.current = framing.capZoom(project, project.clips[index]!);
     const short = editPlan.runsOut({ ...project, clips: [project.clips[index]!] }, before);
     if (short !== null) throw new Error(short);
     if (touchesPeople(objectOf(patch))) editPlan.hooks.oneColourPerPerson(project);
@@ -995,7 +1003,8 @@ async function updateClip({ app, args, projectId }: ToolCall): Promise<Content[]
   const note = partners.length === 0 ? "" : ` (its linked ${partners.join(", ")} kept its own ${timing.join(", ")}: patch it too, or use set_in_out or extend_clip, which move both)`;
   const silent = await silentNote(app, after, [clipId]);
   // serde_json::to_string of the clip: its fields in their own order.
-  return text(`updated ${clipId}: ${JSON.stringify(clip)}${note}${silent}`);
+  const zoom = zoomCapped.current === null ? "" : ` (zoom capped at ×${zoomCapped.current.to}, what its source's resolution holds)`;
+  return text(`updated ${clipId}: ${JSON.stringify(clip)}${note}${zoom}${silent}`);
 }
 
 const objectOf = (value: unknown): Args =>
@@ -1041,6 +1050,7 @@ async function updateClips({ app, args, projectId }: ToolCall): Promise<Content[
   const track = str(args.track);
   const who = str(args.person);
   if (ids === null && label === null && track === null && who === null) throw new Error("pick the clips: clip_ids, label, person or track");
+  const zoomCapped: framing.ZoomCap[] = [];
   const [, [changed, people]] = await app.store.update(projectId, ORIGIN, (project) => {
     const before = new Map(project.clips.map((clip) => [clip.id, editPlan.playKey(clip)]));
     // A person of the cast, by id, name or label ("Officer:" or "Officer").
@@ -1102,6 +1112,8 @@ async function updateClips({ app, args, projectId }: ToolCall): Promise<Content[
       const next = serde(`patched ${clip.id} is invalid: `, () => clipFrom(value));
       const compounded = compoundedSlowdown(project, next, clip);
       if (compounded !== null) throw new Error(compounded);
+      const capped = framing.capZoom(project, next);
+      if (capped !== null) zoomCapped.push(capped);
       changed.push(clip.id);
       return next;
     });
@@ -1124,7 +1136,8 @@ async function updateClips({ app, args, projectId }: ToolCall): Promise<Content[
   const after = app.store.get(projectId)?.project ?? null;
   const silent = await silentNote(app, after, changed);
   const recleaning = after === null ? {} : recleaningNote(beforeClips, after);
-  return text(`updated ${changed.length} clip(s): ${changed.join(", ")}${said}${silent}${recleaning.cleaning_again === undefined ? "" : `
+  const zoom = zoomCapped.length === 0 ? "" : ` (zoom capped on ${zoomCapped.map((one) => `${one.clip} at ×${one.to}`).join(", ")}, what each source's resolution holds)`;
+  return text(`updated ${changed.length} clip(s): ${changed.join(", ")}${said}${zoom}${silent}${recleaning.cleaning_again === undefined ? "" : `
 ${recleaning.cleaning_again}`}`);
 }
 
@@ -1215,6 +1228,7 @@ async function setKeyframes({ app, args, projectId }: ToolCall): Promise<Content
   if (param === null) throw new Error("param is required");
   const keys = serde("keyframes: ", () => keyframesFrom(args.keyframes ?? null)).sort((a, b) => a.frame - b.frame);
   const params = native().animatableParams();
+  const zoomCapped: { current: framing.ZoomCap | null } = { current: null };
   await app.store.update(projectId, ORIGIN, (project) => {
     const clip = clipOf(project, clipId);
     if (clip === undefined) throw new Error(`no clip ${clipId}`);
@@ -1224,8 +1238,9 @@ async function setKeyframes({ app, args, projectId }: ToolCall): Promise<Content
     if (keys.length === 0) delete own[param];
     else own[param] = keys;
     editPlan.setKeyframes(clip, own);
+    zoomCapped.current = framing.capZoom(project, clip);
   });
-  return text(`set ${param} keyframes on ${clipId}`);
+  return text(`set ${param} keyframes on ${clipId}${zoomCapped.current === null ? "" : ` (capped at ×${zoomCapped.current.to}, what its source's resolution holds)`}`);
 }
 
 async function importMedia({ app, args, projectId }: ToolCall): Promise<Content[]> {
@@ -2592,6 +2607,8 @@ export function audited(app: App, project: Project, rev: number | null): Args {
   const lessons = transitions.offLesson(project, (effect) => effectPage(app, project.id, effect)) as Json[];
   const picture = onscreen.issues(project);
   const borders = framing.pending(project);
+  const scanned = pictureScan.issues(project) as Json[];
+  const scanning = pictureScan.pending(app, project, rev);
   const levels = footageLevels.issues(app, project);
   const content = contentAudit.contentIssues(project, (effect) => effectPage(app, project.id, effect), app, heard) as Json[];
   const beds = musicAudit.musicBedIssues(project) as Json[];
@@ -2603,12 +2620,13 @@ export function audited(app: App, project: Project, rev: number | null): Args {
     ...lessons,
     ...censored,
     ...(picture.issues as Json[]),
+    ...scanned,
     ...(levels.issues as Json[]),
     ...(takeVoice.mismatches(project) as Json[]),
   ]);
   if (levels.pending > 0) audit.footage_level_pending = levels.pending;
   if (pending.length > 0) audit.censor_check_pending = pending;
-  const reading = [...new Set([...picture.pending, ...borders])].sort();
+  const reading = [...new Set([...picture.pending, ...borders, ...scanning])].sort();
   if (reading.length > 0) audit.picture_check_pending = reading;
   const subtitled = project.clips.some((clip) => clip.type === "text" && (clip.name ?? "").startsWith("Subtitle"));
   audit.issues = capIssues(audit.issues as Args[], subtitled);
@@ -2751,6 +2769,9 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   await breathe();
   const borders = framing.pending(project);
   await breathe();
+  const scanned = pictureScan.issues(project) as Json[];
+  const scanning = pictureScan.pending(app, project, rev);
+  await breathe();
   const levels = footageLevels.issues(app, project);
   await breathe();
   // Never waited on: the other edits' names are read in the background (cloud bodies, minutes apart) and the audit
@@ -2778,6 +2799,7 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
     ...lessons,
     ...censored,
     ...(picture.issues as Json[]),
+    ...scanned,
     ...(levels.issues as Json[]),
     ...(silent as unknown as Json[]),
     ...(glimpse as Json[]),
@@ -2786,7 +2808,7 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   ]);
   if (levels.pending > 0) audit.footage_level_pending = levels.pending;
   if (pending.length > 0) audit.censor_check_pending = pending;
-  const reading = [...new Set([...picture.pending, ...borders])].sort();
+  const reading = [...new Set([...picture.pending, ...borders, ...scanning])].sort();
   if (reading.length > 0) audit.picture_check_pending = reading;
   const subtitled = project.clips.some((clip) => clip.type === "text" && (clip.name ?? "").startsWith("Subtitle"));
   audit.issues = capIssues(audit.issues as Args[], subtitled);
@@ -2803,7 +2825,7 @@ export const FIXABLE = [
   "commentary_flash", "commentary_short_card", "commentary_source_overuse", "commentary_graphics_monotony",
   "commentary_punch_overuse", "commentary_label_overuse", "commentary_sound_without_picture", "commentary_leak_overuse", "note_link_unused",
   "cut_mid_word", "bridge_unillustrated", "long_broll_shot", "broll_recut", "glimpse", "popups_together", "text_late", "silent_popup", "silent_transition", "teaser_wide", "dead_air",
-  "letterboxed", "zoom_past_source", "watermarked_picture", "burned_subtitles", "picture_on_face", "name_not_introduced", "unsubtitled_speech",
+  "letterboxed", "zoom_past_source", "watermarked_picture", "burned_subtitles", "picture_on_face", "name_not_introduced", "unsubtitled_speech", "picture_gap", "graphic_under_footage", "small_text", "rendered_black_frame", "rendered_black_area", "rendered_edge_bar", "rendered_frame_pop", "broll_creator_text",
   "subtitle_unheard", "subtitle_late", "music_loud", "music_bed_long", "music_repeated", "music_change_mid_narration", "music_stops_mid_narration", "music_missing_under_narration", "music_restarts_from_zero", "charge_victim_verdict", "graphic_foreign_names",
   "off_script", "script_order", "voiceover_in_footage", "footage_ahead", "room_wide", "hook_unmarked", "tape_start_unmarked", "prologue_without_map", "text_on_face", "text_under_blur", "text_off_frame",
   "vignette_snaps", "transition_off_lesson", "effect_font_missing", "line_under_black", "punch_in_off_face", "callout_off_speech", "profile_line_off_speech", "subtitle_coloured", "actual_label_in_window", "intro_long", "intro_no_arrest", "windows_underused", "desktop_sparse",

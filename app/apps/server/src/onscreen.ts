@@ -61,6 +61,93 @@ const RECUT = 5;
 
 type VideoClip = Extract<Clip, { type: "video" }>;
 
+/** A stretch of source seconds where the uploader's own large text is on screen. */
+export interface CreatorTextRange {
+  from: number;
+  to: number;
+  text: string;
+}
+
+/** The first seconds of a file where a large centred title is taken for the uploader's own intro card. */
+export const CREATOR_INTRO_SECONDS = 12;
+/** A text box this large reads as a creator-added caption or typed line, not a camera clock or a small watermark. */
+const CREATOR_LINE_WIDTH = 0.24;
+const CREATOR_LINE_HEIGHT = 0.03;
+const CREATOR_LINE_AREA = 0.012;
+const CREATOR_FRAME_AREA = 0.035;
+
+/**
+ * The source stretches with heavy creator-added text in `samples` (screen_text.rs's reads, one a second):
+ * large lines and stacked captions anywhere, and large centred title text in the file's opening. Small corner HUD
+ * text (a bodycam clock) is left out: it is the footage's own record, not the uploader's edit. Ranges touching at
+ * one second join, so a caption's changing lines are one stretch.
+ */
+export function creatorTextRanges(samples: Record<number, ScreenText[]>): CreatorTextRange[] {
+  const marked: { at: number; text: string }[] = [];
+  for (const [key, lines] of Object.entries(samples)) {
+    const at = Number(key);
+    if (!Number.isFinite(at)) continue;
+    let area = 0;
+    let heavy = false;
+    const words: string[] = [];
+    for (const line of lines) {
+      const [x0, y0, x1, y1] = line.b;
+      const [w, h] = [Math.max(0, x1 - x0), Math.max(0, y1 - y0)];
+      const own = w * h;
+      area += own;
+      const centred = Math.abs((x0 + x1) / 2 - 0.5) < 0.22;
+      const intro = at < CREATOR_INTRO_SECONDS && centred && own >= 0.008 && w >= 0.16;
+      if ((w >= CREATOR_LINE_WIDTH && h >= CREATOR_LINE_HEIGHT && own >= CREATOR_LINE_AREA * 0.5) || (own >= CREATOR_LINE_AREA && (w >= 0.16 || h >= 0.05)) || intro) heavy = true;
+      if (line.t.trim() !== "") words.push(line.t.trim());
+    }
+    if (heavy || area >= CREATOR_FRAME_AREA) marked.push({ at, text: words.slice(0, 3).join(" / ").slice(0, 80) });
+  }
+  marked.sort((a, b) => a.at - b.at);
+  const out: CreatorTextRange[] = [];
+  for (const one of marked) {
+    const last = out.at(-1);
+    if (last !== undefined && one.at <= last.to + 0.51) {
+      last.to = Math.max(last.to, one.at + 1);
+      if (one.text !== "" && !last.text.includes(one.text)) last.text = `${last.text}${last.text === "" ? "" : " / "}${one.text}`.slice(0, 100);
+    } else {
+      out.push({ from: one.at, to: one.at + 1, text: one.text });
+    }
+  }
+  return out;
+}
+
+/** The first creator-added text range overlapping `[from, to)`, or null. */
+export function creatorTextOverlap(samples: Record<number, ScreenText[]>, from: number, to: number): CreatorTextRange | null {
+  return creatorTextRanges(samples).find((range) => range.from < to && from < range.to) ?? null;
+}
+
+/**
+ * The uploader's own text in `media` over `[from, from+seconds)`, reading those seconds when they haven't been
+ * read yet. OCR failure never bars a shot: it answers null, as a file whose text can't be read. Detection is
+ * per second and bounded to the stretch asked for.
+ */
+/** B-roll candidate OCR runs at most two at a time: a cut-in's shots are prepared together, and each second read is a frame through Vision/PaddleOCR. */
+const CREATOR_READS = new Semaphore(2);
+
+export async function creatorTextIn(media: Media, from: number, seconds: number): Promise<CreatorTextRange | null> {
+  if (!isReal() || seconds <= 0 || media.kind !== "video") return null;
+  const first = Math.max(0, Math.floor(from));
+  const last = Math.max(first, Math.ceil(from + seconds) - 1);
+  const indexes = Array.from({ length: last - first + 1 }, (_, index) => first + index);
+  const release = await CREATOR_READS.acquire();
+  try {
+    const cached = native().screenTextCached(media.path) ?? {};
+    const missing = indexes.filter((index) => !Object.hasOwn(cached, index));
+    const fresh = missing.length > 0 ? await native().screenTextDetect(media.path, [media.width ?? 1920, media.height ?? 1080], missing) : {};
+    return creatorTextOverlap({ ...cached, ...fresh }, from, from + seconds);
+  } catch (error) {
+    diag.warn("b-roll", `reading ${media.name}'s added text: ${diag.messageOf(error)}`);
+    return null;
+  } finally {
+    release();
+  }
+}
+
 /** The source seconds a video clip plays, [from, to). */
 function played(project: Project, clip: VideoClip): [number, number] {
   const fps = fpsOf(project);
@@ -595,6 +682,22 @@ export function issues(project: Project): { issues: unknown[]; pending: string[]
         seen.clips.push(clip.id);
         seen.seconds += burned.seconds;
         seen.end = Math.max(seen.end, burned.end);
+      }
+    }
+    // The uploader's own intro card, captions or typed lines are never B-roll (#160): the same screen-text reads,
+    // large boxes only so a bodycam clock or small watermark doesn't clear a whole tape.
+    if (/B-roll/u.test(clip.name ?? "")) {
+      const overlap = creatorTextOverlap(text, from, to);
+      if (overlap !== null) {
+        out.push({
+          kind: "broll_creator_text",
+          clip: clip.id,
+          start: clip.start,
+          source_in: Math.max(from, overlap.from),
+          source_out: Math.min(to, overlap.to),
+          text: overlap.text,
+          fix: "choose another stretch of this source (or another shot): this one is inside the uploader's own intro, captions or typed lines, which read as the source video rather than evidence",
+        });
       }
     }
     // Faces: a possible child left visible is a publish-stopper; an adult

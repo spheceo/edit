@@ -64,7 +64,8 @@ test("a_pause_holds_the_frame_before_with_its_words_typed_small", () => {
   // The frame before 120 (119): 10 s in + 119 frames at 30 fps.
   expect(held.source_in).toBeCloseTo(10 + 119 / 30, 3);
   expect(held.speed).toBe(0.05);
-  expect(held.keyframes!.scale!.at(-1)!.value).toBeCloseTo(1.3 * 1.08, 3);
+  // The push-in stops at what the 720×480 source holds (×1.368), not at the uncapped 1.3 × 1.08 (#161).
+  expect(held.keyframes!.scale!.at(-1)!.value).toBeCloseTo(1.368, 3);
   const words = p.clips.find((one) => one.name === "Pause · words") as TextClip;
   expect(words.text).toBe("June 2013");
   expect(words.transform.x).toBeLessThan(0);

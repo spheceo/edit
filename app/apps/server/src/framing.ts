@@ -331,7 +331,7 @@ export function letterboxedIssues(project: Project): Record<string, unknown>[] {
     clips.sort((a, b) => a.start - b.start);
     out.push({
       kind: "letterboxed",
-      media: id,
+      media: media.id,
       name: media.name,
       clips: clips.length,
       first: clips.slice(0, 8).map((one) => one.clip),
@@ -516,6 +516,74 @@ export function holds(project: Project, media: Media): number {
   return round(Math.max(fill(project, media).scale * SUBTLE, MOST_UPSCALE / fit) * 1000) / 1000;
 }
 
+/** The most of one side `clip` crops away, its keyframes included. */
+function cropShare(clip: VideoClip, side: "left" | "right" | "top" | "bottom"): number {
+  const base = clip.crop?.[side] ?? 0;
+  return Math.max(base, ...(clip.keyframes?.[`crop.${side}`] ?? []).map((key) => key.value), 0);
+}
+
+/**
+ * The closest scale `clip`'s source holds, its crop taken into account. A crop in Edit leaves the remaining pixels
+ * where they were rather than resizing them, so filling the frame with what is left of a heavily cropped picture
+ * legitimately needs a larger transform scale than the uncropped file's fill; that scale is composition, not a
+ * punch-in. Resolution still caps the visible picture at MOST_UPSCALE frame pixels per source pixel, and a subtle
+ * punch above the crop-aware fill is always allowed.
+ */
+export function holdsClip(project: Project, media: Media, clip: VideoClip): number {
+  const { width: W, height: H } = project.settings;
+  const [w, h] = [Math.max(media.width ?? W, 1), Math.max(media.height ?? H, 1)];
+  const fit = Math.min(W / w, H / h);
+  const visibleW = w * Math.max(1 - cropShare(clip, "left") - cropShare(clip, "right"), 0.05);
+  const visibleH = h * Math.max(1 - cropShare(clip, "top") - cropShare(clip, "bottom"), 0.05);
+  const needed = Math.max(W / (visibleW * fit), H / (visibleH * fit)) * 1.004;
+  return round(Math.max(needed * SUBTLE, MOST_UPSCALE / fit) * 1000) / 1000;
+}
+
+/** A zoom `capZoom` lowered: the clip, its media, and the scale before and after. */
+export interface ZoomCap {
+  clip: string;
+  media: string;
+  from: number;
+  to: number;
+}
+
+/**
+ * Lowers a clip's scale and scale keys to what its source's resolution holds
+ * (`holdsClip`), when it is footage or a picture. Its crop is part of the
+ * composition, so a cropped picture's needed fill scale doesn't count as a
+ * punch-in; past that, the transform's scale is the source-to-frame pixel
+ * ratio. Designed pictures and effect renders are left alone: they are made
+ * for the frame rather than resolved from a camera original. Answers what
+ * changed, or null.
+ */
+export function capZoom(project: Project, clip: Clip): ZoomCap | null {
+  if (clip.type !== "video") return null;
+  const media = mediaOf(project, clip.media);
+  if (media === undefined || (media.kind !== "video" && media.kind !== "image") || media.width <= 0 || media.height <= 0) return null;
+  if (typeof media.effect === "string" || seeThrough(media) || (clip.frame !== undefined && clip.frame !== null) || /Desktop · /u.test(clip.name ?? "")) return null;
+  const most = holdsClip(project, media, clip);
+  let largest = clip.transform.scale ?? 1;
+  const keys = clip.keyframes?.scale;
+  if (keys !== undefined) for (const key of keys) largest = Math.max(largest, key.value);
+  if (largest <= most + 1e-6) return null;
+  // Scale the whole move down proportionally rather than flattening every key to the cap: the punch-in keeps its
+  // shape, with only its closest point at what the source holds.
+  const factor = most / largest;
+  clip.transform = { ...clip.transform, scale: round((clip.transform.scale ?? 1) * factor * 10000) / 10000 };
+  if (keys !== undefined) {
+    clip.keyframes = { ...(clip.keyframes ?? {}), scale: keys.map((key) => ({ ...key, value: round(key.value * factor * 10000) / 10000 })) };
+  }
+  return { clip: clip.id, media: media.id, from: round(largest * 1000) / 1000, to: round(most * 1000) / 1000 };
+}
+
+/** Every footage or picture clip in `project` capped by its source's resolution (`capZoom`). */
+export function capZooms(project: Project): ZoomCap[] {
+  return project.clips.flatMap((clip) => {
+    const capped = capZoom(project, clip);
+    return capped === null ? [] : [capped];
+  });
+}
+
 /** A clip's largest scale (its keys', else its own). */
 function largestScale(clip: VideoClip): number {
   const keys = clip.keyframes?.scale;
@@ -528,7 +596,7 @@ function largestScale(clip: VideoClip): number {
  * Designed pictures (windows, framed cards, the Windows screen) are left out.
  */
 export function zoomPastSourceIssues(project: Project): Record<string, unknown>[] {
-  const byMedia = new Map<string, { clips: { clip: string; start: number }[]; largest: number }>();
+  const byMedia = new Map<string, { media: string; clips: { clip: string; start: number }[]; largest: number }>();
   for (const clip of project.clips) {
     if (clip.type !== "video" || (clip.frame !== undefined && clip.frame !== null) || /Desktop · /u.test(clip.name ?? "")) continue;
     const track = trackOf(project, clip.track);
@@ -536,21 +604,25 @@ export function zoomPastSourceIssues(project: Project): Record<string, unknown>[
     const media = mediaOf(project, clip.media);
     if (media === undefined || media.kind !== "video" || seeThrough(media)) continue;
     const largest = largestScale(clip);
-    if (largest <= holds(project, media) * 1.005) continue;
-    const own = byMedia.get(media.id) ?? { clips: [], largest: 0 };
+    if (largest <= holdsClip(project, media, clip) * 1.005) continue;
+    const key = `${media.id}/${round(holdsClip(project, media, clip) * 1000)}`;
+    const own = byMedia.get(key) ?? { media: media.id, clips: [], largest: 0 };
     own.clips.push({ clip: clip.id, start: clip.start });
     own.largest = Math.max(own.largest, largest);
-    byMedia.set(media.id, own);
+    byMedia.set(key, own);
   }
   const out: Record<string, unknown>[] = [];
-  for (const [id, own] of byMedia) {
-    const media = mediaOf(project, id)!;
+  for (const [, own] of byMedia) {
+    const media = mediaOf(project, own.media)!;
     const filled = fill(project, media).scale;
-    const most = holds(project, media);
+    const most = Math.max(...own.clips.map(({ clip: id }) => {
+      const ownClip = project.clips.find((clip) => clip.id === id);
+      return ownClip !== undefined && ownClip.type === "video" ? holdsClip(project, media, ownClip) : holds(project, media);
+    }));
     own.clips.sort((a, b) => a.start - b.start);
     out.push({
       kind: "zoom_past_source",
-      media: id,
+      media: media.id,
       name: media.name,
       clips: own.clips.length,
       first: own.clips.slice(0, 8).map((one) => one.clip),

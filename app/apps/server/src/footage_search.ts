@@ -4,6 +4,8 @@
 // every phrase of every cut-in replaces reading transcript after transcript.
 
 import type { App } from "./app.ts";
+import { native } from "./native/index.ts";
+import { creatorTextOverlap } from "./onscreen.ts";
 import { cachedTranscript } from "./captions.ts";
 import type { Project } from "./model.ts";
 import { byteLength, chars, isAlphanumeric, round, splitWhitespace, trim } from "./rust.ts";
@@ -83,7 +85,7 @@ export function search(words: string[], phrase: string): [number, number, number
 
 export function find(app: App, project: Project, phrases: string[], limit: number, context: number): unknown {
   // Each video's cached transcript (nothing is transcribed here).
-  const sources: [string, string, Transcript, string[]][] = [];
+  const sources: [string, string, string, Transcript, string[]][] = [];
   const missing: string[] = [];
   for (const media of project.media.filter((media) => media.kind === "video" && media.has_audio)) {
     const transcript = cachedTranscript(app.media.paths(media.path).transcript);
@@ -91,11 +93,11 @@ export function find(app: App, project: Project, phrases: string[], limit: numbe
       missing.push(media.id);
       continue;
     }
-    sources.push([media.id, media.name, transcript, transcript.words.map((word) => norm(word.text))]);
+    sources.push([media.id, media.name, media.path, transcript, transcript.words.map((word) => norm(word.text))]);
   }
   const results = phrases.map((phrase) => {
     const hits: Hit[] = [];
-    for (const [media, , transcript, words] of sources) {
+    for (const [media, , , transcript, words] of sources) {
       for (const [from, to, score] of search(words, phrase)) {
         const first = transcript.words[from];
         const last = transcript.words[Math.max(to - 1, 0)];
@@ -108,7 +110,7 @@ export function find(app: App, project: Project, phrases: string[], limit: numbe
     for (const hit of hits.slice(0, limit)) {
       const source = sources.find(([id]) => id === hit.media);
       if (source === undefined) continue;
-      const [, name, transcript] = source;
+      const [, name, path, transcript] = source;
       const from = Math.max(hit.index - context, 0);
       const to = Math.min(hit.index + context + 6, transcript.words.length);
       if (from > to) continue;
@@ -118,6 +120,7 @@ export function find(app: App, project: Project, phrases: string[], limit: numbe
       const voice = word.speaker ?? null;
       const speaker =
         voice === null ? null : transcript.speakers !== undefined && Object.hasOwn(transcript.speakers, voice) ? transcript.speakers[voice]! : voice;
+      const addedText = creatorTextOverlap(native().screenTextCached(path) ?? {}, hit.start, hit.end);
       shown.push({
         media: hit.media,
         name,
@@ -126,6 +129,9 @@ export function find(app: App, project: Project, phrases: string[], limit: numbe
         speaker,
         exact: hit.score >= 1.0,
         said: said.join(" "),
+        ...(addedText === null
+          ? {}
+          : { creator_text: `the uploader's own text is on screen here${addedText.text === "" ? "" : ` (“${addedText.text}”)`}: do not use this stretch as B-roll` }),
       });
     }
     return { phrase, hits: shown };

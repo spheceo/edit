@@ -103,7 +103,8 @@ test("blur_bars_shows_the_whole_picture_over_a_blurred_copy_and_leaves_a_callout
   expect(plate.transform.scale).toBeGreaterThan(3.16);
   expect(plate.keyframes?.opacity).toHaveLength(2);
   expect(plate.keyframes?.x).toBeUndefined();
-  expect(face.transform.scale).toBeCloseTo(3.95, 2);
+  // The callout is still a callout, only inside the cap its 1080-line source holds in this vertical frame (#161).
+  expect(face.transform.scale).toBeCloseTo(3.649, 3);
   expect(blur).toMatchObject({ type: "adjustment", start: 0, duration: 130 });
   const level = (id: string) => p.tracks.findIndex((track) => track.id === id);
   expect(level(plate.track)).toBeLessThan(level(blur!.track));

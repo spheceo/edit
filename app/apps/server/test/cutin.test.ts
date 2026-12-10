@@ -40,3 +40,14 @@ test("a shot opening on another scene is trimmed past its cut, and one left in i
   expect(issues[0]).toMatchObject({ kind: "broll_opening_glimpse", clip: "b" });
   expect((await openingGlimpseIssues(project, async () => null)) as unknown[]).toEqual([]);
 });
+test("a B-roll pick is trimmed past a leading creator title card, and one with creator text later is refused", async () => {
+  const project = newProject("p", "creator-text", { width: 1920, height: 1080, fps: 30 });
+  project.media.push({ id: "m", name: "upload", path: "/missing.mp4", kind: "video", duration: 60, width: 1920, height: 1080, fps: 30, has_audio: true });
+  const noCut = async () => null;
+  const leading = async () => ({ from: 10, to: 11, text: "MY INTRO" });
+  const shots = [{ media: "m", source_in: 10, duration: 4 }];
+  expect(await trimOpeningGlimpses(project, shots, noCut, leading)).toBe(1);
+  expect(shots[0]!.source_in).toBeCloseTo(11.1, 5);
+  const later = async () => ({ from: 12, to: 13, text: "typed by the uploader" });
+  await expect(trimOpeningGlimpses(project, [{ media: "m", source_in: 10, duration: 4 }], noCut, later)).rejects.toThrow("uploader's own text");
+});

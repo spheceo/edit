@@ -174,7 +174,7 @@ test("a speaker's label is translated one way: as it's kept already, else as mos
   expect(oneLabelEach(clips, answers, new Map([["Officer King", "Agente King"]])).get("Officer King")).toBe("Agente King");
 });
 
-test("a typed note is too wide only past its window: the widest English note on screen with it", () => {
+test("a typed note is too wide only past its window: its Notepad's wrap, else the widest English note on screen with it", () => {
   const note = (id: string, words: string, start: number, align = "left") => ({ id, type: "text", start, duration: 100, text: words, transform: { scale: 1 }, style: { align, font: "Geist" } }) as unknown as Clip;
   const clips = [note("a", "- A man harassing the neighbors", 0), note("b", "- Shortly before a shooting there", 0), note("c", "- He knew", 500), note("d", "Title card", 0)];
   const answers = new Map<string, { text: string }>([
@@ -185,7 +185,10 @@ test("a typed note is too wide only past its window: the widest English note on 
   ]);
   const wide = tooWide(clips, answers, (text) => text.length);
   expect([...wide.values()].map((one) => one.clip.id)).toEqual(["a", "c"]);
-  expect(wide.get(saysNow(clips[0]!)!)).toMatchObject({ english: 33, now: 34 });
+  expect(wide.get(saysNow(clips[0]!)!)).toMatchObject({ english: 33 * 1.02, now: 34 });
+  // Its Notepad's wrap, when known, is the window: room for the lone note, none for the first.
+  const room = (clip: Clip) => (clip.id === "c" ? 40 : clip.id === "a" ? 30 : undefined);
+  expect([...tooWide(clips, answers, (text) => text.length, room).values()].map((one) => one.clip.id)).toEqual(["a"]);
 });
 
 test("an earlier video's export is named by its edit in the language, not by what the store works out on a save", () => {

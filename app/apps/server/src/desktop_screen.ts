@@ -300,6 +300,11 @@ const SLOTS: [number, number][] = [
   [0.18, 0.52],
 ];
 
+/** How wide a Notepad's notes wrap in a window `drawn` pixels wide as its frame file is drawn (`FRAME_SCALE` times its layout's), at `k`: what `layout` wraps them to. */
+export function noteRoom(drawn: number, k: number): number {
+  return drawn / FRAME_SCALE - 2 * INSET * k - 2 * NOTE_PAD * k;
+}
+
 /** Lays the windows out (sizes from their content, places as asked or spread over the desktop), then moves them apart so none overlaps another. */
 export function layout(project: Project, spec: Spec): { laid: Laid[]; desktop: [number, number] } {
   const { width: W, height: H } = project.settings;

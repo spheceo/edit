@@ -230,7 +230,8 @@ const GB = 1e9;
 const gb = (bytes: number) => {
   const value = Math.max(bytes, 0) / GB;
   if (bytes >= 100 * GB) return String(Math.round(value));
-  // Two decimals where close numbers matter (2.96 GB isn't read as 3.04 GB), trailing zeros trimmed.
+  // Two decimals under 10 GB, where close numbers matter (2.96 GB isn't read as 3.04 GB), one up to 100; trailing zeros trimmed.
+  if (bytes >= 10 * GB) return value.toFixed(1).replace(/\.0$/u, "");
   return value.toFixed(2).replace(/\.00$/u, "").replace(/(\.\d)0$/u, "$1");
 };
 

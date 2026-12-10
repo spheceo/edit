@@ -103,12 +103,29 @@ fn hasher(seed: &str) -> std::collections::hash_map::DefaultHasher {
 
 /// A frame's content: the scene without clip ids, its media by content.
 fn frame_hash(scene: &Scene, key: &mut dyn FnMut(&str) -> String) -> u64 {
+    let mut hasher = hasher("frame");
+    frame_text(scene, key).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What `frame_hash` hashes.
+fn frame_text(scene: &Scene, key: &mut dyn FnMut(&str) -> String) -> String {
     let mut scene = scene.clone();
     for layer in &mut scene.layers {
         match layer {
-            Layer::Video { clip, media, .. } => {
+            Layer::Video {
+                clip,
+                media,
+                media_size,
+                masks,
+                ..
+            } => {
                 clip.clear();
                 *media = key(media);
+                // Only the masks need the source's size; without masks it's left out below.
+                if masks.is_empty() {
+                    *media_size = [0, 0];
+                }
             }
             Layer::Text { clip, .. } => clip.clear(),
             Layer::Waveform { clip, sources, .. } => {
@@ -130,9 +147,9 @@ fn frame_hash(scene: &Scene, key: &mut dyn FnMut(&str) -> String) -> u64 {
             Layer::Solid { .. } => {}
         }
     }
-    let mut hasher = hasher("frame");
-    format!("{scene:?}").hash(&mut hasher);
-    hasher.finish()
+    // A layer with no masks hashes as it did before media masks existed (#182), so the update that brought them
+    // didn't make every chunk of every edit new: their empty fields are taken out of what's hashed.
+    format!("{scene:?}").replace(", media_size: [0, 0], masks: []", "")
 }
 
 /// The clips on screen, in order: a change is a cut, where a chunk may end.
@@ -932,6 +949,33 @@ mod tests {
                 frame_hash(&evaluate_seen(&after, frame + 63), &mut { key }),
             );
         }
+    }
+
+    /// Footage with no masks hashes as before masks existed, so the update that brought them reused every chunk;
+    /// a mask makes the frame new.
+    #[test]
+    fn unmasked_footage_hashes_as_before_media_masks() {
+        let mut project = cut_project(&[("m1", "/a.mp4")]);
+        let key = |media: &str| media.to_owned();
+        let text = frame_text(&edit_core::evaluate_seen(&project, 10), &mut { key });
+        assert!(
+            !text.contains("media_size") && !text.contains("masks"),
+            "{text}"
+        );
+        assert!(text.contains("stacked: false }"), "{text}");
+        let plain = frame_hash(&edit_core::evaluate_seen(&project, 10), &mut { key });
+        project.media[0].masks.push(edit_core::MediaMask {
+            x: 0.1,
+            y: 0.1,
+            width: 0.2,
+            height: 0.2,
+            radius: 20.0,
+            ..Default::default()
+        });
+        assert_ne!(
+            frame_hash(&edit_core::evaluate_seen(&project, 10), &mut { key }),
+            plain
+        );
     }
 
     /// A project of ten-second clips, one per entry of `media` (id, file).

@@ -344,7 +344,8 @@ function archiveRow(home: string, id: string, output: string): jobs.Job | undefi
  * named as this file). Null once neither is there.
  */
 function carriedBy(home: string, id: string, output: string): "full" | "share" | null {
-  if (jobs.list(home, "full").some((job) => jobs.live(job) && job.args.path === output)) return "full";
+  // A full-quality upload whose file is up (`up`: only its version still to tell) carries nothing more.
+  if (jobs.list(home, "full").some((job) => jobs.live(job) && job.args.path === output && job.args.up !== true)) return "full";
   const share = jobs.get(home, jobs.keyOf("share", id));
   if (share === undefined || !jobs.live(share) || share.args.export === undefined) return null;
   const named = share.args.path;

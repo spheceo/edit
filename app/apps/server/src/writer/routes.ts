@@ -405,11 +405,11 @@ export function routes(router: Router<App>): void {
       });
     })
     .post("/api/writer/scripts/{id}/auto-edit", async (context) => {
-      const given = await body<{ start?: boolean; prompt?: string; card?: string }>(context);
+      const given = await body<{ start?: boolean; prompt?: string; card?: string; hold?: boolean }>(context);
       return answer(() => {
         const data = dataOf(context.app);
         checkFor(data, id(context));
-        autoEdit.queue(context.app.store.home, id(context), { start: given.start === true, ...(typeof given.prompt === "string" ? { prompt: given.prompt } : {}), ...(typeof given.card === "string" ? { card: given.card } : {}) });
+        autoEdit.queue(context.app.store.home, id(context), { start: given.start === true, ...(typeof given.prompt === "string" ? { prompt: given.prompt } : {}), ...(typeof given.card === "string" ? { card: given.card } : {}), ...(given.hold === true ? { hold: true } : {}) });
         return { ok: true };
       });
     })

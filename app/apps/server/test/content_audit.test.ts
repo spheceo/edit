@@ -28,6 +28,13 @@ test("a bare verdict beside the victim is flagged; the victim worded as the coun
   expect(String(issues[0]!.fix)).toContain("never \"Guilty: Sherri Rasmussen\"");
 });
 
+test("a victim named after the verdict's full stop isn't read as the one found guilty", () => {
+  const p = project("charges-sentence");
+  people(p);
+  p.clips.push(clip({ id: "later", type: "text", track: "v2", start: 30, duration: 120, text: "Guilty.\nSherri Rasmussen's family wept." }));
+  expect(chargeWordingIssues(p, noPage)).toEqual([]);
+});
+
 test("a coded charge graphic's victim setting is read from its page", () => {
   const p = project("charges-effect");
   people(p);

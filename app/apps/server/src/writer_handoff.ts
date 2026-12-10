@@ -78,6 +78,7 @@ export interface WriterScript {
   clips?: { id: string; startMs: number; endMs: number; kind?: string; narration?: string; reuse?: string; notes?: WriterNote[] }[];
   /** When its first build was saved: written, even with no narration cards. */
   builtAt?: number;
+  durationMs?: number;
   parts?: { title: string; startMs: number; durationMs: number; url?: string; reuse?: string; mediaSource?: string; originalKey?: string }[];
   reuses?: { url: string; after: number; title?: string; script?: string; scriptTitle?: string; scriptText?: string; scriptBlocks?: ScriptBlock[] }[];
   commentary?: {
@@ -505,7 +506,7 @@ export async function importScript(app: App, id: string, asked: ImportFor = {}):
   }
   let given = await fetchScript(id, app.store.home);
   // The same check for a script pulled from the cloud rather than read here.
-  const writtenOut = given.commentary ? given.commentary.draft !== undefined : (given.clips ?? []).some((clip) => clip.kind === "cut-in") || given.builtAt !== undefined;
+  const writtenOut = given.commentary ? given.commentary.draft !== undefined : (given.clips ?? []).some((clip) => clip.kind === "cut-in") || given.builtAt !== undefined || (!failedHere && !writerStore.importLayout(given.clips ?? [], given.durationMs));
   if (!writtenOut) throw bad(failedHere ? "This script's build failed, so it isn't written yet. Build it again first." : "This script isn't written yet. Build it first.");
   // A Drive folder case not yet in Edit's originals: its master named now and sent up behind the edit (resumable, in
   // the job table), the edit cutting from the copy here meanwhile. The request answers at once with the project (Nov

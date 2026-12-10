@@ -100,10 +100,11 @@ async function make(url: string, name: string | undefined, channel: Channel | nu
       if (detail !== null && needsFirstBuild(detail)) {
         if (footage !== "ready" && detail.firstBuild === undefined) throw new Error(`${existing.title}: its script isn't written yet. Finish its import, then: edit script build ${shortId(existing.id)}`);
         if (footage === "ready" && detail.firstBuild === undefined && existing.building !== true) await api("POST", `/api/writer/scripts/${encodeURIComponent(existing.id)}/build`, { note: "", review: true });
-        await api("POST", `/api/writer/scripts/${encodeURIComponent(existing.id)}/auto-edit`, { start, ...(start ? { prompt: START } : {}), card: card.url });
+        await api("POST", `/api/writer/scripts/${encodeURIComponent(existing.id)}/auto-edit`, { start, ...(start ? { prompt: START } : {}), card: card.url, ...(holdNarration ? { hold: true } : {}) });
         return { url, id: existing.id, short: shortId(existing.id), name: existing.title, channel: (explicitChannel ? channel?.title : card.channel) ?? null, started: start, script: existing.id };
       }
       const imported = await api<{ project: string }>("POST", `/api/writer/handoff/${encodeURIComponent(existing.id)}/import`, explicitChannel && channel !== null ? { channel: channel.key } : {});
+      if (holdNarration) await api("POST", `/api/projects/${encodeURIComponent(imported.project)}/narration-hold`, { hold: true });
       if (start) await api("POST", `/api/projects/${encodeURIComponent(imported.project)}/first-prompt`, { text: START });
       return { url, id: imported.project, short: shortId(imported.project), name: name?.trim() || existing.title, channel: (explicitChannel ? channel?.title : card.channel) ?? null, started: start };
     }
@@ -111,7 +112,7 @@ async function make(url: string, name: string | undefined, channel: Channel | nu
     if (key === null) throw new Error("say which channel with --channel");
     if (explicitChannel) await api("POST", "/api/writer/trello/remember", { board: card.board ?? null, boardName: card.boardName ?? null, list: card.list ?? null, listName: card.listName ?? null, channel: key }).catch(() => undefined);
     const started = await startWriterScript([url], { channel: key, oneCase: channels.find((one) => one.key === key)?.compilation === false, title: name, build: true, card });
-    await api("POST", `/api/writer/scripts/${encodeURIComponent(started.script.id)}/auto-edit`, { start, ...(start ? { prompt: START } : {}), card: card.url });
+    await api("POST", `/api/writer/scripts/${encodeURIComponent(started.script.id)}/auto-edit`, { start, ...(start ? { prompt: START } : {}), card: card.url, ...(holdNarration ? { hold: true } : {}) });
     const channelTitle = channels.find((one) => one.key === key)?.title ?? key;
     return { url, id: started.script.id, short: shortId(started.script.id), name: started.script.title, channel: channelTitle, started: start, script: started.script.id };
   }

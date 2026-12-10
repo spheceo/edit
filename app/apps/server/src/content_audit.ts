@@ -83,7 +83,8 @@ export function chargeWordingIssues(project: Project, effectPage: EffectPage): I
     const lines = item.text.split(/\n+/u).map((line) => line.trim()).filter((line) => line !== "");
     for (const [index, line] of lines.entries()) {
       if (!verdictLine(line)) continue;
-      const nearby = [line, ...lines.slice(index + 1, index + 3)].join("\n");
+      // Only the verdict's own sentence: a victim named after its full stop ("Guilty. Jane Doe's family wept.") isn't the one called guilty.
+      const nearby = [line, ...lines.slice(index + 1, index + 3)].join("\n").split(/(?<=[\p{Ll}\d]{2})[.!?](?:\s|$)/u)[0] ?? line;
       for (const victim of victims) {
         const bare = new RegExp(`(?:^|[\\s:—–-])${word(victim)}(?:[\\s.,;!?]|$)`, "iu");
         if (!bare.test(nearby)) continue;

@@ -1297,15 +1297,6 @@ export async function cleanProjectMedia(
 
   const isAborted = () => cancelled || signal?.aborted === true;
 
-  // The whole job's room is asked for before detection or cleaning starts (#169); targets finished before a restart
-  // aren't counted again. The job row exists first, so `--wait` and `edit jobs` can follow even this refusal.
-  try {
-    await roomForCleanJob(app, projectId, live.project, targets, carried?.done ?? []);
-  } catch (error) {
-    if (mine()) jobs.settle(app.store.home, jobKey, "failed", { error: diag.messageOf(error) });
-    throw error;
-  }
-
   const results: CleanProjectItemResult[] = [...(carried?.items ?? [])];
   // Percentages only ever rise: detection's scan is counted before cleaning, but the engine's own fraction starts again
   // at 0 for the cleaning pass, and a follow-up pass can make the queue longer. Neither may read as the clean going back.
@@ -1316,6 +1307,10 @@ export async function cleanProjectMedia(
   };
   let machineTurn: scheduler.CleanLease | null = null;
   try {
+    // The whole job's room is asked for before detection or cleaning starts (#169); targets finished before a restart
+    // aren't counted again. Inside this try, so a refusal ends the run as any failure does: its row settled, its
+    // cancel and end hooks let go, and the cleans queued behind it started.
+    await roomForCleanJob(app, projectId, live.project, targets, carried?.done ?? []);
     // A second run under this key replaces the one before it. Before the machine-wide turn this happened when the
     // newer run reached the same chunk folder; now it would wait for the older run's turn forever, so say so here.
     for (const abort of [...(runsByKey.get(jobKey) ?? [])]) if (abort !== onAbort) abort();

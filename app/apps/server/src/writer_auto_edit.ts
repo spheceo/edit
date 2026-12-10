@@ -11,12 +11,13 @@ import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
 import { writeAtomic } from "./files.ts";
 import * as firstPrompt from "./first_prompt.ts";
+import * as narrationHold from "./narration_hold.ts";
 import { join } from "./paths.ts";
 import { importScript, projectFor } from "./writer_handoff.ts";
 import * as jobs from "./writer/jobs.ts";
 import * as store from "./writer/store.ts";
 
-type Waiting = Record<string, { start: boolean; prompt?: string; card?: string; at: number }>;
+type Waiting = Record<string, { start: boolean; prompt?: string; card?: string; hold?: boolean; at: number }>;
 
 const fileOf = (home: string): string => join(home, "writer-auto-edits.json");
 
@@ -33,8 +34,8 @@ function write(home: string, waiting: Waiting): void {
 }
 
 /** Queues `id`'s edit handoff; `prompt`, when given, is the edit's first message. */
-export function queue(home: string, id: string, options: { start: boolean; prompt?: string; card?: string }): void {
-  write(home, { ...read(home), [id]: { start: options.start, ...(options.prompt === undefined ? {} : { prompt: options.prompt }), ...(options.card === undefined ? {} : { card: options.card }), at: Date.now() } });
+export function queue(home: string, id: string, options: { start: boolean; prompt?: string; card?: string; hold?: boolean }): void {
+  write(home, { ...read(home), [id]: { start: options.start, ...(options.hold === true ? { hold: true } : {}), ...(options.prompt === undefined ? {} : { prompt: options.prompt }), ...(options.card === undefined ? {} : { card: options.card }), at: Date.now() } });
   for (const app of apps.values()) void settle(app, id);
 }
 
@@ -45,7 +46,7 @@ function forget(home: string, id: string): void {
 }
 
 /** The queued handoff for `id`, if this home has one. */
-export function waiting(home: string, id: string): { start: boolean; prompt?: string; card?: string; at: number } | null {
+export function waiting(home: string, id: string): Waiting[string] | null {
   return read(home)[id] ?? null;
 }
 
@@ -84,6 +85,8 @@ async function settleOne(app: App, id: string): Promise<void> {
   if (script.status !== "ready" || script.builtAt === undefined) return;
   try {
     const made = await importScript(app, id, {});
+    // `--hold-narration`: held before its first message, so the agent drafts narration for review instead of voicing it.
+    if (queued.hold === true) narrationHold.hold(app.store.home, made.project);
     forget(app.store.home, id);
     diag.info("writer", `${script.title}: its script is written, so its edit was made (${made.project})`);
     if (queued.start && queued.prompt !== undefined) firstPrompt.give(app, made.project, queued.prompt);

@@ -628,23 +628,28 @@ export interface HostProject {
 // Project lists are read snapshots too (#175): several CLI reads together share one cloud scan instead of queueing
 // identical work on the server's one thread.
 const PROJECTS_SNAPSHOT_MS = 2_000;
-const projectsCache = new WeakMap<App, { local: { at: number; rows: HostProject[]; reading: Promise<HostProject[]> | null }; machines: { at: number; rows: HostProject[]; reading: Promise<HostProject[]> | null } }>();
+type Snapshot = { at: number; seen: string; rows: HostProject[]; reading: Promise<HostProject[]> | null };
+const projectsCache = new WeakMap<App, { local: Snapshot; machines: Snapshot }>();
 
 /** `projects` behind a two-second snapshot per app and shape (`machines` or not). */
 export async function projectsSnapshot(app: App, machines: boolean): Promise<HostProject[]> {
   const now = Date.now();
   let kept = projectsCache.get(app);
   if (kept === undefined) {
-    kept = { local: { at: 0, rows: [], reading: null }, machines: { at: 0, rows: [], reading: null } };
+    kept = { local: { at: 0, seen: "", rows: [], reading: null }, machines: { at: 0, seen: "", rows: [], reading: null } };
     projectsCache.set(app, kept);
   }
   const one = machines ? kept.machines : kept.local;
+  // This Mac's own projects as they are now: one made, renamed or deleted here is never answered from before it
+  // (`edit new` then a command on its short id at once).
+  const seen = app.store.visible().map((project) => `${project.id}\u0000${project.name}`).join("\u0001");
   if (one.reading !== null) return one.reading;
-  if (now - one.at < PROJECTS_SNAPSHOT_MS) return one.rows;
+  if (now - one.at < PROJECTS_SNAPSHOT_MS && seen === one.seen) return one.rows;
   one.reading = projects(app, machines);
   try {
     one.rows = await one.reading;
     one.at = Date.now();
+    one.seen = seen;
     return one.rows;
   } finally {
     one.reading = null;

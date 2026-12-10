@@ -601,6 +601,7 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
   let moved = false;
   // Out of tries with its file still here (offline for hours, signed out): put off and tried again by itself, not dropped.
   let putOff: string | null = null;
+  let fileUp = false;
   // Why it ended without going up (nowhere to send it from, out of tries, the version not told): its timing says so.
   let failed: string | null = null;
   // How it's going, on the review page where its Download button will be (Sphe, Nov 8: "we need a way to see progress of
@@ -684,6 +685,7 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
         // a share's export has no archive of its own any more (exports.ts `BEHIND_SHARE`), and this is its one cloud
         // copy whether or not the review page hears of it.
         await heldByReview(home, projectId, path, key, last.total).catch((error: unknown) => diag.warn("review", `${name}: keeping the export once: ${diag.messageOf(error)}`));
+        fileUp = true;
         // Named in its version only now: named at the publish, the page's Download button was there hours before the
         // file (Nov 8, Killer Pastor's v3: its 4.6 GB export still going up, and Download saved "media.json", the 404).
         if (version !== undefined) {
@@ -722,9 +724,14 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
     else span.end();
     timeLeft.end("upload", projectId, key, putOff === null);
     if (putOff === null) jobs.end(home, job);
-    else jobs.wait(home, job, putOff);
+    else {
+      // Up with only its version still to tell: its export's archive no longer waits behind it (exports.ts `carriedBy`).
+      if (fileUp) jobs.patch(home, job, { up: true });
+      jobs.wait(home, job, putOff);
+    }
     // Its export's archive, waiting behind it, is crossed off (up as this) or goes now (this ended without the file up).
-    if (putOff === null) wakeBehindShare(home, projectId);
+    // The file up with only its version still to be told is up as this too: the archive isn't held for that write.
+    if (putOff === null || fileUp) wakeBehindShare(home, projectId);
   });
 }
 
@@ -1384,6 +1391,8 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
     const extra = await trace.step("describe", () => describe(app, live.project, chosen.path, copy, prefix, clips, run));
     haltShare(projectId);
     const durationMs = Math.round((chosen.frames / fps) * 1000);
+    // The review the version goes on: another project's link when it's shared into one (`into`), else its own.
+    const publishSource = args.into ?? projectId;
     // Published: noted done in the same write that lists its full-quality upload (the export itself, for the page's
     // Download button, which goes up after the version and is named in it once it's up: fullBehind).
     const published = (version: number, url: string, taken: number, unchanged = false, replaced = false): { url: string; version: number } => {
@@ -1422,7 +1431,6 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       diag.info("review", `${live.project.name}: v${latest.n} replaced in place with ${chosen.name} at ${shared.url} (no notes on it: same number, a new video)`);
       return published(latest.n, shared.url, carries, false, true);
     }
-    const publishSource = args.into ?? projectId;
     const before = resumed ? await publishedBefore(publishSource, args.id) : null;
     sharing.set(projectId, "publishing");
     const answer =

@@ -81,8 +81,8 @@ test("a script keeps its Trello card in its body and list summary, and an auto-e
     const body = { id, title: "Predator Teacher", sourceKind: "youtube", sourceUrl: "https://youtu.be/aaaaaaaaaaa", originalPath: "", status: "processing", stage: "importing", progress: 0, error: null, durationMs: 0, words: [], clips: [], overview: [], revision: 0, createdAt: 0, updatedAt: 0, proxyPath: null, trello: "https://trello.com/c/AbCd1234/predator-teacher" } as Parameters<typeof writerStore.write>[1];
     writerStore.write(dir, body);
     expect(writerStore.summary(writerStore.read(dir)).trello).toBe(body.trello);
-    autoEdit.queue(home, id, { start: true, prompt: "Start the editing workflow.", card: body.trello });
-    expect(autoEdit.waiting(home, id)).toMatchObject({ start: true, prompt: "Start the editing workflow.", card: body.trello });
+    autoEdit.queue(home, id, { start: true, prompt: "Start the editing workflow.", card: body.trello, hold: true });
+    expect(autoEdit.waiting(home, id)).toMatchObject({ start: true, prompt: "Start the editing workflow.", card: body.trello, hold: true });
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

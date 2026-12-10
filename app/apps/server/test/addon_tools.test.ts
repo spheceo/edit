@@ -264,7 +264,7 @@ describe("addons", () => {
       const lines = said.split("\n").filter((line) => line.startsWith("- "));
       expect(lines.map((line) => line.slice(2, line.indexOf(" (")))).toEqual([...addons.NAMES.filter((one) => addons.CATALOGUE[one].lane === "edit"), ...addons.NAMES.filter((one) => addons.CATALOGUE[one].lane === "script")]);
       const line = (name: string) => lines.find((one) => one.startsWith(`- ${name} `))!;
-      expect(line("muted-words")).toContain("On here (set for the group), with list horror; words none.");
+      expect(line("muted-words")).toContain("On here (set for the group), with list horror; words none; starred none.");
       expect(line("muted-words")).toContain("Runs when your turn ends.");
       expect(line("bodycam-intro")).toContain("Off here (set for this channel only).");
       expect(line("windows-screens")).toContain("On here (Edit's default for this channel), with least 0; every 6.");

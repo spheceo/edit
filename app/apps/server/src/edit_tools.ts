@@ -3976,7 +3976,10 @@ export async function placeSound(
       // any overlap: a music bed looped as back-to-back pieces (times 20 s apart) touched the next piece's
       // half-second window, so each piece removed the one before and only the bed's last piece was left
       // (Nov 29, Gen Alpha: the team asked "do we have music here?" at 9:22, and every case's bed was gone).
-      const near = (clip: Clip): boolean => clip.name === name && clip.type === "audio" && Math.abs(momentOf(clip as AudioClip) - time * fps) <= 0.5 * fps;
+      // A bed's piece is where it starts: a piece carrying on through the source (source_in past 0) has its moment
+      // there too, not where its source's 0 would be.
+      const near = (clip: Clip): boolean =>
+        clip.name === name && clip.type === "audio" && Math.abs((music && hit === 0 ? clip.start : momentOf(clip as AudioClip)) - time * fps) <= 0.5 * fps;
       const removing = new Set(project.clips.filter(near).map((clip) => clip.id));
       // Re-placing a bed where its first piece started replaces the whole continuous passage, not only the
       // pieces whose source_in happens to line their theoretical start up with the time (which would leave a
@@ -3984,8 +3987,9 @@ export async function placeSound(
       if (music && hit === 0 && removing.size > 0) {
         const pieces = project.clips.filter((clip): clip is AudioClip => clip.type === "audio" && clip.media === mediaId).sort((a, b) => a.start - b.start);
         let group: AudioClip[] = [];
+        // Only when the time is the passage's first piece: placed again over a later piece, that piece alone goes.
         const flush = () => {
-          if (group.some((clip) => removing.has(clip.id))) for (const clip of group) removing.add(clip.id);
+          if (group[0] !== undefined && removing.has(group[0].id)) for (const clip of group) removing.add(clip.id);
           group = [];
         };
         for (const piece of pieces) {
@@ -4034,6 +4038,8 @@ export async function placeSound(
         let at = start;
         let source = sourceIn;
         while (left > 0) {
+          // Less than a frame of the source left: the loop goes back to 0 rather than placing a sliver past its end.
+          if (Math.floor((media.duration - source) * fps) < 1) source = 0;
           const available = Math.max(asInt(Math.floor((media.duration - source) * fps)), 1);
           const piece = Math.min(left, available);
           pieces.push({ start: at, duration: piece, sourceIn: source, last: piece === left });

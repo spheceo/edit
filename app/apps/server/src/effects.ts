@@ -3301,14 +3301,24 @@ async function place(app: App, render: Render): Promise<void> {
   const staged = stagedOut(dir, name, key);
   const replacing = redrawing.has(id(project, name, key)) && fs.existsSync(staged);
   const source = replacing ? staged : out;
+  // A staged redraw that reads as no video, or shows nothing, goes, so the next try draws it again rather than placing the same bad file
+  // (`drawIn` places one already staged without drawing).
+  const dropStaged = () => {
+    if (replacing) fs.rmSync(join(dir, `.${name}-${key}.replacing`), { recursive: true, force: true });
+  };
+  // A read that fails keeps it: that trouble may pass, and the retry places it (#147).
   const probe = await stage("read its video", () => probeFile(source), { silent: true });
-  if (probe.kind !== "video" || !(probe.duration > 0)) throw new Error("its render isn't a video Edit can read");
+  if (probe.kind !== "video" || !(probe.duration > 0)) {
+    dropStaged();
+    throw new Error("its render isn't a video Edit can read");
+  }
   // A stacked render is twice as tall as the frame is for its width (whatever size it was kept at).
   const stacked = probe.width > 0 && Math.abs(probe.height / probe.width - (2 * frame.height) / frame.width) < 0.01;
   // Nothing on any frame (#87): never placed, never up to the cloud. One found made is drawn again here; one WebKit drew
   // is drawn in Chrome, as the agent's looks are; one Chrome drew is the code's, and the agent is told.
   if (stacked && (await stage("checked for a picture", () => seesNothing(source), { silent: true }))) {
-    // Left where it is, drawn over (`drawIn`): it may be what plays now.
+    // Left where it is, drawn over (`drawIn`): it may be what plays now. A staged one is never what plays: it goes.
+    dropStaged();
     redrawing.add(id(project, name, key));
     if (render.drew !== true) {
       diag.warn("effects", `${project}: ${name}'s render found made already shows nothing on any frame; drawing it again here`);

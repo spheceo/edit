@@ -428,7 +428,7 @@ test("a local export the disks can't hold is refused up front, saying what it ne
   const oneDisk = () => 1;
   expect(roomFor(bytes, "/cache", "/out", () => 5e9, oneDisk)).toBeNull();
   expect(roomFor(bytes, "/cache", "/out", () => 3e9, oneDisk)).toContain("This export needs about 4.5 GB free and this");
-  expect(roomFor(bytes, "/cache", "/out", () => 3e9, oneDisk)).toContain("has 3.0 GB");
+  expect(roomFor(bytes, "/cache", "/out", () => 3e9, oneDisk)).toContain("has 3 GB");
   // Two disks: each holds one of them.
   expect(roomFor(bytes, "/cache", "/out", () => 3e9, (path) => (path === "/cache" ? 1 : 2))).toBeNull();
 });
@@ -575,7 +575,7 @@ test("an export asks the disks again as it starts, a share's review copy counted
     expect(render).not.toHaveBeenCalled();
     // In the words its start would have used, with the same sum (#37: "free about 1 GB" at 7.9 GB free, after its
     // start had asked for 7.4).
-    expect(registry.activity().find((one) => one.id === id)!.waiting).toMatch(/^in line · This export needs about 1\.0 GB free and this (Mac|computer) has 0\.5 GB\. Edit goes on by itself once there's room\.$/);
+    expect(registry.activity().find((one) => one.id === id)!.waiting).toMatch(/^in line · This export needs about 1 GB free and this (Mac|computer) has 0\.5 GB\. Edit goes on by itself once there's room\.$/);
   } finally {
     room.free = free;
     render.mockRestore();

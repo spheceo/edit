@@ -109,7 +109,7 @@ test.skipIf(ffmpeg === null)("a long case a Mac has no room for waits before any
     const before = mock.calls("/www.googleapis.com/drive/v3/files/").filter((call) => call.query.get("alt") === "media").length;
     const waiting = await imports.fromDrive(app, data, URL_, null, null, null);
     expect(waiting.status).toBe("processing");
-    expect(imports.progress().find((one) => one.id === waiting.id)?.detail).toMatch(/^This import needs about \d+ GB free and this (Mac|computer) has 20 GB\..* Edit goes on by itself once there's room/);
+    expect(imports.progress().find((one) => one.id === waiting.id)?.detail).toMatch(/^This import needs about \d+(?:\.\d+)? GB free and this (Mac|computer) has 20 GB\..* Edit goes on by itself once there's room/);
     expect(jobs.get(app.store.home, jobs.keyOf("script", waiting.id))).toMatchObject({ state: "waiting", args: { waiting_on: "room" } });
     expect(mock.calls("/www.googleapis.com/drive/v3/files/").filter((call) => call.query.get("alt") === "media").length).toBe(before);
   } finally {

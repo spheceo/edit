@@ -94,7 +94,21 @@ function completed(dir: string, script: Script): Script {
  * narration at all is written too), a commentary its draft. A compilation's source clips before its build aren't.
  */
 export function written(script: Script): boolean {
-  return script.commentary ? script.commentary.draft !== undefined : script.clips.some((clip) => isCutIn(clip)) || script.builtAt !== undefined;
+  return script.commentary ? script.commentary.draft !== undefined : script.clips.some((clip) => isCutIn(clip)) || script.builtAt !== undefined || !importLayout(script.clips, script.durationMs);
+}
+
+/**
+ * Whether `clips` are only the footage as its import lays it out: no cut-in, and the clips together covering
+ * (nearly) all of the footage's known length. A script built before builds were stamped (`builtAt`) that cut
+ * the footage down with no narration (an interrogation, a compilation's picks) is written; one with no known
+ * length isn't judged unwritten either, as nothing says it is. No clips at all is nothing written.
+ */
+export function importLayout(clips: readonly { startMs: number; endMs: number; kind?: string }[], durationMs: number | undefined): boolean {
+  if (clips.some((clip) => clip.kind === "cut-in")) return false;
+  if (clips.length === 0) return true;
+  if (typeof durationMs !== "number" || durationMs <= 0) return false;
+  const covered = clips.reduce((sum, clip) => sum + Math.max(0, clip.endMs - clip.startMs), 0);
+  return covered >= 0.95 * durationMs;
 }
 
 /**

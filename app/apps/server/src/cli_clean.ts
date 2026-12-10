@@ -122,7 +122,8 @@ export async function followClean(
       continue;
     }
     if (job.args.ticket !== started.ticket) {
-      const previous = job.args.previous;
+      // How it went, when it ended before the run now in the row (`previous`: an Edit from before Dec 10).
+      const previous = (job.args.ended ?? []).find((one) => one.ticket === started.ticket) ?? job.args.previous;
       if (previous !== undefined && previous.ticket === started.ticket) {
         if (previous.state === "failed") throw new Error(previous.error ?? "the clean failed");
         return previous.items ?? [];
@@ -143,13 +144,14 @@ export async function followClean(
 
 /** `/clean/start`'s answer: its job, its ticket, the options each footage is cleaned with, and its farm task when sent there. */
 type StartAnswer = { key: string; ticket?: string; queued?: boolean; options?: unknown; items?: CleanProjectItemResult[]; task?: { shortId: string; state: string; machine: string | null; why: string | null } };
+type CleanEnded = { ticket?: string; items?: CleanProjectItemResult[]; state?: string; error?: string };
 /** `/clean/status`'s answer: the project's clean job (a farm clean's notes where it runs, or why it waits). */
 export type CleanStatus = {
   state: string;
   error?: string;
   chunks?: { done: number; total: number };
   eta_s?: number;
-  args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[]; queue?: { ticket?: string }[]; previous?: { ticket?: string; items?: CleanProjectItemResult[]; state?: string; error?: string }; task?: string; short?: string; machine?: string | null; why?: string | null };
+  args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[]; queue?: { ticket?: string }[]; previous?: CleanEnded; ended?: CleanEnded[]; task?: string; short?: string; machine?: string | null; why?: string | null };
 };
 
 /** What started, in a line: its job and options, and where a farm clean went (or why it waits). */

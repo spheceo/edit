@@ -599,6 +599,7 @@ export async function previewProjectClean(app: App, projectId: string, args: Cle
   const targets = targetProjectMedia(live.project, args.media);
   if (targets.length !== 1) throw new Error("--preview cleans one footage item: name it with --media");
   const original = targets[0]!;
+  if (original.duration > 0 && span[0] >= original.duration) throw new Error(`the preview range starts at ${clock(span[0])}, past the footage's end (${clock(original.duration)})`);
   const input = await localOriginalPath(app, original);
   const options = mergeOptions(readState(input)?.options, args);
   const dir = join(app.store.cacheDir(), "clean-preview", projectId);
@@ -1148,20 +1149,24 @@ export function drainCleanQueue(app: App, projectId: string): void {
   if (job !== undefined && jobs.live(job)) return;
   const [next, ...rest] = job === undefined ? [] : queuedCleans(job);
   if (next === undefined) return;
-  // How the run just ended rides along: `--wait` on a failed one says why, never "done" with nothing cleaned.
-  // A queued one just crossed off (`skip`) is the one its `--wait` asks after, not the run before it.
-  const crossed = job?.args.skipped === true && job.args.previous !== null && typeof job.args.previous === "object" ? (job.args.previous as Record<string, unknown>) : null;
-  const previous = crossed ?? {
-    ...(typeof job?.args.ticket === "string" ? { ticket: job.args.ticket } : {}),
-    ...(Array.isArray(job?.args.items) ? { items: job.args.items } : {}),
-    ...(job?.state === "failed" ? { state: "failed", error: job.error ?? "the clean failed" } : {}),
-  };
+  // How each run that ended here went, newest last, so every `--wait` still reading finds its own (`followClean`):
+  // the one just ended, and any queued one crossed off before taking the row. How it ended rides along, so a failed
+  // one says why, never "done" with nothing cleaned.
+  const own = typeof job?.args.ticket === "string" ? [{
+    ticket: job.args.ticket,
+    ...(Array.isArray(job.args.items) ? { items: job.args.items } : {}),
+    ...(job.state === "failed" ? { state: "failed", error: job.error ?? "the clean failed" } : {}),
+  }] : [];
+  const ended = (records: readonly Record<string, unknown>[]) => records.filter((one, index, all) => all.findIndex((other) => other.ticket === one.ticket) === index).slice(-8);
+  const previous = ended([...(Array.isArray(job?.args.ended) ? (job!.args.ended as Record<string, unknown>[]) : []), ...own]);
   // One that ends without taking the row (nothing left to clean, or refused before it began) is crossed off with why,
   // and the one behind it starts: never a queue left standing behind a row no run will end again.
   const skip = (why: string | null) => {
     const row = jobs.get(app.store.home, key);
     if (row === undefined || jobs.live(row) || row.args.run === next.ticket) return;
-    jobs.patch(app.store.home, key, { queue: rest, skipped: true, previous: why === null ? { ticket: next.ticket, items: [] } : { ticket: next.ticket, items: [], state: "failed", error: why } });
+    const crossed = why === null ? { ticket: next.ticket, items: [] } : { ticket: next.ticket, items: [], state: "failed", error: why };
+    // The row's own run stays in `ended` once: a ticket is kept where it first appears.
+    jobs.patch(app.store.home, key, { queue: rest, ended: ended([...previous, crossed]) });
     drainCleanQueue(app, projectId);
   };
   void (async () => {
@@ -1171,8 +1176,12 @@ export function drainCleanQueue(app: App, projectId: string): void {
     if (farm.farmed(app, next)) {
       const targets = targetProjectMedia(live.project, next.request.media);
       const options = targets.map((media) => ({ media: media.id, options: mergeOptions(readState(statePathOf(app, media))?.options, next.request) }));
-      await farm.sendClean(app, projectId, next.ticket, options, next.request.chunkSeconds, { on: next.on, anywhere: next.anywhere });
-      jobs.patch(app.store.home, key, { queue: rest, ...(Object.keys(previous).length > 0 ? { previous } : {}) });
+      try {
+        await farm.sendClean(app, projectId, next.ticket, options, next.request.chunkSeconds, { on: next.on, anywhere: next.anywhere });
+      } finally {
+        // Its row (begun by the send, even one that then failed) carries the rest of the queue on.
+        if (jobs.get(app.store.home, key)?.args.ticket === next.ticket) jobs.patch(app.store.home, key, { queue: rest, ended: previous });
+      }
       return;
     }
     await cleanProjectMedia(app, projectId, next.request, undefined, next.ticket, undefined, rest, previous);
@@ -1238,7 +1247,7 @@ export async function cleanProjectMedia(
   ticket?: string,
   carried?: Carried,
   queued: readonly QueuedClean[] = [],
-  previous: Record<string, unknown> = {},
+  endedBefore: readonly Record<string, unknown>[] = [],
 ): Promise<CleanProjectItemResult[]> {
   const live = app.store.get(projectId);
   if (live === null) throw new Error("no such project");
@@ -1270,7 +1279,7 @@ export async function cleanProjectMedia(
     app.store.home,
     "clean",
     projectId,
-    { files: targets.length, ticket, run: runId, ...(ticket ? { request: args, plan, items: carried?.items ?? [], done, passes: Object.fromEntries(passes), again, queue: [...queued], ...(Object.keys(previous).length > 0 ? { previous } : {}) } : {}) },
+    { files: targets.length, ticket, run: runId, ...(ticket ? { request: args, plan, items: carried?.items ?? [], done, passes: Object.fromEntries(passes), again, queue: [...queued], ...(endedBefore.length > 0 ? { ended: [...endedBefore] } : {}) } : {}) },
     "",
     `cleaning ${targets.length} file${targets.length === 1 ? "" : "s"}`,
   );

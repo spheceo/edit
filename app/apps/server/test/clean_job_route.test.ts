@@ -130,7 +130,7 @@ test("a second project clean queues behind the first, then runs in order with th
     const done = get(f.home, key);
     expect(done?.args.ticket).toBe(second.ticket);
     expect(done?.args.queue).toEqual([]);
-    expect((done?.args.previous as { ticket?: string } | undefined)?.ticket).toBe(first.ticket);
+    expect((done?.args.ended as { ticket?: string }[] | undefined)?.map((one) => one.ticket)).toEqual([first.ticket]);
     expect(calls).toHaveLength(2);
   } finally {
     f.cleanup();

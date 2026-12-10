@@ -158,3 +158,27 @@ test("a paused project's render and clean wait for resume rather than starting",
     scheduler.resetScheduler();
   }
 });
+
+test("a paused project's queued clean never holds another project's behind it, and goes once resumed", async () => {
+  scheduler.resetScheduler({ budget: () => 3 });
+  try {
+    const first = await clean("one", "p0");
+    projectPause.hold("p1");
+    let paused: scheduler.CleanLease | null = null;
+    let other: scheduler.CleanLease | null = null;
+    void clean("paused", "p1").then((lease) => (paused = lease));
+    void clean("other", "p2").then((lease) => (other = lease));
+    first.release();
+    await settle();
+    expect(paused).toBeNull();
+    expect(other).not.toBeNull();
+    other!.release();
+    projectPause.release("p1");
+    await settle();
+    expect(paused).not.toBeNull();
+    paused!.release();
+  } finally {
+    projectPause.reset();
+    scheduler.resetScheduler();
+  }
+});

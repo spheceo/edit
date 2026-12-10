@@ -92,6 +92,9 @@ test("preview ranges and verification sample times are the stretch asked", () =>
   const detections = [{ spans: [{ start: 10, end: 12, bbox: [0, 0, 1, 1] }, { start: 30, end: 32, bbox: [0, 0, 1, 1] }] }] as never[];
   expect(verificationTimes(detections, 60)).toEqual([11, 31]);
   expect(verificationTimes([], 10)).toEqual([2, 4, 6, 8]);
+  // A --preview of 0:30-0:40 shows its own stretch, never a detection outside it.
+  expect(verificationTimes(detections, 60, [30, 40])).toEqual([31]);
+  expect(verificationTimes([], 60, [30, 40])).toEqual([32, 34, 36, 38]);
 });
 
 test("a clean flags old Text blur layers over clips now on its cleaned copy (#178)", () => {

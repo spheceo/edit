@@ -11,8 +11,16 @@ export function hold(project: string): void {
   held.add(project);
 }
 
+const released = new Set<() => void>();
+
+/** Called on every release: the scheduler looks again at the renders and cleans it held back. */
+export function onRelease(listener: () => void): void {
+  released.add(listener);
+}
+
 export function release(project: string): void {
-  held.delete(project);
+  if (!held.delete(project)) return;
+  for (const listener of released) listener();
 }
 
 export function paused(project: string): boolean {

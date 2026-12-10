@@ -305,6 +305,9 @@ test("edit clean --wait waits through a restart: a dropped connection or a 5xx, 
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   restore.push(() => quiet.mockRestore());
   expect((await followClean(status, { key: "clean:p", ticket: "t" }, () => {}, async () => {})).map((one) => one.name)).toEqual(["x"]);
+  // Its run failed and the next queued clean took the row: --wait says why, never "done" with nothing cleaned.
+  const failed: CleanStatus = { state: "running", args: { ticket: "u", previous: { ticket: "t", items: [], state: "failed", error: "disk full" } } };
+  await expect(followClean(async () => failed, { key: "clean:p", ticket: "t" }, () => {}, async () => {})).rejects.toThrow("disk full");
   // The job gone, said by a running Edit: ended at once.
   await expect(followClean(async () => { throw new Answered("clean job no longer available", 404); }, { key: "clean:p", ticket: "t" }, () => {}, async () => {})).rejects.toThrow("no longer available");
   // Edit away past the restart's wait: said so.

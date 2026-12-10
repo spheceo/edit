@@ -123,7 +123,10 @@ export async function followClean(
     }
     if (job.args.ticket !== started.ticket) {
       const previous = job.args.previous;
-      if (previous !== undefined && previous.ticket === started.ticket) return previous.items ?? [];
+      if (previous !== undefined && previous.ticket === started.ticket) {
+        if (previous.state === "failed") throw new Error(previous.error ?? "the clean failed");
+        return previous.items ?? [];
+      }
       const waiting = (job.args.queue ?? []).some((one) => one.ticket === started.ticket);
       if (!waiting) throw new Error("clean job was replaced");
       said(job);
@@ -146,7 +149,7 @@ export type CleanStatus = {
   error?: string;
   chunks?: { done: number; total: number };
   eta_s?: number;
-  args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[]; queue?: { ticket?: string }[]; previous?: { ticket?: string; items?: CleanProjectItemResult[] }; task?: string; short?: string; machine?: string | null; why?: string | null };
+  args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[]; queue?: { ticket?: string }[]; previous?: { ticket?: string; items?: CleanProjectItemResult[]; state?: string; error?: string }; task?: string; short?: string; machine?: string | null; why?: string | null };
 };
 
 /** What started, in a line: its job and options, and where a farm clean went (or why it waits). */
@@ -537,7 +540,7 @@ ${item.name} (${item.mediaId} -> ${item.cleanedMediaId})`);
     if (!asJson) process.stderr.write("\r\x1b[K");
     if (preview) {
       const sheet = outPath.replace(/\.[^.]+$/u, "") + ".png";
-      const verified = await verifyFiles(abs, outPath, sheet, readState(abs)?.detections ?? [], false, out);
+      const verified = await verifyFiles(abs, outPath, sheet, readState(abs)?.detections ?? [], false, out, previewSpans[0]);
       if (asJson) console.log(JSON.stringify({ ...out, sheet, windows: verified.windows }, null, 2));
       else {
         console.log(`✓ preview saved ${out.output}; the original is unchanged`);

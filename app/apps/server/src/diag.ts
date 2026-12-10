@@ -266,7 +266,11 @@ export function uptime(): number {
  * diagnoses sign-in trouble; the mailbox is the private part.
  */
 export function maskEmails(text: string): string {
-  return text.replace(/[A-Za-z0-9._%+-]*[A-Za-z][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu, (found) => `${found[0]}***@${found.slice(found.indexOf("@") + 1)}`);
+  // Each address is tried only from the start of its run (linear: a few KB of hex with no "@" once froze the thread for seconds).
+  return text.replace(/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu, (found) => {
+    const at = found.indexOf("@");
+    return /[A-Za-z]/u.test(found.slice(0, at)) ? `${found[0]}***@${found.slice(at + 1)}` : found;
+  });
 }
 
 /**

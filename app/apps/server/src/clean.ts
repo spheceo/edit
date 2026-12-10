@@ -492,17 +492,23 @@ export interface CleanVerification {
 }
 
 /** The times a before/after sheet looks at: where detections were, else four even samples, at most four. */
-export function verificationTimes(detections: readonly CleanDetection[], duration: number): number[] {
+/** Up to four times to show before and after: inside `within` when only that stretch was cleaned (a `--preview`). */
+export function verificationTimes(detections: readonly CleanDetection[], duration: number, within?: readonly [number, number]): number[] {
+  const [from, to] = within ?? [0, duration];
   const times: number[] = [];
   const add = (time: number) => {
-    const at = Math.min(Math.max(time, 0), Math.max(0, duration - 0.05));
+    const at = Math.min(Math.max(time, from, 0), to - 0.05, Math.max(0, duration - 0.05));
     if (!times.some((one) => Math.abs(one - at) < 0.2)) times.push(at);
   };
   for (const detection of detections) {
-    if (detection.spans.length === 0) add(duration / 2);
-    for (const span of detection.spans) add((span.start + span.end) / 2);
+    if (detection.spans.length === 0) add((from + to) / 2);
+    for (const span of detection.spans) {
+      const start = Math.max(span.start, from);
+      const end = Math.min(span.end, to);
+      if (end > start) add((start + end) / 2);
+    }
   }
-  if (times.length === 0) for (const share of [0.2, 0.4, 0.6, 0.8]) add(duration * share);
+  if (times.length === 0) for (const share of [0.2, 0.4, 0.6, 0.8]) add(from + (to - from) * share);
   return times.slice(0, 4);
 }
 
@@ -524,12 +530,12 @@ async function rawFrame(path: string, time: number, width: number, height: numbe
  * Verifies `cleaned` against `input`: a PNG sheet at `sheet` with before/after pairs at the detections' times, and
  * the windows the detector still finds in the cleaned copy. Nothing about either video is changed.
  */
-export async function verifyFiles(input: string, cleaned: string, sheet: string, detections: readonly CleanDetection[] = [], scan = true, info?: { width: number; height: number; duration: number }): Promise<CleanVerification> {
+export async function verifyFiles(input: string, cleaned: string, sheet: string, detections: readonly CleanDetection[] = [], scan = true, info?: { width: number; height: number; duration: number }, within?: readonly [number, number]): Promise<CleanVerification> {
   if (!scan && info === undefined) throw new Error("verifyFiles without a detector scan needs the cleaned copy's size and duration");
   const after = scan ? await detectFile(cleaned, { force: true }) : { ...(info as { width: number; height: number; duration: number }), fps: 0, detections: [] };
 
 
-  const times = verificationTimes(detections, after.duration);
+  const times = verificationTimes(detections, after.duration, within);
   const images = [];
   const labels: string[] = [];
   for (const time of times) {
@@ -606,7 +612,7 @@ export async function previewProjectClean(app: App, projectId: string, args: Cle
     remember: false,
   });
   const sheet = join(dir, `${original.id}-${stamp}.png`);
-  await verifyFiles(input, file, sheet, readState(input)?.detections ?? [], false, cleaned);
+  await verifyFiles(input, file, sheet, readState(input)?.detections ?? [], false, cleaned, span);
   return { mediaId: original.id, name: original.name, file, sheet };
 }
 
@@ -1140,7 +1146,20 @@ export function drainCleanQueue(app: App, projectId: string): void {
   if (job !== undefined && jobs.live(job)) return;
   const [next, ...rest] = job === undefined ? [] : queuedCleans(job);
   if (next === undefined) return;
-  const previous = { ...(typeof job?.args.ticket === "string" ? { ticket: job.args.ticket } : {}), ...(Array.isArray(job?.args.items) ? { items: job.args.items } : {}) };
+  // How the run just ended rides along: `--wait` on a failed one says why, never "done" with nothing cleaned.
+  const previous = {
+    ...(typeof job?.args.ticket === "string" ? { ticket: job.args.ticket } : {}),
+    ...(Array.isArray(job?.args.items) ? { items: job.args.items } : {}),
+    ...(job?.state === "failed" ? { state: "failed", error: job.error ?? "the clean failed" } : {}),
+  };
+  // One that ends without taking the row (nothing left to clean, or refused before it began) is crossed off with why,
+  // and the one behind it starts: never a queue left standing behind a row no run will end again.
+  const skip = (why: string | null) => {
+    const row = jobs.get(app.store.home, key);
+    if (row === undefined || jobs.live(row) || row.args.run === next.ticket) return;
+    jobs.patch(app.store.home, key, { queue: rest, previous: why === null ? { ticket: next.ticket, items: [] } : { ticket: next.ticket, items: [], state: "failed", error: why } });
+    drainCleanQueue(app, projectId);
+  };
   void (async () => {
     const live = app.store.get(projectId);
     if (live === null) throw new Error("no such project");
@@ -1153,7 +1172,11 @@ export function drainCleanQueue(app: App, projectId: string): void {
       return;
     }
     await cleanProjectMedia(app, projectId, next.request, undefined, next.ticket, undefined, rest, previous);
-  })().catch((error: unknown) => diag.warn("clean", `${projectId}: starting its next queued clean: ${diag.messageOf(error)}`));
+    skip(null);
+  })().catch((error: unknown) => {
+    diag.warn("clean", `${projectId}: starting its next queued clean: ${diag.messageOf(error)}`);
+    skip(diag.messageOf(error));
+  });
 }
 
 /**
@@ -1196,6 +1219,7 @@ export function resumeHere(app: App, job: jobs.Job): void {
     // Ended before its run took the row over: never left running under its ticket, `--wait` polling it for good.
     const row = jobs.get(app.store.home, key);
     if (row !== undefined && jobs.live(row) && row.args.ticket === ticket) jobs.settle(app.store.home, key, "failed", { error: diag.messageOf(error) });
+    drainCleanQueue(app, job.project);
   });
 }
 
@@ -1502,6 +1526,8 @@ export async function cleanProjectMedia(
     }
     if (mine()) {
       if (ticket) jobs.settle(app.store.home, jobKey, "done", { args: { items: results, percent: 100 } });
+      // A ticketless run with cleans queued behind it keeps its row ended, not removed: the queue rides in it.
+      else if (queuedCleans(jobs.get(app.store.home, jobKey)).length > 0) jobs.settle(app.store.home, jobKey, "done", { args: { percent: 100 } });
       else jobs.end(app.store.home, jobKey);
     }
     job.end();

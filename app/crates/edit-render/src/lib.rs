@@ -287,6 +287,9 @@ struct MaskedVideo {
     /// Which output holds the finished picture.
     last: usize,
     key: u64,
+    /// A new frame was written to its source since it was made (`video_texture_in`): made again when next drawn,
+    /// even at the same source time (a pending decode's stand-in, a proxy swapped for the original).
+    stale: bool,
 }
 
 /// What a masked source texture was made from: its decoded size and source
@@ -885,6 +888,9 @@ impl Renderer {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> &wgpu::Texture {
+        if let Some(masked) = self.masked_videos.get_mut(media) {
+            masked.stale = true;
+        }
         let make = || {
             Target::new(
                 &self.device,
@@ -2720,11 +2726,14 @@ impl Renderer {
         stacked: bool,
     ) -> Option<wgpu::TextureView> {
         let key_hash = media_masks_key(width, height, source_time, masks, stacked);
-        let remake = self.masked_videos.get(key).is_none_or(|masked| {
-            masked.key != key_hash
-                || (masked.outputs[0].width, masked.outputs[0].height)
-                    != (width.max(1), height.max(1))
+        let same_size = self.masked_videos.get(key).is_some_and(|masked| {
+            (masked.outputs[0].width, masked.outputs[0].height) == (width.max(1), height.max(1))
         });
+        let remake = !same_size
+            || self
+                .masked_videos
+                .get(key)
+                .is_none_or(|masked| masked.key != key_hash || masked.stale);
         if !remake {
             let masked = self.masked_videos.get(key)?;
             return masked
@@ -2732,7 +2741,13 @@ impl Renderer {
                 .get(masked.last)
                 .map(|target| target.view.clone());
         }
-        {
+        if same_size {
+            // Drawn again into the same textures: only what's in them changes.
+            if let Some(masked) = self.masked_videos.get_mut(key) {
+                masked.key = key_hash;
+                masked.stale = false;
+            }
+        } else {
             let target = |label: &str, format| {
                 Target::new(
                     &self.device,
@@ -2753,6 +2768,7 @@ impl Renderer {
                     ],
                     last: 0,
                     key: key_hash,
+                    stale: false,
                 },
             );
         }

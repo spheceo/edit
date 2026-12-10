@@ -81,7 +81,7 @@ export function signature(project: Project): string {
       const one = media.get(id);
       return one === undefined
         ? { id }
-        : { id, path: one.path, kind: one.kind, duration: one.duration, width: one.width, height: one.height, effect: one.effect ?? null, effect_key: one.effect_key ?? null, stacked_alpha: one.stacked_alpha ?? null };
+        : { id, path: one.path, kind: one.kind, duration: one.duration, width: one.width, height: one.height, effect: one.effect ?? null, effect_key: one.effect_key ?? null, stacked_alpha: one.stacked_alpha ?? null, masks: one.masks ?? null };
     }),
   });
   return createHash("sha256").update(key).digest("hex").slice(0, 24);

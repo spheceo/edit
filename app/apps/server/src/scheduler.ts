@@ -199,6 +199,12 @@ function askReconsider(): void {
   reconsiderTimer.unref?.();
 }
 
+// A resumed project's held renders and cleans are looked at again now, not at the next unrelated change.
+projectPause.onRelease(() => {
+  changed();
+  pumpCleans();
+});
+
 /** Why a background render may not have the machine now, or null when it may (`self` ignored while it already holds a turn). */
 export function holdRender(home: string | null, agentsRunning: readonly string[], urgent: boolean, self?: string, project?: string): string | null {
   if (project !== undefined && projectPause.paused(project)) return "the project's agent work is paused; it starts when resumed";
@@ -274,7 +280,8 @@ function pumpCleans(): void {
     if (projectPause.paused(waiter.project)) continue;
     const snapshot = heavySnapshot(waiter.home, waiter.agentsRunning());
     if (snapshot.used >= snapshot.budget) continue;
-    const next = chooseClean(cleanLine.filter((one) => one.home === waiter.home), activeProjects(snapshot.entries));
+    // A paused project's waiter is never next, so it can't hold every other project's clean behind it.
+    const next = chooseClean(cleanLine.filter((one) => one.home === waiter.home && !projectPause.paused(one.project)), activeProjects(snapshot.entries));
     if (next !== waiter) continue;
     cleanLine.splice(at, 1);
     const id = `clean:${waiter.project}`;

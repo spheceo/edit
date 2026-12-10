@@ -1745,7 +1745,8 @@ export class Agents implements seams.AgentPanel {
     if (this.withChat(chat).running) {
       this.steering.add(chat);
       try {
-        await this.stop(chat, false);
+        // Renders already under way finish (project_pause.ts): only the turn is interrupted.
+        await this.stop(chat, false, false);
         await this.untilEnded(chat);
       } finally {
         this.steering.delete(chat);
@@ -1768,8 +1769,8 @@ export class Agents implements seams.AgentPanel {
    * cancel they were meant to answer (#143). `clearQueue` false for Edit's own stops (steer, a takeover): those aren't
    * a person cancelling what they asked next.
    */
-  async stop(project: string, clearQueue = true): Promise<number> {
-    const cancelled = effects.cancelRender(projectOf(project));
+  async stop(project: string, clearQueue = true, cancelRenders = true): Promise<number> {
+    const cancelled = cancelRenders ? effects.cancelRender(projectOf(project)) : 0;
     if (cancelled > 0) diag.info("agent", `${project}: cancelled ${cancelled} effect render(s) on stop`);
     this.authPending.delete(project);
     this.saveAuthPending();

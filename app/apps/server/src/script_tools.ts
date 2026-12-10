@@ -322,7 +322,8 @@ registerTool("generate_voiceover", async ({ app, projectId }) => {
     const live = app.store.get(projectId);
     if (live === null) throw new Error("no such project");
     const lines = (live.project.script?.blocks ?? []).flatMap((block) => (block.kind === "narration" && trim(block.text) !== "" ? [trim(block.text)] : []));
-    const turn = (((app.agents as { turn?: (project: string) => { entries: readonly { kind?: string }[] } }).turn?.(projectId)?.entries) ?? []).filter((entry) => entry.kind === "user").length;
+    // Only the person's own messages count: Edit's automatic ones (a resume, a background event) never approve the lines.
+    const turn = (((app.agents as { turn?: (project: string) => { entries: readonly { kind?: string; by?: string; text?: string }[] } }).turn?.(projectId)?.entries) ?? []).filter((entry) => entry.kind === "user" && entry.by !== "edit" && !(entry.text ?? "").startsWith("(Edit, ")).length;
     // First ask in this turn: draft only, no voice spend. The turn must end here; once the person's answer
     // starts a later turn (one more user entry), asking again is their approval and the hold clears.
     if (hold.drafted_turn === undefined || turn <= hold.drafted_turn) {

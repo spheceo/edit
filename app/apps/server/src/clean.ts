@@ -494,10 +494,12 @@ export interface CleanVerification {
 /** The times a before/after sheet looks at: where detections were, else four even samples, at most four. */
 /** Up to four times to show before and after: inside `within` when only that stretch was cleaned (a `--preview`). */
 export function verificationTimes(detections: readonly CleanDetection[], duration: number, within?: readonly [number, number]): number[] {
-  const [from, to] = within ?? [0, duration];
+  // A range running past the end is read to the end.
+  const to = Math.min(within?.[1] ?? duration, duration);
+  const from = Math.max(0, Math.min(within?.[0] ?? 0, to));
   const times: number[] = [];
   const add = (time: number) => {
-    const at = Math.min(Math.max(time, from, 0), to - 0.05, Math.max(0, duration - 0.05));
+    const at = Math.max(0, Math.min(Math.max(time, from), to - 0.05));
     if (!times.some((one) => Math.abs(one - at) < 0.2)) times.push(at);
   };
   for (const detection of detections) {
@@ -1147,7 +1149,9 @@ export function drainCleanQueue(app: App, projectId: string): void {
   const [next, ...rest] = job === undefined ? [] : queuedCleans(job);
   if (next === undefined) return;
   // How the run just ended rides along: `--wait` on a failed one says why, never "done" with nothing cleaned.
-  const previous = {
+  // A queued one just crossed off (`skip`) is the one its `--wait` asks after, not the run before it.
+  const crossed = job?.args.skipped === true && job.args.previous !== null && typeof job.args.previous === "object" ? (job.args.previous as Record<string, unknown>) : null;
+  const previous = crossed ?? {
     ...(typeof job?.args.ticket === "string" ? { ticket: job.args.ticket } : {}),
     ...(Array.isArray(job?.args.items) ? { items: job.args.items } : {}),
     ...(job?.state === "failed" ? { state: "failed", error: job.error ?? "the clean failed" } : {}),
@@ -1157,7 +1161,7 @@ export function drainCleanQueue(app: App, projectId: string): void {
   const skip = (why: string | null) => {
     const row = jobs.get(app.store.home, key);
     if (row === undefined || jobs.live(row) || row.args.run === next.ticket) return;
-    jobs.patch(app.store.home, key, { queue: rest, previous: why === null ? { ticket: next.ticket, items: [] } : { ticket: next.ticket, items: [], state: "failed", error: why } });
+    jobs.patch(app.store.home, key, { queue: rest, skipped: true, previous: why === null ? { ticket: next.ticket, items: [] } : { ticket: next.ticket, items: [], state: "failed", error: why } });
     drainCleanQueue(app, projectId);
   };
   void (async () => {
@@ -1218,8 +1222,11 @@ export function resumeHere(app: App, job: jobs.Job): void {
     diag.warn("clean", `${job.project}: carrying on its clean: ${diag.messageOf(error)}`);
     // Ended before its run took the row over: never left running under its ticket, `--wait` polling it for good.
     const row = jobs.get(app.store.home, key);
-    if (row !== undefined && jobs.live(row) && row.args.ticket === ticket) jobs.settle(app.store.home, key, "failed", { error: diag.messageOf(error) });
-    drainCleanQueue(app, job.project);
+    // Only then does the queue behind it start here: a run that took the row drains it itself as it ends.
+    if (row !== undefined && jobs.live(row) && row.args.ticket === ticket) {
+      jobs.settle(app.store.home, key, "failed", { error: diag.messageOf(error) });
+      drainCleanQueue(app, job.project);
+    }
   });
 }
 

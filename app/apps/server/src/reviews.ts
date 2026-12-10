@@ -1345,7 +1345,7 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       const exported = argsOf(home, projectId).inLanguages?.[code];
       if (exported === undefined) throw new Error(`its ${languageName(code)} export is missing: share again`);
       const edit = readSnapshot(home, projectId, args.snapshot) ?? live.project;
-      const entry = await trace.step("in a language", () => languageFiles(app, projectId, inLanguage(edit, code), code, exported, `${prefix}/${code}`, join(work, `${timeline}-${code}`), clips, run, signal), { attrs: { language: code } });
+      const entry = await trace.step("in a language", () => languageFiles(app, projectId, inLanguage(edit, code), code, exported, join(work, `${timeline}-${code}`), `${prefix}/${code}`, clips, run, signal), { attrs: { language: code } });
       haltShare(projectId);
       jobs.step(home, key, shareJob(home, projectId)?.step ?? "publishing", { translated: { ...(argsOf(home, projectId).translated ?? {}), [code]: entry } });
     }
@@ -1536,6 +1536,7 @@ const exportOnceEffect = Effect.fn("reviews.exportOnce")(function* (app: App, pr
  * One other language of a share (`ShareArgs.languages`): its export's review copy (checked as the version's own is),
  * poster, transcript and waveform up under `prefix` (`<export>/<code>`), as its entry in the version's `languages`.
  */
+/** `base`: where its review copy and poster are made here (`<base>.mp4`); `prefix`: the cloud folder they go up to. */
 async function languageFiles(app: App, projectId: string, edit: Project, code: string, exported: string, base: string, prefix: string, clips: [string, number, number][], run: ShareRun, signal: AbortSignal): Promise<Record<string, unknown>> {
   const copy = `${base}.mp4`;
   const poster = `${base}.jpg`;

@@ -34,7 +34,7 @@ import * as cloud from "./cloud.ts";
 import * as changes from "./changes.ts";
 import * as diag from "./diag.ts";
 import * as editNotes from "./edit_notes.ts";
-import { projects as hostProjects, type HostProject } from "./host.ts";
+import { projects as hostProjects, projectsSnapshot as hostProjectsSnapshot, type HostProject } from "./host.ts";
 import { ApiError, bad, json, notFound } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
 import type { Project, TextClip } from "./model.ts";
@@ -79,7 +79,7 @@ const words = (value: unknown): string | null => (typeof value === "string" && v
 
 /** A chat's entries from its kept text (`{entries: […], savedAt}`), each as kept; what isn't an entry left out. */
 export async function entriesOf(text: string): Promise<ChatEntry[]> {
-  const given = (JSON.parse(text) as { entries?: unknown }).entries;
+  const given = (hooks.parse(text) as { entries?: unknown }).entries;
   if (!Array.isArray(given)) return [];
   const pause = breather();
   const out: ChatEntry[] = [];
@@ -257,9 +257,13 @@ export async function teachingCalls(entries: readonly ChatEntry[], since = 0): P
 
 /** The project as the host lists it (here or in the cloud): never opened. */
 async function projectRow(app: App, id: string): Promise<HostProject> {
-  const found = (await hostProjects(app, false)).find((one) => one.id === id);
-  if (found === undefined) throw notFound("no such project");
-  return found;
+  const found = (await hostProjectsSnapshot(app, false)).find((one) => one.id === id);
+  if (found !== undefined) return found;
+  // The projects snapshot may be a second behind a cloud change; one missing id is looked up freshly rather than
+  // wrongly said not to exist. Reads of projects the snapshot does know stay cheap.
+  const fresh = (await hostProjects(app, false)).find((one) => one.id === id);
+  if (fresh === undefined) throw notFound("no such project");
+  return fresh;
 }
 
 /** A small file of the cloud's as text: null when it isn't there. Fetched into this Edit's cache, then let go. */
@@ -313,6 +317,21 @@ export function chatSavedAt(text: string): number {
   return end !== null ? Number(end[1]) : savedAtOf(text);
 }
 
+
+/** Parsed entries of one saved chat version. The file/cloud copy may be read again for freshness, but the big JSON body is parsed once. */
+const parsedChats = new Map<string, ChatEntry[]>();
+
+/** `text`'s entries, cached by its content (a chat is rewritten as a whole each time it's kept). */
+async function entriesOfChat(project: string, from: From, text: string): Promise<ChatEntry[]> {
+  const key = `${project}\0${from}\0${chatSavedAt(text)}\0${text.length}\0${Bun.hash(text).toString(16)}`;
+  const kept = parsedChats.get(key);
+  if (kept !== undefined) return kept;
+  const entries = await entriesOf(text);
+  parsedChats.set(key, entries);
+  if (parsedChats.size > 30) parsedChats.delete(parsedChats.keys().next().value!);
+  return entries;
+}
+
 /** A project's agent chat, read without loading it into the agent or opening the project. */
 export async function readChat(app: App, id: string, orEmpty = false): Promise<{ project: HostProject; from: From; saved_ms: number | null; entries: ChatEntry[] }> {
   const project = await projectRow(app, id);
@@ -341,7 +360,7 @@ export async function readChat(app: App, id: string, orEmpty = false): Promise<{
   }
   let entries: ChatEntry[];
   try {
-    entries = await entriesOf(found.text);
+    entries = await entriesOfChat(id, found.from, found.text);
   } catch (error) {
     throw new ApiError(500, `${project.name}'s agent chat (${found.from === "cloud" ? "the cloud's copy" : "this machine's"}) can't be read: ${diag.messageOf(error)}`);
   }
@@ -595,6 +614,7 @@ const SYSTEM =
 
 /** The model's ask, which tests replace. */
 export const hooks = {
+  parse: (text: string): unknown => JSON.parse(text),
   ask: async (prompt: string): Promise<Record<string, unknown>> => {
     const claude = await import("./writer/claude.ts");
     return claude.structured("sonnet", SYSTEM, SCHEMA, prompt, undefined, "Claude sonnet checking a project's instructions against what its channel is taught");

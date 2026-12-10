@@ -2415,6 +2415,11 @@ export function drawing(): string[] {
   return [...renders.values()].sort((a, b) => Number(underWay(b)) - Number(underWay(a))).map((render) => `${render.title}'s ${render.name} effect`);
 }
 
+/** Projects with a render in this run's memory (queued, held or drawing): cheap for waits that needn't scan every timeline. */
+export function renderingProjects(): string[] {
+  return [...new Set([...renders.values()].map((render) => render.project))];
+}
+
 /**
  * What an export of `project` waiting on its effects is waiting for, in a few
  * words: the render drawing and how far it is, or the one it waits behind;

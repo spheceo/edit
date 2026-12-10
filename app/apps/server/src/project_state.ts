@@ -189,7 +189,9 @@ export async function stateSnapshot(app: App, id: string, holders: Map<string, {
   const kept = byProject.get(id);
   if (kept !== undefined && now - kept.at < SNAPSHOT_MS) return kept.state;
   const state = await stateOf(app, id, holders);
-  byProject.set(id, { at: Date.now(), state });
+  const at = Date.now();
+  for (const [project, kept] of byProject) if (at - kept.at >= SNAPSHOT_MS) byProject.delete(project);
+  byProject.set(id, { at, state });
   return state;
 }
 

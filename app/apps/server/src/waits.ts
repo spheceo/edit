@@ -435,12 +435,20 @@ function renderProject(app: App, project: string, effect: string | undefined, st
   const waiting = mine.filter((one) => !one.fresh);
   // Start any waiting renders that aren't currently queued/running so `edit wait render` never sits idle (#53).
   if (start && waiting.some((one) => one.state === null)) effects.ensureRendering(app, project, effect);
-  return { state: "pending", line: effects.renderingLine(project, new Set(waiting.map((one) => one.name))) ?? `${waiting.map((one) => one.name).join(", ")} waiting to render` };
+  return { state: "pending", line: effects.renderingLine(project, new Set(waiting.map((one) => one.name))) ?? `${waiting.map((one) => one.name).join(", ")} waiting to render`, data: { count: waiting.length } };
 }
 
+/** How far back a project's last change makes it worth scanning for stale effects; older projects with no render in flight aren't walked. */
+const RENDER_SCAN_RECENT_MS = 3 * 86_400_000;
+
 /** Every project's effect renders as `edit wait renders` reads them: done only when none is stale or under way. */
-function rendersEverywhere(app: App): Outcome {
-  const rows = app.store.visible().map((one) => ({ id: one.id, name: one.name }));
+function rendersEverywhere(app: App, now = Date.now()): Outcome {
+  const active = new Set(effects.renderingProjects());
+  const rows = app.store
+    .visible()
+    .filter((one) => active.has(one.id) || now - one.modified_ms < RENDER_SCAN_RECENT_MS)
+    .map((one) => ({ id: one.id, name: one.name }));
+  for (const id of active) if (!rows.some((one) => one.id === id)) rows.push({ id, name: id });
   const pending: string[] = [];
   const failed: string[] = [];
   let effectsCount = 0;
@@ -448,8 +456,7 @@ function rendersEverywhere(app: App): Outcome {
     const outcome = renderProject(app, row.id, undefined, false);
     if (outcome.state === "failed") failed.push(`${row.name}: ${outcome.line}`);
     else if (outcome.state === "pending") {
-      const count = effects.renderStates(app, row.id).filter((one) => !one.fresh).length;
-      effectsCount += count;
+      effectsCount += typeof outcome.data?.count === "number" ? outcome.data.count : 0;
       pending.push(`${row.name}: ${outcome.line}`);
     }
   }

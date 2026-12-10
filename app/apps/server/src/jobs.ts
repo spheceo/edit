@@ -139,6 +139,9 @@ function normal(raw: Record<string, unknown>): Job {
   return { ...job, args: typeof job.args === "object" && job.args !== null ? job.args : {} };
 }
 
+/** Parsed tables by home, keyed by the file's stamp. Repeated reads don't parse the same JSON again; a stat is cheap. */
+const tables = new Map<string, { missing: boolean; mtimeMs: number; size: number; jobs: Job[] }>();
+
 function load(home: string): Job[] {
   // A file that won't read is set aside, never read as empty and written over (files.readState).
   const value = readState(file(home), (message) => diag.warn("jobs", message));
@@ -146,7 +149,19 @@ function load(home: string): Job[] {
 }
 
 function read(home: string): Job[] {
-  return load(home);
+  let stat: fs.Stats | null = null;
+  try {
+    stat = fs.statSync(file(home));
+  } catch {
+    stat = null;
+  }
+  const stamp = { missing: stat === null, mtimeMs: stat?.mtimeMs ?? -1, size: stat?.size ?? -1 };
+  const kept = tables.get(home);
+  if (kept !== undefined && kept.missing === stamp.missing && kept.mtimeMs === stamp.mtimeMs && kept.size === stamp.size) return kept.jobs;
+  const parsed = load(home);
+  tables.set(home, { ...stamp, jobs: parsed });
+  if (tables.size > 20) tables.delete(tables.keys().next().value!);
+  return parsed;
 }
 
 /**
@@ -225,6 +240,7 @@ function write(home: string, jobs: Job[]): void {
   const kept = jobs.filter((job) => live(job) || job.state === "given_up" || (job.state === "failed" && (job.kind === "export" || job.kind === "share")) || now - job.updated_ms < KEEP_ENDED_MS);
   try {
     writeAtomic(file(home), JSON.stringify(kept, null, 1));
+    tables.delete(home);
   } catch (error) {
     diag.warn("jobs", `couldn't note the running jobs: ${diag.messageOf(error)}`);
   }
@@ -232,7 +248,9 @@ function write(home: string, jobs: Job[]): void {
 
 /** Reads the table, changes it, and writes it back when `change` says so (returns true or a value other than false). */
 function change<T>(home: string, edit: (jobs: Job[]) => T): T {
-  const jobs = read(home);
+  // The cache's rows are for readers. A change works on copies so a write that fails or is refused can't leave the
+  // cache ahead of the file.
+  const jobs = read(home).map((job) => ({ ...job, args: { ...job.args } }));
   const result = edit(jobs);
   if (result !== (false as unknown)) write(home, jobs);
   return result;

@@ -1,7 +1,7 @@
 // events.ts, waits.ts and cli_wait.ts (#38): the one stream, the server's waits (a stall or a failure ends one at
 // once), and `edit wait`'s exit codes through a server that fails the work, stops, or comes back.
 
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,7 +9,8 @@ import * as path from "node:path";
 import type { App } from "../src/app.ts";
 import { target } from "../src/cli_client.ts";
 import { changed, steadyWords } from "../src/cli_events.ts";
-import { duration, EXIT, jobKeyOf, joined, keyQuery, out, thenEnv, timing as waitTiming, waitOn } from "../src/cli_wait.ts";
+import { duration, EXIT, firstNonzero, jobKeyOf, joined, keyQuery, out, thenEnv, timing as waitTiming, waitOn } from "../src/cli_wait.ts";
+import * as effects from "../src/effects.ts";
 import * as events from "../src/events.ts";
 import { backendFor } from "../src/farm/routes.ts";
 import { Router } from "../src/http/router.ts";
@@ -55,12 +56,57 @@ function appWith(rows: Row[] = []): App {
 test("edit wait renders: one project or every project, and several projects share one wait call's shape (#184)", () => {
   expect(() => waits.specOf({ what: "renders" })).not.toThrow();
   expect(waits.WHATS).toContain("renders");
+  expect(firstNonzero([{ code: 0 }, { code: 2 }, { code: 1 }])).toBe(2);
+  expect(firstNonzero([{ code: 0 }, { code: 0 }])).toBe(0);
   expect(steadyWords("working · 4 min so far · last: looking")).toBe(steadyWords("working · 7 min so far · last: looking"));
   const seen = new Map<string, string>();
   const base = { seq: 1, at: 1, severity: "info" as const, kind: "task" as const, project: null, text: "export r7 working · 4 min so far", data: { task: "t1", progress: 0.4 } };
   expect(changed(base, seen)).toBe(true);
   expect(changed({ ...base, text: "export r7 working · 5 min so far" }, seen)).toBe(false);
   expect(changed({ ...base, data: { task: "t1", progress: 0.5 } }, seen)).toBe(true);
+});
+
+test("edit wait renders scans only projects with renders in flight or changed lately, once each (#184)", async () => {
+  const now = Date.now();
+  const states: Record<string, { name: string; fresh: boolean; state: string | null }[]> = {
+    p1: [{ name: "court", fresh: false, state: null }],
+    p2: [{ name: "map", fresh: true, state: null }],
+    p3: [{ name: "never", fresh: false, state: null }],
+  };
+  const scanned: string[] = [];
+  const active = spyOn(effects, "renderingProjects").mockReturnValue(["p1"]);
+  const read = spyOn(effects, "renderStates").mockImplementation((_app: App, project: string) => {
+    scanned.push(project);
+    return states[project] ?? [];
+  });
+  const start = spyOn(effects, "ensureRendering").mockImplementation(() => {});
+  try {
+    const app = {
+      store: {
+        home,
+        visible: () => [
+          { id: "p1", name: "Stale", modified_ms: 0 },
+          { id: "p2", name: "Fresh", modified_ms: now },
+          { id: "p3", name: "Old", modified_ms: 0 },
+        ],
+      },
+    } as unknown as App;
+    const pending = await waits.check(app, { what: "renders", since: now });
+    expect(pending.state).toBe("pending");
+    expect(pending.data).toMatchObject({ projects: 1, effects: 1 });
+    expect(pending.line).toContain("Stale:");
+    expect(scanned).toEqual(["p1", "p2"]);
+    expect(scanned.filter((one) => one === "p1")).toHaveLength(1);
+    states.p1 = [{ name: "court", fresh: true, state: null }];
+    scanned.length = 0;
+    expect(await waits.check(app, { what: "renders", since: now })).toMatchObject({ state: "done", line: "every project's effects are rendered" });
+    expect(scanned).toEqual(["p1", "p2"]);
+    expect(scanned).not.toContain("p3");
+  } finally {
+    active.mockRestore();
+    read.mockRestore();
+    start.mockRestore();
+  }
 });
 
 test("the bus keeps what's said for a late client, by project, with the project's name and one line each", () => {

@@ -3,7 +3,7 @@
 // batch too) with what it answered, what a channel is taught (its group's, put-away items, the draft and what was
 // asked of it), the check against it, and the commands' lines on a terminal and in a pipe.
 
-import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, spyOn, test } from "bun:test";
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -196,6 +196,35 @@ test("a chat is read without opening its project: this machine's, the cloud's ne
     expect(chatSavedAt(JSON.stringify({ savedAt: 99, entries: [] }))).toBe(99);
     // A project this machine doesn't know at all.
     expect((await ask(app, "GET", "/api/host/projects/p1795000000000-1/chat")).body.error).toBe("no such project");
+  } finally {
+    cleanup();
+  }
+});
+
+
+test("a kept chat's big JSON is parsed once while the same saved version is read again (#175)", async () => {
+  const { app, store, cleanup } = fixtureHome("teaching-chat-cache");
+  try {
+    const id = store.create("Cached", SIZE).project.id;
+    const text = chatFile([{ kind: "user", text: "Use lower thirds sparingly." }], 100);
+    fs.writeFileSync(store.chatPath(id), text);
+    let parses = 0;
+    const parse = spyOn(hooks, "parse").mockImplementation((given: string) => {
+      if (given.startsWith("{\"provider\":\"claude\"")) parses += 1;
+      return JSON.parse(given);
+    });
+    try {
+      expect((await ask(app, "GET", `/api/host/projects/${id}/chat?view=user`)).status).toBe(200);
+      expect((await ask(app, "GET", `/api/host/projects/${id}/chat?view=user`)).status).toBe(200);
+      expect(parses).toBe(1);
+      // A new saved version is read again, not served from the old parse.
+      const newer = chatFile([{ kind: "user", text: "Use lower thirds sparingly." }, { kind: "assistant", text: "Done." }], 200);
+      fs.writeFileSync(store.chatPath(id), newer);
+      expect((await ask(app, "GET", `/api/host/projects/${id}/chat?view=user`)).status).toBe(200);
+      expect(parses).toBe(2);
+    } finally {
+      parse.mockRestore();
+    }
   } finally {
     cleanup();
   }

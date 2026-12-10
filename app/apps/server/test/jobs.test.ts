@@ -33,6 +33,28 @@ test("a job is listed while it runs and crossed off when it ends", () => {
   }
 });
 
+
+test("repeated reads use the parsed table's stamp; the file changing or jobs.ts writing invalidates it (#175)", () => {
+  const dir = home();
+  try {
+    jobs.begin(dir, "export", "p1", { output: "/x.mp4" });
+    expect(jobs.list(dir)[0]!.args.output).toBe("/x.mp4");
+    // Same length and mtime: the stamp is unchanged, so the parse is reused rather than the file read again.
+    const file = `${dir}/jobs.json`;
+    const stat = fs.statSync(file);
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("/x.mp4", "/y.mp4"));
+    fs.utimesSync(file, stat.atimeMs / 1000, stat.mtimeMs / 1000);
+    expect(jobs.list(dir)[0]!.args.output).toBe("/x.mp4");
+    // A changed stamp is read again; a write of jobs.ts's own is never hidden by the cache.
+    fs.utimesSync(file, stat.atimeMs / 1000, (stat.mtimeMs + 2) / 1000);
+    expect(jobs.list(dir)[0]!.args.output).toBe("/y.mp4");
+    jobs.step(dir, "export:p1", "rendering");
+    expect(jobs.list(dir)[0]!.step).toBe("rendering");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a restart starts unfinished jobs again; one cut short three times in a row waits by itself, an agent's turn alone is ended", async () => {
   const dir = home();
   try {

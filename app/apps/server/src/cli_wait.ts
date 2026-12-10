@@ -263,6 +263,12 @@ export function tell(what: string, name: string | null, outcome: Outcome): void 
   events.notify(outcome.state === "done" ? `Edit: ${of} done` : `Edit: ${of} ${outcome.state === "none" ? "not running" : "failed"}`, outcome.line);
 }
 
+
+/** The first nonzero exit code in the order the waits were asked for (0: all done). */
+export function firstNonzero(ended: readonly { code: number }[]): number {
+  return ended.find((one) => one.code !== 0)?.code ?? 0;
+}
+
 /**
  * Waits on `query` as a command does: progress on stderr, the outcome's line on stdout (or JSON), the desktop told
  * with `notify`, `then` run once it's done. Its exit code.
@@ -390,14 +396,22 @@ export async function run(args: string[]): Promise<void> {
     if (refs.length > 1) {
       if (what === "task" || what === "job" || what === "script" || what === "idle") throw new Error(`one ${what} at a time: ${USAGE}`);
       if (given.has("detach")) throw new Error("several projects can't go with --detach: make one watch for each");
+      if (then !== undefined) throw new Error("--then goes with one wait, not several projects: its EDIT_* would be ambiguous");
       const waits = refs.map(async (one) => {
         const { query, name } = await makeQuery(one);
-        const code = await waitAndSay(query, { name, timeoutMs, notify: given.has("notify"), json: given.json });
+        // Progress callbacks are swallowed here: concurrent waits never write interleaved progress lines. Each end is
+        // written as one whole line, prefixed with the project it belongs to.
+        const { code, outcome } = await waitOn(query, timeoutMs, () => {});
+        const shown = name ?? one;
+        if (given.json) console.log(JSON.stringify({ project: shown, ...outcome, code }, null, 2));
+        else if (outcome.state === "done") console.log(`${shown}: ${outcome.line}`);
+        else console.error(`edit: ${shown}: ${outcome.line}`);
+        if (given.has("notify")) tell(query.what ?? "wait", name, outcome);
         return { one, code };
       });
       const ended = await Promise.all(waits);
-      const failed = ended.find((one) => one.code !== 0);
-      if (failed !== undefined) process.exit(failed.code);
+      const code = firstNonzero(ended);
+      if (code !== 0) process.exit(code);
       return;
     }
     const { query, name } = await makeQuery(ref);

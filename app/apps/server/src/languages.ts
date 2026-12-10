@@ -223,8 +223,8 @@ const WIDER = 1.02;
 
 /** A text clip's words as wide as the renderer lays them out, before its scale: its tracking and its `max_width` wrap count. */
 function widthOf(text: string, clip: TextClip): number {
-  const { size, weight, line_height, tracking, max_width } = clip.style;
-  return native().textBlock(text, size, weight, line_height, tracking, max_width)[0];
+  const { font, size, weight, line_height, tracking, max_width } = clip.style;
+  return native().textBlock(text, size, weight, line_height, tracking, max_width, font)[0];
 }
 
 /**
@@ -435,23 +435,60 @@ export function oneLabelEach(clips: Clip[], answers: Map<string, { label?: strin
 async function placed(app: App, id: string, code: string): Promise<void> {
   const live = app.store.get(id)?.project;
   const kept = live?.languages?.[code]?.clips ?? {};
-  const moves = new Map<string, number>();
+  const moves = new Map<string, { text: string; shift: number }>();
   for (const clip of live?.clips ?? []) {
     const entry = kept[clip.id];
     if (clip.type !== "text" || !upToDate(clip, entry) || entry.text === undefined) continue;
-    const shift = shiftFor(clip, entry.text, widthOf, live!.settings.width);
-    if (shift !== (entry.shift ?? 0)) moves.set(clip.id, shift);
+    const text = wrapped(clip, entry.text, widthOf, live!.settings.width);
+    const shift = shiftFor(clip, text, widthOf, live!.settings.width);
+    if (text !== entry.text || shift !== (entry.shift ?? 0)) moves.set(clip.id, { text, shift });
   }
   if (moves.size === 0) return;
   await app.store.update(id, "agent", (project) => {
     const clips = project.languages?.[code]?.clips ?? {};
-    for (const [clipId, shift] of moves) {
+    for (const [clipId, { text, shift }] of moves) {
       const entry = clips[clipId];
       if (entry === undefined) continue;
+      entry.text = text;
       if (shift === 0) delete entry.shift;
       else entry.shift = shift;
     }
   });
+}
+
+/**
+ * Words wider than the frame can hold (as near its sides as `EDGE`) broken into lines that fit, as even as they come,
+ * for a text with no `max_width` of its own to wrap it (Dec 10: Rookie Cop's earlier video said "Schreiben der
+ * Stadtjuristen: Durchsuchung ohne hinreichenden Verdacht" in one line of 56 px Geist, off both sides). Lines it
+ * already has are kept; words that fit are left as they are.
+ */
+export function wrapped(clip: Clip, words: string, measure: (text: string, clip: TextClip) => number = widthOf, frame: number): string {
+  if (clip.type !== "text" || clip.style.max_width !== undefined) return words;
+  const scale = clip.transform.scale;
+  const room = frame - 2 * EDGE - 2 * (clip.style.background?.pad_x ?? 0) * scale;
+  const width = (text: string) => measure(text, clip) * scale;
+  const whole = width(words);
+  if (!(whole > room) || room <= 0) return words;
+  const tokens = words.split(/\s+/u).filter((one) => one !== "");
+  const fill = (target: number): string[] => {
+    const out: string[] = [];
+    for (const token of tokens) {
+      const last = out.at(-1);
+      if (last !== undefined && width(`${last} ${token}`) <= target) out[out.length - 1] = `${last} ${token}`;
+      else out.push(token);
+    }
+    return out;
+  };
+  // As few lines as fit the room, then as narrow as that many lines go: even lines, not a full one over a word.
+  const fewest = fill(room);
+  if (!fewest.every((line) => width(line) <= room)) return words;
+  let [narrow, wide] = [whole / fewest.length, room];
+  for (let step = 0; step < 24; step++) {
+    const middle = (narrow + wide) / 2;
+    if (fill(middle).length <= fewest.length) wide = middle;
+    else narrow = middle;
+  }
+  return fill(wide).join("\n");
 }
 
 /** How near a frame's side a translation's box may come: as near as its English came, and at least this many pixels. */
@@ -464,12 +501,14 @@ const EDGE = 24;
  * countdown in the top left, a lower third) keeps that side's edge and a middle one stays (Dec 10: centred texts were
  * taken for right-aligned and Rookie Cop's "EL INTERROGATORIO DEL SOSPECHOSO EMPIEZA EN" grew off the frame's left),
  * and a box that would still cross a side its English kept off is moved back in (`inFrame`). Measured as the renderer
- * lays Geist out, wrapped at its `max_width`; another font isn't measured, and stays put.
+ * lays its own font out, wrapped at its `max_width` (Dec 10: only Geist was, and Rookie Cop's Montserrat caption "Alter,
+ * ich muss um 2:00 zur Arbeit." ran off the right); a font the renderer can't lay out stays put.
  */
 export function shiftFor(clip: Clip, words: string, measure: (text: string, clip: TextClip) => number = widthOf, frame?: number): number {
-  if (clip.type !== "text" || clip.style.font !== "Geist") return 0;
+  if (clip.type !== "text") return 0;
   const english = measure(clip.text, clip) * clip.transform.scale;
   const now = measure(words, clip) * clip.transform.scale;
+  if (!(english > 0 && now > 0)) return 0;
   const set = clip.style.align ?? "center";
   const side = set !== "center" || frame === undefined ? set : sideOf(clip, english, frame);
   const grew = (now - english) / 2;

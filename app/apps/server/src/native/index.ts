@@ -427,12 +427,12 @@ export interface Native {
   /** What a frame desktopWindow drew is, from its file name (its kind, size and the words it says); null for any other file. */
   desktopWindowOf(name: string): { kind: string; width: number; height: number; words: WindowWords } | null; // S
   /**
-   * The laid-out size [width, height] of `text` in the bundled Geist at `px`
+   * The laid-out size [width, height] of `text` in the bundled Geist (or `family`, a text clip's font) at `px`
    * (left-aligned, still, 2 px pad), as the renderer lays it out: desktop.rs
-   * `text_block` (edit_render::text::rasterize's block), for the desktop
-   * profile's notes.
+   * `text_block_wrapped` (edit_render::text::rasterize's block), for the desktop
+   * profile's notes and a translation's words.
    */
-  textBlock(text: string, px: number, weight: number, lineHeight: number, tracking?: number, maxWidth?: number): [number, number]; // S
+  textBlock(text: string, px: number, weight: number, lineHeight: number, tracking?: number, maxWidth?: number, family?: string): [number, number]; // S
 
   // Overlay, subtitle, and watermark detection & chunked removal (`edit-clean`)
   cleanDetect(path: string, jobKey?: string | null, onProgress?: ((progress: number) => void) | null): Promise<CleanDetectOutput>; // A

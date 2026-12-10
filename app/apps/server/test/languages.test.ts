@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
 
-import { inFrame, madeOf, oneLabelEach, pathIn, playedTo, shiftFor, spread, titleOf, tooWide } from "../src/languages.ts";
+import { inFrame, madeOf, oneLabelEach, pathIn, playedTo, shiftFor, spread, titleOf, tooWide, wrapped } from "../src/languages.ts";
 import type { Clip, Media, Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
 import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
@@ -122,9 +122,9 @@ test("a typed note's line starts where its English did: a left-aligned text, pla
   const measure = (text: string) => text.length * 10;
   expect(shiftFor(note, "- Cámara corporal: APAGADA", measure)).toBe(32);
   expect(shiftFor({ ...note, style: { ...(note as { style: object }).style, align: "right" } } as unknown as Clip, "- Cámara corporal: APAGADA", measure)).toBe(-32);
-  // A subtitle is centred, and another font isn't measured: neither moves.
+  // A subtitle is centred: it doesn't move. A font the renderer can't lay out (measured 0) stays put.
   expect(shiftFor({ ...note, style: { ...(note as { style: object }).style, align: "center" } } as unknown as Clip, "x", measure)).toBe(0);
-  expect(shiftFor({ ...note, style: { ...(note as { style: object }).style, font: "Montserrat" } } as unknown as Clip, "x", measure)).toBe(0);
+  expect(shiftFor(note, "- Cámara corporal: APAGADA", () => 0)).toBe(0);
   project.clips = [note];
   project.languages = { es: { clips: { [note.id]: { from: saysNow(note)!, text: "- Cámara corporal: APAGADA", shift: 32 } } } };
   const shown = inLanguage(project, "es").clips[0] as Clip & { transform: { x: number }; keyframes: { x: { value: number }[] } };
@@ -145,6 +145,10 @@ test("a text set to no side is centred and grows both ways; a box that would cro
   // A centred subtitle in the middle grows both ways.
   const subtitle = { ...countdown, transform: { x: 0, y: 400, scale: 1, rotation: 0 } } as unknown as Clip;
   expect(shiftFor(subtitle, "EL INTERROGATORIO DEL SOSPECHOSO EMPIEZA EN  00:02", measure, 1920)).toBe(0);
+  // Another font is measured and kept in too (Dec 10): Rookie Cop's Montserrat caption, well to the right, ran off it in German.
+  const caption = { ...countdown, text: "Dude, I have work at 2:00.", style: { font: "Montserrat", size: 44, weight: 600, line_height: 1.15, max_width: 806, background: { pad_x: 12 } }, transform: { x: 584.48, y: 388.8, scale: 1, rotation: 0 } } as unknown as Clip;
+  const wide = (text: string) => text.length * 20;
+  expect(shiftFor(caption, "Alter, ich muss um 2:00 zur Arbeit.", wide, 1920)).toBe(-90);
   // A box hugging the side in English (8 px) keeps that 8 px; one wider than the frame is centred between the margins.
   const tight = countdown as unknown as { transform: { x: number }; style: { background?: object } } & Clip;
   expect(inFrame({ ...tight, transform: { ...tight.transform, x: -644 } } as never, 588, 700, 0, 1920)).toBe(56);
@@ -159,6 +163,19 @@ test("an earlier video is exported only as far as what's played of it reaches, d
   // A clip that starts after `until` plays none of it; one sped up plays further into its source.
   expect(playedTo([{ start: 100, duration: 60, source_in: 10, speed: 2 }], 30, 30, 50)).toBe(30);
   expect(playedTo([{ start: 0, duration: 60, source_in: 10, speed: 2 }], 30, 30)).toBe(14 * 30 + 30);
+});
+
+test("words wider than the frame, with no wrap of their own, are broken into even lines that fit; words that fit, or a text that wraps itself, are left as they are (Dec 10)", () => {
+  // The earlier video's 56 px Geist line in Rookie Cop, 30 px a letter here: its German is 68 letters, 2040 px.
+  const line = { id: "c469", type: "text", start: 0, duration: 30, text: "City attorney's letter: searched without probable cause", style: { font: "Geist", size: 56, weight: 700, line_height: 1.15 }, transform: { x: 67.6, y: 324, scale: 1, rotation: 0 } } as unknown as Clip;
+  const measure = (text: string) => Math.max(...text.split("\n").map((one) => one.length)) * 30;
+  const german = "Schreiben der Stadtjuristen: Durchsuchung ohne hinreichenden Verdacht";
+  const two = wrapped(line, german, measure, 1920);
+  expect(two.split("\n")).toHaveLength(2);
+  expect(two.replace("\n", " ")).toBe(german);
+  expect(Math.max(...two.split("\n").map((one) => one.length * 30))).toBeLessThanOrEqual(1920 - 48);
+  expect(wrapped(line, "Carta del fiscal municipal: registro sin causa probable", measure, 1920)).toBe("Carta del fiscal municipal: registro sin causa probable");
+  expect(wrapped({ ...line, style: { ...(line as { style: object }).style, max_width: 900 } } as unknown as Clip, german, measure, 1920)).toBe(german);
 });
 
 test("a speaker's label is translated one way: as it's kept already, else as most batches said it", () => {

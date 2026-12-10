@@ -235,13 +235,16 @@ fn spec<'a>(
 /// The laid-out size (width, height) of `text` in Geist at `px`, as the
 /// renderer lays it out.
 pub fn text_block(text: &str, px: f64, weight: u16, line_height: f64) -> (f64, f64) {
-    text_block_wrapped(text, px, weight, line_height, 0.0, None)
+    text_block_wrapped(text, "Geist", px, weight, line_height, 0.0, None)
 }
 
-/// `text_block` with a text clip's `tracking` and its `max_width` wrap (both in
-/// the same pixels as `px`): what a translation's words take on screen.
+/// `text_block` in a text clip's own `family`, with its `tracking` and its
+/// `max_width` wrap (both in the same pixels as `px`): what a translation's
+/// words take on screen (Dec 10: Rookie Cop's Montserrat captions were measured
+/// as Geist, and never kept inside the frame).
 pub fn text_block_wrapped(
     text: &str,
+    family: &str,
     px: f64,
     weight: u16,
     line_height: f64,
@@ -250,6 +253,7 @@ pub fn text_block_wrapped(
 ) -> (f64, f64) {
     let mut cache = GlyphCache::default();
     let spec = TextSpec {
+        family,
         tracking: tracking as f32,
         max_width: max_width.map(|width| width as f32),
         ..spec(text, px, weight, [1.0; 4], line_height)

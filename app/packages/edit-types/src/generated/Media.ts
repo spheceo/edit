@@ -19,7 +19,7 @@ markers?: Array<Marker>,
 /**
  * Boxes burned into the source hidden on every use of it (#182).
  */
-masks?: Array<MediaMask>,
+masks?: Array<MediaMask>, 
 /**
  * Footage kept in the cloud (R2): the original stays there and `path`
  * is this machine's copy of its small proxy (`crate::cloud_media` in edit).

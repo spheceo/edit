@@ -339,13 +339,13 @@ export async function pointedAt(store: Store, note: string, self: string, signal
  * when a name could mean several, or the most recent when nothing is named.
  * `self`: the asking project, never offered.
  */
-export function answer(store: Store, args: Record<string, unknown>, self: string, asker: Asker): string {
-  const others = all(store, isTest(store, self)).filter((one) => one.id !== self);
+export function answer(store: Store, args: Record<string, unknown>, self: string, asker: Asker, onlyChannel?: string | null): string {
+  const others = all(store, isTest(store, self)).filter((one) => one.id !== self && (onlyChannel === undefined || (onlyChannel !== null && one.channel === onlyChannel)));
   const id = typeof args.id === "string" ? args.id.trim() : "";
   const name = typeof args.name === "string" ? args.name.trim() : "";
   if (id !== "") {
     // By id a hidden test project can be read too: the id was given.
-    const found = others.find((one) => one.id === id) ?? all(store, true).find((one) => one.id === id && one.id !== self);
+    const found = others.find((one) => one.id === id) ?? (onlyChannel === undefined ? all(store, true).find((one) => one.id === id && one.id !== self) : undefined);
     if (found === undefined) throw new Error(`No other project here has id ${id}: call other_projects with its name, or none for the most recent.`);
     return read(store, found, asker);
   }

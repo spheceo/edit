@@ -16,6 +16,7 @@ import type { Measured } from "./graphics.ts";
 import type { App } from "./app.ts";
 import * as agentLibrary from "./agent_library.ts";
 import * as channelMarks from "./channel_marks.ts";
+import * as changes from "./changes.ts";
 import * as channels from "./channels.ts";
 import * as cloud from "./cloud.ts";
 import * as editNotes from "./edit_notes.ts";
@@ -24,6 +25,8 @@ import * as stereoPass from "./stereo_pass.ts";
 import { clipFrom, keyframesFrom } from "./clips.ts";
 import * as cutin from "./cutin.ts";
 import * as commentaryAudit from "./commentary_audit.ts";
+import * as contentAudit from "./content_audit.ts";
+import * as musicAudit from "./music_audit.ts";
 import { unusedNoteLinks } from "./note_links.ts";
 import { FRAME_SCALE, frameKey as screenFrameKey } from "./desktop_screen.ts";
 import * as diag from "./diag.ts";
@@ -94,7 +97,7 @@ import {
   trackLevel,
 } from "./project.ts";
 import { asInt, byteLength, debugInts, debugStr, debugStrings, f32Saved as f32, fixed, jsonForSerde, round, serdeParse, signed32, takeChars, trim } from "./rust.ts";
-import { APART_IN_TIME } from "./people.ts";
+import { APART_IN_TIME, personKey, QUOTE_PREFIX, SUBTITLE_PREFIX } from "./people.ts";
 import * as reviewGuard from "./review_guard.ts";
 import * as seams from "./seams.ts";
 import { reservedNameRefusal } from "./clean_strips.ts";
@@ -109,6 +112,7 @@ import * as patches from "@edit/types/patch";
 import * as framePicks from "./frame_picks.ts";
 import * as frameCompare from "./frame_compare.ts";
 import * as jobs from "./jobs.ts";
+import * as trace from "./trace.ts";
 import * as progress from "./progress.ts";
 import * as thread from "./thread.ts";
 import { asKept } from "./kept_hearing.ts";
@@ -984,6 +988,33 @@ async function updateClip({ app, args, projectId }: ToolCall): Promise<Content[]
 const objectOf = (value: unknown): Args =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Args) : {};
 
+/** The person key a text clip now belongs to (its label, or a Repack subtitle/quote name). */
+function clipWordsKey(clip: Clip): string | null {
+  if (clip.type !== "text") return null;
+  if (typeof clip.style?.label?.text === "string" && clip.style.label.text.trim() !== "") return personKey(clip.style.label.text);
+  const name = clip.name ?? "";
+  if (name.startsWith(SUBTITLE_PREFIX)) return personKey(name.slice(SUBTITLE_PREFIX.length));
+  if (name.startsWith(QUOTE_PREFIX)) return personKey(name.slice(QUOTE_PREFIX.length));
+  return null;
+}
+
+/** The person key a patch would relabel clips to, when it relabels them. */
+function relabelKeyOf(patch: Args): string | null {
+  const style = objectOf(patch.style);
+  const label = objectOf(style.label);
+  if (typeof label.text === "string" && label.text.trim() !== "") return personKey(label.text);
+  if (typeof patch.name === "string") {
+    if (patch.name.startsWith(SUBTITLE_PREFIX)) return personKey(patch.name.slice(SUBTITLE_PREFIX.length));
+    if (patch.name.startsWith(QUOTE_PREFIX)) return personKey(patch.name.slice(QUOTE_PREFIX.length));
+  }
+  return null;
+}
+
+/** Every key a cast person answers to (label, transcript name, full name or id). */
+function castKeys(person: NonNullable<Project["people"]>[number]): string[] {
+  return [person.id, person.name, person.label ?? "", ...(person.names ?? [])].map((one) => personKey(one)).filter((one) => one !== "");
+}
+
 async function updateClips({ app, args, projectId }: ToolCall): Promise<Content[]> {
   // A person's role (the team's colour code goes by it): with person, the patch may be left out.
   const role = str(args.role);
@@ -1021,15 +1052,36 @@ async function updateClips({ app, args, projectId }: ToolCall): Promise<Content[
       const missing = ids.find((id) => clipOf(project, id) === undefined);
       if (missing !== undefined) throw new Error(`no clip ${missing}`);
     }
+    const pickedBefore = project.clips.filter((clip) =>
+      (ids === null || ids.includes(clip.id)) &&
+      (track === null || clip.track === track) &&
+      (from === null || clip.start >= from) &&
+      (to === null || clip.start < to) &&
+      (label === null || (clip.type === "text" && clip.style?.label?.text === label)) &&
+      (personId === null || clip.person === personId),
+    );
+    const relabelled = relabelKeyOf(patch as Args);
+    if (relabelled !== null && args.merge !== true) {
+      const target = (project.people ?? []).find((person) => castKeys(person).includes(relabelled));
+      if (target !== undefined) {
+        const merging = new Map<string, string>();
+        for (const clip of pickedBefore) {
+          const key = clipWordsKey(clip);
+          if (key === null || key === "" || key === relabelled) continue;
+          const own = typeof clip.person === "string" ? (project.people ?? []).find((person) => person.id === clip.person) : undefined;
+          if ((own !== undefined && own.id === target.id) || castKeys(target).includes(key)) continue;
+          merging.set(key, own?.label ?? own?.name ?? key);
+        }
+        if (merging.size > 0) {
+          const fromWho = [...merging.values()].slice(0, 4).join(", ");
+          throw new Error(`relabel would merge ${fromWho} into ${target.label ?? target.name}; nothing changed. If they are the same person, call update_clips again with merge: true`);
+        }
+      }
+    }
     const changed: string[] = [];
+    const pickedNow = new Set(pickedBefore.map((clip) => clip.id));
     project.clips = project.clips.map((clip) => {
-      const picked =
-        (ids === null || ids.includes(clip.id)) &&
-        (track === null || clip.track === track) &&
-        (from === null || clip.start >= from) &&
-        (to === null || clip.start < to) &&
-        (label === null || (clip.type === "text" && clip.style?.label?.text === label)) &&
-        (personId === null || clip.person === personId);
+      const picked = pickedNow.has(clip.id);
       if (!picked) return clip;
       const value = mergeClip(structuredClone(clip) as unknown as Args, structuredClone(patch));
       value.id = clip.id;
@@ -1425,9 +1477,52 @@ function linkedWith(project: Project, id: string): string[] {
   return project.clips.filter((clip) => clip.link === link && clip.id !== id).map((clip) => clip.id);
 }
 
-async function tidyTracksTool({ app, projectId }: ToolCall): Promise<Content[]> {
-  const [, [moved, removed]] = await app.store.update(projectId, ORIGIN, (project) => tidyTracks(project));
-  return text(`moved ${moved} clip(s) down, removed ${removed} empty track(s)`);
+/**
+ * The clips and tracks this turn itself touched. Inside an agent turn, its trace span starts it; outside one
+ * (`edit tool tidy_tracks`, a test), the contiguous latest run of agent changes is the closest scope there is.
+ * Touched clips come from the patch ids, so a clip moved by hand counts even when its own content is unchanged.
+ */
+function tidyScope(app: App, projectId: string): { clips: Set<string>; tracks: Set<string> } {
+  const all = changes.changesOf(app, projectId);
+  const turn = trace.find("turn", projectId);
+  let entries = all.filter((one) => one.by === "agent");
+  if (turn !== null) {
+    entries = entries.filter((one) => one.at >= turn.start - 1000);
+  } else {
+    let last = entries.length;
+    for (let index = all.length - 1; index >= 0; index--) {
+      if (all[index]!.by !== "agent") {
+        last = index + 1;
+        break;
+      }
+      if (index === 0) last = 0;
+    }
+    entries = all.slice(last).filter((one) => one.by === "agent");
+  }
+  const clips = new Set<string>();
+  const tracks = new Set<string>();
+  for (const entry of entries) {
+    for (const touched of entry.touched) if (touched.startsWith("clips:")) clips.add(touched.slice("clips:".length));
+    for (const track of entry.tracks ?? []) tracks.add(track);
+  }
+  return { clips, tracks };
+}
+
+async function tidyTracksTool({ app, args, projectId }: ToolCall): Promise<Content[]> {
+  const everything = args.move_others === true;
+  const scope = tidyScope(app, projectId);
+  const [, [moved, removed]] = await app.store.update(projectId, ORIGIN, (project) =>
+    everything
+      ? tidyTracks(project)
+      : tidyTracks(
+          project,
+          (clip) => scope.clips.has(clip.id),
+          (track) => scope.tracks.has(track.id),
+        ),
+  );
+  const limited = everything ? "" : `; clips and empty tracks this turn didn't add or change were left where they were (move_others: true packs the whole edit)`;
+  const nothing = !everything && moved === 0 && removed === 0 && scope.clips.size === 0 && scope.tracks.size === 0 ? " — no clips or tracks from this turn to tidy" : "";
+  return text(`moved ${moved} clip(s) down, removed ${removed} empty track(s)${limited}${nothing}`);
 }
 
 /**
@@ -2476,9 +2571,13 @@ export function audited(app: App, project: Project, rev: number | null): Args {
   const picture = onscreen.issues(project);
   const borders = framing.pending(project);
   const levels = footageLevels.issues(app, project);
+  const content = contentAudit.contentIssues(project, (effect) => effectPage(app, project.id, effect), app, heard) as Json[];
+  const beds = musicAudit.musicBedIssues(project) as Json[];
   audit.issues = editPlan.sortIssues([
     ...audit.issues,
     ...extra,
+    ...content,
+    ...beds,
     ...lessons,
     ...censored,
     ...(picture.issues as Json[]),
@@ -2632,6 +2731,10 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   await breathe();
   const levels = footageLevels.issues(app, project);
   await breathe();
+  const content = contentAudit.contentIssues(project, (effect) => effectPage(app, project.id, effect), app, heard) as Json[];
+  await breathe();
+  const beds = musicAudit.musicBedIssues(project) as Json[];
+  await breathe();
   const silent = await silentSounds(app, project);
   await breathe();
   const glimpse = await cutin.openingGlimpseIssues(project);
@@ -2645,6 +2748,8 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   audit.issues = editPlan.sortIssues([
     ...audit.issues,
     ...extra,
+    ...content,
+    ...beds,
     ...lessons,
     ...censored,
     ...(picture.issues as Json[]),
@@ -2674,7 +2779,7 @@ export const FIXABLE = [
   "commentary_punch_overuse", "commentary_label_overuse", "commentary_sound_without_picture", "commentary_leak_overuse", "note_link_unused",
   "cut_mid_word", "bridge_unillustrated", "long_broll_shot", "broll_recut", "glimpse", "popups_together", "text_late", "silent_popup", "silent_transition", "teaser_wide", "dead_air",
   "letterboxed", "zoom_past_source", "watermarked_picture", "burned_subtitles", "picture_on_face", "name_not_introduced", "unsubtitled_speech",
-  "subtitle_unheard", "subtitle_late", "music_loud", "music_bed_long", "music_repeated", "music_change_mid_narration", "music_stops_mid_narration",
+  "subtitle_unheard", "subtitle_late", "music_loud", "music_bed_long", "music_repeated", "music_change_mid_narration", "music_stops_mid_narration", "music_missing_under_narration", "music_restarts_from_zero", "charge_victim_verdict", "graphic_foreign_names",
   "off_script", "script_order", "voiceover_in_footage", "footage_ahead", "room_wide", "hook_unmarked", "tape_start_unmarked", "prologue_without_map", "text_on_face", "text_under_blur", "text_off_frame",
   "vignette_snaps", "transition_off_lesson", "effect_font_missing", "line_under_black", "punch_in_off_face", "callout_off_speech", "profile_line_off_speech", "subtitle_coloured", "actual_label_in_window", "intro_long", "intro_no_arrest", "windows_underused", "desktop_sparse",
   "blur_off_shot", "blur_too_big", "blur_heavy", "blur_over_face", "blur_over_graphic", "child_uncovered", "adult_covered", "source_censor", "track_lost", "sfx_long", "sfx_late_hit", "sfx_several_hits", "riser_off_cut", "sfx_loud", "sound_silent", "typing_sound_off", "subtitle_two_lines", "pointer_off_target", "graphic_short", "text_short", "viewer_over_cut",
@@ -3801,8 +3906,13 @@ export async function placeSound(
       : sound.seconds !== null && hit > 0
         ? Math.max(hit - (sound.lead ?? sound.seconds / 2), 0)
         : 0;
+    const music = media.library === "music" || media.duration >= 45;
     let length = Math.max(asInt(Math.floor((media.duration - from) * fps)), 1);
-    if (sound.seconds !== null) length = Math.min(length, Math.max(asInt(round(sound.seconds * fps)), 1));
+    if (sound.seconds !== null) {
+      const asked = Math.max(asInt(round(sound.seconds * fps)), 1);
+      // A bed may be asked for longer than its file: it is tiled below. Every other sound is only its file's length.
+      length = music && hit === 0 ? asked : Math.min(length, asked);
+    }
     // Where a placed copy of the sound lands its moment (frames): a riser's end, else its hit, as placed below.
     const momentOf = (clip: AudioClip): number => {
       if (builds) return clipEnd(clip);
@@ -3817,10 +3927,30 @@ export async function placeSound(
       // any overlap: a music bed looped as back-to-back pieces (times 20 s apart) touched the next piece's
       // half-second window, so each piece removed the one before and only the bed's last piece was left
       // (Nov 29, Gen Alpha: the team asked "do we have music here?" at 9:22, and every case's bed was gone).
+      const near = (clip: Clip): boolean => clip.name === name && clip.type === "audio" && Math.abs(momentOf(clip as AudioClip) - time * fps) <= 0.5 * fps;
+      const removing = new Set(project.clips.filter(near).map((clip) => clip.id));
+      // Re-placing a bed where its first piece started replaces the whole continuous passage, not only the
+      // pieces whose source_in happens to line their theoretical start up with the time (which would leave a
+      // looped tail playing under the replacement).
+      if (music && hit === 0 && removing.size > 0) {
+        const pieces = project.clips.filter((clip): clip is AudioClip => clip.type === "audio" && clip.media === mediaId).sort((a, b) => a.start - b.start);
+        let group: AudioClip[] = [];
+        const flush = () => {
+          if (group.some((clip) => removing.has(clip.id))) for (const clip of group) removing.add(clip.id);
+          group = [];
+        };
+        for (const piece of pieces) {
+          const beforeIt = group.at(-1);
+          if (beforeIt !== undefined && musicAudit.continues(beforeIt, piece, media, fps)) group.push(piece);
+          else {
+            flush();
+            group = [piece];
+          }
+        }
+        flush();
+      }
       const before = project.clips.length;
-      project.clips = project.clips.filter(
-        (clip) => !(clip.name === name && clip.type === "audio" && Math.abs(momentOf(clip) - time * fps) <= 0.5 * fps),
-      );
+      project.clips = project.clips.filter((clip) => !removing.has(clip.id));
       replaced += before - project.clips.length;
       // Its hit marker lands on the time given.
       let start = asInt(round((time - (hit - from)) * fps));
@@ -3833,24 +3963,59 @@ export async function placeSound(
         start = 0;
       }
       if (length2 < 1) continue;
-      // Never on A1: that's the footage's own sound.
+      // A music bed continues, it doesn't restart. When the agent places the same bed where the last piece ends,
+      // the new piece starts where that one's source reaches; when seconds is longer than the source, the bed is
+      // tiled as back-to-back pieces through the source and loops to 0 only at the source's own end. Sound effects
+      // still start as asked.
+      if (music && hit === 0 && sourceIn === 0) {
+        const beforeIt = project.clips
+          .filter((clip): clip is AudioClip => clip.type === "audio" && clip.media === mediaId && Math.abs(clipEnd(clip) - start) <= 1)
+          .sort((a, b) => clipEnd(b) - clipEnd(a))[0];
+        if (beforeIt !== undefined) {
+          const reached = beforeIt.source_in + (beforeIt.duration / fps) * beforeIt.speed;
+          if (reached < media.duration - 0.05) {
+            sourceIn = reached;
+            if (sound.seconds === null) length2 = Math.min(length2, Math.max(asInt(Math.floor((media.duration - sourceIn) * fps)), 1));
+          }
+        }
+      }
+      const pieces: { start: number; duration: number; sourceIn: number; last: boolean }[] = [];
+      if (music && hit === 0) {
+        let left = length2;
+        let at = start;
+        let source = sourceIn;
+        while (left > 0) {
+          const available = Math.max(asInt(Math.floor((media.duration - source) * fps)), 1);
+          const piece = Math.min(left, available);
+          pieces.push({ start: at, duration: piece, sourceIn: source, last: piece === left });
+          left -= piece;
+          at += piece;
+          source += piece / fps;
+          if (source >= media.duration - 0.001) source = 0;
+        }
+      } else {
+        pieces.push({ start, duration: length2, sourceIn, last: true });
+      }
+      // Never on A1: that's the footage's own sound. One track holds the whole bed, so its pieces stay together.
       const track = freeTrackFrom(project, "audio", 1, start, start + length2);
-      const clipId = freshId(project, "c");
-      project.clips.push({
-        id: clipId,
-        track,
-        start,
-        duration: length2,
-        color: sound.color,
-        name,
-        fade_in: 0,
-        fade_out: Math.min(asInt(round(sound.fade_out * fps)), length2),
-        type: "audio",
-        media: mediaId,
-        source_in: sourceIn,
-        speed: 1,
-        volume_db: f32(sound.volume_db),
-      });
+      for (const piece of pieces) {
+        const clipId = freshId(project, "c");
+        project.clips.push({
+          id: clipId,
+          track,
+          start: piece.start,
+          duration: piece.duration,
+          color: sound.color,
+          name,
+          fade_in: 0,
+          fade_out: piece.last ? Math.min(asInt(round(sound.fade_out * fps)), piece.duration) : 0,
+          type: "audio",
+          media: mediaId,
+          source_in: piece.sourceIn,
+          speed: 1,
+          volume_db: f32(sound.volume_db),
+        });
+      }
       placed.push(`${fixed(time, 2)}s`);
     }
     if (typing.TYPING.test(`${name} ${media.name}`)) typing.fitTypingSounds(project);

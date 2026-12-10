@@ -699,9 +699,10 @@ export function ease(kind: Ease, t: number): number {
  * a track the agent had just read held other clips by its next call (zegcy: the B-roll went from one track to another
  * between saves, blurs aimed at its track landed on key lines, "the track ids I aimed at now hold key lines and name
  * tags"), and the agent re-read the tracks before every batch. What the agent didn't touch now stays on its track;
- * only an explicit tidy_tracks packs everything.
+ * `remove`: which empty tracks may go (by default every empty non-first, non-subtitle track). An explicit tidy can
+ * pass only the tracks the turn itself added, so an unrelated empty track isn't taken away with them.
  */
-export function tidyTracks(project: Project, only?: (clip: Clip) => boolean): [number, number] {
+export function tidyTracks(project: Project, only?: (clip: Clip) => boolean, remove?: (track: Project["tracks"][number]) => boolean): [number, number] {
   let moved = 0;
   const onTrack = new Map<string, Clip[]>();
   // Each track's clips are tried in the project's order, as they always were (of two that overlap, the first moves).
@@ -757,7 +758,7 @@ export function tidyTracks(project: Project, only?: (clip: Clip) => boolean): [n
     .filter((id): id is string => id !== undefined);
   const used = new Set(project.clips.map((clip) => clip.track));
   project.tracks = project.tracks.filter(
-    (track) => firsts.includes(track.id) || used.has(track.id) || track.subtitles === true,
+    (track) => firsts.includes(track.id) || used.has(track.id) || track.subtitles === true || (remove !== undefined && !remove(track)),
   );
   return [moved, before - project.tracks.length];
 }

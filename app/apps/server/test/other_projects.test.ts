@@ -99,7 +99,7 @@ test("the edit's agent reads another edit's chat, the person's words only, and i
     expect(recent).toContain(`id ${other}`);
     expect(recent).not.toContain(`id ${own}`);
     // A review-link turn can't reach other projects.
-    expect(reviewGuard.BLOCKED.has("other_projects")).toBe(true);
+    expect(reviewGuard.BLOCKED.has("other_projects")).toBe(false);
     // The declaration both agents give is the same.
     expect(TOOLS.find((tool) => tool.name === "other_projects")?.description).toBe(otherProjects.DESCRIPTION);
   } finally {

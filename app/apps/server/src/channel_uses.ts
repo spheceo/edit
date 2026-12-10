@@ -12,9 +12,12 @@
 // cloud), to place as the team did. `library` kind sound finds them too. In a terminal it's
 // `edit tool channel_uses '{"query": "riser"}' --project <id>`.
 
+import * as fs from "node:fs";
+
 import type { App } from "./app.ts";
 import { playbackPath } from "./cloud_playback.ts";
 import * as cloudProjects from "./cloud_projects.ts";
+import * as effects from "./effects.ts";
 import { handlerFor, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
 import type { Clip, Media, Project } from "./model.ts";
 import { freshId, isSoundEffect } from "./project.ts";
@@ -55,6 +58,16 @@ export async function channelEdits(app: App, projectId: string): Promise<{ edits
     else edits.push({ id, name: one.name, project: body.project });
   }
   return { edits, unread };
+}
+
+/** Whether `target` is another edit of `self`'s channel, known here or in the channel's cloud list. */
+export async function sameChannel(app: App, self: string, target: string): Promise<boolean> {
+  const own = app.store.get(self)?.project.channel ?? app.store.visible().find((one) => one.id === self)?.channel ?? null;
+  if (own === null || own === "") return false;
+  const theirs = app.store.get(target)?.project.channel ?? app.store.visible().find((one) => one.id === target)?.channel;
+  if (theirs !== undefined && theirs !== null) return theirs === own;
+  const there = await cloudProjects.channelProjects(app, own).catch(() => []);
+  return (there ?? []).some((one) => one.id === target);
 }
 
 /** One clip of a sound or a graphic in an edit, timed in seconds. */
@@ -186,12 +199,45 @@ async function bring(app: App, projectId: string, from: { edit: Edit; media: Med
   return id;
 }
 
+/** An effect of the channel's edits by exact name, newest edit first, when its folder is on this computer. */
+function effectNamed(app: App, edits: Edit[], name: string): { edit: Edit; effect: string } | null {
+  for (const edit of edits) {
+    if (app.store.get(edit.id) === null) continue;
+    const effect = edit.project.media.find((one) => typeof one.effect === "string" && one.effect.toLowerCase() === name.toLowerCase())?.effect;
+    if (effect === undefined) continue;
+    try {
+      if (fs.existsSync(effects.folder(app.store, edit.id, effect))) return { edit, effect };
+    } catch {
+      // A name that isn't a folder name can't be copied.
+    }
+  }
+  return null;
+}
+
+/** Copy an effect's folder from another edit of the channel into this one and put it among its media. */
+async function bringEffect(app: App, projectId: string, from: { edit: Edit; effect: string }): Promise<string> {
+  const here = effects.folder(app.store, projectId, from.effect);
+  const targetHere = app.store.get(projectId)?.project.media.find((one) => one.effect === from.effect);
+  if (targetHere !== undefined) return `${from.effect} is already here as media ${targetHere.id}: place it with apply_edit_plan.`;
+  if (!fs.existsSync(here)) {
+    const source = effects.folder(app.store, from.edit.id, from.effect);
+    await fs.promises.cp(source, here, { recursive: true, force: false, errorOnExist: true });
+  }
+  const added = await effects.add(app, projectId, from.effect);
+  return `${from.effect} copied from ${from.edit.name} and added here as media ${added.media} (${added.duration.toFixed(2)} s): place it with apply_edit_plan, then change its case words and settings to this video's.`;
+}
+
 async function channelUses({ app, args, projectId }: ToolCall): Promise<Content[]> {
   const kind = args.kind === "effect" ? "effect" : "sound";
   const words = typeof args.query === "string" ? args.query.toLowerCase().split(/\s+/u).filter(Boolean) : [];
   const { edits, unread } = await channelEdits(app, projectId);
   const read = `${edits.length} of this channel's other edits read, newest first${unread > 0 ? ` (${unread} more not read)` : ""}`;
   if (typeof args.bring === "string" && args.bring !== "") {
+    if (kind === "effect") {
+      const found = effectNamed(app, edits, args.bring);
+      if (found === null) throw new Error(`no effect "${args.bring}" with its files on this computer in ${read}: channel_uses with kind effect and words lists them by name`);
+      return text(await bringEffect(app, projectId, found));
+    }
     const found = soundNamed(edits, args.bring);
     if (found === null) throw new Error(`no sound "${args.bring}" in ${read}: channel_uses with words lists them by name`);
     const id = await bring(app, projectId, found);

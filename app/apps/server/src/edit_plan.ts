@@ -50,6 +50,7 @@ import { isBug } from "./guard.ts";
 import { asInt, compareStrings, f32Saved as f32, idiv, jsonForSerde, round, trim } from "./rust.ts";
 import * as seams from "./seams.ts";
 import * as addons from "./addons.ts";
+import { continues as musicContinues } from "./music_audit.ts";
 import { framingAt } from "./frames_fill.ts";
 import { HIT } from "./sfx.ts";
 import { readStruct, SerdeError, type Struct } from "./serde.ts";
@@ -1802,12 +1803,22 @@ export function audit(project: Project): { issues: Json[]; frames: number; clips
   // do); the same song again and again is a bodycam habit to break.
   const often = addons.has(project, "interrogation-music") ? 6 : 3;
   for (const [media, clips] of songs) {
-    if (clips.length < often) continue;
+    // Pieces of one continuous bed (the placement tool tiles a long bed this way) are one passage:
+    // repeating a track means bringing it back as a separate passage, not letting it play on.
+    const audio = clips.filter((clip): clip is Extract<Clip, { type: "audio" }> => clip.type === "audio").sort((a, b) => a.start - b.start);
+    const passages: Extract<Clip, { type: "audio" }>[][] = [];
+    for (const clip of audio) {
+      const last = passages.at(-1)?.at(-1);
+      const mediaInfo = mediaOf(project, clip.media);
+      if (last !== undefined && mediaInfo !== undefined && musicContinues(last, clip, mediaInfo, fps)) passages.at(-1)!.push(clip);
+      else passages.push([clip]);
+    }
+    if (passages.length < often) continue;
     issues.push({
       kind: "music_repeated",
       media,
       name: mediaOf(project, media)?.name ?? media,
-      starts: clips.map((clip) => clip.start).sort((a, b) => a - b),
+      starts: passages.map((passage) => passage[0]!.start).sort((a, b) => a - b),
     });
   }
   const second = asInt(round(fps));

@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import { createApp, type App } from "../src/app.ts";
 import { agentCalls, Store } from "../src/store.ts";
 import { hooks as planHooks } from "../src/edit_plan.ts";
-import { addedClip, AUDIT_KEPT_MS, AUDIT_PENDING_MS, auditedGently, auditHooks, cachedTranscripts, closeGaps, clipRow, EDITING_TOOLS, hooks, introLong, introWithoutArrest, lineSeconds, windowsUnderused, desktopsSparse, graphicsShort, registerEditingTools, resolveRefs } from "../src/edit_tools.ts";
+import { addedClip, AUDIT_KEPT_MS, AUDIT_PENDING_MS, auditedGently, auditHooks, cachedTranscripts, closeGaps, clipRow, EDITING_TOOLS, hooks, introLong, introWithoutArrest, lineSeconds, windowsUnderused, desktopsSparse, graphicsShort, placeSound, registerEditingTools, resolveRefs } from "../src/edit_tools.ts";
 import { dispatch } from "../src/mcp/index.ts";
 import { unregistered } from "../src/mcp/registry.ts";
 import type { Project } from "../src/model.ts";
@@ -14,6 +14,7 @@ import { findAddon, native, useNative, wrap, type Native } from "../src/native/i
 import { clipOf, newProject } from "../src/project.ts";
 import { silentSounds } from "../src/silent_sounds.ts";
 import * as jobs from "../src/jobs.ts";
+import * as changes from "../src/changes.ts";
 import * as progress from "../src/progress.ts";
 import { fixtureHome, write, type Fixture } from "./helpers/home.ts";
 import { clip, media } from "./helpers/model.ts";
@@ -58,6 +59,7 @@ afterEach(() => {
 
 function setUp(name: string): { app: App; id: string; fixture: Fixture } {
   fixture = fixtureHome(name);
+  changes.start(fixture.app);
   const id = fixture.store.create("tools", { width: 1920, height: 1080, fps: 30 }).project.id;
   fixture.store.setActive(id);
   return { app: fixture.app, id, fixture };
@@ -181,6 +183,91 @@ test("one call recolours every subtitle of one person", async () => {
   }
 });
 
+test("a relabel that would join two people is refused unless merge is explicit; a relabelled person still answers by id", async () => {
+  const { app, id } = setUp("tools-relabel-merge");
+  const teal = [0, 0.9, 0.8, 1];
+  const orange = [1, 0.5, 0, 1];
+  const line = (clipId: string, who: string, start: number, color: number[]) =>
+    clip({ id: clipId, type: "text", track: projectOf(app, id).tracks[0]!.id, start, duration: 30, text: "line", style: { color, label: { text: who, color } } });
+  await app.store.update(id, "test", (project) => {
+    project.clips.push(line("s0", "John:", 0, teal), line("s1", "Mary:", 30, orange));
+    savedPlanHooks.oneColourPerPerson(project);
+  });
+  Object.assign(planHooks, { oneColourPerPerson: savedPlanHooks.oneColourPerPerson });
+  try {
+    const collision = await refused(app, "update_clips", { label: "John:", patch: { style: { label: { text: "Mary:" } } } });
+    expect(collision).toContain("relabel would merge John: into Mary:");
+    expect(collision).toContain("merge: true");
+    expect((projectOf(app, id).clips.find((one) => one.id === "s0") as Extract<Project["clips"][number], { type: "text" }>).style!.label!.text).toBe("John:");
+    await said(app, "update_clips", { label: "John:", patch: { style: { label: { text: "Mary:" } } }, merge: true });
+    expect((projectOf(app, id).clips.find((one) => one.id === "s0") as Extract<Project["clips"][number], { type: "text" }>).style!.label!.text).toBe("Mary:");
+    // A non-colliding relabel creates the person it names, and a follow-up by that person's new id finds them.
+    await said(app, "update_clips", { label: "Mary:", patch: { style: { label: { text: "Marie:" } } }, merge: true });
+    const marie = projectOf(app, id).people!.find((one) => one.label === "Marie:");
+    expect(marie).toBeDefined();
+    await said(app, "update_clips", { person: marie!.id, role: "victim" });
+    expect(projectOf(app, id).people!.find((one) => one.id === marie!.id)!.role).toBe("victim");
+  } finally {
+    Object.assign(planHooks, { oneColourPerPerson: () => [] });
+  }
+});
+
+test("tidy_tracks removes only the empty track this turn made and leaves unrelated clips in place unless move_others is explicit", async () => {
+  const { app, id } = setUp("tools-tidy-scope");
+  const v2 = projectOf(app, id).tracks.filter((track) => track.kind === "video")[1]!.id;
+  const v3 = projectOf(app, id).tracks.filter((track) => track.kind === "video")[2]!.id;
+  await app.store.update(id, "test", (project) => {
+    project.clips.push(clip({ id: "old", type: "solid", track: v3, start: 0, duration: 30, fill: [0, 0, 0, 1] }));
+  });
+  const added = (await said(app, "add_clip", { clip: { type: "solid", track: "new", start: 0, duration: 30, fill: [1, 1, 1, 1] } })).replace(/^added clip (\S+).*$/u, "$1");
+  await said(app, "delete_clips", { clip_ids: [added] });
+  const answer = await said(app, "tidy_tracks");
+  expect(answer).toContain("moved 0 clip(s) down, removed 1 empty track(s)");
+  expect(answer).toContain("move_others: true");
+  expect(clipOf(projectOf(app, id), "old")!.track).toBe(v3);
+  const all = await said(app, "tidy_tracks", { move_others: true });
+  expect(all).toContain("moved 1 clip(s) down");
+  expect(clipOf(projectOf(app, id), "old")!.track).toBe(v2);
+});
+
+test("a music bed asked for longer than its file is tiled through the source, and a piece placed where one ends continues from it", async () => {
+  const { app, id } = setUp("tools-music-loop");
+  await app.store.update(id, "test", (project) => {
+    project.media.push(media({ id: "song", name: "Song.wav", path: "/music/Song.wav", kind: "audio", duration: 20, has_audio: true, library: "music" }));
+  });
+  const first = await placeSound(app.store, id, "song", "Song", [], [0], { volume_db: 0, seconds: 55, lead: null, fade_out: 1, color: "green" });
+  expect(first).toContain("placed Song at 0.00s");
+  let clips = projectOf(app, id).clips.filter((one) => one.type === "audio" && one.media === "song");
+  expect(clips.map((one) => [one.start, one.duration, one.type === "audio" ? one.source_in : null])).toEqual([
+    [0, 600, 0],
+    [600, 600, 0],
+    [1200, 450, 0],
+  ]);
+  expect(clips[0]!.fade_out).toBe(0);
+  expect(clips[2]!.fade_out).toBe(30);
+
+  // A fresh bed placed exactly where a 10-second piece ends picks up at source_in 10 rather than restarting.
+  await app.store.update(id, "test", (project) => {
+    project.clips = [];
+  });
+  await placeSound(app.store, id, "song", "Song", [], [0], { volume_db: 0, seconds: 10, lead: null, fade_out: 0, color: "green" });
+  await placeSound(app.store, id, "song", "Song", [], [10], { volume_db: 0, seconds: null, lead: null, fade_out: 0, color: "green" });
+  clips = projectOf(app, id).clips.filter((one) => one.type === "audio" && one.media === "song");
+  expect(clips.map((one) => [one.start, one.duration, one.type === "audio" ? one.source_in : null])).toEqual([
+    [0, 300, 0],
+    [300, 300, 10],
+  ]);
+
+  // Placing the same bed again at the passage's start replaces the whole passage, leaving no looped tail beneath it.
+  await placeSound(app.store, id, "song", "Song", [], [0], { volume_db: 0, seconds: 55, lead: null, fade_out: 1, color: "green" });
+  clips = projectOf(app, id).clips.filter((one) => one.type === "audio" && one.media === "song");
+  expect(clips.map((one) => [one.start, one.duration, one.type === "audio" ? one.source_in : null])).toEqual([
+    [0, 600, 0],
+    [600, 600, 0],
+    [1200, 450, 0],
+  ]);
+});
+
 test("a colour set by hand off a person's role is put back, and the agent is told it's the colour code and how to change it (Woman Swears, Nov 30)", async () => {
   const { app, id } = setUp("tools-person-role-colour");
   const teal = [0, 0.898, 0.78, 1];
@@ -286,7 +373,7 @@ test("adding, changing and removing clips answer", async () => {
   expect(await said(app, "delete_clips", { clip_ids: [text.id] })).toBe("deleted 1 clip(s)");
   expect(await refused(app, "delete_clips", {})).toBe("invalid type: null, expected a sequence");
   // Only the solid is left, on V2: V3 and A2 go (V1 and A1 always stay).
-  expect(await said(app, "tidy_tracks")).toBe("moved 0 clip(s) down, removed 2 empty track(s)");
+  expect(await said(app, "tidy_tracks")).toBe("moved 0 clip(s) down, removed 0 empty track(s); clips and empty tracks this turn didn't add or change were left where they were (move_others: true packs the whole edit)");
 });
 
 // Dec 5, #77: given no track, a parented blur went onto the lowest free track (V2), under the B-roll it was for.
@@ -760,7 +847,7 @@ test("a batch runs calls in order, fills in $N, and stops at the first failure",
   expect(going.isError).toBe(true);
   expect(going.content.map((item) => item.text)).toEqual([
     "[1] update_clip: FAILED: $2: there's no earlier call 2",
-    "[2] tidy_tracks: moved 0 clip(s) down, removed 2 empty track(s)",
+    "[2] tidy_tracks: moved 0 clip(s) down, removed 0 empty track(s); clips and empty tracks this turn didn't add or change were left where they were (move_others: true packs the whole edit)",
     "1 applied, 1 refused: [1] update_clip: $2: there's no earlier call 2",
   ]);
   // Every call failed: the batch did.

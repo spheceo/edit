@@ -36,6 +36,8 @@ export interface Change {
   /** The clips it really changed or added (moved along alone isn't a change), and where each of those and each it removed was: what a note's fix is made of (reviews.ts). */
   clips?: string[];
   spans?: [number, number][];
+  /** Tracks this change added (a test track left empty can then be removed by the turn that made it, and no older empty one). */
+  tracks?: string[];
   /** What changed, in a line. */
   what: string;
   /** Takes this change back. */
@@ -83,7 +85,7 @@ function settle(id: string, read: Change[]): Change[] {
 }
 
 /** A project's changes, oldest first (read from disk once). */
-function changesOf(app: App, id: string): Change[] {
+export function changesOf(app: App, id: string): Change[] {
   const list = kept.get(id);
   if (list !== undefined) return list;
   let text = "";
@@ -175,6 +177,14 @@ export function clipsChanged(before: Project, forward: patches.Patch): { clips: 
   return { clips, spans };
 }
 
+/** The tracks a forward patch adds (ids it puts that weren't there before). */
+function tracksAdded(before: Project, forward: patches.Patch): string[] {
+  const list = forward.lists.tracks;
+  if (list === undefined) return [];
+  const was = new Set(before.tracks.map((track) => track.id));
+  return (list.put as Project["tracks"]).filter((track) => !was.has(track.id)).map((track) => track.id);
+}
+
 function record(app: App, id: string, before: Project, after: Project, rev: number, origin: string): void {
   const forward = patches.diff(before, after);
   if (patches.empty(forward)) return;
@@ -182,6 +192,7 @@ function record(app: App, id: string, before: Project, after: Project, rev: numb
   const agent = call?.active === true;
   const caller = agent ? callers.getStore() : undefined;
   const changed = clipsChanged(before, forward);
+  const tracks = tracksAdded(before, forward);
   const change: Change = {
     rev,
     at: Date.now(),
@@ -190,6 +201,7 @@ function record(app: App, id: string, before: Project, after: Project, rev: numb
     ...(agent && call?.tool !== undefined ? { tool: call.tool } : {}),
     ...(caller !== undefined ? { client: caller.key } : {}),
     ...(changed.clips.length > 0 || changed.spans.length > 0 ? changed : {}),
+    ...(tracks.length > 0 ? { tracks } : {}),
     what: summary(forward),
     undo: patches.diff(after, before),
     touched: [...patches.touched(forward)],

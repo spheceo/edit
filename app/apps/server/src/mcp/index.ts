@@ -16,6 +16,7 @@ import * as trace from "../trace.ts";
 import { extensionOf, keepPicture, pruneToolPictures, TOOL_PICTURES } from "../chat_pictures.ts";
 import * as otherProjects from "../other_projects.ts";
 import * as jobs from "../jobs.ts";
+import * as channelUses from "../channel_uses.ts";
 import { workedOn } from "../opened.ts";
 import { join } from "../paths.ts";
 import { withSuccessors } from "../project.ts";
@@ -265,7 +266,7 @@ function withAgentRunning(app: App, tool: string, args: Record<string, unknown>,
 }
 
 /** Tools a scoped connection may point at another project: they only read it. */
-const READ_ELSEWHERE = ["get_edit_context", "get_project"];
+const READ_ELSEWHERE = ["get_edit_context", "get_project", "look_at_effect"];
 
 /**
  * The project a call works on. A scoped connection (an Edit chat) edits only
@@ -279,7 +280,7 @@ export function targetProject(scope: string | null, asked: string | null, tool: 
   if (scope !== null && named !== null && named !== scope) {
     if (READ_ELSEWHERE.includes(tool)) return named;
     throw new Error(
-      `this chat works on project ${scope} only: ${tool} can't touch ${named} (get_edit_context and get_project can read it)`,
+      `this chat works on project ${scope} only: ${tool} can't touch ${named} (get_edit_context, get_project and look_at_effect can read it)`,
     );
   }
   if (scope !== null) return scope;
@@ -317,7 +318,12 @@ export async function call(
   const ends = LONG.has(name) || signal === undefined ? {} : { signal };
   const asked = typeof args.project_id === "string" ? args.project_id : null;
   // A turn driven by review notes edits its own video only (review_guard.ts).
-  const refused = reviewGuard.refusal(scope, name, asked !== null && asked !== "" ? asked : null, args);
+  const target = asked !== null && asked !== "" ? asked : null;
+  const sameChannelRead =
+    scope !== null && target !== null && target !== scope && READ_ELSEWHERE.includes(name) && reviewGuard.inReviewTurn(scope)
+      ? await channelUses.sameChannel(app, scope, target)
+      : false;
+  const refused = reviewGuard.refusal(scope, name, target, args, sameChannelRead);
   if (refused !== null) {
     app.store.emit({ type: "review-refused", project: scope, tool: name, message: `The agent was stopped from using ${name} while fixing review notes (notes come from people with the review link): ${scope}` });
     throw new Error(refused);
@@ -474,4 +480,7 @@ export async function once(key: string, name: string, work: () => Promise<Conten
 // list_projects answers before any project is resolved (it works with none).
 registerTool("list_projects", ({ app }) => text(JSON.stringify(app.store.visible(), null, 2)), { noProject: true });
 // Another project the person points at (other_projects.ts): read only, never this one.
-registerTool("other_projects", ({ app, args, projectId }) => text(otherProjects.answer(app.store, args, projectId, "edit")));
+registerTool("other_projects", ({ app, args, projectId }) => {
+  const channel = reviewGuard.inReviewTurn(projectId) ? (app.store.get(projectId)?.project.channel ?? null) : undefined;
+  return text(otherProjects.answer(app.store, args, projectId, "edit", channel));
+});

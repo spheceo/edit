@@ -427,7 +427,7 @@
     "name": "update_clip"
   },
   {
-    "description": "Change many clips with one JSON merge patch (as update_clip) in one step: the same restyle, relabel or move on every clip it picks. Pick them by clip_ids, by label (subtitles and captions whose speaker label text is exactly this, e.g. \"Latricia Crawley:\") or by person (every clip of one person of the cast: one call recolours someone), optionally only on one track and within start/end (timeline seconds). E.g. one person's short name on all their subtitles: {label: \"Latricia Crawley:\", patch: {style: {label: {text: \"Latricia:\"}}}}. A relabel or recolour then gives every person (label) one colour across the video, kept apart from everyone else's (subtitles, intro captions, \"Quote \u00b7 <label>\" clips); the result lists them. With person and role, sets who they are in the story (their colour follows the team's code).",
+    "description": "Change many clips with one JSON merge patch (as update_clip) in one step: the same restyle, relabel or move on every clip it picks. Pick them by clip_ids, by label (subtitles and captions whose speaker label text is exactly this, e.g. \"Latricia Crawley:\") or by person (every clip of one person of the cast: one call recolours someone), optionally only on one track and within start/end (timeline seconds). E.g. one person's short name on all their subtitles: {label: \"Latricia Crawley:\", patch: {style: {label: {text: \"Latricia:\"}}}}. A relabel or recolour then gives every person (label) one colour across the video, kept apart from everyone else's (subtitles, intro captions, \"Quote \u00b7 <label>\" clips); the result lists them. With person and role, sets who they are in the story (their colour follows the team's code). A relabel to a label another cast person already has is refused unless merge is true, because that joins the two people into one.",
     "inputSchema": {
       "properties": {
         "clip_ids": {
@@ -476,6 +476,10 @@
             "other"
           ],
           "type": "string"
+        },
+        "merge": {
+          "description": "Only for a deliberate relabel collision: two existing people become one. Without it a relabel to another person's label is refused rather than silently merging them.",
+          "type": "boolean"
         }
       },
       "required": [],
@@ -1274,7 +1278,7 @@
     "name": "list_library"
   },
   {
-    "description": "Place a sound or music from the team's library (list_library) at timeline times, on a free audio track (downloaded from Drive the first time; large music can take a minute). A short sound effect is lined up by its \"hit\" marker (its loudest moment, found automatically; see media markers): for a cut, give the cut's time and the hit lands on it; a riser builds into the time. Music and long beds start at the time. The same sound already within 0.5 s of a time is replaced, so placing again never doubles up.",
+    "description": "Place a sound or music from the team's library (list_library) at timeline times, on a free audio track (downloaded from Drive the first time; large music can take a minute). A short sound effect is lined up by its \"hit\" marker (its loudest moment, found automatically; see media markers): for a cut, give the cut's time and the hit lands on it; a riser builds into the time. Music and long beds start at the time and continue across pieces instead of restarting: seconds may be longer than the file, in which case the bed is tiled through its source and loops only at the file's own end. The same sound already within 0.5 s of a time is replaced, so placing again never doubles up.",
     "inputSchema": {
       "properties": {
         "fade_out": {
@@ -1305,7 +1309,7 @@
           "type": "string"
         },
         "seconds": {
-          "description": "Play at most this long: music from its start (a track's \"first ~20 seconds\"); a sound effect, the stretch around its hit (a long glitch or whoosh file cut to its transition's length, e.g. 0.3 s for an 8-frame glitch).",
+          "description": "Play this long. For music this may be longer than the file: the bed is continued as back-to-back pieces through its source, looping to 0 only at the file end. For a sound effect, the stretch around its hit (a long glitch or whoosh file cut to its transition's length, e.g. 0.3 s for an 8-frame glitch).",
           "type": "number"
         },
         "times": {
@@ -2139,12 +2143,16 @@
     "name": "reset_edit"
   },
   {
-    "description": "Moves every clip down onto the track below wherever that track is empty for the clip's whole span (never into V1/A1, the footage tracks), so layers don't float above gaps and clips that overlap keep their order, then removes tracks left empty. Run it after adding or removing layers.",
+    "description": "Pack clips downward onto free lower tracks and remove empty tracks. By default this is scoped to clips and tracks the current turn itself added or changed, so unrelated clips do not shift under the agent or the person; move_others: true is the explicit confirmation for packing the whole edit.",
     "inputSchema": {
       "properties": {
         "project_id": {
           "description": "Defaults to the project open in the UI.",
           "type": "string"
+        },
+        "move_others": {
+          "description": "Confirm packing clips this turn did not add or change, and removing unrelated empty tracks.",
+          "type": "boolean"
         }
       },
       "required": [],
@@ -4361,7 +4369,7 @@
   },
   {
     "name": "channel_uses",
-    "description": "How this channel's other edits (the newest 15, here or read from the cloud) use a sound or a graphic, to do it as the team does: each use's time, length, source_in, gain, speed (a reversed one said) and where it starts and ends against the nearest picture cut, with how often and how loud it usually is. kind sound (default) with query: the sounds named like it (\"riser\", \"typewriter\"); no query: the sound effects they use most. kind effect with query: the graphics named like it (\"title-card\"), each with its render's key. bring: a sound's name from an answer, put among this project's media (the same file) to place.",
+    "description": "How this channel's other edits (the newest 15, here or read from the cloud) use a sound or a graphic, to do it as the team does: each use's time, length, source_in, gain, speed (a reversed one said) and where it starts and ends against the nearest picture cut, with how often and how loud it usually is. kind sound (default) with query: the sounds named like it (\"riser\", \"typewriter\"); no query: the sound effects they use most. kind effect with query: the graphics named like it (\"title-card\"), each with its render's key. bring: a sound's name from an answer, put among this project's media (the same file) to place; with kind effect, an effect's exact name copies its folder from that edit into this project when it is not already here and adds it as media.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4379,7 +4387,7 @@
         },
         "bring": {
           "type": "string",
-          "description": "A sound's name, as an answer gave it: put among this project's media."
+          "description": "A sound's name, as an answer gave it: put among this project's media. With kind effect, an effect's exact folder name: copy it from the other edit into this project and add it as media."
         },
         "project_id": {
           "description": "Defaults to the project open in the UI.",

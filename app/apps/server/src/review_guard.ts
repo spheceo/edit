@@ -12,8 +12,6 @@ import * as diag from "./diag.ts";
 /** Tools a review-fix turn may not call: other projects, the web, files off this Mac, publishing and exporting. */
 export const BLOCKED = new Set([
   "list_projects",
-  "other_projects",
-  "channel_uses",
   "search_web",
   "search_broll",
   "read_broll_source",
@@ -101,11 +99,11 @@ export function inReviewTurn(project: string | null): boolean {
  * Why `tool` (on `target`) is refused in a review-fix turn on `scope`, or null
  * when it's allowed. Logged, so the user sees it in Edit's log.
  */
-export function refusal(scope: string | null, tool: string, target: string | null, args: Record<string, unknown> = {}): string | null {
+export function refusal(scope: string | null, tool: string, target: string | null, args: Record<string, unknown> = {}, sameChannelRead = false): string | null {
   if (!inReviewTurn(scope)) return null;
   const why = BLOCKED.has(tool) && !personGave(scope!, tool, args)
     ? `${tool} isn't available while fixing review notes`
-    : target !== null && target !== scope
+    : target !== null && target !== scope && !sameChannelRead
       ? `another project (${target}) isn't available while fixing review notes`
       : null;
   if (why === null) return null;

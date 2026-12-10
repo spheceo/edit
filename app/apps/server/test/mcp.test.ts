@@ -168,7 +168,7 @@ test("tools/call: the project preamble, errors as content, and registered handle
     if (waiting !== undefined) expect((await call(waiting)).result.content[0]!.text).toBe(`${waiting} is not available`);
     expect((await call("no_such_tool")).result.content[0]!.text).toBe("unknown tool no_such_tool");
     expect((await call("delete_clips", { project_id: "p2" }, id)).result.content[0]!.text).toBe(
-      `this chat works on project ${id} only: delete_clips can't touch p2 (get_edit_context and get_project can read it)`,
+      `this chat works on project ${id} only: delete_clips can't touch p2 (get_edit_context, get_project and look_at_effect can read it)`,
     );
     // These tools' own handlers step aside while the test's stand in.
     const own = new Map(["markers", "tidy_tracks"].map((name) => [name, handlerFor(name)]));

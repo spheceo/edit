@@ -44,12 +44,17 @@ export function workingFor(app: App, id: string): boolean {
 }
 
 /** `workingFor` for many projects at once: the job table and the agent's turns read once. */
+/** How long a job waiting in the table still counts as its project's work (`workingNow`). */
+const WAITING_HOLDS_MS = 24 * 3_600_000;
+
 export function workingNow(app: App): (id: string) => boolean {
   const agents = app.agents as { runningProjects?: () => string[] } | undefined;
   const turns = new Set(agents?.runningProjects?.() ?? []);
-  // Work waiting in the table for room, a connection or a person isn't running: it mustn't hold a whole project's
-  // footage here as "work running" (the cache keeps it by what is actually going now).
-  const listed = new Set(jobs.list(app.store.home ?? null).filter((job) => jobs.live(job) && job.state !== "waiting").map((job) => job.project));
+  // Work waiting in the table for room, a connection or a person holds its project's footage for a day (an export
+  // waiting for room mustn't have its own footage cleaned to make it); one waiting longer than that isn't running,
+  // and mustn't hold a whole project's footage here as "work running" for good (#163).
+  const now = Date.now();
+  const listed = new Set(jobs.list(app.store.home ?? null).filter((job) => jobs.live(job) && (job.state !== "waiting" || now - job.updated_ms < WAITING_HOLDS_MS)).map((job) => job.project));
   return (id) => {
     if (turns.has(id) || listed.has(id) || progress.pending(id).length > 0) return true;
     try {

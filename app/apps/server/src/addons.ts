@@ -142,7 +142,7 @@ export interface Settings {
   "interrogation-structure": { punch_in: number; room_share: number };
   "windows-screens": { least: number; every: number };
   transitions: { kinds: string[] };
-  "muted-words": { list: "commentary" | "horror"; words: string[] };
+  "muted-words": { list: "commentary" | "horror"; words: string[]; starred: string[] };
   "short-form": { forms: "short" | "both" };
   "essay-script": { scripts: "commentary" | "both" };
 }
@@ -276,7 +276,8 @@ export const CATALOGUE: Record<Name, BuiltIn> = {
     lane: "edit", trigger: "turn-end", does: { fixes: true }, form: "any",
     settings: {
       list: { default: "commentary", words: '"commentary" (Internet Janitor\'s words) or "horror" (those and their other forms)', check: (value) => value === "commentary" || value === "horror" },
-      words: { default: [], words: "more words of the channel's own, a list", check: words },
+      words: { default: [], words: "more words of the channel's own muted in the sound and starred, a list", check: words },
+      starred: { default: [], words: "more words starred on screen but left heard in the sound, a list", check: words },
     },
     styles: ["commentary", "horror"],
     styleSettings: { commentary: { list: "commentary" }, horror: { list: "horror" } },

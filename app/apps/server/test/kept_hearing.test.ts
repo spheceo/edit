@@ -75,8 +75,9 @@ test("what's kept is heard padded and joined, less what was heard; stretches tha
 
 test("Scribe's words replace the rough ones over what was heard, a later round's voices its own", () => {
   const rough = { model: realSpeech.MODEL, words: [{ text: "rough", start: 5, end: 5.4 }, { text: "rough", start: 12, end: 12.4 }, { text: "after", start: 50, end: 50.4 }], heard: [] as [number, number][] };
-  const first = kept.merged(rough, [[7_000, 33_000]], [[{ text: "Where", start: 12_000, end: 12_300, speaker: "speaker_0" }]], ["Kimberly"], "scribe_v3");
+  const first = kept.merged(rough, [[7_000, 33_000]], [[{ text: "Where", start: 12_000, end: 12_300, speaker: "speaker_0", confidence: 0.37 }]], ["Kimberly"], "scribe_v3");
   expect(first.words.map((word) => [word.text, word.speaker])).toEqual([["rough", undefined], ["Where", "speaker_0"], ["after", undefined]]);
+  expect(first.words[1]!.confidence).toBe(0.37);
   expect([first.heard, first.keyterms, first.model]).toEqual([[[7, 33]], ["Kimberly"], "scribe_v3"]);
   const second = kept.merged(first, [[33_000, 63_000]], [[{ text: "Home.", start: 50_000, end: 50_400, speaker: "speaker_0" }]], ["Kimberly", "Ruetten"], "scribe_v3");
   expect(second.words.map((word) => [word.text, word.speaker])).toEqual([["rough", undefined], ["Where", "speaker_0"], ["Home.", "h2:speaker_0"]]);

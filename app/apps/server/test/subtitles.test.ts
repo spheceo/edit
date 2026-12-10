@@ -31,6 +31,7 @@ import {
   tokens,
   uncram,
   underFace,
+  wordListIssues,
   writeMutes,
   type ClipMutes,
   type Cue,
@@ -576,4 +577,18 @@ test("an_older_subtitle_run_never_saves_over_a_newer_one", () => {
   // Other projects' runs are their own.
   beginRun("p2");
   expect(latestRun("p1", second)).toBe(true);
+});
+
+test("the caption word-list audit flags a listed word left plain and stars the list doesn't explain", () => {
+  const project = projectWith([
+    { id: "plain", track: "v2", start: 0, duration: 30, name: "Caption · Officer", type: "text", text: "Stop fucking moving" },
+    { id: "right", track: "v2", start: 30, duration: 30, name: "Caption · Officer", type: "text", text: "Stop f****** moving" },
+    { id: "over", track: "v2", start: 60, duration: 30, name: "Caption · Officer", type: "text", text: "You z***** fool" },
+    { id: "mostly", track: "v2", start: 90, duration: 30, name: "Caption · Officer", type: "text", text: "f****** s**t" },
+  ]);
+  const issues = wordListIssues(project);
+  expect(issues.filter((one) => one.clip === "plain").map((one) => [one.kind, one.word])).toEqual([["word_unstarred", "fucking"]]);
+  expect(issues.some((one) => one.clip === "right")).toBe(false);
+  expect(issues.filter((one) => one.clip === "over").map((one) => one.kind)).toEqual(["caption_overstarred"]);
+  expect(issues.filter((one) => one.clip === "mostly").map((one) => one.kind)).toEqual(["caption_overstarred"]);
 });

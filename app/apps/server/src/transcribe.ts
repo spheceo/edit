@@ -60,6 +60,8 @@ export interface Word {
   end: number;
   /** Scribe's voice number, if it heard more than one person. */
   speaker?: string;
+  /** How sure the transcriber was (0–1), where it says. */
+  confidence?: number;
 }
 
 /** The model every hearing is made with (the relay asks Scribe for it). */
@@ -1016,6 +1018,8 @@ export function parseScribe(value: unknown): Transcript {
     const start = item.start;
     const word: Word = { text, start: Math.max(start, 0), end: Math.max(item.end, start) };
     if (typeof item.speaker_id === "string") word.speaker = item.speaker_id;
+    const confidence = typeof item.confidence === "number" ? item.confidence : typeof item.logprob === "number" ? Math.exp(item.logprob) : null;
+    if (confidence !== null && Number.isFinite(confidence)) word.confidence = Math.max(0, Math.min(1, confidence));
     words.push(word);
   }
   return {

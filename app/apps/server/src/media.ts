@@ -803,10 +803,14 @@ export class Processor {
   private async refineNow(source: string, kept: readonly (readonly [number, number])[], keyterms: readonly string[], again: boolean): Promise<boolean> {
     const target = this.paths(source).transcript;
     const transcript = readKept(target);
-    if (transcript === null || transcript.heard === undefined) return false;
+    if (transcript === null) return false;
     const input = await this.inputOf(source);
     const length = Math.round((await transcribe.seconds(input)) * 1000) || Math.max(0, ...kept.map(([, to]) => to * 1000), ...transcript.words.map((word) => word.end * 1000));
-    const heardMs = transcript.heard.map(([from, to]): [number, number] => [from * 1000, to * 1000]);
+    // A file already heard whole has no `heard` list. For `again` (a bad stretch heard over), take it as
+    // heard end to end so only the asked stretch is heard again, then write it back without a list: it is
+    // still a whole hearing, with that stretch replaced.
+    const wholeHearing = transcript.heard === undefined;
+    const heardMs = wholeHearing ? [[0, length] as [number, number]] : transcript.heard!.map(([from, to]): [number, number] => [from * 1000, to * 1000]);
     // Again (for the case's names, heard without them): everything heard so far and what's kept, heard once more.
     // Again (for the case's names, heard without them): what's kept now, heard once more; stretches heard
     // before that the edit no longer keeps aren't paid for again.
@@ -818,10 +822,10 @@ export class Processor {
     const cloudSource = this.cloudSource(source);
     const name = cloudSource !== null ? log.nameOf(cloudSource) : log.labelOf(source);
     const rough = transcript.rough ?? transcript.model;
-    const heardBefore = transcript.heard.reduce((sum, [from, to]) => sum + to - from, 0);
+    const heardBefore = wholeHearing ? length / 1000 : transcript.heard!.reduce((sum, [from, to]) => sum + to - from, 0);
     const began = Date.now();
     try {
-      if (transcript.heard.length === 0 && total >= WHOLE_SHARE * length) {
+      if (!wholeHearing && transcript.heard!.length === 0 && total >= WHOLE_SHARE * length) {
         // Kept almost whole (a subtitled video): one request for the file.
         log.line(`${name}: the edit keeps ${log.clock(total / 1000)} of its ${log.clock(length / 1000)}, so Scribe hears all of it, replacing ${log.said(rough)}'s words`);
         const whole = join(work, "whole.json");
@@ -838,12 +842,15 @@ export class Processor {
         // Re-read: naming or the watch may have written meanwhile. Heard whole meanwhile (Transcribe, heard again) or
         // gone, it's left as it is: these stretches never turn a whole hearing back into a partial one.
         const now = readKept(target);
-        if (now === null || now.heard === undefined) {
-          log.line(`${name}: heard whole or cleared while its kept stretches were heard; those words left out`);
+        if (now === null) {
+          log.line(`${name}: cleared while its kept stretches were heard; those words left out`);
           fs.rmSync(work, { recursive: true, force: true });
           return false;
         }
-        const next = merged(now, spans, words, keyterms, transcribe.MODEL, again);
+        const nowWhole = now.heard === undefined;
+        const base = nowWhole ? { ...now, heard: [[0, length / 1000] as [number, number]] } : now;
+        const next = merged(base, spans, words, keyterms, transcribe.MODEL, again);
+        if (nowWhole) delete next.heard;
         writeAtomic(target, transcribe.serialize(next));
         const heardNow = (next.heard ?? []).reduce((sum, [from, to]) => sum + to - from, 0);
         log.line(

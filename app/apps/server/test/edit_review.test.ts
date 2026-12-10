@@ -369,6 +369,13 @@ test("speech heard with no subtitle or caption on screen is unsubtitled_speech, 
   const end = Math.max(...p.clips.map((clip) => clip.start + clip.duration));
   p.clips.push({ ...words("all", v2, "everything", 0, end), name: "Caption · Officer" });
   expect(unsubtitledSpeech(p, new Map([["m7", TEASER]]))).toEqual([]);
+  // A stretch Scribe itself was unsure of is evidence for hearing it again, not merely for captioning it.
+  const unsure: Transcript = structuredClone(TEASER);
+  for (const word of unsure.words) word.confidence = 0.2;
+  p.clips = p.clips.filter((clip) => clip.id !== "all");
+  const flagged = unsubtitledSpeech(p, new Map([["m7", unsure]])) as Record<string, unknown>[];
+  expect(flagged[0]).toMatchObject({ kind: "unsubtitled_speech", low_confidence_words: expect.any(Number) });
+  expect(String(flagged[0]!.fix)).toContain("transcribe this range again");
 });
 
 test("words on screen after they're said are late, with where they should start; before them is right", () => {

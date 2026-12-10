@@ -8,6 +8,7 @@
 import * as fs from "node:fs";
 
 import type { App } from "./app.ts";
+import * as addons from "./addons.ts";
 import * as cameraClock from "./camera_clock.ts";
 import * as captions from "./captions.ts";
 import * as diag from "./diag.ts";
@@ -126,11 +127,12 @@ registerTool("transcribe", async ({ app, args, projectId }) => {
   const to = Math.min(number(args.end) ?? Number.MAX_VALUE, media.duration > 0 ? media.duration : Number.MAX_VALUE);
   const asked: [number, number] = [from, to === Number.MAX_VALUE ? from + 24 * 3600 : to];
   const where = number(args.start) === null && number(args.end) === null ? "all of it" : `${display(from)}–${display(asked[1])}s`;
-  if (kept.heard === undefined) return text(`transcript for ${media.name}: "ready", Scribe heard all of it already (${kept.model}); read it with media_transcript`);
-  if (hearsAll(kept, [asked])) return text(`transcript for ${media.name}: "ready", Scribe heard ${where} already; read it with media_transcript`);
+  const again = args.again === true;
+  if (kept.heard === undefined && !again) return text(`transcript for ${media.name}: "ready", Scribe heard all of it already (${kept.model}); read it with media_transcript (or ask again: true over a range to hear a bad stretch over)`);
+  if (!again && hearsAll(kept, [asked])) return text(`transcript for ${media.name}: "ready", Scribe heard ${where} already; read it with media_transcript (or ask again: true to hear it over)`);
   const rough = kept.rough ?? kept.model;
   const names = await seams.research.caseNames(app, project);
-  if (!(await app.media.refine(media.path, [asked], names))) return text(`transcript for ${media.name}: "ready", nothing of ${where} left for Scribe to hear`);
+  if (!(await app.media.refine(media.path, [asked], names, again))) return text(`transcript for ${media.name}: "ready", nothing of ${where} left for Scribe to hear`);
   await (await import("./speakers.ts")).nameNow(app, media.path).catch((error: unknown) => diag.warn("speakers", `${media.name}: naming the voices Scribe heard: ${diag.messageOf(error)}`));
   return text(`transcript for ${media.name}: "ready", Scribe heard ${where}, replacing ${rough === log.NO_WORDS ? "no words" : `${rough}'s rough words`} there; read it with media_transcript`);
 });
@@ -342,9 +344,33 @@ function transcribeRoute(context: RouteContext<App>): Response {
   return sortedJson({ status: app.media.transcribe(media.path, media.has_audio) });
 }
 
+/** The channel word list as `edit words` reads it: the house list, and this channel's extra-list settings. */
+async function wordsRoute(context: RouteContext<App>): Promise<Response> {
+  const channel = context.params.channel ?? "";
+  await addons.ready(undefined, "edit words");
+  const effective = addons.ofChannel(channel, "edit").find((one) => one.name === "muted-words");
+  const settings = effective?.settings ?? {};
+  const list = typeof settings.list === "string" ? settings.list : "";
+  const own = Array.isArray(settings.words) ? settings.words.filter((one): one is string => typeof one === "string") : [];
+  const starredOwn = Array.isArray(settings.starred) ? settings.starred.filter((one): one is string => typeof one === "string") : [];
+  const mutedExtras = [...seams.subtitles.styleTerms(list), ...own];
+  const starredExtras = [...mutedExtras, ...starredOwn];
+  return sortedJson({
+    channel,
+    on: effective?.on === true,
+    built_in: [...seams.subtitles.HOUSE_TERMS],
+    list_additions: seams.subtitles.styleTerms(list),
+    channel_additions: own,
+    starred_additions: starredOwn,
+    muted: effective?.on === true ? [...seams.subtitles.HOUSE_TERMS, ...mutedExtras] : [...seams.subtitles.HOUSE_TERMS],
+    starred: effective?.on === true ? [...seams.subtitles.HOUSE_TERMS, ...starredExtras] : [...seams.subtitles.HOUSE_TERMS],
+  });
+}
+
 /** The captions package's routes. */
 export function routes(router: Router<App>): void {
   router.post("/api/projects/{id}/captions", captionsRoute);
   router.post("/api/projects/{id}/watch", watchRoute);
   router.post("/api/projects/{id}/media/{media}/transcribe", transcribeRoute);
+  router.get("/api/host/channels/{channel}/words", wordsRoute);
 }

@@ -2028,6 +2028,9 @@ export function audit(project: Project): { issues: Json[]; frames: number; clips
   // colour), and a courtroom video's, with no label, never change by speaker
   // (the team: "for courtroom videos we have the text for subtitles be white
   // and not change by subject"). A Repack-style line's words carry its colour.
+  // The channel's caption word list, applied and checked as one list: a listed word plain is a miss, stars no
+  // list explains (or a line mostly stars) are over-starring (#137).
+  issues.push(...seams.subtitles.wordListIssues(project));
   const white = addons.has(project, "courtroom-text");
   for (const text of project.clips) {
     if (text.type !== "text" || !visible(text.track) || !/^Subtitle/u.test(text.name ?? "")) continue;

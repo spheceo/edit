@@ -458,6 +458,7 @@ export async function main(args: string[]): Promise<void> {
       return;
     // Commands of their own files, one line each: case "<name>": await (await import("./cli_<file>.ts")).run(args.slice(1)); return;
     case "brief": case "finish": case "tool": case "frame": case "sheet": await (await import("./cli_tool.ts")).run(args); return;
+    case "transcribe": case "words": await (await import("./cli_captions.ts")).run(command, args.slice(1)); return;
     case "frames": case "clip": await (await import("./cli_make.ts")).run(args); return;
     case "thumbs": case "thumb": await (await import("./cli_thumbs.ts")).run(args); return;
     case "ideas": case "idea": await (await import("./cli_ideas.ts")).run(args); return;

@@ -41,7 +41,7 @@ test("keeps_spoken_words_only", () => {
   const transcript = parseScribe({
     language_code: "eng",
     words: [
-      { text: "Hello", start: 0.1, end: 0.4, type: "word", speaker_id: "speaker_0" },
+      { text: "Hello", start: 0.1, end: 0.4, type: "word", speaker_id: "speaker_0", confidence: 0.42 },
       { text: " ", start: 0.4, end: 0.5, type: "spacing" },
       { text: "(laughs)", start: 0.5, end: 0.9, type: "audio_event" },
       { text: "there", start: 0.9, end: 1.2, type: "word", speaker_id: "speaker_0" },
@@ -49,6 +49,7 @@ test("keeps_spoken_words_only", () => {
   });
   expect(transcript.words.length).toBe(2);
   expect(transcript.words[1]!.text).toBe("there");
+  expect(transcript.words[0]!.confidence).toBe(0.42);
   expect(transcript.language).toBe("eng");
   expect(transcript.model).toBe("scribe_v3");
 });

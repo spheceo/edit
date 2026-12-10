@@ -478,15 +478,24 @@ export function unsubtitledSpeech(project: Project, transcripts: Map<string, Tra
   const fps = fpsOf(project);
   return coverage(project, transcripts).groups
     .filter(([, , , , , words]) => splitWhitespace(words).filter((word) => !FILLER.has(word.toLowerCase().replace(/[^a-z]/gu, ""))).length >= 2)
-    .map(([start, end, clip, , speaker, words]) => ({
-      kind: "unsubtitled_speech",
-      clip,
-      start: toI64(Math.floor(start * fps)),
-      end: toI64(Math.ceil(end * fps)),
-      speaker,
-      words,
-      fix: "heard with nothing on screen: caption it as the clips around it are (caption_speakers in the intro, add_subtitles after) over this span",
-    }));
+    .map(([start, end, clip, media, speaker, words]) => {
+      const transcript = transcripts.get(media);
+      const inside = transcript?.words.filter((word) => splitWhitespace(words).some((heard) => heard.toLowerCase().replace(/[^\p{L}\p{N}'-]+/gu, "") === word.text.toLowerCase().replace(/[^\p{L}\p{N}'-]+/gu, ""))) ?? [];
+      const low = inside.filter((word) => (word.confidence ?? 1) < 0.5).length;
+      return {
+        kind: "unsubtitled_speech",
+        clip,
+        start: toI64(Math.floor(start * fps)),
+        end: toI64(Math.ceil(end * fps)),
+        speaker,
+        words,
+        ...(low > 0 ? { low_confidence_words: low } : {}),
+        fix:
+          low * 2 >= Math.max(inside.length, 1) && low > 0
+            ? "heard unsure and with nothing on screen: transcribe this range again (transcribe with start/end and again: true), then caption it"
+            : "heard with nothing on screen: caption it as the clips around it are (caption_speakers in the intro, add_subtitles after) over this span",
+      };
+    });
 }
 
 /** Each transcript's words by their middles, earliest first: [middle, index], made once a transcript (it's kept as one object until it changes). */
@@ -580,8 +589,11 @@ export function textNotSaid(project: Project, transcripts: Map<string, Transcrip
   const fps = fpsOf(project);
   const heard = heardWords(project, transcripts);
   const begun = heardWords(project, transcripts, "start");
-  // A subtitle up this long after its first word is said reads as late.
-  const late = toI64(round(0.2 * fps));
+  // A subtitle up this long after its first word is said reads as late. The
+  // lead the subtitles themselves take is 0.3 s (subtitles.ts LEAD_MS), so a
+  // line timed that way is never "late"; six frames (0.2 s at 30 fps) was
+  // inside the house lead and flagged correct lines (#177).
+  const late = toI64(round(0.3 * fps));
   const lead = toI64(Math.floor((seams.subtitles.LEAD_MS / 1000) * fps));
   const second = toI64(round(fps));
   const edge = toI64(round(0.15 * fps));

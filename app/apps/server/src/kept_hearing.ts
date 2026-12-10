@@ -293,7 +293,7 @@ export function merged(transcript: Transcript, spans: readonly Span[], words: re
   const rounds = voices.length === 0 ? 0 : Math.max(1, ...voices.map((voice) => Number(/^h(\d+):/u.exec(voice)?.[1] ?? 1)));
   const tag = rounds === 0 ? "" : `h${rounds + 1}:`;
   const fresh = whole.flatMap((list) =>
-    list.map((word): Word => ({ text: word.text, start: word.start / 1000, end: word.end / 1000, ...(typeof word.speaker === "string" ? { speaker: `${tag}${word.speaker}` } : {}) })),
+    list.map((word): Word => ({ ...word, start: word.start / 1000, end: word.end / 1000, ...(typeof word.speaker === "string" ? { speaker: `${tag}${word.speaker}` } : {}) })),
   );
   const kept = transcript.words.filter((word) => !inside((word.start + word.end) / 2));
   const before = transcript.heard ?? [];

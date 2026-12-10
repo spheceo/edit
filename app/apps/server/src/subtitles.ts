@@ -139,6 +139,101 @@ export function mutedWords(project: addons.Of): string[] {
   const own = addons.setting(project, "muted-words", "words") ?? [];
   return own.length === 0 ? listed : [...listed, ...own.map(starredTerm)];
 }
+
+/** The channel's own words starred on screen but left heard (`muted-words`' `starred` setting). */
+export function starredOnlyWords(project: addons.Of): string[] {
+  if (!addons.has(project, "muted-words")) return [];
+  return (addons.setting(project, "muted-words", "starred") ?? []).map(starredTerm);
+}
+
+/** Every extra word starred on screen here: the muted ones (muted words are always starred too) and the starred-only ones. */
+export function starredWords(project: addons.Of): string[] {
+  return [...mutedWords(project), ...starredOnlyWords(project)];
+}
+
+/**
+ * The one word list a channel's captions and subtitles are held to: the house's own list, the channel add-on's
+ * extra words, and (only where a run is already a heavy-neglect one) the neglect list. `edit words` prints this;
+ * the caption audit uses it, so what is applied and what is checked are the same list.
+ */
+export function wordList(project: addons.Of, neglect = false): string[] {
+  return [...HOUSE_TERMS, ...(neglect ? NEGLECT_TERMS : []), ...starredWords(project)];
+}
+
+/** One problem the caption word-list audit found (`word_unstarred`, `caption_overstarred`). */
+export interface WordIssue {
+  [key: string]: unknown;
+  kind: string;
+  clip: string;
+  start: number;
+  text: string;
+  word?: string;
+  fix: string;
+}
+
+function starredForms(entry: string): Set<string> {
+  const [term, display] = parseTerm(entry);
+  const forms = new Set<string>();
+  const shown = display ?? starredInPlace(term);
+  forms.add(shown.toLowerCase());
+  forms.add(starredInPlace(term).toLowerCase());
+  return forms;
+}
+
+/**
+ * The caption word-list audit (#137), kept here beside the list it checks so both change together. A listed word
+ * left plain in any text on screen is a miss; a starred word no list entry explains is over-starring, and so is a
+ * caption that is mostly stars (nothing left to read). Text clips only: this never judges the sound's mutes.
+ */
+export function wordListIssues(project: Project, neglect = false): WordIssue[] {
+  const entries = wordList(project, neglect);
+  const listed = entries.flatMap((entry) => [...starredForms(entry)]);
+  const issues: WordIssue[] = [];
+  for (const clip of project.clips) {
+    if (clip.type !== "text" || trackOf(project, clip.track)?.hidden === true) continue;
+    const text = clip.text;
+    for (const entry of entries) {
+      const [term, display] = parseTerm(entry);
+      const starred = star(text, [{ term, display, word: 0, at_ms: 0, start_ms: 0, end_ms: 0 }]);
+      if (starred !== text) {
+        issues.push({
+          kind: "word_unstarred",
+          clip: clip.id,
+          start: clip.start,
+          word: term,
+          text: text.slice(0, 80),
+          fix: `star ${JSON.stringify(term)} here, as the channel's word list says`,
+        });
+        break;
+      }
+    }
+    const wordsOut = splitWhitespace(text).filter((word) => word !== "");
+    const starredWords = wordsOut.filter((word) => word.includes("*"));
+    const unexplained = starredWords.filter((word) => {
+      const bare = word.toLowerCase().replace(/^[^\p{L}\p{N}*]+|[^\p{L}\p{N}*]+$/gu, "");
+      return !listed.some((form) => bare === form || bare === form.replace(/\s+/gu, " "));
+    });
+    if (unexplained.length > 0) {
+      issues.push({
+        kind: "caption_overstarred",
+        clip: clip.id,
+        start: clip.start,
+        word: unexplained[0],
+        text: text.slice(0, 80),
+        fix: `${JSON.stringify(unexplained[0])} is not on the channel's word list: write it plainly, or add the word to the list if the channel stars it`,
+      });
+    } else if (wordsOut.length >= 2 && starredWords.length * 2 >= wordsOut.length) {
+      issues.push({
+        kind: "caption_overstarred",
+        clip: clip.id,
+        start: clip.start,
+        text: text.slice(0, 80),
+        fix: "most of this line is stars, so nothing is left to read: keep ordinary words plain",
+      });
+    }
+  }
+  return issues;
+}
 /** Muted and starred out too, only in a heavy neglect case. */
 export const NEGLECT_TERMS = [
   "endangerment",
@@ -154,6 +249,9 @@ export const NEGLECT_TERMS = [
   "strangle",
   // "risk of injury to a child", read in the charges (the team, on Mom Leaves 5 Kids: "mute child").
   "child",
+  "children",
+  "kid",
+  "kids",
 ] as const;
 /**
  * The listed words that are verbs: their other forms count as them too
@@ -1231,7 +1329,7 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
   const keptEverywhere = (await houseWords(app, project, 0, Number.MAX_SAFE_INTEGER, neglect, [], { cachedOnly: true })).kept;
   // Per voice: lines in footage with seats that sat under the face, and that didn't.
   const seatedLines = new Map<string, [under: number, bottom: number]>();
-  const [after, [placed, skipped, outside, texts, leftOutByHand, heldByHand]] = await app.store.update(projectId, "agent", (edited) => {
+  const [after, [placed, skipped, outside, texts, leftOutByHand, heldByHand, correctedByHand]] = await app.store.update(projectId, "agent", (edited) => {
     seatedLines.clear();
     // Stacked lines (overlap) go on tracks of their own under the
     // subtitles' track, made as needed; a re-run removes them by name.
@@ -1248,7 +1346,15 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
     const fixes = handFixes(app, projectId, edited);
     let handLeftOut = 0;
     let handHeld = 0;
+    let handCorrected = 0;
     const deletedByHand = (line: Line, start: number, end: number) => fixes.deleted(line.text, start, end);
+    // Styling asked for on a subtitle (a font, weight, box or shadow) wins over the rebuild's default over the
+    // same moment (#157). The new line keeps its own speaker colour, width and placement; these are the look.
+    const styled = edited.clips.flatMap((clip) =>
+      clip.type === "text" && (clip.name ?? "").startsWith(NAME) && clip.start < to && clipEnd(clip) > from
+        ? [{ start: clip.start, end: clipEnd(clip), style: structuredClone(clip.style) }]
+        : [],
+    );
     edited.clips = edited.clips.filter(
       (clip) => !((clip.name ?? "").startsWith(NAME) && clip.start < to && clipEnd(clip) > from),
     );
@@ -1278,10 +1384,17 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
     }
     const counted = new Set<Line>(pieces.map(([line]) => line));
     const outsideCount = shownLines.length - counted.size;
-    for (const [index, [line, start, said]] of pieces.entries()) {
+    for (const [index, [givenLine, start, said]] of pieces.entries()) {
       if (said <= start) {
         skippedCount += 1;
         continue;
+      }
+      let line = givenLine;
+      const corrected = fixes.corrected(line.text, start, said);
+      if (corrected !== null && corrected !== line.text) {
+        line = { ...line, text: corrected };
+        pieces[index]![0] = line;
+        handCorrected += 1;
       }
       if (deletedByHand(line, start, said)) {
         handLeftOut += 1;
@@ -1349,6 +1462,22 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
       const color: Rgba = (voice === undefined ? null : hex(voice.color)) ?? [1, 1, 1, 1];
       const who = voice?.name ?? "Speaker";
       const id = freshId(edited, "c");
+      const lineStyle = { ...houseStyle(width, height, color), max_width: round(textWidth) };
+      const asked = styled
+        .map((one) => [Math.min(one.end, end) - Math.max(one.start, start), one] as const)
+        .filter(([overlap]) => overlap > 0)
+        .sort((a, b) => b[0] - a[0])[0]?.[1];
+      if (asked !== undefined) {
+        lineStyle.font = asked.style.font;
+        lineStyle.weight = asked.style.weight;
+        lineStyle.tracking = asked.style.tracking;
+        lineStyle.line_height = asked.style.line_height;
+        lineStyle.glow = structuredClone(asked.style.glow);
+        if (asked.style.background === undefined) delete lineStyle.background;
+        else lineStyle.background = structuredClone(asked.style.background);
+        if (asked.style.shadow === undefined) delete lineStyle.shadow;
+        else lineStyle.shadow = structuredClone(asked.style.shadow);
+      }
       edited.clips.push({
         id,
         track,
@@ -1360,7 +1489,7 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
         fade_out: 0,
         type: "text",
         text: line.text,
-        style: { ...houseStyle(width, height, color), max_width: round(textWidth) },
+        style: lineStyle,
         transform: { x, y, scale: 1, rotation: 0 },
         animation: { preset: "none", duration: 12, stagger: 1.5 },
         opacity: 1,
@@ -1368,11 +1497,11 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
       placedCount += 1;
     }
     // Every other text on screen too (captions, callouts, charges), all of the video.
-    const starredTexts = starOnScreen(edited, 0, Number.POSITIVE_INFINITY, neglect, [], [...spared, ...keptEverywhere]);
+    const starredTexts = starOnScreen(edited, 0, Number.POSITIVE_INFINITY, neglect, starredWords(edited), [...spared, ...keptEverywhere]);
     // One colour per person, ΔE 28 apart, the same rule as add_subtitles';
     // each person and their lines named by id (`project.people`).
     seams.people.oneColourPerPerson(edited);
-    return [placedCount, skippedCount, outsideCount, starredTexts, handLeftOut, handHeld] as const;
+    return [placedCount, skippedCount, outsideCount, starredTexts, handLeftOut, handHeld, handCorrected] as const;
   });
   // The colours as given (a voice's person's).
   for (const voice of voices.values()) {
@@ -1408,6 +1537,7 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
     texts_starred: texts,
     ...(leftOutByHand > 0 ? { deleted_by_hand_left_out: leftOutByHand } : {}),
     ...(heldByHand > 0 ? { holds_lengthened_by_hand_kept: heldByHand } : {}),
+    ...(correctedByHand > 0 ? { text_corrections_kept: correctedByHand } : {}),
     speakers: listedSpeakers,
     mutes: muted,
   };
@@ -1429,6 +1559,12 @@ export interface HandFixes {
   deleted(text: string, start: number, end: number): boolean;
   /** Where the line `text` shown from `start` to `said` ends: as long as the person held it, never past `limit`. */
   heldTo(text: string, start: number, said: number, limit: number): number;
+  /**
+   * The person's corrected words for this line, when they fixed one. Corrections are matched first against the
+   * audio (`media` and source seconds), so re-transcribing or rebuilding the timeline re-applies them to the same
+   * speech even when its timeline frames move; the words and timeline span are the fallback for older records.
+   */
+  corrected(text: string, start: number, end: number, media?: string, sourceStart?: number, sourceEnd?: number): string | null;
 }
 
 /**
@@ -1437,7 +1573,7 @@ export interface HandFixes {
  * change (the newest after against the oldest before). Either run over the same stretch keeps them.
  */
 export function handFixes(app: App, projectId: string, project: Project): HandFixes {
-  const { deleted, lengthened } = handFixSpans(app, projectId, project);
+  const { deleted, lengthened, corrected } = handFixSpans(app, projectId, project);
   return {
     deleted: (text, start, end) => {
       const words = wordsKey(text);
@@ -1448,11 +1584,24 @@ export function handFixes(app: App, projectId: string, project: Project): HandFi
       const held = lengthened.find((one) => one.words === words && sameMoment(one, start, said));
       return held !== undefined && held.end > said ? Math.max(said, Math.min(held.end, limit)) : said;
     },
+    corrected: (text, start, end, media, sourceStart, sourceEnd) => {
+      if (media !== undefined && sourceStart !== undefined && sourceEnd !== undefined) {
+        const byAudio = corrected.find((one) => one.media === media && sameSource(one, sourceStart, sourceEnd));
+        if (byAudio !== undefined) return byAudio.corrected;
+      }
+      const words = wordsKey(text);
+      const byWords = corrected.find((one) => one.words === words && sameMoment(one, start, end));
+      if (byWords !== undefined) return byWords.corrected;
+      // Re-transcription may change the words the correction was keyed on. At the same moment, the correction is
+      // still the person's text for that speech; the tight half-overlap match keeps a neighbouring line from taking it.
+      return corrected.find((one) => sameMoment(one, start, end))?.corrected ?? null;
+    },
   };
 }
 
 type HandFixSpan = { words: string; start: number; end: number };
-type KeptHandFixes = { deleted: HandFixSpan[]; lengthened: HandFixSpan[] };
+type CorrectionSpan = HandFixSpan & { corrected: string; media?: string; source_start?: number; source_end?: number };
+type KeptHandFixes = { deleted: HandFixSpan[]; lengthened: HandFixSpan[]; corrected: CorrectionSpan[] };
 
 const isOurSubtitle = (clip: Clip): boolean => clip.type === "text" && (clip.name ?? "").startsWith(NAME);
 const subtitleTextOf = (clip: Clip): string => (clip.type === "text" ? clip.text : "");
@@ -1468,9 +1617,14 @@ function readKeptFixes(home: string, projectId: string): KeptHandFixes {
       Array.isArray(list)
         ? list.filter((one): one is HandFixSpan => typeof one === "object" && one !== null && typeof (one as HandFixSpan).words === "string" && typeof (one as HandFixSpan).start === "number" && typeof (one as HandFixSpan).end === "number")
         : [];
-    return { deleted: ok(raw.deleted), lengthened: ok(raw.lengthened) };
+    const corrections = Array.isArray(raw.corrected)
+      ? raw.corrected.filter((one): one is CorrectionSpan =>
+          typeof one === "object" && one !== null && typeof (one as CorrectionSpan).words === "string" && typeof (one as CorrectionSpan).start === "number" && typeof (one as CorrectionSpan).end === "number" && typeof (one as CorrectionSpan).corrected === "string",
+        )
+      : [];
+    return { deleted: ok(raw.deleted), lengthened: ok(raw.lengthened), corrected: corrections };
   } catch {
-    return { deleted: [], lengthened: [] };
+    return { deleted: [], lengthened: [], corrected: [] };
   }
 }
 
@@ -1501,6 +1655,37 @@ function upsertLengthened(list: HandFixSpan[], span: HandFixSpan): boolean {
   }
   list.push(span);
   return true;
+}
+
+/** Whether two source-time ranges overlap by half the shorter one. */
+function sameSource(a: Pick<CorrectionSpan, "source_start" | "source_end">, start: number, end: number): boolean {
+  if (a.source_start === undefined || a.source_end === undefined) return false;
+  return Math.min(a.source_end, end) - Math.max(a.source_start, start) >= 0.5 * Math.min(a.source_end - a.source_start, end - start);
+}
+
+function upsertCorrection(list: CorrectionSpan[], span: CorrectionSpan): boolean {
+  const existing = list.find((one) => one.words === span.words && sameMoment(one, span.start, span.end));
+  if (existing !== undefined) {
+    const changed = existing.corrected !== span.corrected || existing.media !== span.media || existing.source_start !== span.source_start || existing.source_end !== span.source_end;
+    Object.assign(existing, span);
+    return changed;
+  }
+  list.push(span);
+  return true;
+}
+
+/** The footage audio under a subtitle span, as the media id and source seconds the correction belongs to. */
+function audioSourceOf(project: Project, start: number, end: number): Omit<CorrectionSpan, "words" | "corrected" | "start" | "end"> {
+  const fps = fpsOf(project);
+  let best: [number, Clip] | null = null;
+  for (const clip of footageSound(project, start, end)) {
+    const overlap = Math.min(clipEnd(clip), end) - Math.max(clip.start, start);
+    if (overlap > 0 && (best === null || overlap > best[0])) best = [overlap, clip];
+  }
+  const clip = best?.[1];
+  if (clip === undefined || clip.type !== "audio") return {};
+  const source = (frame: number) => clip.source_in + ((frame - clip.start) / fps) * clip.speed;
+  return { media: soundSourceId(project, clip.media), source_start: round(source(start) * 1000) / 1000, source_end: round(source(end) * 1000) / 1000 };
 }
 
 /** Records a person's subtitle deletion, re-addition, or hold change into the durable sidecar immediately. */
@@ -1535,9 +1720,22 @@ function notePersonSubtitleChange(app: App, projectId: string, before: Project, 
       const beforeLen = kept.lengthened.length;
       kept.lengthened = kept.lengthened.filter((one) => !(one.words === oldWords && sameMoment(one, oldSpan.start, oldSpan.end)));
       if (kept.lengthened.length !== beforeLen) dirty = true;
-    } else if (clipEnd(newClip) > clipEnd(oldClip)) {
+    } else {
+      const beforeText = subtitleTextOf(oldClip);
+      const afterText = subtitleTextOf(newClip);
+      if (afterText !== beforeText) {
+        const newWords = wordsKey(afterText);
+        // Corrected back to what the transcript said: no correction to keep. Otherwise the correction is stored
+        // against the footage audio and its source-time range, not only the timeline frames it happened to be at.
+        const beforeLen = kept.corrected.length;
+        kept.corrected = kept.corrected.filter((one) => !(one.words === oldWords && sameMoment(one, oldClip.start, clipEnd(oldClip))));
+        if (kept.corrected.length !== beforeLen) dirty = true;
+        if (newWords !== oldWords && upsertCorrection(kept.corrected, { words: oldWords, start: oldClip.start, end: clipEnd(oldClip), corrected: afterText, ...audioSourceOf(before, oldClip.start, clipEnd(oldClip)) })) dirty = true;
+      }
+    }
+    if (newClip !== undefined && clipEnd(newClip) > clipEnd(oldClip)) {
       if (upsertLengthened(kept.lengthened, { words: wordsKey(subtitleTextOf(newClip)), start: newClip.start, end: clipEnd(newClip) })) dirty = true;
-    } else if (clipEnd(newClip) < clipEnd(oldClip)) {
+    } else if (newClip !== undefined && clipEnd(newClip) < clipEnd(oldClip)) {
       const words = wordsKey(subtitleTextOf(newClip));
       const beforeLen = kept.lengthened.length;
       kept.lengthened = kept.lengthened.filter((one) => !(one.words === words && sameMoment(one, newClip.start, clipEnd(oldClip))));
@@ -1575,8 +1773,9 @@ function handFixSpans(app: App, projectId: string, project: Project): KeptHandFi
     const span = { words, start: before.start, end: clipEnd(before) };
     if (after === null) {
       if (upsertDeleted(kept.deleted, span)) dirty = true;
-    } else if (clipEnd(after) > clipEnd(before)) {
-      if (upsertLengthened(kept.lengthened, { words: wordsKey(subtitleTextOf(after)), start: after.start, end: clipEnd(after) })) dirty = true;
+    } else {
+      if (subtitleTextOf(after) !== subtitleTextOf(before) && wordsKey(subtitleTextOf(after)) !== words && upsertCorrection(kept.corrected, { ...span, corrected: subtitleTextOf(after), ...audioSourceOf(project, before.start, clipEnd(before)) })) dirty = true;
+      if (clipEnd(after) > clipEnd(before) && upsertLengthened(kept.lengthened, { words: wordsKey(subtitleTextOf(after)), start: after.start, end: clipEnd(after) })) dirty = true;
     }
   }
   // Lines put back since (their undo, or typed again) are no longer deleted.
@@ -1852,6 +2051,7 @@ export async function muteHouseWords(
   if (to <= from) throw new Error("the span is empty");
   const live = app.store.get(projectId);
   if (live === null) throw new Error("no such project");
+  const starExtras = [...starredWords(live.project), ...extra];
   extra = [...mutedWords(live.project), ...extra];
   const fps = fpsOf(live.project);
   let house = await houseWords(app, live.project, from, to, neglect, extra);
@@ -1881,7 +2081,7 @@ export async function muteHouseWords(
   const [after, [starredCount, onScreen]] = await app.store.update(projectId, "agent", (project) => {
     writeMutes(project, house.mutes);
     const count = starSubtitles(project, house.found, from, to, fps);
-    return [count, starOnScreen(project, from, to, neglect, extra, house.kept)] as const;
+    return [count, starOnScreen(project, from, to, neglect, starExtras, house.kept)] as const;
   });
   const summary: Record<string, unknown> = { rev: after.rev, subtitles_starred: starredCount, texts_starred: onScreen, mutes: house.listed };
   if (house.kept.length > 0) {

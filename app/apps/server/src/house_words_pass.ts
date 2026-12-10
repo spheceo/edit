@@ -22,7 +22,7 @@ import { splitWhitespace } from "./rust.ts";
 import { agentPanel, type Kept } from "./seams.ts";
 import * as seams from "./seams.ts";
 import type { Store } from "./store.ts";
-import { houseWords, isVideoTitle, mutedWords, starOnScreen, suggestions } from "./subtitles.ts";
+import { houseWords, isVideoTitle, starredWords, starOnScreen, suggestions } from "./subtitles.ts";
 
 /** Who the pass's saves are from: Edit's own work, never the agent's or a person's. */
 export const ORIGIN = "house-words";
@@ -63,7 +63,7 @@ function apply(project: Project, adds: ReadonlyMap<string, [string, Mute[]]>, ke
   }
   const before = new Map(project.clips.flatMap((clip) => (clip.type === "text" ? [[clip.id, clip.text] as const] : [])));
   const end = Math.max(duration(project), ...project.clips.map(clipEnd), 1);
-  starOnScreen(project, 0, end, false, [], kept);
+  starOnScreen(project, 0, end, false, starredWords(project), kept);
   for (const clip of project.clips) {
     if (clip.type !== "text") continue;
     const was = before.get(clip.id);
@@ -186,7 +186,7 @@ export function effectLine(store: Store, projectId: string, name: string): strin
   const live = store.get(projectId);
   if (live === null) return null;
   // The channel's extra muted words (its `muted-words` add-on), on top of the house list `suggestions` always has.
-  const extra = addons.has(live.project, "muted-words") ? mutedWords(live.project) : [];
+  const extra = addons.has(live.project, "muted-words") ? starredWords(live.project) : [];
   const dir = effects.folder(store, projectId, name);
   const terms = new Set<string>();
   const files: string[] = [];

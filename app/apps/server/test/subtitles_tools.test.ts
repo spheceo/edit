@@ -194,6 +194,32 @@ test("add_subtitles run again keeps the person's fixes as repack_subtitles does:
   }
 });
 
+
+test("a hand correction and a requested subtitle font survive add_subtitles and repack_subtitles rebuilds", async () => {
+  const { app, dir, store, cleanup } = fixtureHome("corrected-hand");
+  try {
+    changes.start(app);
+    const id = await footage(app, dir);
+    await call(app, "add_subtitles", { project_id: id });
+    await store.update(id, "ui-1", (project) => {
+      const line = project.clips.find((clip): clip is TextClip => clip.type === "text" && clip.text.startsWith("Stop"))!;
+      line.text = "Stop moving now.";
+      line.style.font = "Gabarito";
+      line.style.weight = 700;
+    });
+    for (const tool of ["add_subtitles", "repack_subtitles"]) {
+      const { text } = await call(app, tool, { project_id: id });
+      expect(JSON.parse(text.slice(text.indexOf("{")))).toMatchObject({ text_corrections_kept: 1 });
+      const line = store.get(id)!.project.clips.find((clip): clip is TextClip => clip.type === "text" && clip.text === "Stop moving now.");
+      expect(line).toBeDefined();
+      expect(line!.style).toMatchObject({ font: "Gabarito", weight: 700 });
+    }
+  } finally {
+    changes.forgetForTests();
+    cleanup();
+  }
+});
+
 test("set_segments fills the gaps with footage and says what's wrong with a segment", async () => {
   const { app, dir, store, cleanup } = fixtureHome("segments");
   try {

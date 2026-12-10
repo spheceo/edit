@@ -62,7 +62,7 @@ import { chars, f32, fixed, isAlphanumeric, jsonForSerde, round, serdeParse, toI
 import * as seams from "./seams.ts";
 import type { Face, Found, Line as TimedLine, Suggestion } from "./seams.ts";
 import { soundSourceId } from "./music_removed.ts";
-import { compareKeys } from "./stable.ts";
+import { compareKeys, stableStringify } from "./stable.ts";
 import type { Transcript, Word } from "./transcribe.ts";
 import * as tools from "./tools.ts";
 
@@ -921,6 +921,14 @@ export interface Adjusted {
   transform: Transform;
   max_width: number | null;
   size: number;
+  /** Styling asked for (or a channel lesson applied) that a rebuild must not put back to the default (#157). */
+  font: string;
+  weight: number;
+  tracking: number;
+  line_height: number;
+  glow: TextStyle["glow"];
+  background: TextStyle["background"];
+  shadow: TextStyle["shadow"];
   keyframes: Record<string, Keyframe[]>;
 }
 
@@ -952,6 +960,13 @@ export function adjusted(clip: Clip, style: TextStyle, transform: Transform, fra
     (!sameTransform(clip.transform, transform) && !seams.faces.placedByEdit(clip.text, clip.style, clip.transform, frame)) ||
     !sameF32(clip.style.max_width, style.max_width) ||
     !sameF32(clip.style.size, style.size) ||
+    clip.style.font !== style.font ||
+    !sameF32(clip.style.weight, style.weight) ||
+    !sameF32(clip.style.tracking, style.tracking) ||
+    !sameF32(clip.style.line_height, style.line_height) ||
+    stableStringify(clip.style.glow ?? null) !== stableStringify(style.glow ?? null) ||
+    stableStringify(clip.style.background ?? null) !== stableStringify(style.background ?? null) ||
+    stableStringify(clip.style.shadow ?? null) !== stableStringify(style.shadow ?? null) ||
     Object.keys(keyframes).length > 0;
   if (!changed) return null;
   return {
@@ -960,6 +975,13 @@ export function adjusted(clip: Clip, style: TextStyle, transform: Transform, fra
     transform: { ...clip.transform },
     max_width: clip.style.max_width ?? null,
     size: clip.style.size,
+    font: clip.style.font,
+    weight: clip.style.weight,
+    tracking: clip.style.tracking,
+    line_height: clip.style.line_height,
+    glow: structuredClone(clip.style.glow),
+    background: structuredClone(clip.style.background),
+    shadow: structuredClone(clip.style.shadow),
     keyframes: structuredClone(keyframes),
   };
 }
@@ -1117,9 +1139,11 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
   if (!seams.subtitles.latestRun(projectId, run)) return seams.subtitles.SUPERSEDED;
   let handLeftOut = 0;
   let handHeld = 0;
-  const [saved, [placed, kept, starred, people]] = await app.store.update(projectId, "agent", (project) => {
+  let handCorrected = 0;
+  const [saved, [placed, kept, starred, people, correctedByHand]] = await app.store.update(projectId, "agent", (project) => {
     handLeftOut = 0;
     handHeld = 0;
+    handCorrected = 0;
     // The person's own fixes to the subtitles this replaces (repack_subtitles keeps them the same way): lines they
     // deleted stay out, holds they lengthened stay long; a line missing_only would bring back stays deleted too.
     const fixes = seams.subtitles.handFixes(app, projectId, project);
@@ -1180,6 +1204,19 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
       slots.push([index, line, start, end, natural]);
     }
     slots.reverse();
+    // The person's corrected words for a line win over the transcript's, matched against the same footage audio
+    // and source-time range so a rebuild after re-transcription re-applies them (#156).
+    const corrections = new Map<number, string>();
+    for (const [index, line, start, end] of slots) {
+      const base = texts[index] ?? lineText(line);
+      const clip = clipOf(project, line.clip);
+      const media = clip?.type === "audio" ? soundSourceId(project, clip.media) : undefined;
+      const corrected = fixes.corrected(base, start, end, media, lineStart(line), lineEnd(line));
+      if (corrected !== null && corrected !== base) {
+        corrections.set(index, corrected);
+        handCorrected += 1;
+      }
+    }
     // Crosstalk: a line squeezed by the next one gets time to be read from
     // before its first word (at most LEAD_MS, never across the cut or into
     // the line before), never by starting the next one late: a subtitle
@@ -1199,7 +1236,7 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
         current[2] = Math.max(Math.min(start, start - (need - end)), earliest);
       }
     }
-    const textAt = (index: number, line: Line) => texts[index] ?? lineText(line);
+    const textAt = (index: number, line: Line) => corrections.get(index) ?? texts[index] ?? lineText(line);
     const kept = slots.filter(([index, line, start, end]) => {
       if (end <= start) return false;
       if (!fixes.deleted(textAt(index, line), start, end)) return true;
@@ -1248,6 +1285,15 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
         if (old.max_width === null) delete lineStyle.max_width;
         else lineStyle.max_width = old.max_width;
         lineStyle.size = old.size;
+        lineStyle.font = old.font;
+        lineStyle.weight = old.weight;
+        lineStyle.tracking = old.tracking;
+        lineStyle.line_height = old.line_height;
+        lineStyle.glow = structuredClone(old.glow);
+        if (old.background === undefined) delete lineStyle.background;
+        else lineStyle.background = structuredClone(old.background);
+        if (old.shadow === undefined) delete lineStyle.shadow;
+        else lineStyle.shadow = structuredClone(old.shadow);
         // Keyframes are frames into the clip: shifted to the new start.
         const shift = f32(old.start - start);
         keyframes = structuredClone(old.keyframes);
@@ -1278,14 +1324,14 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
       placed += 1;
     }
     // Every other text on screen too (captions, callouts, charges), all of the video.
-    const starred = missingOnly ? 0 : seams.subtitles.starOnScreen(project, 0, Number.MAX_SAFE_INTEGER, neglect, [], house.kept);
+    const starred = missingOnly ? 0 : seams.subtitles.starOnScreen(project, 0, Number.MAX_SAFE_INTEGER, neglect, seams.subtitles.starredWords(project), house.kept);
     // One colour per person across the video (their captions and quotes too).
     const people = seams.people.oneColourPerPerson(project);
     if (preserved && project.clips.some((clip) => preserved.has(clip.id) && preserved.get(clip.id) !== JSON.stringify(clip))) {
       throw new Error("Subtitle recovery would change an existing person's styling. Existing work was preserved; inspect the speaker labels/roles before adding these lines.");
     }
     if (!missingOnly) liftTextOverBlurs(project);
-    return [placed, carriedOver, starred, people] as const;
+    return [placed, carriedOver, starred, people, handCorrected] as const;
   });
   // All at the bottom middle, none moved to a face (the user, Oct 21: "they
   // must be locked to the bottom middle"), a hand-moved one put back too.
@@ -1311,6 +1357,7 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
     kept_hand_adjustments: kept,
     ...(handLeftOut > 0 ? { deleted_by_hand_left_out: handLeftOut } : {}),
     ...(handHeld > 0 ? { holds_lengthened_by_hand_kept: handHeld } : {}),
+    ...(correctedByHand > 0 ? { text_corrections_kept: correctedByHand } : {}),
     texts_starred: starred,
     mutes: missingOnly ? [] : house.listed,
     ...(missingOnly ? { missing_only: true, pending_mutes: house.listed, note: "Existing subtitles and audio mutes preserved. Run mute_house_words after the final text changes." } : {}),
@@ -1623,6 +1670,9 @@ export async function captionSpeakers(app: App, projectId: string, from: number,
     if (result.status === "rejected") diag.warn("captions", `following a speaker: ${diag.messageOf(result.reason)}`);
   }
 
+  // The same channel word list as the subtitles: an intro caption is a caption too, so a listed word is
+  // starred here rather than left for a later cleanup pass (#137).
+  const house = await seams.subtitles.houseWords(app, project, from, to, false);
   const colors: ClipColor[] = ["cyan", "orange", "green", "pink", "yellow", "blue"];
   const speakers: string[] = [];
   for (const plan of plans) if (!speakers.includes(plan.who)) speakers.push(plan.who);
@@ -1660,7 +1710,7 @@ export async function captionSpeakers(app: App, projectId: string, from: number,
       // No hairline gap before the next caption or the cut.
       if (until - end <= snap) end = until;
       end = Math.max(end, start + 1);
-      const text = lineText(line);
+      const text = starredText(line, house.found);
       const local = (seconds: number) => onTimeline(seconds) - start;
       const indexes = plan.indexes.filter((index) => {
         const at = local(index / seams.faces.RATE);
@@ -1720,6 +1770,8 @@ export async function captionSpeakers(app: App, projectId: string, from: number,
         .map((clip) => clip.id),
     );
     project.clips = project.clips.filter((clip) => !doubled.has(clip.id));
+    // Every text in the span, including starred-only channel words that have no sound mute.
+    seams.subtitles.starOnScreen(project, from, to, false, seams.subtitles.starredWords(project), house.kept);
     // One colour per person: the same as their subtitles and quotes.
     seams.people.oneColourPerPerson(project);
     // Never under a blur (a child's face blurred in the teaser).

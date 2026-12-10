@@ -4,12 +4,28 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import { join } from "node:path";
 
+import type { Script } from "@edit/types/writer";
+
 import { caseNames } from "../src/names.ts";
 import * as writerStore from "../src/writer/store.ts";
-import { carryResearch, resolveWriterCases, styleOf, toParsed, type WriterScript } from "../src/writer_handoff.ts";
+import { carryResearch, importScript, resolveWriterCases, styleOf, toParsed, type WriterScript } from "../src/writer_handoff.ts";
 import { reusedScriptBlock } from "../src/project.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { THE_MACHINE, THIS_MACHINE } from "../src/machine.ts";
+
+
+test("an edit is refused for a script whose build never wrote it, before any project is made", async () => {
+  const { app, cleanup } = fixtureHome("handoff-unwritten");
+  try {
+    const id = "1b1f0c2e-3a4d-4e5f-9a8b-7c6d5e4f3a2b";
+    const dir = writerStore.scriptDir(writerStore.dataDir(app.store.home), id);
+    fs.mkdirSync(dir, { recursive: true });
+    writerStore.write(dir, { id, title: "Failed build", sourceKind: "youtube", sourceUrl: "https://youtu.be/dslLBsHkVzE", originalPath: "", status: "ready", stage: "ready", progress: 100, error: null, durationMs: 1000, revision: 1, createdAt: 0, updatedAt: 0, overview: [], proxyPath: null, words: [], clips: [{ id: "source", startMs: 0, endMs: 1000 }] } as Script);
+    await expect(importScript(app, id)).rejects.toThrow("isn't written yet");
+  } finally {
+    cleanup();
+  }
+});
 
 test("a Writer script's clips become footage ranges of each recording and cut-ins, the producer's comments kept on their words", () => {
   const joined: WriterScript = {

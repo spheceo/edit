@@ -83,7 +83,7 @@ export function scriptsTable(scripts: readonly WriterScriptRef[], room = width()
       id: one.id,
       title: one.title,
       channel: one.channel === null ? "" : (channels.get(one.channel) ?? one.channel),
-      status: one.building ? "working" : one.sharing ? "sharing" : one.proposalsCount > 0 ? `${one.status} (${one.proposalsCount} prop.)` : one.status,
+      status: one.building ? "writing" : one.sharing ? "sharing" : one.proposalsCount > 0 ? `${one.status} (${one.proposalsCount} prop.)` : one.status,
       review: one.reviewUrl ?? "",
       changed: ago(one.updatedAt),
     })),

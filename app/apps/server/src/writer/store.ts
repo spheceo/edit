@@ -89,6 +89,28 @@ function completed(dir: string, script: Script): Script {
   return script;
 }
 
+/** Whether the script itself is written: a footage script has its narration cards, a commentary its draft. */
+export function written(script: Script): boolean {
+  return script.commentary ? script.commentary.draft !== undefined : script.clips.some((clip) => isCutIn(clip));
+}
+
+/**
+ * How the script stands as a piece of writing, separate from its footage's import state. `status` stays the
+ * import's on disk ("ready" there means its footage is ready to write from); what the API, CLI and Home show for a
+ * ready import is whether Writer is writing it, its build failed before anything was written, it is still to be
+ * written, or it is written and ready to edit.
+ */
+export function writingStatus(importStatus: string, isWritten: boolean, building: boolean, failed: boolean): string {
+  if (importStatus !== "ready") return importStatus;
+  if (building) return "writing";
+  if (!isWritten) return failed ? "failed" : "unwritten";
+  return "ready";
+}
+
+export function writingState(script: Script, building: boolean, failed: boolean): string {
+  return writingStatus(script.status, written(script), building, failed);
+}
+
 /** The body as saved: no `proxyPath`, `archive` or `speakerCheck` (they're this Mac's, worked out on reading). */
 export function body(script: Script): Script {
   const { proxyPath: _proxy, archive: _archive, speakerCheck: _check, ...rest } = script as Script & { archive?: unknown; speakerCheck?: unknown };

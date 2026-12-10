@@ -372,19 +372,20 @@ export async function listWriterScripts(app: App): Promise<WriterScriptRow[]> {
       const linked = s.edit?.project ?? writerProjectFor(app, s.id) ?? null;
       const editProject = linked ? { id: linked, short: shortId(linked), name: app.store.get(linked)?.project.name ?? s.title } : null;
       const share = writerReviews.shareState(s.id);
+      const building = writerJobs.running(s.id);
       rows.push({
         id: s.id,
         short: shortId(s.id),
         title: s.title,
         channel: s.channel ?? null,
-        status: s.status,
+        status: writerStore.writingState(s, building, writerStore.runFailed(writerStore.scriptDir(data, s.id)) !== null),
         stage: s.stage ?? null,
         revision: s.revision ?? 0,
         reviewUrl: s.review?.url ?? null,
         reviewToken: s.review?.token ?? null,
         reviewVersion: s.review?.version ?? null,
         proposalsCount: (s.proposals ?? []).length,
-        building: writerJobs.running(s.id),
+        building,
         sharing: share.sharing ? String(share.sharing) : null,
         editProject,
         updatedAt: s.updatedAt ?? 0,

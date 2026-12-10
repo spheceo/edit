@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import { oneSpelling } from "../../src/writer/names.ts";
 import { acceptable, candidates, keyterms, replaceWords } from "../../src/writer/spelling.ts";
 
 test("finds names and replaces whole words only", () => {
@@ -15,4 +16,13 @@ test("finds names and replaces whole words only", () => {
   expect(fixed).toContain("named Solluminati, a YouTuber");
   expect(fixed).toContain("Solomon Aristotle");
   expect(keyterms([{ name: "Solluminati", who: "", heardAs: [{ form: "Solomon Ari", write: "Solluminati" }] }, { name: "x", who: "", heardAs: [] }])).toEqual(["Solluminati"]);
+});
+
+test("one spelling rewrites a misheard first name only when it is close, and flags other variants", () => {
+  const one = oneSpelling("Darrel Burton was arrested. Detective Burton spoke, and Darin Burton watched.", ["Darrell Burton", "Burton"]);
+  expect(one.text).toContain("Darrell Burton was arrested");
+  expect(one.text).toContain("Detective Burton spoke");
+  expect(one.fixed).toEqual(["Darrel Burton → Darrell Burton"]);
+  expect(one.variants).toEqual(["Darin Burton"]);
+  expect(oneSpelling("Darrell Burton was arrested.", ["Darrell Burton"]).fixed).toEqual([]);
 });

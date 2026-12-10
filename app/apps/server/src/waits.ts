@@ -591,6 +591,20 @@ export async function check(app: App, spec: Spec): Promise<Outcome> {
       if (writerImports.importing(scriptId)) {
         return { state: "pending", line: `importing ${loaded.title}${loaded.stage ? `: ${loaded.stage}` : ""}` };
       }
+      // Its first build is asked the moment the import is ready, before its job file exists: wait for it too.
+      if (loaded.firstBuild !== undefined) {
+        return { state: "pending", line: `starting ${loaded.title}'s build` };
+      }
+      // The durable table is the same one `edit jobs` reads: an import or writer job still live there counts even
+      // when this run hasn't carried it into memory yet (research and transcription included).
+      const importingJob = jobs.get(home, jobs.keyOf("script", scriptId));
+      if (importingJob !== undefined && jobs.live(importingJob)) {
+        return { state: "pending", line: `importing ${loaded.title}: ${importingJob.step ?? loaded.stage ?? "under way"}` };
+      }
+      const durableWriter = jobs.get(home, writerJobs.durableKey(scriptId));
+      if (durableWriter !== undefined && jobs.live(durableWriter)) {
+        return { state: "pending", line: durableWriter.step ?? `working on ${loaded.title}` };
+      }
       const share = writerReviews.shareState(scriptId);
       if (share.sharing) {
         // Its stage, as the dialog says it ("waiting for its preview: going up: 120 MB of 480 MB", #88); it read "[object Object]".

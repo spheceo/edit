@@ -14,13 +14,14 @@ const asked: string[] = [];
 // The real one kept first (a mocked module's own names are the stand-ins), and used whenever this test isn't running:
 // the mock is the whole run's.
 const real = { ask: realClaude.ask };
-const standIn = { on: false };
+const standIn = { on: false, failFinish: false };
 void mock.module("../../src/writer/claude.ts", () => ({
   ...realClaude,
   // Claude stands in: it answers each phase without calling a tool, so only what's asked is seen.
   ask: async (question: realClaude.Question) => {
     if (!standIn.on) return real.ask(question);
     asked.push(question.label);
+    if (standIn.failFinish && question.label.includes("finishing")) throw new Error("Autocompact is thrashing: prompt is too long for the context window");
     return { structured: null, text: null, session: null, costUsd: 0.5, result: {} };
   },
 }));
@@ -58,14 +59,40 @@ test("a build with its sections kept from before a restart only finishes: no out
     expect(done.costUsd).toBeGreaterThanOrEqual(3);
     expect(fs.existsSync(at)).toBe(false);
 
-    // Another build's progress (a different note) isn't taken: it outlines afresh.
-    fs.writeFileSync(at, JSON.stringify({ key: build.progressKey(one, "something else", null), at: Date.now(), cost: 0, outline, sections: [{ items, note: null }] }));
+    // A failed build keeps its progress so a retry can reuse the sections it paid for; a different build's key isn't taken.
+    fs.writeFileSync(at, JSON.stringify({ key: build.progressKey(one, "something else", null), at: Date.now(), cost: 0, outline, sections: [{ items: [], note: null }] }));
     asked.length = 0;
     await build.buildFast(one, "", null, [], undefined, () => {}, at).catch(() => null);
     expect(asked[0]).toContain("outlining");
+    expect(fs.existsSync(at)).toBe(true);
+
+    // Retried with its sections still there, no outline or section is asked again even when the finish fails.
+    fs.writeFileSync(at, JSON.stringify({ key: build.progressKey(one, "", null), at: Date.now(), cost: 3, outline, sections: [{ items, note: null }] }));
+    asked.length = 0;
+    const retried = await build.buildFast(one, "", null, [], undefined, () => {}, at);
+    expect(retried.clips.length).toBeGreaterThan(0);
+    expect(asked.some((label) => label.includes("outlining") || label.includes("section"))).toBe(false);
+
+    // Asked without its review, no finish pass is asked at all: the joined sections are checked and kept.
+    fs.writeFileSync(at, JSON.stringify({ key: build.progressKey(one, "", null), at: Date.now(), cost: 3, outline, sections: [{ items, note: null }] }));
+    asked.length = 0;
+    const unreviewed = await build.buildFast(one, "", null, [], undefined, () => {}, at, false);
+    expect(unreviewed.clips.length).toBeGreaterThan(0);
+    expect(asked.some((label) => label.includes("finishing"))).toBe(false);
     expect(fs.existsSync(at)).toBe(false);
+    // A finish that itself fails (the context thrashing included) still leaves the joined sections as the script.
+    fs.writeFileSync(at, JSON.stringify({ key: build.progressKey(one, "", null), at: Date.now(), cost: 3, outline, sections: [{ items, note: null }] }));
+    standIn.failFinish = true;
+    asked.length = 0;
+    const keptAnyway = await build.buildFast(one, "", null, [], undefined, () => {}, at);
+    standIn.failFinish = false;
+    expect(keptAnyway.clips.length).toBeGreaterThan(0);
+    expect(keptAnyway.report).toContain("The sections are joined as written");
+    expect(keptAnyway.report).toContain("overflowed the model's context");
+
   } finally {
     standIn.on = false;
+    standIn.failFinish = false;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

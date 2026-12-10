@@ -114,6 +114,8 @@ export type Script = {
   sourceUrl: string;
   originalPath: string;
   status: string;
+  /** The footage's import state where `status` is the writing state the API shows (detail only); absent means `status` itself. */
+  importStatus?: string;
   stage: string;
   progress: number;
   error: string | null;

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import type { Script, Word } from "@edit/types/writer";
 
-import { call, finishPhase, keepAnyway, newDraft, sectionPhase, stepsSystem, stoppedShort, toolsOf, type Draft } from "../../src/writer/build.ts";
+import { call, finishPhase, finishSystemFor, keepAnyway, newDraft, sectionPhase, stepsSystem, stoppedShort, toolsOf, type Draft } from "../../src/writer/build.ts";
 import { formatOf } from "../../src/writer/formats.ts";
 
 function script(): Script {
@@ -159,4 +159,13 @@ test("a FOIA case opening no source dates is refused, then kept without its date
   call(left, "review_plan", {});
   expect(keepAnyway(left, "Left.")).toBe(true);
   expect((left.done ?? left.best)![1]).toContain("No source gives this case's date");
+});
+
+test("the finish pass reads the joined plan and the ask, never the transcript", () => {
+  const given = script();
+  const system = finishSystemFor(given, "Keep it tight.");
+  expect(system).not.toContain("Full transcript");
+  expect(system).not.toContain("word0");
+  expect(system).toContain("read_plan");
+  expect(system).toContain("Keep it tight.");
 });

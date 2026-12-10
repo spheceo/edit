@@ -363,7 +363,7 @@ export async function list(
       createdBy: creatorOf(row.createdBy),
       // From Writer's library row: a built script has its footage cut into clips (a source being researched is one whole clip, or none).
       ...(() => {
-        const summary = (row.summary ?? {}) as { clipCount?: unknown; durationMs?: unknown; status?: unknown; kind?: unknown; sourceKind?: unknown; compilation?: unknown; runFailed?: unknown; note?: unknown; test?: unknown; shown?: unknown; channel?: unknown; builtAt?: unknown };
+        const summary = (row.summary ?? {}) as { clipCount?: unknown; cutInCount?: unknown; draftWords?: unknown; durationMs?: unknown; status?: unknown; kind?: unknown; sourceKind?: unknown; compilation?: unknown; runFailed?: unknown; note?: unknown; test?: unknown; shown?: unknown; channel?: unknown; builtAt?: unknown };
         const clips = typeof summary.clipCount === "number" ? summary.clipCount : 0;
         // Its kind of video, once Writer's row says it (as its script's `kind`): this Mac's, when its copy is newer.
         // A category changed here showed the old one until the push landed, ~8 s later (JJ, Nov 6: "it doesn't change when I click it").
@@ -380,7 +380,12 @@ export async function list(
         const shown = test && (mine?.shown ?? summary.shown === true);
         const channel = mine?.channel ?? (typeof summary.channel === "string" && summary.channel !== "" ? summary.channel : undefined);
         // When its first build was saved (Home's New), on whichever Mac wrote it.
-        return { clips, durationMs: typeof summary.durationMs === "number" ? summary.durationMs : 0, built: clips > 1 || (style === "commentary" && summary.status === "ready"), ...(typeof summary.builtAt === "number" ? { builtAt: summary.builtAt } : {}), style, compilation: summary.compilation === true, runFailed, ...(note !== "" ? { note } : {}), ...(test ? { test: true, ...(shown ? { shown: true } : {}) } : {}), ...(channel ? { channel } : {}) };
+        const cutIns = typeof summary.cutInCount === "number" ? summary.cutInCount : 0;
+        const draftWords = typeof summary.draftWords === "number" ? summary.draftWords : 0;
+        // Written means the writing exists: narration cards in a footage script, a draft in a commentary. An import
+        // that's merely ready, or a failed build's one source-range clip, is neither.
+        const written = cutIns > 0 || draftWords > 0;
+        return { clips, durationMs: typeof summary.durationMs === "number" ? summary.durationMs : 0, built: written, ...(typeof summary.builtAt === "number" ? { builtAt: summary.builtAt } : {}), style, compilation: summary.compilation === true, runFailed, ...(note !== "" ? { note } : {}), ...(test ? { test: true, ...(shown ? { shown: true } : {}) } : {}), ...(channel ? { channel } : {}) };
       })(),
       // Sent to Edit from Writer ("Send to Edit"), and whether it changed since.
       handoff: (() => {
@@ -482,6 +487,16 @@ async function scriptsChannel(key: string): Promise<channels.Channel> {
 /** Makes an Edit project from a Writer script and starts its import (footage, transcripts, voice-over, layout). */
 export async function importScript(app: App, id: string, asked: ImportFor = {}): Promise<{ project: string }> {
   const data = writerStore.dataDir(app.store.home);
+  // Never make an edit of a script Writer is still writing, or one whose build failed: the handoff's one
+  // source-range clip is only the footage laid out for the import, not a written cut.
+  if (writerStore.idOk(id) && fs.existsSync(join(writerStore.scriptDir(data, id), "script.json"))) {
+    const here = writerStore.read(writerStore.scriptDir(data, id));
+    const written = here.commentary ? here.commentary.draft !== undefined : here.clips.some((clip) => clip.kind === "cut-in");
+    if (!written) {
+      const failed = writerStore.runFailed(writerStore.scriptDir(data, id)) !== null;
+      throw bad(failed ? "This script's build failed, so it isn't written yet. Build it again first." : "This script isn't written yet. Build it first.");
+    }
+  }
   // Footage a revision brought in and still being heard exactly (writer/exact_after.ts): the edit is made from its exact times, not the captions'.
   if (writerStore.idOk(id)) {
     await exactAfter.settle(data, id);
@@ -494,6 +509,9 @@ export async function importScript(app: App, id: string, asked: ImportFor = {}):
     if (shared.length > 0) diag.info("script", `${id}: before its edit: ${shared.join("; ")}`);
   }
   let given = await fetchScript(id, app.store.home);
+  // The same check for a script pulled from the cloud rather than read here.
+  const writtenOut = given.commentary ? given.commentary.draft !== undefined : (given.clips ?? []).some((clip) => clip.kind === "cut-in");
+  if (!writtenOut) throw bad("This script isn't written yet. Build it first.");
   // A Drive folder case not yet in Edit's originals: its master named now and sent up behind the edit (resumable, in
   // the job table), the edit cutting from the copy here meanwhile. The request answers at once with the project (Nov
   // 20: it uploaded every recording inside this request first, the spinner up for hours on a slow line, no project).

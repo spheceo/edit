@@ -9,9 +9,11 @@
 //
 // The fast build (everyone's) goes in three phases on the same tools: Opus
 // outlines the script, writes its sections at once (one call each), then
-// reviews and finishes the joined plan. Every phase reads the same system
-// prompt, tools and evidence, so the sections and the finish read the
-// outline's from the prompt cache. Without an outline it builds in steps.
+// reviews and finishes the joined plan. The outline and sections read the
+// same system prompt, tools and evidence, so the sections read the outline's
+// from the prompt cache; the finish reads the joined plan, outline and notes
+// without the transcript, so a long compilation still fits. Without an
+// outline it builds in steps.
 
 import * as lanes from "../lanes.ts";
 import type { Clip, Research, Script } from "@edit/types/writer";
@@ -31,6 +33,7 @@ import { isFoia } from "./formats.ts";
 import { pageCount } from "./pages.ts";
 import { clock } from "./paragraphs.ts";
 import { cleanupLine, compile, evidence, formatOfScript, isTaught, itemClip, NOTES, offTarget, reportOf, systemPrompt, UndatedOpening, wordAt, type Compiled, type Item, type Plan } from "./plan.ts";
+import { oneSpelling } from "./names.ts";
 
 /** Items one call may add or replace: small replies, whatever the script's length. */
 const MAX_ITEMS_PER_CALL = 40;
@@ -96,10 +99,15 @@ export interface Draft {
   sectionNote: string | null;
   /** Each tool call by name, a refused one with what it was told: the log's account of a turn that ended unfinished. */
   trail: string[];
+  /** The case's names as its titles and reports spell them, used to keep narration to one spelling per person. */
+  caseNames: string[];
+  /** Spellings already unified in this draft, and same-surname variants left for the report to flag. */
+  nameFixes: string[];
+  nameVariants: string[];
 }
 
-export function newDraft(phase: Phase, script: Script, peaks: ArrayLike<number>): Draft {
-  return { phase, script, format: formatOfScript(script), peaks, items: [], opening: null, next: 0, calls: 0, refused: 0, biggestCall: 0, done: null, best: null, offTargetFinishes: 0, undatedFinishes: 0, undatedRefused: false, stuck: null, afterCutIn: false, outline: null, sectionNote: null, trail: [] };
+export function newDraft(phase: Phase, script: Script, peaks: ArrayLike<number>, caseNames: readonly string[] = []): Draft {
+  return { phase, script, format: formatOfScript(script), peaks, items: [], opening: null, next: 0, calls: 0, refused: 0, biggestCall: 0, done: null, best: null, offTargetFinishes: 0, undatedFinishes: 0, undatedRefused: false, stuck: null, afterCutIn: false, outline: null, sectionNote: null, trail: [], caseNames: [...caseNames], nameFixes: [], nameVariants: [] };
 }
 
 const drafts = new Map<string, Draft>();
@@ -393,9 +401,33 @@ function planOf(draft: Draft, report: string): Plan {
 const UNDATED_NOTE = "No source gives this case's date (not the footage, and no article matched it), so the case opening has none: add it before this goes out.";
 const undatedReport = (draft: Draft, report: string): string => (draft.undatedFinishes >= 2 ? `${report.trim()}\n\n${UNDATED_NOTE}`.trim() : report);
 
+/** Narration under one spelling per person where the case's names make the mishearing plain; variants are only flagged. */
+function unifyNames(draft: Draft): void {
+  if (draft.caseNames.length === 0) return;
+  // Read fresh each review: a variant fixed or cut since isn't flagged from the finished script.
+  const variants = new Set<string>();
+  for (const [, item] of draft.items) {
+    if (item.kind !== "cut-in" || typeof item.narration !== "string" || item.narration.trim() === "") continue;
+    const one = oneSpelling(item.narration, draft.caseNames);
+    if (one.text !== item.narration) item.narration = one.text;
+    for (const fix of one.fixed) if (!draft.nameFixes.includes(fix)) draft.nameFixes.push(fix);
+    for (const variant of one.variants) variants.add(variant);
+  }
+  draft.nameVariants = [...variants];
+}
+
+/** The producer's report with the spelling pass's account: what was unified, and what still needs a human check. */
+function withNameNote(draft: Draft, report: string): string {
+  const lines: string[] = [];
+  if (draft.nameFixes.length > 0) lines.push(`Name spellings unified: ${draft.nameFixes.join("; ")}.`);
+  if (draft.nameVariants.length > 0) lines.push(`Check these possible spelling variants before this goes out: ${draft.nameVariants.join("; ")}.`);
+  return lines.length === 0 ? report : `${report.trim()}\n\n${lines.join("\n")}`;
+}
+
 /** The whole plan checked as it will be saved: what to say, and the compiled cut and how it misses its target if it passed. */
 function review(draft: Draft, finishing = false): [string, [Compiled, string | null] | null] {
   if (draft.items.length === 0) return ["The plan is empty: add the sections first.", null];
+  unifyNames(draft);
   let done: Compiled;
   try {
     done = compile(draft.script, planOf(draft, ""), draft.peaks);
@@ -425,7 +457,7 @@ function finish(draft: Draft, given: string): string {
   if (outcome === null && draft.undatedFinishes >= 2) [said, outcome] = review(draft);
   if (outcome === null) throw new Error(said);
   const [done, miss] = outcome;
-  const saved = reportOf(planOf(draft, undatedReport(draft, report)));
+  const saved = reportOf(planOf(draft, undatedReport(draft, withNameNote(draft, report))));
   if (miss === null) {
     draft.done = [done, saved];
     return "Saved. The script is done: end your turn now.";
@@ -547,10 +579,33 @@ export function keepAnyway(draft: Draft, report: string): boolean {
     return false;
   }
   const [done, miss] = outcome;
-  const saved = reportOf(planOf(draft, undatedReport(draft, report)));
+  const saved = reportOf(planOf(draft, undatedReport(draft, withNameNote(draft, report))));
   if (miss === null) draft.done = [done, saved];
   else draft.best = [done, saved, miss];
   return true;
+}
+
+/** Whether the finish pass ran out of model context (Claude Code's autocompact loop included). */
+const contextOverflow = (failure: unknown): boolean => /autocompact|context length|prompt is too long|too many tokens|context window/iu.test(diag.messageOf(failure));
+
+/** How much joined plan the finish was reading when it overflowed, in rough tokens. */
+const finishTokens = (draft: Draft, outline: Outline): number => Math.ceil((read(draft).length + outlineList(outline).length) / 3.5);
+
+/** What a finish failure means after the joined sections couldn't be kept either: what overflowed, and what to try. */
+function finishFailure(failure: unknown, draft: Draft, outline: Outline): unknown {
+  if (failure === null || !contextOverflow(failure)) return failure;
+  return new Error(
+    `The finish pass overflowed the model's context on the joined script (about ${finishTokens(draft, outline).toLocaleString()} tokens of plan, outline and notes; the transcript is not part of it). The joined sections don't pass the script's checks, so nothing was changed. Build again with review: false to skip the finish, or split the compilation and build fewer cases at once. Claude said: ${diag.messageOf(failure)}`,
+  );
+}
+
+/** What the producer is told when a failed finish leaves the joined sections kept as the script. */
+function finishKeptNote(failure: unknown, draft: Draft, outline: Outline): string {
+  const said = diag.messageOf(failure);
+  const what = contextOverflow(failure)
+    ? `the finish pass overflowed the model's context on the joined script (about ${finishTokens(draft, outline).toLocaleString()} tokens of plan, outline and notes; the transcript is not part of it)`
+    : `the finish pass failed (${said})`;
+  return `The sections are joined as written: ${what}. Their joining wasn't reviewed; ask for a revision if the joins need another pass, or build again with review: false to skip it.`;
 }
 
 /** A turn's tool calls for the log, the last 40. */
@@ -581,11 +636,11 @@ async function settle(promise: Promise<claude.Answer>): Promise<[claude.Answer |
 }
 
 /** Builds the script in steps (a fast build whose outline didn't come back). Nothing is saved to it unless a plan passes. */
-async function buildInSteps(script: Script, note: string, research: Research | null, peaks: ArrayLike<number>, signal?: AbortSignal): Promise<Built> {
+async function buildInSteps(script: Script, note: string, research: Research | null, peaks: ArrayLike<number>, signal?: AbortSignal, caseNames: readonly string[] = []): Promise<Built> {
   // A channel's script reads its Script lane (lanes.ts), fresh.
   if (script.channel) await lanes.refresh();
-  const prompt = `${evidence(script, research)}\n\n${request(script, note)}`;
-  const steps = newDraft("steps", script, peaks);
+  const prompt = `${evidence(script, research, caseNames)}\n\n${request(script, note)}`;
+  const steps = newDraft("steps", script, peaks, caseNames);
   const token = open(steps);
   const system = stepsSystem(script, formatOfScript(script));
   const label = "Claude opus building in steps";
@@ -668,18 +723,29 @@ Call review_plan and fix what it reports by ID. Read the cut-ins where the secti
  * and the finish read it at a tenth of the price. In the message, each paid for it whole, eight at a time (Nov 5,
  * JJ's Mac: a 1 h 47 min recording's sections $2.50 each, $91 of a week's $430 on sections alone).
  */
-export function fastSystemFor(script: Script, note: string, research: Research | null): string {
-  return `${fastSystem(script, formatOfScript(script))}\n\nTHE EVIDENCE AND THE ASK (the same for every phase)\n\n${evidence(script, research)}\n\n${request(script, note)}`;
+export function fastSystemFor(script: Script, note: string, research: Research | null, caseNames: readonly string[] = []): string {
+  return `${fastSystem(script, formatOfScript(script))}\n\nTHE EVIDENCE AND THE ASK (the same for every phase)\n\n${evidence(script, research, caseNames)}\n\n${request(script, note)}`;
+}
+
+/**
+ * The finish pass's own instructions: the writing rules and the producer's ask, but never the transcript. The
+ * outline and section notes are in its message and the joined plan comes through the tools; a long compilation's
+ * whole evidence would fill the context before the finish began (#129).
+ */
+export function finishSystemFor(script: Script, note: string): string {
+  const base = fastSystem(script, formatOfScript(script)).replace("the complete transcript is at the end of these instructions", "the joined plan is read with read_plan; the complete transcript is not in these instructions");
+  const ask = note.trim() === "" ? "" : `\n\nTHE PRODUCER'S ASK\n${note.trim()}`;
+  return `${base}${ask}`;
 }
 
 /** The key a fast build's kept progress goes by: the same build only. */
-export const progressKey = (script: Script, note: string, research: Research | null): string => fingerprint([fastSystemFor(script, note, research), fastEffort()]);
+export const progressKey = (script: Script, note: string, research: Research | null, caseNames: readonly string[] = []): string => fingerprint([fastSystemFor(script, note, research, caseNames), fastEffort()]);
 
 /**
  * A fast build's progress, kept as each phase ends (Nov 16: an Edit restarted while Claude reviewed JJ's joined
  * script, and the build began again from the outline): its outline, then its sections. Only for the same build
  * (`key`: the evidence, the ask and the format, as the system prompt says them) and for 6 hours; never synced
- * (a dot file). Gone once the build ends either way.
+ * (a dot file). Gone once the build ends well; kept after a failure so a retry reuses the finished sections.
  */
 interface Progress {
   key: string;
@@ -709,22 +775,22 @@ function keepProgress(path: string | null, progress: Progress): void {
   }
 }
 
-export async function buildFast(script: Script, note: string, research: Research | null, peaks: ArrayLike<number>, signal?: AbortSignal, stage: (text: string) => void = () => {}, progressAt: string | null = null): Promise<Built> {
+export async function buildFast(script: Script, note: string, research: Research | null, peaks: ArrayLike<number>, signal?: AbortSignal, stage: (text: string) => void = () => {}, progressAt: string | null = null, review = true, caseNames: readonly string[] = []): Promise<Built> {
   try {
-    const done = await buildFastFrom(script, note, research, peaks, signal, stage, progressAt);
+    const done = await buildFastFrom(script, note, research, peaks, signal, stage, progressAt, review, caseNames);
     if (progressAt !== null) fs.rmSync(progressAt, { force: true });
     return done;
   } catch (error) {
-    // Ended, not cut short by a restart (that never comes back here): the next build starts afresh.
-    if (progressAt !== null && !signal?.aborted) fs.rmSync(progressAt, { force: true });
+    // A failed build keeps the phases it finished: retried within six hours, it starts from them rather than paying
+    // for the outline and every section again. The kept file is keyed to this exact build and expires by itself.
     throw error;
   }
 }
 
-async function buildFastFrom(script: Script, note: string, research: Research | null, peaks: ArrayLike<number>, signal: AbortSignal | undefined, stage: (text: string) => void, progressAt: string | null): Promise<Built> {
+async function buildFastFrom(script: Script, note: string, research: Research | null, peaks: ArrayLike<number>, signal: AbortSignal | undefined, stage: (text: string) => void, progressAt: string | null, reviewEnabled: boolean, caseNames: readonly string[]): Promise<Built> {
   // A channel's script reads its Script lane (lanes.ts), fresh.
   if (script.channel) await lanes.refresh();
-  const system_ = fastSystemFor(script, note, research);
+  const system_ = fastSystemFor(script, note, research, caseNames);
   const effort = fastEffort();
   const began = Date.now();
   const totals = { cost: 0, tokens: 0, turns: 0, calls: 0, refused: 0, biggest: 0 };
@@ -749,7 +815,7 @@ async function buildFastFrom(script: Script, note: string, research: Research | 
   if (kept !== null) outline = kept.outline;
   else {
     stage("Outlining the script");
-    const outlining = open(newDraft("outline", script, peaks));
+    const outlining = open(newDraft("outline", script, peaks, caseNames));
     const [outlined, outlineFailure] = await settle(ask(system_, outlinePhase(isTaught(script)), outlining, effort, 12, "Claude opus outlining", signal));
     const outlineDraft = close(outlining);
     count(outlined, outlineDraft);
@@ -758,7 +824,7 @@ async function buildFastFrom(script: Script, note: string, research: Research | 
       if (signal?.aborted) throw outlineFailure ?? new Error("Stopped by you.");
       diag.info("writer", "fast build: no outline came back; building in steps instead");
       stage("Writing the script");
-      return buildInSteps(script, note, research, peaks, signal);
+      return buildInSteps(script, note, research, peaks, signal, caseNames);
     }
     outline = given;
     keepProgress(progressAt, { key, at: Date.now(), cost: totals.cost, outline });
@@ -769,7 +835,7 @@ async function buildFastFrom(script: Script, note: string, research: Research | 
   let sections: [Draft | null, claude.Answer | null][];
   if (kept?.sections !== undefined && kept.sections.length === outline.sections.length) {
     sections = kept.sections.map((one, index): [Draft | null, claude.Answer | null] => {
-      const draft = newDraft("section", script, peaks);
+      const draft = newDraft("section", script, peaks, caseNames);
       draft.afterCutIn = index > 0;
       draft.sectionNote = one.note;
       for (const item of one.items) draft.items.push([`i${++draft.next}`, item]);
@@ -779,7 +845,7 @@ async function buildFastFrom(script: Script, note: string, research: Research | 
     stage(`Writing ${outline.sections.length} sections at once`);
     sections = await Promise.all(
       outline.sections.map(async (_, index): Promise<[Draft | null, claude.Answer | null]> => {
-        const draft = newDraft("section", script, peaks);
+        const draft = newDraft("section", script, peaks, caseNames);
         draft.afterCutIn = index > 0;
         const token = open(draft);
         const [answer] = await settle(ask(system_, sectionPhase(outline, index), token, effort, 40, `Claude opus writing section ${index + 1} of ${outline.sections.length}`, signal));
@@ -794,7 +860,7 @@ async function buildFastFrom(script: Script, note: string, research: Research | 
   const writtenAt = Date.now();
 
   // Joined in the outline's order, with new ids.
-  const joined = newDraft("finish", script, peaks);
+  const joined = newDraft("finish", script, peaks, caseNames);
   joined.opening = outline.opening;
   const notes: string[] = [];
   const missing: number[] = [];
@@ -807,12 +873,36 @@ async function buildFastFrom(script: Script, note: string, research: Research | 
   }
   diag.info("writer", `fast build: outline in ${Math.round((outlinedAt - began) / 1000)} s, ${outline.sections.length} sections in ${Math.round((writtenAt - outlinedAt) / 1000)} s (${missing.length} empty), ${joined.items.length} items joined`);
 
+  // Asked without its review, the finish pass is skipped whole: the sections are joined and checked as finish
+  // would save them, with no second Opus turn over the joined script.
+  if (!reviewEnabled) {
+    stage("Joining the sections");
+    if (!keepAnyway(joined, outline.report)) throw new Error("The joined sections don't pass the script's checks. Build again; nothing was changed.");
+    diag.info("writer", `fast build: review off, so the joined plan is kept as finish would keep it (${outcomeOf(joined)})`);
+    const finishedAt = Date.now();
+    return built(joined, null, null, totals.cost, {
+      engine: "fast",
+      effort,
+      sections: outline.sections.length,
+      emptySections: missing.length,
+      toolCalls: totals.calls,
+      refused: totals.refused,
+      biggestCallBytes: totals.biggest,
+      outputTokens: totals.tokens,
+      turns: totals.turns,
+      outlineSeconds: (outlinedAt - began) / 1000,
+      sectionsSeconds: (writtenAt - outlinedAt) / 1000,
+      finishSeconds: (finishedAt - writtenAt) / 1000,
+    });
+  }
+
   stage("Reviewing the joined script");
+  const finishSystem = finishSystemFor(script, note);
   const finishing = open(joined);
   const [answer, failure, before] = await toFinish(
     joined,
-    () => ask(system_, finishPhase(outline, notes, missing), finishing, effort, MAX_TURNS, "Claude opus finishing", signal),
-    (session) => ask(system_, UNFINISHED, finishing, effort, MAX_TURNS, "Claude opus finishing (asked again)", signal, session),
+    () => ask(finishSystem, finishPhase(outline, notes, missing), finishing, effort, MAX_TURNS, "Claude opus finishing", signal),
+    (session) => ask(finishSystem, UNFINISHED, finishing, effort, MAX_TURNS, "Claude opus finishing (asked again)", signal, session),
     "fast build's finish",
     signal,
   );
@@ -820,7 +910,17 @@ async function buildFastFrom(script: Script, note: string, research: Research | 
   if (draft === null) throw new Error("Edit lost track of the build. Build again; nothing was changed.");
   count(answer, draft);
   totals.cost += before;
-  if (stoppedShort(draft, failure, signal) && keepAnyway(draft, outline.report)) diag.info("writer", `fast build: Claude didn't call finish, so the joined plan is kept as finish would keep it (${outcomeOf(draft)})`);
+  const stopped = stoppedShort(draft, failure, signal);
+  const failed = failure !== null && !signal?.aborted;
+  let finishNote = "";
+  const fallbackKept = (stopped || failed) && keepAnyway(draft, outline.report);
+  if (fallbackKept) {
+    if (stopped) diag.info("writer", `fast build: Claude didn't call finish, so the joined plan is kept as finish would keep it (${outcomeOf(draft)})`);
+    if (failed) {
+      diag.warn("writer", `fast build's finish failed (${diag.messageOf(failure)}); the joined plan is kept as finish would keep it (${outcomeOf(draft)})`);
+      finishNote = finishKeptNote(failure, draft, outline);
+    }
+  }
   const finishedAt = Date.now();
   diag.info("writer", `fast build: finished in ${Math.round((finishedAt - writtenAt) / 1000)} s, ${totals.calls} tool calls in all, ${totals.refused} refused, the biggest ${totals.biggest} bytes, ${draft.items.length} items in the draft, ${outcomeOf(draft)}`);
   const stats = {
@@ -837,7 +937,9 @@ async function buildFastFrom(script: Script, note: string, research: Research | 
     sectionsSeconds: (writtenAt - outlinedAt) / 1000,
     finishSeconds: (finishedAt - writtenAt) / 1000,
   };
-  return built(draft, answer, failure, totals.cost, stats);
+  const made = built(draft, answer, fallbackKept ? null : finishFailure(failure, draft, outline), totals.cost, stats);
+  if (finishNote !== "") made.report = `${made.report.trim()}\n\n${finishNote}`;
+  return made;
 }
 
 /** The tools' MCP endpoint (JSON-RPC over HTTP, JSON answers), one draft per token. */

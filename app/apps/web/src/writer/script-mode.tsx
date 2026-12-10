@@ -189,7 +189,7 @@ export function ScriptMode() {
           const shareMoved = Boolean(fresh.sharing) !== Boolean(current?.sharing) || fresh.review?.version !== current?.review?.version || fresh.shareFailed?.at !== current?.shareFailed?.at || Boolean(fresh.footageComing) !== Boolean(current?.footageComing);
           if (!gone && current && fresh.id === current.id && (fresh.updatedAt > current.updatedAt || shareMoved) && fresh.revision >= current.revision) {
             acceptScript(fresh);
-            if (current.status === "processing" && fresh.status === "ready") setImportNotice({ id: fresh.id, title: fresh.title });
+            if ((current.importStatus ?? current.status) === "processing" && (fresh.importStatus ?? fresh.status) === "ready") setImportNotice({ id: fresh.id, title: fresh.title });
           }
         })
         .catch(() => {});
@@ -212,7 +212,7 @@ export function ScriptMode() {
     previousImports.current = progress;
     for (const item of finished) {
       void getScript(item.id).then((fresh) => {
-        if (fresh.status !== "ready") return;
+        if ((fresh.importStatus ?? fresh.status) !== "ready") return;
         setImportNotice({ id: fresh.id, title: fresh.title });
         if (shown.current?.id === fresh.id) acceptScript(fresh);
       }).catch(() => {});

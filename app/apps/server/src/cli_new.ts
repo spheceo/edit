@@ -74,6 +74,10 @@ async function make(url: string, name: string | undefined, channel: Channel | nu
   if (mayBeWriterRef(url)) {
     const writer = await resolveWriterScript(url).catch(() => null);
     if (writer !== null) {
+      if (writer.status !== "ready") {
+        const why = writer.status === "writing" ? "Writer is still writing it" : writer.status === "failed" ? "its build failed" : writer.status === "unwritten" ? "it isn't written yet" : `its import is ${writer.status}`;
+        throw new Error(`${writer.title} can't start an edit: ${why}.`);
+      }
       const imported = await api<{ project: string }>("POST", `/api/writer/handoff/${encodeURIComponent(writer.id)}/import`, explicitChannel && channel !== null ? { channel: channel.key } : {});
       if (start) await api("POST", `/api/projects/${encodeURIComponent(imported.project)}/first-prompt`, { text: START });
       return { url, id: imported.project, short: shortId(imported.project), name: name?.trim() || writer.title, channel: (explicitChannel ? channel?.title : writer.channel) ?? null, started: start };

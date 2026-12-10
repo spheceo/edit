@@ -61,7 +61,7 @@ export const dataOf = (app: App): string => store.dataDir(app.store.home);
 /** A script as the page reads it: the body, where its preview is, and this Mac's state of it. */
 export function detail(data: string, script: Script): Script {
   const dir = store.scriptDir(data, script.id);
-  const out: Script = { ...script, proxyPath: isFile(store.proxyPath(dir)) ? store.proxyPath(dir) : null };
+  const out: Script = { ...script, status: store.writingState(script, jobs.running(script.id), store.runFailed(dir) !== null), importStatus: script.status, proxyPath: isFile(store.proxyPath(dir)) ? store.proxyPath(dir) : null };
   // What the watcher left unfinished, for Retry unfinished speaker checks.
   const check = watch.status(dir);
   if (check !== null) out.speakerCheck = check;
@@ -230,7 +230,9 @@ export function routes(router: Router<App>): void {
           .map((row) => {
             const refusal = cloud.refused(row.id);
             const archived = archive.state(data, row.id);
-            return Object.assign(row, { building: jobs.running(row.id) }, reviews.shareState(row.id), refusal === null ? {} : { cloudRefused: refusal }, archived === null ? {} : { archive: archived });
+            const building = jobs.running(row.id);
+            row.status = store.writingStatus(row.status, row.cutInCount > 0 || row.draftWords > 0, building, row.runFailed != null);
+            return Object.assign(row, { building }, reviews.shareState(row.id), refusal === null ? {} : { cloudRefused: refusal }, archived === null ? {} : { archive: archived });
           });
       }),
     )
@@ -718,6 +720,7 @@ export function routes(router: Router<App>): void {
         if (adding !== null) return startJob(context.app, id(context), { kind: "link", ...adding, request, focus });
         // One that may ask for more of the case's footage found on YouTube is read for that first (finder.ts).
         if (!script.commentary && finder.mayAsk(request)) return startJob(context.app, id(context), { kind: "hunt", request, focus });
+        if (!store.written(script)) throw bad(store.runFailed(store.scriptDir(dataOf(context.app), id(context))) !== null ? "This script's build failed, so it isn't written yet. Build it again first." : "This script isn't written yet. Build it first.");
         return startJob(context.app, id(context), { kind: "revise", request, focus });
       });
     })

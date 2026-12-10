@@ -29,6 +29,7 @@ import * as lessonNote from "./lesson_note.ts";
 import { lessonsText } from "./lessons.ts";
 import * as media from "./media.ts";
 import * as missingFootage from "./missing.ts";
+import { caseNames } from "./names.ts";
 import { nameVoices } from "./naming.ts";
 import { clock, ensureIds } from "./paragraphs.ts";
 import { compile, isTaught, type Plan } from "./plan.ts";
@@ -180,7 +181,7 @@ export function checkBuildNote(script: Script, note: string): void {
   if (!script.commentary) build.checkNote(note);
 }
 
-export async function buildOnce(app: App, data: string, id: string, note: string, kind: Kind | undefined, job: Job): Promise<Outcome> {
+export async function buildOnce(app: App, data: string, id: string, note: string, kind: Kind | undefined, job: Job, review = true): Promise<Outcome> {
   const dir = store.scriptDir(data, id);
   try {
     checkBuildNote(store.read(dir), note);
@@ -237,7 +238,8 @@ export async function buildOnce(app: App, data: string, id: string, note: string
   try {
     // Its progress kept beside it, so a restart carries on from the last phase done, not from the outline.
     // Footage not in the case is said with the producer's note, so the writer never writes around it unsaid (missing.ts).
-    built = await build.buildFast(script, withMissing(brought.writer === "" ? note : `${note.trim()}\n\n${brought.writer}`, script), found, peaks, job.signal, job.stage, join(dir, ".build-progress.json"));
+    const names = await caseNames(dir, script).catch(() => [] as string[]);
+    built = await build.buildFast(script, withMissing(brought.writer === "" ? note : `${note.trim()}\n\n${brought.writer}`, script), found, peaks, job.signal, job.stage, join(dir, ".build-progress.json"), review, names);
   } catch (error) {
     failed(dir, job, error);
   }
@@ -387,7 +389,7 @@ export async function withNoteProjects(app: App, note: string, found: Research, 
  */
 export async function buildAndReview(app: App, data: string, id: string, note: string, kind: Kind | undefined, review: boolean, job: Job): Promise<Outcome> {
   const saved = job.resumed ? (job.kept?.built as { report?: unknown; cost?: unknown } | undefined) : undefined;
-  const [report, cost]: Outcome = typeof saved?.report === "string" && typeof saved.cost === "number" ? [saved.report, saved.cost] : await buildOnce(app, data, id, note, kind, job);
+  const [report, cost]: Outcome = typeof saved?.report === "string" && typeof saved.cost === "number" ? [saved.report, saved.cost] : await buildOnce(app, data, id, note, kind, job, review);
   if (!review) return [report, cost];
   job.keep?.({ built: { report, cost } });
   checkStopped(job);

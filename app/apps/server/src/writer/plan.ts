@@ -166,7 +166,7 @@ export function wordAt(words: Word[], id: string | undefined): number | null {
 }
 
 /** Repack's evidence: one line per speaker turn, each sentence led by the id of its first word. */
-export function evidence(script: Script, research: Research | null): string {
+export function evidence(script: Script, research: Research | null, caseNames: readonly string[] = []): string {
   const letters: string[] = [];
   const letter = (speaker: string | null | undefined) => {
     const key = speaker ?? "";
@@ -226,6 +226,9 @@ ${lines.join("\n")}
 Speakers: ${legend}. ${who}`;
   const suspects = script.suspects ?? [];
   if (suspects.length > 0) text += `\nNamed suspects: ${suspects.join(", ")}.`;
+  if (caseNames.length > 0) {
+    text += `\n\nCASE NAMES, spelled as the case's own titles and reports spell them: ${caseNames.join(", ")}. Write each person under one spelling everywhere in the narration, preferring these; where the transcript spells the same person another way, treat it as a mishearing. Say in the report which spellings you unified, and flag any same-surname variant you couldn't be sure of.`;
+  }
   const reuses = script.reuses ?? [];
   if (script.compilation && reuses.length > 0) {
     const listed = reuses.map((reuse) => {

@@ -30,3 +30,13 @@ test("a script whose last Claude run failed says so in the list, until a run fin
   chat.add(dir, "editor", "Built the script: 12 cut-ins.");
   expect(store.list(data)[0]?.runFailed).toBeNull();
 });
+
+test("an import-ready script's writing state is unwritten, writing, failed, then ready only once it is written", () => {
+  const script = { status: "ready", clips: [], commentary: undefined } as unknown as Script;
+  expect(store.writingState(script, false, false)).toBe("unwritten");
+  expect(store.writingState(script, true, false)).toBe("writing");
+  expect(store.writingState(script, false, true)).toBe("failed");
+  const writtenScript = { ...script, clips: [{ id: "c1", startMs: 0, endMs: 1000 }, { id: "c2", kind: "cut-in", startMs: 0, endMs: 3000, narration: "Written." }] } as unknown as Script;
+  expect(store.writingState(writtenScript, false, true)).toBe("ready");
+  expect(store.writingState({ ...script, status: "processing" } as Script, false, true)).toBe("processing");
+});

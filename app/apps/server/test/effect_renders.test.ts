@@ -536,7 +536,7 @@ test.skipIf(chrome === null)("renders take turns at a chunk's end: another proje
     expect(frames.length).toBe(180);
     expect(Math.min(...frames)).toBeGreaterThan(35);
     const said = diag.lines(400).map((line) => line.message);
-    expect(said.some((line) => new RegExp(`^${long}: interview's render gives way to another project's at \\d+ of 180 frames`).test(line))).toBe(true);
+    expect(said.some((line) => new RegExp(`^${long}: interview's render gives way to another project's render at \\d+ of 180 frames`).test(line))).toBe(true);
     // Each render a job in the timings, by the key `edit jobs` lists it by: its waits for the slot (and behind whose
     // render), its turns, its pages and frames.
     const read = await spans(app.store.home);

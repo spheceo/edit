@@ -13,6 +13,7 @@ import * as folders from "./folders.ts";
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
 import * as folderAccess from "./folder_access.ts";
+import * as drive from "./drive.ts";
 import { importDrive } from "./drive_import.ts";
 import * as remoteActions from "./remote_actions.ts";
 import * as youtube from "./youtube.ts";
@@ -267,7 +268,8 @@ export function buildRouter(): Router<App> {
     // The places macOS is being asked about now (folder_access.ts), also sent as `access` events as they change.
     .get("/api/access", () => json({ waiting: folderAccess.waiting() }))
     .post("/api/exports/folder", setExportFolder)
-    .get("/api/exports/file", exportedFile);
+    .get("/api/exports/file", exportedFile)
+    .post("/api/projects/{id}/exports/drive", uploadProjectExportToDrive);
   seams.script.routes(router);
   folders.routes(router);
   return router;
@@ -1392,6 +1394,31 @@ async function deleteProjectExport(context: Context): Promise<Response> {
     throw bad(diag.messageOf(error));
   }
   return json(exportsOf(context.app, context.params.id!));
+}
+
+/**
+ * One of the project's finished exports uploaded to a Drive folder (`edit export --to`), answered with the file's link.
+ * `--replace` sends new bytes to the file this Edit last uploaded for the project and folder, so its link stays.
+ */
+async function uploadProjectExportToDrive(context: Context): Promise<Response> {
+  const given = await body(context);
+  const path = field<string>(given, "path", "string", true);
+  const folder = field<string>(given, "folder", "string", true);
+  const replace = given.replace === true;
+  const record = listExports(context.app.store.home, context.params.id!).find((one) => one.path === path);
+  if (record === undefined || record.missing || !isFile(path)) throw bad("that isn't one of this project's exports on this computer");
+  const into = drive.folderId(folder);
+  if (into === null) throw bad("the Drive folder as its link or id");
+  const project = liveOr404(context.app, context.params.id!).project;
+  const ext = extension(path) ?? "mp4";
+  const name = drive.uploadName(project.name, ext);
+  try {
+    const uploaded = await drive.upload(context.app.library, path, name, into, replace ? drive.replaceId(context.app.store.home, project.id, into, name) : null, () => {});
+    drive.noteUploaded(context.app.store.home, project.id, into, name, uploaded.file_id);
+    return json(uploaded);
+  } catch (error) {
+    throw bad(diag.messageOf(error));
+  }
 }
 
 /** Saves the exports folder. Future exports go there. */

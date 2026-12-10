@@ -186,7 +186,7 @@ export function waitOf(kind: "export" | "review" | "agent", given: { has(name: s
  * lands in `out` (a folder; none: where Edit put it, or a fresh temp folder when another machine made it, fetched from
  * the cloud), its path printed; `alone`: the only one this command follows, its progress a bar.
  */
-async function create(kind: "export" | "review" | "agent", project: string, instruction: string | undefined, on: string | undefined, wait: false | "task" | "full", json: boolean, turn: { model?: string; effort?: string; budget?: number } = {}, notify = false, anywhere = false, bring: { out: string | undefined; alone: boolean } = { out: undefined, alone: true }): Promise<void> {
+async function create(kind: "export" | "review" | "agent", project: string, instruction: string | undefined, on: string | undefined, wait: false | "task" | "full", json: boolean, turn: { model?: string; effort?: string; budget?: number } = {}, notify = false, anywhere = false, bring: { out: string | undefined; alone: boolean; to?: string; replace?: boolean } = { out: undefined, alone: true }, into?: string): Promise<void> {
   // A full id that isn't here is still sent (a prod project from a dev Edit, a cloud one not brought here yet).
   const id = await resolveProject(project).then(
     (found) => found.id,
@@ -196,7 +196,7 @@ async function create(kind: "export" | "review" | "agent", project: string, inst
     },
   );
   const since = String(Date.now());
-  const made = await api<{ taskId: string; shortId: string; state: string; machine: string | null; why: string | null; here?: string }>("POST", "/api/farm/tasks", { kind, project: id, ...(instruction === undefined ? {} : { instruction }), ...(on === undefined ? {} : { on }), ...(anywhere ? { anywhere: true } : {}), ...turn });
+  const made = await api<{ taskId: string; shortId: string; state: string; machine: string | null; why: string | null; here?: string }>("POST", "/api/farm/tasks", { kind, project: id, ...(instruction === undefined ? {} : { instruction }), ...(on === undefined ? {} : { on }), ...(anywhere ? { anywhere: true } : {}), ...(into === undefined ? {} : { into }), ...turn });
   // Run on this machine (farm/here.ts): said plainly, on stderr when the wait's line is what stdout carries.
   const here = made.here === undefined ? null : `${made.shortId}  running on this machine (${made.machine ?? "here"})${made.here === "" ? "" : `: ${made.here}`}`;
   if (!wait || json) print(json && !wait, made, () => here ?? `${made.shortId}  ${made.state === "placed" ? `on ${made.machine}` : (made.why ?? made.state)}`);
@@ -220,7 +220,7 @@ async function create(kind: "export" | "review" | "agent", project: string, inst
 }
 
 /** An export followed to its end (`create`), its file then put in `bring.out` here, or left where Edit made it here. */
-async function exportHere(id: string, made: { shortId: string; machine: string | null }, task: Record<string, string>, json: boolean, notify: boolean, bring: { out: string | undefined; alone: boolean }): Promise<void> {
+async function exportHere(id: string, made: { shortId: string; machine: string | null }, task: Record<string, string>, json: boolean, notify: boolean, bring: { out: string | undefined; alone: boolean; to?: string; replace?: boolean }): Promise<void> {
   const bar = progress();
   const hear = (share: number | null, line: string) => (bring.alone ? bar.say(share, line) : console.error(`${made.shortId}  ${line}`));
   const { code, outcome } = await waitOn(task, null, (status) => hear(shareOf(status.data), status.line));
@@ -234,6 +234,16 @@ async function exportHere(id: string, made: { shortId: string; machine: string |
   }
   const file = bring.out === undefined && fs.existsSync(said) ? said : await bringExport(id, said, outDir({ get: (name) => (name === "out" ? bring.out : undefined) }, `export-${made.shortId}`), hear, made.machine ?? undefined);
   bar.end();
+  if (bring.to !== undefined) {
+    hear(null, "uploading to Drive");
+    const uploaded = await api<{ file_id: string; url: string; name: string }>("POST", `/api/projects/${encodeURIComponent(id)}/exports/drive`, { path: file, folder: bring.to, replace: bring.replace === true }).catch((error: unknown) => {
+      console.error(`edit: exported to ${file}, but the Drive upload failed: ${(error as Error).message}`);
+      process.exit(1);
+    });
+    if (notify) tell("export", null, { ...outcome, line: uploaded.url });
+    console.log(json ? JSON.stringify({ ...outcome, data: { ...outcome.data, path: file, drive: uploaded }, code: 0 }, null, 2) : uploaded.url);
+    return;
+  }
   if (notify) tell("export", null, { ...outcome, line: file });
   console.log(json ? JSON.stringify({ ...outcome, data: { ...outcome.data, path: file }, code: 0 }, null, 2) : file);
 }
@@ -249,7 +259,7 @@ export function turnFlags(given: { get(name: string): string | undefined }): { m
 }
 
 const FARM_USAGE: Record<string, string> = {
-  export: "usage: edit export <project> [<project2> …] [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--out <dir>] [--notify] [--json]",
+  export: "usage: edit export <project> [<project2> …] [--review [--into <review link or id>]] [--to <drive folder> [--replace]] [--on <machine> | --anywhere] [--wait[=review|full]] [--out <dir>] [--notify] [--json]",
   do: 'usage: edit do <project> "<instruction>" [--budget <usd>] [--model <name>] [--effort low|medium|high|xhigh|max] [--on <machine> | --anywhere] [--wait] [--notify] [--json]',
   tasks: "usage: edit tasks [-f|--follow] [--all] [--json]",
   task: "usage: edit task <id> [logs [-f]|cancel|retry|move <machine>] [--json]",
@@ -276,15 +286,20 @@ export async function run(args: string[]): Promise<void> {
     }
     switch (command) {
       case "export": {
-        checkFlags(given, ["review", "on", "anywhere", "wait", "notify", "out", "o"], FARM_USAGE.export!);
+        checkFlags(given, ["review", "into", "to", "replace", "on", "anywhere", "wait", "notify", "out", "o"], FARM_USAGE.export!);
         if (words[0] === undefined) throw new Error(FARM_USAGE.export!);
         const kind = given.has("review") ? "review" : "export";
         const out = given.get("out") ?? given.get("o");
         if (out !== undefined && kind === "review") throw new Error("--out is for an export's file; a review's is its link (edit export <id> --out <dir> for the file)");
+        const into = given.get("into");
+        if (into !== undefined && kind !== "review") throw new Error("--into is for a review (edit export <id> --review --into <review link or id>)");
+        const to = given.get("to");
+        if (to !== undefined && kind !== "export") throw new Error("--to is for a plain export (a review's file is its link)");
+        if (given.has("replace") && to === undefined) throw new Error("--replace goes with --to <drive folder>");
         // --out: followed to its end, its file put there.
-        const wait = out !== undefined && !given.has("wait") ? "task" : waitOf(kind, given);
+        const wait = (out !== undefined || to !== undefined) && !given.has("wait") ? "task" : waitOf(kind, given);
         // Several projects: a task each, sent together, each followed on its own (#40: "queue up both exports").
-        await Promise.all(words.map((project) => create(kind, project, undefined, given.get("on"), wait, given.json, {}, given.has("notify"), given.has("anywhere"), { out, alone: words.length === 1 })));
+        await Promise.all(words.map((project) => create(kind, project, undefined, given.get("on"), wait, given.json, {}, given.has("notify"), given.has("anywhere"), { out, alone: words.length === 1, to, replace: given.has("replace") }, into)));
         return;
       }
       case "do": {

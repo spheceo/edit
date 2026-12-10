@@ -221,7 +221,7 @@ async function listCache(cache: string): Promise<{ path: string; name: string; b
  * Keeps the chunk cache within `budget`: chunks half-written by a render that stopped go, then the least recently
  * used, never one an assemble is joining. Off the server's thread (its stats a breather apart). Bytes removed.
  */
-export async function trimCache(cache: string, budget: number | null = null, now = Date.now()): Promise<number> {
+export async function trimCache(cache: string, budget: number | null = null, now = Date.now(), took: (path: string, bytes: number) => void = () => {}): Promise<number> {
   const files = await listCache(cache);
   budget ??= chunkBudget(freeBytes(cache), files.reduce((sum, one) => sum + one.bytes, 0), storage.keepFreeBytes(cache));
   let removed = 0;
@@ -232,6 +232,7 @@ export async function trimCache(cache: string, budget: number | null = null, now
       if (now - one.used > STALE_PARTIAL_MS) {
         await fs.promises.rm(one.path, { force: true });
         removed += one.bytes;
+        took(one.path, one.bytes);
       }
       continue;
     }
@@ -245,6 +246,7 @@ export async function trimCache(cache: string, budget: number | null = null, now
     await fs.promises.rm(one.path, { force: true });
     total -= one.bytes;
     removed += one.bytes;
+    took(one.path, one.bytes);
   }
   return removed;
 }

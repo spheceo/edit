@@ -1013,7 +1013,7 @@ interface Survey {
  * never one that's pinned, on its way up, written lately, half-written, a block folder's note, a script's original,
  * or not Edit's own copy.
  */
-function* survey(app: App, entries: Entry[], now: number, done: Set<string>, known?: Used | null, evict: ReadonlySet<string> = new Set(), letGoMs?: number, why?: Map<string, string>): Steps<Survey> {
+function* survey(app: App, entries: Entry[], now: number, done: Set<string>, known?: Used | null, evict: ReadonlySet<string> = new Set(), letGoMs?: number, why?: Map<string, string>, unused = false): Steps<Survey> {
   const cache = app.store.cacheDir();
   const home = app.store.home;
   const pending = pendingUploads(home);
@@ -1064,7 +1064,9 @@ function* survey(app: App, entries: Entry[], now: number, done: Set<string>, kno
     if (PARTIAL.test(name) || (name === "meta.json" && entry.path.includes("/cloud/blocks/"))) continue;
     // Written lately stays, but a project let go by hand gives up even its newest copies (it isn't in work: `evictProject`).
     const letGo = entry.owners.length > 0 && entry.owners.every((id) => evict.has(id));
-    if (now - (yield* usedAt(entry)) < freshFor(entry) && !letGo) {
+    // `edit cache clean` lets nobody's copies go now even when they were written just now (`Limits.unused`): nothing
+    // here uses them, and waiting two days only leaves gigabytes the person asked to free.
+    if (now - (yield* usedAt(entry)) < freshFor(entry) && !letGo && !(unused && entry.owners.length === 0)) {
       stays(entry, "written in the last hours (it may be uploading or playing): goes at a later pass");
       continue;
     }
@@ -1693,7 +1695,7 @@ function* cleanSteps(app: App, dryRun: boolean, now: number, given: Limits | und
   // By project state (see the top).
   if (inUse === null) scriptCopies();
   else {
-    const { groups } = yield* survey(app, entries, now, done, inUse, limits.evict, limits.letGoMs, limits.why);
+    const { groups } = yield* survey(app, entries, now, done, inUse, limits.evict, limits.letGoMs, limits.why, limits.unused === true);
     const take = function* (entry: Entry): Steps<void> {
       const before = report.files;
       yield* remove(entry.path);
@@ -2149,7 +2151,7 @@ export function makeRoom(app: App, wanted: number): number {
   if (quick.enough) return quick.bytes;
   const exported = archivedExports(app, wanted);
   if (diskHooks.free(cache) >= wanted) return quick.bytes + exported;
-  const entries = ledger.covers(cache) ? ledger.all() : undefined;
+  const entries = ledger.covers(cache, ledgerOf.rootsOf(app.store.home, cache)) ? ledger.all() : undefined;
   const report = cleanCache(app, false, Date.now(), { freeBytes: wanted, ...(entries === undefined ? {} : { entries }) }, doneLately);
   const freed = report.bytes + quick.bytes + exported;
   saidFreed(freed, wanted);
@@ -2193,7 +2195,7 @@ export async function makeRoomAsync(app: App, wanted: number): Promise<number> {
     if (diskHooks.free(cache) >= ask.wanted) return exported;
     // Local-first originals the last pass found in R2 have their used stretches cut first, so they can go (local_first_room.ts).
     if (heldInR2.size > 0) await trace.step("local-first stretches kept", () => localRoom.keep(app, (path, bytes) => heldInR2.get(path) === bytes, doneLately, undefined, localProjects));
-    const entries = ledger.covers(cache) ? ledger.all() : undefined;
+    const entries = ledger.covers(cache, ledgerOf.rootsOf(app.store.home, cache)) ? ledger.all() : undefined;
     const report = await trace.step("the cache", () => cleanCacheGently(app, false, Date.now(), { freeBytes: ask.wanted, ...(entries === undefined ? {} : { entries }) }, doneLately));
     job.set({ ...passFacts(report), exports_bytes: exported });
     saidFreed(report.bytes, ask.wanted);
@@ -2227,9 +2229,9 @@ function archivedExports(app: App, wanted: number): number {
 }
 
 /** The farm's chunk cache kept to its budget (export_farm.ts `trimCache`: none while the disk is short of what Edit keeps free); bytes freed. */
-async function trimChunkCache(cache: string): Promise<number> {
+async function trimChunkCache(cache: string, took: (path: string, bytes: number) => void = () => {}): Promise<number> {
   try {
-    return await (await import("./export_farm.ts")).trimCache(cache);
+    return await (await import("./export_farm.ts")).trimCache(cache, null, Date.now(), took);
   } catch (error) {
     diag.warn("cache", `the chunk cache: ${diag.messageOf(error)}`);
     return 0;
@@ -2283,7 +2285,8 @@ export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Pr
     // The farm's chunk cache to its budget (export_farm.ts: nothing over what Edit keeps free), before the ledger is counted.
     // Each a stage of the pass's job, when it has one (startCleaning's).
     thread.note("the hourly cache clean (the chunk cache)");
-    const trimmed = await trace.step("the chunk cache", () => trimChunkCache(cache));
+    let trimmedFiles = 0;
+    const trimmed = await trace.step("the chunk cache", () => trimChunkCache(cache, () => trimmedFiles++));
     thread.note("the hourly cache clean (cloud previews)");
     const previews = await trace.step("cloud previews", () => cleanCloudPreviews(app, false, head));
     const done = await trace.step("done on Home", () => doneOnHome());
@@ -2308,7 +2311,7 @@ export function cleanPass(app: App, now = Date.now(), head?: (key: string) => Pr
     const removal = await trace.step("the old removal's leftovers", () => gently(oldRemoval(cache, app.store.home)));
     pruneKeys();
     report.bytes += old.bytes + previews.bytes + trimmed + removal.bytes;
-    report.files += old.files + previews.files + removal.files;
+    report.files += old.files + previews.files + removal.files + trimmedFiles;
     freedOf(report, "exports", old.bytes);
     freedOf(report, "old removal", removal.bytes);
     freedOf(report, "chunks", trimmed);
@@ -2461,7 +2464,8 @@ export function cacheView(app: App, now = Date.now()): Promise<CacheView> {
     const home = app.store.home;
     thread.note("what the cache holds (edit cache)");
     ledger.useRoots(ledgerOf.rootsOf(home, cache));
-    const entries = await ledger.rebuild();
+    // The ledger is kept up as files are written and removed: a view needn't walk tens of thousands of files again.
+    const entries = ledger.covers(cache, ledgerOf.rootsOf(app.store.home, cache)) ? ledger.all() : await ledger.rebuild();
     const names = new Map<string, string>();
     try {
       for (const one of app.store.list()) names.set(one.id, one.name);
@@ -2565,7 +2569,7 @@ export async function cleanNow(app: App, ask: CleanAsk = {}, now = Date.now(), h
     // `--need`: free until the disk has that much room (the pass stops there, as work's room-making does).
     if (diskHooks.free(app.store.cacheDir()) < ask.needBytes) {
       ledger.useRoots(ledgerOf.rootsOf(app.store.home, app.store.cacheDir()));
-      const entries = await ledger.rebuild();
+      const entries = ledger.covers(app.store.cacheDir(), ledgerOf.rootsOf(app.store.home, app.store.cacheDir())) ? ledger.all() : await ledger.rebuild();
       const report = await cleanCacheGently(app, false, now, { freeBytes: ask.needBytes, entries, unused: true, ...(ask.olderThanMs === undefined ? {} : { letGoMs: ask.olderThanMs }) }, doneLately);
       files = report.files;
       bytes = report.bytes;

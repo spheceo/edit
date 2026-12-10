@@ -286,6 +286,8 @@ interface ShareArgs {
   id: string;
   /** Over the latest version (same link, number and notes) rather than as the next. */
   replace?: boolean;
+  /** The project whose existing review this goes into (`--into`): published as its next version, never over one. */
+  into?: string;
   /** Said beside its export in the Exports panel ("Trying again after the update"). */
   note?: string;
   /** When the edit it shares was taken: the notes fixed before it are in the video, marked so when it's up (`markCarried`). */
@@ -592,8 +594,8 @@ export const fullUpload = { waitMs: (attempt: number): number => Math.min(attemp
  * Predator Teacher: Edit restarted on JJ's Mac with 0.7 of v3's 4.9 GB up, and
  * nothing sent the rest, so the Download button found no file).
  */
-export function fullBehind(home: string, projectId: string, name: string, path: string, key: string, version?: number): Promise<void> {
-  const job = jobs.begin(home, "full", projectId, { name, path, key, ...(version === undefined ? {} : { version }) }, key);
+export function fullBehind(home: string, projectId: string, name: string, path: string, key: string, version?: number, sourceId = projectId): Promise<void> {
+  const job = jobs.begin(home, "full", projectId, { name, path, key, ...(version === undefined ? {} : { version }), ...(sourceId === projectId ? {} : { sourceId }) }, key);
   // A job of its own in the timings (trace.ts), under the share that published its version when one did.
   const span = trace.job("upload", "full-quality file", { key: job, subject: projectId, title: name, ...(version === undefined ? {} : { attrs: { version } }) });
   let moved = false;
@@ -605,7 +607,7 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
   // when we'll get the full quality download"): sent of total bytes, when, and this run's start, for the page's time left.
   // Said now and then (a version's meta, which the page follows live), and the version never waits on it.
   const tell = (meta: Record<string, unknown>) =>
-    version === undefined ? Promise.resolve() : reviewMutation("reviews:setMeta", { sourceId: projectId, version, meta }).then(() => undefined);
+    version === undefined ? Promise.resolve() : reviewMutation("reviews:setMeta", { sourceId, version, meta }).then(() => undefined);
   let last = { sent: 0, total: fs.existsSync(path) ? fs.statSync(path).size : 0 };
   let toldAt = 0;
   return trace.within(span, () => withExport(path, async () => {
@@ -739,8 +741,8 @@ export function fullGone(home: string, path: string): boolean {
  * deleted meanwhile because it was archived and the disk short, never came; no Download, one line in the log).
  */
 export function resumeFull(home: string, job: jobs.Job): Promise<void> {
-  const { name, path, key, version } = job.args as { name: string; path: string; key: string; version?: number };
-  return fullBehind(home, job.project, name, path, key, version);
+  const { name, path, key, version, sourceId } = job.args as { name: string; path: string; key: string; version?: number; sourceId?: string };
+  return fullBehind(home, job.project, name, path, key, version, sourceId);
 }
 
 /** Refused before a share is listed: no cloud, one under way, its link being deleted. */
@@ -761,6 +763,26 @@ function startShare(app: App, projectId: string, given: Omit<ShareArgs, "id">): 
 }
 
 /**
+ * The project whose review `input` names: a feedback link's token or a review id, looked up in this computer's shares
+ * first and then the team's open reviews. `--into` publishes there, so its notes stay on the same link.
+ */
+export async function reviewTarget(home: string, input: string): Promise<{ sourceId: string; reviewId: string; url: string }> {
+  const text = input.trim();
+  if (text === "") throw new Error("name the review by its link or id");
+  const code = /\/r\/([A-Za-z0-9_-]+)/u.exec(text)?.[1] ?? null;
+  for (const [sourceId, shared] of Object.entries(read(home).shared)) {
+    if ((code !== null && shared.url.includes(`/r/${code}`)) || (code === null && shared.reviewId === text)) return { sourceId, reviewId: shared.reviewId, url: shared.url };
+  }
+  const rows = cloud.enabled() ? ((await cloud.query("reviews:open", {}).catch(() => [])) as { sourceId?: unknown; reviewId?: unknown; url?: unknown }[]) : [];
+  const found = rows.find((one) => {
+    const url = typeof one.url === "string" ? one.url : "";
+    return (code !== null && url.includes(`/r/${code}`)) || (code === null && one.reviewId === text);
+  });
+  if (found !== undefined && typeof found.sourceId === "string" && typeof found.reviewId === "string" && typeof found.url === "string") return { sourceId: found.sourceId, reviewId: found.reviewId, url: found.url };
+  throw new Error(code === null ? `no open review ${text} (use its feedback link)` : "that review link isn't one of the team's open reviews");
+}
+
+/**
  * Shares one of `project`'s whole exports for review: a 720p copy and a
  * poster to R2, then Repack's review (made the first time, a new version
  * under the same link after). Returns the link and the version.
@@ -768,7 +790,7 @@ function startShare(app: App, projectId: string, given: Omit<ShareArgs, "id">): 
  * (same keys, so its link, number and notes stay) instead of a new version:
  * a small fix after sharing (Judge EXPLODES' stingers turned down) stays V2.
  */
-export async function share(app: App, projectId: string, path: string | null, replace = false): Promise<{ url: string; version: number }> {
+export async function share(app: App, projectId: string, path: string | null, replace = false, into?: string): Promise<{ url: string; version: number }> {
   const home = app.store.home;
   if (!cloud.enabled()) throw new Error("sharing needs Edit's cloud (the relay token)");
   if (app.store.get(projectId) === null) throw new Error("no such project");
@@ -778,7 +800,7 @@ export async function share(app: App, projectId: string, path: string | null, re
   // The export is the edit as it is now: every fix made so far is in it.
   const chosen = shareable(listExports(home, projectId), path);
   const now = chosen?.timeline !== undefined && chosen.timeline === timelineHash(app.store.get(projectId)!.project);
-  return startShare(app, projectId, { path, ...(replace ? { replace } : {}), ...(now ? { takenAt: Date.now() } : {}) });
+  return startShare(app, projectId, { path, ...(replace && into === undefined ? { replace } : {}), ...(into === undefined ? {} : { into }), ...(now ? { takenAt: Date.now() } : {}) });
 }
 
 /** The edit a version's video is of. */
@@ -813,7 +835,7 @@ function newestVersion(home: string, projectId: string): Version | null {
  * agent's share_for_review: Sphe, Nov 21), and the share looks again before
  * it goes over a version (`publishSteps`).
  */
-export async function exportAndShare(app: App, projectId: string, options: Partial<ExportOptions>, replace = false, note?: string, watermark?: string | null, inLanguages?: string[]): Promise<{ url: string; version: number }> {
+export async function exportAndShare(app: App, projectId: string, options: Partial<ExportOptions>, replace = false, note?: string, watermark?: string | null, inLanguages?: string[], into?: string): Promise<{ url: string; version: number }> {
   const home = app.store.home;
   canShare(home, projectId);
   // Remembered for the shares after it (Home's Share, the agent's): these settings, not this span or its chapters.
@@ -836,7 +858,7 @@ export async function exportAndShare(app: App, projectId: string, options: Parti
   const kept = read(home).shareWatermark?.[projectId];
   const mark = live === null ? (kept === "" || kept === channels.OWN_MARK ? undefined : kept) : await nextWatermarkOf(home, live.project);
   const asked = inLanguages === undefined || (inLanguages.length === 1 && inLanguages[0] === ORIGINAL) ? undefined : inLanguages;
-  return startShare(app, projectId, { export: { options, ...(mark === undefined ? {} : { watermark: mark }) }, ...(replace ? { replace } : {}), ...(note === undefined ? {} : { note }), ...(asked === undefined ? {} : { languages: asked }) });
+  return startShare(app, projectId, { export: { options, ...(mark === undefined ? {} : { watermark: mark }) }, ...(replace && into === undefined ? { replace } : {}), ...(into === undefined ? {} : { into }), ...(note === undefined ? {} : { note }), ...(asked === undefined ? {} : { languages: asked }) });
 }
 
 /** The export settings a share sent with none (Home's Share, the farm's review task) goes with: the last Share's. */
@@ -1371,11 +1393,11 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       jobs.handOff(
         home,
         key,
-        { kind: "full", project: projectId, args: { name: live.project.name, path: chosen.path, key: fullKey, version }, part: fullKey, step: "uploading" },
+        { kind: "full", project: projectId, args: { name: live.project.name, path: chosen.path, key: fullKey, version, ...(publishSource === projectId ? {} : { sourceId: publishSource }) }, part: fullKey, step: "uploading" },
         { state: "done", step: "published", args: { published: { version, url, ...(unchanged ? { unchanged: true } : {}), ...(replaced ? { replaced: true } : {}) } } },
       );
       events.publish("review", replaced ? `v${version} is replaced on the link: ${url}` : `v${version} is on the link: ${url}`, { project: projectId, data: { url, version, ...(replaced ? { replaced: true } : {}) } });
-      void fullBehind(home, projectId, live.project.name, chosen.path, fullKey, version);
+      void fullBehind(home, projectId, live.project.name, chosen.path, fullKey, version, publishSource);
       // The notes whose fixes this version carries read as fixed on the review now, whoever asked for the share.
       markCarried(app, projectId, version, taken);
       return { url, version };
@@ -1400,13 +1422,14 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       diag.info("review", `${live.project.name}: v${latest.n} replaced in place with ${chosen.name} at ${shared.url} (no notes on it: same number, a new video)`);
       return published(latest.n, shared.url, carries, false, true);
     }
-    const before = resumed ? await publishedBefore(projectId, args.id) : null;
+    const publishSource = args.into ?? projectId;
+    const before = resumed ? await publishedBefore(publishSource, args.id) : null;
     sharing.set(projectId, "publishing");
     const answer =
       before !== null && before.reviewId !== null && before.url !== null
         ? { reviewId: before.reviewId, url: before.url, version: before.version }
         : ((await reviewMutation("reviews:publish", {
-            sourceId: projectId,
+            sourceId: publishSource,
             title: live.project.name,
             kind: "video",
             key: `${prefix}/video.mp4`,
@@ -3434,7 +3457,9 @@ export function routes(router: Router<App>): void {
       if (codes.length === 0 || codes.length !== asked.length || codes.some((code) => code !== ORIGINAL && !languages.known(code))) throw new ApiError(400, "languages: a list of the languages to share in, each once (en, es, de…)");
       inLanguages = codes;
     }
-    const started = exportAndShare(context.app, id, options, replace, undefined, watermark, inLanguages);
+    const intoInput = typeof given?.into === "string" && given.into.trim() !== "" ? given.into : undefined;
+    const into = intoInput === undefined ? undefined : (await reviewTarget(context.app.store.home, intoInput).catch((error: unknown) => { throw new ApiError(400, diag.messageOf(error)); })).sourceId;
+    const started = exportAndShare(context.app, id, options, replace, undefined, watermark, inLanguages, into);
     started.catch((error: unknown) => {
       const message = diag.messageOf(error);
       if (message === "the share was cancelled" || message === "the export was cancelled") return;

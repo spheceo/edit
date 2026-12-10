@@ -68,6 +68,45 @@ export function viewUrl(fileId: string): string {
   return `https://drive.google.com/file/d/${fileId}/view`;
 }
 
+/** A Drive folder's id from a link (`drive.google.com/drive/folders/<id>`, a shared-drive link) or given bare. */
+export function folderId(text: string): string | null {
+  const trimmed = text.trim();
+  const link = /\/folders\/([A-Za-z0-9_-]{10,200})/u.exec(trimmed)?.[1] ?? (/^[-\w]{10,200}$/u.test(trimmed) ? trimmed : null);
+  return link;
+}
+
+/** The file Edit last uploaded for `project` into `folder` with `name` (`--replace` sends new bytes to it), kept on disk so a restart remembers it. */
+const uploadedTo = new Map<string, string>();
+let uploadedHome: string | null = null;
+
+function uploadedRead(home: string): void {
+  if (uploadedHome === home) return;
+  uploadedHome = home;
+  uploadedTo.clear();
+  try {
+    for (const [key, value] of Object.entries(JSON.parse(fs.readFileSync(`${home}/drive-uploads.json`, "utf8")) as Record<string, unknown>)) if (typeof value === "string") uploadedTo.set(key, value);
+  } catch {
+    // None yet.
+  }
+}
+
+/** The Drive file a custom-folder upload replaces, if this Edit made one there before. */
+export function replaceId(home: string, project: string, folder: string, name: string): string | null {
+  uploadedRead(home);
+  return uploadedTo.get(`${project}\n${folder}\n${name}`) ?? null;
+}
+
+/** Notes the file a custom-folder upload made, for a later `--replace`. */
+export function noteUploaded(home: string, project: string, folder: string, name: string, fileId: string): void {
+  uploadedRead(home);
+  uploadedTo.set(`${project}\n${folder}\n${name}`, fileId);
+  try {
+    fs.writeFileSync(`${home}/drive-uploads.json`, JSON.stringify(Object.fromEntries(uploadedTo)));
+  } catch {
+    // Remembered for this run; written with the next one.
+  }
+}
+
 /** The file's name on Drive: the project's, without a " (subtitles)" ending. */
 export function uploadName(project: string, ext: string): string {
   let name = trim(project);

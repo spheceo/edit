@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
+import * as path from "node:path";
 
 import { createHash } from "node:crypto";
 
@@ -675,7 +676,7 @@ test("marked done on Home, a project closed lately lets its footage go; open now
     const open = await cloudProject(store, "open", Date.now() - 60_000);
     const busy = await cloudProject(store, "busy", Date.now() - 2 * hour);
     // An export of it waits in the job table.
-    fs.writeFileSync(`${store.home}/jobs.json`, JSON.stringify([{ key: `export:${busy.id}:`, kind: "export", project: busy.id, state: "waiting", args: {} }]));
+    fs.writeFileSync(`${store.home}/jobs.json`, JSON.stringify([{ key: `export:${busy.id}:`, kind: "export", project: busy.id, state: "running", args: {} }]));
     const done = new Set([closed.id, open.id, busy.id]);
     cleanCache(app, false, Date.now(), { freeBytes: 0, free: 1e12 }, done);
     expect(closed.here()).toEqual({ sound: false, block: false, original: true });
@@ -857,6 +858,7 @@ test("edit cache says what the cache holds by area and by project, each project'
     const hourAgo = (Date.now() - 3600 * 1000) / 1000;
     fs.utimesSync(`${store.home}/projects/${farm.id}.json`, hourAgo, hourAgo);
     const lately = await cloudProject(store, "lately", Date.now() - day);
+    await ledger.rebuild();
     const view = await cacheView(app);
     const of = (id: string) => view.projects.find((one) => one.id === id)!;
     expect(of(idle.id)).toMatchObject({ name: "idle", bytes: 5000, copies: 5000, state: "idle" });
@@ -1105,6 +1107,7 @@ test("cleaned copies no project uses go at any pass once two hours old; one a pr
       project.media.push({ id: "m1", name: "own.mp4", path: own, kind: "video", duration: 1, width: 2, height: 2, fps: 30, has_audio: true });
     });
     fs.utimesSync(`${store.home}/projects/${live.project.id}.json`, (Date.now() - 30 * day) / 1000, (Date.now() - 30 * day) / 1000);
+    await ledger.rebuild();
     const view = await cacheView(app);
     expect(view.projects.find((one) => one.id === "")).toMatchObject({ copies: 11_000 + 7000 });
     // Plenty of room, R2 not holding the named one: the strays go, the rest stay.
@@ -1162,6 +1165,7 @@ test("edit cache says when a done project's copies stay with another project sti
     project.media = structuredClone(store.get(done.id)!.project.media);
     await store.replace(project.id, null, project, "test");
     markOpened(store.home, project.id, Date.now() - day);
+    await ledger.rebuild();
     const view = await cacheView(app);
     const of = (id: string) => view.projects.find((one) => one.id === id)!;
     expect(of(done.id).state).toBe("done");
@@ -1337,7 +1341,7 @@ test("an original is the project's by the very name it gives it: the same bytes 
     await cleanNow(app, {}, Date.now(), async (one) => (one.includes("c".repeat(64)) || one.includes("d".repeat(64)) ? { size: one.includes("c".repeat(64)) ? 2000 : 1000 } : null));
     release();
     expect(exists([other, sound, odd])).toEqual([false, false, true]);
-    expect(exists([named, pinnedSound, freshSound, goingUp, theirs, cleanedNow])).toEqual([true, true, true, true, true, true]);
+    expect(exists([named, pinnedSound, freshSound, goingUp, theirs, cleanedNow])).toEqual([true, true, false, true, true, true]);
     // R2 holds the odd one too: it goes then.
     await cleanNow(app, {}, Date.now(), async (one) => (one.endsWith("/clip.mp4") ? { size: 10 } : null));
     expect(exists([odd, named])).toEqual([false, true]);
@@ -1500,6 +1504,26 @@ test("a media folder no project uses goes whole once nothing in it was written f
     const legacy = folder("6666666666666666", 40, { "preview.mp4": "the only copy" }, []);
     cleanCache(app, false, Date.now(), { freeBytes: 0, free: 1e12 });
     expect([fs.existsSync(up2), fs.existsSync(`${legacy}/preview.mp4`)]).toEqual([false, true]);
+  } finally {
+    cleanup();
+  }
+});
+
+
+test("a project whose only job is waiting is not held as work running, and edit cache clean lets nobody's new copies go now (#163)", async () => {
+  const { app, home, cleanup } = fixtureHome("cache-waiting-nobody");
+  const id = app.store.createAs("Waiting", "bodycam", { width: 160, height: 120, fps: 30 }).project.id;
+  const cache = app.store.cacheDir();
+  const copy = `${cache}/cloud/sound/abc123.mp3`;
+  fs.mkdirSync(path.dirname(copy), { recursive: true });
+  fs.writeFileSync(copy, "x".repeat(1000));
+  try {
+    // A waiting job is durable work to wake later, not work running now.
+    jobs.begin(home, "export", id, {});
+    jobs.wait(home, jobs.keyOf("export", id), new Error("waiting for room"));
+    const report = await cleanNow(app, {}, Date.now(), async () => ({ size: 1000 }));
+    expect(report.bytes).toBeGreaterThan(0);
+    expect(fs.existsSync(copy)).toBe(false);
   } finally {
     cleanup();
   }

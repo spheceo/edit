@@ -93,7 +93,7 @@ function cleanArgs(given: unknown): { items: { media: string; options: Record<st
  * only on this machine never go (#36). A clean, frames, a clip and a thumbnail's turn only ever go to the farm:
  * here they run as their commands always have.
  */
-export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; anywhere?: unknown; options?: unknown; watermark?: unknown; model?: unknown; effort?: unknown; budget?: unknown; clean?: unknown; frames?: unknown; clip?: unknown; thumb?: unknown }): Promise<Created> {
+export async function createTask(app: App, backend: Backend, given: { kind?: unknown; project?: unknown; instruction?: unknown; on?: unknown; anywhere?: unknown; options?: unknown; watermark?: unknown; model?: unknown; effort?: unknown; budget?: unknown; clean?: unknown; frames?: unknown; clip?: unknown; thumb?: unknown; into?: unknown }): Promise<Created> {
   const kind = given.kind;
   if (kind !== "export" && kind !== "review" && kind !== "agent" && kind !== "clean" && kind !== "frames" && kind !== "clip" && kind !== "thumb") throw bad("kind: export, review, agent, clean, frames, clip or thumb");
   if (kind === "thumb") return thumbTask(app, backend, given);
@@ -141,9 +141,12 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
     args = { ...asked };
     what = `${kind === "frames" ? "Frames" : "Clip"} ${asked.start}–${asked.end}${kind === "frames" && (asked as { every: number }).every > 1 ? ` every ${(asked as { every: number }).every}` : ""}`;
     estimates = made.madeEstimates(live.project, kind, asked);
-  } else if (given.options !== undefined) {
-    if (typeof given.options !== "object" || given.options === null || Array.isArray(given.options)) throw bad("options: an object");
-    args = { options: given.options };
+  } else {
+    if (given.options !== undefined) {
+      if (typeof given.options !== "object" || given.options === null || Array.isArray(given.options)) throw bad("options: an object");
+      args = { options: given.options };
+    }
+    if (kind === "review" && typeof given.into === "string" && given.into.trim() !== "") args = { ...args, into: given.into.trim() };
   }
   // The watermark it carries ("" none); none named: the one its next share would carry (run.ts `markOf`).
   if (kind === "export" && typeof given.watermark === "string") args = { ...args, watermark: given.watermark };

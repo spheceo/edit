@@ -31,6 +31,7 @@ function fakeCloud(refuse: () => boolean | string = () => false) {
   const r2 = new Map<string, number>();
   const versions: { n: number; meta: Record<string, unknown> }[] = [];
   const calls: string[] = [];
+  const mutations: { name: string; args: Record<string, unknown> }[] = [];
   /** Each upload by its file's name: whether a share had the line out then, and whether it was sent behind one. */
   const line: Record<string, { taken: boolean; behind: boolean }> = {};
   spies.push(
@@ -46,6 +47,7 @@ function fakeCloud(refuse: () => boolean | string = () => false) {
       return (name === "reviews:get" ? { reviewId: "r1", url: "https://review.test/r1", versions } : null) as never;
     }),
     spyOn(cloud, "mutation").mockImplementation(async (name: string, args: unknown) => {
+      mutations.push({ name, args: args as Record<string, unknown> });
       if (name === "reviews:setMeta") return null as never;
       calls.push(name);
       if (name === "reviews:publish") {
@@ -60,7 +62,7 @@ function fakeCloud(refuse: () => boolean | string = () => false) {
   );
   // The steps' own calls: the copy, the poster, the publish (describe's JSON beside the video and the full-quality file behind aren't steps).
   const steps = () => calls.filter((one) => ["upload video.mp4", "upload poster.jpg", "reviews:publish", "reviews:compress"].includes(one));
-  return { r2, versions, calls, steps, line };
+  return { r2, versions, calls, mutations, steps, line };
 }
 
 const ffmpeg = (...args: string[]) => tools.run([tools.ffmpeg(), "-v", "error", "-nostdin", "-y", ...args]);
@@ -632,4 +634,22 @@ test("a share waiting for its graphics goes on the moment the last of them lands
 test("a review-link export uses the lighter review preset, not YouTube's heavy one, whatever the dialog last chose", () => {
   const defaults = { preset: "youtube", quality: "high", loudness: null } as Parameters<typeof reviews.reviewExportOptions>[0];
   expect(reviews.reviewExportOptions(defaults, { preset: "youtube", quality: "high" })).toMatchObject({ preset: "house", quality: "balanced", loudness: -14 });
+});
+
+
+test("--into publishes the export as the target review's next version, and its full upload is written to that review", async () => {
+  const { app, id, cleanup } = await exported("share-into");
+  const { mutations } = fakeCloud();
+  try {
+    const shared = await reviews.share(app, id, null, false, "target-project");
+    expect(shared).toEqual({ url: "https://review.test/r1", version: 1 });
+    const publish = mutations.find((one) => one.name === "reviews:publish");
+    expect(publish?.args.sourceId).toBe("target-project");
+    // Its Download button's metadata belongs to the target review too, never a review of the rebuilt project.
+    for (let tries = 0; tries < 200 && !mutations.some((one) => one.name === "reviews:setMeta" && "fullKey" in (one.args.meta as Record<string, unknown>)); tries++) await Bun.sleep(10);
+    const full = mutations.find((one) => one.name === "reviews:setMeta" && "fullKey" in (one.args.meta as Record<string, unknown>));
+    expect(full?.args.sourceId).toBe("target-project");
+  } finally {
+    cleanup();
+  }
 });

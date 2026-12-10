@@ -435,7 +435,8 @@ async function reviewTask(app: App, task: Claimed, io: TaskIo): Promise<unknown>
   await bringHere(app, id);
   await needRoom(app, id, true);
   const began = Date.now() - 1_000;
-  await local(app, "POST", `/api/projects/${encodeURIComponent(id)}/share`, {});
+  const asked = parse(task.args);
+  await local(app, "POST", `/api/projects/${encodeURIComponent(id)}/share`, { ...(typeof asked.into === "string" ? { into: asked.into } : {}) });
   const cancel = () => void local(app, "POST", `/api/projects/${encodeURIComponent(id)}/share/cancel`, {}).catch(() => {});
   io.signal.addEventListener("abort", cancel, { once: true });
   try {

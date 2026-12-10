@@ -358,6 +358,8 @@ function add(totals: Totals, entry: Entry): void {
 export class Ledger {
   private entries = new Map<string, Entry>();
   private roots: Root[] = [];
+  /** The roots `entries` were built from (tests open many data folders in one process; a server has one). */
+  private builtRoots: string[] = [];
   /** When it was last built from the disks (0: never). */
   builtAt = 0;
 
@@ -369,6 +371,7 @@ export class Ledger {
   /** Every file, as last built and kept up since. */
   replace(entries: Entry[], at = Date.now()): void {
     this.entries = new Map(entries.map((entry) => [entry.path, entry]));
+    this.builtRoots = this.roots.map((root) => root.dir);
     this.builtAt = at;
   }
 
@@ -384,9 +387,10 @@ export class Ledger {
     return entries;
   }
 
-  /** Whether it keeps the files under `dir` (its roots were set for that data folder). */
-  covers(dir: string): boolean {
-    return this.builtAt > 0 && this.roots.some((root) => root.dir === dir);
+  /** Whether it keeps the files under `dir` for exactly these roots (its entries aren't another data folder's). */
+  covers(dir: string, roots: Root[] = this.roots): boolean {
+    const same = roots.length === this.builtRoots.length && roots.every((root, at) => root.dir === this.builtRoots[at]);
+    return this.builtAt > 0 && same && roots.some((root) => root.dir === dir);
   }
 
   all(): Entry[] {

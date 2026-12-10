@@ -125,7 +125,7 @@ USAGE
   edit models [--refresh] Claude Code's models (alias, id, name, efforts), Edit's default, and what
                           each project's latest turn ran on and spent; --refresh asks Claude Code now
   edit open <id|link>     Open a project in Edit's window
-  edit export <id> [<id2> …] [--review] [--on <machine> | --anywhere] [--wait[=review|full]] [--out <dir>] [--notify]
+  edit export <id> [<id2> …] [--review [--into <review>]] [--to <drive folder> [--replace]] [--on <machine> | --anywhere] [--wait[=review|full]] [--out <dir>] [--notify]
                           Export (or make a review link) on this machine. Answers its task id at once;
                           --wait follows it (a review through its full-quality upload, or =review to
                           stop at the link); --out: the file put there once it's done (fetched here when

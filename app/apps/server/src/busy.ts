@@ -35,9 +35,9 @@ export function registerProjectWork(runs: (id: string) => boolean): () => void {
 
 /**
  * Whether anything runs for edit `id` on this computer now: an agent turn, an export, a job the table holds for it
- * (an export, a share, smoothing, a watch, footage coming in, a turn a restart cut short), work under way that shows
- * on its page (progress.ts) or an effect's render. The cache's cleaner keeps such a project's
- * files whatever its state (cache_cleanup.ts).
+ * queued or running (an export, a share, smoothing, a watch, footage coming in, a turn a restart cut short), work under
+ * way that shows on its page (progress.ts) or an effect's render. One waiting in the table for room, a connection or a
+ * person isn't running. The cache's cleaner keeps such a project's files whatever its state (cache_cleanup.ts).
  */
 export function workingFor(app: App, id: string): boolean {
   return workingNow(app)(id);
@@ -47,7 +47,9 @@ export function workingFor(app: App, id: string): boolean {
 export function workingNow(app: App): (id: string) => boolean {
   const agents = app.agents as { runningProjects?: () => string[] } | undefined;
   const turns = new Set(agents?.runningProjects?.() ?? []);
-  const listed = new Set(jobs.list(app.store.home ?? null).filter(jobs.live).map((job) => job.project));
+  // Work waiting in the table for room, a connection or a person isn't running: it mustn't hold a whole project's
+  // footage here as "work running" (the cache keeps it by what is actually going now).
+  const listed = new Set(jobs.list(app.store.home ?? null).filter((job) => jobs.live(job) && job.state !== "waiting").map((job) => job.project));
   return (id) => {
     if (turns.has(id) || listed.has(id) || progress.pending(id).length > 0) return true;
     try {

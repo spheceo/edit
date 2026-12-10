@@ -192,9 +192,7 @@ export function cacheStatusLine(cache: CacheNow): string {
 }
 
 export function cleanText(done: Cleaned, project: string | null): string {
-  // A pass can free bytes outside the files it counts (the chunk cache trimmed to its budget): never "0 files" of a real freeing.
-  const files = done.files === 0 && done.bytes > 0 ? 1 : done.files;
-  const freed = `${project === null ? "Cleaned" : `${project}: let go of`} ${files} file${files === 1 ? "" : "s"}: ${size(done.bytes)} freed${done.kept === null || (done.held?.length ?? 0) > 0 ? "" : `; ${done.kept}`}`;
+  const freed = `${project === null ? "Cleaned" : `${project}: let go of`} ${done.files} file${done.files === 1 ? "" : "s"}: ${size(done.bytes)} freed${done.kept === null || (done.held?.length ?? 0) > 0 ? "" : `; ${done.kept}`}`;
   const held = heldText(done.held ?? []);
   const view = done.view;
   const room = `${size(view.free)} free on the cache's disk, Edit keeps ${size(view.keepFree)} free`;

@@ -224,7 +224,7 @@ test("a clean carried on after a restart goes on with the pass still to go of fo
     const first = { originalMediaId: "m", cleanedMediaId: "c1", name: "source.mp4" } as CleanProjectItemResult;
     const options = { only: [], keep: [], method: "auto" as const, overrides: [], range_overrides: [], custom_regions: [box] };
     // Its first pass done before the restart, a second one queued for a clip cut in meanwhile.
-    const key = leftRunning(f, id, { media: "m", reset: true, add: [box] }, { plan: { m: options }, items: [first], passes: { m: 1 }, again: ["m"] });
+    const key = leftRunning(f, id, { media: "m", reset: true, add: [box] }, { plan: { m: options }, items: [first], passes: { m: 1 }, again: ["m"], ended: [{ ticket: "a", items: [] }] });
     await jobs.resume(f.home, { clean: (job) => resumeClean(f.app, job) }, ["clean"]);
     await until(() => jobs.get(f.home, key)?.state === "done");
     expect(asked.length).toBe(1);
@@ -232,6 +232,8 @@ test("a clean carried on after a restart goes on with the pass still to go of fo
     const job = jobs.get(f.home, key)!;
     expect((job.args.items as CleanProjectItemResult[]).map((one) => one.originalMediaId)).toEqual(["m", "m"]);
     expect(job.args.done).toEqual(["m"]);
+    // How the clean before it went is still there for that one's --wait.
+    expect(job.args.ended).toEqual([{ ticket: "a", items: [] }]);
   } finally {
     f.cleanup();
   }

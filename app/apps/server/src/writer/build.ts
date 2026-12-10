@@ -776,15 +776,12 @@ function keepProgress(path: string | null, progress: Progress): void {
 }
 
 export async function buildFast(script: Script, note: string, research: Research | null, peaks: ArrayLike<number>, signal?: AbortSignal, stage: (text: string) => void = () => {}, progressAt: string | null = null, review = true, caseNames: readonly string[] = []): Promise<Built> {
-  try {
-    const done = await buildFastFrom(script, note, research, peaks, signal, stage, progressAt, review, caseNames);
-    if (progressAt !== null) fs.rmSync(progressAt, { force: true });
-    return done;
-  } catch (error) {
-    // A failed build keeps the phases it finished: retried within six hours, it starts from them rather than paying
-    // for the outline and every section again. The kept file is keyed to this exact build and expires by itself.
-    throw error;
-  }
+  // A failed build keeps the phases it finished (its progress file is removed only on success): retried within six
+  // hours, it starts from them rather than paying for the outline and every section again. The kept file is keyed to
+  // this exact build and expires by itself.
+  const done = await buildFastFrom(script, note, research, peaks, signal, stage, progressAt, review, caseNames);
+  if (progressAt !== null) fs.rmSync(progressAt, { force: true });
+  return done;
 }
 
 async function buildFastFrom(script: Script, note: string, research: Research | null, peaks: ArrayLike<number>, signal: AbortSignal | undefined, stage: (text: string) => void, progressAt: string | null, reviewEnabled: boolean, caseNames: readonly string[]): Promise<Built> {

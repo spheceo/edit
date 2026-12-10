@@ -4,13 +4,22 @@
 // a verdict never accuses the victim, and a graphic copied from another case
 // never keeps that case's people or places. Effect pages are read as source
 // (their visible strings and named settings), ordinary text clips as text;
-// people are matched against this project's cast, script, research names and
-// transcribed speech, never against a list of names guessed at here.
+// explicit victim/place declarations are evidence enough on their own, while a
+// free title-case phrase counts only when the names cached from this channel's
+// other edits positively know it as a person or place there. Everything is
+// matched against this project's cast, script, research names and transcribed
+// speech, never against a list of names guessed at here.
+
+import * as fs from "node:fs";
 
 import type { App } from "./app.ts";
+import * as cloudProjects from "./cloud_projects.ts";
+import { shownWords } from "./house_words_pass.ts";
 import type { Clip, Project } from "./model.ts";
 import * as names from "./names.ts";
+import { join } from "./paths.ts";
 import { mediaOf, trackOf } from "./project.ts";
+import { breather } from "./thread.ts";
 import type { Transcript } from "./transcribe.ts";
 
 type Issue = Record<string, unknown>;
@@ -103,7 +112,7 @@ function graphicTextClip(project: Project, clip: Clip): boolean {
   return !/^(Subtitle|Caption|Quote|Countdown|Date)\b/iu.test(name);
 }
 
-/** The text an effect carries: its quoted strings and element text, with code noise left out. */
+/** The text an effect shows or declares: the strings its code may show, its HTML's text, and the visible text of markup built in a template literal. */
 export function stringsInEffect(source: string): string[] {
   const out: string[] = [];
   const push = (raw: string) => {
@@ -119,9 +128,16 @@ export function stringsInEffect(source: string): string[] {
     if (!/\s/u.test(text) && !/[A-Z][a-z]+/u.test(text)) return;
     if (!out.includes(text)) out.push(text);
   };
-  for (const match of source.matchAll(/(["'`])((?:\\.|(?!\1)[^]){2,500})\1/gisu)) push(match[2] ?? "");
-  const withoutCode = source.replace(/<script\b[^>]*>[^]*?<\/script>/giu, " ").replace(/<style\b[^>]*>[^]*?<\/style>/giu, " ");
-  for (const match of withoutCode.matchAll(/>([^<>{}]{2,300})</gu)) push(match[1] ?? "");
+  // Person/place settings are declarations even when their key isn't itself shown; keep key and value together
+  // so explicitCandidates can tell `victim = "Name"` from an ordinary string that happens to hold a name.
+  for (const match of source.matchAll(ROLE_KEY)) push(match[0] ?? "");
+  for (const piece of shownWords(source)) push(piece);
+  // shownWords reads one-line literals; a graphic's markup is often one multi-line template literal.
+  // Only markup-shaped templates count here, so configuration text in an ordinary multi-line string doesn't.
+  for (const match of source.matchAll(/`([^`]*<[A-Za-z][^`]*)`/gsu)) {
+    const markup = match[1] ?? "";
+    for (const piece of markup.replace(/<script\b[^>]*>[^]*?<\/script>/giu, " ").replace(/<style\b[^>]*>[^]*?<\/style>/giu, " ").split(/<[^>]+>/gu)) push(piece);
+  }
   return out;
 }
 
@@ -201,35 +217,169 @@ function cleanCandidate(raw: string): string {
     .trim();
 }
 
-/** Person/place-looking names a graphic declares or shows. */
-export function properCandidates(text: string): string[] {
+/** Names in an explicit person/place setting or labelled line. */
+function explicitCandidates(text: string): string[] {
   const out: string[] = [];
-  const add = (raw: string, requireTwoWords: boolean) => {
+  const add = (raw: string) => {
     const candidate = cleanCandidate(raw);
-    const key = comparable(candidate).trim();
-    if (candidate.length < 2 || key === "" || NOT_PEOPLE.has(key)) return;
-    if (requireTwoWords && candidate.split(/\s+/u).length < 2) return;
+    if (candidate.length < 2 || comparable(candidate).trim() === "" || NOT_PEOPLE.has(comparable(candidate).trim())) return;
     if (!out.some((one) => comparable(one) === comparable(candidate))) out.push(candidate);
   };
-  for (const match of text.matchAll(ROLE_KEY)) add(match[2] ?? "", false);
-  for (const match of text.matchAll(LABELLED)) add(match[1] ?? "", false);
-  for (const match of text.matchAll(PROPER)) add(match[0] ?? "", true);
+  for (const match of text.matchAll(ROLE_KEY)) add(match[2] ?? "");
+  for (const match of text.matchAll(LABELLED)) add(match[1] ?? "");
   return out;
 }
 
+/** Capitalized multi-word proper names with no role or label saying what they are. */
+function freeProperCandidates(text: string): string[] {
+  const out: string[] = [];
+  for (const match of text.matchAll(PROPER)) {
+    const candidate = cleanCandidate(match[0] ?? "");
+    const key = comparable(candidate).trim();
+    if (candidate.length < 2 || key === "" || NOT_PEOPLE.has(key)) continue;
+    if (candidate.split(/\s+/u).length < 2) continue;
+    if (!out.some((one) => comparable(one) === comparable(candidate))) out.push(candidate);
+  }
+  return out;
+}
+
+/** Person/place-looking names a graphic declares or shows (explicit and free together; kept for tests and callers that need extraction alone). */
+export function properCandidates(text: string): string[] {
+  const out = explicitCandidates(text);
+  for (const candidate of freeProperCandidates(text)) if (!out.some((one) => comparable(one) === comparable(candidate))) out.push(candidate);
+  return out;
+}
+
+/** How long another channel edit's names are trusted before they are read again. */
+const FOREIGN_NAMES_MS = 5 * 60 * 1000;
+/** As channel_uses reads: the channel's newest other edits. */
+const FOREIGN_NAME_PROJECTS = 15;
+
+interface ForeignNames {
+  at: number;
+  names: Set<string>;
+  loading: Promise<void> | null;
+}
+
+const foreignNames = new Map<string, ForeignNames>();
+
+/** The cache key a name is kept under: its comparable form without the edge spaces. */
+function nameKey(text: string): string {
+  return comparable(text).trim();
+}
+
+function addPerson(namesOut: Set<string>, raw: string): void {
+  const name = cleanName(raw);
+  const key = nameKey(name);
+  if (name.length >= 2 && key !== "") namesOut.add(key);
+}
+
+function addProjectNames(namesOut: Set<string>, project: Project): void {
+  for (const person of project.people ?? []) {
+    addPerson(namesOut, person.name);
+    if (person.label !== undefined) addPerson(namesOut, person.label);
+    for (const name of person.names ?? []) addPerson(namesOut, name);
+  }
+}
+
+/** A project's research-name cache, read asynchronously; the same small file `names.known` reads for the current project. */
+async function researchNames(app: App, projectId: string): Promise<string[]> {
+  try {
+    const value = JSON.parse(await fs.promises.readFile(join(app.store.home, "research", projectId, "names.json"), "utf8")) as { names?: unknown };
+    return Array.isArray(value.names) ? value.names.filter((name): name is string => typeof name === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** A local project file read without opening or locking it in the store. */
+async function localProject(app: App, projectId: string): Promise<Project | null> {
+  try {
+    return JSON.parse(await fs.promises.readFile(join(app.store.home, "projects", `${projectId}.json`), "utf8")) as Project;
+  } catch {
+    return null;
+  }
+}
+
+async function buildForeignNames(app: App, self: Project): Promise<Set<string>> {
+  const channel = self.channel ?? "";
+  const found = new Map<string, number>();
+  for (const one of app.store.visible()) {
+    if (one.channel === channel && one.id !== self.id && one.dev !== true && one.problem === undefined) found.set(one.id, one.modified_ms);
+  }
+  const cloud = await cloudProjects.channelProjects(app, channel).catch(() => null);
+  for (const one of cloud ?? []) if (one.id !== self.id && !found.has(one.id)) found.set(one.id, one.updatedAt);
+  const local = new Set(app.store.visible().map((one) => one.id));
+  const namesOut = new Set<string>();
+  const breathe = breather();
+  for (const [id] of [...found].sort((a, b) => b[1] - a[1]).slice(0, FOREIGN_NAME_PROJECTS)) {
+    const other = local.has(id) ? await localProject(app, id) : ((await cloudProjects.cloudBody(id).catch(() => null))?.project ?? null);
+    if (other !== null) addProjectNames(namesOut, other);
+    for (const name of await researchNames(app, id)) addPerson(namesOut, name);
+    await breathe();
+  }
+  return namesOut;
+}
+
 /**
- * Graphic text or settings naming people/places this video never does. The
- * signal is deliberately narrow: a role/place setting (`victim = …`,
- * `location: …`), a labelled line, or a capitalized multi-word proper name,
- * absent word-for-word from the cast, script, research names/articles and
- * cached speech. That catches copied case content without flagging ordinary
- * words, font names, or one-word exclamations.
+ * Refreshes the per-channel cache of people and research names in the channel's other edits. Reads are asynchronous,
+ * one project at a time with a breather, and cached for minutes; the synchronous audit only ever uses the cache.
  */
-export function foreignGraphicIssues(project: Project, effectPage: EffectPage, app: App | null = null, heard: Map<string, Transcript> | null = null): Issue[] {
+export async function warmForeignNames(app: App, project: Project): Promise<void> {
+  const channel = project.channel ?? "";
+  if (channel === "") return;
+  const now = Date.now();
+  const cached = foreignNames.get(channel);
+  if (cached !== undefined && cached.loading !== null) return cached.loading;
+  if (cached !== undefined && now - cached.at < FOREIGN_NAMES_MS) return;
+  const loading = buildForeignNames(app, project)
+    .then((namesOut) => {
+      foreignNames.set(channel, { at: Date.now(), names: namesOut, loading: null });
+    })
+    .catch(() => {
+      // A cloud or file failure never turns the audit off or into a crash: the names already cached stand, else no free names are flagged.
+      foreignNames.set(channel, { at: Date.now(), names: cached?.names ?? new Set(), loading: null });
+    });
+  foreignNames.set(channel, { at: cached?.at ?? 0, names: cached?.names ?? new Set(), loading });
+  await loading;
+}
+
+/** The fresh cache for this project's channel; empty when none has been built yet (free proper names are then never flagged). */
+function cachedForeignNames(app: App | null, project: Project): Set<string> {
+  if (app === null || project.channel === undefined || project.channel === "") return new Set();
+  const cached = foreignNames.get(project.channel);
+  if (cached === undefined || Date.now() - cached.at >= FOREIGN_NAMES_MS) return new Set();
+  return cached.names;
+}
+
+/**
+ * Graphic text or settings naming people/places this video never does. Explicit role/place settings and labelled
+ * lines are evidence enough on their own. A free capitalized proper name is flagged only when it is exactly one the
+ * channel's other edits name (a cast/person name or a cached research name), so ordinary title-case phrases such as
+ * "First Degree Murder" or "Life Without Parole" are never treated as people. `foreignNames` is the roster in tests;
+ * production reads the per-channel cache `warmForeignNames` builds.
+ */
+export function foreignGraphicIssues(
+  project: Project,
+  effectPage: EffectPage,
+  app: App | null = null,
+  heard: Map<string, Transcript> | null = null,
+  foreignRoster: Iterable<string> | null = null,
+): Issue[] {
   const own = evidence(project, app, heard);
+  const rosterNames = foreignRoster === null ? [...cachedForeignNames(app, project)] : [...foreignRoster];
+  const roster = new Set(rosterNames.map((name) => nameKey(name)));
   const issues: Issue[] = [];
   for (const item of graphicTexts(project, effectPage)) {
-    const foreign = properCandidates(item.text).filter((candidate) => !present(candidate, own));
+    const foreign: string[] = [];
+    const add = (candidate: string) => {
+      if (!foreign.some((one) => comparable(one) === comparable(candidate))) foreign.push(candidate);
+    };
+    for (const candidate of explicitCandidates(item.text)) if (!present(candidate, own)) add(candidate);
+    for (const candidate of freeProperCandidates(item.text)) {
+      if (!roster.has(nameKey(candidate)) || present(candidate, own)) continue;
+      add(candidate);
+    }
     if (foreign.length === 0) continue;
     const shown = foreign.slice(0, 5);
     issues.push({

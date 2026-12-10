@@ -2731,6 +2731,8 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   await breathe();
   const levels = footageLevels.issues(app, project);
   await breathe();
+  await contentAudit.warmForeignNames(app, project);
+  await breathe();
   const content = contentAudit.contentIssues(project, (effect) => effectPage(app, project.id, effect), app, heard) as Json[];
   await breathe();
   const beds = musicAudit.musicBedIssues(project) as Json[];

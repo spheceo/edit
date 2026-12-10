@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 
-import { chargeWordingIssues, foreignGraphicIssues, properCandidates, stringsInEffect } from "../src/content_audit.ts";
+import { chargeWordingIssues, foreignGraphicIssues, properCandidates, stringsInEffect, warmForeignNames } from "../src/content_audit.ts";
 import { musicMissingIssues, musicPassages, musicRestartIssues } from "../src/music_audit.ts";
 import { clip, media, project } from "./helpers/model.ts";
+import { fixtureHome, write } from "./helpers/home.ts";
 
 const noPage = () => null;
 
@@ -61,6 +62,45 @@ test("candidate extraction leaves ordinary interface words and font names alone"
   expect(stringsInEffect(`<h1>File Viewer</h1><script>fontFamily="Geist Mono"; victim="Mary Smith"</script>`)).toContain("File Viewer");
   const found = properCandidates(`Victim: Mary Smith\nFile Viewer\nGeist Mono`);
   expect(found).toEqual(["Mary Smith"]);
+});
+
+test("a free proper name is flagged only when another same-channel project names it", async () => {
+  const fixture = fixtureHome("content-foreign-roster");
+  try {
+    const channel = "foreign-cache-test";
+    const otherId = fixture.store.create("Another case", { width: 1920, height: 1080, fps: 30 }).project.id;
+    await fixture.store.update(otherId, "test", (other) => {
+      other.channel = channel;
+      other.people = [{ id: "p1", name: "John Ruetten", label: "John:", role: "victim", color: "#e57e00" }];
+    });
+    write(`${fixture.home}/research/${otherId}/names.json`, JSON.stringify({ names: ["Van Nuys"] }));
+
+    const p = project("foreign-roster");
+    p.channel = channel;
+    p.people = [{ id: "p1", name: "Stephanie Lazarus", label: "Stephanie:", role: "suspect", color: "#ffff00" }];
+    p.media.push(media({ id: "m1", name: "charges-card", path: "/x.png", kind: "video", duration: 8, effect: "charges-card" }));
+    p.clips.push(clip({ id: "g", type: "video", track: "v2", start: 0, duration: 240, media: "m1" }));
+    const page = () => `<script>
+      const title = "John Ruetten";
+      const town = "Van Nuys";
+      const own = "Stephanie Lazarus";
+      const charge = "Convicted of First Degree Murder";
+      const penalty = "Life Without Parole";
+    </script>`;
+
+    // With no other-project roster, none of these free title-case phrases is a foreign-name finding.
+    expect(foreignGraphicIssues(p, page, null, null, [])).toEqual([]);
+    await warmForeignNames(fixture.app, p);
+    const issues = foreignGraphicIssues(p, page, fixture.app);
+    expect(issues.length).toBe(1);
+    expect(issues[0]!.names).toContain("John Ruetten");
+    expect(issues[0]!.names).toContain("Van Nuys");
+    expect(issues[0]!.names).not.toContain("Stephanie Lazarus");
+    expect(issues[0]!.names).not.toContain("First Degree Murder");
+    expect(issues[0]!.names).not.toContain("Life Without Parole");
+  } finally {
+    fixture.cleanup();
+  }
 });
 
 function musicProject() {

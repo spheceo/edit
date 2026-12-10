@@ -1139,6 +1139,13 @@ function queueClean(app: App, projectId: string, args: CleanProjectArgs, ticket:
   return true;
 }
 
+/** How the cleans that ended under `job`'s row went, oldest first (a row from an Edit before Dec 10 has its one `previous`). */
+function endedOf(job: jobs.Job | undefined): Record<string, unknown>[] {
+  if (Array.isArray(job?.args.ended)) return job!.args.ended as Record<string, unknown>[];
+  const previous = job?.args.previous;
+  return previous !== null && typeof previous === "object" && typeof (previous as Record<string, unknown>).ticket === "string" ? [previous as Record<string, unknown>] : [];
+}
+
 /**
  * Starts the next clean waiting behind the project's one just ended, in order. The queue rides in the job row's args,
  * so a restart keeps it; the run taking it carries the rest into its own row as it begins.
@@ -1158,9 +1165,8 @@ export function drainCleanQueue(app: App, projectId: string): void {
     ...(job.state === "failed" ? { state: "failed", error: job.error ?? "the clean failed" } : {}),
   }] : [];
   const ended = (records: readonly Record<string, unknown>[]) => records.filter((one, index, all) => all.findIndex((other) => other.ticket === one.ticket) === index).slice(-8);
-  // A row from an Edit before Dec 10 has its one `previous` instead (a queued clean it crossed off, or the run before).
-  const before = Array.isArray(job?.args.ended) ? (job!.args.ended as Record<string, unknown>[]) : job?.args.previous !== null && typeof job?.args.previous === "object" && typeof (job.args.previous as Record<string, unknown>).ticket === "string" ? [job.args.previous as Record<string, unknown>] : [];
-  const previous = ended([...before, ...own]);
+  // An older Edit's crossed-off one (`skipped`) is newer than the row's own run.
+  const previous = ended(job?.args.ended === undefined && job?.args.skipped === true ? [...own, ...endedOf(job)] : [...endedOf(job), ...own]);
   // One that ends without taking the row (nothing left to clean, or refused before it began) is crossed off with why,
   // and the one behind it starts: never a queue left standing behind a row no run will end again.
   const skip = (why: string | null) => {
@@ -1230,7 +1236,8 @@ export function resumeHere(app: App, job: jobs.Job): void {
   };
   const key = job.key;
   const queued = Array.isArray(queue) ? (queue as QueuedClean[]) : [];
-  void cleanProjectMedia(app, job.project, asked, undefined, ticket, carried, queued).catch((error: unknown) => {
+  // Carried on with how the cleans before it went, so each `--wait` still reading finds its own across the restart.
+  void cleanProjectMedia(app, job.project, asked, undefined, ticket, carried, queued, endedOf(job)).catch((error: unknown) => {
     diag.warn("clean", `${job.project}: carrying on its clean: ${diag.messageOf(error)}`);
     // Ended before its run took the row over: never left running under its ticket, `--wait` polling it for good.
     const row = jobs.get(app.store.home, key);
@@ -1282,7 +1289,7 @@ export async function cleanProjectMedia(
     app.store.home,
     "clean",
     projectId,
-    { files: targets.length, ticket, run: runId, ...(ticket ? { request: args, plan, items: carried?.items ?? [], done, passes: Object.fromEntries(passes), again, queue: [...queued], ...(endedBefore.length > 0 ? { ended: [...endedBefore], previous: endedBefore.at(-1) } : {}) } : {}) },
+    { files: targets.length, ticket, run: runId, ...(ticket ? { request: args, plan, items: carried?.items ?? [], done, passes: Object.fromEntries(passes), again, queue: [...queued], ...(endedBefore.length > 0 ? { ended: [...endedBefore], previous: endedBefore.at(-1) } : {}) } : {}) }, // `previous`: the newest only, all an `edit clean --wait` from before Dec 10 reads
     "",
     `cleaning ${targets.length} file${targets.length === 1 ? "" : "s"}`,
   );

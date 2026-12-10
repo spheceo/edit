@@ -379,12 +379,27 @@ pub fn desktop_window_of(name: String) -> Option<DrawnWindow> {
 }
 
 /// The laid-out size [width, height] of `text` in Geist at `px`, as the
-/// renderer lays it out (the desktop profile's Notepad lines).
+/// renderer lays it out (the desktop profile's Notepad lines); `tracking` and
+/// `max_width` as a text clip's style has them (a translation's words).
 #[napi(ts_return_type = "[number, number]")]
-pub fn text_block(text: String, px: f64, weight: u32, line_height: f64) -> napi::Result<Vec<f64>> {
+pub fn text_block(
+    text: String,
+    px: f64,
+    weight: u32,
+    line_height: f64,
+    tracking: Option<f64>,
+    max_width: Option<f64>,
+) -> napi::Result<Vec<f64>> {
     crate::sync("measuring text", || {
         let weight = u16::try_from(weight).map_err(|_| format!("weight {weight} is too big"))?;
-        let (width, height) = edit_engine::desktop::text_block(&text, px, weight, line_height);
+        let (width, height) = edit_engine::desktop::text_block_wrapped(
+            &text,
+            px,
+            weight,
+            line_height,
+            tracking.unwrap_or(0.0),
+            max_width,
+        );
         Ok(vec![width, height])
     })
 }

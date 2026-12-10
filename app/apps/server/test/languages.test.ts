@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { inLanguage, saysNow, untranslated } from "@edit/types/languages";
 
-import { madeOf, oneLabelEach, pathIn, playedTo, shiftFor, spread, titleOf, tooWide } from "../src/languages.ts";
+import { inFrame, madeOf, oneLabelEach, pathIn, playedTo, shiftFor, spread, titleOf, tooWide } from "../src/languages.ts";
 import type { Clip, Media, Project } from "../src/model.ts";
 import { newProject } from "../src/project.ts";
 import { metaKeys } from "../../relay/src/db/ports/review-store.ts";
@@ -131,6 +131,24 @@ test("a typed note's line starts where its English did: a left-aligned text, pla
   expect(shown.transform.x).toBe(382);
   expect(shown.keyframes.x.map((key) => key.value)).toEqual([832, 382]);
   expect((project.clips[0] as Clip & { transform: { x: number } }).transform.x).toBe(350);
+});
+
+test("a text set to no side is centred and grows both ways; a box that would cross the frame's side comes back in, as near as its English came", () => {
+  // Rookie Cop's countdown: no align (centred), 28 px Geist in a box, near the frame's left.
+  const countdown = { id: "c1", type: "text", start: 0, duration: 30, text: "SUSPECT INTERROGATION STARTS IN  00:02", style: { font: "Geist", size: 28, weight: 700, line_height: 1.15, background: { pad_x: 14 } }, transform: { x: -563, y: -462, scale: 1, rotation: 0 } } as unknown as Clip;
+  const measure = (text: string) => text.length * 16;
+  // Not knowing the frame, it stays centred.
+  expect(shiftFor(countdown, "EL INTERROGATORIO DEL SOSPECHOSO EMPIEZA EN  00:02", measure)).toBe(0);
+  // Its box (608 wide, from -881 to -245) sits well to the left: it keeps its left edge, longer or shorter.
+  expect(shiftFor(countdown, "EL INTERROGATORIO DEL SOSPECHOSO EMPIEZA EN  00:02", measure, 1920)).toBe(96);
+  expect(shiftFor(countdown, "VERHÖR DES VERDÄCHTIGEN IN  00:02", measure, 1920)).toBe(-40);
+  // A centred subtitle in the middle grows both ways.
+  const subtitle = { ...countdown, transform: { x: 0, y: 400, scale: 1, rotation: 0 } } as unknown as Clip;
+  expect(shiftFor(subtitle, "EL INTERROGATORIO DEL SOSPECHOSO EMPIEZA EN  00:02", measure, 1920)).toBe(0);
+  // A box hugging the side in English (8 px) keeps that 8 px; one wider than the frame is centred between the margins.
+  const tight = countdown as unknown as { transform: { x: number }; style: { background?: object } } & Clip;
+  expect(inFrame({ ...tight, transform: { ...tight.transform, x: -644 } } as never, 588, 700, 0, 1920)).toBe(56);
+  expect(inFrame({ ...tight, transform: { ...tight.transform, x: -563 } } as never, 608, 1950, 0, 1920)).toBe(563);
 });
 
 test("an earlier video is exported only as far as what's played of it reaches, down the line", () => {

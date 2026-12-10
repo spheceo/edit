@@ -156,6 +156,7 @@ async function translateNow(app: App, id: string, code: string, signal?: AbortSi
 
   const words = await diag.timeAsync("languages", `translate ${texts.length} on-screen words into ${code}`, () => onScreen(code, texts, signal, labelsIn(project, code)));
   report.texts = await keep(app, id, code, words);
+  await fitted(app, id, code, signal);
   await placed(app, id, code);
   report.windows = await keep(app, id, code, await diag.timeAsync("languages", `draw desktop windows in ${code}`, () => windows(app, project, code, signal)));
   report.effects = await keep(app, id, code, await diag.timeAsync("languages", `coded effects in ${code}`, () => codedEffects(app, project, code, report.left, signal)));
@@ -220,23 +221,21 @@ function rules(code: string): string {
 /** How much wider than its English a typed note may come out: its window is drawn around the English (Dec 9, "Un hombre acosando a los vecinos" ran out of Notepad). */
 const WIDER = 1.02;
 
+/** A text clip's words as wide as the renderer lays them out, before its scale: its tracking and its `max_width` wrap count. */
+function widthOf(text: string, clip: TextClip): number {
+  const { size, weight, line_height, tracking, max_width } = clip.style;
+  return native().textBlock(text, size, weight, line_height, tracking, max_width)[0];
+}
+
 /**
  * Typed notes (left- or right-aligned Geist lines starting "- ", as `shiftFor` measures) that came out wider than their
- * window, translated once more to fit; kept only if narrower. The window is as wide as the widest English note on
- * screen with it, so a note with room to grow keeps its words (asking every note that grew to shrink cut "Sección de
- * Víctimas Especiales" to "Secc. Víct. Especiales").
+ * window, translated again to fit, up to three times, each answer kept if it's narrower. The window is as wide as the
+ * widest English note on screen with it, so a note with room to grow keeps its words (asking every note that grew to
+ * shrink cut "Sección de Víctimas Especiales" to "Secc. Víct. Especiales"). Dec 10: one go, an answer kept when it was
+ * narrower before its scale but still wider after, left Rookie Cop's "Forderung oder Annahme von Bestechung" and "baja
+ * en condiciones no honorables" over Notepad's edge.
  */
 async function tighter(code: string, clips: Clip[], answers: Map<string, { text: string; label?: string }>, signal?: AbortSignal): Promise<void> {
-  const measure = (text: string, clip: Extract<Clip, { type: "text" }>) => native().textBlock(text, clip.style.size, clip.style.weight, clip.style.line_height)[0];
-  const wide = tooWide(clips, answers, measure);
-  if (wide.size === 0) return;
-  const keys = [...wide.keys()];
-  // Its characters scaled down by how much too wide it is.
-  const items = keys.map((key, n) => {
-    const { clip, english, now } = wide.get(key)!;
-    const yours = answers.get(key)!.text;
-    return { n, english: clip.text, yours, at_most_characters: Math.floor((yours.length * english * WIDER) / now) };
-  });
   const system = [
     rules(code),
     "",
@@ -245,29 +244,66 @@ async function tighter(code: string, clips: Clip[], answers: Map<string, { text:
     "Answer every item by its `n`, with `text`.",
   ].join("\n");
   const schema = { type: "object", properties: { items: { type: "array", items: { type: "object", properties: { n: { type: "integer" }, text: { type: "string" } }, required: ["n", "text"] } } }, required: ["items"] };
-  const answer = await claude.structured(claude.OPUS, system, schema, JSON.stringify({ items }), signal, `Claude opus fitting typed notes in ${code}`).catch((error: unknown) => {
-    if (signal?.aborted === true) throw error;
-    diag.warn("languages", `fitting ${wide.size} typed notes in ${code}: ${diag.messageOf(error)}`);
-    return { items: [] };
-  });
-  let fitted = 0;
-  for (const item of (answer.items ?? []) as { n?: number; text?: string }[]) {
-    const key = typeof item.n === "number" ? keys[item.n] : undefined;
-    if (key === undefined || typeof item.text !== "string" || item.text.trim() === "") continue;
-    const one = wide.get(key)!;
-    if (measure(item.text, one.clip) >= one.now) continue;
-    answers.set(key, { ...answers.get(key)!, text: item.text });
-    fitted += 1;
+  for (let round = 1; round <= 3; round++) {
+    const wide = tooWide(clips, answers, widthOf);
+    if (wide.size === 0) return;
+    const keys = [...wide.keys()];
+    // Its characters scaled down by how much too wide it is.
+    const items = keys.map((key, n) => {
+      const { clip, english, now } = wide.get(key)!;
+      const yours = answers.get(key)!.text;
+      return { n, english: clip.text, yours, at_most_characters: Math.floor((yours.length * english * WIDER) / now) };
+    });
+    const answer = await claude.structured(claude.OPUS, system, schema, JSON.stringify({ items }), signal, `Claude opus fitting typed notes in ${code}`).catch((error: unknown) => {
+      if (signal?.aborted === true) throw error;
+      diag.warn("languages", `fitting ${wide.size} typed notes in ${code}: ${diag.messageOf(error)}`);
+      return { items: [] };
+    });
+    let narrower = 0;
+    for (const item of (answer.items ?? []) as { n?: number; text?: string }[]) {
+      const key = typeof item.n === "number" ? keys[item.n] : undefined;
+      if (key === undefined || typeof item.text !== "string" || item.text.trim() === "") continue;
+      const one = wide.get(key)!;
+      if (widthOf(item.text, one.clip) * one.clip.transform.scale >= one.now) continue;
+      answers.set(key, { ...answers.get(key)!, text: item.text });
+      narrower += 1;
+    }
+    diag.info("languages", `${narrower} of ${wide.size} typed notes wider than their window in ${code} said shorter (round ${round})`);
+    if (narrower === 0) break;
   }
-  diag.info("languages", `${fitted} of ${wide.size} typed notes wider than their English in ${code} said shorter`);
+  const left = tooWide(clips, answers, widthOf);
+  if (left.size > 0) diag.warn("languages", `${left.size} typed note(s) still wider than their window in ${code}: ${[...left.keys()].map((key) => JSON.stringify(answers.get(key)!.text)).join(", ")}`);
+}
+
+/** Typed notes kept in `code` still wider than their window (made before `tighter` fitted them to it, or a hand-set one aside): fitted now. */
+async function fitted(app: App, id: string, code: string, signal?: AbortSignal): Promise<void> {
+  const live = app.store.get(id)?.project;
+  if (live === undefined) return;
+  const kept = live.languages?.[code]?.clips ?? {};
+  const clips = live.clips.filter((clip) => clip.type === "text" && upToDate(clip, kept[clip.id]) && kept[clip.id]!.text !== undefined && kept[clip.id]!.own !== true);
+  const answers = new Map(clips.map((clip) => [saysNow(clip)!, { text: kept[clip.id]!.text! }]));
+  const before = new Map([...answers].map(([key, said]) => [key, said.text]));
+  await tighter(code, clips, answers, signal);
+  const changed = new Map([...answers].filter(([key, said]) => before.get(key) !== said.text).map(([key, said]) => [key, said.text]));
+  if (changed.size === 0) return;
+  await app.store.update(id, "agent", (project) => {
+    for (const clip of project.clips) {
+      const entry = project.languages?.[code]?.clips[clip.id];
+      if (clip.type !== "text" || entry === undefined || entry.own === true || !upToDate(clip, entry)) continue;
+      const text = changed.get(entry.from);
+      if (text === undefined) continue;
+      entry.text = text;
+      if (clip.word_times !== undefined && clip.word_times.length > 0) entry.word_times = spread(clip.word_times, text);
+    }
+  });
 }
 
 /** The typed notes in `answers` wider than their window (see `tighter`), by their words: the window's width and theirs. */
-export function tooWide(clips: Clip[], answers: Map<string, { text: string }>, measure: (text: string, clip: Extract<Clip, { type: "text" }>) => number): Map<string, { clip: Extract<Clip, { type: "text" }>; english: number; now: number }> {
+export function tooWide(clips: Clip[], answers: Map<string, { text: string }>, measure: (text: string, clip: TextClip) => number): Map<string, { clip: TextClip; english: number; now: number }> {
   // Only notes: a title or a date card has the room it needs.
-  const notes = clips.filter((clip): clip is Extract<Clip, { type: "text" }> => clip.type === "text" && clip.style.align !== "center" && clip.style.font === "Geist" && clip.text.trimStart().startsWith("- "));
+  const notes = clips.filter((clip): clip is TextClip => clip.type === "text" && (clip.style.align ?? "center") !== "center" && clip.style.font === "Geist" && clip.text.trimStart().startsWith("- "));
   const widths = new Map(notes.map((clip) => [clip.id, measure(clip.text, clip) * clip.transform.scale]));
-  const wide = new Map<string, { clip: Extract<Clip, { type: "text" }>; english: number; now: number }>();
+  const wide = new Map<string, { clip: TextClip; english: number; now: number }>();
   for (const clip of notes) {
     const key = saysNow(clip)!;
     const said = answers.get(key);
@@ -377,7 +413,7 @@ export function oneLabelEach(clips: Clip[], answers: Map<string, { label?: strin
   return one;
 }
 
-/** Every text kept in `code` placed as `shiftFor` says (one made before it was, or one whose clip moved its style since). */
+/** Every text kept in `code` placed as `shiftFor` says, inside the frame (one made before it was, or one whose clip moved its style since). */
 async function placed(app: App, id: string, code: string): Promise<void> {
   const live = app.store.get(id)?.project;
   const kept = live?.languages?.[code]?.clips ?? {};
@@ -385,7 +421,7 @@ async function placed(app: App, id: string, code: string): Promise<void> {
   for (const clip of live?.clips ?? []) {
     const entry = kept[clip.id];
     if (clip.type !== "text" || !upToDate(clip, entry) || entry.text === undefined) continue;
-    const shift = shiftFor(clip, entry.text);
+    const shift = shiftFor(clip, entry.text, widthOf, live!.settings.width);
     if (shift !== (entry.shift ?? 0)) moves.set(clip.id, shift);
   }
   if (moves.size === 0) return;
@@ -400,17 +436,59 @@ async function placed(app: App, id: string, code: string): Promise<void> {
   });
 }
 
+/** How near a frame's side a translation's box may come: as near as its English came, and at least this many pixels. */
+const EDGE = 24;
+
 /**
  * How far a left- (or right-) aligned text moves along x so its new words start (or end) where its own did: a text is
  * placed by its middle, so typed notes' dashes stood in a column in English and wandered in Spanish (Dec 9, "Cops
- * Discover Fellow Officer…"). Measured as the renderer lays Geist out; another font isn't measured, and stays put.
+ * Discover Fellow Officer…"). A text set to neither is centred: given the `frame`'s width, one placed well to a side (a
+ * countdown in the top left, a lower third) keeps that side's edge and a middle one stays (Dec 10: centred texts were
+ * taken for right-aligned and Rookie Cop's "EL INTERROGATORIO DEL SOSPECHOSO EMPIEZA EN" grew off the frame's left),
+ * and a box that would still cross a side its English kept off is moved back in (`inFrame`). Measured as the renderer
+ * lays Geist out, wrapped at its `max_width`; another font isn't measured, and stays put.
  */
-export function shiftFor(clip: Clip, words: string, measure = (text: string, px: number, weight: number, height: number) => native().textBlock(text, px, weight, height)[0]): number {
-  if (clip.type !== "text" || clip.style.align === "center" || clip.style.font !== "Geist") return 0;
-  const { size, weight, line_height } = clip.style;
-  const grew = measure(words, size, weight, line_height) - measure(clip.text, size, weight, line_height);
-  const shift = (grew * clip.transform.scale) / 2;
-  return round((clip.style.align === "left" ? shift : -shift) * 10) / 10;
+export function shiftFor(clip: Clip, words: string, measure: (text: string, clip: TextClip) => number = widthOf, frame?: number): number {
+  if (clip.type !== "text" || clip.style.font !== "Geist") return 0;
+  const english = measure(clip.text, clip) * clip.transform.scale;
+  const now = measure(words, clip) * clip.transform.scale;
+  const set = clip.style.align ?? "center";
+  const side = set !== "center" || frame === undefined ? set : sideOf(clip, english, frame);
+  const grew = (now - english) / 2;
+  const shift = side === "center" ? 0 : side === "left" ? grew : -grew;
+  return round((frame === undefined ? shift : inFrame(clip, english, now, shift, frame)) * 10) / 10;
+}
+
+/** The side a centred text's box (`english` wide) sits well toward in a frame `frame` wide: one side's gap under a third of the other's. */
+function sideOf(clip: TextClip, english: number, frame: number): "left" | "right" | "center" {
+  const { left, right } = gaps(clip, english, frame);
+  return left * 3 < right ? "left" : right * 3 < left ? "right" : "center";
+}
+
+/** The gaps between a text's box (`english` wide, its background's padding besides) and the frame's sides, where it rests. */
+function gaps(clip: TextClip, english: number, frame: number): { x: number; pad: number; left: number; right: number } {
+  const pad = (clip.style.background?.pad_x ?? 0) * clip.transform.scale;
+  // Where it rests: its last key on x when it moves.
+  const x = clip.keyframes?.x?.at(-1)?.value ?? clip.transform.x;
+  return { x, pad, left: x - english / 2 - pad + frame / 2, right: frame / 2 - x - english / 2 - pad };
+}
+
+/**
+ * `shift` moved just enough that a box `now` pixels wide (its background's padding besides) stays inside a frame
+ * `frame` pixels wide, as near each side as its English box (`english` wide) came, or `EDGE`: Rookie Cop's "MIT
+ * FESTNAHME ODER GEFÄNGNIS BEDROHT" ran off the left. Too wide for the frame, it's centred between those margins.
+ */
+export function inFrame(clip: TextClip, english: number, now: number, shift: number, frame: number): number {
+  const { x, pad, ...gap } = gaps(clip, english, frame);
+  const half = frame / 2;
+  const left = Math.min(Math.max(gap.left, 0), EDGE);
+  const right = Math.min(Math.max(gap.right, 0), EDGE);
+  const reach = now / 2 + pad;
+  if (2 * reach > frame - left - right) return (left - right) / 2 - x;
+  const middle = x + shift;
+  if (middle - reach < left - half) return left - half + reach - x;
+  if (middle + reach > half - right) return half - right - reach - x;
+  return shift;
 }
 
 /** The desktop windows' frames on the timeline not yet drawn in `code`: each window's words translated, its frame drawn with them, as entries by clip id. */
@@ -786,6 +864,7 @@ export function spread(times: number[], words: string): number[] {
   });
 }
 
+type TextClip = Extract<Clip, { type: "text" }>;
 type Line = { cutIn: number; clip: Extract<Clip, { type: "audio" }>; text: string };
 type Spoken = { cutIn: number; clip: string; entry: InLanguage } | { left: string };
 

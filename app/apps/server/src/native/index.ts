@@ -432,7 +432,7 @@ export interface Native {
    * `text_block` (edit_render::text::rasterize's block), for the desktop
    * profile's notes.
    */
-  textBlock(text: string, px: number, weight: number, lineHeight: number): [number, number]; // S
+  textBlock(text: string, px: number, weight: number, lineHeight: number, tracking?: number, maxWidth?: number): [number, number]; // S
 
   // Overlay, subtitle, and watermark detection & chunked removal (`edit-clean`)
   cleanDetect(path: string, jobKey?: string | null, onProgress?: ((progress: number) => void) | null): Promise<CleanDetectOutput>; // A

@@ -235,13 +235,26 @@ fn spec<'a>(
 /// The laid-out size (width, height) of `text` in Geist at `px`, as the
 /// renderer lays it out.
 pub fn text_block(text: &str, px: f64, weight: u16, line_height: f64) -> (f64, f64) {
+    text_block_wrapped(text, px, weight, line_height, 0.0, None)
+}
+
+/// `text_block` with a text clip's `tracking` and its `max_width` wrap (both in
+/// the same pixels as `px`): what a translation's words take on screen.
+pub fn text_block_wrapped(
+    text: &str,
+    px: f64,
+    weight: u16,
+    line_height: f64,
+    tracking: f64,
+    max_width: Option<f64>,
+) -> (f64, f64) {
     let mut cache = GlyphCache::default();
-    edit_render::text::rasterize(
-        fonts(),
-        &mut cache,
-        &spec(text, px, weight, [1.0; 4], line_height),
-    )
-    .map_or((0.0, 0.0), |image| {
+    let spec = TextSpec {
+        tracking: tracking as f32,
+        max_width: max_width.map(|width| width as f32),
+        ..spec(text, px, weight, [1.0; 4], line_height)
+    };
+    edit_render::text::rasterize(fonts(), &mut cache, &spec).map_or((0.0, 0.0), |image| {
         (f64::from(image.block[0]), f64::from(image.block[1]))
     })
 }

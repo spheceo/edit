@@ -33,6 +33,7 @@ import * as edits from "./edits.ts";
 import * as feedback from "./feedback.ts";
 import { lessons } from "./lessons.ts";
 import { projectFor } from "../writer_handoff.ts";
+import * as autoEdit from "../writer_auto_edit.ts";
 import * as footage from "./footage.ts";
 import * as imports from "./imports.ts";
 import * as jobs from "./jobs.ts";
@@ -383,24 +384,33 @@ export function routes(router: Router<App>): void {
       }),
     )
     .post("/api/writer/scripts/youtube", async (context) => {
-      const given = await body<{ url?: string; article?: string; title?: string; kind?: Kind; build?: string; person?: boolean; channel?: string }>(context);
+      const given = await body<{ url?: string; article?: string; title?: string; kind?: Kind; build?: string; person?: boolean; channel?: string; trello?: string }>(context);
       return answer(async () => {
         const made = await madeOf(context.app, given);
         return detail(dataOf(context.app), await imports.fromYoutube(context.app, dataOf(context.app), String(given.url ?? ""), given.article ?? null, given.title ?? null, given.kind ?? made.kind, firstBuild(given.build), "started", made));
       });
     })
     .post("/api/writer/scripts/drive", async (context) => {
-      const given = await body<{ url?: string; article?: string; title?: string; kind?: Kind; build?: string; person?: boolean; channel?: string }>(context);
+      const given = await body<{ url?: string; article?: string; title?: string; kind?: Kind; build?: string; person?: boolean; channel?: string; trello?: string }>(context);
       return answer(async () => {
         const made = await madeOf(context.app, given);
         return detail(dataOf(context.app), await imports.fromDrive(context.app, dataOf(context.app), String(given.url ?? ""), given.article ?? null, given.title ?? null, given.kind ?? made.kind, firstBuild(given.build), "started", made));
       });
     })
     .post("/api/writer/scripts/compilation", async (context) => {
-      const given = await body<{ title?: string; urls?: string[]; case?: boolean; kind?: Kind; build?: string; person?: boolean; channel?: string }>(context);
+      const given = await body<{ title?: string; urls?: string[]; case?: boolean; kind?: Kind; build?: string; person?: boolean; channel?: string; trello?: string }>(context);
       return answer(async () => {
         const made = await madeOf(context.app, given);
         return detail(dataOf(context.app), await imports.fromCompilation(context.app, dataOf(context.app), String(given.title ?? ""), Array.isArray(given.urls) ? given.urls.map(String) : [], given.case === true, given.kind ?? made.kind, firstBuild(given.build), "started", made));
+      });
+    })
+    .post("/api/writer/scripts/{id}/auto-edit", async (context) => {
+      const given = await body<{ start?: boolean; prompt?: string; card?: string }>(context);
+      return answer(() => {
+        const data = dataOf(context.app);
+        checkFor(data, id(context));
+        autoEdit.queue(context.app.store.home, id(context), { start: given.start === true, ...(typeof given.prompt === "string" ? { prompt: given.prompt } : {}), ...(typeof given.card === "string" ? { card: given.card } : {}) });
+        return { ok: true };
       });
     })
     .post("/api/writer/scripts/{id}/resume", async (context) => {
@@ -661,6 +671,10 @@ export function routes(router: Router<App>): void {
       trello.useMemoryHome(dataOf(context.app));
       return answer(() => trello.card(String(given.link ?? ""), titles(context.app)));
     })
+    .post("/api/writer/trello/move", async (context) => {
+      const given = await body<{ link?: string; list?: string }>(context);
+      return answer(() => trello.move(String(given.link ?? ""), String(given.list ?? "")));
+    })
     .post("/api/writer/trello/remember", async (context) => {
       const given = await body<{ channel?: string; board?: string; boardName?: string; list?: string; listName?: string }>(context);
       trello.useMemoryHome(dataOf(context.app));
@@ -686,13 +700,13 @@ export function routes(router: Router<App>): void {
         if (script.channel && styleLearn.mayAsk(note)) {
           const files = Array.isArray(given.files) ? given.files.map(String) : [];
           links.checkAttached(store.scriptDir(dataOf(context.app), script.id), files);
-          return startJob(context.app, id(context), { kind: "style", request: note, focus: NO_FOCUS, build: true, ...(files.length > 0 ? { files } : {}) });
+          return startJob(context.app, id(context), { kind: "style", request: note, focus: NO_FOCUS, build: true, review, ...(files.length > 0 ? { files } : {}) });
         }
         // Footage the note links or the message carries comes in first, and the first draft is written with it (links.ts).
         const adding = footageOf(dataOf(context.app), script, note, given.files);
-        if (adding !== null) return startJob(context.app, id(context), { kind: "link", ...adding, build: true, request: note, focus: NO_FOCUS });
+        if (adding !== null) return startJob(context.app, id(context), { kind: "link", ...adding, build: true, request: note, focus: NO_FOCUS, review });
         // A note that may ask for more of the case's footage found on YouTube is read for that first (finder.ts).
-        if (!script.commentary && finder.mayAsk(note)) return startJob(context.app, id(context), { kind: "hunt", request: note, focus: NO_FOCUS, build: true });
+        if (!script.commentary && finder.mayAsk(note)) return startJob(context.app, id(context), { kind: "hunt", request: note, focus: NO_FOCUS, build: true, review });
         // A channel's script's kind is its channel's, set as it was made (imports.ts `start`), never a build's to change.
         return startJob(context.app, id(context), { kind: "build", note, ...(given.kind && !can.isChannelScript(script) ? { format: given.kind } : {}), review });
       });
@@ -877,7 +891,7 @@ const testOf = (given: { person?: unknown }): boolean => given.person !== true;
  * unless a kind is asked for: a voice's, FOIA's; the editor's recording,
  * an interrogation's.
  */
-async function madeOf(app: App, given: { person?: unknown; channel?: unknown }, what: "footage" | "commentary" = "footage"): Promise<imports.Made & { kind: Kind | null }> {
+async function madeOf(app: App, given: { person?: unknown; channel?: unknown; trello?: unknown }, what: "footage" | "commentary" = "footage"): Promise<imports.Made & { kind: Kind | null }> {
   const channel = await channels.channelFor(given.channel);
   if (channel === null && !testOf(given)) throw bad("Choose a channel for this script.");
   // The channel given is all a channel's script takes (can.ts, Nov 21); one given since this token was issued, a fresh one first.
@@ -891,7 +905,7 @@ async function madeOf(app: App, given: { person?: unknown; channel?: unknown }, 
     }
   }
   // A channel's script has no kind, whoever narrates it (formats.ts `taught`): its Script lane is all it's written from.
-  return { test: testOf(given), ...(channel !== null ? { channel: channel.key } : {}), kind: null };
+  return { test: testOf(given), ...(channel !== null ? { channel: channel.key } : {}), ...(typeof given.trello === "string" && given.trello !== "" ? { trello: given.trello } : {}), kind: null };
 }
 
 /**

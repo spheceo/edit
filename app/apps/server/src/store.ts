@@ -1038,6 +1038,7 @@ function summaryOf(project: Project, modifiedMs: number): ProjectSummary {
   if (project.origin === "dev" && project.shown === true) summary.shown = true;
   if (typeof project.note === "string" && project.note !== "") summary.note = project.note;
   if (typeof project.channel === "string" && project.channel !== "") summary.channel = project.channel;
+  if (typeof project.script?.source === "string" && project.script.source !== "") summary.script_source = project.script.source;
   const used = usedMedia(project);
   if (used.length > 0) summary.media_used = used.length;
   let missingCount = 0;

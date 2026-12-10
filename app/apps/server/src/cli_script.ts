@@ -6,14 +6,22 @@
 //   edit script revise <id|link> "<request>" [--wait]    start a revision (with --wait, follows to completion and prints proposals)
 //   edit script proposals <id|link> [accept|reject] [<pid>…]  list, accept or reject pending wording proposals
 //   edit script share <id|link> [--wait]                 publish a new version to the review link
+//   edit script new <url…> [--channel <name>] [--title <title>] [--note <note>] [--wait]   start one from footage or a Trello card
+//   edit script build <id|link> [--note <note>] [--no-review] [--wait]     start or retry its build
 
 import { ago, api, channelNames, channelWords, checkFlags, clip, flags, resolveWriterScript, table, wantHelp, width, type WriterScriptRef } from "./cli_client.ts";
 import { duration, waitAndSay } from "./cli_wait.ts";
+import { channelFromCard, needsFirstBuild, readTrelloCard, startWriterScript, type TrelloCardForScript } from "./cli_writer_start.ts";
+import { channelNamed, defaultChannel, type Channel } from "./cli_new.ts";
 import { shortId } from "./short_id.ts";
+
+export { needsFirstBuild } from "./cli_writer_start.ts";
 
 export const SCRIPTS_USAGE = "usage: edit scripts [--json]";
 export const SCRIPT_USAGE = `usage:
   edit script <id|review link> [--outline] [--json]
+  edit script new <youtube|drive|trello url…> [--channel <name>] [--title <title>] [--note <note>] [--wait] [--timeout 8h] [--notify] [--json]
+  edit script build <id|review link> [--note <note>] [--no-review] [--wait] [--timeout 8h] [--notify] [--json]
   edit script revise <id|review link> "<request>" [--wait] [--timeout 1h] [--notify] [--json]
   edit script proposals <id|review link> [accept|reject] [<pid>…] [--json]
   edit script share <id|review link> [--wait] [--timeout 1h] [--notify] [--json]`;
@@ -35,6 +43,7 @@ interface ScriptDetail {
   review?: { url: string; version: number; sharedAt?: number } | null;
   proposals?: Proposal[];
   clips?: { id: string; kind?: string; narration?: string }[];
+  builtAt?: number;
   edit?: { project: string } | null;
   sharing?: { stage?: string } | null;
   previewUp?: string;
@@ -83,7 +92,7 @@ export function scriptsTable(scripts: readonly WriterScriptRef[], room = width()
       id: one.id,
       title: one.title,
       channel: one.channel === null ? "" : (channels.get(one.channel) ?? one.channel),
-      status: one.building ? "writing" : one.sharing ? "sharing" : one.proposalsCount > 0 ? `${one.status} (${one.proposalsCount} prop.)` : one.status,
+      status: one.done === true ? "done" : one.building ? "writing" : one.sharing ? "sharing" : one.proposalsCount > 0 ? `${one.status} (${one.proposalsCount} prop.)` : one.status,
       review: one.reviewUrl ?? "",
       changed: ago(one.updatedAt),
     })),
@@ -156,6 +165,31 @@ export function outlineText(outline: OutlineFootage | OutlineCommentary, room = 
   return lines.join("\n");
 }
 
+
+/** Reads a timeout flag, as revise/share do. */
+function timeoutOf(text: string | undefined): number | null {
+  if (text === undefined) return null;
+  const ms = duration(text);
+  if (ms === null) throw new Error(`--timeout ${text}: say it as 2h, 90m, 1h30m or 45s`);
+  return ms;
+}
+
+/** The channel a new script goes on: `--channel`, else the card's own, else the channel a new project would pick. */
+async function channelForNew(givenName: string | undefined, cardChannel: string | null): Promise<Channel> {
+  const [{ channels }, { projects }] = await Promise.all([
+    api<{ channels: Channel[] }>("GET", "/api/channels"),
+    api<{ projects: { id: string; channel: string | null }[] }>("GET", "/api/host/projects"),
+  ]);
+  if (givenName !== undefined) return channelNamed(givenName, channels);
+  if (cardChannel !== null) {
+    const found = channels.find((one) => one.key === cardChannel);
+    if (found !== undefined) return found;
+  }
+  const picked = defaultChannel(channels, projects);
+  if (picked === null) throw new Error("Choose a channel with --channel.");
+  return picked.channel;
+}
+
 /** Runs `edit scripts` or `edit script …` (`args[0]` is `scripts` or `script`). */
 export async function run(args: string[]): Promise<void> {
   const [command, ...rest] = args;
@@ -167,8 +201,9 @@ export async function run(args: string[]): Promise<void> {
     }
     checkFlags(given, [], SCRIPTS_USAGE);
     if (given.rest.length > 0) throw new Error(SCRIPTS_USAGE);
-    const { scripts } = await api<{ scripts: WriterScriptRef[] }>("GET", "/api/host/writer-scripts");
-    console.log(given.json ? JSON.stringify(scripts, null, 2) : scriptsTable(scripts, width(), await channelNames()));
+    const [{ scripts }, doneKeys] = await Promise.all([api<{ scripts: WriterScriptRef[] }>("GET", "/api/host/writer-scripts"), import("./cli_done.ts").then((own) => own.doneKeys())]);
+    const rows = scripts.map((one) => ({ ...one, done: doneKeys.has(`script:${one.id}`) || (one.editProject !== null && doneKeys.has(`edit:${one.editProject.id}`)) }));
+    console.log(given.json ? JSON.stringify(rows, null, 2) : scriptsTable(rows, width(), await channelNames()));
     return;
   }
   if (wantHelp(given)) {
@@ -178,11 +213,58 @@ export async function run(args: string[]): Promise<void> {
   const [first, ...more] = given.rest;
   if (first === undefined) throw new Error(SCRIPT_USAGE);
 
+  if (first === "new") {
+    checkFlags(given, ["channel", "title", "note", "wait", "timeout", "notify"], SCRIPT_USAGE);
+    const inputs = more.filter((one) => one.trim() !== "");
+    if (inputs.length === 0) throw new Error("usage: edit script new <youtube|drive|trello url…> [--channel <name>] [--title <title>] [--note <note>] [--wait]");
+    const trelloInput = inputs.find((one) => one.includes("trello.com/c/"));
+    let cardChannel: string | null = null;
+    let cardUrl: string | undefined;
+    let peek: TrelloCardForScript | undefined;
+    peek = trelloInput === undefined ? undefined : await readTrelloCard(trelloInput);
+    if (peek !== undefined) {
+      // Read once: its channel picks the channel here, and startWriterScript reuses the same read.
+      cardChannel = channelFromCard(peek);
+      cardUrl = peek.url;
+    }
+    const channel = await channelForNew(given.get("channel"), cardChannel);
+    const started = await startWriterScript(inputs, { channel: channel.key, oneCase: channel.compilation === false, title: given.get("title"), note: given.get("note"), ...(peek === undefined ? {} : { card: peek }) });
+    const short = shortId(started.script.id);
+    if (!given.has("wait")) {
+      console.log(
+        given.json
+          ? JSON.stringify({ script: started.script.id, short, title: started.script.title, channel: channel.key, trello: started.card?.url ?? cardUrl ?? null }, null, 2)
+          : `${started.script.title} (${short}): Writer script started on ${channel.title}. Follow with: edit wait script ${short}`,
+      );
+      return;
+    }
+    const code = await waitAndSay({ what: "script", script: started.script.id }, { name: started.script.title, timeoutMs: timeoutOf(given.get("timeout")), notify: given.has("notify"), json: given.json });
+    if (code !== 0) process.exit(code);
+    return;
+  }
+
+  if (first === "build") {
+    checkFlags(given, ["note", "no-review", "wait", "timeout", "notify"], SCRIPT_USAGE);
+    const [ref] = more;
+    if (ref === undefined || more.length > 1) throw new Error("usage: edit script build <id|review link> [--note <note>] [--no-review] [--wait]");
+    const found = await resolveWriterScript(ref);
+    const started = await api<BuildInfo>("POST", `/api/writer/scripts/${encodeURIComponent(found.id)}/build`, { note: given.get("note") ?? "", review: !given.has("no-review") });
+    if (!given.has("wait")) {
+      console.log(given.json ? JSON.stringify({ script: found.id, short: found.short, status: started }, null, 2) : `${found.title} (${found.short}): build started (${started.stage ?? "running"}). Follow with: edit wait script ${found.short}`);
+      return;
+    }
+    const code = await waitAndSay({ what: "script", script: found.id }, { name: found.title, timeoutMs: timeoutOf(given.get("timeout")), notify: given.has("notify"), json: given.json });
+    if (code !== 0) process.exit(code);
+    return;
+  }
+
   if (first === "revise") {
     checkFlags(given, ["wait", "timeout", "notify"], SCRIPT_USAGE);
     const [ref, ...words] = more;
     if (ref === undefined || words.length === 0) throw new Error('usage: edit script revise <id|review link> "<request>" [--wait] [--timeout 1h] [--notify]');
     const found = await resolveWriterScript(ref);
+    const before = await api<ScriptDetail>("GET", `/api/writer/scripts/${encodeURIComponent(found.id)}`);
+    if (needsFirstBuild(before)) throw new Error(`${found.title} (${found.short}) hasn't finished its first build. Run: edit script build ${found.short}`);
     const started = await api<BuildInfo>("POST", `/api/writer/scripts/${encodeURIComponent(found.id)}/revise`, { request: words.join(" ") });
     if (!given.has("wait")) {
       console.log(given.json ? JSON.stringify({ script: found.id, short: found.short, status: started }, null, 2) : `${found.title} (${found.short}): revision started (${started.stage ?? "running"}). Follow with: edit wait script ${found.short}`);

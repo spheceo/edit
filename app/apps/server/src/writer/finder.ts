@@ -65,6 +65,8 @@ export interface Hunting {
   focus: Focus;
   /** The script isn't built yet: a message that isn't an ask for footage is its first build's note. */
   build?: boolean;
+  /** Whether the first build that follows gets the fresh-eyes read (`edit script build --no-review`); absent: it does. */
+  review?: boolean;
 }
 
 /** The searches Opus planned, or that the message isn't one. */
@@ -273,7 +275,7 @@ export async function findFootage(app: App, data: string, id: string, work: Hunt
 async function handOn(app: App, data: string, id: string, work: Hunting, job: Job, note: string | null): Promise<Outcome> {
   if (work.build) {
     job.stage("Starting");
-    return await buildAndReview(app, data, id, work.request, undefined, scriptFreshEyes(undefined), note === null ? job : { ...job, resumed: true });
+    return await buildAndReview(app, data, id, work.request, undefined, scriptFreshEyes(work.review), note === null ? job : { ...job, resumed: true });
   }
   job.stage("Editing the script");
   const told = note === null ? work.request : `${work.request}\n\n(${note})`;

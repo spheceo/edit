@@ -191,6 +191,8 @@ export interface ProjectSummary {
   note?: string;
   /** The channel it's for (`Project::channel`, channels.ts): Home's filter. */
   channel?: string;
+  /** The script link it was made from (`Project.script.source`), for the CLI's card lookup. */
+  script_source?: string;
 }
 
 export type Stage = "pending" | "working" | "ready" | "failed" | "skipped";

@@ -30,6 +30,7 @@ import { holderFor } from "../sync_core.ts";
 import * as reviews from "./reviews.ts";
 import * as drive from "./drive.ts";
 import * as handoff from "./handoff.ts";
+import * as autoEdit from "../writer_auto_edit.ts";
 import { join } from "../paths.ts";
 import * as jobs from "./jobs.ts";
 import * as missing from "./missing.ts";
@@ -55,6 +56,7 @@ export function start(app: App, options: { trials?: boolean } = {}): void {
   atStart.primed = store.prime(data, handoff.stampOld).catch((error: unknown) => diag.warn("writer", `reading the scripts here: ${diag.messageOf(error)}`));
   // And a master named while it went up whose upload a restart or a failed try came between: named once it's up.
   void handoff.settlePending(data);
+  autoEdit.start(app);
   // Claude's jobs are written down in Edit's job table, so a restart carries them on (work.ts), and stopped where they are before Edit restarts itself.
   jobs.useHome(app.store.home);
   holdBeforeRestart();

@@ -326,6 +326,8 @@ export interface Adding {
   build?: boolean;
   request: string;
   focus: Focus;
+  /** Whether the first build that follows gets the fresh-eyes read (`edit script build --no-review`); absent: it does. */
+  review?: boolean;
 }
 
 /**
@@ -368,7 +370,7 @@ export async function addFootage(app: App, data: string, id: string, adding: Add
   // Carried on as the step it hands on to, which doesn't say the message again (Claude's turn says so as a revision's does).
   if (adding.build) {
     job.stage("Starting");
-    return await buildAndReview(app, data, id, adding.request, undefined, scriptFreshEyes(undefined), { ...job, resumed: true });
+    return await buildAndReview(app, data, id, adding.request, undefined, scriptFreshEyes(adding.review), { ...job, resumed: true });
   }
   job.stage("Editing the script");
   return await reviseWith(data, id, told, adding.request, adding.focus, false, { ...job, resumed: true });

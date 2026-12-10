@@ -3,10 +3,11 @@
 //
 //   edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify]
 //
-// Each link (a Google Doc script, a Trello card, Drive footage, YouTube videos: what New project takes) becomes its
-// own project, all at once: its script read (`/api/scripts/preview`, which names it), the project made on the channel
-// (`POST /api/projects`), the script attached and its import started (`/script`), as the app does it, a refused script
-// leaving no empty project behind. Each project's line (id · short id · name) is printed as it's made. `--start`
+// Each link (a Google Doc script, Drive footage, YouTube videos: what New project takes) becomes its own project, all
+// at once: its script read (`/api/scripts/preview`, which names it), the project made on the channel (`POST
+// /api/projects`), the script attached and its import started (`/script`), as the app does it, a refused script leaving
+// no empty project behind. A Trello card is Writer's first (#135): its script is started when none exists, and its edit
+// is made from the finished script by writer_auto_edit.ts. Each line (id · short id · name) is printed as it's made. `--start`
 // gives it Home's first message, "Start the editing workflow.", sent by Edit once its import is in (first_prompt.ts),
 // so the first edit starts with nothing more from anyone. The channel: `--channel` (its name, label, handle or key),
 // else the one used last on this machine, else the only one there is; said either way. The import's questions
@@ -16,6 +17,7 @@
 
 import { api, checkFlags, flags, resolveWriterScript, wantHelp } from "./cli_client.ts";
 import { shortId } from "./short_id.ts";
+import { needsFirstBuild, readTrelloCard, startWriterScript } from "./cli_writer_start.ts";
 
 const USAGE = 'usage: edit new <script-url|writer-link|script-id> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify] [--json]';
 
@@ -27,6 +29,8 @@ export interface Channel {
   title: string;
   label?: string;
   handle?: string | null;
+  /** Whether the channel makes compilations (`/api/channels`): several videos are one case when it doesn't. */
+  compilation?: boolean;
 }
 
 const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/gu, "");
@@ -59,7 +63,7 @@ export function defaultChannel(channels: readonly Channel[], projects: readonly 
   return null;
 }
 
-type Made = { url: string; id: string; short: string; name: string; channel: string | null; started: boolean };
+type Made = { url: string; id: string; short: string; name: string; channel: string | null; started: boolean; script?: string };
 
 /** Whether `ref` could be a Writer script review link or Writer script id (not a Doc, Trello, Drive, or YouTube URL). */
 function mayBeWriterRef(ref: string): boolean {
@@ -83,17 +87,34 @@ async function make(url: string, name: string | undefined, channel: Channel | nu
       return { url, id: imported.project, short: shortId(imported.project), name: name?.trim() || writer.title, channel: (explicitChannel ? channel?.title : writer.channel) ?? null, started: start };
     }
   }
-  let picked = channel;
-  let trelloPlace: Record<string, unknown> | null = null;
   if (url.includes("trello.com/c/")) {
-    const card = await api<{ channel?: string | null; board?: string | null; boardName?: string | null; list?: string | null; listName?: string | null }>("POST", "/api/writer/trello/card", { link: url }).catch(() => null);
-    trelloPlace = card === null ? null : { board: card.board ?? null, boardName: card.boardName ?? null, list: card.list ?? null, listName: card.listName ?? null };
-    if (!explicitChannel && card?.channel) {
-      const proposed = channels.find((one) => one.key === card.channel);
-      if (proposed !== undefined) picked = proposed;
+    const card = await readTrelloCard(url);
+    const { scripts } = await api<{ scripts: { id: string; title: string; trello?: string | null; building?: boolean }[] }>("GET", "/api/host/writer-scripts");
+    const existing = scripts.find((one) => one.trello === card.url) ?? (card.scripted === true ? scripts.find((one) => one.title === card.name) : undefined);
+    if (existing !== undefined) {
+      // A script already made from the card is the one Writer finishes; an unwritten one is never laid out as a mute edit (#135).
+      const detail = await api<{ status?: string; importStatus?: string; builtAt?: number; clips?: { kind?: string }[]; firstBuild?: unknown }>("GET", `/api/writer/scripts/${encodeURIComponent(existing.id)}`);
+      // `status` is the writing state (writing, failed, unwritten, ready); whether its footage is in is `importStatus`.
+      const footage = detail === null ? undefined : (detail.importStatus ?? detail.status);
+      if (detail !== null && needsFirstBuild(detail)) {
+        if (footage !== "ready" && detail.firstBuild === undefined) throw new Error(`${existing.title}: its script isn't written yet. Finish its import, then: edit script build ${shortId(existing.id)}`);
+        if (footage === "ready" && detail.firstBuild === undefined && existing.building !== true) await api("POST", `/api/writer/scripts/${encodeURIComponent(existing.id)}/build`, { note: "", review: true });
+        await api("POST", `/api/writer/scripts/${encodeURIComponent(existing.id)}/auto-edit`, { start, ...(start ? { prompt: START } : {}), card: card.url });
+        return { url, id: existing.id, short: shortId(existing.id), name: existing.title, channel: (explicitChannel ? channel?.title : card.channel) ?? null, started: start, script: existing.id };
+      }
+      const imported = await api<{ project: string }>("POST", `/api/writer/handoff/${encodeURIComponent(existing.id)}/import`, explicitChannel && channel !== null ? { channel: channel.key } : {});
+      if (start) await api("POST", `/api/projects/${encodeURIComponent(imported.project)}/first-prompt`, { text: START });
+      return { url, id: imported.project, short: shortId(imported.project), name: name?.trim() || existing.title, channel: (explicitChannel ? channel?.title : card.channel) ?? null, started: start };
     }
+    const key = explicitChannel && channel !== null ? channel.key : (card.channel ?? channel?.key ?? null);
+    if (key === null) throw new Error("say which channel with --channel");
+    if (explicitChannel) await api("POST", "/api/writer/trello/remember", { board: card.board ?? null, boardName: card.boardName ?? null, list: card.list ?? null, listName: card.listName ?? null, channel: key }).catch(() => undefined);
+    const started = await startWriterScript([url], { channel: key, oneCase: channels.find((one) => one.key === key)?.compilation === false, title: name, build: true, card });
+    await api("POST", `/api/writer/scripts/${encodeURIComponent(started.script.id)}/auto-edit`, { start, ...(start ? { prompt: START } : {}), card: card.url });
+    const channelTitle = channels.find((one) => one.key === key)?.title ?? key;
+    return { url, id: started.script.id, short: shortId(started.script.id), name: started.script.title, channel: channelTitle, started: start, script: started.script.id };
   }
-  if (explicitChannel && picked !== null && trelloPlace !== null) await api("POST", "/api/writer/trello/remember", { ...trelloPlace, channel: picked.key }).catch(() => undefined);
+  const picked = channel;
   const preview = await api<{ title?: string; style?: string; files?: number }>("POST", "/api/scripts/preview", { url });
   const title = (name ?? preview.title ?? "").trim() || "Untitled";
   const { project } = await api<{ project: { id: string; name: string } }>("POST", "/api/projects", {
@@ -150,7 +171,7 @@ export async function run(args: string[]): Promise<void> {
       try {
         const one = await make(url, name, channel, asked !== undefined, start, channels);
         made.push(one);
-        if (!given.json) console.log(`${one.id}  ${one.short}  ${one.name}`);
+        if (!given.json) console.log(one.script === undefined ? `${one.id}  ${one.short}  ${one.name}` : `${one.id}  ${one.short}  ${one.name}  Writer script started; its edit is made once the script is written`);
       } catch (error) {
         const said = error instanceof Error ? error.message : String(error);
         failed.push({ url, error: said });
@@ -164,12 +185,24 @@ export async function run(args: string[]): Promise<void> {
   if (given.has("wait")) {
     // Each import to its end, side by side (`edit wait import`, waits.ts): in, or what it asks (edit answer).
     const { waitAndSay } = await import("./cli_wait.ts");
-    const codes = await Promise.all(made.map((one) => waitAndSay({ what: "import", project: one.id }, { name: one.name, notify, json: given.json })));
+    const codes = await Promise.all(
+      made.map((one) =>
+        one.script === undefined
+          ? waitAndSay({ what: "import", project: one.id }, { name: one.name, notify, json: given.json })
+          : waitAndSay({ what: "script", script: one.script }, { name: one.name, notify, json: given.json }),
+      ),
+    );
     code = Math.max(code, ...codes);
   } else if (notify) {
     // The server waits (a watch) and tells the desktop when each is in or asks something; the shell goes on.
-    for (const one of made) await api("POST", "/api/watches", { what: "import", project: one.id, since: Date.now(), notify: true });
-    if (!given.json && made.length > 0) console.error(`edit: the desktop is told when ${made.length === 1 ? "its import is" : "each import is"} in or asks something (edit watches)`);
-  } else if (!given.json && made.length > 0) console.error(`edit: importing${start ? ", then the first edit starts by itself" : ""}; edit project <id> says how it's going`);
+    for (const one of made) await api("POST", "/api/watches", one.script === undefined ? { what: "import", project: one.id, since: Date.now(), notify: true } : { what: "script", script: one.script, since: Date.now(), notify: true });
+    if (!given.json && made.length > 0) {
+      if (made.every((one) => one.script !== undefined)) console.error(`edit: the desktop is told when ${made.length === 1 ? "it is" : "each is"} written or asks something (edit watches)`);
+      else console.error(`edit: the desktop is told when ${made.length === 1 ? "its import is" : "each import is"} in or asks something (edit watches)`);
+    }
+  } else if (!given.json && made.length > 0) {
+    if (made.every((one) => one.script !== undefined)) console.error("edit: writing the script; its edit is made once it's written");
+    else console.error(`edit: importing${start ? ", then the first edit starts by itself" : ""}; edit project <id> says how it's going`);
+  }
   if (code !== 0) process.exit(code);
 }

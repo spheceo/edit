@@ -135,6 +135,8 @@ export type Script = {
   compilation?: boolean;
   /** The YouTube channel it's for (Edit's channels.ts): its writer is taught that channel's Script lane. Absent: none. */
   channel?: string;
+  /** The Trello card it was started from (writer-cli's script new and edit new), so the card and script find each other again. */
+  trello?: string;
   /** The channel's script style it's written in (script_styles.ts: a `style-<name>` lesson), picked by saying so; absent: the channel's default style, if it has one. */
   style?: string;
   createdBy?: Creator;
@@ -254,6 +256,8 @@ export type Summary = {
   kind?: Kind;
   /** Its channel's key. */
   channel?: string;
+  /** The Trello card it was started from (`Script.trello`). */
+  trello?: string;
   id: string;
   title: string;
   status: string;

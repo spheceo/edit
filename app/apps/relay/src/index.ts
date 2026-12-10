@@ -1,6 +1,6 @@
 import { allow, budgetKey, burstKey, caller, KeysUnread, mayVoice, uncheckable, type AuthEnv, type Caller } from "./auth";
 import { exportDoc, listDocs } from "./docs";
-import { trelloCard, trelloCards } from "./trello";
+import { trelloCard, trelloCards, trelloMove } from "./trello";
 import { manifest } from "./manifest";
 import { cloud, emptyCleanups, portCtx, sweepFootage, sweepStorage, sweepUploads, type CloudEnv } from "./cloud";
 import { r2Config } from "./r2";
@@ -249,7 +249,7 @@ export default {
       if (!(await env.DOCS_BURST.limit({ key: found.kind === "person" ? found.sub : "unknown" })).success) return json(429, { error: "Too many Docs requests at once; try again in a minute." });
       return url.pathname === "/v1/docs/export" ? exportDoc(request, env) : listDocs(url.searchParams.get("script") ?? "", env);
     }
-    // Trello, read only, for Script mode's imports (moved from Writer's relay): people who edit or write scripts, a
+    // Trello for Script mode's imports (moved from Writer's relay), and the one write Edit needs (moving a card): people who edit or write scripts, a
     // channel's included (Sphe, Nov 21: "a channel I've given a person access to should be all they need").
     if ((url.pathname === "/v1/trello/card" || url.pathname === "/v1/trello/cards") && request.method === "GET") {
       const found = await allow(request, env, "use", "trello");
@@ -258,6 +258,15 @@ export default {
         return json(403, { error: "Your account can't import from Trello: an admin can give you an editing or scripts permission at accounts.spheceo.com." });
       }
       return url.pathname === "/v1/trello/card" ? trelloCard(url.searchParams.get("card") ?? "", env) : trelloCards(url.searchParams.get("list") ?? "", env);
+    }
+    if (url.pathname === "/v1/trello/card/move" && request.method === "POST") {
+      const found = await allow(request, env, "use", "trello");
+      if (found instanceof Response) return found;
+      if (!importsWork(found)) {
+        return json(403, { error: "Your account can't move Trello cards: an admin can give you an editing or scripts permission at accounts.spheceo.com." });
+      }
+      const given = (await request.json().catch(() => ({}))) as { card?: unknown; list?: unknown };
+      return trelloMove(String(given.card ?? ""), String(given.list ?? ""), env);
     }
     // YouTube links checked before Script mode imports them (ideas.ts youtubeCheck), and its search for more of a case's
     // footage (youtubeSearch): people who edit or write scripts, a channel's included (Nov 21).

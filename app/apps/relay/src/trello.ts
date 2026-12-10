@@ -1,8 +1,9 @@
-// Trello, read only, for Script mode's imports: one card by its link, or the
-// cards waiting on the two lists scripts come from. Moved here from Writer's
+// Trello for Script mode's imports: one card by its link, or the cards
+// waiting on the two lists scripts come from. Moved here from Writer's
 // relay (Oct 30: the Writer app is being discontinued). The Trello key and
 // token are Repack's (`TRELLO_API_KEY`, `TRELLO_TOKEN`) and never leave the
-// relay; nothing is ever written to Trello.
+// relay. The only write is moving a card, asked by Edit when a video is done
+// or by `edit card --move`.
 
 export interface TrelloEnv {
   TRELLO_API_KEY?: string;
@@ -111,4 +112,36 @@ export async function trelloCards(list: string, env: TrelloEnv): Promise<Respons
       attachments: (card.attachments ?? []).map((item) => item.url ?? "").filter((link) => link.startsWith("http")),
     })),
   });
+}
+
+/** A list name as matching reads it: case and extra spaces aside. */
+export function listKey(name: string): string {
+  return name.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+/** Moves one card to the board list `list` names exactly (case aside); the team's Trello key stays here. */
+export async function trelloMove(card: string, list: string, env: TrelloEnv): Promise<Response> {
+  if (!env.TRELLO_API_KEY || !env.TRELLO_TOKEN) return json(503, { error: "Trello is not configured on the relay yet." });
+  if (!/^[A-Za-z0-9]{6,32}$/.test(card)) return json(400, { error: "That isn't a Trello card link." });
+  const wanted = listKey(list);
+  if (wanted === "") return json(400, { error: "Name the list to move it to." });
+  const auth = new URLSearchParams({ key: env.TRELLO_API_KEY, token: env.TRELLO_TOKEN });
+  const first = await fetch(`https://api.trello.com/1/cards/${card}?fields=name,url,idBoard,idList&board=true&board_fields=name&${auth}`, { signal: AbortSignal.timeout(20_000) }).catch(() => null);
+  if (!first) return json(502, { error: "Trello did not answer." });
+  if (first.status === 404 || first.status === 401) return json(404, { error: "That card isn't on a board the team's Trello can read." });
+  if (!first.ok) return json(502, { error: `Trello answered ${first.status}.` });
+  const found = (await first.json()) as { id: string; name: string; url: string; idBoard?: string; board?: { name?: string } };
+  if (!found.idBoard) return json(502, { error: "Trello didn't say the card's board." });
+  const listsAnswer = await fetch(`https://api.trello.com/1/boards/${found.idBoard}/lists?fields=name&${auth}`, { signal: AbortSignal.timeout(20_000) }).catch(() => null);
+  if (!listsAnswer) return json(502, { error: "Trello did not answer." });
+  if (!listsAnswer.ok) return json(502, { error: `Trello answered ${listsAnswer.status}.` });
+  const lists = (await listsAnswer.json()) as { id: string; name: string }[];
+  const matches = lists.filter((one) => listKey(one.name) === wanted);
+  if (matches.length === 0) return json(404, { error: `${found.board?.name ?? "That board"} has no list called ${list}.`, lists: lists.map((one) => one.name) });
+  if (matches.length > 1) return json(409, { error: `${found.board?.name ?? "That board"} has more than one list called ${list}.` });
+  const to = matches[0]!;
+  const move = await fetch(`https://api.trello.com/1/cards/${found.id}?idList=${encodeURIComponent(to.id)}&${auth}`, { method: "PUT", signal: AbortSignal.timeout(20_000) }).catch(() => null);
+  if (!move) return json(502, { error: "Trello did not answer." });
+  if (!move.ok) return json(502, { error: `Trello answered ${move.status}.` });
+  return json(200, { id: found.id, name: found.name, url: found.url, board: found.idBoard, boardName: found.board?.name ?? null, list: to.id, listName: to.name });
 }

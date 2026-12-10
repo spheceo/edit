@@ -608,6 +608,8 @@ export interface HostProject {
   modified_ms: number | null;
   /** The computer its last change in the cloud was made on, as teammates see it, or "here" (null: only on this computer, or not said). */
   edited_on?: string | null;
+  /** The script link it was made from (a Doc, Trello card or Writer script), when it's on this computer. */
+  script_source?: string | null;
   machines?: { machine: string; bytes: number; complete: boolean; lastSeen: number }[];
 }
 
@@ -641,7 +643,7 @@ export async function projectsSnapshot(app: App, machines: boolean): Promise<Hos
 export async function projects(app: App, machines: boolean): Promise<HostProject[]> {
   const rows = new Map<string, HostProject>();
   for (const one of app.store.visible()) {
-    rows.set(one.id, { id: one.id, short: shortId(one.id), name: one.name, channel: one.channel ?? null, cloud: false, here: true, locked_by: null, modified_ms: one.modified_ms });
+    rows.set(one.id, { id: one.id, short: shortId(one.id), name: one.name, channel: one.channel ?? null, cloud: false, here: true, locked_by: null, modified_ms: one.modified_ms, script_source: one.script_source ?? null });
   }
   try {
     // Loaded as asked: the command (cli.ts) loads this module too, and needs none of the cloud.
@@ -662,6 +664,7 @@ export async function projects(app: App, machines: boolean): Promise<HostProject
         modified_ms: Math.max(local?.modified_ms ?? 0, updated ?? 0) || null,
         // Which computer edited it last (#43: kenobi's edit project said nothing of the one that edited it for a week).
         edited_on: item.updated_here === true ? "here" : typeof item.updated_by === "string" && item.updated_by !== "" ? item.updated_by : null,
+        ...(local?.script_source ? { script_source: local.script_source } : {}),
       });
     }
   } catch (error) {

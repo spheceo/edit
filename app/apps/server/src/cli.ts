@@ -66,9 +66,17 @@ USAGE
   edit script revise <id|link> "<request>" [--wait]
   edit script proposals <id|link> [accept|reject] [<pid>…]
   edit script share <id|link> [--wait]
+  edit script new <youtube|drive|trello url…> [--channel <name>] [--title <title>] [--note <note>] [--wait]
+                          Start a Writer script; it builds as it's imported
+  edit script build <id|link> [--note <note>] [--no-review] [--wait]
+                          Start or retry a Writer script's build
+  edit card <trello-card-url> [--move <list name>]
+                          A Trello card: board, list, labels, links, channel, script/project
   edit render <id|link> [--effect <name>] [--force] [--wait]
                           Start (or re-queue) unrendered timeline effects for a project
                           (--force: draw them again here even when their render is current)
+  edit done <id|link> [--undo]
+                          Mark a video done (hidden from Home's list), or reopen it with --undo
   edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify]
                           A project from each script (Doc, Trello card, Drive, YouTube, Writer script
                           or Writer review link), its import started: id · short id · name at once.
@@ -457,6 +465,8 @@ export async function main(args: string[]): Promise<void> {
     case "models": try { await (await import("./cli_models.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "render": try { await renderCommand(flags(args.slice(1))); } catch (error) { fail(diag.messageOf(error)); } return;
     case "scripts": case "script": try { await (await import("./cli_script.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "card": try { await (await import("./cli_card.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "done": try { await (await import("./cli_done.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     default:
       fail(`unknown command ${command}\n\n${HELP}`);
   }
@@ -475,7 +485,9 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   if (command === "footage") return rest[0] === "pull";
   // `edit cache` only reads; `edit cache clean` asks Edit to free room.
   if (command === "cache") return rest[0] === "clean";
-  if (command === "script") return ["revise", "proposals", "share"].includes(rest[0] ?? "");
+  if (command === "script") return ["revise", "proposals", "share", "new", "build"].includes(rest[0] ?? "");
+  if (command === "card") return rest.includes("--move") || rest.some((one) => one.startsWith("--move="));
+  if (command === "done") return true;
   if (command === "agents") return false;
   // The list is Claude Code's, read through the running Edit: a read.
   if (command === "models") return false;
@@ -575,10 +587,10 @@ async function hostCommand(command: string, given: Flags): Promise<void> {
       return say(given, account, whoamiLine(account.person?.email ?? "?", account.admin === true, account.renewal?.words ?? null));
     }
     case "projects": {
-      const [{ projects }, channels] = await Promise.all([api<{ projects: Project[] }>("GET", "/api/host/projects?machines=1"), channelList()]);
+      const [{ projects }, channels, doneKeys] = await Promise.all([api<{ projects: Project[] }>("GET", "/api/host/projects?machines=1"), channelList(), import("./cli_done.ts").then((own) => own.doneKeys())]);
       const names = new Map(channels.map((one) => [one.key, one.title]));
       const wanted = given.get("channel");
-      const shown = wanted === undefined ? projects : projectsOnChannel(projects, wanted, channels);
+      const shown = (wanted === undefined ? projects : projectsOnChannel(projects, wanted, channels)).map((one) => ({ ...one, done: doneKeys.has(`edit:${one.id}`) }));
       return say(given, shown.map((one) => named(one, names)), projectsTable(shown, names));
     }
     case "project":
@@ -604,6 +616,10 @@ interface Project {
   /** The computer its last change in the cloud was made on, or "here" (host.ts `HostProject`). */
   edited_on?: string | null;
   machines?: { machine: string; bytes: number; complete: boolean; lastSeen: number }[];
+  /** The script link it was made from, when this computer knows it. */
+  script_source?: string | null;
+  /** Marked done on Home (`edit done`): Later's `edit:<id>` row. */
+  done?: boolean;
 }
 
 export { channelWords };
@@ -643,12 +659,13 @@ export function projectsTable(projects: Project[], channels: Map<string, string>
       id: one.short,
       name: one.name,
       channel: one.channel === null ? "" : (channels.get(one.channel) ?? one.channel),
+      done: one.done === true ? "done" : "",
       footage: machines.length > 0 ? machines.join(", ") : one.here ? `${thisMachine()}${one.cloud ? "" : " only"}` : "",
       "editing on": machineWords(one.locked_by),
       changed: ago(one.modified_ms),
     };
   });
-  const listed = table(rows, ["id", "name", "channel", "footage", "editing on", "changed"], ["name", "footage", "channel", "editing on"], room, ["editing on", "footage", "channel"], ["footage", "editing on"]);
+  const listed = table(rows, ["id", "name", "channel", "done", "footage", "editing on", "changed"], ["name", "footage", "channel", "editing on", "done"], room, ["editing on", "footage", "channel", "done"], ["footage", "editing on"]);
   return partly && listed.includes("*") ? `${listed}\n* holds part of its footage` : listed;
 }
 

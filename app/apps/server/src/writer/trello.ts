@@ -1,7 +1,8 @@
 // Cards waiting for a script on Repack's Trello lists, read through Writer's
 // relay with the person's Edit sign-in (its key and token stay there; it
 // takes Edit's tokens for these fixed reads) and parsed as Repack's
-// script-trello.ts and script.ts parse them. Nothing is written to Trello.
+// script-trello.ts and script.ts parse them. One write exists: moving a card
+// (`edit card --move`, or automatically when its video is marked done).
 //
 // The Raw Channels list holds one case a card: its footage is the first
 // Drive folder (or Drive video), its article the first other web page. The
@@ -67,12 +68,32 @@ const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filt
 const text = (value: unknown, fallback = ""): string => (typeof value === "string" ? value : fallback);
 const clip = (given: string, count: number): string => [...given].slice(0, count).join("");
 
-/** One of Edit's relay's read-only Trello routes, as the signed-in person (compilation_input.ts reads cards this way too; Writer's relay served them until Oct 30). */
+/** One of Edit's relay's Trello routes, as the signed-in person (compilation_input.ts reads cards this way too; Writer's relay served them until Oct 30). */
 export async function trelloGet(route: string): Promise<Raw> {
   const response = await fetch(`${relay.url().replace(/\/$/u, "")}${route}`, { headers: await relay.signedHeaders(), redirect: "error", signal: AbortSignal.timeout(30_000) });
   const value = (await response.json().catch(() => ({}))) as Raw & { error?: string };
   if (!response.ok) throw new Error(value.error ?? `Trello refused (${response.status})`);
   return value;
+}
+
+
+/** Moves `link`'s card to `list` through the relay; the relay matches the list name on the card's board. */
+export async function move(link: string, list: string): Promise<{ id: string; name: string; url: string; boardName: string | null; listName: string }> {
+  const id = cardId(link);
+  if (id === null) throw new Error("That isn't a Trello card link (trello.com/c/…).");
+  const response = await fetch(`${relay.url().replace(/\/$/u, "")}/v1/trello/card/move`, {
+    method: "POST",
+    headers: { ...(await relay.signedHeaders()), "content-type": "application/json" },
+    body: JSON.stringify({ card: id, list }),
+    redirect: "error",
+    signal: AbortSignal.timeout(30_000),
+  });
+  const value = (await response.json().catch(() => ({}))) as { error?: string; lists?: string[] } & Record<string, unknown>;
+  if (!response.ok) {
+    const choices = Array.isArray(value.lists) && value.lists.length > 0 ? ` Its lists are: ${value.lists.join(", ")}.` : "";
+    throw new Error(`${value.error ?? `Trello refused (${response.status})`}${choices}`);
+  }
+  return value as { id: string; name: string; url: string; boardName: string | null; listName: string };
 }
 
 /** One list's cards, `raw` or `comp`, each parsed for what a script needs; `titles` are the scripts already made, lowercased. */

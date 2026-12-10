@@ -61,6 +61,8 @@ export interface Learning {
   build?: boolean;
   /** Files attached to the message (footage, handed on if the message wasn't a style after all). */
   files?: string[];
+  /** Whether the first build that follows gets the fresh-eyes read (`edit script build --no-review`); absent: it does. */
+  review?: boolean;
 }
 
 /** Words that ask for a way of writing, not footage or facts. */
@@ -625,12 +627,12 @@ export async function learn(app: App, data: string, id: string, work: Learning, 
   const files = work.files ?? [];
   if (files.length > 0 && !store.read(dir).commentary) {
     const request = learned.also || (work.build ? `Write it in the ${learned.title} style.` : "Use the footage attached to this message where it fits.");
-    const [report, cost] = await links.addFootage(app, data, id, { urls: [], files, ...(work.build ? { build: true } : {}), request, focus: work.focus }, resumed);
+    const [report, cost] = await links.addFootage(app, data, id, { urls: [], files, ...(work.build ? { build: true } : {}), request, focus: work.focus, ...(work.review === undefined ? {} : { review: work.review }) }, resumed);
     return [`${learned.said}\n\n${report}`, learned.costUsd + cost];
   }
   if (work.build) {
     job.stage("Starting");
-    const [report, cost] = await buildAndReview(app, data, id, learned.also || `Write it in the ${learned.title} style.`, undefined, scriptFreshEyes(undefined), resumed);
+    const [report, cost] = await buildAndReview(app, data, id, learned.also || `Write it in the ${learned.title} style.`, undefined, scriptFreshEyes(work.review), resumed);
     return [`${learned.said}\n\n${report}`, learned.costUsd + cost];
   }
   if (learned.also === "") return [learned.said, learned.costUsd];
@@ -732,9 +734,9 @@ async function handOnAsAsked(app: App, data: string, id: string, work: Learning,
   }
   const urls = links.footageLinks(work.request);
   const script = store.read(dir);
-  if (!script.commentary && (urls.length > 0 || (work.files ?? []).length > 0)) return links.addFootage(app, data, id, { urls, ...(work.files ? { files: work.files } : {}), ...(work.build ? { build: true } : {}), request: work.request, focus: work.focus }, resumed);
+  if (!script.commentary && (urls.length > 0 || (work.files ?? []).length > 0)) return links.addFootage(app, data, id, { urls, ...(work.files ? { files: work.files } : {}), ...(work.build ? { build: true } : {}), request: work.request, focus: work.focus, ...(work.review === undefined ? {} : { review: work.review }) }, resumed);
   // One that may ask for more of the case's footage is looked for first, as it would have been (routes.ts).
-  if (!script.commentary && finder.mayAsk(work.request)) return finder.findFootage(app, data, id, { request: work.request, focus: work.focus, ...(work.build ? { build: true } : {}) }, resumed);
-  if (work.build) return buildAndReview(app, data, id, work.request, undefined, scriptFreshEyes(undefined), resumed);
+  if (!script.commentary && finder.mayAsk(work.request)) return finder.findFootage(app, data, id, { request: work.request, focus: work.focus, ...(work.build ? { build: true } : {}), ...(work.review === undefined ? {} : { review: work.review }) }, resumed);
+  if (work.build) return buildAndReview(app, data, id, work.request, undefined, scriptFreshEyes(work.review), resumed);
   return reviseWith(data, id, work.request, work.request, work.focus, false, resumed);
 }

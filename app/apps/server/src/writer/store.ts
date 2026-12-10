@@ -192,6 +192,7 @@ export function summary(script: Script, dir?: string): Summary {
     createdAt: script.createdAt,
     kind: script.kind ?? "interrogation",
     ...(script.channel ? { channel: script.channel } : {}),
+    ...(script.trello ? { trello: script.trello } : {}),
     ...(script.createdBy ? { createdBy: script.createdBy } : {}),
     ...(() => {
       const note = dir === undefined ? "" : readNote(dir);

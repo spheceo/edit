@@ -346,6 +346,7 @@ export interface WriterScriptRow {
   short: string;
   title: string;
   channel: string | null;
+  trello: string | null;
   status: string;
   stage: string | null;
   revision: number;
@@ -378,6 +379,7 @@ export async function listWriterScripts(app: App): Promise<WriterScriptRow[]> {
         short: shortId(s.id),
         title: s.title,
         channel: s.channel ?? null,
+        trello: s.trello ?? null,
         status: writerStore.writingState(s, building, writerStore.runFailed(writerStore.scriptDir(data, s.id)) !== null),
         stage: s.stage ?? null,
         revision: s.revision ?? 0,

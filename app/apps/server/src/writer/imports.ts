@@ -462,11 +462,12 @@ async function compilationWith(app: App, data: string, title: string, given: str
  * on Home from the start); `channel`, the YouTube channel it's for (its
  * agent is taught that channel's Script lane, lanes.ts).
  */
-export type Made = { test?: boolean; channel?: string };
+export type Made = { test?: boolean; channel?: string; trello?: string };
 
 async function start(app: App, data: string, script: Script, found: Research | null, kind: Kind | null, then: Script["firstBuild"] | null = null, answer: Answer = "finished", made: Made = {}): Promise<Script> {
   if (then !== null) script.firstBuild = then;
   if (made.channel) script.channel = made.channel;
+  if (made.trello) script.trello = made.trello;
   // A channel's script has no kind: it's written from what the channel was taught (formats.ts `taught`), one case or a
   // compilation. Unless the channel's add-on makes its scripts courtroom cases (`court-script`, Nov 21): then its kind
   // is "courtroom", for the code a courtroom script runs (formats.ts), its words still its lane's alone. Decided once,

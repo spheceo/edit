@@ -73,11 +73,11 @@ export type Work =
    * upload ids), each added to the footage first, then the revision on its words, or the first build (`build`)
    * when the script isn't built yet.
    */
-  | { kind: "link"; urls: string[]; files?: string[]; build?: boolean; request: string; focus: import("@edit/types/writer").Focus }
+  | { kind: "link"; urls: string[]; files?: string[]; build?: boolean; request: string; focus: import("@edit/types/writer").Focus; review?: boolean }
   /** A message that may ask for more of the case's footage found on YouTube (finder.ts), else the revision or first build (`build`) it would have been. */
-  | { kind: "hunt"; request: string; focus: import("@edit/types/writer").Focus; build?: boolean }
+  | { kind: "hunt"; request: string; focus: import("@edit/types/writer").Focus; build?: boolean; review?: boolean }
   /** A message that may ask to learn a script style from the videos, Docs or script it brings (style_learn.ts), then the revision or first build (`build`) it asks for. */
-  | { kind: "style"; request: string; focus: import("@edit/types/writer").Focus; build?: boolean; files?: string[] }
+  | { kind: "style"; request: string; focus: import("@edit/types/writer").Focus; build?: boolean; files?: string[]; review?: boolean }
   | { kind: "reuse"; urls: string[] }
   | { kind: "find" }
   | { kind: "learn"; step: import("@edit/types/writer").LearnStep }

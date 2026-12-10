@@ -159,17 +159,15 @@ test.skipIf(ffmpeg === null || process.platform === "win32")("an encode that mak
   expect(fs.existsSync(join(dir, "stalled.master.mp4.partial.mp4"))).toBe(false);
 }, 30_000);
 
-test.skipIf(ffmpeg === null)("a .ts excerpt whose picture starts after its sound makes a master that passes, its picture not padded", async () => {
-  // A WatchGuard recording's shape (Dec 10, JJ): sound 0.2 s before the picture, cut as excerpts are (picture copied, sound AAC).
+test.skipIf(ffmpeg === null)("a .ts whose picture starts after its sound makes a master that passes, its picture not padded", async () => {
+  // A WatchGuard recording's shape (Dec 10, JJ): sound 0.2 s before the picture. Made whole, not cut: a Mac's FFmpeg trims that lead off when it cuts.
   const made = source("watchguard.ts", ["-f", "lavfi", "testsrc2=size=1280x720:rate=60"], 12, true, ["-c:v", "libx264", "-preset", "ultrafast", "-g", "60"]);
   const shifted = join(dir, "shifted.ts");
-  const cut = join(dir, "excerpt.ts");
   const run = (args: string[]) => expect(Bun.spawnSync([ffmpeg!, "-v", "error", "-y", ...args], { stderr: "pipe" }).exitCode).toBe(0);
   run(["-itsoffset", "0.2", "-i", made, "-i", made, "-map", "0:v", "-map", "1:a", "-c", "copy", "-f", "mpegts", shifted]);
-  run(["-nostdin", "-ss", "0", "-i", shifted, "-t", "10", "-map", "0:v:0?", "-map", "0:a?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", cut]);
-  const info = await masters.inspect(cut);
+  const info = await masters.inspect(shifted);
   expect(info.videoStart - info.audio!.start).toBeGreaterThan(0.15);
-  const out = await masters.shrink(cut, join(dir, "excerpt.master.mp4"), "excerpt");
+  const out = await masters.shrink(shifted, join(dir, "shifted.master.mp4"), "shifted");
   expect(out).not.toBeNull();
   // Its picture starts where the source's does, not filled from 0 with copies of its first frame.
   expect(out!.videoStart - out!.audio!.start).toBeGreaterThan(0.15);

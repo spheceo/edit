@@ -489,14 +489,7 @@ export async function importScript(app: App, id: string, asked: ImportFor = {}):
   const data = writerStore.dataDir(app.store.home);
   // Never make an edit of a script Writer is still writing, or one whose build failed: the handoff's one
   // source-range clip is only the footage laid out for the import, not a written cut.
-  if (writerStore.idOk(id) && fs.existsSync(join(writerStore.scriptDir(data, id), "script.json"))) {
-    const here = writerStore.read(writerStore.scriptDir(data, id));
-    const written = here.commentary ? here.commentary.draft !== undefined : here.clips.some((clip) => clip.kind === "cut-in");
-    if (!written) {
-      const failed = writerStore.runFailed(writerStore.scriptDir(data, id)) !== null;
-      throw bad(failed ? "This script's build failed, so it isn't written yet. Build it again first." : "This script isn't written yet. Build it first.");
-    }
-  }
+  const failedHere = writerStore.idOk(id) && fs.existsSync(join(writerStore.scriptDir(data, id), "script.json")) && writerStore.runFailed(writerStore.scriptDir(data, id)) !== null;
   // Footage a revision brought in and still being heard exactly (writer/exact_after.ts): the edit is made from its exact times, not the captions'.
   if (writerStore.idOk(id)) {
     await exactAfter.settle(data, id);
@@ -511,7 +504,7 @@ export async function importScript(app: App, id: string, asked: ImportFor = {}):
   let given = await fetchScript(id, app.store.home);
   // The same check for a script pulled from the cloud rather than read here.
   const writtenOut = given.commentary ? given.commentary.draft !== undefined : (given.clips ?? []).some((clip) => clip.kind === "cut-in");
-  if (!writtenOut) throw bad("This script isn't written yet. Build it first.");
+  if (!writtenOut) throw bad(failedHere ? "This script's build failed, so it isn't written yet. Build it again first." : "This script isn't written yet. Build it first.");
   // A Drive folder case not yet in Edit's originals: its master named now and sent up behind the edit (resumable, in
   // the job table), the edit cutting from the copy here meanwhile. The request answers at once with the project (Nov
   // 20: it uploaded every recording inside this request first, the spinner up for hours on a slow line, no project).

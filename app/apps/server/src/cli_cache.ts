@@ -50,7 +50,7 @@ interface Cleaned {
   view: View;
 }
 
-export const USAGE = "use edit cache, or edit cache clean [--project <id>] [--older-than 7d]";
+export const USAGE = "use edit cache, or edit cache clean [--project <id>] [--older-than 7d] [--need 20GB]";
 
 /** `7d`, `36h`, `90m` (a bare number is days) as milliseconds; null when it isn't one. */
 export function duration(text: string): number | null {
@@ -60,6 +60,16 @@ export function duration(text: string): number | null {
   const unit = (match[2] ?? "d").toLowerCase();
   const ms = value * (unit === "d" ? 86_400_000 : unit === "h" ? 3_600_000 : 60_000);
   return ms > 0 ? ms : null;
+}
+
+/** `20GB`, `500MB`, `1.5TB` (a bare number is GB) as bytes; null when it isn't one. */
+export function byteSize(text: string): number | null {
+  const match = /^(\d+(?:\.\d+)?)\s*(b|kb|mb|gb|tb)?$/iu.exec(text.trim());
+  if (match === null) return null;
+  const value = Number(match[1]);
+  const unit = (match[2] ?? "gb").toLowerCase();
+  const scale = unit === "tb" ? 1e12 : unit === "gb" ? 1e9 : unit === "mb" ? 1e6 : unit === "kb" ? 1e3 : 1;
+  return value > 0 ? value * scale : null;
 }
 
 export async function run(args: string[]): Promise<void> {
@@ -85,15 +95,19 @@ export async function run(args: string[]): Promise<void> {
     return;
   }
   if (what !== "clean" || given.rest.length > 1) throw new Error(USAGE);
-  checkFlags(given, ["project", "older-than"], USAGE);
+  checkFlags(given, ["project", "older-than", "need"], USAGE);
   const query = given.get("project");
   const older = given.get("older-than");
   const olderThanMs = older === undefined ? undefined : duration(older);
   if (olderThanMs === null) throw new Error(`--older-than takes a time like 7d, 36h or 90m, not "${older}"`);
+  const needText = given.get("need");
+  const needBytes = needText === undefined ? undefined : byteSize(needText);
+  if (needBytes === null) throw new Error(`--need takes a size like 20GB, 500MB or 1.5TB, not "${needText}"`);
   const project = query === undefined ? undefined : await resolveProject(query);
   const done = await api<Cleaned>("POST", "/api/host/cache/clean", {
     ...(project === undefined ? {} : { project: project.id }),
     ...(olderThanMs === undefined ? {} : { older_than_ms: olderThanMs }),
+    ...(needBytes === undefined ? {} : { need_bytes: needBytes }),
   });
   out(done, cleanText(done, project?.name ?? null));
 }
@@ -178,7 +192,9 @@ export function cacheStatusLine(cache: CacheNow): string {
 }
 
 export function cleanText(done: Cleaned, project: string | null): string {
-  const freed = `${project === null ? "Cleaned" : `${project}: let go of`} ${done.files} file${done.files === 1 ? "" : "s"}: ${size(done.bytes)} freed${done.kept === null || (done.held?.length ?? 0) > 0 ? "" : `; ${done.kept}`}`;
+  // A pass can free bytes outside the files it counts (the chunk cache trimmed to its budget): never "0 files" of a real freeing.
+  const files = done.files === 0 && done.bytes > 0 ? 1 : done.files;
+  const freed = `${project === null ? "Cleaned" : `${project}: let go of`} ${files} file${files === 1 ? "" : "s"}: ${size(done.bytes)} freed${done.kept === null || (done.held?.length ?? 0) > 0 ? "" : `; ${done.kept}`}`;
   const held = heldText(done.held ?? []);
   const view = done.view;
   const room = `${size(view.free)} free on the cache's disk, Edit keeps ${size(view.keepFree)} free`;

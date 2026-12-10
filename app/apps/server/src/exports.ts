@@ -50,6 +50,8 @@ const KEEP_FINISHED = 50;
 
 /** How an export is started beyond its options (a restart passes back what it was). */
 export interface StartExtra {
+  /** The project revision this export was asked from. */
+  rev?: number;
   /** Upload the finished file to Drive; by default only a whole subtitled video is (`drive.wanted`). */
   drive?: boolean;
   /** The file stays on this computer and no copy of it goes to the cloud (the Share dialog's Export; by default it's archived there, and deleted here when the disk is short). */
@@ -126,6 +128,8 @@ interface Running {
   snapshot: string | null;
   /** What it exports, as `timelineHash`. */
   timeline: string;
+  /** The project revision it exports, when the store could say. */
+  rev?: number;
   /** The language it's the edit in, when not the edit's own (languages.ts). */
   language?: string;
   /** The options it exports with, as JSON with sorted keys (and its watermark: `withWatermarkKey`). */
@@ -250,6 +254,8 @@ export interface ExportRecord {
   timeline?: string;
   /** R2 key of the verified cloud copy, when the local file was deleted after upload. */
   cloudKey?: string;
+  /** The project revision it was made from, when the store could say. */
+  rev?: number;
   /** The language it's the edit in, when not the edit's own (languages.ts): a share of the edit takes only its own. */
   language?: string;
 }
@@ -2072,7 +2078,8 @@ export class ExportRegistry implements seams.Exports {
     // Nothing final while footage is missing (missing_media.ts): the button's, a share's, the agent's and a retry's export wait alike.
     const missing = await trace.step("footage check", () => missingMedia.held(store.home, project));
     if (missing !== null) throw new Error(missing);
-    const { plan, fps, chunks } = trace.step("plan", () => planExport(project, options, revOf(store, project)));
+    const projectRev = revOf(store, project);
+    const { plan, fps, chunks } = trace.step("plan", () => planExport(project, options, projectRev));
     span.set({ frames: Math.max(plan.end - plan.start, 0) });
     // The edit it's handed, whoever asked: a coded effect not rendered from its code, or a map shot still its first
     // frame, would go out as its stand-in (a Retry, a retry after an update and a stretch never waited for them).
@@ -2090,7 +2097,7 @@ export class ExportRegistry implements seams.Exports {
       held.reuse();
     };
     try {
-      return await this.begin(store, library, project, options, output, extra, plan, fps, chunks ?? null, unpin, held.reusable ? held.reuse : null, span);
+      return await this.begin(store, library, project, options, output, { ...extra, rev: projectRev ?? extra.rev }, plan, fps, chunks ?? null, unpin, held.reusable ? held.reuse : null, span);
     } catch (error) {
       unpin();
       throw error;
@@ -2229,7 +2236,7 @@ export class ExportRegistry implements seams.Exports {
     const beats = extra.stretch === true ? extra.beats : key;
     const note = extra.note || undefined;
     span.set({ bytes_expected: size });
-    const running: Running = { span, output: path, name: project.name, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), ...(extra.language === undefined || extra.language === ORIGINAL ? {} : { language: extra.language }), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), ...(extra.stitch === true ? { stitch: true } : {}), bytes: size, review, restore: sizes.restore, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), frames: Math.max(plan.end - plan.start, 0), cost: Math.max(plan.end - plan.start, 1) * Math.max(plan.width, 1) * Math.max(plan.height, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
+    const running: Running = { span, output: path, name: project.name, ...(chunks ? { chunks } : {}), key, ...(beats === undefined ? {} : { beats }), cancelled: false, stop: new AbortController(), job: null, snapshot, timeline: timelineHash(edit), ...(extra.rev === undefined ? {} : { rev: extra.rev }), options: withWatermarkKey(optionsKey(options), extra.watermark), clips: clipMap(edit), ...(extra.language === undefined || extra.language === ORIGINAL ? {} : { language: extra.language }), keepLocal: extra.keepLocal === true, queued: true, ...(extra.share === true ? { share: true } : {}), ...(note === undefined ? {} : { note }), ...(extra.stretch === true ? { stretch: true } : {}), ...(extra.stitch === true ? { stitch: true } : {}), bytes: size, review, restore: sizes.restore, seconds: Math.max(plan.end - plan.start, 0) / Math.max(options.fps ?? fps, 1), frames: Math.max(plan.end - plan.start, 0), cost: Math.max(plan.end - plan.start, 1) * Math.max(plan.width, 1) * Math.max(plan.height, 1), started_ms: nowMs(), unpin, ...(letReuseGo === null ? {} : { letReuseGo }) };
     this.jobs.set(project.id, running);
     let upload = false;
     try {
@@ -2634,6 +2641,7 @@ export class ExportRegistry implements seams.Exports {
             ? { fresh_fps: Math.round((frames / (took / 1000)) * 10) / 10, subtitles: subtitleVideo(project) }
             : {}),
           timeline: running.timeline,
+          ...(running.rev === undefined ? {} : { rev: running.rev }),
           ...(running.language === undefined ? {} : { language: running.language }),
         });
         fs.mkdirSync(join(this.home ?? store.home, "export-maps"), { recursive: true });
@@ -2649,7 +2657,7 @@ export class ExportRegistry implements seams.Exports {
         const key = exportCloudKey(id, fileName(output) ?? "export.mp4");
         const record: ExportRecord = {
           path: output, name: fileName(output) ?? output, finished_ms: nowMs(), seconds: took / 1000, bytes,
-          frames, whole: plan.start === 0 && plan.end >= duration(project), start: plan.start, format: options.format, timeline: running.timeline, cloudKey: key,
+          frames, whole: plan.start === 0 && plan.end >= duration(project), start: plan.start, format: options.format, timeline: running.timeline, ...(running.rev === undefined ? {} : { rev: running.rev }), cloudKey: key,
         };
         // The export is done: its file is whole and listed. The archive is a job of its own, so a restart
         // meanwhile sends the file again instead of exporting it again (Nov 3: Kroger, 77 minutes, started

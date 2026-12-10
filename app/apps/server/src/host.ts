@@ -887,10 +887,11 @@ export function routes(router: Router<App>): void {
     .get("/api/host/cache", async ({ app }) => json(await (await import("./cache_cleanup.ts")).cacheView(app)))
     // The pass now (an older client posts nothing), or one project let go, or projects not opened here in a while.
     .post("/api/host/cache/clean", async (context) => {
-      const asked = context.request.headers.get("content-type")?.includes("json") === true ? await readJson<{ project?: unknown; older_than_ms?: unknown }>(context) : {};
+      const asked = context.request.headers.get("content-type")?.includes("json") === true ? await readJson<{ project?: unknown; older_than_ms?: unknown; need_bytes?: unknown }>(context) : {};
       const project = typeof asked.project === "string" && asked.project !== "" ? asked.project : undefined;
       const older = typeof asked.older_than_ms === "number" && Number.isFinite(asked.older_than_ms) && asked.older_than_ms > 0 ? asked.older_than_ms : undefined;
+      const need = typeof asked.need_bytes === "number" && Number.isFinite(asked.need_bytes) && asked.need_bytes > 0 ? asked.need_bytes : undefined;
       if (project !== undefined && !context.app.store.list().some((one) => one.id === project)) throw bad(`no project ${project} here`);
-      return json(await (await import("./cache_cleanup.ts")).cleanNow(context.app, { ...(project === undefined ? {} : { project }), ...(older === undefined ? {} : { olderThanMs: older }) }));
+      return json(await (await import("./cache_cleanup.ts")).cleanNow(context.app, { ...(project === undefined ? {} : { project }), ...(older === undefined ? {} : { olderThanMs: older }), ...(need === undefined ? {} : { needBytes: need }) }));
     });
 }

@@ -84,6 +84,9 @@ USAGE
                           or asks something; --notify: the desktop is told then
   edit answer <id> <question> <value>
                           Answer what an import asks (edit project lists it): a link, skip, retry
+  edit review upload|pull <id>
+                          Upload the newest whole export again without exporting again, or download the exact
+                          file the reviewer sees
   edit feedback <id|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>']]
                           Its review's notes (video or Writer script), read only; --wait blocks until
                           feedback arrives and stays quiet for --idle (default 30m)
@@ -455,6 +458,7 @@ export async function main(args: string[]): Promise<void> {
     case "new": try { await (await import("./cli_new.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "answer": try { await (await import("./cli_project.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "feedback": try { await (await import("./cli_feedback.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "review": try { await (await import("./cli_review.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "stills": try { await (await import("./cli_stills.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "agents": try { await (await import("./cli_agents.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "chat": case "lessons": case "channel": case "remember": try { await (await import("./cli_teaching.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
@@ -830,7 +834,7 @@ async function project(given: Flags, query: string): Promise<void> {
   const path = encodeURIComponent(found.id);
   const [{ projects }, exports, review, { jobs }] = await Promise.all([
     api<{ projects: Project[] }>("GET", "/api/host/projects?machines=1"),
-    api<{ name: string; path: string; finished_ms: number; bytes: number | null; missing: boolean; cloudKey?: string }[]>("GET", `/api/projects/${path}/exports`).catch(() => []),
+    api<{ name: string; path: string; finished_ms: number; bytes: number | null; missing: boolean; cloudKey?: string; place?: string; version?: number | null; upload?: string; revision?: number | null; stale?: boolean }[]>("GET", `/api/projects/${path}/exports`).catch(() => []),
     api<{ review?: { url?: string } | null }>("GET", `/api/projects/${path}/review`).catch(() => null),
     api<{ jobs: { key: string; kind: string; project: string; state: string; step?: string; updated_ms: number }[] }>("GET", "/api/host/jobs"),
   ]);
@@ -848,7 +852,14 @@ async function project(given: Flags, query: string): Promise<void> {
     `Channel ${channelWords(one.channel, channels)} · ${one.cloud ? `cloud${one.locked_by !== null ? `, being edited on ${machineWords(one.locked_by)}` : ""}` : `${thisMachine()} only`} · changed ${ago(one.modified_ms) || "?"} ago${one.edited_on == null ? "" : ` on ${machineWords(one.edited_on)}`}`,
     `Footage: ${(one.machines ?? []).map((where) => `${machineWords(where.machine)} ${size(where.bytes)}${where.complete ? "" : " (partly)"}`).join(", ") || (one.here ? thisMachine() : one.cloud ? "in the cloud, on no computer whole" : "not on any machine yet")}`,
     ...(value.review !== null ? [`Review: ${value.review}`] : []),
-    ...(exports.length > 0 ? ["Exports:", table(exports.slice(0, 5).map((made) => ({ file: made.missing ? `${made.name} (gone)` : made.path, size: made.bytes === null ? "" : size(made.bytes), when: `${ago(made.finished_ms)} ago` })), ["file", "size", "when"])] : []),
+    ...(exports.length > 0 ? ["Exports:", table(exports.slice(0, 5).map((made) => ({
+      file: made.place === "cloud-only" ? `${made.name} (cloud only)` : made.missing || made.place === "gone" ? `${made.name} (gone)` : made.path,
+      size: made.bytes === null ? "" : size(made.bytes),
+      when: `${ago(made.finished_ms)} ago`,
+      review: made.version === null || made.version === undefined ? (made.upload === "uploading" || made.upload === "failed" ? made.upload : "") : `v${made.version}`,
+      rev: made.revision === null || made.revision === undefined ? "" : `r${made.revision}`,
+      stale: made.stale === undefined ? "" : made.stale ? "yes" : "no",
+    })), ["file", "size", "when", "review", "rev", "stale"])] : []),
     ...(own.length > 0 ? ["Jobs:", table(own.map((job) => ({ key: job.key, state: job.state, step: job.step ?? "" })), ["key", "state", "step"], ["step", "key"])] : []),
     ...(narration === null ? [] : narrationLines(narration)),
     ...(state === null ? [] : stateLines(state, farm)),

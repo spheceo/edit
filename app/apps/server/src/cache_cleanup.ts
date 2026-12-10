@@ -2545,6 +2545,8 @@ export function cacheView(app: App, now = Date.now()): Promise<CacheView> {
 export interface CleanAsk {
   project?: string;
   olderThanMs?: number;
+  /** Free bytes wanted on the cache's disk (`edit cache clean --need`). */
+  needBytes?: number;
 }
 
 /** `edit cache clean`: the pass (or one project let go), and the cache as it's left, so the person reads why what stayed stayed. */
@@ -2559,6 +2561,16 @@ export async function cleanNow(app: App, ask: CleanAsk = {}, now = Date.now(), h
     bytes = done.freed;
     kept = done.kept;
     held = done.held;
+  } else if (ask.needBytes !== undefined) {
+    // `--need`: free until the disk has that much room (the pass stops there, as work's room-making does).
+    if (diskHooks.free(app.store.cacheDir()) < ask.needBytes) {
+      ledger.useRoots(ledgerOf.rootsOf(app.store.home, app.store.cacheDir()));
+      const entries = await ledger.rebuild();
+      const report = await cleanCacheGently(app, false, now, { freeBytes: ask.needBytes, entries, unused: true, ...(ask.olderThanMs === undefined ? {} : { letGoMs: ask.olderThanMs }) }, doneLately);
+      files = report.files;
+      bytes = report.bytes;
+      held = report.held ?? [];
+    }
   } else {
     // Asked by hand, nobody's copies go now too, not a week after they were last written (see the top).
     const report = await cleanPass(app, now, head, ask.olderThanMs, new Map(), true);

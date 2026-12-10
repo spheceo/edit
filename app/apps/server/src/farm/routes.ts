@@ -27,6 +27,7 @@ import { cancelHere, linesHere, runHere, taskHere, tasksHere } from "./here.ts";
 import { devEdit } from "./index.ts";
 import { exportEstimates } from "./plan.ts";
 import { turnArgs } from "./run.ts";
+import { roomForTask } from "./disk.ts";
 import { places, placeLine, type QueueMachine, type QueueTask } from "./queue.ts";
 
 /** How long `edit on` waits for the other machine's answer by default, and at most. */
@@ -155,7 +156,16 @@ export async function createTask(app: App, backend: Backend, given: { kind?: unk
     return { taskId: task.taskId, shortId: task.shortId, state: task.state, machine: task.machine, why: null, here: why };
   };
   // Here unless asked for elsewhere: a cloud project not on this machine yet is brought here first (run.ts `bringHere`).
-  if (!farmed) return here("");
+  // Room is decided before the task is accepted (#163): the cache is asked for what can be freed safely, and a task
+  // that still can't fit is refused now with what would free it, never answered as running and failed a moment later.
+  if (!farmed) {
+    if ((kind === "export" || kind === "review") && live !== null) {
+      const options = typeof args.options === "object" && args.options !== null ? (args.options as Record<string, unknown>) : {};
+      const short = await roomForTask(app, live.project, kind === "review", options);
+      if (short !== null) throw bad(`${short}. Edit's cache can't free enough: free space outside Edit, or send it with --on <machine> or --anywhere.`);
+    }
+    return here("");
+  }
   return toFarm(backend, {
     kind,
     projectId: id,

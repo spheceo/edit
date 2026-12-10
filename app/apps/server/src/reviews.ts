@@ -605,7 +605,7 @@ export function fullBehind(home: string, projectId: string, name: string, path: 
   // when we'll get the full quality download"): sent of total bytes, when, and this run's start, for the page's time left.
   // Said now and then (a version's meta, which the page follows live), and the version never waits on it.
   const tell = (meta: Record<string, unknown>) =>
-    version === undefined ? Promise.resolve() : cloud.mutation("reviews:setMeta", { sourceId: projectId, version, meta }).then(() => undefined);
+    version === undefined ? Promise.resolve() : reviewMutation("reviews:setMeta", { sourceId: projectId, version, meta }).then(() => undefined);
   let last = { sent: 0, total: fs.existsSync(path) ? fs.statSync(path).size : 0 };
   let toldAt = 0;
   return trace.within(span, () => withExport(path, async () => {
@@ -1395,7 +1395,7 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       // the old length and chapters and pinned new notes to the wrong footage; since Oct 23, and a replace is what a
       // share is whenever no one has commented). A failure here fails the share, which carries on from this step.
       sharing.set(projectId, "publishing");
-      await cloud.mutation("reviews:setMeta", { sourceId: projectId, version: latest.n, meta: { fps, durationMs, timeline, share: args.id, replacedAt, ...extra, languages: inLanguages.languages ?? [] } });
+      await reviewMutation("reviews:setMeta", { sourceId: projectId, version: latest.n, meta: { fps, durationMs, timeline, share: args.id, replacedAt, ...extra, languages: inLanguages.languages ?? [] } });
       haltShare(projectId);
       diag.info("review", `${live.project.name}: v${latest.n} replaced in place with ${chosen.name} at ${shared.url} (no notes on it: same number, a new video)`);
       return published(latest.n, shared.url, carries, false, true);
@@ -1405,7 +1405,7 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
     const answer =
       before !== null && before.reviewId !== null && before.url !== null
         ? { reviewId: before.reviewId, url: before.url, version: before.version }
-        : ((await cloud.mutation("reviews:publish", {
+        : ((await reviewMutation("reviews:publish", {
             sourceId: projectId,
             title: live.project.name,
             kind: "video",
@@ -2924,7 +2924,7 @@ export function view(app: App, projectId: string): unknown {
     share: now.share,
     // The channel whose watermark its shares carry (a picture id in the Watermarks folder), or none.
     watermark: (live === null ? (state.shareWatermark?.[projectId] === channels.OWN_MARK ? undefined : state.shareWatermark?.[projectId] || undefined) : nextWatermark(app.store.home, live.project, state)) ?? null,
-    review: shared === undefined ? null : { url: shared.url, versions: shared.versions.map((one) => ({ n: one.n, path: one.path })), approved: shared.approved ?? null },
+    review: shared === undefined ? null : { url: shared.versions.length > 0 ? shared.url : null, versions: shared.versions.map((one) => ({ n: one.n, path: one.path })), approved: shared.approved ?? null },
     // What the next share makes (the dialog's button says it): the server's own rule, never worked out again on the page.
     // `unchanged`: the edit is the latest version's still, so a share puts that version up again, never a new one.
     next: shared === undefined ? null : { ...nextShare(app.store.home, projectId), ...(same === null ? {} : { unchanged: true, version: same }) },
@@ -2954,6 +2954,18 @@ export function view(app: App, projectId: string): unknown {
 export function versionsByPath(home: string, projectId: string): Map<string, number> {
   const found = new Map<string, number>();
   for (const one of read(home).shared[projectId]?.versions ?? []) if (one.path !== "") found.set(one.path, Math.max(one.n, found.get(one.path) ?? 0));
+  return found;
+}
+
+/** Each export's review upload state where a share of it is still to publish or failed before publishing (`uploaded` is the version's). */
+export function uploadsByPath(home: string, projectId: string): Map<string, "uploading" | "failed"> {
+  const found = new Map<string, "uploading" | "failed">();
+  const job = shareJob(home, projectId);
+  const path = (job?.args as Partial<ShareArgs> | undefined)?.path;
+  if (job !== undefined && typeof path === "string" && path !== "") {
+    if (jobs.live(job)) found.set(path, "uploading");
+    else if (job.state === "failed") found.set(path, "failed");
+  }
   return found;
 }
 
@@ -3268,8 +3280,30 @@ export function devShareNote(relay: string = relayUrl()): string {
     : `\n\nThis Edit shares through a dev relay (${relay}), so this review is in dev and the link opens nothing on feedback.spheceo.com. Don't give it as the review link: say it has to be shared from a prod Edit.`;
 }
 
+/**
+ * The exact video a reviewer is shown for the project's latest version, downloaded beside the export it was made
+ * from (or the project's exports folder when that folder is gone). It is the review copy, never the full-quality upload.
+ */
+export async function pullReviewFile(app: App, projectId: string): Promise<{ path: string; version: number; bytes: number }> {
+  const home = app.store.home;
+  const newest = newestVersion(home, projectId);
+  if (newest === null) throw new Error("nothing is up on this project's review yet");
+  const key = `edit/reviews/${projectId}/${newest.timeline}/video.mp4`;
+  const base = newest.path === "" ? `review-v${newest.n}.mp4` : newest.path.replace(/\.[^.]+$/u, "") + `-review-v${newest.n}.mp4`;
+  const folder = newest.path === "" || !fs.existsSync(newest.path.slice(0, newest.path.lastIndexOf("/"))) ? join(home, "exports") : newest.path.slice(0, newest.path.lastIndexOf("/"));
+  fs.mkdirSync(folder, { recursive: true });
+  const path = join(folder, newest.path === "" ? base : fileName(base) ?? base);
+  await cloud.retry("review copy download", () => cloud.download(key, path));
+  return { path, version: newest.n, bytes: fs.statSync(path).size };
+}
+
 // ---------------------------------------------------------------------------
 // Routes
+
+/** A review mutation that is safe to repeat (`setMeta` merges the same fields; `publish` answers the same version for the same key), retried for brief cloud trouble. */
+async function reviewMutation(path: string, args: unknown): Promise<unknown> {
+  return cloud.retry(`Convex ${path}`, () => cloud.mutation(path, args));
+}
 
 function sorted(value: unknown, status = 200): Response {
   return new Response(stableStringify(value), { status, headers: { "content-type": "application/json" } });
@@ -3429,6 +3463,14 @@ export function routes(router: Router<App>): void {
       throw new ApiError(400, diag.messageOf(error));
     });
     return sorted(first === null ? { started: true } : first.done);
+  });
+  // The exact file the reviewer sees, downloaded from the cloud (`edit review pull`).
+  router.post("/api/projects/{id}/review/pull", async ({ app, params }) => {
+    try {
+      return sorted(await pullReviewFile(app, params.id ?? ""));
+    } catch (error) {
+      throw new ApiError(400, diag.messageOf(error));
+    }
   });
   // Deletes the review link for good: reviewers lose the page and their notes (asked first in the Share dialog).
   router.delete("/api/projects/{id}/review", async ({ app, params }) => {

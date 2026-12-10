@@ -19,7 +19,7 @@ import * as youtube from "./youtube.ts";
 import * as youtubeSignIn from "./youtube_signin.ts";
 import * as problemReports from "./problem_reports.ts";
 import * as remoteControl from "./remote_control.ts";
-import { cloudKeyFor, deleteExport, exportCloudKey, listExports, recordOf } from "./exports.ts";
+import { cloudKeyFor, deleteExport, exportCloudKey, listExports, recordOf, timelineHash } from "./exports.ts";
 import * as cloud from "./cloud.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as localPreviews from "./local_previews.ts";
@@ -1337,7 +1337,22 @@ async function retryExport({ app, params }: Context): Promise<Response> {
  */
 function exportsOf(app: Context["app"], id: string): unknown[] {
   const versions = reviews.versionsByPath(app.store.home, id);
-  return listExports(app.store.home, id).map((record) => ({ ...record, on_disk: !record.missing && isFile(record.path), version: versions.get(record.path) ?? null }));
+  const live = app.store.get(id)?.project ?? null;
+  const now = live === null ? null : timelineHash(live);
+  const upload = reviews.uploadsByPath(app.store.home, id);
+  return listExports(app.store.home, id).map((record) => {
+    const onDisk = !record.missing && isFile(record.path);
+    const version = versions.get(record.path) ?? null;
+    return {
+      ...record,
+      on_disk: onDisk,
+      place: onDisk ? "local" : record.cloudKey !== undefined ? "cloud-only" : "gone",
+      version,
+      upload: version !== null ? "uploaded" : (upload.get(record.path) ?? "not uploaded"),
+      revision: record.rev ?? null,
+      stale: record.timeline === undefined || now === null ? true : record.timeline !== now,
+    };
+  });
 }
 
 function projectExports({ app, params }: Context): Response {

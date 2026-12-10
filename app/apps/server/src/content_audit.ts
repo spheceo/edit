@@ -251,7 +251,7 @@ export function properCandidates(text: string): string[] {
 }
 
 /** How long another channel edit's names are trusted before they are read again. */
-const FOREIGN_NAMES_MS = 5 * 60 * 1000;
+const FOREIGN_NAMES_MS = 15 * 60 * 1000;
 /** As channel_uses reads: the channel's newest other edits. */
 const FOREIGN_NAME_PROJECTS = 15;
 

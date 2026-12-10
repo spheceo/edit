@@ -2731,8 +2731,9 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   await breathe();
   const levels = footageLevels.issues(app, project);
   await breathe();
-  await contentAudit.warmForeignNames(app, project);
-  await breathe();
+  // Never waited on: the other edits' names are read in the background (cloud bodies, minutes apart) and the audit
+  // uses whatever is cached, so a slow cloud never holds an audit up; the first audit of a channel flags no free names.
+  void contentAudit.warmForeignNames(app, project);
   const content = contentAudit.contentIssues(project, (effect) => effectPage(app, project.id, effect), app, heard) as Json[];
   await breathe();
   const beds = musicAudit.musicBedIssues(project) as Json[];

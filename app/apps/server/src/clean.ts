@@ -595,6 +595,8 @@ export async function previewProjectClean(app: App, projectId: string, args: Cle
   const options = mergeOptions(readState(input)?.options, args);
   const dir = join(app.store.cacheDir(), "clean-preview", projectId);
   await fs.promises.mkdir(dir, { recursive: true });
+  // Only the newest preview of a footage is kept: nothing else reads them, and cache cleanup doesn't know this folder.
+  for (const name of await fs.promises.readdir(dir)) if (name.startsWith(`${original.id}-`)) await fs.promises.rm(join(dir, name), { force: true });
   const stamp = Date.now().toString(36);
   const file = join(dir, `${original.id}-${stamp}.mp4`);
   const cleaned = await cleanFile(input, file, options, {

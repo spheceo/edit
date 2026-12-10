@@ -78,6 +78,8 @@ export type Machine = {
   running: { shortId: string; kind: string; what: string; progress: number }[];
 };
 
+import { budgetProblem } from "./turn_budget.ts";
+
 const ENDED = new Set(["done", "failed", "cancelled"]);
 
 const ago = (ms: number | null): string => (ms === null ? "" : `${agoWord(ms)} ago`);
@@ -254,7 +256,10 @@ export function turnFlags(given: { get(name: string): string | undefined }): { m
   const effort = given.get("effort");
   const usd = given.get("budget");
   const budget = usd === undefined ? undefined : Number(usd.replace(/^\$/u, ""));
-  if (budget !== undefined && (!Number.isFinite(budget) || budget <= 0)) throw new Error(`--budget is US dollars (5, 12.50), not ${usd}`);
+  if (budget !== undefined) {
+    const problem = budgetProblem(budget);
+    if (problem !== null) throw new Error(`--budget is ${problem}, not ${usd}`);
+  }
   return { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), ...(budget === undefined ? {} : { budget }) };
 }
 

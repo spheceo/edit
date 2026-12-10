@@ -175,14 +175,17 @@ test("edit do --budget stops that turn at its dollars, and the turn after it has
     const project = home.store.create("Budget", { width: 1920, height: 1080, fps: 30 }).project.id;
     const agents = new Agents(home.store, home.home, 7700);
     const asked: claude.Options[] = [];
+    const prompts: string[] = [];
     agents.findClaude = async () => "/test/claude";
     agents.listClaudeModels = async () => [];
-    // A turn that ends as soon as it starts.
+    // A turn that ends as soon as it starts; the capped one at $5 hard-stops on its budget.
     agents.claudeQuery = async (params) => {
       asked.push(params.options);
+      prompts.push(String(params.prompt));
+      const capped = params.options.maxBudgetUsd === 5;
       async function* messages() {
         yield { type: "system", subtype: "init", session_id: "s1" };
-        yield { type: "result", subtype: "success", is_error: false, usage: {} };
+        yield capped ? { type: "result", subtype: "error_max_budget_usd", is_error: true, errors: ["Reached maximum budget"], usage: {} } : { type: "result", subtype: "success", is_error: false, usage: {} };
       }
       return Object.assign(messages(), { interrupt: async () => undefined, close: () => {} }) as unknown as claude.Query;
     };
@@ -191,8 +194,16 @@ test("edit do --budget stops that turn at its dollars, and the turn after it has
     for (let i = 0; i < 50 && agents.turn(project).running; i++) await Bun.sleep(10);
     await agents.send(project, "Now the outro", null, null);
     expect(asked[0]!.maxBudgetUsd).toBe(7.5);
+    expect(prompts[0]).toContain("This turn may spend at most $7.5");
+    expect(prompts[0]).toContain('"Left undone"');
     expect(asked[1]!.maxBudgetUsd).toBeUndefined();
     expect(budgetOf(app, project)).toBeUndefined();
+    await agents.message(project, "Apply the review notes", null, null, "", [], null, null, 5);
+    for (let i = 0; i < 50 && agents.turn(project).running; i++) await Bun.sleep(10);
+    const last = agents.withChat(project).entries.at(-1);
+    expect(last?.kind).toBe("error");
+    expect(last?.text).toContain("Reached maximum budget before the turn finished");
+    expect(last?.text).toContain("Left undone:");
   } finally {
     home.cleanup();
   }

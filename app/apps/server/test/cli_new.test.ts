@@ -86,6 +86,8 @@ test("edit do's --budget is US dollars and --model is passed on as given", () =>
   expect(turnFlags(given({ budget: "$12.50", model: "opus" }))).toEqual({ budget: 12.5, model: "opus" });
   expect(turnFlags(given({}))).toEqual({});
   expect(() => turnFlags(given({ budget: "lots" }))).toThrow("--budget is US dollars");
+  expect(() => turnFlags(given({ budget: "3" }))).toThrow("at least $5");
+  expect(turnFlags(given({ budget: "5" }))).toEqual({ budget: 5 });
 });
 
 test("a project's state reads as lines: its import, agent, lock, renders, export, farm tasks, waits and questions", () => {

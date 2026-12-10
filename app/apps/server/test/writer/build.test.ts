@@ -169,3 +169,20 @@ test("the finish pass reads the joined plan and the ask, never the transcript", 
   expect(system).toContain("read_plan");
   expect(system).toContain("Keep it tight.");
 });
+
+test("a finish writes a misheard person's name one way and says so in the report", () => {
+  const draft = newDraft("steps", script(), [], ["Darrell Burton"]);
+  call(draft, "add_section", { items: [
+    { kind: "clip", firstWordId: "w0", lastWordId: "w4" },
+    { kind: "cut-in", narration: "Darrel Burton was arrested." },
+    { kind: "clip", firstWordId: "w5", lastWordId: "w9" },
+    { kind: "cut-in", narration: "Darrel Burton said nothing." },
+    { kind: "clip", firstWordId: "w0", lastWordId: "w9" },
+    { kind: "cut-in", narration: "The outro." },
+  ] });
+  const [said, refused] = call(draft, "finish", { report: "A short case." });
+  expect(refused).toBe(false);
+  expect(said).toContain("Saved");
+  expect(draft.done?.[1]).toContain("Name spellings unified: Darrel Burton → Darrell Burton");
+  expect(draft.done?.[0].clips.filter((clip) => clip.kind === "cut-in").map((clip) => clip.narration)).toEqual(["Darrell Burton was arrested.", "Darrell Burton said nothing.", "The outro."]);
+});

@@ -662,6 +662,15 @@ export function onlySoundChanged(before: Project, now: Project): boolean {
   return before.media.every((media) => still.has(media.id));
 }
 
+/** The re-clean a change newly asks for, said before it starts with a rough time (#148). */
+function recleaningNote(before: Project | null, after: Project): Record<string, string> {
+  const had = new Set(before === null ? [] : clean.playedUncleaned(before));
+  const now = clean.playedUncleaned(after).filter((media) => !had.has(media));
+  if (now.length === 0) return {};
+  const seconds = now.reduce((sum, mediaId) => sum + (after.media.find((media) => media.id === mediaId)?.duration ?? 0), 0);
+  return { cleaning_again: `${now.length === 1 ? "1 footage" : `${now.length} pieces of footage`} played past where ${now.length === 1 ? "it was" : "they were"} cleaned. Cleaning starts again by itself in about a minute, a rough ${progress.about(Math.max(60_000, seconds * 1000))} once it starts; effects using it render again when the cleaned media lands.` };
+}
+
 async function applyEditPlan({ app, args, projectId }: ToolCall): Promise<Content[]> {
   const base = uint(args.base_rev);
   if (base === null) throw new Error("base_rev is required");
@@ -739,12 +748,8 @@ async function applyEditPlan({ app, args, projectId }: ToolCall): Promise<Conten
     smoothing = hooks.smoothInBackground(app, projectId, applied.smooth);
   }
   // Footage this plan moved past where it was cleaned is cleaned again once the edit settles (clean.ts `follow`, a
-  // minute). Said now with a rough time by the footage's length, and that effects on it render again when the cleaned
-  // copy lands, never silently left showing the pre-clean pixels (#148).
-  const uncleanBefore = new Set(before === null ? [] : clean.playedUncleaned(before));
-  const uncleanNow = dryRun ? [] : clean.playedUncleaned(saved.project).filter((media) => !uncleanBefore.has(media));
-  const recleanSeconds = uncleanNow.reduce((sum, mediaId) => sum + (saved.project.media.find((media) => media.id === mediaId)?.duration ?? 0), 0);
-  const recleaning = uncleanNow.length === 0 ? {} : { cleaning_again: `${uncleanNow.length === 1 ? "1 footage" : `${uncleanNow.length} pieces of footage`} played past where ${uncleanNow.length === 1 ? "it was" : "they were"} cleaned. Cleaning starts again by itself in about a minute, a rough ${progress.about(Math.max(60_000, recleanSeconds * 1000))} once it starts; effects using it render again when the cleaned media lands.` };
+  // minute). Said now, never silently left showing the pre-clean pixels (#148).
+  const recleaning = dryRun ? {} : recleaningNote(before, saved.project);
   const report = {
     rev: saved.rev,
     saved: !dryRun,
@@ -1024,6 +1029,7 @@ function castKeys(person: NonNullable<Project["people"]>[number]): string[] {
 }
 
 async function updateClips({ app, args, projectId }: ToolCall): Promise<Content[]> {
+  const beforeClips = app.store.get(projectId)?.project ?? null;
   // A person's role (the team's colour code goes by it): with person, the patch may be left out.
   const role = str(args.role);
   if (role !== null && !PERSON_ROLES.includes(role)) throw new Error(`role is one of ${PERSON_ROLES.join(", ")}`);
@@ -1115,8 +1121,11 @@ async function updateClips({ app, args, projectId }: ToolCall): Promise<Content[
         (asksColour(patch as Args) && Array.isArray(people) && people.some((one) => ((one as { recoloured?: number }).recoloured ?? 0) > 0)
           ? `\nA colour set by hand that isn't the person's role's goes back to it: that's the team's colour code, not a fault. For another colour, give the person another role (person + role).`
           : "");
-  const silent = await silentNote(app, app.store.get(projectId)?.project ?? null, changed);
-  return text(`updated ${changed.length} clip(s): ${changed.join(", ")}${said}${silent}`);
+  const after = app.store.get(projectId)?.project ?? null;
+  const silent = await silentNote(app, after, changed);
+  const recleaning = after === null ? {} : recleaningNote(beforeClips, after);
+  return text(`updated ${changed.length} clip(s): ${changed.join(", ")}${said}${silent}${recleaning.cleaning_again === undefined ? "" : `
+${recleaning.cleaning_again}`}`);
 }
 
 /** How far apart two people's lines must be to share a colour (people.ts), in minutes. */

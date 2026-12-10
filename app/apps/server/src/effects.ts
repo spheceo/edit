@@ -2938,7 +2938,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
   };
   const heavyId = `render:${project}:${name}`;
   const heldBack = () => {
-    const why = scheduler.holdRender(app.store.home, turnsRunning(app), urgent(), heavyId);
+    const why = scheduler.holdRender(app.store.home, turnsRunning(app), urgent(), heavyId, project);
     render.heldWhy = why ?? undefined;
     return why;
   };

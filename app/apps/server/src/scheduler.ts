@@ -7,6 +7,9 @@
 // workstation three or at most four. Effect renders already take one render
 // slot (render_turns.ts) and agent turns their memory cap (agent_slots.ts);
 // this module adds what neither can see: every other kind of heavy work. A
+// turn waiting on its own project's work (`whileWaiting`, turn_status.ts) does not
+// count while it waits: on a one-slot machine it would otherwise hold the only
+// heavy-work slot against the very render it waits for (#142). A
 // clean waits for the machine's one clean turn (`takeCleanTurn`), and starts
 // only inside the machine-wide budget; queued cleans of the project already
 // being worked on go first, so Edit finishes one active project rather than
@@ -22,7 +25,9 @@
 
 import * as os from "node:os";
 
+import * as diag from "./diag.ts";
 import * as jobs from "./jobs.ts";
+import { waitsNow } from "./turn_status.ts";
 
 export type HeavyKind = "clean" | "render" | "export" | "agent";
 
@@ -140,7 +145,9 @@ function exportRows(home: string | null): HeavyWork[] {
 export function heavySnapshot(home: string | null, agentsRunning: readonly string[] = [], now = nowHook()): HeavySnapshot {
   const entries = [
     ...active.values(),
-    ...agentsRunning.map((project) => ({ id: `agent:${project}`, kind: "agent" as const, project, label: `agent turn on ${project}`, since_ms: now })),
+    ...agentsRunning
+      .filter((project) => !waitsNow(project))
+      .map((project) => ({ id: `agent:${project}`, kind: "agent" as const, project, label: `agent turn on ${project}`, since_ms: now })),
     ...exportRows(home),
   ];
   const seen = new Set<string>();
@@ -192,7 +199,7 @@ function askReconsider(): void {
 }
 
 /** Why a background render may not have the machine now, or null when it may (`self` ignored while it already holds a turn). */
-export function holdRender(home: string | null, agentsRunning: readonly string[], urgent: boolean, self?: string): string | null {
+export function holdRender(home: string | null, agentsRunning: readonly string[], urgent: boolean, self?: string, project?: string): string | null {
   if (urgent) return null;
   const waiting = memoryWaiting();
   const snapshot = heavySnapshot(home, agentsRunning);
@@ -205,9 +212,26 @@ export function holdRender(home: string | null, agentsRunning: readonly string[]
     const used = entries.length;
     if (used >= snapshot.budget) why = `the machine's heavy-work budget is full (${used} of ${snapshot.budget}: ${heavyWords(entries)}); it starts as one ends`;
   }
-  if (why !== null) askReconsider();
+  if (why !== null) {
+    // The deadlock's shape (#142): a render of the agent's own project held behind that agent's heavy-work count.
+    // A turn properly waiting no longer counts (heavySnapshot), so one still counted here is either working — or
+    // waiting through a path that forgot whileWaiting, which is exactly the case worth hearing about.
+    if (project !== undefined && entries.some((one) => one.kind === "agent" && one.project === project)) {
+      const key = `${project}|${self ?? "render"}`;
+      if (!deadlockNotes.has(key)) {
+        deadlockNotes.add(key);
+        diag.warn("scheduler", `${project}: an agent turn counts as heavy work while a render of its own project waits for the budget; if that turn is waiting on this render they deadlock (the wait must go through whileWaiting)`);
+      }
+    }
+    askReconsider();
+  } else if (project !== undefined) {
+    for (const key of [...deadlockNotes]) if (key.startsWith(`${project}|`)) deadlockNotes.delete(key);
+  }
   return why;
 }
+
+/** Suspected agent/render deadlocks already said, by project and render. */
+const deadlockNotes = new Set<string>();
 
 // ---------------------------------------------------------------------------
 // The one clean turn on the machine.
@@ -306,6 +330,7 @@ export function cleanQueue(): { running: string | null; waiting: { id: string; p
 export function resetScheduler(hooks: { now?: () => number; budget?: () => number } = {}): void {
   active.clear();
   memoryWaits.clear();
+  deadlockNotes.clear();
   for (const waiter of cleanLine.splice(0)) waiter.fail(new Error("cancelled"));
   if (cleanHeld !== null) cleanHeld.release();
   cleanHeld = null;

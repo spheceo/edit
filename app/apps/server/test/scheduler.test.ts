@@ -7,6 +7,7 @@ import { afterEach, expect, test } from "bun:test";
 
 import { Turns, type Asking, type Turn } from "../src/render_turns.ts";
 import * as scheduler from "../src/scheduler.ts";
+import { whileWaiting } from "../src/turn_status.ts";
 import { boundedCleanWorkers, encoderRoom } from "../src/gpu_budget.ts";
 
 afterEach(() => {
@@ -109,6 +110,20 @@ test("a render held back by the scheduler gives way at a chunk end and cannot re
   await settle();
   expect(again.turn).not.toBeNull();
   again.turn!.release();
+});
+
+test("a turn waiting on its own project's render holds no heavy-work slot, so the one-slot deadlock completes (#142)", async () => {
+  scheduler.resetScheduler({ budget: () => 1 });
+  expect(scheduler.holdRender(null, ["p1"], false, undefined, "p1")).toContain("heavy-work budget is full (1 of 1");
+  let inside = false;
+  await whileWaiting("p1", async () => {
+    inside = true;
+    expect(scheduler.heavySnapshot(null, ["p1"]).used).toBe(0);
+    expect(scheduler.holdRender(null, ["p1"], false, undefined, "p1")).toBeNull();
+  }, "render");
+  expect(inside).toBe(true);
+  expect(scheduler.heavySnapshot(null, ["p1"]).used).toBe(1);
+  expect(scheduler.holdRender(null, ["p1"], false, undefined, "p1")).toContain("heavy-work budget is full (1 of 1");
 });
 
 test("the heavy-work budget is small on a laptop and capped on a workstation, memory deciding first", () => {

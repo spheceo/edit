@@ -546,7 +546,7 @@
           noteFrame();
         }
       })();
-      // Edit's runtime waits on this after seek(t) whether the effect returns draw()'s promise, races it, or drops it:
+      // Edit's server waits on this after seek(t) whether the effect returns draw()'s promise, races it, or drops it:
       // a frame is never taken early because the effect capped the tile wait itself (#127).
       window.__editMapWait = () => settling;
       return settling;

@@ -67,27 +67,17 @@
       failed(`seek(${t}) threw: ${text}`);
       return { error: text };
     }
-    // A map's tiles are the frame's, whether the effect returned draw()'s promise, raced it, or dropped it (#127).
-    const mapWait = () => {
-      try {
-        const waiting = typeof window.__editMapWait === "function" ? window.__editMapWait() : null;
-        return waiting && typeof waiting.then === "function" ? waiting : null;
-      } catch {
-        return null;
-      }
-    };
-    const painted = () => new Promise((resolve) => frame(() => frame(() => resolve({ spent: performance.now() - from }))));
-    const failedSeek = (error) => {
-      const text = String((error && error.stack) || error);
-      failed(`seek(${t}) failed: ${text}`);
-      return { error: text };
-    };
-    const finish = () => {
-      const waiting = mapWait();
-      return waiting === null ? painted() : waiting.then(painted, failedSeek);
-    };
     // Footage to seek first: done once its promise is, and two refreshes later, when the video's frame is on screen.
-    if (drawn && typeof drawn.then === "function") return Promise.resolve(drawn).then(finish, failedSeek);
+    if (drawn && typeof drawn.then === "function") {
+      return Promise.resolve(drawn).then(
+        () => new Promise((resolve) => frame(() => frame(() => resolve({ spent: performance.now() - from })))),
+        (error) => {
+          const text = String((error && error.stack) || error);
+          failed(`seek(${t}) failed: ${text}`);
+          return { error: text };
+        },
+      );
+    }
     const spent = performance.now() - from;
     if (!state.sought) {
       state.sought = true;
@@ -97,8 +87,6 @@
         }
       } catch {}
     }
-    const waiting = mapWait();
-    if (waiting !== null) return waiting.then(painted, failedSeek);
     return { spent };
   };
 

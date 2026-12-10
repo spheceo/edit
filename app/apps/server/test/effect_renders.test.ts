@@ -801,6 +801,64 @@ test.skipIf(chrome === null)("a render Chrome let down (it didn't start) is trie
   }
 }, 240_000);
 
+test.skipIf(chrome === null)("a map-tile wait an effect drops is still the seek's, enforced outside the keyed runtime (#127)", async () => {
+  const { app, cleanup, id } = hq("effects-map-wait", { width: 320, height: 180 });
+  const router = buildRouter();
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
+  const seekMs = effects.waits.seekMs;
+  effects.waits.seekMs = 1_000;
+  try {
+    app.port = server.port!;
+    write(app, id, "dropped", {
+      "scene.html": `<!doctype html><html><body style="margin:0;background:#123"><!-- edit-map/map.js --><script>
+window.duration = 0.5;
+window.ready = Promise.resolve();
+window.__editMapWait = () => new Promise(() => {});
+window.seek = () => {};
+</script></body></html>`,
+    });
+    await expect(effects.look(app, id, "dropped", [0], 960, false)).rejects.toThrow("its page's seek(0.00) never finished in 1 s");
+  } finally {
+    effects.waits.seekMs = seekMs;
+    await server.stop(true);
+    cleanup();
+  }
+}, 30_000);
+
+test.skipIf(chrome === null)("a render's frame capture waits on a map-tile promise the effect dropped (#127)", async () => {
+  const { app, cleanup, id } = hq("effects-map-wait-render", { width: 320, height: 180 });
+  const router = buildRouter();
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
+  const seekMs = effects.waits.seekMs;
+  const relayBefore = process.env.EDIT_RELAY_URL;
+  effects.waits.seekMs = 1_000;
+  delete process.env.EDIT_RELAY_URL;
+  try {
+    app.port = server.port!;
+    write(app, id, "capturewait", {
+      "scene.html": `<!doctype html><html><body style="margin:0;background:#123"><!-- edit-map/map.js --><script>
+window.duration = 0.5;
+window.ready = Promise.resolve();
+window.__editMapWait = () => new Promise(() => {});
+window.seek = () => {};
+</script></body></html>`,
+    });
+    const added = await effects.add(app, id, "capturewait");
+    await app.store.update(id, "test", (project) => {
+      project.tracks.push({ id: "t1", kind: "video", name: "V1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
+      project.clips.push({ id: "c1", type: "video", track: "t1", start: 0, duration: 15, media: added.media, source_in: 0 } as unknown as (typeof project.clips)[number]);
+    });
+    await expect(seams.broll.waitForMaps(app, id, 30_000)).rejects.toThrow("The capturewait effect didn't render");
+    expect(effects.renderLine(app, id, "capturewait")).toContain("never finished in 1 s");
+  } finally {
+    effects.waits.seekMs = seekMs;
+    if (relayBefore === undefined) delete process.env.EDIT_RELAY_URL;
+    else process.env.EDIT_RELAY_URL = relayBefore;
+    await server.stop(true);
+    cleanup();
+  }
+}, 60_000);
+
 test.skipIf(chrome === null)("a map render's result says its renderer, whether tiles were present, their coverage and failures", async () => {
   const { app, cleanup, id } = hq("effects-map-report", { width: 320, height: 180 });
   const router = buildRouter();

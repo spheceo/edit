@@ -266,7 +266,7 @@ test("what of Edit's own every render's key has (its runtime and faces) is pinne
   // draws all its effects again (Nov 17: a different build's keys did that to Cops Found 3 Bodies). Do it only when
   // the picture an effect draws changes, then put the new value here; what changes no picture goes in
   // effect_watch.html, which is no part of a key.
-  expect(effects.RENDERER).toBe("48b01e900c55");
+  expect(effects.RENDERER).toBe("c5cddc666fd4");
 });
 
 test("a render made on another computer whose code comes down on a first open is its code's, whatever key that computer gave it: never swapped for the clear still (kenobi, Nov 17)", async () => {

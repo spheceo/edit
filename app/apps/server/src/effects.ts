@@ -70,6 +70,7 @@ import * as devtools from "./chrome_devtools.ts";
 import { whenWaited } from "./browser_slots.ts";
 import * as webkit from "./webkit_page.ts";
 import * as frameCapture from "./frame_capture.ts";
+import { seekExpression } from "./effect_seek.ts";
 import * as diag from "./diag.ts";
 import * as gpuCard from "./gpu.ts";
 import * as events from "./events.ts";
@@ -1126,7 +1127,7 @@ export const waits = {
  */
 async function seekIn(page: devtools.Page, time: number): Promise<{ error?: string; spent?: number }> {
   try {
-    return await page.evaluate<{ error?: string; spent?: number }>(`window.__edit.seek(${time})`, waits.seekMs);
+    return await page.evaluate<{ error?: string; spent?: number }>(seekExpression(time), waits.seekMs);
   } catch (error) {
     if (page.closed || !/timed out/.test(diag.messageOf(error))) throw error;
     const errors = await page.evaluate<string[]>("[...window.__edit.errors]", 5_000).catch(() => null);

@@ -22,6 +22,8 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import { join } from "node:path";
 
+import { seekExpression } from "./effect_seek.ts";
+
 export interface Spec {
   /** The page's DevTools address: `unix:<the relay's socket>#<the page's target id>` (`pageAddress`). */
   target: string;
@@ -139,7 +141,7 @@ export async function capture(spec: Spec, say: (line: Record<string, unknown>) =
       const began = performance.now();
       let drawn: { error?: string };
       try {
-        drawn = await evaluate<{ error?: string }>(`window.__edit.seek(${time})`, spec.seekMs);
+        drawn = await evaluate<{ error?: string }>(seekExpression(time), spec.seekMs);
       } catch (error) {
         const said = error instanceof Error ? error.message : String(error);
         if (gone || !/timed out/.test(said)) throw error;

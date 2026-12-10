@@ -310,7 +310,7 @@ export function Home() {
     clips: "clipCount" in one ? (one.clipCount ?? 0) : 0,
     durationMs: "durationMs" in one ? (one.durationMs ?? 0) : 0,
     // As the cloud's list says it (writer_handoff.ts): written once the writing exists, never for a source-range clip.
-    built: ("cutInCount" in one && typeof one.cutInCount === "number" && one.cutInCount > 0) || ("draftWords" in one && typeof one.draftWords === "number" && one.draftWords > 0),
+    built: ("cutInCount" in one && typeof one.cutInCount === "number" && one.cutInCount > 0) || ("draftWords" in one && typeof one.draftWords === "number" && one.draftWords > 0) || ("builtAt" in one && typeof one.builtAt === "number"),
     ...("builtAt" in one && typeof one.builtAt === "number" ? { builtAt: one.builtAt } : {}),
     style: null,
     ...("channel" in one && one.channel ? { channel: one.channel } : {}),

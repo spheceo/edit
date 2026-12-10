@@ -89,9 +89,12 @@ function completed(dir: string, script: Script): Script {
   return script;
 }
 
-/** Whether the script itself is written: a footage script has its narration cards, a commentary its draft. */
+/**
+ * Whether the script itself is written: a footage script has its narration cards (or a build saved it: one cut with no
+ * narration at all is written too), a commentary its draft. A compilation's source clips before its build aren't.
+ */
 export function written(script: Script): boolean {
-  return script.commentary ? script.commentary.draft !== undefined : script.clips.some((clip) => isCutIn(clip));
+  return script.commentary ? script.commentary.draft !== undefined : script.clips.some((clip) => isCutIn(clip)) || script.builtAt !== undefined;
 }
 
 /**

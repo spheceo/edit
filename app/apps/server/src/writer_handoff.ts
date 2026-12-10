@@ -76,6 +76,8 @@ export interface WriterScript {
   /** The channel it was written for (Script's channel). */
   channel?: string;
   clips?: { id: string; startMs: number; endMs: number; kind?: string; narration?: string; reuse?: string; notes?: WriterNote[] }[];
+  /** When its first build was saved: written, even with no narration cards. */
+  builtAt?: number;
   parts?: { title: string; startMs: number; durationMs: number; url?: string; reuse?: string; mediaSource?: string; originalKey?: string }[];
   reuses?: { url: string; after: number; title?: string; script?: string; scriptTitle?: string; scriptText?: string; scriptBlocks?: ScriptBlock[] }[];
   commentary?: {
@@ -383,8 +385,8 @@ export async function list(
         const cutIns = typeof summary.cutInCount === "number" ? summary.cutInCount : 0;
         const draftWords = typeof summary.draftWords === "number" ? summary.draftWords : 0;
         // Written means the writing exists: narration cards in a footage script, a draft in a commentary. An import
-        // that's merely ready, or a failed build's one source-range clip, is neither.
-        const written = cutIns > 0 || draftWords > 0;
+        // that's merely ready, or a failed build's one source-range clip, is neither; a saved build (`builtAt`) is.
+        const written = cutIns > 0 || draftWords > 0 || typeof summary.builtAt === "number";
         return { clips, durationMs: typeof summary.durationMs === "number" ? summary.durationMs : 0, built: written, ...(typeof summary.builtAt === "number" ? { builtAt: summary.builtAt } : {}), style, compilation: summary.compilation === true, runFailed, ...(note !== "" ? { note } : {}), ...(test ? { test: true, ...(shown ? { shown: true } : {}) } : {}), ...(channel ? { channel } : {}) };
       })(),
       // Sent to Edit from Writer ("Send to Edit"), and whether it changed since.
@@ -503,7 +505,7 @@ export async function importScript(app: App, id: string, asked: ImportFor = {}):
   }
   let given = await fetchScript(id, app.store.home);
   // The same check for a script pulled from the cloud rather than read here.
-  const writtenOut = given.commentary ? given.commentary.draft !== undefined : (given.clips ?? []).some((clip) => clip.kind === "cut-in");
+  const writtenOut = given.commentary ? given.commentary.draft !== undefined : (given.clips ?? []).some((clip) => clip.kind === "cut-in") || given.builtAt !== undefined;
   if (!writtenOut) throw bad(failedHere ? "This script's build failed, so it isn't written yet. Build it again first." : "This script isn't written yet. Build it first.");
   // A Drive folder case not yet in Edit's originals: its master named now and sent up behind the edit (resumable, in
   // the job table), the edit cutting from the copy here meanwhile. The request answers at once with the project (Nov

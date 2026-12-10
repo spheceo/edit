@@ -231,7 +231,7 @@ export function routes(router: Router<App>): void {
             const refusal = cloud.refused(row.id);
             const archived = archive.state(data, row.id);
             const building = jobs.running(row.id);
-            row.status = store.writingStatus(row.status, row.cutInCount > 0 || row.draftWords > 0, building, row.runFailed != null);
+            row.status = store.writingStatus(row.status, row.cutInCount > 0 || row.draftWords > 0 || row.builtAt !== undefined, building, row.runFailed != null);
             return Object.assign(row, { building }, reviews.shareState(row.id), refusal === null ? {} : { cloudRefused: refusal }, archived === null ? {} : { archive: archived });
           });
       }),

@@ -2607,8 +2607,9 @@ export function audited(app: App, project: Project, rev: number | null): Args {
   const lessons = transitions.offLesson(project, (effect) => effectPage(app, project.id, effect)) as Json[];
   const picture = onscreen.issues(project);
   const borders = framing.pending(project);
-  const scanned = pictureScan.issues(project) as Json[];
-  const scanning = pictureScan.pending(app, project, rev);
+  const pictureKey = pictureScan.signature(project);
+  const scanned = pictureScan.issues(project, pictureKey) as Json[];
+  const scanning = pictureScan.pending(app, project, rev, pictureKey);
   const levels = footageLevels.issues(app, project);
   const content = contentAudit.contentIssues(project, (effect) => effectPage(app, project.id, effect), app, heard) as Json[];
   const beds = musicAudit.musicBedIssues(project) as Json[];
@@ -2769,8 +2770,9 @@ async function auditNow(app: App, project: Project, rev: number | null, heard: M
   await breathe();
   const borders = framing.pending(project);
   await breathe();
-  const scanned = pictureScan.issues(project) as Json[];
-  const scanning = pictureScan.pending(app, project, rev);
+  const pictureKey = pictureScan.signature(project);
+  const scanned = pictureScan.issues(project, pictureKey) as Json[];
+  const scanning = pictureScan.pending(app, project, rev, pictureKey);
   await breathe();
   const levels = footageLevels.issues(app, project);
   await breathe();

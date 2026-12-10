@@ -8,7 +8,7 @@ import { apply } from "../src/edit_plan.ts";
 import { capZoom, capZooms, holds } from "../src/framing.ts";
 import type { VideoClip } from "../src/model.ts";
 import { creatorTextRanges } from "../src/onscreen.ts";
-import { blackArea, edgeBar, frameDifference, sampleWindows, scanIssues, timelineIssues } from "../src/picture_scan.ts";
+import { blackArea, edgeBar, filterSourceDark, frameDifference, sampleWindows, scanIssues, timelineIssues, windowSkipped, type PixelFinding } from "../src/picture_scan.ts";
 import { clip, media, project, stubNative } from "./helpers/model.ts";
 
 beforeAll(() => stubNative());
@@ -149,4 +149,47 @@ test("stills sweep picks graphic middles and interval frames, and reports graphi
   ]);
   expect(timeLabel({ time: 62.5 }, 30)).toBe("1:02.5");
   expect(timeLabel({ frame: 300 }, 30)).toBe("0:10");
+});
+
+test("dark source picture compared at the frame is not flagged, while uncovered black stays", async () => {
+  const p = project("dark-source");
+  p.media.push(media({ id: "m1", name: "night", path: "/night.mp4", kind: "video", duration: 60, width: 1920, height: 1080 }));
+  p.clips.push(videoClip({ id: "night", track: "v1", start: 0, duration: 300 }));
+  const finding: PixelFinding = { kind: "rendered_black_frame", frame: 100, region: { x0: 0, y0: 0, x1: 1, y1: 1 }, mean: 5, darkShare: 1 };
+  const darkReader = async () => ({ pixels: gray(10, 160, 90), width: 160, height: 90 });
+  expect(await filterSourceDark(p, [finding], darkReader)).toEqual([]);
+  const brightReader = async () => ({ pixels: gray(180, 160, 90), width: 160, height: 90 });
+  expect(await filterSourceDark(p, [finding], brightReader)).toEqual([finding]);
+  // Shifted partly off-frame, the black edge is not the source's own dark picture: it remains a finding.
+  (p.clips[0] as VideoClip).transform = { x: 1000, y: 0, scale: 1, rotation: 0 };
+  const edge: PixelFinding = { kind: "rendered_edge_bar", frame: 100, region: { x0: 0, y0: 0, x1: 0.04, y1: 1 }, mean: 4, darkShare: 1, side: "left" };
+  expect(await filterSourceDark(p, [edge], darkReader)).toEqual([edge]);
+});
+
+test("transition windows, edit edges and cuts at the middle frame are not scanned as defects", () => {
+  const p = project("transitions");
+  p.media.push(media({ id: "m1", name: "footage", path: "/f.mp4", kind: "video", duration: 60, width: 1920, height: 1080 }));
+  p.clips.push(videoClip({ id: "a", track: "v1", start: 0, duration: 100 }));
+  p.clips.push(videoClip({ id: "b", track: "v1", start: 100, duration: 150 }));
+  const cut: [number, number, number] = [99, 100, 101];
+  expect(windowSkipped(p, { frames: cut, graphic: false })).toBe(true);
+  const away: [number, number, number] = [149, 150, 151];
+  expect(windowSkipped(p, { frames: away, graphic: false })).toBe(false);
+  p.clips.push(clip({ id: "dip", type: "solid", name: "Dip", track: "v2", start: 144, duration: 12, fill: [0, 0, 0, 1], opacity: 1, fade_in: 0, fade_out: 0, keyframes: { opacity: [{ frame: 0, value: 0 }, { frame: 6, value: 0.92 }, { frame: 11, value: 0 }] } }));
+  expect(windowSkipped(p, { frames: away, graphic: false })).toBe(true);
+  expect(windowSkipped(p, { frames: [1, 2, 3], graphic: false })).toBe(true);
+});
+
+test("a dissolve or translucent footage over a graphic is not graphic_under_footage", () => {
+  const p = project("dissolve-cover");
+  p.media.push(media({ id: "m1", name: "footage", path: "/f.mp4", kind: "video", duration: 60, width: 1920, height: 1080 }));
+  p.media.push(media({ id: "fx", name: "card", path: "/fx.mp4", kind: "video", duration: 10, width: 1920, height: 1080, effect: "card" }));
+  p.clips.push(videoClip({ id: "graphic", track: "v1", start: 0, duration: 100, media: "fx" }));
+  p.clips.push(videoClip({ id: "dissolve", track: "v2", start: 20, duration: 12, media: "m1", fade_in: 12 }));
+  expect(timelineIssues(p).some((one) => one.kind === "graphic_under_footage")).toBe(false);
+  (p.clips[1] as VideoClip).fade_in = 0;
+  (p.clips[1] as VideoClip).keyframes = { opacity: [{ frame: 0, value: 0.4, ease: "linear" }, { frame: 11, value: 0.4, ease: "linear" }] };
+  expect(timelineIssues(p).some((one) => one.kind === "graphic_under_footage")).toBe(false);
+  (p.clips[1] as VideoClip).keyframes = { opacity: [{ frame: 0, value: 1, ease: "linear" }, { frame: 11, value: 1, ease: "linear" }] };
+  expect(timelineIssues(p).some((one) => one.kind === "graphic_under_footage")).toBe(true);
 });

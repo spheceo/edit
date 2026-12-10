@@ -115,7 +115,8 @@ test("the uploader's own large captions are flagged in B-roll, not in ordinary f
 });
 
 test("footage not read yet is pending", () => {
-  addon({}, null);
+  // Cuts cached: the warm read finishes inside the test instead of holding a scan slot into the next one.
+  addon({}, []);
   expect(issues(project([video("c1", 0, 60, 10, 1, "Cut-in 1 · B-roll: shot 1")])).pending).toEqual(["hearing.mp4"]);
 });
 

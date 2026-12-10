@@ -1054,9 +1054,10 @@ async function runShareTimed(app: App, projectId: string): Promise<{ url: string
   sharing.set(projectId, shareJob(home, projectId)?.step ?? "sharing");
   let exporting = false;
   let keptWaiting = false;
-  // Its other languages' exports held from when each is made to the share's end (Dec 10, Rookie Cop: the Español
+  // Its other languages' exports held from when each is made until this run ends (Dec 10, Rookie Cop: the Español
   // export, archived and not the project's newest, was freed for room as the Deutsch one ended, 22 min before its
-  // review copy was made from it, and the share failed "its Español export is gone").
+  // review copy was made from it, and the share failed "its Español export is gone"). A share that stops to wait
+  // lets them go (it may be waiting for room): one freed meanwhile is fetched back as it goes on (publishSteps).
   const held = Object.values(first.inLanguages ?? {}).map((path) => holdExport(path));
   try {
     if (first.export !== undefined && first.path === undefined) {
@@ -1383,6 +1384,8 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       const exported = argsOf(home, projectId).inLanguages?.[code];
       if (exported === undefined) throw new Error(`its ${languageName(code)} export is missing: share again`);
       // Freed for room since (a share carried on after a restart): fetched back from its archive, as the version's own is.
+      // Its drive asked first: a look at a hung external drive would take the thread (drives.ts, #74).
+      if (!(await drives.settled(exported))) throw new Error(`${exported}: its drive isn't answering; unplug it and plug it back in`);
       const archived = listExports(home, projectId).find((record) => record.path === exported);
       if (archived !== undefined && !fs.existsSync(exported)) {
         sharing.set(projectId, `fetching the ${languageName(code)} export back from the cloud`);

@@ -202,6 +202,15 @@ pub fn reexec(
     {
         use std::os::unix::process::CommandExt;
         close_on_exec_above_stderr();
+        // Bun's JavaScriptCore stops threads for its collector with SIGPWR on Linux: one sent this thread as it
+        // execs stays pending into the new program, which hasn't its handler yet, and ends it (mandalorian, Dec 10:
+        // nightly-133's update left Edit "killed, status=30/PWR", down until started by hand). Ignored, a pending
+        // one is dropped; the new program's runtime sets its own handler as it starts.
+        #[cfg(target_os = "linux")]
+        // SAFETY: setting a signal's disposition to SIG_IGN, just before this process becomes another.
+        unsafe {
+            libc::signal(libc::SIGPWR, libc::SIG_IGN);
+        }
         let error = std::process::Command::new(&exe)
             .args(&args)
             .envs(env.unwrap_or_default())

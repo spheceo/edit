@@ -620,3 +620,63 @@ test("a sound too short to clean (a shutter imported as a file) is left as it is
     cleanup();
   }
 });
+
+test.skipIf(Bun.which("ffmpeg") === null)("an input refused with 403 is read again on a fresh link once, then said plainly", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "music-input-403-"));
+  const file = path.join(dir, "in.wav");
+  Bun.spawnSync([ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=8", "-ac", "1", "-ar", "44100", file]);
+  let reads = 0;
+  let refusedOnly = false;
+  const inputServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (request) => {
+      if (new URL(request.url).pathname !== "/footage.mp4") return new Response("no", { status: 404 });
+      reads++;
+      if (refusedOnly || reads === 1) return new Response("denied", { status: 403 });
+      return new Response(Bun.file(file));
+    },
+  });
+  const relayServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: async (request) => {
+      await request.arrayBuffer();
+      return new Response("cleaned", { headers: { "content-type": "audio/mpeg" } });
+    },
+  });
+  const spies = [spyOn(relay, "url").mockReturnValue(`http://127.0.0.1:${relayServer.port}`), spyOn(relay, "signedHeaders").mockResolvedValue({})];
+  const inputUrl = `http://127.0.0.1:${inputServer.port}/footage.mp4?signature=secret`;
+  try {
+    let fresh = 0;
+    const input = {
+      path: inputUrl,
+      name: "court.mp4",
+      refresh: async () => {
+        fresh++;
+        return inputUrl;
+      },
+    };
+    const piece = await isolatedPiece(input, dir, [0, 6]);
+    expect(fs.readFileSync(piece.file, "utf8")).toBe("cleaned");
+    expect(fresh).toBe(1);
+    expect(reads).toBeGreaterThanOrEqual(2);
+
+    // Refused again on the fresh link: the failure names the media and the refusal, never the signed URL.
+    fs.rmSync(piece.file, { force: true });
+    refusedOnly = true;
+    const failure = await isolatedPiece(input, dir, [0, 6]).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toBe("the cloud refused to read court.mp4 for music removal: access was denied (403), with a fresh link too");
+    expect((failure as Error).message).not.toContain("signature");
+    // The already-cleaned file the final FLAC is built from gets the same retry and plain refusal.
+    await expect(buildFile(input, [{ file, from: 0, to: 1, at: 0 }], 2, path.join(dir, "out.flac"))).rejects.toThrow(
+      "the cloud refused to read court.mp4 for music removal: access was denied (403), with a fresh link too",
+    );
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+    await inputServer.stop(true);
+    await relayServer.stop(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}, 20_000);

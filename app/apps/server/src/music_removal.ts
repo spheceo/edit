@@ -32,13 +32,14 @@ import {
   type AudioClip,
   type Stretch,
 } from "./music_removed.ts";
+import * as cloud from "./cloud.ts";
 import * as paidWork from "./paid.ts";
-import { join, parent } from "./paths.ts";
+import { isFile, join, parent } from "./paths.ts";
 import { clipEnd, fps as fpsOf, freshId, mediaOf } from "./project.ts";
 import * as relay from "./relay.ts";
 import * as seams from "./seams.ts";
 import { stableStringify } from "./stable.ts";
-import { ffmpeg, run } from "./tools.ts";
+import { ffmpeg, run, saidOf } from "./tools.ts";
 
 /** Seconds of source cleaned past each end of a sound: room for a small trim or a crossfade. */
 const HANDLE = 1;
@@ -184,13 +185,45 @@ export const isolateTiming = {
 /** Pieces sent at once: 36 of one footage, sent one by one, ran past the agent's 15 minutes by themselves. */
 export const AT_ONCE = 4;
 
+/** What a piece is cut from, with a fresh cloud link asked for when the one it had is refused. */
+export interface RemovalInput {
+  path: string;
+  refresh?: () => Promise<string>;
+  name?: string;
+}
+
+/** Whether FFmpeg's failure was the cloud refusing the read rather than the sound itself. */
+function accessRefused(error: unknown): boolean {
+  return /(?:403|forbidden|access denied)/iu.test(saidOf(error));
+}
+
+/** A cloud 403 in plain words, without the signed URL FFmpeg names in its own error. */
+function refusedInput(input: RemovalInput, refreshed: boolean): Error {
+  const what = input.name === undefined ? "the footage" : input.name;
+  return new Error(`the cloud refused to read ${what} for music removal: access was denied (403)${refreshed ? ", with a fresh link too" : ""}`);
+}
+
 /** A stretch with its music taken out, and how many seconds were sent for it (none when it was kept from a try that failed later). */
-export async function isolatedPiece(input: string, dir: string, [from, to]: Stretch, signal?: AbortSignal): Promise<{ file: string; sent: number }> {
+export async function isolatedPiece(given: string | RemovalInput, dir: string, [from, to]: Stretch, signal?: AbortSignal): Promise<{ file: string; sent: number }> {
+  const input = typeof given === "string" ? { path: given } : given;
   const out = join(dir, `${Math.round(from * 1000)}-${Math.round(to * 1000)}.mp3`);
   if (fs.existsSync(out) && fs.statSync(out).size > 0) return { file: out, sent: 0 };
   const wav = `${out}.wav`;
   const partial = `${out}.partial`;
-  await run(wavCommand(input, [from, to], wav), { background: true, ...(signal === undefined ? {} : { signal }) });
+  const cut = (path: string) => run(wavCommand(path, [from, to], wav), { background: true, ...(signal === undefined ? {} : { signal }) });
+  try {
+    await cut(input.path);
+  } catch (first) {
+    if (!accessRefused(first)) throw first;
+    if (input.refresh === undefined) throw refusedInput(input, false);
+    const fresh = await input.refresh();
+    try {
+      await cut(fresh);
+    } catch (second) {
+      if (accessRefused(second)) throw refusedInput(input, true);
+      throw second;
+    }
+  }
   try {
     await paidWork.paid(async () => {
       const within = isolateTiming.answerMs(to - from);
@@ -269,21 +302,39 @@ export function layout(pieces: readonly { file: string; from: number; to: number
 }
 
 /** The cleaned file: what was cleaned before, with the new stretches laid in at their times, by the sample; silence elsewhere. */
-export async function buildFile(base: string | null, pieces: readonly Laid[], length: number, out: string, signal?: AbortSignal): Promise<void> {
-  const inputs = base === null ? ["-f", "lavfi", "-t", seconds(length), "-i", "anullsrc=r=44100:cl=mono"] : ["-i", base];
-  for (const piece of pieces) inputs.push("-i", piece.file);
+export async function buildFile(givenBase: string | RemovalInput | null, pieces: readonly Laid[], length: number, out: string, signal?: AbortSignal): Promise<void> {
+  const base = typeof givenBase === "string" || givenBase === null ? (givenBase === null ? null : { path: givenBase }) : givenBase;
   const format = "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=mono";
   const sample = (time: number) => Math.round(time * 44100);
-  const laid = pieces.map((piece, index) => {
-    const start = sample(piece.at);
-    const count = sample(piece.to) - sample(piece.from);
-    return `[${index + 1}:a]${format},atrim=start_sample=${start}:end_sample=${start + count},asetpts=PTS-STARTPTS,adelay=${sample(piece.from)}S:all=1[p${index}]`;
-  });
-  const graph = [`[0:a]${format}[base]`, ...laid, `[base]${pieces.map((_, index) => `[p${index}]`).join("")}amix=inputs=${pieces.length + 1}:normalize=0:duration=first[out]`].join(";");
-  await run([ffmpeg(), "-nostdin", "-v", "error", "-y", ...inputs, "-filter_complex", graph, "-map", "[out]", "-t", seconds(length), "-c:a", "flac", out], {
-    background: true,
-    ...(signal === undefined ? {} : { signal }),
-  });
+  const command = (basePath: string | null): string[] => {
+    const inputs = basePath === null ? ["-f", "lavfi", "-t", seconds(length), "-i", "anullsrc=r=44100:cl=mono"] : ["-i", basePath];
+    for (const piece of pieces) inputs.push("-i", piece.file);
+    const laid = pieces.map((piece, index) => {
+      const start = sample(piece.at);
+      const count = sample(piece.to) - sample(piece.from);
+      return `[${index + 1}:a]${format},atrim=start_sample=${start}:end_sample=${start + count},asetpts=PTS-STARTPTS,adelay=${sample(piece.from)}S:all=1[p${index}]`;
+    });
+    const graph = [`[0:a]${format}[base]`, ...laid, `[base]${pieces.map((_, index) => `[p${index}]`).join("")}amix=inputs=${pieces.length + 1}:normalize=0:duration=first[out]`].join(";");
+    return [ffmpeg(), "-nostdin", "-v", "error", "-y", ...inputs, "-filter_complex", graph, "-map", "[out]", "-t", seconds(length), "-c:a", "flac", out];
+  };
+  const options = { background: true, ...(signal === undefined ? {} : { signal }) };
+  if (base === null) {
+    await run(command(null), options);
+    return;
+  }
+  try {
+    await run(command(base.path), options);
+  } catch (first) {
+    if (!accessRefused(first)) throw first;
+    if (base.refresh === undefined) throw refusedInput(base, false);
+    const fresh = await base.refresh();
+    try {
+      await run(command(fresh), options);
+    } catch (second) {
+      if (accessRefused(second)) throw refusedInput(base, true);
+      throw second;
+    }
+  }
 }
 
 /** Seconds from–to (either open) as the frames that cover them; an empty or reversed span is refused before it's rounded. */
@@ -338,6 +389,29 @@ export function replaceCleaned(project: Project, from: string, to: string): void
   project.media = project.media.filter((one) => one.id !== from);
 }
 
+/** What music removal reads for `media`: a whole copy here when this Mac still has one, else a fresh cloud link that can be signed again on a 403. */
+async function removalInput(app: App, media: Media): Promise<RemovalInput> {
+  if (isFile(media.path)) return { path: media.path, name: media.name };
+  const keys = [...new Set([media.cloud?.original, media.cloud?.proxy].filter((key): key is string => typeof key === "string" && cloud.validKey(key)))];
+  if (keys.length > 0) {
+    const cache = app.store.cacheDir();
+    const cloudMedia = await import("./cloud_media.ts");
+    const original = media.cloud?.original;
+    if (typeof original === "string" && cloud.validKey(original)) {
+      const here = cloudMedia.localOriginal(cache, original, true);
+      if (here !== null) return { path: here, name: media.name };
+    }
+    for (const key of keys) {
+      const copy = cloudMedia.localPath(cache, key);
+      if (isFile(copy)) return { path: copy, name: media.name };
+    }
+    const refresh = () => cloudMedia.originalInput(cache, media);
+    const path = await refresh();
+    if (path !== media.path || isFile(path)) return { path, refresh, name: media.name };
+  }
+  return { path: await app.media.analysisInput(media.path), name: media.name };
+}
+
 /** One source's sounds in frames first–last cleaned, read afresh once it's this one's turn: seconds sent and sounds moved. */
 async function cleanSource(app: App, id: string, originalId: string, key: string, first: number, last: number, signal?: AbortSignal): Promise<[number, number]> {
   const project = app.store.get(id)?.project;
@@ -362,7 +436,7 @@ async function cleanSource(app: App, id: string, originalId: string, key: string
     await transcriptOf(app, original, project);
     const dir = join(app.store.cacheDir(), "music-removed", key);
     await fs.promises.mkdir(dir, { recursive: true });
-    const input = await app.media.analysisInput(original.path);
+    const input = await removalInput(app, original);
     const sent = requests(need, original.duration);
     // A few at once, in their order.
     const pieces: { file: string; from: number; to: number }[] = new Array(sent.length);
@@ -386,7 +460,7 @@ async function cleanSource(app: App, id: string, originalId: string, key: string
     const folder = join(app.store.uploadsDir(id), "music-removed");
     await fs.promises.mkdir(folder, { recursive: true });
     const out = join(folder, `${original.name.replace(/\.[^.]+$/u, "").replaceAll("/", "-")} (music removed ${Date.now()}).flac`);
-    const base = before === undefined ? null : await app.media.analysisInput(before.path);
+    const base = before === undefined ? null : await removalInput(app, before);
     await buildFile(base, layout(pieces, had), original.duration, out, signal);
     const words = app.media.paths(fs.realpathSync(out)).transcript;
     await fs.promises.mkdir(parent(words) ?? dir, { recursive: true });

@@ -7,6 +7,7 @@ import { newProject } from "../src/project.ts";
 import { BACKGROUND } from "../src/speakers.ts";
 import {
   boxSize,
+  changedTextLines,
   fillSegments,
   hiddenRole,
   isFormOf,
@@ -41,6 +42,18 @@ import {
   type TimedWord,
   type Voice,
 } from "../src/subtitles.ts";
+
+test("a cleanup diff is capped at thirty lines with its full count", () => {
+  const before = Array.from({ length: 35 }, (_, index) => ({ clip: `c${index}`, name: "Subtitle · Officer", start: index * 10, end: index * 10 + 5, text: `line ${index}` }));
+  const diff = changedTextLines(before, [], "Subtitle");
+  expect(diff?.count).toBe(35);
+  expect(diff?.lines.length).toBe(30);
+  expect(diff?.lines[0]).toEqual({ clip: "c0", start: 0, before: "line 0", after: null });
+  expect(diff?.lines.at(-1)?.before).toBe("line 29");
+  // Another text on screen saying the same thing isn't the deleted subtitle's replacement.
+  const caption = [{ clip: "caption", name: "Charge", start: 0, end: 20, text: "line 0" }];
+  expect(changedTextLines([before[0]!], caption, "Subtitle")?.lines).toEqual([{ clip: "c0", start: 0, before: "line 0", after: null }]);
+});
 
 test("lines_sit_under_faces_the_repack_way", () => {
   // A face upper left: under it, narrowed near the edge.

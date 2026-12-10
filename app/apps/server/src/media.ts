@@ -29,7 +29,7 @@ import { FIRST_PASS_FROM_S, firstWords } from "./first_hearing.ts";
 import * as log from "./hearing_log.ts";
 import * as steps from "./import_steps.ts";
 import * as failure from "./failure.ts";
-import { hearJoined, merged, readKept, toHear, WHOLE_SHARE } from "./kept_hearing.ts";
+import { hearJoinedDetailed, merged, readKept, toHear, WHOLE_SHARE } from "./kept_hearing.ts";
 import * as transcribe from "./transcribe.ts";
 import * as voices from "./voices.ts";
 
@@ -838,7 +838,7 @@ export class Processor {
         log.line(
           `${name}: Scribe to hear the ${spans.length} kept stretch${spans.length === 1 ? "" : "es"} ${again ? `again, for the case's ${keyterms.length} names` : "it hasn't yet"}, ${log.clock(total / 1000)} of its ${log.clock(length / 1000)} (${log.clock(heardBefore)} heard before); the rest stays ${log.said(rough)}`,
         );
-        const words = await hearJoined(work, input, spans, [...keyterms]);
+        const hearing = await hearJoinedDetailed(work, input, spans, [...keyterms]);
         // Re-read: naming or the watch may have written meanwhile. Heard whole meanwhile (Transcribe, heard again) or
         // gone, it's left as it is: these stretches never turn a whole hearing back into a partial one.
         const now = readKept(target);
@@ -849,12 +849,12 @@ export class Processor {
         }
         const nowWhole = now.heard === undefined;
         const base = nowWhole ? { ...now, heard: [[0, length / 1000] as [number, number]] } : now;
-        const next = merged(base, spans, words, keyterms, transcribe.MODEL, again);
+        const next = merged(base, spans, hearing.words, keyterms, transcribe.MODEL, hearing.events, again);
         if (nowWhole) delete next.heard;
         writeAtomic(target, transcribe.serialize(next));
         const heardNow = (next.heard ?? []).reduce((sum, [from, to]) => sum + to - from, 0);
         log.line(
-          `${name}: ${log.said(next.model)} heard the ${spans.length} kept stretch${spans.length === 1 ? "" : "es"} (${log.clock(total / 1000)}), ${log.count(words.flat().length)} words, in ${log.took(Date.now() - began)}; Scribe has now heard ${log.clock(heardNow)} of its ${log.clock(length / 1000)}, ${log.said(next.rough ?? rough)} the rest`,
+          `${name}: ${log.said(next.model)} heard the ${spans.length} kept stretch${spans.length === 1 ? "" : "es"} (${log.clock(total / 1000)}), ${log.count(hearing.words.flat().length)} words, in ${log.took(Date.now() - began)}; Scribe has now heard ${log.clock(heardNow)} of its ${log.clock(length / 1000)}, ${log.said(next.rough ?? rough)} the rest`,
         );
       }
     } catch (error) {

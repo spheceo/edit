@@ -64,6 +64,14 @@ export interface Word {
   confidence?: number;
 }
 
+/** One non-speech sound Scribe heard. Times are seconds into the source. */
+export interface SoundEvent {
+  start: number;
+  end: number;
+  /** What it was ("music", "laughter"), without Scribe's parentheses. */
+  label: string;
+}
+
 /** The model every hearing is made with (the relay asks Scribe for it). */
 export const MODEL = "scribe_v3";
 
@@ -71,6 +79,8 @@ export interface Transcript {
   model: string;
   language?: string | null;
   words: Word[];
+  /** Non-speech sounds Scribe tagged (music, laughter), when asked for them. */
+  events?: SoundEvent[];
   /**
    * Who each voice is ("speaker_0" → "Officer", "Jane Doe (Mother)"), read
    * from the conversation by a model once the words are in.
@@ -142,8 +152,8 @@ export function hearsAll(transcript: Pick<Transcript, "heard">, uses: readonly (
 
 /**
  * A transcript as it's always been written: its fields in order, the maps
- * sorted (BTreeMaps) and left out when empty, and each word's speaker only
- * when it has one.
+ * sorted (BTreeMaps) and left out when empty, and each word's speaker and
+ * confidence only when it has them.
  */
 export function serialize(transcript: Transcript): string {
   const sortedMap = (map: Record<string, string> | undefined) => {
@@ -159,9 +169,14 @@ export function serialize(transcript: Transcript): string {
   const words = transcript.words.map((word) => {
     const out: Word = { text: word.text, start: word.start, end: word.end };
     if (word.speaker !== undefined && word.speaker !== null) out.speaker = word.speaker;
+    if (word.confidence !== undefined && Number.isFinite(word.confidence)) out.confidence = word.confidence;
     return JSON.stringify(out);
   });
   let text = `{"model":${JSON.stringify(transcript.model)},"language":${JSON.stringify(transcript.language ?? null)},"words":[${words.join(",")}]`;
+  if (transcript.events !== undefined && transcript.events.length > 0) {
+    const events = transcript.events.map((event) => JSON.stringify({ start: event.start, end: event.end, label: event.label }));
+    text += `,"events":[${events.join(",")}]`;
+  }
   for (const field of ["speakers", "roles", "colors", "looks", "cameras"] as const) {
     const map = sortedMap(transcript[field]);
     if (map !== undefined) text += `,${JSON.stringify(field)}:${writeMap(map)}`;
@@ -358,7 +373,8 @@ export const RequestTimeoutMs = Context.Reference<number>("edit/transcribe/Reque
 
 /**
  * Scribe's answer as the relay passes it on: its words (spacing and sound
- * events among them, `parseScribe` keeps the words) and the language. Read
+ * events among them, `parseScribe` keeps the words and sound events) and
+ * the language. Read
  * through this, an answer that isn't Scribe's is `AnswerUnreadable` at once,
  * never a transcript of nothing.
  */
@@ -371,6 +387,8 @@ const ScribeAnswer = Schema.Struct({
       start: Schema.optional(Schema.NullOr(Schema.Number)),
       end: Schema.optional(Schema.NullOr(Schema.Number)),
       speaker_id: Schema.optional(Schema.NullOr(Schema.String)),
+      confidence: Schema.optional(Schema.NullOr(Schema.Number)),
+      logprob: Schema.optional(Schema.NullOr(Schema.Number)),
     }),
   ),
 });
@@ -633,6 +651,7 @@ const shifted = (words: readonly Word[], by: number, part: string | null): Word[
     start: round3(word.start + by),
     end: round3(word.end + by),
     ...(word.speaker === undefined ? {} : { speaker: part === null ? word.speaker : `${part}:${word.speaker}` }),
+    ...(word.confidence === undefined ? {} : { confidence: word.confidence }),
   }));
 
 /**
@@ -723,7 +742,11 @@ const hearFile = Effect.fn("transcribe.hearFile")(function* (source: string, aud
     parts,
     heard.map((part, index) => shifted(part.words, parts[index]!.from, String(index + 1))),
   );
-  return { model: heard[0]!.model, language: heard[0]!.language ?? null, words } satisfies Transcript;
+  const events = joinEvents(
+    parts,
+    heard.map((part, index) => (part.events ?? []).map((event) => ({ ...event, start: round3(event.start + parts[index]!.from), end: round3(event.end + parts[index]!.from) }))),
+  );
+  return { model: heard[0]!.model, language: heard[0]!.language ?? null, words, ...(events.length > 0 ? { events } : {}) } satisfies Transcript;
 });
 
 /** What `hearFile` kept as it heard: no longer needed once the transcript is written. */
@@ -893,6 +916,22 @@ export function join(pieces: readonly Piece[], heard: readonly Word[][]): Word[]
   return words;
 }
 
+/**
+ * The parts' sound events as one transcript. Unlike words they don't line the
+ * seam up; each belongs to the part whose core its middle falls in, so the
+ * context both parts heard never puts it in twice.
+ */
+export function joinEvents(pieces: readonly Piece[], heard: readonly SoundEvent[][]): SoundEvent[] {
+  return pieces
+    .flatMap((piece, index) =>
+      (heard[index] ?? []).filter((event) => {
+        const middle = (event.start + event.end) / 2;
+        return middle >= piece.coreFrom && (index + 1 === pieces.length ? middle <= piece.coreTo : middle < piece.coreTo);
+      }),
+    )
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
 /** A word as compared across transcripts: lower case, letters and digits only. */
 function normal(text: string): string {
   return text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
@@ -1002,7 +1041,7 @@ export function aligned(a: readonly string[], b: readonly string[]): [number, nu
   return pairs.reverse();
 }
 
-/** Scribe's answer, keeping only spoken words (not spacing or sound events). */
+/** Scribe's answer: spoken words, and the non-speech sounds it tagged. */
 export function parseScribe(value: unknown): Transcript {
   const answer = (typeof value === "object" && value !== null ? value : {}) as {
     words?: unknown;
@@ -1010,13 +1049,21 @@ export function parseScribe(value: unknown): Transcript {
   };
   if (!Array.isArray(answer.words)) throw new Error("the transcription service returned no words");
   const words: Word[] = [];
+  const events: SoundEvent[] = [];
   for (const item of answer.words as Record<string, unknown>[]) {
-    if (typeof item !== "object" || item === null || item.type !== "word") continue;
-    if (typeof item.text !== "string" || typeof item.start !== "number" || typeof item.end !== "number") continue;
+    if (typeof item !== "object" || item === null || typeof item.start !== "number" || typeof item.end !== "number") continue;
+    if (typeof item.text !== "string") continue;
     const text = item.text.trim();
     if (text === "") continue;
-    const start = item.start;
-    const word: Word = { text, start: Math.max(start, 0), end: Math.max(item.end, start) };
+    const start = Math.max(item.start, 0);
+    const end = Math.max(item.end, item.start);
+    if (item.type === "audio_event") {
+      const label = text.replace(/^\((.*)\)$/u, "$1").trim();
+      if (label !== "") events.push({ start, end, label });
+      continue;
+    }
+    if (item.type !== "word") continue;
+    const word: Word = { text, start, end };
     if (typeof item.speaker_id === "string") word.speaker = item.speaker_id;
     const confidence = typeof item.confidence === "number" ? item.confidence : typeof item.logprob === "number" ? Math.exp(item.logprob) : null;
     if (confidence !== null && Number.isFinite(confidence)) word.confidence = Math.max(0, Math.min(1, confidence));
@@ -1026,5 +1073,6 @@ export function parseScribe(value: unknown): Transcript {
     model: MODEL,
     language: typeof answer.language_code === "string" ? answer.language_code : null,
     words,
+    ...(events.length > 0 ? { events } : {}),
   };
 }

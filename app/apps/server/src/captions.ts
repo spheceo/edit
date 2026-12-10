@@ -1140,7 +1140,7 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
   let handLeftOut = 0;
   let handHeld = 0;
   let handCorrected = 0;
-  const [saved, [placed, kept, starred, people, correctedByHand]] = await app.store.update(projectId, "agent", (project) => {
+  const [saved, [placed, kept, starred, people, correctedByHand, linesChanged]] = await app.store.update(projectId, "agent", (project) => {
     handLeftOut = 0;
     handHeld = 0;
     handCorrected = 0;
@@ -1151,6 +1151,7 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
     // Who each transcript voice was made out to be (a relabel: "Mother" →
     // "Tabitha:") and their colour: a re-run keeps them.
     const relabelled = relabels(project);
+    const beforeLines = seams.subtitles.textLineSnapshots(project, 0, Number.MAX_SAFE_INTEGER);
     const old = new Set(
       project.clips
         .filter((clip) => !missingOnly && (clip.name ?? null)?.startsWith(SUBTITLE) === true && clip.start < to && clipEnd(clip) > from)
@@ -1331,7 +1332,7 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
       throw new Error("Subtitle recovery would change an existing person's styling. Existing work was preserved; inspect the speaker labels/roles before adding these lines.");
     }
     if (!missingOnly) liftTextOverBlurs(project);
-    return [placed, carriedOver, starred, people, handCorrected] as const;
+    return [placed, carriedOver, starred, people, handCorrected, seams.subtitles.changedTextLines(beforeLines, seams.subtitles.textLineSnapshots(project, 0, Number.MAX_SAFE_INTEGER), SUBTITLE)] as const;
   });
   // All at the bottom middle, none moved to a face (the user, Oct 21: "they
   // must be locked to the bottom middle"), a hand-moved one put back too.
@@ -1358,6 +1359,7 @@ export async function subtitles(app: App, projectId: string, from: number, to: n
     ...(handLeftOut > 0 ? { deleted_by_hand_left_out: handLeftOut } : {}),
     ...(handHeld > 0 ? { holds_lengthened_by_hand_kept: handHeld } : {}),
     ...(correctedByHand > 0 ? { text_corrections_kept: correctedByHand } : {}),
+    ...(linesChanged !== null ? { lines_changed: linesChanged } : {}),
     texts_starred: starred,
     mutes: missingOnly ? [] : house.listed,
     ...(missingOnly ? { missing_only: true, pending_mutes: house.listed, note: "Existing subtitles and audio mutes preserved. Run mute_house_words after the final text changes." } : {}),

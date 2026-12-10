@@ -82,7 +82,7 @@ export async function transcribeJobs(request: Request, url: URL, env: JobsEnv): 
     if (!reserved.ok) return reserved;
 
     const form = new FormData();
-    for (const [name, value] of [["model_id", MODEL], ["diarize", "true"], ["timestamps_granularity", "word"], ["tag_audio_events", "false"]]) form.set(name, value!);
+    for (const [name, value] of [["model_id", MODEL], ["diarize", "true"], ["timestamps_granularity", "word"], ["tag_audio_events", "true"]]) form.set(name, value!);
     if (language !== null) form.set("language_code", language);
     for (const term of keyterms as string[]) form.append("keyterms", term);
     form.set("cloud_storage_url", await objectUrl(r2, "GET", audio, {}, FETCH_SECONDS));

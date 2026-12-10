@@ -71,6 +71,17 @@ test("what's kept is heard padded and joined, less what was heard; stretches tha
   expect(transcribe.hearsAll({ heard: [[97, 203], [210, 260]] }, [[100, 250]])).toBe(false);
   // Apple's words an older build kept without `heard` are rough too.
   expect(kept.asKept({ model: "apple-speech", words: [{ text: "rough", start: 0, end: 1 }] })).toMatchObject({ heard: [], rough: "apple-speech" });
+  // Joined sound events go back on their own stretch's footage clock, a second of quiet between the stretches apart.
+  expect(
+    kept.splitEvents(
+      [
+        { start: 1, end: 2, label: "music" },
+        { start: 28, end: 29, label: "laughter" },
+      ],
+      [[7_000, 33_000], [97_000, 113_000]],
+      [26, 16],
+    ),
+  ).toEqual([[{ start: 8_000, end: 9_000, label: "music" }], [{ start: 98_000, end: 99_000, label: "laughter" }]]);
 });
 
 test("Scribe's words replace the rough ones over what was heard, a later round's voices its own", () => {
@@ -93,6 +104,34 @@ test("Scribe's words replace the rough ones over what was heard, a later round's
   expect(cut.words.map((word) => [word.text, word.speaker])).toEqual([["20,000,", undefined], ["Where", "speaker_0"], ["there", undefined]]);
   // Captions kept before Nov 11 are rough words like any first pass.
   expect(kept.asKept({ model: "youtube-captions", words: [{ text: "hi", start: 0, end: 1, speaker: "caption_turn_3" }] })).toMatchObject({ words: [{ text: "hi", start: 0, end: 1 }], heard: [] });
+});
+
+test("sound events survive a merge and a re-heard stretch replaces only its own", () => {
+  const base = {
+    model: "scribe_v3",
+    words: [{ text: "before", start: 1, end: 1.4 }, { text: "noise", start: 12, end: 12.4 }, { text: "after", start: 50, end: 50.4 }],
+    events: [
+      { start: 0.8, end: 1.6, label: "music" },
+      { start: 12.0, end: 12.6, label: "laughter" },
+    ],
+    heard: [] as [number, number][],
+  };
+  const next = kept.merged(
+    base,
+    [[7_000, 33_000]],
+    [[{ text: "Where", start: 12_000, end: 12_300, speaker: "speaker_0" }]],
+    [],
+    "scribe_v3",
+    [[{ start: 11_900, end: 12_500, label: "applause" }]],
+  );
+  expect(next.events).toEqual([
+    { start: 0.8, end: 1.6, label: "music" },
+    { start: 11.9, end: 12.5, label: "applause" },
+  ]);
+  expect(JSON.parse(transcribe.serialize(next)).events).toEqual(next.events);
+  // Hearing the stretch again with no event there drops the old one; events outside it stay.
+  const again = kept.merged(next, [[7_000, 33_000]], [[{ text: "Where", start: 12_000, end: 12_300 }]], [], "scribe_v3", [], true);
+  expect(again.events).toEqual([{ start: 0.8, end: 1.6, label: "music" }]);
 });
 
 test("Script mode hands Edit its rough words, Scribe's where it heard exactly, voices only there", () => {
@@ -148,7 +187,7 @@ test("a transcript says who heard what: Scribe over `heard`, the free model the 
   // Written and read back, the two stay apart.
   expect(JSON.parse(transcribe.serialize(once))).toMatchObject({ model: "scribe_v3", rough: realSpeech.MODEL, heard: [[7, 33]] });
   // Heard again for the case's names: those stretches take the names they were just heard with.
-  const named = kept.merged({ ...once, keyterms: ["Kimberly"] }, [[7_000, 33_000]], [[{ text: "Where", start: 12_000, end: 12_300, speaker: "speaker_0" }]], ["Kimberly", "Ruetten"], "scribe_v3", true);
+  const named = kept.merged({ ...once, keyterms: ["Kimberly"] }, [[7_000, 33_000]], [[{ text: "Where", start: 12_000, end: 12_300, speaker: "speaker_0" }]], ["Kimberly", "Ruetten"], "scribe_v3", [], true);
   expect(named.keyterms).toEqual(["Kimberly", "Ruetten"]);
 });
 
@@ -229,10 +268,15 @@ test.skipIf(ffmpeg === null)("a long import is given free words, Scribe hears on
     // The agent keeps 100–130 s: Scribe hears that stretch with 3 s either side, once.
     const base = structuredClone(app.store.create("Kimberly", { width: 1920, height: 1080, fps: 30 }).project) as Project;
     const cut = (from: number, seconds: number): Project => ({ ...base, media: [media], clips: [clip({ id: "a", type: "audio", track: "a4", start: 0, duration: seconds * 30, media: media.id, source_in: from, speed: 1 })] });
-    relay.on("POST", "/v1/transcribe", () => Response.json(scribeAnswer(["(cut)", "Where", "were", "you?"])), 1);
+    relay.on("POST", "/v1/transcribe", () => {
+      const answer = scribeAnswer(["(cut)", "Where", "were", "you?"]) as { words: unknown[] };
+      answer.words.push({ text: "(music)", start: 0.5, end: 1.0, type: "audio_event" });
+      return Response.json(answer);
+    }, 1);
     const heard = await transcriptOf(app, media, cut(100, 30));
     expect(paid() - before).toBe(1);
     expect(heard.heard).toEqual([[97, 133]]);
+    expect(heard.events).toEqual([{ start: 97.5, end: 98, label: "music" }]);
     expect(heard.words.filter((word) => word.start >= 97 && word.start < 133).map((word) => [word.text, word.speaker])).toEqual([["Where", "speaker_0"], ["were", "speaker_0"], ["you?", "speaker_0"]]);
     // Rough words elsewhere stay, for the agent to cut on.
     expect(heard.words.some((word) => word.text === "rough" && word.start > 200)).toBe(true);

@@ -46,7 +46,12 @@ test("a turn's narration take saying a house word ends muted, its first sound ke
   try {
     const id = await project(app, dir);
     const passed = await pass(app, id);
-    expect(passed).toEqual({ narration: 1, sound: 1, starred: 1 });
+    expect(passed).toEqual({
+      narration: 1,
+      sound: 1,
+      starred: 1,
+      lines_changed: { count: 1, lines: [{ clip: "c", start: 300, before: "Drug deal gone wrong", after: "D*** deal gone wrong" }] },
+    });
     expect(line(passed!)).toBe("Muted 1 house word in the narration and 1 in the footage's sound, and starred 1 on screen.");
     const narration = (clip(app, id, "vo") as AudioClip).mutes!;
     expect(narration).toHaveLength(1);
@@ -72,7 +77,12 @@ test("a word kept unmuted stays unmuted, and a mute the agent made itself is nev
       // The agent's own mute_house_words words (a Doc's "Blur this"): "moving".
       (edited.clips.find((one) => one.id === "a") as AudioClip).mutes = [{ from: 1.75, to: 2.0 }];
     });
-    expect(await pass(app, id)).toEqual({ narration: 1, sound: 0, starred: 1 });
+    expect(await pass(app, id)).toEqual({
+      narration: 1,
+      sound: 0,
+      starred: 1,
+      lines_changed: { count: 1, lines: [{ clip: "c", start: 300, before: "Drug deal gone wrong", after: "D*** deal gone wrong" }] },
+    });
     expect((clip(app, id, "a") as AudioClip).mutes).toEqual([{ from: 1.75, to: 2.0 }]);
   } finally {
     cleanup();

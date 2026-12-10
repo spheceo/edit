@@ -60,6 +60,110 @@ export { isSubtitled };
 // The package's tools register as it loads; the server adds its routes.
 export { routes } from "./subtitles_tools.ts";
 
+/** A text clip as a cleanup pass saw it, for saying afterwards which lines it reworded or deleted. */
+export interface TextLineSnapshot {
+  clip: string;
+  name: string;
+  start: number;
+  end: number;
+  text: string;
+}
+
+/** One line a cleanup pass reworded (`after`) or deleted (`after: null`). */
+export interface TextLineChange {
+  /** The line's id before the pass (a rebuild may have replaced the clip itself). */
+  clip: string;
+  /** Timeline frame the line started at before the pass. */
+  start: number;
+  before: string;
+  after: string | null;
+}
+
+/** A cleanup pass's text diff, capped so a tool result stays small; `count` is before capping. */
+export interface TextLineChanges {
+  count: number;
+  lines: TextLineChange[];
+}
+
+/** The text clips up between frames `from` and `to`, in timeline order. */
+export function textLineSnapshots(project: Project, from: number, to: number): TextLineSnapshot[] {
+  return project.clips
+    .filter((clip) => clip.type === "text" && clip.start < to && clipEnd(clip) > from)
+    .map((clip) => ({ clip: clip.id, name: clip.name ?? "", start: toI64(round(clip.start)), end: toI64(round(clipEnd(clip))), text: clip.type === "text" ? clip.text : "" }))
+    .sort((a, b) => a.start - b.start || compareKeys(a.clip, b.clip));
+}
+
+/** At most `cap` changes plus how many there were. */
+export function compactTextLineChanges(entries: readonly TextLineChange[], cap = 30): TextLineChanges | null {
+  if (entries.length === 0) return null;
+  return { count: entries.length, lines: entries.slice(0, cap) };
+}
+
+function overlapRatio(one: TextLineSnapshot, other: TextLineSnapshot): number {
+  const overlap = Math.min(one.end, other.end) - Math.max(one.start, other.start);
+  return overlap / Math.max(1, Math.min(one.end - one.start, other.end - other.start));
+}
+
+function centre(of: TextLineSnapshot): number {
+  return (of.start + of.end) / 2;
+}
+
+/**
+ * Which text lines a pass reworded or deleted. A clip kept in place is compared
+ * with itself (the house-words pass's starring). A removed subtitle is compared
+ * with the replacement overlapping it (an exact text first, so a line retimed or
+ * rebuilt unchanged isn't a change); with none, it was deleted. Lines only added
+ * are not changes of a line that was there, so they're left out.
+ */
+export function changedTextLines(before: readonly TextLineSnapshot[], after: readonly TextLineSnapshot[], rebuiltPrefix: string | null = null, cap = 30): TextLineChanges | null {
+  const taken = new Set<number>();
+  const byId = new Map<string, number>();
+  const byText = new Map<string, number[]>();
+  after.forEach((one, index) => {
+    if (!byId.has(one.clip)) byId.set(one.clip, index);
+    const same = byText.get(one.text) ?? [];
+    same.push(index);
+    byText.set(one.text, same);
+  });
+  const better = (old: TextLineSnapshot, a: [number, TextLineSnapshot] | null, b: [number, TextLineSnapshot]): [number, TextLineSnapshot] => {
+    if (a === null) return b;
+    const overlap = overlapRatio(old, b[1]) - overlapRatio(old, a[1]);
+    if (overlap !== 0) return overlap > 0 ? b : a;
+    return Math.abs(centre(b[1]) - centre(old)) < Math.abs(centre(a[1]) - centre(old)) ? b : a;
+  };
+  const entries: TextLineChange[] = [];
+  for (const old of before) {
+    const directIndex = byId.get(old.clip);
+    if (directIndex !== undefined && !taken.has(directIndex)) {
+      taken.add(directIndex);
+      const now = after[directIndex]!;
+      if (now.text !== old.text) entries.push({ clip: old.clip, start: old.start, before: old.text, after: now.text });
+      continue;
+    }
+    if (rebuiltPrefix === null || !old.name.startsWith(rebuiltPrefix)) continue;
+    let exact: [number, TextLineSnapshot] | null = null;
+    for (const index of byText.get(old.text) ?? []) {
+      if (!taken.has(index) && after[index]!.name.startsWith(rebuiltPrefix)) exact = better(old, exact, [index, after[index]!]);
+    }
+    let overlapping: [number, TextLineSnapshot] | null = null;
+    if (exact === null) {
+      after.forEach((one, index) => {
+        if (!taken.has(index) && one.name.startsWith(rebuiltPrefix) && overlapRatio(old, one) >= 0.2) overlapping = better(old, overlapping, [index, one]);
+      });
+    }
+    const found = exact ?? overlapping;
+    if (found === null) {
+      entries.push({ clip: old.clip, start: old.start, before: old.text, after: null });
+      continue;
+    }
+    taken.add(found[0]);
+    const replacement = found[1];
+    if (replacement.text !== old.text) entries.push({ clip: old.clip, start: old.start, before: old.text, after: replacement.text });
+  }
+  entries.sort((a, b) => a.start - b.start || compareKeys(a.clip, b.clip));
+  return compactTextLineChanges(entries, cap);
+}
+
 /**
  * The editors' word lists. Muted and starred out: "word = s**t" sets how
  * one is starred, otherwise its first letter stays ("f***").
@@ -1460,7 +1564,7 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
   const keptEverywhere = (await houseWords(app, project, 0, Number.MAX_SAFE_INTEGER, neglect, [], { cachedOnly: true })).kept;
   // Per voice: lines in footage with seats that sat under the face, and that didn't.
   const seatedLines = new Map<string, [under: number, bottom: number]>();
-  const [after, [placed, skipped, outside, texts, leftOutByHand, heldByHand, correctedByHand]] = await app.store.update(projectId, "agent", (edited) => {
+  const [after, [placed, skipped, outside, texts, leftOutByHand, heldByHand, correctedByHand, linesChanged]] = await app.store.update(projectId, "agent", (edited) => {
     seatedLines.clear();
     // Stacked lines (overlap) go on tracks of their own under the
     // subtitles' track, made as needed; a re-run removes them by name.
@@ -1479,6 +1583,7 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
     let handHeld = 0;
     let handCorrected = 0;
     const deletedByHand = (line: Line, start: number, end: number) => fixes.deleted(line.text, start, end);
+    const beforeLines = textLineSnapshots(edited, 0, Number.MAX_SAFE_INTEGER);
     // Styling asked for on a subtitle (a font, weight, box or shadow) wins over the rebuild's default over the
     // same moment (#157). The new line keeps its own speaker colour, width and placement; these are the look.
     const styled = edited.clips.flatMap((clip) =>
@@ -1632,7 +1737,7 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
     // One colour per person, ΔE 28 apart, the same rule as add_subtitles';
     // each person and their lines named by id (`project.people`).
     seams.people.oneColourPerPerson(edited);
-    return [placedCount, skippedCount, outsideCount, starredTexts, handLeftOut, handHeld, handCorrected] as const;
+    return [placedCount, skippedCount, outsideCount, starredTexts, handLeftOut, handHeld, handCorrected, changedTextLines(beforeLines, textLineSnapshots(edited, 0, Number.MAX_SAFE_INTEGER), NAME)] as const;
   });
   // The colours as given (a voice's person's).
   for (const voice of voices.values()) {
@@ -1669,6 +1774,7 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
     ...(leftOutByHand > 0 ? { deleted_by_hand_left_out: leftOutByHand } : {}),
     ...(heldByHand > 0 ? { holds_lengthened_by_hand_kept: heldByHand } : {}),
     ...(correctedByHand > 0 ? { text_corrections_kept: correctedByHand } : {}),
+    ...(linesChanged !== null ? { lines_changed: linesChanged } : {}),
     speakers: listedSpeakers,
     mutes: muted,
   };
@@ -2219,12 +2325,15 @@ export async function muteHouseWords(
     }
   }) : null;
   if (marked !== null) house = await houseWords(app, marked[0].project, from, to, neglect, extra);
-  const [after, [starredCount, onScreen]] = await app.store.update(projectId, "agent", (project) => {
+  const [after, [starredCount, onScreen, linesChanged]] = await app.store.update(projectId, "agent", (project) => {
+    const beforeLines = textLineSnapshots(project, from, to);
     writeMutes(project, house.mutes);
     const count = starSubtitles(project, house.found, from, to, fps);
-    return [count, starOnScreen(project, from, to, neglect, starExtras, house.kept)] as const;
+    const starred = starOnScreen(project, from, to, neglect, starExtras, house.kept);
+    return [count, starred, changedTextLines(beforeLines, textLineSnapshots(project, from, to))] as const;
   });
   const summary: Record<string, unknown> = { rev: after.rev, subtitles_starred: starredCount, texts_starred: onScreen, mutes: house.listed };
+  if (linesChanged !== null) summary.lines_changed = linesChanged;
   if (house.kept.length > 0) {
     summary.not_muted = house.kept.map((one) => ({ term: one.term, time: round(one.at_ms / 10.0) / 100.0 }));
   }

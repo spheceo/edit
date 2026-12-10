@@ -18,11 +18,12 @@ import { speech } from "./stereo_pass.ts";
 import type { Media, Mute, Project } from "./model.ts";
 import { join } from "./paths.ts";
 import { clipEnd, duration } from "./project.ts";
-import { splitWhitespace } from "./rust.ts";
+import { round, splitWhitespace } from "./rust.ts";
 import { agentPanel, type Kept } from "./seams.ts";
 import * as seams from "./seams.ts";
+import { compareKeys } from "./stable.ts";
 import type { Store } from "./store.ts";
-import { houseWords, isVideoTitle, starredWords, starOnScreen, suggestions } from "./subtitles.ts";
+import { compactTextLineChanges, houseWords, isVideoTitle, starredWords, starOnScreen, suggestions, type TextLineChange, type TextLineChanges } from "./subtitles.ts";
 
 /** Who the pass's saves are from: Edit's own work, never the agent's or a person's. */
 export const ORIGIN = "house-words";
@@ -32,6 +33,8 @@ export interface Passed {
   narration: number;
   sound: number;
   starred: number;
+  /** Text lines the pass reworded, capped like the cleanup tools' diffs. */
+  lines_changed?: TextLineChanges;
 }
 
 /** A sound file the V2 pass hears as speech besides footage and voice-overs: a recording (a 911 call), not the library's music or effects. */
@@ -64,11 +67,18 @@ function apply(project: Project, adds: ReadonlyMap<string, [string, Mute[]]>, ke
   const before = new Map(project.clips.flatMap((clip) => (clip.type === "text" ? [[clip.id, clip.text] as const] : [])));
   const end = Math.max(duration(project), ...project.clips.map(clipEnd), 1);
   starOnScreen(project, 0, end, false, starredWords(project), kept);
+  const lines: TextLineChange[] = [];
   for (const clip of project.clips) {
     if (clip.type !== "text") continue;
     const was = before.get(clip.id);
-    if (was !== undefined && was !== clip.text) out.starred += wordsChanged(was, clip.text);
+    if (was !== undefined && was !== clip.text) {
+      out.starred += wordsChanged(was, clip.text);
+      lines.push({ clip: clip.id, start: round(clip.start), before: was, after: clip.text });
+    }
   }
+  lines.sort((a, b) => a.start - b.start || compareKeys(a.clip, b.clip));
+  const changedLines = compactTextLineChanges(lines);
+  if (changedLines !== null) out.lines_changed = changedLines;
   return out;
 }
 

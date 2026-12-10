@@ -12,6 +12,7 @@ import {
   AllowanceUsedUp,
   GatewayDown,
   join,
+  joinEvents,
   Jobs,
   Longest,
   MODEL,
@@ -37,7 +38,7 @@ import {
 import { scratch } from "./helpers/home.ts";
 import { MockServer, scribeAnswer } from "./mocks/server.ts";
 
-test("keeps_spoken_words_only", () => {
+test("keeps_spoken_words_and_sound_events", () => {
   const transcript = parseScribe({
     language_code: "eng",
     words: [
@@ -50,8 +51,19 @@ test("keeps_spoken_words_only", () => {
   expect(transcript.words.length).toBe(2);
   expect(transcript.words[1]!.text).toBe("there");
   expect(transcript.words[0]!.confidence).toBe(0.42);
+  expect(transcript.events).toEqual([{ start: 0.5, end: 0.9, label: "laughs" }]);
   expect(transcript.language).toBe("eng");
   expect(transcript.model).toBe("scribe_v3");
+});
+
+test("sound events and confidence round-trip in a written transcript", () => {
+  const transcript = {
+    model: MODEL,
+    language: "eng",
+    words: [{ text: "Hi", start: 0.5, end: 0.75, confidence: 0.37 }],
+    events: [{ start: 0.1, end: 0.45, label: "music" }],
+  };
+  expect(JSON.parse(serialize(transcript))).toEqual({ ...transcript, events: transcript.events, words: transcript.words });
 });
 
 test("no words is an error, and odd times are made sane", () => {
@@ -222,6 +234,23 @@ test("parts are joined at a word both heard at the same moment, nothing lost or 
   // Nothing in common: handed over at the seam.
   const quiet = join(pieces, [[w("hello", 9), w("there", 10.5)], [w("hey", 9.2), w("you", 10.6), w("again", 13)]]);
   expect(quiet.map((word) => word.text)).toEqual(["hello", "you", "again"]);
+  // Sound events belong to the part whose core their middle is in, so overlapping context never repeats one.
+  expect(
+    joinEvents(pieces, [
+      [
+        { start: 8.8, end: 9.8, label: "music" },
+        { start: 9.9, end: 10.3, label: "laughter" },
+      ],
+      [
+        { start: 9.9, end: 10.3, label: "laughter" },
+        { start: 12.0, end: 12.8, label: "footsteps" },
+      ],
+    ]),
+  ).toEqual([
+    { start: 8.8, end: 9.8, label: "music" },
+    { start: 9.9, end: 10.3, label: "laughter" },
+    { start: 12.0, end: 12.8, label: "footsteps" },
+  ]);
 });
 
 test("two word lists are lined up by what they say", () => {

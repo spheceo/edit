@@ -23,7 +23,7 @@ import * as diag from "./diag.ts";
 import { covers } from "./names.ts";
 import { join } from "./paths.ts";
 import { ffmpeg, isUrl, protocols, urlArgs } from "./tools.ts";
-import type { Transcript, Word } from "./transcribe.ts";
+import type { SoundEvent, Transcript, Word } from "./transcribe.ts";
 import { cached, hear } from "./writer/hearing.ts";
 import { STOPPED } from "./writer/proc.ts";
 
@@ -121,6 +121,17 @@ const joinings = new Map<string, Promise<void>>();
  * never pays again.
  */
 export async function hearJoined(root: string, footage: string, spans: Span[], keyterms: string[], signal?: AbortSignal): Promise<Word[][]> {
+  return (await hearJoinedDetailed(root, footage, spans, keyterms, signal)).words;
+}
+
+/** The joined recording heard: each stretch's words and sound events, in ms into the footage. */
+export interface JoinedHearing {
+  words: Word[][];
+  events: SoundEvent[][];
+}
+
+/** `hearJoined` with Scribe's sound events kept too. */
+export async function hearJoinedDetailed(root: string, footage: string, spans: Span[], keyterms: string[], signal?: AbortSignal): Promise<JoinedHearing> {
   const name = new Bun.CryptoHasher("sha256").update(JSON.stringify(spans)).digest("hex").slice(0, 16);
   const work = join(root, `joined-${name}`);
   // Manual and background hearings share the cache, including the temporary cuts. Wait for a
@@ -151,7 +162,7 @@ export async function hearJoined(root: string, footage: string, spans: Span[], k
   }
 }
 
-async function hearJoinedIn(work: string, footage: string, spans: Span[], keyterms: string[], signal?: AbortSignal): Promise<Word[][]> {
+async function hearJoinedIn(work: string, footage: string, spans: Span[], keyterms: string[], signal?: AbortSignal): Promise<JoinedHearing> {
   const lengthsFile = join(work, "lengths.json");
   const audio = join(work, "joined.wav");
   fs.mkdirSync(work, { recursive: true });
@@ -168,7 +179,7 @@ async function hearJoinedIn(work: string, footage: string, spans: Span[], keyter
       fs.writeFileSync(lengthsFile, JSON.stringify(lengths));
     }
     const heard = await hear(audio, null, work, keyterms, signal);
-    return split(heard.words, spans, lengths);
+    return { words: split(heard.words, spans, lengths), events: splitEvents(heard.events ?? [], spans, lengths) };
   } finally {
     fs.rmSync(audio, { force: true });
   }
@@ -270,14 +281,37 @@ export function split(words: readonly Word[], spans: readonly Span[], lengths: r
   return out;
 }
 
+/** The joined recording's sound events back on each stretch, in ms into the footage, as `split` puts its words back. */
+export function splitEvents(events: readonly SoundEvent[], spans: readonly Span[], lengths: readonly number[]): SoundEvent[][] {
+  const starts: number[] = [];
+  let at = 0;
+  for (const length of lengths) {
+    starts.push(at);
+    at += length + GAP_S;
+  }
+  const out: SoundEvent[][] = spans.map(() => []);
+  for (const event of events) {
+    const middle = (event.start + event.end) / 2;
+    let index = starts.length - 1;
+    while (index > 0 && starts[index]! > middle) index -= 1;
+    const length = lengths[index]!;
+    const from = spans[index]![0];
+    const start = Math.min(Math.max(event.start - starts[index]!, 0), length);
+    const end = Math.min(Math.max(event.end - starts[index]!, start), length);
+    out[index]!.push({ ...event, start: from + start * 1000, end: from + end * 1000 });
+  }
+  return out;
+}
+
 /**
  * Edit's transcript with Scribe's words over the stretches just heard (`spans`
  * and each one's `words`, ms into the file): the words there before are
- * replaced, the rest stay, and `heard` gains the stretches. A later round's
- * voices are its own (`h2:speaker_0`): Scribe's numbers mean nothing across
- * two hearings, and naming (speakers.ts) and the watch give each its person.
+ * replaced, the rest stay, `heard` gains the stretches, and Scribe's sound
+ * events there are replaced the same way. A later round's voices are its own
+ * (`h2:speaker_0`): Scribe's numbers mean nothing across two hearings, and
+ * naming (speakers.ts) and the watch give each its person.
  */
-export function merged(transcript: Transcript, spans: readonly Span[], words: readonly Word[][], keyterms: readonly string[], model: string, again = false): Transcript {
+export function merged(transcript: Transcript, spans: readonly Span[], words: readonly Word[][], keyterms: readonly string[], model: string, events: readonly SoundEvent[][] = [], again = false): Transcript {
   // A word the cut runs through ("there-" at a stretch's last instant) is half a word: the earlier words stand
   // there, and Scribe's take over only between its first and last whole words (the Mac's check, Nov 11).
   const whole = spans.map(([from, to], index) => (words[index] ?? []).filter((word) => word.start > from + EDGE_MS && word.end < to - EDGE_MS));
@@ -296,11 +330,19 @@ export function merged(transcript: Transcript, spans: readonly Span[], words: re
     list.map((word): Word => ({ ...word, start: word.start / 1000, end: word.end / 1000, ...(typeof word.speaker === "string" ? { speaker: `${tag}${word.speaker}` } : {}) })),
   );
   const kept = transcript.words.filter((word) => !inside((word.start + word.end) / 2));
+  const heardAt = (at: number) => spans.some(([from, to]) => at * 1000 >= from && at * 1000 < to);
+  const keptEvents = (transcript.events ?? []).filter((event) => !heardAt((event.start + event.end) / 2));
+  const freshEvents = spans.flatMap(([from, to], index) =>
+    (events[index] ?? [])
+      .filter((event) => (event.start + event.end) / 2 >= from && (event.start + event.end) / 2 < to)
+      .map((event): SoundEvent => ({ ...event, start: event.start / 1000, end: event.end / 1000 })),
+  );
+  const allEvents = [...keptEvents, ...freshEvents].sort((a, b) => a.start - b.start || a.end - b.end);
   const before = transcript.heard ?? [];
   const had = new Set((transcript.keyterms ?? []).map((name) => name.toLowerCase()));
   // The names every stretch was heard with; heard all again (`again`), the ones it was just heard with.
   const names = before.length === 0 || again ? [...keyterms] : keyterms.filter((name) => had.has(name.toLowerCase()));
-  const { keyterms: _old, ...rest } = transcript;
+  const { keyterms: _old, events: _oldEvents, ...rest } = transcript;
   // Who the rest is still from: the rough words' model, said apart from Scribe's.
   const rough = transcript.rough ?? (before.length === 0 && transcript.model !== model ? transcript.model : undefined);
   return {
@@ -308,6 +350,7 @@ export function merged(transcript: Transcript, spans: readonly Span[], words: re
     model,
     ...(rough !== undefined ? { rough } : {}),
     words: [...kept, ...fresh].sort((a, b) => a.start - b.start || a.end - b.end),
+    ...(allEvents.length > 0 ? { events: allEvents } : {}),
     ...(names.length > 0 ? { keyterms: names } : {}),
     heard: union([...before, ...spans.map(([from, to]): Span => [from / 1000, to / 1000])]),
   };

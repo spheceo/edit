@@ -370,7 +370,7 @@ export default {
       ["model_id", MODEL],
       ["diarize", "true"],
       ["timestamps_granularity", "word"],
-      ["tag_audio_events", "false"],
+      ["tag_audio_events", "true"],
       ...(language ? [["language_code", language] as [string, string]] : []),
       ...keyterms.map((term): [string, string] => ["keyterms", term]),
     ]);

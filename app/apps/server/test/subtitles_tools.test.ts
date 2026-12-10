@@ -122,6 +122,49 @@ test("repack_subtitles subtitles the footage in its speakers' colours, mutes and
   }
 });
 
+test("subtitle rebuilds return the lines they reworded or deleted, and nothing when a re-run changes no text", async () => {
+  for (const tool of ["repack_subtitles", "add_subtitles"]) {
+    const { app, dir, cleanup } = fixtureHome(`diff-${tool}`);
+    try {
+      const id = await footage(app, dir);
+      const style = { font: "Geist", weight: 700, size: 96, color: [1, 1, 1, 1], tracking: 0, line_height: 1.15, glow: { enabled: true, color: null, radius: 46, strength: 0.5 } } as TextClip["style"];
+      const line = (id: string, start: number, text: string): TextClip => ({
+        id,
+        track: "v2",
+        start,
+        duration: 60,
+        color: "cyan",
+        name: "Subtitle · Officer",
+        fade_in: 0,
+        fade_out: 0,
+        type: "text",
+        text,
+        style,
+        transform: { x: 0, y: -200, scale: 1, rotation: 0 },
+        animation: { preset: "none", duration: 12, stagger: 1.5 },
+        opacity: 1,
+      });
+      await app.store.update(id, "test", (project) => {
+        project.clips.push(line("reworded", 30, "Stop fucking moving."), line("deleted", 500, "No one said this."));
+      });
+      const { text, isError } = await call(app, tool, { project_id: id });
+      expect(isError).toBe(false);
+      const summary = JSON.parse(text.slice(text.indexOf("{"))) as { lines_changed?: unknown };
+      expect(summary.lines_changed).toEqual({
+        count: 2,
+        lines: [
+          { clip: "reworded", start: 30, before: "Stop fucking moving.", after: "Stop f****** moving." },
+          { clip: "deleted", start: 500, before: "No one said this.", after: null },
+        ],
+      });
+      const again = await call(app, tool, { project_id: id });
+      expect((JSON.parse(again.text.slice(again.text.indexOf("{"))) as { lines_changed?: unknown }).lines_changed).toBeUndefined();
+    } finally {
+      cleanup();
+    }
+  }
+});
+
 test("repack_subtitles run again keeps the person's fixes: a line they deleted stays out, a hold they lengthened stays long", async () => {
   const { app, dir, store, cleanup } = fixtureHome("repack-hand");
   try {
@@ -341,7 +384,7 @@ test("mute_house_words mutes the sound and stars the subtitles already there, mo
     const { text, isError } = await call(app, "mute_house_words", { project_id: id, end: 10 });
     expect(isError).toBe(false);
     expect(text).toBe(
-      'muted 0.00–10.00s: {"mutes":[{"clip":"a","term":"fucking","time":1.35}],"rev":4,"subtitles_starred":1,"texts_starred":0}',
+      'muted 0.00–10.00s: {"lines_changed":{"count":1,"lines":[{"after":"Stop f****** moving.","before":"Stop fucking moving.","clip":"s","start":30}]},"mutes":[{"clip":"a","term":"fucking","time":1.35}],"rev":4,"subtitles_starred":1,"texts_starred":0}',
     );
     const project = store.get(id)!.project;
     const subtitle = project.clips.find((clip) => clip.id === "s") as TextClip;

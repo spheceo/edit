@@ -376,6 +376,19 @@ test("speech heard with no subtitle or caption on screen is unsubtitled_speech, 
   const flagged = unsubtitledSpeech(p, new Map([["m7", unsure]])) as Record<string, unknown>[];
   expect(flagged[0]).toMatchObject({ kind: "unsubtitled_speech", low_confidence_words: expect.any(Number) });
   expect(String(flagged[0]!.fix)).toContain("transcribe this range again");
+  // A music event covering the span is evidence in the finding when Scribe was sure of the words.
+  const noisy: Transcript = structuredClone(TEASER);
+  noisy.events = [{ start: 272.3, end: 273.7, label: "music" }];
+  const explained = unsubtitledSpeech(p, new Map([["m7", noisy]])) as Record<string, unknown>[];
+  const first = explained.find((issue) => String(issue.words).startsWith("Start us"));
+  expect(first).toMatchObject({ sound_event: "music", sound_event_coverage: expect.any(Number) });
+  expect(String(first!.fix)).toContain("mostly music rather than speech");
+  // When every word there was low-confidence too, the noise explains them away rather than costing a fix.
+  for (const word of noisy.words) word.confidence = 0.2;
+  const explainedAway = unsubtitledSpeech(p, new Map([["m7", noisy]])) as Record<string, unknown>[];
+  expect(explainedAway.some((issue) => String(issue.words).startsWith("Start us"))).toBe(false);
+  // Older transcripts have no events and are audited exactly as before.
+  expect(unsubtitledSpeech(p, new Map([["m7", TEASER]])).some((issue) => String((issue as Record<string, unknown>).words).startsWith("Start us"))).toBe(true);
 });
 
 test("words on screen after they're said are late, with where they should start; before them is right", () => {

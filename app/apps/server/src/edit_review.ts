@@ -478,23 +478,53 @@ export function unsubtitledSpeech(project: Project, transcripts: Map<string, Tra
   const fps = fpsOf(project);
   return coverage(project, transcripts).groups
     .filter(([, , , , , words]) => splitWhitespace(words).filter((word) => !FILLER.has(word.toLowerCase().replace(/[^a-z]/gu, ""))).length >= 2)
-    .map(([start, end, clip, media, speaker, words]) => {
+    .flatMap(([start, end, clip, media, speaker, words]) => {
       const transcript = transcripts.get(media);
-      const inside = transcript?.words.filter((word) => splitWhitespace(words).some((heard) => heard.toLowerCase().replace(/[^\p{L}\p{N}'-]+/gu, "") === word.text.toLowerCase().replace(/[^\p{L}\p{N}'-]+/gu, ""))) ?? [];
+      // Scribe's non-speech tags say when its "words" are likely music or noise hallucinated as speech.
+      const sound = project.clips.find((one) => one.id === clip && one.type === "audio");
+      const sourceAt = sound?.type === "audio" ? (at: number) => sound.source_in + (at - sound.start / fps) * sound.speed : null;
+      const [sourceFrom, sourceTo] = sourceAt === null ? [null, null] : [sourceAt(start), sourceAt(end)];
+      const said = new Set(splitWhitespace(words).map((word) => word.toLowerCase().replace(/[^\p{L}\p{N}'-]+/gu, "")));
+      const inside =
+        transcript?.words.filter((word) => {
+          if (!said.has(word.text.toLowerCase().replace(/[^\p{L}\p{N}'-]+/gu, ""))) return false;
+          if (sourceFrom === null || sourceTo === null) return true;
+          const middle = (word.start + word.end) / 2;
+          return middle >= sourceFrom && middle < sourceTo;
+        }) ?? [];
       const low = inside.filter((word) => (word.confidence ?? 1) < 0.5).length;
-      return {
-        kind: "unsubtitled_speech",
-        clip,
-        start: toI64(Math.floor(start * fps)),
-        end: toI64(Math.ceil(end * fps)),
-        speaker,
-        words,
-        ...(low > 0 ? { low_confidence_words: low } : {}),
-        fix:
-          low * 2 >= Math.max(inside.length, 1) && low > 0
-            ? "heard unsure and with nothing on screen: transcribe this range again (transcribe with start/end and again: true), then caption it"
-            : "heard with nothing on screen: caption it as the clips around it are (caption_speakers in the intro, add_subtitles after) over this span",
-      };
+      const overlapping = (transcript?.events ?? []).filter((event) => sourceFrom !== null && sourceTo !== null && event.start < sourceTo && event.end > sourceFrom);
+      const pieces: [number, number][] = [];
+      for (const event of overlapping.sort((a, b) => a.start - b.start || a.end - b.end)) {
+        const [from, to] = [Math.max(event.start, sourceFrom ?? event.start), Math.min(event.end, sourceTo ?? event.end)];
+        const last = pieces.at(-1);
+        if (last !== undefined && from <= last[1]) last[1] = Math.max(last[1], to);
+        else pieces.push([from, to]);
+      }
+      const covered = pieces.reduce((sum, [from, to]) => sum + to - from, 0);
+      const share = sourceFrom !== null && sourceTo !== null && sourceTo > sourceFrom ? covered / (sourceTo - sourceFrom) : 0;
+      const labelled = [...new Set(overlapping.map((event) => event.label))];
+      const mostlySound = share >= 0.5 && labelled.length > 0;
+      // Every word unsure under a sound event isn't speech evidence at all: Scribe was hearing the noise.
+      if (mostlySound && inside.length > 0 && low === inside.length) return [];
+      const unsure = low * 2 >= Math.max(inside.length, 1) && low > 0;
+      return [
+        {
+          kind: "unsubtitled_speech",
+          clip,
+          start: toI64(Math.floor(start * fps)),
+          end: toI64(Math.ceil(end * fps)),
+          speaker,
+          words,
+          ...(low > 0 ? { low_confidence_words: low } : {}),
+          ...(mostlySound ? { sound_event: labelled.join(", "), sound_event_coverage: Math.round(share * 100) / 100 } : {}),
+          fix: mostlySound
+            ? `mostly ${labelled.join(" or ")} rather than speech: listen to this range; caption it only if the words are real`
+            : unsure
+              ? "heard unsure and with nothing on screen: transcribe this range again (transcribe with start/end and again: true), then caption it"
+              : "heard with nothing on screen: caption it as the clips around it are (caption_speakers in the intro, add_subtitles after) over this span",
+        },
+      ];
     });
 }
 

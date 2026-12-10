@@ -535,6 +535,9 @@ export interface Agents {
   resumeInterrupted?(): Promise<void>;
   /** One turn the last run left running, carried on (jobs.ts's resumer for `turn`). */
   resumeTurn?(job: import("./jobs.ts").Job): void;
+  /** Pause/resume a project's agent work (#134); pause keeps the conversation and queue. */
+  pause?(project: string): Promise<void>;
+  resume?(project: string): Promise<void>;
 }
 
 /**

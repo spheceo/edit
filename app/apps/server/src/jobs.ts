@@ -262,6 +262,24 @@ export function keyOf(kind: Kind, project: string, part = ""): string {
   return part === "" ? `${kind}:${project}` : `${kind}:${project}:${part}`;
 }
 
+// Jobs a person cancelled, in memory only and only until the project's next
+// turn starts (#134): during the turn under way the agent may not silently
+// start the same clean or export again. A new turn means the person has had
+// their say, so the memory is cleared there (agent.ts).
+const personCancels = new Map<string, number>();
+
+export function notePersonCancel(key: string): void {
+  personCancels.set(key, Date.now());
+}
+
+export function personCancelled(key: string): boolean {
+  return personCancels.has(key);
+}
+
+export function clearPersonCancels(project: string): void {
+  for (const key of [...personCancels.keys()]) if (key.includes(`:${project}`)) personCancels.delete(key);
+}
+
 // ---------------------------------------------------------------- owned
 //
 // Which rows code in this run is holding, in memory (Nov 20: rows said "running" with nothing running for the rest
@@ -334,6 +352,11 @@ const cancelling = new Set<string>();
 /** `edit jobs cancel` is ending `key`: its crossing off is said as a cancel. */
 export function cancelled(key: string): void {
   cancelling.add(key);
+}
+
+/** Whether this key ended within the hour kept above (`end`), so a cancel aimed at it can say it had already ended. */
+export function crossedOffRecently(key: string): boolean {
+  return crossedOff.has(key);
 }
 
 /** How `key` was crossed off within the last hour, or undefined. */

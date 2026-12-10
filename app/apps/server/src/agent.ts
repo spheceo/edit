@@ -28,6 +28,7 @@ import { readExportFolder } from "./export_folder.ts";
 import { busyModel, ClaudeSupport, type SupportAction, type SupportStatus } from "./claude_support.ts";
 import * as diag from "./diag.ts";
 import * as jobs from "./jobs.ts";
+import * as projectPause from "./project_pause.ts";
 import * as reviewGuard from "./review_guard.ts";
 import { nowMs, writeAtomic } from "./files.ts";
 import { crashed, isBug } from "./guard.ts";
@@ -1162,6 +1163,7 @@ export class Agents implements seams.AgentPanel {
         this.saveAuthPending();
         this.authRetried.delete(project);
         this.planHolds.delete(project);
+        jobs.clearPersonCancels(projectOf(project));
         // A review fix, Edit's follow-up to one, or the team's own message (review_guard.ts).
         reviewGuard.turnStarts(project, text);
         chat.generation = this.nextGeneration++;
@@ -1213,7 +1215,7 @@ export class Agents implements seams.AgentPanel {
 
   /** Whether this send is the person's message to an edit chat whose turn is running: it waits in the queue. */
   private queueing(project: string, generation: number | null, replay: boolean, queue: { front: boolean; item: Queued } | null): boolean {
-    return queue !== null && generation === null && !replay && this.withChat(project).running;
+    return queue !== null && generation === null && !replay && (this.withChat(project).running || projectPause.paused(projectOf(project)));
   }
 
   /** Into the chat's queue (first for one taken out of it), saved and shown everywhere. */
@@ -1728,6 +1730,37 @@ export class Agents implements seams.AgentPanel {
       this.upsert(key, entry({ id: newId("error"), kind: "error", text: `${holder} took over this project, so this turn stopped: nothing more can be saved here. Take over in the editor to carry on.` }));
       void this.stop(key, false).catch((error: unknown) => diag.warn("agent", `stopping ${key} after ${holder} took over: ${diag.messageOf(error)}`));
     }
+  }
+
+  /**
+   * Pause pressed by a person (#134): the running turn is interrupted after its current tool call, with its
+   * conversation and queued messages kept. This is the truest pause the agent SDK allows: a model mid-reply can't
+   * be frozen in place, so resume is a new turn on the same thread told to carry on.
+   */
+  async pause(project: string): Promise<void> {
+    const root = projectOf(project);
+    if (this.store.get(root) === null) throw new Error("no such project");
+    projectPause.hold(root);
+    const chat = project;
+    if (this.withChat(chat).running) {
+      this.steering.add(chat);
+      try {
+        await this.stop(chat, false);
+        await this.untilEnded(chat);
+      } finally {
+        this.steering.delete(chat);
+      }
+    }
+  }
+
+  /** Resume a paused project: a new turn on the same conversation, told what it was doing (#134). */
+  async resume(project: string): Promise<void> {
+    const root = projectOf(project);
+    if (!projectPause.paused(root)) throw new Error("the agent isn't paused");
+    projectPause.release(root);
+    const chat = this.withChat(project);
+    const last = chat.entries.findLast((one) => one.kind === "user")?.text ?? "the work it was doing";
+    await this.sendTurn(project, `(Edit, automatically) You were paused while working on this request: ${last}\nCarry on from where you stopped. Read get_edit_context first and do not repeat completed work.`, null, null, null, true);
   }
 
   /**

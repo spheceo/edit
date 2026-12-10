@@ -867,21 +867,26 @@ export function routes(router: Router<App>): void {
       // Work listed beside the table (an effect's render, the end-of-turn check): stopped by the
       // module that lists it, the app's Stop where it has one, saying what it kept (#46).
       if (job === undefined) {
+        if (jobs.crossedOffRecently(key)) return json({ cancelled: key, ended: true });
         if (!jobs.shownNow().some((one) => one.key === key)) throw bad(`no job ${key} (edit jobs lists them)`);
         const done = jobs.cancelShown(context.app, key);
         if (done === null) throw bad(`${key} can't be cancelled here: nothing that lists it can stop it`);
+        jobs.notePersonCancel(key);
         diag.info("jobs", `${key} cancelled from the edit command${done.kept === undefined ? "" : `: ${done.kept}`}`);
-        return json(done);
+        return json({ ...done, ended: false });
       }
+      // An ended row cancelled again says so plainly (#134); nothing is stopped twice.
+      if (!jobs.live(job)) return json({ cancelled: job.key, ended: true });
       // An export running stops now; any registered cancel handler (e.g. `clean:<project>` killing
       // its edit-ffmpeg workers, #58) runs before the job row is cleared.
       if (job.kind === "export") context.app.exports.cancel(job.project);
       // A wait on it (edit wait <key>) says it was cancelled, not that it ended well.
       jobs.cancelled(job.key);
+      jobs.notePersonCancel(job.key);
       const done = jobs.cancelShown(context.app, job.key);
       jobs.end(home, job.key);
       diag.info("jobs", `${job.key} cancelled from the edit command${done?.kept === undefined ? "" : `: ${done.kept}`}`);
-      return json(done ?? { cancelled: job.key });
+      return json({ ...(done ?? { cancelled: job.key }), ended: false });
     })
     // What the cache holds by area and by project, and why each project's copies are here (#37).
     .get("/api/host/cache", async ({ app }) => json(await (await import("./cache_cleanup.ts")).cacheView(app)))

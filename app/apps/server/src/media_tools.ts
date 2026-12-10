@@ -719,6 +719,24 @@ async function agentQueueSteerRoute(context: RouteContext<App>): Promise<Respons
   return sortedJson({ ok: true });
 }
 
+async function agentPauseRoute(context: RouteContext<App>): Promise<Response> {
+  const { app, params } = context;
+  const id = app.store.resolve(params.id ?? null);
+  if (app.store.get(id) === null) throw notFound("no such project");
+  if (app.agents.pause === undefined) throw bad("this Edit cannot pause agent work");
+  await app.agents.pause(id);
+  return sortedJson({ ok: true, paused: true });
+}
+
+async function agentResumeRoute(context: RouteContext<App>): Promise<Response> {
+  const { app, params } = context;
+  const id = app.store.resolve(params.id ?? null);
+  if (app.store.get(id) === null) throw notFound("no such project");
+  if (app.agents.resume === undefined) throw bad("this Edit cannot resume agent work");
+  await app.agents.resume(id);
+  return sortedJson({ ok: true, paused: false });
+}
+
 async function agentStopRoute(context: RouteContext<App>): Promise<Response> {
   let dropped = 0;
   try {
@@ -777,6 +795,8 @@ export function routes(router: Router<App>): void {
   router.post("/api/projects/{id}/agent", agentSendRoute);
   router.get("/api/projects/{id}/chat-pictures/{name}", chatPictureRoute);
   router.post("/api/projects/{id}/agent/stop", agentStopRoute);
+  router.post("/api/projects/{id}/agent/pause", agentPauseRoute);
+  router.post("/api/projects/{id}/agent/resume", agentResumeRoute);
   router.post("/api/projects/{id}/agent/queue/{qid}/cancel", agentQueueCancelRoute);
   router.post("/api/projects/{id}/agent/queue/{qid}/steer", agentQueueSteerRoute);
   // A map shot's page, opened by Chrome with no API token: its own address's token is the key (Dec 3: gated, refused).

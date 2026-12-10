@@ -15,6 +15,7 @@ import * as outages from "../outages.ts";
 import * as trace from "../trace.ts";
 import { extensionOf, keepPicture, pruneToolPictures, TOOL_PICTURES } from "../chat_pictures.ts";
 import * as otherProjects from "../other_projects.ts";
+import * as jobs from "../jobs.ts";
 import { workedOn } from "../opened.ts";
 import { join } from "../paths.ts";
 import { withSuccessors } from "../project.ts";
@@ -239,6 +240,13 @@ export function agentRunning(app: App, project: string): { since: string; why: s
   };
 }
 
+
+/** Job-starting tools the agent may not restart in the same turn after a person cancelled them (#134). */
+function personCancelledJob(projectId: string, tool: string): string | null {
+  const key = tool === "clean_footage" ? jobs.keyOf("clean", projectId) : tool === "export" ? jobs.keyOf("export", projectId) : null;
+  return key !== null && jobs.personCancelled(key) ? key : null;
+}
+
 /** Tools that say `agent_running` in their own answer (get_edit_context's and get_project_brief's JSON); every other tool's answer gets it as a last line. */
 const SAYS_RUNNING = new Set(["get_edit_context", "get_project_brief"]);
 
@@ -333,6 +341,8 @@ export async function call(
   const swapNote = swapped.map(([old, now]) => `${old} was replaced by ${now}; used ${now}`).join("; ");
   // The agent's own edits, checked against what it read (store.ts agentCalls); not what it leaves running after.
   const asAgent = async (): Promise<Content[]> => {
+    const cancelledJob = caller.inApp ? personCancelledJob(projectId, name) : null;
+    if (cancelledJob !== null) throw new Error("a person cancelled this job; ask before starting it again");
     const state = { active: true, tool: name };
     try {
       // What's kept in the library from here notes this project (#42), when it's a project here.

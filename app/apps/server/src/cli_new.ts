@@ -1,7 +1,7 @@
 // `edit new`: a project made from a script, as Home's New project makes one (#39, Dec 1: the CLI couldn't make a
 // project at all, and an agent `curl`ed the app's routes and polled them by hand).
 //
-//   edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify]
+//   edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify] [--hold-narration]
 //
 // Each link (a Google Doc script, Drive footage, YouTube videos: what New project takes) becomes its own project, all
 // at once: its script read (`/api/scripts/preview`, which names it), the project made on the channel (`POST
@@ -19,7 +19,7 @@ import { api, checkFlags, flags, resolveWriterScript, wantHelp } from "./cli_cli
 import { shortId } from "./short_id.ts";
 import { needsFirstBuild, readTrelloCard, startWriterScript } from "./cli_writer_start.ts";
 
-const USAGE = 'usage: edit new <script-url|writer-link|script-id> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify] [--json]';
+const USAGE = 'usage: edit new <script-url|writer-link|script-id> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify] [--hold-narration] [--json]';
 
 /** The first message `--start` gives a project: Home's, word for word (Home.tsx `create`). */
 export const START = "Start the editing workflow.";
@@ -74,7 +74,7 @@ function mayBeWriterRef(ref: string): boolean {
 }
 
 /** One link or Writer script made into a project, its import started (and its first message given, with `start`). */
-async function make(url: string, name: string | undefined, channel: Channel | null, explicitChannel: boolean, start: boolean, channels: readonly Channel[] = []): Promise<Made> {
+async function make(url: string, name: string | undefined, channel: Channel | null, explicitChannel: boolean, start: boolean, channels: readonly Channel[] = [], holdNarration = false): Promise<Made> {
   if (mayBeWriterRef(url)) {
     const writer = await resolveWriterScript(url).catch(() => null);
     if (writer !== null) {
@@ -83,6 +83,7 @@ async function make(url: string, name: string | undefined, channel: Channel | nu
         throw new Error(`${writer.title} can't start an edit: ${why}.`);
       }
       const imported = await api<{ project: string }>("POST", `/api/writer/handoff/${encodeURIComponent(writer.id)}/import`, explicitChannel && channel !== null ? { channel: channel.key } : {});
+      if (holdNarration) await api("POST", `/api/projects/${encodeURIComponent(imported.project)}/narration-hold`, { hold: true });
       if (start) await api("POST", `/api/projects/${encodeURIComponent(imported.project)}/first-prompt`, { text: START });
       return { url, id: imported.project, short: shortId(imported.project), name: name?.trim() || writer.title, channel: (explicitChannel ? channel?.title : writer.channel) ?? null, started: start };
     }
@@ -124,6 +125,7 @@ async function make(url: string, name: string | undefined, channel: Channel | nu
     person: true,
   });
   try {
+    if (holdNarration) await api("POST", `/api/projects/${encodeURIComponent(project.id)}/narration-hold`, { hold: true });
     await api("POST", `/api/projects/${encodeURIComponent(project.id)}/script`, { url });
   } catch (error) {
     // A script refused leaves no empty project behind (Home's rule).
@@ -141,7 +143,7 @@ export async function run(args: string[]): Promise<void> {
     console.log(USAGE);
     return;
   }
-  checkFlags(given, ["channel", "name", "start", "wait", "notify"], USAGE);
+  checkFlags(given, ["channel", "name", "start", "wait", "notify", "hold-narration"], USAGE);
   const urls = given.rest.filter((one) => one.trim() !== "");
   if (urls.length === 0) throw new Error(USAGE);
   const name = given.get("name");
@@ -169,7 +171,7 @@ export async function run(args: string[]): Promise<void> {
   await Promise.all(
     urls.map(async (url) => {
       try {
-        const one = await make(url, name, channel, asked !== undefined, start, channels);
+        const one = await make(url, name, channel, asked !== undefined, start, channels, given.has("hold-narration"));
         made.push(one);
         if (!given.json) console.log(one.script === undefined ? `${one.id}  ${one.short}  ${one.name}` : `${one.id}  ${one.short}  ${one.name}  Writer script started; its edit is made once the script is written`);
       } catch (error) {

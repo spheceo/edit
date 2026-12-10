@@ -7,6 +7,7 @@ import { afterEach, expect, test } from "bun:test";
 
 import { Turns, type Asking, type Turn } from "../src/render_turns.ts";
 import * as scheduler from "../src/scheduler.ts";
+import * as projectPause from "../src/project_pause.ts";
 import { whileWaiting } from "../src/turn_status.ts";
 import { boundedCleanWorkers, encoderRoom } from "../src/gpu_budget.ts";
 
@@ -145,4 +146,15 @@ test("the shared encoder budget bounds a clean's workers by slots effects and ex
   expect(boundedCleanWorkers(8, 2)).toBe(2);
   // None free never means another unbounded worker: one tries, and the engine takes libx264 if it cannot claim it.
   expect(boundedCleanWorkers(8, 0)).toBe(1);
+});
+
+test("a paused project's render and clean wait for resume rather than starting", () => {
+  scheduler.resetScheduler({ budget: () => 3 });
+  projectPause.hold("p1");
+  try {
+    expect(scheduler.holdRender(null, [], false, undefined, "p1")).toContain("paused");
+  } finally {
+    projectPause.reset();
+    scheduler.resetScheduler();
+  }
 });

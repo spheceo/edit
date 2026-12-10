@@ -12,7 +12,7 @@
 //                                          an export waited for lands in --out (implies --wait), a bar showing how far
 //                                          it is; made on another machine, it's fetched from the cloud here (into a
 //                                          fresh temp folder without --out)
-//   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--on <machine> | --anywhere] [--wait] [--notify]
+//   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--on <machine> | --anywhere] [--wait] [--notify] [--hold-narration]
 //   edit tasks [-f] [--all]                the queue (yours; everyone's for an admin with --all), live with -f
 //   edit task <id> [logs [-f]|cancel|retry|move <machine>]
 //   edit machines                          load, idle, power, encoders, footage held, build, what runs, up or down
@@ -251,7 +251,7 @@ async function exportHere(id: string, made: { shortId: string; machine: string |
 }
 
 /** `edit do`'s --budget (US dollars), --model and --effort, checked (the model and effort by the server, against Claude Code's list: `edit models`). */
-export function turnFlags(given: { get(name: string): string | undefined }): { model?: string; effort?: string; budget?: number } {
+export function turnFlags(given: { get(name: string): string | undefined; has?(name: string): boolean }): { model?: string; effort?: string; budget?: number; hold_narration?: boolean } {
   const model = given.get("model");
   const effort = given.get("effort");
   const usd = given.get("budget");
@@ -260,12 +260,12 @@ export function turnFlags(given: { get(name: string): string | undefined }): { m
     const problem = budgetProblem(budget);
     if (problem !== null) throw new Error(`--budget is ${problem}, not ${usd}`);
   }
-  return { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), ...(budget === undefined ? {} : { budget }) };
+  return { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), ...(budget === undefined ? {} : { budget }), ...(given.has?.("hold-narration") === true ? { hold_narration: true } : {}) };
 }
 
 const FARM_USAGE: Record<string, string> = {
   export: "usage: edit export <project> [<project2> …] [--review [--into <review link or id>]] [--to <drive folder> [--replace]] [--on <machine> | --anywhere] [--wait[=review|full]] [--out <dir>] [--notify] [--json]",
-  do: 'usage: edit do <project> "<instruction>" [--budget <usd>] [--model <name>] [--effort low|medium|high|xhigh|max] [--on <machine> | --anywhere] [--wait] [--notify] [--json]',
+  do: 'usage: edit do <project> "<instruction>" [--budget <usd>] [--model <name>] [--effort low|medium|high|xhigh|max] [--on <machine> | --anywhere] [--wait] [--notify] [--hold-narration] [--json]',
   tasks: "usage: edit tasks [-f|--follow] [--all] [--json]",
   task: "usage: edit task <id> [logs [-f]|cancel|retry|move <machine>] [--json]",
   machines: "usage: edit machines [--json]",
@@ -308,8 +308,12 @@ export async function run(args: string[]): Promise<void> {
         return;
       }
       case "do": {
-        checkFlags(given, ["budget", "model", "effort", "on", "anywhere", "wait", "notify"], FARM_USAGE.do!);
+        checkFlags(given, ["budget", "model", "effort", "on", "anywhere", "wait", "notify", "hold-narration"], FARM_USAGE.do!);
         if (words[0] === undefined || words.length < 2) throw new Error(FARM_USAGE.do!);
+        if (given.has("hold-narration")) {
+          const found = await resolveProject(words[0]);
+          await api("POST", `/api/projects/${encodeURIComponent(found.id)}/narration-hold`, { hold: true });
+        }
         await create("agent", words[0], words.slice(1).join(" "), given.get("on"), waitOf("agent", given), given.json, turnFlags(given), given.has("notify"), given.has("anywhere"));
         return;
       }

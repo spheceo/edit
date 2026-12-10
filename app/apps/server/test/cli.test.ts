@@ -77,7 +77,7 @@ test("commands that only read never start Edit; the ones that ask it to do somet
   for (const command of ["status", "whoami", "projects", "project", "jobs", "logs", "tasks", "machines", "cache", "stop", "queue"]) expect(startsServer(command, [])).toBe(false);
   expect(startsServer(undefined, [])).toBe(false);
   expect(startsServer("--json", [])).toBe(false);
-  for (const command of ["start", "login", "open", "export", "do", "frame", "sheet", "steer"]) expect(startsServer(command, ["x"])).toBe(true);
+  for (const command of ["start", "login", "open", "export", "do", "frame", "sheet", "steer", "pause", "resume"]) expect(startsServer(command, ["x"])).toBe(true);
   expect(startsServer("tool", ["render_frame"])).toBe(true);
   expect(startsServer("tool", ["--list"])).toBe(false);
   expect(startsServer("tool", ["render_frame", "--help"])).toBe(false);

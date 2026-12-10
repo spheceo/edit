@@ -33,6 +33,7 @@ import { hasCase, pendingCase, queueCase } from "./case_insertion.ts";
 import { field, read, readStruct, required, SerdeError, type Struct } from "./serde.ts";
 import { stableStringify } from "./stable.ts";
 import * as voiceover from "./voiceover.ts";
+import * as narrationHold from "./narration_hold.ts";
 import * as recovery from "./recovery.ts";
 
 export * from "./script.ts";
@@ -316,6 +317,20 @@ registerTool("skip_footage", async ({ app, args, projectId }) => {
 });
 
 registerTool("generate_voiceover", async ({ app, projectId }) => {
+  const hold = narrationHold.get(app.store.home, projectId);
+  if (hold !== null) {
+    const live = app.store.get(projectId);
+    if (live === null) throw new Error("no such project");
+    const lines = (live.project.script?.blocks ?? []).flatMap((block) => (block.kind === "narration" && trim(block.text) !== "" ? [trim(block.text)] : []));
+    const turn = (((app.agents as { turn?: (project: string) => { entries: readonly { kind?: string }[] } }).turn?.(projectId)?.entries) ?? []).filter((entry) => entry.kind === "user").length;
+    // First ask in this turn: draft only, no voice spend. The turn must end here; once the person's answer
+    // starts a later turn (one more user entry), asking again is their approval and the hold clears.
+    if (hold.drafted_turn === undefined || turn <= hold.drafted_turn) {
+      narrationHold.drafted(app.store.home, projectId, turn, lines);
+      return text(`Narration is held for approval: no voice has been paid for. Drafted lines:\n${lines.map((line, index) => `${index + 1}. ${line}`).join("\n")}\nEnd your turn now and put these lines before the person for approval. If they approve, a later turn can call generate_voiceover again.`);
+    }
+    narrationHold.clear(app.store.home, projectId);
+  }
   const done = await diag.timeAsync("voiceover", "generate missing voice-overs", () => voiceover.generate(app, projectId, true));
   return text(stableStringify(done));
 });
@@ -568,6 +583,14 @@ export function routes(router: Router<App>): void {
     return sortedJson(script.summary(await readScript(given.url as string, context.app)));
   });
   router.post("/api/projects/{id}/script", scriptAttach);
+  router.post("/api/projects/{id}/narration-hold", async (context) => {
+    const id = context.params.id ?? "";
+    projectOr404(context.app, id);
+    const given = await readJson<{ hold?: unknown }>(context);
+    if (given?.hold === false) narrationHold.clear(context.app.store.home, id);
+    else narrationHold.hold(context.app.store.home, id);
+    return sortedJson({ ok: true, hold: given?.hold !== false });
+  });
   router.get("/api/projects/{id}/script/job", ({ app, params }) => {
     const id = params.id ?? "";
     const live = projectOr404(app, id);

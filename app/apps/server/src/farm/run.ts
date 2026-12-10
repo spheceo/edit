@@ -466,11 +466,12 @@ type CloudStatus = { cloud: boolean; writable?: boolean; holder?: string | null 
 type Chat = { running: boolean; entries: { kind: string; text?: string; send_id?: string }[]; queue?: { send_id?: string }[] };
 
 /** An agent task's model, effort and budget (`edit do --model --effort --budget`), as its arguments carry them. */
-export function turnArgs(args: Record<string, unknown>): { model?: string; effort?: string; budget?: number } {
+export function turnArgs(args: Record<string, unknown>): { model?: string; effort?: string; budget?: number; holdNarration?: boolean } {
   const model = typeof args.model === "string" && /^[\w.:[\]-]{1,80}$/u.test(args.model) ? args.model : undefined;
   const effort = typeof args.effort === "string" && /^[a-z]{1,10}$/u.test(args.effort) ? args.effort : undefined;
   const budget = typeof args.budget === "number" && Number.isFinite(args.budget) && args.budget > 0 ? args.budget : undefined;
-  return { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), ...(budget === undefined ? {} : { budget }) };
+  const holdNarration = args.hold_narration === true ? true : undefined;
+  return { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), ...(budget === undefined ? {} : { budget }), ...(holdNarration === undefined ? {} : { holdNarration }) };
 }
 
 /**
@@ -509,7 +510,7 @@ async function agentTask(app: App, task: Claimed, io: TaskIo, farmed = true): Pr
   io.signal.addEventListener("abort", stopTurn, { once: true });
   // One message an attempt: a retry (here or on another machine, whose chat came from the cloud) is a new message.
   const sendId = `${task.taskId}-${task.attempts ?? 0}`;
-  const { model, effort, budget } = turnArgs(parse(task.args));
+  const { model, effort, budget, holdNarration } = turnArgs(parse(task.args));
   try {
     // This machine's agent turns at their most (agent_slots.ts): it waits for one to end, saying so. The slot is held
     // from here until the message is in (its turn running, or queued behind the project's own) or refused.
@@ -523,6 +524,7 @@ async function agentTask(app: App, task: Claimed, io: TaskIo, farmed = true): Pr
     span?.working();
     const by = task.ownerName ?? "Someone";
     try {
+      if (holdNarration === true) await local(app, "POST", `/api/projects/${project}/narration-hold`, { hold: true });
       await local(app, "POST", `/api/projects/${project}/agent`, { text: farmed ? `${by} (from the farm): ${instruction}` : instruction, send_id: sendId, ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), ...(budget === undefined ? {} : { budget_usd: String(budget) }) });
     } finally {
       slot.release();

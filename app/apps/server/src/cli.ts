@@ -77,7 +77,7 @@ USAGE
                           (--force: draw them again here even when their render is current)
   edit done <id|link> [--undo]
                           Mark a video done (hidden from Home's list), or reopen it with --undo
-  edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify]
+  edit new <script-url> [<url2> …] [--channel <name>] [--name "…"] [--start] [--wait] [--notify] [--hold-narration]
                           A project from each script (Doc, Trello card, Drive, YouTube, Writer script
                           or Writer review link), its import started: id · short id · name at once.
                           --start: the first edit starts once it's in; --wait: until each import is in
@@ -127,6 +127,8 @@ USAGE
                           your message goes next in the same conversation
   edit queue <id> [--drop <n|all>]
                           Messages waiting behind a project's running turn; --drop takes one or all out
+  edit pause <id> / edit resume <id>
+                          Hold the project's agent turn and queued work, or carry on in the same conversation
   edit models [--refresh] Claude Code's models (alias, id, name, efforts), Edit's default, and what
                           each project's latest turn ran on and spent; --refresh asks Claude Code now
   edit open <id|link>     Open a project in Edit's window
@@ -135,7 +137,7 @@ USAGE
                           --wait follows it (a review through its full-quality upload, or =review to
                           stop at the link); --out: the file put there once it's done (fetched here when
                           another machine made it)
-  edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--on <machine> | --anywhere] [--wait]
+  edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--on <machine> | --anywhere] [--wait] [--hold-narration]
                           An agent turn on the project, on this machine (edit models: the names and
                           efforts it takes; an unknown one is refused at once)
                           Both go to the farm only when asked: --on one of your machines, or --anywhere
@@ -466,7 +468,7 @@ export async function main(args: string[]): Promise<void> {
     case "review": try { await (await import("./cli_review.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "stills": try { await (await import("./cli_stills.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "agents": try { await (await import("./cli_agents.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
-    case "steer": case "queue": try { await (await import("./cli_agent_control.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "steer": case "queue": case "pause": case "resume": try { await (await import("./cli_agent_control.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     case "chat": case "lessons": case "channel": case "remember": try { await (await import("./cli_teaching.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
     case "logs": case "timeline": case "timings": await (await import("./cli_trace.ts")).run(args); return;
@@ -499,7 +501,7 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   if (command === "card") return rest.includes("--move") || rest.some((one) => one.startsWith("--move="));
   if (command === "done") return true;
   if (command === "agents" || command === "queue") return false;
-  if (command === "steer") return true;
+  if (command === "steer" || command === "pause" || command === "resume") return true;
   // The list is Claude Code's, read through the running Edit: a read.
   if (command === "models") return false;
   // What a project's agent was told and its channel is taught: read only, the check too (#42).
@@ -996,9 +998,13 @@ async function jobsCommand(given: Flags, what: string | undefined, key: string |
   if (what === "cancel") {
     if (key === undefined) throw new Error("usage: edit jobs cancel <key>");
     const matches = jobs.filter((job) => job.key === key).length === 1 ? [key] : jobs.filter((job) => job.key.startsWith(key)).map((job) => job.key);
-    if (matches.length !== 1) throw new Error(matches.length === 0 ? `no job ${key} (edit jobs lists them)` : `"${key}" matches ${matches.join(", ")}`);
-    const done = await api<{ cancelled: string; kept?: string; dropped?: string }>("POST", "/api/host/jobs/cancel", { key: matches[0] });
-    return say(given, done, `Cancelled ${done.cancelled}${cancelWords(done)}`);
+    if (matches.length !== 1) {
+      if (matches.length > 1) throw new Error(`"${key}" matches ${matches.join(", ")}`);
+      if (!key.includes(":")) throw new Error(`no job ${key} (edit jobs lists them)`);
+      matches.push(key);
+    }
+    const done = await api<{ cancelled: string; kept?: string; dropped?: string; ended?: boolean }>("POST", "/api/host/jobs/cancel", { key: matches[0] });
+    return say(given, done, done.ended === true ? `Already ended ${done.cancelled}` : `Cancelled ${done.cancelled}${cancelWords(done)}`);
   }
   if (what !== undefined) throw new Error("usage: edit jobs [--all] [cancel <key>]");
   const { shown, hidden } = shownJobs(jobs, all);

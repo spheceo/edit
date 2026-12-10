@@ -15,6 +15,7 @@ import { agentHooks, agentInstructions, Agents, editToolsFailed, readChat, recap
 import * as claude from "../src/claude.ts";
 import * as modelChoice from "../src/model_choice.ts";
 import * as planLimit from "../src/plan_limit.ts";
+import * as projectPause from "../src/project_pause.ts";
 import * as notices from "../src/notices.ts";
 import * as toolChanges from "../src/tool_changes.ts";
 import { fixtureHome } from "./helpers/home.ts";
@@ -168,6 +169,41 @@ test("an edit project's turn runs in its effects folder with the file tools, all
     expect(asked[2]!.options.effort).toBe("medium");
   } finally {
     modelChoice.save({});
+    home.cleanup();
+  }
+});
+
+
+test("a person-cancelled job is remembered only until the project's next turn starts", () => {
+  const key = jobs.keyOf("clean", "p1");
+  jobs.notePersonCancel(key);
+  expect(jobs.personCancelled(key)).toBe(true);
+  jobs.clearPersonCancels("p1");
+  expect(jobs.personCancelled(key)).toBe(false);
+});
+
+
+test("pause interrupts without losing the queue, and resume carries on in the same conversation", async () => {
+  const { home, project, agents, asked, queries } = claudeProject("claude-pause");
+  try {
+    await agents.send(project, "Make it tighter", null, null);
+    await agents.pause(project);
+    await settle();
+    const paused = agents.withChat(project);
+    expect(paused.running).toBe(false);
+    expect(queries[0]!.interrupted()).toBe(true);
+    expect(paused.entries.some((entry) => entry.text === "Stopped.")).toBe(false);
+
+    await agents.message(project, "Also fix the ending", null, null, "", [], null);
+    expect(agents.withChat(project).queue.map((one) => one.text)).toEqual(["Also fix the ending"]);
+    expect(asked).toHaveLength(1);
+
+    await agents.resume(project);
+    expect(asked).toHaveLength(2);
+    expect(String(asked[1]!.prompt)).toContain("You were paused while working on this request: Make it tighter");
+    expect(String(asked[1]!.prompt)).toContain("Carry on from where you stopped");
+  } finally {
+    projectPause.reset();
     home.cleanup();
   }
 });
@@ -460,6 +496,15 @@ test("a chat saved from the Codex days starts a new Claude conversation, and sto
   } finally {
     home.cleanup();
   }
+});
+
+
+test("a person-cancelled job is remembered only until the project's next turn starts", () => {
+  const key = jobs.keyOf("clean", "p1");
+  jobs.notePersonCancel(key);
+  expect(jobs.personCancelled(key)).toBe(true);
+  jobs.clearPersonCancels("p1");
+  expect(jobs.personCancelled(key)).toBe(false);
 });
 
 /** A project with the agent on Claude Code, for one test. */

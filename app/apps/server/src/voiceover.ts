@@ -25,6 +25,7 @@ import { caseNarration } from "./case_insertion.ts";
 import { moveMarks } from "@edit/types/marks";
 import type { Word } from "./transcribe.ts";
 import { speakIn, type Take, type VoiceProject } from "./voice.ts";
+import * as narrationHold from "./narration_hold.ts";
 
 /** Lead-in kept before the first word and tail after the last (seconds). */
 const LEAD = 0.12;
@@ -281,6 +282,9 @@ export async function place(app: App, id: string, given: string[] | null, only?:
  * left half spoken carries on instead of starting again.
  */
 export async function generate(app: App, id: string, missingOnly = false): Promise<Json> {
+  // A hold never pays for voice, whoever reaches this (an import, a reset, the agent). The agent's
+  // generate_voiceover drafts the lines and clears the hold only once a later turn approves them (#133).
+  if (narrationHold.held(app.store.home, id)) return { media: [], narration_held: true };
   if (missingOnly) {
     let active = recoveries.get(app);
     if (!active) { active = new Map(); recoveries.set(app, active); }

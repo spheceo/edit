@@ -28,6 +28,7 @@ import * as os from "node:os";
 import * as diag from "./diag.ts";
 import * as jobs from "./jobs.ts";
 import { waitsNow } from "./turn_status.ts";
+import * as projectPause from "./project_pause.ts";
 
 export type HeavyKind = "clean" | "render" | "export" | "agent";
 
@@ -200,6 +201,7 @@ function askReconsider(): void {
 
 /** Why a background render may not have the machine now, or null when it may (`self` ignored while it already holds a turn). */
 export function holdRender(home: string | null, agentsRunning: readonly string[], urgent: boolean, self?: string, project?: string): string | null {
+  if (project !== undefined && projectPause.paused(project)) return "the project's agent work is paused; it starts when resumed";
   if (urgent) return null;
   const waiting = memoryWaiting();
   const snapshot = heavySnapshot(home, agentsRunning);
@@ -269,6 +271,7 @@ function pumpCleans(): void {
   // Every waiter answers its own machine's job table and agent count.
   for (let at = 0; at < cleanLine.length; at++) {
     const waiter = cleanLine[at]!;
+    if (projectPause.paused(waiter.project)) continue;
     const snapshot = heavySnapshot(waiter.home, waiter.agentsRunning());
     if (snapshot.used >= snapshot.budget) continue;
     const next = chooseClean(cleanLine.filter((one) => one.home === waiter.home), activeProjects(snapshot.entries));

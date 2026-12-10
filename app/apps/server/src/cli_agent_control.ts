@@ -32,6 +32,15 @@ async function chatOf(project: string): Promise<AgentChat> {
   return api<AgentChat>("GET", `/api/projects/${encodeURIComponent(project)}/agent`);
 }
 
+/** `edit pause <project>` / `edit resume <project>` (#134). */
+export async function pauseOrResume(command: "pause" | "resume", words: string[], given: ParsedFlags): Promise<void> {
+  const query = words[0];
+  if (query === undefined) throw new Error(`usage: edit ${command} <project>`);
+  const found = await resolveProject(query);
+  const done = await api<{ ok: boolean; paused: boolean }>("POST", `/api/projects/${encodeURIComponent(found.id)}/agent/${command}`, {});
+  console.log(given.json ? JSON.stringify(done, null, 2) : command === "pause" ? `Paused ${found.id}: queued work waits; resume carries on in the same conversation` : `Resumed ${found.id}`);
+}
+
 /** `edit steer <project> "…"`: queue the words, then steer that queued message into the running turn. */
 async function steer(given: ParsedFlags): Promise<void> {
   if (wantHelp(given)) {
@@ -95,5 +104,6 @@ export async function run(args: string[]): Promise<void> {
   const given = flags(args.slice(1));
   if (args[0] === "steer") return steer(given);
   if (args[0] === "queue") return queue(given);
-  throw new Error("usage: edit steer|queue …");
+  if (args[0] === "pause" || args[0] === "resume") return pauseOrResume(args[0], given.rest, given);
+  throw new Error("usage: edit steer|queue|pause|resume …");
 }

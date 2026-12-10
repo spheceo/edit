@@ -32,7 +32,7 @@ test("edit jobs cancel stops work listed beside the table by its key, through th
   try {
     expect((await call("GET", "/api/host/jobs")).body.jobs).toContainEqual(expect.objectContaining({ key: `cleaning:${id}`, state: "running" }));
     const done = await call("POST", "/api/host/jobs/cancel", { key: `cleaning:${id}` });
-    expect(done).toEqual({ status: 200, body: { cancelled: `cleaning:${id}`, kept: "3 cleaned pieces kept", dropped: "2 pieces not done left as they were" } });
+    expect(done).toEqual({ status: 200, body: { cancelled: `cleaning:${id}`, kept: "3 cleaned pieces kept", dropped: "2 pieces not done left as they were", ended: false } });
     expect(stopped).toEqual([id]);
     // Gone from the list: cancelling it again is no job.
     const again = await call("POST", "/api/host/jobs/cancel", { key: `cleaning:${id}` });
@@ -44,6 +44,27 @@ test("edit jobs cancel stops work listed beside the table by its key, through th
     expect(app.body).toEqual({ lines: [], said: { kept: "3 cleaned pieces kept", dropped: "2 pieces not done left as they were" } });
   } finally {
     unshow();
+    fixture.cleanup();
+  }
+});
+
+test("cancelling a table job says whether it stopped it or it had already ended", async () => {
+  const fixture = fixtureHome("jobs-cancel-ended");
+  const router = buildRouter();
+  const call = async (body: unknown) => {
+    const response = (await respond(fixture.app, router, new Request("http://localhost:7700/api/host/jobs/cancel", { method: "POST", headers: { host: "localhost:7700", "content-type": "application/json" }, body: JSON.stringify(body) }), null))!;
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  };
+  const id = fixture.store.create("Ended", { width: 1920, height: 1080, fps: 30 }).project.id;
+  try {
+    const key = jobs.begin(fixture.home, "clean", id, {});
+    const first = await call({ key });
+    expect(first.body).toMatchObject({ cancelled: key, ended: false });
+    expect(jobs.personCancelled(key)).toBe(true);
+    jobs.clearPersonCancels(id);
+    const again = await call({ key });
+    expect(again.body).toMatchObject({ cancelled: key, ended: true });
+  } finally {
     fixture.cleanup();
   }
 });

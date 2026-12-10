@@ -157,11 +157,14 @@ function read(home: string): Job[] {
   }
   const stamp = { missing: stat === null, mtimeMs: stat?.mtimeMs ?? -1, size: stat?.size ?? -1 };
   const kept = tables.get(home);
-  if (kept !== undefined && kept.missing === stamp.missing && kept.mtimeMs === stamp.mtimeMs && kept.size === stamp.size) return kept.jobs;
+  // Copies handed out: a caller that sorts or changes what it was given can't change the cache (still far cheaper
+  // than parsing the file again).
+  const copies = (rows: Job[]) => rows.map((job) => ({ ...job, args: { ...job.args } }));
+  if (kept !== undefined && kept.missing === stamp.missing && kept.mtimeMs === stamp.mtimeMs && kept.size === stamp.size) return copies(kept.jobs);
   const parsed = load(home);
   tables.set(home, { ...stamp, jobs: parsed });
   if (tables.size > 20) tables.delete(tables.keys().next().value!);
-  return parsed;
+  return copies(parsed);
 }
 
 /**
@@ -248,9 +251,8 @@ function write(home: string, jobs: Job[]): void {
 
 /** Reads the table, changes it, and writes it back when `change` says so (returns true or a value other than false). */
 function change<T>(home: string, edit: (jobs: Job[]) => T): T {
-  // The cache's rows are for readers. A change works on copies so a write that fails or is refused can't leave the
-  // cache ahead of the file.
-  const jobs = read(home).map((job) => ({ ...job, args: { ...job.args } }));
+  // `read` hands out copies, so a write that fails or is refused can't leave the cache ahead of the file.
+  const jobs = read(home);
   const result = edit(jobs);
   if (result !== (false as unknown)) write(home, jobs);
   return result;

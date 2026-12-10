@@ -889,7 +889,7 @@ async function renderCommand(given: Flags): Promise<void> {
   if (query === undefined || given.rest.length > 1) throw new Error(RENDER_USAGE);
   const effect = given.get("effect");
   const found = await resolveProject(query);
-  const done = await api<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[]; fonts_missing?: { name: string; fonts: string[] }[] }>(
+  const done = await api<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[]; fonts_missing?: { name: string; fonts: string[] }[]; placed_here?: boolean; placement?: string }>(
     "POST",
     `/api/projects/${encodeURIComponent(found.id)}/effects/render`,
     // --force: drawn again from its code here even when its render is current (#87: one that came out empty).
@@ -897,15 +897,17 @@ async function renderCommand(given: Flags): Promise<void> {
   );
   // Fonts an effect names that Edit couldn't fetch (#107): drawn in a stand-in, so said whatever else is.
   const fontsLine = (done.fonts_missing ?? []).map((one) => `${one.name} names fonts it hasn't, drawn in a stand-in: ${one.fonts.join(", ")} (not on Google Fonts by that name: fetch_font the closest, or use one of Edit's faces)`).join("\n");
+  const placementLine = done.placed_here === false ? `${found.name} (${found.shortId}): ${done.placement}` : "";
   if (!given.has("wait")) {
     const parts: string[] = [];
     if (done.started.length > 0) parts.push(`started ${done.started.length} (${done.started.join(", ")})`);
     if (done.rendering.length > 0) parts.push(`${done.rendering.length} already rendering`);
     if (done.failed.length > 0) parts.push(`${done.failed.length} failed (${done.failed.map((f) => `${f.name}: ${f.state}`).join("; ")})`);
     if (parts.length === 0) parts.push(done.fresh.length > 0 ? `all ${done.fresh.length} effects already rendered` : "no effects on the timeline to render");
-    return say(given, { project: found.id, ...done }, `${found.name} (${found.shortId}): ${parts.join("; ")}${fontsLine === "" ? "" : `\n${fontsLine}`}`);
+    return say(given, { project: found.id, ...done }, `${found.name} (${found.shortId}): ${parts.join("; ")}${fontsLine === "" ? "" : `\n${fontsLine}`}${placementLine === "" ? "" : `\n${placementLine}`}`);
   }
   if (fontsLine !== "" && !given.json) console.log(fontsLine);
+  if (placementLine !== "") console.error(`edit: ${placementLine}`);
   const { duration, waitAndSay } = await import("./cli_wait.ts");
   const timeoutText = given.get("timeout");
   const timeoutMs = timeoutText === undefined ? null : duration(timeoutText);

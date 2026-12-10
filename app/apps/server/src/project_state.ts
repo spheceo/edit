@@ -238,12 +238,16 @@ export async function stateOf(app: App, id: string, holders: Map<string, { holde
   // an import said only "fetching footage" for hours).
   const gpuDown = gpuCard.downWords();
   if (gpuDown !== null && ((job != null && job.state !== "done" && job.state !== "failed") || exporting !== null || rendering !== null)) waiting.push(gpuDown);
+  // One answer from the same rendered-state list `edit render` uses (#149): a render under way never hides others
+  // stranded unqueued or failed behind it.
   const unrendered = effects.renderStates(app, id).filter((one) => !one.fresh);
-  const renders =
-    rendering ??
-    (unrendered.length > 0
+  const unattended = unrendered.filter((one) => one.state === null || one.state.startsWith("its render failed") || one.state.startsWith("not made yet"));
+  const unrenderedLine = unattended.length > 0
+    ? `${unattended.length} graphic${unattended.length === 1 ? "" : "s"} not rendered (edit render ${shortId(id)} starts ${unattended.length === 1 ? "it" : "them"})`
+    : unrendered.length > 0 && rendering === null
       ? `${unrendered.length} graphic${unrendered.length === 1 ? "" : "s"} not rendered (edit render ${shortId(id)} starts ${unrendered.length === 1 ? "it" : "them"})`
-      : null);
+      : null;
+  const renders = [rendering, unrenderedLine].filter((one): one is string => one !== null).join("; ") || null;
   return {
     id,
     short: shortId(id),

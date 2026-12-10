@@ -527,7 +527,7 @@
         return undefined;
       }
       const started = Date.now();
-      return (async () => {
+      const settling = (async () => {
         await sleep(0);
         render();
         while (!tileset.tilesLoaded && mine === drawing) {
@@ -546,6 +546,10 @@
           noteFrame();
         }
       })();
+      // Edit's runtime waits on this after seek(t) whether the effect returns draw()'s promise, races it, or drops it:
+      // a frame is never taken early because the effect capped the tile wait itself (#127).
+      window.__editMapWait = () => settling;
+      return settling;
     };
 
     return { Cesium, widget, scene, camera, tileset, find, look, fly, screen, stand, draw, render };

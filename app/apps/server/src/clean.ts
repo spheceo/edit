@@ -717,18 +717,41 @@ export function playedUncleaned(project: Project): string[] {
  * options, every chunk made reused), on the computer editing it only (cloud_projects.ts `holdsHere`), never beside a
  * clean already running there (that one goes again for clips cut in meanwhile itself).
  */
-export function follow(app: App): void {
+export function follow(app: App, settleMs = FOLLOW_SETTLE_MS): void {
   const waiting = new Map<string, ReturnType<typeof setTimeout>>();
+  const deferred = new Set<string>();
+  const working = (id: string): boolean => {
+    const agents = app.agents as { runningProjects?: () => string[] } | undefined;
+    try {
+      return agents?.runningProjects?.().includes(id) === true;
+    } catch {
+      return false;
+    }
+  };
+  const start = (id: string) => {
+    waiting.delete(id);
+    // A re-clean is heavy and long: while the agent is still editing it waits, checked again after the same settle.
+    // This wait ends when the turn does (then the clean starts), or when another save moves the footage again (#148).
+    if (working(id)) {
+      if (!deferred.has(id)) {
+        deferred.add(id);
+        diag.info("clean", `${id}: footage is played past where it was cleaned; cleaning it again once the agent's turn ends`);
+      }
+      const again = setTimeout(() => start(id), settleMs);
+      again.unref?.();
+      waiting.set(id, again);
+      return;
+    }
+    deferred.delete(id);
+    void cleanPlayed(app, id).catch((error: unknown) => diag.warn("clean", `${id}: cleaning footage cut in since its clean: ${diag.messageOf(error)}`));
+  };
   app.store.subscribe((event) => {
     if (event.type !== "project" || typeof event.id !== "string" || event.origin === "clean" || event.origin === "cloud") return;
     const project = event.project as Project | undefined;
     if (project === undefined || playedUncleaned(project).length === 0) return;
     const id = event.id;
     clearTimeout(waiting.get(id));
-    const timer = setTimeout(() => {
-      waiting.delete(id);
-      void cleanPlayed(app, id).catch((error: unknown) => diag.warn("clean", `${id}: cleaning footage cut in since its clean: ${diag.messageOf(error)}`));
-    }, FOLLOW_SETTLE_MS);
+    const timer = setTimeout(() => start(id), settleMs);
     timer.unref?.();
     waiting.set(id, timer);
   });

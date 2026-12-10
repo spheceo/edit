@@ -2331,6 +2331,11 @@ interface Render {
   /** Its time with the slot and its time waiting for it (ms), across its turns. */
   spent: number;
   queued: number;
+  /** Active frame-drawing time counted toward `waits.renderMostMs` (never queue or placement time). */
+  limitMs: number;
+  /** Automatic resumes after the drawing limit, and the frame count the last one began at. */
+  limitResumes?: number;
+  limitAt?: number;
   /** Why it gave its last turn up and when (cleared as its next begins): said while it waits (`graphicsWait`, `edit jobs`). */
   gaveWay?: { at: number; to: string };
   /** Frames it drew itself across its turns (not found drawn), for its speed. */
@@ -2761,8 +2766,10 @@ export function needed(store: Store, project: string): { name: string; media: Me
   for (const name of onTimeline(live.project)) {
     const media = live.project.media.find((one) => one.effect === name)!;
     const current = effects.find((one) => one.name === name) ?? null;
-    // Made on another computer: whatever it rendered there is what there is.
-    const fresh = current === null ? media.effect_key !== undefined && media.effect_key !== null : sameCode(project, name, media.effect_key, current) && !redrawing.has(id(project, name, current.key));
+    // Made on another computer: whatever it rendered there is what there is. A forced redraw of the same code leaves
+    // the render already in the edit current until its replacement has fully landed (`redrawing` only makes the pipeline
+    // draw it again rather than reuse it), so a failed try never leaves a good effect counted unrendered (#147).
+    const fresh = current === null ? media.effect_key !== undefined && media.effect_key !== null : sameCode(project, name, media.effect_key, current);
     out.push({ name, media, current, fresh });
   }
   return out;
@@ -2904,7 +2911,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
   // Said in the log as it starts (#107): nothing said the title card was drawn in a plain serif.
   const missingFonts = fontsMissing(app.store, project, name);
   if (missingFonts.length > 0) diag.warn("effects", `${project}: ${name} is rendered with fonts it names and hasn't, in a stand-in: ${missingFonts.join(", ")}`);
-  const render: Render = { project, title: live.project.name, name, key, drawn: 0, frames: 0, done: Promise.resolve(), spent: 0, queued: 0, made: 0, phase: "preparing" };
+  const render: Render = { project, title: live.project.name, name, key, drawn: 0, frames: 0, done: Promise.resolve(), spent: 0, queued: 0, limitMs: 0, made: 0, phase: "preparing" };
   // Its place among its project's renders, kept across the turns it gives way between (render_turns.ts `order`, #73).
   const order = ++asks;
   const since = Date.now();
@@ -3012,10 +3019,23 @@ export function renderNow(app: App, project: string, name: string): Promise<void
     // Its speed here, frames drawn and joined a second: the next renders' times.
     if (render.made > 0) speeds.noteGraphic(app.store.home, render.map === true, render.made, render.spent / 1000);
   });
-  render.done = once()
-    .catch((error: unknown) => {
+  const recover = (error: unknown): Promise<void> => {
       if (render.cancelled) throw new Cancelled();
-      if (error instanceof Outdated || error instanceof Cancelled || error instanceof RenderLimit || error instanceof NotHeldHere) throw error;
+      if (error instanceof RenderLimit) {
+        // The limit is a guard against a render that never ends, not a reason to throw away a long one that's moving:
+        // its chunks are still on the disk, so it goes on from them by itself, a bounded number of times. One that
+        // reaches the limit again without another frame drawn is stopped for good.
+        const again = render.drawn > 0 && (render.limitResumes ?? 0) < 3 && (render.limitAt === undefined || render.drawn > render.limitAt);
+        if (again) {
+          render.limitResumes = (render.limitResumes ?? 0) + 1;
+          render.limitAt = render.drawn;
+          render.limitMs = 0;
+          diag.warn("effects", `${project}: ${name}'s render reached its ${Math.max(1, Math.round(waits.renderMostMs / 60_000))}-minute drawing limit at ${render.drawn} of ${render.frames} frames; going on from the frames drawn (try ${render.limitResumes + 1})`);
+          return once().catch(recover);
+        }
+        throw error;
+      }
+      if (error instanceof Outdated || error instanceof Cancelled || error instanceof NotHeldHere) throw error;
       // What was found made showed nothing: drawn here this time (`redrawing`), once.
       if (error instanceof FoundEmpty) return once();
       // WebKit is the faster way, never the only one: whatever stopped it there, the render is drawn in Chrome, which
@@ -3029,9 +3049,12 @@ export function renderNow(app: App, project: string, name: string): Promise<void
       if (failureKind(error) !== "passing") throw error;
       diag.warn("effects", `${project}: ${name}'s render stopped (${diag.messageOf(error)}); trying it again`);
       return once();
-    })
+  };
+  render.done = once()
+    .catch(recover)
     .catch((error: unknown) => {
       if (render.cancelled || error instanceof Cancelled) {
+        redrawing.delete(id(project, name, key));
         if (renders.get(id(project, name, key)) === render) renders.delete(id(project, name, key));
         finish("cancelled", `cancelled at ${render.drawn}${render.frames > 0 ? ` of ${render.frames}` : ""} frames`);
         throw new Error(`The ${name} effect's render was cancelled.`);
@@ -3042,6 +3065,7 @@ export function renderNow(app: App, project: string, name: string): Promise<void
       // listed and waited on it, which was waiting on that, for ever, with nothing drawing and "180 of 8250 frames" said
       // until Edit restarted (Nov 23, cutin-keys, stuck from 15:52 to 16:11; the same at 12:29, 14:10 and 14:29).
       if (error instanceof Outdated) {
+        redrawing.delete(id(project, name, key));
         if (renders.get(id(project, name, key)) === render) renders.delete(id(project, name, key));
         finish("cancelled", `its code changed${render.drawn > 0 ? ` at ${render.drawn} of ${render.frames} frames` : ""}: drawn again once it settles`);
         return settled(app, project, name).then(() => {
@@ -3052,21 +3076,28 @@ export function renderNow(app: App, project: string, name: string): Promise<void
       // Drawn, but the project isn't this computer's to change now (signed out, or another computer took it meanwhile):
       // nothing failed. Its video waits in its folder and is placed once this computer edits the project again (`hooks.held`).
       if (error instanceof NotHeldHere) {
+        redrawing.delete(id(project, name, key));
         if (renders.get(id(project, name, key)) === render) renders.delete(id(project, name, key));
         job.set({ placed: false });
         finish("ok");
         diag.info("effects", `${project}: ${name} rendered; placed once this computer edits the project (${error.message})`);
         throw new Error(`The ${name} effect is rendered and goes into the edit once it's open on this computer.`);
       }
+      // A forced redraw that didn't land leaves the render already in the edit as the current one (#147): the mark
+      // that only made the pipeline draw over it goes with the failed try. Its chunks stay, so the next forced try
+      // resumes from them.
+      if (error instanceof RenderLimit) redrawing.delete(id(project, name, key));
       if (error instanceof RenderLimit) {
         const now = Date.now();
         const mins = Math.max(1, Math.round(waits.renderMostMs / 60_000));
-        const told = `The ${name} effect took longer than ${mins} minutes to render and was stopped: press Retry when the computer is quieter.`;
+        const resumed = (render.limitResumes ?? 0) > 0;
+        const told = `The ${name} effect reached Edit's ${mins}-minute drawing limit${resumed ? ` ${render.limitResumes! + 1} times` : ""} and was stopped at ${render.drawn} of ${render.frames} frames. The frames drawn are kept; rendering it again goes on from them.`;
         failed.set(id(project, name, key), { said: diag.messageOf(error), told, at: now, kind: "passing", until: now + 30 * 60_000 });
         finish("failed", `stopped at its time limit: ${diag.messageOf(error)}`);
         events.publish("render", told, { project, severity: "error", data: { effect: name } });
         throw new Error(told);
       }
+      redrawing.delete(id(project, name, key));
       let said = diag.messageOf(error);
       let kind = failureKind(error);
       // What breaks while the network is down (a tile that never came, a place not found) is the network's, not the code's.
@@ -3159,6 +3190,11 @@ function retryWhenBack(app: App, project: string, render: string): void {
   check();
 }
 
+/** Where a forced render is joined until it's whole and checked: never over the render the edit still plays (#147). */
+function stagedOut(dir: string, name: string, key: string): string {
+  return join(dir, `.${name}-${key}.replacing`, `${name}-${key}.mp4`);
+}
+
 /**
  * A render's turn with the slot: its video brought back or its frames drawn
  * and joined (`drawAndJoin`). True when it gave way to another project's
@@ -3171,10 +3207,18 @@ async function drawIn(app: App, render: Render, turn: Turn): Promise<boolean> {
   const dir = rendersDir(app.store, project);
   const out = join(dir, `${name}-${key}.mp4`);
   const frames = join(dir, `${name}-${key}.frames`);
+  const again = redrawing.has(id(project, name, key));
+  const staged = stagedOut(dir, name, key);
   // Drawn before and kept in the cache since it went up (effect_cloud.ts): that file again, not drawn again.
-  if (!redrawing.has(id(project, name, key)) && !fs.existsSync(out) && effectCloud.bringBack(app.store.cacheDir(), project, `${name}-${key}.mp4`, out)) render.span?.set({ from: "this computer's cache" });
-  // Drawn again (`redrawing`): the new video takes the old one's place as it's joined.
-  if (fs.existsSync(out) && !redrawing.has(id(project, name, key))) return false;
+  if (!again && !fs.existsSync(out) && effectCloud.bringBack(app.store.cacheDir(), project, `${name}-${key}.mp4`, out)) render.span?.set({ from: "this computer's cache" });
+  // Drawn again (`redrawing`): the new video waits beside the old one and takes its place only once it's placed (#147).
+  // One already joined is placed from where it waits (an upload or save that failed after the join doesn't draw it again).
+  if (again) {
+    if (fs.existsSync(staged)) return false;
+    fs.mkdirSync(join(dir, `.${name}-${key}.replacing`), { recursive: true });
+    return drawAndJoin(app, render, live.project, dir, frames, staged, turn);
+  }
+  if (fs.existsSync(out)) return false;
   return drawAndJoin(app, render, live.project, dir, frames, out, turn);
 }
 
@@ -3221,13 +3265,16 @@ async function place(app: App, render: Render): Promise<void> {
   const frame = frameOf(live.project);
   const dir = rendersDir(app.store, project);
   const out = join(dir, `${name}-${key}.mp4`);
-  const probe = await stage("read its video", () => probeFile(out), { silent: true });
+  const staged = stagedOut(dir, name, key);
+  const replacing = redrawing.has(id(project, name, key)) && fs.existsSync(staged);
+  const source = replacing ? staged : out;
+  const probe = await stage("read its video", () => probeFile(source), { silent: true });
   if (probe.kind !== "video" || !(probe.duration > 0)) throw new Error("its render isn't a video Edit can read");
   // A stacked render is twice as tall as the frame is for its width (whatever size it was kept at).
   const stacked = probe.width > 0 && Math.abs(probe.height / probe.width - (2 * frame.height) / frame.width) < 0.01;
   // Nothing on any frame (#87): never placed, never up to the cloud. One found made is drawn again here; one WebKit drew
   // is drawn in Chrome, as the agent's looks are; one Chrome drew is the code's, and the agent is told.
-  if (stacked && (await stage("checked for a picture", () => seesNothing(out), { silent: true }))) {
+  if (stacked && (await stage("checked for a picture", () => seesNothing(source), { silent: true }))) {
     // Left where it is, drawn over (`drawIn`): it may be what plays now.
     redrawing.add(id(project, name, key));
     if (render.drew !== true) {
@@ -3253,7 +3300,7 @@ async function place(app: App, render: Render): Promise<void> {
     stage(
       "upload",
       async () => {
-        const up = await seams.cloudMedia.renderUp(app, project, out, probe, name, redrawing.has(id(project, name, key)));
+        const up = await seams.cloudMedia.renderUp(app, project, source, probe, name, replacing);
         trace.attrs(up?.cloud == null ? { up: false } : { bytes: up.cloud.size ?? 0 });
         return up;
       },
@@ -3278,6 +3325,12 @@ async function place(app: App, render: Render): Promise<void> {
   // A cloud project's graphic only ever names the cloud's copy: the render goes up first, then it's saved with its key.
   const made = await upload();
   if (keyOf(app.store, project, folder(app.store, project, name), frame) !== key) throw new Outdated();
+  // The replacement is whole, read, checked and up: only now does it take the current render's place (#147). Until this
+  // rename a failed forced try leaves what the edit plays exactly as it was.
+  if (replacing) {
+    fs.renameSync(staged, out);
+    fs.rmSync(join(dir, `.${name}-${key}.replacing`), { recursive: true, force: true });
+  }
   let placed = false;
   // The render this one replaces, when it went up as the project's own (effect_cloud.ts keeps it, the one before it goes).
   let before = null as string | null;
@@ -3757,10 +3810,12 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
   const opened: devtools.Page[] = [];
   const killActive = new Set<() => void>();
   const turnBegan = Date.now();
+  let drawingSince: number | null = null;
+  const activeMs = () => render.limitMs + (drawingSince === null ? 0 : Date.now() - drawingSince);
   const stopError = (): Error | null => {
     if (render.cancelled) return new Cancelled();
-    if (waits.renderMostMs > 0 && render.spent + (Date.now() - turnBegan) > waits.renderMostMs) {
-      return new RenderLimit(`${name}'s render ran past its ${Math.max(1, Math.round(waits.renderMostMs / 60_000))}-minute limit`);
+    if (waits.renderMostMs > 0 && activeMs() > waits.renderMostMs) {
+      return new RenderLimit(`${name}'s render ran past its ${Math.max(1, Math.round(waits.renderMostMs / 60_000))}-minute active-drawing limit`);
     }
     return null;
   };
@@ -3804,6 +3859,14 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       // (Nov 13: call-map-a failed at the same second every try, where its camera rose).
       map = fs.readFileSync(join(folder(app.store, id, name), ENTRY), "utf8").includes("edit-map/map.js");
       render.map = map;
+      // A map render never opens its pages into a known tile outage: its health is checked first (the relay answering,
+      // with maps on it). Signed out of a relay that needs a person the render still tries, as its tile answers say why;
+      // a configured relay (or a test's) is checked whether or not anyone is signed in (#128).
+      if (map && (process.env.EDIT_RELAY_URL !== undefined || relay.cloudEnabled())) {
+        const health = await stage("the map tiles' health", () => relay.health(5_000), { wait: true });
+        if (health?.ok !== true) throw new NetworkDown("Edit's relay isn't answering, so the map's tiles can't be checked; the render starts again once it answers");
+        if (health.maps === false) throw new NetworkDown("Edit's relay has no map tiles configured; the render starts again once they answer");
+      }
       // Chrome's alone: what WebKit doesn't draw here (`webkitDraws`), or a render WebKit let down.
       const chromeOnly = render.chrome === true || !webkitDraws(folder(app.store, id, name), map);
       // Its pages, WebKit's or Chrome's and how many: a stage, and its job's facts (they were a line of the log).
@@ -4047,7 +4110,10 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
       // each page drew (frames, its seeks, screenshots and writes) and the encoding's time its facts (`drawnFacts`).
       let encoding: Promise<void> = Promise.resolve();
       let drawnThisTurn = 0;
-      const gaveWay = await stage(
+      drawingSince = Date.now();
+      let gaveWay: boolean;
+      try {
+        gaveWay = await stage(
         "draw",
         async () => {
           const span = trace.current();
@@ -4094,7 +4160,11 @@ async function drawAndJoin(app: App, render: Render, project: Project, dir: stri
           }
         },
         { silent: true },
-      );
+        );
+      } finally {
+        if (drawingSince !== null) render.limitMs += Date.now() - drawingSince;
+        drawingSince = null;
+      }
       if (gaveWay) {
         turnSpan?.set({ gave_way: true, at: render.drawn });
         return true;
@@ -4701,13 +4771,14 @@ async function startRendersHeld(
   project: string,
   effectName?: string,
   opts: { retryFailed?: boolean; force?: boolean } = { retryFailed: true },
-): Promise<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[]; fonts_missing?: { name: string; fonts: string[] }[] }> {
+): Promise<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[]; fonts_missing?: { name: string; fonts: string[] }[]; placed_here?: boolean; placement?: string }> {
   const inScope = () => needed(app.store, project).filter((one) => effectName === undefined || one.name === effectName);
   let scoped = inScope();
   if (effectName !== undefined && scoped.length === 0) throw new ApiError(400, `the ${effectName} effect isn't on the timeline`);
   // Forced (#87: a render that came out wrong was "current", with no way to draw it again but a change to its code):
   // drawn again here from its code, whatever is made of it here, in the cache or in the cloud, and put up in place of
   // the copy there. What plays now plays on until the new one is placed.
+  const forced = new Set<string>();
   if (opts.force === true) {
     await askedHere(app, project);
     if (!editingHere(app, project)) throw new ApiError(409, "this project is being edited on another computer: render it there");
@@ -4715,6 +4786,7 @@ async function startRendersHeld(
       if (one.current === null || renders.has(id(project, one.name, one.current.key))) continue;
       redrawing.add(id(project, one.name, one.current.key));
       failed.delete(id(project, one.name, one.current.key));
+      forced.add(one.name);
     }
     scoped = inScope();
   }
@@ -4724,17 +4796,21 @@ async function startRendersHeld(
     scoped = inScope();
   }
   const fresh = scoped.filter((one) => one.fresh).map((one) => one.name);
-  const todo = scoped.filter((one) => !one.fresh);
+  const todo = scoped.filter((one) => !one.fresh || forced.has(one.name));
   // Fonts an effect names and hasn't, after Edit fetched what Google Fonts has (#107): drawn in a stand-in, said here.
-  const withFonts = <T extends object>(answer: T): T & { fonts_missing?: { name: string; fonts: string[] }[] } => {
+  const withFonts = <T extends object>(answer: T): T & { fonts_missing?: { name: string; fonts: string[] }[]; placed_here?: boolean; placement?: string } => {
     const missing = inScope().map((one) => ({ name: one.name, fonts: fontsMissing(app.store, project, one.name) })).filter((one) => one.fonts.length > 0);
-    return missing.length === 0 ? answer : { ...answer, fonts_missing: missing };
+    const withMissing = missing.length === 0 ? answer : { ...answer, fonts_missing: missing };
+    // A lock nobody holds is taken by `askedHere` before renders start. One another computer holds is never taken from
+    // them: said in the command's answer, as the renders can't be saved into the edit here (#146).
+    const placed = editingHere(app, project);
+    return placed ? withMissing : { ...withMissing, placed_here: false, placement: "renders are drawn and uploaded here, but can't be saved into the edit while another computer holds its lock; run edit take <project> --lock to take it, or run edit render again once they let go" };
   };
   if (todo.length === 0) return withFonts({ started: [], rendering: [], fresh, failed: [] });
   await askedHere(app, project);
   const only = effectName === undefined ? undefined : new Set([effectName]);
   await readyToRender(app, project, only);
-  const after = needed(app.store, project).filter((one) => !one.fresh && (effectName === undefined || one.name === effectName));
+  const after = needed(app.store, project).filter((one) => (!one.fresh || forced.has(one.name)) && (effectName === undefined || one.name === effectName));
   const started: string[] = [];
   const rendering: string[] = [];
   const failedOut: { name: string; state: string }[] = [];
@@ -4777,7 +4853,7 @@ export async function startRenders(
   project: string,
   effectName?: string,
   opts: { retryFailed?: boolean; force?: boolean } = { retryFailed: true },
-): Promise<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[]; fonts_missing?: { name: string; fonts: string[] }[] }> {
+): Promise<{ started: string[]; rendering: string[]; fresh: string[]; failed: { name: string; state: string }[]; fonts_missing?: { name: string; fonts: string[] }[]; placed_here?: boolean; placement?: string }> {
   exportWaits.set(project, (exportWaits.get(project) ?? 0) + 1);
   try {
     return await startRendersHeld(app, project, effectName, opts);

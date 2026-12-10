@@ -56,17 +56,22 @@ export function noteAnswered(): void {
   outages.answered("relay");
 }
 
-/** Whether the relay answers now (its `/health`, no sign-in needed), within `timeoutMs`; said in `reach`. */
-export async function answers(timeoutMs = 10_000): Promise<boolean> {
+/** The relay's `/health` (no sign-in needed), within `timeoutMs`; null when it can't be reached. Said in `reach`. */
+export async function health(timeoutMs = 10_000): Promise<{ ok: boolean; maps?: boolean } | null> {
   try {
     const answer = await fetch(`${url()}/health`, { signal: AbortSignal.timeout(timeoutMs) });
-    await answer.arrayBuffer().catch(() => {});
+    const body = await answer.json().catch(() => null) as { ok?: unknown; maps?: unknown } | null;
     noteAnswered();
-    return answer.ok;
+    return { ok: answer.ok && body?.ok !== false, ...(typeof body?.maps === "boolean" ? { maps: body.maps } : {}) };
   } catch (error) {
     noteUnreachable(`${UNREACHABLE}: ${messageOf(error)}`);
-    return false;
+    return null;
   }
+}
+
+/** Whether the relay answers now (its `/health`, no sign-in needed), within `timeoutMs`; said in `reach`. */
+export async function answers(timeoutMs = 10_000): Promise<boolean> {
+  return (await health(timeoutMs))?.ok === true;
 }
 
 /** The signed-in person's access token (accounts.ts), waited for while it's restored or renewed (`tokenWhenReady`), else `EDIT_RELAY_TOKEN` (tests, a local relay), else none. */

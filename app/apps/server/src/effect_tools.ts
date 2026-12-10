@@ -45,7 +45,7 @@ function costLine(look: effects.Look, fps: number): string {
   if (look.stills.length === 0) return "";
   if (!look.measured) return "What a frame costs to play wasn't measured: someone was watching a play on this computer meanwhile, which a look runs below. Look again to measure it.";
   if (slow.length === 0) return `It plays live on this computer: a frame took ${fixed(Math.max(...look.stills.map((still) => still.cost)), 0)} ms at most to draw from the moments looked at, and the video's frames are ${fixed(frame, 0)} ms apart.`;
-  return `IT WON'T PLAY LIVE at ${slow.map((still) => `${fixed(still.time, 2)} s (${fixed(still.cost, 0)} ms a frame, about ${fixed(1000 / still.cost, 0)} a second)`).join(", ")} on this computer: the video's frames are ${fixed(frame, 0)} ms apart. Make those moments lighter (whole-frame blurs and filters, big blurred shadows and thousands of things redrawn each frame are what cost).`;
+  return `ITS LIVE PREVIEW WILL STUTTER at ${slow.map((still) => `${fixed(still.time, 2)} s (${fixed(still.cost, 0)} ms a frame, about ${fixed(1000 / still.cost, 0)} a second)`).join(", ")} on this computer: the video's frames are ${fixed(frame, 0)} ms apart. The finished render still plays every frame; make those moments lighter so the viewer and effect checks stay responsive (whole-frame blurs and filters, big blurred shadows and thousands of things redrawn each frame are what cost).`;
 }
 
 /** Code running this long without a break while a page gets ready is said: the person's viewer runs it too. */

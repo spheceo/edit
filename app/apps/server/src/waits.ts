@@ -425,6 +425,13 @@ function renderProject(app: App, project: string, effect: string | undefined, st
   const failed = mine.find((one) => one.state !== null && (one.state.startsWith("its render failed") || one.state.startsWith("not made yet")));
   if (failed !== undefined) return { state: "failed", line: `${failed.name}: ${failed.state}`, data: { effect: failed.name } };
   if (mine.every((one) => one.fresh)) {
+    // A forced redraw leaves the render already in the edit current while its replacement draws (#147): an explicit
+    // wait on the render follows that replacement. An export doesn't have to (effects.ts `waitForRenders`): what it
+    // would use is current already.
+    const active = mine.filter((one) => one.state !== null && !one.state.startsWith("its render failed") && !one.state.startsWith("not made yet"));
+    if (active.length > 0) {
+      return { state: "pending", line: effects.renderingLine(project, new Set(active.map((one) => one.name))) ?? `${active.map((one) => one.name).join(", ")} rendering again`, data: { count: active.length } };
+    }
     const notes = mine.flatMap((one) => (one.note === undefined ? [] : [`${one.name}: ${one.note}`]));
     return {
       state: "done",

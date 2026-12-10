@@ -194,7 +194,6 @@ export function unrenderedIssues(app: App, id: string, lastAgentText: string): R
   if (pending.some((one) => one.state === null)) effects.ensureRendering(app, id);
   const failed = pending.filter((one) => one.state !== null && (one.state.startsWith("its render failed") || one.state.startsWith("not made yet")));
   const claimedDone = CLAIMED_RENDERED.test(lastAgentText);
-  if (failed.length === 0 && !claimedDone) return [];
   const listed = (failed.length > 0 ? failed : pending).slice(0, 12).map((one) => `${one.name} (${one.state ?? "waiting to render"})`);
   const extra = (failed.length > 0 ? failed : pending).length - listed.length;
   return [
@@ -206,7 +205,7 @@ export function unrenderedIssues(app: App, id: string, lastAgentText: string): R
       ...(extra > 0 ? { more: extra } : {}),
       fix: failed.length > 0
         ? "Fix the failing effect(s) above so they render cleanly."
-        : `${pending.length} timeline effect${pending.length === 1 ? "" : "s"} ${pending.length === 1 ? "has" : "have"} not finished rendering yet (queued now). Do not tell the person nothing is still rendering until they are rendered.`,
+        : `${claimedDone ? "You said the effect renders were done, but " : ""}${pending.length} timeline effect${pending.length === 1 ? "" : "s"} ${pending.length === 1 ? "has" : "have"} not finished rendering yet (queued now). Wait for ${pending.length === 1 ? "it" : "them"} now (wait, for: ["render"]) before saying the work is done.`,
     },
   ];
 }

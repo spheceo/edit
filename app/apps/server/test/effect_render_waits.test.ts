@@ -366,6 +366,40 @@ test("edit render counts as waiting on the graphics while it takes the project's
   }
 }, 30_000);
 
+test("edit render's answer says plainly when another computer's lock keeps the renders out of the edit (#146)", async () => {
+  const { Cloud } = await import("../src/cloud_projects.ts");
+  const { app, cleanup } = fixtureHome("effect-render-placement");
+  const id = app.store.create("Held Elsewhere", { width: 320, height: 180, fps: 30 }).project.id;
+  const cloud = Object.assign(Object.create(Cloud.prototype) as InstanceType<typeof Cloud>, {
+    status: () => ({ cloud: true, on: true, lock: "held elsewhere" }),
+    holdsHere: () => false,
+    askedHere: async () => {},
+    mayWrite: async () => {},
+    wrote: () => {},
+    created: () => {},
+  });
+  (app.store as unknown as { cloudHook: unknown }).cloudHook = cloud;
+  opening.mockImplementation((() => Promise.reject(new Error("no Chrome in this test"))) as unknown as typeof devtools.open);
+  try {
+    code(app, id, "map-webster", "<p>map</p>");
+    await app.store.update(id, "test", (project) => {
+      project.tracks.push({ id: "v9", kind: "video", name: "v9", hidden: false, muted: false, locked: false } as unknown as Project["tracks"][number]);
+      project.media.push({ id: "m1", name: "map-webster", path: "/nowhere/map-webster.png", kind: "image", duration: 0.5, width: 320, height: 180, fps: 30, has_audio: false, effect: "map-webster" } as Media);
+      project.clips.push({ id: "c1", type: "video", track: "v9", start: 0, duration: 15, media: "m1", source_in: 0, speed: 1 } as Project["clips"][number]);
+    });
+
+    const started = await effects.startRenders(app, id, "map-webster");
+    expect(started.placed_here).toBe(false);
+    expect(started.placement).toContain("can't be saved into the edit while another computer holds its lock");
+    expect(started.placement).toContain("edit take <project> --lock");
+    expect(effects.cancelRender(id, "map-webster")).toBe(1);
+    await Bun.sleep(20);
+  } finally {
+    opening.mockReset();
+    cleanup();
+  }
+}, 30_000);
+
 test("a frame showing an effect whose render isn't of its code says so with the picture, with how far its render is; one elsewhere on the timeline isn't named (Dec 1, #31: frames silently showed case-papers' cut-ins without it for 25 minutes)", async () => {
   const { app, cleanup } = fixtureHome("effect-pending-at");
   const id = app.store.create("Woman Swears", { width: 1920, height: 1080, fps: 30 }).project.id;

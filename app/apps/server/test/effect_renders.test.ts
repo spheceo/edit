@@ -805,6 +805,9 @@ test.skipIf(chrome === null)("a map render's result says its renderer, whether t
   const { app, cleanup, id } = hq("effects-map-report", { width: 320, height: 180 });
   const router = buildRouter();
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
+  const healthy = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => new URL(request.url).pathname === "/health" ? Response.json({ ok: true, maps: true }) : new Response(null, { status: 404 }) });
+  const relayBefore = process.env.EDIT_RELAY_URL;
+  process.env.EDIT_RELAY_URL = `http://127.0.0.1:${healthy.port}`;
   try {
     app.port = server.port!;
     // The map marker makes this Chrome-only as a map render; the report is the shape effect_map.html writes, standing
@@ -837,6 +840,9 @@ window.seek = () => {
     expect(done.line).toContain("map-place: drawn in Chrome");
     expect(done.line).toContain("3D tiles present");
   } finally {
+    if (relayBefore === undefined) delete process.env.EDIT_RELAY_URL;
+    else process.env.EDIT_RELAY_URL = relayBefore;
+    await healthy.stop(true);
     await server.stop(true);
     cleanup();
   }
@@ -884,7 +890,8 @@ window.seek = () => {};
     await expect(look).rejects.toThrow("looked's page got nowhere for 1.5 s waiting on the network, with 1 of its map's tiles unanswered");
     await expect(look).rejects.toThrow("nothing in its code to fix");
     // One whose render alone asks for a tile, so it's added while the relay is down.
-    write(app, id, "tiles", { "scene.html": page(`location.search.includes("render=") ? ${tile("b")} : Promise.resolve()`) });
+    // The map marker makes its render check the relay's tile health before opening a page (#128): down, it never starts drawing.
+    write(app, id, "tiles", { "scene.html": page(`location.search.includes("render=") ? ${tile("b")} : Promise.resolve()`).replace("<body", "<!-- edit-map/map.js --><body") });
     const { media } = await effects.add(app, id, "tiles");
     await app.store.update(id, "test", (project) => {
       project.tracks.push({ id: "t1", kind: "video", name: "V1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
@@ -894,6 +901,7 @@ window.seek = () => {};
     // Not the code's: the agent isn't asked to fix it, and what it reads says so.
     expect(await messageContext(app, id, null, true)).toBe("");
     expect(effects.renderLine(app, id, "tiles")).toContain("nothing in its code to fix, it renders again by itself once Edit's relay answers");
+    expect(effects.renderLine(app, id, "tiles")).toContain("the map's tiles can't be checked");
     // The relay back: the held tiles answer, and the render goes by itself, well inside the five minutes.
     up = true;
     for (const done of held.splice(0)) done();
@@ -1059,12 +1067,19 @@ test.skipIf(chrome === null)("a render that comes out with nothing on any frame 
     expect(mediaOf().effect_key).toBe(key);
     expect(mediaOf().stacked_alpha).toBe(true);
     expect(await effects.seesNothing(mediaOf().path)).toBe(false);
-    // Current, and drawn again all the same when forced: not current while it's drawn, then current again, a new video.
+    // Current, and drawn again all the same when forced: the render already in the edit stays current while its
+    // replacement is drawn, so a failed try never leaves it counted unrendered (#147); then the new video lands.
     const before = fs.statSync(mediaOf().path).ino;
     const started = await effects.startRenders(app, id, "desk", { retryFailed: true, force: true });
     expect(started.started).toEqual(["desk"]);
-    expect(effects.renderStates(app, id)[0]!.fresh).toBe(false);
-    await seams.broll.waitForMaps(app, id, 90_000);
+    expect(effects.renderStates(app, id)[0]!.fresh).toBe(true);
+    const until = Date.now() + 90_000;
+    for (;;) {
+      const state = await waits.check(app, { what: "render", project: id, effect: "desk", since: Date.now() - 1_000 });
+      if (state.state === "done") break;
+      if (Date.now() > until) throw new Error(`the forced render never finished: ${state.line}`);
+      await Bun.sleep(100);
+    }
     expect(effects.renderStates(app, id)[0]!.fresh).toBe(true);
     expect(fs.statSync(mediaOf().path).ino).not.toBe(before);
     expect(await effects.seesNothing(mediaOf().path)).toBe(false);
@@ -1074,6 +1089,100 @@ test.skipIf(chrome === null)("a render that comes out with nothing on any frame 
     cleanup();
   }
 }, 240_000);
+
+test.skipIf(chrome === null)("a forced render that fails before it lands leaves the current render whole, then its finished replacement can still be placed (#147)", async () => {
+  const { app, cleanup, id, native } = hq("effects-force-atomic", { width: 320, height: 180 });
+  const router = buildRouter();
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
+  const probing = native.probe;
+  try {
+    app.port = server.port!;
+    write(app, id, "swap", {
+      "scene.html": `<!doctype html><body style="margin:0;background:#246"><script>
+window.duration = 1;
+window.ready = Promise.resolve();
+window.seek = () => {};
+</script></body>`,
+    });
+    const added = await effects.add(app, id, "swap");
+    await app.store.update(id, "test", (project) => {
+      project.tracks.push({ id: "t1", kind: "video", name: "V1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
+      project.clips.push({ id: "c1", type: "video", track: "t1", start: 0, duration: 30, media: added.media, source_in: 0 } as unknown as (typeof project.clips)[number]);
+    });
+    await seams.broll.waitForMaps(app, id, 90_000);
+    const mediaOf = () => app.store.get(id)!.project.media.find((one) => one.id === added.media)!;
+    const key = effects.list(app.store, id).find((one) => one.name === "swap")!.key;
+    const dir = join(app.store.uploadsDir(id), "effect-renders");
+    const current = join(dir, `swap-${key}.mp4`);
+    const before = fs.readFileSync(current);
+    expect(mediaOf().path).toBe(current);
+
+    // The replacement is drawn and joined, then reading it fails before it may be placed: what played is untouched.
+    (native as { probe: typeof probing }).probe = async (path: string) => {
+      if (path.includes(".replacing")) throw new Error("probe refused for the test");
+      return probing(path);
+    };
+    const started = await effects.startRenders(app, id, "swap", { retryFailed: true, force: true });
+    expect(started.started).toEqual(["swap"]);
+    await expect(effects.renderNow(app, id, "swap")).rejects.toThrow("The swap effect didn't render");
+    expect(fs.readFileSync(current)).toEqual(before);
+    expect(mediaOf().path).toBe(current);
+    expect(mediaOf().effect_key).toBe(key);
+    expect(effects.renderStates(app, id)[0]!.fresh).toBe(true);
+    expect(fs.existsSync(join(dir, `.swap-${key}.replacing`, `swap-${key}.mp4`))).toBe(true);
+
+    // Retried once the passing trouble is gone, the replacement already joined is placed rather than drawn again.
+    (native as { probe: typeof probing }).probe = probing;
+    const again = await effects.startRenders(app, id, "swap", { retryFailed: true, force: true });
+    expect(again.started).toEqual(["swap"]);
+    await effects.renderNow(app, id, "swap");
+    expect(mediaOf().effect_key).toBe(key);
+    expect(fs.existsSync(join(dir, `.swap-${key}.replacing`))).toBe(false);
+    expect(effects.renderStates(app, id)[0]!.fresh).toBe(true);
+  } finally {
+    (native as { probe: typeof probing }).probe = probing;
+    await server.stop(true);
+    cleanup();
+  }
+}, 180_000);
+
+test.skipIf(chrome === null)("a render reaching its drawing limit goes on from the frames it has, a bounded number of times, and says so plainly (#127)", async () => {
+  const { app, cleanup, id } = hq("effects-render-limit", { width: 320, height: 180 });
+  const router = buildRouter();
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
+  const most = effects.waits.renderMostMs;
+  effects.waits.renderMostMs = 100;
+  try {
+    app.port = server.port!;
+    write(app, id, "slow", {
+      "scene.html": `<!doctype html><body style="margin:0;background:#123"><script>
+window.duration = 1;
+window.ready = Promise.resolve();
+window.seek = async () => { await new Promise((done) => setTimeout(done, 80)); document.body.style.background = "#234"; };
+</script></body>`,
+    });
+    const added = await effects.add(app, id, "slow");
+    await app.store.update(id, "test", (project) => {
+      project.tracks.push({ id: "t1", kind: "video", name: "V1", hidden: false, muted: false, locked: false } as unknown as (typeof project.tracks)[number]);
+      project.clips.push({ id: "c1", type: "video", track: "t1", start: 0, duration: 30, media: added.media, source_in: 0 } as unknown as (typeof project.clips)[number]);
+    });
+    const failure = await seams.broll.waitForMaps(app, id, 90_000).then(
+      () => null,
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+    expect(failure).toContain("reached Edit's 1-minute drawing limit 4 times");
+    expect(failure).toContain("The frames drawn are kept; rendering it again goes on from them");
+    const key = effects.list(app.store, id).find((one) => one.name === "slow")!.key;
+    const frames = join(app.store.uploadsDir(id), "effect-renders", `slow-${key}.frames`);
+    const drawn = fs.existsSync(frames) ? fs.readdirSync(frames).filter((one) => one.startsWith("frame-")).length : 0;
+    expect(drawn).toBeGreaterThan(0);
+    expect(drawn).toBeLessThan(30);
+  } finally {
+    effects.waits.renderMostMs = most;
+    await server.stop(true);
+    cleanup();
+  }
+}, 120_000);
 
 // Dec 4, #93: on a busy 32-core machine Chrome's first answers timed out three times in five minutes, and each failed
 // its render's try; czs45's key-27 waited on its video for good, its timeout taken for the computer's and tried again

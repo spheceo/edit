@@ -738,6 +738,13 @@ async function applyEditPlan({ app, args, projectId }: ToolCall): Promise<Conten
     houseMediaSaved(app, house);
     smoothing = hooks.smoothInBackground(app, projectId, applied.smooth);
   }
+  // Footage this plan moved past where it was cleaned is cleaned again once the edit settles (clean.ts `follow`, a
+  // minute). Said now with a rough time by the footage's length, and that effects on it render again when the cleaned
+  // copy lands, never silently left showing the pre-clean pixels (#148).
+  const uncleanBefore = new Set(before === null ? [] : clean.playedUncleaned(before));
+  const uncleanNow = dryRun ? [] : clean.playedUncleaned(saved.project).filter((media) => !uncleanBefore.has(media));
+  const recleanSeconds = uncleanNow.reduce((sum, mediaId) => sum + (saved.project.media.find((media) => media.id === mediaId)?.duration ?? 0), 0);
+  const recleaning = uncleanNow.length === 0 ? {} : { cleaning_again: `${uncleanNow.length === 1 ? "1 footage" : `${uncleanNow.length} pieces of footage`} played past where ${uncleanNow.length === 1 ? "it was" : "they were"} cleaned. Cleaning starts again by itself in about a minute, a rough ${progress.about(Math.max(60_000, recleanSeconds * 1000))} once it starts; effects using it render again when the cleaned media lands.` };
   const report = {
     rev: saved.rev,
     saved: !dryRun,
@@ -750,6 +757,7 @@ async function applyEditPlan({ app, args, projectId }: ToolCall): Promise<Conten
       : {}),
     audit,
     smoothing_started: smoothing,
+    ...recleaning,
     ...background(projectId),
   };
   const input: ProjectInput = dryRun ? { json: jsonForSerde(saved.project) } : { ref: { id: projectId, rev: saved.rev } };
@@ -1552,16 +1560,19 @@ export const EFFECTS_WAIT = { ms: 10 * 60_000 };
  * drawn, with its progress and time left (Dec 1, #31: for 25 minutes the frames silently showed case-papers' cut-ins
  * without it).
  */
-async function effectsShown(app: App, projectId: string, frames: readonly number[], wait: boolean): Promise<string | null> {
+async function effectsShown(app: App, projectId: string, frames: readonly number[], wait: boolean, mostMs = EFFECTS_WAIT.ms): Promise<string | null> {
   if (frames.length === 0) return null;
   if (wait && effectRenders.pendingAt(app, projectId, frames).length > 0) {
     const range: [number, number] = [Math.min(...frames), Math.max(...frames) + 1];
     // One that fails or runs past the wait is said below, with the picture as it is.
     // Its turn's agent slot lent meanwhile (agent_slots.ts, #48).
-    await whileWaiting(projectId, () => effectRenders.waitForRenders(app, projectId, EFFECTS_WAIT.ms, undefined, range), "the effects' renders").catch(() => {});
+    await whileWaiting(projectId, () => effectRenders.waitForRenders(app, projectId, mostMs, undefined, range), "the effects' renders").catch(() => {});
   }
   return effectRenders.pendingLine(effectRenders.pendingAt(app, projectId, frames));
 }
+
+/** How long a frame or sheet waits for an effect's render without being asked to (`wait_for_effects` waits the whole EFFECTS_WAIT). */
+const EFFECTS_BRIEF_WAIT_MS = 20_000;
 
 /** How long a look (render_frame, contact_sheet) reads footage that isn't on this machine from the cloud before it says so (#89). */
 export const lookTiming = { awayMs: 60_000 };
@@ -1606,8 +1617,9 @@ async function renderFrame({ app, args, projectId }: ToolCall): Promise<Content[
   const time = num(args.time);
   const frame = given ?? (time !== null ? asInt(Math.floor(time * fps)) : 0);
   const max = uint(args.max_size) ?? 960;
-  // Asked to, their renders are waited for first; an effect whose render still isn't of its code is drawn live (#48).
-  if (args.wait_for_effects === true) await effectsShown(app, projectId, [frame], true);
+  // Their renders are waited for briefly first (the whole ten minutes when asked); an effect still not of its code is
+  // then drawn live and the picture says so, never mistaken for the finished render (#150).
+  await effectsShown(app, projectId, [frame], true, args.wait_for_effects === true ? EFFECTS_WAIT.ms : EFFECTS_BRIEF_WAIT_MS);
   const asked = { maxSide: max, priority: "agent", encode: "agent" } as const;
   let target = live(app, projectId);
   let markNote = "";
@@ -1669,8 +1681,9 @@ async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content
     });
   }
   const count = frames.length;
-  // Asked to, their renders are waited for first; an effect whose render still isn't of its code is drawn live (#48).
-  if (args.wait_for_effects === true) await effectsShown(app, projectId, frames, true);
+  // Their renders are waited for briefly first (the whole ten minutes when asked); an effect still not of its code is
+  // then drawn live and the sheet says so, never mistaken for the finished render (#150).
+  await effectsShown(app, projectId, frames, true, args.wait_for_effects === true ? EFFECTS_WAIT.ms : EFFECTS_BRIEF_WAIT_MS);
   const asked = { maxSide: native().SHEET_CELL, priority: "agent", encode: "agent", sheet: sheetSpec(args, frames.map((frame) => frame / fps)) } as const;
   const { drawn, sheet } = await lookAt(app.store.cacheDir(), live(app, projectId).project, frames, async () => {
     const drawn = await effectFrames.render(app, live(app, projectId), frames, asked);

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
-import { cleanProjectMedia, cleanThrough, detectProjectMedia, playedUncleaned } from "../src/clean.ts";
+import { cleanProjectMedia, cleanThrough, detectProjectMedia, follow, playedUncleaned } from "../src/clean.ts";
 import { chunkProgress, get, keyOf } from "../src/jobs.ts";
 import * as tools from "../src/tools.ts";
 import { buildRouter } from "../src/routes.ts";
@@ -141,6 +141,45 @@ test("a clean's time left counts the copies after its cleaning and starts from i
   expect(many.eta_s).toBe(850);
   // A finished or failed clean says nothing of chunks.
   expect(chunkProgress({ state: "failed", args: { fraction: 0.3, chunks_since_ms: 0 } })!.eta_s).toBeUndefined();
+});
+
+
+test("footage played past its clean waits out the agent turn still editing, then cleans by itself (#148)", async () => {
+  const f = fixtureHome("clean-follow-turn");
+  f.native.cleanDetect = async () => ({ detections: [], width: 64, height: 36, fps: 30, duration: 1 });
+  try {
+    const id = f.store.create("Cleaning", { width: 64, height: 36, fps: 30 }).project.id;
+    const path = f.dir + "/source.mp4";
+    write(path, "");
+    const track = f.store.get(id)!.project.tracks.find((one) => one.kind === "video")!.id;
+    await f.store.update(id, "test", (project) => {
+      project.media.push(
+        media({ id: "m", name: "source", path, kind: "video", duration: 20, width: 64, height: 36, fps: 30 }),
+        media({ id: "c", name: "source clean", path, kind: "video", duration: 20, width: 64, height: 36, fps: 30, cleaned_from: "m", cleaned_ranges: [[0, 12]] }),
+      );
+      project.clips.push(clip({ id: "a", track, start: 0, duration: 60, type: "video", media: "c", source_in: 11 }));
+    });
+    follow(f.app, 20);
+    let running = true;
+    const agents = f.app.agents as unknown as { runningProjects: () => string[] };
+    const before = agents.runningProjects;
+    agents.runningProjects = () => (running ? [id] : []);
+    try {
+      await f.store.update(id, "agent", (project) => {
+        project.clips[0]!.start = 1;
+      });
+      await Bun.sleep(75);
+      expect(get(f.store.home, keyOf("clean", id))).toBeUndefined();
+      running = false;
+      for (let n = 0; n < 100 && get(f.store.home, keyOf("clean", id)) === undefined; n++) await Bun.sleep(5);
+      expect(get(f.store.home, keyOf("clean", id))).toBeDefined();
+    } finally {
+      running = false;
+      agents.runningProjects = before;
+    }
+  } finally {
+    f.cleanup();
+  }
 });
 
 test("footage played past where its clean covered, or cut in from its original since, is found to clean again", () => {

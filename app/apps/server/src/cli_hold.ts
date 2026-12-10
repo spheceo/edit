@@ -5,11 +5,12 @@
 //   edit hold                   the projects held here: name, short id, and what keeps each (the editor, an agent turn,
 //                               Edit's own work, changes not pushed yet)
 //   edit release <project>      its changes pushed, then its lock let go (refused while an agent turn runs on it here)
-//   edit take <project> [--wait]
+//   edit take <project> [--wait] [--lock]
 //                               a cloud project brought here as opening it does, and its footage (edit footage pull),
 //                               saying who's editing it; --wait follows the footage down. Its lock comes with the first
 //                               change made here (Dec 4, #89: a cloud project never opened here could only be brought
-//                               by opening it in the web page; every read of it said "No project")
+//                               by opening it in the web page; every read of it said "No project"); --lock takes that
+//                               lock now, from whoever holds it (the window's Take over, for renders waiting to land)
 //
 // Kenobi, Dec 1: nothing said it held SMART Cops while mandalorian exported it; the only clue was the render folders'
 // times under ~/.edit/media.
@@ -18,7 +19,7 @@ import { api, checkFlags, flags, resolveProject, table, wantHelp } from "./cli_c
 import { run as footage } from "./cli_footage.ts";
 import { shortId } from "./short_id.ts";
 
-const USAGE = "usage: edit hold [--json] | edit release <project> [--json] | edit take <project> [--wait] [--json]";
+const USAGE = "usage: edit hold [--json] | edit release <project> [--json] | edit take <project> [--wait] [--lock] [--json]";
 
 interface Taken {
   brought: boolean;
@@ -54,17 +55,19 @@ export async function run(args: string[]): Promise<void> {
     console.log(USAGE);
     return;
   }
-  checkFlags(given, command === "take" ? ["wait"] : [], USAGE);
+  checkFlags(given, command === "take" ? ["wait", "lock"] : [], USAGE);
   const out = (value: unknown, text: string) => console.log(given.json ? JSON.stringify(value, null, 2) : text);
   if (command === "take") {
     const [which] = given.rest;
-    if (which === undefined || given.rest.length > 1) throw new Error("usage: edit take <project> [--wait]");
+    if (which === undefined || given.rest.length > 1) throw new Error("usage: edit take <project> [--wait] [--lock]");
     const project = await resolveProject(which);
     const taken = await api<Taken>("POST", `/api/projects/${encodeURIComponent(project.id)}/cloud/take`);
+    // --lock is the window's Take over: explicit, because a teammate's edit goes on hold when it's taken (#146).
+    const locked = given.has("lock") ? await api<Record<string, unknown>>("POST", `/api/projects/${encodeURIComponent(project.id)}/cloud/takeover`) : null;
     // One JSON answer: what was taken with its footage's state; followed with --wait, the footage's end (cli_footage.ts).
-    if (given.json && !given.has("wait")) return out({ ...taken, footage: await api("POST", `/api/projects/${encodeURIComponent(project.id)}/footage/pull`) }, "");
+    if (given.json && !given.has("wait")) return out({ ...taken, ...(locked === null ? {} : { lock: locked }), footage: await api("POST", `/api/projects/${encodeURIComponent(project.id)}/footage/pull`) }, "");
     if (given.json) console.error(`edit: ${takenText(project, taken)}`);
-    else out(taken, takenText(project, taken));
+    else out(taken, `${takenText(project, taken)}${locked === null ? "" : "\nIts lock is held here now"}`);
     await footage(["pull", project.id, ...(given.has("wait") ? ["--wait"] : []), ...(given.json ? ["--json"] : [])]);
     return;
   }

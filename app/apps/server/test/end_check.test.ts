@@ -150,6 +150,30 @@ describe("off unless a channel sets it", () => {
   });
 });
 
+describe("turn-end effect renders", () => {
+  test("any timeline effect unfinished as a turn ends is told back to the agent to wait on, claimed done or not (#149)", async () => {
+    const { app, cleanup } = fixtureHome("end-check-renders");
+    const effects = await import("../src/effects.ts");
+    const { spyOn } = await import("bun:test");
+    const states = spyOn(effects, "renderStates").mockReturnValue([
+      { name: "intro", fresh: false, state: "rendering, 4 of 90 frames" },
+      { name: "map", fresh: false, state: null },
+    ]);
+    const ensure = spyOn(effects, "ensureRendering").mockImplementation(() => {});
+    try {
+      const issues = endCheck.unrenderedIssues(app, "p1", "I updated the graphics.");
+      expect(issues).toHaveLength(1);
+      expect(issues[0]).toMatchObject({ kind: "unrendered_effects", count: 2, failed: 0 });
+      expect(String(issues[0]!.fix)).toContain('wait, for: ["render"]');
+      expect(ensure).toHaveBeenCalledWith(app, "p1");
+    } finally {
+      states.mockRestore();
+      ensure.mockRestore();
+      cleanup();
+    }
+  });
+});
+
 describe("on a channel that sets it", () => {
   test("a turn that changed nothing: no check, no line, no turn", async () => {
     const { app, asked, turn, cleanup } = setUp("end-check-nothing");

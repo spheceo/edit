@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
@@ -88,6 +88,28 @@ test("a project's state says its import, its agent's turn and how long it's run,
     expect(flight.some((one) => one.id === quiet)).toBe(false);
     expect(await stateOf(app, "p0-0", null)).toBeNull();
   } finally {
+    cleanup();
+  }
+});
+
+
+test("a project's render line uses the effects' shared rendered state, and one rendering never hides one stranded (#149)", async () => {
+  const { app, cleanup } = fixtureHome("state-renders-shared");
+  const id = app.store.createAs("Graphics", "bodycam", SIZE).project.id;
+  const effects = await import("../src/effects.ts");
+  const states = spyOn(effects, "renderStates").mockReturnValue([
+    { name: "intro", fresh: false, state: "rendering (4 of 90 frames drawn)" },
+    { name: "map", fresh: false, state: null },
+  ]);
+  const rendering = spyOn(effects, "renderingLine").mockReturnValue("rendering the intro effect · 4 of 90 frames");
+  try {
+    const state = (await stateOf(app, id, null))!;
+    expect(state.renders).toBe(`rendering the intro effect · 4 of 90 frames; 1 graphic not rendered (edit render ${shortId(id)} starts it)`);
+    states.mockReturnValue([{ name: "intro", fresh: false, state: "rendering (4 of 90 frames drawn)" }, { name: "map", fresh: true, state: null }]);
+    expect((await stateOf(app, id, null))!.renders).toBe("rendering the intro effect · 4 of 90 frames");
+  } finally {
+    states.mockRestore();
+    rendering.mockRestore();
     cleanup();
   }
 });

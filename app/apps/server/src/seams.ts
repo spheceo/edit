@@ -361,6 +361,10 @@ export interface Line {
    * silence where these were most likely said (`uncram` may move it back).
    */
   doubtful?: boolean;
+  /** The footage audio it came from, in source seconds, where a subtitle run knows it. */
+  media?: string;
+  source_start?: number;
+  source_end?: number;
 }
 
 /** A house word to mute and star. */

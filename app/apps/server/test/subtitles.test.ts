@@ -12,6 +12,7 @@ import {
   isFormOf,
   longestMs,
   LEAD_MS,
+  NOT_MUTED,
   MIN_SHOWN_MS,
   narratorsInFootage,
   parseTerm,
@@ -591,4 +592,32 @@ test("the caption word-list audit flags a listed word left plain and stars the l
   expect(issues.some((one) => one.clip === "right")).toBe(false);
   expect(issues.filter((one) => one.clip === "over").map((one) => one.kind)).toEqual(["caption_overstarred"]);
   expect(issues.filter((one) => one.clip === "mostly").map((one) => one.kind)).toEqual(["caption_overstarred"]);
+});
+
+test("the caption word-list audit allows neglect-only and inflected stars, but never requires neglect words", () => {
+  const project = projectWith([
+    { id: "neglect-stars", track: "v2", start: 0, duration: 30, name: "Caption · Officer", type: "text", text: "The k*ds were alone outside all day in endang*rment" },
+    { id: "mostly-neglect", track: "v2", start: 15, duration: 30, name: "Caption · Officer", type: "text", text: "k*ds ch*ld endang*rment" },
+    { id: "inflected", track: "v2", start: 30, duration: 30, name: "Caption · Officer", type: "text", text: "He k***** her there" },
+    { id: "plain-neglect", track: "v2", start: 60, duration: 30, name: "Caption · Officer", type: "text", text: "The kids left" },
+    { id: "effect", track: "v2", start: 90, duration: 30, name: "Janitor · chapter number", type: "text", text: "z*****" },
+  ]);
+  expect(wordListIssues(project)).toEqual([]);
+});
+
+test("the caption word-list audit skips a word kept unmuted where the text is on screen", () => {
+  const project = projectWith([
+    { id: "sound", track: "a1", start: 0, duration: 300, type: "audio", media: "m" },
+    { id: "kept", track: "v2", start: 0, duration: 60, name: "Caption · Officer", type: "text", text: "Stop fucking moving" },
+  ]);
+  project.media[0]!.markers = [{ time: 0.5, name: NOT_MUTED, note: "fucking" }];
+  expect(wordListIssues(project)).toEqual([]);
+});
+
+test("the caption word-list audit leaves the video's own title alone", () => {
+  const project = projectWith([
+    { id: "title", track: "v2", start: 0, duration: 30, name: "Title", type: "text", text: "A Mother Accused of Child Abuse" },
+  ]);
+  project.name = "A Mother Accused of Child Abuse";
+  expect(wordListIssues(project)).toEqual([]);
 });

@@ -220,6 +220,74 @@ test("a hand correction and a requested subtitle font survive add_subtitles and 
   }
 });
 
+
+test("a hand correction follows the same audio when re-cut, never different speech at its old frames", async () => {
+  const { app, dir, store, cleanup } = fixtureHome("corrected-recut");
+  try {
+    changes.start(app);
+    const id = await footage(app, dir);
+    await call(app, "add_subtitles", { project_id: id });
+    await store.update(id, "ui-1", (project) => {
+      const line = project.clips.find((clip): clip is TextClip => clip.type === "text" && clip.text.startsWith("Stop"))!;
+      line.text = "Stop moving now.";
+    });
+    // The same speech re-cut 3 s later: the correction is matched by its media and source range, not its old frames.
+    await store.update(id, "ui-1", (project) => {
+      for (const clip of project.clips) {
+        if (clip.type === "video" || clip.type === "audio") clip.start += 90;
+      }
+    });
+    await call(app, "repack_subtitles", { project_id: id });
+    let line = store.get(id)!.project.clips.find((clip): clip is TextClip => clip.type === "text" && clip.text === "Stop moving now.");
+    expect(line).toBeDefined();
+    expect(line!.start).toBeGreaterThanOrEqual(120);
+
+    // Different speech now sitting where the correction was first made never receives those words.
+    const other = { ...bodycam(dir), id: "n", name: "other", path: `${dir}/other.mp4` };
+    const otherTranscript: Transcript = {
+      ...TRANSCRIPT,
+      words: [
+        { text: "Hello", start: 1.0, end: 1.4, speaker: "speaker_0" },
+        { text: "there.", start: 1.45, end: 2.0, speaker: "speaker_0" },
+      ],
+      speakers: { speaker_0: "Officer" },
+      roles: { speaker_0: "officer" },
+      colors: { speaker_0: "#00e5c7" },
+    };
+    write(app.media.paths(other.path).transcript, serialize(otherTranscript));
+    await store.update(id, "ui-1", (project) => {
+      project.media = [other];
+      project.clips = project.clips.filter((clip) => clip.type !== "video" && clip.type !== "audio");
+      project.clips.push(
+        {
+          id: "f2",
+          track: "v1",
+          start: 0,
+          duration: 900,
+          color: "blue",
+          fade_in: 0,
+          fade_out: 0,
+          type: "video",
+          media: "n",
+          source_in: 0,
+          speed: 1,
+          transform: { x: 0, y: 0, scale: 1, rotation: 0 },
+          opacity: 1,
+          link: "l2",
+        },
+        { id: "a2", track: "a4", start: 0, duration: 900, color: "blue", fade_in: 0, fade_out: 0, type: "audio", media: "n", source_in: 0, speed: 1, volume_db: 0, link: "l2" },
+      );
+    });
+    await call(app, "repack_subtitles", { project_id: id });
+    line = store.get(id)!.project.clips.find((clip): clip is TextClip => clip.type === "text" && clip.start < 90);
+    expect(line?.text).toBe("Hello there.");
+    expect(store.get(id)!.project.clips.some((clip) => clip.type === "text" && clip.text === "Stop moving now.")).toBe(false);
+  } finally {
+    changes.forgetForTests();
+    cleanup();
+  }
+});
+
 test("set_segments fills the gaps with footage and says what's wrong with a segment", async () => {
   const { app, dir, store, cleanup } = fixtureHome("segments");
   try {

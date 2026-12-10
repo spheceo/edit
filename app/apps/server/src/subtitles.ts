@@ -171,48 +171,166 @@ export interface WordIssue {
   fix: string;
 }
 
-function starredForms(entry: string): Set<string> {
-  const [term, display] = parseTerm(entry);
-  const forms = new Set<string>();
-  const shown = display ?? starredInPlace(term);
-  forms.add(shown.toLowerCase());
-  forms.add(starredInPlace(term).toLowerCase());
-  return forms;
+/** Letters, digits and stars only, lower-cased: how a starred word on screen is compared. */
+function starKey(text: string): string {
+  return chars(text.toLowerCase()).filter((c) => isAlphanumeric(c) || c === "*").join("");
+}
+
+/** Whether a starred pattern (`k*ds`, `k*****`) could be the concrete word `candidate` once each `*` is one letter. */
+function starPatternFits(pattern: string, candidate: string): boolean {
+  const [left, right] = [chars(pattern), chars(candidate.toLowerCase())];
+  return left.length === right.length && left.every((c, index) => c === "*" || c === right[index]);
+}
+
+/** Whether two starred patterns can describe the same word: wherever both show a letter, it is the same letter. */
+function starPatternsAgree(a: string, b: string): boolean {
+  const [left, right] = [chars(a), chars(b)];
+  return left.length === right.length && left.every((c, index) => c === "*" || right[index] === "*" || c === right[index]);
+}
+
+/** The concrete single-word forms `suggestions` may star for `term`: plurals, verb forms, and the term itself. */
+function formCandidates(term: string): string[] {
+  const out = new Set<string>([term, `${term}s`, `${term}es`]);
+  for (const stem of verbStems(term)) {
+    for (const suffix of ["ed", "ing", "in", "er", "ers", "en", "ive"]) out.add(`${stem}${suffix}`);
+  }
+  return [...out];
+}
+
+interface StarredMatcher {
+  candidates: string[];
+  displays: string[];
+  compounds: string[];
 }
 
 /**
- * The caption word-list audit (#137), kept here beside the list it checks so both change together. A listed word
- * left plain in any text on screen is a miss; a starred word no list entry explains is over-starring, and so is a
- * caption that is mostly stars (nothing left to read). Text clips only: this never judges the sound's mutes.
+ * The starred words a list explains, built once for an audit. A star is an unknown letter: a word is explained when
+ * some listed term (or a form `suggestions` would star) can fit under its visible letters. Entries' set displays
+ * count too (`bitches = b*****`), and compounds such as chokeslamming are explained by their listed stem.
  */
-export function wordListIssues(project: Project, neglect = false): WordIssue[] {
-  const entries = wordList(project, neglect);
-  const listed = entries.flatMap((entry) => [...starredForms(entry)]);
-  const issues: WordIssue[] = [];
-  for (const clip of project.clips) {
-    if (clip.type !== "text" || trackOf(project, clip.track)?.hidden === true) continue;
-    const text = clip.text;
-    for (const entry of entries) {
-      const [term, display] = parseTerm(entry);
-      const starred = star(text, [{ term, display, word: 0, at_ms: 0, start_ms: 0, end_ms: 0 }]);
-      if (starred !== text) {
-        issues.push({
-          kind: "word_unstarred",
-          clip: clip.id,
-          start: clip.start,
-          word: term,
-          text: text.slice(0, 80),
-          fix: `star ${JSON.stringify(term)} here, as the channel's word list says`,
-        });
-        break;
+function starredMatcher(entries: readonly string[]): StarredMatcher {
+  const candidates = new Set<string>();
+  const displays = new Set<string>();
+  const compounds = new Set<string>();
+  for (const entry of entries) {
+    const [term, display] = parseTerm(entry);
+    for (const part of tokens(term)) {
+      for (const form of formCandidates(part)) candidates.add(form);
+      for (const partAfter of COMPOUNDS[part] ?? []) compounds.add(`${part}${partAfter}`);
+    }
+    if (display !== null) {
+      for (const word of splitWhitespace(display)) {
+        const key = starKey(word);
+        if (key !== "") displays.add(key);
       }
     }
-    const wordsOut = splitWhitespace(text).filter((word) => word !== "");
-    const starredWords = wordsOut.filter((word) => word.includes("*"));
-    const unexplained = starredWords.filter((word) => {
-      const bare = word.toLowerCase().replace(/^[^\p{L}\p{N}*]+|[^\p{L}\p{N}*]+$/gu, "");
-      return !listed.some((form) => bare === form || bare === form.replace(/\s+/gu, " "));
+  }
+  return { candidates: [...candidates], displays: [...displays], compounds: [...compounds] };
+}
+
+function explainedStar(matcher: StarredMatcher, word: string): boolean {
+  const pattern = starKey(word);
+  if (pattern === "") return true;
+  if (matcher.displays.some((display) => starPatternsAgree(pattern, display))) return true;
+  if (matcher.candidates.some((candidate) => starPatternFits(pattern, candidate))) return true;
+  return matcher.compounds.some((prefix) => {
+    const head = chars(pattern).slice(0, chars(prefix).length).join("");
+    return chars(pattern).length >= chars(prefix).length && starPatternFits(head, prefix);
+  });
+}
+
+/** The words on a text clip as `suggestions` scans them (the same shape `starText` makes). */
+function textAsWords(text: string): TimedWord[] {
+  return splitWhitespace(text).map((word, index) => ({
+    text: word,
+    start_ms: index * 100.0,
+    end_ms: index * 100.0 + 50.0,
+    speaker: null,
+  }));
+}
+
+const termKey = (term: string): string => tokens(term).join(" ");
+
+interface KeptWordAt {
+  term: string;
+  at_ms: number;
+}
+
+/**
+ * Terms deliberately left heard (and therefore left readable), as the media markers record them, made once for an
+ * audit. The audit is synchronous and never transcribes, so it reads those markers directly rather than remaking
+ * `houseWords`' kept list. Without this the audit would star a word the cleanup pass then un-stars, sending the
+ * agent round in a loop.
+ */
+function keptUnmutedWords(project: Project): KeptWordAt[] {
+  const fps = fpsOf(project);
+  const end = Math.max(1, ...project.clips.map(clipEnd));
+  const sound = [...footageSound(project, 0, end), ...seams.voiceover.voiceoverSound(project, 0, end)];
+  const out: KeptWordAt[] = [];
+  for (const clip of sound) {
+    if (clip.type !== "audio") continue;
+    const played = mediaOf(project, clip.media);
+    if (played === undefined) continue;
+    const media = soundSource(project, played);
+    for (const marker of media.markers ?? []) {
+      if (marker.name !== NOT_MUTED || marker.note === undefined) continue;
+      const atMs = ((clip.start + ((marker.time - clip.source_in) / clip.speed) * fps) / fps) * 1000.0;
+      out.push({ term: termKey(marker.note), at_ms: atMs });
+    }
+  }
+  return out;
+}
+
+function keptTermsOnScreen(project: Project, text: Extract<Clip, { type: "text" }>, kept: readonly KeptWordAt[]): Set<string> {
+  const fps = fpsOf(project);
+  const [fromMs, toMs] = [(text.start / fps) * 1000.0 - 500.0, (clipEnd(text) / fps) * 1000.0 + 500.0];
+  return new Set(kept.filter((one) => one.at_ms >= fromMs && one.at_ms <= toMs).map((one) => one.term));
+}
+
+/** Whether over-starring is this clip's concern: subtitles/captions and the charge/callout texts captions are checked against. */
+function captionTextJudged(clip: Extract<Clip, { type: "text" }>): boolean {
+  const name = (clip.name ?? "").toLowerCase();
+  return name.startsWith("subtitle") || name.startsWith("caption") || ["charge", "callout", "quote"].some((part) => name.includes(part));
+}
+
+/**
+ * The caption word-list audit (#137), kept here beside the list it checks so both change together. A house or
+ * channel word left plain is a miss; neglect-only words (child, children, kid, kids and the violence list) explain
+ * stars but are never required outside a neglect run, because `neglect` is a per-run choice rather than project
+ * state. Stars are over-starring only when no house, channel, or neglect word could explain them, or when a caption
+ * is mostly stars. The video title and words deliberately kept unmuted are skipped, as `starOnScreen` skips them.
+ */
+export function wordListIssues(project: Project): WordIssue[] {
+  const channel = starredWords(project);
+  const houseAndChannel = starredMatcher([...HOUSE_TERMS, ...channel]);
+  const neglectOnly = starredMatcher(NEGLECT_TERMS);
+  const explained = starredMatcher([...HOUSE_TERMS, ...NEGLECT_TERMS, ...channel]);
+  // Build the combined house-plus-channel matcher once; every clip's `suggestions` call then reuses the cached lists.
+  listsFor(false, channel);
+  const keptWords = keptUnmutedWords(project);
+  const issues: WordIssue[] = [];
+  for (const clip of project.clips) {
+    if (clip.type !== "text" || trackOf(project, clip.track)?.hidden === true || isVideoTitle(project.name, clip.text)) continue;
+    const text = clip.text;
+    const kept = keptTermsOnScreen(project, clip, keptWords);
+    const missed = suggestions(textAsWords(text), false, -Number.MAX_VALUE, Number.MAX_VALUE, channel).find((suggestion) => {
+      const key = termKey(suggestion.term);
+      return ![...kept].some((one) => key === one || isFormOf(key, one) || isFormOf(one, key));
     });
+    if (missed !== undefined) {
+      issues.push({
+        kind: "word_unstarred",
+        clip: clip.id,
+        start: clip.start,
+        word: missed.term,
+        text: text.slice(0, 80),
+        fix: `star ${JSON.stringify(missed.term)} here, as the channel's word list says`,
+      });
+    }
+    if (!captionTextJudged(clip)) continue;
+    const wordsOut = splitWhitespace(text).filter((word) => word !== "");
+    const starredOnScreen = wordsOut.filter((word) => word.includes("*"));
+    const unexplained = starredOnScreen.filter((word) => !explainedStar(explained, word));
     if (unexplained.length > 0) {
       issues.push({
         kind: "caption_overstarred",
@@ -222,14 +340,20 @@ export function wordListIssues(project: Project, neglect = false): WordIssue[] {
         text: text.slice(0, 80),
         fix: `${JSON.stringify(unexplained[0])} is not on the channel's word list: write it plainly, or add the word to the list if the channel stars it`,
       });
-    } else if (wordsOut.length >= 2 && starredWords.length * 2 >= wordsOut.length) {
-      issues.push({
-        kind: "caption_overstarred",
-        clip: clip.id,
-        start: clip.start,
-        text: text.slice(0, 80),
-        fix: "most of this line is stars, so nothing is left to read: keep ordinary words plain",
-      });
+    } else if (wordsOut.length >= 2) {
+      // Neglect-only stars are always allowed: a heavy-neglect run can legitimately leave a line mostly about
+      // children or violence, and the audit has no way to know whether that run was asked for. House/channel stars
+      // still count toward a line so starred there is nothing left to read.
+      const counted = starredOnScreen.filter((word) => !(explainedStar(neglectOnly, word) && !explainedStar(houseAndChannel, word)));
+      if (counted.length * 2 >= wordsOut.length) {
+        issues.push({
+          kind: "caption_overstarred",
+          clip: clip.id,
+          start: clip.start,
+          text: text.slice(0, 80),
+          fix: "most of this line is stars, so nothing is left to read: keep ordinary words plain",
+        });
+      }
     }
   }
   return issues;
@@ -300,8 +424,8 @@ export function isFormOf(token: string, term: string): boolean {
  */
 const COMPOUNDS: Record<string, string[]> = { choke: ["slam", "hold"] };
 
-function isVerbForm(token: string, term: string): boolean {
-  if (!VERBS.includes(term)) return false;
+function verbStems(term: string): string[] {
+  if (!VERBS.includes(term)) return [];
   const letters = chars(term);
   const vowel = (c: string | undefined) => c !== undefined && "aeiou".includes(c);
   // hit → hitt-ing, slap → slapp-ed: a short vowel between two consonants.
@@ -311,8 +435,11 @@ function isVerbForm(token: string, term: string): boolean {
     doubled = !vowel(a) && vowel(b) && !vowel(c) && !"wxy".includes(c);
   }
   const base = term.endsWith("e") ? term.slice(0, -1) : term;
-  const stems = [base, ...(doubled ? [`${term}${letters[letters.length - 1]}`] : [])];
-  return stems.some(
+  return [base, ...(doubled ? [`${term}${letters[letters.length - 1]}`] : [])];
+}
+
+function isVerbForm(token: string, term: string): boolean {
+  return verbStems(term).some(
     (stem) => token.startsWith(stem) && ["ed", "ing", "in", "er", "ers", "en", "ive"].includes(token.slice(stem.length)),
   );
 }
@@ -832,6 +959,7 @@ export function readable(cues: Line[], together: boolean, fromMs: number, hidden
     if (next.speaker === cue.speaker && charCount(text) <= JOINED_CHARS && Math.max(cue.end_ms, next.end_ms) - cue.start_ms <= JOINED_MS) {
       cue.text = text;
       cue.end_ms = Math.max(cue.end_ms, next.end_ms);
+      if (cue.media === next.media && cue.source_end !== undefined && next.source_end !== undefined) cue.source_end = Math.max(cue.source_end, next.source_end);
       cues.splice(j!, 1);
       continue;
     }
@@ -1258,6 +1386,9 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
         end_ms: onTimeline(cue.end_ms),
         text: star(cue.text, mine, keptHere),
         speaker: key,
+        media: media.id,
+        source_start: cue.start_ms / 1000.0,
+        source_end: cue.end_ms / 1000.0,
       };
       if (words[cue.words[0] - 1]?.stretched === true) line.doubtful = true;
       lines.push(line);
@@ -1390,7 +1521,7 @@ export async function repackSubtitles(app: App, projectId: string, options: Subt
         continue;
       }
       let line = givenLine;
-      const corrected = fixes.corrected(line.text, start, said);
+      const corrected = fixes.corrected(line.text, start, said, line.media, line.source_start, line.source_end);
       if (corrected !== null && corrected !== line.text) {
         line = { ...line, text: corrected };
         pieces[index]![0] = line;
@@ -1592,9 +1723,10 @@ export function handFixes(app: App, projectId: string, project: Project): HandFi
       const words = wordsKey(text);
       const byWords = corrected.find((one) => one.words === words && sameMoment(one, start, end));
       if (byWords !== undefined) return byWords.corrected;
-      // Re-transcription may change the words the correction was keyed on. At the same moment, the correction is
-      // still the person's text for that speech; the tight half-overlap match keeps a neighbouring line from taking it.
-      return corrected.find((one) => sameMoment(one, start, end))?.corrected ?? null;
+      // Re-transcription may change the words the correction was keyed on, but timeline frames alone never prove
+      // this is the same speech: after a re-cut they can belong to different words. Without the audio or the same
+      // words at the same moment, the correction stays unused rather than putting the person's text over other speech.
+      return null;
     },
   };
 }
@@ -1666,8 +1798,17 @@ function sameSource(a: Pick<CorrectionSpan, "source_start" | "source_end">, star
 function upsertCorrection(list: CorrectionSpan[], span: CorrectionSpan): boolean {
   const existing = list.find((one) => one.words === span.words && sameMoment(one, span.start, span.end));
   if (existing !== undefined) {
-    const changed = existing.corrected !== span.corrected || existing.media !== span.media || existing.source_start !== span.source_start || existing.source_end !== span.source_end;
-    Object.assign(existing, span);
+    // The audio identity is the correction's anchor. Never re-read it from the project's current clips: after a
+    // re-cut, different footage can sit at these old timeline frames, and re-reading it there would move the
+    // person's words onto that other speech. Fill it only where an older record didn't have it yet.
+    const audio = {
+      media: existing.media ?? span.media,
+      source_start: existing.source_start ?? span.source_start,
+      source_end: existing.source_end ?? span.source_end,
+    };
+    const next = { ...span, ...audio };
+    const changed = JSON.stringify(existing) !== JSON.stringify(next);
+    Object.assign(existing, next);
     return changed;
   }
   list.push(span);

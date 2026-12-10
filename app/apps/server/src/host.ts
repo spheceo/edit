@@ -679,7 +679,7 @@ let startedHere: Started | null = null;
 
 /** What `edit status` shows of the server. */
 export function status(app: App): Record<string, unknown> {
-  const account = accounts.status() as { signed_in?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean; problem?: string | null; renewal?: { words: string } | null };
+  const account = accounts.status() as { signed_in?: boolean; restoring?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean; problem?: string | null; renewal?: { words: string } | null };
   let running: string[] = [];
   try {
     running = busy.runningNow(app);
@@ -712,6 +712,7 @@ export function status(app: App): Record<string, unknown> {
     window: windowFocus.attached(),
     bundle,
     signed_in: account.signed_in === true,
+    sign_in_restoring: account.restoring === true,
     person: account.person?.email ?? null,
     admin: account.admin === true,
     sign_in_problem: account.problem ?? null,

@@ -14,6 +14,7 @@ import { whoamiLine } from "../src/cli.ts";
 import { cloudWaits } from "../src/mcp/index.ts";
 import * as keychain from "../src/keychain.ts";
 import * as machine from "../src/machine.ts";
+import * as notices from "../src/notices.ts";
 import type { App } from "../src/app.ts";
 import * as relay from "../src/relay.ts";
 import { baseRouter, respond } from "../src/http/server.ts";
@@ -158,7 +159,10 @@ function dropping(): { url: string; stop: () => void } {
   return { url: `http://127.0.0.1:${proxy.port}`, stop: () => proxy.stop(true) };
 }
 
-afterEach(() => accounts.resetForTests());
+afterEach(() => {
+  accounts.resetForTests();
+  notices.resetForTests();
+});
 afterAll(() => {
   void server.stop(true);
   delete process.env.EDIT_KEYCHAIN_FILE;
@@ -335,11 +339,16 @@ test("renews with the kept refresh token and keeps the rotated one; a refused on
   await accounts.renew(app.store.home);
   expect(accounts.status()).toMatchObject({ signed_in: true });
   expect(Object.values(kept())).toEqual(["busy-token-aaaaaaaa"]);
-  // Refused: signed out, the token forgotten, the shared token back for the relay.
+  // Refused: signed out, the token forgotten, the shared token back for the relay, and the person told to sign in again.
   fs.writeFileSync(join(dir, "keychain.json"), JSON.stringify(Object.fromEntries(Object.keys(kept()).map((key) => [key, "dead-token-aaaaaaaa"]))));
+  const sent: string[] = [];
+  const viewer = notices.connect((text) => sent.push(text));
+  notices.heard(viewer, JSON.stringify({ type: "attention", focused: true, path: "/other" }));
   accounts.retryNowForTests();
   await accounts.renew(app.store.home);
+  notices.disconnect(viewer);
   expect(accounts.status()).toMatchObject({ signed_in: false, problem: "Signed out elsewhere." });
+  expect(sent.some((one) => one.includes("Sign in to Edit again") && one.includes("Signed out elsewhere."))).toBe(true);
   expect(Object.values(kept())).toEqual([]);
   expect(await relay.token()).toBe(relay.envToken());
 });
@@ -469,6 +478,8 @@ test("a device sign-in (headless, over Tailscale): a code to type, polled throug
   const was = accounts.devicePace.slowDownMs;
   accounts.devicePace.slowDownMs = 50;
   onTestFinished(() => void (accounts.devicePace.slowDownMs = was));
+  // A browser sign-in offered beside it is over when the code wins (`edit login` offers both, #172).
+  accounts.begin(app);
   const device = await accounts.beginDevice(app, "edit serve");
   expect([device.userCode, device.uri, device.complete]).toEqual(["BCDF-GHJK", "https://accounts.test/device", "https://accounts.test/device?code=BCDF-GHJK"]);
   expect(devices.at(-1)).toMatch(/^Edit\/\S+ \((macOS|Linux); edit serve\)$/u);
@@ -740,8 +751,13 @@ test("while a renewal fails, every caller waits for its retry: one ask of the si
     await accounts.start(app);
     await keychain.set(app.store.home, "broken-token-aaaaaaaa");
     accounts.expireForTests();
+    const sent: string[] = [];
+    const viewer = notices.connect((text) => sent.push(text));
+    notices.heard(viewer, JSON.stringify({ type: "attention", focused: true, path: "/other" }));
     const from = seen.length;
     await accounts.renew();
+    notices.disconnect(viewer);
+    expect(sent.some((one) => one.includes("Edit's sign-in isn't renewing") && one.includes("the accounts site answered 500"))).toBe(true);
     expect(String(accounts.status().problem)).toContain("500");
     // Calls held meanwhile say it's the sign-in, and why, not only that the relay couldn't be reached.
     expect(accounts.renewalWords()).toBe("Edit's sign-in couldn't be renewed (the accounts site answered 500 (server_error))");
@@ -749,8 +765,9 @@ test("while a renewal fails, every caller waits for its retry: one ask of the si
     // Still signed in, and said to be stuck where a person or the agent looks (#86: `edit whoami` said only "Signed in
     // as …", and share_for_review only "still working in the background", for half an hour of failed calls).
     expect(accounts.status().renewal).toMatchObject({ why: "the accounts site answered 500 (server_error)", waits: true });
+    expect(typeof (accounts.status().renewal as { since_ms?: unknown } | null)?.since_ms).toBe("number");
     const words = accounts.renewalTrouble()!.words;
-    expect(words).toStartWith("the sign-in can't be renewed (the accounts site answered 500 (server_error)): cloud work waits for it; asked again in ");
+    expect(words).toMatch(/^renewing the sign-in has failed since \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(the accounts site answered 500 \(server_error\)\): cloud work waits for it; asked again in /u);
     expect(whoamiLine("someone@gmail.com", false, words)).toBe(`someone@gmail.com · but ${words}`);
     expect(cloudWaits()).toStartWith("; its cloud work is waiting on Edit's sign-in, which can't be renewed now (the accounts site answered 500 (server_error); asked again in ");
     // Every upload part and poll asks for the token, Convex's client asks for a renewal: none goes before the retry.

@@ -17,6 +17,11 @@
 // out, said once, the farm's worker idle), and signing in again there is
 // refused until an admin unkicks it.
 //
+// A browserless Edit (headless, or reached over Tailscale) signs in with RFC 8628's device code instead; `edit login`
+// offers that beside the local browser flow, and either may finish the sign-in. When a kept session's renewal fails
+// for a passing reason it is still a session, but `status`/`whoami` say renewing has failed, since when and why, and
+// the first failure (or a refusal that ends the session) raises a notice.
+//
 // While the team moves over, a signed-out Edit still uses the shared token
 // (relay.ts); once that goes, signing in is the only way in. Nothing here
 // ever logs or prints a token.
@@ -35,6 +40,7 @@ import * as service from "./effect/service.ts";
 import { readJson, type Router } from "./http/router.ts";
 import * as keychain from "./keychain.ts";
 import * as machine from "./machine.ts";
+import * as notices from "./notices.ts";
 import { join } from "./paths.ts";
 import * as windowFocus from "./window_focus.ts";
 import { BUILD } from "./version.ts";
@@ -44,7 +50,7 @@ const CLIENT = "edit";
 /** Renewed this long before it runs out. */
 const EARLY_MS = 5 * 60_000;
 /** A sign-in started and never finished is forgotten after this. */
-const PENDING_MS = 10 * 60_000;
+const PENDING_MS = 30 * 60_000;
 
 export function accountsUrl(): string {
   return (process.env.EDIT_ACCOUNTS_URL ?? DEFAULT_ACCOUNTS).replace(/\/+$/u, "");
@@ -176,7 +182,7 @@ export function tokenLeftMs(): number {
 /** What the UI shows: who's signed in (or not), what they may use, and why a sign-in failed. */
 export function status(): Record<string, unknown> {
   return {
-    signed_in: state.person !== null && state.access !== null,
+    signed_in: (state.person !== null && state.access !== null) || state.kept,
     restoring,
     available: available || state.person !== null,
     person: state.person,
@@ -542,6 +548,7 @@ const renewer = Effect.gen(function* () {
     held = [];
     if (Exit.isSuccess(exit)) {
       lapsed = false;
+      lapsedSince = 0;
       retry = yield* Schedule.toStep(renewalRetries);
       if (exit.value === "signed-out") forget(null);
       due = state.access === null ? null : Math.max(state.expires - EARLY_MS, now + 5_000);
@@ -555,6 +562,9 @@ const renewer = Effect.gen(function* () {
         ).pipe(Effect.catch(() => Effect.succeed(true)));
         if (removed) {
           forget(error.message);
+          yield* Effect.sync(() =>
+            notices.notify({ key: "sign-in-ended", title: "Sign in to Edit again", body: `${error.message} Cloud work waits until you do.`, path: "/" }),
+          );
           yield* Effect.logInfo("sign-in ended (invalid_grant); signed out");
           due = null;
         } else {
@@ -562,8 +572,15 @@ const renewer = Effect.gen(function* () {
           due = now + 1_000;
         }
       } else {
+        const firstFailure = !lapsed;
         lapsed = true;
+        if (lapsedSince === 0) lapsedSince = now;
         state.problem = `Couldn't renew the sign-in: ${error.message}`;
+        if (firstFailure) {
+          yield* Effect.sync(() =>
+            notices.notify({ key: "sign-in-renewal-failing", title: "Edit's sign-in isn't renewing", body: `${error.message}. Edit keeps trying; cloud work waits if the token held runs out.`, path: "/" }),
+          );
+        }
         const wait = yield* retry(now, error).pipe(
           Effect.map(([, delay]) => Duration.toMillis(delay)),
           Effect.catch(() => Effect.succeed(60_000)),
@@ -582,6 +599,8 @@ const renewer = Effect.gen(function* () {
 let renewing = false;
 /** The last renewal failed for a reason that passes (offline, the site slow or down) and none has worked since. */
 let lapsed = false;
+/** When this run of renewal failures began (0: none). */
+let lapsedSince = 0;
 /** While `lapsed`: when the failed renewal is tried again; asks before it wait for it. */
 let retryAt = 0;
 
@@ -609,17 +628,19 @@ export function renewalWords(): string {
  * failed for half an hour while `edit whoami` still said "Signed in as …"): why, when it's asked again, and whether
  * cloud work waits on it now (the token held has run out) or still goes on the one held. Null otherwise.
  */
-export function renewalTrouble(): { why: string; retry_in_s: number; waits: boolean; words: string } | null {
+export function renewalTrouble(): { why: string; since_ms: number; retry_in_s: number; waits: boolean; words: string } | null {
   if (!state.kept || !lapsed || state.problem === null) return null;
   const why = state.problem.replace(/^Couldn't renew the sign-in: /u, "");
+  const sinceMs = lapsedSince || Date.now();
+  const since = diag.stamp(sinceMs).slice(0, 16);
   const retryIn = Math.max(0, Math.round((retryAt - Date.now()) / 1000));
   const left = tokenLeftMs();
   const waits = left === 0;
   const again = retryIn > 0 ? `asked again in ${retryIn} s` : "being asked again now";
   const words = waits
-    ? `the sign-in can't be renewed (${why}): cloud work waits for it; ${again}`
-    : `the sign-in can't be renewed (${why}); ${again}; cloud work goes on until the one held runs out in ${Math.max(1, Math.round(left / 60_000))} min`;
-  return { why, retry_in_s: retryIn, waits, words };
+    ? `renewing the sign-in has failed since ${since} (${why}): cloud work waits for it; ${again}`
+    : `renewing the sign-in has failed since ${since} (${why}); ${again}; cloud work goes on until the one held runs out in ${Math.max(1, Math.round(left / 60_000))} min`;
+  return { why, since_ms: sinceMs, retry_in_s: retryIn, waits, words };
 }
 
 export function renewalUnderWay(): boolean {
@@ -826,6 +847,7 @@ export async function beginDevice(app: App, via: string): Promise<NonNullable<St
       const answer = asked.success;
       if (answer.status === 200) {
         yield* Effect.tryPromise(() => take(app.store.home, answer.value)).pipe(
+          Effect.tap(() => Effect.sync(() => (state.pending = null))),
           Effect.tap(() => Effect.logInfo(`signed in as ${state.person?.email.split("@")[0] ?? "?"} (with a code)`)),
           Effect.catch((error) => Effect.sync(() => (state.problem = `Signing in failed: ${diag.messageOf(error.cause)}`))),
         );
@@ -1033,6 +1055,7 @@ export function resetForTests(): void {
   restoring = false;
   renewing = false;
   lapsed = false;
+  lapsedSince = 0;
   retryAt = 0;
   lastRefused = 0;
   attempted.splice(0);

@@ -212,7 +212,8 @@ export async function signedIn(waitMs = 60_000): Promise<{ person: string | null
   try {
     const response = await fetch(`http://127.0.0.1:${target.port}/api/host/status`, { headers: apiHeaders(), signal: AbortSignal.timeout(waitMs) });
     if (!response.ok) return undefined;
-    const now = (await response.json()) as { signed_in?: boolean; person?: string | null; pid?: number };
+    const now = (await response.json()) as { signed_in?: boolean; sign_in_restoring?: boolean; person?: string | null; pid?: number };
+    if (now.sign_in_restoring === true) return undefined;
     return now.signed_in === true ? { person: now.person ?? null, pid: now.pid ?? 0 } : null;
   } catch {
     return undefined;

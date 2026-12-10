@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as nodePath from "node:path";
 
-import { HELP, mcpText, startsServer, wslDriverWanted } from "../src/cli.ts";
+import { HELP, mcpText, signInStatusLine, startsServer, wslDriverWanted } from "../src/cli.ts";
 import { exampleOf, helpOf, pictureFiles, seconds } from "../src/cli_tool.ts";
 import TOOLS from "../src/mcp/tools.json" with { type: "json" };
 import { VERSION } from "../src/version.ts";
@@ -37,6 +37,9 @@ test("edit --version, help, mcp and refusals print what they should", () => {
   });
   // A dev build never updates itself.
   expect(edit(["update"]).stdout).toBe(`This build of Edit (v${VERSION}) doesn't update itself; pull and rebuild.\n`);
+  // A restart's first look doesn't call a kept sign-in missing while it's still being restored (#172).
+  expect(signInStatusLine({ signed_in: false, sign_in_restoring: true, person: null, admin: false })).toBe("Checking sign-in…");
+  expect(signInStatusLine({ signed_in: false, person: null, admin: false })).toContain("NOT SIGNED IN");
 }, 30_000);
 
 test("edit serve starts itself again with WSL's graphics card driver chosen only under WSL, and only once", () => {

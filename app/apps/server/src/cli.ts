@@ -579,7 +579,8 @@ async function hostCommand(command: string, given: Flags): Promise<void> {
       return say(given, after, "Signed out");
     }
     case "whoami": {
-      const account = await api<{ signed_in?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean; perms?: string[]; renewal?: { words: string } | null }>("GET", "/api/account");
+      const account = await api<{ signed_in?: boolean; restoring?: boolean; person?: { email?: string; name?: string } | null; admin?: boolean; perms?: string[]; renewal?: { words: string } | null }>("GET", "/api/account");
+      if (account.restoring === true) return say(given, account, "Checking sign-in…");
       if (account.signed_in !== true) {
         say(given, account, "Not signed in (edit login)");
         process.exit(1);
@@ -696,6 +697,13 @@ export function heavyLine(heavy: HeavyNow): string | null {
   return `Heavy work: ${heavy.used} of this machine's budget ${heavy.budget} · load ${heavy.load.toFixed(1)}/${heavy.cores}${work === "" ? "" : ` · ${work}${more}`}${waiting}`;
 }
 
+/** The sign-in line of `edit status`: "checking" until the first renewal of a kept sign-in has answered, never a false NOT SIGNED IN meanwhile (#172). */
+export function signInStatusLine(now: { signed_in: boolean; sign_in_restoring?: boolean; sign_in_problem?: string | null; person: string | null; admin: boolean; sign_in_renewal?: string | null }): string {
+  if (now.sign_in_restoring === true) return "Checking sign-in…";
+  if (now.signed_in) return `Signed in as ${whoamiLine(now.person ?? "?", now.admin, now.sign_in_renewal ?? null)}`;
+  return `NOT SIGNED IN: cloud work (footage, cleaning, renders, exports) is blocked until edit login${now.sign_in_problem ? ` (${now.sign_in_problem})` : ""}`;
+}
+
 async function status(given: Flags): Promise<void> {
   const { port, home } = target;
   const host = hostOn(home);
@@ -708,17 +716,16 @@ async function status(given: Flags): Promise<void> {
   }
   const now = await api<{
     pid: number; build: string; machine: string; up_ms: number; host: boolean; service: boolean; window: boolean; signed_in: boolean;
-    person: string | null; admin: boolean; sign_in_problem?: string | null; sign_in_renewal?: string | null; running: string[]; jobs: number; rss: number; memory: unknown;
+    person: string | null; admin: boolean; sign_in_problem?: string | null; sign_in_renewal?: string | null; sign_in_restoring?: boolean; running: string[]; jobs: number; rss: number; memory: unknown;
     replaced?: string[];
     heavy?: HeavyNow;
     gpu?: string | null;
     cache?: import("./cli_cache.ts").CacheNow | null;
     started?: Started; stale_unit?: string | null;
   }>("GET", "/api/host/status");
-  const signedOutLine = `NOT SIGNED IN: cloud work (footage, cleaning, renders, exports) is blocked until edit login${now.sign_in_problem ? ` (${now.sign_in_problem})` : ""}`;
   const lines = [
     `Edit ${now.build} on ${now.machine} · :${port} · pid ${now.pid} · up ${ago(Date.now() - now.up_ms)}`,
-    now.signed_in ? `Signed in as ${whoamiLine(now.person ?? "?", now.admin, now.sign_in_renewal ?? null)}` : signedOutLine,
+    signInStatusLine(now),
     hostLine(now),
     ...(now.gpu == null ? [] : [now.gpu]),
     now.running.length > 0
@@ -792,22 +799,30 @@ async function login(given: Flags): Promise<void> {
   if (before.signed_in === true) return say(given, before, `Already signed in as ${before.person?.email ?? "?"}`);
   const ssh = process.env.SSH_CONNECTION !== undefined || process.env.SSH_TTY !== undefined;
   const screen = !ssh && (process.platform === "darwin" || process.env.DISPLAY !== undefined || process.env.WAYLAND_DISPLAY !== undefined);
+  // A device code works from any browser, so remote sign-in never depends on the loopback browser callback. Offer it
+  // beside the local browser flow; whichever finishes first wins.
+  let deviceFailure: unknown = null;
+  const asked = await api<Account>("POST", "/api/account/device", {}).catch((error: unknown) => {
+    deviceFailure = error;
+    return null;
+  });
+  const lines: string[] = [];
   if (screen) {
     const { url } = await api<{ url: string }>("POST", "/api/account/sign-in", {});
-    process.stderr.write(`edit: finish signing in in the browser that opened (or open ${url})\n`);
-  } else {
-    const asked = await api<Account>("POST", "/api/account/device", {});
-    if (asked.device == null) throw new Error(asked.problem ?? "couldn't start signing in");
-    process.stderr.write(`edit: to sign in, open ${asked.device.verification_uri} and enter ${asked.device.user_code}${asked.device.verification_uri_complete !== null ? `\n      (or open ${asked.device.verification_uri_complete})` : ""}\n`);
+    lines.push(`finish signing in in the browser that opened (or open ${url})`);
   }
-  const until = Date.now() + 15 * 60_000;
+  const device = asked?.device ?? null;
+  if (device != null) lines.push(`or open ${device.verification_uri} and enter ${device.user_code}${device.verification_uri_complete !== null ? ` (or open ${device.verification_uri_complete})` : ""}`);
+  if (lines.length === 0) throw new Error(asked?.problem ?? (deviceFailure instanceof Error ? deviceFailure.message : "couldn't start signing in"));
+  process.stderr.write(`edit: ${lines.join("\n      ")}\n`);
+  const until = Date.now() + 30 * 60_000;
   while (Date.now() < until) {
     await Bun.sleep(2_000);
     const now = await api<Account>("GET", "/api/account");
     if (now.signed_in === true) return say(given, now, `Signed in as ${now.person?.email ?? "?"}`);
     if (now.signing_in !== true && now.problem) throw new Error(now.problem);
   }
-  throw new Error("nobody finished signing in within 15 minutes; edit login starts again");
+  throw new Error("nobody finished signing in within 30 minutes; edit login starts again");
 }
 
 async function project(given: Flags, query: string): Promise<void> {

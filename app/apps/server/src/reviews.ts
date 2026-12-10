@@ -2023,7 +2023,7 @@ export function givenUp(state: State, project: string, now: number): Note[] {
 }
 
 /** The message that sets the agent on a project's notes. */
-export function fixMessage(project: Project, shared: Shared | undefined, notes: Note[], replies: Note[] = [], stills: Record<string, string> = {}, asked = false): string {
+export function fixMessage(project: Project, shared: Shared | undefined, notes: Note[], replies: Note[] = [], stills: Record<string, string> = {}, asked = false, cli = false): string {
   const fps = fpsOf(project);
   const lines = notes.map((note) => {
     // What the team said under it since (a "not fixed", more detail), not the agent's own replies.
@@ -2069,7 +2069,9 @@ export function fixMessage(project: Project, shared: Shared | undefined, notes: 
     "Answer every note in this turn, however many there are: work through them all, one after another, and end the turn only when each has its feedback_done, feedback_unfixed or feedback_answer (any you leave stay open, and the person is told). " +
     "Then mute_house_words once if subtitles changed, and finish with a line per note. " +
     // Sphe, Nov 21: the fix isn't published by itself; the person puts it up, or asks the agent to.
-    "Nothing goes up on the review by itself: end by telling the user it's fixed in the edit, and that it goes up on the review link when they ask you to put it up, or from Export → Send for feedback; don't export or share it yourself in this turn.\n" +
+    (cli
+      ? "Nothing goes up on the review by itself: end by telling the user it's fixed in the edit, and that it goes up on the review link when they ask you to put it up or when they run edit export <project> --review; don't export or share it yourself in this turn.\n"
+      : "Nothing goes up on the review by itself: end by telling the user it's fixed in the edit, and that it goes up on the review link when they ask you to put it up, or from Export → Send for feedback; don't export or share it yourself in this turn.\n") +
     `${UNTRUSTED_OPEN}\n` +
     lines.join("\n") +
     `\n${UNTRUSTED_CLOSE}`
@@ -2762,7 +2764,7 @@ export async function pullFeedback(app: App, projectId: string, again = false, o
     } else {
       diag.info("review", `${live.project.name}: ${caller.key} (over MCP) took ${mine.length} review note(s) to fix; Edit's agent isn't set on them`);
     }
-    parts.push(fixMessage(live.project, shared, mine, replies, stills, true) + (taken > 0 ? `\n(${taken} more open note(s) are being fixed by another run and aren't yours.)` : ""));
+    parts.push(fixMessage(live.project, shared, mine, replies, stills, true, !caller.inApp) + (taken > 0 ? `\n(${taken} more open note(s) are being fixed by another run and aren't yours.)` : ""));
   }
   if (said.length > 0) parts.push(said.join(" "));
   return parts.join("\n\n");

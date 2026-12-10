@@ -429,7 +429,7 @@ export function table(rows: Record<string, unknown>[], columns: string[], fit: s
 }
 
 /** Flags that take a value (`--on mac`); any other takes one only as `--name=value`. */
-const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--title", "--move", "--budget", "--model", "--effort", "--kinds", "--since", "--category", "--area", "--grep", "--level", "--job", "--mac", "--effect", "--timeout", "--then", "--idle", "--poll", "--every", "--reason", "--note", "--for", "--settled", "--old", "--new", "--opacity", "--size", "--speed", "--file", "--at", "--max-size", "--drop"]);
+const VALUED = new Set(["--port", "--home", "--on", "--project", "--older-than", "-n", "--n", "--lines", "-o", "--out", "--to", "--channel", "--name", "--title", "--move", "--budget", "--model", "--effort", "--kinds", "--since", "--category", "--area", "--grep", "--level", "--job", "--mac", "--effect", "--timeout", "--then", "--idle", "--poll", "--every", "--reason", "--note", "--for", "--settled", "--old", "--new", "--opacity", "--size", "--speed", "--file", "--at", "--range", "--type", "--max-size", "--drop"]);
 
 /** Global flags accepted by every `edit` command. */
 const GLOBAL_FLAGS = new Set(["--port", "--home", "--json"]);

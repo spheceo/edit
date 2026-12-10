@@ -563,7 +563,11 @@ export function restart(app: App): string {
 // Update when idle
 
 const idleIntent = (app: App) => join(app.store.home, "update-when-idle.json");
+const restartIntent = (app: App) => join(app.store.home, "restart-when-idle.json");
 const watchingIdle = new WeakSet<App>();
+
+/** `edit update --restart-when-idle`'s marker: the running server itself sees it and starts again once idle (#188). */
+export const restartWhenIdleFile = (home: string) => join(home, "restart-when-idle.json");
 
 /** Whether this Mac is idle now: nobody used the window for IDLE_MS (or since Edit started, that long ago); work carries on after an update. */
 export function idleNow(_app: App, now = Date.now(), started = now - process.uptime() * 1000): { idle: boolean; why: string } {
@@ -586,22 +590,33 @@ export function watchIdle(app: App, install: () => Promise<unknown> = () => app.
   if (watchingIdle.has(app)) return;
   watchingIdle.add(app);
   const look = async () => {
-    if (!fs.existsSync(idleIntent(app))) return;
-    const status = (await app.updater.status().catch(() => null)) as { enabled?: boolean; latest?: string | null } | null;
-    if (status?.enabled !== true || !status.latest || status.latest === BUILD) {
-      fs.rmSync(idleIntent(app), { force: true });
-      diag.info("remote", `update when idle: nothing newer than ${BUILD}; forgotten`);
-      return;
+    if (fs.existsSync(idleIntent(app))) {
+      const status = (await app.updater.status().catch(() => null)) as { enabled?: boolean; latest?: string | null } | null;
+      if (status?.enabled !== true || !status.latest || status.latest === BUILD) {
+        fs.rmSync(idleIntent(app), { force: true });
+        diag.info("remote", `update when idle: nothing newer than ${BUILD}; forgotten`);
+      } else {
+        const now = idleNow(app);
+        if (now.idle) {
+          fs.rmSync(idleIntent(app), { force: true });
+          diag.info("remote", `update when idle: idle, installing ${status.latest}`);
+          await install().catch((error: unknown) => {
+            // Not this time (work began meanwhile): asked again at the next look.
+            fs.writeFileSync(idleIntent(app), JSON.stringify({ at: Date.now() }));
+            diag.warn("remote", `update when idle: ${diag.messageOf(error)}; trying again when idle`);
+          });
+        }
+      }
     }
+    // `edit update --restart-when-idle`: the update is already installed; only the server running the old build waits.
+    if (!fs.existsSync(restartIntent(app))) return;
     const now = idleNow(app);
     if (!now.idle) return;
-    fs.rmSync(idleIntent(app), { force: true });
-    diag.info("remote", `update when idle: idle, installing ${status.latest}`);
-    await install().catch((error: unknown) => {
-      // Not this time (work began meanwhile): asked again at the next look.
-      fs.writeFileSync(idleIntent(app), JSON.stringify({ at: Date.now() }));
-      diag.warn("remote", `update when idle: ${diag.messageOf(error)}; trying again when idle`);
-    });
+    const running = busyWith(app);
+    if (running.length > 0) return;
+    fs.rmSync(restartIntent(app), { force: true });
+    diag.info("remote", "restart when idle: idle and nothing running; restarting onto the installed build");
+    setTimeout(() => void restartSelf(), 3_000).unref?.();
   };
   // A look that throws is said, never left unhandled (a test's Mac with no updater threw into whatever ran a minute later).
   setInterval(() => void look().catch((error: unknown) => diag.warn("remote", `update when idle: ${diag.messageOf(error)}`)), 60_000).unref?.();

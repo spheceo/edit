@@ -90,7 +90,7 @@ import * as exportSteps from "./export_steps.ts";
 import * as jobs from "./jobs.ts";
 import * as background from "./background.ts";
 import * as effectCloud from "./effect_cloud.ts";
-import { BUILD, VERSION } from "./version.ts";
+import { BUILD } from "./version.ts";
 import { jsonForSerde } from "./rust.ts";
 import * as remoteSupport from "./remote_support.ts";
 import * as farm from "./farm/routes.ts";
@@ -383,7 +383,7 @@ function health({ app }: Context): Response {
   } catch {
     // A test's stubbed services: nothing of theirs is running.
   }
-  return json({ machine: app.machine, name: "edit", version: VERSION, busy });
+  return json({ machine: app.machine, name: "edit", version: BUILD, busy });
 }
 
 /** The first line `<tool> -version` prints, or null. */

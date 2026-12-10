@@ -66,6 +66,7 @@ test("edit jobs, tasks and machines fit 80 columns", () => {
   const lines = fits(tasksTable([task, { ...task, shortId: "l6ihm", kind: "review", state: "failed", error: "the share's upload stopped: the network went away for too long" }], ROOM));
   expect(lines[1]).toMatch(/^r7gms +agent/u);
   const machine: Machine = {
+    machineId: "m123456789abcdef",
     name: "Siphesihle’s MacBook Air M4", owner: "Sphe", mine: true, status: "up", kind: "mac", build: "nightly-110", platform: "darwin", cores: 10, memoryBytes: 16e9, gpu: null, encoders: ["hw-videotoolbox", "sw-x264"], claude: true, lastSeen: now,
     headroom: { idleSeconds: 600, userActive: false, load: 2.2, trend: "flat", availableBytes: 11e9, memory: "low", power: "battery" },
     footage: { totalBytes: 24e9, projects: [] }, running: [{ shortId: "r7gms", kind: "export", what: "Export", progress: 0.5 }],
@@ -73,6 +74,7 @@ test("edit jobs, tasks and machines fit 80 columns", () => {
   const shown = fits(machinesTable([machine, { ...machine, name: "Siphesihle’s MacBook Air", status: "down" }], ROOM)).join("\n");
   // Two machines whose names differ at their ends stay told apart.
   expect(shown).toContain("Air M4");
+  expect(shown).toContain("m1234567");
   expect(clipMiddle("Siphesihle’s MacBook Air M4", 12)).toBe("Siphes…ir M4");
 });
 

@@ -1,7 +1,7 @@
 // A nightly's notes for the team: two lines at the top of its GitHub
 // pre-release saying what changed since the build before, then every change,
-// grouped by the plan item its message ends by naming ("(Nov 8 audit, item G)")
-// where it names one, each by its first clause. `just nightly`
+// grouped by the plan item its message ends by naming ("(Nov 8 audit, item G)"),
+// or by the issue it ends by naming ("(#127)"), each by its first clause. `just nightly`
 // prints them before it tags; release.yml's prepare writes them as the body.
 //
 //   bun scripts/nightly-notes.ts <previous tag or ""> <ref> [why it was forced]
@@ -24,6 +24,20 @@ export function planItem(subject: string): { plan: string; item: string } | null
   return found === null ? null : { plan: found[1]!.trim(), item: found[2]! };
 }
 
+/** The issue a message ends by naming ("(#127)" or "(#127, #128)"), or null. The first is its group. */
+export function issueRef(subject: string): string | null {
+  const found = /\((?:#\d+(?:,\s*)?)+\)\s*$/.exec(subject);
+  return found === null ? null : (/#\d+/.exec(found[0])?.[0] ?? null);
+}
+
+/** What a commit is grouped under: its plan item when it has one, else its issue. */
+export function groupOf(subject: string): { key: string; strip: RegExp } | null {
+  const plan = planItem(subject);
+  if (plan !== null) return { key: `${plan.plan}, item ${plan.item}`, strip: /\s*\([^()]*item [A-Z]\)\s*$/ };
+  const issue = issueRef(subject);
+  return issue === null ? null : { key: issue, strip: /\s*\((?:#\d+(?:,\s*)?)+\)\s*$/ };
+}
+
 export interface Change {
   subject: string;
 }
@@ -33,15 +47,14 @@ export function notes(previous: string, changes: Change[], forced: string): stri
   const groups = new Map<string, { title: string; clauses: string[] }>();
   const others: string[] = [];
   for (const { subject } of changes) {
-    const found = planItem(subject);
+    const found = groupOf(subject);
     if (found === null) {
       others.push(firstClause(subject));
       continue;
     }
-    const key = `${found.plan}, item ${found.item}`;
-    const group = groups.get(key) ?? { title: key, clauses: [] };
-    group.clauses.push(firstClause(subject.replace(/\s*\([^()]*item [A-Z]\)\s*$/, "")));
-    groups.set(key, group);
+    const group = groups.get(found.key) ?? { title: found.key, clauses: [] };
+    group.clauses.push(firstClause(subject.replace(found.strip, "")));
+    groups.set(found.key, group);
   }
   const since = previous === "" ? "" : ` since ${previous}`;
   const count = `${changes.length} change${changes.length === 1 ? "" : "s"}${since}`;

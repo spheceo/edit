@@ -87,6 +87,25 @@ echo "$("$PREFIX/edit" --version) is in $PREFIX/edit."
 # `edit` on PATH (a link in Homebrew's bin, or ~/.local/bin and one line in the shell's rc), and on Linux Edit in
 # the desktop's apps: Edit keeps both as it starts too (apps/server/src/host.ts `keepOnPath`).
 "$PREFIX/edit" launcher || true
+RESOLVED="$(command -v edit 2>/dev/null || true)"
+# A Homebrew or ~/.local/bin link to this Edit counts as Edit; only another program is a shadow.
+resolve_link() {
+  target="$1"
+  while [ -L "$target" ]; do
+    next="$(readlink "$target")"
+    case "$next" in /*) target="$next" ;; *) target="$(cd "$(dirname "$target")" 2>/dev/null && pwd)/$next" ;; esac
+  done
+  case "$target" in
+    */*) echo "$(cd "$(dirname "$target")" 2>/dev/null && pwd)/$(basename "$target")" ;;
+    *) echo "$target" ;;
+  esac
+}
+if [ -n "$RESOLVED" ] && [ "$(resolve_link "$RESOLVED")" != "$(resolve_link "$PREFIX/edit")" ]; then
+  echo
+  echo "Note: 'edit' currently runs $RESOLVED, not $PREFIX/edit."
+  echo "Put Edit first in PATH in this shell with:  export PATH=\"$PREFIX:\$PATH\""
+  echo "Keep that line in your shell's rc file before other PATH lines (new shells may already have it from the line above)."
+fi
 if [ ! -x "$PREFIX/edit-ffmpeg" ] && ! command -v ffmpeg >/dev/null 2>&1; then
   if [ -n "$LINUX" ]; then echo "Edit needs FFmpeg for importing and export: sudo apt install ffmpeg"; else echo "Edit needs FFmpeg for importing and export: brew install ffmpeg"; fi
 fi

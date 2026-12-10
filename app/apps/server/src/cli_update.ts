@@ -9,8 +9,11 @@
 //   --to <tag>                      that build, older ones too (a way back); a local build takes either
 //   --check [--json]                only what's newest: { current, newest, channel, update }
 //   --restart                       the Edit running now stopped and started again, headless, on the new build
+//   --restart-when-idle             the restart waits until nobody has used the window for 20 minutes
 //
 // A run from source never installs: it would put a build over Bun.
+
+import * as fs from "node:fs";
 
 import { api, checkFlags, find, flags, server, stopServer, target, wantHelp } from "./cli_client.ts";
 import { restartService } from "./host.ts";
@@ -21,7 +24,8 @@ export const USAGE = `usage: edit update [--channel nightly|stable | --to <tag>]
   --channel nightly|stable   install that channel's newest build and remember it
   --to <tag>                 install a specific build (e.g. nightly-110, v0.2.0)
   --check                    only check what's newest (changes nothing)
-  --restart                  restart the running Edit onto the installed build`;
+  --restart                  restart the running Edit onto the installed build
+  --restart-when-idle        install now; restart the running Edit once the window has been idle 20 minutes`;
 
 export async function run(args: string[]): Promise<void> {
   try {
@@ -59,7 +63,7 @@ async function update(args: string[]): Promise<void> {
     console.log(USAGE);
     return;
   }
-  checkFlags(given, ["channel", "to", "check", "restart"], USAGE);
+  checkFlags(given, ["channel", "to", "check", "restart", "restart-when-idle"], USAGE);
   if (given.rest.length > 0) throw new Error(`unexpected argument ${given.rest.join(" ")}\n${USAGE}`);
   const say = (value: unknown, words: string) => console.log(given.json ? JSON.stringify(value, null, 2) : words);
   const { home } = target;
@@ -69,6 +73,8 @@ async function update(args: string[]): Promise<void> {
   const named = asked !== undefined || to !== undefined;
   const check = given.has("check");
   const restart = given.has("restart");
+  const restartWhenIdle = given.has("restart-when-idle");
+  if (restart && restartWhenIdle) throw new Error("--restart or --restart-when-idle: give one of them");
   const installs = compiled() && process.platform !== "win32" && (enabled() || named);
   if (!check && !installs && !restart) {
     console.log(compiled() && process.platform !== "win32" ? `This build of Edit (${BUILD}) doesn't update itself unless told which: edit update --channel nightly (or --to nightly-N).` : `This build of Edit (${BUILD}) doesn't update itself; pull and rebuild.`);
@@ -101,6 +107,25 @@ async function update(args: string[]): Promise<void> {
       words.push(`Edit on :${target.port} started again on ${now.build} (pid ${now.pid})`);
       return say(value, words.join("\n"));
     }
+    // The same when the binary was already installed but the server running is still the build before it.
+    if (restartWhenIdle) {
+      const found = await find(10_000);
+      const running = found.state !== "stopped" && found.state !== "other";
+      const value: Record<string, unknown> = { current: BUILD, newest: release?.tag ?? BUILD, channel, updated: false };
+      const words = [`Edit is up to date (${BUILD}, ${channel} channel)`];
+      if (!running) {
+        words.push("Edit isn't running; it starts on the installed build next time");
+        return say(value, words.join("\n"));
+      }
+      const runningBuild = found.state === "answering" ? found.health.version : null;
+      if (runningBuild === BUILD) words.push(`Edit on :${target.port} is already running ${BUILD}${found.pid === null ? "" : ` (pid ${found.pid})`}`);
+      else {
+        fs.writeFileSync(join(home, "restart-when-idle.json"), JSON.stringify({ at: Date.now() }));
+        value.restart_when_idle = true;
+        words.push(`Edit on :${target.port} starts again on ${BUILD} once its window has been idle for 20 minutes and nothing is running`);
+      }
+      return say(value, words.join("\n"));
+    }
     return say({ current: BUILD, newest: release?.tag ?? null, channel, updated: false }, `Edit is up to date (${BUILD}, ${channel} channel)`);
   }
   if (!given.json) process.stderr.write(`edit: installing ${release.tag} over ${BUILD}…\n`);
@@ -117,6 +142,10 @@ async function update(args: string[]): Promise<void> {
     } else {
       words.push("Edit wasn't running (edit start starts it)");
     }
+  } else if (restartWhenIdle) {
+    fs.writeFileSync(join(home, "restart-when-idle.json"), JSON.stringify({ at: Date.now() }));
+    value.restart_when_idle = true;
+    words.push(running ? `Edit on :${target.port} starts again on the new build once its window has been idle for 20 minutes and nothing is running` : "Edit isn't running; the update is installed and starts normally next time");
   } else if (running) {
     words.push(`The Edit running on :${target.port} is still on its old build until it starts again: edit update --restart, or edit stop then edit start`);
   }

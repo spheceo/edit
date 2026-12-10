@@ -558,13 +558,17 @@ export function keepOnPath(program = fs.realpathSync(process.execPath), env: Rec
   const onPath = (env.PATH ?? "").split(":").filter((dir) => dir !== "");
   // Homebrew's bin is on every Mac shell that has Homebrew, and its own user's to write: no admin prompt.
   const brew = platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"].filter((dir) => fs.existsSync(dir)) : [];
-  for (const dir of [...onPath, ...brew]) {
-    try {
-      if (fs.realpathSync(join(dir, "edit")) === program) return null;
-    } catch {
-      // No edit there.
+  const firstEdit = () => {
+    for (const dir of onPath) {
+      const at = join(dir, "edit");
+      try {
+        if (fs.existsSync(at)) return { at, real: fs.realpathSync(at) };
+      } catch {
+        // A link to nothing: the shell tries the next folder too.
+      }
     }
-  }
+    return null;
+  };
   for (const dir of brew) if (writable(dir) && linkInto(dir, program) !== null) return `linked ${join(dir, "edit")}`;
   const local = join(userHome, ".local", "bin");
   const done: string[] = [];
@@ -574,7 +578,11 @@ export function keepOnPath(program = fs.realpathSync(process.execPath), env: Rec
     if (linked === null) return null;
     if (linked === "linked") done.push(`linked ${join(local, "edit")}`);
   }
-  if (!onPath.includes(local)) {
+  // Arch and Omarchy carry vi's `ex` as /usr/bin/edit. When that (or anything else) wins, being on PATH
+  // already isn't enough: the rc line must put ~/.local/bin first, and the person is told what still wins here (#140).
+  const winner = firstEdit();
+  const shadowed = winner !== null && winner.real !== program;
+  if (!onPath.includes(local) || shadowed) {
     const { file, line } = pathLine(shell, local, userHome, platform);
     let text = "";
     try {
@@ -587,6 +595,9 @@ export function keepOnPath(program = fs.realpathSync(process.execPath), env: Rec
       fs.appendFileSync(file, `${text === "" || text.endsWith("\n") ? "" : "\n"}${line}`);
       done.push(`put ${local} on PATH in ${file}`);
     }
+    if (shadowed) done.push(`${winner!.at} still runs instead in this terminal; new shells put ${local} first, or run: export PATH="${local}:$PATH"`);
+  } else if (winner !== null && winner.real === program) {
+    return done.length === 0 ? null : done.join("; ");
   }
   return done.length === 0 ? null : done.join("; ");
 }

@@ -25,6 +25,7 @@
 //   lessons add "<lesson>" --channel <name|key> [--name <slug>] [--note "…"] [--reason "…"] [--for group|channel]
 //                         a lesson kept in the channel's edit style without JSON or a project (#188); unnamed,
 //                         its first few words become its name
+//   channels                 every channel: key, name, handle, group, state
 //   channel <name|key>    its settings as its page has them: narration, style, group, watermark, board, lanes, add-ons
 //   remember <project> <name> "<lesson>" | --old "<words>" --new "<words>"  --reason "<their words>" [--dry-run]
 //                         a lesson kept in the project's channel's edit style, or one's words changed: the edit agent's
@@ -51,6 +52,7 @@ const LESSONS_USAGE = `usage: edit lessons <channel|project> [<name>] [--json]
        edit lessons check <project> [--since 7d] [--json]
        edit lessons check --channel <name|key> [--json]
        edit lessons add "<lesson>" --channel <name|key> [--name <slug>] [--note "…"] [--reason "…"] [--for group|channel] [--json]`;
+const CHANNELS_USAGE = "usage: edit channels [--json]";
 const CHANNEL_USAGE = `usage: edit channel <name|key> [--open] [--json]
        edit channel <name|key> watermark <file> [--opacity 0.02..1] [--size 0.03..0.5] [--speed 0..0.5] [--still|--moving] [--reset-look] [--preview] [--project <id>] [--at <time>] [-o <file>] [--open] [--json]
        edit channel <name|key> watermark preview [--file <path>] [--project <id>] [--at <time>] [--opacity …] [--size …] [--speed …] [--still|--moving] [-o <file>] [--max-size <px>] [--open] [--json]
@@ -74,6 +76,10 @@ export async function run(args: string[]): Promise<void> {
   if (command === "chat") {
     checkFlags(given, ["user", "teaching", "since", "last", "n"], CHAT_USAGE);
     return chat(given);
+  }
+  if (command === "channels") {
+    checkFlags(given, [], CHANNELS_USAGE);
+    return listChannels(given);
   }
   if (command === "lessons") {
     if (given.rest[0] === "check") {
@@ -587,6 +593,25 @@ export function channelText(page: ChannelPage, names: ReadonlyMap<string, string
     .split("\n")
     .slice(1)
     .join("\n");
+}
+
+/** Every channel, active first: the list `edit channel <name>` chooses from. */
+export function channelsTable(list: readonly ChannelRow[], room = width()): string {
+  if (list.length === 0) return "No channels yet";
+  const rows = list.map((one) => ({
+    key: one.key,
+    name: one.title,
+    handle: one.handle === null ? "" : `@${one.handle}`,
+    group: one.group ?? "",
+    state: one.archived ? "put away" : "active",
+  }));
+  rows.sort((a, b) => Number(a.state !== "active") - Number(b.state !== "active") || a.name.localeCompare(b.name));
+  return table(rows, ["key", "name", "handle", "group", "state"], ["name", "handle", "group"], room);
+}
+
+async function listChannels(given: Flags): Promise<void> {
+  const list = await channels();
+  print(given, list, () => channelsTable(list));
 }
 
 async function channel(given: Flags): Promise<void> {

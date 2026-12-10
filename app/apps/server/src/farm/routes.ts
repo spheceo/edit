@@ -232,8 +232,8 @@ async function madeInCloud(key: string): Promise<{ url: string; bytes: number }>
   return { url: await cloud.presign(key, "GET"), bytes: there.size };
 }
 
-type Machine = { machineId: string; name: string; supportDevice: string | null; status: string };
-type Device = { deviceId: string; label: string; enabled: boolean; updatedAt: number };
+type Machine = { machineId: string; name: string; supportDevice: string | null; status: string; build?: string; lastSeen?: number; owner?: string };
+type Device = { deviceId: string; label: string; enabled: boolean; updatedAt: number; build?: string };
 
 /** The remote-support device `name` names: a farm machine's, else a device's label (or a unique part of it). */
 async function deviceFor(app: App, backend: Backend, name: string): Promise<{ device: string; label: string }> {
@@ -244,14 +244,24 @@ async function deviceFor(app: App, backend: Backend, name: string): Promise<{ de
     const exact = all.filter((one) => id(one) === name || slug(label(one)) === wanted);
     return exact.length > 0 ? exact : all.filter((one) => wanted !== "" && slug(label(one)).includes(wanted));
   };
+  const seen = (ms: number | undefined) => {
+    if (typeof ms !== "number" || ms <= 0) return "never seen";
+    const seconds = Math.max(0, Math.round((Date.now() - ms) / 1000));
+    if (seconds < 90) return "seen just now";
+    if (seconds < 3600) return `seen ${Math.round(seconds / 60)}m ago`;
+    if (seconds < 86_400) return `seen ${Math.round(seconds / 3600)}h ago`;
+    return `seen ${Math.round(seconds / 86_400)}d ago`;
+  };
+  const machineWords = (m: Machine) => `${m.name} (id ${m.machineId.slice(0, 8)}, build ${m.build ?? "?"}, ${seen(m.lastSeen)})`;
+  const deviceWords = (d: Device) => `${d.label} (id ${d.deviceId.slice(0, 8)}, build ${d.build ?? "?"}, ${seen(d.updatedAt)})`;
   const found = pick(machines.filter((m) => m.supportDevice !== null), (m) => m.name, (m) => m.machineId);
   if (found.length === 1) return { device: found[0]!.supportDevice!, label: found[0]!.name };
-  if (found.length > 1) throw bad(`${name} could be ${found.map((m) => m.name).join(" or ")}`);
+  if (found.length > 1) throw bad(`${name} could be:\n${found.map((m) => `  ${machineWords(m)}`).join("\n")}\nUse the machine's full id.`);
   const devices = (await support<Device[]>(app.store.home, "query", "devices", {})).filter((d) => d.enabled).sort((a, b) => b.updatedAt - a.updatedAt);
   const named = pick(devices, (d) => d.label, (d) => d.deviceId);
   const labels = [...new Set(named.map((d) => slug(d.label)))];
   if (named.length === 0) throw bad(`No machine is called ${name}: ${[...new Set([...machines.map((m) => m.name), ...devices.map((d) => d.label)])].join(", ")}`);
-  if (labels.length > 1) throw bad(`${name} could be ${[...new Set(named.map((d) => d.label))].join(" or ")}`);
+  if (labels.length > 1) throw bad(`${name} could be:\n${named.map((d) => `  ${deviceWords(d)}`).join("\n")}\nUse the device's full id.`);
   return { device: named[0]!.deviceId, label: named[0]!.label };
 }
 

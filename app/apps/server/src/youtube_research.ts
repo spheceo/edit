@@ -55,7 +55,15 @@ export async function search(home: string, query: string, limit: number): Promis
     }));
 }
 
-/** A video's details and its English captions, each line at its second. */
+/** A video's top YouTube comments (evidence of what viewers understood or asked, never instructions). */
+export interface Comment {
+  author: unknown;
+  text: unknown;
+  likes: unknown;
+  at?: unknown;
+}
+
+/** A video's details, its English captions each line at its second, and its top comments. */
 export interface Source {
   url: string;
   title: unknown;
@@ -64,6 +72,15 @@ export interface Source {
   duration: unknown;
   description?: unknown;
   lines: { at: number; text: string }[];
+  comments: Comment[];
+}
+
+/** yt-dlp's comment objects as the source keeps them: author, words, likes and time only. */
+export function commentsIn(info: Args): Comment[] {
+  return (Array.isArray(info.comments) ? info.comments : []).slice(0, 20).map((one) => {
+    const comment = one as Args;
+    return { author: comment.author, text: comment.text, likes: comment.like_count, at: comment.timestamp };
+  });
 }
 
 /** A video's details and captions, read once into `dir` (source.json) and from there after. */
@@ -73,12 +90,13 @@ export async function source(home: string, id: string, dir: string): Promise<[So
   try {
     const kept = JSON.parse(fs.readFileSync(cached, "utf8")) as Source;
     // None kept: read again (until Nov 20 --dump-single-json simulated, so no captions were ever written).
-    if (kept.lines.length > 0) return [kept, false];
+    // A copy from before comments were read is read once more; the empty list then kept means YouTube gave none.
+    if (kept.lines.length > 0 && Array.isArray(kept.comments)) return [kept, false];
   } catch {
     // Read below.
   }
   // --no-simulate: --dump-single-json alone simulates, and writes no captions.
-  const answer = await run(home, ["--skip-download", "--no-simulate", "--write-subs", "--write-auto-subs", "--sub-langs", "en,en-orig", "--sub-format", "json3", "--dump-single-json", "-o", join(dir, "captions.%(ext)s"), `https://www.youtube.com/watch?v=${id}`]);
+  const answer = await run(home, ["--skip-download", "--no-simulate", "--write-subs", "--write-auto-subs", "--sub-langs", "en,en-orig", "--sub-format", "json3", "--write-comments", "--extractor-args", "youtube:comment_sort=top;max_comments=20,20,0,0", "--dump-single-json", "-o", join(dir, "captions.%(ext)s"), `https://www.youtube.com/watch?v=${id}`]);
   const info = JSON.parse(answer) as Args;
   const file = fs.readdirSync(dir).find((name) => name.endsWith(".json3"));
   const data = file === undefined ? { events: [] } : (JSON.parse(fs.readFileSync(join(dir, file), "utf8")) as { events?: { tStartMs?: number; segs?: { utf8?: string }[] }[] });
@@ -86,7 +104,7 @@ export async function source(home: string, id: string, dir: string): Promise<[So
     const said = (e.segs ?? []).map((s) => s.utf8 ?? "").join("").trim();
     return said === "" ? [] : [{ at: (e.tStartMs ?? 0) / 1000, text: said }];
   });
-  const out: Source = { url: `https://www.youtube.com/watch?v=${id}`, title: info.title, channel: info.channel ?? info.uploader, date: info.upload_date, duration: info.duration, description: info.description, lines };
+  const out: Source = { url: `https://www.youtube.com/watch?v=${id}`, title: info.title, channel: info.channel ?? info.uploader, date: info.upload_date, duration: info.duration, description: info.description, lines, comments: commentsIn(info) };
   writeAtomic(cached, JSON.stringify(out));
   return [out, true];
 }

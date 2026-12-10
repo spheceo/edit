@@ -13,6 +13,7 @@ import { respond } from "../src/http/server.ts";
 import { useNative, wrap, type ExportJob, type Native } from "../src/native/index.ts";
 import { createStub } from "../src/native/stub.ts";
 import { buildRouter, fileStamp, reserveUpload } from "../src/routes.ts";
+import { BUILD } from "../src/version.ts";
 import { refusal } from "../src/folders.ts";
 import { bindAddresses, parseSocketAddr, showAddress } from "../src/serve.ts";
 import { defaultExportPath } from "../src/export_folder.ts";
@@ -63,7 +64,7 @@ test("health answers from memory alone: it never reads the job table, so startup
   try {
     const answer = await client(app).send("/api/health");
     expect(answer.status).toBe(200);
-    expect(await answer.json()).toEqual({ machine: app.machine, name: "edit", version: expect.any(String), busy: [] });
+    expect(await answer.json()).toEqual({ machine: app.machine, name: "edit", version: BUILD, busy: [] });
     expect(listed).not.toHaveBeenCalled();
   } finally {
     listed.mockRestore();
@@ -75,7 +76,7 @@ test("projects: create, read, replace with a stale rev, delete; refusals worded"
   const { app, cleanup } = fixtureHome("server-projects");
   try {
     const { send, jsonBody } = client(app);
-    expect(await (await send("/api/health")).json()).toEqual({ machine: app.machine, name: "edit", version: expect.any(String), busy: [] });
+    expect(await (await send("/api/health")).json()).toEqual({ machine: app.machine, name: "edit", version: BUILD, busy: [] });
     const made = await send("/api/projects", jsonBody("POST", { name: "  Teen  ", width: 1080, height: 1920 }));
     const { rev, project } = (await made.json()) as { rev: number; project: { id: string; name: string; settings: unknown } };
     expect([rev, project.name, project.settings]).toEqual([1, "Teen", { width: 1080, height: 1920, fps: 30 }]);

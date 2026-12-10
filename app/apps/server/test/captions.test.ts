@@ -620,7 +620,9 @@ test("track_region, transcribe, find_in_footage and the routes answer", async ()
       untranscribed_media: [],
     });
     expect((await call(app, "find_in_footage", { project_id: id, phrases: [] })).text).toBe("give 1 to 60 phrases");
-    expect((await call(app, "find_in_footage", { project_id: id })).text).toBe("phrases: invalid type: null, expected a sequence");
+    const one = await call(app, "find_in_footage", { project_id: id, query: "stop moving" });
+    expect(JSON.parse(one.text)).toEqual(JSON.parse(found.text));
+    expect((await call(app, "find_in_footage", { project_id: id })).text).toBe("give phrases (a list of phrases) or query (one phrase); phrases: invalid type: null, expected a sequence");
 
     const router = baseRouter();
     routes(router);

@@ -978,14 +978,16 @@
           },
           "type": "array"
         },
+        "query": {
+          "description": "One phrase, instead of phrases.",
+          "type": "string"
+        },
         "project_id": {
           "description": "Defaults to the project open in the UI.",
           "type": "string"
         }
       },
-      "required": [
-        "phrases"
-      ],
+      "required": [],
       "type": "object"
     },
     "name": "find_in_footage"
@@ -1440,6 +1442,32 @@
       "type": "object"
     },
     "name": "read_review"
+  },
+  {
+    "name": "read_render_log",
+    "description": "This Mac's render/effects log lines for this project or one effect: WebKit/Chrome failures, missing fonts, encode failures, retries, upload trouble. Read these before reporting or working around a render failure. Newest relevant lines, default last 2h and at most 80.",
+    "inputSchema": {
+      "properties": {
+        "effect": {
+          "description": "One effect's name. Default: this project's render lines.",
+          "type": "string"
+        },
+        "since": {
+          "description": "How far back: 30m, 2h, 1d (default 2h).",
+          "type": "string"
+        },
+        "lines": {
+          "description": "At most this many lines, up to 200 (default 80).",
+          "type": "integer"
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    }
   },
   {
     "name": "report_problem",

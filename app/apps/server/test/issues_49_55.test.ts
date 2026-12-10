@@ -79,7 +79,7 @@ describe("#49 --help, unknown flags, status memory, cache clean, and launchd res
     expect(parsed.names).toEqual(["--channel", "--bogus"]);
     expect(wantHelp(flags(["--help"]))).toBe(true);
     expect(wantHelp(flags(["-h"]))).toBe(true);
-    expect(() => checkFlags(parsed, ["channel", "to", "check", "restart"], "usage: edit update")).toThrow(/unknown flag --bogus/u);
+    expect(() => checkFlags(parsed, ["channel", "to", "check", "restart", "restart-when-idle"], "usage: edit update")).toThrow(/unknown flag --bogus/u);
     expect(() => checkFlags(flags(["--channel", "nightly", "--json", "--port", "7700"]), ["channel"], "usage")).not.toThrow();
   });
 

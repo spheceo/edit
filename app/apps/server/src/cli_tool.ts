@@ -8,7 +8,7 @@
 //   tool --list              every tool and what it does (from this build's own list: no server needed), and the
 //                            commands that read what the teaching tools keep (edit chat, edit lessons, edit channel)
 //   tool <name> --help       its arguments, and an example call
-//   tool <name> ['<json>']   a call; `--project <id>` pins it to a project. A picture it answers is a file: the one
+//   tool <name> ['<json>'|@file|-]   a call; `--project <id>` pins it to a project. A picture it answers is a file: the one
 //                            the server keeps for the agent (`<home>/cache/tool-pictures/…`), or `-o`'s (a file, or
 //                            a folder to put each in)
 //   frame <id> <time>        one frame as it exports (render_frame): 12.5 (seconds), 1:02.5, or 300f (a frame)
@@ -154,8 +154,9 @@ async function tool(given: Flags): Promise<void> {
   checkFlags(given, ["project", "o", "out"], TOOL_USAGE);
   let args: Record<string, unknown> = {};
   if (json !== undefined) {
+    const text = json === "-" ? await Bun.stdin.text() : json.startsWith("@") ? fs.readFileSync(json.slice(1), "utf8") : json;
     try {
-      args = JSON.parse(json) as Record<string, unknown>;
+      args = JSON.parse(text) as Record<string, unknown>;
     } catch (error) {
       throw new Error(`the tool's arguments aren't JSON: ${error instanceof Error ? error.message : String(error)}${one === undefined ? "" : `\n\n${helpOf(one)}`}`);
     }
@@ -348,7 +349,24 @@ async function call(given: Flags, name: string, args: Record<string, unknown>, p
   // A refusal's words as `error` too, so a script reads it without looking for it (a batch's: its summary, #109).
   const refusal = result.isError === true ? ((result.content ?? []).filter((part) => part.type === "text").at(-1)?.text ?? `${name} failed`) : null;
   if (given.json) console.log(JSON.stringify({ ...result, content: parts, ...(refusal === null ? {} : { error: refusal }) }, null, 2));
-  else console.log(parts.map((part) => (part.type === "text" ? (part.text ?? "") : part.type === "image" ? (part as { file: string }).file : `[${part.type}]`)).join("\n"));
+  else {
+    // The server appends agent_running as its own JSON text part for outside clients. That's a warning about
+    // the project, not the tool's answer: keep stdout to the answer itself and say the warning on stderr.
+    const rows = parts.map((part) => (part.type === "text" ? (part.text ?? "") : part.type === "image" ? (part as { file: string }).file : `[${part.type}]`));
+    const kept = rows.filter((row) => {
+      try {
+        const value = JSON.parse(row) as { agent_running?: { since?: unknown; why?: unknown } };
+        if (value.agent_running !== undefined && Object.keys(value).length === 1) {
+          console.error(`edit: Edit's own agent is running on this project (${value.agent_running.why ?? "a turn"}, since ${value.agent_running.since ?? "?"})`);
+          return false;
+        }
+      } catch {
+        // The tool's own words.
+      }
+      return true;
+    });
+    console.log(kept.join("\n"));
+  }
   if (result.isError === true) process.exit(1);
 }
 

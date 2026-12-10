@@ -135,14 +135,57 @@ fn remember(key: String, blocks: Arc<Blocks>) {
     }
 }
 
-/// Makes the analyses of several files at once (a few at a time), so a
+/// The computer's whole memory, where the OS says it; None where neither call exists.
+fn total_memory_bytes() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut bytes: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let answer = unsafe {
+            libc::sysctlbyname(
+                b"hw.memsize\0".as_ptr().cast(),
+                (&mut bytes as *mut u64).cast::<libc::c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        return (answer == 0).then_some(bytes as usize);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::sysinfo>::uninit();
+        let answer = unsafe { libc::sysinfo(info.as_mut_ptr()) };
+        if answer != 0 {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        return Some((info.totalram as usize).saturating_mul(info.mem_unit as usize));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// The most decodes side by side. Each decode's memory is the file's own, outside this cache's small cap:
+/// on an 8 GB Mac three at once ended in `Cannot allocate memory` (#178), so small machines measure one at a time.
+fn workers_wanted(files: usize, memory: Option<usize>) -> usize {
+    const GB: usize = 1 << 30;
+    let most = match memory {
+        Some(bytes) if bytes <= 10 * GB => 1,
+        Some(bytes) if bytes <= 18 * GB => 2,
+        _ => 3,
+    };
+    files.clamp(1, most)
+}
+
+/// Makes the analyses of several files at once (a few at a time, one on a small machine), so a
 /// measurement across a timeline isn't one decode after another.
 pub fn prepare(paths: &[PathBuf]) {
     let mut paths: Vec<&PathBuf> = paths.iter().collect();
     paths.sort();
     paths.dedup();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let workers = paths.len().clamp(1, 3);
+    let workers = workers_wanted(paths.len(), total_memory_bytes());
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
@@ -590,6 +633,14 @@ fn write(file: &Path, blocks: &Blocks) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loudness_workers_are_capped_on_small_machines() {
+        assert_eq!(workers_wanted(8, Some(8 << 30)), 1);
+        assert_eq!(workers_wanted(8, Some(16 << 30)), 2);
+        assert_eq!(workers_wanted(8, Some(32 << 30)), 3);
+        assert_eq!(workers_wanted(1, Some(32 << 30)), 1);
+    }
+
     use super::*;
 
     #[test]

@@ -40,6 +40,7 @@ interface ScriptDetail {
   status: string;
   stage?: string | null;
   revision: number;
+  durationMs?: number;
   review?: { url: string; version: number; sharedAt?: number } | null;
   proposals?: Proposal[];
   clips?: { id: string; kind?: string; narration?: string }[];
@@ -122,7 +123,7 @@ export function scriptDetailText(script: ScriptDetail, build: BuildInfo | null, 
   const lines = [
     `${script.title} · ${short} · ${script.id}`,
     // Its channel by name with its id (#64), as edit project says it.
-    `Channel ${channelWords(script.channel, channels)} · status ${script.status}${script.stage ? ` (${script.stage})` : ""} · rev ${script.revision}`,
+    `Channel ${channelWords(script.channel, channels)} · status ${script.status}${script.stage ? ` (${script.stage})` : ""} · rev ${script.revision}${script.durationMs === undefined ? "" : ` · footage ${clock(script.durationMs)}`}`,
   ];
   if (script.review) lines.push(`Review: ${script.review.url} (v${script.review.version})`);
   else lines.push("Review: not shared yet (edit script share)");

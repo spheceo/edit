@@ -416,6 +416,12 @@ function pendingGraphics(app: App, project: string): effects.GraphicsWait | null
   }
 }
 
+/** Effect names in a wait's line: a few in full, then a count instead of a line of dozens (#177). */
+export function effectNames(names: readonly string[]): string {
+  if (names.length <= 5) return names.join(", ");
+  return `${names.slice(0, 3).join(", ")} and ${names.length - 3} more (${names.length} effects)`;
+}
+
 /** One project's effect renders as a wait reads them (`render`): all of them, or one by name. */
 function renderProject(app: App, project: string, effect: string | undefined, start = true): Outcome {
   const all = effects.renderStates(app, project);
@@ -430,19 +436,19 @@ function renderProject(app: App, project: string, effect: string | undefined, st
     // would use is current already.
     const active = mine.filter((one) => one.state !== null && !one.state.startsWith("its render failed") && !one.state.startsWith("not made yet"));
     if (active.length > 0) {
-      return { state: "pending", line: effects.renderingLine(project, new Set(active.map((one) => one.name))) ?? `${active.map((one) => one.name).join(", ")} rendering again`, data: { count: active.length } };
+      return { state: "pending", line: effects.renderingLine(project, new Set(active.map((one) => one.name))) ?? `${effectNames(active.map((one) => one.name))} rendering again`, data: { count: active.length } };
     }
     const notes = mine.flatMap((one) => (one.note === undefined ? [] : [`${one.name}: ${one.note}`]));
     return {
       state: "done",
-      line: `${mine.map((one) => one.name).join(", ")} rendered: what plays and exports is current${notes.length === 0 ? "" : ` (${notes.join("; ")})`}`,
+      line: `${effectNames(mine.map((one) => one.name))} rendered: what plays and exports is current${notes.length === 0 ? "" : ` (${notes.join("; ")})`}`,
       data: { effects: mine.map((one) => one.name), ...(notes.length === 0 ? {} : { notes }) },
     };
   }
   const waiting = mine.filter((one) => !one.fresh);
   // Start any waiting renders that aren't currently queued/running so `edit wait render` never sits idle (#53).
   if (start && waiting.some((one) => one.state === null)) effects.ensureRendering(app, project, effect);
-  return { state: "pending", line: effects.renderingLine(project, new Set(waiting.map((one) => one.name))) ?? `${waiting.map((one) => one.name).join(", ")} waiting to render`, data: { count: waiting.length } };
+  return { state: "pending", line: effects.renderingLine(project, new Set(waiting.map((one) => one.name))) ?? `${effectNames(waiting.map((one) => one.name))} waiting to render`, data: { count: waiting.length } };
 }
 
 /** How far back a project's last change makes it worth scanning for stale effects; older projects with no render in flight aren't walked. */

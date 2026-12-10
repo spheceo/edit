@@ -14,9 +14,11 @@ import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
 import { registerTool, text, type ToolCall } from "./mcp/registry.ts";
 import { join } from "./paths.ts";
+import * as logRead from "./log_read.ts";
 import * as problemReports from "./problem_reports.ts";
 import * as remote from "./remote_actions.ts";
 import { THIS_MACHINE } from "./machine.ts";
+import { breather } from "./thread.ts";
 
 /** What one report says, and why not when it can't. */
 export function problemFrom(args: Record<string, unknown>): { tool: string; error: string; asked: string; instead: string; note: string } | string {
@@ -34,6 +36,28 @@ const filed = new Map<string, string>();
 function today(): string {
   return new Date().toISOString().slice(0, 10);
 }
+
+
+const ESCAPE = /[.*+?^${}()|[\]\\]/gu;
+
+/** read_render_log: the effects/render log lines the agent otherwise has to ask a person for (#188). */
+registerTool("read_render_log", async ({ app, args, projectId }: ToolCall) => {
+  const effect = typeof args.effect === "string" && args.effect.trim() !== "" ? args.effect.trim() : null;
+  const since = typeof args.since === "string" ? logRead.duration(args.since) : null;
+  if (typeof args.since === "string" && since === null) throw new Error(`since: a time like 30m, 2h or 1d, not "${args.since}"`);
+  const limit = typeof args.lines === "number" && Number.isFinite(args.lines) ? Math.max(1, Math.min(200, Math.floor(args.lines))) : 80;
+  const project = app.store.get(projectId)?.project;
+  const names = [...new Set([projectId, ...(typeof project?.name === "string" ? [project.name] : [])])].map((one) => one.replace(ESCAPE, "\\$&"));
+  const grep = effect === null ? names.join("|") : effect.replace(ESCAPE, "\\$&");
+  const picked = await logRead.logs(app.store.home, {
+    from: Date.now() - (since ?? 2 * 3_600_000),
+    area: "effects,render",
+    grep,
+    limit,
+  }, breather());
+  if (picked.lines.length === 0) return text(`no render log lines${effect === null ? "" : ` for ${effect}`} in the last ${since === null ? "2h" : args.since} (areas effects/render)`);
+  return text(`${picked.matched} render log line${picked.matched === 1 ? "" : "s"}${effect === null ? "" : ` matching ${effect}`}; the last ${picked.lines.length}:\n${picked.lines.join("\n")}`);
+});
 
 registerTool("report_problem", async ({ app, args, projectId }: ToolCall) => {
   const given = problemFrom(args);

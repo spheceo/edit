@@ -12,7 +12,7 @@
 //                                          an export waited for lands in --out (implies --wait), a bar showing how far
 //                                          it is; made on another machine, it's fetched from the cloud here (into a
 //                                          fresh temp folder without --out)
-//   edit do <id> "<instruction>" [--budget <usd>] [--model <name>] [--effort <level>] [--on <machine> | --anywhere] [--wait] [--notify] [--hold-narration]
+//   edit do <id> "<instruction>"|@file|- [--budget <usd>] [--model <name>] [--effort <level>] [--on <machine> | --anywhere] [--wait] [--notify] [--hold-narration]
 //   edit tasks [-f] [--all]                the queue (yours; everyone's for an admin with --all), live with -f
 //   edit task <id> [logs [-f]|cancel|retry|move <machine>]
 //   edit machines                          load, idle, power, encoders, footage held, build, what runs, up or down
@@ -60,6 +60,7 @@ export type Task = {
   turn?: { model: string | null; effort: string | null; budget_usd: number | null; spent_usd: number | null };
 };
 export type Machine = {
+  machineId: string;
   name: string;
   owner: string;
   mine: boolean;
@@ -133,6 +134,7 @@ export function machineRows(machines: Machine[]): Record<string, unknown>[] {
   return machines.map((m) => {
     const room = m.headroom;
     return {
+      id: m.machineId.slice(0, 8),
       machine: `${m.name}${m.mine ? "" : ` (${m.owner})`}`,
       state: m.status,
       load: room === null ? "" : `${room.load.toFixed(1)}/${m.cores} ${room.trend}`,
@@ -151,7 +153,7 @@ export function machineRows(machines: Machine[]): Record<string, unknown>[] {
 /** `edit machines`: a line each; what each runs and its name cut first, its encoders, build, power and load left out before wrapping. */
 export function machinesTable(machines: Machine[], room = width()): string {
   if (machines.length === 0) return "No machines yet: a signed-in, installed Edit joins by itself.";
-  return table(machineRows(machines), ["machine", "state", "load", "idle", "memory", "power", "encoders", "footage", "build", "running", "seen"], ["machine", "running", "memory"], room, ["encoders", "build", "power", "load", "footage", "seen", "running"], ["machine"]);
+  return table(machineRows(machines), ["id", "machine", "state", "load", "idle", "memory", "power", "encoders", "footage", "build", "running", "seen"], ["machine", "running", "memory"], room, ["encoders", "build", "power", "load", "footage", "seen", "running"], ["machine"]);
 }
 
 function print(json: boolean, value: unknown, human: () => string): void {
@@ -265,7 +267,7 @@ export function turnFlags(given: { get(name: string): string | undefined; has?(n
 
 const FARM_USAGE: Record<string, string> = {
   export: "usage: edit export <project> [<project2> …] [--review [--into <review link or id>]] [--to <drive folder> [--replace]] [--on <machine> | --anywhere] [--wait[=review|full]] [--out <dir>] [--notify] [--json]",
-  do: 'usage: edit do <project> "<instruction>" [--budget <usd>] [--model <name>] [--effort low|medium|high|xhigh|max] [--on <machine> | --anywhere] [--wait] [--notify] [--hold-narration] [--json]',
+  do: 'usage: edit do <project> "<instruction>"|@file|- [--budget <usd>] [--model <name>] [--effort low|medium|high|xhigh|max] [--on <machine> | --anywhere] [--wait] [--notify] [--hold-narration] [--json]',
   tasks: "usage: edit tasks [-f|--follow] [--all] [--json]",
   task: "usage: edit task <id> [logs [-f]|cancel|retry|move <machine>] [--json]",
   machines: "usage: edit machines [--json]",
@@ -314,7 +316,9 @@ export async function run(args: string[]): Promise<void> {
           const found = await resolveProject(words[0]);
           await api("POST", `/api/projects/${encodeURIComponent(found.id)}/narration-hold`, { hold: true });
         }
-        await create("agent", words[0], words.slice(1).join(" "), given.get("on"), waitOf("agent", given), given.json, turnFlags(given), given.has("notify"), given.has("anywhere"));
+        const said = words.slice(1).join(" ");
+        const instruction = said === "-" ? await Bun.stdin.text() : words.length === 2 && said.startsWith("@") ? fs.readFileSync(said.slice(1), "utf8") : said;
+        await create("agent", words[0], instruction, given.get("on"), waitOf("agent", given), given.json, turnFlags(given), given.has("notify"), given.has("anywhere"));
         return;
       }
       case "tasks": {

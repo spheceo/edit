@@ -65,8 +65,9 @@ function unexpected(value: unknown): string {
 
 registerTool("find_in_footage", ({ app, args, projectId }) => {
   const project = liveProject(app, projectId);
-  const given = args.phrases;
-  if (!Array.isArray(given)) throw new Error(`phrases: invalid type: ${unexpected(given)}, expected a sequence`);
+  const query = typeof args.query === "string" && args.query.trim() !== "" ? [args.query] : null;
+  const given = args.phrases ?? query;
+  if (!Array.isArray(given)) throw new Error(`give phrases (a list of phrases) or query (one phrase); phrases: invalid type: ${unexpected(args.phrases)}, expected a sequence`);
   const phrases = given.map((phrase) => {
     if (typeof phrase !== "string") throw new Error(`phrases: invalid type: ${unexpected(phrase)}, expected a string`);
     return phrase;

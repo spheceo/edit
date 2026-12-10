@@ -101,15 +101,51 @@ function visibleMachines(ctx: Ctx, who: Who): Machine[] {
   return ctx.db.index(MACHINES, "by_owner", { eq: [who.subject], take: 200 });
 }
 
+/** When a machine was last seen, in a word; stable enough for an error a person can compare with `edit machines`. */
+function seenWord(ms: unknown, now: number): string {
+  if (typeof ms !== "number" || ms <= 0) return "never seen";
+  const seconds = Math.max(0, Math.round((now - ms) / 1000));
+  if (seconds < 90) return "seen just now";
+  if (seconds < 3600) return `seen ${Math.round(seconds / 60)}m ago`;
+  if (seconds < 86_400) return `seen ${Math.round(seconds / 3600)}h ago`;
+  return `seen ${Math.round(seconds / 86_400)}d ago`;
+}
+
+/** A machine in an error with what tells same-named ones apart: short id, owner, build and when it last answered. */
+function machineWords(m: Machine, now: number): string {
+  const id = String(m.machineId ?? "");
+  const owner = typeof m.ownerName === "string" && m.ownerName !== "" ? m.ownerName : String(m.owner ?? "");
+  return `${shown(m)} (id ${id.slice(0, 8)}, ${owner}, build ${String(m.build ?? "?")}, ${seenWord(m.lastSeen, now)})`;
+}
+
+/** Every machine whose id or name matches `ref`, exact matches before parts of a name. */
+function machineMatches(machines: Machine[], ref: string): Machine[] {
+  const wanted = slug(ref);
+  const exact = machines.filter((m) => m.machineId === ref || slug(shown(m)) === wanted || slug(m.label as string) === wanted);
+  return exact.length > 0 ? exact : machines.filter((m) => wanted !== "" && (slug(shown(m)).includes(wanted) || (m.machineId as string).startsWith(ref)));
+}
+
 /** A machine by its id, its name, or a part of its name that names one alone. */
 function findMachine(ctx: Ctx, who: Who, ref: string, ownOnly: boolean): Machine {
-  const all = visibleMachines(ctx, who).filter((m) => !ownOnly || m.owner === who.subject);
-  const wanted = slug(ref);
-  const exact = all.filter((m) => m.machineId === ref || slug(shown(m)) === wanted || slug(m.label as string) === wanted);
-  const found = exact.length > 0 ? exact : all.filter((m) => wanted !== "" && (slug(shown(m)).includes(wanted) || (m.machineId as string).startsWith(ref)));
+  const visible = visibleMachines(ctx, who);
+  const all = visible.filter((m) => !ownOnly || m.owner === who.subject);
+  const found = machineMatches(all, ref);
   if (found.length === 1) return found[0]!;
-  if (found.length === 0) throw new Refusal(`No machine${ownOnly ? " of yours" : ""} is called ${ref}${all.length > 0 ? `: ${all.map(shown).join(", ")}` : ""}.`);
-  throw new Refusal(`${ref} could be ${found.map(shown).join(" or ")}.`);
+  const now = ctx.now();
+  if (found.length === 0) {
+    if (ownOnly) {
+      // A non-admin's ordinary list is their own machines; for this error alone the farm checks every machine
+      // for the name they gave, so a teammate's idle machine is named for what it is instead of "none of yours" (#167).
+      const everyone = isAdmin(who) ? visible : ctx.db.all(MACHINES, 500);
+      const teammates = machineMatches(everyone.filter((m) => m.owner !== who.subject), ref);
+      if (teammates.length > 0) {
+        const one = teammates[0]!;
+        throw new Refusal(`${ref} is ${machineWords(one, now)}, a teammate's machine. Only its owner can pin work to it; use --anywhere, or ask its owner to send the work there.`);
+      }
+    }
+    throw new Refusal(`No machine${ownOnly ? " of yours" : ""} is called ${ref}${all.length > 0 ? `: ${all.map((m) => machineWords(m, now)).join("; ")}` : ""}.`);
+  }
+  throw new Refusal(`${ref} could be:\n${found.map((m) => `  ${machineWords(m, now)}`).join("\n")}\nUse the machine's id after --on (the first letters are enough when they name one).`);
 }
 
 /** A task by its id, its short id, or a prefix of 3+ of that; a chunk's export for what acts on the whole. */

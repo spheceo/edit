@@ -28,9 +28,12 @@ test("edit --version, help, mcp and refusals print what they should", () => {
   expect(edit(["--version"])).toEqual({ code: 0, stdout: `edit v${VERSION}\n`, stderr: "" });
   expect(edit(["-V"]).stdout).toBe(`edit v${VERSION}\n`);
   expect(edit(["help"]).stdout).toBe(HELP);
+  expect(edit(["app", "--help"])).toEqual({ code: 0, stdout: HELP, stderr: "" });
+  expect(edit(["serve", "--help"]).code).toBe(0);
+  expect(edit(["on", "--help"]).code).toBe(0);
   expect(edit(["mcp", "--port", "7701"]).stdout).toBe(`${mcpText("7701")}\n`);
   expect(mcpText("7701")).toContain("claude mcp add --transport http edit http://127.0.0.1:7701/mcp");
-  expect(edit(["nope"])).toEqual({ code: 2, stdout: "", stderr: `edit: unknown command nope\n\n${HELP}\n` });
+  expect(edit(["nope"])).toEqual({ code: 2, stdout: "", stderr: "edit: unknown command nope (edit help lists the commands)\n" });
   expect(edit(["serve", "--port", "x"])).toMatchObject({ code: 2, stderr: "edit: --port must be a number\n" });
   expect(edit(["cloud", "backfill", "../x"])).toMatchObject({
     code: 2,
@@ -42,6 +45,26 @@ test("edit --version, help, mcp and refusals print what they should", () => {
   expect(signInStatusLine({ signed_in: false, sign_in_restoring: true, person: null, admin: false })).toBe("Checking sign-in…");
   expect(signInStatusLine({ signed_in: false, person: null, admin: false })).toContain("NOT SIGNED IN");
 }, 30_000);
+
+test("every command's --help prints help and exits before anything can start (#176)", async () => {
+  const commands = "status start stop host login logout whoami projects project open jobs logs timeline timings update launcher remote cloud export do tasks task machines machine on brief finish tool frame sheet frames clip thumbs thumb ideas idea import new answer feedback review stills agents steer queue pause resume chat lessons channel channels remember events wait watches hold release take models render scripts script card done cache clean footage clips media effect app serve mcp support version".split(" ");
+  const home = fs.mkdtempSync(nodePath.join(os.tmpdir(), "edit-help-"));
+  const port = String(sparePort());
+  try {
+    // A few at once, so the check is quick without opening dozens of Bun processes at once.
+    for (let at = 0; at < commands.length; at += 8) {
+      const answers = await Promise.all(commands.slice(at, at + 8).map(async (command) => ({ command, ...(await editAsync([command, "--help", "--port", port, "--home", home])) })));
+      for (const answer of answers) {
+        expect({ command: answer.command, code: answer.code, stderr: answer.stderr }).toEqual({ command: answer.command, code: 0, stderr: "" });
+        expect(answer.stdout.trim()).not.toBe("");
+      }
+    }
+    // No Edit, window, job or data directory side effect: help is only a print.
+    expect(fs.readdirSync(home)).toEqual([]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("edit serve starts itself again with WSL's graphics card driver chosen only under WSL, and only once", () => {
   expect(wslDriverWanted({}, true, "linux")).toBe(true);
@@ -83,6 +106,11 @@ test("commands that only read never start Edit; the ones that ask it to do somet
   expect(startsServer("tool", ["render_frame", "--help"])).toBe(false);
   expect(startsServer("footage", ["pull", "x"])).toBe(true);
   expect(startsServer("footage", ["where", "x"])).toBe(false);
+  expect(startsServer("clips", ["p"])).toBe(false);
+  expect(startsServer("media", ["p"])).toBe(false);
+  expect(startsServer("channels", [])).toBe(false);
+  expect(startsServer("effect", ["p", "name", "show"])).toBe(false);
+  expect(startsServer("effect", ["p", "name", "set", "x=1"])).toBe(true);
   // Another command (a new one): a call that changes something starts it, a read doesn't (cli_client.ts api).
   expect(startsServer("brand-new", [])).toBeNull();
   const home = fs.mkdtempSync(nodePath.join(os.tmpdir(), "edit-cli-"));

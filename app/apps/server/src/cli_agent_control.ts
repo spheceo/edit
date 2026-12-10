@@ -34,6 +34,10 @@ async function chatOf(project: string): Promise<AgentChat> {
 
 /** `edit pause <project>` / `edit resume <project>` (#134). */
 export async function pauseOrResume(command: "pause" | "resume", words: string[], given: ParsedFlags): Promise<void> {
+  if (wantHelp(given)) {
+    console.log(`usage: edit ${command} <project>`);
+    return;
+  }
   const query = words[0];
   if (query === undefined) throw new Error(`usage: edit ${command} <project>`);
   const found = await resolveProject(query);

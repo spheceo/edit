@@ -1179,7 +1179,7 @@ test("edit cache says when a done project's copies stay with another project sti
   }
 });
 
-test("edit status says what Edit holds here, and warns with what to run once it's more than is left free (#95)", async () => {
+test("edit status says what Edit holds here, and warns with what to run once Edit holds more than the disk has free (#95)", async () => {
   const { cacheStatusLine } = await import("../src/cli_cache.ts");
   const areas = [{ area: "cloud", bytes: 115e9 }, { area: "excerpts", bytes: 39e9 }, { area: "proxies", bytes: 2e8 }];
   const calm = cacheStatusLine({ bytes: 30e9, free: 400e9, keep_free: 15e9, areas });
@@ -1189,7 +1189,7 @@ test("edit status says what Edit holds here, and warns with what to run once it'
   expect(calm).not.toContain("edit cache clean");
   const grown = cacheStatusLine({ bytes: 200e9, free: 186e9, keep_free: 15e9, areas });
   expect(grown).toStartWith("CACHE:");
-  expect(grown).toContain("more than is left free");
+  expect(grown).toContain("Edit holds more than that");
   expect(grown).toContain("edit cache clean");
   const short = cacheStatusLine({ bytes: 20e9, free: 9e9, keep_free: 15e9, areas });
   expect(short).toContain("short of the");

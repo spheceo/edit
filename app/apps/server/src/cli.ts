@@ -61,8 +61,13 @@ USAGE
                           goes on: its import and questions, agent, lock holder, renders, farm tasks
   edit scripts            Writer scripts: short id · title · channel · status · review link · full id
   edit script <id|link> [--outline]
-                          One Writer script: stage, revision, pending proposals, review version
+                          One Writer script: stage, revision, footage length, pending proposals, review version
                           (--outline: cut-ins with role, clips with length and spoken words)
+  edit clips <id> [--at t | --range a-b] [--type …] [--effect …] [--json]
+                          The timeline's clips: type, track, timeline frames/seconds, media@source seconds, speed
+  edit media <id> [--json]  The project's media: file, local path, used source ranges, scale and speed
+  edit effect <id> <name> [show | set key=value… | edit --file <path>]
+                          An effect's code and params, checked; a change queues its render
   edit script revise <id|link> "<request>" [--wait]
   edit script proposals <id|link> [accept|reject] [<pid>…]
   edit script share <id|link> [--wait]
@@ -265,6 +270,30 @@ ENV
               a Google sign-in that can read the team's sound library in Drive
 `;
 
+type RemoteDevice = { deviceId?: unknown; label?: unknown; name?: unknown; build?: unknown; updatedAt?: unknown; seenAt?: unknown; enabled?: unknown; machine?: unknown };
+
+/** `edit remote devices`: current devices only, newest first, duplicates of one machine collapsed into their newest row. */
+export function remoteDevicesTable(devices: RemoteDevice[]): string {
+  const rows = devices.map((one, index) => ({
+    index,
+    name: String(one.label ?? one.name ?? ""),
+    id: String(one.deviceId ?? one.machine ?? ""),
+    build: String(one.build ?? ""),
+    seen: typeof one.updatedAt === "number" ? one.updatedAt : typeof one.seenAt === "number" ? one.seenAt : 0,
+  })).filter((one) => devices[one.index]?.enabled !== false);
+  rows.sort((a, b) => b.seen - a.seen || a.index - b.index);
+  const kept: typeof rows = [];
+  const names = new Set<string>();
+  for (const row of rows) {
+    const key = (row.name || row.id).toLowerCase();
+    if (names.has(key)) continue;
+    names.add(key);
+    kept.push(row);
+  }
+  if (kept.length === 0) return "No devices yet";
+  return table(kept.map((row) => ({ name: row.name, id: row.id.slice(0, 8), build: row.build, "last seen": row.seen === 0 ? "" : `${ago(row.seen)} ago` })), ["name", "id", "build", "last seen"], ["name", "id"]);
+}
+
 export function mcpText(port: string, project?: { id: string; name?: string } | null): string {
   const url = project ? `http://127.0.0.1:${port}/mcp?project=${encodeURIComponent(project.id)}` : `http://127.0.0.1:${port}/mcp`;
   const scopeNote = project ? ` (pinned to ${project.name ? `"${project.name}" (${project.id})` : project.id})` : "";
@@ -321,6 +350,12 @@ export async function main(args: string[]): Promise<void> {
   target.port = port();
   target.home = home();
   target.start = startsServer(command, args.slice(1));
+  // These command paths don't parse their own help before opening, serving or treating the flag as input.
+  // Every other command keeps its own more specific usage text (`edit tool <name> --help` especially).
+  if (["serve", "app", "mcp", "launcher", "remote", "cloud", "on", "version"].includes(command ?? "") && (args.includes("--help") || args.includes("-h"))) {
+    process.stdout.write(HELP);
+    return;
+  }
   switch (command) {
     case "serve": {
       const at = port();
@@ -382,9 +417,10 @@ export async function main(args: string[]): Promise<void> {
           body: JSON.stringify({ action, ...(["update", "diagnostics", "resume", "history"].includes(action) ? { device: args[2] } : {}), ...(action === "resume" ? { project: args[3] } : {}) }),
           signal: AbortSignal.timeout(30000),
         });
-        const value = await response.json() as { error?: unknown };
-        if (!response.ok) fail(typeof value.error === "string" ? value.error : "remote support request failed");
-        console.log(JSON.stringify(value, null, 2));
+        const value = await response.json() as { error?: unknown } | RemoteDevice[];
+        if (!response.ok) fail(!Array.isArray(value) && typeof value.error === "string" ? value.error : "remote support request failed");
+        if (given === "devices" && !args.includes("--json") && Array.isArray(value)) console.log(remoteDevicesTable(value));
+        else console.log(JSON.stringify(value, null, 2));
       } catch (error) { fail(diag.messageOf(error)); }
       return;
     }
@@ -393,7 +429,10 @@ export async function main(args: string[]): Promise<void> {
         let code = 0;
         try {
           const at = port();
-          code = await seams.cloud.backfillCli(args[2], at, apiHeaders({}, home(), at));
+          const givenProject = args[2];
+          if (givenProject !== undefined && (givenProject.startsWith(".") || /\s/u.test(givenProject) || (givenProject.includes("/") && !/^https?:\/\//iu.test(givenProject)))) fail("usage: edit cloud backfill <project id> [--port N]");
+          const project = givenProject === undefined ? undefined : await resolveProject(givenProject).then((found) => found.id, () => givenProject);
+          code = await seams.cloud.backfillCli(project, at, apiHeaders({}, home(), at));
         } catch (error) {
           fail(diag.messageOf(error));
         }
@@ -470,7 +509,9 @@ export async function main(args: string[]): Promise<void> {
     case "stills": try { await (await import("./cli_stills.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "agents": try { await (await import("./cli_agents.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "steer": case "queue": case "pause": case "resume": try { await (await import("./cli_agent_control.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
-    case "chat": case "lessons": case "channel": case "remember": try { await (await import("./cli_teaching.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "chat": case "lessons": case "channel": case "channels": case "remember": try { await (await import("./cli_teaching.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "clips": case "media": try { await (await import("./cli_clips.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "effect": try { await (await import("./cli_effect.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
     case "logs": case "timeline": case "timings": await (await import("./cli_trace.ts")).run(args); return;
     case "wait": case "watches": await (await import("./cli_wait.ts")).run(args); return;
@@ -481,7 +522,7 @@ export async function main(args: string[]): Promise<void> {
     case "card": try { await (await import("./cli_card.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "done": try { await (await import("./cli_done.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     default:
-      fail(`unknown command ${command}\n\n${HELP}`);
+      fail(`unknown command ${command} (edit help lists the commands)`);
   }
 }
 
@@ -499,6 +540,8 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   // `edit cache` only reads; `edit cache clean` asks Edit to free room.
   if (command === "cache") return rest[0] === "clean";
   if (command === "script") return ["revise", "proposals", "share", "new", "build"].includes(rest[0] ?? "");
+  if (command === "clips" || command === "media" || command === "channels") return false;
+  if (command === "effect") return ["set", "edit"].includes(rest[2] ?? "");
   if (command === "card") return rest.includes("--move") || rest.some((one) => one.startsWith("--move="));
   if (command === "done") return true;
   if (command === "agents" || command === "queue") return false;

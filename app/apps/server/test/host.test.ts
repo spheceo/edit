@@ -226,13 +226,22 @@ test("edit goes on PATH: linked where a shell finds it, with one guarded PATH li
   const program = path.join(app, "edit");
   fs.writeFileSync(program, "");
   const local = path.join(home, ".local/bin");
+  const emptyBin = path.join(home, "empty-bin");
+  fs.mkdirSync(emptyBin, { recursive: true });
   // Not on PATH: linked in ~/.local/bin, and zsh's rc gets the line once.
-  expect(keepOnPath(program, { PATH: "/usr/bin" }, "/bin/zsh")).toBe(`linked ${local}/edit; put ${local} on PATH in ${home}/.zshrc`);
+  expect(keepOnPath(program, { PATH: emptyBin }, "/bin/zsh")).toBe(`linked ${local}/edit; put ${local} on PATH in ${home}/.zshrc`);
   expect(fs.realpathSync(path.join(local, "edit"))).toBe(program);
   expect(fs.readFileSync(path.join(home, ".zshrc"), "utf8")).toContain('*) export PATH="$HOME/.local/bin:$PATH"');
-  expect(keepOnPath(program, { PATH: "/usr/bin" }, "/bin/zsh")).toBeNull();
+  expect(keepOnPath(program, { PATH: emptyBin }, "/bin/zsh")).toBeNull();
   // Already reachable through a folder on PATH: nothing to do.
-  expect(keepOnPath(program, { PATH: `/usr/bin:${local}` }, "/bin/bash")).toBeNull();
+  expect(keepOnPath(program, { PATH: `${emptyBin}:${local}` }, "/bin/bash")).toBeNull();
+  // Another program named edit earlier on PATH (Arch's /usr/bin/edit): future shells put Edit first, and the conflict is said (#140).
+  const shadow = path.join(home, "shadow-bin");
+  fs.mkdirSync(shadow, { recursive: true });
+  fs.writeFileSync(path.join(shadow, "edit"), "not edit");
+  const shadowed = keepOnPath(program, { PATH: `${shadow}:${local}` }, "/bin/bash");
+  expect(shadowed).toContain(`${path.join(shadow, "edit")} still runs instead`);
+  expect(shadowed).toContain(`export PATH="${local}:$PATH"`);
   // Moved (Edit.app somewhere else): the link follows it; a file of someone else's is never replaced.
   const moved = path.join(home, "Other/Edit.app/Contents/Resources");
   fs.mkdirSync(moved, { recursive: true });

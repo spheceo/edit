@@ -53,6 +53,8 @@ import type { Store } from "./store.ts";
 import * as toolChanges from "./tool_changes.ts";
 import * as trace from "./trace.ts";
 import { DRAFT_RULE, keepRule, keepsAnswer } from "./teaching.ts";
+import * as teachingDraft from "./teaching_draft.ts";
+import * as editNotes from "./edit_notes.ts";
 
 type Json = unknown;
 
@@ -1028,7 +1030,7 @@ export class Agents implements seams.AgentPanel {
     this.queued.add(project);
     try {
       if (this.withChat(project).running) {
-        await this.stop(project);
+        await this.stop(project, false);
         await this.untilEnded(project);
       }
       this.steering.delete(project);
@@ -1346,6 +1348,8 @@ export class Agents implements seams.AgentPanel {
       if (prior) prompt = freshPrompt(now.entries, prompt, brief);
       else if (brief !== "") prompt = `(Edit, automatically) Where the edit stands now:\n${brief}\n\n${prompt}`;
     }
+    // A capped turn is told its cap, so it can spend it on the work rather than discovering it after the stop (#145).
+    if (budget !== undefined) prompt += `\n\n(Edit, automatically) This turn may spend at most $${budget}. Plan for that. Before you reach it, end with a final report whose "Left undone" list names every requested change, review note or lesson not applied (or says nothing is left).`;
     await this.runClaude(project, generation, prompt, options, 0, given);
   }
 
@@ -1487,6 +1491,10 @@ export class Agents implements seams.AgentPanel {
       } else {
         error = "The earlier conversation couldn't be picked up again; send your message again to start a new one.";
       }
+    }
+    if (error !== null && (result?.subtype === "error_max_budget_usd" || /maximum budget|max_budget_usd/iu.test(error))) {
+      const undone = await this.budgetUndone(project);
+      error = `Reached maximum budget before the turn finished. ${undone}`;
     }
     this.turnEnded(project, error);
   }
@@ -1718,16 +1726,27 @@ export class Agents implements seams.AgentPanel {
     const running = [...this.chats.entries()].filter(([key, chat]) => chat.running && projectOf(key) === project).map(([key]) => key);
     for (const key of running) {
       this.upsert(key, entry({ id: newId("error"), kind: "error", text: `${holder} took over this project, so this turn stopped: nothing more can be saved here. Take over in the editor to carry on.` }));
-      void this.stop(key).catch((error: unknown) => diag.warn("agent", `stopping ${key} after ${holder} took over: ${diag.messageOf(error)}`));
+      void this.stop(key, false).catch((error: unknown) => diag.warn("agent", `stopping ${key} after ${holder} took over: ${diag.messageOf(error)}`));
     }
   }
 
-  async stop(project: string): Promise<void> {
+  /**
+   * Stop pressed by a person: the turn ends, and messages queued behind it go too. Kept queued, they outlived the
+   * cancel they were meant to answer (#143). `clearQueue` false for Edit's own stops (steer, a takeover): those aren't
+   * a person cancelling what they asked next.
+   */
+  async stop(project: string, clearQueue = true): Promise<number> {
     const cancelled = effects.cancelRender(projectOf(project));
     if (cancelled > 0) diag.info("agent", `${project}: cancelled ${cancelled} effect render(s) on stop`);
     this.authPending.delete(project);
     this.saveAuthPending();
     const chat = this.withChat(project);
+    let dropped = 0;
+    if (clearQueue && chat.queue.length > 0) {
+      dropped = chat.queue.length;
+      chat.queue = [];
+      this.emitQueue(project);
+    }
     this.save(project);
     chat.halted = true;
     if (chat.running) {
@@ -1752,6 +1771,7 @@ export class Agents implements seams.AgentPanel {
       diag.warn("agent", `stopping the turn in ${project}: ${diag.messageOf(error)}; ending it here`);
       this.abandon(project, "Stopped.");
     }
+    return dropped;
   }
 
   /**
@@ -2005,6 +2025,31 @@ export class Agents implements seams.AgentPanel {
     const said = [...since].reverse().find((item) => item.kind === "assistant" && item.text.trim() !== "");
     // Built by this message (markBuilt): its first draft, not a revision.
     notices.notify({ key: `agent:${root}:${outcome}`, title: "Changes are done", body: said === undefined ? name : `${name}: ${notices.line(said.text)}`, path });
+  }
+
+  /**
+   * What a budget-stopped turn left undone (#145): open edit notes exactly, and drafted lessons it had not kept.
+   * The cloud's notes are given three seconds; offline, the fallback still says plainly that the report is missing.
+   */
+  private async budgetUndone(project: string): Promise<string> {
+    const root = projectOf(project);
+    const left: string[] = [];
+    try {
+      const listed = await Promise.race([
+        editNotes.list({ store: this.store } as never, root).catch(() => null),
+        timing.sleep(3_000).then(() => null),
+      ]);
+      if (listed !== null) {
+        for (const note of listed.filter((one) => one.status === "queued" || one.status === "sent").slice(0, 8)) left.push(`review note: ${note.text.replace(/\s+/gu, " ").trim()}`);
+      }
+    } catch {
+      // Offline notes don't hide the draft.
+    }
+    const draft = teachingDraft.read(this.store, root);
+    for (const lesson of draft.lessons.slice(0, 8)) left.push(`lesson not kept: ${lesson.name} — ${lesson.text.replace(/\s+/gu, " ").trim()}`);
+    if (left.length === 0) return "Left undone: not known — the budget stopped the turn before its report. Check the request's review notes and lessons before sending it again.";
+    const more = left.length > 8 ? `\n- and ${left.length - 8} more` : "";
+    return `Left undone:\n- ${left.slice(0, 8).join("\n- ")}${more}`;
   }
 
   /** A turn ended (`error` null when it finished): a busy model's turn is picked up again a few times, else the chat is done. */

@@ -233,16 +233,13 @@ test("a message sent while an Edit V2 turn runs waits on the server, kept with t
     // A message sent with nothing running starts its turn as ever; the queue goes on after it.
     await agents.send(project, "Carry on", null, null);
     expect(asked[2]!.prompt).toBe("Carry on");
-    // Stopped by the person: the queue stays, to steer or cancel.
-    await agents.stop(project);
+    // Stopped by the person: the queue goes with the turn it was meant for (#143).
+    const dropped = await agents.stop(project);
     await settle();
     await Bun.sleep(50);
     expect(agents.withChat(project).running).toBe(false);
     expect(asked.length).toBe(3);
-    expect(agents.withChat(project).queue.map((one) => one.text)).toEqual(["And add a stamp"]);
-    // Steer with nothing running sends it now.
-    await agents.steer(project, second!.id);
-    expect(asked[3]!.prompt).toBe("And add a stamp\n\n(the playhead at null)");
+    expect(dropped).toBe(1);
     expect(agents.withChat(project).queue).toEqual([]);
   } finally {
     agentHooks.messageContext = read;

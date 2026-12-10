@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as nodePath from "node:path";
 
 import { HELP, mcpText, signInStatusLine, startsServer, wslDriverWanted } from "../src/cli.ts";
+import { queueLines } from "../src/cli_agent_control.ts";
 import { exampleOf, helpOf, pictureFiles, seconds } from "../src/cli_tool.ts";
 import TOOLS from "../src/mcp/tools.json" with { type: "json" };
 import { VERSION } from "../src/version.ts";
@@ -67,11 +68,16 @@ async function editAsync(args: string[]): Promise<{ code: number; stdout: string
   return { code, stdout, stderr };
 }
 
+test("the agent queue command lists one numbered message a line", () => {
+  expect(queueLines([])).toBe("No messages queued");
+  expect(queueLines([{ id: "q1", text: "Make it red\nand stop", at: 1 }])).toBe("1. Make it red and stop  (q1)");
+});
+
 test("commands that only read never start Edit; the ones that ask it to do something do (#21)", () => {
-  for (const command of ["status", "whoami", "projects", "project", "jobs", "logs", "tasks", "machines", "cache", "stop"]) expect(startsServer(command, [])).toBe(false);
+  for (const command of ["status", "whoami", "projects", "project", "jobs", "logs", "tasks", "machines", "cache", "stop", "queue"]) expect(startsServer(command, [])).toBe(false);
   expect(startsServer(undefined, [])).toBe(false);
   expect(startsServer("--json", [])).toBe(false);
-  for (const command of ["start", "login", "open", "export", "do", "frame", "sheet"]) expect(startsServer(command, ["x"])).toBe(true);
+  for (const command of ["start", "login", "open", "export", "do", "frame", "sheet", "steer"]) expect(startsServer(command, ["x"])).toBe(true);
   expect(startsServer("tool", ["render_frame"])).toBe(true);
   expect(startsServer("tool", ["--list"])).toBe(false);
   expect(startsServer("tool", ["render_frame", "--help"])).toBe(false);

@@ -571,8 +571,8 @@ export interface AgentPanel extends Agents {
   cancelQueued?(project: string, id: string): boolean;
   /** Stops the running turn and sends the queued message in its place, in the same conversation. */
   steer?(project: string, id: string): Promise<void>;
-  /** Stops a project's running turn. */
-  stop(project: string): Promise<void>;
+  /** Stops a project's running turn; how many queued messages went with it. */
+  stop(project: string): Promise<number>;
   /** Forgets a project's chat (and its conversation). */
   reset(project: string): void;
   /** Its next turn a new conversation, the chat's entries kept (agent.ts `newConversation`). */

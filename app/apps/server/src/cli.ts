@@ -122,6 +122,11 @@ USAGE
                           Upload, tune, clear, or preview a channel's watermark (rendered with Edit's
                           export compositor, or opened live on its page in Edit with --open)
   edit agents             Agent turns running and waiting, here and on the farm: model, effort, spend
+  edit steer <id> "<message>"
+                          Change the running turn's plan: it stops after its current tool call and
+                          your message goes next in the same conversation
+  edit queue <id> [--drop <n|all>]
+                          Messages waiting behind a project's running turn; --drop takes one or all out
   edit models [--refresh] Claude Code's models (alias, id, name, efforts), Edit's default, and what
                           each project's latest turn ran on and spent; --refresh asks Claude Code now
   edit open <id|link>     Open a project in Edit's window
@@ -461,6 +466,7 @@ export async function main(args: string[]): Promise<void> {
     case "review": try { await (await import("./cli_review.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "stills": try { await (await import("./cli_stills.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
     case "agents": try { await (await import("./cli_agents.ts")).run(args.slice(1)); } catch (error) { fail(diag.messageOf(error)); } return;
+    case "steer": case "queue": try { await (await import("./cli_agent_control.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     case "chat": case "lessons": case "channel": case "remember": try { await (await import("./cli_teaching.ts")).run(args); } catch (error) { fail(diag.messageOf(error)); } return;
     case "events": await (await import("./cli_events.ts")).run(args.slice(1)); return;
     case "logs": case "timeline": case "timings": await (await import("./cli_trace.ts")).run(args); return;
@@ -492,7 +498,8 @@ export function startsServer(command: string | undefined, rest: string[]): boole
   if (command === "script") return ["revise", "proposals", "share", "new", "build"].includes(rest[0] ?? "");
   if (command === "card") return rest.includes("--move") || rest.some((one) => one.startsWith("--move="));
   if (command === "done") return true;
-  if (command === "agents") return false;
+  if (command === "agents" || command === "queue") return false;
+  if (command === "steer") return true;
   // The list is Claude Code's, read through the running Edit: a read.
   if (command === "models") return false;
   // What a project's agent was told and its channel is taught: read only, the check too (#42).

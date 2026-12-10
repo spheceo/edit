@@ -79,7 +79,7 @@ test("the agent panel's routes", async () => {
     const empty = await ask("POST", `/api/projects/${project}/agent`, { text: "  " });
     expect(empty.status).toBe(400);
     expect(empty.json()).toEqual({ error: "say something" });
-    expect((await ask("POST", `/api/projects/${project}/agent/stop`)).text).toBe('{"ok":true}');
+    expect((await ask("POST", `/api/projects/${project}/agent/stop`)).text).toBe('{"dropped":0,"ok":true}');
   } finally {
     cleanup();
   }
@@ -178,6 +178,7 @@ test("a message's budget rides that message: one refused, or sent again, leaves 
     expect(asked).toHaveLength(3);
     expect(asked[2]!.maxBudgetUsd).toBeUndefined();
     expect((await ask("POST", `/api/projects/${project}/agent`, { text: "x", budget_usd: "-1" })).status).toBe(400);
+    expect((await ask("POST", `/api/projects/${project}/agent`, { text: "x", budget_usd: "3" })).status).toBe(400);
   } finally {
     cleanup();
   }

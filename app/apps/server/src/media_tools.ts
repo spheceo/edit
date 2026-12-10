@@ -36,6 +36,7 @@ import * as progress from "./progress.ts";
 import { read, SerdeError, unexpected } from "./serde.ts";
 import { stableStringify } from "./stable.ts";
 import * as teachingDraft from "./teaching_draft.ts";
+import { budgetProblem } from "./turn_budget.ts";
 
 /** Who agent edits come from. */
 const ORIGIN = "agent";
@@ -579,7 +580,11 @@ async function agentSendRoute(context: RouteContext<App>): Promise<Response> {
   // `edit do --budget`: this message's turn stops once it has spent that many US dollars. It rides the message
   // (agent.ts `Queued.budget`), so a message refused or sent again leaves no budget behind for another turn.
   const budget = given.budget_usd === null ? null : Number(given.budget_usd);
-  if (budget !== null && (!Number.isFinite(budget) || budget <= 0 || budget > 1000)) throw bad("budget_usd is a number of US dollars, more than 0 and at most 1000");
+  if (budget !== null && budget > 1000) throw bad("budget_usd is a number of US dollars, at most 1000");
+  if (budget !== null) {
+    const problem = budgetProblem(budget);
+    if (problem !== null) throw bad(`budget_usd is ${problem}`);
+  }
   // A model or effort named (`edit do --model --effort`, a caller of its own) is one Claude Code takes here: refused
   // now with the names it does, never once the turn starts (#47).
   const refused = await seams.agentPanel(app).checkTurn?.(given.model ?? null, given.effort ?? null, id);
@@ -715,12 +720,13 @@ async function agentQueueSteerRoute(context: RouteContext<App>): Promise<Respons
 }
 
 async function agentStopRoute(context: RouteContext<App>): Promise<Response> {
+  let dropped = 0;
   try {
-    await seams.agentPanel(context.app).stop(chatKey(context));
+    dropped = (await seams.agentPanel(context.app).stop(chatKey(context))) ?? 0;
   } catch (error) {
     failed(error);
   }
-  return sortedJson({ ok: true });
+  return sortedJson({ ok: true, dropped });
 }
 
 /** Map pages' bodies (a moving shot's frames, its picture) may be large. */

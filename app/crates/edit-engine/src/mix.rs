@@ -429,8 +429,27 @@ impl Source for Polished {
     }
 }
 
+/// Whether AVFoundation's own seek can be trusted to land on the sample.
+/// It can in a container with a sample index (MOV/MP4/M4A) and in uncompressed
+/// sound (WAV/AIFF/CAF, where time is a byte count). In a standalone compressed
+/// stream without one (FLAC, MP3 and the like) it estimates a byte offset:
+/// music-removed FLAC, mostly silence with dialogue only where the edit plays,
+/// compressed so unevenly that a seek to 31 minutes played its second
+/// (#125). FFmpeg seeks those exactly, so they never take the native path.
+#[cfg(any(target_os = "macos", test))]
+fn native_seeks_sample_accurately(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|one| one.to_str()) else {
+        return false;
+    };
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "mov" | "mp4" | "m4v" | "m4a" | "wav" | "aif" | "aiff" | "caf"
+    )
+}
+
 /// Opens the decoder for a part: native at speed 1 where AVFoundation reads
-/// the file, FFmpeg otherwise, with only one side heard when the clip says so.
+/// the file and its seek is sample-accurate, FFmpeg otherwise, with only one
+/// side heard when the clip says so.
 struct Sources {
     // Read by the Mac's AVFoundation path only.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -486,7 +505,11 @@ impl Sources {
         let segment = &part.segment;
         #[cfg(target_os = "macos")]
         // AVFoundation only reads local files: a cloud original's URL is FFmpeg's.
-        if self.native && (segment.speed - 1.0).abs() < 1e-9 && !crate::util::is_url(&part.path) {
+        if self.native
+            && (segment.speed - 1.0).abs() < 1e-9
+            && !crate::util::is_url(&part.path)
+            && native_seeks_sample_accurately(&part.path)
+        {
             let sound = self.sounds.entry(part.path.clone()).or_insert_with(|| {
                 crate::mac_media::Sound::open(&part.path)
                     .map_err(|error| {
@@ -1013,7 +1036,7 @@ const AT_PRIMING: usize = 2112;
 const AT_CONTEXT: usize = 3008;
 /// What drawing a mix means for its kept blocks and the export's sound key: bump it by hand when a change makes
 /// an export sound different (the mixer, fades, mutes, the limiter, the loudness). See chunks.rs's `RENDER_VERSION`.
-pub const SOUND_VERSION: u32 = 2;
+pub const SOUND_VERSION: u32 = 3;
 /// A gating block of the loudness measure (BS.1770: 400 ms), and the step between them (100 ms).
 const GATE: usize = RATE * 2 / 5;
 const HOP: usize = RATE / 10;
@@ -2407,6 +2430,53 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A FLAC is sought on the sample, with or without a seek table. Its
+    /// left channel is time / 300, so a wrong byte-estimated seek is heard at once.
+    #[test]
+    fn flac_seeks_are_sample_accurate() {
+        let dir = temp_dir("flac-seek");
+        let plain = dir.join("plain.flac");
+        // Several minutes, as a music-removed file is; mostly a straight ramp
+        // rather than silence only so every sample names its time.
+        let made = crate::util::ffmpeg_command()
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("aevalsrc='t/300|0':s=44100:d=250")
+            .args(["-c:a", "flac"])
+            .arg(&plain)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(!native_seeks_sample_accurately(&plain));
+        let mut files = vec![plain];
+        // ffmpeg writes no seek table; where metaflac is here, check the indexed
+        // file too. The unindexed one is the case remove_music makes.
+        let indexed = dir.join("indexed.flac");
+        if std::fs::copy(files[0].as_path(), &indexed).is_ok()
+            && Command::new("metaflac")
+                .arg("--add-seekpoint=10s")
+                .arg(&indexed)
+                .status()
+                .is_ok_and(|status| status.success())
+        {
+            files.push(indexed);
+        }
+        for path in files {
+            for native in [true, false] {
+                let out = mixed_with(native, &[part(&path, segment(0.0, 0.5, 210.31))], RATE / 2);
+                for (at, source) in [(0.1, 210.41), (0.25, 210.56), (0.49, 210.80)] {
+                    let expected = (source / 300.0) as f32;
+                    let got = left(&out, at);
+                    assert!(
+                        (got - expected).abs() < 1e-3,
+                        "{} native {native} at {at}: {got}, expected {expected}",
+                        path.display()
+                    );
+                }
+            }
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

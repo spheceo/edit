@@ -27,6 +27,7 @@ import { buildRouter } from "../src/routes.ts";
 import { HOUSE_VOICE } from "../src/voice.ts";
 import { hooks as importHooks } from "../src/import.ts";
 import * as teachingConflicts from "../src/teaching_conflicts.ts";
+import * as teachingQueue from "../src/teaching_queue.ts";
 import * as agentLibrary from "../src/agent_library.ts";
 import * as lessonNote from "../src/writer/lesson_note.ts";
 import * as writerStore from "../src/writer/store.ts";
@@ -922,7 +923,7 @@ test("a channel's agent is told its channel, its edit style and how its videos a
   }
 });
 
-test("teaching not read from the cloud yet is never taken for untaught: the agent's told it didn't load, and nothing is kept until it reads", async () => {
+test("teaching not read from the cloud yet is never taken for untaught: the agent's told it didn't load, and a lesson waits locally until it reads", async () => {
   // Nov 16 audit: a turn starting while the first read was still out (or after it failed) was told its channel was
   // untaught and to build its style from scratch, keeping lessons over the team's.
   const { app, cleanup, id } = hq("v2-unread");
@@ -938,7 +939,9 @@ test("teaching not read from the cloud yet is never taken for untaught: the agen
       one.channel = "drinsanity";
     });
     accounts.signedInForTests(["edit.bodycam", "agent.teach", "channel.drinsanity"]);
-    expect((await call(app, id, "remember", { skill: "pins", text: "Pins are red.", reason: "Sphe" })).content[0]!.text).toContain("couldn't be read from Edit's cloud yet");
+    expect((await call(app, id, "remember", { skill: "pins", text: "Pins are red.", reason: "Sphe" })).content[0]!.text).toBe("kept; it will reach the cloud when it answers");
+    expect(fs.existsSync(join(app.store.home, "teaching-queue.json"))).toBe(true);
+    expect(mock.cloud.convex.library.has("skill:@drinsanity--edit/pins")).toBe(false);
     // Once it reads, it's as before.
     agentLibrary.useSkillsForTests([]);
     expect(agentInstructions(project)).toContain("THIS CHANNEL ISN'T TAUGHT YET");
@@ -1740,6 +1743,86 @@ test("the audit flags an intro missing a lesson-required library sound until tha
     const present = await auditedGently(app, live.project, live.rev);
     expect((present.issues as Record<string, unknown>[]).some((issue) => issue.kind === "intro_required_sound_missing" && issue.sound === "audit-riser")).toBe(false);
   } finally {
+    agentLibrary.useSkillsForTests([]);
+    channels.useChannelsForTests([]);
+    fixture.cleanup();
+  }
+});
+
+
+test("a lesson whose save landed but whose answer was lost is queued and still saved once (#173)", async () => {
+  const fixture = hq("v2-remember-lost-answer");
+  const { app, id } = fixture;
+  const savedConflicts = teachingConflicts.hooks.ask;
+  teachingConflicts.hooks.ask = async () => ({ conflicts: [], scope_problems: [] });
+  try {
+    channels.useChannelsForTests([BODYCAM, COMPILATIONS], [GROUP]);
+    accounts.signedInForTests(["edit.bodycam", "agent.teach", "channel.ch-sambodycam"]);
+    await app.store.update(id, "test", (project) => {
+      project.channel = "ch-sambodycam";
+    });
+    agentLibrary.useSkillsForTests([], [], true);
+    mock.cloud.convex.loseNextAnswer("saveLibraryVersion");
+    const args = { skill: "lost-answer-lesson", text: "Name the case in the first line.", reason: "Sphe: name the case first" };
+    const queued = await call(app, id, "remember", args);
+    expect(queued.content[0]!.text).toBe("kept; it will reach the cloud when it answers");
+    // The mutation itself had already landed; only its answer was lost. The queued retry is the same source, so no v2.
+    expect(mock.cloud.convex.libraryVersions.get("skill:@gr-0123456789--edit/lost-answer-lesson") ?? []).toHaveLength(1);
+    await teachingQueue.flushForTests();
+    const versions = mock.cloud.convex.libraryVersions.get("skill:@gr-0123456789--edit/lost-answer-lesson") ?? [];
+    expect(versions).toHaveLength(1);
+    expect(versions[0]).toMatchObject({ text: "Name the case in the first line." });
+    const held = JSON.parse(fs.readFileSync(join(app.store.home, "teaching-queue.json"), "utf8")) as Record<string, unknown>[];
+    expect(held[0]).toMatchObject({ state: "done" });
+  } finally {
+    teachingQueue.resetForTests();
+    teachingConflicts.hooks.ask = savedConflicts;
+    agentLibrary.useSkillsForTests([]);
+    channels.useChannelsForTests([]);
+    fixture.cleanup();
+  }
+});
+
+test("a lesson remembered before the cloud's first read is queued durably, then saved once when it answers (#173)", async () => {
+  const fixture = hq("v2-remember-queue");
+  const { app, id } = fixture;
+  const savedConflicts = teachingConflicts.hooks.ask;
+  teachingConflicts.hooks.ask = async () => ({ conflicts: [], scope_problems: [] });
+  try {
+    channels.useChannelsForTests([BODYCAM, COMPILATIONS], [GROUP]);
+    accounts.signedInForTests(["edit.bodycam", "agent.teach", "channel.ch-sambodycam"]);
+    await app.store.update(id, "test", (project) => {
+      project.channel = "ch-sambodycam";
+    });
+    agentLibrary.useSkillsForTests([], [], false);
+    const queued = await call(app, id, "remember", { skill: "queued-lesson", text: "Open on the case number.", reason: "Sphe: always open on the case number" });
+    expect(queued.isError).toBe(false);
+    expect(queued.content[0]!.text).toBe("kept; it will reach the cloud when it answers");
+    expect(mock.cloud.convex.libraryVersions.get("skill:@gr-0123456789--edit/queued-lesson") ?? []).toEqual([]);
+    const file = join(app.store.home, "teaching-queue.json");
+    const held = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>[];
+    expect(held).toHaveLength(1);
+    expect(held[0]).toMatchObject({ project: id, state: "waiting" });
+
+    // A restart before the cloud answers keeps the entry; reading it again makes no second one.
+    teachingQueue.resetForTests();
+    const repeated = await call(app, id, "remember", { skill: "queued-lesson", text: "Open on the case number.", reason: "Sphe: always open on the case number" });
+    expect(repeated.content[0]!.text).toBe("kept; it will reach the cloud when it answers");
+    expect(JSON.parse(fs.readFileSync(file, "utf8")) as unknown[]).toHaveLength(1);
+
+    // Once what's taught is known, the queue's flush runs the real remember path. Its id is the version source:
+    // a repeat after a crash between the cloud write and the local mark is the relay's `made: false`, not a v2.
+    agentLibrary.useSkillsForTests([], [], true);
+    teachingQueue.start(app);
+    await teachingQueue.flushForTests();
+    const done = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>[];
+    expect(done[0]).toMatchObject({ state: "done" });
+    const versions = mock.cloud.convex.libraryVersions.get("skill:@gr-0123456789--edit/queued-lesson") ?? [];
+    expect(versions).toHaveLength(1);
+    expect(versions[0]).toMatchObject({ text: "Open on the case number.", source: `teaching-queue:${held[0]!.id}` });
+  } finally {
+    teachingQueue.resetForTests();
+    teachingConflicts.hooks.ask = savedConflicts;
     agentLibrary.useSkillsForTests([]);
     channels.useChannelsForTests([]);
     fixture.cleanup();

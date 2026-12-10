@@ -8,7 +8,11 @@
 //   POST /api/host/projects/{id}/lessons/check  {since?} → {findings, …}: the person's instructions in its chat,
 //                                               its review notes (and what was done for each) and the changes made
 //                                               outside the chat, against what its channel's edit style is taught
-//                                               (one model call)
+//                                               (one model call), with the deterministic missing-effect check
+//   POST /api/host/lessons/{channel}/check      the deterministic check alone, without a project: lessons naming
+//                                               effects or sounds this channel's library can't use (#174)
+//   POST /api/host/lessons/{channel}            one lesson kept in the channel's edit lane, no project or tool JSON
+//                                               (`edit lessons add`, #188)
 //
 // A chat is read, never loaded into the agent: the one the agent holds here when it has it, else its file beside the
 // project or the cloud's copy (chat_sync.ts mirrors every save), the newer one; a project neither here nor in the
@@ -810,6 +814,72 @@ export function keptFindings(answer: Record<string, unknown>, lessons: readonly 
   });
 }
 
+// ---------------------------------------------------------------- references to effects and sounds (#174)
+
+const SLUG = /`([a-z0-9][a-z0-9-]{0,59})`|(?:effect|sound|template)\s+([a-z0-9][a-z0-9-]{0,59})|([a-z0-9][a-z0-9-]{0,59})\s+(?:effect|sound)/giu;
+// A slug of several parts is how a coded effect is usually written in a lesson (`v1-file-viewer`). One part (`cut-in`)
+// is too often ordinary prose to accuse it of being a library reference.
+const LONG_SLUG = /(^|[^a-z0-9-])([a-z0-9]+(?:-[a-z0-9]+){2,})(?![a-z0-9-])/giu;
+
+/**
+ * Effect and sound references in active edit lessons that the channel's library can't honour. Names still in the
+ * library are found wherever they appear (that catches prose such as `People pop-ups: v1-file-viewer.`); a name never
+ * saved can't be known to be one from prose alone, so it is found where it's marked as one: in backticks, or beside
+ * the word effect/sound/template. Intro sounds required by a lesson are checked as sounds too.
+ */
+export function missingEffectFindings(taught: Omit<Taught, "draft">): Finding[] {
+  const pieces = taught.effects.filter((one) => one.lane === "edit");
+  const out: Finding[] = [];
+  const seen = new Set<string>();
+  const add = (lesson: Lesson, name: string, line: string, why: string) => {
+    const key = `${lesson.name}${name}${line}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ status: "clashes", instruction: line, said: day(lesson.changed_ms), lesson: lesson.name, line, why });
+  };
+  for (const lesson of taught.lessons) {
+    if (lesson.lane !== "edit" || lesson.archived || lesson.shadowed || lesson.dormant === true || lesson.text === null) continue;
+    const text = lesson.text;
+    const named = new Set<string>();
+    for (const match of text.matchAll(SLUG)) named.add((match[1] ?? match[2] ?? match[3] ?? "").toLowerCase());
+    for (const match of text.matchAll(LONG_SLUG)) named.add((match[2] ?? "").toLowerCase());
+    for (const piece of pieces) {
+      if (new RegExp(`(^|[^a-z0-9-])${piece.name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}([^a-z0-9-]|$)`, "iu").test(text)) named.add(piece.name);
+    }
+    for (const sound of librarySoundNames(text)) named.add(sound);
+    for (const name of named) {
+      if (name === "") continue;
+      const found = pieces.filter((one) => one.name === name);
+      const usable = found.find((one) => !one.archived && !one.shadowed);
+      if (usable !== undefined) continue;
+      const line = text.split("\n").find((one) => one.toLowerCase().includes(name))?.trim() ?? text.trim();
+      const archived = found.find((one) => one.archived);
+      add(lesson, name, line, archived !== undefined ? `${name} is put away in this channel's library` : `${name} isn't in this channel's effects or sounds`);
+    }
+  }
+  return out;
+}
+
+/** Sound names a lesson's `[requires-intro-sounds: …]` line asks for (kept dependency-light here). */
+function librarySoundNames(text: string): string[] {
+  const out: string[] = [];
+  for (const match of text.matchAll(/^\[requires-intro-sounds:\s*([^\]]+)\]\s*$/gimu)) {
+    for (const one of match[1]!.split(",")) {
+      const name = one.trim().toLowerCase();
+      if (name !== "" && !out.includes(name)) out.push(name);
+    }
+  }
+  return out;
+}
+
+/** The lesson name `edit lessons add` gives a lesson when none is asked for: its first few words as a slug. */
+export function lessonNameOf(text: string): string {
+  const words = text.toLowerCase().replace(/[`*_#[\](){}.,;:!?"'’/\\]+/gu, " ").split(/\s+/u).filter((one) => /^[a-z0-9-]+$/u.test(one));
+  const name = words.slice(0, 5).join("-").replace(/-+/gu, "-").replace(/^-|-$/gu, "").slice(0, 40).replace(/-$/u, "");
+  if (name === "") throw bad("a lesson's name couldn't be made from its text: give name");
+  return name;
+}
+
 // ---------------------------------------------------------------- routes
 
 export function routes(router: Router<App>): void {
@@ -846,7 +916,30 @@ export function routes(router: Router<App>): void {
       const live = app.store.get(chat.project.id);
       const summary = live === null ? null : projectSummaryOf(live.project);
       const answer = await hooks.ask(await checkPrompt(chat.entries, taught, items, since, summary, { notes, outside, history }));
-      const findings = keptFindings(answer, taught.lessons.filter((one) => one.lane === "edit"));
-      return json({ project: { id: chat.project.id, short: chat.project.short, name: chat.project.name }, channel: taught.channel, from: chat.from, findings });
+      const references = missingEffectFindings(taught);
+      const model = keptFindings(answer, taught.lessons.filter((one) => one.lane === "edit")).filter((one) => !references.some((found) => found.lesson === one.lesson && found.line === one.line));
+      return json({ project: { id: chat.project.id, short: chat.project.short, name: chat.project.name }, channel: taught.channel, from: chat.from, findings: [...references, ...model] });
+    })
+    // A channel without a project: the check is the deterministic part alone (references to effects and sounds the
+    // library can't honour); there is no chat or review round for a model to read.
+    .post("/api/host/lessons/{channel}/check", async ({ params }) => {
+      const taught = await taughtTo(params.channel ?? "");
+      return json({ project: null, channel: taught.channel, from: "here", findings: missingEffectFindings(taught) });
+    })
+    // `edit lessons add`: one line of teaching for a channel's edit lane, no project and no tool JSON (#188). It goes
+    // through the lane's own remember so its scope and clash checks are the agent's exactly.
+    .post("/api/host/lessons/{channel}", async (context) => {
+      const { app, params } = context;
+      const given = (await readJson<Record<string, unknown>>(context).catch(() => null)) ?? {};
+      const text = typeof given.text === "string" ? given.text.trim() : "";
+      if (text === "") throw bad("text is required: the lesson");
+      const explicit = typeof given.name === "string" && given.name.trim() !== "";
+      const name = explicit ? String(given.name).trim() : lessonNameOf(text);
+      if (!explicit && (await taughtTo(params.channel ?? "")).lessons.some((one) => one.name === name && !one.archived)) throw bad(`${name} is already a lesson of this channel: give name to choose another, or change that one`);
+      const args = { skill: name, text, reason: typeof given.reason === "string" && given.reason.trim() !== "" ? given.reason.trim() : text, ...(typeof given.note === "string" && given.note.trim() !== "" ? { note: given.note.trim() } : {}), ...(given.for !== undefined ? { for: given.for } : {}) };
+      const { rememberEditLesson } = await import("./effect_tools.ts");
+      const content = await rememberEditLesson({ app, args, projectId: "", channel: params.channel ?? "" });
+      const said = content.map((one) => one.type === "text" ? one.text : "").join("\n").trim();
+      return json({ channel: params.channel, name, said });
     });
 }

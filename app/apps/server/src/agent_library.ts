@@ -355,10 +355,10 @@ async function saveFiles(key: string, name: string, files: File[], given: { reas
  * it) makes it one read when needed rather than always in mind. `key` is
  * where it's kept (a place's own, `ownKey`; by default `skill:<name>`).
  */
-export async function saveSkill(name: string, text: string, reason: string, note?: string, place: { key?: string; latest?: number } = {}): Promise<{ n: number }> {
+export async function saveSkill(name: string, text: string, reason: string, note?: string, place: { key?: string; latest?: number; source?: string } = {}): Promise<{ n: number }> {
   const key = place.key ?? skillKey(name);
   try {
-    return (await cloud.mutation("edit:saveLibraryVersion", { key, name, text, reason, ...(note !== undefined ? { note } : {}), ...(place.latest !== undefined ? { latest: place.latest } : {}), ...fromHere() })) as { n: number };
+    return (await cloud.mutation("edit:saveLibraryVersion", { key, name, text, reason, ...(note !== undefined ? { note } : {}), ...(place.latest !== undefined ? { latest: place.latest } : {}), ...(place.source !== undefined ? { source: place.source } : {}), ...fromHere() })) as { n: number };
   } catch (error) {
     // Changed by someone else since it was read (Nov 16 audit: the last save won, unseen): the agent is handed it as it is now, to put its change into.
     if (!/has a newer version|conflict/iu.test(diag.messageOf(error))) throw error;

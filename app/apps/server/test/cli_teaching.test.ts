@@ -26,7 +26,8 @@ import { callers, IN_APP } from "../src/mcp/registry.ts";
 import { agentCalls } from "../src/store.ts";
 import { keepsAnswer, readsAsRule } from "../src/teaching.ts";
 import * as draft from "../src/teaching_draft.ts";
-import { chatSavedAt, hooks, talk, teachingCalls, type ChatEntry } from "../src/teaching_read.ts";
+import { chatSavedAt, hooks, lessonNameOf, missingEffectFindings, talk, teachingCalls, type ChatEntry } from "../src/teaching_read.ts";
+import * as teachingConflicts from "../src/teaching_conflicts.ts";
 import { fixtureHome } from "./helpers/home.ts";
 import { MockServer } from "./mocks/server.ts";
 
@@ -364,7 +365,7 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
       prompt = given;
       return {
         findings: [
-          { status: "clashes", instruction: "glass photo viewer for pop-ups", said: "11-26", lesson: "cut-ins", line: "People pop-ups: v1-file-viewer.", why: "still the old viewer" },
+          expect.objectContaining({ status: "clashes", instruction: "People pop-ups: v1-file-viewer.", lesson: "cut-ins", line: "People pop-ups: v1-file-viewer.", why: "v1-file-viewer isn't in this channel's effects or sounds" }),
           { status: "broader", instruction: "the case intros must have captions like the main intro", said: "12-06", lesson: "case-subtitles-match-intro", line: "Inside the cases, the footage's subtitles are the same as the intro's captions.", why: "case intros became all in-case subtitles" },
           { status: "overriding", instruction: "the case intros must have captions like the main intro", said: "12-06", lesson: "case-subtitles-match-intro", line: "Inside the cases, the footage's subtitles are the same as the intro's captions.", why: "widened the older case-intro rule" },
           { status: "awaiting", instruction: "Make the hospital red.", said: "11-26", lesson: "", line: "", why: "asked, no answer" },
@@ -376,12 +377,18 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
       const checked = await ask(app, "POST", `/api/host/projects/${project}/lessons/check`, {});
       expect(checked.status).toBe(200);
       expect(checked.body.findings).toEqual([
-        { status: "clashes", instruction: "glass photo viewer for pop-ups", said: "11-26", lesson: "cut-ins", line: "People pop-ups: v1-file-viewer.", why: "still the old viewer" },
+        expect.objectContaining({ status: "clashes", instruction: "People pop-ups: v1-file-viewer.", lesson: "cut-ins", line: "People pop-ups: v1-file-viewer.", why: "v1-file-viewer isn't in this channel's effects or sounds" }),
         { status: "broader", instruction: "the case intros must have captions like the main intro", said: "12-06", lesson: "case-subtitles-match-intro", line: "Inside the cases, the footage's subtitles are the same as the intro's captions.", why: "case intros became all in-case subtitles" },
         { status: "overriding", instruction: "the case intros must have captions like the main intro", said: "12-06", lesson: "case-subtitles-match-intro", line: "Inside the cases, the footage's subtitles are the same as the intro's captions.", why: "widened the older case-intro rule" },
         { status: "awaiting", instruction: "Make the hospital red.", said: "11-26", lesson: "", line: "", why: "asked, no answer" },
         { status: "missing", instruction: "no music", said: "11-26", lesson: "", line: "", why: "" },
       ]);
+      // The same missing reference is the whole of a projectless channel check: no model call, no project (#174).
+      const channelChecked = await ask(app, "POST", `/api/host/lessons/ch-felons/check`, {});
+      expect(channelChecked.status).toBe(200);
+      expect(channelChecked.body.project).toBeNull();
+      expect((channelChecked.body.findings as Record<string, unknown>[]).some((one) => one.lesson === "cut-ins" && one.why === "v1-file-viewer isn't in this channel's effects or sounds")).toBe(true);
+
       // A body of null is the whole chat, as no body is.
       expect((await ask(app, "POST", `/api/host/projects/${project}/lessons/check`, null)).status).toBe(200);
       expect(prompt).toContain("Make the hospital red.");
@@ -404,6 +411,20 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
       expect(words).toContain("Awaiting a decision (1)");
       expect(words).toContain("Broader than the person's words (1)");
       expect(words).toContain("Overriding an older lesson (1)");
+      // `edit lessons add`'s server side: one line and a channel, no project or tool JSON (#188).
+      const savedConflicts = teachingConflicts.hooks.ask;
+      teachingConflicts.hooks.ask = async () => ({ conflicts: [], scope_problems: [] });
+      try {
+        agentLibrary.useSkillsForTests([]);
+        const added = await ask(app, "POST", `/api/host/lessons/ch-felons`, { text: "Never use cold opens in case videos." });
+        expect(added.status).toBe(200);
+        expect(added.body).toMatchObject({ channel: "ch-felons", name: "never-use-cold-opens-in" });
+        expect(String(added.body.said)).toContain("Remembered as never-use-cold-opens-in");
+        expect(mock.cloud.convex.libraryVersions.get("skill:@gr-0000000001--edit/never-use-cold-opens-in")?.[0]?.text).toBe("Never use cold opens in case videos.");
+      } finally {
+        teachingConflicts.hooks.ask = savedConflicts;
+      }
+
       // A project fixed only from outside its chat is checked all the same: no chat is none to read.
       const quiet = store.create("1987", SIZE).project.id;
       await store.update(quiet, "test", (one) => {
@@ -417,6 +438,20 @@ test("what a channel is taught: its own and its group's, put-away ones too, and 
   } finally {
     cleanup();
   }
+});
+
+test("effect references are read deterministically, and add names a lesson from its first words", () => {
+  const piece = (name: string, archived = false) => ({ lane: "edit", kind: "effect", name, scope: "channel", category: null, note: null, brief: null, version: 1, latest: 1, archived, shadowed: false, changed_ms: 1, changed_by: null, changed_in: null, key: `template:@ch--edit/${name}` });
+  const lesson = (text: string) => ({ lane: "edit", kind: "memory", name: "cut-ins", scope: "channel", note: null, reason: null, version: 1, latest: 1, archived: false, shadowed: false, changed_ms: 1, changed_by: null, changed_in: null, text, key: "skill:@ch--edit/cut-ins" });
+  const taught = { channel: { key: "ch", title: "Channel", handle: null }, group: null, lessons: [lesson("People pop-ups: v1-file-viewer.\nUse `never-saved` for the board.\nThe glass-timeline effect ends it.")], effects: [piece("glass-timeline", true)] };
+  const found = missingEffectFindings(taught as never);
+  expect(found.map((one) => [one.lesson, one.why]).sort()).toEqual([
+    ["cut-ins", "glass-timeline is put away in this channel's library"],
+    ["cut-ins", "never-saved isn't in this channel's effects or sounds"],
+    ["cut-ins", "v1-file-viewer isn't in this channel's effects or sounds"],
+  ]);
+  expect(missingEffectFindings({ ...taught, lessons: [lesson("Use glass-timeline for the board.")], effects: [piece("glass-timeline")] } as never)).toEqual([]);
+  expect(lessonNameOf("Never use cold opens in case videos.")).toBe("never-use-cold-opens-in");
 });
 
 test("the commands read only, fit a terminal a row a line, and give whole lines to a pipe", () => {

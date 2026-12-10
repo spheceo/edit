@@ -63,6 +63,7 @@ import * as headroom from "./headroom.ts";
 import * as isolate from "./isolate.ts";
 import * as memoryRecord from "./memory_record.ts";
 import * as notices from "./notices.ts";
+import * as teachingQueue from "./teaching_queue.ts";
 import * as effects from "./effects.ts";
 import { prepareShell } from "./chrome_devtools.ts";
 import { messageContext, registerMediaTools } from "./media_tools.ts";
@@ -564,6 +565,7 @@ function startHere(home: string, host: string | null, port: number): { app: App;
     optional("accounts", () => {
       signedIn = accounts.start(app);
     });
+    optional("teaching queue", () => teachingQueue.start(app));
     optional("cloud", () => seams.cloudProjects.start(app));
     // The team's changes as they happen (team_feed.ts), on the line to this Edit's relay.
     optional("team feed", () => teamFeed.start(app));

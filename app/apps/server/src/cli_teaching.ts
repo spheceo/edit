@@ -19,6 +19,12 @@
 //                         the person's instructions in its chat, its review notes with what was done for each, and
 //                         the changes made outside the chat (#105), against what its channel's edit style is taught:
 //                         missing, clashing, awaiting a decision, taught (one model call, the server's)
+//   lessons check --channel <name|key> | lessons check <channel>
+//                         the channel's lessons checked by themselves: references to effects and sounds missing
+//                         from the library it can use (#174), no project or model call needed
+//   lessons add "<lesson>" --channel <name|key> [--name <slug>] [--note "…"] [--reason "…"] [--for group|channel]
+//                         a lesson kept in the channel's edit style without JSON or a project (#188); unnamed,
+//                         its first few words become its name
 //   channel <name|key>    its settings as its page has them: narration, style, group, watermark, board, lanes, add-ons
 //   remember <project> <name> "<lesson>" | --old "<words>" --new "<words>"  --reason "<their words>" [--dry-run]
 //                         a lesson kept in the project's channel's edit style, or one's words changed: the edit agent's
@@ -41,7 +47,10 @@ import { join, parent } from "./paths.ts";
 type Flags = ReturnType<typeof flags>;
 
 const CHAT_USAGE = "usage: edit chat <project|link> [--user] [--teaching] [--since 7d] [--last | -n N] [--json]";
-const LESSONS_USAGE = "usage: edit lessons <channel|project> [<name>] [--json] | edit lessons check <project> [--since 7d] [--json]";
+const LESSONS_USAGE = `usage: edit lessons <channel|project> [<name>] [--json]
+       edit lessons check <project> [--since 7d] [--json]
+       edit lessons check --channel <name|key> [--json]
+       edit lessons add "<lesson>" --channel <name|key> [--name <slug>] [--note "…"] [--reason "…"] [--for group|channel] [--json]`;
 const CHANNEL_USAGE = `usage: edit channel <name|key> [--open] [--json]
        edit channel <name|key> watermark <file> [--opacity 0.02..1] [--size 0.03..0.5] [--speed 0..0.5] [--still|--moving] [--reset-look] [--preview] [--project <id>] [--at <time>] [-o <file>] [--open] [--json]
        edit channel <name|key> watermark preview [--file <path>] [--project <id>] [--at <time>] [--opacity …] [--size …] [--speed …] [--still|--moving] [-o <file>] [--max-size <px>] [--open] [--json]
@@ -68,8 +77,12 @@ export async function run(args: string[]): Promise<void> {
   }
   if (command === "lessons") {
     if (given.rest[0] === "check") {
-      checkFlags(given, ["since"], LESSONS_USAGE);
+      checkFlags(given, ["since", "channel"], LESSONS_USAGE);
       return check(given);
+    }
+    if (given.rest[0] === "add") {
+      checkFlags(given, ["channel", "name", "note", "reason", "for"], LESSONS_USAGE);
+      return addLesson(given);
     }
     checkFlags(given, [], LESSONS_USAGE);
     return lessons(given);
@@ -397,7 +410,7 @@ interface Finding {
 }
 
 interface CheckAnswer {
-  project: { id: string; short: string; name: string };
+  project: { id: string; short: string; name: string } | null;
   channel: { key: string; title: string };
   from: "here" | "cloud";
   findings: Finding[];
@@ -407,8 +420,8 @@ const HEADS: Record<Finding["status"], string> = { missing: "Missing", broader: 
 
 /** The check's findings, grouped: missing, over-scoped, overriding, clashing, awaiting, then taught; each a line. */
 export function checkText(answer: CheckAnswer, room = width()): string {
-  const lines = [clip(`${answer.project.name} (${answer.project.short}) against ${answer.channel.title}'s edit style: its chat (read from ${answer.from === "cloud" ? "the cloud" : "this machine"}), review notes and changes made outside the chat`, room)];
-  if (answer.findings.length === 0) lines.push("", "Nothing said there holds beyond that video.");
+  const lines = [clip(answer.project === null ? `${answer.channel.title}'s edit style: its lessons' references to the library` : `${answer.project.name} (${answer.project.short}) against ${answer.channel.title}'s edit style: its chat (read from ${answer.from === "cloud" ? "the cloud" : "this machine"}), review notes and changes made outside the chat`, room)];
+  if (answer.findings.length === 0) lines.push("", answer.project === null ? "Every effect and sound named is in the library." : "Nothing said there holds beyond that video.");
   for (const status of ["missing", "broader", "overriding", "clashes", "awaiting", "taught"] as const) {
     const found = answer.findings.filter((one) => one.status === status);
     if (found.length === 0) continue;
@@ -422,12 +435,45 @@ export function checkText(answer: CheckAnswer, room = width()): string {
 
 async function check(given: Flags): Promise<void> {
   const [, query] = given.rest;
-  if (query === undefined) throw new Error("usage: edit lessons check <project> [--since 7d]");
-  const found = await resolveProject(query);
+  const channelGiven = given.get("channel");
+  if (query !== undefined && channelGiven !== undefined) throw new Error(`a project or --channel, not both\n${LESSONS_USAGE}`);
+  if (channelGiven !== undefined) {
+    const channel = await oneChannel(channelGiven);
+    if (channel === null) throw new Error(`no channel matches "${channelGiven}"`);
+    const answer = await api<CheckAnswer>("POST", `/api/host/lessons/${encodeURIComponent(channel.key)}/check`, {});
+    print(given, answer, () => checkText(answer));
+    return;
+  }
+  if (query === undefined) throw new Error(LESSONS_USAGE);
+  const target = await channelOrProject(query);
+  if (target.project === null) {
+    const answer = await api<CheckAnswer>("POST", `/api/host/lessons/${encodeURIComponent(target.channel)}/check`, {});
+    print(given, answer, () => checkText(answer));
+    return;
+  }
   const since = sinceOf(given);
-  if (process.stderr.isTTY === true) process.stderr.write(`edit: asking Claude to check ${found.name}'s chat and review notes against its channel's teaching (a minute or two)…\n`);
-  const answer = await api<CheckAnswer>("POST", `/api/host/projects/${encodeURIComponent(found.id)}/lessons/check`, since > 0 ? { since } : {});
+  if (process.stderr.isTTY === true) process.stderr.write(`edit: asking Claude to check ${target.project.name}'s chat and review notes against its channel's teaching (a minute or two)…\n`);
+  const answer = await api<CheckAnswer>("POST", `/api/host/projects/${encodeURIComponent(target.project.id)}/lessons/check`, since > 0 ? { since } : {});
   print(given, answer, () => checkText(answer));
+}
+
+/** `edit lessons add "<lesson>" --channel X`: the channel's edit lane taught without tool JSON or a project named (#188). */
+async function addLesson(given: Flags): Promise<void> {
+  const [, ...words] = given.rest;
+  const text = words.join(" ").trim();
+  const channelGiven = given.get("channel");
+  if (text === "" || channelGiven === undefined) throw new Error(LESSONS_USAGE);
+  const channel = await oneChannel(channelGiven);
+  if (channel === null) throw new Error(`no channel matches "${channelGiven}"`);
+  const body = {
+    text,
+    ...(given.get("name") !== undefined ? { name: given.get("name") } : {}),
+    ...(given.get("note") !== undefined ? { note: given.get("note") } : {}),
+    ...(given.get("reason") !== undefined ? { reason: given.get("reason") } : {}),
+    ...(given.get("for") !== undefined ? { for: given.get("for") } : {}),
+  };
+  const answer = await api<{ channel: string; name: string; said: string }>("POST", `/api/host/lessons/${encodeURIComponent(channel.key)}`, body);
+  print(given, answer, () => answer.said);
 }
 
 // ---------------------------------------------------------------- edit remember

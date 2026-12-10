@@ -28,6 +28,7 @@ import * as lanes from "./lanes.ts";
 import * as agentLibrary from "./agent_library.ts";
 import * as librarySounds from "./library_sounds.ts";
 import * as channelUses from "./channel_uses.ts";
+import * as teachingQueue from "./teaching_queue.ts";
 import type * as driveLibrary from "./library.ts";
 
 /** An effect's name from a call. */
@@ -616,10 +617,13 @@ async function archiveInLibrary({ app, args, projectId }: ToolCall): Promise<Con
   return text(archived ? `${name} is put away: out of every list, its versions kept (archived: false brings it back).` : `${name} is back.`);
 }
 
-async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> {
+export async function rememberEditLesson({ app, args, projectId, channel: givenChannel }: Pick<ToolCall, "app" | "args" | "projectId"> & { channel?: string }): Promise<Content[]> {
   named(app, projectId, { name: "-" });
   cloudOn();
-  teacherOnly("Remembering it for this channel's agents");
+  if (!agentLibrary.teacher()) throw new Error(`Remembering it for this channel's agents is a teacher's to do (agent.teach; admins have it): this computer's account isn't one. Say so to the person: an admin can make them a teacher at accounts.spheceo.com.`);
+  const projectChannel = projectId === "" ? undefined : app.store.get(projectId)?.project.channel;
+  const channel = givenChannel ?? (typeof projectChannel === "string" && projectChannel !== "" ? projectChannel : undefined);
+  if (channel === undefined) throw new Error("This project isn't a channel's, so nothing is kept from it: what's taught is a channel's edit style. Say so to the person: an edit made for a channel (New edit, Channel) keeps what it's taught.");
   const skill = libraryName(args.skill, "skill");
   if (skill === agentLibrary.GLOBAL) throw new Error("the global skill is Edit's own: give your own a name");
   // A channel's add-ons are kept by their own tool, never written over by hand.
@@ -629,8 +633,16 @@ async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> 
   if (typeof args.reason !== "string" || args.reason.trim() === "") throw new Error("reason is required: what the person said");
   const note = typeof args.note === "string" && args.note.trim() !== "" ? args.note.trim() : undefined;
   if (note !== undefined && note.length > 160) throw new Error("note is at most 160 characters: when to read it");
-  const places = await placeHere(app, projectId);
-  const where = keptIn(app, projectId, args.for);
+  // Ask before holding the lesson locally: a server just started often hasn't read yet although the cloud answers.
+  // Only when it still hasn't read (`refreshSkills` itself waits at most SKILLS_WAIT_MS) is the call queued.
+  if (!agentLibrary.teachingKnown() && args.queued_source === undefined) await agentLibrary.refreshSkills();
+  if (!agentLibrary.teachingKnown() && args.queued_source === undefined && args.dry_run !== true) return text(teachingQueue.enqueue(app, projectId, args, channel));
+  teacherOnly("Remembering it for this channel's agents");
+  // A channel-level call (`edit lessons add`) has no project: its channel itself is the context. A project's call
+  // takes the same places and scope from its own channel, so both are the edit lane's one remember path.
+  await Promise.all([agentLibrary.refreshSkills(), channels.refresh()]);
+  const places = channels.placesOf(channel, "edit");
+  const where = channels.keptIn(channel, "edit", args.for);
   // A part's skill, or one already longer than a memory (the house rules, always in mind): saved whole again with the change,
   // or with change, just the lines that change (teaching.ts changeLesson), the rest word for word however long it is.
   const before = agentLibrary.skill(skill, places);
@@ -668,7 +680,8 @@ async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> 
   // several lessons silently.
   const settled = typeof args.settled === "string" && args.settled.trim() !== "";
   const rewriting = before !== undefined && finalText.trim() !== before.text.trim();
-  const crossRewrite = settled ? null : crossLessonRewriteRefusal(projectId, args.reason, skill, rewriting);
+  const noteScope = projectId === "" ? `channel:${channel}` : projectId;
+  const crossRewrite = settled ? null : crossLessonRewriteRefusal(noteScope, args.reason, skill, rewriting);
   let clashes: teachingConflicts.Conflict[] | null = [];
   let scope: teachingConflicts.ScopeProblem[] = [];
   if (!settled && changed.added !== "") {
@@ -679,14 +692,23 @@ async function remember({ app, args, projectId }: ToolCall): Promise<Content[]> 
   // A dry run (#106): what it would read, its length, scope and clashes, nothing kept.
   if (dry) return text(dryRun(skill, finalText, most, before?.text, refused, teachingConflicts.dryLine(clashes), teachingConflicts.scopeDryLine(scope), crossRewrite));
   if (crossRewrite !== null) throw new Error(crossRewrite);
-  noteLessonUsed(projectId, args.reason, skill);
+  noteLessonUsed(noteScope, args.reason, skill);
   if (scope.length > 0 && clashes !== null && clashes.length > 0) throw new Error(teachingConflicts.scopeClashRefusal(scope, clashes));
   if (scope.length > 0) throw new Error(teachingConflicts.scopeRefusal(scope));
   if (clashes !== null && clashes.length > 0) throw new teachingConflicts.Clash(clashes);
   // A part keeps its note when it's saved somewhere else (a channel's own changed for its group).
   const key = agentLibrary.ownKey("skill", where.place, skill);
   const reason = settled ? `${args.reason.trim()} (settled against what was taught: ${String(args.settled).trim()})` : args.reason.trim();
-  const saved = await agentLibrary.saveSkill(skill, finalText, reason, note ?? before?.note, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}) });
+  // The version carries this call's stable id even before anything is queued: when the mutation lands but its
+  // answer is lost, the queued retry is the relay's `made: false`, never a second version (#173).
+  const source = typeof args.queued_source === "string" ? args.queued_source : `teaching-queue:${teachingQueue.idOf(projectId, args)}`;
+  let saved: { n: number };
+  try {
+    saved = await agentLibrary.saveSkill(skill, finalText, reason, note ?? before?.note, { key, ...(before?.key === key && before.latest !== undefined ? { latest: before.latest } : {}), source });
+  } catch (error) {
+    if (teachingQueue.cloudUnanswered(error)) return text(teachingQueue.enqueue(app, projectId, args, channel));
+    throw error;
+  }
   // Kept for the group while this channel has its own of that name: the channel's still wins here.
   const shadowed = places !== null && where.place !== places[0] && agentLibrary.ownPlaceOf(before?.key ?? "") === places[0];
   agentLibrary.forgetSkills();
@@ -805,7 +827,7 @@ async function teachDrafted({ app, args, projectId, scope }: ToolCall): Promise<
     const given = { skill: one.name, text: one.text, reason: one.said, ...(one.note !== undefined ? { note: one.note } : {}), ...(one.for !== undefined ? { for: one.for } : {}) };
     try {
       if (taughtIn(channel, one.lane).some((taught) => taught.name === one.name && taught.text.trim() === one.text.trim())) kept.push(`${one.name} (taught already, word for word)`);
-      else if (one.lane === "edit") kept.push(textOf(await remember({ app, args: given, projectId, scope })));
+      else if (one.lane === "edit") kept.push(textOf(await rememberEditLesson({ app, args: given, projectId })));
       else kept.push(await lanes.call("remember", given, { channel, lane: one.lane }));
       keptLessons.add(one);
     } catch (error) {
@@ -899,7 +921,7 @@ const TOOLS: [string, (call: ToolCall) => Promise<Content[]>][] = [
   ["save_to_library", saveToLibrary],
   ["remove_effect_files", removeEffectFiles],
   ["archive_in_library", archiveInLibrary],
-  ["remember", remember],
+  ["remember", rememberEditLesson],
   ["draft_teaching", draftTeaching],
   ["teach_drafted", teachDrafted],
   ["read_skill", readSkill],

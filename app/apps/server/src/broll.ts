@@ -39,6 +39,7 @@ import { type Rife, rife, smooth as smoothWithRife } from "./rife.ts";
 import * as tools from "./tools.ts";
 import { NO_WORDS } from "./hearing_log.ts";
 import { hearsAll, type Transcript } from "./transcribe.ts";
+import { ROOF_GLOW } from "./map_glow.ts";
 import mapPageText from "./map_page.html" with { type: "text" };
 
 /**
@@ -47,7 +48,7 @@ import mapPageText from "./map_page.html" with { type: "text" };
  * place marked in glowing red. When the tiles are in, it posts the picture
  * back to its own address. (Bun types an .html import as a bundle; as text it's the file.)
  */
-export const MAP_PAGE = mapPageText as unknown as string;
+export const MAP_PAGE = (mapPageText as unknown as string).replace("/*ROOF_GLOW*/", () => ROOF_GLOW);
 
 /** Identifies Edit to the services it calls. */
 const USER_AGENT = "edit-video-editor/0.1 (+https://github.com/spheceo/edit)";
@@ -59,8 +60,16 @@ const USER_AGENT = "edit-video-editor/0.1 (+https://github.com/spheceo/edit)";
  * before every project's agent had to be sent to do it (Oct 21's marker fix:
  * eight maps over three projects, about 40 minutes of turns).
  * 1: markers on their places.
+ * 2: a building glows where it stands, not a slab at one height (Dec 10); only maps that glowed are drawn again.
  */
-export const MAP_LOOK = 1;
+export const MAP_LOOK = 2;
+
+/** Whether a map drawn with `look` from `config` looks different now: look 2 changed only a building's glow. */
+export function outdated(look: number, config: Record<string, unknown>): boolean {
+  if (look >= MAP_LOOK) return false;
+  if (look < 1) return true;
+  return config.highlight === true && Array.isArray(config.ring) && config.marker !== "dot";
+}
 /** When look 1 (commit 691916c) went in: a map measured before it and not saying its look is look 0. */
 const MAP_LOOK_1_MS = 1_792_572_512_000;
 
@@ -1616,23 +1625,27 @@ export function redoOutdatedMaps(app: App, projectId: string): number {
     const named = /^map-([0-9a-f]+)\.(mp4|png)$/.exec(media.name ?? "");
     if (!used.has(media.id) || named === null) continue;
     const old = join(dir, `map-${named[1]}`);
-    if (!isFile(`${old}.job.json`) || lookOf(`${old}.json`) >= MAP_LOOK) continue;
-    if (redoMap(app, projectId, media.id, `${old}.job.json`, `${old}.json`)) started++;
+    const look = lookOf(`${old}.json`);
+    if (!isFile(`${old}.job.json`) || look >= MAP_LOOK) continue;
+    if (redoMap(app, projectId, media.id, `${old}.job.json`, `${old}.json`, look)) started++;
   }
   return started;
 }
 
-function redoMap(app: App, projectId: string, mediaId: string, jobPath: string, oldMeasured: string): boolean {
+function redoMap(app: App, projectId: string, mediaId: string, jobPath: string, oldMeasured: string, look: number): boolean {
   let kept: MapShotJob & { config: string };
+  let config: Record<string, unknown>;
   try {
     kept = JSON.parse(fs.readFileSync(jobPath, "utf8")) as MapShotJob & { config: string };
+    config = JSON.parse(kept.config) as Record<string, unknown>;
   } catch {
     return false;
   }
+  if (!outdated(look, config)) return false;
   // As map_view names it, so asking for the same view again finds it.
   const key = fingerprint([kept.config, "google-3d", MAP_PAGE]);
   if (key === kept.key) return false;
-  const job: MapShotJob = { ...kept, key, config: JSON.parse(kept.config) as Record<string, unknown> };
+  const job: MapShotJob = { ...kept, key, config };
   const out = job.frames > 0 ? jobOut(job) : join(job.dir, `map-${key}.png`);
   const pendingKey = `redo:${out}`;
   let maps = mapsPending.get(projectId);

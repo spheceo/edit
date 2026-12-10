@@ -564,3 +564,14 @@ test("an export's wait for its graphics ends at its asker's Cancel", async () =>
     cleanup();
   }
 });
+
+/** Look 2 (Dec 10) changed only a building's glow: a map that glowed is drawn again, a dot or an unmarked view isn't. */
+test("only maps whose building glowed are outdated by look 2", () => {
+  const ring = [[0, 0], [1, 0], [1, 1]];
+  expect(broll.outdated(0, {})).toBe(true);
+  expect(broll.outdated(1, { highlight: true, ring })).toBe(true);
+  expect(broll.outdated(1, { highlight: true, ring, marker: "dot" })).toBe(false);
+  expect(broll.outdated(1, { highlight: true, ring: null })).toBe(false);
+  expect(broll.outdated(1, { highlight: false, ring })).toBe(false);
+  expect(broll.outdated(2, { highlight: true, ring })).toBe(false);
+});

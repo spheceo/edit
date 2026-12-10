@@ -51,11 +51,13 @@ function createMapLook(width, height, scene) {
     ctx.restore();
   };
 }
-// The place in a soft red glow, drawn over the picture: the building's roof
-// (heights read off the 3D tiles) lit red with a wide glow, no hard outline or
-// walls (the team, Oct 20: "we don't have to have a literal red box there…
-// just a sort of red glow"), or a glowing ring on the ground.
-// Where it lands in the picture goes back as info.building (left, top, right, bottom px).
+/*ROOF_GLOW*/
+// The place in a soft red glow: a building lit red where it stands, by
+// the scene's drawing (roofGlow, map_glow.html: once a flat slab at one height,
+// Dec 10), or a glowing ring on the ground where Google has no outline (the
+// team, Oct 20: "we don't have to have a literal red box there… just a sort of
+// red glow"). Where it lands in the picture goes back as info.building (left,
+// top, right, bottom px): the outline from the ground to its highest roof.
 let roof = null;
 async function mark(ctx, ground, opacity) {
   const scene = window.viewer.scene;
@@ -89,6 +91,23 @@ async function mark(ctx, ground, opacity) {
     ctx.restore();
     return;
   }
+  if (C.ring) {
+    const middle = C.ring.reduce((sum, p) => [sum[0] + p[0] / C.ring.length, sum[1] + p[1] / C.ring.length], [0, 0]);
+    // Measured once, so a moving shot's box holds steady: its highest roof.
+    if (roof === null) {
+      roof = ground + 8;
+      try {
+        const inside = C.ring.map((p) => Cesium.Cartographic.fromDegrees(middle[0] + (p[0] - middle[0]) * 0.6, middle[1] + (p[1] - middle[1]) * 0.6)).concat([Cesium.Cartographic.fromDegrees(middle[0], middle[1])]);
+        const heights = (await scene.sampleHeightMostDetailed(inside)).map((c) => c.height).filter(Number.isFinite);
+        if (heights.length) roof = Math.max(ground + 3, ...heights);
+      } catch (error) { console.log(error); }
+    }
+    const base = C.ring.map((p) => toScreen(p[0], p[1], ground));
+    const top = C.ring.map((p) => toScreen(p[0], p[1], roof));
+    if (base.concat(top).some((p) => !p)) return;
+    frame(base.concat(top));
+    return;
+  }
   ctx.save();
   ctx.globalAlpha = opacity;
   ctx.shadowColor = "rgba(255, 30, 30, 1)";
@@ -97,24 +116,7 @@ async function mark(ctx, ground, opacity) {
   ctx.lineWidth = 10 * C.height / 1080;
   ctx.strokeStyle = "rgba(255, 50, 50, 0.16)";
   ctx.fillStyle = "rgba(255, 30, 30, 0.16)";
-  if (C.ring) {
-    const middle = C.ring.reduce((sum, p) => [sum[0] + p[0] / C.ring.length, sum[1] + p[1] / C.ring.length], [0, 0]);
-    // Measured once, so a moving shot's outline holds steady.
-    if (roof === null) {
-      roof = ground + 8;
-      try {
-        const inside = C.ring.map((p) => Cesium.Cartographic.fromDegrees(middle[0] + (p[0] - middle[0]) * 0.6, middle[1] + (p[1] - middle[1]) * 0.6)).concat([Cesium.Cartographic.fromDegrees(middle[0], middle[1])]);
-        const heights = (await scene.sampleHeightMostDetailed(inside)).map((c) => c.height).filter(Number.isFinite).sort((a, b) => a - b);
-        if (heights.length) roof = Math.max(ground + 3, heights[Math.floor(heights.length / 2)]);
-      } catch (error) { console.log(error); }
-    }
-    const base = C.ring.map((p) => toScreen(p[0], p[1], ground));
-    const top = C.ring.map((p) => toScreen(p[0], p[1], roof));
-    if (base.concat(top).some((p) => !p)) return ctx.restore();
-    frame(base.concat(top));
-    // The roof glowing: a soft fill with a wide red glow, twice for its strength; a faint soft edge, no lines.
-    path(top); ctx.fill(); ctx.fill(); ctx.stroke();
-  } else {
+  {
     const ring = [];
     for (let i = 0; i <= 64; i++) {
       const angle = (i / 64) * Math.PI * 2, meters = 28;
@@ -221,20 +223,21 @@ Cesium.RequestScheduler.maximumRequestsPerServer = 48;
   // Never read back in JavaScript, so it stays on the GPU until it's encoded.
   const ctx = out.getContext("2d");
   const drawMap = createMapLook(C.width, C.height, scene);
+  const glow = C.highlight && C.ring && C.marker !== "dot" ? roofGlow(Cesium, scene, C.ring, ground) : null;
   // Measure the building even before its reveal, so labels can track it from
   // any frame. Timing is in source seconds, independent of capture speed.
   // Where a moving shot's time goes, per stage (ms in all), sent with the answer.
   const spent = (info.spent = { tiles: 0, render: 0, readback: 0, look: 0, mark: 0, encode: 0, send: 0 });
   const timed = async (stage, work) => { const t0 = performance.now(); try { return await work(); } finally { spent[stage] += performance.now() - t0; } };
   const draw = async (frame = 0) => {
+    const elapsed = frame / C.fps - C.highlight_after;
+    const t = C.highlight_fade > 0 ? Math.max(0, Math.min(1, elapsed / C.highlight_fade)) : Number(elapsed >= 0);
+    const shown = t * t * (3 - 2 * t);
+    if (glow) glow.strength = shown;
     await timed("render", () => viewer.render());
     ctx.clearRect(0, 0, C.width, C.height);
     await timed("look", () => drawMap(scene.canvas, ctx));
-    if (C.highlight) await timed("mark", async () => {
-      const elapsed = frame / C.fps - C.highlight_after;
-      const t = C.highlight_fade > 0 ? Math.max(0, Math.min(1, elapsed / C.highlight_fade)) : Number(elapsed >= 0);
-      await mark(ctx, ground, t * t * (3 - 2 * t));
-    });
+    if (C.highlight) await timed("mark", () => mark(ctx, ground, shown));
   };
   const picture = (type, quality) => new Promise((done) => out.toBlob(done, type, quality));
   if (!C.frames) {

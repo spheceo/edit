@@ -21,6 +21,7 @@ import { dirname, join, sep } from "node:path";
 import type { App } from "./app.ts";
 import * as diag from "./diag.ts";
 import helperText from "./effect_map.html" with { type: "text" };
+import { ROOF_GLOW } from "./map_glow.ts";
 import { serveFile } from "./http/files.ts";
 import * as mapTiles from "./map_tiles.ts";
 import * as relay from "./relay.ts";
@@ -31,7 +32,10 @@ export const CESIUM = "1.146.0";
 const CDN = `https://cdn.jsdelivr.net/npm/cesium@${CESIUM}/Build/Cesium/`;
 
 /** The helper's code, its <script> tags off (kept as .html like the runtime, so it's text to the server's build). */
-const HELPER = (helperText as unknown as string).replace(/^\s*<script>\s*/, "").replace(/\s*<\/script>\s*$/, "");
+const HELPER = (helperText as unknown as string)
+  .replace(/^\s*<script>\s*/, "")
+  .replace(/\s*<\/script>\s*$/, "")
+  .replace("/*ROOF_GLOW*/", () => ROOF_GLOW);
 
 const TYPES: Record<string, string> = {
   js: "text/javascript; charset=utf-8",

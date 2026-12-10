@@ -9,6 +9,7 @@
 //     map.look(place, { heading: 20 - t * 3, tilt: 40, range: 350 - t * 10 });   // or map.fly({ lon, lat, height, heading, tilt, roll })
 //     const at = map.screen(place.lon, place.lat, place.roof);   // where a point is on the page, to pin anything to it
 //     map.stand(words, { ...place, height: place.roof + 4, width: 60, facing: "building" });   // an element standing in the world, upright like a sign, along the building
+//     map.glow(place, { strength: Math.min(1, t / 0.5) });       // the building lit red where it stands (a fade in, here)
 //     …
 //     return map.draw();
 //   };
@@ -162,6 +163,8 @@
       script.onerror = () => reject(new Error("the map library didn't load (Edit fetches it once from jsDelivr)"));
       document.head.appendChild(script);
     }));
+
+/*ROOF_GLOW*/
 
   // V1's map grades (map_page.html), on the GPU as the scene's last stage:
   // natural is a stop down, dark greyer and darker, night dark blue; none is Google's picture as it is.
@@ -552,7 +555,24 @@
       return settling;
     };
 
-    return { Cesium, widget, scene, camera, tileset, find, look, fly, screen, stand, draw, render };
+    /**
+     * The place's building lit red where it really stands (roofGlow: each part at its own height, behind what's in
+     * front of it, a soft glow around), at `strength` 0 to 1, set again in seek(t) for a fade. Never the outline drawn
+     * by hand at place.roof: one height for the whole building is a slab floating over any part lower than that.
+     */
+    const glows = new Map();
+    const glow = (place, { strength = 1 } = {}) => {
+      if (!place?.outline) throw new Error("glow(place) needs a place with a building (its outline, from find()); this one has none: mark it another way, at map.screen(place.lon, place.lat, place.ground)");
+      let one = glows.get(place.outline);
+      if (one === undefined) {
+        one = roofGlow(Cesium, scene, place.outline, place.ground);
+        glows.set(place.outline, one);
+      }
+      one.strength = strength;
+      return one;
+    };
+
+    return { Cesium, widget, scene, camera, tileset, find, look, fly, screen, stand, glow, draw, render };
   }
 
   window.EditMap = { open: openMap };

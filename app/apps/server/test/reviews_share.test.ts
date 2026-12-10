@@ -201,6 +201,34 @@ test("cut short after the upload: carried on from the publish, nothing sent agai
   }
 });
 
+test("a share's export in another language freed for room before its review copy is fetched back from the cloud and shared, never \"its export is gone\" (Dec 10)", async () => {
+  const { app, home, id, path, copy, poster, work, cleanup } = await exported("share-language-freed");
+  const { versions } = fakeCloud();
+  // Rookie Cop: the Español export archived and freed as the Deutsch one ended, before its review copy was made.
+  const spanish = nodePath.join(nodePath.dirname(path), "Cops Realize (Español).mp4");
+  const key = `edit/exports/${id}/Cops Realize (Español).mp4`;
+  const records = JSON.parse(fs.readFileSync(nodePath.join(home, "exports.json"), "utf8")) as Record<string, Record<string, unknown>[]>;
+  records[id]!.push({ ...records[id]![0]!, path: spanish, name: "Cops Realize (Español).mp4", cloudKey: key });
+  fs.writeFileSync(nodePath.join(home, "exports.json"), JSON.stringify(records));
+  const fetched: string[] = [];
+  spies.push(spyOn(cloud, "download").mockImplementation(async (from: string, dest: string) => {
+    fetched.push(from);
+    fs.copyFileSync(path, dest);
+  }));
+  try {
+    fs.mkdirSync(work, { recursive: true });
+    fs.copyFileSync(path, copy);
+    fs.writeFileSync(poster, "jpg");
+    cutShort(home, id, "publishing", { checked: true, uploaded: true, languages: ["en", "es"], inLanguages: { es: spanish } });
+    await carryOn(app, home, id);
+    expect(fetched).toEqual([key]);
+    expect(reviews.shareNow(home, id).share).toMatchObject({ state: "done", version: 1 });
+    expect((versions[0]!.meta.languages as { code: string }[]).map((one) => one.code)).toEqual(["en", "es"]);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
 test("cut short between Repack taking the version and this Mac noting it: the version is found by the share's id, never published twice", async () => {
   const { app, home, id, path, copy, poster, work, cleanup } = await exported("share-after-publish");
   const { calls, versions } = fakeCloud();

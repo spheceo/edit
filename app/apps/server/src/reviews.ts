@@ -57,7 +57,7 @@ import { DEFAULT_RELAY, url as relayUrl } from "./relay.ts";
 import { ApiError } from "./http/errors.ts";
 import { readJson, type Router } from "./http/router.ts";
 import * as busy from "./busy.ts";
-import { exportsChanged, archiveAgain, archiveGoing, chunkFolder, copiedBack, clipMap, cloudKeyFor, deleteExport, exportCloudKey, heldByReview, heldUnder, lastChunks, listExports, mapFile, optionsKey, ownArchive, repointHeld, timelineHash, wakeBehindShare, withExport, withWatermarkKey } from "./exports.ts";
+import { exportsChanged, archiveAgain, archiveGoing, chunkFolder, copiedBack, clipMap, cloudKeyFor, deleteExport, exportCloudKey, heldByReview, heldUnder, holdExport, lastChunks, listExports, mapFile, optionsKey, ownArchive, repointHeld, timelineHash, wakeBehindShare, withExport, withWatermarkKey } from "./exports.ts";
 import { shareLine } from "./export_prep.ts";
 import * as speeds from "./export_speeds.ts";
 import * as effects from "./effects.ts";
@@ -1054,6 +1054,10 @@ async function runShareTimed(app: App, projectId: string): Promise<{ url: string
   sharing.set(projectId, shareJob(home, projectId)?.step ?? "sharing");
   let exporting = false;
   let keptWaiting = false;
+  // Its other languages' exports held from when each is made to the share's end (Dec 10, Rookie Cop: the Español
+  // export, archived and not the project's newest, was freed for room as the Deutsch one ended, 22 min before its
+  // review copy was made from it, and the share failed "its Español export is gone").
+  const held = Object.values(first.inLanguages ?? {}).map((path) => holdExport(path));
   try {
     if (first.export !== undefined && first.path === undefined) {
       // Each language brought up to date before the edit is taken (its words, takes and effects' copies): the edit
@@ -1080,6 +1084,7 @@ async function runShareTimed(app: App, projectId: string): Promise<{ url: string
       sharing.set(projectId, `exporting in ${languageName(code)}`);
       const options = reviewExportOptions(native().exportDefaults(), asked.export.options);
       const made = await trace.step("export in a language", () => exportOnce(app, projectId, edit, options, asked.note, asked.export!.watermark, false, code), { attrs: { language: code } });
+      held.push(holdExport(made));
       exporting = false;
       haltShare(projectId);
       jobs.step(home, key, shareJob(home, projectId)?.step ?? "review copy", { inLanguages: { ...(argsOf(home, projectId).inLanguages ?? {}), [code]: made } });
@@ -1134,6 +1139,7 @@ async function runShareTimed(app: App, projectId: string): Promise<{ url: string
     if (cancelled) throw new Error(message === "the export was cancelled" ? message : "the share was cancelled");
     throw error;
   } finally {
+    for (const release of held) release();
     // Ended any way but waiting for its graphics: nothing keeps them waited on for it now.
     if (!keptWaiting || shareJob(home, projectId)?.state !== "waiting") effects.stopKeeping(projectId);
     sharing.delete(projectId);
@@ -1376,6 +1382,12 @@ async function publishSteps(app: App, projectId: string): Promise<{ url: string;
       if (argsOf(home, projectId).translated?.[code] !== undefined) continue;
       const exported = argsOf(home, projectId).inLanguages?.[code];
       if (exported === undefined) throw new Error(`its ${languageName(code)} export is missing: share again`);
+      // Freed for room since (a share carried on after a restart): fetched back from its archive, as the version's own is.
+      const archived = listExports(home, projectId).find((record) => record.path === exported);
+      if (archived !== undefined && !fs.existsSync(exported)) {
+        sharing.set(projectId, `fetching the ${languageName(code)} export back from the cloud`);
+        await trace.step("fetch the export back", () => restoreArchived(archived, undefined, signal), { attrs: { language: code } });
+      }
       const edit = readSnapshot(home, projectId, args.snapshot) ?? live.project;
       const entry = await trace.step("in a language", () => languageFiles(app, projectId, inLanguage(edit, code), code, exported, join(work, `${timeline}-${code}`), `${prefix}/${code}`, clips, run, signal), { attrs: { language: code } });
       haltShare(projectId);

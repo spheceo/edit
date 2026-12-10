@@ -100,6 +100,17 @@ test("a clean here cut off by a restart carries on under its ticket, with the op
   }
 }, 30_000);
 
+
+test("a restart with no saved settings stops instead of cleaning everything by default (#170)", async () => {
+  const f = fixtureHome("clean-settings-gone");
+  try {
+    const id = await project(f, f.dir + "/source.mp4");
+    await expect(cleanProjectMedia(f.app, id, { media: "m" }, undefined, "t", { plan: {}, items: [], done: [], passes: {}, again: [] })).rejects.toThrow("no saved settings from before the restart");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("a clean here with nothing to carry it on (a /clean/remove request's, an older Edit's) is crossed off with one line, never 'starting again' too", async () => {
   const f = fixtureHome("clean-resume-gone");
   try {

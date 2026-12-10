@@ -14,7 +14,7 @@ test("a project clean returns its key before detection ends and keeps the outcom
   const gate = new Promise<void>((done) => { finish = done; });
   f.native.cleanDetect = async () => {
     await gate;
-    return { detections: [], width: 64, height: 36, fps: 30, duration: 1 };
+    return { detections: [{ kind: "logo", id: "logo1", hash: "h", text: "", bbox: [1, 1, 8, 8], frame: [64, 36], pixels: [], spans: [] }], width: 64, height: 36, fps: 30, duration: 1 };
   };
   try {
     const id = f.store.create("Cleaning", { width: 64, height: 36, fps: 30 }).project.id;
@@ -84,6 +84,58 @@ test("a clip cut in while its footage is cleaned stays where it was until a seco
   }
 }, 60_000);
 
+
+
+test("a second project clean queues behind the first, then runs in order with the first outcome kept (#168)", async () => {
+  const f = fixtureHome("clean-queue");
+  try {
+    const id = f.store.create("Cleaning", { width: 64, height: 36, fps: 30 }).project.id;
+    const path = f.dir + "/source.mp4";
+    await tools.run([tools.ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=gray:s=64x36:r=30:d=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", path]);
+    const track = f.store.get(id)!.project.tracks.find((one) => one.kind === "video")!.id;
+    await f.store.update(id, "test", (project) => {
+      project.media.push(media({ id: "m", name: "source", path, kind: "video", duration: 4, width: 64, height: 36, fps: 30 }));
+      project.clips.push(clip({ id: "a", track, start: 0, duration: 30, type: "video", media: "m", source_in: 1 }));
+    });
+    const box: [number, number, number, number] = [0, 30, 64, 36];
+    f.native.cleanDetect = async () => ({ detections: [{ kind: "subs", id: "subs1", hash: "h", text: "x", bbox: box, frame: [64, 36], pixels: [], spans: [{ start: 0, end: 4, bbox: box }] }], width: 64, height: 36, fps: 30, duration: 4 });
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((done) => { releaseFirst = done; });
+    const calls: string[] = [];
+    f.native.cleanVideo = async (request: { input: string; output: string }) => {
+      calls.push(request.output);
+      if (calls.length === 1) await gate;
+      fs.copyFileSync(request.input, request.output);
+      return { output: request.output, width: 64, height: 36, fps: 30, duration: 4, detections: [], stats: { math: 0, texture: 0, smooth: 1, inpaint: 0, kept: 0 }, chunks_total: 1, chunks_reused: 0, chunks_cleaned: 1, chunks_copied: 0 };
+    };
+    const router = buildRouter();
+    const start = async (body: Record<string, unknown>) => {
+      const req = new Request(`http://localhost:7700/api/projects/${id}/clean/start`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      req.headers.set("host", "localhost:7700");
+      return (await respond(f.app, router, req, null))!;
+    };
+    const first = await (await start({ media: "m" })).json() as { ticket: string };
+    const second = await (await start({ media: "m", method: "smooth" })).json() as { ticket: string; queued?: boolean };
+    expect(second.queued).toBe(true);
+    expect(second.ticket).not.toBe(first.ticket);
+    const key = keyOf("clean", id);
+    expect(get(f.home, key)?.args.queue).toMatchObject([{ ticket: second.ticket }]);
+    expect(get(f.home, key)?.step).toContain("1 queued clean");
+    releaseFirst();
+    for (let n = 0; n < 200; n++) {
+      const row = get(f.home, key);
+      if (row?.state === "done" && row.args.ticket === second.ticket) break;
+      await Bun.sleep(5);
+    }
+    const done = get(f.home, key);
+    expect(done?.args.ticket).toBe(second.ticket);
+    expect(done?.args.queue).toEqual([]);
+    expect((done?.args.previous as { ticket?: string } | undefined)?.ticket).toBe(first.ticket);
+    expect(calls).toHaveLength(2);
+  } finally {
+    f.cleanup();
+  }
+}, 60_000);
 
 test("clean detect has its own clean:<project>:detect job row with file progress (#98)", async () => {
   const f = fixtureHome("clean-detect-job");

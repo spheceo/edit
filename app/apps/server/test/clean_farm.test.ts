@@ -112,8 +112,13 @@ test("--anywhere: a clean task with each footage's options and played stretches,
   const going = (await (await call("status")).json()) as Parameters<typeof statusLine>[0];
   expect(going).toMatchObject({ state: "running", chunks: { done: 3, total: 8 }, args: { ticket: started.ticket, percent: 40, machine: "studio" } });
   expect(statusLine(going)).toBe("40% · 3 of 8 chunks · on studio");
-  // A second clean of the project is refused while this one runs.
-  expect((await call("start", { media: "m", anywhere: true })).status).toBe(400);
+  // A second clean of the project waits behind this one, in order, instead of being refused (#168).
+  const queued = await call("start", { media: "m", anywhere: true });
+  expect(queued.status).toBe(200);
+  expect(await queued.json()).toMatchObject({ key: started.key, queued: true });
+  expect(jobs.get(f.home, started.key)?.args.queue).toHaveLength(1);
+  // This test's farm run ends below: take its queued ask back off so the first run's outcome is what's read here.
+  jobs.patch(f.home, started.key, { queue: [] });
 
   // A clip cut in past what it cleans, while it runs: it stays on the original, and is cleaned again here.
   await f.store.update(id, "test", (project) => project.clips.push(clip({ id: "c", track, start: 200, duration: 60, type: "video", media: "m", source_in: 15 })));

@@ -10,12 +10,18 @@ import {
   parseCleanMethod,
   parseCustomRegionSpec,
   parseOverrideSpec,
+  parsePreviewSpan,
   parseRangeSpec,
   parseTimeSpec,
+  selectorRefusal,
+  trackedBlurNotes,
   usedRanges,
+  verificationTimes,
+  verifyFiles,
 } from "../src/clean.ts";
 import "../src/clean_tools.ts";
-import { regionsFromFile } from "../src/cli_clean.ts";
+import { regionsFromFile, run as cleanCliRun } from "../src/cli_clean.ts";
+import { fixtureHome } from "./helpers/home.ts";
 import { TOOLS } from "../src/mcp/registry.ts";
 import type { Project } from "../src/model.ts";
 import { isReal, native, useNative } from "../src/native/index.ts";
@@ -64,6 +70,86 @@ test("clean option parsers match edit-clean CLI and MCP specs", () => {
     end: 120,
     track: true,
   });
+});
+
+
+test("clean selectors are validated before work, with boxes naming manual regions (#168)", () => {
+  const detections = [
+    { kind: "logo", id: "logo1", hash: "a3f9", text: "", bbox: [1, 1, 8, 8], frame: [64, 36], pixels: [], spans: [] },
+    { kind: "subs", id: "subs1", hash: "b22", text: "hello", bbox: [1, 30, 60, 36], frame: [64, 36], pixels: [], spans: [{ start: 1, end: 3, bbox: [1, 30, 60, 36] }] },
+  ] as never[];
+  expect(selectorRefusal({ only: ["none"] }, detections)).toContain("nothing matches 'none'");
+  expect(selectorRefusal({ only: ["none"] }, detections)).toContain("logo1");
+  expect(selectorRefusal({ keep: ["text1"] }, detections)).toContain("nothing matches 'text1'");
+  expect(selectorRefusal({ only: ["boxes"] }, detections)).toContain("none were given");
+  expect(selectorRefusal({ only: ["boxes"], custom_regions: [{ bbox: [0.1, 0.1, 0.2, 0.2] }] }, detections)).toBeNull();
+  expect(selectorRefusal({ only: ["logo1"] }, detections)).toBeNull();
+});
+
+test("preview ranges and verification sample times are the stretch asked", () => {
+  expect(parsePreviewSpan("0:48-0:55")).toEqual([48, 55]);
+  expect(() => parsePreviewSpan("0:55-0:48")).toThrow("after start");
+  const detections = [{ spans: [{ start: 10, end: 12, bbox: [0, 0, 1, 1] }, { start: 30, end: 32, bbox: [0, 0, 1, 1] }] }] as never[];
+  expect(verificationTimes(detections, 60)).toEqual([11, 31]);
+  expect(verificationTimes([], 10)).toEqual([2, 4, 6, 8]);
+});
+
+test("a clean flags old Text blur layers over clips now on its cleaned copy (#178)", () => {
+  const project = {
+    clips: [
+      { id: "a", track: "v1", start: 10, duration: 30, type: "video" },
+      { id: "b", track: "v2", start: 15, duration: 20, type: "adjustment", name: "Text blur · a" },
+      { id: "z", track: "v1", start: 100, duration: 20, type: "video" },
+      { id: "c", track: "v2", start: 100, duration: 20, type: "adjustment", name: "Text blur · z" },
+    ],
+  } as never;
+  expect(trackedBlurNotes(project, ["a"])).toEqual(['"Text blur · a" covers frames now clean; remove it or narrow it to what remains']);
+  expect(trackedBlurNotes(project, ["z"])).toEqual(['"Text blur · z" covers frames now clean; remove it or narrow it to what remains']);
+  expect(trackedBlurNotes(project, [])).toEqual([]);
+});
+
+
+
+test("clean verify writes a before/after sheet and lists what the detector still finds (#181)", async () => {
+  const f = fixtureHome("clean-verify");
+  try {
+    const before = nodePath.join(f.dir, "before.mp4");
+    const after = nodePath.join(f.dir, "after.mp4");
+    for (const [path, color] of [[before, "red"], [after, "blue"]] as const) {
+      await tools.run([tools.ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", `color=c=${color}:s=64x36:r=10:d=2`, "-c:v", "libx264", "-pix_fmt", "yuv420p", path]);
+    }
+    const found = { kind: "subs" as const, id: "subs1", hash: "h", text: "still here", bbox: [1, 30, 60, 36] as [number, number, number, number], frame: [64, 36] as [number, number], pixels: [], spans: [{ start: 0.5, end: 1.5, bbox: [1, 30, 60, 36] as [number, number, number, number] }] };
+    f.native.cleanDetect = async () => ({ detections: [found], width: 64, height: 36, fps: 10, duration: 2 });
+    let sheetSpec: { labels?: string[]; columns?: number } | undefined;
+    let frames = 0;
+    f.native.composeSheet = async (images: unknown[], spec: { labels?: string[]; columns?: number }) => {
+      frames = images.length;
+      sheetSpec = spec;
+      return { data: Buffer.from("png"), mime: "image/png" as const, width: 1, height: 1 };
+    };
+    f.native.sheetBudget = () => 1000;
+    const sheet = nodePath.join(f.dir, "verify.png");
+    const verified = await verifyFiles(before, after, sheet, [found]);
+    expect(frames).toBe(2);
+    expect(sheetSpec).toMatchObject({ labels: ["0:01.0 before", "0:01.0 after"], columns: 2 });
+    expect(fs.readFileSync(sheet).toString()).toBe("png");
+    expect(verified.windows).toEqual([{ id: "subs1", kind: "subs", from: 0.5, to: 1.5, text: "still here" }]);
+  } finally {
+    f.cleanup();
+  }
+}, 30_000);
+
+test("edit clean remove --help prints the clean help instead of refusing the flag (#168)", async () => {
+  const lines: string[] = [];
+  const before = console.log;
+  console.log = (line?: unknown) => lines.push(String(line));
+  try {
+    await cleanCliRun(["remove", "--help"]);
+  } finally {
+    console.log = before;
+  }
+  expect(lines.join("\n")).toContain("edit clean remove <video|project>");
+  expect(lines.join("\n")).toContain("--only");
 });
 
 test("edit clean remove --add-file reads regions a line each or as JSON, and names the file and line of a bad one (#65)", () => {

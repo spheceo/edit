@@ -336,22 +336,33 @@ fn share_overlaps(dets: &mut [Detection]) {
 }
 
 /// Filter `found` by `--only` and `--keep` selectors (id, hash, or kind).
+/// `boxes` is `only`'s manual-regions selector: it never matches a detected overlay,
+/// and the hand boxes themselves are appended after this filtering (#168).
 pub fn select<'a>(
     found: &'a [Detection],
     only: &[String],
     keep: &[String],
 ) -> Result<Vec<&'a Detection>> {
-    for list in [only, keep] {
-        for sel in list {
-            if !found.iter().any(|d| matches_selector(d, sel)) {
-                return Err(format!("nothing matches '{sel}'").into());
-            }
+    for sel in only {
+        if sel.trim().eq_ignore_ascii_case("boxes") {
+            continue;
+        }
+        if !found.iter().any(|d| matches_selector(d, sel)) {
+            return Err(format!("nothing matches '{sel}'").into());
+        }
+    }
+    for sel in keep {
+        if !found.iter().any(|d| matches_selector(d, sel)) {
+            return Err(format!("nothing matches '{sel}'").into());
         }
     }
     Ok(found
         .iter()
         .filter(|d| {
-            let wanted = only.is_empty() || only.iter().any(|s| matches_selector(d, s));
+            let wanted = only.is_empty()
+                || only
+                    .iter()
+                    .any(|s| !s.trim().eq_ignore_ascii_case("boxes") && matches_selector(d, s));
             let kept = keep.iter().any(|s| matches_selector(d, s));
             wanted && !kept
         })

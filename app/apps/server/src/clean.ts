@@ -78,6 +78,7 @@ import type { App } from "./app.ts";
 import * as cloudMedia from "./cloud_media.ts";
 import * as cloudProjects from "./cloud_projects.ts";
 import { coversOf, piecesOf, shareOf, unseen, viewsOf, WHOLE, type Rect, type View } from "./clean_view.ts";
+import { TRACKED } from "./clean_strips.ts";
 import * as diag from "./diag.ts";
 import * as effectKept from "./effect_kept.ts";
 import * as effects from "./effects.ts";
@@ -108,7 +109,7 @@ import {
 } from "./native/index.ts";
 import { join } from "./paths.ts";
 import * as progress from "./progress.ts";
-import { fps, mediaOf, reusedMedia } from "./project.ts";
+import { clipEnd, fps, mediaOf, reusedMedia } from "./project.ts";
 import { stableStringify } from "./stable.ts";
 import * as stills from "./stills.ts";
 import * as scheduler from "./scheduler.ts";
@@ -128,6 +129,72 @@ const runsByKey = new Map<string, Set<() => void>>();
 const endsByKey = new Map<string, Set<Promise<unknown>>>();
 /** Why a run was cancelled, by its run id, when it wasn't a person's Stop (said in its job row, #90). */
 const causes = new Map<string, string>();
+
+/** Whether `selector` is `only`'s manual-regions selector: hand boxes are always added beside selected detections. */
+export const BOXES_SELECTOR = "boxes";
+
+/** Whether `selector` names `detection` (its id, hash, or kind), as the engine's `matches_selector`. */
+export function selectorMatches(detection: CleanDetection, selector: string): boolean {
+  const s = selector.trim();
+  return detection.id.toLowerCase() === s.toLowerCase() || detection.hash.toLowerCase() === s.toLowerCase() || detection.kind.toLowerCase() === s.toLowerCase();
+}
+
+/** The selectors `detections` offer, with `boxes` for hand regions (`--only boxes`). */
+export function selectorChoices(detections: readonly CleanDetection[]): string[] {
+  const out: string[] = [];
+  const add = (one: string) => {
+    if (one !== "" && !out.some((already) => already.toLowerCase() === one.toLowerCase())) out.push(one);
+  };
+  for (const one of detections) {
+    add(one.id);
+    add(one.hash);
+    add(one.kind);
+  }
+  add(BOXES_SELECTOR);
+  return out;
+}
+
+/**
+ * Why `options`' selectors don't hold against `detections` (`null`: they do), before a clean starts. `boxes` is valid
+ * only in `only` and names every manual region; detection selectors are matched exactly as the engine matches them.
+ */
+export function selectorRefusal(options: CleanRemoveOptions, detections: readonly CleanDetection[]): string | null {
+  const choices = selectorChoices(detections);
+  const valid = ` (valid selectors: ${choices.join(", ")})`;
+  const matches = (selector: string) => detections.some((one) => selectorMatches(one, selector));
+  for (const selector of options.only ?? []) {
+    if (selector.trim().toLowerCase() === BOXES_SELECTOR) {
+      if ((options.custom_regions?.length ?? 0) === 0) return `'boxes' names manual regions, and none were given: add one with --add or --add-file`;
+      continue;
+    }
+    if (!matches(selector)) return `nothing matches '${selector}'${valid}`;
+  }
+  for (const selector of options.keep ?? []) {
+    if (selector.trim().toLowerCase() === BOXES_SELECTOR) return `'boxes' is only for --only; manual regions are already the ones you asked for`;
+    if (!matches(selector)) return `nothing matches '${selector}'${valid}`;
+  }
+  // Overrides and range overrides apply after only/keep has selected the detections, as the engine's build_plan.
+  const selected = detections.filter((one) => {
+    const only = options.only ?? [];
+    const wanted = only.length === 0 || only.some((selector) => selector.trim().toLowerCase() !== BOXES_SELECTOR && selectorMatches(one, selector));
+    return wanted && !(options.keep ?? []).some((selector) => selectorMatches(one, selector));
+  });
+  const selectedMatches = (selector: string) => selected.some((one) => selectorMatches(one, selector));
+  for (const [selector] of options.overrides ?? []) if (!selectedMatches(selector)) return `override '${selector}': nothing matches it among the detections being cleaned${valid}`;
+  for (const range of options.range_overrides ?? []) {
+    if (range.selector != null && !selectedMatches(range.selector)) return `range override '${range.selector}': nothing matches it among the detections being cleaned${valid}`;
+  }
+  return null;
+}
+
+/** The detections `options` selects, exactly as the engine's only/keep filtering (`boxes` selects no detection by itself). */
+export function selectedDetections(options: CleanRemoveOptions, detections: readonly CleanDetection[]): CleanDetection[] {
+  return detections.filter((one) => {
+    const only = options.only ?? [];
+    const wanted = only.length === 0 || only.some((selector) => selector.trim().toLowerCase() !== BOXES_SELECTOR && selectorMatches(one, selector));
+    return wanted && !(options.keep ?? []).some((selector) => selectorMatches(one, selector));
+  });
+}
 
 export interface CleanState {
   version: 2;
@@ -368,9 +435,17 @@ export async function cleanFile(
     onProgress?: (fraction: number, chunks: { done: number; total: number } | null) => void;
     /** The options saved for next time when the run's own differ (what the edit doesn't show left out of it). */
     saved?: CleanRemoveOptions;
+    /** false for a preview: its one-stretch ask is never saved as the footage's settings. */
+    remember?: boolean;
   } = {},
 ): Promise<CleanOutput> {
-  const cached = extra.detections ?? readState(input)?.detections ?? null;
+  let cached = extra.detections ?? readState(input)?.detections ?? null;
+  const selectorsAsked = (options.only?.length ?? 0) + (options.keep?.length ?? 0) + (options.overrides?.length ?? 0) + (options.range_overrides?.filter((range) => range.selector != null).length ?? 0) > 0;
+  if (cached === null && selectorsAsked) cached = (await detectFile(input, { jobKey: extra.jobKey ?? undefined })).detections;
+  if (cached !== null) {
+    const refused = selectorRefusal(options, cached);
+    if (refused !== null) throw new Error(refused);
+  }
   const workDir = extra.workDir ?? workDirFor(input, output);
   // Clean encoder workers share the machine-wide hardware-encoder budget with effects and exports
   // (#75): what is free now bounds the workers the engine starts (it claims one slot per worker).
@@ -393,6 +468,8 @@ export async function cleanFile(
       ? (p) => (typeof p === "number" ? extra.onProgress!(p, null) : extra.onProgress!(p[0], { done: p[1], total: p[2] }))
       : null,
   );
+  const before = readState(input);
+  const remembered = extra.remember === false ? before?.options : (extra.saved ?? options);
   writeState(input, {
     version: 2,
     width: out.width,
@@ -400,10 +477,135 @@ export async function cleanFile(
     fps: out.fps,
     duration: out.duration,
     detections: out.detections,
-    options: extra.saved ?? options,
+    ...(remembered !== undefined ? { options: remembered } : {}),
     lastStats: out.stats,
   });
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Before/after verification sheets (`edit clean verify`, `remove --preview`)
+
+export interface CleanVerification {
+  sheet: string;
+  windows: { id: string; kind: string; from: number; to: number; text: string }[];
+}
+
+/** The times a before/after sheet looks at: where detections were, else four even samples, at most four. */
+export function verificationTimes(detections: readonly CleanDetection[], duration: number): number[] {
+  const times: number[] = [];
+  const add = (time: number) => {
+    const at = Math.min(Math.max(time, 0), Math.max(0, duration - 0.05));
+    if (!times.some((one) => Math.abs(one - at) < 0.2)) times.push(at);
+  };
+  for (const detection of detections) {
+    if (detection.spans.length === 0) add(duration / 2);
+    for (const span of detection.spans) add((span.start + span.end) / 2);
+  }
+  if (times.length === 0) for (const share of [0.2, 0.4, 0.6, 0.8]) add(duration * share);
+  return times.slice(0, 4);
+}
+
+const SHEET_SIDE = 320;
+
+function scaled(width: number, height: number): [number, number] {
+  const even = (value: number) => Math.max(2, Math.floor(value / 2) * 2);
+  return width >= height ? [SHEET_SIDE, even((SHEET_SIDE * height) / Math.max(1, width))] : [even((SHEET_SIDE * width) / Math.max(1, height)), SHEET_SIDE];
+}
+
+async function rawFrame(path: string, time: number, width: number, height: number): Promise<{ width: number; height: number; pixels: Buffer }> {
+  const [w, h] = scaled(width, height);
+  const raw = await tools.run([tools.ffmpeg(), "-v", "error", "-ss", time.toFixed(3), "-i", path, "-frames:v", "1", "-vf", `scale=${w}:${h},format=rgba`, "-f", "rawvideo", "-"]);
+  if (raw.length !== w * h * 4) throw new Error(`couldn't read a frame at ${clock(time)}`);
+  return { width: w, height: h, pixels: Buffer.from(raw) };
+}
+
+/**
+ * Verifies `cleaned` against `input`: a PNG sheet at `sheet` with before/after pairs at the detections' times, and
+ * the windows the detector still finds in the cleaned copy. Nothing about either video is changed.
+ */
+export async function verifyFiles(input: string, cleaned: string, sheet: string, detections: readonly CleanDetection[] = [], scan = true, info?: { width: number; height: number; duration: number }): Promise<CleanVerification> {
+  if (!scan && info === undefined) throw new Error("verifyFiles without a detector scan needs the cleaned copy's size and duration");
+  const after = scan ? await detectFile(cleaned, { force: true }) : { ...(info as { width: number; height: number; duration: number }), fps: 0, detections: [] };
+
+
+  const times = verificationTimes(detections, after.duration);
+  const images = [];
+  const labels: string[] = [];
+  for (const time of times) {
+    images.push(await rawFrame(input, time, after.width, after.height));
+    images.push(await rawFrame(cleaned, time, after.width, after.height));
+    labels.push(`${clock(time)} before`, `${clock(time)} after`);
+  }
+  const composed = await native().composeSheet(images, { labels, columns: 2, budget: native().sheetBudget(images.length, true) }, "png");
+  await fs.promises.mkdir(nodePath.dirname(sheet), { recursive: true });
+  await fs.promises.writeFile(sheet, composed.data);
+  const windows = after.detections.flatMap((one) => {
+    const spans = one.spans.length > 0 ? one.spans.map((span) => [span.start, span.end] as const) : [[0, after.duration] as const];
+    return spans.map(([from, to]) => ({ id: one.id, kind: one.kind, from, to, text: one.text }));
+  });
+  return { sheet, windows };
+}
+
+export interface ProjectCleanVerification extends CleanVerification {
+  mediaId: string;
+  cleanedMediaId: string;
+  name: string;
+}
+
+/** `edit clean verify <project>`: each footage's newest cleaned copy against its original, as `verifyFiles`. */
+export async function verifyProjectMedia(app: App, projectId: string, selector?: string): Promise<ProjectCleanVerification[]> {
+  const live = app.store.get(projectId);
+  if (live === null) throw new Error("no such project");
+  const targets = targetProjectMedia(live.project, selector);
+  const out: ProjectCleanVerification[] = [];
+  for (const original of targets) {
+    const copy = live.project.media.filter((one) => one.cleaned_from === original.id).at(-1);
+    if (copy === undefined) throw new Error(`${original.name} has no cleaned copy yet`);
+    const before = await localOriginalPath(app, original);
+    const after = await localOriginalPath(app, copy);
+    const sheet = join(app.store.cacheDir(), "clean-verify", projectId, `${original.id}.png`);
+    const verified = await verifyFiles(before, after, sheet, readState(before)?.detections ?? []);
+    out.push({ ...verified, mediaId: original.id, cleanedMediaId: copy.id, name: original.name });
+  }
+  return out;
+}
+
+/** The simple `--range a-b` span a preview cleans (seconds), distinct from `--range` method overrides. */
+export function parsePreviewSpan(raw: string): [number, number] {
+  const dash = raw.indexOf("-");
+  if (dash < 0) throw new Error(`invalid preview range '${raw}' (expected <start>-<end>)`);
+  const start = parseTimeSpec(raw.slice(0, dash));
+  const end = parseTimeSpec(raw.slice(dash + 1));
+  if (end <= start) throw new Error(`preview range end must be after start in '${raw}'`);
+  return [start, end];
+}
+
+/**
+ * `edit clean remove <project> --preview --range a-b`: a copy cleaned only in that stretch, plus its before/after
+ * sheet. The project's media is never replaced or even changed.
+ */
+export async function previewProjectClean(app: App, projectId: string, args: CleanProjectArgs, span: [number, number]): Promise<{ mediaId: string; name: string; file: string; sheet: string }> {
+  const live = app.store.get(projectId);
+  if (live === null) throw new Error("no such project");
+  const targets = targetProjectMedia(live.project, args.media);
+  if (targets.length !== 1) throw new Error("--preview cleans one footage item: name it with --media");
+  const original = targets[0]!;
+  const input = await localOriginalPath(app, original);
+  const options = mergeOptions(readState(input)?.options, args);
+  const dir = join(app.store.cacheDir(), "clean-preview", projectId);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const stamp = Date.now().toString(36);
+  const file = join(dir, `${original.id}-${stamp}.mp4`);
+  const cleaned = await cleanFile(input, file, options, {
+    used: [span],
+    chunkSeconds: args.chunkSeconds,
+    encoder: args.encoder ?? null,
+    remember: false,
+  });
+  const sheet = join(dir, `${original.id}-${stamp}.png`);
+  await verifyFiles(input, file, sheet, readState(input)?.detections ?? [], false, cleaned);
+  return { mediaId: original.id, name: original.name, file, sheet };
 }
 
 // ---------------------------------------------------------------------------
@@ -820,6 +1022,48 @@ async function heldChunks(workDir: string): Promise<number> {
 }
 
 /**
+ * The room every footage of one clean writes (`cleanNeed` summed), asked before any of its work starts (#169): the
+ * copies, their proxies and chunks still to make, with the original's download counted when it isn't here yet. A
+ * per-file check alone found the disk short only when that file came up, dozens of files in.
+ */
+async function roomForCleanJob(app: App, projectId: string, project: Project, targets: readonly Media[], skip: readonly string[]): Promise<void> {
+  let need = 0;
+  const skipped = new Set(skip);
+  const held: string[] = [];
+  for (const original of targets) {
+    if (!skipped.has(original.id)) {
+      const srcPath = statePathOf(app, original);
+      held.push(srcPath, chunkDirOf(app, original, srcPath).workDir);
+    }
+  }
+  const unpin = pin(held);
+  try {
+    for (const original of targets) {
+      if (skipped.has(original.id)) continue;
+      const srcPath = statePathOf(app, original);
+      const stat = await fs.promises.stat(srcPath).then((one) => one, () => null);
+      const size = stat?.size ?? original.cloud?.size ?? null;
+      if (size === null) continue;
+      const ids = idsOf(project, original.id);
+      const derived = await derivedOf(app, projectId, project, ids);
+      const seen = viewsOf(project, ids);
+      const used = seen.clips > 0 || derived.made.length > 0 ? usedRanges(project, original.id, derived.made.map((one): [number, number] => [one.start, one.end])) : [];
+      const { workDir } = chunkDirOf(app, original, srcPath);
+      need += cleanNeed(size, original.duration ?? 0, used, await heldChunks(workDir), proxiesBytes([{ ...original, kind: "video" } as unknown as Parameters<typeof proxiesBytes>[0][number]]));
+      // Fetching a cloud original is itself one of the job's writes; a local source is already on the disk.
+      if (stat === null) need += size;
+    }
+    if (need <= 0) return;
+    const dir = app.store.cacheDir();
+    await storage.roomFirst(dir, need);
+    const refused = cleanRefusal(dir, need);
+    if (refused !== null) throw new Error(refused);
+  } finally {
+    unpin();
+  }
+}
+
+/**
  * The room a clean of `srcPath` writes (`cleanNeed`), asked before it starts (storage.ts `roomFirst`: waited for only
  * when short); short even then, under the floor writes keep, it's refused in one line with the numbers.
  */
@@ -857,6 +1101,59 @@ export interface Carried {
   again: string[];
 }
 
+/** A clean ask waiting behind the project's clean under way (`queued` in its job row): the next one's ticket and request. */
+export interface QueuedClean {
+  ticket: string;
+  request: CleanProjectArgs;
+  at: number;
+  on?: string;
+  anywhere?: boolean;
+}
+
+function queuedCleans(job: jobs.Job | undefined): QueuedClean[] {
+  return Array.isArray(job?.args.queue) ? (job!.args.queue as QueuedClean[]) : [];
+}
+
+/** Adds `args` behind the project's clean under way (`true`), in first-asked-first-cleaned order (#168). */
+function queueClean(app: App, projectId: string, args: CleanProjectArgs, ticket: string, where: { on?: string; anywhere?: boolean } = {}): boolean {
+  const key = jobs.keyOf("clean", projectId);
+  const job = jobs.get(app.store.home, key);
+  if (job === undefined || !jobs.live(job) || !jobs.owned(app.store.home, key)) return false;
+  const queue = [...queuedCleans(job), { ticket, request: args, at: Date.now(), ...(where.on !== undefined ? { on: where.on } : {}), ...(where.anywhere === true ? { anywhere: true } : {}) }];
+  // `edit jobs` reads the row's step: what it's doing, and how many cleans wait behind it.
+  const doing = (job.step ?? `cleaning`).replace(/ · \d+ queued cleans?$/u, "");
+  const count = queue.length;
+  if (job.state === "running") jobs.step(app.store.home, key, `${doing} · ${count} queued clean${count === 1 ? "" : "s"}`, { queue });
+  else jobs.patch(app.store.home, key, { queue });
+  return true;
+}
+
+/**
+ * Starts the next clean waiting behind the project's one just ended, in order. The queue rides in the job row's args,
+ * so a restart keeps it; the run taking it carries the rest into its own row as it begins.
+ */
+export function drainCleanQueue(app: App, projectId: string): void {
+  const key = jobs.keyOf("clean", projectId);
+  const job = jobs.get(app.store.home, key);
+  if (job !== undefined && jobs.live(job)) return;
+  const [next, ...rest] = job === undefined ? [] : queuedCleans(job);
+  if (next === undefined) return;
+  const previous = { ...(typeof job?.args.ticket === "string" ? { ticket: job.args.ticket } : {}), ...(Array.isArray(job?.args.items) ? { items: job.args.items } : {}) };
+  void (async () => {
+    const live = app.store.get(projectId);
+    if (live === null) throw new Error("no such project");
+    const farm = await import("./clean_farm.ts");
+    if (farm.farmed(app, next)) {
+      const targets = targetProjectMedia(live.project, next.request.media);
+      const options = targets.map((media) => ({ media: media.id, options: mergeOptions(readState(statePathOf(app, media))?.options, next.request) }));
+      await farm.sendClean(app, projectId, next.ticket, options, next.request.chunkSeconds, { on: next.on, anywhere: next.anywhere });
+      jobs.patch(app.store.home, key, { queue: rest, ...(Object.keys(previous).length > 0 ? { previous } : {}) });
+      return;
+    }
+    await cleanProjectMedia(app, projectId, next.request, undefined, next.ticket, undefined, rest, previous);
+  })().catch((error: unknown) => diag.warn("clean", `${projectId}: starting its next queued clean: ${diag.messageOf(error)}`));
+}
+
 /**
  * A clean here cut off by a restart (an update, a crash), carried on by the one job resumer (serve.ts, through
  * clean_farm.ts `resume`): one decision, made here (#72). One started with a ticket (`/clean/start`: `edit clean`, and
@@ -869,7 +1166,7 @@ export interface Carried {
 export function resumeHere(app: App, job: jobs.Job): void {
   const live = app.store.get(job.project);
   if (live === null) throw new jobs.Gone("the project is gone");
-  const { ticket, request, plan, items, done, passes, again } = job.args;
+  const { ticket, request, plan, items, done, passes, again, queue } = job.args;
   if (typeof ticket !== "string" || request === null || typeof request !== "object") {
     throw new jobs.Gone("its caller (`/clean/remove`'s request, or an Edit before Dec 5) ended with the restart; asked again, it reuses every chunk it made");
   }
@@ -891,7 +1188,8 @@ export function resumeHere(app: App, job: jobs.Job): void {
     again: strings(again),
   };
   const key = job.key;
-  void cleanProjectMedia(app, job.project, asked, undefined, ticket, carried).catch((error: unknown) => {
+  const queued = Array.isArray(queue) ? (queue as QueuedClean[]) : [];
+  void cleanProjectMedia(app, job.project, asked, undefined, ticket, carried, queued).catch((error: unknown) => {
     diag.warn("clean", `${job.project}: carrying on its clean: ${diag.messageOf(error)}`);
     // Ended before its run took the row over: never left running under its ticket, `--wait` polling it for good.
     const row = jobs.get(app.store.home, key);
@@ -906,6 +1204,8 @@ export async function cleanProjectMedia(
   signal?: AbortSignal,
   ticket?: string,
   carried?: Carried,
+  queued: readonly QueuedClean[] = [],
+  previous: Record<string, unknown> = {},
 ): Promise<CleanProjectItemResult[]> {
   const live = app.store.get(projectId);
   if (live === null) throw new Error("no such project");
@@ -915,6 +1215,18 @@ export async function cleanProjectMedia(
   // What a restart needs to carry it on (`resumeHere`), kept with a ticket: the request, each footage's options as
   // first worked out, and the footage finished.
   const plan: Carried["plan"] = { ...carried?.plan };
+  // The pass's settings are fixed before its first frame of work, saved ones winning over its sparse follow-up asks.
+  // A restart whose saved settings are gone stops rather than quietly cleaning everything by default (#170).
+  for (const original of targets) {
+    if (plan[original.id] !== undefined) continue;
+    const followup = carried !== undefined && carried.again.includes(original.id);
+    const initial = followup ? { chunkSeconds: args.chunkSeconds, encoder: args.encoder } : args;
+    const saved = readState(statePathOf(app, original))?.options;
+    if (carried !== undefined && saved === undefined && args.reset !== true) {
+      throw new Error(`can't carry on the clean: ${original.name} has no saved settings from before the restart. Ask for the clean again with the settings to use.`);
+    }
+    plan[original.id] = mergeOptions(saved, initial);
+  }
   const done: string[] = [...(carried?.done ?? [])];
   const passes = new Map<string, number>(Object.entries(carried?.passes ?? {}));
   const again: string[] = [...(carried?.again ?? [])];
@@ -925,7 +1237,7 @@ export async function cleanProjectMedia(
     app.store.home,
     "clean",
     projectId,
-    { files: targets.length, ticket, run: runId, ...(ticket ? { request: args, plan, items: carried?.items ?? [], done, passes: Object.fromEntries(passes), again } : {}) },
+    { files: targets.length, ticket, run: runId, ...(ticket ? { request: args, plan, items: carried?.items ?? [], done, passes: Object.fromEntries(passes), again, queue: [...queued], ...(Object.keys(previous).length > 0 ? { previous } : {}) } : {}) },
     "",
     `cleaning ${targets.length} file${targets.length === 1 ? "" : "s"}`,
   );
@@ -966,6 +1278,8 @@ export async function cleanProjectMedia(
   runs.add(onAbort);
   const stopCancel = jobs.cancels((key) => {
     if (key !== jobKey) return null;
+    // The project's clean queue is the person's too: stopping the clean stops what waited behind it.
+    if (mine()) jobs.patch(app.store.home, jobKey, { queue: [] });
     for (const abort of runsByKey.get(key) ?? []) abort();
     return {};
   });
@@ -980,6 +1294,16 @@ export async function cleanProjectMedia(
   });
 
   const isAborted = () => cancelled || signal?.aborted === true;
+
+  // The whole job's room is asked for before detection or cleaning starts (#169); targets finished before a restart
+  // aren't counted again. The job row exists first, so `--wait` and `edit jobs` can follow even this refusal.
+  try {
+    await roomForCleanJob(app, projectId, live.project, targets, carried?.done ?? []);
+  } catch (error) {
+    if (mine()) jobs.settle(app.store.home, jobKey, "failed", { error: diag.messageOf(error) });
+    throw error;
+  }
+
   const results: CleanProjectItemResult[] = [...(carried?.items ?? [])];
   // Percentages only ever rise: detection's scan is counted before cleaning, but the engine's own fraction starts again
   // at 0 for the cleaning pass, and a follow-up pass can make the queue longer. Neither may read as the clean going back.
@@ -1021,8 +1345,7 @@ export async function cleanProjectMedia(
       const { media: original, args: given } = queue[i]!;
       const srcPath = await localOriginalPath(app, original);
       const prevState = readState(srcPath);
-      const merged = plan[original.id] ?? mergeOptions(prevState?.options, given);
-      plan[original.id] = merged;
+      const merged = plan[original.id]!;
       if (ticket) note({ media: original.id, plan });
       if (mine()) jobs.step(app.store.home, jobKey, `detecting file ${i + 1} of ${queue.length}: ${original.name}`, { file_index: i + 1, file_count: queue.length, percent: percentAt((100 * (before + i)) / (before + queue.length)) });
 
@@ -1037,11 +1360,13 @@ export async function cleanProjectMedia(
             },
           });
       if (mine()) jobs.step(app.store.home, jobKey, `cleaning file ${i + 1} of ${queue.length}: ${original.name}`, { media_seconds: original.duration ?? prevState?.duration ?? 0 });
+      const refused = selectorRefusal(merged, det.detections);
+      if (refused !== null) throw new Error(refused);
       // What's asked is saved as it starts, not only as it ends (#90): a reset cut off by a cancel or a timeout left
       // the options of the pass before it saved, and the next call merged with those, every chunk of that pass reused.
       saveAsked(srcPath, merged);
 
-      if (det.detections.length === 0 && (merged.custom_regions?.length ?? 0) === 0) {
+      if (selectedDetections(merged, det.detections).length === 0 && (merged.custom_regions?.length ?? 0) === 0) {
         finish(original.id);
         continue;
       }
@@ -1148,6 +1473,7 @@ export async function cleanProjectMedia(
       const { importedId, clipsUpdated, notCovered, moved, stayed } = adopted;
       notes.push(...movedNotes(original.id, importedId, moved, stayed));
       notes.push(...(await reappearedNotes(srcPath, cleaned.output, det.detections, run, used, cleaned.width, cleaned.height, cleaned.duration)));
+      notes.push(...trackedBlurNotes(app.store.get(projectId)?.project, moved));
       notes.push(...(await afterClean(app, projectId, original, importedId, cleaned.output, derived)));
       for (const note of notes) diag.info("clean", `${projectId} ${original.id}: ${note}`);
 
@@ -1203,6 +1529,7 @@ export async function cleanProjectMedia(
     runs.delete(onAbort);
     if (runs.size === 0 && runsByKey.get(jobKey) === runs) runsByKey.delete(jobKey);
     stopCancel();
+    drainCleanQueue(app, projectId);
   }
 }
 
@@ -1409,6 +1736,26 @@ async function reappearedNotes(input: string, output: string, detections: readon
 function clock(seconds: number): string {
   const minutes = Math.floor(seconds / 60);
   return `${minutes}:${(seconds - minutes * 60).toFixed(1).padStart(4, "0")}`;
+}
+
+/**
+ * Why old tracked blurs (`Text blur · <clip>`) are now covering clean picture, for a clean's result (#178): their
+ * footage clips moved onto the cleaned copy while the blur still overlaps them. They're flags, not taken away here:
+ * a blur may still cover something the clean was never asked to remove.
+ */
+export function trackedBlurNotes(project: Project | undefined, moved: readonly string[]): string[] {
+  if (project === undefined || moved.length === 0) return [];
+  const clips = new Map(project.clips.filter((clip) => moved.includes(clip.id)).map((clip) => [clip.id, clip]));
+  const notes: string[] = [];
+  for (const blur of project.clips) {
+    if (blur.type !== "adjustment" || !(blur.name ?? "").startsWith(`${TRACKED} · `)) continue;
+    const owner = clips.get((blur.name ?? "").slice(`${TRACKED} · `.length));
+    if (owner === undefined) continue;
+    if (blur.start < clipEnd(owner) && owner.start < clipEnd(blur)) {
+      notes.push(`"${blur.name}" covers frames now clean; remove it or narrow it to what remains`);
+    }
+  }
+  return notes;
 }
 
 /**
@@ -1676,11 +2023,11 @@ export function routes(router: Router<App>): void {
     if (!live) throw notFound("no such project");
     const { on, anywhere, ...args } = await readJson<CleanProjectArgs & { on?: string; anywhere?: boolean }>(context);
     const key = jobs.keyOf("clean", id);
-    if (jobs.owned(context.app.store.home, key)) throw bad("a clean is already running for this project");
+    const ticket = crypto.randomUUID();
+    if (queueClean(context.app, id, args, ticket, { ...(on !== undefined ? { on } : {}), ...(anywhere ? { anywhere: true } : {}) })) return json({ key, ticket, queued: true });
     const targets = targetProjectMedia(live.project, args.media);
     if (!targets.length) return json({ key, items: [] });
     const options = targets.map((m) => ({ media: m.id, options: mergeOptions(readState(statePathOf(context.app, m))?.options, args) }));
-    const ticket = crypto.randomUUID();
     // `--on <machine>` / `--anywhere`: cleaned on the farm, imported here as it ends (clean_farm.ts); the same job and ticket.
     const farm = await import("./clean_farm.ts");
     if (farm.farmed(context.app, { on, anywhere })) {
@@ -1694,6 +2041,23 @@ export function routes(router: Router<App>): void {
     // cleanProjectMedia records its terminal outcome in the jobs ledger.
     void cleanProjectMedia(context.app, id, args, undefined, ticket).catch((error) => diag.warn("clean", diag.messageOf(error)));
     return json({ key, ticket, options });
+  });
+  router.post("/api/projects/{id}/clean/verify", async (context) => {
+    const body = await readJson<{ media?: string }>(context);
+    try {
+      return json({ items: await verifyProjectMedia(context.app, context.params.id ?? "", body.media) });
+    } catch (error) {
+      failed(error);
+    }
+  });
+  router.post("/api/projects/{id}/clean/preview", async (context) => {
+    const body = await readJson<CleanProjectArgs & { span: [number, number] }>(context);
+    try {
+      const { span, ...args } = body;
+      return json(await previewProjectClean(context.app, context.params.id ?? "", args, span));
+    } catch (error) {
+      failed(error);
+    }
   });
   router.get("/api/projects/{id}/clean/status", (context) => {
     const job = jobs.get(context.app.store.home, jobs.keyOf("clean", context.params.id ?? ""));

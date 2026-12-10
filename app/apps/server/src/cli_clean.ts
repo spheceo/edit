@@ -16,6 +16,9 @@ import * as nodePath from "node:path";
 import {
   cleanFile,
   detectFile,
+  parsePreviewSpan,
+  readState,
+  verifyFiles,
   parseCleanDevice,
   parseCleanEncoder,
   parseCleanMethod,
@@ -24,6 +27,7 @@ import {
   parseRangeSpec,
   type CleanProjectArgs,
   type CleanProjectItemResult,
+  type CleanVerification,
   type ProjectDetectSummary,
 } from "./clean.ts";
 import { Answered, api, resolveProject, table } from "./cli_client.ts";
@@ -44,10 +48,11 @@ export const USAGE = `edit clean — detect and remove burned-in subtitles, logo
 USAGE
   edit clean detect <video|project> [--media <id|name>] [--force] [--json]
   edit clean remove <video|project> [flags] [--on <machine> | --anywhere] [--wait for a project]
+  edit clean verify <video|project> [--media <id|name>] [-o <sheet.png>] [--json]
 
 REMOVE FLAGS
   --media <id|name>            (project) Clean only this footage item
-  --only <ids>                 Remove only these selectors (comma-separated: logo1,a3f9,subs)
+  --only <ids>                 Remove only these selectors (comma-separated: logo1,a3f9,subs, boxes)
   --keep <ids>                 Keep these selectors untouched
   --method <mode>              auto (scene-adaptive), texture, smooth, math, inpaint, keep (default: auto)
   --use <sel:method>           Per-detection override (repeatable: logo:math, subs:texture)
@@ -71,6 +76,8 @@ REMOVE FLAGS
   --device <mode>              Compute backend: auto (GPU default), gpu, or cpu (default: auto)
   --encoder <profile>          Chunk encoder: hw-nvenc, hw-videotoolbox, or sw-x264
   --reset                      (project) Replace previously saved overrides instead of merging
+  --preview                    Clean only the simple --range a-b stretch into a copy, with a before/after sheet;
+                               the original media is never replaced
   --on <machine>               (project) Clean on that machine of yours (the farm), imported here as it ends
   --anywhere                   (project) Clean on whichever free machine of yours finishes first
   -o, --output <file>          (standalone file) Output path (default: <video>.clean.mp4)
@@ -114,7 +121,15 @@ export async function followClean(
       await pause(2000);
       continue;
     }
-    if (job.args.ticket !== started.ticket) throw new Error("clean job was replaced");
+    if (job.args.ticket !== started.ticket) {
+      const previous = job.args.previous;
+      if (previous !== undefined && previous.ticket === started.ticket) return previous.items ?? [];
+      const waiting = (job.args.queue ?? []).some((one) => one.ticket === started.ticket);
+      if (!waiting) throw new Error("clean job was replaced");
+      said(job);
+      await pause(2000);
+      continue;
+    }
     if (job.state === "done") return job.args.items ?? [];
     // A farm clean whose task can't be followed now (signed out, Convex down) waits, and is followed again by itself.
     if (job.state !== "running" && job.state !== "waiting") throw new Error(job.error ?? `clean job ${job.state}`);
@@ -124,21 +139,22 @@ export async function followClean(
 }
 
 /** `/clean/start`'s answer: its job, its ticket, the options each footage is cleaned with, and its farm task when sent there. */
-type StartAnswer = { key: string; ticket?: string; options?: unknown; items?: CleanProjectItemResult[]; task?: { shortId: string; state: string; machine: string | null; why: string | null } };
+type StartAnswer = { key: string; ticket?: string; queued?: boolean; options?: unknown; items?: CleanProjectItemResult[]; task?: { shortId: string; state: string; machine: string | null; why: string | null } };
 /** `/clean/status`'s answer: the project's clean job (a farm clean's notes where it runs, or why it waits). */
 export type CleanStatus = {
   state: string;
   error?: string;
   chunks?: { done: number; total: number };
   eta_s?: number;
-  args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[]; task?: string; short?: string; machine?: string | null; why?: string | null };
+  args: { ticket?: string; percent?: number; items?: CleanProjectItemResult[]; queue?: { ticket?: string }[]; previous?: { ticket?: string; items?: CleanProjectItemResult[] }; task?: string; short?: string; machine?: string | null; why?: string | null };
 };
 
 /** What started, in a line: its job and options, and where a farm clean went (or why it waits). */
 export function startedLine(started: StartAnswer): string {
   const task = started.task;
   const farm = task === undefined ? "" : ` · on the farm as ${task.shortId}: ${task.machine !== null ? `on ${task.machine}` : (task.why ?? task.state)}`;
-  return `${started.key}${farm} · ${JSON.stringify(started.options)}`;
+  const queued = started.queued === true ? "queued behind the clean running" : JSON.stringify(started.options);
+  return `${started.key}${farm} · ${queued}`;
 }
 
 /** A clean's progress in a line, here or on the farm: its share done, chunks and time left, and a farm clean's machine or why it waits. */
@@ -292,8 +308,8 @@ export async function run(args: string[]): Promise<void> {
     console.log(USAGE);
     return;
   }
-  if (sub !== "detect" && sub !== "remove") {
-    throw new Error(`unknown clean subcommand '${sub}' (use 'edit clean detect' or 'edit clean remove')`);
+  if (sub !== "detect" && sub !== "remove" && sub !== "verify") {
+    throw new Error(`unknown clean subcommand '${sub}' (use 'edit clean detect', 'edit clean remove' or 'edit clean verify')`);
   }
 
   let targetArg: string | undefined;
@@ -307,6 +323,7 @@ export async function run(args: string[]): Promise<void> {
   let on: string | undefined;
   let anywhere = false;
   let asJson = false;
+  let preview = false;
   let chunkSeconds: number | undefined;
   let subsExpand: number | undefined;
   let threads: number | undefined;
@@ -317,6 +334,7 @@ export async function run(args: string[]): Promise<void> {
   const keep: string[] = [];
   const overrides: NonNullable<CleanRemoveOptions["overrides"]> = [];
   const ranges: NonNullable<CleanRemoveOptions["range_overrides"]> = [];
+  const rangeSpecs: string[] = [];
   const customRegions: NonNullable<CleanRemoveOptions["custom_regions"]> = [];
   const smooth: CleanSmoothOptions = {};
 
@@ -328,6 +346,10 @@ export async function run(args: string[]): Promise<void> {
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i]!;
+    if (a === "-h" || a === "--help") {
+      console.log(USAGE);
+      return;
+    }
     if (a === "--wait") {
       wait = true;
     } else if (a === "--on") {
@@ -336,6 +358,8 @@ export async function run(args: string[]): Promise<void> {
       anywhere = true;
     } else if (a === "--json") {
       asJson = true;
+    } else if (a === "--preview") {
+      preview = true;
     } else if (a === "--force") {
       force = true;
     } else if (a === "-y" || a === "--yes") {
@@ -357,7 +381,7 @@ export async function run(args: string[]): Promise<void> {
     } else if (a === "--use") {
       for (const part of splitComma(need(i++, a))) overrides.push(parseOverrideSpec(part));
     } else if (a === "--range") {
-      for (const part of splitComma(need(i++, a))) ranges.push(parseRangeSpec(part));
+      rangeSpecs.push(...splitComma(need(i++, a)));
     } else if (a === "--add") {
       customRegions.push(parseCustomRegionSpec(need(i++, a)));
     } else if (a === "--track") {
@@ -403,11 +427,49 @@ export async function run(args: string[]): Promise<void> {
     throw new Error(`usage: edit clean ${sub} <video|project>`);
   }
 
+  const previewSpans: [number, number][] = [];
+  for (const raw of rangeSpecs) {
+    if (preview && !raw.includes("=")) previewSpans.push(parsePreviewSpan(raw));
+    else ranges.push(parseRangeSpec(raw));
+  }
+  if (preview && sub !== "remove") throw new Error("--preview is for edit clean remove");
+  if (preview && previewSpans.length !== 1) throw new Error("--preview needs one simple --range <start>-<end>");
+  if (preview && wait) throw new Error("--preview answers when its short clean ends; no --wait with it");
+
   const isLocalFile = fs.existsSync(targetArg) && fs.statSync(targetArg).isFile();
 
   if (wait && (isLocalFile || sub !== "remove")) throw new Error("--wait is for removing overlays from a project");
   if ((on !== undefined || anywhere) && (isLocalFile || sub !== "remove")) throw new Error("--on and --anywhere are for removing overlays from a project");
   if (on !== undefined && anywhere) throw new Error("--on names one machine and --anywhere any free one: give one of them");
+  if (sub === "verify") {
+    if (isLocalFile) {
+      ensureStandaloneNative();
+      const abs = nodePath.resolve(targetArg);
+      const parsed = nodePath.parse(abs);
+      const cleaned = nodePath.join(parsed.dir, `${parsed.name}.clean.mp4`);
+      if (!fs.existsSync(cleaned)) throw new Error(`${cleaned} doesn't exist: clean the video first (its default output is what verify reads)`);
+      const sheet = nodePath.resolve(output ?? nodePath.join(parsed.dir, `${parsed.name}.verify.png`));
+      const verified = await verifyFiles(abs, cleaned, sheet, readState(abs)?.detections ?? []);
+      if (asJson) console.log(JSON.stringify(verified, null, 2));
+      else printVerification(verified);
+      return;
+    }
+    const project = await resolveProject(targetArg);
+    const { items } = await api<{ items: (CleanVerification & { mediaId: string; cleanedMediaId: string; name: string })[] }>(
+      "POST",
+      `/api/projects/${encodeURIComponent(project.id)}/clean/verify`,
+      { ...(media !== undefined ? { media } : {}) },
+      DETECT_MS,
+    );
+    if (asJson) console.log(JSON.stringify(items, null, 2));
+    else for (const item of items) {
+      console.log(`
+${item.name} (${item.mediaId} -> ${item.cleanedMediaId})`);
+      printVerification(item);
+    }
+    return;
+  }
+
   if (sub === "detect") {
     if (isLocalFile) {
       ensureStandaloneNative();
@@ -446,7 +508,7 @@ export async function run(args: string[]): Promise<void> {
     ensureStandaloneNative();
     const abs = nodePath.resolve(targetArg);
     const parsed = nodePath.parse(abs);
-    const outPath = nodePath.resolve(output ?? nodePath.join(parsed.dir, `${parsed.name}.clean.mp4`));
+    const outPath = nodePath.resolve(output ?? nodePath.join(parsed.dir, `${parsed.name}.${preview ? "preview" : "clean"}.mp4`));
     if (outPath === abs) throw new Error("refusing to overwrite the input video");
     if (fs.existsSync(outPath) && !overwrite) {
       throw new Error(`${outPath} already exists (use -y to overwrite)`);
@@ -467,12 +529,21 @@ export async function run(args: string[]): Promise<void> {
     const out = await cleanFile(abs, outPath, opts, {
       chunkSeconds,
       encoder,
+      ...(preview ? { used: [previewSpans[0]!], remember: false as const } : {}),
       onProgress: asJson
         ? undefined
         : (p) => process.stderr.write(`\rcleaning… ${Math.round(p * 100)}%`),
     });
     if (!asJson) process.stderr.write("\r\x1b[K");
-    if (asJson) {
+    if (preview) {
+      const sheet = outPath.replace(/\.[^.]+$/u, "") + ".png";
+      const verified = await verifyFiles(abs, outPath, sheet, readState(abs)?.detections ?? [], false, out);
+      if (asJson) console.log(JSON.stringify({ ...out, sheet, windows: verified.windows }, null, 2));
+      else {
+        console.log(`✓ preview saved ${out.output}; the original is unchanged`);
+        console.log(`Before/after sheet: ${verified.sheet}`);
+      }
+    } else if (asJson) {
       console.log(JSON.stringify(out, null, 2));
     } else {
       const s = out.stats;
@@ -504,6 +575,14 @@ export async function run(args: string[]): Promise<void> {
     reset,
   };
   const route = `/api/projects/${encodeURIComponent(project.id)}/clean`;
+  if (preview) {
+    if (on !== undefined || anywhere) throw new Error("--preview cleans its short stretch here; no --on or --anywhere with it");
+    const made = await api<{ mediaId: string; name: string; file: string; sheet: string }>("POST", route + "/preview", { ...body, span: previewSpans[0] }, DETECT_MS);
+    console.log(asJson ? JSON.stringify(made) : `✓ preview saved ${made.file}
+Before/after sheet: ${made.sheet}
+The project's media is unchanged.`);
+    return;
+  }
   const started = await api<StartAnswer>("POST", route + "/start", { ...body, ...(on !== undefined ? { on } : {}), ...(anywhere ? { anywhere: true } : {}) });
   if (!wait || !started.ticket) {
     console.log(asJson ? JSON.stringify(started) : started.ticket ? startedLine(started) : "Nothing to clean.");
@@ -526,6 +605,16 @@ export async function run(args: string[]): Promise<void> {
       for (const note of item.notes ?? []) console.log(`  ${note}`);
     }
   }
+}
+
+function printVerification(verified: CleanVerification): void {
+  console.log(`Before/after sheet: ${verified.sheet}`);
+  if (verified.windows.length === 0) {
+    console.log("No text or logos found in the cleaned copy.");
+    return;
+  }
+  console.log("Still showing in the cleaned copy:");
+  for (const one of verified.windows) console.log(`  ${one.id} (${one.kind}) ${fmtTime(one.from)}–${fmtTime(one.to)}${one.text === "" ? "" : `: ${one.text}`}`);
 }
 
 /** One line per overlay: how its frames were filled ("logo1: inpaint=40 smooth=1200"), so a bad pick on one box shows (#68). */

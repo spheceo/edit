@@ -39,6 +39,7 @@ import {
   statePathOf,
   usedRanges,
   chunkDirOf,
+  drainCleanQueue,
   writeState,
   type CleanProjectItemResult,
 } from "./clean.ts";
@@ -175,6 +176,8 @@ export function follow(app: App, backend: Backend, key: string): void {
   let stop: () => void = () => {};
   const stopCancel = jobs.cancels((asked) => {
     if (asked !== key) return null;
+    // The project's queued cleans are the person's too: stopping the clean stops what waited behind it.
+    jobs.patch(home, key, { queue: [] });
     void backend.mutation("cancel", { task }).catch((error: unknown) => diag.warn("clean", `cancelling the farm's clean ${job.args.short}: ${diag.messageOf(error)}`));
     return {};
   });
@@ -193,12 +196,14 @@ export function follow(app: App, backend: Backend, key: string): void {
         void adoptFarmClean(app, key, t.result).catch((error: unknown) => {
           diag.warn("clean", `${job.project}: importing the farm's clean: ${diag.messageOf(error)}`);
           jobs.settle(home, key, "failed", { error: diag.messageOf(error) });
+          drainCleanQueue(app, job.project);
         });
         return;
       }
       if (t.state === "failed" || t.state === "cancelled") {
         end();
         jobs.settle(home, key, "failed", { error: t.error ?? `the farm's clean was ${t.state}` });
+        drainCleanQueue(app, job.project);
         return;
       }
       const chunks = chunksOf(t.step);
@@ -267,6 +272,7 @@ export async function adoptFarmClean(app: App, key: string, result: string | nul
     });
   }
   jobs.settle(home, key, "done", { args: { items: results, percent: 100 } });
+  drainCleanQueue(app, id);
   // Clips cut in past what it cleaned while it ran: cleaned again here, as a clean here goes again for them. After a
   // while, as `follow` cleans footage cut in past a clean: that clean is the project's clean job, and `--wait` reads
   // this one's outcome first.

@@ -227,7 +227,12 @@ export async function askForRoomAsync(wanted: number, now = Date.now()): Promise
 // mid-open).
 
 const GB = 1e9;
-const gb = (bytes: number) => (bytes < 10 * GB ? (Math.max(bytes, 0) / GB).toFixed(1) : String(Math.round(bytes / GB)));
+const gb = (bytes: number) => {
+  const value = Math.max(bytes, 0) / GB;
+  if (bytes >= 100 * GB) return String(Math.round(value));
+  // Two decimals where close numbers matter (2.96 GB isn't read as 3.04 GB), trailing zeros trimmed.
+  return value.toFixed(2).replace(/\.00$/u, "").replace(/(\.\d)0$/u, "$1");
+};
 
 /** "This import needs about 12 GB free and this Mac has 6 GB. Free some space, then try again." */
 export function roomLine(what: string, need: number, has: number, then = "try again"): string {

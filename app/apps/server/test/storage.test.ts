@@ -155,7 +155,7 @@ test("work asked for evicts to keep what Edit keeps free, and is refused only pa
   let free = 6 * GB;
   onDisk({ free: () => free, total: 128 * GB, makeRoom: (wanted) => (asked.push(wanted), (free += 2 * GB), 2 * GB) }, () => {
     const said = storage.admit("/x", 9 * GB, "This import", "import it again");
-    expect(said).toBe(`This import needs about ${Math.round(9 + storage.WORK_FLOOR_BYTES / GB)} GB free and this ${process.platform === "darwin" ? "Mac" : "computer"} has 8.0 GB. Free some space, then import it again.`);
+    expect(said).toBe(`This import needs about ${Math.round(9 + storage.WORK_FLOOR_BYTES / GB)} GB free and this ${process.platform === "darwin" ? "Mac" : "computer"} has 8 GB. Free some space, then import it again.`);
     // What every write under way still has to write counts against it.
     free = 30 * GB;
     const writing = storage.claim(22 * GB);

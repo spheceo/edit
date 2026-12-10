@@ -1732,6 +1732,35 @@ export interface Given {
 }
 
 /**
+ * FFmpeg's copy of a media file's masks for `effect_footage`: the same
+ * source-space boxes and Gaussian strength, applied while the stretch is
+ * transcoded because the page is handed the file itself rather than a frame
+ * composited by Edit. Feather and edge shape are a straight edge here; the
+ * compositor's masks are exact everywhere Edit draws the footage itself.
+ */
+function footageMaskFilter(media: Media, start: number, end: number, outWidth: number): string | null {
+  const masks = (media.masks ?? []).filter((mask) => (mask.from ?? 0) < end && (mask.to ?? media.duration) > start);
+  if (masks.length === 0) return null;
+  const parts: string[] = [];
+  let input = "0:v";
+  const scale = outWidth / Math.max(1, media.width);
+  masks.forEach((mask, index) => {
+    const last = index === masks.length - 1;
+    const base = `mask${index}base`, blurIn = `mask${index}in`, blurred = `mask${index}blurred`, out = `mask${index}out`;
+    const x = mask.x.toFixed(6), y = mask.y.toFixed(6), width = mask.width.toFixed(6), height = mask.height.toFixed(6);
+    const radius = Math.max(1, mask.radius * scale).toFixed(2);
+    const from = Math.max(start, mask.from ?? 0), to = Math.min(end, mask.to ?? media.duration);
+    const enable = from <= start && to >= end ? "" : `:enable='between(t+${start.toFixed(3)},${from.toFixed(3)},${to.toFixed(3)})'`;
+    parts.push(`[${input}]split[${base}][${blurIn}]`);
+    const hide = (mask.mosaic ?? 0) > 0 ? `pixelize=w=${Math.max(1, Math.round((mask.mosaic ?? 0) * scale))}:h=${Math.max(1, Math.round((mask.mosaic ?? 0) * scale))}` : `gblur=sigma=${radius}`;
+    parts.push(`[${blurIn}]crop=w='iw*${width}':h='ih*${height}':x='iw*${x}':y='ih*${y}',${hide}[${blurred}]`);
+    parts.push(`[${base}][${blurred}]overlay=x='main_w*${x}':y='main_h*${y}'${enable}${last ? "" : `[${out}]`}`);
+    input = out;
+  });
+  return parts.join(";");
+}
+
+/**
  * A stretch of one of the project's videos or sounds put into an effect's
  * folder (Sphe, Nov 11: the agent has "FULL control… just write code and go
  * crazy"): its picture as a video the page plays and seeks itself, and its
@@ -1762,7 +1791,10 @@ export async function giveFootage(app: App, projectId: string, name: string, med
     video = `${stem}.mp4`;
     const partial = join(dir, `${stem}.partial.mp4`);
     // Keyframes every third of a second, so a seek anywhere is quick in the page (and in the render, which seeks every frame).
-    await tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", ...range, "-an", "-vf", `scale='min(${width},iw)':-2`, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-g", "10", "-pix_fmt", "yuv420p", "-movflags", "+faststart", partial], { background: true });
+    const outWidth = Math.min(width, media.width);
+    const masks = footageMaskFilter(media, start, end, outWidth);
+    const picture = masks === null ? `scale='min(${width},iw)':-2` : `scale='min(${width},iw)':-2[scaled];${masks.replace("[0:v]", "[scaled]")}`;
+    await tools.run([tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", ...range, "-an", "-vf", picture, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-g", "10", "-pix_fmt", "yuv420p", "-movflags", "+faststart", partial], { background: true });
     fs.renameSync(partial, join(dir, video));
   }
   let levels: string | null = null;

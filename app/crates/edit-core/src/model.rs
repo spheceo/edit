@@ -502,6 +502,65 @@ pub enum MediaKind {
     Image,
 }
 
+/// A box burned into a media file is hidden at the source, before every clip
+/// of it is cropped, zoomed, reframed, rendered into an effect's input or
+/// grabbed as a still (#182). The box is a share of the source picture from
+/// its top left, so it is the same on the original and every proxy; radius,
+/// feather and mosaic are source pixels, as [`Blur`]'s are project pixels.
+/// `from`/`to` are optional source seconds (absent: the whole file).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct MediaMask {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub radius: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub feather: f32,
+    #[serde(default, skip_serializing_if = "BlurShape::is_ellipse")]
+    pub shape: BlurShape,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mosaic: f32,
+    #[serde(default, skip_serializing_if = "BlurStyle::is_gaussian")]
+    pub style: BlurStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub purpose: Option<BlurPurpose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub from: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub to: Option<f64>,
+}
+
+impl MediaMask {
+    /// Whether it hides the source at `time` seconds.
+    pub fn active_at(&self, time: f64) -> bool {
+        self.from.is_none_or(|from| time >= from) && self.to.is_none_or(|to| time < to)
+    }
+
+    /// The same mask as the compositor's region blur, in pixels of a source
+    /// `width`×`height` (its centre and size as [`Blur`] takes them).
+    pub fn blur(&self, width: u32, height: u32) -> Blur {
+        let (width_px, height_px) = (width as f32, height as f32);
+        Blur {
+            radius: self.radius,
+            x: (self.x + self.width / 2.0) * width_px - width_px / 2.0,
+            y: (self.y + self.height / 2.0) * height_px - height_px / 2.0,
+            width: self.width * width_px,
+            height: self.height * height_px,
+            feather: self.feather,
+            shape: self.shape,
+            mosaic: self.mosaic,
+            style: self.style,
+            purpose: self.purpose,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct Media {
@@ -522,6 +581,9 @@ pub struct Media {
     /// Points marked in the source, carried by every clip of it (a sound's hit, a beat).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<Marker>,
+    /// Boxes burned into the source hidden on every use of it (#182).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masks: Vec<MediaMask>,
     /// Footage kept in the cloud (R2): the original stays there and `path`
     /// is this machine's copy of its small proxy (`crate::cloud_media` in edit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2426,6 +2488,30 @@ impl Project {
                 .any(|marker| !marker.time.is_finite() || marker.time < 0.0)
             {
                 return Err(format!("media {} has an invalid marker", media.id));
+            }
+            for mask in &media.masks {
+                let outside = !(0.0..=1.0).contains(&mask.x)
+                    || !(0.0..=1.0).contains(&mask.y)
+                    || !mask.width.is_finite()
+                    || !mask.height.is_finite()
+                    || mask.width <= 0.0
+                    || mask.height <= 0.0
+                    || mask.x + mask.width > 1.0
+                    || mask.y + mask.height > 1.0;
+                let invalid = !mask.radius.is_finite()
+                    || mask.radius < 0.0
+                    || !mask.feather.is_finite()
+                    || mask.feather < 0.0
+                    || !mask.mosaic.is_finite()
+                    || mask.mosaic < 0.0
+                    || mask
+                        .from
+                        .is_some_and(|from| !from.is_finite() || from < 0.0)
+                    || mask.to.is_some_and(|to| !to.is_finite() || to < 0.0)
+                    || mask.from.zip(mask.to).is_some_and(|(from, to)| to <= from);
+                if outside || invalid {
+                    return Err(format!("media {} has an invalid mask", media.id));
+                }
             }
         }
         let mut ids = std::collections::HashSet::new();

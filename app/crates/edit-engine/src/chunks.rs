@@ -861,6 +861,7 @@ mod tests {
                 fps: 30.0,
                 has_audio: true,
                 markers: Vec::new(),
+                masks: Vec::new(),
                 cloud: None,
                 library: None,
                 effect: None,
@@ -951,6 +952,7 @@ mod tests {
                     fps: 30.0,
                     has_audio: false,
                     markers: Vec::new(),
+                    masks: Vec::new(),
                     cloud: None,
                     library: None,
                     effect: None,
@@ -1107,8 +1109,8 @@ mod tests {
     /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
-    const RENDER_SOURCE_SEEN: &str = "92896041692bc7f3";
-    const SOUND_SOURCE_SEEN: &str = "be194ae5a3b6be9e";
+    const RENDER_SOURCE_SEEN: &str = "42c597992814de51";
+    const SOUND_SOURCE_SEEN: &str = "da9835ede36b300a";
 
     #[test]
     fn the_render_version_is_looked_at_when_the_render_code_changes() {

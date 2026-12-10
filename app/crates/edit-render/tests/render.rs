@@ -34,6 +34,8 @@ fn evidence_multiply_preserves_black_type_and_screen_adds_light() {
         frame: None,
         blend: BlendMode::Multiply,
         stacked: false,
+        media_size: [1, 1],
+        masks: Vec::new(),
     };
     let mut scene = Scene {
         width: 32,
@@ -67,6 +69,78 @@ fn evidence_multiply_preserves_black_type_and_screen_adds_light() {
 
 #[test]
 #[allow(clippy::unwrap_used)]
+fn a_media_mask_blurs_the_source_before_a_zoomed_clip_scales_it() {
+    let Some(mut r) = renderer(64, 64) else {
+        return;
+    };
+    let mut frame = Vec::new();
+    for _y in 0..64 {
+        for x in 0..64 {
+            frame.extend(if x < 32 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            });
+        }
+    }
+    r.upload_video_rgba("m", 64, 64, &frame);
+    let layer = |masks: Vec<MediaMask>| Layer::Video {
+        clip: "c".into(),
+        media: "m".into(),
+        source_time: 0.0,
+        transform: Transform {
+            scale: 2.0,
+            ..Default::default()
+        },
+        opacity: 1.0,
+        crop: Default::default(),
+        frame: None,
+        blend: BlendMode::Normal,
+        stacked: false,
+        media_size: [64, 64],
+        masks,
+    };
+    let scene = |masks| Scene {
+        width: 64,
+        height: 64,
+        layers: vec![layer(masks)],
+    };
+    r.render(&scene(Vec::new()));
+    let unmasked = r.read_output().unwrap();
+    r.render(&scene(vec![MediaMask {
+        x: 0.5,
+        y: 0.0,
+        width: 0.5,
+        height: 1.0,
+        radius: 8.0,
+        shape: BlurShape::Rect,
+        ..Default::default()
+    }]));
+    let masked = r.read_output().unwrap();
+    let at = |pixels: &[u8], x: u32| {
+        let index = (32 * 64 + x) as usize * 4;
+        [
+            pixels[index],
+            pixels[index + 1],
+            pixels[index + 2],
+            pixels[index + 3],
+        ]
+    };
+    assert_eq!(at(&unmasked, 34)[0], 0, "unmasked zoomed blue stays sharp");
+    assert!(
+        at(&masked, 34)[0] > 20,
+        "the mask blurs red into the zoomed blue half: {:?}",
+        at(&masked, 34)
+    );
+    assert_eq!(
+        at(&masked, 28),
+        [255, 0, 0, 255],
+        "outside the mask stays sharp"
+    );
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
 fn rounded_photo_corners_leave_the_background_visible() {
     let Some(mut r) = renderer(64, 64) else {
         return;
@@ -90,6 +164,8 @@ fn rounded_photo_corners_leave_the_background_visible() {
                 crop: Default::default(),
                 blend: BlendMode::Normal,
                 stacked: false,
+                media_size: [1, 1],
+                masks: Vec::new(),
                 frame: Some(PhotoFrame {
                     width: 0.0,
                     color: Rgba::WHITE,
@@ -181,6 +257,8 @@ fn keeps_uniforms_independent_beyond_512_draws() {
                 frame: None,
                 blend: Default::default(),
                 stacked: false,
+                media_size: [1, 1],
+                masks: Vec::new(),
             })
             .collect(),
     };
@@ -241,6 +319,8 @@ fn renders_gradient_glowing_title_and_grade() {
                 frame: None,
                 blend: Default::default(),
                 stacked: false,
+                media_size: [1, 1],
+                masks: Vec::new(),
             },
             Layer::Adjustment {
                 grade: Grade {
@@ -369,6 +449,8 @@ fn renders_in_video_subtitle_look() {
                 frame: None,
                 blend: Default::default(),
                 stacked: false,
+                media_size: [1, 1],
+                masks: Vec::new(),
             },
             line(
                 "c2",
@@ -457,7 +539,7 @@ fn renders_repack_subtitle_style() {
         width: w,
         height: h,
         layers: vec![
-            Layer::Video { clip: "c1".into(), media: "m1".into(), source_time: 0.0, transform: Transform::default(), opacity: 1.0, crop: Default::default(), frame: None, blend: Default::default(), stacked: false },
+            Layer::Video { clip: "c1".into(), media: "m1".into(), source_time: 0.0, transform: Transform::default(), opacity: 1.0, crop: Default::default(), frame: None, blend: Default::default(), stacked: false, media_size: [1, 1], masks: Vec::new() },
             Layer::Text {
                 clip: "s1".into(),
                 text: "This is how a subtitle looks in Repack's house style, wrapping onto a second line when it runs long".into(),
@@ -505,6 +587,8 @@ fn independent_moments_of_one_source_do_not_share_a_texture() {
         frame: None,
         blend: Default::default(),
         stacked: false,
+        media_size: [1, 1],
+        masks: Vec::new(),
     };
     renderer.render(&Scene {
         width: 80,
@@ -548,6 +632,8 @@ fn crops_a_picture_and_fades_a_gradient() {
                 frame: None,
                 blend: Default::default(),
                 stacked: false,
+                media_size: [1, 1],
+                masks: Vec::new(),
             },
             // Black, clear at 60% across, full by 90%.
             Layer::Solid {
@@ -625,6 +711,8 @@ fn blurs_only_inside_the_region() {
         frame: None,
         blend: Default::default(),
         stacked: false,
+        media_size: [1, 1],
+        masks: Vec::new(),
     };
     let word = Layer::Text {
         clip: "t1".into(),
@@ -776,6 +864,8 @@ fn bench_busy_frames() {
             frame: None,
             blend: Default::default(),
             stacked: false,
+            media_size: [1, 1],
+            masks: Vec::new(),
         },
         Layer::Video {
             clip: "b".into(),
@@ -790,6 +880,8 @@ fn bench_busy_frames() {
             frame: None,
             blend: Default::default(),
             stacked: false,
+            media_size: [1, 1],
+            masks: Vec::new(),
         },
     ];
     for index in 0..30 {
@@ -972,6 +1064,8 @@ fn a_light_leak_warms_from_its_side_and_burns_toward_white() {
         frame: None,
         blend: Default::default(),
         stacked: false,
+        media_size: [1, 1],
+        masks: Vec::new(),
     };
     let leak = |leak: f32| Layer::Adjustment {
         grade: Grade {
@@ -1048,6 +1142,8 @@ fn a_bounded_blur_matches_the_whole_frame_blur() {
         frame: None,
         blend: Default::default(),
         stacked: false,
+        media_size: [1, 1],
+        masks: Vec::new(),
     };
     let adjustment = |blur: Blur, opacity: f32| Layer::Adjustment {
         grade: Grade::default(),
@@ -1157,6 +1253,8 @@ fn the_output_reads_back_as_bt709_420() {
             frame: None,
             blend: BlendMode::Normal,
             stacked: false,
+            media_size: [1, 1],
+            masks: Vec::new(),
         }],
     };
     let read = |r: &mut Renderer| {
@@ -1272,6 +1370,8 @@ fn a_420_upload_is_ffmpegs_rgba() {
             frame: None,
             blend: BlendMode::Normal,
             stacked: false,
+            media_size: [1, 1],
+            masks: Vec::new(),
         }],
     };
     r.upload_video_yuv420("planes", w, h, &planes);
@@ -1358,6 +1458,8 @@ fn a_stacked_video_draws_its_picture_over_what_is_beneath_by_its_alpha() {
                 frame: None,
                 blend: BlendMode::Normal,
                 stacked: true,
+                media_size: [1, 1],
+                masks: Vec::new(),
             },
         ],
     };

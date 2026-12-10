@@ -22,6 +22,11 @@ pub enum Layer {
         blend: crate::BlendMode,
         /// The media's file is the picture over its alpha ([`crate::Media::stacked_alpha`]).
         stacked: bool,
+        /// The media's logical source size (`Media::width`×`height`), so the
+        /// masks' source-pixel radii scale with the decoded texture.
+        media_size: [u32; 2],
+        /// The media's source-space boxes hiding what was burned into it now (#182).
+        masks: Vec<MediaMask>,
     },
     Text {
         clip: String,
@@ -153,22 +158,36 @@ pub fn evaluate(project: &Project, frame: i64) -> Scene {
                 crop,
                 frame,
                 blend,
-            } => Layer::Video {
-                clip: clip.id.clone(),
-                media: media.clone(),
-                source_time: source_in + f64::from(local) / fps * speed,
-                transform: animated_transform(transform),
-                opacity: anim("opacity", *opacity) * fade,
-                crop: Crop {
-                    left: anim("crop.left", crop.left).clamp(0.0, 1.0),
-                    right: anim("crop.right", crop.right).clamp(0.0, 1.0),
-                    top: anim("crop.top", crop.top).clamp(0.0, 1.0),
-                    bottom: anim("crop.bottom", crop.bottom).clamp(0.0, 1.0),
-                },
-                frame: *frame,
-                blend: *blend,
-                stacked: project.media(media).is_some_and(|one| one.stacked_alpha),
-            },
+            } => {
+                let source_time = source_in + f64::from(local) / fps * speed;
+                let media_record = project.media(media);
+                Layer::Video {
+                    clip: clip.id.clone(),
+                    media: media.clone(),
+                    source_time,
+                    transform: animated_transform(transform),
+                    opacity: anim("opacity", *opacity) * fade,
+                    crop: Crop {
+                        left: anim("crop.left", crop.left).clamp(0.0, 1.0),
+                        right: anim("crop.right", crop.right).clamp(0.0, 1.0),
+                        top: anim("crop.top", crop.top).clamp(0.0, 1.0),
+                        bottom: anim("crop.bottom", crop.bottom).clamp(0.0, 1.0),
+                    },
+                    frame: *frame,
+                    blend: *blend,
+                    stacked: media_record.is_some_and(|one| one.stacked_alpha),
+                    media_size: media_record.map_or([0, 0], |one| [one.width, one.height]),
+                    masks: media_record
+                        .map(|one| {
+                            one.masks
+                                .iter()
+                                .copied()
+                                .filter(|mask| mask.active_at(source_time))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                }
+            }
             ClipContent::Text {
                 text,
                 style,
@@ -1319,6 +1338,7 @@ mod tests {
             fps: 30.0,
             has_audio: true,
             markers: Vec::new(),
+            masks: Vec::new(),
             cloud: None,
             library: None,
             effect: None,
@@ -1399,6 +1419,44 @@ mod tests {
             },
         });
         project
+    }
+
+    #[test]
+    fn media_masks_follow_their_source_time_into_the_scene() {
+        let mut project = project();
+        project.media[0].masks = vec![
+            MediaMask {
+                x: 0.5,
+                y: 0.0,
+                width: 0.5,
+                height: 1.0,
+                radius: 20.0,
+                from: Some(1.0),
+                to: Some(3.0),
+                ..Default::default()
+            },
+            MediaMask {
+                x: 0.0,
+                y: 0.0,
+                width: 0.25,
+                height: 0.25,
+                radius: 10.0,
+                ..Default::default()
+            },
+        ];
+        let masks_at = |frame| {
+            evaluate(&project, frame)
+                .layers
+                .iter()
+                .find_map(|layer| match layer {
+                    Layer::Video { masks, .. } => Some(masks.len()),
+                    _ => None,
+                })
+        };
+        // source_in 2 at speed 2: frame 0 is source second 2 (both boxes),
+        // frame 60 is source second 6 (only the timeless one).
+        assert_eq!(masks_at(0), Some(2));
+        assert_eq!(masks_at(60), Some(1));
     }
 
     #[test]

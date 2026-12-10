@@ -234,6 +234,9 @@ pub struct Renderer {
     blur_accum_pipeline: wgpu::RenderPipeline,
     region_layout: wgpu::BindGroupLayout,
     region_blur_pipeline: wgpu::RenderPipeline,
+    /// The same region blur written to an 8-bit source texture: media masks
+    /// hide the source before a clip's crop, zoom or reframe scales it (#182).
+    region_blur_source_pipeline: wgpu::RenderPipeline,
     present_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     present_shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
@@ -241,6 +244,9 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     blank: Target,
     videos: HashMap<String, Target>,
+    /// Masked copies of video textures, by the same key (`render`'s media
+    /// masks are made once a source frame, not once a layer).
+    masked_videos: HashMap<String, MaskedVideo>,
     /// A 4:2:0 video's planes as uploaded (`upload_video_yuv420`), by the
     /// same key as its picture in `videos`, and their conversion.
     video_planes: HashMap<String, VideoPlanes>,
@@ -271,6 +277,198 @@ struct VideoPlanes {
     size: (u32, u32),
     textures: [wgpu::Texture; 3],
     group: wgpu::BindGroup,
+}
+
+/// A source frame with its media masks applied: the first pass's scratch,
+/// two outputs the masks ping-pong between, and what they were made from.
+struct MaskedVideo {
+    scratch: Target,
+    outputs: [Target; 2],
+    /// Which output holds the finished picture.
+    last: usize,
+    key: u64,
+}
+
+/// What a masked source texture was made from: its decoded size and source
+/// time, and every active mask's bits. The same time decoded again uses the
+/// copy already made; a new frame or mask makes it again.
+fn media_masks_key(
+    width: u32,
+    height: u32,
+    source_time: f64,
+    masks: &[edit_core::MediaMask],
+    stacked: bool,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    width.hash(&mut hasher);
+    height.hash(&mut hasher);
+    source_time.to_bits().hash(&mut hasher);
+    stacked.hash(&mut hasher);
+    for mask in masks {
+        for value in [
+            mask.x,
+            mask.y,
+            mask.width,
+            mask.height,
+            mask.radius,
+            mask.feather,
+            mask.mosaic,
+        ] {
+            value.to_bits().hash(&mut hasher);
+        }
+        (mask.shape == edit_core::BlurShape::Rect).hash(&mut hasher);
+        (mask.style == edit_core::BlurStyle::Smooth).hash(&mut hasher);
+        mask.purpose.map(|purpose| purpose as u8).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// One separable region blur (`shaders/blur.wgsl` across into `scratch_view`,
+/// `shaders/region_blur.wgsl` down over `sharp` into `output_view`), shared by
+/// adjustment layers and media masks. `width`/`height` are the target's pixels;
+/// `Blur`'s coordinates are measured in them. `bounded` draws the first pass
+/// only where the second can read it.
+#[allow(clippy::too_many_arguments)]
+fn blur_region_pass(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    uniforms: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    region_layout: &wgpu::BindGroupLayout,
+    first_pipeline: &wgpu::RenderPipeline,
+    second_pipeline: &wgpu::RenderPipeline,
+    first_group: &wgpu::BindGroup,
+    encoder: &mut wgpu::CommandEncoder,
+    slots: &mut SlotWriter,
+    width: u32,
+    height: u32,
+    sharp: &wgpu::TextureView,
+    scratch_view: &wgpu::TextureView,
+    output_view: &wgpu::TextureView,
+    blur: &edit_core::Blur,
+    opacity: f32,
+    bounded: bool,
+) {
+    let (width, height) = (width as f32, height as f32);
+    let texel = [1.0 / width, 1.0 / height];
+    let is_smooth = blur.style == edit_core::BlurStyle::Smooth && !blur.is_whole_frame();
+    // A mosaic's block is one colour: about its average, from a blur a third its size.
+    // A smooth fill only pre-blurs the clean outer border ring slightly (matching edit-clean).
+    let sigma = if is_smooth {
+        (height / 540.0 * 3.0).clamp(2.0, 8.0)
+    } else if blur.mosaic > 0.0 {
+        (blur.mosaic * 0.35).max(0.5)
+    } else {
+        blur.radius.max(0.5)
+    };
+    let feather = if is_smooth && blur.feather <= 0.0 {
+        (height / 540.0 * 16.0).max(8.0)
+    } else {
+        blur.feather.max(0.0)
+    };
+    let taps = blur_taps(sigma);
+    let across = BlurUniforms {
+        dir: [1.0, 0.0],
+        texel,
+        sigma,
+        taps,
+        _pad: [0.0; 2],
+    };
+    let offset = slots.push(queue, uniforms, bytemuck::bytes_of(&across));
+    // The first pass only where the second reads it: the region's box
+    // grown by where its feather still covers and the second pass's
+    // reach (3σ, a texel for the filtering). The second pass leaves
+    // everything outside its feather sharp without a tap. Kroger's blurs
+    // are bands a fifth of the frame high; both passes ran over all of
+    // it, half of its render (Nov 3).
+    let bounds = (bounded && !blur.is_whole_frame()).then(|| {
+        let grow = 2.0 * feather.max(1.0) + 3.0 * sigma + 8.0;
+        let (cx, cy) = (width / 2.0 + blur.x, height / 2.0 + blur.y);
+        let (hw, hh) = (blur.width / 2.0 + grow, blur.height / 2.0 + grow);
+        let x0 = (cx - hw).floor().clamp(0.0, width);
+        let y0 = (cy - hh).floor().clamp(0.0, height);
+        let x1 = (cx + hw).ceil().clamp(0.0, width);
+        let y1 = (cy + hh).ceil().clamp(0.0, height);
+        let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        // Off the frame: one pixel drawn (a scissor can't be empty), the
+        // second pass still copies the picture across.
+        if w == 0 || h == 0 {
+            [0, 0, 1, 1]
+        } else {
+            [x0 as u32, y0 as u32, w, h]
+        }
+    });
+    draw_within(
+        encoder,
+        first_pipeline,
+        scratch_view,
+        first_group,
+        offset,
+        3,
+        Some(wgpu::Color::TRANSPARENT),
+        bounds,
+    );
+    let down = RegionBlurUniforms {
+        dir: [0.0, 1.0],
+        texel,
+        sigma,
+        taps,
+        shape: if blur.is_whole_frame() {
+            2.0
+        } else if is_smooth {
+            match blur.shape {
+                edit_core::BlurShape::Ellipse => 3.0,
+                edit_core::BlurShape::Rect => 4.0,
+            }
+        } else {
+            match blur.shape {
+                edit_core::BlurShape::Ellipse => 0.0,
+                edit_core::BlurShape::Rect => 1.0,
+            }
+        },
+        feather,
+        center: [width / 2.0 + blur.x, height / 2.0 + blur.y],
+        half: [blur.width / 2.0, blur.height / 2.0],
+        size: [width, height],
+        amount: opacity.clamp(0.0, 1.0),
+        mosaic: blur.mosaic.max(0.0),
+    };
+    let offset = slots.push(queue, uniforms, bytemuck::bytes_of(&down));
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: region_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: uniforms,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(UNIFORM_SLOT),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(scratch_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(sharp),
+            },
+        ],
+    });
+    draw(
+        encoder,
+        second_pipeline,
+        output_view,
+        &group,
+        offset,
+        3,
+        Some(wgpu::Color::TRANSPARENT),
+    );
 }
 
 /// Resolution of the sound levels a waveform reads (as the media cache's peaks.bin).
@@ -472,6 +670,14 @@ impl Renderer {
             None,
             "edit region blur",
         );
+        let region_blur_source_pipeline = make_pipeline(
+            &device,
+            &region_pipeline_layout,
+            &region_blur_shader,
+            SOURCE_FORMAT,
+            None,
+            "edit region blur source",
+        );
 
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("edit uniforms"),
@@ -545,6 +751,7 @@ impl Renderer {
             blur_accum_pipeline,
             region_layout,
             region_blur_pipeline,
+            region_blur_source_pipeline,
             present_pipelines: HashMap::new(),
             present_shader,
             pipeline_layout,
@@ -552,6 +759,7 @@ impl Renderer {
             sampler,
             blank,
             videos: HashMap::new(),
+            masked_videos: HashMap::new(),
             video_planes: HashMap::new(),
             yuv420_in: None,
             texts: HashMap::new(),
@@ -978,6 +1186,7 @@ impl Renderer {
 
     pub fn forget_video(&mut self, media: &str) {
         self.videos.remove(media);
+        self.masked_videos.remove(media);
         self.video_planes.remove(media);
     }
 
@@ -1001,6 +1210,7 @@ impl Renderer {
     /// for the next frame holds no more than an empty one. Made again as drawn.
     pub fn release(&mut self) {
         self.videos.clear();
+        self.masked_videos.clear();
         self.video_planes.clear();
         self.texts.clear();
         self.peaks.clear();
@@ -1058,30 +1268,57 @@ impl Renderer {
                 Layer::Video {
                     clip,
                     media,
+                    source_time,
                     transform,
                     opacity,
                     crop,
                     frame,
                     blend,
                     stacked,
-                    ..
+                    media_size,
+                    masks,
                 } => {
-                    let Some(video) = self.videos.get(clip).or_else(|| self.videos.get(media))
+                    let key = if self.videos.contains_key(clip) {
+                        clip.as_str()
+                    } else {
+                        media.as_str()
+                    };
+                    let Some((video_width, video_height, source_view)) = self
+                        .videos
+                        .get(key)
+                        .map(|video| (video.width, video.height, video.view.clone()))
                     else {
                         continue;
                     };
                     if *opacity <= 0.0 {
                         continue;
                     }
+                    let texture = if masks.is_empty() {
+                        source_view.clone()
+                    } else {
+                        self.masked_video(
+                            &mut encoder,
+                            &mut slots,
+                            key,
+                            &source_view,
+                            video_width,
+                            video_height,
+                            *source_time,
+                            masks,
+                            *media_size,
+                            *stacked,
+                        )
+                        .unwrap_or_else(|| source_view.clone())
+                    };
                     // A stacked file's picture is its top half.
                     let picture_height = if *stacked {
-                        video.height as f32 / 2.0
+                        video_height as f32 / 2.0
                     } else {
-                        video.height as f32
+                        video_height as f32
                     };
-                    let fit = (self.width as f32 / video.width as f32)
+                    let fit = (self.width as f32 / video_width as f32)
                         .min(self.height as f32 / picture_height);
-                    let size = [video.width as f32 * fit, picture_height * fit];
+                    let size = [video_width as f32 * fit, picture_height * fit];
                     // A crop draws less of the picture where it was: a smaller quad,
                     // moved towards the side that's kept, turned and scaled with it.
                     let kept = [
@@ -1228,7 +1465,7 @@ impl Renderer {
                     };
                     let offset =
                         slots.push(&self.queue, &self.uniforms, bytemuck::bytes_of(&uniforms));
-                    let group = self.bind(&video.view);
+                    let group = self.bind(&texture);
                     draw(
                         &mut encoder,
                         match blend {
@@ -1751,6 +1988,7 @@ impl Renderer {
             .retain(|_, slot| frame - slot.last_used < TEXT_TTL);
         self.videos.retain(|key, _| scene.layers.iter().any(|layer| matches!(layer, Layer::Video { clip, media, .. } if key == clip || key == media)));
         let videos = &self.videos;
+        self.masked_videos.retain(|key, _| videos.contains_key(key));
         self.video_planes.retain(|key, _| videos.contains_key(key));
     }
 
@@ -2463,6 +2701,120 @@ impl Renderer {
         );
     }
 
+    /// `key`'s video frame with its media masks applied, made once for that
+    /// frame and reused while the same source time is drawn. The masks run in
+    /// the source texture before the layer's transform, crop or stacked-alpha
+    /// split, so they follow every zoom and reframe exactly as the footage does.
+    #[allow(clippy::too_many_arguments)]
+    fn masked_video(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        slots: &mut SlotWriter,
+        key: &str,
+        source: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        source_time: f64,
+        masks: &[edit_core::MediaMask],
+        media_size: [u32; 2],
+        stacked: bool,
+    ) -> Option<wgpu::TextureView> {
+        let key_hash = media_masks_key(width, height, source_time, masks, stacked);
+        let remake = self.masked_videos.get(key).is_none_or(|masked| {
+            masked.key != key_hash
+                || (masked.outputs[0].width, masked.outputs[0].height)
+                    != (width.max(1), height.max(1))
+        });
+        if !remake {
+            let masked = self.masked_videos.get(key)?;
+            return masked
+                .outputs
+                .get(masked.last)
+                .map(|target| target.view.clone());
+        }
+        {
+            let target = |label: &str, format| {
+                Target::new(
+                    &self.device,
+                    label,
+                    width,
+                    height,
+                    format,
+                    wgpu::TextureUsages::empty(),
+                )
+            };
+            self.masked_videos.insert(
+                key.to_owned(),
+                MaskedVideo {
+                    scratch: target("edit media mask scratch", SOURCE_FORMAT),
+                    outputs: [
+                        target("edit media mask a", SOURCE_FORMAT),
+                        target("edit media mask b", SOURCE_FORMAT),
+                    ],
+                    last: 0,
+                    key: key_hash,
+                },
+            );
+        }
+        let masked = self.masked_videos.get(key)?;
+        let scratch = masked.scratch.view.clone();
+        let outputs = [
+            masked.outputs[0].view.clone(),
+            masked.outputs[1].view.clone(),
+        ];
+        let mut sharp = source.clone();
+        let picture_height = if stacked {
+            height as f32 / 2.0
+        } else {
+            height as f32
+        };
+        for (index, mask) in masks.iter().enumerate() {
+            // Stacked footage's visible picture is its top half: the mask's
+            // coordinates are of that picture, shifted into the whole texture.
+            let mut blur = mask.blur(width, picture_height.max(1.0) as u32);
+            let scale = if media_size[0] > 0 {
+                width as f32 / media_size[0] as f32
+            } else {
+                1.0
+            };
+            blur.radius *= scale;
+            blur.feather *= scale;
+            blur.mosaic *= scale;
+            if stacked {
+                blur.y += picture_height / 2.0 - height as f32 / 2.0;
+            }
+            let first_group = self.bind(&sharp);
+            let out = index % 2;
+            let output = outputs.get(out)?;
+            blur_region_pass(
+                &self.device,
+                &self.queue,
+                &self.uniforms,
+                &self.sampler,
+                &self.region_layout,
+                &self.blur_pipeline,
+                &self.region_blur_source_pipeline,
+                &first_group,
+                encoder,
+                slots,
+                width,
+                height,
+                &sharp,
+                &scratch,
+                output,
+                &blur,
+                1.0,
+                true,
+            );
+            sharp = output.clone();
+        }
+        let last = (masks.len() - 1) % 2;
+        if let Some(masked) = self.masked_videos.get_mut(key) {
+            masked.last = last;
+        }
+        outputs.get(last).cloned()
+    }
+
     /// Blurs `accum(current)` into `accum(1 - current)` inside `blur`'s region:
     /// a Gaussian across into the scratch, then down, laid over the sharp picture.
     fn blur_region(
@@ -2473,24 +2825,6 @@ impl Renderer {
         blur: &edit_core::Blur,
         opacity: f32,
     ) {
-        let (width, height) = (self.width as f32, self.height as f32);
-        let texel = [1.0 / width, 1.0 / height];
-        let is_smooth = blur.style == edit_core::BlurStyle::Smooth && !blur.is_whole_frame();
-        // A mosaic's block is one colour: about its average, from a blur a third its size.
-        // A smooth fill only pre-blurs the clean outer border ring slightly (matching edit-clean).
-        let sigma = if is_smooth {
-            (height / 540.0 * 3.0).clamp(2.0, 8.0)
-        } else if blur.mosaic > 0.0 {
-            (blur.mosaic * 0.35).max(0.5)
-        } else {
-            blur.radius.max(0.5)
-        };
-        let feather = if is_smooth && blur.feather <= 0.0 {
-            (height / 540.0 * 16.0).max(8.0)
-        } else {
-            blur.feather.max(0.0)
-        };
-        let taps = blur_taps(sigma);
         if self
             .blur_scratch
             .as_ref()
@@ -2508,108 +2842,26 @@ impl Renderer {
         let Some(scratch) = &self.blur_scratch else {
             return;
         };
-        let across = BlurUniforms {
-            dir: [1.0, 0.0],
-            texel,
-            sigma,
-            taps,
-            _pad: [0.0; 2],
-        };
-        let offset = slots.push(&self.queue, &self.uniforms, bytemuck::bytes_of(&across));
-        let group = self.bind(&self.accum(current).view);
-        // The first pass only where the second reads it: the region's box
-        // grown by where its feather still covers and the second pass's
-        // reach (3σ, a texel for the filtering). The second pass leaves
-        // everything outside its feather sharp without a tap. Kroger's blurs
-        // are bands a fifth of the frame high; both passes ran over all of
-        // it, half of its render (Nov 3).
-        let bounds = (self.blur_bounds && !blur.is_whole_frame()).then(|| {
-            let grow = 2.0 * feather.max(1.0) + 3.0 * sigma + 8.0;
-            let (cx, cy) = (width / 2.0 + blur.x, height / 2.0 + blur.y);
-            let (hw, hh) = (blur.width / 2.0 + grow, blur.height / 2.0 + grow);
-            let x0 = (cx - hw).floor().clamp(0.0, width);
-            let y0 = (cy - hh).floor().clamp(0.0, height);
-            let x1 = (cx + hw).ceil().clamp(0.0, width);
-            let y1 = (cy + hh).ceil().clamp(0.0, height);
-            let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
-            // Off the frame: one pixel drawn (a scissor can't be empty), the
-            // second pass still copies the picture across.
-            if w == 0 || h == 0 {
-                [0, 0, 1, 1]
-            } else {
-                [x0 as u32, y0 as u32, w, h]
-            }
-        });
-        draw_within(
-            encoder,
+        let first_group = self.bind(&self.accum(current).view);
+        blur_region_pass(
+            &self.device,
+            &self.queue,
+            &self.uniforms,
+            &self.sampler,
+            &self.region_layout,
             &self.blur_accum_pipeline,
-            &scratch.view,
-            &group,
-            offset,
-            3,
-            Some(wgpu::Color::TRANSPARENT),
-            bounds,
-        );
-        let down = RegionBlurUniforms {
-            dir: [0.0, 1.0],
-            texel,
-            sigma,
-            taps,
-            shape: if blur.is_whole_frame() {
-                2.0
-            } else if is_smooth {
-                match blur.shape {
-                    edit_core::BlurShape::Ellipse => 3.0,
-                    edit_core::BlurShape::Rect => 4.0,
-                }
-            } else {
-                match blur.shape {
-                    edit_core::BlurShape::Ellipse => 0.0,
-                    edit_core::BlurShape::Rect => 1.0,
-                }
-            },
-            feather,
-            center: [width / 2.0 + blur.x, height / 2.0 + blur.y],
-            half: [blur.width / 2.0, blur.height / 2.0],
-            size: [width, height],
-            amount: opacity.clamp(0.0, 1.0),
-            mosaic: blur.mosaic.max(0.0),
-        };
-        let offset = slots.push(&self.queue, &self.uniforms, bytemuck::bytes_of(&down));
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.region_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.uniforms,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(UNIFORM_SLOT),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&scratch.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.accum(current).view),
-                },
-            ],
-        });
-        draw(
-            encoder,
             &self.region_blur_pipeline,
+            &first_group,
+            encoder,
+            slots,
+            self.width,
+            self.height,
+            &self.accum(current).view,
+            &scratch.view,
             &self.accum(1 - current).view,
-            &group,
-            offset,
-            3,
-            Some(wgpu::Color::TRANSPARENT),
+            blur,
+            opacity,
+            self.blur_bounds,
         );
     }
 

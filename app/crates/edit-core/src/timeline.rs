@@ -361,6 +361,7 @@ mod tests {
             fps: 30.0,
             has_audio: true,
             markers: Vec::new(),
+            masks: Vec::new(),
             cloud: None,
             library: None,
             effect: None,

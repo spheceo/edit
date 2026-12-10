@@ -2348,6 +2348,65 @@ fn render_job(
     Ok(images)
 }
 
+/// `media`'s masks hiding the source at `time` seconds.
+fn active_masks(media: &Media, time: f64) -> Vec<edit_core::MediaMask> {
+    media
+        .masks
+        .iter()
+        .copied()
+        .filter(|mask| mask.active_at(time))
+        .collect()
+}
+
+/// Applies `media`'s masks to decoded RGBA frames through the compositor's
+/// own source masking (`Renderer`'s `Layer::Video::masks`), so a still and an
+/// agent's look at the file hide exactly what a clip, preview or export does.
+fn mask_frames(
+    media: &Media,
+    times: &[f64],
+    mut images: Vec<RgbaImage>,
+) -> Result<Vec<RgbaImage>, String> {
+    if !times
+        .iter()
+        .zip(&images)
+        .any(|(time, _)| !active_masks(media, *time).is_empty())
+    {
+        return Ok(images);
+    }
+    let mut renderer: Option<Renderer> = None;
+    for (time, image) in times.iter().zip(&mut images) {
+        let masks = active_masks(media, *time);
+        if masks.is_empty() {
+            continue;
+        }
+        let renderer = match &mut renderer {
+            Some(renderer) => renderer,
+            empty => empty.insert(new_renderer(image.width, image.height)?),
+        };
+        renderer.upload_video_rgba("media", image.width, image.height, &image.pixels);
+        let scene = Scene {
+            width: image.width,
+            height: image.height,
+            layers: vec![Layer::Video {
+                clip: "media".into(),
+                media: media.id.clone(),
+                source_time: *time,
+                transform: Default::default(),
+                opacity: 1.0,
+                crop: Default::default(),
+                frame: None,
+                blend: Default::default(),
+                stacked: false,
+                media_size: [media.width, media.height],
+                masks,
+            }],
+        };
+        renderer.render(&scene);
+        image.pixels = renderer.read_output()?;
+    }
+    Ok(images)
+}
+
 /// Evenly spaced frames of a media file between `start` and `end` (seconds of
 /// the file), at most `max_side` px, decoded side by side (from the light
 /// preview when it's made).
@@ -2402,7 +2461,7 @@ pub fn media_frames_at(
             }
         })
         .collect();
-    Ok(images)
+    mask_frames(media, times, images)
 }
 
 /// One frame of a media file at full size (RGBA), for saving as a still.
@@ -2411,20 +2470,29 @@ pub fn media_still(media: &Media, time: f64) -> Result<RgbaImage, String> {
     let source = Source::new(media, PathBuf::from(&media.path), size, Order::Rgba);
     let mut reader = VideoReader::open(source);
     let pixels = reader.frame_at(time)?.to_vec();
-    if media.stacked_alpha {
-        return Ok(unstack(size.0, size.1, &pixels));
-    }
-    Ok(RgbaImage {
-        width: size.0,
-        height: size.1,
-        pixels,
-    })
+    let image = if media.stacked_alpha {
+        unstack(size.0, size.1, &pixels)
+    } else {
+        RgbaImage {
+            width: size.0,
+            height: size.1,
+            pixels,
+        }
+    };
+    Ok(mask_frames(media, &[time], vec![image])?.remove(0))
 }
 
 /// Saves the frame of `media` at `time` (seconds) as a PNG at `out`: decoded
 /// natively and written by ImageIO on the Mac, grabbed by FFmpeg otherwise.
 /// Blocking: call it off the async runtime.
 pub fn save_still(media: &Media, time: f64, out: &Path) -> Result<(), String> {
+    // A masked source is decoded and composited through the same masking path
+    // everywhere; FFmpeg's straight grab below has no part in that path.
+    if !active_masks(media, time).is_empty() {
+        let still = media_still(media, time)?;
+        let png = encode_png(&still)?;
+        return std::fs::write(out, png).map_err(|error| error.to_string());
+    }
     #[cfg(target_os = "macos")]
     {
         let native = media_still(media, time).and_then(|still| {
@@ -5504,6 +5572,8 @@ mod tests {
                 frame: None,
                 blend: Default::default(),
                 stacked: false,
+                media_size: [1, 1],
+                masks: Vec::new(),
             }],
         };
         let media = |path: &PathBuf, (width, height): (u32, u32)| -> Media {

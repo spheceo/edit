@@ -841,6 +841,43 @@
     "name": "still_frame"
   },
   {
+    "description": "Set boxes burned into a source media file that must always be hidden (a channel logo, watermark, name or face that appears again in every cut). x/y/width/height are the media's own pixels, as look_at_media's zoom gives them; they are stored on the media and follow every clip's crop, zoom and reframe, and stills/exports/effect footage are masked too. masks replaces the media's whole list, so keep any existing boxes you want and send an empty list to clear them. radius is source pixels (default strong enough at the media's size); from/to optionally limit a box to source seconds.",
+    "inputSchema": {
+      "properties": {
+        "media_id": {
+          "type": "string"
+        },
+        "masks": {
+          "description": "The media's whole list of source boxes; empty clears them.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "width": { "type": "number" },
+              "height": { "type": "number" },
+              "radius": { "description": "Gaussian strength in source pixels.", "type": "number" },
+              "feather": { "description": "Soft edge in source pixels.", "type": "number" },
+              "mosaic": { "description": "Pixelate block size in source pixels instead of a plain blur.", "type": "number" },
+              "purpose": { "type": "string", "enum": ["child", "face", "logo", "label"] },
+              "from": { "description": "First source second it hides (default: from the start).", "type": "number" },
+              "to": { "description": "Source second it stops at (default: the end).", "type": "number" }
+            },
+            "required": ["x", "y", "width", "height"]
+          }
+        },
+        "project_id": {
+          "description": "Defaults to the project open in the UI.",
+          "type": "string"
+        }
+      },
+      "required": ["media_id", "masks"],
+      "type": "object"
+    },
+    "name": "media_masks"
+  },
+  {
     "description": "Look through a media file (the whole source, not just what's on the timeline) or an exported video on disk via path (no import needed): evenly spaced frames between start and end (seconds of the file) in one grid image. Each frame is labelled with its number and its time in the file, a ruler over each row. For finding B-roll moments that show what a cut-in says, or inspecting an export without importing it into the project. Single moments in several files: one batch of them, not a call each. To study a reference frame by frame (a graphic or move the person wants you to learn from): every_frame shows each of the file's frames between start and end, count to a sheet, sheet after sheet (at most 120 frames a look: carry on from where it says); times shows the moments you name; detail \"full\" shows each frame as a picture of its own, as the file has it, to read every small element (at most 8 a look). Take the time it takes: all of the moments the person points to, every frame, and full size where small text or detail matters. zoom crops the frames to one region at the file's own pixels (the moments in times, or every_frame from start to end, at most 24).",
     "inputSchema": {
       "properties": {

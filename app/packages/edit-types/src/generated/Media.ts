@@ -4,6 +4,7 @@ import type { CloudMedia } from "./CloudMedia";
 import type { LibraryKind } from "./LibraryKind";
 import type { Marker } from "./Marker";
 import type { MediaKind } from "./MediaKind";
+import type { MediaMask } from "./MediaMask";
 import type { SpokenBy } from "./SpokenBy";
 
 export type Media = { id: string, name: string, path: string, kind: MediaKind, 
@@ -15,6 +16,10 @@ duration: number, width: number, height: number, fps: number, has_audio: boolean
  * Points marked in the source, carried by every clip of it (a sound's hit, a beat).
  */
 markers?: Array<Marker>, 
+/**
+ * Boxes burned into the source hidden on every use of it (#182).
+ */
+masks?: Array<MediaMask>,
 /**
  * Footage kept in the cloud (R2): the original stays there and `path`
  * is this machine's copy of its small proxy (`crate::cloud_media` in edit).

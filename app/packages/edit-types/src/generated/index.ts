@@ -34,6 +34,7 @@ export type * from "./LibraryKind";
 export type * from "./Marker";
 export type * from "./Media";
 export type * from "./MediaKind";
+export type * from "./MediaMask";
 export type * from "./Mute";
 export type * from "./Person";
 export type * from "./PhotoFrame";

@@ -1,5 +1,5 @@
 // The media package's MCP tools (list_library, add_from_library, set_loudness,
-// voice_polish, level_footage, measure_audio, smooth_slow_motion, map_view) and routes (the
+// voice_polish, level_footage, measure_audio, smooth_slow_motion, map_view, media_masks) and routes (the
 // library, the map pages Chrome renders, the Drive link and the agent panel).
 // `registerMediaTools()` registers the tools (the server's entry point calls
 // it, as it calls registerEditingTools); `routes(router)` adds the routes.
@@ -27,7 +27,7 @@ import * as listening from "./listen.ts";
 import * as modelChoice from "./model_choice.ts";
 import { playheadContext } from "./playhead.ts";
 import { handlerFor, registerTool, text, type Content, type ToolCall } from "./mcp/registry.ts";
-import type { AudioClip } from "./model.ts";
+import type { AudioClip, Media } from "./model.ts";
 import { native } from "./native/index.ts";
 import { clipEnd, clipOf, duration, fps as fpsOf, mediaOf, trackLabel, trackOf } from "./project.ts";
 import { asInt, compareStrings, f32, fixed, round, signed } from "./rust.ts";
@@ -364,6 +364,66 @@ async function listenTool({ app, args, projectId }: ToolCall): Promise<Content[]
   return text(await listening.listen(app, media, start, end));
 }
 
+/**
+ * Replaces a media file's source masks (#182). `masks` is the whole list: an
+ * empty one takes them all off. Boxes are given in the source file's own
+ * pixels (what look_at_media's zoom says) and stored normalized, so they hold
+ * on the original, proxies and cloud copies alike and follow every clip's
+ * crop, zoom and reframe.
+ */
+async function mediaMasks({ app, args, projectId }: ToolCall): Promise<Content[]> {
+  const project = live(app, projectId).project;
+  const id = typeof args.media_id === "string" ? args.media_id : null;
+  if (id === null) throw new Error("media_id is required");
+  const media = mediaOf(project, id);
+  if (media === undefined) throw new Error(`no media ${id}`);
+  if (!Array.isArray(args.masks)) throw new Error("masks is a list of boxes (empty takes them off)");
+  const number = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+  const width = media.width, height = media.height;
+  if (width <= 0 || height <= 0) throw new Error(`${id}'s size isn't known yet`);
+  const masks = (args.masks as unknown[]).map((given, at): NonNullable<Media["masks"]>[number] => {
+    const box = (typeof given === "object" && given !== null ? given : {}) as Record<string, unknown>;
+    const [x, y, w, h] = [box.x, box.y, box.width, box.height].map(number);
+    if ([x, y, w, h].some((one) => one === null) || x! < 0 || y! < 0 || w! <= 0 || h! <= 0 || x! + w! > width + 1 || y! + h! > height + 1) {
+      throw new Error(`masks[${at}] is {x,y,width,height} in the media's own pixels, inside its ${width}x${height}`);
+    }
+    const finite = (name: string, fallback: number, least = 0): number => {
+      const value = number(box[name]);
+      if (box[name] !== undefined && (value === null || value < least)) throw new Error(`masks[${at}].${name} is a number at least ${least}`);
+      return value ?? fallback;
+    };
+    const from = number(box.from), to = number(box.to);
+    if (box.from !== undefined && (from === null || from < 0)) throw new Error(`masks[${at}].from is a source second`);
+    if (box.to !== undefined && (to === null || to < 0)) throw new Error(`masks[${at}].to is a source second`);
+    if (from !== null && to !== null && to <= from) throw new Error(`masks[${at}].to is after its from`);
+    if (box.purpose !== undefined && !["child", "face", "logo", "label"].includes(String(box.purpose))) throw new Error(`masks[${at}].purpose is child, face, logo or label`);
+    const radius = finite("radius", 35 * (height / 1080));
+    return {
+      x: f32(x! / width),
+      y: f32(y! / height),
+      width: f32(w! / width),
+      height: f32(h! / height),
+      radius: f32(radius),
+      feather: f32(finite("feather", radius * 0.35)),
+      shape: "rect",
+      mosaic: f32(finite("mosaic", 0)),
+      style: "gaussian",
+      ...(box.purpose === undefined ? {} : { purpose: box.purpose as "child" | "face" | "logo" | "label" }),
+      ...(from === null ? {} : { from }),
+      ...(to === null ? {} : { to }),
+    };
+  });
+  await app.store.update(projectId, ORIGIN, (edited) => {
+    const found = mediaOf(edited, id);
+    if (found !== undefined) found.masks = masks;
+  });
+  return text(
+    masks.length === 0
+      ? `${id}'s masks are off`
+      : `${id} has ${masks.length} source mask${masks.length === 1 ? "" : "s"}: every clip, still, export and effect given this footage hides ${masks.length === 1 ? "that box" : "those boxes"}`,
+  );
+}
+
 const TOOLS: [string, (call: ToolCall) => Promise<Content[]>][] = [
   ["list_library", listLibrary],
   ["add_from_library", addFromLibrary],
@@ -373,6 +433,7 @@ const TOOLS: [string, (call: ToolCall) => Promise<Content[]>][] = [
   ["measure_audio", measureAudio],
   ["smooth_slow_motion", smoothSlowMotion],
   ["listen", listenTool],
+  ["media_masks", mediaMasks],
 ];
 
 /** Registers the media tools with the MCP server (once; later calls do nothing). */

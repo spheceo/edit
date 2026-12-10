@@ -8,6 +8,7 @@ import type { Marker, Media, Project, TimelineMarker } from "./model.ts";
 import { soundSourceId } from "./music_removed.ts";
 import { clipContains, clipEnd, clipOf, fps as fpsOf } from "./project.ts";
 import { compareStrings, fixed, round, trim } from "./rust.ts";
+import { SMOOTHED } from "./slowed_media.ts";
 
 /** The marker a placed sound lines up on the cut. */
 export const HIT = "hit";
@@ -16,9 +17,10 @@ const OTHER_HIT = "another hit";
 
 type Args = Record<string, unknown>;
 
-/** A sound effect's own markers ("hit") are part of the file, not plans. */
+/** A sound effect's own markers ("hit") are part of the file, not plans; so is a smoothed render's record of its baked slowdown. */
 function isSoundHit(media: Media, marker: Marker): boolean {
   // A file of several hits' other ones (library.hitsOf) are Edit's too: the audit's, never the agent's to list or move.
+  if (marker.name === SMOOTHED) return true;
   return media.kind === "audio" && (marker.name === HIT || marker.name === OTHER_HIT);
 }
 
@@ -75,7 +77,7 @@ export function edit(project: Project, args: Args): Record<string, unknown> {
         own.markers = markers.filter((marker) => {
           // A sound's hit goes only when asked for by its media.
           const hit = sound && marker.name === HIT && media === null;
-          return hit || !wanted(marker.name);
+          return hit || marker.name === SMOOTHED || !wanted(marker.name);
         });
         removed += before - own.markers.length;
       }

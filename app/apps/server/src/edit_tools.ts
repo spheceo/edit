@@ -1576,7 +1576,7 @@ export function sheetSpec(args: Args, times: number[], count = times.length): Sh
 }
 
 /** The longest render_frame or contact_sheet waits for the effects it shows (`wait_for_effects`) before drawing anyway. */
-export const EFFECTS_WAIT = { ms: 10 * 60_000 };
+export const EFFECTS_WAIT = { ms: 10 * 60_000, briefMs: 20_000 };
 
 /**
  * The effects shown at `frames` whose render isn't of their code yet: waited for first when asked (`wait_for_effects`:
@@ -1595,8 +1595,6 @@ async function effectsShown(app: App, projectId: string, frames: readonly number
   return effectRenders.pendingLine(effectRenders.pendingAt(app, projectId, frames));
 }
 
-/** How long a frame or sheet waits for an effect's render without being asked to (`wait_for_effects` waits the whole EFFECTS_WAIT). */
-const EFFECTS_BRIEF_WAIT_MS = 20_000;
 
 /** How long a look (render_frame, contact_sheet) reads footage that isn't on this machine from the cloud before it says so (#89). */
 export const lookTiming = { awayMs: 60_000 };
@@ -1643,7 +1641,7 @@ async function renderFrame({ app, args, projectId }: ToolCall): Promise<Content[
   const max = uint(args.max_size) ?? 960;
   // Their renders are waited for briefly first (the whole ten minutes when asked); an effect still not of its code is
   // then drawn live and the picture says so, never mistaken for the finished render (#150).
-  await effectsShown(app, projectId, [frame], true, args.wait_for_effects === true ? EFFECTS_WAIT.ms : EFFECTS_BRIEF_WAIT_MS);
+  await effectsShown(app, projectId, [frame], true, args.wait_for_effects === true ? EFFECTS_WAIT.ms : EFFECTS_WAIT.briefMs);
   const asked = { maxSide: max, priority: "agent", encode: "agent" } as const;
   let target = live(app, projectId);
   let markNote = "";
@@ -1707,7 +1705,7 @@ async function contactSheet({ app, args, projectId }: ToolCall): Promise<Content
   const count = frames.length;
   // Their renders are waited for briefly first (the whole ten minutes when asked); an effect still not of its code is
   // then drawn live and the sheet says so, never mistaken for the finished render (#150).
-  await effectsShown(app, projectId, frames, true, args.wait_for_effects === true ? EFFECTS_WAIT.ms : EFFECTS_BRIEF_WAIT_MS);
+  await effectsShown(app, projectId, frames, true, args.wait_for_effects === true ? EFFECTS_WAIT.ms : EFFECTS_WAIT.briefMs);
   const asked = { maxSide: native().SHEET_CELL, priority: "agent", encode: "agent", sheet: sheetSpec(args, frames.map((frame) => frame / fps)) } as const;
   const { drawn, sheet } = await lookAt(app.store.cacheDir(), live(app, projectId).project, frames, async () => {
     const drawn = await effectFrames.render(app, live(app, projectId), frames, asked);

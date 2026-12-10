@@ -8,7 +8,7 @@ import { join } from "node:path";
 import * as effectFrames from "../src/effect_frames.ts";
 import * as effects from "../src/effects.ts";
 import { registerEffectTools } from "../src/effect_tools.ts";
-import { registerEditingTools } from "../src/edit_tools.ts";
+import { EFFECTS_WAIT, registerEditingTools } from "../src/edit_tools.ts";
 import { findAddon, native, useNative, wrap, type Native } from "../src/native/index.ts";
 import * as tools from "../src/tools.ts";
 import { dispatch } from "../src/mcp/index.ts";
@@ -57,6 +57,9 @@ test.skipIf(chrome === null || addon === null)("a frame with an effect whose ren
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await respond(app, router, request, null)) ?? new Response(null, { status: 404 }) });
   const before = useNative(wrap(require(addon!) as Native));
   trace.openFile(app.store.home);
+  // A frame asked doesn't wait the render out here (it would on a fast Mac, then show the render, never LIVE).
+  const brief = EFFECTS_WAIT.briefMs;
+  EFFECTS_WAIT.briefMs = 0;
   try {
     app.port = server.port!;
     (require(addon!) as Native).init({ home: app.store.home, cacheDir: app.store.cacheDir(), ffmpeg: tools.ffmpeg(), ffprobe: tools.ffprobe(), log: () => {} });
@@ -118,6 +121,7 @@ test.skipIf(chrome === null || addon === null)("a frame with an effect whose ren
       for (let channel = 0; channel < 3; channel++) expect(Math.abs(a[channel]! - b[channel]!)).toBeLessThan(24);
     }
   } finally {
+    EFFECTS_WAIT.briefMs = brief;
     useNative(before);
     trace.resetForTests();
     await server.stop(true);

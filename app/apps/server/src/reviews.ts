@@ -3351,6 +3351,22 @@ export async function pullReviewFile(app: App, projectId: string): Promise<{ pat
 // ---------------------------------------------------------------------------
 // Routes
 
+/**
+ * The newest whole export of the project that's gone from this computer but kept in the cloud (its full-quality
+ * upload), downloaded back to where it was made, or the home's exports folder when that folder is gone (#165: a
+ * listed 5.1 GB export was gone, and nothing fetched it).
+ */
+export async function fetchExport(app: App, projectId: string): Promise<{ path: string; bytes: number }> {
+  const records = listExports(app.store.home, projectId).filter((one) => one.cloudKey !== undefined && !fs.existsSync(one.path));
+  const newest = records.sort((a, b) => (b.finished_ms ?? 0) - (a.finished_ms ?? 0))[0];
+  if (newest === undefined) throw new Error("every export of this project is on this computer already, or none is kept in the cloud");
+  const folder = newest.path.slice(0, newest.path.lastIndexOf("/"));
+  const path = folder !== "" && fs.existsSync(folder) ? newest.path : join(app.store.home, "exports", fileName(newest.path) ?? `${projectId}.mp4`);
+  fs.mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+  await cloud.retry("export download", () => cloud.download(newest.cloudKey!, path));
+  return { path, bytes: fs.statSync(path).size };
+}
+
 /** A review mutation that is safe to repeat (`setMeta` merges the same fields; `publish` answers the same version for the same key), retried for brief cloud trouble. */
 async function reviewMutation(path: string, args: unknown): Promise<unknown> {
   return cloud.retry(`Convex ${path}`, () => cloud.mutation(path, args));
@@ -3521,6 +3537,14 @@ export function routes(router: Router<App>): void {
   router.post("/api/projects/{id}/review/pull", async ({ app, params }) => {
     try {
       return sorted(await pullReviewFile(app, params.id ?? ""));
+    } catch (error) {
+      throw new ApiError(400, diag.messageOf(error));
+    }
+  });
+  // An export only the cloud still holds, brought back to where it was made (`edit review pull --full`, #165).
+  router.post("/api/projects/{id}/exports/fetch", async ({ app, params }) => {
+    try {
+      return sorted(await fetchExport(app, params.id ?? ""));
     } catch (error) {
       throw new ApiError(400, diag.messageOf(error));
     }

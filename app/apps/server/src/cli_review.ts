@@ -1,10 +1,10 @@
 // `edit review`: work on a review after its export exists. `upload` shares the newest whole export again without
 // exporting again (a cloud failure during a share no longer costs another export); `pull` downloads the exact review
-// copy a reviewer is shown.
+// copy a reviewer is shown, and `pull --full` the newest export only the cloud still holds (#165).
 
 import { api, checkFlags, flags, resolveProject, wantHelp } from "./cli_client.ts";
 
-export const USAGE = "use edit review upload <project>, or edit review pull <project>";
+export const USAGE = "use edit review upload <project>, or edit review pull <project> [--full] (--full: the newest export only the cloud still holds, at full quality)";
 
 interface ExportRow {
   path: string;
@@ -22,9 +22,13 @@ export async function run(args: string[]): Promise<void> {
   }
   const [what, query, ...rest] = given.rest;
   if ((what !== "upload" && what !== "pull") || query === undefined || rest.length > 0) throw new Error(USAGE);
-  checkFlags(given, [], USAGE);
+  checkFlags(given, ["full"], USAGE);
   const project = await resolveProject(query);
   const id = encodeURIComponent(project.id);
+  if (what === "pull" && given.has("full")) {
+    const done = await api<{ path: string; bytes: number }>("POST", `/api/projects/${id}/exports/fetch`, {});
+    return console.log(given.json ? JSON.stringify(done, null, 2) : `Brought the export back: ${done.path}`);
+  }
   if (what === "pull") {
     const done = await api<{ path: string; version: number; bytes: number }>("POST", `/api/projects/${id}/review/pull`, {});
     return console.log(given.json ? JSON.stringify(done, null, 2) : `Pulled the review's v${done.version} file: ${done.path}`);
